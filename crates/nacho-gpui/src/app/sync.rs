@@ -5,12 +5,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt as _;
 use gpui::{Context, Entity, Focusable as _, KeyDownEvent, Window};
 use gpui_component::input::{InputEvent, InputState};
 use nacho_contracts::ui::{
     UiActionReq, UiActionRes, UiPatchOp, UiSnapshot, UiUpdateRes, apply_patch_op,
 };
+use nacho_host_local::client::{WatchEvent, WatchOptions};
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
@@ -24,7 +24,7 @@ use crate::theme::{NachoPalette, apply_gpui_theme_with_patch};
 use crate::transport::{LaunchMode, RefreshSignal, UiTransport, boot_in_process};
 
 use super::refresh_gate::{RefreshDecision, RefreshGate};
-use super::{ConnectionStatus, NachoApp, ToastItem, WsTarget, resolve_theme_mode};
+use super::{ConnectionStatus, NachoApp, ToastItem, resolve_theme_mode};
 
 const INITIAL_SNAPSHOT_RETRY_DELAYS_MS: [u64; 3] = [400, 800, 1600];
 const EMPTY_ROOT_ERROR: &str =
@@ -96,7 +96,7 @@ impl NachoApp {
             let result = run_on_tokio(&runtime, async move {
                 let transport = Arc::new(boot_in_process(db_path, safe_mode, notify_tx).await?);
                 let snapshot = fetch_initial_snapshot_with_backoff(&transport).await;
-                let recovery = transport.recovery_notice().await;
+                let recovery = crate::transport::recovery_notice(&transport).await;
                 Ok((transport, snapshot, recovery))
             })
             .await;
@@ -147,7 +147,7 @@ impl NachoApp {
             endpoint: endpoint.clone(),
         }));
         if let Some(tx) = &self.ws_target_tx {
-            let _ = tx.send(ws_target_for(&endpoint));
+            let _ = tx.send(endpoint);
         }
         self.refresh_snapshot(cx);
     }
@@ -685,118 +685,41 @@ impl NachoApp {
     }
 }
 
-pub(super) fn ws_target_for(endpoint: &EndpointKind) -> Option<WsTarget> {
-    match endpoint {
-        EndpointKind::Local(_) => endpoint.ws_url().map(WsTarget::LocalWs),
-        EndpointKind::RemoteHttp { .. } => Some(WsTarget::PollRemote),
-    }
-}
-
 pub(super) async fn run_ws_listener(
-    mut target_rx: watch::Receiver<Option<WsTarget>>,
+    client: Arc<NachoClient>,
+    mut target_rx: watch::Receiver<EndpointKind>,
     notify_tx: mpsc::UnboundedSender<RefreshSignal>,
 ) {
-    loop {
-        let current = target_rx.borrow_and_update().clone();
-        match current {
-            None => {
-                if target_rx.changed().await.is_err() {
-                    break;
-                }
-            }
-            Some(WsTarget::LocalWs(url)) => {
-                if !listen_ws_until_change(&url, &mut target_rx, &notify_tx).await {
-                    break;
-                }
-            }
-            Some(WsTarget::PollRemote) => {
-                if !poll_until_change(&mut target_rx, &notify_tx).await {
-                    break;
-                }
-            }
+    let notify = |event: WatchEvent<'_>| {
+        let refresh = match event {
+            WatchEvent::Connected | WatchEvent::Poll => true,
+            WatchEvent::Frame(Message::Text(text)) => is_session_update(text),
+            _ => false,
+        };
+        if refresh {
+            let _ = notify_tx.send(RefreshSignal::Event(Instant::now()));
         }
-    }
-}
-
-async fn listen_ws_until_change(
-    ws_url: &str,
-    target_rx: &mut watch::Receiver<Option<WsTarget>>,
-    notify_tx: &mpsc::UnboundedSender<RefreshSignal>,
-) -> bool {
-    let mut backoff_ms = 500_u64;
+    };
     loop {
+        let target = target_rx.borrow_and_update().clone();
+        let url = target.ws_url();
+        let active = url.is_some() || matches!(target, EndpointKind::RemoteHttp { .. });
+        let options = WatchOptions {
+            retry: Duration::from_millis(500),
+            max_retry: Duration::from_secs(5),
+            poll: Duration::from_secs(3),
+            poll_immediately: false,
+        };
         tokio::select! {
-            changed = target_rx.changed() => return changed.is_ok(),
-            conn = tokio_tungstenite::connect_async(ws_url) => {
-                if let Ok((mut stream, _)) = conn {
-                    backoff_ms = 500;
-                    let _ = notify_tx.send(RefreshSignal::Event(Instant::now()));
-                    if !read_ws_frames(&mut stream, target_rx, notify_tx).await {
-                        return false;
-                    }
-                    if target_rx.has_changed().unwrap_or(false) {
-                        return true;
-                    }
-                }
-            }
-        }
-        tokio::select! {
-            changed = target_rx.changed() => return changed.is_ok(),
-            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
-                backoff_ms = (backoff_ms * 2).min(5_000);
-            }
-        }
-    }
-}
-
-async fn read_ws_frames<S>(
-    stream: &mut S,
-    target_rx: &mut watch::Receiver<Option<WsTarget>>,
-    notify_tx: &mpsc::UnboundedSender<RefreshSignal>,
-) -> bool
-where
-    S: futures_util::Stream<
-            Item = Result<Message, tokio_tungstenite::tungstenite::Error>,
-        > + Unpin,
-{
-    loop {
-        tokio::select! {
-            changed = target_rx.changed() => return changed.is_ok(),
-            frame = stream.next() => {
-                match frame {
-                    Some(Ok(Message::Text(text))) => {
-                        if is_session_update(text.as_str()) {
-                            let _ = notify_tx.send(RefreshSignal::Event(Instant::now()));
-                        }
-                    }
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return true,
-                    Some(Ok(_)) => {}
-                }
-            }
-        }
-    }
-}
-
-async fn poll_until_change(
-    target_rx: &mut watch::Receiver<Option<WsTarget>>,
-    notify_tx: &mpsc::UnboundedSender<RefreshSignal>,
-) -> bool {
-    loop {
-        tokio::select! {
-            changed = target_rx.changed() => return changed.is_ok(),
-            _ = tokio::time::sleep(Duration::from_secs(3)) => {
-                let _ = notify_tx.send(RefreshSignal::Event(Instant::now()));
-            }
+            changed = target_rx.changed() => if changed.is_err() { break; },
+            _ = notify_tx.closed() => break,
+            _ = client.watch(url.as_deref(), options, notify), if active => break,
         }
     }
 }
 
 pub fn is_session_update(raw: &str) -> bool {
-    serde_json::from_str::<Value>(raw)
-        .ok()
-        .and_then(|v| v.get("method").and_then(Value::as_str).map(str::to_owned))
-        .as_deref()
-        == Some("session/update")
+    serde_json::from_str::<Value>(raw).is_ok_and(|v| v["method"] == "session/update")
 }
 
 fn extract_action_toast(res: &Result<UiActionRes, ClientError>) -> Option<(String, bool)> {
@@ -879,27 +802,16 @@ async fn fetch_ui_update(
     transport: &UiTransport,
     since: Option<u64>,
 ) -> Result<UiUpdateRes, ClientError> {
-    let Some(version) = since.filter(|&v| v > 0) else {
-        return transport
-            .get_ui_snapshot()
-            .await
-            .map(|snapshot| UiUpdateRes::Snapshot {
-                snapshot: Box::new(snapshot),
-            });
-    };
-    match transport.get_ui_update(Some(version)).await {
-        Err(ClientError::Kernel(msg))
-            if msg.contains("unknown_method") || msg.contains("unsupported") =>
-        {
-            transport
-                .get_ui_snapshot()
-                .await
-                .map(|snapshot| UiUpdateRes::Snapshot {
-                    snapshot: Box::new(snapshot),
-                })
+    if let Some(version) = since.filter(|&v| v > 0) {
+        match transport.get_ui_update(Some(version)).await {
+            Err(ClientError::Kernel(msg))
+                if msg.contains("unknown_method") || msg.contains("unsupported") => {}
+            other => return other,
         }
-        other => other,
     }
+    Ok(UiUpdateRes::Snapshot {
+        snapshot: Box::new(transport.get_ui_snapshot().await?),
+    })
 }
 
 async fn run_on_tokio<T: Send + 'static>(

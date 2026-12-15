@@ -291,9 +291,7 @@ impl NachoApp {
         let (field_id, local_id) = slot;
         let (path, scope_id, name, mime_type) = target;
         let handle = runtime.spawn(async move {
-            transport
-                .upload_file_path(&path, &scope_id, &name, &mime_type)
-                .await
+            crate::transport::upload_file_path(&transport, &path, &scope_id, &name, &mime_type).await
         });
         cx.spawn(async move |this, cx| {
             let result = handle.await.ok().and_then(Result::ok);
@@ -315,14 +313,13 @@ impl NachoApp {
         let (field_id, local_id) = slot;
         let (scope_id, name, mime_type, bytes) = target;
         let handle = runtime.spawn(async move {
-            transport
-                .upload_file_bytes(FileUpload {
-                    scope_id: &scope_id,
-                    name: &name,
-                    mime_type: &mime_type,
-                    bytes,
-                })
-                .await
+            let file = FileUpload {
+                scope_id: &scope_id,
+                name: &name,
+                mime_type: &mime_type,
+                bytes,
+            };
+            crate::transport::upload_file_bytes(&transport, file).await
         });
         cx.spawn(async move |this, cx| {
             let result = handle.await.ok().and_then(Result::ok);

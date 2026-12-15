@@ -1,6 +1,7 @@
 pub mod acp_stdio;
 mod auth;
 pub mod capabilities;
+pub mod client;
 pub mod diagnostics;
 pub mod files;
 mod mcp_http;
