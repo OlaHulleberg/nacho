@@ -11,8 +11,10 @@ use crate::deploy;
 use crate::host::{Host, HostError, call_json, call_void, encode};
 use crate::identity;
 use crate::manifest::{NAMESPACE, PENDING_CONFIG_KEY};
-use crate::release::{self, Observation, Release};
-use crate::rollout::{Outcome, Record};
+use crate::release::{self, Observation, Release, Target};
+use crate::rollout::{
+    AcquireOutcome, BUSY, Outcome, Record, acquire_deploy_lease, finish_deploy_lease,
+};
 
 pub(crate) const REQUIRED_WORKER_API: u32 = 6;
 const HEALTH_RETRY_DELAYS_MS: &[u64] = &[300, 600, 1_000, 1_500, 2_000, 2_500];
@@ -50,6 +52,13 @@ pub(crate) async fn deploy_new(
     Ok(config)
 }
 
+struct LeaseDeploy {
+    account_id: String,
+    target: Target,
+    files: String,
+    interactive: bool,
+}
+
 pub(crate) async fn update_existing<H: Host>(
     host: &H,
     mut config: CloudflareConfig,
@@ -68,6 +77,19 @@ pub(crate) async fn update_existing<H: Host>(
         });
     };
     let files = stage_files(host, &mut config, &account_id, bundle).await?;
+    if crate::rollout::cloud_updates(&config) {
+        return deploy_with_lease(
+            host,
+            config,
+            LeaseDeploy {
+                account_id,
+                target: record.target.clone(),
+                files,
+                interactive,
+            },
+        )
+        .await;
+    }
     record.claim_if_idle(host, &config).await?;
     let output = cli::run(host, &account_id, Command::Deploy(&files)).await;
     verify(host, &mut config, &mut record, output.map(|_| ())).await?;
@@ -75,6 +97,72 @@ pub(crate) async fn update_existing<H: Host>(
         config,
         changed: true,
     })
+}
+
+async fn deploy_with_lease<H: Host>(
+    host: &H,
+    mut config: CloudflareConfig,
+    deploy: LeaseDeploy,
+) -> Result<Deployment, HostError> {
+    cli::run(host, &deploy.account_id, Command::Version).await?;
+    match acquire_deploy_lease(host, &config, &deploy.target, deploy.interactive).await? {
+        AcquireOutcome::AlreadyCurrent => {
+            Record::observe(host, &mut config).await?;
+            Ok(Deployment {
+                config,
+                changed: false,
+            })
+        }
+        AcquireOutcome::Held(message) | AcquireOutcome::Busy(message) => {
+            Err(HostError::new(BUSY, message))
+        }
+        AcquireOutcome::Acquired(lease_id) => {
+            let output = cli::deploy_verified(host, &deploy.account_id, &deploy.files).await;
+            verify_leased(
+                host,
+                &mut config,
+                lease_id,
+                &deploy.target,
+                output.map(|_| ()),
+            )
+            .await?;
+            Ok(Deployment {
+                config,
+                changed: true,
+            })
+        }
+    }
+}
+
+async fn verify_leased<H: Host>(
+    host: &H,
+    config: &mut CloudflareConfig,
+    lease_id: u64,
+    target: &Target,
+    output: Result<(), HostError>,
+) -> Result<(), HostError> {
+    let observed = confirm_deployed_health(host, config, &target.release, output.is_ok()).await;
+    if let Some(mut current) = observed.clone()
+        && current.release.as_ref() == Some(&target.release)
+    {
+        current.manifest_digest = Some(target.manifest_digest.clone());
+        config.observe(current);
+        let _ = finish_deploy_lease(host, config, lease_id, "verified", None).await;
+        return Ok(());
+    }
+    let (outcome, message) = match output.as_ref().err() {
+        Some(error) => ("deploy_failed", Some(error.message.clone())),
+        None => (
+            "health_mismatch",
+            Some("Worker health did not confirm the signed release.".to_owned()),
+        ),
+    };
+    let _ = finish_deploy_lease(host, config, lease_id, outcome, message.as_deref()).await;
+    output?;
+    Err(HostError::new(
+        "cloudflare_health",
+        "Worker health did not confirm the signed release. Check deployment status before retrying.",
+    ))
 }
 
 async fn stage_saved_update<H: Host>(

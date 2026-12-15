@@ -4,6 +4,7 @@ use crate::manifest::{
     SIDEBAR_UPDATES_COMPACT_ID, SIDEBAR_UPDATES_ID,
 };
 use crate::sidebar_ui::{WorkerUpdatePhase, WorkerUpdateState};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use nacho_contracts::ui::UiSurface;
 
 pub(super) fn release(sequence: u64) -> crate::release::Release {
@@ -636,4 +637,332 @@ fn verified_release_cache_rejects_stale_policy_version_and_unsolicited_304() {
     .into();
     assert!(block_on(crate::update::check_worker(&host)).unwrap().ok);
     assert_eq!(host.shell_requests().len(), 2);
+}
+
+fn cloud_config() -> CloudflareConfig {
+    let mut cfg = config();
+    cfg.observe(crate::release::Observation {
+        capabilities: vec!["cloud_updates_v1".into()],
+        worker_api: 6,
+        release: Some(release(1)),
+        observed_at_ms: crate::release::now_ms(),
+        highest_sequence: 1,
+        manifest_digest: None,
+    });
+    cfg.available = Some(release(2));
+    cfg
+}
+
+fn health_body(seq: u64) -> String {
+    json!({
+        "ok": true,
+        "worker_api": 6,
+        "release": release(seq),
+        "capabilities": ["cloud_updates_v1"]
+    })
+    .to_string()
+}
+
+fn digest(data: impl AsRef<[u8]>) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(data))
+}
+
+fn lease_bundle() -> (String, String, Vec<u8>) {
+    let (archive, files) = busy::archive();
+    let asset = "cf-build-output-isolate.tar.gz";
+    let index = json!({
+        "worker_api": 6,
+        "release": release(2),
+        "root": ".cloudflare/output/v1",
+        "tools": {"cf": "1.1.0"},
+        "variants": {"isolate": {"asset": asset, "files": files}}
+    })
+    .to_string();
+    let sums = format!(
+        "{}  cf-build-output.json\n{}  {asset}",
+        digest(&index),
+        digest(&archive)
+    );
+    (sums, index, archive)
+}
+
+fn shell_exit(exit_code: i32) -> Value {
+    json!({
+        "exit_code": exit_code,
+        "stdout": "",
+        "stderr": "",
+        "timed_out": false
+    })
+}
+
+fn http_ok(body: impl Into<Value>) -> Value {
+    let value = body.into();
+    let text = if let Some(text) = value.as_str() {
+        text.to_owned()
+    } else {
+        value.to_string()
+    };
+    json!({"status": 200, "headers": {}, "body": text})
+}
+
+fn http_status(status: u16, body: Value) -> Value {
+    json!({"status": status, "headers": {}, "body": body.to_string()})
+}
+
+fn lease_state(device_name: &str, expires_at_ms: i64) -> Value {
+    let now = crate::release::now_ms();
+    json!({
+        "active": {
+            "lease_id": 3,
+            "device_id": "dev-abc",
+            "device_name": device_name,
+            "target_build_id": "build-2",
+            "target_sequence": 2,
+            "acquired_at_ms": now,
+            "expires_at_ms": expires_at_ms
+        },
+        "last_rollout": null,
+        "highest_sequence": 1
+    })
+}
+
+fn lease_acquire_response() -> Value {
+    let now = crate::release::now_ms();
+    let state = lease_state("Workstation", now + 60_000);
+    let mut body = json!({
+        "status": "acquired",
+        "lease_id": 7,
+        "expires_at_ms": now + 60_000
+    });
+    body["state"] = state;
+    http_ok(body)
+}
+
+fn lease_finish_response(outcome: &str) -> Value {
+    let now = crate::release::now_ms();
+    let state = json!({
+        "active": null,
+        "last_rollout": {
+            "target_build_id": "build-2",
+            "target_sequence": 2,
+            "outcome": outcome,
+            "device_id": "dev_test",
+            "device_name": "Workstation",
+            "updated_at_ms": now,
+            "message": null
+        },
+        "highest_sequence": 2
+    });
+    http_ok(json!({"status": "finished", "state": state}))
+}
+
+fn update_prefix(sums: &str, index: &str, archive: &[u8]) -> Vec<Value> {
+    vec![
+        json!({"status": 200, "headers": {"etag": "\"v2\""}, "body": sums}),
+        http_ok(json!({})),
+        http_ok(index),
+        http_ok(health_body(1)),
+        http_ok(STANDARD.encode(archive)),
+    ]
+}
+
+fn finish_requests(host: &FakeHost) -> Vec<Value> {
+    host.http_requests()
+        .into_iter()
+        .filter(|request| {
+            request["url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with("/pool/deploy-lease"))
+                && request["method"] == "POST"
+        })
+        .filter_map(|request| {
+            serde_json::from_str::<Value>(request["body"].as_str()?).ok()
+        })
+        .collect()
+}
+
+#[test]
+fn cloud_updates_acquires_lease_deploys_and_finishes_verified() {
+    let (sums, index, archive) = lease_bundle();
+    let host = FakeHost::default();
+    set_config(&host, cloud_config());
+    let mut responses = update_prefix(&sums, &index, &archive);
+    responses.push(lease_acquire_response());
+    responses.push(http_ok(health_body(2)));
+    responses.push(lease_finish_response("verified"));
+    *host.http_responses.lock().unwrap() = responses.into();
+    *host.shell_responses.lock().unwrap() = [
+        identity_response(),
+        shell_ok(""),
+        shell_ok(""),
+        shell_ok(""),
+    ]
+    .into();
+    let result = block_on(crate::managed::dispatch(
+        &host,
+        "apply",
+        json!({"id": "worker", "background": true}),
+    ))
+    .unwrap();
+    assert_eq!(result["outcome"], "applied", "{result}");
+    assert_eq!(result["data"]["changed"], true);
+    let requests = finish_requests(&host);
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[0]["action"], "acquire");
+    assert_eq!(requests[0]["target_build_id"], "build-2");
+    assert_eq!(requests[0]["target_sequence"], 2);
+    assert_eq!(requests[0]["interactive"], false);
+    assert!(requests[0]["device_name"]
+        .as_str()
+        .is_some_and(|name| !name.is_empty()));
+    assert_eq!(requests[1]["action"], "finish");
+    assert_eq!(requests[1]["lease_id"], 7);
+    assert_eq!(requests[1]["outcome"], "verified");
+    assert!(
+        host.http_requests()
+            .iter()
+            .all(|request| !request["url"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with("/pool/busy"))
+    );
+}
+
+#[test]
+fn cloud_updates_finishes_deploy_failed_when_deploy_fails() {
+    let (sums, index, archive) = lease_bundle();
+    let host = FakeHost::default();
+    set_config(&host, cloud_config());
+    let mut responses = update_prefix(&sums, &index, &archive);
+    responses.push(lease_acquire_response());
+    responses.push(http_ok(health_body(1)));
+    responses.push(lease_finish_response("deploy_failed"));
+    *host.http_responses.lock().unwrap() = responses.into();
+    *host.shell_responses.lock().unwrap() = [
+        identity_response(),
+        shell_ok(""),
+        shell_ok(""),
+        shell_err("deploy failed"),
+    ]
+    .into();
+    let result = block_on(crate::managed::dispatch(
+        &host,
+        "apply",
+        json!({"id": "worker"}),
+    ))
+    .unwrap();
+    assert_eq!(result["outcome"], "failed", "{result}");
+    let requests = finish_requests(&host);
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[1]["action"], "finish");
+    assert_eq!(requests[1]["lease_id"], 7);
+    assert_eq!(requests[1]["outcome"], "deploy_failed");
+}
+
+#[test]
+fn lease_held_defers_without_deploying_and_overlays_updating_ui() {
+    let (sums, index, archive) = lease_bundle();
+    let host = FakeHost::default();
+    set_config(&host, cloud_config());
+    let state = lease_state("Workstation", crate::release::now_ms() + 60_000);
+    let held = http_status(
+        409,
+        json!({"error": "lease_held", "message": "lease held", "state": state}),
+    );
+    let mut responses = update_prefix(&sums, &index, &archive);
+    responses.push(held);
+    *host.http_responses.lock().unwrap() = responses.into();
+    *host.shell_responses.lock().unwrap() = [identity_response(), shell_ok(""), shell_ok("")].into();
+    let result = block_on(crate::managed::dispatch(
+        &host,
+        "apply",
+        json!({"id": "worker", "background": true}),
+    ))
+    .unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["outcome"], "deferred_busy", "{result}");
+    assert_eq!(result["message"], "Updating via Workstation…");
+    assert!(
+        host.shell_requests()
+            .iter()
+            .all(|request| !request.command.contains("cf deploy"))
+    );
+    assert_eq!(host.shell_requests().len(), 3);
+    let list = block_on(crate::managed::dispatch(&host, "list", json!({}))).unwrap();
+    assert_eq!(list[0]["status"], "updating", "{list}");
+    assert_eq!(list[0]["can_apply"], false);
+    assert_eq!(list[0]["message"], "Updating via Workstation…");
+    let slot = dispatch(&host, "render_ui", json!({"slot": SIDEBAR_FOOTER_SLOT})).unwrap();
+    assert!(slot.to_string().contains("Updating via Workstation…"));
+}
+
+fn assert_background_skipped(host: &FakeHost, result: &Value) {
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["outcome"], "skipped", "{result}");
+    assert_eq!(result["message"], crate::update::MISSING_CLI_MESSAGE);
+    assert!(
+        block_on(crate::update::load_update_state(host)).phase != WorkerUpdatePhase::Failed
+    );
+}
+
+#[test]
+fn background_missing_account_id_reports_skipped() {
+    let host = FakeHost::default();
+    let mut cfg = config();
+    cfg.account_id = None;
+    set_config(&host, cfg);
+    let result = block_on(crate::managed::dispatch(
+        &host,
+        "check",
+        json!({"id": "worker", "background": true}),
+    ))
+    .unwrap();
+    assert_background_skipped(&host, &result);
+}
+
+#[test]
+fn background_missing_gh_reports_skipped() {
+    let (sums, index) = signed_bundle(2);
+    let host = FakeHost::default();
+    set_config(&host, cloud_config());
+    *host.http_responses.lock().unwrap() = [
+        http_ok(health_body(1)),
+        http_ok(sums),
+        http_ok(json!({})),
+        http_ok(index),
+    ]
+    .into();
+    *host.shell_responses.lock().unwrap() = [shell_exit(72)].into();
+    let result = block_on(crate::managed::dispatch(
+        &host,
+        "check",
+        json!({"id": "worker", "background": true}),
+    ))
+    .unwrap();
+    assert_background_skipped(&host, &result);
+}
+
+#[test]
+fn background_missing_cf_reports_skipped_without_failed_state() {
+    let (sums, index, archive) = lease_bundle();
+    let host = FakeHost::default();
+    set_config(&host, cloud_config());
+    let responses = update_prefix(&sums, &index, &archive);
+    *host.http_responses.lock().unwrap() = responses.into();
+    *host.shell_responses.lock().unwrap() =
+        [identity_response(), shell_ok(""), shell_exit(127)].into();
+    let result = block_on(crate::managed::dispatch(
+        &host,
+        "apply",
+        json!({"id": "worker", "background": true}),
+    ))
+    .unwrap();
+    assert_background_skipped(&host, &result);
+    assert!(finish_requests(&host).is_empty());
+    assert!(
+        host.shell_requests()
+            .iter()
+            .all(|request| !request.command.contains("cf deploy"))
+    );
 }

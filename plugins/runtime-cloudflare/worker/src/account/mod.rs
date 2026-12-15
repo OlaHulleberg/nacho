@@ -11,7 +11,7 @@ mod threads;
 #[cfg(target_arch = "wasm32")]
 mod watch;
 #[cfg(target_arch = "wasm32")]
-pub(crate) use index::{Publication, heartbeat, publish, root_seq};
+pub(crate) use index::{Publication, heartbeat, notify_pool_changed, publish, root_seq};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use routes::dispatch;
 #[cfg(test)]

@@ -126,6 +126,13 @@ pub(crate) async fn heartbeat(env: &worker::Env, id: &str) {
 }
 
 #[cfg(target_arch = "wasm32")]
+pub(crate) async fn notify_pool_changed(env: &worker::Env) {
+    let body = serde_json::json!({});
+    let send = super::edge::internal(env, "/internal/pool/notify", None, &body);
+    let _ = crate::deadline::within(2000, send).await;
+}
+
+#[cfg(target_arch = "wasm32")]
 pub(crate) async fn publish(
     env: worker::Env,
     sql: worker::SqlStorage,

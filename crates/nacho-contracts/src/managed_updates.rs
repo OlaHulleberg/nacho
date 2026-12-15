@@ -29,6 +29,14 @@ pub struct ManagedUpdate {
     #[serde(default)]
     pub can_apply: bool,
     pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_auto_update: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetManagedUpdatePolicyReq {
+    pub id: String,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +173,41 @@ mod tests {
         let wire = to_value(&result)?;
         assert_eq!(wire["items"].as_array().map(Vec::len), Some(2));
         assert_eq!(from_value::<ManagedUpdateRes>(wire)?, result);
+        Ok(())
+    }
+
+    #[test]
+    fn default_managed_update_omits_remote_auto_update_on_the_wire() -> serde_json::Result<()> {
+        let update = ManagedUpdate::default();
+        let wire = to_value(&update)?;
+        assert!(wire.get("remote_auto_update").is_none());
+        assert_eq!(from_value::<ManagedUpdate>(wire)?, update);
+        Ok(())
+    }
+
+    #[test]
+    fn remote_auto_update_round_trips() -> serde_json::Result<()> {
+        for enabled in [true, false] {
+            let update = ManagedUpdate {
+                remote_auto_update: Some(enabled),
+                ..Default::default()
+            };
+            let wire = to_value(&update)?;
+            assert_eq!(wire["remote_auto_update"], enabled);
+            assert_eq!(from_value::<ManagedUpdate>(wire)?, update);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn managed_update_policy_request_round_trips() -> serde_json::Result<()> {
+        let request = SetManagedUpdatePolicyReq {
+            id: "worker".into(),
+            enabled: true,
+        };
+        let wire = to_value(&request)?;
+        assert_eq!(wire, json!({"id":"worker","enabled":true}));
+        assert_eq!(from_value::<SetManagedUpdatePolicyReq>(wire)?, request);
         Ok(())
     }
 }

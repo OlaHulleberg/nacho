@@ -145,6 +145,7 @@ export async function exerciseLeases(config, token) {
       ["acp_host_boat", "config", {api_key:token,api_base:"https://boat.test",proxy_token:token,deployment_id:deployment}],
       ["acp_host_boat", "vm_state", {sandbox_id:"shared",endpoint_url:"https://proxy.test",identity}],
       ["acp_remote", "config", {active_host_id:"boat"}],
+      ["pool_updates", "last_idle_ms", start],
     ]);
     const clients = await Promise.all(["a", "b"].map(session_id => post(session_id, "turn/stream", {
       session_id, prompt: "long task", model_config: { provider: "acp:codex", model: "codex" },

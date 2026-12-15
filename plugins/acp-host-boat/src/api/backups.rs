@@ -55,7 +55,7 @@ pub(super) async fn restore<H: Host>(host: &H, input: &Value) -> Result<UiAction
     if !changed {
         return Err(invalid());
     }
-    emit_updated(host).await?;
+    emit_host_reset(host).await?;
     Ok(UiActionRes {
         ok: true,
         message: Some("Restored Boat ACP VM".into()),

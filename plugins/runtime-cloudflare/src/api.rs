@@ -275,7 +275,11 @@ async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError>
     let Ok(config) = load_config(host).await else {
         return Ok(Value::Null);
     };
-    let state = update::load_update_state(host).await;
+    let mut state = update::load_update_state(host).await;
+    if let Some(message) = crate::rollout::cached_active_lease_message(host).await {
+        state.phase = sidebar_ui::WorkerUpdatePhase::Updating;
+        state.message = Some(message);
+    }
     if slot == SIDEBAR_FOOTER_COMPACT_SLOT {
         let Some(root) =
             sidebar_ui::render_compact_strip(&config, &state, provision::REQUIRED_WORKER_API)
@@ -431,7 +435,13 @@ pub(crate) async fn finish_sign_in<H: Host>(
 }
 
 async fn sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    for key in [CONFIG_KEY, PENDING_CONFIG_KEY, INVENTORY_KEY, UPDATE_UI_KEY] {
+    for key in [
+        CONFIG_KEY,
+        PENDING_CONFIG_KEY,
+        INVENTORY_KEY,
+        UPDATE_UI_KEY,
+        crate::rollout::DEPLOY_LEASE_KEY,
+    ] {
         store::delete(host, NAMESPACE, key).await;
     }
     profile_sync::cancel(host).await;

@@ -6,6 +6,7 @@ use crate::{
     coordinator::{self, Mode},
     inventory, schedule,
 };
+use nacho_contracts::managed_updates::SetManagedUpdatePolicyReq;
 use nacho_contracts::services;
 use nacho_contracts::timer::CancelOwnerTimersReq;
 use nacho_contracts::topics;
@@ -367,6 +368,12 @@ async fn action_dismiss<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
 
 async fn action_toggle_auto<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
     let checked = payload["checked"].as_bool();
+    if let Some(key) = payload["key"].as_str()
+        && let Some(entry) = remote_component(host, key).await
+    {
+        let enabled = checked.unwrap_or(!entry.item.remote_auto_update.unwrap_or(true));
+        return toggle_remote_policy(host, &entry, enabled).await;
+    }
     let policy = state::change(host, |st| {
         if let Some(key) = payload["key"].as_str() {
             if checked.unwrap_or_else(|| st.held.contains(key)) {
@@ -380,6 +387,45 @@ async fn action_toggle_auto<H: Host>(host: &H, payload: &Value) -> Result<UiActi
     })
     .await?;
     host.live().view().deferred.retain(|key| policy.allows(key));
+    emit_updated(host).await;
+    Ok(ok_res(None))
+}
+
+async fn remote_component<H: Host>(host: &H, key: &str) -> Option<managed::Entry> {
+    if !key.starts_with("component:") {
+        return None;
+    }
+    let find = |entries: Vec<managed::Entry>| {
+        entries
+            .into_iter()
+            .find(|entry| entry.key() == key && entry.item.remote_auto_update.is_some())
+    };
+    if let Some(entry) = find(managed::list(host, true, None).await) {
+        return Some(entry);
+    }
+    find(managed::list(host, false, None).await)
+}
+
+async fn toggle_remote_policy<H: Host>(
+    host: &H,
+    entry: &managed::Entry,
+    enabled: bool,
+) -> Result<UiActionRes, HostError> {
+    let request = SetManagedUpdatePolicyReq {
+        id: entry.item.id.clone(),
+        enabled,
+    };
+    if let Err(error) = host
+        .call(&entry.service, "set_policy", encode(&request)?)
+        .await
+    {
+        return Ok(failed(error.message));
+    }
+    if !enabled {
+        host.live().view().deferred.remove(&entry.key());
+    }
+    let _ = managed::list(host, false, None).await;
+    let _ = host.emit(topics::UI_UPDATED, json!({"kind":"updates"})).await;
     emit_updated(host).await;
     Ok(ok_res(None))
 }

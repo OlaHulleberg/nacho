@@ -35,7 +35,7 @@ pub(crate) fn render_sidebar_strip(
     required_api: u32,
 ) -> Option<UiNode> {
     let card = match state.phase {
-        WorkerUpdatePhase::Updating => render_updating_card(),
+        WorkerUpdatePhase::Updating => render_updating_card(state.message.as_deref()),
         WorkerUpdatePhase::Failed => render_failed_card(state.message.as_deref()),
         WorkerUpdatePhase::Succeeded => render_succeeded_card(config.worker_api),
         WorkerUpdatePhase::Idle => {
@@ -99,9 +99,13 @@ fn can_show_outdated(
     config.available.is_some() && state.dismissed_required_api != Some(required_api)
 }
 
-fn render_updating_card() -> UiNode {
+fn render_updating_card(message: Option<&str>) -> UiNode {
+    let label = message
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or("Updating worker…");
     strip_card(vec![UiNode::Spinner {
-        label: Some("Updating worker…".to_owned()),
+        label: Some(label.to_owned()),
         size: Some(14),
     }])
 }

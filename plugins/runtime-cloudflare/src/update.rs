@@ -20,6 +20,15 @@ pub(crate) const UPDATE_TIMEOUT_MS: u64 = 600_000;
 pub(crate) const TIMEOUT_MESSAGE: &str = "Worker update timed out. Check the deployment and retry.";
 const CLEAR_NOTICE_DELAY_MS: u64 = 6_000;
 const MAX_SIDEBAR_ERROR_CHARS: usize = 96;
+pub(crate) const MISSING_CLI_MESSAGE: &str =
+    "Waiting for a device signed in to Cloudflare CLI";
+
+pub(crate) fn lacks_local_deploy_cli(code: &str) -> bool {
+    matches!(
+        code,
+        "cloudflare_cli" | "cloudflare_auth" | "cloudflare_account"
+    )
+}
 
 pub(crate) async fn load_update_state<H: Host>(host: &H) -> WorkerUpdateState {
     let mut state: WorkerUpdateState = store::get(host, NAMESPACE, UPDATE_UI_KEY)
@@ -170,10 +179,15 @@ pub(crate) async fn check_worker<H: Host>(host: &H) -> Result<UiActionRes, HostE
         }
         Ok(()) => "Cloudflare Worker already current.".to_owned(),
     };
+    let error_code = result.as_ref().err().map(|error| error.code.clone());
+    let mut data = json!({ "available": config.available });
+    if let Some(code) = error_code {
+        data["error_code"] = json!(code);
+    }
     Ok(UiActionRes {
         ok: result.is_ok(),
         message: Some(message),
-        data: json!({ "available": config.available }),
+        data,
     })
 }
 
@@ -216,12 +230,22 @@ pub(crate) async fn run_update_worker<H: Host>(
                 data: json!({"deferred_busy":true}),
             })
         }
+        Err(err) if !interactive && lacks_local_deploy_cli(&err.code) => {
+            clear_update_state(host).await;
+            emit_sidebar_slots_updated(host).await;
+            let _ = emit_updated(host).await;
+            Ok(UiActionRes {
+                ok: false,
+                message: Some(err.message),
+                data: json!({"error_code": err.code}),
+            })
+        }
         Err(err) => {
             restore_after_failed_update(host, &config, &err.message).await;
             Ok(UiActionRes {
                 ok: false,
                 message: Some(err.message),
-                data: Value::Null,
+                data: json!({"error_code": err.code}),
             })
         }
     }

@@ -216,6 +216,9 @@ pub(crate) async fn refresh_list<H: Host>(host: &H, event: Value) -> Result<(), 
 }
 
 fn needs_projection(service: &str, method: &str) -> bool {
+    if service == crate::manifest::UPDATE_SERVICE && matches!(method, "list" | "set_policy") {
+        return false;
+    }
     !(service == services::ACP_REMOTE
         && matches!(
             method,

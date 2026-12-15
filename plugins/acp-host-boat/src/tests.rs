@@ -48,6 +48,10 @@ struct FakeHost {
     patch_archive_after: Mutex<Option<String>>,
     resume_sandbox_body: Mutex<Option<Value>>,
     health_calls: Mutex<usize>,
+    emitted: Mutex<Vec<(String, Value)>>,
+    pool_requests: Mutex<Vec<Value>>,
+    pool_response: Mutex<Value>,
+    saved_snapshots: Mutex<BTreeMap<String, Value>>,
 }
 
 fn identity() -> Value {
@@ -195,6 +199,20 @@ impl FakeHost {
     }
 
     fn route_sandbox_get(&self, url: &str) -> Value {
+        if let Some(name) = url
+            .split_once("/saved-snapshots/")
+            .map(|(_, rest)| rest.trim_matches('/'))
+            .filter(|rest| !rest.is_empty() && !rest.contains('/'))
+        {
+            let snapshot = self
+                .saved_snapshots
+                .lock()
+                .unwrap()
+                .get(name)
+                .cloned()
+                .unwrap_or(Value::Null);
+            return json!({ "ok": true, "snapshot": snapshot });
+        }
         if url.ends_with("/snapshots") || url.ends_with("/saved-snapshots") {
             return json!({"snapshots": []});
         }
@@ -349,6 +367,10 @@ impl Host for FakeHost {
                 }
                 Ok(json!(matches))
             }
+            (services::RUNTIMES, "pool_operation") => {
+                self.pool_requests.lock().unwrap().push(input);
+                Ok(self.pool_response.lock().unwrap().clone())
+            }
             (services::STORAGE, "kv_put") => {
                 let req: KvPutReq = serde_json::from_value(input).unwrap();
                 self.kv
@@ -371,7 +393,11 @@ impl Host for FakeHost {
         Box::pin(async move { out })
     }
 
-    fn emit<'a>(&'a self, _topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        self.emitted
+            .lock()
+            .unwrap()
+            .push((topic.to_owned(), data));
         Box::pin(async { Ok(()) })
     }
 }

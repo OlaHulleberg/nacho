@@ -1,5 +1,5 @@
+use super::Runtime;
 use super::ledger;
-use crate::alarm::Owner;
 use crate::sandbox_cf::{SANDBOX_POOL_OBJECT, pool_request};
 use crate::worker_app::{json_response, worker_failure};
 use nacho_contracts::services;
@@ -7,7 +7,7 @@ use nacho_kernel::{
     BoxFuture, Caller, Context, Kernel, KernelError, Manifest, Payload, PluginInstance,
 };
 use serde_json::{Value, json};
-use worker::{Env, Response, State};
+use worker::{Env, Response};
 
 pub(crate) fn connection(env: &Env, saved: Option<Value>) -> Option<Value> {
     let Some(key) = env
@@ -32,15 +32,15 @@ pub(crate) fn connection(env: &Env, saved: Option<Value>) -> Option<Value> {
     Some(config)
 }
 
-pub(crate) async fn grant(
-    kernel: &Kernel,
-    state: &State,
-    owner: &Owner,
-    input: Value,
-) -> Result<Response, KernelError> {
-    let sql = state.storage().sql();
+pub(crate) async fn grant(runtime: &Runtime<'_>, input: Value) -> Result<Response, KernelError> {
+    runtime
+        .updates
+        .wait_if_conflicting(input["harness_id"].as_str(), 60_000)
+        .await;
+    let sql = runtime.state.storage().sql();
     let revision = ledger::revision(&sql)?;
-    let mut result: Value = kernel
+    let mut result: Value = runtime
+        .kernel
         .call_service(
             services::ACP_REMOTE,
             "prepare_endpoint",
@@ -52,9 +52,9 @@ pub(crate) async fn grant(
         return json_response(&json!({"error":"revision_conflict"}), 409);
     }
     if result["endpoint"]["host_id"] == "boat" {
-        result["ticket"] = owner.hold_turn().await?;
+        result["ticket"] = runtime.owner.hold_turn().await?;
     }
-    result["deployment_id"] = state.id().to_string().into();
+    result["deployment_id"] = runtime.state.id().to_string().into();
     result["revision"] = revision.into();
     result["expires_at_ms"] = (js_sys::Date::now() as u64 + 30_000).into();
     json_response(&result, 200)

@@ -465,6 +465,121 @@ async fn manual_check_falls_back_when_provider_rejects_wildcard_and_parallelizes
 }
 
 #[tokio::test]
+async fn background_reconcile_skips_remote_policy_items() {
+    for topic in [AUTO_CHECK_TOPIC, PERIODIC_TOPIC] {
+        let host = setup();
+        host.respond(
+            PROVIDER,
+            "list",
+            json!([
+                {"id":"engine","label":"Engine","category":"Runtime","target":"Local","auto_update":true,"can_apply":true,"status":"available","latest_version":"2"},
+                {"id":"remote","label":"Remote","category":"Runtime","target":"Remote","auto_update":true,"can_apply":true,"status":"available","latest_version":"2","remote_auto_update":true}
+            ]),
+        );
+        event(&host, topic).await;
+        assert_eq!(
+            calls(&host, "apply"),
+            [json!({"id":"engine","background":true})]
+        );
+        assert_eq!(
+            calls(&host, "check"),
+            [json!({"id":"engine","background":true})]
+        );
+    }
+}
+
+#[tokio::test]
+async fn manual_check_still_checks_remote_policy_items() {
+    let host = setup();
+    host.set_env(appimage_env("0.1.20"));
+    host.respond(
+        PROVIDER,
+        "list",
+        json!([{
+            "id":"remote","label":"Remote","category":"Runtime","target":"Remote",
+            "auto_update":true,"can_apply":true,"status":"current","remote_auto_update":true
+        }]),
+    );
+    let desktop_res = serde_json::to_value(CheckUpdateRes {
+        env: appimage_env("0.1.20"),
+        update: None,
+    })
+    .unwrap();
+    host.respond(
+        services::KERNEL_CONTROL,
+        "call_parallel",
+        json!([
+            {"Ok": desktop_res},
+            {"Ok": inventory()},
+            {"Ok": {"ok": true, "outcome": "up_to_date"}}
+        ]),
+    );
+    assert!(ui_action(&host, "check_updates", Value::Null).await.ok);
+    let calls = host.calls.lock().unwrap().clone();
+    let batch = calls
+        .iter()
+        .rev()
+        .find(|(service, method, _)| service == services::KERNEL_CONTROL && method == "call_parallel")
+        .unwrap()
+        .2
+        .as_array()
+        .unwrap()
+        .clone();
+    let provider_call = batch
+        .iter()
+        .find(|call| call["service"] == PROVIDER)
+        .unwrap();
+    assert_eq!(provider_call["method"], "check");
+    assert_eq!(provider_call["input"]["ids"], json!(["remote"]));
+}
+
+#[tokio::test]
+async fn toggling_remote_policy_calls_set_policy_without_mutating_local_held() {
+    let host = setup();
+    let key = format!("component:{PROVIDER}:remote");
+    host.respond(
+        PROVIDER,
+        "list",
+        json!([{
+            "id":"remote","label":"Remote","category":"Runtime","target":"Remote",
+            "auto_update":true,"can_apply":true,"status":"current","remote_auto_update":true
+        }]),
+    );
+    host.respond(PROVIDER, "set_policy", Value::Null);
+    let _ = host.take_emitted();
+    let disabled = ui_action(
+        &host,
+        "set_auto_update",
+        json!({"key":key,"checked":false}),
+    )
+    .await;
+    assert!(disabled.ok);
+    assert_eq!(
+        calls(&host, "set_policy"),
+        [json!({"id":"remote","enabled":false})]
+    );
+    assert!(!state::load(&host).await.unwrap().held.contains(&key));
+    let emitted = host.take_emitted();
+    assert!(emitted.iter().any(|(topic, _)| topic == topics::UI_UPDATED));
+
+    host.respond(
+        PROVIDER,
+        "list",
+        json!([{
+            "id":"remote","label":"Remote","category":"Runtime","target":"Remote",
+            "auto_update":true,"can_apply":true,"status":"current","remote_auto_update":false
+        }]),
+    );
+    let enabled = ui_action(&host, "set_auto_update", json!({"key":key})).await;
+    assert!(enabled.ok);
+    assert_eq!(
+        calls(&host, "set_policy").last().unwrap(),
+        &json!({"id":"remote","enabled":true})
+    );
+    assert!(!state::load(&host).await.unwrap().held.contains(&key));
+}
+
+#[tokio::test]
 async fn older_hosts_keep_the_desktop_offer_without_retrying_unbounded_component_checks() {
     let host = setup();
     host.set_env(appimage_env("1"));

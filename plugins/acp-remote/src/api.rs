@@ -66,7 +66,9 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     .await;
     let cfg = load_config(host).await?;
     sync_provider_preset(host, &cfg).await;
-    updates::schedule_startup_check(host).await;
+    if !cloud::selected(host).await? {
+        updates::schedule_startup_check(host).await;
+    }
     Ok(())
 }
 
@@ -146,6 +148,16 @@ pub(crate) async fn handle_event<H: Host>(
 }
 
 async fn handle_ui_updated<H: Host>(host: &H, payload: &Value) -> Result<(), HostError> {
+    if payload["host_reset"] == true {
+        let host_id = payload["host_id"]
+            .as_str()
+            .or_else(|| payload["payload"]["host_id"].as_str())
+            .filter(|id| !id.trim().is_empty());
+        if let Some(host_id) = host_id {
+            updates::clear_host_version_statuses(host, host_id).await?;
+        }
+        return Ok(());
+    }
     if !matches!(
         payload["kind"].as_str(),
         Some("runtime" | "runtimes" | "sync_pull")

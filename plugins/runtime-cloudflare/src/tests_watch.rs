@@ -532,3 +532,151 @@ fn caught_up_stream_and_passive_watch_skip_redundant_post_turn_replay() {
     dispatch(&host, "run_turn", run_input("s1")).unwrap();
     assert!(host.replayed.lock().unwrap().is_empty());
 }
+
+fn watch_release(seq: u64) -> crate::release::Release {
+    crate::release::Release {
+        worker_api: 6,
+        min_api: 6,
+        max_api: 6,
+        do_schema: 1,
+        tag: crate::release::default_channel(),
+        sequence: seq,
+        git_sha: format!("{seq:040x}"),
+        build_id: format!("build-{seq}"),
+    }
+}
+
+fn cloud_watch_host() -> FakeHost {
+    let host = enrolled();
+    let mut cfg = host.config().unwrap();
+    cfg.observe(crate::release::Observation {
+        capabilities: vec!["cloud_updates_v1".into()],
+        worker_api: 6,
+        release: Some(watch_release(1)),
+        observed_at_ms: crate::release::now_ms(),
+        highest_sequence: 1,
+        manifest_digest: None,
+    });
+    put(&host, "runtime_cf", "config", json!(cfg));
+    host
+}
+
+fn seed_update_cache(host: &FakeHost) {
+    let cfg = host.config().unwrap();
+    let key = "update_list:service.update_provider.test";
+    put(
+        host,
+        "runtime_cf",
+        key,
+        json!({
+            "at": 123,
+            "scope": [cfg.worker_url, cfg.account_id, cfg.channel],
+            "items": [{"id": "demo"}]
+        }),
+    );
+}
+
+fn assert_pool_refresh_events(host: &FakeHost) {
+    let emitted = host.emitted();
+    for topic in [
+        topics::UPDATES_CHANGED,
+        topics::UI_SLOT_UPDATED,
+        topics::UI_UPDATED,
+    ] {
+        assert!(emitted.contains(&topic.to_owned()), "{emitted:?}");
+    }
+    let trace = host.trace.lock().unwrap();
+    assert!(trace.iter().any(|(topic, data)| {
+        topic == topics::UI_UPDATED && data["pool_changed"] == true
+    }));
+    drop(trace);
+    let slot = dispatch(host, "render_ui", json!({"slot": "sidebar_footer"})).unwrap();
+    assert!(slot.to_string().contains("Updating via Workstation…"));
+}
+
+fn lease_watch_state(device_name: &str) -> Value {
+    let now = crate::release::now_ms();
+    json!({
+        "active": {
+            "lease_id": 3,
+            "device_id": "dev-abc",
+            "device_name": device_name,
+            "target_build_id": "build-2",
+            "target_sequence": 2,
+            "acquired_at_ms": now,
+            "expires_at_ms": now + 60_000
+        },
+        "last_rollout": null,
+        "highest_sequence": 1
+    })
+}
+
+#[test]
+fn pool_changed_frame_refreshes_lease_and_invalidates_update_cache() {
+    let host = cloud_watch_host();
+    seed_update_cache(&host);
+    block_on(api::mount(&host)).unwrap();
+    host.http_responses
+        .lock()
+        .unwrap()
+        .push_back(reply(lease_watch_state("Workstation")));
+    host.emitted.lock().unwrap().clear();
+    frame(&host, 1, json!({"type": "pool_changed"}));
+    let cache = host
+        .stored("runtime_cf", "update_list:service.update_provider.test")
+        .unwrap();
+    assert!(cache["at"].is_null(), "{cache}");
+    let lease = host.stored("runtime_cf", "worker_deploy_lease").unwrap();
+    assert_eq!(lease["active"]["device_name"], "Workstation");
+    let requests = host.http_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["method"], "GET");
+    assert!(
+        requests[0]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/pool/deploy-lease")
+    );
+    assert_pool_refresh_events(&host);
+}
+
+#[test]
+fn reconnect_open_refreshes_lease_and_invalidates_update_cache() {
+    let host = cloud_watch_host();
+    seed_update_cache(&host);
+    block_on(api::mount(&host)).unwrap();
+    watch_event(
+        &host,
+        "account",
+        1,
+        json!({"kind": "closed", "error": "timeout"}),
+    );
+    event(&host, ACCOUNT_RETRY, Value::Null);
+    host.http_responses
+        .lock()
+        .unwrap()
+        .push_back(reply(lease_watch_state("Workstation")));
+    host.emitted.lock().unwrap().clear();
+    watch_event(
+        &host,
+        "account",
+        2,
+        json!({"kind": "open", "status": 101}),
+    );
+    let cache = host
+        .stored("runtime_cf", "update_list:service.update_provider.test")
+        .unwrap();
+    assert!(cache["at"].is_null(), "{cache}");
+    let lease = host.stored("runtime_cf", "worker_deploy_lease").unwrap();
+    assert_eq!(lease["active"]["device_name"], "Workstation");
+    let requests = host.http_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["method"], "GET");
+    assert!(
+        requests[0]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/pool/deploy-lease")
+    );
+    assert_pool_refresh_events(&host);
+}
