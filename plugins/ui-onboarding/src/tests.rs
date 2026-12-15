@@ -337,3 +337,25 @@ fn interrupted_restore_checkpoint_is_immediately_retryable() {
     restarted.click("restore");
     assert_eq!(restarted.data()["calls"], json!(["sync_now"]));
 }
+
+#[test]
+fn hydrated_enrollment_skips_redundant_sync_now_call() {
+    let host = Harness::new();
+    host.data()["discover_account"] =
+        json!({"status":"ExistingAccount","account_id":"abc","account":"Ada"});
+    host.data()["enroll_existing_account"] = json!({
+        "ok": true,
+        "sync": {
+            "ok": true,
+            "hydrated": true,
+            "summary": {"boat_ready": true, "signed_in_harnesses": ["claude"]}
+        }
+    });
+    host.click("discover");
+    host.click("sync");
+    host.finished("cloudflare");
+    assert_eq!(
+        host.data()["calls"],
+        json!(["discover_account", "enroll_existing_account"])
+    );
+}

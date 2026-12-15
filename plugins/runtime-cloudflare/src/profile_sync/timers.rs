@@ -3,13 +3,15 @@ use crate::manifest::ID;
 
 const PUSH: &str = "runtime_cloudflare.profile_sync_push";
 pub(super) const PULL: &str = "runtime_cloudflare.profile_sync_pull";
+pub(super) const RECONCILE: &str = "runtime_cloudflare.profile_sync_reconcile";
 pub(super) const ACCOUNT_RETRY: &str = "runtime_cloudflare.account_retry";
 pub(super) const TURN_RETRY: &str = "runtime_cloudflare.turn_retry";
-pub(crate) const TOPICS: [&str; 6] = [
+pub(crate) const TOPICS: [&str; 7] = [
     topics::UI_UPDATED,
     topics::GITHUB_UPDATED,
     PUSH,
     PULL,
+    RECONCILE,
     ACCOUNT_RETRY,
     TURN_RETRY,
 ];
@@ -20,7 +22,7 @@ pub(crate) fn watch_topic() -> String {
 
 #[cfg(feature = "native")]
 pub(crate) fn serialized(topic: &str, data: &Value) -> bool {
-    matches!(topic, PUSH | PULL | ACCOUNT_RETRY | TURN_RETRY)
+    matches!(topic, PUSH | PULL | RECONCILE | ACCOUNT_RETRY | TURN_RETRY)
         || topic == watch_topic() && !(data["key"] == "turn" && data["kind"] == "open")
 }
 
@@ -56,6 +58,12 @@ pub(crate) async fn schedule_pull(host: &impl Host, c: &CloudflareConfig) {
     }
 }
 
+pub(super) async fn schedule_reconcile(host: &impl Host, c: &CloudflareConfig) {
+    if enabled(c) {
+        schedule(host, RECONCILE, 250).await;
+    }
+}
+
 pub(crate) async fn cancel(host: &impl Host) {
     watch::stop(host).await;
     let _ = host
@@ -77,17 +85,26 @@ async fn new_assignment(host: &impl Host, c: &CloudflareConfig) -> Result<bool, 
         }))
 }
 
-pub(crate) async fn event(host: &impl Host, topic: &str, data: &Value) {
-    let kind = data["kind"].as_str().unwrap_or_default();
-    if topic == topics::UI_UPDATED
+fn ignore_event(topic: &str, kind: &str) -> bool {
+    let ignored_ui = topic == topics::UI_UPDATED
         && matches!(
             kind,
             "stream" | "exec_stream" | "status" | "stream_event" | "sync_pull"
-        )
-    {
-        return;
+        );
+    ignored_ui || (!TOPICS.contains(&topic) && topic != watch_topic())
+}
+
+async fn handle_update(host: &impl Host, config: &CloudflareConfig, topic: &str, kind: &str) {
+    if topic == topics::UI_UPDATED {
+        let _ = watch::reconcile(host, config).await;
     }
-    if !TOPICS.contains(&topic) && topic != watch_topic() {
+    let urgent = kind == "runtimes" && new_assignment(host, config).await.unwrap_or_default();
+    schedule(host, PUSH, if urgent { 100 } else { 2_000 }).await;
+}
+
+pub(crate) async fn event(host: &impl Host, topic: &str, data: &Value) {
+    let kind = data["kind"].as_str().unwrap_or_default();
+    if ignore_event(topic, kind) {
         return;
     }
     let Ok(config) = api::load_config(host).await else {
@@ -98,22 +115,20 @@ pub(crate) async fn event(host: &impl Host, topic: &str, data: &Value) {
     }
     match topic {
         PULL => {
-            let _ = run(host, &config).await;
+            let _ = run_background(host, &config).await;
             schedule_pull(host, &config).await;
         }
+        RECONCILE => {
+            let _ = reconcile_background(host, &config).await;
+        }
         PUSH => {
-            let _ = sync(host, &config, false).await;
+            let _ = sync(host, &config, SyncMode::PushOnly).await;
         }
         ACCOUNT_RETRY | TURN_RETRY => {
             let _ = watch::retry(host, &config, topic).await;
         }
         topics::UI_UPDATED | topics::GITHUB_UPDATED => {
-            if topic == topics::UI_UPDATED {
-                let _ = watch::reconcile(host, &config).await;
-            }
-            let urgent =
-                kind == "runtimes" && new_assignment(host, &config).await.unwrap_or_default();
-            schedule(host, PUSH, if urgent { 100 } else { 2_000 }).await;
+            handle_update(host, &config, topic, kind).await;
         }
         _ => {
             let _ = watch::event(host, &config, data).await;

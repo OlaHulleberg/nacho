@@ -29,3 +29,4 @@ pub(crate) fn default_pubkey() -> &'static str {
 }
 pub(crate) const PERIODIC_TOPIC: &str = "app_updater.periodic";
 pub(crate) const RETRY_TOPIC: &str = "app_updater.retry";
+pub(crate) const COMPONENTS_TOPIC: &str = "app_updater.components";

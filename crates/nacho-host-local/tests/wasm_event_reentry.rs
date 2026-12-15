@@ -11,6 +11,7 @@ use nacho_kernel::{
     BoxFuture, CallClass, Context, DispatchPolicy, Kernel, KernelError, Manifest, Payload,
     PluginInstance,
 };
+use tokio::sync::Notify;
 use tokio::time::timeout;
 
 const LIMIT: Duration = Duration::from_secs(10);
@@ -202,5 +203,98 @@ async fn wasm_plugin_calling_service_that_emits_subscribed_topic_does_not_deadlo
         .await?
         .parse_json()?;
     assert_eq!(after_relay, 3);
+    Ok(())
+}
+
+struct GateService {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl PluginInstance for GateService {
+    fn describe(&self) -> Manifest {
+        Manifest {
+            id: "test.gate".to_owned(),
+            version: "0.1.0".to_owned(),
+            provides: vec!["service.gate".to_owned()],
+            requires: Vec::new(),
+        }
+    }
+
+    fn mount<'a>(
+        &'a self,
+        ctx: Context,
+        _config: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            ctx.provide_service("service.gate")?;
+            Ok(())
+        })
+    }
+
+    fn invoke_service<'a>(
+        &'a self,
+        _service: &'a str,
+        _method: &'a str,
+        _input: Payload,
+    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        let entered = Arc::clone(&self.entered);
+        let release = Arc::clone(&self.release);
+        Box::pin(async move {
+            entered.notify_one();
+            release.notified().await;
+            Payload::json(&"released")
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn event_emitted_from_another_task_while_wasm_plugin_is_busy_queues_without_blocking()
+-> Result<(), Box<dyn Error>> {
+    let wasm = common::build_wasm_plugin(
+        "crates/nacho-host-local/tests/fixtures/emit-on-mount",
+        "nacho_test_emit_on_mount",
+        "emit-on-mount",
+    )?;
+    let loader = Arc::new(WasmtimeLoader::new(tokio::runtime::Handle::current())?);
+    let kernel = Arc::new(Kernel::with_loader(loader));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+
+    kernel
+        .register_plugin(
+            Arc::new(GateService {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            }),
+            Payload::empty(),
+        )
+        .await?;
+    kernel.load_bytes(&wasm, Payload::empty()).await?;
+
+    let busy_kernel = Arc::clone(&kernel);
+    let busy_call = tokio::spawn(async move {
+        busy_kernel
+            .call_service("fixture.events", "forward", Payload::json(&"service.gate").unwrap())
+            .await
+    });
+    timeout(LIMIT, entered.notified()).await?;
+
+    timeout(
+        Duration::from_secs(1),
+        kernel.emit("fixture.ping", Payload::empty()),
+    )
+    .await
+    .map_err(|_| "emit blocked waiting for busy WASM subscriber")??;
+
+    release.notify_one();
+    let res: String = timeout(LIMIT, busy_call).await???.parse_json()?;
+    assert_eq!(res, "released");
+
+    let count: u32 = kernel
+        .call_service("fixture.events", "count", Payload::empty())
+        .await?
+        .parse_json()?;
+    assert_eq!(count, 2);
     Ok(())
 }

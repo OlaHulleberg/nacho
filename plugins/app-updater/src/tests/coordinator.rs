@@ -485,3 +485,48 @@ async fn older_hosts_keep_the_desktop_offer_without_retrying_unbounded_component
             .contains("install_update")
     );
 }
+
+#[tokio::test]
+async fn background_update_components_schedules_timer_instead_of_blocking_caller() {
+    let host = setup();
+    host.respond(
+        services::KERNEL_CONTROL,
+        "status",
+        json!({"active_services":[PROVIDER],"plugins":[{"id":"owner","state":"Active","provides":[PROVIDER]}]}),
+    );
+    pin(&host).await;
+    let res = api::dispatch(
+        &host,
+        UI_SERVICE,
+        "update_components",
+        json!({"count": 3, "owner": "owner", "background": true}),
+    )
+    .await
+    .unwrap();
+    assert!(res.is_null());
+    assert!(calls(&host, "apply").is_empty());
+    let scheduled = host
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(service, method, input)| {
+            service == services::TIMER
+                && method == "schedule"
+                && input["topic"] == crate::manifest::COMPONENTS_TOPIC
+        })
+        .unwrap()
+        .2
+        .clone();
+    assert_eq!(scheduled["payload"]["count"], 3);
+    assert_eq!(scheduled["payload"]["owner"], "owner");
+    api::handle_event(
+        &host,
+        crate::manifest::COMPONENTS_TOPIC,
+        scheduled["payload"].clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls(&host, "apply").len(), 1);
+}

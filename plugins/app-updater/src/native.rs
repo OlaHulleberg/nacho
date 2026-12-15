@@ -98,6 +98,7 @@ impl PluginInstance for AppUpdaterNativePlugin {
                 AUTO_CHECK_TOPIC,
                 crate::manifest::PERIODIC_TOPIC,
                 crate::manifest::RETRY_TOPIC,
+                crate::manifest::COMPONENTS_TOPIC,
                 nacho_contracts::topics::AGENT_DONE,
             ] {
                 let _ = ctx.subscribe(topic)?;
