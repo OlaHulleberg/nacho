@@ -92,14 +92,3 @@ pub(crate) fn service_unavailable(error: &HostError) -> bool {
         || error.message.contains("service not found")
         || error.message.contains("not found")
 }
-
-#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
-    let mut future = std::pin::pin!(future);
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    loop {
-        if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
-            return value;
-        }
-    }
-}

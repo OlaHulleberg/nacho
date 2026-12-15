@@ -1,9 +1,9 @@
 use nacho_contracts::services;
-use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
+use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once};
 use serde_json::Value;
 
 use crate::api;
-use crate::host::{Host, HostError, HostFuture, block_on};
+use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 
 #[derive(Clone, Copy)]
@@ -58,7 +58,7 @@ impl NachoPlugin for CodeModePlugin {
         let value = request_json(&input)?;
         let host = WasmHost { ctx };
         let output =
-            block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
+            poll_once(api::dispatch(&host, service, method, value))?.map_err(plugin_error)?;
         Payload::json(&output)
     }
 }

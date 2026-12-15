@@ -74,21 +74,8 @@ where
     Ok(())
 }
 
-#[cfg(any(not(feature = "native"), test))]
+#[cfg(test)]
+#[allow(clippy::expect_used)]
 pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
-    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-
-    fn noop(_: *const ()) {}
-    fn clone(ptr: *const ()) -> RawWaker {
-        RawWaker::new(ptr, &VTABLE)
-    }
-    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
-    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
-    let mut context = Context::from_waker(&waker);
-    let mut future = std::pin::pin!(future);
-    loop {
-        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
-            return output;
-        }
-    }
+    nacho_sdk::poll_once(future).expect("test future should be ready")
 }

@@ -1,9 +1,9 @@
 use nacho_contracts::services;
-use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
+use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once};
 use serde_json::Value;
 
 use crate::api;
-use crate::host::{Host, HostError, HostFuture, block_on};
+use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{
     ID, PROVIDES, REFRESH_CLOUD_LIST_TOPIC, REQUIRES, UI_SERVICE, VERSION,
 };
@@ -57,7 +57,7 @@ impl NachoPlugin for SandboxRegistryPlugin {
         let _ = ctx.provide_service(UI_SERVICE)?;
         let _ = ctx.subscribe(REFRESH_CLOUD_LIST_TOPIC)?;
         let host = WasmHost { ctx };
-        block_on(api::mount(&host)).map_err(plugin_error)
+        poll_once(api::mount(&host))?.map_err(plugin_error)
     }
 
     fn invoke_service(
@@ -70,14 +70,14 @@ impl NachoPlugin for SandboxRegistryPlugin {
         let value = request_json(&input)?;
         let host = WasmHost { ctx };
         let output =
-            block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
+            poll_once(api::dispatch(&host, service, method, value))?.map_err(plugin_error)?;
         Payload::json(&output)
     }
 
     fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
         let value = request_json(&data)?;
         let host = WasmHost { ctx };
-        block_on(api::handle_event(&host, topic, value)).map_err(plugin_error)
+        poll_once(api::handle_event(&host, topic, value))?.map_err(plugin_error)
     }
 }
 

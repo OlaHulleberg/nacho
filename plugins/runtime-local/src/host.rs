@@ -49,14 +49,3 @@ where
     let _ = host.call(service, method, input).await?;
     Ok(())
 }
-
-#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
-    let mut future = std::pin::pin!(future);
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    loop {
-        if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
-            return value;
-        }
-    }
-}

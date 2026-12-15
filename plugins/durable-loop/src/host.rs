@@ -77,14 +77,3 @@ pub(crate) fn encode<T: Serialize>(value: &T) -> Result<Value, HostError> {
 pub(crate) fn decode<T: DeserializeOwned>(value: Value) -> Result<T, HostError> {
     serde_json::from_value(value).map_err(|error| HostError::new("deserialize", error.to_string()))
 }
-
-#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
-    let mut future = std::pin::pin!(future);
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    loop {
-        if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
-            return value;
-        }
-    }
-}

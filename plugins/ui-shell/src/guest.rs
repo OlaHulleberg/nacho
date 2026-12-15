@@ -2,13 +2,13 @@ use std::sync::Mutex;
 
 use nacho_contracts::topics;
 use nacho_contracts::ui::{UiRenderReq, UiSlotUpdatedEvent};
-use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
+use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once};
 use serde_json::Value;
 
 use crate::api;
 use crate::cache::SlotCache;
 use crate::extensions::{self, CachedSlotMeta, RenderSlotReq, RenderSlotRes};
-use crate::host::{Host, HostError, HostFuture, block_on};
+use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 use crate::render;
 use crate::sync::{
@@ -49,22 +49,23 @@ impl ShellPlugin {
         self.sync.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn sync_from_storage(&self, host: &WasmHost) {
-        let Some(journal) = block_on(load_journal(host)) else {
+    fn sync_from_storage(&self, host: &WasmHost) -> Result<(), PluginError> {
+        let Some(journal) = poll_once(load_journal(host))? else {
             self.lock_cache().mark_all_dirty();
-            return;
+            return Ok(());
         };
         let mut cache = self.lock_cache();
         let mut sync = self.lock_sync();
         journal.apply_to(&mut cache, &mut sync.cursor);
+        Ok(())
     }
 
     fn record_op(&self, host: &WasmHost, op: SyncOp) -> Result<Vec<String>, PluginError> {
-        self.sync_from_storage(host);
+        self.sync_from_storage(host)?;
         let is_stream = is_stream_op(&op);
         if is_stream && self.lock_cache().cached_meta().is_none() {
             let meta_version = self.lock_cache().meta_version();
-            if let Ok(meta) = block_on(extensions::load_slot_meta(host)) {
+            if let Ok(meta) = poll_once(extensions::load_slot_meta(host))? {
                 self.lock_cache().store_meta_only(meta_version, meta);
             }
         }
@@ -95,13 +96,13 @@ impl ShellPlugin {
         };
         let meta = match cached {
             Some(meta) => meta,
-            None => block_on(extensions::load_slot_meta(host)).map_err(plugin_error)?,
+            None => poll_once(extensions::load_slot_meta(host))?.map_err(plugin_error)?,
         };
         Ok((version, meta))
     }
 
     fn render_window(&self, host: &WasmHost, input: &Payload) -> Result<Payload, PluginError> {
-        self.sync_from_storage(host);
+        self.sync_from_storage(host)?;
         let req = if input.body.is_empty() {
             UiRenderReq::default()
         } else {
@@ -109,27 +110,31 @@ impl ShellPlugin {
         };
         self.lock_cache().apply_render_req(&req);
         let (version, meta) = self.load_meta(host)?;
-        let surface = block_on(render::window_cached(host, &meta, &self.cache, version))
+        let surface = poll_once(render::window_cached(host, &meta, &self.cache, version))?
             .map_err(plugin_error)?;
         self.lock_cache().finish_render(version, meta);
         Payload::json(&surface)
     }
 
     fn render_single_slot(&self, host: &WasmHost, input: &Payload) -> Result<Payload, PluginError> {
-        self.sync_from_storage(host);
+        self.sync_from_storage(host)?;
         let req: RenderSlotReq = input.parse_json()?;
         if let Some(nodes) = self.lock_cache().slot_if_clean(&req.slot) {
             return Payload::json(&RenderSlotRes { nodes });
         }
         let (version, meta) = self.load_meta(host)?;
-        let nodes = block_on(extensions::render_slot_with_meta(host, &meta, &req.slot));
-        self.lock_cache()
-            .store_slot(version, &req.slot, nodes.clone());
+        let nodes = poll_once(render::single_slot(
+            host,
+            &meta,
+            &self.cache,
+            version,
+            &req.slot,
+        ))?;
         Payload::json(&RenderSlotRes { nodes })
     }
 
     fn list_extensions_cached(&self, host: &WasmHost) -> Result<Payload, PluginError> {
-        self.sync_from_storage(host);
+        self.sync_from_storage(host)?;
         let (meta_version, hit) = {
             let cache = self.lock_cache();
             (cache.meta_version(), cache.cached_extensions())
@@ -137,7 +142,7 @@ impl ShellPlugin {
         if let Some(extensions) = hit {
             return Payload::json(&extensions);
         }
-        let extensions = block_on(extensions::list_extensions(host)).map_err(plugin_error)?;
+        let extensions = poll_once(extensions::list_extensions(host))?.map_err(plugin_error)?;
         self.lock_cache()
             .store_extensions(meta_version, extensions.clone());
         Payload::json(&extensions)
@@ -217,7 +222,7 @@ impl NachoPlugin for ShellPlugin {
             let _ = ctx.subscribe(topic)?;
         }
         let host = WasmHost { ctx };
-        let prev_epoch = block_on(load_journal(&host)).map_or(0, |j| j.epoch);
+        let prev_epoch = poll_once(load_journal(&host))?.map_or(0, |j| j.epoch);
         let journal = SyncJournal::reset(prev_epoch);
         self.lock_cache().mark_all_dirty();
         {
@@ -227,8 +232,8 @@ impl NachoPlugin for ShellPlugin {
                 seq: journal.seq,
             };
         }
-        block_on(save_journal(&host, &journal));
-        block_on(api::mount(&host, true)).map_err(plugin_error)
+        poll_once(save_journal(&host, &journal))?;
+        poll_once(api::mount(&host, true))?.map_err(plugin_error)
     }
 
     fn unmount(&self, _ctx: PluginCtx) -> Result<(), PluginError> {
@@ -265,7 +270,7 @@ impl NachoPlugin for ShellPlugin {
         }
         let value = request_json(&input)?;
         let output =
-            block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
+            poll_once(api::dispatch(&host, service, method, value))?.map_err(plugin_error)?;
         if service == SERVICE && method == "ui_action" {
             self.record_op(&host, SyncOp::AllSlots)?;
         } else if service == SERVICE && method != "get_state" {

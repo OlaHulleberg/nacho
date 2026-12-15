@@ -1,5 +1,5 @@
 use nacho_contracts::services;
-use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
+use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once};
 
 pub mod anthropic;
 pub mod anthropic_cache;
@@ -10,7 +10,8 @@ pub mod gemini;
 pub mod mock;
 pub mod multimodal;
 pub mod openai;
-pub mod rt;
+#[cfg(test)]
+mod rt;
 pub mod sse;
 pub mod transport;
 
@@ -76,7 +77,7 @@ impl NachoPlugin for LlmPlugin {
             ));
         }
         let transport = transport::GuestTransport::new(ctx);
-        let output = rt::block_on(api::handle(&transport, method, &input.body))?;
+        let output = poll_once(api::handle(&transport, method, &input.body))??;
         Payload::json(&output)
     }
 }

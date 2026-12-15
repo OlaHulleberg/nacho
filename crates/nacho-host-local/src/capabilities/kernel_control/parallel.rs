@@ -3,6 +3,10 @@ use futures_util::{StreamExt, stream};
 use nacho_contracts::protocol::ParallelCall;
 use nacho_kernel::dispatch::{DEFAULT_MAX_IN_FLIGHT, DEFAULT_STANDARD_TIMEOUT};
 use serde_json::value::RawValue;
+use std::time::Duration;
+use tokio::time::{Instant, timeout_at};
+
+const RENDER_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl KernelControlPlugin {
     pub(super) async fn call_parallel(
@@ -13,13 +17,22 @@ impl KernelControlPlugin {
         let calls: Vec<ParallelCall> = input.parse_json()?;
         let mut results: Vec<Result<Box<RawValue>, String>> =
             vec![Err("call timed out".to_owned()); calls.len()];
-        let deadline = tokio::time::Instant::now() + DEFAULT_STANDARD_TIMEOUT;
+        let start = Instant::now();
+        let deadline = start + DEFAULT_STANDARD_TIMEOUT;
+        let render_deadline = start + RENDER_TIMEOUT;
         let mut pending = stream::iter(calls.into_iter().enumerate())
-            .map(|(index, call)| async move { (index, self.forward(caller, call).await) })
+            .map(|(index, call)| async move {
+                let result = if call.method == "render_ui" {
+                    timeout_at(render_deadline, self.forward(caller, call))
+                        .await
+                        .unwrap_or_else(|_| Err("render_ui timed out".to_owned()))
+                } else {
+                    self.forward(caller, call).await
+                };
+                (index, result)
+            })
             .buffer_unordered(DEFAULT_MAX_IN_FLIGHT);
-        while let Ok(Some((index, result))) =
-            tokio::time::timeout_at(deadline, pending.next()).await
-        {
+        while let Ok(Some((index, result))) = timeout_at(deadline, pending.next()).await {
             results[index] = result;
         }
         Payload::json(&results)

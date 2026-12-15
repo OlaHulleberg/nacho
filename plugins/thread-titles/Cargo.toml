@@ -1,6 +1,6 @@
 [package]
 name = "nacho-thread-titles"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 license = "MIT"
 description = "Automatic thread titles and model preferences."

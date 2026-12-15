@@ -1,6 +1,7 @@
 use nacho_contracts::commands::{CommandDef, CommandOutcome, RegisterCommandReq, RunCommandReq};
 use nacho_contracts::services;
 use nacho_contracts::swarm::SwarmTitleReq;
+#[cfg(feature = "native")]
 use serde_json::json;
 
 use crate::board;
@@ -23,6 +24,7 @@ pub(crate) async fn register_commands<H: Host>(host: &H) {
     let _ = call_void(host, services::COMMANDS, "register_command", &req).await;
 }
 
+#[cfg(feature = "native")]
 pub(crate) async fn unregister_commands<H: Host>(host: &H) {
     let _ = host
         .call(

@@ -14,6 +14,7 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     Ok(())
 }
 
+#[cfg(feature = "native")]
 pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
     tools::unregister_tools(host).await;
     commands::unregister_commands(host).await;

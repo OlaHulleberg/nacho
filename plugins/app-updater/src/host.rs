@@ -77,24 +77,4 @@ where
     Ok(())
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
-    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-
-    fn clone(_: *const ()) -> RawWaker {
-        RawWaker::new(std::ptr::null(), &VTABLE)
-    }
-    fn noop(_: *const ()) {}
-
-    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
-    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
-    let mut cx = Context::from_waker(&waker);
-    let mut pinned = Box::pin(future);
-    loop {
-        if let Poll::Ready(output) = pinned.as_mut().poll(&mut cx) {
-            return output;
-        }
-    }
-}
-
 pub(crate) use crate::live::Live;

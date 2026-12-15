@@ -1,8 +1,8 @@
 use nacho_contracts::topics;
-use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
+use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once};
 use serde_json::Value;
 
-use crate::host::{Host, HostError, HostFuture, block_on};
+use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 use crate::{activity, api};
 
@@ -57,26 +57,26 @@ impl NachoPlugin for ThreadTitlesPlugin {
         ctx.subscribe(topics::SESSION_EVENT)?;
         ctx.subscribe(activity::EXPIRE)?;
         let host = WasmHost { ctx };
-        block_on(activity::reset(&host, None));
-        block_on(api::mount(&host));
+        poll_once(activity::reset(&host, None))?;
+        poll_once(api::mount(&host))?;
         Ok(())
     }
 
     fn unmount(&self, ctx: PluginCtx) -> Result<(), PluginError> {
         let host = WasmHost { ctx };
-        block_on(activity::reset(&host, None));
-        block_on(api::unmount(&host));
+        poll_once(activity::reset(&host, None))?;
+        poll_once(api::unmount(&host))?;
         Ok(())
     }
 
     fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
         let host = WasmHost { ctx };
         if topic == activity::EXPIRE {
-            block_on(data.parse_json::<activity::Operation>()?.expire(&host));
+            poll_once(data.parse_json::<activity::Operation>()?.expire(&host))?;
         } else if topic == topics::SESSION_EVENT
             && let Some(trigger) = api::trigger(&data.body)
         {
-            let _ = block_on(api::automatic(&host, trigger));
+            let _ = poll_once(api::automatic(&host, trigger))?;
         }
         Ok(())
     }
@@ -91,7 +91,7 @@ impl NachoPlugin for ThreadTitlesPlugin {
         let value = request_json(&input)?;
         let host = WasmHost { ctx };
         let output =
-            block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
+            poll_once(api::dispatch(&host, service, method, value))?.map_err(plugin_error)?;
         Payload::json(&output)
     }
 }

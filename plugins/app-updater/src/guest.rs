@@ -1,9 +1,9 @@
 use crate::host::Live;
-use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
+use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once};
 use serde_json::Value;
 
 use crate::api;
-use crate::host::{Host, HostError, HostFuture, block_on};
+use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{AUTO_CHECK_TOPIC, ID, PROVIDES, REQUIRES, UI_SERVICE, VERSION};
 
 #[derive(Clone, Copy)]
@@ -73,14 +73,14 @@ impl NachoPlugin for AppUpdaterPlugin {
             live: &self.live,
             ctx,
         };
-        block_on(api::mount(&host)).map_err(plugin_error)
+        poll_once(api::mount(&host))?.map_err(plugin_error)
     }
 
     fn unmount(&self, ctx: PluginCtx) -> Result<(), PluginError> {
-        block_on(api::unmount(&WasmHost {
+        poll_once(api::unmount(&WasmHost {
             ctx,
             live: &self.live,
-        }))
+        }))?
         .map_err(plugin_error)
     }
 
@@ -89,11 +89,11 @@ impl NachoPlugin for AppUpdaterPlugin {
             live: &self.live,
             ctx,
         };
-        block_on(api::handle_event(
+        poll_once(api::handle_event(
             &host,
             topic,
             payload.parse_json().unwrap_or_default(),
-        ))
+        ))?
         .map_err(plugin_error)
     }
 
@@ -110,7 +110,7 @@ impl NachoPlugin for AppUpdaterPlugin {
         };
         let input_val = response_json(&input).map_err(plugin_error)?;
         let output =
-            block_on(api::dispatch(&host, service, method, input_val)).map_err(plugin_error)?;
+            poll_once(api::dispatch(&host, service, method, input_val))?.map_err(plugin_error)?;
         Payload::json(&output)
     }
 }

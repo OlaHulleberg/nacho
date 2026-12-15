@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
 use nacho_contracts::protocol::ParallelCall;
 use nacho_contracts::services;
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
+use crate::cache::SlotCache;
 use crate::host::{Host, HostError, call_json, call_void, encode, join2};
 use crate::state;
 
@@ -290,23 +292,14 @@ pub(crate) async fn load_slot_meta<H: Host>(host: &H) -> Result<CachedSlotMeta, 
     })
 }
 
-pub(crate) async fn render_slot_with_meta<H: Host>(
-    host: &H,
-    meta: &CachedSlotMeta,
-    slot: &str,
-) -> Vec<UiNode> {
-    render_slots_with_meta(host, meta, &[slot])
-        .await
-        .remove(slot)
-        .unwrap_or_default()
-}
-
 type SlotItems = BTreeMap<(String, String), (i32, UiNode)>;
 
 pub(crate) async fn render_slots_with_meta<H: Host>(
     host: &H,
     meta: &CachedSlotMeta,
     slots: &[&str],
+    cache: &Mutex<SlotCache>,
+    version: u64,
 ) -> BTreeMap<String, Vec<UiNode>> {
     if slots.is_empty() {
         return BTreeMap::new();
@@ -320,8 +313,9 @@ pub(crate) async fn render_slots_with_meta<H: Host>(
         .flat_map(|slot| meta.providers.iter().filter(move |p| p.slot == *slot))
         .collect();
     let rendered = invoke_slot_providers(host, &targets).await;
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     for (provider, surface) in targets.into_iter().zip(rendered) {
-        if let Some(surface) = surface
+        if let Some(surface) = guard.resolve_provider(version, provider, surface)
             && let Some(items) = items_by_slot.get_mut(&provider.slot)
         {
             items.insert(
@@ -330,6 +324,7 @@ pub(crate) async fn render_slots_with_meta<H: Host>(
             );
         }
     }
+    drop(guard);
     items_by_slot
         .into_iter()
         .map(|(slot, items)| {
@@ -352,52 +347,59 @@ fn seed_static_surfaces(meta: &CachedSlotMeta, slot: &str) -> SlotItems {
 async fn invoke_slot_providers<H: Host>(
     host: &H,
     providers: &[&SlotProvider],
-) -> Vec<Option<UiSurface>> {
-    match providers {
-        [] => Vec::new(),
-        [single] => vec![invoke_slot_provider(host, single).await],
-        many => {
-            let calls: Vec<ParallelCall> = many
-                .iter()
-                .map(|provider| ParallelCall {
-                    service: provider.service.clone(),
-                    method: "render_ui".to_owned(),
-                    input: json!({ "slot": provider.slot }),
-                })
-                .collect();
-            if let Ok(results) = call_json::<_, _, Vec<Result<Box<RawValue>, String>>>(
-                host,
-                services::KERNEL_CONTROL,
-                "call_parallel",
-                &calls,
-            )
-            .await
-                && results.len() == many.len()
-            {
-                return results
-                    .into_iter()
-                    .map(|res| res.ok().and_then(|raw| serde_json::from_str(raw.get()).ok()))
-                    .collect();
-            }
-            let mut out = Vec::with_capacity(many.len());
-            for provider in many {
+) -> Vec<Result<Option<UiSurface>, ()>> {
+    if providers.is_empty() {
+        return Vec::new();
+    }
+    let calls: Vec<ParallelCall> = providers
+        .iter()
+        .map(|provider| ParallelCall {
+            service: provider.service.clone(),
+            method: "render_ui".to_owned(),
+            input: json!({ "slot": provider.slot }),
+        })
+        .collect();
+    let batch = call_json::<_, _, Vec<Result<Box<RawValue>, String>>>(
+        host,
+        services::KERNEL_CONTROL,
+        "call_parallel",
+        &calls,
+    )
+    .await;
+    match batch {
+        Ok(results) if results.len() == providers.len() => results
+            .into_iter()
+            .map(|res| {
+                let raw = res.map_err(|_| ())?;
+                serde_json::from_str(raw.get()).map_err(|_| ())
+            })
+            .collect(),
+        Err(error) if matches!(error.code.as_str(), "unknown_method" | "service_not_found") => {
+            let mut out = Vec::with_capacity(providers.len());
+            for provider in providers {
                 out.push(invoke_slot_provider(host, provider).await);
             }
             out
         }
+        _ => vec![Err(()); providers.len()],
     }
 }
 
 pub(crate) async fn render_slot<H: Host>(host: &H, slot: &str) -> Result<Vec<UiNode>, HostError> {
     let meta = load_slot_meta(host).await?;
-    Ok(render_slot_with_meta(host, &meta, slot).await)
+    let cache = Mutex::new(SlotCache::new());
+    let version = cache.lock().unwrap_or_else(|e| e.into_inner()).version();
+    Ok(crate::render::single_slot(host, &meta, &cache, version, slot).await)
 }
 
-async fn invoke_slot_provider<H: Host>(host: &H, provider: &SlotProvider) -> Option<UiSurface> {
+async fn invoke_slot_provider<H: Host>(
+    host: &H,
+    provider: &SlotProvider,
+) -> Result<Option<UiSurface>, ()> {
     let req = json!({ "slot": provider.slot });
     call_json(host, &provider.service, "render_ui", &req)
         .await
-        .ok()
+        .map_err(|_| ())
 }
 
 fn order_ext(left_ord: i32, left_id: &str, right_ord: i32, right_id: &str) -> Ordering {
