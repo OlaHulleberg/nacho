@@ -8,6 +8,7 @@ mod loopback;
 mod manifest;
 mod model;
 mod provider_actions;
+mod refresh;
 mod state;
 mod store;
 mod ui;

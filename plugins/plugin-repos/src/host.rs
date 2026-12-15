@@ -1,7 +1,5 @@
 use std::future::Future;
 use std::pin::Pin;
-#[cfg(target_arch = "wasm32")]
-use std::task::{Context, Poll, Waker};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -67,17 +65,6 @@ pub(crate) async fn call_void<H: Host, Req: Serialize>(
 ) -> Result<(), HostError> {
     let _ = host.call(service, method, encode(request)?).await?;
     Ok(())
-}
-
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
-    let mut future = std::pin::pin!(future);
-    let mut context = Context::from_waker(Waker::noop());
-    loop {
-        if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
-            return value;
-        }
-    }
 }
 
 #[cfg(not(target_os = "wasi"))]

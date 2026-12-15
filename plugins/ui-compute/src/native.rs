@@ -87,6 +87,7 @@ impl PluginInstance for UiComputeNativePlugin {
         Box::pin(async move {
             let _ = ctx.provide_service(UI_SERVICE)?;
             let _ = ctx.provide_service(OVERLAY_SERVICE)?;
+            ctx.subscribe(nacho_contracts::topics::UI_UPDATED)?;
             let host = ContextHost { ctx: ctx.clone() };
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
             api::mount(&host).await.map_err(kernel_error)?;
@@ -105,6 +106,20 @@ impl PluginInstance for UiComputeNativePlugin {
                 let host = ContextHost { ctx };
                 let _ = api::unmount(&host).await;
             }
+            Ok(())
+        })
+    }
+
+    fn on_event<'a>(
+        &'a self,
+        topic: &'a str,
+        data: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            let host = ContextHost {
+                ctx: self.context()?,
+            };
+            crate::refresh::on_event(&host, topic, &request_json(&data)?).await;
             Ok(())
         })
     }

@@ -46,13 +46,8 @@ pub(crate) fn encode<T: Serialize>(value: &T) -> Result<Value, HostError> {
     serde_json::to_value(value).map_err(|error| HostError::new("serialize", error.to_string()))
 }
 
-#[cfg(any(not(feature = "native"), test))]
+#[cfg(test)]
+#[allow(clippy::expect_used)]
 pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    let mut future = std::pin::pin!(future);
-    loop {
-        if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-            return output;
-        }
-    }
+    nacho_sdk::poll_once(future).expect("test future should be ready")
 }

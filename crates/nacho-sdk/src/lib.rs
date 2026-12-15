@@ -1,5 +1,8 @@
 pub mod ephemeral;
 mod caller;
+mod poll;
+
+pub use poll::poll_once;
 
 use std::sync::Mutex;
 

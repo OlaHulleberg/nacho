@@ -1,6 +1,6 @@
 [package]
 name = "nacho-commands"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "Slash command registry for Nacho: plugins register commands that the conversation runs by name."

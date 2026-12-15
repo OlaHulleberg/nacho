@@ -71,8 +71,6 @@ pub(crate) struct ComputeUiState {
     pub loading_integrations: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loading_started_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_acp_sync_ms: Option<u64>,
     #[serde(default)]
     pub custom_overage_cap: bool,
 }
@@ -163,9 +161,7 @@ pub(crate) async fn load<H: Host>(host: &H) -> ComputeUiState {
         .ok()
         .flatten()
         .unwrap_or_default();
-    if state.expire_stale_in_flight(now_epoch_ms()) {
-        let _ = save(host, &state).await;
-    }
+    state.expire_stale_in_flight(now_epoch_ms());
     state
 }
 

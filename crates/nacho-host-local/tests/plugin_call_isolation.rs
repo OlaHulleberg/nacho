@@ -672,3 +672,132 @@ async fn wasm_interactive_calls_survive_background_contention_and_traps()
     assert_eq!(response.parse_json::<String>()?, "pong");
     Ok(())
 }
+
+struct SlotProbe {
+    id: &'static str,
+    renders: std::sync::atomic::AtomicUsize,
+}
+
+impl PluginInstance for SlotProbe {
+    fn describe(&self) -> Manifest {
+        Manifest {
+            id: self.id.into(),
+            version: "1".into(),
+            provides: vec![self.id.into()],
+            requires: vec!["service.ui.shell".into()],
+        }
+    }
+
+    fn mount<'a>(&'a self, ctx: Context, _: Payload) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            ctx.provide_service(self.id)?;
+            let req = json!({
+                "id": self.id, "plugin_id": self.id, "service": self.id, "slot": "test"
+            });
+            ctx.call_service(
+                "service.ui.shell",
+                "register_slot_provider",
+                Payload::json(&req)?,
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn invoke_service<'a>(
+        &'a self,
+        _: &'a str,
+        method: &'a str,
+        _: Payload,
+    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        Box::pin(async move {
+            assert_eq!(method, "render_ui");
+            let n = self
+                .renders
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match (self.id, n) {
+                ("test.slow", 1) => std::future::pending().await,
+                ("test.slow", 2) => Err(KernelError::plugin("broken", "failed render")),
+                _ => Payload::json(&json!({
+                    "id": self.id, "plugin_id": self.id, "service": self.id, "priority": 1,
+                    "root": {"type":"text", "value":format!("{}-{n}", self.id)}
+                })),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn stalled_slot_preserves_only_its_own_last_good_surface() -> Result<(), Box<dyn Error>> {
+    let (kernel, _rpc) =
+        boot_full_kernel_with_policy(None, true, default_host_dispatch_policy()).await?;
+    for id in ["test.slow", "test.fast"] {
+        let probe = SlotProbe {
+            id,
+            renders: Default::default(),
+        };
+        kernel
+            .register_plugin(Arc::new(probe), Payload::empty())
+            .await?;
+    }
+    for (fast, slow) in [0, 0, 0, 3].into_iter().enumerate() {
+        kernel
+            .emit(
+                nacho_contracts::topics::UI_SLOT_UPDATED,
+                Payload::json(&json!({"slot_id":"test"}))?,
+            )
+            .await?;
+        kernel.drain_events().await;
+        let start = Instant::now();
+        let req = Payload::json(&json!({"slot":"test"}))?;
+        let call = kernel.call_service("service.ui.shell", "render_slot", req);
+        let response = tokio::time::timeout(Duration::from_secs(3), call).await??;
+        if fast == 1 {
+            assert!(start.elapsed() >= Duration::from_millis(1500));
+        }
+        let rendered = response.parse_json::<serde_json::Value>()?;
+        let nodes = rendered["nodes"].as_array().ok_or("missing nodes")?;
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0]["value"], format!("test.fast-{fast}"));
+        assert_eq!(nodes[1]["value"], format!("test.slow-{slow}"));
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn parallel_render_deadline_does_not_shorten_non_render_calls() -> Result<(), Box<dyn Error>>
+{
+    let kernel = Kernel::new();
+    let gate = Arc::new(Notify::new());
+    kernel
+        .register_plugin(
+            Arc::new(GatePlugin { gate: gate.clone() }),
+            Payload::empty(),
+        )
+        .await?;
+    kernel
+        .register_plugin(
+            Arc::new(KernelControlPlugin::new(kernel.clone())),
+            Payload::empty(),
+        )
+        .await?;
+    let calls = Payload::json(&json!([
+        {"service":"service.gate","method":"render_ui","input":null},
+        {"service":"service.gate","method":"other","input":null}
+    ]))?;
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        gate.notify_one();
+    });
+    let response = kernel
+        .call_service(services::KERNEL_CONTROL, "call_parallel", calls)
+        .await?;
+    let results: Vec<Result<String, String>> = response.parse_json()?;
+    assert!(
+        results[0]
+            .as_ref()
+            .is_err_and(|err| err.contains("timed out"))
+    );
+    assert_eq!(results[1].as_deref(), Ok("ok"));
+    Ok(())
+}

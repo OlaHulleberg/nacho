@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use nacho_contracts::topics;
-use nacho_contracts::ui::{UiNode, UiRenderReq, UiSlotUpdatedEvent};
+use nacho_contracts::ui::{UiRenderReq, UiSlotUpdatedEvent};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::Value;
 
@@ -48,28 +48,6 @@ impl ShellNativePlugin {
         Ok((version, meta))
     }
 
-    async fn render_slot_cached(
-        &self,
-        host: &ContextHost,
-        meta: &CachedSlotMeta,
-        version: u64,
-        slot: &str,
-    ) -> Vec<UiNode> {
-        let hit = {
-            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.slot_if_clean(slot)
-        };
-        if let Some(nodes) = hit {
-            return nodes;
-        }
-        let nodes = extensions::render_slot_with_meta(host, meta, slot).await;
-        self.cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .store_slot(version, slot, nodes.clone());
-        nodes
-    }
-
     async fn render_window(
         &self,
         host: &ContextHost,
@@ -109,9 +87,7 @@ impl ShellNativePlugin {
             return Payload::json(&RenderSlotRes { nodes });
         }
         let (version, meta) = self.load_meta(host).await?;
-        let nodes = self
-            .render_slot_cached(host, &meta, version, &req.slot)
-            .await;
+        let nodes = render::single_slot(host, &meta, &self.cache, version, &req.slot).await;
         Payload::json(&RenderSlotRes { nodes })
     }
 
@@ -195,11 +171,13 @@ impl Host for ContextHost {
                 content_type: "application/json".to_owned(),
                 body: input,
             };
-            let response = ctx
-                .call_service(service, method, payload)
-                .await
-                .map_err(host_error)?;
-            Ok(response.body)
+            let response = if method == "render_ui" {
+                let limit = Some(std::time::Duration::from_secs(2));
+                ctx.call_service_with_timeout(service, method, payload, limit).await
+            } else {
+                ctx.call_service(service, method, payload).await
+            };
+            Ok(response.map_err(host_error)?.body)
         })
     }
 
@@ -338,7 +316,11 @@ fn response_json(payload: &Payload) -> Result<Value, HostError> {
 }
 
 fn host_error(error: KernelError) -> HostError {
-    HostError::new("kernel", error.to_string())
+    match error {
+        KernelError::Plugin { code, message } => HostError::new(code, message),
+        KernelError::ServiceNotFound(service) => HostError::new("service_not_found", service),
+        other => HostError::new("kernel", other.to_string()),
+    }
 }
 
 fn kernel_error(error: HostError) -> KernelError {

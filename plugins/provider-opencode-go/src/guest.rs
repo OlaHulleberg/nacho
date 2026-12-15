@@ -1,8 +1,8 @@
-use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
+use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once};
 use serde_json::Value;
 
 use crate::api;
-use crate::host::{Host, HostError, HostFuture, block_on};
+use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, USAGE_LIMITS_SERVICE, VERSION};
 
 #[derive(Clone, Copy)]
@@ -45,12 +45,12 @@ impl NachoPlugin for ProviderOpencodeGoPlugin {
         let _ = ctx.provide_service(SERVICE)?;
         let _ = ctx.provide_service(USAGE_LIMITS_SERVICE)?;
         let host = WasmHost { ctx };
-        block_on(api::mount(&host)).map_err(plugin_error)
+        poll_once(api::mount(&host))?.map_err(plugin_error)
     }
 
     fn unmount(&self, ctx: PluginCtx) -> Result<(), PluginError> {
         let host = WasmHost { ctx };
-        let _ = block_on(api::unmount(&host));
+        let _ = poll_once(api::unmount(&host))?;
         Ok(())
     }
 
@@ -64,7 +64,7 @@ impl NachoPlugin for ProviderOpencodeGoPlugin {
         let value = request_json(&input)?;
         let host = WasmHost { ctx };
         let output =
-            block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
+            poll_once(api::dispatch(&host, service, method, value))?.map_err(plugin_error)?;
         Payload::json(&output)
     }
 }

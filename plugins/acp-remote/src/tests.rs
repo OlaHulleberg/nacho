@@ -18,8 +18,15 @@ use nacho_contracts::topics;
 use serde_json::Value;
 
 use crate::api;
-use crate::host::{Host, HostError, HostFuture, block_on, encode};
+use crate::host::{Host, HostError, HostFuture, encode};
 use crate::manifest::{MCP_TOKENS_NAMESPACE, PROVIDER_ID};
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    nacho_sdk::poll_once(future.as_mut())
+        .or_else(|_| nacho_sdk::poll_once(future))
+        .expect("concurrent test futures should resolve on the second poll")
+}
 
 #[derive(Default)]
 struct FakeHost {

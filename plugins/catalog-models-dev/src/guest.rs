@@ -1,9 +1,9 @@
-use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
+use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once};
 use serde_json::Value;
 
 use crate::api;
 use crate::catalog::CatalogCache;
-use crate::host::{Host, HostError, HostFuture, block_on};
+use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REFRESH_TOPIC, REQUIRES, SERVICE, VERSION};
 
 #[derive(Clone, Copy)]
@@ -66,7 +66,7 @@ impl NachoPlugin for CatalogModelsDevPlugin {
             ctx,
             cache: &CatalogCache::default(),
         };
-        let _ = block_on(api::unmount(&host));
+        let _ = poll_once(api::unmount(&host))?;
         Ok(())
     }
 
@@ -83,7 +83,7 @@ impl NachoPlugin for CatalogModelsDevPlugin {
             cache: &CatalogCache::default(),
         };
         let output =
-            block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
+            poll_once(api::dispatch(&host, service, method, value))?.map_err(plugin_error)?;
         Payload::json(&output)
     }
 
@@ -93,7 +93,7 @@ impl NachoPlugin for CatalogModelsDevPlugin {
             ctx,
             cache: &CatalogCache::default(),
         };
-        block_on(api::handle_event(&host, topic, value)).map_err(plugin_error)
+        poll_once(api::handle_event(&host, topic, value))?.map_err(plugin_error)
     }
 }
 

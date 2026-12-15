@@ -1,9 +1,9 @@
 use nacho_contracts::{services, topics};
-use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
+use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once};
 use serde_json::Value;
 
 use crate::api;
-use crate::host::{Host, HostError, HostFuture, block_on};
+use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REFRESH_LIMITS_TOPIC, REQUIRES, VERSION};
 
 #[derive(Clone, Copy)]
@@ -56,12 +56,12 @@ impl NachoPlugin for UsagePlugin {
         let _ = ctx.subscribe(topics::USAGE_UPDATED)?;
         let _ = ctx.subscribe(REFRESH_LIMITS_TOPIC)?;
         let host = WasmHost { ctx };
-        block_on(api::mount(&host)).map_err(plugin_error)
+        poll_once(api::mount(&host))?.map_err(plugin_error)
     }
 
     fn unmount(&self, ctx: PluginCtx) -> Result<(), PluginError> {
         let host = WasmHost { ctx };
-        let _ = block_on(api::unmount(&host));
+        let _ = poll_once(api::unmount(&host))?;
         Ok(())
     }
 
@@ -75,14 +75,14 @@ impl NachoPlugin for UsagePlugin {
         let value = request_json(&input)?;
         let host = WasmHost { ctx };
         let output =
-            block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
+            poll_once(api::dispatch(&host, service, method, value))?.map_err(plugin_error)?;
         Payload::json(&output)
     }
 
     fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
         let value = request_json(&data)?;
         let host = WasmHost { ctx };
-        block_on(api::on_event(&host, topic, value)).map_err(plugin_error)
+        poll_once(api::on_event(&host, topic, value))?.map_err(plugin_error)
     }
 }
 

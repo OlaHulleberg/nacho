@@ -267,6 +267,7 @@ pub(crate) async fn list_boards<H: Host>(host: &H) -> Result<ListSwarmsRes, Host
     })
 }
 
+#[cfg(feature = "native")]
 pub(crate) async fn on_session_done<H: Host>(
     host: &H,
     session_id: &str,

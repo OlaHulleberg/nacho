@@ -33,6 +33,7 @@ impl PluginInstance for Subscriber {
     fn on_event<'a>(&'a self, _: &'a str, data: Payload) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let n = data.parse_json::<u32>()?;
+            assert_ne!(n, u32::MAX, "subscriber failed");
             if n == 0 {
                 self.entered.notify_one();
                 self.release.notified().await;
@@ -133,5 +134,18 @@ fn emit_outside_tokio_runtime_delivers_inline() -> ResultOf {
     poll_ready(kernel.register_plugin(subscriber.clone(), Payload::empty()))??;
     poll_ready(kernel.emit("one", Payload::json(&7)?))??;
     assert_eq!(*subscriber.seen.lock().map_err(|_| "seen")?, [7]);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn panicked_subscriber_restarts_for_queued_and_future_events() -> ResultOf {
+    let (kernel, subscriber) = blocked().await?;
+    kernel.emit("one", Payload::json(&u32::MAX)?).await?;
+    kernel.emit("two", Payload::json(&1)?).await?;
+    subscriber.release.notify_one();
+    timeout(Duration::from_secs(1), kernel.drain_events()).await?;
+    kernel.emit("one", Payload::json(&2)?).await?;
+    timeout(Duration::from_secs(1), kernel.drain_events()).await?;
+    assert_eq!(*subscriber.seen.lock().map_err(|_| "seen")?, [0, 1, 2]);
     Ok(())
 }
