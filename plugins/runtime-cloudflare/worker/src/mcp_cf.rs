@@ -1,3 +1,4 @@
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nacho_contracts::exec::{CodeModeRunReq, CodeModeRunRes};
@@ -249,9 +250,21 @@ async fn invoke_codemode(
     Ok((reply, ok, result_val))
 }
 
+fn boot_prefix() -> &'static str {
+    static PREFIX: OnceLock<String> = OnceLock::new();
+    PREFIX.get_or_init(|| {
+        let mut bytes = [0_u8; 4];
+        let _ = getrandom::fill(&mut bytes);
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}",
+            bytes[0], bytes[1], bytes[2], bytes[3]
+        )
+    })
+}
+
 fn next_call_id() -> String {
     let n = NEXT_MCP_CALL_ID.fetch_add(1, Ordering::Relaxed);
-    format!("mcp-{n}")
+    format!("mcp-{}-{n}", boot_prefix())
 }
 
 fn tool_status_label(name: &str, args: &Value) -> String {
@@ -345,4 +358,22 @@ fn bearer_token(req: &Request) -> Option<String> {
         .flatten()
         .and_then(|header| header.strip_prefix("Bearer ").map(str::trim).map(str::to_owned))
         .filter(|t| !t.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_call_id_includes_boot_prefix_and_increments() {
+        let first = next_call_id();
+        let second = next_call_id();
+        assert_ne!(first, second);
+        let parts: Vec<&str> = first.split('-').collect();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0], "mcp");
+        assert_eq!(parts[1].len(), 8);
+        assert!(parts[1].chars().all(|ch| ch.is_ascii_hexdigit()));
+        assert!(parts[2].parse::<u64>().is_ok());
+    }
 }

@@ -660,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-host-cf"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -946,7 +946,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "getrandom",
  "nacho-contracts",

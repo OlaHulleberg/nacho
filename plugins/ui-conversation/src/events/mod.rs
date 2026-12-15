@@ -48,6 +48,28 @@ pub(super) struct ToolResult {
     files_modified: Vec<String>,
 }
 
+#[derive(Debug, Default)]
+pub(super) struct ToolIndex {
+    pub(super) results: BTreeMap<u64, ToolResult>,
+    pub(super) duplicate_calls: BTreeSet<u64>,
+    pub(super) duplicate_ids: BTreeSet<u64>,
+}
+
+impl ToolIndex {
+    pub(super) fn result(&self, event: &SessionEvent) -> Option<&ToolResult> {
+        self.results.get(&event.seq)
+    }
+
+    pub(super) fn ui_id(&self, event: &SessionEvent, prefix: &str) -> String {
+        let id = event_call_id(event);
+        if self.duplicate_ids.contains(&event.seq) {
+            format!("{prefix}-{}-{id}", event.seq)
+        } else {
+            format!("{prefix}-{id}")
+        }
+    }
+}
+
 pub(crate) struct SubagentsInput<'a> {
     pub(crate) tasks: &'a [TaskView],
     pub(crate) expanded: &'a BTreeSet<String>,
@@ -79,9 +101,9 @@ pub(crate) fn build_with_subagents(
     providers: &ProvidersView,
     sub: SubagentsInput<'_>,
 ) -> Vec<UiNode> {
-    let results = collect_results(events);
-    let plan = subagents::GroupPlan::build(events, sub.tasks, &results, sub.expanded);
-    let mut nodes = render_events(events, &results, &plan, providers, sub.now_ms);
+    let tools = collect_tools(events);
+    let plan = subagents::GroupPlan::build(events, sub.tasks, &tools, sub.expanded);
+    let mut nodes = render_events(events, &tools, &plan, providers, sub.now_ms);
     if !files.is_empty() {
         nodes.push(changed_files(files));
     }
@@ -90,13 +112,13 @@ pub(crate) fn build_with_subagents(
 
 fn render_events(
     events: &[SessionEvent],
-    results: &BTreeMap<String, ToolResult>,
+    tools: &ToolIndex,
     plan: &subagents::GroupPlan,
     providers: &ProvidersView,
     now_ms: u64,
 ) -> Vec<UiNode> {
     let mut state = EventRenderState {
-        results,
+        tools,
         plan,
         providers,
         now_ms,
@@ -104,7 +126,6 @@ fn render_events(
         nodes: Vec::new(),
         turn_items: Vec::new(),
         pending_tools: Vec::new(),
-        seen_calls: std::collections::HashSet::new(),
         last_model: None,
     };
     for (idx, event) in events.iter().enumerate() {
@@ -127,7 +148,7 @@ fn render_events(
 }
 
 struct EventRenderState<'a> {
-    results: &'a BTreeMap<String, ToolResult>,
+    tools: &'a ToolIndex,
     plan: &'a subagents::GroupPlan,
     providers: &'a ProvidersView,
     now_ms: u64,
@@ -135,14 +156,12 @@ struct EventRenderState<'a> {
     nodes: Vec<UiNode>,
     turn_items: Vec<UiNode>,
     pending_tools: Vec<&'a SessionEvent>,
-    seen_calls: std::collections::HashSet<String>,
     last_model: Option<model_switch::TurnModelMeta>,
 }
 
 impl<'a> EventRenderState<'a> {
     fn record_call(&mut self, event: &'a SessionEvent) {
-        let call_id = event_call_id(event);
-        if call_id.is_empty() || self.seen_calls.insert(call_id.to_owned()) {
+        if !self.tools.duplicate_calls.contains(&event.seq) {
             self.pending_tools.push(event);
         }
     }
@@ -152,7 +171,7 @@ impl<'a> EventRenderState<'a> {
             return;
         }
         let ctx = ToolRunCtx {
-            results: self.results,
+            tools: self.tools,
             plan: self.plan,
             providers: self.providers,
             now_ms: self.now_ms,
@@ -188,6 +207,9 @@ impl<'a> EventRenderState<'a> {
 
     fn apply_user_message(&mut self, event: &SessionEvent) {
         self.flush_reply();
+        if is_internal_wakeup(event) {
+            return;
+        }
         if let Some(current) = model_switch::extract(event) {
             if let Some(prev) = &self.last_model
                 && prev != &current
@@ -231,7 +253,7 @@ fn flush_assistant_turn(turn_items: &mut Vec<UiNode>, out: &mut Vec<UiNode>) {
 }
 
 struct ToolRunCtx<'a> {
-    results: &'a BTreeMap<String, ToolResult>,
+    tools: &'a ToolIndex,
     plan: &'a subagents::GroupPlan,
     providers: &'a ProvidersView,
     now_ms: u64,
@@ -275,22 +297,22 @@ fn build_tool_rows(
     while idx < batch.len() {
         let event = batch[idx];
         push_group_card(event, ctx, emitted_groups, &mut rows);
-        if ctx.plan.grouped_calls.contains(event_call_id(event)) {
+        if ctx.plan.hidden_seqs.contains(&event.seq) {
             idx += 1;
             continue;
         }
         if is_file_rw(event) {
-            idx = push_file_rw_rows(batch, idx, ctx.results, &mut rows);
+            idx = push_file_rw_rows(batch, idx, ctx.tools, &mut rows);
         } else {
-            rows.push(tool_call(event, ctx.results));
+            rows.push(tool_call(event, ctx.tools));
             idx += 1;
         }
     }
     rows.extend(batch.iter().filter_map(|event| {
-        if ctx.plan.grouped_calls.contains(event_call_id(event)) {
+        if ctx.plan.hidden_seqs.contains(&event.seq) {
             None
         } else {
-            patch::preview(event, ctx.results)
+            patch::preview(event, ctx.tools)
         }
     }));
     rows
@@ -317,7 +339,7 @@ fn push_group_card(
 fn push_file_rw_rows(
     batch: &[&SessionEvent],
     start: usize,
-    results: &BTreeMap<String, ToolResult>,
+    tools: &ToolIndex,
     rows: &mut Vec<UiNode>,
 ) -> usize {
     let mut idx = start;
@@ -326,9 +348,9 @@ fn push_file_rw_rows(
     }
     let slice = &batch[start..idx];
     if slice.len() > 1 {
-        rows.push(file_rw_group(slice, results));
+        rows.push(file_rw_group(slice, tools));
     } else if let Some(first) = slice.first() {
-        rows.push(tool_call(first, results));
+        rows.push(tool_call(first, tools));
     }
     idx
 }
@@ -368,21 +390,21 @@ struct RwGroupStats {
 }
 
 impl RwGroupStats {
-    fn collect(group: &[&SessionEvent], results: &BTreeMap<String, ToolResult>) -> Self {
+    fn collect(group: &[&SessionEvent], tools: &ToolIndex) -> Self {
         let mut stats = Self::default();
         for event in group {
-            stats.record(event, results);
+            stats.record(event, tools);
         }
         stats
     }
 
-    fn record(&mut self, event: &SessionEvent, results: &BTreeMap<String, ToolResult>) {
+    fn record(&mut self, event: &SessionEvent, tools: &ToolIndex) {
         if tool_name(event) == "read_file" {
             self.reads += 1;
         } else {
             self.writes += 1;
         }
-        let result = results.get(event_call_id(event));
+        let result = tools.result(event);
         match result {
             None if self.status == GroupStatus::Complete => self.status = GroupStatus::Running,
             None => {}
@@ -407,12 +429,15 @@ impl RwGroupStats {
     }
 }
 
-fn file_rw_group(group: &[&SessionEvent], results: &BTreeMap<String, ToolResult>) -> UiNode {
-    let stats = RwGroupStats::collect(group, results);
-    let first_id = group.first().map_or("group", |e| event_call_id(e));
+fn file_rw_group(group: &[&SessionEvent], tools: &ToolIndex) -> UiNode {
+    let stats = RwGroupStats::collect(group, tools);
+    let id = group.first().map_or_else(
+        || "tool-rw-group-group".to_owned(),
+        |e| tools.ui_id(e, "tool-rw-group"),
+    );
     let children = group
         .iter()
-        .map(|e| tools::grouped_file(e, results))
+        .map(|e| tools::grouped_file(e, tools))
         .collect();
     let icon = if stats.writes > 0 {
         "file-pen-line"
@@ -426,7 +451,7 @@ fn file_rw_group(group: &[&SessionEvent], results: &BTreeMap<String, ToolResult>
         UiTone::Default
     };
     UiNode::Collapsible {
-        id: format!("tool-rw-group-{first_id}"),
+        id,
         title: file_rw_group_title(stats.reads, stats.writes),
         subtitle,
         trailing: Some(file_rw_group_trailing(&stats)),
@@ -478,26 +503,35 @@ fn file_rw_group_trailing(stats: &RwGroupStats) -> String {
     }
 }
 
-fn collect_results(events: &[SessionEvent]) -> BTreeMap<String, ToolResult> {
-    let mut results = BTreeMap::new();
-    let mut pending = std::collections::BTreeSet::new();
+fn collect_tools(events: &[SessionEvent]) -> ToolIndex {
+    let mut index = ToolIndex::default();
+    let mut pending: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut used_ids: BTreeSet<&str> = BTreeSet::new();
     for event in events {
         let id = event_call_id(event);
         match event.kind.as_str() {
             "tool_call" => {
-                pending.insert(id);
+                if !id.is_empty() && pending.contains_key(id) {
+                    index.duplicate_calls.insert(event.seq);
+                } else if !id.is_empty() {
+                    pending.insert(id, event.seq);
+                    if !used_ids.insert(id) {
+                        index.duplicate_ids.insert(event.seq);
+                    }
+                }
             }
             "tool_result" => {
-                if let Ok(mut result) = ToolResult::deserialize(&event.payload["result"]) {
+                if let Some(call_seq) = pending.remove(id)
+                    && let Ok(mut result) = ToolResult::deserialize(&event.payload["result"])
+                {
                     result.ok = result.ok.or_else(|| event.payload["ok"].as_bool());
-                    results.insert(id.to_owned(), result);
-                    pending.remove(id);
+                    index.results.insert(call_seq, result);
                 }
             }
             "cancelled" | "error" | "user_message" => {
-                for id in std::mem::take(&mut pending) {
-                    results.insert(
-                        id.to_owned(),
+                for (_, call_seq) in std::mem::take(&mut pending) {
+                    index.results.insert(
+                        call_seq,
                         ToolResult {
                             stopped: event.kind == "cancelled",
                             ok: (event.kind != "cancelled").then_some(false),
@@ -509,7 +543,21 @@ fn collect_results(events: &[SessionEvent]) -> BTreeMap<String, ToolResult> {
             _ => {}
         }
     }
-    results
+    index
+}
+
+pub(crate) fn is_internal_wakeup(event: &SessionEvent) -> bool {
+    if event.kind != "user_message" {
+        return false;
+    }
+    if event.payload.get("internal").and_then(Value::as_bool) == Some(true)
+        || event.payload.get("source").and_then(Value::as_str) == Some("delegated_wakeup")
+    {
+        return true;
+    }
+    content(&event.payload)
+        .trim_start()
+        .starts_with("[Delegated Subagent Results]")
 }
 
 fn content(payload: &Value) -> String {
@@ -777,6 +825,7 @@ pub(crate) fn retry_source(events: &[SessionEvent], seq: u64) -> Option<&Session
     (failure.kind == "error"
         && failure.seq == seq
         && prompt.kind == "user_message"
+        && !is_internal_wakeup(prompt)
         && prompt.session_id == failure.session_id)
         .then_some(prompt)
 }
@@ -904,7 +953,7 @@ mod tests {
                 "arguments":{"command":"echo sample"}
             }),
         );
-        let running = tool_call(&call, &BTreeMap::new());
+        let running = tool_call(&call, &ToolIndex::default());
         assert!(has_active_tool(std::slice::from_ref(&running)));
         let value = json!(running);
         assert_eq!(value["title"], "Run echo sample");
@@ -913,7 +962,7 @@ mod tests {
         assert_eq!(details["title"], "Details");
         assert_eq!(details["default_open"], false);
         assert_eq!(details["children"][0]["language"], "json");
-        let stopped = collect_results(&[call.clone(), event(2, "cancelled", Value::Null)]);
+        let stopped = collect_tools(&[call.clone(), event(2, "cancelled", Value::Null)]);
         assert_eq!(json!(tool_call(&call, &stopped))["trailing"], "stopped");
         let failure = event(
             2,
@@ -922,7 +971,7 @@ mod tests {
                 "call_id":"command","ok":false,"result":{"summary":"Could not start"}
             }),
         );
-        let failed = collect_results(&[call.clone(), failure]);
+        let failed = collect_tools(&[call.clone(), failure]);
         let row = json!(tool_call(&call, &failed));
         assert_eq!(row["trailing"], "failed");
         assert_eq!(row["tone"], "danger");

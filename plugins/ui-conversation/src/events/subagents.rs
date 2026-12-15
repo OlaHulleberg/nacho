@@ -9,12 +9,12 @@ use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::timer::{CancelTimerReq, ScheduleTimerReq};
 use nacho_contracts::topics;
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, Justify, NodeColors, NodeStyle, PositionSpec, SurfaceBg, TextSize,
-    UiNode, UiSlotUpdatedEvent, UiTone,
+    Align, Axis, BorderSide, Justify, NodeColors, NodeStyle, OverflowMode, PositionSpec,
+    SurfaceBg, TextSize, UiNode, UiSlotUpdatedEvent, UiTone,
 };
 use serde_json::{Value, json};
 
-use super::ToolResult;
+use super::ToolIndex;
 use super::tools::{is_ok, tool_name};
 use crate::host::{Host, HostError, call_json, call_void};
 use crate::manifest::{ID, SERVICE};
@@ -26,8 +26,9 @@ use crate::state;
 const TIMER_ID: &str = "ui-conversation:subagents-tick";
 const EXPANDED_KEY: &str = "subagents_expanded";
 const TICK_DELAY_MS: u64 = 1000;
-const ICON_SIZE: u16 = 20;
-const ICON_OFFSET: i16 = 13;
+const ICON_SIZE: u16 = 22;
+const ICON_OFFSET: i16 = 14;
+const ROW_ICON_SIZE: u16 = 24;
 const MAX_ICONS: usize = 3;
 const BLUE: &str = "#3B82F6";
 const GREEN: &str = "#22C55E";
@@ -45,7 +46,7 @@ const TIMER_ARMED_KEY: &str = "timer_armed";
 pub(crate) struct GroupPlan {
     pub(crate) groups: Vec<SubagentGroup>,
     pub(crate) first_seq: BTreeMap<u64, usize>,
-    pub(crate) grouped_calls: BTreeSet<String>,
+    pub(crate) hidden_seqs: BTreeSet<u64>,
     pub(crate) expanded: BTreeSet<String>,
 }
 
@@ -56,45 +57,47 @@ pub(crate) struct SubagentGroup {
 
 struct Candidate {
     seq: u64,
-    call_id: String,
     session_id: String,
     task: TaskView,
+}
+
+#[derive(Default)]
+struct TurnBucket {
+    candidates: Vec<Candidate>,
+    capability_seqs: Vec<u64>,
 }
 
 impl GroupPlan {
     pub(crate) fn build(
         events: &[SessionEvent],
         tasks: &[TaskView],
-        results: &BTreeMap<String, ToolResult>,
+        tools: &ToolIndex,
         expanded: &BTreeSet<String>,
     ) -> Self {
-        let by_id: BTreeMap<&str, &TaskView> = tasks
-            .iter()
-            .map(|task| (task.task_id.as_str(), task))
-            .collect();
-        let by_turn = collect_candidates(events, results, &by_id);
+        let by_id = build_task_map(events, tasks);
+        let by_turn = collect_candidates(events, tools, &by_id);
         let mut plan = Self {
             groups: Vec::new(),
             first_seq: BTreeMap::new(),
-            grouped_calls: BTreeSet::new(),
+            hidden_seqs: BTreeSet::new(),
             expanded: expanded.clone(),
         };
-        for (_, candidates) in by_turn {
-            plan.push_group(candidates);
+        for (_, bucket) in by_turn {
+            plan.push_group(bucket);
         }
         plan
     }
 
-    fn push_group(&mut self, candidates: Vec<Candidate>) {
-        let Some(first) = candidates.first() else {
+    fn push_group(&mut self, bucket: TurnBucket) {
+        let Some(first) = bucket.candidates.first() else {
             return;
         };
         let first_seq = first.seq;
         let key = format!("subagents-group-{}-{first_seq}", first.session_id);
         let mut seen = BTreeSet::new();
         let mut tasks = Vec::new();
-        for candidate in candidates {
-            self.grouped_calls.insert(candidate.call_id);
+        for candidate in bucket.candidates {
+            self.hidden_seqs.insert(candidate.seq);
             if seen.insert(candidate.task.task_id.clone()) {
                 tasks.push(candidate.task);
             }
@@ -102,19 +105,46 @@ impl GroupPlan {
         if tasks.is_empty() {
             return;
         }
+        for seq in bucket.capability_seqs {
+            self.hidden_seqs.insert(seq);
+        }
         let index = self.groups.len();
         self.first_seq.insert(first_seq, index);
         self.groups.push(SubagentGroup { key, tasks });
     }
 }
 
+fn build_task_map(events: &[SessionEvent], tasks: &[TaskView]) -> BTreeMap<String, TaskView> {
+    let mut by_id: BTreeMap<String, TaskView> = tasks
+        .iter()
+        .map(|task| (task.task_id.clone(), task.clone()))
+        .collect();
+    for event in events {
+        if event.kind != "delegated_task_updated" {
+            continue;
+        }
+        let Ok(view) = serde_json::from_value::<TaskView>(event.payload.clone()) else {
+            continue;
+        };
+        if view.task_id.trim().is_empty() {
+            continue;
+        }
+        match by_id.get(&view.task_id) {
+            Some(existing) if existing.revision >= view.revision => {}
+            _ => {
+                by_id.insert(view.task_id.clone(), view);
+            }
+        }
+    }
+    by_id
+}
+
 fn collect_candidates(
     events: &[SessionEvent],
-    results: &BTreeMap<String, ToolResult>,
-    by_id: &BTreeMap<&str, &TaskView>,
-) -> BTreeMap<usize, Vec<Candidate>> {
-    let mut by_turn: BTreeMap<usize, Vec<Candidate>> = BTreeMap::new();
-    let mut seen_calls = BTreeSet::new();
+    tools: &ToolIndex,
+    by_id: &BTreeMap<String, TaskView>,
+) -> BTreeMap<usize, TurnBucket> {
+    let mut by_turn: BTreeMap<usize, TurnBucket> = BTreeMap::new();
     let mut turn = 0_usize;
     for event in events {
         match event.kind.as_str() {
@@ -125,15 +155,21 @@ fn collect_candidates(
             "tool_call" => {}
             _ => continue,
         }
-        let call_id = event_call_id(event);
-        if call_id.is_empty() || !seen_calls.insert(call_id.to_owned()) {
+        if tools.duplicate_calls.contains(&event.seq) {
             continue;
         }
-        if !is_delegate_tool(&tool_name(event)) {
+        let name = tool_name(event);
+        if is_capabilities_tool(&name) {
+            if tools.result(event).is_some_and(is_ok) {
+                by_turn.entry(turn).or_default().capability_seqs.push(event.seq);
+            }
             continue;
         }
-        if let Some(candidate) = resolve_candidate(event, call_id, results, by_id) {
-            by_turn.entry(turn).or_default().push(candidate);
+        if !is_delegate_tool(&name) {
+            continue;
+        }
+        if let Some(candidate) = resolve_candidate(event, tools, by_id) {
+            by_turn.entry(turn).or_default().candidates.push(candidate);
         }
     }
     by_turn
@@ -141,19 +177,20 @@ fn collect_candidates(
 
 fn resolve_candidate(
     event: &SessionEvent,
-    call_id: &str,
-    results: &BTreeMap<String, ToolResult>,
-    by_id: &BTreeMap<&str, &TaskView>,
+    tools: &ToolIndex,
+    by_id: &BTreeMap<String, TaskView>,
 ) -> Option<Candidate> {
-    let result = results.get(call_id)?;
+    let result = tools.result(event)?;
     if !is_ok(result) {
         return None;
     }
     let task_id = decode_task_id(&result.output)?;
-    let task = by_id.get(task_id.as_str()).map(|view| (*view).clone())?;
+    let task = by_id
+        .get(&task_id)
+        .cloned()
+        .or_else(|| decode_fallback_task(&result.output))?;
     Some(Candidate {
         seq: event.seq,
-        call_id: call_id.to_owned(),
         session_id: event.session_id.clone(),
         task,
     })
@@ -170,18 +207,49 @@ fn decode_task_id(output: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn decode_fallback_task(output: &str) -> Option<TaskView> {
+    let value: Value = serde_json::from_str(output.trim()).ok()?;
+    let raw = value.get("task")?;
+    let task_id = raw.get("task_id").and_then(Value::as_str)?.trim();
+    let child_session_id = raw.get("child_session_id").and_then(Value::as_str)?.trim();
+    if task_id.is_empty() || child_session_id.is_empty() {
+        return None;
+    }
+    let work_state: WorkState = serde_json::from_value(raw.get("work_state")?.clone()).ok()?;
+    Some(TaskView {
+        task_id: task_id.to_owned(),
+        parent_session_id: raw
+            .get("parent_session_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        child_session_id: child_session_id.to_owned(),
+        title: raw
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        work_state,
+        provider_id: raw.get("provider_id").and_then(Value::as_str).map(str::to_owned),
+        model: raw.get("model").and_then(Value::as_str).map(str::to_owned),
+        summary: raw.get("summary").and_then(Value::as_str).map(str::to_owned),
+        error: raw.get("error").and_then(Value::as_str).map(str::to_owned),
+        started_at_ms: raw.get("started_at_ms").and_then(Value::as_u64),
+        finished_at_ms: raw.get("finished_at_ms").and_then(Value::as_u64),
+        revision: raw.get("updated_seq").and_then(Value::as_u64).unwrap_or(0),
+    })
+}
+
 fn is_delegate_tool(name: &str) -> bool {
     name == "delegate_task"
         || name.ends_with("__delegate_task")
         || name.ends_with(":delegate_task")
 }
 
-fn event_call_id(event: &SessionEvent) -> &str {
-    event
-        .payload
-        .get("call_id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
+fn is_capabilities_tool(name: &str) -> bool {
+    name == "orchestrator_capabilities"
+        || name.ends_with("__orchestrator_capabilities")
+        || name.ends_with(":orchestrator_capabilities")
 }
 
 struct GroupStats {
@@ -213,14 +281,24 @@ impl GroupStats {
     }
 
     fn subtitle(&self) -> String {
-        let mut text = format!("{} working · {} done", self.working, self.done);
+        let mut parts = Vec::new();
+        if self.working > 0 {
+            parts.push(format!("{} working", self.working));
+        }
+        if self.done > 0 {
+            parts.push(format!("{} done", self.done));
+        }
         if self.failed > 0 {
-            text.push_str(&format!(" · {} failed", self.failed));
+            parts.push(format!("{} failed", self.failed));
         }
         if self.cancelled > 0 {
-            text.push_str(&format!(" · {} cancelled", self.cancelled));
+            parts.push(format!("{} cancelled", self.cancelled));
         }
-        text
+        if parts.is_empty() {
+            "0 done".to_owned()
+        } else {
+            parts.join(" · ")
+        }
     }
 
     fn subtitle_tone(&self) -> (UiTone, Option<String>) {
@@ -244,21 +322,31 @@ pub(crate) fn card(
 ) -> UiNode {
     let mut children = vec![header_row(group, providers, now_ms, expanded)];
     if expanded {
-        children.push(UiNode::Divider);
-        for task in &group.tasks {
-            children.push(subagent_row(task, providers, now_ms));
-        }
+        let rows = group
+            .tasks
+            .iter()
+            .map(|task| subagent_row(task, providers, now_ms))
+            .collect();
+        children.push(nodes::boxed(
+            NodeStyle {
+                axis: Axis::Vertical,
+                gap: Some(2),
+                padding_x: Some(6),
+                padding_y: Some(6),
+                radius: Some(10),
+                bg: Some(SurfaceBg::Card),
+                border: Some(BorderSide::All),
+                ..NodeStyle::default()
+            },
+            rows,
+        ));
     }
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
             key: Some(format!("{}-card", group.key)),
-            gap: Some(8),
-            padding_x: Some(12),
-            padding_y: Some(10),
-            radius: Some(10),
-            bg: Some(SurfaceBg::Card),
-            border: Some(BorderSide::All),
+            gap: Some(6),
+            padding_y: Some(2),
             ..NodeStyle::default()
         },
         children,
@@ -308,6 +396,9 @@ fn header_row(
             align: Some(Align::Center),
             justify: Some(Justify::Between),
             gap: Some(10),
+            padding_x: Some(4),
+            padding_y: Some(6),
+            radius: Some(8),
             ..NodeStyle::default()
         },
         active: false,
@@ -344,13 +435,14 @@ fn icon_cluster(tasks: &[TaskView], providers: &ProvidersView) -> UiNode {
         children.push(icon_tile(&icon, offset, index));
     }
     let count = u16::try_from(shown.len()).unwrap_or(0);
-    let step = u16::try_from(ICON_OFFSET).unwrap_or(13);
+    let step = u16::try_from(ICON_OFFSET).unwrap_or(14);
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
             width: Some(ICON_SIZE.saturating_add(step.saturating_mul(count.saturating_sub(1)))),
             height: Some(ICON_SIZE),
             position: Some(PositionSpec::Relative),
+            overflow: Some(OverflowMode::Visible),
             ..NodeStyle::default()
         },
         children,
@@ -377,35 +469,41 @@ fn icon_tile(icon: &str, offset: i16, index: usize) -> UiNode {
             z_index: Some(u16::try_from(index).unwrap_or(0)),
             ..NodeStyle::default()
         },
-        vec![nodes::icon(icon, 14, UiTone::Default)],
+        vec![nodes::icon(icon, 13, UiTone::Default)],
     )
 }
 
 pub(crate) fn provider_icon(providers: &ProvidersView, provider_id: Option<&str>) -> String {
-    provider_id
-        .and_then(|id| {
-            providers
-                .state
-                .providers
-                .iter()
-                .find(|provider| provider.id == id || provider.protocol == id)
+    let Some(id) = provider_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return "bot".to_owned();
+    };
+    let normalized = id.replace(':', "_");
+    let matched = providers.state.providers.iter().find(|provider| {
+        provider.id == id
+            || provider.protocol == id
+            || provider.id == normalized
+            || provider.protocol == normalized
+    });
+    matched
+        .and_then(|provider| {
+            provider
+                .icon
+                .as_deref()
+                .map(str::trim)
+                .filter(|icon| !icon.is_empty())
+                .or_else(|| {
+                    (provider.service != services::ACP_REMOTE)
+                        .then(|| providers.engine.as_ref().map(|engine| engine.icon.as_str()))
+                        .flatten()
+                })
         })
-        .and_then(|provider| provider.icon.as_deref())
-        .map(str::trim)
-        .filter(|icon| !icon.is_empty())
         .unwrap_or("bot")
         .to_owned()
 }
 
 fn subagent_row(task: &TaskView, providers: &ProvidersView, now_ms: u64) -> UiNode {
     let icon = provider_icon(providers, task.provider_id.as_deref());
-    let left = nodes::row(
-        6,
-        vec![
-            nodes::icon(&icon, 16, UiTone::Default),
-            status_dot(state_color(task.work_state)),
-        ],
-    );
+    let left = row_icon_badge(&icon, state_color(task.work_state));
     let (title, tone) = task_title(task);
     let middle = nodes::boxed(
         NodeStyle {
@@ -427,9 +525,9 @@ fn subagent_row(task: &TaskView, providers: &ProvidersView, now_ms: u64) -> UiNo
             axis: Axis::Horizontal,
             align: Some(Align::Center),
             justify: Some(Justify::Between),
-            gap: Some(8),
-            padding_x: Some(6),
-            padding_y: Some(6),
+            gap: Some(10),
+            padding_x: Some(8),
+            padding_y: Some(8),
             radius: Some(8),
             key: Some(format!("subagent-row-key-{}", task.task_id)),
             ..NodeStyle::default()
@@ -444,21 +542,57 @@ fn subagent_row(task: &TaskView, providers: &ProvidersView, now_ms: u64) -> UiNo
     }
 }
 
+fn row_icon_badge(icon: &str, dot_color: &str) -> UiNode {
+    let circle = nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            width: Some(ROW_ICON_SIZE),
+            height: Some(ROW_ICON_SIZE),
+            align: Some(Align::Center),
+            justify: Some(Justify::Center),
+            radius: Some(ROW_ICON_SIZE / 2),
+            bg: Some(SurfaceBg::Panel),
+            border: Some(BorderSide::All),
+            ..NodeStyle::default()
+        },
+        vec![nodes::icon(icon, 14, UiTone::Default)],
+    );
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            width: Some(ROW_ICON_SIZE),
+            height: Some(ROW_ICON_SIZE),
+            position: Some(PositionSpec::Relative),
+            overflow: Some(OverflowMode::Visible),
+            ..NodeStyle::default()
+        },
+        vec![circle, status_dot(dot_color)],
+    )
+}
+
 fn task_title(task: &TaskView) -> (String, UiTone) {
     let raw = task.title.trim();
     if raw.is_empty() {
         ("Subagent".to_owned(), UiTone::Muted)
     } else {
-        (sanitize_single_line(raw, 46), UiTone::Default)
+        (sanitize_single_line(raw, 64), UiTone::Default)
     }
 }
 
 fn status_dot(color: &str) -> UiNode {
     nodes::boxed(
         NodeStyle {
-            width: Some(7),
-            height: Some(7),
+            width: Some(8),
+            height: Some(8),
             radius: Some(4),
+            border: Some(BorderSide::All),
+            position: Some(PositionSpec::Absolute {
+                top: None,
+                left: None,
+                right: Some(-1),
+                bottom: Some(-1),
+            }),
+            z_index: Some(2),
             colors: Some(NodeColors {
                 bg: Some(color.to_owned()),
                 ..NodeColors::default()
@@ -485,7 +619,7 @@ fn preview_node(task: &TaskView) -> UiNode {
         settled_preview(task)
     };
     UiNode::RichText {
-        value: sanitize_single_line(&text, 68),
+        value: sanitize_single_line(&text, 120),
         size: TextSize::Xs,
         tone: UiTone::Muted,
         bold: false,
@@ -939,5 +1073,125 @@ mod tests {
         assert!(tree.contains("\"tone\":\"danger\""));
         assert!(tree.contains("missing task"));
         assert!(!tree.contains("subagents-group"));
+    }
+
+    fn repeated_call_id_session_events() -> Vec<SessionEvent> {
+        vec![
+            event(1, "user_message", json!({ "content": "first turn" })),
+            event(
+                2,
+                "tool_call",
+                json!({ "call_id": "mcp-1", "name": "run_command", "arguments": { "command": "ls" } }),
+            ),
+            event(
+                3,
+                "tool_result",
+                json!({ "call_id": "mcp-1", "ok": true, "result": { "ok": true, "output": "ok" } }),
+            ),
+            event(
+                4,
+                "tool_call",
+                json!({ "call_id": "mcp-2", "name": "run_command", "arguments": { "command": "pwd" } }),
+            ),
+            event(
+                5,
+                "tool_result",
+                json!({ "call_id": "mcp-2", "ok": true, "result": { "ok": true, "output": "/tmp" } }),
+            ),
+            event(6, "assistant_message", json!({ "content": "checked" })),
+            event(7, "user_message", json!({ "content": "try now" })),
+            event(
+                8,
+                "tool_call",
+                json!({ "call_id": "mcp-1", "name": "orchestrator_capabilities", "arguments": {} }),
+            ),
+            event(
+                9,
+                "tool_result",
+                json!({ "call_id": "mcp-1", "ok": true, "result": { "ok": true, "output": "{}" } }),
+            ),
+            delegate_call(10, "mcp-2", "ASCII Cat"),
+            delegate_result(11, "mcp-2", "t-cat"),
+            delegate_call(12, "mcp-3", "ASCII Dragon"),
+            delegate_result(13, "mcp-3", "t-dragon"),
+            event(14, "assistant_message", json!({ "content": "Running both subagents" })),
+            event(
+                15,
+                "user_message",
+                json!({ "content": "[Delegated Subagent Results]\n- ASCII Cat (t-cat, completed): done" }),
+            ),
+            event(16, "assistant_message", json!({ "content": "Cat finished!" })),
+        ]
+    }
+
+    #[test]
+    fn groups_subagents_when_mcp_call_ids_repeat_across_turns_and_hides_wakeups() {
+        let events = repeated_call_id_session_events();
+        let tasks = vec![
+            task("t-cat", "sub-cat", WorkState::ResultAvailable, 1_000, Some(31_000)),
+            task("t-dragon", "sub-dragon", WorkState::ResultAvailable, 1_000, Some(61_000)),
+        ];
+        let nodes = crate::events::build_with_subagents(
+            &events,
+            &BTreeMap::new(),
+            &providers(),
+            crate::events::SubagentsInput {
+                tasks: &tasks,
+                expanded: &BTreeSet::new(),
+                now_ms: 61_000,
+            },
+        );
+        let tree = json!(nodes).to_string();
+        assert!(tree.contains("2 subagents"));
+        assert!(tree.contains("\"2 done\""));
+        assert!(!tree.contains("0 working"));
+        assert!(!tree.contains("Inspect capabilities"));
+        assert!(!tree.contains("[Delegated Subagent Results]"));
+        assert!(tree.contains("Cat finished!"));
+        assert!(tree.contains("Run ls"));
+        assert!(tree.contains("Run pwd"));
+    }
+
+    #[test]
+    fn falls_back_to_embedded_task_payload_when_task_views_are_empty() {
+        let events = vec![
+            event(1, "user_message", json!({ "content": "spawn" })),
+            delegate_call(2, "mcp-2", "ASCII Space"),
+            event(
+                3,
+                "tool_result",
+                json!({
+                    "call_id": "mcp-2",
+                    "ok": true,
+                    "result": {
+                        "ok": true,
+                        "summary": "Delegated t-fail",
+                        "output": serde_json::to_string(&json!({
+                            "task": {
+                                "task_id": "t-fail",
+                                "parent_session_id": "parent",
+                                "child_session_id": "sub-fail",
+                                "title": "ASCII Space",
+                                "work_state": "failed",
+                                "error": "Unknown provider"
+                            }
+                        })).unwrap_or_default()
+                    }
+                }),
+            ),
+        ];
+        let nodes = crate::events::build_with_subagents(
+            &events,
+            &BTreeMap::new(),
+            &providers(),
+            crate::events::SubagentsInput {
+                tasks: &[],
+                expanded: &BTreeSet::new(),
+                now_ms: 10_000,
+            },
+        );
+        let tree = json!(nodes).to_string();
+        assert!(tree.contains("1 subagent"));
+        assert!(tree.contains("1 failed"));
     }
 }
