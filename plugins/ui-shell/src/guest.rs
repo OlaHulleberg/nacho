@@ -23,7 +23,6 @@ struct WasmHost {
 
 #[derive(Default)]
 struct SyncState {
-    journal: SyncJournal,
     cursor: SyncCursor,
 }
 
@@ -52,6 +51,7 @@ impl ShellPlugin {
 
     fn sync_from_storage(&self, host: &WasmHost) {
         let Some(journal) = block_on(load_journal(host)) else {
+            self.lock_cache().mark_all_dirty();
             return;
         };
         let mut cache = self.lock_cache();
@@ -59,7 +59,8 @@ impl ShellPlugin {
         journal.apply_to(&mut cache, &mut sync.cursor);
     }
 
-    fn record_op(&self, host: &WasmHost, op: SyncOp) -> Vec<String> {
+    fn record_op(&self, host: &WasmHost, op: SyncOp) -> Result<Vec<String>, PluginError> {
+        self.sync_from_storage(host);
         let is_stream = is_stream_op(&op);
         if is_stream && self.lock_cache().cached_meta().is_none() {
             let meta_version = self.lock_cache().meta_version();
@@ -73,21 +74,18 @@ impl ShellPlugin {
             (slots, cache.cached_meta().is_some())
         };
         if is_stream && legacy_slots.is_empty() && has_meta {
-            return legacy_slots;
+            return Ok(legacy_slots);
         }
-        let snapshot = {
-            let mut sync = self.lock_sync();
-            if sync.journal.epoch == 0 {
-                let prev = block_on(load_journal(host)).map_or(0, |j| j.epoch);
-                sync.journal = SyncJournal::reset(prev);
-            }
-            sync.journal.record(op);
-            sync.cursor.epoch = sync.journal.epoch;
-            sync.cursor.seq = sync.journal.seq;
-            sync.journal.clone()
+        let journal = crate::sync::append(&op)?;
+        let mut sync = self.lock_sync();
+        if sync.cursor.epoch != journal.epoch || sync.cursor.seq + 1 != journal.seq {
+            self.lock_cache().mark_all_dirty();
+        }
+        sync.cursor = SyncCursor {
+            epoch: journal.epoch,
+            seq: journal.seq,
         };
-        block_on(save_journal(host, &snapshot));
-        legacy_slots
+        Ok(legacy_slots)
     }
 
     fn load_meta(&self, host: &WasmHost) -> Result<(u64, CachedSlotMeta), PluginError> {
@@ -125,7 +123,8 @@ impl ShellPlugin {
         }
         let (version, meta) = self.load_meta(host)?;
         let nodes = block_on(extensions::render_slot_with_meta(host, &meta, &req.slot));
-        self.lock_cache().store_slot(version, &req.slot, nodes.clone());
+        self.lock_cache()
+            .store_slot(version, &req.slot, nodes.clone());
         Payload::json(&RenderSlotRes { nodes })
     }
 
@@ -227,7 +226,6 @@ impl NachoPlugin for ShellPlugin {
                 epoch: journal.epoch,
                 seq: journal.seq,
             };
-            sync.journal = journal.clone();
         }
         block_on(save_journal(&host, &journal));
         block_on(api::mount(&host, true)).map_err(plugin_error)
@@ -243,7 +241,7 @@ impl NachoPlugin for ShellPlugin {
             return Ok(());
         };
         let host = WasmHost { ctx };
-        let legacy_slots = self.record_op(&host, op);
+        let legacy_slots = self.record_op(&host, op)?;
         self.notify_legacy_slots(ctx, legacy_slots);
         Ok(())
     }
@@ -269,9 +267,9 @@ impl NachoPlugin for ShellPlugin {
         let output =
             block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
         if service == SERVICE && method == "ui_action" {
-            let _ = self.record_op(&host, SyncOp::AllSlots);
+            self.record_op(&host, SyncOp::AllSlots)?;
         } else if service == SERVICE && method != "get_state" {
-            let _ = self.record_op(&host, SyncOp::All);
+            self.record_op(&host, SyncOp::All)?;
         }
         Payload::json(&output)
     }

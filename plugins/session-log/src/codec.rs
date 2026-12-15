@@ -1,3 +1,4 @@
+#[cfg(not(target_os = "wasi"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nacho_contracts::session::{SessionEvent, SessionMeta};
@@ -10,6 +11,7 @@ use crate::fault::Fault;
 pub const SESSIONS: &str = "sessions";
 pub const CHECKPOINTS: &str = "checkpoints";
 
+#[cfg(not(target_os = "wasi"))]
 static LAST_TIMESTAMP_MS: AtomicU64 = AtomicU64::new(0);
 
 pub fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, Fault> {
@@ -61,6 +63,7 @@ fn wall_clock_ms() -> u64 {
     0
 }
 
+#[cfg(not(target_os = "wasi"))]
 pub fn next_timestamp_ms() -> u64 {
     let wall = wall_clock_ms();
     let mut current = LAST_TIMESTAMP_MS.load(Ordering::Relaxed);
@@ -76,6 +79,14 @@ pub fn next_timestamp_ms() -> u64 {
             Err(observed) => current = observed,
         }
     }
+}
+
+#[cfg(target_os = "wasi")]
+pub fn next_timestamp_ms() -> u64 {
+    let now = wall_clock_ms();
+    nacho_sdk::ephemeral::Ephemeral("session_log_clock")
+        .increment("timestamp", now)
+        .unwrap_or(now)
 }
 
 pub fn sorted(mut sessions: Vec<SessionMeta>) -> Vec<SessionMeta> {

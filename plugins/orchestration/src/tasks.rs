@@ -1,4 +1,6 @@
+#[cfg(not(target_os = "wasi"))]
 use std::collections::BTreeSet;
+#[cfg(not(target_os = "wasi"))]
 use std::sync::{LazyLock, Mutex};
 
 use nacho_contracts::agent::LoopPhase;
@@ -16,13 +18,16 @@ use crate::runtime::{self, TargetSpec};
 use crate::store;
 
 const MAX_DEPTH: u32 = 3;
+#[cfg(not(target_os = "wasi"))]
 static WAKING_PARENTS: LazyLock<Mutex<BTreeSet<String>>> =
     LazyLock::new(|| Mutex::new(BTreeSet::new()));
 
+#[cfg(not(target_os = "wasi"))]
 struct WakeGuard {
     parent_session_id: String,
 }
 
+#[cfg(not(target_os = "wasi"))]
 impl WakeGuard {
     fn try_acquire(parent_session_id: &str) -> Option<Self> {
         let mut set = WAKING_PARENTS
@@ -38,6 +43,7 @@ impl WakeGuard {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 impl Drop for WakeGuard {
     fn drop(&mut self) {
         let mut set = WAKING_PARENTS
@@ -264,6 +270,12 @@ async fn wake_parent_session<H: Host>(host: &H, parent_session_id: &str) {
     if !host.can_spawn() {
         return;
     }
+    #[cfg(target_os = "wasi")]
+    let Ok(Some(_guard)) = nacho_sdk::ephemeral::Ephemeral("orchestration_waking")
+        .claim(parent_session_id, true) else {
+        return;
+    };
+    #[cfg(not(target_os = "wasi"))]
     let Some(_guard) = WakeGuard::try_acquire(parent_session_id) else {
         return;
     };

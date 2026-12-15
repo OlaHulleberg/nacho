@@ -72,14 +72,6 @@ impl PluginInstance for UiOnboardingNativePlugin {
         Some(include_str!("../icon.svg"))
     }
 
-    fn max_concurrency(&self) -> Option<usize> {
-        Some(1)
-    }
-
-    fn isolates_interactive_calls(&self) -> bool {
-        true
-    }
-
     fn describe(&self) -> Manifest {
         Manifest {
             id: ID.to_owned(),

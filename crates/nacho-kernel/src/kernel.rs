@@ -1,8 +1,5 @@
 use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -11,7 +8,9 @@ use tracing::{debug, error, info, warn};
 use crate::context::Context;
 use crate::dispatch::{DispatchCall, DispatchPolicy, PluginLane};
 use crate::lock_order::{LockRank, OrderedReadGuard, OrderedRwLock, OrderedWriteGuard};
-use crate::plugin::{BoxFuture, PluginInstance, PluginLoader};
+#[cfg(test)]
+use crate::plugin::BoxFuture;
+use crate::plugin::{PluginInstance, PluginLoader};
 use crate::scope::{DisposeFn, ScopeId, ScopeTree};
 use crate::types::{
     Caller, CallerPolicy, Handle, InterceptOutcome, KernelError, Manifest, Payload, PluginId,
@@ -45,6 +44,8 @@ struct ServiceEntry {
 
 #[derive(Clone)]
 struct SubscriptionEntry {
+    #[cfg(not(target_arch = "wasm32"))]
+    mailbox: Arc<events::Mailbox>,
     handle: Handle,
     instance: Arc<dyn PluginInstance>,
 }
@@ -81,6 +82,8 @@ struct SlotSpec {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod events;
+#[cfg(not(target_arch = "wasm32"))]
 mod staging;
 #[cfg(not(target_arch = "wasm32"))]
 pub use staging::BatchOptions;
@@ -94,6 +97,8 @@ struct Routes {
 }
 
 struct Registry {
+    #[cfg(not(target_arch = "wasm32"))]
+    mailboxes: HashMap<ScopeId, Arc<events::Mailbox>>,
     scopes: ScopeTree,
     live: Routes,
     staged: Option<Routes>,
@@ -128,10 +133,19 @@ impl std::ops::DerefMut for Registry {
 impl Registry {
     fn new() -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            mailboxes: HashMap::new(),
             scopes: ScopeTree::new(),
             live: Routes::default(),
             staged: None,
             revision: 0,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn close_mailbox(&mut self, scope: ScopeId) {
+        if let Some(mailbox) = self.mailboxes.remove(&scope) {
+            mailbox.close();
         }
     }
 
@@ -146,6 +160,8 @@ impl Registry {
 }
 
 pub(crate) struct KernelInner {
+    #[cfg(not(target_arch = "wasm32"))]
+    pending: events::Pending,
     publication: std::sync::Mutex<()>,
     reg: OrderedRwLock<Registry>,
     loader: Option<Arc<dyn PluginLoader>>,
@@ -235,6 +251,7 @@ impl KernelInner {
 
     pub(crate) fn subscribe(
         self: &Arc<Self>,
+        #[cfg(not(target_arch = "wasm32"))] mailbox: Arc<events::Mailbox>,
         scope: ScopeId,
         topic: String,
         instance: Arc<dyn PluginInstance>,
@@ -261,7 +278,12 @@ impl KernelInner {
         reg.subscriptions
             .entry(topic)
             .or_default()
-            .push(SubscriptionEntry { handle, instance });
+            .push(SubscriptionEntry {
+                #[cfg(not(target_arch = "wasm32"))]
+                mailbox,
+                handle,
+                instance,
+            });
         Ok(handle)
     }
 
@@ -309,7 +331,12 @@ impl KernelInner {
     }
 
     pub(crate) fn dispose_scope(&self, scope: ScopeId) {
-        let cleanups = self.write_reg().scopes.take_scope_cleanups(scope);
+        let cleanups = {
+            let mut reg = self.write_reg();
+            #[cfg(not(target_arch = "wasm32"))]
+            reg.close_mailbox(scope);
+            reg.scopes.take_scope_cleanups(scope)
+        };
         for cleanup in cleanups {
             cleanup();
         }
@@ -372,9 +399,6 @@ impl KernelInner {
         let result = lane
             .dispatch(DispatchCall {
                 work,
-                #[cfg(not(target_arch = "wasm32"))]
-                interactive: self.policy.resolve_class(call.service, call.method)
-                    == crate::CallClass::Interactive,
                 caller: call.caller.clone(),
                 instance,
                 service: call.service,
@@ -412,74 +436,25 @@ impl KernelInner {
             }
         }
 
-        let subscribers: Vec<Arc<dyn PluginInstance>> = self
+        let subscribers = self
             .read_reg()
             .subscriptions
             .get(topic)
-            .map(|list| list.iter().map(|e| Arc::clone(&e.instance)).collect())
+            .cloned()
             .unwrap_or_default();
-
-        dispatch_event_subscribers(topic, &payload, &subscribers).await;
-
-        Ok(payload)
-    }
-}
-
-struct JoinEvents<'a> {
-    topic: &'a str,
-    pending: Vec<Option<BoxFuture<'a, Result<(), KernelError>>>>,
-}
-
-impl Future for JoinEvents<'_> {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        let this = self.as_mut().get_mut();
-        let mut remaining = false;
-        for slot in &mut this.pending {
-            let Some(fut) = slot.as_mut() else {
+        for entry in subscribers {
+            #[cfg(not(target_arch = "wasm32"))]
+            if entry
+                .mailbox
+                .enqueue(&self.pending, &entry.instance, topic, &payload)
+            {
                 continue;
-            };
-            match fut.as_mut().poll(cx) {
-                Poll::Ready(Ok(())) => {
-                    *slot = None;
-                }
-                Poll::Ready(Err(err)) => {
-                    warn!(topic = this.topic, error = %err, "event subscriber returned error");
-                    *slot = None;
-                }
-                Poll::Pending => {
-                    remaining = true;
-                }
+            }
+            if let Err(error) = entry.instance.on_event(topic, payload.clone()).await {
+                warn!(topic, %error, "subscriber failed");
             }
         }
-        if remaining {
-            Poll::Pending
-        } else {
-            Poll::Ready(())
-        }
-    }
-}
-
-async fn dispatch_event_subscribers(
-    topic: &str,
-    payload: &Payload,
-    subscribers: &[Arc<dyn PluginInstance>],
-) {
-    match subscribers {
-        [] => {}
-        [single] => {
-            if let Err(err) = single.on_event(topic, payload.clone()).await {
-                warn!(topic, error = %err, "event subscriber returned error");
-            }
-        }
-        many => {
-            let pending = many
-                .iter()
-                .map(|sub| Some(sub.on_event(topic, payload.clone())))
-                .collect();
-            JoinEvents { topic, pending }.await;
-        }
+        Ok(payload)
     }
 }
 
@@ -551,6 +526,8 @@ impl Kernel {
     pub fn with_policy(policy: DispatchPolicy) -> Self {
         Self {
             inner: Arc::new(KernelInner {
+                #[cfg(not(target_arch = "wasm32"))]
+                pending: Default::default(),
                 publication: Default::default(),
                 reg: OrderedRwLock::new(Registry::new(), LockRank::Registry),
                 work: Default::default(),
@@ -567,6 +544,8 @@ impl Kernel {
     pub fn with_loader_and_policy(loader: Arc<dyn PluginLoader>, policy: DispatchPolicy) -> Self {
         Self {
             inner: Arc::new(KernelInner {
+                #[cfg(not(target_arch = "wasm32"))]
+                pending: Default::default(),
                 publication: Default::default(),
                 reg: OrderedRwLock::new(Registry::new(), LockRank::Registry),
                 work: Default::default(),
@@ -645,6 +624,10 @@ impl Kernel {
                 .plugins
                 .remove(plugin_id)
                 .ok_or_else(|| KernelError::PluginNotFound(plugin_id.to_owned()))?;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(scope) = slot.active_scope {
+                reg.close_mailbox(scope);
+            }
             (slot.instance, slot.active_scope)
         };
 
@@ -662,7 +645,13 @@ impl Kernel {
                 .get_mut(plugin_id)
                 .ok_or_else(|| KernelError::PluginNotFound(plugin_id.to_owned()))?;
             slot.state = PluginState::Disabled;
-            (Arc::clone(&slot.instance), slot.active_scope.take())
+            let instance = Arc::clone(&slot.instance);
+            let scope = slot.active_scope.take();
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(scope) = scope {
+                reg.close_mailbox(scope);
+            }
+            (instance, scope)
         };
 
         self.teardown_instance(plugin_id, &instance, scope).await;
@@ -714,6 +703,10 @@ impl Kernel {
         let (prev, old_scope) = self.snapshot_slot(plugin_id)?;
         let target_config = new_config.unwrap_or_else(|| prev.config.clone());
 
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(scope) = old_scope {
+            self.inner.write_reg().close_mailbox(scope);
+        }
         self.teardown_instance(plugin_id, &prev.instance, old_scope)
             .await;
 
@@ -828,6 +821,11 @@ impl Kernel {
         )
     }
 
+    pub async fn drain_events(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.inner.pending.wait().await;
+    }
+
     pub fn status(&self) -> KernelStatus {
         self.status_with_stamp().0
     }
@@ -879,6 +877,14 @@ impl Kernel {
         instance: &Arc<dyn PluginInstance>,
     ) -> Context {
         Context {
+            #[cfg(not(target_arch = "wasm32"))]
+            mailbox: self
+                .inner
+                .write_reg()
+                .mailboxes
+                .entry(scope)
+                .or_default()
+                .clone(),
             inner: Arc::clone(&self.inner),
             scope,
             owner: owner.to_owned(),
@@ -1011,6 +1017,8 @@ impl Kernel {
                         missing: missing.clone(),
                     };
                     list.push((id, Arc::clone(&slot.instance), scope_id, missing));
+                    #[cfg(not(target_arch = "wasm32"))]
+                    reg.close_mailbox(scope_id);
                 }
             }
             list
@@ -1758,16 +1766,16 @@ mod tests {
             .expect("fast sibling must receive event while slow subscriber is still blocked");
 
         assert_eq!(*received.lock().unwrap(), vec!["hello".to_owned()]);
-        assert!(!emit_task.is_finished());
 
-        release.notify_one();
         let out: String = tokio::time::timeout(Duration::from_millis(250), emit_task)
             .await
-            .expect("emit finishes once slow subscriber completes")
+            .expect("emit returns while subscriber is blocked")
             .unwrap()
             .unwrap()
             .parse_json()
             .unwrap();
         assert_eq!(out, "hello");
+        release.notify_one();
+        kernel.drain_events().await;
     }
 }

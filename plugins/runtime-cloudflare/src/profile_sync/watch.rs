@@ -24,7 +24,7 @@ impl Watch {
     }
 
     async fn save(&self, host: &impl Host, key: &str) -> Result<(), HostError> {
-        store::put(host, NAMESPACE, &format!("watch:{key}"), self).await
+        store::put_ephemeral(host, NAMESPACE, &format!("watch:{key}"), self).await
     }
 
     async fn stop(&self, host: &impl Host, key: &str) {

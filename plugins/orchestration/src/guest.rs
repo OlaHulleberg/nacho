@@ -1,4 +1,4 @@
-use nacho_contracts::services;
+use nacho_contracts::{services, topics};
 use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
 use serde_json::Value;
 
@@ -52,8 +52,23 @@ impl NachoPlugin for OrchestrationPlugin {
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(services::ORCHESTRATION)?;
+        let _ = ctx.subscribe(topics::AGENT_DONE)?;
         let host = WasmHost { ctx };
         block_on(api::mount(&host)).map_err(plugin_error)?;
+        Ok(())
+    }
+
+    fn unmount(&self, ctx: PluginCtx) -> Result<(), PluginError> {
+        block_on(api::unmount(&WasmHost { ctx })).map_err(plugin_error)
+    }
+
+    fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
+        if topic == topics::AGENT_DONE
+            && let Ok(value) = request_json(&data)
+            && let Some(session_id) = value.get("session_id").and_then(Value::as_str)
+        {
+            block_on(crate::tasks::on_session_done(&WasmHost { ctx }, session_id));
+        }
         Ok(())
     }
 

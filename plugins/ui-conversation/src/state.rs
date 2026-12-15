@@ -1,4 +1,4 @@
-use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::storage::{KvComparePutReq, KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::{services, topics};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -160,21 +160,42 @@ pub(crate) async fn toggle_pinned_model<H: Host>(
     model: &str,
 ) -> Result<bool, HostError> {
     let key = model_pin_key(provider_id, model);
-    let mut pinned = load_pinned_models(host).await;
-    let now_pinned = if let Some(pos) = pinned.iter().position(|item| item == &key) {
-        pinned.remove(pos);
-        false
-    } else {
-        pinned.push(key);
-        true
-    };
-    let request = KvPutReq {
+    let request = KvGetReq {
         namespace: NAMESPACE.to_owned(),
         key: PINNED_MODELS_KEY.to_owned(),
-        value: encode(&pinned)?,
     };
-    call_void(host, services::STORAGE, "kv_put", &request).await?;
-    Ok(now_pinned)
+    for _ in 0..32 {
+        let current: KvGetRes = call_json(host, services::STORAGE, "kv_get", &request).await?;
+        let mut pinned: Vec<String> = current
+            .value
+            .clone()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|error| HostError::new("decode", error.to_string()))?
+            .unwrap_or_default();
+        let now_pinned = if let Some(pos) = pinned.iter().position(|item| item == &key) {
+            pinned.remove(pos);
+            false
+        } else {
+            pinned.push(key.clone());
+            true
+        };
+        let change = KvComparePutReq {
+            expected: current.value,
+            write: KvPutReq {
+                namespace: request.namespace.clone(),
+                key: request.key.clone(),
+                value: encode(&pinned)?,
+            },
+        };
+        if call_json(host, services::STORAGE, "kv_compare_put", &change).await? {
+            return Ok(now_pinned);
+        }
+    }
+    Err(HostError::new(
+        "conflict",
+        "Pinned models changed too frequently",
+    ))
 }
 
 pub(crate) async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {

@@ -652,9 +652,13 @@ async fn wasm_interactive_calls_survive_background_contention_and_traps()
         let render = kernel.call_service("fixture.spin", "render_ui", Payload::empty());
         let response = tokio::time::timeout(Duration::from_secs(1), render).await??;
         assert_eq!(response.parse_json::<String>()?, "pong");
-        assert!(!task.is_finished());
-        task.abort();
-        let _ = task.await;
+        if event {
+            tokio::time::timeout(Duration::from_secs(1), task).await???;
+        } else {
+            assert!(!task.is_finished());
+            task.abort();
+            let _ = task.await;
+        }
     }
     assert!(
         kernel
