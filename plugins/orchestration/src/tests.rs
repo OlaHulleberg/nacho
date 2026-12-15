@@ -66,17 +66,6 @@ impl FakeHost {
                 let value = self.kv.lock().unwrap().get(&(req.namespace, req.key)).cloned();
                 Ok(serde_json::to_value(KvGetRes { value }).unwrap())
             }
-            "kv_compare_put" => {
-                let expected = input["expected"].clone();
-                let req: KvPutReq = serde_json::from_value(input).unwrap();
-                let key = (req.namespace, req.key);
-                let mut kv = self.kv.lock().unwrap();
-                if kv.get(&key).cloned().unwrap_or_default() != expected {
-                    return Ok(Value::Bool(false));
-                }
-                kv.insert(key,req.value);
-                Ok(Value::Bool(true))
-            }
             "kv_put" => {
                 let req: KvPutReq = serde_json::from_value(input).unwrap();
                 self.kv
