@@ -287,3 +287,25 @@ fn deleting_only_the_staged_overlay_reveals_durable_data() {
     stage.commit(&store).unwrap();
     assert_eq!(get(&store, "n", "k"), Some(json!(1)));
 }
+
+#[test]
+fn durable_staged_compare_ignores_ephemeral_overlay_and_checks_disk_at_commit() {
+    let store = SqliteStoragePlugin::in_memory().unwrap();
+    put(&store, "n", "k", json!(1));
+    let mut overlay = compare(json!(1), 9);
+    overlay["ephemeral"] = json!(true);
+    dispatch_json(&store, &Caller::Host, "kv_put", &overlay).unwrap();
+    let stage = KvStage::default();
+    staged(&stage, &store, "kv_delete", overlay);
+    assert_eq!(
+        staged(&stage, &store, "kv_compare_put", compare(Value::Null, 2)),
+        false
+    );
+    assert_eq!(
+        staged(&stage, &store, "kv_compare_put", compare(json!(1), 2)),
+        true
+    );
+    put(&store, "n", "k", json!(3));
+    assert!(stage.commit(&store).is_err());
+    assert_eq!(get(&store, "n", "k"), Some(json!(3)));
+}

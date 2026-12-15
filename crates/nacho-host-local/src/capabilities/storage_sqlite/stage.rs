@@ -194,10 +194,6 @@ impl Pending {
         }
     }
 
-    fn get(&self, key: &(String, String)) -> Option<&Option<Value>> {
-        self.overlay.get(key).or_else(|| self.writes.get(key))
-    }
-
     fn write(&mut self, key: (String, String), value: Option<Value>, ephemeral: bool) {
         if ephemeral {
             self.overlay.insert(key, value);
@@ -216,8 +212,12 @@ impl Pending {
         let key = (req.write.namespace, req.write.key);
         storage.authorize_namespace(caller, &key.0)?;
         let cache = storage.cache.read().unwrap_or_else(|e| e.into_inner());
-        if self.get(&key).is_some() {
-            if self.visible(&key, &cache) != req.expected.as_ref() {
+        if self.overlay.contains_key(&key) || self.writes.contains_key(&key) {
+            let visible = self.visible(&key, &cache);
+            let cold = visible.is_none()
+                && !self.writes.contains_key(&key)
+                && cache.cold_key(&key.0, &key.1);
+            if cold || visible != req.expected.as_ref() {
                 return Payload::json(&false);
             }
         } else {
@@ -305,7 +305,7 @@ impl Pending {
     ) -> Result<Payload, KernelError> {
         let key = (req.write.namespace, req.write.key);
         storage.authorize_namespace(caller, &key.0)?;
-        let staged = self.get(&key);
+        let staged = self.writes.get(&key);
         let matches = match staged {
             Some(value) => value == &req.expected,
             None => stored_value(&*storage.connection()?, &key.0, &key.1)? == req.expected,
@@ -340,7 +340,7 @@ impl Pending {
         if req.appends.is_empty() {
             return Payload::json(&Vec::<u64>::new());
         }
-        let staged = self.get(&key);
+        let staged = self.writes.get(&key);
         let matches = match staged {
             Some(value) => value == &req.checkpoint.expected,
             None => stored_value(&*storage.connection()?, &key.0, &key.1)? == req.checkpoint.expected,
