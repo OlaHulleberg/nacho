@@ -139,6 +139,7 @@ pub(crate) fn mutates_lifecycle(service: &str, method: &str) -> bool {
                 "ensure_endpoint"
                     | "sleep"
                     | "sleep_now"
+                    | "reset_vm"
                     | "set_field"
                     | "ui_action"
                     | "save_saved_snapshot"
@@ -205,6 +206,7 @@ async fn dispatch_local<H: Host>(
         "ui_action" => ui_action(host, decode(input)?).await,
         "set_field" => encode(&action_set_field(host, &input).await?),
         "sleep_now" => encode(&action_sleep_now(host).await?),
+        "reset_vm" => encode(&action_reset_vm(host).await?),
         _ => Err(unknown(SERVICE, method)),
     }
 }
@@ -213,6 +215,7 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostErr
     let res = match req.action_id.as_str() {
         "set_field" => action_set_field(host, &req.payload).await?,
         "sleep_now" => action_sleep_now(host).await?,
+        "reset_vm" => action_reset_vm(host).await?,
         "save_saved_snapshot" => backups::save(host).await?,
         "restore_saved_snapshot" => backups::restore(host, &req.payload).await?,
         other => UiActionRes {
@@ -281,6 +284,29 @@ async fn action_sleep_now<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
         ok: true,
         message: Some("Stopped Boat.dev ACP proxy VM (OAuth state preserved)".to_owned()),
         data: Value::Null,
+    })
+}
+
+async fn action_reset_vm<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let cfg = require_config(host).await?;
+    let current = store::get::<BoatAcpVmState, _>(host, NAMESPACE, cfg.state_key()).await?;
+    let next_generation = current
+        .as_ref()
+        .and_then(|state| state.restored_generation)
+        .unwrap_or(0)
+        .saturating_add(1);
+    let reset = BoatAcpVmState {
+        restored_generation: Some(next_generation),
+        ..Default::default()
+    };
+    store::put(host, NAMESPACE, cfg.state_key(), &reset).await?;
+    emit_updated(host).await?;
+    Ok(UiActionRes {
+        ok: true,
+        message: Some(
+            "Reset ACP VM binding. The next agent action will provision a fresh VM.".to_owned(),
+        ),
+        data: json!({ "generation": next_generation }),
     })
 }
 
@@ -1510,16 +1536,7 @@ async fn register_host_with_mode<H: Host>(
             })
         }),
         config_fields: boat_config_fields(cfg),
-        actions: vec![
-            backups::button(),
-            AcpActionButton {
-                id: "sleep-boat-acp".to_owned(),
-                label: "Stop ACP VM".to_owned(),
-                action: "sleep_now".to_owned(),
-                icon: Some("moon".to_owned()),
-                payload: None,
-            },
-        ],
+        actions: boat_actions(),
     };
     let _ = call_void(
         host,
@@ -1529,6 +1546,26 @@ async fn register_host_with_mode<H: Host>(
     )
     .await;
     Ok(())
+}
+
+fn boat_actions() -> Vec<AcpActionButton> {
+    vec![
+        backups::button(),
+        AcpActionButton {
+            id: "sleep-boat-acp".to_owned(),
+            label: "Stop ACP VM".to_owned(),
+            action: "sleep_now".to_owned(),
+            icon: Some("moon".to_owned()),
+            payload: None,
+        },
+        AcpActionButton {
+            id: "reset-boat-acp".to_owned(),
+            label: "Recreate ACP VM".to_owned(),
+            action: "reset_vm".to_owned(),
+            icon: Some("refresh-cw".to_owned()),
+            payload: None,
+        },
+    ]
 }
 
 fn boat_config_fields(cfg: &BoatAcpConfig) -> Vec<AcpConfigField> {

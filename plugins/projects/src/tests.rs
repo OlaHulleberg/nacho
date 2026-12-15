@@ -27,6 +27,7 @@ struct FakeHost {
     emitted: Mutex<Vec<String>>,
     cwd: Option<String>,
     git: bool,
+    missing_fs: bool,
 }
 
 impl FakeHost {
@@ -36,6 +37,7 @@ impl FakeHost {
             emitted: Mutex::new(Vec::new()),
             cwd: Some("/work/nacho".to_owned()),
             git: true,
+            missing_fs: false,
         }
     }
 
@@ -51,6 +53,13 @@ impl FakeHost {
             (services::STORAGE, "kv_list") => self.list(input),
             (services::ENV, "detect_providers") => self.detect(),
             (services::GIT_LOCAL, "status") => self.status(),
+            (services::FS_LOCAL, "list") if self.missing_fs => Err(HostError::new(
+                "fs",
+                format!(
+                    "workspace directory not found: {}",
+                    input["root"].as_str().unwrap_or_default()
+                ),
+            )),
             (services::FS_LOCAL, "list") => self.fs_list(),
             (services::FS_LOCAL, "read") => self.fs_read(),
             _ => Err(HostError::new("unknown", "unknown call")),
@@ -531,4 +540,34 @@ fn portable_project_skips_local_operations_even_with_another_active_checkout() {
     );
     assert_eq!(call(&host, "git_diff", target).unwrap()["lines"], json!([]));
     assert_eq!(list(&host).projects.len(), 2);
+}
+
+#[test]
+fn prunes_ephemeral_appimage_mounts_and_degrades_missing_workspace_list_files() {
+    let mut host = FakeHost::new();
+    host.cwd = Some("/tmp/.mount_NachoXYZ/usr".to_owned());
+    host.storage.lock().unwrap().insert(
+        ("projects".to_owned(), "list".to_owned()),
+        json!([
+            {"id":"p-stale","name":"usr","root_path":"/tmp/.mount_NachoOLD/usr","remote_url":null},
+            {"id":"p-real","name":"real","root_path":"/work/missing","remote_url":null}
+        ]),
+    );
+    host.storage.lock().unwrap().insert(
+        ("projects".to_owned(), "active".to_owned()),
+        json!("p-stale"),
+    );
+    block_on(api::mount(&host)).unwrap();
+    let listed = list(&host);
+    assert_eq!(listed.projects.len(), 1);
+    assert_eq!(listed.projects[0].id, "p-real");
+    assert_eq!(listed.active_project_id, None);
+    let err = call(&host, "add", json!({"path":"/tmp/.mount_NachoNEW/usr"})).unwrap_err();
+    assert_eq!(err.code, "invalid_path");
+
+    host.missing_fs = true;
+    call(&host, "select", json!({"project_id":"p-real"})).unwrap();
+    let files: LocalFsListRes =
+        decode(call(&host, "list_files", json!({})).unwrap()).unwrap();
+    assert!(files.entries.is_empty());
 }

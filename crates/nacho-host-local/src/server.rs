@@ -36,6 +36,7 @@ const UI_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(15);
 pub fn default_host_dispatch_policy() -> DispatchPolicy {
     let mut policy = DispatchPolicy::default()
         .with_default_method_class("render_ui", CallClass::Interactive)
+        .with_default_method_class("list_extensions", CallClass::Interactive)
         .with_default_method_class("ui_action", CallClass::LongRunning)
         .with_default_method_class("ensure_endpoint", CallClass::LongRunning)
         .with_default_method_class("run_turn", CallClass::Stream)
@@ -188,7 +189,7 @@ pub(crate) fn concurrent_wasm_methods(
         return &["dispatch_action"];
     }
     if manifest.requires.iter().any(|key| key == services::UI) {
-        return &["ui_action"];
+        return &["ui_action", "list_extensions"];
     }
     &[]
 }

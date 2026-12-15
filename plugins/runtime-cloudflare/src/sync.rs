@@ -82,6 +82,10 @@ async fn run_git_with_limit<H: Host>(
     }
 }
 
+fn is_ephemeral_mount_path(root: &str) -> bool {
+    root.split(['/', '\\']).any(|part| part.starts_with(".mount_"))
+}
+
 pub(crate) async fn active_project<H: Host>(host: &H, session_id: &str) -> Option<ProjectInfo> {
     let req = GetSessionProjectReq {
         session_id: session_id.to_owned(),
@@ -89,8 +93,10 @@ pub(crate) async fn active_project<H: Host>(host: &H, session_id: &str) -> Optio
     let res: SessionProjectRes = call_json(host, services::PROJECTS, "get_session_project", &req)
         .await
         .ok()?;
-    res.project
-        .filter(|project| !project.root_path.trim().is_empty())
+    res.project.filter(|project| {
+        let root = project.root_path.trim();
+        !root.is_empty() && !is_ephemeral_mount_path(root)
+    })
 }
 
 pub(crate) fn is_syncable_path(path: &str) -> bool {

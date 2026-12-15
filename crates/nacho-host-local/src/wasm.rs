@@ -643,7 +643,7 @@ impl PluginInstance for WasmPluginInstance {
                 })
                 .await;
             let res = res.map_err(trap_to_kernel_err)?;
-            self.deliver_reentrant_events(&mut rt).await;
+            self.reentrant_events().clear();
             guard.complete();
             rt.store.data_mut().ctx = None;
             res.map_err(wit_to_kernel_err)

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
 use nacho_contracts::projects::{GitStatusRes, ProjectInfo};
-use nacho_contracts::runtime::RuntimeTarget;
+use nacho_contracts::runtime::{RuntimeReadiness, RuntimeTarget};
 use nacho_contracts::services;
 use nacho_contracts::session::{GetEventsReq, GetEventsRes, ListSessionsRes, SessionEvent, SessionMeta};
 use nacho_contracts::storage::{KvGetReq, KvGetRes, LogTailReq};
@@ -287,7 +287,7 @@ async fn load_stage_inputs<H: Host>(
     let pending = pending::load(host, sid).await;
     let (
         ((sessions, runtimes), (providers, (projects, slash))),
-        ((loaded_events, status), (has_file_store, context)),
+        (loaded_events, (has_file_store, context)),
     ) = join2(
         join2(
             join2(load_sessions(host), runtime::view(host, sid)),
@@ -297,11 +297,17 @@ async fn load_stage_inputs<H: Host>(
             ),
         ),
         join2(
-            join2(load_events(host, studio), turn_status(host, sid)),
+            load_events(host, studio),
             join2(file_store_active(host), context_label(host, sid)),
         ),
     )
     .await;
+    let status = if runtimes.active.enabled && runtimes.active.readiness == RuntimeReadiness::Ready
+    {
+        turn_status(host, sid).await
+    } else {
+        TurnStatus::default()
+    };
     let loaded_events = loaded_events?;
     let pending = pending.filter(|draft| !loaded_events.has_user_after(draft.after_seq));
     Ok(StageInputs {

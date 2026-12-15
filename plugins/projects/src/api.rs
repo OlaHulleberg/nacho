@@ -19,6 +19,7 @@ use crate::remotes::{normalize_remote_url, origin_url};
 use crate::store::{self, StoredProject};
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
+    let _ = prune_ephemeral_projects(host).await;
     let _ = ensure_initial(host).await;
     Ok(())
 }
@@ -116,6 +117,7 @@ struct ReadFileInput {
 }
 
 async fn list_projects<H: Host>(host: &H) -> Result<Value, HostError> {
+    let _ = prune_ephemeral_projects(host).await;
     let mut projects = store::load_projects(host).await?;
     if projects.is_empty() {
         let _ = ensure_initial(host).await;
@@ -133,6 +135,12 @@ async fn list_projects<H: Host>(host: &H) -> Result<Value, HostError> {
 
 async fn add_project<H: Host>(host: &H, request: AddProjectReq) -> Result<Value, HostError> {
     let root = paths::normalize_path(&request.path);
+    if paths::is_ephemeral_mount_path(&root) {
+        return Err(HostError::new(
+            "invalid_path",
+            "cannot register an ephemeral AppImage mount directory as a project",
+        ));
+    }
     let remote_url = if root.is_empty() {
         request.remote_url.as_deref().and_then(normalize_remote_url)
     } else {
@@ -354,8 +362,17 @@ async fn list_files<H: Host>(host: &H, input: ProjectTarget) -> Result<Value, Ho
         path: input.path.unwrap_or_default(),
         limit: None,
     };
-    let response: LocalFsListRes = call_json(host, services::FS_LOCAL, "list", &request).await?;
-    encode(&response)
+    match call_json::<_, _, LocalFsListRes>(host, services::FS_LOCAL, "list", &request).await {
+        Ok(response) => encode(&response),
+        Err(err) if is_missing_workspace(&err) => encode(&LocalFsListRes {
+            entries: Vec::new(),
+        }),
+        Err(err) => Err(err),
+    }
+}
+
+fn is_missing_workspace(err: &HostError) -> bool {
+    err.message.contains("workspace directory not found")
 }
 
 async fn read_file<H: Host>(host: &H, input: ReadFileInput) -> Result<Value, HostError> {
@@ -383,6 +400,26 @@ async fn read_file<H: Host>(host: &H, input: ReadFileInput) -> Result<Value, Hos
     encode(&response)
 }
 
+async fn prune_ephemeral_projects<H: Host>(host: &H) -> Result<(), HostError> {
+    let mut projects = store::load_projects(host).await?;
+    let removed: Vec<String> = projects
+        .iter()
+        .filter(|project| paths::is_ephemeral_mount_path(&project.root_path))
+        .map(|project| project.id.clone())
+        .collect();
+    if removed.is_empty() {
+        return Ok(());
+    }
+    projects.retain(|project| !paths::is_ephemeral_mount_path(&project.root_path));
+    store::save_projects(host, &projects).await?;
+    if let Some(active) = store::active_id(host).await?
+        && removed.iter().any(|id| id == &active)
+    {
+        store::set_active(host, None).await?;
+    }
+    Ok(())
+}
+
 async fn ensure_initial<H: Host>(host: &H) -> Result<(), HostError> {
     let projects = store::load_projects(host).await?;
     if !projects.is_empty() {
@@ -392,7 +429,7 @@ async fn ensure_initial<H: Host>(host: &H) -> Result<(), HostError> {
         return Ok(());
     };
     let root = paths::normalize_path(&cwd);
-    if root.is_empty() {
+    if root.is_empty() || paths::is_ephemeral_mount_path(&root) {
         return Ok(());
     }
     let project = StoredProject {

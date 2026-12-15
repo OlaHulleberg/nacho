@@ -1742,7 +1742,7 @@ fn resolve_harness_models(
     )
 }
 
-async fn is_host_configured<H: Host>(host: &H, cfg: &AcpRemoteConfig) -> bool {
+pub(crate) async fn is_host_configured<H: Host>(host: &H, cfg: &AcpRemoteConfig) -> bool {
     if cfg.disabled_hosts.contains(&cfg.active_host_id) {
         return false;
     }
