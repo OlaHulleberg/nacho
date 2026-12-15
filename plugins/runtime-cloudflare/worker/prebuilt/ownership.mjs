@@ -64,7 +64,7 @@ const digest = value => createHash("sha256").update(value).digest("hex");
 export async function exerciseOwnership(config, token) {
   const key = randomUUID();
   const proxy = "https://private-proxy.test";
-  const identity = {ok:true,version:"0.1.3",proxy_api:16,build_id:"abcd12345678",instance_generation:"1"};
+  const identity = {ok:true,version:"0.1.3",proxy_api:17,build_id:"abcd12345678",instance_generation:"1"};
   const vm = {id:"shared", state:"stopped"};
   const streams = new Map();
   const backups = [];

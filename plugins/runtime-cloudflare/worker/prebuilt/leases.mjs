@@ -7,7 +7,7 @@ const minute = 60_000;
 const start = Date.UTC(2035, 0, 1);
 const deployment = "lease-test";
 const identity = {
-  ok: true, version: "test", proxy_api: 16, build_id: "fixture", instance_generation: "1",
+  ok: true, version: "test", proxy_api: 17, build_id: "fixture", instance_generation: "1",
 };
 
 function digest(value) {
