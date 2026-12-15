@@ -8,6 +8,8 @@ use crate::types::{Caller, CallerPolicy, Handle, KernelError, Payload, PluginId}
 
 #[derive(Clone)]
 pub struct Context {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) mailbox: Arc<crate::kernel::events::Mailbox>,
     pub(crate) inner: Arc<KernelInner>,
     pub(crate) scope: ScopeId,
     pub(crate) owner: PluginId,
@@ -33,6 +35,8 @@ impl Context {
         let child_scope = self.inner.fork_scope(self.scope)?;
         Ok(Context {
             inner: Arc::clone(&self.inner),
+            #[cfg(not(target_arch = "wasm32"))]
+            mailbox: self.mailbox.clone(),
             scope: child_scope,
             owner: self.owner.clone(),
             instance: self.instance.clone(),
@@ -64,7 +68,9 @@ impl Context {
         input: Payload,
     ) -> Result<Payload, KernelError> {
         let caller = Caller::Plugin(self.owner.clone());
-        self.inner.call_service(&caller, service, method, input).await
+        self.inner
+            .call_service(&caller, service, method, input)
+            .await
     }
 
     pub async fn call_service_with_timeout(
@@ -87,8 +93,13 @@ impl Context {
     }
 
     pub fn subscribe(&self, topic: impl Into<String>) -> Result<Handle, KernelError> {
-        self.inner
-            .subscribe(self.scope, topic.into(), self.instance()?)
+        self.inner.subscribe(
+            #[cfg(not(target_arch = "wasm32"))]
+            self.mailbox.clone(),
+            self.scope,
+            topic.into(),
+            self.instance()?,
+        )
     }
 
     pub fn intercept(
@@ -111,5 +122,4 @@ impl Context {
     pub fn dispose(&self, handle: Handle) {
         self.inner.dispose_handle(handle);
     }
-
 }

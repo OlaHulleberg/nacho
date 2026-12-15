@@ -195,6 +195,7 @@ async fn emit_stream_tick(
 }
 
 async fn fetch_update(kernel: &Kernel, since: u64) -> Result<UiUpdateRes, Box<dyn Error>> {
+    kernel.drain_events().await;
     call_json(
         kernel,
         services::UI,
@@ -242,6 +243,7 @@ async fn assert_http_coalesced_patch(
 }
 
 async fn fetch_snapshot(kernel: &Kernel) -> Result<UiSnapshot, Box<dyn Error>> {
+    kernel.drain_events().await;
     call_json(
         kernel,
         services::UI,

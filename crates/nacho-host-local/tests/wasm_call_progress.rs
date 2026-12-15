@@ -8,7 +8,9 @@ use nacho_contracts::{services, topics};
 use nacho_host_local::{
     KernelControlPlugin, SqliteStoragePlugin, WasmtimeLoader, default_host_dispatch_policy,
 };
-use nacho_kernel::{BoxFuture, Context, Kernel, KernelError, Manifest, Payload, PluginInstance};
+use nacho_kernel::{
+    BoxFuture, Context, InterceptOutcome, Kernel, KernelError, Manifest, Payload, PluginInstance,
+};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::time::{advance, pause, timeout};
@@ -25,6 +27,8 @@ struct Probe {
     ctx: OnceLock<Context>,
     peer_locked: Notify,
     reading: Notify,
+    inspected: Notify,
+    inspect: std::sync::atomic::AtomicBool,
     entered: Notify,
     refreshed: Notify,
     block_update: std::sync::atomic::AtomicBool,
@@ -58,35 +62,40 @@ impl PluginInstance for Probe {
             for service in self.describe().provides {
                 ctx.provide_service(service)?;
             }
-            ctx.subscribe(topics::UI_UPDATED)?;
+            ctx.intercept(topics::UI_UPDATED, 0)?;
             ctx.subscribe(topics::UI_SLOT_UPDATED)?;
             self.ctx.get_or_init(|| ctx);
             Ok(())
         })
     }
 
-    fn on_event<'a>(
-        &'a self,
-        topic: &'a str,
-        _: Payload,
-    ) -> BoxFuture<'a, Result<(), KernelError>> {
+    fn on_event<'a>(&'a self, _: &'a str, _: Payload) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
-            if topic == topics::UI_SLOT_UPDATED {
-                self.refreshed.notify_one();
-            } else {
+            self.refreshed.notify_one();
+            Ok(())
+        })
+    }
+
+    fn on_intercept<'a>(
+        &'a self,
+        _: &'a str,
+        data: Payload,
+    ) -> BoxFuture<'a, Result<InterceptOutcome, KernelError>> {
+        Box::pin(async move {
+            use std::sync::atomic::Ordering;
+            if self.block_update.swap(false, Ordering::Relaxed) {
                 self.reading.notify_one();
-                if self
-                    .block_update
-                    .swap(false, std::sync::atomic::Ordering::Relaxed)
-                {
-                    std::future::pending::<()>().await;
-                }
+                std::future::pending::<()>().await;
+            }
+            if self.inspect.swap(false, Ordering::Relaxed) {
+                self.reading.notify_one();
                 self.context()?
                     .call_service(PEER, "whoami", Payload::empty())
                     .await?;
                 self.entered.notify_one();
+                self.inspected.notified().await;
             }
-            Ok(())
+            Ok(InterceptOutcome::Pass(data))
         })
     }
 
@@ -99,11 +108,16 @@ impl PluginInstance for Probe {
         Box::pin(async move {
             match method {
                 "inspect" => {
+                    self.inspect
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                     self.peer_locked.notify_one();
                     self.reading.notified().await;
-                    self.context()?
+                    let result = self
+                        .context()?
                         .call_service(services::PLUGIN_REPOS, "operations", Payload::empty())
-                        .await
+                        .await;
+                    self.inspected.notify_one();
+                    result
                 }
                 "register_slot_provider" | "set_default" => Ok(Payload::empty()),
                 "list_extensions" => Payload::json(&json!({"slot_providers":[{
@@ -272,11 +286,8 @@ async fn cancelled_wasm_action_clears_progress_and_invalidates_the_rendered_spin
         .await?
         .parse_json()?;
     assert!(saved["value"].get("progress").is_none());
-    advance(Duration::from_secs(600)).await;
-    assert!(matches!(
-        timeout(SHORT, task).await??,
-        Err(KernelError::CallTimeout { .. })
-    ));
+    task.abort();
+    assert!(task.await.is_err_and(|error| error.is_cancelled()));
     timeout(SHORT, probe.refreshed.notified()).await?;
     assert!(render(&kernel).await?.contains("Sync & Continue"));
     let local: Value = kernel

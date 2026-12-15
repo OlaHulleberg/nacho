@@ -269,10 +269,10 @@ async fn plugin_to_plugin_timeout_degrades_cleanly() {
     assert_eq!(res, "degraded_timeout");
 }
 
-async fn interactive_chain_timeout(root: Duration, leaf: Option<Duration>) -> Duration {
+async fn chain_timeout(class: CallClass, root: Duration, leaf: Option<Duration>) -> Duration {
     let policy = DispatchPolicy::default()
-        .with_service_class("service.hop0", CallClass::Interactive)
-        .with_class_timeout(CallClass::Interactive, Some(root))
+        .with_service_class("service.hop0", class)
+        .with_class_timeout(class, Some(root))
         .with_service_timeout("service.hop8", leaf);
     let kernel = Kernel::with_policy(policy);
     let slow = Arc::new(ControlledPlugin::new("test.slow", "service.hop8", None));
@@ -306,7 +306,7 @@ async fn interactive_chain_timeout(root: Duration, leaf: Option<Duration>) -> Du
 #[tokio::test(start_paused = true)]
 async fn eight_interactive_hops_preserve_budget_and_time_out_before_parent() {
     for root in [Duration::from_secs(5), Duration::from_secs(10)] {
-        let elapsed = interactive_chain_timeout(root, None).await;
+        let elapsed = chain_timeout(CallClass::Interactive, root, None).await;
         assert!(elapsed > root - Duration::from_secs(1));
         assert!(elapsed < root - Duration::from_millis(700));
     }
@@ -315,7 +315,7 @@ async fn eight_interactive_hops_preserve_budget_and_time_out_before_parent() {
 #[tokio::test(start_paused = true)]
 async fn interactive_chain_respects_tighter_leaf_timeout() {
     let limit = Duration::from_millis(50);
-    let elapsed = interactive_chain_timeout(Duration::from_secs(5), Some(limit)).await;
+    let elapsed = chain_timeout(CallClass::Interactive, Duration::from_secs(5), Some(limit)).await;
     assert!(elapsed >= limit && elapsed < Duration::from_millis(60));
 }
 
@@ -587,4 +587,14 @@ async fn isolated_dispatch_propagates_caller_policy_and_active_call_stack() {
     assert!(caller_active);
     assert!(self_active);
     assert!(!nacho_kernel::dispatch::is_plugin_in_call_stack("test.caller"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn standard_and_long_running_roots_limit_unbounded_descendants() {
+    for class in [CallClass::Standard, CallClass::LongRunning, CallClass::Stream] {
+        let root = Duration::from_secs(3);
+        let elapsed = chain_timeout(class, root, None).await;
+        assert!(elapsed > root - Duration::from_secs(1));
+        assert!(elapsed < root - Duration::from_millis(700));
+    }
 }

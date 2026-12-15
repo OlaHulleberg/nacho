@@ -288,8 +288,6 @@ impl DispatchPolicy {
 
 pub(crate) struct DispatchCall<'a> {
     pub(crate) work: Option<crate::work::ActiveWork>,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) interactive: bool,
     pub(crate) caller: Caller,
     pub(crate) instance: Arc<dyn PluginInstance>,
     pub(crate) service: &'a str,
@@ -314,7 +312,7 @@ mod native_lane {
     const MAX_REENTRY_DEPTH: usize = 8;
 
     tokio::task_local! {
-        static INTERACTIVE: Option<Instant>;
+        static DEADLINE: Option<Instant>;
         static ACTIVE_PLUGINS: CallStack;
         pub(crate) static STAGE: Option<Arc<dyn std::any::Any + Send + Sync>>;
         pub(crate) static RETIRING: ();
@@ -345,12 +343,8 @@ mod native_lane {
             .await
     }
 
-    pub fn interactive() -> bool {
-        INTERACTIVE.try_with(Option::is_some).unwrap_or(false)
-    }
-
     fn child_budget() -> Option<Duration> {
-        INTERACTIVE
+        DEADLINE
             .try_with(|at| {
                 at.map(|deadline| {
                     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -489,15 +483,13 @@ mod native_lane {
             mut call: DispatchCall<'_>,
         ) -> Result<Payload, KernelError> {
             if let Some(budget) = child_budget() {
-                call.interactive = true;
                 call.timeout = Some(call.timeout.map_or(budget, |limit| limit.min(budget)));
             }
             let depth = plugin_call_depth(&self.plugin_id);
             if depth >= MAX_REENTRY_DEPTH {
                 return Err(self.overloaded(call.service, call.method));
             }
-            let reentrant =
-                depth > 0 || (call.interactive && call.instance.isolates_interactive_calls());
+            let reentrant = depth > 0;
             let admission = if reentrant {
                 None
             } else {
@@ -585,8 +577,7 @@ mod native_lane {
                 drop(work);
                 let _ = tx.send(result);
             };
-            let deadline = spec.deadline.filter(|_| call.interactive);
-            let join = runtime.spawn(STAGE.scope(stage, INTERACTIVE.scope(deadline, task)));
+            let join = runtime.spawn(STAGE.scope(stage, DEADLINE.scope(spec.deadline, task)));
             await_isolated(join, rx, &spec).await
         }
 
@@ -739,7 +730,7 @@ pub fn plugin_call_depth(_plugin_id: &str) -> usize {
 pub(crate) use native_lane::{RETIRING, STAGE};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native_lane::{in_plugin_scope, interactive, on_caller_drop};
+pub use native_lane::{in_plugin_scope, on_caller_drop};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn staging_context<T: std::any::Any + Send + Sync>() -> Option<Arc<T>> {

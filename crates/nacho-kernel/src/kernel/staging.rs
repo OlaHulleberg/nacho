@@ -204,6 +204,11 @@ impl Stage {
         drop(reg);
         commit()?;
         let mut reg = inner.reg.write();
+        for slot in &self.previous {
+            if let Some(scope) = slot.active_scope {
+                reg.close_mailbox(scope);
+            }
+        }
         reg.live = routes;
         reg.revision = reg.revision.wrapping_add(1);
         std::mem::swap(&mut self.candidates, &mut self.previous);

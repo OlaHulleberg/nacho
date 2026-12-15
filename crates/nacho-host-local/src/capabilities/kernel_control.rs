@@ -656,13 +656,7 @@ async fn set_disabled_flag(kernel: &Kernel, plugin_id: &str, disabled: bool) {
 
 async fn emit_ui_updated(kernel: &Kernel) {
     if let Ok(payload) = Payload::json(&json!({ "kind": "plugins" })) {
-        let update = kernel.emit(topics::UI_UPDATED, payload);
-        if tokio::time::timeout(std::time::Duration::from_secs(2), update)
-            .await
-            .is_err()
-        {
-            tracing::warn!("Timed out notifying UI subscribers after plugin changes");
-        }
+        let _ = kernel.emit(topics::UI_UPDATED, payload).await;
     }
 }
 

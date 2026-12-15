@@ -75,7 +75,6 @@ pub(super) async fn refresh_repos<H: Host>(
     let guard = host.live().syncing.start(&ids)?;
     let result = sync_sources(host, &ids).await;
     drop(guard);
-    super::clear_progress(host).await;
     emit_updated(host).await?;
     result?;
     build_state(host).await
@@ -135,7 +134,7 @@ async fn apply_index<H: Host>(
 }
 
 async fn sync_sources<H: Host>(host: &H, ids: &[String]) -> Result<(), HostError> {
-    emit_progress(host).await?;
+    emit_updated(host).await?;
     if ids.len() > 1 && sync_sources_parallel(host, ids).await? {
         return Ok(());
     }

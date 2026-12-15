@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, encode};
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Entry {
     pub service: String,
     pub item: ManagedUpdate,

@@ -23,7 +23,12 @@ const ROLLING_WINDOW_MINS: u32 = 300;
 const WEEKLY_WINDOW_MINS: u32 = 10_080;
 const MONTHLY_WINDOW_MINS: u32 = 43_200;
 
+#[cfg(target_os = "wasi")]
+const SYNC: nacho_sdk::ephemeral::Ephemeral = nacho_sdk::ephemeral::Ephemeral("opencode_go_usage");
+
 struct CachedSnapshot {
+    #[cfg(target_os = "wasi")]
+    generation: Option<u64>,
     url: String,
     key_fingerprint: u64,
     fetched_at_ms: u64,
@@ -97,6 +102,8 @@ pub(crate) async fn read_usage_limits<H: Host>(
     let (snapshot, cacheable) = fetch_usage_snapshot(host, &auth, now).await;
     if cacheable {
         write_cache_entry(CachedSnapshot {
+            #[cfg(target_os = "wasi")]
+            generation: SYNC.increment("generation", 0).ok(),
             url: auth.url,
             key_fingerprint: fingerprint,
             fetched_at_ms: now,
@@ -344,8 +351,14 @@ fn cache_lock() -> &'static Mutex<Option<CachedSnapshot>> {
 }
 
 fn read_fresh_cache(url: &str, fingerprint: u64, now: u64) -> Option<UsageLimitSnapshot> {
+    #[cfg(target_os = "wasi")]
+    let generation = SYNC.get::<u64>("generation").ok()??;
     let guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
     let entry = guard.as_ref()?;
+    #[cfg(target_os = "wasi")]
+    if entry.generation != Some(generation) {
+        return None;
+    }
     if entry.url == url
         && entry.key_fingerprint == fingerprint
         && now.saturating_sub(entry.fetched_at_ms) < CACHE_TTL_MS
@@ -362,6 +375,8 @@ fn write_cache_entry(entry: CachedSnapshot) {
 }
 
 pub(crate) fn clear_cache_entry() {
+    #[cfg(target_os = "wasi")]
+    let _ = SYNC.increment("generation", 0);
     let mut guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
     *guard = None;
 }

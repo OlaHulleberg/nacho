@@ -128,6 +128,22 @@ async fn setup() -> TestResult<(Kernel, Arc<Probe>, WasmtimeLoader)> {
     Ok((kernel, probe, loader))
 }
 
+async fn child_timeout(
+    task: tokio::task::JoinHandle<Result<Payload, KernelError>>,
+    seconds: u64,
+) -> TestResult {
+    let error = timeout(Duration::from_secs(seconds), task)
+        .await??
+        .err()
+        .ok_or("expected timeout")?;
+    assert!(
+        matches!(&error, KernelError::Plugin { code, message }
+        if code == "timeout" && message.contains(HOST)),
+        "{error}"
+    );
+    Ok(())
+}
+
 async fn list(kernel: &Kernel) -> TestResult {
     let call = kernel.call_service(PROVIDER, "list", Payload::empty());
     let items: Value = timeout(SHORT, call).await??.parse_json()?;
@@ -158,8 +174,7 @@ async fn timer_subscriber_survives_a_nested_event_returning_through_an_isolated_
 }
 
 #[tokio::test]
-async fn reads_bypass_a_busy_subscriber_and_aborted_calls_release_the_primary_store() -> TestResult
-{
+async fn reads_bypass_a_busy_subscriber_and_aborted_calls_release_store_permits() -> TestResult {
     let (kernel, probe, loader) = setup().await?;
     kernel
         .register_plugin(loader.load_async(&fixture()?).await?, Payload::empty())
@@ -176,14 +191,9 @@ async fn reads_bypass_a_busy_subscriber_and_aborted_calls_release_the_primary_st
         timeout(SHORT, probe.waiting.notified()).await?;
         list(&kernel).await?;
         assert!(!task.is_finished());
-        advance(Duration::from_secs(seconds)).await;
-        let error = timeout(SHORT, task)
-            .await??
-            .err()
-            .ok_or("expected timeout")?;
-        assert!(
-            matches!(error, KernelError::CallTimeout { timeout_ms, .. } if timeout_ms == seconds * 1000)
-        );
+        let started = tokio::time::Instant::now();
+        child_timeout(task, seconds).await?;
+        assert!(started.elapsed() >= Duration::from_secs(seconds) - Duration::from_millis(100));
         responsive(&kernel).await?;
     }
     let k = kernel.clone();
@@ -221,11 +231,7 @@ async fn retirement_timeout_cannot_pin_the_replacement_or_leak_the_old_store() -
     advance(Duration::from_secs(11)).await;
     responsive(&kernel).await?;
     assert!(!task.is_finished());
-    advance(Duration::from_secs(590)).await;
-    assert!(matches!(
-        timeout(SHORT, task).await??,
-        Err(KernelError::CallTimeout { .. })
-    ));
+    child_timeout(task, 589).await?;
     tokio::task::yield_now().await;
     assert!(retired.upgrade().is_none());
     responsive(&kernel).await
@@ -316,7 +322,7 @@ fn only_turn_actions_stream_and_only_managed_lists_use_the_interactive_lane() ->
 }
 
 #[tokio::test]
-async fn update_provider_check_and_apply_bypass_an_occupied_primary_store() -> TestResult {
+async fn update_provider_check_and_apply_share_the_pool() -> TestResult {
     let (kernel, probe, loader) = setup().await?;
     kernel
         .register_plugin(loader.load_async(&fixture()?).await?, Payload::empty())
@@ -338,11 +344,7 @@ async fn update_provider_check_and_apply_bypass_an_occupied_primary_store() -> T
         assert_eq!(timeout(SHORT, call).await??.parse_json::<String>()?, method);
     }
     assert!(!stuck.is_finished());
-    advance(Duration::from_secs(600)).await;
-    assert!(matches!(
-        timeout(SHORT, stuck).await??,
-        Err(KernelError::CallTimeout { .. })
-    ));
+    child_timeout(stuck, 600).await?;
     responsive(&kernel).await
 }
 
@@ -366,12 +368,14 @@ async fn distinct_check_ids_and_runtime_reads_run_concurrently_without_starvatio
         k2.call_service(PROVIDER, "check", Payload::json(&json!({"id":"slow"}))?)
             .await
     });
-    advance(Duration::from_millis(50)).await;
-    tokio::task::yield_now().await;
-    assert_eq!(probe.wait_calls.load(Ordering::SeqCst), 1);
+    timeout(SHORT, probe.waiting.notified()).await?;
+    assert_eq!(probe.wait_calls.load(Ordering::SeqCst), 2);
 
     let fast_check = kernel.call_service(PROVIDER, "check", Payload::json(&json!({"id":"fast"}))?);
-    assert_eq!(timeout(SHORT, fast_check).await??.parse_json::<String>()?, "check");
+    assert_eq!(
+        timeout(SHORT, fast_check).await??.parse_json::<String>()?,
+        "check"
+    );
 
     let k3 = kernel.clone();
     let slow_pool = tokio::spawn(async move {
@@ -383,32 +387,27 @@ async fn distinct_check_ids_and_runtime_reads_run_concurrently_without_starvatio
         .await
     });
     timeout(SHORT, probe.waiting.notified()).await?;
-    assert_eq!(probe.wait_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(probe.wait_calls.load(Ordering::SeqCst), 3);
 
     let fast_pool = kernel.call_service(RUNTIME_SERVICE, "pool_operation", Payload::empty());
-    assert_eq!(timeout(SHORT, fast_pool).await??.parse_json::<String>()?, "ok");
+    assert_eq!(
+        timeout(SHORT, fast_pool).await??.parse_json::<String>()?,
+        "ok"
+    );
     assert!(!slow_check.is_finished());
     assert!(!dup_check.is_finished());
     assert!(!slow_pool.is_finished());
 
-    advance(Duration::from_secs(31)).await;
     for task in [slow_check, dup_check] {
-        assert!(matches!(
-            timeout(SHORT, task).await??,
-            Err(KernelError::CallTimeout { .. })
-        ));
+        child_timeout(task, 30).await?;
     }
     assert!(!slow_pool.is_finished());
-    advance(Duration::from_secs(600)).await;
-    assert!(matches!(
-        timeout(SHORT, slow_pool).await??,
-        Err(KernelError::CallTimeout { .. })
-    ));
+    child_timeout(slow_pool, 571).await?;
     responsive(&kernel).await
 }
 
 #[tokio::test]
-async fn runtime_turns_leave_the_primary_instance_free_for_events() -> TestResult {
+async fn runtime_turns_leave_capacity_for_events() -> TestResult {
     let (kernel, probe, loader) = setup().await?;
     kernel
         .register_plugin(loader.load_async(&fixture()?).await?, Payload::empty())
@@ -420,15 +419,59 @@ async fn runtime_turns_leave_the_primary_instance_free_for_events() -> TestResul
         } else {
             Payload::empty()
         };
-        let turn = tokio::spawn(async move {
-            k.call_service(RUNTIME_SERVICE, method, input).await
-        });
+        let turn =
+            tokio::spawn(async move { k.call_service(RUNTIME_SERVICE, method, input).await });
         timeout(Duration::from_secs(5), probe.waiting.notified()).await?;
         timeout(SHORT, kernel.emit("fixture.ack", Payload::empty())).await??;
         timeout(SHORT, probe.acknowledged.notified()).await?;
         assert!(!turn.is_finished());
         turn.abort();
         assert!(turn.await.is_err_and(|err| err.is_cancelled()));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn trap_and_cancellation_discard_only_the_checked_out_store() -> TestResult {
+    let (kernel, probe, loader) = setup().await?;
+    let plugin = loader.load_async(&fixture()?).await?;
+    let limit = plugin.max_concurrency().ok_or("missing Store limit")?;
+    kernel.register_plugin(plugin, Payload::empty()).await?;
+    pause();
+    let mut blocked = Vec::new();
+    for _ in 1..limit {
+        let k = kernel.clone();
+        blocked.push(tokio::spawn(async move {
+            k.call_service(RUNTIME_SERVICE, "run_turn", Payload::empty())
+                .await
+        }));
+        timeout(SHORT, probe.waiting.notified()).await?;
+    }
+    for _ in 0..limit {
+        let trap = kernel.call_service(RUNTIME, "trap", Payload::empty());
+        assert!(
+            matches!(timeout(SHORT, trap).await?, Err(KernelError::Plugin {code, ..}) if code == "wasm_trap")
+        );
+        list(&kernel).await?;
+    }
+    let k = kernel.clone();
+    let last = tokio::spawn(async move {
+        k.call_service(RUNTIME_SERVICE, "run_turn", Payload::empty())
+            .await
+    });
+    timeout(SHORT, probe.waiting.notified()).await?;
+    let overflow = kernel.call_service_with_timeout(RUNTIME, "ping", Payload::empty(), Some(SHORT));
+    assert!(matches!(
+        overflow.await,
+        Err(KernelError::CallTimeout { .. })
+    ));
+    last.abort();
+    assert!(last.await.is_err_and(|error| error.is_cancelled()));
+    list(&kernel).await?;
+    timeout(Duration::from_secs(2), kernel.unload("test.spin-service")).await??;
+    for task in blocked {
+        assert!(!task.is_finished());
+        task.abort();
     }
     Ok(())
 }

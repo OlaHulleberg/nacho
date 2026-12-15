@@ -22,7 +22,6 @@ struct WasmHost {
 
 struct GuestState {
     cache: RegistryCache,
-    journal: SyncJournal,
     cursor: SyncCursor,
 }
 
@@ -30,7 +29,6 @@ impl Default for GuestState {
     fn default() -> Self {
         Self {
             cache: RegistryCache::new(),
-            journal: SyncJournal::default(),
             cursor: SyncCursor::default(),
         }
     }
@@ -48,6 +46,7 @@ impl UiRegistryPlugin {
 
     fn sync_from_storage(&self, host: &WasmHost) {
         let Some(journal) = block_on(load_journal(host)) else {
+            self.lock_state().cache.reset();
             return;
         };
         let mut state = self.lock_state();
@@ -55,22 +54,12 @@ impl UiRegistryPlugin {
         journal.apply_to(cache, cursor);
     }
 
-    fn record_op(&self, host: &WasmHost, op: SyncOp) {
-        let snapshot_journal = {
-            let mut state = self.lock_state();
-            if !state.cache.apply_sync_op(&op) {
-                return;
-            }
-            if state.journal.epoch == 0 {
-                let prev = block_on(load_journal(host)).map_or(0, |j| j.epoch);
-                state.journal = SyncJournal::reset(prev);
-            }
-            state.journal.record(op);
-            state.cursor.epoch = state.journal.epoch;
-            state.cursor.seq = state.journal.seq;
-            state.journal.clone()
-        };
-        block_on(save_journal(host, &snapshot_journal));
+    fn record_op(&self, op: SyncOp) -> Result<(), PluginError> {
+        let journal = crate::sync::append(&op)?;
+        let mut state = self.lock_state();
+        let GuestState { cache, cursor } = &mut *state;
+        journal.apply_to(cache, cursor);
+        Ok(())
     }
 
     fn build_cached_snapshot(
@@ -214,7 +203,6 @@ impl NachoPlugin for UiRegistryPlugin {
                 epoch: journal.epoch,
                 seq: journal.seq,
             };
-            state.journal = journal.clone();
         }
         block_on(save_journal(&host, &journal));
         Ok(())
@@ -225,13 +213,11 @@ impl NachoPlugin for UiRegistryPlugin {
         Ok(())
     }
 
-    fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
+    fn on_event(&self, _ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
         let Some(op) = classify_event(topic, &data.body) else {
             return Ok(());
         };
-        let host = WasmHost { ctx };
-        self.record_op(&host, op);
-        Ok(())
+        self.record_op(op)
     }
 
     fn invoke_service(
@@ -252,7 +238,7 @@ impl NachoPlugin for UiRegistryPlugin {
         let output =
             block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
         if service == services::UI && method != "dispatch_action" {
-            self.record_op(&host, SyncOp::Domain { refresh_meta: true });
+            self.record_op(SyncOp::Domain { refresh_meta: true })?;
         }
         Payload::json(&output)
     }

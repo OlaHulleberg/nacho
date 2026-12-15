@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use nacho_contracts::providers::{DetectEnvRes, ReadEnvKeyRes};
+use nacho_contracts::providers::{DetectEnvRes, ReadEnvKeyReq, ReadEnvKeyRes};
 use nacho_contracts::services;
 use nacho_host_local::capabilities::env_local::resolve_cwd;
 use nacho_host_local::{LocalHttpPlugin, LocalWorkspacePlugin};
@@ -188,7 +188,7 @@ impl PluginInstance for BoundaryEnvPlugin {
         &'a self,
         service: &'a str,
         method: &'a str,
-        _input: Payload,
+        input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             if service != services::ENV {
@@ -207,7 +207,11 @@ impl PluginInstance for BoundaryEnvPlugin {
                         cwd,
                     })
                 }
-                "read_env_key" => Payload::json(&ReadEnvKeyRes { value: None }),
+                "read_env_key" => {
+                    let key = input.parse_json::<ReadEnvKeyReq>()?.env_var;
+                    let value = key.ends_with("_BUNDLE_URL").then(|| MOCK_REPO_URL.to_owned());
+                    Payload::json(&ReadEnvKeyRes { value })
+                }
                 other => Err(KernelError::plugin(
                     "unknown_method",
                     format!("unknown env method: {other}"),

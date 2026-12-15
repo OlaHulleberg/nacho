@@ -92,6 +92,7 @@ async fn configure(kernel: &Kernel, calls: Calls) -> Result<(), Box<dyn Error>> 
                 .any(|prefix| key.starts_with(prefix))
         );
     }
+    kernel.drain_events().await;
     kv_put(kernel, "runtimes", "default", json!("cloudflare")).await
 }
 
@@ -138,6 +139,7 @@ async fn check_management(kernel: &Kernel, calls: &Calls) -> Result<(), Box<dyn 
         )
         .await?;
     }
+    kernel.drain_events().await;
     check_pool_catalog(kernel).await?;
     for slot in ["settings:acp-agents", "sidebar_footer", "sidebar_footer_compact"] {
         let surface: Value = call_json(kernel, "service.ui.acp_remote", "render_ui", &json!({"slot":slot})).await?;

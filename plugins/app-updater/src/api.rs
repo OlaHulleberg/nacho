@@ -70,11 +70,7 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     } else {
         None
     };
-    *host
-        .live()
-        .launch_inventory
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = inventory;
+    host.live().set_launch(inventory);
     Ok(())
 }
 
@@ -274,7 +270,7 @@ pub(crate) async fn apply_desktop_check<H: Host>(
     initial: &UpdaterState,
     result: Result<CheckUpdateRes, HostError>,
 ) -> Result<(), HostError> {
-    let _lock = host.live().writes.lock().await;
+    let _lock = host.live().write().await?;
     let mut st = state::load(host).await?;
     if st.feed_url != initial.feed_url || st.pubkey != initial.pubkey {
         return Err(HostError::new(

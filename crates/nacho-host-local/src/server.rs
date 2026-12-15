@@ -136,64 +136,6 @@ fn update_policy(policy: DispatchPolicy) -> DispatchPolicy {
         )
 }
 
-pub(crate) fn concurrent_wasm_methods(
-    manifest: &nacho_kernel::Manifest,
-    service: &str,
-) -> &'static [&'static str] {
-    if service.starts_with(services::UPDATE_PROVIDER_PREFIX) {
-        return &["list", "check", "apply"];
-    }
-    if service == services::RUNTIMES {
-        return &[
-            "run_turn",
-            "resume",
-            "pool_operation",
-            "turn_status",
-            "cancel_turn",
-            "steer",
-            "get_thread_runtime",
-            "list",
-            "list_thread_runtimes",
-            "compute_status",
-            "remote_git_status",
-        ];
-    }
-    if service.starts_with(services::RUNTIME_PREFIX) {
-        return &[
-            "run_turn",
-            "resume",
-            "turn_status",
-            "cancel_turn",
-            "steer",
-            "pool_operation",
-            "compute_status",
-            "remote_git_status",
-            "list_sessions",
-            "get_events",
-        ];
-    }
-    if service == services::PLUGIN_REPOS {
-        return &["operations"];
-    }
-    if service == services::PROVIDERS {
-        return &[
-            "get_state",
-            "select_model",
-            "set_model",
-            "set_reasoning",
-            "set_permission_mode",
-            "resolve_model",
-        ];
-    }
-    if service == services::UI {
-        return &["dispatch_action"];
-    }
-    if manifest.requires.iter().any(|key| key == services::UI) {
-        return &["ui_action", "list_extensions"];
-    }
-    &[]
-}
-
 fn protect_turns(policy: DispatchPolicy) -> DispatchPolicy {
     let turns = &["send_prompt", "send_quick_prompt", "resume"];
     policy

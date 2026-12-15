@@ -192,3 +192,13 @@ pub(crate) async fn save_journal<H: Host>(host: &H, journal: &SyncJournal) {
     )
     .await;
 }
+
+#[cfg(target_os = "wasi")]
+pub(crate) fn append(op: &SyncOp) -> Result<SyncJournal, nacho_sdk::PluginError> {
+    nacho_sdk::ephemeral::Ephemeral(SYNC_NAMESPACE).update(SYNC_KEY, |journal: &mut SyncJournal| {
+        if journal.epoch == 0 {
+            *journal = SyncJournal::reset(0);
+        }
+        journal.record(op.clone());
+    })
+}

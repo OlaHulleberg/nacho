@@ -1,5 +1,4 @@
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use nacho_contracts::orchestration::{DelegatedTask, WorkState};
 use nacho_contracts::services;
@@ -11,34 +10,27 @@ use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 const NAMESPACE_TASKS: &str = "orchestration_tasks";
 const NAMESPACE_META: &str = "orchestration_meta";
 const SEQ_KEY: &str = "seq";
-static LOCAL_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) async fn next_seq<H: Host>(host: &H) -> Result<u64, HostError> {
     let req = KvGetReq {
-        namespace: NAMESPACE_META.to_owned(),
-        key: SEQ_KEY.to_owned(),
+        namespace: NAMESPACE_META.into(),
+        key: SEQ_KEY.into(),
     };
-    let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await?;
-    let persisted = res.value.and_then(|value| value.as_u64()).unwrap_or(0);
-    let next = reserve_next_seq(persisted);
-    let put = KvPutReq {
-        namespace: NAMESPACE_META.to_owned(),
-        key: SEQ_KEY.to_owned(),
-        value: json!(next),
-    };
-    call_void(host, services::STORAGE, "kv_put", &put).await?;
-    Ok(next)
-}
-
-fn reserve_next_seq(persisted: u64) -> u64 {
-    let mut current = LOCAL_SEQ.load(Ordering::SeqCst);
-    loop {
-        let next = current.max(persisted).saturating_add(1);
-        match LOCAL_SEQ.compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return next,
-            Err(observed) => current = observed,
+    for _ in 0..32 {
+        let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await?;
+        let next = res
+            .value
+            .as_ref()
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .saturating_add(1);
+        let write =
+            json!({"namespace":NAMESPACE_META,"key":SEQ_KEY,"expected":res.value,"value":next});
+        if call_json(host, services::STORAGE, "kv_compare_put", &write).await? {
+            return Ok(next);
         }
     }
+    Err(HostError::new("conflict", "Task sequence is busy"))
 }
 
 pub(crate) async fn save_task<H: Host>(host: &H, task: &DelegatedTask) -> Result<(), HostError> {
@@ -138,7 +130,10 @@ pub(crate) async fn undelivered_settled_children<H: Host>(
         .filter(|task| {
             task.parent_session_id == parent_session_id
                 && !task.delivered
-                && matches!(task.work_state, WorkState::ResultAvailable | WorkState::Failed)
+                && matches!(
+                    task.work_state,
+                    WorkState::ResultAvailable | WorkState::Failed
+                )
         })
         .collect())
 }
@@ -158,7 +153,8 @@ pub(crate) async fn descendants_of<H: Host>(
     queue.push_back(root.child_session_id.clone());
     while let Some(session_id) = queue.pop_front() {
         for candidate in &all {
-            if candidate.parent_session_id == session_id && visited.insert(candidate.task_id.clone())
+            if candidate.parent_session_id == session_id
+                && visited.insert(candidate.task_id.clone())
             {
                 queue.push_back(candidate.child_session_id.clone());
                 descendants.push(candidate.clone());
