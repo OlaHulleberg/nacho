@@ -8,11 +8,7 @@ pub(super) async fn reconcile<H: Host>(host: &H, pass: &mut Pass) -> Result<(), 
         _ => None,
     };
     let launch = if pass.mode == Mode::Startup {
-        host.live()
-            .launch_inventory
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
+        host.live().take_launch()
     } else {
         None
     };

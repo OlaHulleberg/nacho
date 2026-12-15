@@ -41,7 +41,7 @@ fn now() -> u64 {
 }
 
 fn key() -> Value {
-    json!({"namespace":"thread_title_activity","key":"local"})
+    json!({"namespace":"thread_title_activity","key":"local","ephemeral":true})
 }
 
 async fn load(host: &impl Host) -> Result<(State, Value), HostError> {

@@ -128,13 +128,8 @@ async fn retired_mount_cannot_commit_late_completion() {
     kernel.disable(ID).await.unwrap();
     kernel.enable(ID).await.unwrap();
     services.release.notify_one();
-    timeout(wait, async {
-        while services.fixture.lock().unwrap().calls.is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    timeout(wait, kernel.drain_events()).await.unwrap();
+    assert!(services.fixture.lock().unwrap().calls.is_empty());
     assert!(services.fixture.lock().unwrap().writes.is_empty());
 }
 

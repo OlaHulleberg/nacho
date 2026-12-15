@@ -71,11 +71,7 @@ async fn record<H: Host>(
         }
     }
     if !installed.is_empty() {
-        host.live()
-            .launch_inventory
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        host.live().take_launch();
         state::change(host, |st| {
             for (label, version) in installed {
                 st.record(label, version, true);

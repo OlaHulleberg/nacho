@@ -154,7 +154,7 @@ pub(crate) async fn change<H: Host>(
     host: &H,
     edit: impl FnOnce(&mut UpdaterState),
 ) -> Result<UpdaterState, HostError> {
-    let _lock = host.live().writes.lock().await;
+    let _lock = host.live().write().await?;
     let mut state = load(host).await?;
     edit(&mut state);
     save(host, &state).await?;

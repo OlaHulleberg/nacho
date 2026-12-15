@@ -53,3 +53,17 @@ pub(crate) async fn delete<H: Host>(host: &H, namespace: &str, key: &str) {
     };
     let _ = call_void(host, services::STORAGE, "kv_delete", &request).await;
 }
+
+pub(crate) async fn put_ephemeral(
+    host: &impl Host,
+    namespace: &str,
+    key: &str,
+    value: &impl Serialize,
+) -> Result<(), HostError> {
+    let request = nacho_contracts::storage::KvMutation::ephemeral(KvPutReq {
+        namespace: namespace.to_owned(),
+        key: key.to_owned(),
+        value: encode(value)?,
+    });
+    call_void(host, services::STORAGE, "kv_put", &request).await
+}

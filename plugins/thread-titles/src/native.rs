@@ -162,15 +162,7 @@ impl PluginInstance for ThreadTitlesNativePlugin {
                 && let Some(trigger) = api::trigger(&data.body)
                 && let Ok(host) = self.host()
             {
-                let task = async move {
-                    let _ = api::automatic(&host, trigger).await;
-                };
-                #[cfg(not(target_arch = "wasm32"))]
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(task);
-                }
-                #[cfg(target_arch = "wasm32")]
-                wasm_bindgen_futures::spawn_local(task);
+                let _ = api::automatic(&host, trigger).await;
             }
             Ok(())
         })

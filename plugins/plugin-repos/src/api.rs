@@ -89,10 +89,7 @@ pub(crate) async fn dispatch<H: Host>(
 
 async fn operations<H: Host>(host: &H) -> Result<Value, HostError> {
     let receipt = encode(&store::load_installed(host).await?)?;
-    let mut activity = store::kv_get(host, "operations")
-        .await?
-        .filter(Value::is_object)
-        .unwrap_or_else(|| live_operations(host));
+    let mut activity = live_operations(host);
     activity["revision"] = json!(crypto::sha256_hex(receipt.to_string().as_bytes()));
     Ok(activity)
 }
@@ -838,20 +835,6 @@ fn derive_repo_id(url: &str, existing: &[RepoSource]) -> String {
 
 fn decode_or_default<T: serde::de::DeserializeOwned + Default>(value: Value) -> T {
     serde_json::from_value(value).unwrap_or_default()
-}
-
-async fn emit_progress<H: Host>(host: &H) -> Result<(), HostError> {
-    let request = json!({
-        "namespace":store::NAMESPACE, "key":"operations", "value":live_operations(host),
-        "ephemeral":true, "lease":{}
-    });
-    host.call(services::STORAGE, "kv_put", request).await?;
-    emit_updated(host).await
-}
-
-async fn clear_progress(host: &impl Host) {
-    let request = json!({"namespace":store::NAMESPACE, "key":"operations", "ephemeral":true});
-    let _ = host.call(services::STORAGE, "kv_delete", request).await;
 }
 
 async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {

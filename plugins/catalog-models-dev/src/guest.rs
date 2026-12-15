@@ -13,9 +13,7 @@ struct WasmHost<'a> {
 }
 
 #[derive(Default)]
-struct CatalogModelsDevPlugin {
-    cache: CatalogCache,
-}
+struct CatalogModelsDevPlugin;
 
 impl Host for WasmHost<'_> {
     fn call<'a>(
@@ -58,7 +56,6 @@ impl NachoPlugin for CatalogModelsDevPlugin {
     }
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
-        self.cache.invalidate();
         let _ = ctx.provide_service(SERVICE)?;
         let _ = ctx.subscribe(REFRESH_TOPIC)?;
         Ok(())
@@ -67,7 +64,7 @@ impl NachoPlugin for CatalogModelsDevPlugin {
     fn unmount(&self, ctx: PluginCtx) -> Result<(), PluginError> {
         let host = WasmHost {
             ctx,
-            cache: &self.cache,
+            cache: &CatalogCache::default(),
         };
         let _ = block_on(api::unmount(&host));
         Ok(())
@@ -83,7 +80,7 @@ impl NachoPlugin for CatalogModelsDevPlugin {
         let value = request_json(&input)?;
         let host = WasmHost {
             ctx,
-            cache: &self.cache,
+            cache: &CatalogCache::default(),
         };
         let output =
             block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
@@ -94,7 +91,7 @@ impl NachoPlugin for CatalogModelsDevPlugin {
         let value = request_json(&data)?;
         let host = WasmHost {
             ctx,
-            cache: &self.cache,
+            cache: &CatalogCache::default(),
         };
         block_on(api::handle_event(&host, topic, value)).map_err(plugin_error)
     }

@@ -1,20 +1,19 @@
-use std::sync::atomic::{AtomicU32, Ordering};
-
+use nacho_sdk::ephemeral::Ephemeral;
 use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
 
 const SERVICE: &str = "fixture.events";
 const TOPIC: &str = "fixture.ping";
 
 #[derive(Default)]
-struct EmitOnMount {
-    received: AtomicU32,
-}
+struct EmitOnMount;
+
+const COUNTS: Ephemeral = Ephemeral("fixture_events");
 
 impl NachoPlugin for EmitOnMount {
     fn describe(&self) -> Manifest {
         Manifest {
             id: "test.emit-on-mount".to_owned(),
-            version: "0.1.0".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
             provides: vec![SERVICE.to_owned()],
             requires: Vec::new(),
         }
@@ -22,6 +21,7 @@ impl NachoPlugin for EmitOnMount {
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(SERVICE)?;
+        COUNTS.put("received", 0)?;
         let _ = ctx.subscribe(TOPIC)?;
         let _ = ctx.emit(TOPIC, Payload::empty())?;
         Ok(())
@@ -38,12 +38,18 @@ impl NachoPlugin for EmitOnMount {
             let target: String = input.parse_json()?;
             return ctx.call_service(&target, "emit_ping", Payload::empty());
         }
-        Payload::json(&self.received.load(Ordering::SeqCst))
+        if method == "emit_ping" {
+            ctx.emit(TOPIC, Payload::empty())?;
+        }
+        if method == "bounce" {
+            return ctx.call_service("fixture.open", "forward", input);
+        }
+        Payload::json(&COUNTS.get::<u32>("received")?.unwrap_or_default())
     }
 
     fn on_event(&self, _ctx: PluginCtx, topic: &str, _data: Payload) -> Result<(), PluginError> {
         if topic == TOPIC {
-            self.received.fetch_add(1, Ordering::SeqCst);
+            COUNTS.increment("received", 0)?;
         }
         Ok(())
     }

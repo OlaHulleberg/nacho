@@ -1,8 +1,10 @@
 use crate::host::HostError;
 use nacho_contracts::managed_updates::UpdateStatus;
 use std::collections::BTreeSet;
+#[cfg(not(target_os = "wasi"))]
 use std::sync::{Mutex, MutexGuard};
 
+#[cfg(not(target_os = "wasi"))]
 #[derive(Default)]
 pub(crate) struct Live {
     pub launch_inventory: Mutex<Option<Vec<crate::managed::Entry>>>,
@@ -10,7 +12,7 @@ pub(crate) struct Live {
     view: Mutex<View>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct View {
     pub launch_revision: Option<String>,
     pub progress: Option<String>,
@@ -37,8 +39,26 @@ impl View {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 pub(crate) struct Run<'a>(&'a Live);
+#[cfg(not(target_os = "wasi"))]
 impl Live {
+    pub async fn write(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, HostError> {
+        Ok(self.writes.lock().await)
+    }
+    pub fn set_launch(&self, items: Option<Vec<crate::managed::Entry>>) {
+        *self
+            .launch_inventory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = items;
+    }
+    pub fn take_launch(&self) -> Option<Vec<crate::managed::Entry>> {
+        self.launch_inventory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
     pub fn view(&self) -> MutexGuard<'_, View> {
         self.view.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -51,6 +71,7 @@ impl Live {
         Ok(Run(self))
     }
 }
+#[cfg(not(target_os = "wasi"))]
 impl Drop for Run<'_> {
     fn drop(&mut self) {
         let mut v = self.0.view();
@@ -58,3 +79,9 @@ impl Drop for Run<'_> {
         v.progress = None;
     }
 }
+
+#[cfg(target_os = "wasi")]
+#[path = "guest_live.rs"]
+mod shared;
+#[cfg(target_os = "wasi")]
+pub(crate) use shared::Live;

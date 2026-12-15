@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::batch_fetch::{self, BatchCatalog, DownloadTarget, Prepared};
 use super::{
-    build_state, download_verified_wasm, emit_progress, emit_updated, find_catalog_entry,
+    build_state, download_verified_wasm, emit_updated, find_catalog_entry,
     read_contracts_version,
 };
 use crate::host::{Host, HostError, encode};
@@ -36,13 +36,12 @@ pub(super) async fn install_plugin<H: Host>(
         .live()
         .updating
         .start(std::slice::from_ref(&req.plugin_id))?;
-    let _ = emit_progress(host).await;
+    let _ = emit_updated(host).await;
     let outcome = match prepare(host, &req, pin).await {
         Ok(plugin) => commit(host, vec![plugin], None).await,
         Err(error) => Err(error),
     };
     drop(guard);
-    super::clear_progress(host).await;
     let mut state = complete(host, outcome, updating).await?;
     if updating && !req.skip_reconcile {
         report_update(host, &mut state, Some(&req.plugin_id)).await;
@@ -234,7 +233,7 @@ pub(super) async fn install_plugins<H: Host>(
     }
     let ids: Vec<String> = targets.iter().map(|t| t.entry.id.clone()).collect();
     let guard = host.live().updating.start(&ids)?;
-    let _ = emit_progress(host).await;
+    let _ = emit_updated(host).await;
     let responses = batch_fetch::download_many(host, &targets).await;
     let mut prepared = Vec::new();
     for (target, resp) in targets.iter().zip(responses) {
@@ -245,7 +244,6 @@ pub(super) async fn install_plugins<H: Host>(
     }
     let committed = commit(host, prepared, None).await;
     drop(guard);
-    super::clear_progress(host).await;
     let _ = emit_updated(host).await;
     let batch = committed?;
     Ok(InstallPluginsRes {
@@ -337,7 +335,7 @@ pub(super) async fn apply_available_updates<H: Host>(
     let mut remaining_ids: Vec<String> = ordered.iter().map(|item| item.id.clone()).collect();
     let catalog = BatchCatalog::load(host).await?;
     let guard = host.live().updating.start(&remaining_ids)?;
-    let _ = emit_progress(host).await;
+    let _ = emit_updated(host).await;
     let (planned, targets) = plan_updates(&catalog, ordered, &state.sources, &installed, automatic);
     let responses = batch_fetch::download_many(host, &targets)
         .await
@@ -349,7 +347,6 @@ pub(super) async fn apply_available_updates<H: Host>(
         collect_update_batch(host, &guard, &mut remaining_ids, planned, &mut fetched).await;
     let outcome = finish(host, prepared, failures, automatic.then_some(&installed)).await;
     drop(guard);
-    super::clear_progress(host).await;
     complete(host, outcome, !automatic).await
 }
 
@@ -440,7 +437,7 @@ async fn collect_update_batch<H: Host>(
         remaining_ids.retain(|id| id != &plugin_id);
         if !remaining_ids.is_empty() {
             guard.remaining(remaining_ids);
-            let _ = emit_progress(host).await;
+            let _ = emit_updated(host).await;
         }
     }
     (prepared, failures)

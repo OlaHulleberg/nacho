@@ -903,6 +903,7 @@ async fn pr4_restart_and_hot_swap_preserves_session_clears_updater_and_skips_rei
             Payload::json(&json!({ "mode": "stale_status" }))?,
         )
         .await?;
+    kernel2.drain_events().await;
     assert!(version_checks.load(Ordering::SeqCst) >= 1);
     let list: ListAcpRemoteRes =
         call_json(&kernel2, services::ACP_REMOTE, "list", &Value::Null).await?;

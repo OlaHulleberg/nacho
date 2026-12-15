@@ -144,6 +144,7 @@ async fn read(kernel: &Kernel, namespace: &str) -> Result<Value> {
 }
 
 async fn update(kernel: &Kernel, version: &mut u64) -> Result<String> {
+    kernel.drain_events().await;
     let req = json!({"since_version":*version,"include_surfaces":false});
     let res = call(kernel, services::UI, "get_update", req).await?;
     let snapshot = &res["snapshot"];
