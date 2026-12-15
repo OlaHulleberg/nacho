@@ -141,7 +141,7 @@ pub(crate) fn concurrent_wasm_methods(
     service: &str,
 ) -> &'static [&'static str] {
     if service.starts_with(services::UPDATE_PROVIDER_PREFIX) {
-        return &["list", "check", "apply"];
+        return &["list", "check", "apply", "set_policy"];
     }
     if service == services::RUNTIMES {
         return &[

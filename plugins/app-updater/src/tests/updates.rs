@@ -221,6 +221,52 @@ async fn in_flight_checks_respect_dismissals_and_feed_changes() {
 }
 
 #[tokio::test]
+async fn managed_auto_switch_reflects_remote_policy_over_local_held_state() {
+    let host = MockHost::new(appimage_env("0.1.0"));
+    host.respond(
+        services::KERNEL_CONTROL,
+        "status",
+        json!({"active_services":[PROVIDER]}),
+    );
+    let on_key = format!("component:{PROVIDER}:remote-on");
+    let off_key = format!("component:{PROVIDER}:remote-off");
+    crate::state::change(&host, |st| {
+        st.held.insert(on_key.clone());
+        st.held.remove(&off_key);
+    })
+    .await
+    .unwrap();
+    host.respond(
+        PROVIDER,
+        "list",
+        json!([
+            {
+                "id":"remote-on","label":"Remote on","category":"Runtime","target":"Remote",
+                "auto_update":true,"can_apply":true,"status":"current","message":"Updating via Workstation…",
+                "remote_auto_update":true
+            },
+            {
+                "id":"remote-off","label":"Remote off","category":"Runtime","target":"Remote",
+                "auto_update":true,"can_apply":true,"status":"current","remote_auto_update":false
+            }
+        ]),
+    );
+    let root = render(&host, SETTINGS_SLOT).await;
+    assert_eq!(
+        find(&root, "id", &format!("app-updater-auto-{on_key}")).unwrap()["checked"],
+        true
+    );
+    assert_eq!(
+        find(&root, "id", &format!("app-updater-auto-{off_key}")).unwrap()["checked"],
+        false
+    );
+    assert!(
+        root.to_string()
+            .contains("Updating via Workstation…")
+    );
+}
+
+#[tokio::test]
 async fn manual_actions_preserve_outcomes_and_legacy_failures() {
     let host = MockHost::new(appimage_env("0.1.0"));
     host.respond(

@@ -33,6 +33,7 @@ const DISMISSED_UPDATES_KEY: &str = "dismissed_updates";
 const LATEST_HIT_TTL_MS: u64 = 3_600_000;
 const LATEST_MISS_TTL_MS: u64 = 300_000;
 const HOST_CHECK_STALE_MS: u64 = 3_600_000;
+const UPDATING_STALE_MS: u64 = 300_000;
 const STARTUP_CHECK_DELAY_MS: u64 = 6_000;
 const CLEAR_NOTICE_DELAY_MS: u64 = 6_000;
 const PIGGYBACK_DELAY_MS: u64 = 100;
@@ -61,16 +62,61 @@ fn cache_key(host_id: &str, harness_id: &str) -> String {
     format!("{host_id}:{harness_id}")
 }
 
+fn updating_expired(entry: &AcpHarnessVersionStatus, now_ms: u64) -> bool {
+    entry.phase == AcpUpdatePhase::Updating
+        && entry
+            .updated_at_ms
+            .is_some_and(|stamp| now_ms.saturating_sub(stamp) >= UPDATING_STALE_MS)
+}
+
 pub(crate) async fn load_version_statuses<H: Host>(
     host: &H,
     host_id: &str,
 ) -> Vec<AcpHarnessVersionStatus> {
-    let map = load_status_map(host).await;
+    let mut map = load_status_map(host).await;
     let prefix = format!("{host_id}:");
+    let now = now_epoch_ms();
+    let mut changed = false;
+    for (key, entry) in &mut map {
+        if key.starts_with(&prefix) && updating_expired(entry, now) {
+            entry.phase = AcpUpdatePhase::Idle;
+            entry.message = None;
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = store::put(host, NAMESPACE, VERSION_STATUSES_KEY, &map).await;
+    }
     map.into_iter()
         .filter(|(k, _)| k.starts_with(&prefix))
         .map(|(_, v)| v)
         .collect()
+}
+
+pub(crate) async fn clear_host_version_statuses<H: Host>(
+    host: &H,
+    host_id: &str,
+) -> Result<(), HostError> {
+    let prefix = format!("{host_id}:");
+    let mut statuses = load_status_map(host).await;
+    let status_count = statuses.len();
+    statuses.retain(|key, _| !key.starts_with(&prefix));
+    let mut dismissed = load_dismissed_map(host).await;
+    let dismissed_count = dismissed.len();
+    dismissed.retain(|key, _| !key.starts_with(&prefix));
+    let mut changed = false;
+    if statuses.len() != status_count {
+        store::put(host, NAMESPACE, VERSION_STATUSES_KEY, &statuses).await?;
+        changed = true;
+    }
+    if dismissed.len() != dismissed_count {
+        store::put(host, NAMESPACE, DISMISSED_UPDATES_KEY, &dismissed).await?;
+        changed = true;
+    }
+    if changed {
+        let _ = emit_updated(host).await;
+    }
+    Ok(())
 }
 
 pub(crate) async fn load_dismissed_for_host<H: Host>(
@@ -111,6 +157,9 @@ pub(crate) async fn maybe_schedule_piggyback<H: Host>(
     endpoint: &AcpHostEndpoint,
     harness_id: Option<&str>,
 ) {
+    if matches!(crate::cloud::selected(host).await, Ok(true)) {
+        return;
+    }
     let Ok(cfg) = load_config(host).await else {
         return;
     };
@@ -295,11 +344,45 @@ async fn targets_have_cached_versions<H: Host>(
     })
 }
 
+pub(crate) async fn update_harness_with_mode<H: Host>(
+    host: &H,
+    harness_id: &str,
+    background: bool,
+) -> Result<Option<AcpHarnessVersionStatus>, HostError> {
+    if background {
+        let cfg = load_config(host).await?;
+        if resolve_warm_endpoint_no_wake(host, &cfg).await.is_none() {
+            return Ok(None);
+        }
+    }
+    update_harness_rpc(host, harness_id).await.map(Some)
+}
+
+async fn ensure_update_not_in_progress<H: Host>(
+    host: &H,
+    host_id: &str,
+    harness_id: &str,
+) -> Result<(), HostError> {
+    let map = load_status_map(host).await;
+    let now = now_epoch_ms();
+    if let Some(entry) = map.get(&cache_key(host_id, harness_id))
+        && entry.phase == AcpUpdatePhase::Updating
+        && !updating_expired(entry, now)
+    {
+        return Err(HostError::new(
+            "acp_update_busy",
+            "Harness update already in progress.",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn update_harness_rpc<H: Host>(
     host: &H,
     harness_id: &str,
 ) -> Result<AcpHarnessVersionStatus, HostError> {
     let cfg = load_config(host).await?;
+    ensure_update_not_in_progress(host, &cfg.active_host_id, harness_id).await?;
     let harness = find_harness(host, &cfg, harness_id).await?;
     if let Some(status) = try_complete_already_at_target(host, &cfg, &harness).await? {
         return Ok(status);
@@ -312,12 +395,33 @@ pub(crate) async fn update_harness_rpc<H: Host>(
     match post_proxy_json_with_retry::<_, _, AcpProxyUpdateRes>(host, &cfg, call).await {
         Ok((endpoint, res)) => finalize_update_success(host, &cfg, &endpoint, &harness, res).await,
         Err(err) if err.code == "acp_update_busy" => {
-            save_single_status(host, &previous).await?;
+            restore_after_busy(host, &cfg.active_host_id, &harness.id, &previous).await?;
             let _ = emit_updated(host).await;
             Err(err)
         }
         Err(err) => finalize_update_failure(host, &cfg.active_host_id, &harness, err.message).await,
     }
+}
+
+async fn restore_after_busy<H: Host>(
+    host: &H,
+    host_id: &str,
+    harness_id: &str,
+    previous: &AcpHarnessVersionStatus,
+) -> Result<(), HostError> {
+    if previous.phase == AcpUpdatePhase::Updating {
+        return Ok(());
+    }
+    let mut map = load_status_map(host).await;
+    let key = cache_key(host_id, harness_id);
+    if !map
+        .get(&key)
+        .is_some_and(|entry| entry.phase == AcpUpdatePhase::Updating)
+    {
+        return Ok(());
+    }
+    map.insert(key, previous.clone());
+    store::put(host, NAMESPACE, VERSION_STATUSES_KEY, &map).await
 }
 
 async fn try_complete_already_at_target<H: Host>(
@@ -419,6 +523,7 @@ pub(crate) async fn update_all_harnesses_rpc<H: Host>(
     for id in outdated_ids {
         match update_harness_rpc(host, &id).await {
             Ok(st) => results.push(st),
+            Err(err) if err.code == "acp_update_busy" => {}
             Err(err) => {
                 if let Some(harness) = harnesses.iter().find(|h| h.id == id)
                     && let Ok(st) =
@@ -501,15 +606,23 @@ async fn mark_phase_updating<H: Host>(
 ) -> Result<AcpHarnessVersionStatus, HostError> {
     let mut map = load_status_map(host).await;
     let key = cache_key(host_id, &harness.id);
+    let now = now_epoch_ms();
     let entry = map.entry(key).or_insert_with(|| AcpHarnessVersionStatus {
         harness_id: harness.id.clone(),
         host_id: host_id.to_owned(),
         installed: true,
         ..AcpHarnessVersionStatus::default()
     });
+    if entry.phase == AcpUpdatePhase::Updating && !updating_expired(entry, now) {
+        return Err(HostError::new(
+            "acp_update_busy",
+            "Harness update already in progress.",
+        ));
+    }
     let previous = entry.clone();
     entry.phase = AcpUpdatePhase::Updating;
     entry.message = Some(format!("Updating {}...", harness.label));
+    entry.updated_at_ms = Some(now);
     store::put(host, NAMESPACE, VERSION_STATUSES_KEY, &map).await?;
     emit_updated(host).await?;
     Ok(previous)

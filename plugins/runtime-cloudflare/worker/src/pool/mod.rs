@@ -1,6 +1,7 @@
 mod access;
 #[cfg(target_arch = "wasm32")]
 mod bridge;
+pub(crate) mod deploy_lease;
 pub(crate) mod error;
 #[cfg(target_arch = "wasm32")]
 mod management;
@@ -16,11 +17,34 @@ mod projection;
 pub(crate) use projection::setup;
 #[cfg(target_arch = "wasm32")]
 mod rpc;
+pub(crate) mod updates;
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) use ledger::{legacy_change, revision};
 #[cfg(target_arch = "wasm32")]
-pub(crate) use rpc::{dispatch, usage_request};
+pub(crate) use rpc::usage_request;
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct Runtime<'a> {
+    pub kernel: &'a nacho_kernel::Kernel,
+    pub state: &'a worker::State,
+    pub env: &'a worker::Env,
+    pub owner: &'a crate::alarm::Owner,
+    pub updates: &'a std::rc::Rc<updates::Coordinator>,
+    pub last_turn: &'a std::rc::Rc<std::cell::Cell<Option<u64>>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn dispatch(
+    runtime: &Runtime<'_>,
+    method: &str,
+    req: &mut worker::Request,
+) -> Result<worker::Response, nacho_kernel::KernelError> {
+    if method == "deploy-lease" {
+        return deploy_lease::dispatch(runtime, req).await;
+    }
+    rpc::dispatch(runtime, method, req).await
+}
 
 use std::collections::BTreeMap;
 

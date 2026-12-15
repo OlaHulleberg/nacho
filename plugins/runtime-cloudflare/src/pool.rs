@@ -210,7 +210,7 @@ async fn retry_edit_after_conflict<H: Host>(
     }
 }
 
-async fn manage_read<H: Host>(
+pub(crate) async fn manage_read<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     base: &str,

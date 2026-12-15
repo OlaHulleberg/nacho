@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use nacho_contracts::{services, topics};
 use nacho_kernel::{
@@ -15,12 +15,14 @@ use crate::manifest::{
 
 pub struct AcpRemoteNativePlugin {
     ctx: Mutex<Option<Context>>,
+    update_busy: Arc<Mutex<bool>>,
 }
 
 impl AcpRemoteNativePlugin {
     pub fn new() -> Self {
         Self {
             ctx: Mutex::new(None),
+            update_busy: Arc::new(Mutex::new(false)),
         }
     }
 
@@ -132,6 +134,11 @@ impl PluginInstance for AcpRemoteNativePlugin {
             let ctx = self.context()?;
             let host = ContextHost { ctx };
             let value = request_json(&input)?;
+            let _guard = if update_operation(service, method, &value) {
+                Some(UpdateBusyGuard::acquire(&self.update_busy)?)
+            } else {
+                None
+            };
             let output = api::dispatch(&host, service, method, value)
                 .await
                 .map_err(kernel_error)?;
@@ -170,6 +177,51 @@ impl PluginInstance for AcpRemoteNativePlugin {
             Ok(InterceptOutcome::Pass(Payload::json(&updated)?))
         })
     }
+}
+
+struct UpdateBusyGuard {
+    busy: Arc<Mutex<bool>>,
+}
+
+impl UpdateBusyGuard {
+    fn acquire(busy: &Arc<Mutex<bool>>) -> Result<Self, KernelError> {
+        let mut held = busy.lock().unwrap_or_else(|error| error.into_inner());
+        if *held {
+            return Err(KernelError::plugin(
+                "acp_update_busy",
+                "Harness update already in progress.",
+            ));
+        }
+        *held = true;
+        Ok(Self {
+            busy: Arc::clone(busy),
+        })
+    }
+}
+
+impl Drop for UpdateBusyGuard {
+    fn drop(&mut self) {
+        let mut held = self
+            .busy
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *held = false;
+    }
+}
+
+fn update_operation(service: &str, method: &str, input: &Value) -> bool {
+    if service == crate::manifest::UPDATE_SERVICE {
+        return method == "apply";
+    }
+    if service == services::ACP_REMOTE {
+        return matches!(method, "update_harness" | "update_all_harnesses");
+    }
+    service == crate::manifest::UI_SERVICE
+        && method == "ui_action"
+        && matches!(
+            input["action_id"].as_str(),
+            Some("update_harness" | "update_all_harnesses")
+        )
 }
 
 fn request_json(payload: &Payload) -> Result<Value, KernelError> {

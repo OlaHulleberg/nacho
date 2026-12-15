@@ -21,6 +21,7 @@ pub(super) async fn reconcile<H: Host>(host: &H, pass: &mut Pass) -> Result<(), 
     } else {
         managed::list(host, false, owner.as_deref()).await
     };
+    entries.retain(|entry| entry.item.remote_auto_update.is_none());
     if entries.is_empty() {
         return Ok(());
     }
@@ -30,6 +31,7 @@ pub(super) async fn reconcile<H: Host>(host: &H, pass: &mut Pass) -> Result<(), 
     }
     if !pass.report.updated.is_empty() {
         entries = managed::list(host, false, owner.as_deref()).await;
+        entries.retain(|entry| entry.item.remote_auto_update.is_none());
     }
     for entry in entries.iter().filter(|e| e.item.category != "Runtime") {
         process(host, pass, entry).await?;

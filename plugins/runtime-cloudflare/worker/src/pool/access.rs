@@ -1,10 +1,10 @@
 use nacho_contracts::services;
 use serde_json::{Value, json};
 
+use super::updates::{HARNESS_UPDATES, PROXY_UPDATES};
+pub(super) use super::updates::ACP_UI;
+
 pub(super) const HOST: &str = "service.acp_host.boat";
-const PROXY_UPDATES: &str = "service.update_provider.acp_proxy";
-pub(super) const HARNESS_UPDATES: &str = "service.update_provider.harnesses";
-pub(super) const ACP_UI: &str = "service.ui.acp_remote";
 pub(super) const SANDBOX_UI: &str = "service.ui.sandboxes";
 
 fn sandbox_session_method(method: &str) -> bool {
@@ -79,8 +79,8 @@ pub(super) fn allowed(service: &str, method: &str) -> bool {
             method,
             "list" | "set_strategy" | "set_budget" | "reset_usage" | "probe_usage"
         ),
-        PROXY_UPDATES => matches!(method, "list" | "check" | "apply"),
-        HARNESS_UPDATES => matches!(method, "list" | "check" | "apply" | "dismiss"),
+        PROXY_UPDATES => matches!(method, "list" | "check" | "apply" | "set_policy"),
+        HARNESS_UPDATES => matches!(method, "list" | "check" | "apply" | "dismiss" | "set_policy"),
         ACP_UI | SANDBOX_UI => matches!(method, "render_ui" | "ui_action"),
         "service.sandbox.boat" => {
             sandbox_session_method(method)
@@ -118,7 +118,8 @@ pub(super) fn include_acp_projection(service: &str, method: &str, requested: boo
                 | "auth_status"
                 | "list_integrations"
         ),
-        ACP_UI | HARNESS_UPDATES => true,
+        ACP_UI => true,
+        HARNESS_UPDATES => !matches!(method, "list" | "set_policy"),
         _ => false,
     }
 }
@@ -243,5 +244,10 @@ mod tests {
             assert!(!include_acp_projection(service, method, false));
         }
         assert!(!include_acp_projection(HOST, "refresh", true));
+        for method in ["list", "set_policy"] {
+            assert!(!include_acp_projection(HARNESS_UPDATES, method, true));
+            assert!(allowed(HARNESS_UPDATES, method));
+            assert!(allowed(PROXY_UPDATES, method));
+        }
     }
 }

@@ -183,6 +183,10 @@ async fn handle(state: &State, env: &Env, req: &mut Request) -> Result<Value> {
             db.renew_active(input["session_id"].as_str().ok_or(INVALID)?, edge::now())?;
             return Ok(json!({"ok":true}));
         }
+        ("POST", "/internal/pool/notify") => {
+            watch::broadcast(state, json!({"type":"pool_changed"}), None);
+            return Ok(json!({"ok": true}));
+        }
         ("POST", "/sync/enroll") => return summary(env, &db, enroll(state, env, req).await?).await,
         _ => {}
     }

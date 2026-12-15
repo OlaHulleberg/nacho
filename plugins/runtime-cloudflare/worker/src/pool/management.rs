@@ -1,4 +1,5 @@
-use super::{Edit, ledger, rpc};
+use super::updates::{self, HARNESS_UPDATES, PROXY_UPDATES};
+use super::{Edit, Runtime, ledger, rpc};
 use crate::alarm::Owner;
 use crate::worker_app::{json_failure, json_response};
 use nacho_contracts::services;
@@ -82,9 +83,7 @@ fn patch(
 }
 
 pub(super) async fn manage(
-    kernel: &Kernel,
-    sql: &SqlStorage,
-    owner: &Owner,
+    runtime: &Runtime<'_>,
     request: Value,
 ) -> Result<Response, KernelError> {
     let service = request["service"].as_str().unwrap_or_default();
@@ -96,13 +95,15 @@ pub(super) async fn manage(
     if service == HOST && (input["field"] == "api_key" || input["payload"]["field"] == "api_key") {
         return json_response(&json!({"error":"configure_worker_secret"}), 400);
     }
+    let kernel = runtime.kernel;
+    let sql = runtime.state.storage().sql();
     if edit(&request) {
         let expected_revision = request["expected_revision"].as_u64().ok_or_else(invalid)?;
         let operation_id = request["operation_id"]
             .as_str()
             .ok_or_else(invalid)?
             .to_owned();
-        if let Some(value) = patch(sql, service, method, input)? {
+        if let Some(value) = patch(&sql, service, method, input)? {
             let edit = Edit {
                 expected_revision,
                 operation_id,
@@ -111,34 +112,67 @@ pub(super) async fn manage(
             if !edit.patch.valid() {
                 return Err(invalid());
             }
-            let response = rpc::apply(sql, kernel, edit)?;
+            let response = rpc::apply(&sql, kernel, edit)?;
             if response.status_code() != 200 {
                 return Ok(response);
             }
             return respond(kernel, &request, json!({"ok":true,"data":null})).await;
         }
-        if expected_revision != ledger::revision(sql)? {
+        if expected_revision != ledger::revision(&sql)? {
             return json_response(&json!({"error":"revision_conflict"}), 409);
         }
     }
-    let mut value = invoke_managed(kernel, owner, service, method, input).await?;
-    if service == services::SANDBOXES
-        && method == "list"
-        && let Some(providers) = value["providers"].as_array_mut()
+    let mut value = invoke_pool(runtime, &sql, service, method, input).await?;
+    sanitize_sandboxes(service, method, &mut value);
+    respond(kernel, &request, public_result(service, method, value)).await
+}
+
+fn sanitize_sandboxes(service: &str, method: &str, value: &mut Value) {
+    if service != services::SANDBOXES || method != "list" {
+        return;
+    }
+    let Some(providers) = value["providers"].as_array_mut() else {
+        return;
+    };
+    for view in providers
+        .iter_mut()
+        .filter(|view| view["provider"]["id"] == "boat")
     {
-        for view in providers
-            .iter_mut()
-            .filter(|view| view["provider"]["id"] == "boat")
-        {
-            view["provider"]["config_fields"] = json!([]);
-            view["provider"]["actions"] = json!([]);
-            if view["provider"]["readiness"] != "ready" {
-                view["provider"]["status_detail"] =
-                    "Configure the BOAT_API_KEY Worker secret".into();
-            }
+        view["provider"]["config_fields"] = json!([]);
+        view["provider"]["actions"] = json!([]);
+        if view["provider"]["readiness"] != "ready" {
+            view["provider"]["status_detail"] = "Configure the BOAT_API_KEY Worker secret".into();
         }
     }
-    respond(kernel, &request, public_result(service, method, value)).await
+}
+
+async fn invoke_pool(
+    runtime: &Runtime<'_>,
+    sql: &SqlStorage,
+    service: &str,
+    method: &str,
+    input: &Value,
+) -> Result<Value, KernelError> {
+    if matches!(service, PROXY_UPDATES | HARNESS_UPDATES) && method == "set_policy" {
+        return runtime
+            .updates
+            .set_policy(service, input.clone(), sql, runtime.env)
+            .await;
+    }
+    if updates::manual_target(service, method, input).is_some() {
+        return runtime
+            .updates
+            .run_manual(runtime, service, method, input.clone())
+            .await;
+    }
+    let mut value = invoke_managed(runtime.kernel, runtime.owner, service, method, input).await?;
+    if matches!(service, PROXY_UPDATES | HARNESS_UPDATES) && method == "list" {
+        value = runtime.updates.overlay_list(service, value, sql);
+    }
+    if matches!(service, PROXY_UPDATES | HARNESS_UPDATES) && matches!(method, "check" | "dismiss") {
+        crate::account::notify_pool_changed(runtime.env).await;
+    }
+    Ok(value)
 }
 
 async fn invoke_managed(

@@ -8,8 +8,7 @@ use serde_json::{Value, json};
 use worker::{Request, Response, SqlStorage, State};
 
 use super::ledger::{self, ACP, POLICY, Receipt};
-use super::{Edit, fingerprint, projection};
-use crate::alarm::Owner;
+use super::{Edit, Runtime, fingerprint, projection};
 use crate::worker_app::{json_failure, json_response, worker_failure};
 
 #[derive(Deserialize)]
@@ -19,13 +18,13 @@ struct Usage {
     record: RecordSandboxUsageReq,
 }
 
-pub(crate) async fn dispatch(
-    kernel: &Kernel,
-    state: &State,
-    owner: &Owner,
+pub(super) async fn dispatch(
+    runtime: &Runtime<'_>,
     method: &str,
     req: &mut Request,
 ) -> Result<Response, KernelError> {
+    let kernel = runtime.kernel;
+    let state = runtime.state;
     match (req.method().as_ref(), method) {
         ("GET", "projection") => {
             let url = req.url().map_err(worker_failure)?;
@@ -45,9 +44,7 @@ pub(crate) async fn dispatch(
         ("POST", "manage") => {
             let body = req.text().await.map_err(worker_failure)?;
             super::management::manage(
-                kernel,
-                &state.storage().sql(),
-                owner,
+                runtime,
                 serde_json::from_str(&body).map_err(json_failure)?,
             )
             .await

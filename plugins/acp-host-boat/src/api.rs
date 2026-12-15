@@ -300,7 +300,7 @@ async fn action_reset_vm<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
         ..Default::default()
     };
     store::put(host, NAMESPACE, cfg.state_key(), &reset).await?;
-    emit_updated(host).await?;
+    emit_host_reset(host).await?;
     Ok(UiActionRes {
         ok: true,
         message: Some(
@@ -1630,6 +1630,15 @@ async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
     host.emit(
         topics::UI_UPDATED,
         json!({ "kind": "acp_remote", "host_id": HOST_ID }),
+    )
+    .await
+}
+
+async fn emit_host_reset<H: Host>(host: &H) -> Result<(), HostError> {
+    let _ = host.emit(topics::UPDATES_CHANGED, Value::Null).await;
+    host.emit(
+        topics::UI_UPDATED,
+        json!({ "kind": "acp_remote", "host_id": HOST_ID, "host_reset": true }),
     )
     .await
 }

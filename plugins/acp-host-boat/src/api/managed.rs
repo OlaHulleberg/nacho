@@ -39,25 +39,13 @@ async fn dispatch_cloud<H: Host>(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
-    let cache_key = format!("cloud_managed_list:{}", pool.id());
-    if method == "list" {
-        if input["sidebar_only"] == true {
-            return Ok(json!([]));
-        }
-        if input["cached_only"] == true {
-            return Ok(store::get::<Value, _>(host, NAMESPACE, &cache_key)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| json!([])));
-        }
-        let result = pool.call(host, UPDATE_SERVICE, method, input).await?;
-        let _ = store::put(host, NAMESPACE, &cache_key, &result).await;
-        return Ok(result);
+    if method == "list" && input["sidebar_only"] == true {
+        return Ok(json!([]));
     }
-    let _ = store::delete(host, NAMESPACE, &cache_key).await;
     let result = pool.call(host, UPDATE_SERVICE, method, input).await;
-    let _ = host.emit(topics::UPDATES_CHANGED, Value::Null).await;
+    if method != "list" {
+        let _ = host.emit(topics::UPDATES_CHANGED, Value::Null).await;
+    }
     result
 }
 
@@ -101,7 +89,7 @@ async fn local<H: Host>(host: &H, method: &str, input: Value) -> Result<Value, H
     if method == "check" && active.is_none() {
         return check_foreground(host, &cfg, state).await;
     }
-    let Some(next) = release::latest(host, method == "check").await else {
+    let Some(next) = release::latest(host, !req.background).await else {
         return Err(release_unavailable());
     };
     if method == "apply" && state.identity.as_ref().is_some_and(|id| !next.advances(id)) {
@@ -310,5 +298,6 @@ fn item(
             _ if current.is_none() => Some("Installs on first use.".into()),
             _ => None,
         },
+        ..Default::default()
     }
 }

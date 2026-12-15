@@ -1,11 +1,11 @@
 use nacho_contracts::managed_updates::ListManagedUpdatesRes;
-use nacho_contracts::storage::{KvComparePutReq, KvPutReq};
+use nacho_contracts::storage::{KvComparePutReq, KvListReq, KvListRes, KvPutReq};
 use nacho_contracts::timer::ScheduleTimerReq;
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
 
 use crate::api::{CloudflareConfig, load_config, post_json};
-use crate::host::{Host, HostError, call_void};
+use crate::host::{Host, HostError, call_json, call_void};
 use crate::manifest::{ID, NAMESPACE};
 use crate::{release, store};
 
@@ -31,12 +31,69 @@ pub(super) async fn route<H: Host>(
     else {
         return Ok(None);
     };
+    if input["method"] == "set_policy" {
+        return forward_update_call(host, cfg, service, input).await.map(Some);
+    }
     if input["method"] != "list" {
         mark_stale(host, cfg, service).await;
     } else if input["input"]["cached_only"] == true {
         return cached(host, cfg, service).await.map(Some);
+    } else if input["input"]["sidebar_only"] != true {
+        let base = cfg.worker_url.trim_end_matches('/');
+        let result = crate::pool::manage_read(host, cfg, base, input.clone()).await?;
+        if let Some(items) = result.as_array() {
+            let cache = json!({"at":release::now_ms(),"scope":scope(cfg),"items":items});
+            let _ = store::put(host, NAMESPACE, &key(service), &cache).await;
+        }
+        return Ok(Some(result));
     }
     Ok(None)
+}
+
+pub(crate) async fn forward_update_call<H: Host>(
+    host: &H,
+    cfg: &CloudflareConfig,
+    service: &str,
+    input: &Value,
+) -> Result<Value, HostError> {
+    let base = cfg.worker_url.trim_end_matches('/');
+    let result = crate::pool::manage_read(host, cfg, base, input.clone()).await?;
+    if input["method"] == "set_policy" {
+        mark_stale(host, cfg, service).await;
+    }
+    Ok(result)
+}
+
+pub(crate) async fn mark_all_stale<H: Host>(host: &H) {
+    let request = KvListReq {
+        namespace: NAMESPACE.into(),
+        prefix: "update_list:".into(),
+    };
+    let Ok(list) =
+        call_json::<_, _, KvListRes>(host, services::STORAGE, "kv_list", &request).await
+    else {
+        return;
+    };
+    for entry in list.entries {
+        mark_entry_stale(host, entry.key, entry.value).await;
+    }
+}
+
+async fn mark_entry_stale<H: Host>(host: &H, key: String, value: Value) {
+    if value["at"].is_null() {
+        return;
+    }
+    let mut stale = value.clone();
+    stale["at"] = Value::Null;
+    let request = KvComparePutReq {
+        expected: Some(value),
+        write: KvPutReq {
+            namespace: NAMESPACE.into(),
+            key,
+            value: stale,
+        },
+    };
+    let _ = call_void(host, services::STORAGE, "kv_compare_put", &request).await;
 }
 
 async fn mark_stale<H: Host>(host: &H, cfg: &CloudflareConfig, service: &str) {

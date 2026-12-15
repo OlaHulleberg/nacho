@@ -52,6 +52,7 @@ struct FakeHost {
     stream_response: Mutex<Option<HttpResponse>>,
     versions_response: Mutex<Option<HttpResponse>>,
     update_response: Mutex<Option<HttpResponse>>,
+    update_side_effect: Mutex<Option<nacho_contracts::acp_remote::AcpHarnessVersionStatus>>,
     update_calls: Mutex<Vec<String>>,
     update_phases_seen: Mutex<Vec<BTreeMap<String, nacho_contracts::acp_remote::AcpUpdatePhase>>>,
     upstream_response: Mutex<Option<HttpResponse>>,
@@ -284,6 +285,7 @@ impl FakeHost {
             })
             .unwrap_or_default();
         self.update_phases_seen.lock().unwrap().push(phases);
+        self.apply_update_side_effect();
         if let Some(resp) = self.update_response.lock().unwrap().clone() {
             return encode(&resp);
         }
@@ -299,6 +301,36 @@ impl FakeHost {
             })
             .unwrap(),
         })
+    }
+
+    fn apply_update_side_effect(&self) {
+        let Some(status) = self.update_side_effect.lock().unwrap().take() else {
+            return;
+        };
+        let mut map = self
+            .kv
+            .lock()
+            .unwrap()
+            .get(&(
+                crate::manifest::NAMESPACE.to_owned(),
+                "version_statuses".to_owned(),
+            ))
+            .cloned()
+            .and_then(|value| {
+                serde_json::from_value::<
+                    BTreeMap<String, nacho_contracts::acp_remote::AcpHarnessVersionStatus>,
+                >(value)
+                .ok()
+            })
+            .unwrap_or_default();
+        map.insert(format!("{}:{}", status.host_id, status.harness_id), status);
+        self.kv.lock().unwrap().insert(
+            (
+                crate::manifest::NAMESPACE.to_owned(),
+                "version_statuses".to_owned(),
+            ),
+            serde_json::to_value(&map).unwrap(),
+        );
     }
 
     fn handle_stream(&self, input: Value) -> Result<Value, HostError> {
@@ -1942,6 +1974,7 @@ fn cloud_list_retains_harnesses_on_timeout_and_refreshes_after_mutation() {
 mod complete;
 mod minimum;
 mod perf;
+mod updates;
 
 #[test]
 fn managed_cli_conflict_defers_without_losing_the_available_update() {

@@ -21,15 +21,13 @@ pub(super) async fn dispatch<H: Host>(
         return Ok(json!([]));
     }
     if let Some(runtime) = cloud::runtime(host).await? {
-        if method == "list" {
-            if let Some(view) = cloud::cached(host, &runtime).await? {
-                return encode(&items(&view.snapshot));
-            }
-            if input["cached_only"] == true {
-                return Ok(json!([]));
-            }
+        if matches!(
+            method,
+            "list" | "check" | "apply" | "dismiss" | "set_policy"
+        ) {
+            return cloud::forward(host, &runtime, UPDATE_SERVICE, method, input).await;
         }
-        return cloud::forward(host, &runtime, UPDATE_SERVICE, method, input).await;
+        return Err(super::unknown(UPDATE_SERVICE, method));
     }
     let items = items(&super::build_snapshot(host).await?);
     if method == "list" {
@@ -44,8 +42,9 @@ pub(super) async fn dispatch<H: Host>(
         .find(|item| item.id == req.id)
         .ok_or_else(|| HostError::new("missing_harness", "This CLI is no longer active."))?;
     let payload = json!({"harness_id":req.id, "force":true, "latest_version":item.latest_version});
+    let apply_allowed = item.can_apply || item.status == UpdateStatus::Updating;
     match method {
-        "apply" if item.can_apply => apply(host, &req.id).await,
+        "apply" if apply_allowed => apply(host, &req.id, req.background).await,
         "dismiss" => updates::dismiss_update_rpc(host, payload).await,
         _ => Err(super::unknown(UPDATE_SERVICE, method)),
     }
@@ -83,7 +82,8 @@ async fn check_managed<H: Host>(
             items: Vec::new(),
         });
     }
-    let statuses = match updates::check_versions_batch(host, Some(&wanted), true).await {
+    let force = !req.background;
+    let statuses = match updates::check_versions_batch(host, Some(&wanted), force).await {
         Ok(statuses) => statuses,
         Err(err) => {
             return encode(&ManagedUpdateRes {
@@ -142,11 +142,19 @@ fn format_check_res(
     }
 }
 
-async fn apply<H: Host>(host: &H, id: &str) -> Result<Value, HostError> {
-    let (outcome, message) = match updates::update_harness_rpc(host, id).await {
+async fn apply<H: Host>(
+    host: &H,
+    id: &str,
+    background: bool,
+) -> Result<Value, HostError> {
+    let (outcome, message) = match updates::update_harness_with_mode(host, id, background).await {
+        Ok(None) => (
+            Outcome::Skipped,
+            Some("Host is asleep; update skipped.".to_owned()),
+        ),
         Err(err) if err.code == "acp_update_busy" => (Outcome::DeferredBusy, Some(err.message)),
         Err(err) => (Outcome::Failed, Some(err.message)),
-        Ok(status) => match status.phase {
+        Ok(Some(status)) => match status.phase {
             AcpUpdatePhase::Failed | AcpUpdatePhase::Unchanged => (Outcome::Failed, status.message),
             _ => (Outcome::Applied, status.message),
         },

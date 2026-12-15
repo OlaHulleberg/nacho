@@ -160,12 +160,7 @@ pub(super) async fn event(
     }
     match data["kind"].as_str() {
         Some("open") if key == ACCOUNT || watch.attempts > 0 => {
-            watch.connected = true;
-            watch.attempts = 0;
-            watch.save(host, key).await?;
-            if key == ACCOUNT {
-                timers::schedule_pull(host, c).await;
-            }
+            open_watch(host, c, key, &mut watch).await?;
         }
         Some("message") if key == ACCOUNT => message(host, c, &parse(&data["data"])?).await?,
         Some("closed") if key == TURN => turn::closed(host, c, watch, data).await?,
@@ -183,7 +178,42 @@ pub(super) async fn event(
     Ok(())
 }
 
+async fn open_watch(
+    host: &impl Host,
+    c: &CloudflareConfig,
+    key: &str,
+    watch: &mut Watch,
+) -> Result<(), HostError> {
+    let reconnected = watch.attempts > 0;
+    watch.connected = true;
+    watch.attempts = 0;
+    watch.save(host, key).await?;
+    if key == ACCOUNT {
+        timers::schedule_pull(host, c).await;
+        if reconnected {
+            refresh_pool_state(host, c).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn refresh_pool_state(
+    host: &impl Host,
+    c: &CloudflareConfig,
+) -> Result<(), HostError> {
+    crate::pool::updates::mark_all_stale(host).await;
+    if crate::rollout::cloud_updates(c) {
+        let _ = crate::rollout::fetch_deploy_lease(host, c).await;
+    }
+    crate::account::emit_pool_updated(host).await?;
+    crate::api::emit_sidebar_slots_updated(host).await;
+    Ok(())
+}
+
 async fn message(host: &impl Host, c: &CloudflareConfig, frame: &Value) -> Result<(), HostError> {
+    if frame["type"] == "pool_changed" {
+        return refresh_pool_state(host, c).await;
+    }
     let changed = match frame["type"].as_str() {
         Some("hello") => apply_active(host, &frame["active_sessions"]).await?,
         Some("changed") => match (frame["session_id"].as_str(), frame["running"].as_bool()) {

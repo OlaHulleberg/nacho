@@ -51,7 +51,10 @@ pub(super) fn section(page: &Page) -> UiNode {
                 _ => children.push(button(entry, "check", None, ButtonVariant::Icon)),
             }
             if item.auto_update {
-                children.push(switch(Some(&key), !page.st.held.contains(&key)));
+                let checked = item
+                    .remote_auto_update
+                    .unwrap_or_else(|| !page.st.held.contains(&key));
+                children.push(switch(Some(&key), checked));
             }
             let divider = i + 1 < page.entries.len();
             if let Some(note) = &item.message {

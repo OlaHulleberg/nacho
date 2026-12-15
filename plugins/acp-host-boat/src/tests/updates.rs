@@ -1,4 +1,5 @@
 use super::*;
+use nacho_contracts::topics;
 use crate::manifest::{CONFIG_KEY, NAMESPACE, UPDATE_SERVICE};
 use crate::provision::PROXY_RELEASE_BASE;
 use crate::release::{latest, parse_manifest};
@@ -115,7 +116,7 @@ fn forced_check_and_apply_advance_version_without_downgrade_or_offline_restart()
     assert!(action(&host, "check").is_err());
     ensure(&host);
     assert_eq!(host.vm_commands.lock().unwrap().len(), 2);
-    assert_eq!(fetch_count(&host), 4);
+    assert_eq!(fetch_count(&host), 5);
 }
 
 #[test]
@@ -364,4 +365,156 @@ fn foreground_check_skips_probe_when_asleep_and_uses_bounded_parallel_probe_when
     assert_eq!(asleep["outcome"], "applied");
     assert_eq!(*host.health_calls.lock().unwrap(), 0);
     assert_eq!(*host.last_health_timeout_ms.lock().unwrap(), None);
+}
+
+#[test]
+fn background_check_respects_release_ttl_cache() {
+    let host = FakeHost::default();
+    ensure(&host);
+    let baseline = fetch_count(&host);
+    let cached_release = manifest("abcd12345678", "0.1.3");
+    let cache = json!({
+        "checked_ms": crate::lease::now_epoch_ms(),
+        "release": cached_release
+    });
+    host.kv.lock().unwrap().insert(
+        (NAMESPACE.to_owned(), "proxy_release_v1".to_owned()),
+        cache,
+    );
+    *host.release.lock().unwrap() = Some(manifest("fedcba654321", "0.1.4"));
+
+    let background_result = background(&host, "check");
+    assert_eq!(background_result["ok"], true);
+    assert_eq!(fetch_count(&host), baseline);
+
+    action(&host, "check").unwrap();
+    assert_eq!(fetch_count(&host), baseline + 1);
+}
+
+#[test]
+fn cloud_managed_list_forwards_directly_without_local_cache() {
+    let host = FakeHost::default();
+    host.kv
+        .lock()
+        .unwrap()
+        .insert(("runtimes".to_owned(), "default".to_owned()), json!("remote"));
+    *host.pool_response.lock().unwrap() = json!([{ "id": "worker" }]);
+    let first = block_on(api::dispatch(
+        &host,
+        UPDATE_SERVICE,
+        "list",
+        json!({"cached_only": true}),
+    ))
+    .unwrap();
+    assert_eq!(first, json!([{ "id": "worker" }]));
+    *host.pool_response.lock().unwrap() = json!([{ "id": "worker", "status": "available" }]);
+    let second = block_on(api::dispatch(
+        &host,
+        UPDATE_SERVICE,
+        "list",
+        json!({"cached_only": true}),
+    ))
+    .unwrap();
+    assert_eq!(second, json!([{ "id": "worker", "status": "available" }]));
+    block_on(api::dispatch(
+        &host,
+        UPDATE_SERVICE,
+        "set_policy",
+        json!({"id": "harness", "enabled": true}),
+    ))
+    .unwrap();
+    let requests = host.pool_requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0]["service"], UPDATE_SERVICE);
+    assert_eq!(requests[0]["method"], "list");
+    assert_eq!(requests[0]["input"]["cached_only"], true);
+    assert_eq!(requests[2]["method"], "set_policy");
+    assert!(
+        !host
+            .kv
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|(ns, key)| ns == NAMESPACE && key.starts_with("cloud_managed_list"))
+    );
+}
+
+fn host_reset_events(host: &FakeHost) -> Vec<Value> {
+    host.emitted
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(topic, _)| topic == topics::UI_UPDATED)
+        .map(|(_, data)| data.clone())
+        .filter(|data| data["host_reset"] == true)
+        .collect()
+}
+
+#[test]
+fn reset_vm_emits_host_reset_event() {
+    let host = FakeHost::default();
+    let result: Value = serde_json::from_value(
+        block_on(api::dispatch(&host, SERVICE, "reset_vm", Value::Null)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result["ok"], true);
+    let events = host_reset_events(&host);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["kind"], "acp_remote");
+    assert_eq!(events[0]["host_id"], "boat");
+}
+
+#[test]
+fn backup_restore_emits_host_reset_event() {
+    let host = FakeHost::default();
+    let cfg = nacho_boat_client::Connection {
+        api_key: "boat_shared_key".into(),
+        deployment_id: Some("test".into()),
+        ..Default::default()
+    };
+    let scope = block_on(nacho_boat_client::ownership::Scope::new(&host, &cfg, None)).unwrap();
+    let mut labels = scope.labels().clone();
+    labels["nacho_backup"] = json!("true");
+    labels["nacho_pinned"] = json!("true");
+    labels["nacho_source_vm"] = json!("bx_source");
+    let name = "backup-1";
+    let created_at = "2026-01-01T00:00:00Z";
+    host.saved_snapshots.lock().unwrap().insert(
+        name.to_owned(),
+        json!({
+            "name": name,
+            "status": "ready",
+            "createdAt": created_at,
+            "sourceSandboxId": "bx_source",
+            "snapshotId": "snap-1"
+        }),
+    );
+    let backup = json!({
+        "labels": labels,
+        "name": name,
+        "source": "bx_source",
+        "created_at": created_at,
+        "snapshot_id": "snap-1"
+    });
+    let backup_key = format!(
+        "backup:{}:{name}",
+        nacho_boat_client::ownership::digest(cfg.api_base.trim_end_matches('/'))
+    );
+    block_on(crate::store::put(&host, "boat_lifecycle", &backup_key, &backup)).unwrap();
+
+    let result: Value = serde_json::from_value(
+        block_on(api::dispatch(
+            &host,
+            SERVICE,
+            "restore_saved_snapshot",
+            json!({"name": name}),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result["ok"], true);
+    let events = host_reset_events(&host);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["kind"], "acp_remote");
+    assert_eq!(events[0]["host_id"], "boat");
 }

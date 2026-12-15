@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use crate::api::{CloudflareConfig, ENROLLMENT_REQUIRED, stored_config};
 use crate::host::{Host, HostError, decode, encode};
+use crate::rollout::DeployLeaseState;
 use crate::sidebar_ui::{WorkerUpdatePhase, WorkerUpdateState};
 use crate::update;
 
@@ -22,7 +23,12 @@ pub(crate) async fn dispatch<H: Host>(
         let Ok(Some(cfg)) = stored_config(host).await else {
             return Ok(json!([]));
         };
-        return encode(&[item(&cfg, update::load_update_state(host).await)]);
+        let lease = crate::rollout::cached_deploy_lease(host).await;
+        return encode(&[item(
+            &cfg,
+            update::load_update_state(host).await,
+            lease.as_ref(),
+        )]);
     }
     let req: ManagedUpdateReq = decode(input)?;
     let matches_worker = req.id == "worker"
@@ -57,7 +63,16 @@ pub(crate) async fn dispatch<H: Host>(
         "dismiss" => update::dismiss_worker_update(host).await,
         _ => return Err(HostError::new("unknown_method", "Unknown Worker action")),
     };
-    response(method, result)
+    response(method, result, req.background)
+}
+
+fn skipped_missing_device() -> Result<Value, HostError> {
+    encode(&ManagedUpdateRes {
+        ok: true,
+        outcome: Outcome::Skipped,
+        message: Some(update::MISSING_CLI_MESSAGE.into()),
+        items: Vec::new(),
+    })
 }
 
 #[derive(serde::Serialize)]
@@ -67,9 +82,16 @@ struct WorkerResponse {
     data: Value,
 }
 
-fn response(method: &str, result: Result<UiActionRes, HostError>) -> Result<Value, HostError> {
+fn response(
+    method: &str,
+    result: Result<UiActionRes, HostError>,
+    background: bool,
+) -> Result<Value, HostError> {
     let action = match result {
         Ok(action) => action,
+        Err(error) if background && update::lacks_local_deploy_cli(&error.code) => {
+            return skipped_missing_device();
+        }
         Err(error) => {
             return encode(&ManagedUpdateRes {
                 ok: false,
@@ -79,6 +101,12 @@ fn response(method: &str, result: Result<UiActionRes, HostError>) -> Result<Valu
             });
         }
     };
+    let missing_device = action.data["error_code"]
+        .as_str()
+        .is_some_and(update::lacks_local_deploy_cli);
+    if background && !action.ok && missing_device {
+        return skipped_missing_device();
+    }
     let outcome = match method {
         _ if !action.ok => Outcome::Failed,
         _ if action.data["deferred_busy"] == true => Outcome::DeferredBusy,
@@ -98,7 +126,11 @@ fn response(method: &str, result: Result<UiActionRes, HostError>) -> Result<Valu
     })
 }
 
-fn item(cfg: &CloudflareConfig, state: WorkerUpdateState) -> ManagedUpdate {
+fn item(
+    cfg: &CloudflareConfig,
+    state: WorkerUpdateState,
+    lease: Option<&DeployLeaseState>,
+) -> ManagedUpdate {
     let worker = ManagedUpdate {
         id: "worker".into(),
         label: "Cloudflare Worker".into(),
@@ -131,7 +163,7 @@ fn item(cfg: &CloudflareConfig, state: WorkerUpdateState) -> ManagedUpdate {
     } else {
         cfg.available.as_ref()
     };
-    ManagedUpdate {
+    let mut update = ManagedUpdate {
         current_version: (cfg.worker_api != 0).then(|| format!("API {}", cfg.worker_api)),
         current_build_id: current.map(|r| r.build_id.clone()),
         latest_version: latest.map(|r| format!("API {}", r.worker_api)),
@@ -141,5 +173,13 @@ fn item(cfg: &CloudflareConfig, state: WorkerUpdateState) -> ManagedUpdate {
         can_apply: matches!(status, UpdateStatus::Available | UpdateStatus::Failed),
         message: state.message,
         ..worker
+    };
+    if let Some(message) = lease.and_then(|state| {
+        crate::rollout::active_lease_message(state, crate::release::now_ms())
+    }) {
+        update.status = UpdateStatus::Updating;
+        update.can_apply = false;
+        update.message = Some(message);
     }
+    update
 }
