@@ -2152,10 +2152,12 @@ fn cloud_mode_lifecycle_never_clobbers_providers_with_local_missing() {
     let timer = pop_acp_timer(&host, crate::manifest::REFRESH_CLOUD_LIST_TOPIC);
     block_on(api::handle_event(&host, &timer.topic, timer.payload)).unwrap();
 
-    let missing = ProviderPreset { key_source: KeySource::Missing, ..preset.clone() };
-    block_on(crate::store::put(&host, "providers_reg", &preset.id, &missing)).unwrap();
-    *host.preset.lock().unwrap() = None;
-    block_on(api::handle_event(&host, topics::UI_UPDATED, json!({"kind":"sync_pull"}))).unwrap();
-    let reprojected = host.preset.lock().unwrap().clone().unwrap();
-    assert_eq!((reprojected.id, reprojected.key_source), (preset.id, KeySource::NotRequired));
+    for kind in ["sync_pull", "runtimes"] {
+        let missing = ProviderPreset { key_source: KeySource::Missing, ..preset.clone() };
+        block_on(crate::store::put(&host, "providers_reg", &preset.id, &missing)).unwrap();
+        *host.preset.lock().unwrap() = None;
+        block_on(api::handle_event(&host, topics::UI_UPDATED, json!({"kind":kind}))).unwrap();
+        let reprojected = host.preset.lock().unwrap().clone().unwrap();
+        assert_eq!((reprojected.id, reprojected.key_source), (preset.id.clone(), KeySource::NotRequired));
+    }
 }

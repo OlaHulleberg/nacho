@@ -146,7 +146,10 @@ pub(crate) async fn handle_event<H: Host>(
 }
 
 async fn handle_ui_updated<H: Host>(host: &H, payload: &Value) -> Result<(), HostError> {
-    if !matches!(payload["kind"].as_str(), Some("runtime" | "sync_pull")) {
+    if !matches!(
+        payload["kind"].as_str(),
+        Some("runtime" | "runtimes" | "sync_pull")
+    ) {
         return Ok(());
     }
     if let Some(runtime) = cloud::runtime(host).await? {
