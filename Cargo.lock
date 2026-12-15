@@ -2492,7 +2492,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "base64 0.22.1",
  "flate2",

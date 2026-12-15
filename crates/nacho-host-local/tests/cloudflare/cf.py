@@ -46,40 +46,37 @@ elif args == ["auth", "login", "--browser", "--no-device", "--force", "--use-key
         sys.exit("forbidden sensitive-output")
     subprocess.run(cipher + ["-out", credential], input=b"first", check=True)
 elif args == ["workers", "get", "--worker", "nacho-host-cf"]:
-    if not (home / "worker-secret-hash").exists():
+    if not (home / "health").exists():
         sys.exit("404 Not Found")
     print(json.dumps({"name":"nacho-host-cf","url":"https://nacho-host-cf.fixture.workers.dev"}))
-elif args == ["workers", "list", "--per-page", "100"]:
-    assert os.environ["CLOUDFLARE_ACCOUNT_ID"] in ["b" * 32, "c" * 32]
-    print('[{"name":"nacho-host-cf"}]')
 elif args == ["r2", "buckets", "list", "--name-contains", "nacho-storage"]:
     if not headless:
         sys.exit(1)
     print('{"buckets":[]}')
 elif args == ["--version"]:
     print("1.1.0")
-elif args[:2] == ["deploy", "--prebuilt"]:
+elif args == ["deploy", "--prebuilt"]:
+    assert not Path("secrets.json").exists()
     index = json.loads((home / "release/cf-build-output.json").read_text())
     files = index["variants"]["r2" if headless else "isolate"]["files"]
     for path, expected in files.items():
         assert hashlib.sha256(Path(path).read_bytes()).hexdigest() == expected
-    secret = Path("secrets.json")
-    if args[2:]:
-        assert args[2:] == ["--secrets-file", "secrets.json"]
-        assert secret.stat().st_mode & 0o777 == 0o600
-        token = json.loads(secret.read_text())["NACHO_API_TOKEN"]
-        assert len(bytes.fromhex(token)) == 32 and token not in sys.argv
-        if scenario == "deploy-error":
-            sys.exit("sensitive-output " + token)
-        (home / "worker-secret-hash").write_text(hashlib.sha256(token.encode()).hexdigest())
-    else:
-        assert not secret.exists() and (home / "worker-secret-hash").is_file()
-    if scenario == "failed-update":
+    if scenario in ("deploy-error", "failed-update"):
         sys.exit("sensitive-output")
     if scenario != "wrong-build":
         (home / "health").write_text(json.dumps({
             "ok": True, "worker_api": index["worker_api"], "release": index["release"],
+            "capabilities": ["account_sync_v1"],
         }))
     print("Deployed https://nacho-host-cf.fixture.workers.dev")
+elif args[:3] == ["r2", "objects", "put"]:
+    assert args[3].startswith("nacho/enroll/")
+    assert args[4:] == ["--bucket-name", "nacho-storage", "--file", "proof.json"]
+    proof = json.loads(Path("proof.json").read_text())
+    (home / "challenge").write_text(json.dumps({**proof, "id": args[3].split("/")[-1]}))
+elif args[:4] == ["workers", "secrets", "update", "NACHO_BOOTSTRAP_TOKEN"]:
+    (home / "bootstrap").write_text(sys.stdin.read())
+elif args[:4] == ["workers", "secrets", "delete", "NACHO_BOOTSTRAP_TOKEN"]:
+    (home / "bootstrap").unlink()
 else:
     sys.exit("unexpected cf command")

@@ -11,8 +11,6 @@ mod threads;
 #[cfg(target_arch = "wasm32")]
 mod watch;
 #[cfg(target_arch = "wasm32")]
-pub(crate) use devices::secret_matches;
-#[cfg(target_arch = "wasm32")]
 pub(crate) use index::{Publication, heartbeat, publish, root_seq};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use routes::dispatch;

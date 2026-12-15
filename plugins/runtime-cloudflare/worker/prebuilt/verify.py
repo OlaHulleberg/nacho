@@ -27,7 +27,6 @@ def sha256(path):
 
 def check_neutral(path):
     data = path.read_bytes()
-    # The WASM references the secret by name and has unrelated account_id fields.
     forbidden = (
         rb"(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])",
         rb"(?i)(?:account_?id|(?:cloudflare|cf|nacho)_api_(?:token|key)|secret|password)"
@@ -39,7 +38,7 @@ def check_neutral(path):
         require(not re.search(pattern, data), f"Potential account data or secret in {path.name}")
 
 
-def check_legacy_config():
+def check_wrangler_config():
     config = tomllib.loads((WORKER / "wrangler.toml").read_text())
     require(config["name"] == "nacho-host-cf" and config["main"] == "entry.mjs", "Worker changed")
     require(config["durable_objects"]["bindings"] == [
@@ -62,22 +61,22 @@ def check_legacy_config():
 
 
 def expected_worker(variant, wasm):
-    legacy = check_legacy_config()
+    config = check_wrangler_config()
     env = {
-        name: {"type": "durable-object", "worker": legacy["name"], "exportName": cls}
+        name: {"type": "durable-object", "worker": config["name"], "exportName": cls}
         for name, cls in CLASSES.items()
     }
     env["LOADER"] = {"type": "worker-loader"}
-    env["NACHO_CONTAINER_SIZE"] = {"type": "text", "value": legacy["vars"]["NACHO_CONTAINER_SIZE"]}
+    env["NACHO_CONTAINER_SIZE"] = {"type": "text", "value": config["vars"]["NACHO_CONTAINER_SIZE"]}
     if variant != "isolate":
         env["NACHO_STORAGE"] = {"type": "r2", "name": "nacho-storage"}
     exports = {cls: {"type": "durable-object", "storage": "sqlite"} for cls in CLASSES.values()}
     if variant == "container":
         exports["SandboxContainer"]["container"] = CONTAINER
     return {
-        "name": legacy["name"],
-        "compatibilityDate": legacy["compatibility_date"],
-        "compatibilityFlags": legacy["compatibility_flags"],
+        "name": config["name"],
+        "compatibilityDate": config["compatibility_date"],
+        "compatibilityFlags": config["compatibility_flags"],
         "workersDev": True,
         "observability": {"enabled": True},
         "env": env,

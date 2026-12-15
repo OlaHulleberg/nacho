@@ -17,9 +17,9 @@ python3 -B prebuilt/test_prebuilt.py /tmp/nacho-desktop
 
 ## Account sync
 
-API 6 advertises `account_sync_v1` at `GET /health` and supports clients on API 5.
-Send `Authorization: Bearer <device_token>` or the existing `NACHO_API_TOKEN`
-on every request except enrollment. The `account-v1` object stores plaintext
+API 6 advertises `account_sync_v1` at `GET /health`.
+Send `Authorization: Bearer <device_token>` on every request except enrollment.
+The `account-v1` object stores plaintext
 configuration and thread metadata. Send only portable settings. Keep credentials
 out of config and model data.
 
@@ -87,7 +87,7 @@ Only full hydration includes `summary`. Every pull includes the complete
 
 `POST /sync/push` accepts `{"config_items":[],"threads":[]}`. Use the same row
 shapes as the pull response. Omit server-assigned `rev` and `updated_by`.
-The author is the device ID or `"legacy"`. Either array can be omitted.
+The author is the device ID. Either array can be omitted.
 The request limit is 1 MiB and 256 rows total. The HTTP 200 response contains
 counts, for example `{"rev":2,"applied_config":1,"applied_threads":1}`.
 
@@ -109,7 +109,7 @@ counts, for example `{"rev":2,"applied_config":1,"applied_threads":1}`.
 ### Watching an account
 
 When health advertises `account_watch_v1`, upgrade `GET /sync/watch?after_rev=N`
-to a WebSocket with a device bearer token. Legacy tokens cannot watch.
+to a WebSocket with a device bearer token.
 The first frame is `{"type":"hello","rev":2,"active_sessions":[]}`. Compare
 the current revision with the last applied pull revision, including on reconnect.
 Pull changes when the revision advances. A `changed` frame carries the new
@@ -129,7 +129,7 @@ response. Revoking the device closes its sockets with code 4001 and reason
 
 Pair codes expire after five minutes, work once, and ignore ASCII case,
 hyphens and ASCII whitespace. Revoked devices remain listed with a numeric
-`revoked_at_ms`. Legacy callers have no current device. The account object
+`revoked_at_ms`. The account object
 checks revocation on every sync request. Revocation clears the handling
 isolate's cache immediately. Other isolates can cache successful verification
 for up to 15 seconds for other routes. Search returns up to 50 ranked
@@ -171,8 +171,7 @@ The Worker rejects direct writes to those settings through session RPCs.
 
 Deploy the Worker before using the new desktop uploader. A Worker without
 the manifest endpoint cannot acknowledge a revision, so a project-backed
-turn stops before dispatch. The old workspace and cache routes remain
-available to older clients until a session has committed its first revision.
+turn stops before dispatch.
 
 All three routes are relative to `/sessions/{id}/`.
 
@@ -249,8 +248,7 @@ the VM to archive at the provider deadline.
 
 ## Release contract
 
-The existing `manifest.json` and loose modules remain available for older
-desktops. The new `cf-build-output.json` records the Worker API, tool versions,
+`cf-build-output.json` records the Worker API, tool versions,
 archive names, per-file SHA-256 digests and the container image identity.
 
 | Variant | R2 | Sandbox image |
@@ -290,13 +288,11 @@ OlaHulleberg/nacho, including when using a mirror via `NACHO_CF_WORKER_BUNDLE_UR
 
 Use the default cf profile for browser sign-in or set `CLOUDFLARE_API_TOKEN`
 in the host environment for headless use. If several accounts are accessible,
-set `CLOUDFLARE_ACCOUNT_ID`. Older installations without a saved account ID
-also need this variable for their first update. Nacho checks the legacy account
-label against the CLI identity and saves the selected ID after deployment.
+set `CLOUDFLARE_ACCOUNT_ID`.
 
 Desktop setup selects the R2 variant when the CLI can list buckets and the
-isolate variant otherwise. Updates reuse the saved variant. Only initial
-setup supplies the generated Worker secret. CI deploys the container variant
+isolate variant otherwise. Updates reuse the saved variant. Enrollment uses an R2
+challenge or a one-time bootstrap token. CI deploys the container variant
 and restores the matching image before deployment.
 
 Run `cargo test --locked -p nacho-host-local --test cloudflare_deploy_e2e`
@@ -313,13 +309,10 @@ the resulting index, including the supported API range and SQLite schema.
 Local builds without workflow metadata use sequence zero for smoke tests
 and cannot be installed from a release feed.
 
-Desktop checks health at native startup, on refresh and before a turn if
-the last observation is over five minutes old. Compatible Workers can run
-without CLI access. **Check for updates** verifies the index before showing
-a candidate. An API-only legacy Worker can move to an identified release
-without an API bump. Automatic installation is reserved for an older,
-incompatible API. All installs recheck the live identity and require a
-matching health response before marking the target verified.
+Desktop verifies health after device enrollment and on refresh. Compatible
+Workers can run without CLI access. **Check for updates** verifies the index
+before showing a candidate. Installs require a matching authenticated health
+response before marking the target verified.
 
 In desktop storage, `runtime_cf` keeps `deployment:<account>` for the last
 attempt and `rejected:<account>` for a stale or incompatible candidate.

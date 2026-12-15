@@ -32,7 +32,6 @@ impl Boundary {
         } else if cmd.contains("cf workers get --worker nacho-host-cf") {
             json!({"name":"nacho-host-cf","url":URL,"bindings":[
                 {"name":"NACHO_SESSION","class_name":"NachoSessionDo"},
-                {"name":"NACHO_API_TOKEN","type":"secret_text"},
                 {"name":"NACHO_STORAGE","bucket_name":"nacho-storage"}]})
         } else {
             let key = cmd
@@ -91,6 +90,9 @@ impl PluginInstance for Boundary {
                 services::SHELL_LOCAL => Payload::json(&self.cli(req)),
                 services::ENV => Payload::json(&json!({"value":null})),
                 services::PLUGIN_REPOS => Err(KernelError::plugin("offline", "offline")),
+                services::HTTP if matches!(method, "watch" | "unwatch") => {
+                    Err(KernelError::plugin("unknown_method", "HTTP fixture only"))
+                }
                 _ => {
                     let path = req["url"].as_str().unwrap().strip_prefix(URL).unwrap();
                     req["url"] = json!(format!("{}{path}", self.base));
@@ -160,12 +162,6 @@ async fn get(k: &Kernel, ns: &str, key: &str) -> Value {
 
 async fn seed(k: &Kernel) {
     for (ns, key, value) in [
-        (
-            "runtime_cf",
-            "config",
-            json!({"account":"Account","account_id":"b".repeat(32),"worker_url":URL,
-            "api_token":"desktop-legacy","worker_api":6}),
-        ),
         (
             "sessions",
             "s",
@@ -316,14 +312,10 @@ async fn verify_desktop_log(a: &Kernel) {
     .await;
     assert_eq!(events["events"].as_array().unwrap().len(), 1);
     let devices = action(a, "list_devices").await;
-    assert_eq!(devices["devices"].as_array().unwrap().len(), 2);
+    assert_eq!(devices["devices"].as_array().unwrap().len(), 3);
 }
 
 async fn revoke(a: &Kernel, b: &Kernel, id: Value) {
-    assert_eq!(
-        get(a, "runtime_cf", "config").await["api_token"],
-        "desktop-legacy"
-    );
     assert_eq!(
         call(a, SERVICE, "search_threads", json!({"q":"Manual"})).await["items"][0]["session_id"],
         "s"
@@ -354,7 +346,8 @@ async fn desktop_and_laptop_sync() {
     let a = mount(state.clone(), &base).await;
     let b = mount(state.clone(), &base).await;
     seed(&a).await;
-    assert!(action(&a, "sync_now").await["pushed"].as_u64().unwrap() > 6);
+    let desktop = action(&a, "enroll_existing_account").await;
+    assert!(desktop["sync"]["pushed"].as_u64().unwrap() > 6);
     reject_early_push(&a, &base).await;
     state.lock().unwrap().requests.clear();
     let found = action(&b, "discover_account").await;

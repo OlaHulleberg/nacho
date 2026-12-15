@@ -5,11 +5,11 @@ fn managed_config(url: &str) -> CloudflareConfig {
     cfg.worker_url = url.to_owned();
     cfg.observe(crate::release::Observation {
         capabilities: vec!["pool_revisions_v1".into()],
-        worker_api: 5,
+        worker_api: 6,
         release: Some(crate::release::Release {
-            worker_api: 5,
-            min_api: 5,
-            max_api: 5,
+            worker_api: 6,
+            min_api: 6,
+            max_api: 6,
             do_schema: 1,
             tag: crate::release::default_channel(),
             sequence: 1,
@@ -237,10 +237,13 @@ fn compute_status_and_changes_enforce_explicit_bounded_timeouts() {
 
 #[test]
 fn optional_pool_discovery_requires_device_enrollment() {
-    let host = host_with_managed_config(&worker_url());
+    let host = FakeHost::default();
+    let mut cfg = managed_config(&worker_url());
+    cfg.device_id = None;
+    block_on(crate::store::put(&host, "runtime_cf", "config", &cfg)).unwrap();
     let request = json!({"require_enrollment":true,"service":"service.sandboxes","method":"list"});
     let error = dispatch(&host, "pool_operation", request).unwrap_err();
-    assert_eq!(error.code, "pool_unavailable");
+    assert_eq!(error.code, "cloudflare_unconfigured");
     assert!(host.http_requests().is_empty());
 }
 

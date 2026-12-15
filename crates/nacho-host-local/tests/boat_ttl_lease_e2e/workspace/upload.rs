@@ -95,11 +95,16 @@ async fn configure(kernel: &Kernel, server: Server, root: &Disk) -> Result<Strin
             }),
         )
         .route(
-            "/sessions/ws/turn",
-            post(|| async {
-                Json(
-                    json!({"session_id":"ws","turn_id":1,"step":1,"steps_executed":1,
-              "phase":{"phase":"completed","answer":"ok"}}),
+            "/sessions/ws/turn/stream",
+            post(|headers: HeaderMap| async move {
+                assert_eq!(headers["authorization"], "Bearer ndev_test");
+                let done = json!({"type":"done","turn":{
+                    "session_id":"ws","turn_id":1,"step":1,"steps_executed":1,
+                    "phase":{"phase":"completed","answer":"ok"}
+                }});
+                (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {done}\n\n"),
                 )
             }),
         )
@@ -114,8 +119,8 @@ async fn configure(kernel: &Kernel, server: Server, root: &Disk) -> Result<Strin
     kv_put(kernel, "project_session_roots", "ws", json!(root)).await?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     kv_put(kernel,"runtime_cf","config",json!({
-        "account":"fixture","worker_url":url,"api_token":"fixture","worker_api":5,
-        "observed":{"capabilities":["pool_revisions_v1"],"observed_at_ms":now,"highest_sequence":0,"worker_api":5}
+        "account":"fixture","worker_url":url,"device_id":"dev_test","api_token":"ndev_test","worker_api":6,
+        "observed":{"capabilities":["pool_revisions_v1"],"observed_at_ms":now,"highest_sequence":0,"worker_api":6}
     })).await?;
     Ok(format!("workspace_receipt:{url}:ws"))
 }

@@ -219,7 +219,7 @@ fn selected_subagent_follows_root_but_forks_and_other_views_do_not() {
         req["url"],
         format!("{}/sessions/root/turn/stream", worker_url())
     );
-    assert_eq!(req["headers"]["authorization"], "Bearer tok-secret");
+    assert_eq!(req["headers"]["authorization"], "Bearer ndev_test");
     navigate("fork", "chat");
     assert_eq!(host.watches.lock().unwrap()[1]["session_id"], "fork");
     watch_event(&host, "turn", 1, json!({"kind":"closed","terminal":"done"}));
@@ -354,7 +354,7 @@ fn steer_posts_the_loop_request_with_authorization() {
         req["url"],
         format!("{}/sessions/s/service/service.loop/steer", worker_url())
     );
-    assert_eq!(req["headers"]["authorization"], "Bearer tok-secret");
+    assert_eq!(req["headers"]["authorization"], "Bearer ndev_test");
     assert_eq!(body(&host, 0)["content"], "focus");
     assert_eq!(body(&host, 0)["visible"], false);
 }
@@ -467,7 +467,7 @@ fn check_open(host: &FakeHost) {
             worker_url().replacen("https", "wss", 1)
         )
     );
-    assert_eq!(req["headers"]["authorization"], "Bearer tok-secret");
+    assert_eq!(req["headers"]["authorization"], "Bearer ndev_test");
     watch_event(host, "account", 1, json!({"kind":"open","status":101}));
     assert_eq!(timer(host)["delay_ms"], 60_000);
 }

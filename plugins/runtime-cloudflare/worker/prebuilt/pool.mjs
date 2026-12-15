@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { enrollDevice } from "./account.mjs";
 import { Miniflare } from "miniflare";
 
 const driver = `
@@ -31,6 +32,7 @@ export class NachoSessionDo {
   }
   async fetch(req) {
     const path = new URL(req.url).pathname;
+    if (path === "/internal/setup") return Response.json({});
     if (path === "/seed") {
       this.seed();
       return Response.json(true);
@@ -49,7 +51,7 @@ export class NachoSessionDo {
 }
 `;
 
-export async function exercisePool(config, token) {
+export async function exercisePool(config) {
   config.manifest.modules["pool.js"] = { type: "esm", contents: Buffer.from(driver) };
   config.manifest.mainModule = "pool.js";
   const mf = new Miniflare({
@@ -59,6 +61,7 @@ export async function exercisePool(config, token) {
     } }],
   });
   try {
+    const { device_token: token } = await enrollDevice(mf, config);
     const ns = await mf.getDurableObjectNamespace("NACHO_SESSION");
     const control = async (id, path) =>
       (await ns.get(ns.idFromName(id)).fetch("https://test/" + path)).json();

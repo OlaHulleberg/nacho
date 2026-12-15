@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { enrollDevice } from "./account.mjs";
 import { Miniflare } from "miniflare";
 
 const driver = `
@@ -61,7 +62,7 @@ export class NachoSessionDo {
 
 const digest = value => createHash("sha256").update(value).digest("hex");
 
-export async function exerciseOwnership(config, token) {
+export async function exerciseOwnership(config) {
   const key = randomUUID();
   const proxy = "https://private-proxy.test";
   const identity = {ok:true,version:"0.1.3",proxy_api:17,build_id:"abcd12345678",instance_generation:"1"};
@@ -154,6 +155,7 @@ export async function exerciseOwnership(config, token) {
   config.manifest.modules["ownership.js"] = {type:"esm",contents:Buffer.from(driver)};
   config.manifest.mainModule = "ownership.js";
   const mf = new Miniflare({cf:false,workers:[{config,dev:{outboundService:{type:"fetcher",handler:outbound}}}]});
+  const { device_token: token } = await enrollDevice(mf, config);
   const post = (path,input) => mf.dispatchFetch("http://localhost"+path,{
     method:"POST",headers:{authorization:"Bearer "+token},body:JSON.stringify(input),
   });

@@ -96,6 +96,7 @@ async fn reconnect_miniflare() -> Result<()> {
     let url = std::env::var("NACHO_TEST_SEQUENCE_URL")?;
     assert!(url.starts_with("http://127.0.0.1:"));
     let token = std::env::var("NACHO_TEST_SEQUENCE_TOKEN")?;
+    let device_id = std::env::var("NACHO_TEST_SEQUENCE_DEVICE_ID")?;
     let path = std::env::temp_dir().join(format!("nacho-sequence-{}.sqlite", getrandom::u64()?));
     let (kernel, _) = boot_full_kernel(Some(&path)).await?;
     call(
@@ -104,7 +105,7 @@ async fn reconnect_miniflare() -> Result<()> {
         "kv_put",
         json!({
             "namespace":"runtime_cf","key":"config",
-            "value":{"account":"test","worker_url":url,"api_token":token,"worker_api":5}
+            "value":{"account":"test","worker_url":url,"device_id":device_id,"api_token":token,"worker_api":6}
         }),
     )
     .await?;

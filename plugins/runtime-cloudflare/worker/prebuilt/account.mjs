@@ -37,7 +37,16 @@ async function exerciseIndex(call, token) {
   await search(items => !items.length);
 }
 
-export async function exerciseAccount(mf, legacy, bootstrap_token, r2) {
+export async function enrollDevice(mf, config) {
+  const response = await mf.dispatchFetch("http://localhost/sync/enroll", {
+    method: "POST",
+    body: JSON.stringify({ device_name: "test", bootstrap_token: config.env.NACHO_BOOTSTRAP_TOKEN.value }),
+  });
+  assert.equal(response.status, 200);
+  return response.json();
+}
+
+export async function exerciseAccount(mf, bootstrap_token, r2) {
   const call = async (path, auth, input, status = 200) => {
     const headers = { "x-nacho-device-id": "forged" };
     if (auth) headers.authorization = "Bearer " + auth;
@@ -48,16 +57,20 @@ export async function exerciseAccount(mf, legacy, bootstrap_token, r2) {
     return response.json();
   };
   await call("/sync/changes", null, undefined, 401);
-  await call("/internal/auth/verify", legacy, {}, 404);
-  await call("/internal/threads/upsert", legacy, {}, 404);
-  await call("/internal/threads/heartbeat", legacy, {}, 404);
-  await call("/sessions/watched/turn/stream", null, undefined, 401);
-  await call("/sessions/account-v1/status", legacy, undefined, 404);
+  assert.equal((await call("/sync/enroll", null, {}, 400)).error, "invalid_request");
   const bootstrap = { device_name: "first", bootstrap_token };
   if (r2) await call("/sync/enroll", null, bootstrap, 401);
   const proof = r2 ? await r2Proof(mf, call) : bootstrap;
   const { device_token: token, device_id, summary } = await call("/sync/enroll", null, proof);
   assert.equal(summary.thread_count, 0);
+  const ping = { jsonrpc: "2.0", id: 1, method: "ping" };
+  await call("/sessions/test/mcp", null, ping, 401);
+  assert.deepEqual((await call("/sessions/test/mcp", token, ping)).result, {});
+  await call("/internal/auth/verify", token, {}, 404);
+  await call("/internal/threads/upsert", token, {}, 404);
+  await call("/internal/threads/heartbeat", token, {}, 404);
+  await call("/sessions/watched/turn/stream", null, undefined, 401);
+  await call("/sessions/account-v1/status", token, undefined, 404);
   await call("/sync/enroll", null, proof, 401);
   const { capabilities } = await call("/health", token);
   for (const name of ["account_watch_v1", "turn_watch_v1"]) assert.ok(capabilities.includes(name));
@@ -83,7 +96,6 @@ export async function exerciseAccount(mf, legacy, bootstrap_token, r2) {
   assert.equal(devices.find(device => device.current).device_id, device_id);
   assert.ok(devices.every(device => !("token_hash" in device)));
   await call("/sync/watch", token, undefined, 426);
-  await upgrade(mf, legacy, 401);
   const sender = await watch(mf, token, snapshot.rev);
   const receiver = await watch(mf, other.device_token, snapshot.rev);
   try {
@@ -122,7 +134,7 @@ export async function exerciseAccount(mf, legacy, bootstrap_token, r2) {
       assert.equal(update.session_id, "indexed");
       assert.ok(update.rev > rev);
     }
-    await call("/sync/devices/revoke", legacy, { device_id });
+    await call("/sync/devices/revoke", other.device_token, { device_id });
     const closed = await bounded(sender.closed);
     assert.equal(closed.code, 4001);
     assert.equal(closed.reason, "device_revoked");
@@ -133,6 +145,7 @@ export async function exerciseAccount(mf, legacy, bootstrap_token, r2) {
   }
   await call("/health", token, undefined, 401);
   await call("/health", other.device_token);
+  return other.device_token;
 }
 
 async function bounded(promise) {
@@ -172,8 +185,9 @@ function frames(text) {
   return text.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
 }
 
-export async function exerciseTurnWatch(mf, request, streams, bootstrap_token) {
-  const enroll = await request("/sync/enroll", { device_name: "observer", bootstrap_token });
+export async function exerciseTurnWatch(mf, request, streams) {
+  const { pair_code } = await (await request("/sync/pair-code", {})).json();
+  const enroll = await request("/sync/enroll", { device_name: "observer", pair_code });
   const { device_token } = await enroll.json();
   assert.ok(device_token);
   const observe = path => mf.dispatchFetch("http://localhost" + path, {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { enrollDevice } from "./account.mjs";
 import { Miniflare } from "miniflare";
 
 const minute = 60_000;
@@ -40,6 +41,7 @@ export class NachoSessionDo {
     this.owner = new Session(ctx, env);
   }
   async fetch(req) {
+    if (new URL(req.url).pathname === "/internal/setup") return Response.json({});
     if (new URL(req.url).pathname === "/fixture") {
       const sql = this.ctx.storage.sql;
       sql.exec("CREATE TABLE IF NOT EXISTS kv (namespace TEXT NOT NULL,key TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(namespace,key))");
@@ -116,7 +118,8 @@ export async function exerciseLeases(config, token) {
     cf: false,
     workers: [{ config, dev: { outboundService: { type: "fetcher", handler: outbound } } }],
   });
-  const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+  const { device_token: device } = await enrollDevice(mf, config);
+  const headers = { authorization: `Bearer ${device}`, "content-type": "application/json" };
   const post = async (id, path, data) => {
     const res = await mf.dispatchFetch(`http://localhost/sessions/${id}/${path}`, {
       headers, method: "POST", body: JSON.stringify(data),

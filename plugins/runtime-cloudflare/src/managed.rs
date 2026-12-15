@@ -5,7 +5,7 @@ use nacho_contracts::managed_updates::{
 use nacho_contracts::ui::UiActionRes;
 use serde_json::{Value, json};
 
-use crate::api::{CloudflareConfig, load_config};
+use crate::api::{CloudflareConfig, ENROLLMENT_REQUIRED, stored_config};
 use crate::host::{Host, HostError, decode, encode};
 use crate::sidebar_ui::{WorkerUpdatePhase, WorkerUpdateState};
 use crate::update;
@@ -19,7 +19,7 @@ pub(crate) async fn dispatch<H: Host>(
         if input["sidebar_only"] == true {
             return Ok(json!([]));
         }
-        let Ok(cfg) = load_config(host).await else {
+        let Ok(Some(cfg)) = stored_config(host).await else {
             return Ok(json!([]));
         };
         return encode(&[item(&cfg, update::load_update_state(host).await)]);
@@ -99,6 +99,20 @@ fn response(method: &str, result: Result<UiActionRes, HostError>) -> Result<Valu
 }
 
 fn item(cfg: &CloudflareConfig, state: WorkerUpdateState) -> ManagedUpdate {
+    let worker = ManagedUpdate {
+        id: "worker".into(),
+        label: "Cloudflare Worker".into(),
+        category: "Runtime".into(),
+        target: cfg.channel.clone(),
+        ..Default::default()
+    };
+    if !cfg.enrolled() {
+        return ManagedUpdate {
+            status: UpdateStatus::Unavailable,
+            message: Some(ENROLLMENT_REQUIRED.into()),
+            ..worker
+        };
+    }
     let current = cfg.observed.as_ref().and_then(|obs| obs.release.as_ref());
     let verified = cfg
         .observed
@@ -107,7 +121,7 @@ fn item(cfg: &CloudflareConfig, state: WorkerUpdateState) -> ManagedUpdate {
     let status = match state.phase {
         WorkerUpdatePhase::Updating => UpdateStatus::Updating,
         WorkerUpdatePhase::Failed => UpdateStatus::Failed,
-        _ if cfg.available.is_some() || cfg.outdated() => UpdateStatus::Available,
+        _ if cfg.available.is_some() => UpdateStatus::Available,
         WorkerUpdatePhase::Succeeded => UpdateStatus::Current,
         _ if verified => UpdateStatus::Current,
         _ => UpdateStatus::Unchecked,
@@ -118,21 +132,14 @@ fn item(cfg: &CloudflareConfig, state: WorkerUpdateState) -> ManagedUpdate {
         cfg.available.as_ref()
     };
     ManagedUpdate {
-        id: "worker".into(),
-        label: "Cloudflare Worker".into(),
-        category: "Runtime".into(),
-        target: cfg.channel.clone(),
         current_version: (cfg.worker_api != 0).then(|| format!("API {}", cfg.worker_api)),
         current_build_id: current.map(|r| r.build_id.clone()),
         latest_version: latest.map(|r| format!("API {}", r.worker_api)),
         latest_build_id: latest.map(|r| r.build_id.clone()),
         status,
-        auto_update: !cfg.worker_url.trim().is_empty()
-            && cfg
-                .api_token
-                .as_deref()
-                .is_some_and(|t| !t.trim().is_empty()),
+        auto_update: !cfg.worker_url.trim().is_empty(),
         can_apply: matches!(status, UpdateStatus::Available | UpdateStatus::Failed),
         message: state.message,
+        ..worker
     }
 }

@@ -2,7 +2,18 @@ use super::*;
 
 type Calls = Arc<Mutex<Vec<Value>>>;
 
-async fn manage(State(calls): State<Calls>, Json(input): Json<Value>) -> (StatusCode, Json<Value>) {
+async fn manage(
+    State(calls): State<Calls>,
+    headers: HeaderMap,
+    Json(input): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    assert_eq!(headers["authorization"], "Bearer ndev_test");
+    if input["require_enrollment"] == true {
+        assert_eq!(input["service"], services::SANDBOXES);
+        assert_eq!(input["method"], "list");
+        assert_eq!(input["input"], json!({}));
+        return (StatusCode::OK, Json(json!({"providers":[]})));
+    }
     let fail = input["method"] == "check_health";
     let refresh = input["include_acp_projection"] == true;
     let list = input["method"] == "list" && input["input"]["include_catalogs"] == true;
@@ -42,7 +53,7 @@ async fn configure(kernel: &Kernel, calls: Calls) -> Result<(), Box<dyn Error>> 
     let router = Router::new()
         .route("/pool/manage", post(manage))
         .route("/health",get(||async{
-            Json(json!({"ok":true,"worker_api":5,"capabilities":["pool_revisions_v1","boat_inventory_v1"]}))
+            Json(json!({"ok":true,"worker_api":6,"capabilities":["pool_revisions_v1","boat_inventory_v1"]}))
         }))
         .route(
             "/pool/projection",
@@ -52,18 +63,10 @@ async fn configure(kernel: &Kernel, calls: Calls) -> Result<(), Box<dyn Error>> 
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
-    for prefix in ["acp_pool_sync_fp:", "pool_sync_fp:", "sync_fp:", "synced:"] {
-        kv_put(
-            kernel,
-            "runtime_cf",
-            &format!("{prefix}v4:{url}"),
-            json!("legacy"),
-        )
-        .await?;
-    }
+    kv_put(kernel, "runtimes", "separate_local_acp", json!(true)).await?;
     kv_put(kernel,"runtime_cf","config",json!({
-        "account":"fixture","worker_url":url,"api_token":"worker-test","worker_api":5,
-        "observed":{"capabilities":["pool_revisions_v1"],"observed_at_ms":1,"highest_sequence":0,"worker_api":5}
+        "account":"fixture","worker_url":url,"device_id":"dev_test","api_token":"ndev_test","worker_api":6,
+        "observed":{"capabilities":["pool_revisions_v1"],"observed_at_ms":1,"highest_sequence":0,"worker_api":6}
     })).await?;
     for method in ["disable_plugin", "enable_plugin"] {
         let _: Value = call_json(
@@ -81,7 +84,14 @@ async fn configure(kernel: &Kernel, calls: Calls) -> Result<(), Box<dyn Error>> 
         &json!({"namespace":"runtime_cf"}),
     )
     .await?;
-    assert!(!keys.to_string().contains("legacy"));
+    for entry in keys["entries"].as_array().ok_or("missing runtime keys")? {
+        let key = entry["key"].as_str().ok_or("missing key")?;
+        assert!(
+            !["acp_pool_sync_fp:", "pool_sync_fp:", "sync_fp:", "synced:"]
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+        );
+    }
     kv_put(kernel, "runtimes", "default", json!("cloudflare")).await
 }
 

@@ -25,8 +25,8 @@ impl PluginInstance for FixtureHttp {
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             let mut req: HttpRequest = input.parse_json()?;
-            if req.url == "https://nacho-host-cf.fixture.workers.dev/health" {
-                req.url = format!("{}/health", self.1);
+            if let Some(path) = req.url.strip_prefix("https://nacho-host-cf.fixture.workers.dev/") {
+                req.url = format!("{}/{path}", self.1);
             }
             if !req.url.starts_with(&format!("{}/", self.1)) {
                 return Err(KernelError::plugin(

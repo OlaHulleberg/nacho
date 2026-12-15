@@ -55,37 +55,67 @@ fn fixture() -> Result<Fixture> {
     Ok(fixture)
 }
 
+fn enroll(root: &Path, body: Value) -> Result<axum::Json<Value>> {
+    if let Some(id) = body["challenge_id"].as_str() {
+        let proof: Value = serde_json::from_slice(&fs::read(root.join("challenge"))?)?;
+        assert_eq!(proof["id"], id);
+        let nonce = body["nonce"].as_str().ok_or("missing nonce")?;
+        assert_eq!(
+            proof["nonce_sha256"],
+            format!("{:x}", Sha256::digest(nonce))
+        );
+        fs::remove_file(root.join("challenge"))?;
+    } else {
+        assert_eq!(
+            body["bootstrap_token"],
+            fs::read_to_string(root.join("bootstrap"))?
+        );
+    }
+    Ok(axum::Json(
+        json!({"device_id":"dev_fixture","device_token":"ndev_fixture"}),
+    ))
+}
+
 async fn release_server(root: PathBuf) -> Result<String> {
-    let app = Router::new().route(
-        "/{asset}",
-        get(
-            move |Route(asset): Route<String>, headers: axum::http::HeaderMap| async move {
-                if asset == "health" {
-                    let token = headers["authorization"]
-                        .to_str()
-                        .unwrap_or_default()
-                        .strip_prefix("Bearer ")
-                        .unwrap_or_default();
-                    assert_eq!(
-                        format!("{:x}", Sha256::digest(token.as_bytes())),
-                        fs::read_to_string(root.join("worker-secret-hash")).unwrap_or_default()
-                    );
-                    return (
-                        [("content-type", "application/json")],
-                        fs::read(root.join("health")).unwrap_or_default(),
-                    );
-                }
-                assert!(!headers.contains_key("authorization"));
-                let mime = if asset.ends_with(".gz") {
-                    "application/gzip"
-                } else {
-                    "application/octet-stream"
-                };
-                let bytes = fs::read(root.join("release").join(asset)).unwrap_or_default();
-                ([("content-type", mime)], bytes)
-            },
-        ),
-    );
+    let fixture = root.clone();
+    let app = Router::new()
+        .route(
+            "/sync/enroll",
+            axum::routing::post(move |axum::Json(body)| async move {
+                enroll(&fixture, body)
+                    .map_err(|error| (axum::http::StatusCode::BAD_REQUEST, error.to_string()))
+            }),
+        )
+        .route(
+            "/sync/changes",
+            get(|| async { axum::Json(json!({"rev":0,"threads":[],"config_items":[]})) }),
+        )
+        .route(
+            "/sync/push",
+            axum::routing::post(|| async { axum::Json(json!({"rev":1})) }),
+        )
+        .route(
+            "/{asset}",
+            get(
+                move |Route(asset): Route<String>, headers: axum::http::HeaderMap| async move {
+                    if asset == "health" {
+                        assert_eq!(headers["authorization"], "Bearer ndev_fixture");
+                        return (
+                            [("content-type", "application/json")],
+                            fs::read(root.join("health")).unwrap_or_default(),
+                        );
+                    }
+                    assert!(!headers.contains_key("authorization"));
+                    let mime = if asset.ends_with(".gz") {
+                        "application/gzip"
+                    } else {
+                        "application/octet-stream"
+                    };
+                    let bytes = fs::read(root.join("release").join(asset)).unwrap_or_default();
+                    ([("content-type", mime)], bytes)
+                },
+            ),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     tokio::spawn(async move {
@@ -100,7 +130,7 @@ async fn prebuilt_deploy_from_empty_checkout() -> Result<()> {
         return exercise(Path::new(&root)).await;
     }
     for mode in [
-        "login", "headless", "invalid", "missing", "tamper", "wasm", "legacy", "plugin",
+        "login", "headless", "invalid", "missing", "tamper", "wasm", "plugin",
     ] {
         let Fixture(ref root) = fixture()?;
         if matches!(mode, "wasm" | "plugin") {
@@ -130,10 +160,7 @@ async fn prebuilt_deploy_from_empty_checkout() -> Result<()> {
                 "CLOUDFLARE_ACCOUNT_ID",
                 if mode == "login" { "a" } else { "b" }.repeat(32),
             );
-        if mode == "legacy" {
-            child.env_remove("CLOUDFLARE_ACCOUNT_ID");
-        }
-        if matches!(mode, "headless" | "invalid" | "wasm" | "legacy" | "plugin") {
+        if matches!(mode, "headless" | "invalid" | "wasm" | "plugin") {
             child.env("CLOUDFLARE_API_TOKEN", "fixture-token");
         }
         assert!(child.status().await?.success(), "{mode}");
@@ -227,9 +254,6 @@ async fn exercise(root: &Path) -> Result<()> {
         return verify_failure_paths(&kernel, root).await;
     }
     release(root, variant, "success")?;
-    if mode == "legacy" {
-        return verify_legacy_account(&kernel, root).await;
-    }
     let original = provision(&kernel, root).await?;
     if mode == "login" {
         rotate_login(root)?;
@@ -241,42 +265,6 @@ async fn exercise(root: &Path) -> Result<()> {
     if mode == "login" {
         verify_revocation(&kernel, root).await?;
     }
-    check_cleanup(root)
-}
-
-async fn verify_legacy_account(kernel: &Kernel, root: &Path) -> Result<()> {
-    assert_eq!(action(kernel, "confirm_deploy").await?["ok"], true);
-    let mut legacy = stored(kernel, "config").await?;
-    legacy
-        .as_object_mut()
-        .ok_or("missing config")?
-        .remove("account_id");
-    kernel
-        .call_service(
-            services::STORAGE,
-            "kv_put",
-            Payload::json(&json!({
-                "namespace":"runtime_cf","key":"config","value":legacy
-            }))?,
-        )
-        .await?;
-    fs::write(root.join("scenario"), "ambiguous")?;
-    let result = action(kernel, "check_worker").await?;
-    assert_eq!(result["ok"], false, "{result}");
-    assert!(
-        result["message"]
-            .as_str()
-            .is_some_and(|s| s.contains("Set CLOUDFLARE_ACCOUNT_ID"))
-    );
-    assert!(stored(kernel, "config").await?["account_id"].is_null());
-    fs::write(root.join("scenario"), "single")?;
-    let result = action(kernel, "check_worker").await?;
-    assert_eq!(result["ok"], true, "{result}");
-    assert_eq!(
-        stored(kernel, "config").await?["account_id"],
-        "b".repeat(32)
-    );
-    assert_eq!(deploys(root)?, 1);
     check_cleanup(root)
 }
 
@@ -341,32 +329,6 @@ fn deploys(root: &Path) -> Result<usize> {
         .count())
 }
 
-async fn restart_legacy(root: &Path, kernel: Kernel) -> Result<Kernel> {
-    let mut legacy = stored(&kernel, "config").await?;
-    let saved = legacy.as_object_mut().ok_or("missing desktop config")?;
-    for field in ["observed", "channel", "available"] {
-        saved.remove(field);
-    }
-    kernel
-        .call_service(
-            services::STORAGE,
-            "kv_put",
-            Payload::json(&json!({
-                "namespace": "runtime_cf", "key": "config", "value": legacy
-            }))?,
-        )
-        .await?;
-    drop(kernel);
-    let kernel = mount(root).await?;
-    for _ in 0..500 {
-        if stored(&kernel, "config").await?["observed"]["observed_at_ms"].is_i64() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    Ok(kernel)
-}
-
 async fn verify_negotiation(root: &Path, kernel: Kernel) -> Result<()> {
     let account = std::env::var("CLOUDFLARE_ACCOUNT_ID")?;
     let key = format!("deployment:{account}");
@@ -377,7 +339,8 @@ async fn verify_negotiation(root: &Path, kernel: Kernel) -> Result<()> {
         verified["observed"]["release"],
         verified["target"]["release"]
     );
-    let kernel = restart_legacy(root, kernel).await?;
+    drop(kernel);
+    let kernel = mount(root).await?;
     let current = stored(&kernel, "config").await?;
     assert_eq!(current["observed"]["release"]["sequence"], 2);
     assert_eq!(deploys(root)?, 2);
@@ -444,7 +407,7 @@ async fn verify_mismatch(root: &Path, kernel: &Kernel, key: &str, current: &Valu
     assert_eq!(deploys(root)?, 4);
     assert_eq!(stored(kernel, "config").await?, *current);
     let receipt = stored(kernel, key).await?;
-    let live = json!({"ok":true, "worker_api":5, "release":receipt["target"]["release"]});
+    let live = json!({"ok":true, "worker_api":6, "release":receipt["target"]["release"]});
     fs::write(root.join("health"), serde_json::to_vec(&live)?)?;
     update(kernel, "idle").await?;
     assert_eq!(stored(kernel, key).await?["outcome"], "verified");
@@ -506,8 +469,8 @@ async fn verify_revocation(kernel: &Kernel, root: &Path) -> Result<()> {
         ("revoked", "sign-in failed"),
     ] {
         fs::write(root.join("scenario"), scenario)?;
-        let result = action(kernel, "sign_in").await?;
-        assert_eq!(result["ok"], false);
+        let result = action(kernel, "discover_account").await?;
+        assert_eq!(result["status"], "Error");
         assert!(
             result["message"]
                 .as_str()
@@ -532,8 +495,8 @@ async fn verify_auth_error(kernel: &Kernel, root: &Path, mode: &str) -> Result<(
             "#!/bin/bash\nexec /nonexistent/cf\n",
         )?;
     }
-    let result = action(kernel, "sign_in").await?;
-    assert_eq!(result["ok"], false);
+    let result = action(kernel, "discover_account").await?;
+    assert_eq!(result["status"], "Error");
     let message = if mode == "missing" {
         "CLI not found"
     } else {
@@ -557,11 +520,10 @@ async fn provision(kernel: &Kernel, root: &Path) -> Result<Value> {
         original["account_id"],
         std::env::var("CLOUDFLARE_ACCOUNT_ID")?
     );
-    let token = original["api_token"].as_str().ok_or("missing secret")?;
-    assert_eq!(
-        fs::read_to_string(root.join("worker-secret-hash"))?,
-        format!("{:x}", Sha256::digest(token.as_bytes()))
-    );
+    assert_eq!(original["api_token"], "ndev_fixture");
+    assert_eq!(original["device_id"], "dev_fixture");
+    assert!(!root.join("bootstrap").exists());
+    assert!(!root.join("challenge").exists());
     Ok(original)
 }
 
@@ -571,7 +533,7 @@ fn verify_commands(root: &Path, mode: &str, original: &Value) -> Result<()> {
         log.matches("auth login").count(),
         usize::from(mode == "login")
     );
-    assert_eq!(log.matches("--secrets-file").count(), 1);
+    assert!(!log.contains("--secrets-file"));
     assert!(log.ends_with("deploy --prebuilt\n"));
     assert!(!log.contains(original["api_token"].as_str().ok_or("missing secret")?));
     Ok(())

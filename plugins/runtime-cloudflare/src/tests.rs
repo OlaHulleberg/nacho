@@ -88,7 +88,7 @@ impl FakeHost {
                 self.replayed.lock().unwrap().push(input["session_id"].as_str().unwrap().into());
                 Ok(Value::Null)
             }
-            (services::HTTP, "request_stream") => self.http_stream(input),
+            (services::HTTP, "request_stream") => self.http_request(input),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
     }
@@ -244,22 +244,6 @@ impl FakeHost {
             return Ok(next);
         }
         take(&self.http)
-    }
-
-    fn http_stream(&self, input: Value) -> Result<Value, HostError> {
-        if let Some(next) = self
-            .http_responses
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .pop_front()
-        {
-            self.http_requests
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .push(input);
-            return Ok(next);
-        }
-        Err(HostError::new("unknown", "unknown call"))
     }
 
     fn runtimes_list(&self) -> Value {
@@ -420,9 +404,9 @@ fn config() -> CloudflareConfig {
         account_id: Some("a".repeat(32)),
         r2: Some(false),
         worker_url: worker_url(),
-        device_id: None,
+        device_id: Some("dev_test".into()),
         deployment_id: None,
-        api_token: Some("tok-secret".to_owned()),
+        api_token: Some("ndev_test".to_owned()),
         observed: None,
         available: None,
         channel: crate::release::default_channel(),
@@ -532,7 +516,7 @@ fn preview_deploy_shows_consent_plan_and_cancel_clears_it() {
     let target = host.last_registered().target;
     let plan = target.deploy_plan.expect("deploy plan");
     assert_eq!(plan.confirm_action, "confirm_deploy");
-    assert_eq!(plan.resources.len(), 5);
+    assert_eq!(plan.resources.len(), 4);
     assert!(plan.resources.iter().any(|r| r.name == "nacho-storage"));
     assert!(!plan.cost_notes.is_empty());
     let cancel = ui_action(&host, "cancel_deploy");
@@ -567,24 +551,6 @@ fn refresh_deployments_filters_only_nacho_resources() {
 }
 
 #[test]
-fn skip_selects_local_runtime() {
-    let host = FakeHost::default();
-    let response = ui_action(&host, "skip");
-    assert!(response.ok);
-    assert_eq!(host.default_runtime(), Some("local".to_owned()));
-    assert_eq!(host.emitted(), vec![topics::UI_UPDATED.to_owned()]);
-}
-
-#[test]
-fn reset_onboarding_marks_needs_auth() {
-    let host = with_config();
-    let response = ui_action(&host, "reset_onboarding");
-    assert!(response.ok);
-    assert_eq!(host.last_registered().target.readiness, RuntimeReadiness::NeedsAuth);
-    assert_eq!(host.emitted(), vec![topics::UI_UPDATED.to_owned()]);
-}
-
-#[test]
 fn sign_out_clears_config_and_resets_default() {
     let host = with_config();
     let response = ui_action(&host, "sign_out");
@@ -616,7 +582,7 @@ fn run_turn_posts_to_worker_and_parses_turn() {
     assert_eq!(response.session_id, "s9");
     let requests = host.http_requests();
     let request = requests.iter().find(|r| r["method"] == "POST").unwrap();
-    let expected = format!("{}/sessions/s9/turn", worker_url());
+    let expected = format!("{}/sessions/s9/turn/stream", worker_url());
     assert_eq!(request["url"].as_str(), Some(expected.as_str()));
     assert_eq!(request["headers"]["content-type"], "application/json");
     assert!(request["body"].as_str().expect("body").contains("push"));
@@ -653,7 +619,7 @@ fn resume_posts_to_resume_endpoint() {
     let response: TurnRes = decode(value).expect("turn");
     assert_eq!(response.session_id, "s2");
     let requests = host.http_requests();
-    let expected = format!("{}/sessions/s2/resume", worker_url());
+    let expected = format!("{}/sessions/s2/resume/stream", worker_url());
     assert_eq!(requests[0]["url"].as_str(), Some(expected.as_str()));
 }
 
@@ -713,7 +679,7 @@ fn run_turn_sends_images_and_leaves_user_event_to_remote_projection() {
     let requests = host.http_requests();
     let turn = requests
         .iter()
-        .find(|r| r["url"].as_str().unwrap().ends_with("/turn"))
+        .find(|r| r["url"].as_str().unwrap().ends_with("/turn/stream"))
         .unwrap();
     let body: Value = serde_json::from_str(turn["body"].as_str().unwrap()).unwrap();
     assert_eq!(body["images"][0]["data_base64"], "AAAA");
@@ -738,62 +704,61 @@ fn native_manifest_matches_cloudflare_contract() {
 }
 
 #[test]
-fn mount_waits_for_verified_release_before_offering_legacy_upgrade() {
-    let host = FakeHost::default();
-    let legacy = CloudflareConfig {
-        account: "acct".to_owned(),
-        account_id: Some("a".repeat(32)),
-        r2: Some(false),
-        worker_url: worker_url(),
-        device_id: None,
-        deployment_id: None,
-        api_token: Some("tok-secret".to_owned()),
-        observed: None,
-        available: None,
-        channel: crate::release::default_channel(),
-        worker_api: 0,
-    };
-    host.store
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert(
-            ("runtime_cf".to_owned(), "config".to_owned()),
-            serde_json::to_value(legacy).expect("legacy"),
+fn mount_preserves_unenrolled_configs_and_requires_reconnection_without_sync() {
+    for (id, token) in [
+        (None, Some("ndev_test")),
+        (Some("dev_test"), None),
+        (Some("dev_test"), Some("old-token")),
+    ] {
+        let host = FakeHost::default();
+        let saved = CloudflareConfig {
+            device_id: id.map(str::to_owned),
+            api_token: token.map(str::to_owned),
+            ..config()
+        };
+        block_on(crate::store::put(&host, "runtime_cf", "config", &saved)).unwrap();
+        block_on(api::mount(&host)).unwrap();
+        let target = host.last_registered().target;
+        let detail = "Device enrollment required. Reconnect to enroll this device.";
+        assert_eq!(target.readiness, RuntimeReadiness::NeedsAuth);
+        assert_eq!(target.status_detail.as_deref(), Some(detail));
+        assert_eq!(
+            target.connect_action.as_deref(),
+            Some("enroll_existing_account")
         );
-    block_on(api::mount(&host)).expect("mount");
-    let inv = host.last_registered().target.inventory.expect("inventory");
-    assert!(!inv.update_available);
-    assert_eq!(inv.update_action.as_deref(), Some("check_worker"));
+        assert_eq!(target.connect_label.as_deref(), Some("Reconnect & enroll"));
+        assert_eq!(host.stored("runtime_cf", "config"), Some(json!(saved)));
+        let error = block_on(api::load_config(&host)).unwrap_err();
+        assert_eq!(error.code, "cloudflare_unconfigured");
+        assert_eq!(error.message, detail);
+        let updates = block_on(crate::managed::dispatch(&host, "list", json!({}))).unwrap();
+        assert_eq!(updates[0]["status"], "unavailable");
+        assert_eq!(updates[0]["message"], detail);
+        assert_eq!(updates[0]["auto_update"], false);
+        assert_eq!(updates[0]["can_apply"], false);
+        assert!(host.http_requests().is_empty());
+        assert!(
+            !host
+                .calls()
+                .iter()
+                .any(|call| call.contains("timer.schedule") || call.contains("watch"))
+        );
+    }
 }
 
 #[test]
-fn observing_current_worker_does_not_deploy() {
-    let host = FakeHost::default();
-    *host.http.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
-        "status": 200,
-        "headers": {},
-        "body": format!(
-            "{{\"ok\":true,\"worker_api\":{}}}",
-            crate::provision::REQUIRED_WORKER_API
-        )
-    }));
-    let legacy = CloudflareConfig {
-        account: "acct".to_owned(),
-        account_id: Some("a".repeat(32)),
-        r2: Some(false),
-        worker_url: worker_url(),
-        device_id: None,
-        deployment_id: None,
-        api_token: Some("tok-keep".to_owned()),
-        observed: None,
-        available: None,
-        channel: crate::release::default_channel(),
-        worker_api: 0,
-    };
-    let mut updated = legacy;
-    block_on(crate::rollout::Record::observe(&host, &mut updated)).unwrap();
-    assert_eq!(updated.worker_api, crate::provision::REQUIRED_WORKER_API);
-    assert!(host.shell_requests().is_empty());
+fn missing_stream_endpoint_does_not_resubmit_a_turn() {
+    let host = with_config();
+    *host.http.lock().unwrap() = Some(json!({"status":404, "body":"missing"}));
+    assert!(dispatch(&host, "run_turn", run_input("missing")).is_err());
+    let requests = host.http_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/turn/stream")
+    );
 }
 
 #[test]
@@ -933,10 +898,9 @@ fn only_accept_the_expected_worker_domain() {
 fn unverified_login_output_is_redacted() {
     for response in [shell_ok("signed in SECRET"), shell_err("SECRET")] {
         let host = with_shell(vec![response]);
-        let result = ui_action(&host, "sign_in");
-        assert!(!result.ok);
-        assert!(!result.message.unwrap().contains("SECRET"));
-        assert_eq!(host.last_registered().target.readiness, RuntimeReadiness::Error);
+        let result = dispatch(&host, "discover_account", Value::Null).unwrap();
+        assert_eq!(result["status"], "Error");
+        assert!(!result.to_string().contains("SECRET"));
         assert!(host.config().is_none());
         assert_eq!(host.shell_requests().len(), 1);
     }
@@ -949,65 +913,17 @@ fn auto_update_never_prompts_or_deploys_with_invalid_auth() {
         let mut payload: Value = serde_json::from_str(identity_response()["stdout"].as_str().unwrap()).unwrap();
         payload.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         let host = with_shell(vec![shell_ok(&payload.to_string())]);
-        *host.http.lock().unwrap() = Some(json!({"status":200, "body":r#"{"ok":true,"worker_api":4}"#}));
-        let outdated = CloudflareConfig { worker_api: 0, ..config() };
-        block_on(crate::store::put(&host, "runtime_cf", "config", &outdated)).unwrap();
+        *host.http.lock().unwrap() =
+            Some(json!({"status":200, "body":r#"{"ok":true,"worker_api":6}"#}));
+        let saved = config();
+        block_on(crate::store::put(&host, "runtime_cf", "config", &saved)).unwrap();
         let result = block_on(crate::update::run_update_worker(&host, false)).unwrap();
         assert!(!result.ok);
         let unchanged = host.config().unwrap();
-        assert_eq!(unchanged.worker_api, 0);
+        assert_eq!(unchanged.worker_api, 6);
         assert_eq!(unchanged.api_token, config().api_token);
         assert_eq!(host.shell_requests().len(), 1);
     }
-}
-
-#[test]
-fn legacy_deployment_pins_one_account_and_rejects_conflicting_selection() {
-    let host = with_shell(vec![identity_response(), identity_response()]);
-    let legacy = CloudflareConfig { account_id: None, ..config() };
-    block_on(crate::store::put(&host, "runtime_cf", "config", &legacy)).unwrap();
-    let account = block_on(crate::identity::resolve(&host, Some(&legacy), false)).unwrap();
-    assert_eq!(account.id, "a".repeat(32));
-    assert_eq!(host.config().unwrap().account_id, Some(account.id));
-    assert_eq!(host.shell_requests()[0].stdin.as_deref(), Some("\n"));
-    host.set_env("CLOUDFLARE_ACCOUNT_ID", &"b".repeat(32));
-    assert!(block_on(crate::identity::resolve(&host, Some(&config()), false)).is_err());
-    assert_eq!(host.shell_requests().len(), 1);
-    host.set_env("CLOUDFLARE_ACCOUNT_ID", &"a".repeat(32));
-    let other = CloudflareConfig { account: "different".into(), ..legacy };
-    assert!(block_on(crate::identity::resolve(&host, Some(&other), false)).is_err());
-}
-
-#[test]
-fn legacy_multi_account_requires_unique_worker_owner() {
-    let mut payload: Value = serde_json::from_str(identity_response()["stdout"].as_str().unwrap()).unwrap();
-    payload["accounts"].as_array_mut().unwrap().push(json!({"name":"second", "id":"b".repeat(32)}));
-    let legacy = CloudflareConfig { account_id: None, ..config() };
-    let worker = shell_ok(r#"[{"name":"nacho-host-cf"}]"#);
-    for (first, unique) in [(worker.clone(), false), (shell_ok("[]"), true), (shell_err("denied"), false)] {
-        let host = with_shell(vec![shell_ok(&payload.to_string()), first, worker.clone()]);
-        let selected = block_on(crate::identity::resolve(&host, Some(&legacy), false));
-        if unique {
-            assert_eq!(selected.unwrap().id, "b".repeat(32));
-        } else {
-            assert!(selected.err().unwrap().message.contains("Set CLOUDFLARE_ACCOUNT_ID"));
-        }
-    }
-}
-
-#[test]
-fn legacy_login_uses_account_email_only_when_unique() {
-    let label = "owner@example.test";
-    let legacy = CloudflareConfig { account_id: None, account: label.into(), ..config() };
-    let signed_out = shell_ok(r#"{"authenticated":false,"profile":{"name":"default"}}"#);
-    let profile = json!({
-        "authenticated":true, "tokenValid":true, "profile":{"name":"default"}, "email":label,
-        "accounts":[{"name":"first","id":"a".repeat(32)},{"name":"second","email":label,"id":"b".repeat(32)}]
-    });
-    let host = with_shell(vec![signed_out, shell_ok(""), shell_ok(&profile.to_string())]);
-    let account = block_on(crate::identity::resolve(&host, Some(&legacy), true)).unwrap();
-    assert_eq!(account.id, "b".repeat(32));
-    assert!(host.shell_requests()[1].command.contains("cf auth login"));
 }
 
 #[test]
@@ -1058,8 +974,6 @@ fn post_json_bounds_reads_and_preserves_long_operations() {
         ("/pool/manage", "list", 60_000),
         ("/pool/manage", "peek_endpoint", 60_000),
         ("/pool/manage", "apply", 600_000),
-        ("/resume", "", 3_600_000),
-        ("/turn", "", 3_600_000),
         ("/sync", "", 60_000),
     ] {
         let _: Value = block_on(api::post_json(

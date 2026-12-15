@@ -28,7 +28,8 @@ pub(crate) struct Release {
 
 impl Release {
     fn valid(&self) -> bool {
-        self.min_api > 0
+        self.worker_api >= REQUIRED_WORKER_API
+            && self.min_api > 0
             && self.min_api <= self.worker_api
             && self.worker_api <= self.max_api
             && self.do_schema > 0
@@ -111,14 +112,6 @@ impl CloudflareConfig {
         })
     }
 
-    pub fn outdated(&self) -> bool {
-        self.observed
-            .as_ref()
-            .map_or(self.worker_api < REQUIRED_WORKER_API, |current| {
-                !current.compatible() && current.worker_api <= REQUIRED_WORKER_API
-            })
-    }
-
     pub fn observe(&mut self, mut current: Observation) {
         if let Some(old) = &self.observed {
             current.highest_sequence = current.highest_sequence.max(old.highest_sequence);
@@ -146,11 +139,7 @@ struct Health {
 }
 
 pub(crate) fn health_request(config: &CloudflareConfig, timeout_ms: u64) -> Option<HttpRequest> {
-    if config
-        .api_token
-        .as_deref()
-        .is_none_or(|token| token.trim().is_empty())
-    {
+    if !config.enrolled() {
         return None;
     }
     let mut headers = auth_headers(config);
@@ -170,7 +159,7 @@ pub(crate) fn parse_health(resp: HttpResponse) -> Option<Observation> {
     }
     let health: Health = serde_json::from_str(&resp.body).ok()?;
     if !health.ok
-        || health.worker_api == 0
+        || health.worker_api < REQUIRED_WORKER_API
         || health
             .release
             .as_ref()

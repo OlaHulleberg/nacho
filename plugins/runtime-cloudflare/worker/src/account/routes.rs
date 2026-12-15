@@ -1,7 +1,5 @@
 use super::{
-    DENIED, Db, Failure, INVALID, Result, STORAGE,
-    devices::secret_matches,
-    edge,
+    DENIED, Db, Failure, INVALID, Result, STORAGE, edge,
     enrollment::{Challenge, Enroll},
     index::Update,
     sync::full_sync,
@@ -137,47 +135,35 @@ fn upsert(state: &State, update: Update) -> Result<Value> {
     Ok(result)
 }
 
-async fn push(state: &State, req: &mut Request, device: Option<String>) -> Result<Value> {
+async fn push(state: &State, req: &mut Request, device: String) -> Result<Value> {
     let input = body(req, 1_048_576).await?;
     let sender = device.clone();
     let result = atomic(state, move |db| {
         db.prune(edge::now())?;
-        db.push(input, device.as_deref())
+        db.push(input, &device)
     })?;
     if result["applied_config"] != 0 || result["applied_threads"] != 0 {
         watch::broadcast(
             state,
             json!({"type":"changed","rev":result["rev"]}),
-            sender.as_deref(),
+            Some(&sender),
         );
     }
     Ok(result)
 }
 
-pub(super) fn resolve_device(
-    db: &Db,
-    req: &Request,
-    allow_legacy: Option<&Env>,
-) -> Result<Option<String>> {
+pub(super) fn resolve_device(db: &Db, req: &Request) -> Result<String> {
     if let Some(id) = req.headers().get(edge::DEVICE).map_err(|_| DENIED)? {
         db.active(&id)?;
-        return Ok(Some(id));
+        return Ok(id);
     }
     let token = edge::bearer(req).unwrap_or_default();
-    if token.starts_with("ndev_") {
-        let verified = db.verify(&token, edge::now())?;
-        let id = verified["device_id"]
-            .as_str()
-            .filter(|_| verified["valid"] == true)
-            .ok_or(DENIED)?;
-        return Ok(Some(id.to_owned()));
-    }
-    if let Some(env) = allow_legacy
-        && secret_matches(&token, edge::legacy(env).as_deref())
-    {
-        return Ok(None);
-    }
-    Err(DENIED)
+    let verified = db.verify(&token, edge::now())?;
+    verified["device_id"]
+        .as_str()
+        .filter(|_| verified["valid"] == true)
+        .map(str::to_owned)
+        .ok_or(DENIED)
 }
 
 async fn handle(state: &State, env: &Env, req: &mut Request) -> Result<Value> {
@@ -200,14 +186,14 @@ async fn handle(state: &State, env: &Env, req: &mut Request) -> Result<Value> {
         ("POST", "/sync/enroll") => return summary(env, &db, enroll(state, env, req).await?).await,
         _ => {}
     }
-    let device = resolve_device(&db, req, Some(env))?;
+    let device = resolve_device(&db, req)?;
     match route {
         ("GET", "/sync/changes") => {
             let after = query(req, "after_rev")?
                 .unwrap_or_else(|| "0".into())
                 .parse()
                 .map_err(|_| INVALID)?;
-            let changes = db.changes(after, device.as_deref(), edge::now())?;
+            let changes = db.changes(after, &device, edge::now())?;
             if full_sync(after) {
                 summary(env, &db, changes).await
             } else {
@@ -216,12 +202,10 @@ async fn handle(state: &State, env: &Env, req: &mut Request) -> Result<Value> {
         }
         ("POST", "/sync/push") => push(state, req, device).await,
         ("POST", "/sync/pair-code") => db.pair_code(edge::now()),
-        ("GET", "/sync/devices") => db.devices(device.as_deref()),
+        ("GET", "/sync/devices") => db.devices(&device),
         ("POST", "/sync/devices/revoke") => {
             let input: Value = body(req, 4096).await?;
-            if let Some(id) = device {
-                db.active(&id)?;
-            }
+            db.active(&device)?;
             let id = input["device_id"].as_str().ok_or(INVALID)?;
             let result = db.revoke(id, edge::now())?;
             watch::revoke(state, id);

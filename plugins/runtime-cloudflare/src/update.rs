@@ -231,20 +231,11 @@ fn same_deployment(previous: &CloudflareConfig, next: &CloudflareConfig) -> bool
     previous.worker_url == next.worker_url
         && previous.api_token == next.api_token
         && previous.channel == next.channel
-        && previous.account_id.as_ref().is_none_or(|id| Some(id) == next.account_id.as_ref())
+        && previous.account_id == next.account_id
 }
 
 async fn still_selected<H: Host>(host: &H, config: &CloudflareConfig) -> bool {
     load_config(host).await.is_ok_and(|saved| same_deployment(&saved, config))
-}
-
-#[cfg(feature = "native")]
-pub(crate) async fn observe_legacy<H: Host>(host: &H, mut config: CloudflareConfig) {
-    if crate::rollout::Record::observe(host, &mut config).await.is_ok()
-        && persist_ready(host, &config).await.is_ok()
-    {
-        emit_sidebar_slots_updated(host).await;
-    }
 }
 
 async fn deploy_and_persist<H: Host>(
@@ -252,7 +243,7 @@ async fn deploy_and_persist<H: Host>(
     config: CloudflareConfig,
     interactive: bool,
 ) -> Result<provision::Deployment, HostError> {
-    let deployment = provision::deploy_worker(host, Some(config), interactive).await?;
+    let deployment = provision::update_existing(host, config, interactive).await?;
     persist_ready(host, &deployment.config).await?;
     if deployment.changed {
         mark_succeeded(host).await;

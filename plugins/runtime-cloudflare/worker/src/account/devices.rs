@@ -80,7 +80,7 @@ impl Db {
         .ok_or(DENIED)
     }
 
-    pub fn devices(&self, current: Option<&str>) -> Result<Value> {
+    pub fn devices(&self, current: &str) -> Result<Value> {
         let mut rows = self.rows(
             "SELECT device_id,name,hydrated,created_at_ms,last_seen_ms,revoked_at_ms
             FROM devices ORDER BY created_at_ms,device_id",
@@ -88,7 +88,7 @@ impl Db {
         )?;
         for row in &mut rows {
             flag(row, "hydrated");
-            row["current"] = json!(row["device_id"].as_str() == current);
+            row["current"] = json!(row["device_id"] == current);
         }
         Ok(json!({"devices":rows}))
     }
