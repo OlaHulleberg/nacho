@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use nacho_contracts::accounts::UnregisterAccountReq;
+use nacho_contracts::accounts::{
+    AccountProvider, AccountScope, AccountStatus, RegisterAccountReq, UnregisterAccountReq,
+};
 use nacho_contracts::agent::{LoopPhase, ResumeReq, RunTurnReq, SteerReq, TurnRes};
 use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
 use nacho_contracts::runtime::{
@@ -69,7 +71,6 @@ impl CloudflareConfig {
 }
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
-    unregister_account(host).await;
     let entry = json!({
         "id": "nacho.runtime.cloudflare.entry", "slot": "onboarding:entry",
         "plugin_id": ID, "service": SERVICE, "priority": 10, "scoped_invalidation": true,
@@ -90,7 +91,15 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     update::reset_stale_updating(host).await;
     match stored_config(host).await? {
         Some(config) if config.enrolled() => mount_connected(host, config).await,
-        Some(_) => {
+        Some(config) => {
+            register_account(
+                host,
+                AccountStatus::SignedOut,
+                display_account_identity(&config.account),
+                Some(ENROLLMENT_REQUIRED.to_owned()),
+                "enroll_existing_account",
+            )
+            .await;
             let mut target = target(TargetState {
                 readiness: RuntimeReadiness::NeedsAuth,
                 status_detail: Some(ENROLLMENT_REQUIRED.to_owned()),
@@ -107,7 +116,10 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
             )
             .await
         }
-        None => register_target(host, RuntimeReadiness::NeedsAuth, None).await,
+        None => {
+            register_account(host, AccountStatus::SignedOut, None, None, "preview_deploy").await;
+            register_target(host, RuntimeReadiness::NeedsAuth, None).await
+        }
     }
 }
 
@@ -180,6 +192,14 @@ pub(crate) async fn register_ready_inventory<H: Host>(
     config: &CloudflareConfig,
     inv: RuntimeDeploymentInventory,
 ) -> Result<(), HostError> {
+    register_account(
+        host,
+        AccountStatus::SignedIn,
+        display_account_identity(&config.account),
+        None,
+        "preview_deploy",
+    )
+    .await;
     let detail = if inv.update_available {
         format!("Connected ({}) · Update available", config.account)
     } else {
@@ -446,11 +466,48 @@ async fn sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     }
     profile_sync::cancel(host).await;
     crate::pool::clear_cached_revision(host).await;
+    register_account(host, AccountStatus::SignedOut, None, None, "preview_deploy").await;
     register_target(host, RuntimeReadiness::NeedsAuth, None).await?;
     set_default(host, LOCAL).await?;
     emit_sidebar_slots_updated(host).await;
     emit_updated(host).await?;
     Ok(done(json!({ "signed_out": true })))
+}
+
+fn display_account_identity(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_suffix("'s Account")
+        .or_else(|| trimmed.strip_suffix("'s account"))
+        .unwrap_or(trimmed)
+        .trim();
+    (!stripped.is_empty()).then(|| stripped.to_owned())
+}
+
+async fn register_account<H: Host>(
+    host: &H,
+    status: AccountStatus,
+    identity: Option<String>,
+    detail: Option<String>,
+    sign_in_action: &str,
+) {
+    let req = RegisterAccountReq {
+        provider: AccountProvider {
+            id: RUNTIME_ID.to_owned(),
+            plugin_id: ID.to_owned(),
+            service: SERVICE.to_owned(),
+            label: "Cloudflare".to_owned(),
+            icon: "cloud".to_owned(),
+            scope: AccountScope::Workspace,
+            priority: 100,
+            status,
+            identity,
+            detail,
+            sign_in_action: Some(sign_in_action.to_owned()),
+            sign_out_action: Some("sign_out".to_owned()),
+        },
+    };
+    let _ = call_void(host, services::ACCOUNTS, "register", &req).await;
 }
 
 async fn unregister_account<H: Host>(host: &H) {
@@ -461,6 +518,14 @@ async fn unregister_account<H: Host>(host: &H) {
 }
 
 pub(crate) async fn fail<H: Host>(host: &H, message: String) -> Result<UiActionRes, HostError> {
+    register_account(
+        host,
+        AccountStatus::Error,
+        None,
+        Some(message.clone()),
+        "preview_deploy",
+    )
+    .await;
     register_target(host, RuntimeReadiness::Error, Some(message.clone())).await?;
     emit_updated(host).await?;
     Ok(failed(message))

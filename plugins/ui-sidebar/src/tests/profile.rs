@@ -129,3 +129,28 @@ fn profile_menu_supports_sign_in_active_views_and_clean_degradation() {
         .collect();
     assert_eq!(active, ["Usage"]);
 }
+
+#[test]
+fn integration_accounts_stay_out_of_sidebar_profile_dock() {
+    let host = FakeHost::default();
+    host.seed_accounts(json!({
+        "accounts": [
+            {
+                "id": "scm",
+                "plugin_id": "nacho.scm",
+                "service": "service.scm",
+                "label": "SCM",
+                "icon": "git-branch",
+                "scope": "integration",
+                "status": "signed_in",
+                "identity": "octo",
+                "sign_in_action": "sign_in",
+                "sign_out_action": "sign_out"
+            }
+        ],
+        "primary_id": null
+    }));
+    let items = profile_items(&host).expect("profile drop-up");
+    let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+    assert_eq!(labels, ["Settings"]);
+}

@@ -73,7 +73,7 @@ impl FakeHost {
             (services::RUNTIMES, "register") => self.register(input),
             (services::RUNTIMES, "set_default") => self.set_default(input),
             (services::RUNTIMES, "list") => Ok(self.runtimes_list()),
-            (services::ACCOUNTS, "unregister") => Ok(Value::Null),
+            (services::ACCOUNTS, "register" | "unregister") => Ok(Value::Null),
             (services::TIMER, "schedule") => {
                 self.timers.lock().unwrap().push(input);
                 Ok(Value::Null)

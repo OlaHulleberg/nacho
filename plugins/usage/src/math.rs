@@ -123,6 +123,13 @@ impl Amount {
         self.tokens = self.tokens.saturating_add(tokens);
         self.calls += 1;
     }
+
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.cost_usd += other.cost_usd;
+        self.tokens = self.tokens.saturating_add(other.tokens);
+        self.calls = self.calls.saturating_add(other.calls);
+        self.priced_calls = self.priced_calls.saturating_add(other.priced_calls);
+    }
 }
 
 #[derive(Debug, Clone, Default)]

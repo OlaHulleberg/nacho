@@ -1522,10 +1522,10 @@ fn subagent_cards_group_schedule_timer_and_toggle_children() {
             "1 subagent",
             "1 working",
             "subagents-group-sess-tools-2",
-            "conv-drawer-agents",
             "chevron-down",
         ],
     );
+    assert!(!tree.contains("conv-drawer-agents"));
     assert!(!tree.contains("subagent-row-task-1"));
     let timers = host.timers.lock().expect("timers").clone();
     assert!(timers.iter().any(|timer| {

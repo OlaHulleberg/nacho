@@ -993,7 +993,7 @@ mod tests {
         let row = json!(tool_call(&call, &failed));
         assert_eq!(row["trailing"], "failed");
         assert_eq!(row["tone"], "danger");
-        assert_eq!(row["default_open"], true);
+        assert_eq!(row["default_open"], false);
     }
 
     #[test]

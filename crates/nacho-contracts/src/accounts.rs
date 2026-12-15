@@ -10,6 +10,14 @@ pub enum AccountStatus {
     Error,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountScope {
+    #[default]
+    Workspace,
+    Integration,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountProvider {
     pub id: String,
@@ -17,6 +25,10 @@ pub struct AccountProvider {
     pub service: String,
     pub label: String,
     pub icon: String,
+    #[serde(default)]
+    pub scope: AccountScope,
+    #[serde(default)]
+    pub priority: i32,
     #[serde(default)]
     pub status: AccountStatus,
     #[serde(default)]

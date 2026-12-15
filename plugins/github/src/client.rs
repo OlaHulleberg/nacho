@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::accounts::{
-    AccountCredentialReq, AccountCredentialRes, AccountProvider, AccountStatus, RegisterAccountReq,
+    AccountCredentialReq, AccountCredentialRes, AccountProvider, AccountScope, AccountStatus,
+    RegisterAccountReq,
 };
 use nacho_contracts::github::{GithubAuthMode, GithubConfig, GithubConfigureReq, GithubStatusRes};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
@@ -320,6 +321,8 @@ async fn register_account<H: Host>(host: &H, status: &GithubStatusRes) {
             service: services::GITHUB.to_owned(),
             label: "GitHub".to_owned(),
             icon: "git-branch".to_owned(),
+            scope: AccountScope::Integration,
+            priority: 0,
             status: if status.connected {
                 AccountStatus::SignedIn
             } else {

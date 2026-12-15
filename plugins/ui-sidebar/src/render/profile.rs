@@ -1,4 +1,4 @@
-use nacho_contracts::accounts::{AccountProvider, AccountStatus, ListAccountsRes};
+use nacho_contracts::accounts::{AccountProvider, AccountScope, AccountStatus, ListAccountsRes};
 use nacho_contracts::ui::{
     Align, AnimationEasing, AnimationKind, AnimationSpec, BorderSide, ButtonVariant, DropdownItem,
     DropdownTriggerStyle, MenuDivider, MenuPlacement, NodeStyle, UiNode, UiTone,
@@ -21,7 +21,11 @@ pub(super) fn dock(
     let (title, subtitle, tone) = profile_summary(runtimes, accounts);
     let mut items = menu_items(studio, views);
     let has_menu_items = !items.is_empty();
-    let mut account_items = accounts.accounts.iter().filter_map(account_menu_item);
+    let mut account_items = accounts
+        .accounts
+        .iter()
+        .filter(|acc| acc.scope == AccountScope::Workspace)
+        .filter_map(account_menu_item);
     if let Some(mut first) = account_items.next() {
         if has_menu_items {
             first.divider = MenuDivider::Before;
@@ -69,14 +73,23 @@ fn primary_account(accounts: &ListAccountsRes) -> Option<&AccountProvider> {
     accounts
         .primary_id
         .as_deref()
-        .and_then(|id| accounts.accounts.iter().find(|acc| acc.id == id))
+        .and_then(|id| {
+            accounts
+                .accounts
+                .iter()
+                .find(|acc| acc.id == id && acc.scope == AccountScope::Workspace)
+        })
+        .or_else(|| {
+            accounts.accounts.iter().find(|acc| {
+                acc.scope == AccountScope::Workspace && acc.status == AccountStatus::SignedIn
+            })
+        })
         .or_else(|| {
             accounts
                 .accounts
                 .iter()
-                .find(|acc| acc.status == AccountStatus::SignedIn)
+                .find(|acc| acc.scope == AccountScope::Workspace)
         })
-        .or_else(|| accounts.accounts.first())
 }
 
 fn profile_summary(runtimes: &RuntimeView, accounts: &ListAccountsRes) -> (String, String, UiTone) {

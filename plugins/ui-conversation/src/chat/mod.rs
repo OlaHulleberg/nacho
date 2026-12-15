@@ -602,7 +602,7 @@ struct StageBuildContext {
     drawer_nodes: Vec<UiNode>,
 }
 
-fn stage_header(ctx: &StageBuildContext, has_subagents: bool) -> (UiNode, Option<UiNode>) {
+fn stage_header(ctx: &StageBuildContext) -> (UiNode, Option<UiNode>) {
     let sid = ctx.studio.selected_session_id.as_deref();
     let (title, text_motion) = thread_title(sid, &ctx.inputs);
     let parent_link = subagent_parent(&ctx.studio, &ctx.inputs.sessions);
@@ -616,7 +616,6 @@ fn stage_header(ctx: &StageBuildContext, has_subagents: bool) -> (UiNode, Option
         git: &ctx.git,
         studio: &ctx.studio,
         has_messages: ctx.has_messages,
-        has_subagents,
         header_extra: ctx.header_extra.clone(),
     });
     (top, banner)
@@ -627,7 +626,6 @@ fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
     let now_ms = subagents::now_ms();
     let subagents_fp =
         subagents::cache_fingerprint(&ctx.inputs.task_views, &ctx.inputs.expanded_groups, now_ms);
-    let has_subagents = !ctx.inputs.task_views.is_empty();
     let attachment_scope = ctx.inputs.has_file_store.then(|| sid.unwrap_or("default"));
     let composer = ComposerData {
         context: &ctx.inputs.context,
@@ -638,7 +636,7 @@ fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
         running: ctx.inputs.running,
         attachment_scope,
     };
-    let (top, banner) = stage_header(&ctx, has_subagents);
+    let (top, banner) = stage_header(&ctx);
     if !ctx.has_messages {
         let hero_node = hero(composer, &ctx.studio, ctx.composer_top);
         let (root, mut frame) = build_hero_frame(
@@ -1264,16 +1262,12 @@ struct HeaderData<'a> {
     git: &'a GitStatusRes,
     studio: &'a StudioState,
     has_messages: bool,
-    has_subagents: bool,
     header_extra: Vec<UiNode>,
 }
 
 fn header(data: HeaderData<'_>) -> UiNode {
     let left = header_identity(&data);
     let mut right = data.header_extra;
-    if data.has_subagents {
-        right.push(agents_drawer_button(data.studio));
-    }
     let focus = data.studio.focused();
     right.push(
         Action::new("conv-focus", "service.ui.shell", "toggle_focus")
@@ -1320,26 +1314,6 @@ fn header_style() -> NodeStyle {
         window_region: WindowRegion::Drag,
         ..NodeStyle::default()
     }
-}
-
-fn agents_drawer_button(studio: &StudioState) -> UiNode {
-    let open = studio.drawer == "agents" && is_drawer_open(&studio.drawer);
-    if open {
-        return Action::new("conv-drawer-agents", "service.ui.shell", "close_drawer")
-            .icon("bot")
-            .tooltip("Hide agents")
-            .variant(ButtonVariant::Icon)
-            .build();
-    }
-    Action::new("conv-drawer-agents", "service.ui.workbench", "set_drawer")
-        .icon("bot")
-        .tooltip("Show agents")
-        .variant(ButtonVariant::Icon)
-        .payload(json!({
-            "drawer": "agents",
-            "session_id": studio.selected_session_id,
-        }))
-        .build()
 }
 
 fn right_actions(git: &GitStatusRes, drawer_open: bool) -> UiNode {

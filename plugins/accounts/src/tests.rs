@@ -79,6 +79,8 @@ fn register_list_and_unregister_accounts() {
         service: "service.runtime.cloudflare".to_owned(),
         label: "Cloudflare".to_owned(),
         icon: "cloud".to_owned(),
+        scope: nacho_contracts::accounts::AccountScope::Workspace,
+        priority: 100,
         status: AccountStatus::SignedIn,
         identity: Some("user@example.com".to_owned()),
         detail: Some("Workers".to_owned()),
@@ -115,4 +117,75 @@ fn register_list_and_unregister_accounts() {
     )
     .expect("decode");
     assert!(after.accounts.is_empty());
+}
+
+fn provider_fixture(
+    id: &str,
+    scope: nacho_contracts::accounts::AccountScope,
+    priority: i32,
+) -> AccountProvider {
+    AccountProvider {
+        id: id.to_owned(),
+        plugin_id: format!("nacho.{id}"),
+        service: format!("service.{id}"),
+        label: id.to_owned(),
+        icon: "cloud".to_owned(),
+        scope,
+        priority,
+        status: AccountStatus::SignedIn,
+        identity: Some(format!("{id}@example.com")),
+        detail: None,
+        sign_in_action: None,
+        sign_out_action: None,
+    }
+}
+
+#[allow(clippy::expect_used)]
+#[test]
+fn workspace_accounts_sort_first_and_integration_never_becomes_primary() {
+    let host = FakeHost::default();
+    let integration = provider_fixture(
+        "scm",
+        nacho_contracts::accounts::AccountScope::Integration,
+        500,
+    );
+    block_on(api::dispatch(
+        &host,
+        services::ACCOUNTS,
+        "register",
+        serde_json::to_value(RegisterAccountReq {
+            provider: integration,
+        })
+        .expect("req"),
+    ))
+    .expect("register");
+    let only_integration: ListAccountsRes = serde_json::from_value(
+        block_on(api::dispatch(&host, services::ACCOUNTS, "list", Value::Null)).expect("list"),
+    )
+    .expect("decode");
+    assert_eq!(only_integration.accounts.len(), 1);
+    assert_eq!(only_integration.primary_id, None);
+
+    let workspace = provider_fixture(
+        "cloud",
+        nacho_contracts::accounts::AccountScope::Workspace,
+        100,
+    );
+    block_on(api::dispatch(
+        &host,
+        services::ACCOUNTS,
+        "register",
+        serde_json::to_value(RegisterAccountReq {
+            provider: workspace,
+        })
+        .expect("req"),
+    ))
+    .expect("register");
+    let listed: ListAccountsRes = serde_json::from_value(
+        block_on(api::dispatch(&host, services::ACCOUNTS, "list", Value::Null)).expect("list"),
+    )
+    .expect("decode");
+    assert_eq!(listed.accounts[0].id, "cloud");
+    assert_eq!(listed.accounts[1].id, "scm");
+    assert_eq!(listed.primary_id.as_deref(), Some("cloud"));
 }
