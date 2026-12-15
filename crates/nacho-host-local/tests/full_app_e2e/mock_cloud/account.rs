@@ -32,7 +32,6 @@ pub struct AccountStore {
     pub devices: BTreeMap<String, StoredDevice>,
     pub token_to_device: BTreeMap<String, String>,
     pub challenges: BTreeMap<String, Value>,
-    pub pair_codes: BTreeSet<String>,
     pub config_items: BTreeMap<(String, String), StoredConfigItem>,
     pub threads: BTreeMap<String, Value>,
     pub active_sessions: BTreeSet<String>,
@@ -49,7 +48,6 @@ impl Default for AccountStore {
             devices: BTreeMap::new(),
             token_to_device: BTreeMap::new(),
             challenges: BTreeMap::new(),
-            pair_codes: BTreeSet::new(),
             config_items: BTreeMap::new(),
             threads: BTreeMap::new(),
             active_sessions: BTreeSet::new(),
@@ -68,13 +66,6 @@ pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-}
-
-fn normalize_code(raw: &str) -> String {
-    raw.chars()
-        .filter(|ch| !ch.is_ascii_whitespace() && *ch != '-')
-        .map(|ch| ch.to_ascii_uppercase())
-        .collect()
 }
 
 impl AccountStore {
@@ -107,22 +98,18 @@ impl AccountStore {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("Desktop");
-        if let Some(code) = body["pair_code"].as_str() {
-            let norm = normalize_code(code);
-            if !self.pair_codes.remove(&norm) {
-                return Err((401, "invalid_pair_code"));
-            }
-        } else if let (Some(cid), Some(nonce)) =
-            (body["challenge_id"].as_str(), body["nonce"].as_str())
-        {
-            let key = format!("nacho/enroll/{cid}");
-            let proof = self.challenges.remove(&key).ok_or((401, "invalid_challenge"))?;
-            let expected = format!("{:x}", Sha256::digest(nonce.as_bytes()));
-            if proof["nonce_sha256"].as_str() != Some(expected.as_str()) {
-                return Err((401, "invalid_nonce"));
-            }
-        } else {
+        let (Some(cid), Some(nonce)) = (body["challenge_id"].as_str(), body["nonce"].as_str())
+        else {
             return Err((400, "invalid_request"));
+        };
+        let key = format!("nacho/enroll/{cid}");
+        let proof = self
+            .challenges
+            .remove(&key)
+            .ok_or((401, "invalid_challenge"))?;
+        let expected = format!("{:x}", Sha256::digest(nonce.as_bytes()));
+        if proof["nonce_sha256"].as_str() != Some(expected.as_str()) {
+            return Err((401, "invalid_nonce"));
         }
         self.issue_device(name)
     }
@@ -150,17 +137,6 @@ impl AccountStore {
             "deployment_id": self.deployment_id,
             "summary": self.summary(),
         }))
-    }
-
-    pub fn create_pair_code(&mut self) -> Value {
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        let raw = format!("PAIR{seq:04}");
-        self.pair_codes.insert(normalize_code(&raw));
-        json!({
-            "pair_code": raw,
-            "expires_at_ms": now_ms() + 600_000,
-        })
     }
 
     pub fn list_devices(&self, current_id: &str) -> Value {

@@ -11,6 +11,7 @@ use nacho_runtime_cloudflare::RuntimeCloudflareNativePlugin;
 use nacho_runtime_registry::RuntimeRegistryNativePlugin;
 use serde_json::{Value, json};
 use session_log::native::SessionLogNativePlugin;
+use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 
 const SERVICE: &str = "service.runtime.cloudflare";
@@ -266,12 +267,17 @@ async fn verify_plugins_and_events(k: &Kernel) {
     assert_eq!(events["events"][0]["payload"]["content"], "hello");
 }
 
-async fn reject_early_push(k: &Kernel, base: &str) {
-    let code = action(k, "create_pair_code").await;
+async fn reject_early_push(state: &Shared, base: &str) {
+    let challenge_id = "unhydrated_device";
+    let nonce = "stale-device-nonce";
+    state.lock().unwrap().challenge = Some((
+        format!("nacho/enroll/{challenge_id}"),
+        json!({"nonce_sha256":format!("{:x}", Sha256::digest(nonce)), "expires_at_ms":300_000}),
+    ));
     let client = reqwest::Client::new();
     let response = client
         .post(format!("{base}/sync/enroll"))
-        .body(json!({"device_name":"stale","pair_code":code["pair_code"]}).to_string())
+        .body(json!({"device_name":"stale","challenge_id":challenge_id,"nonce":nonce}).to_string())
         .send()
         .await
         .unwrap();
@@ -348,7 +354,7 @@ async fn desktop_and_laptop_sync() {
     seed(&a).await;
     let desktop = action(&a, "enroll_existing_account").await;
     assert!(desktop["sync"]["pushed"].as_u64().unwrap() > 6);
-    reject_early_push(&a, &base).await;
+    reject_early_push(&state, &base).await;
     state.lock().unwrap().requests.clear();
     let found = action(&b, "discover_account").await;
     assert_eq!(found["status"], "ExistingAccount", "{found}");

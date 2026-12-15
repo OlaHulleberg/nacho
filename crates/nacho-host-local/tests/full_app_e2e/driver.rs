@@ -25,7 +25,7 @@ use crate::harness::boundary::{
     WorkspaceAccessSpy,
 };
 use crate::harness::invariants::{DiagnosticsMonitor, InvariantReport};
-use crate::harness::mock_cloud::{MOCK_WORKER_URL, MockCloudServer};
+use crate::harness::mock_cloud::MockCloudServer;
 use crate::harness::wasm_plugins::{
     WasmPluginBundle, WasmPluginSpec, build_wasm_bytes, install_wasm_batch, load_wasm_plugin,
     reload_wasm_plugin,
@@ -251,23 +251,6 @@ impl AppDriver {
             let _ = self.act("service.ui.onboarding", "finish", json!({})).await;
         }
         Ok(())
-    }
-
-    pub async fn enroll_with_pair_code(&self, pair_code: &str) -> Result<Value, String> {
-        let res = self
-            .call(
-                "service.runtime.cloudflare",
-                "enroll_existing_account",
-                json!({
-                    "pair_code": pair_code,
-                    "worker_url": MOCK_WORKER_URL,
-                    "device_name": "Device B",
-                    "deployment_id": "b".repeat(32),
-                }),
-            )
-            .await?;
-        let _ = self.act("service.ui.onboarding", "finish", json!({})).await;
-        Ok(res)
     }
 
     pub async fn ready_providers(&self) -> Result<Vec<String>, String> {

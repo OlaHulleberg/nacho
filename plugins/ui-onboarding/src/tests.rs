@@ -216,7 +216,7 @@ fn new_account_deploys_then_connects_compute_and_finishes() {
 }
 
 #[test]
-fn retry_only_rediscovers_and_pairing_does_not_need_the_cli() {
+fn retry_only_rediscovers_and_local_remains_available() {
     let host = Harness::new();
     host.data()["discover_account"] =
         json!({"status":"Error","kind":"permission","message":"Access denied"});
@@ -230,16 +230,18 @@ fn retry_only_rediscovers_and_pairing_does_not_need_the_cli() {
         host.data()["calls"],
         json!(["discover_account", "discover_account"])
     );
-    host.click("pair");
-    let res = host.action(
-        "enroll",
-        json!({"fields":{"worker_url":"https://example.test","pair_code":"ABCD-1234"}}),
-    );
-    assert_eq!(res["ok"], true);
-    assert!(!host.data()["kv"].to_string().contains("ABCD-1234"));
-    host.click("next");
-    host.click("finish");
-    host.finished("cloudflare");
+    host.click("local");
+    host.finished("local");
+}
+
+#[test]
+fn obsolete_saved_step_returns_to_welcome() {
+    let host = Harness::new();
+    host.click("discover");
+    host.data()["kv"]["flow"]["page"] = json!("RemovedStep");
+    assert!(host.render().to_string().contains("Welcome to"));
+    host.click("discover");
+    assert!(host.render().to_string().contains("Deploy to Cloudflare"));
 }
 
 #[test]

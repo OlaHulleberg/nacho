@@ -42,7 +42,12 @@ impl PluginInstance for Probe {
         Manifest {
             id: ENTRY.into(),
             version: "1".into(),
-            provides: vec![ENTRY.into(), SHELL.into(), services::HTTP.into()],
+            provides: vec![
+                ENTRY.into(),
+                SHELL.into(),
+                services::HTTP.into(),
+                services::RUNTIMES.into(),
+            ],
             requires: vec![],
         }
     }
@@ -93,7 +98,7 @@ impl PluginInstance for Probe {
                         .call_service(services::PLUGIN_REPOS, "operations", Payload::empty())
                         .await
                 }
-                "register_slot_provider" => Ok(Payload::empty()),
+                "register_slot_provider" | "set_default" => Ok(Payload::empty()),
                 "list_extensions" => Payload::json(&json!({"slot_providers":[{
                     "plugin_id":ENTRY,"service":ENTRY,"slot":"onboarding:entry",
                     "metadata":{"runtime_id":"fixture","label":"Fixture","icon":"cloud"}
@@ -230,10 +235,10 @@ async fn cancelled_wasm_action_clears_progress_and_invalidates_the_rendered_spin
     ));
     timeout(SHORT, probe.refreshed.notified()).await?;
     assert!(render(&kernel).await?.contains("Sync & Continue"));
-    let retry: Value = kernel
-        .call_service(STARTUP, "ui_action", action("pair")?)
+    let local: Value = kernel
+        .call_service(STARTUP, "ui_action", action("local")?)
         .await?
         .parse_json()?;
-    assert_eq!(retry["ok"], true);
+    assert_eq!(local["ok"], true);
     Ok(())
 }

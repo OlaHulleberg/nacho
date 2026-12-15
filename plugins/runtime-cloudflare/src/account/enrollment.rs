@@ -31,51 +31,17 @@ async fn bootstrap(host: &impl Host, c: &CloudflareConfig, name: &str) -> Result
 
 async fn enroll(host: &impl Host, c: &CloudflareConfig, input: &Value) -> Result<Value, HostError> {
     let name = input["device_name"].as_str().unwrap_or("Desktop");
-    let body = if let Some(code) = input["pair_code"].as_str() {
-        json!({"device_name":name,"pair_code":code})
-    } else if c.r2 == Some(false) {
+    if c.r2 == Some(false) {
         return bootstrap(host, c, name).await;
-    } else {
-        let id = provision::generate_token()?;
-        let nonce = provision::generate_token()?;
-        let proof = json!({"nonce_sha256":format!("{:x}",Sha256::digest(nonce.as_bytes())),
-            "expires_at_ms":release::now_ms()+300_000})
-        .to_string();
-        cli::run(host, account_id(c)?, Command::Challenge(&id, &proof)).await?;
-        json!({"device_name":name,"challenge_id":id,"nonce":nonce})
-    };
+    }
+    let id = provision::generate_token()?;
+    let nonce = provision::generate_token()?;
+    let proof = json!({"nonce_sha256":format!("{:x}",Sha256::digest(nonce.as_bytes())),
+        "expires_at_ms":release::now_ms()+300_000})
+    .to_string();
+    cli::run(host, account_id(c)?, Command::Challenge(&id, &proof)).await?;
+    let body = json!({"device_name":name,"challenge_id":id,"nonce":nonce});
     request(host, c, "/sync/enroll", Some(body)).await
-}
-
-fn paired(input: &Value) -> Result<CloudflareConfig, HostError> {
-    let url = input["worker_url"]
-        .as_str()
-        .ok_or_else(invalid)?
-        .trim_end_matches('/');
-    let domain = url
-        .strip_prefix("https://")
-        .filter(|host| {
-            !host.is_empty()
-                && host
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-        })
-        .ok_or_else(invalid)?;
-    let id = input["account_id"].as_str();
-    let deployment = input["deployment_id"].as_str().or(id);
-    Ok(CloudflareConfig {
-        worker_url: url.to_owned(),
-        account: input["account"].as_str().unwrap_or(domain).into(),
-        account_id: id.map(str::to_owned),
-        deployment_id: deployment.map(str::to_owned),
-        api_token: None,
-        device_id: None,
-        r2: None,
-        observed: None,
-        available: None,
-        channel: release::default_channel(),
-        worker_api: provision::REQUIRED_WORKER_API,
-    })
 }
 
 async fn prepare(
@@ -83,9 +49,6 @@ async fn prepare(
     input: &Value,
     new: bool,
 ) -> Result<CloudflareConfig, HostError> {
-    if !new && input["pair_code"].is_string() {
-        return paired(input);
-    }
     let c = discovery::discover(host, input, true).await?.config;
     if new != (c.worker_api == 0) {
         return Err(discovery::unchanged(
@@ -127,9 +90,6 @@ async fn finish(
         .ok_or_else(invalid)?;
     c.api_token = Some(token.into());
     c.device_id = Some(id.into());
-    if c.deployment_id.is_none() {
-        c.deployment_id = Some(format!("paired-{id}"));
-    }
     provision::verify_enrollment(host, c).await?;
     if !discovery::sync_capable(c) {
         return Err(release::unavailable());
