@@ -667,7 +667,8 @@ where
     H: Host,
     Req: Serialize,
 {
-    let stream_url = worker_endpoint(config, session_id, &format!("{action}/stream"));
+    let root = profile_sync::root_session_id(host, session_id).await?;
+    let stream_url = worker_endpoint(config, &root, &format!("{action}/stream"));
     let body = serde_json::to_string(request)
         .map_err(|error| HostError::new("serialize", error.to_string()))?;
     let mut headers = auth_headers(config);
@@ -823,7 +824,7 @@ async fn set_loop_status<H: Host>(host: &H, session_id: &str, running: bool, det
 async fn steer(host: &impl Host, request: SteerReq) -> Result<Value, HostError> {
     let config = load_config(host).await?;
     let action = format!("service/{}/steer", services::LOOP);
-    let url = worker_endpoint(&config, &request.session_id, &action);
+    let url = logical_endpoint(host, &config, &request.session_id, &action).await?;
     post_json(host, &config, &url, &request).await
 }
 
@@ -852,12 +853,23 @@ pub(crate) async fn sync_remote_events<H: Host>(
     config: &CloudflareConfig,
     session_id: &str,
 ) -> Result<(), HostError> {
+    let root = profile_sync::root_session_id(host, session_id).await?;
     let req = nacho_contracts::http::SessionReplayReq {
-        session_id: session_id.to_owned(),
-        url: worker_endpoint(config, session_id, "events"),
+        session_id: root.clone(),
+        url: worker_endpoint(config, &root, "events"),
         headers: auth_headers(config),
     };
     call_void(host, services::HTTP, "replay_session", &req).await
+}
+
+pub(crate) async fn logical_endpoint<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+    action: &str,
+) -> Result<String, HostError> {
+    let root = profile_sync::root_session_id(host, session_id).await?;
+    Ok(worker_endpoint(config, &root, action))
 }
 
 pub(crate) async fn stored_config<H: Host>(

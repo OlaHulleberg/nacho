@@ -18,8 +18,9 @@ impl ThreadLookup {
     }
 
     fn cursor(&self, source: &str, id: &str) -> Option<u64> {
+        let root = super::root_in_map(&self.sessions, id);
         self.cursors
-            .get(&cursor_key(source, id))
+            .get(&cursor_key(source, &root, id))
             .and_then(Value::as_u64)
     }
 }
@@ -36,10 +37,12 @@ async fn sequence(
     host: &impl Host,
     state: &Baseline,
     cursors: &Rows,
+    sessions: &Rows,
     id: &str,
 ) -> Result<u64, HostError> {
+    let root = super::root_in_map(sessions, id);
     if let Some(seq) = cursors
-        .get(&cursor_key(&state.source, id))
+        .get(&cursor_key(&state.source, &root, id))
         .and_then(Value::as_u64)
     {
         return Ok(seq);
@@ -51,7 +54,7 @@ async fn sequence(
     let tail = host.call(services::STORAGE, "log_tail", req).await?;
     let seq = tail["entries"][0]["seq"].as_u64().unwrap_or_default();
     if !state.hydrated && seq > 0 {
-        let req = json!({"namespace":"remote_event_cursor","key":cursor_key(&state.source,id),"value":seq,"expected":null});
+        let req = json!({"namespace":"remote_event_cursor","key":cursor_key(&state.source,&root,id),"value":seq,"expected":null});
         host.call(services::STORAGE, "kv_compare_put", req).await?;
     }
     Ok(seq)
@@ -92,7 +95,7 @@ pub(super) async fn snapshot_with_lookup(
             .cloned()
             .unwrap_or_default();
         row["deleted"] = json!(false);
-        row["last_seq"] = json!(sequence(host, state, &cursors, id).await?);
+        row["last_seq"] = json!(sequence(host, state, &cursors, &sessions, id).await?);
         rows.insert(format!("thread:{id}"), row);
     }
     Ok(ThreadLookup {
@@ -200,4 +203,106 @@ pub(super) async fn apply(
     state.track(&format!("projects:session:{id}"), &remote_project);
     state.hashes.insert(key, remote_hash);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::future::Future;
+
+    use nacho_contracts::services;
+    use nacho_contracts::storage::KvListReq;
+
+    use super::*;
+    use crate::host::{Host, HostError, HostFuture};
+
+    struct CursorHost {
+        namespaces: BTreeMap<String, BTreeMap<String, Value>>,
+    }
+
+    impl Host for CursorHost {
+        fn call<'a>(
+            &'a self,
+            service: &'a str,
+            method: &'a str,
+            input: Value,
+        ) -> HostFuture<'a, Result<Value, HostError>> {
+            let result: Result<Value, HostError> = match (service, method) {
+                (services::STORAGE, "kv_list") => {
+                    match serde_json::from_value::<KvListReq>(input) {
+                        Ok(req) => {
+                            let entries: Vec<Value> = self
+                                .namespaces
+                                .get(&req.namespace)
+                                .into_iter()
+                                .flatten()
+                                .filter(|(key, _)| key.starts_with(&req.prefix))
+                                .map(|(key, value)| json!({"key":key,"value":value}))
+                                .collect();
+                            Ok(json!({"entries":entries}))
+                        }
+                        Err(error) => Err(HostError::new("decode", error.to_string())),
+                    }
+                }
+                _ => Err(HostError::new("unknown", method)),
+            };
+            Box::pin(async move { result })
+        }
+
+        fn emit<'a>(
+            &'a self,
+            _topic: &'a str,
+            _data: Value,
+        ) -> HostFuture<'a, Result<(), HostError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn block_on<F: Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
+                return value;
+            }
+        }
+    }
+
+    #[test]
+    fn child_thread_sequence_uses_root_events_url_and_logical_id_cursor() {
+        let mut sessions = BTreeMap::new();
+        sessions.insert(
+            "root".to_owned(),
+            json!({"id":"root","title":"Root","kind":"thread","parent_session_id":null}),
+        );
+        sessions.insert(
+            "child".to_owned(),
+            json!({"id":"child","title":"Child","kind":"subagent","parent_session_id":"root"}),
+        );
+        let mut threads = BTreeMap::new();
+        threads.insert("child".to_owned(), json!(RUNTIME_ID));
+        let base = "https://example.workers.dev";
+        let mut cursors = BTreeMap::new();
+        cursors.insert(
+            json!([format!("{base}/sessions/child/events"), "child"]).to_string(),
+            json!(99),
+        );
+        cursors.insert(
+            json!([format!("{base}/sessions/root/events"), "child"]).to_string(),
+            json!(7),
+        );
+        let mut namespaces = BTreeMap::new();
+        namespaces.insert("sessions".to_owned(), sessions);
+        namespaces.insert("runtime_threads".to_owned(), threads);
+        namespaces.insert("remote_event_cursor".to_owned(), cursors);
+        let host = CursorHost { namespaces };
+        let state = Baseline {
+            source: base.to_owned(),
+            hydrated: true,
+            ..Baseline::default()
+        };
+        let mut rows = Rows::new();
+        block_on(snapshot_with_lookup(&host, &state, &mut rows)).unwrap();
+        assert_eq!(rows["thread:child"]["last_seq"], 7);
+    }
 }

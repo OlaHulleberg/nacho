@@ -38,36 +38,55 @@ impl CodeModeNativePlugin {
         input: &Payload,
     ) -> Result<Payload, KernelError> {
         let req: SnapshotReq = input.parse_json()?;
+        let session = api::resolve_workspace_session_id(host, &req.session_id).await;
         {
             let guard = self.sizes_cache.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(bytes) = guard.get(&req.session_id) {
+            if let Some(bytes) = guard.get(&session) {
                 return Ok(Payload {
                     content_type: "application/json".to_owned(),
                     body: bytes.to_vec(),
                 });
             }
         }
-        let sizes = vfs::file_sizes(host, &req.session_id)
+        let sizes = vfs::file_sizes(host, &session)
             .await
             .map_err(kernel_error)?;
         let payload = Payload::json(&json!({ "files": sizes }))?;
         let mut guard = self.sizes_cache.write().unwrap_or_else(|e| e.into_inner());
-        guard.insert(req.session_id, Arc::from(payload.body.as_slice()));
+        guard.insert(session, Arc::from(payload.body.as_slice()));
         Ok(payload)
     }
 
-    fn invalidate_sizes(&self, service: &str, method: &str, value: &Value) {
+    async fn invalidate_sizes(
+        &self,
+        host: &ContextHost,
+        service: &str,
+        method: &str,
+        value: &Value,
+    ) {
         let mutates = (service == services::WORKSPACE
             && matches!(method, "write_file" | "delete_file"))
             || (service == services::CODEMODE && method == "run");
         if !mutates {
             return;
         }
+        let raw = value
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let resolved = match raw.as_deref() {
+            Some(sid) => Some(api::resolve_workspace_session_id(host, sid).await),
+            None => None,
+        };
         let mut guard = self.sizes_cache.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(sid) = value.get("session_id").and_then(Value::as_str) {
-            guard.remove(sid);
-        } else {
-            guard.clear();
+        match resolved {
+            Some(session) => {
+                guard.remove(&session);
+                if let Some(raw) = raw {
+                    guard.remove(&raw);
+                }
+            }
+            None => guard.clear(),
         }
     }
 }
@@ -155,7 +174,7 @@ impl PluginInstance for CodeModeNativePlugin {
             let output = api::dispatch(&host, service, method, value.clone())
                 .await
                 .map_err(kernel_error)?;
-            self.invalidate_sizes(service, method, &value);
+            self.invalidate_sizes(&host, service, method, &value).await;
             Payload::json(&output)
         })
     }

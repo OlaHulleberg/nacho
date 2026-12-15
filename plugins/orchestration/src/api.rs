@@ -1,4 +1,6 @@
-use nacho_contracts::orchestration::{ListTasksReq, OrchestratorCapabilitiesReq, TaskCancelReq};
+use nacho_contracts::orchestration::{
+    ListTaskViewsReq, ListTasksReq, OrchestratorCapabilitiesReq, TaskCancelReq,
+};
 use nacho_contracts::services;
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde_json::{Value, json};
@@ -34,7 +36,10 @@ pub(crate) async fn dispatch<H: Host>(
         | "_execute_task"
         | "task_status"
         | "task_cancel"
-        | "list_tasks" => dispatch_tasks(host, method, input).await,
+        | "list_tasks"
+        | "list_task_views"
+        | "recover_pending"
+        | "_retry_pending_wakeups" => dispatch_tasks(host, method, input).await,
         "launch_thread"
         | "_execute_thread_turn"
         | "list_threads"
@@ -68,6 +73,16 @@ async fn dispatch_tasks<H: Host>(
         "list_tasks" => {
             let req: ListTasksReq = serde_json::from_value(input).unwrap_or_default();
             encode(&tasks::list_tasks(host, req).await?)
+        }
+        "list_task_views" => {
+            let req: ListTaskViewsReq = serde_json::from_value(input).unwrap_or_default();
+            encode(&tasks::list_task_views(host, req).await?)
+        }
+        "recover_pending" => tasks::recover_pending(host).await,
+        "_retry_pending_wakeups" => {
+            let req: tasks::RetryPendingWakeupsReq = decode(input)?;
+            tasks::retry_pending_wakeups(host, req).await;
+            Ok(Value::Null)
         }
         _ => Err(unknown(services::ORCHESTRATION, method)),
     }

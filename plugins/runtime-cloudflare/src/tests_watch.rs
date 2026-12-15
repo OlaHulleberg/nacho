@@ -611,6 +611,20 @@ fn lease_watch_state(device_name: &str) -> Value {
     })
 }
 
+fn session_meta_value(id: &str, kind: &str, parent: Option<&str>) -> Value {
+    json!({
+        "id": id,
+        "title": id,
+        "title_source": "seed",
+        "kind": kind,
+        "parent_session_id": parent,
+        "forked_from_seq": null,
+        "archived": false,
+        "created_at_ms": 1,
+        "updated_at_ms": 1
+    })
+}
+
 #[test]
 fn pool_changed_frame_refreshes_lease_and_invalidates_update_cache() {
     let host = cloud_watch_host();
@@ -679,4 +693,192 @@ fn reconnect_open_refreshes_lease_and_invalidates_update_cache() {
             .ends_with("/pool/deploy-lease")
     );
     assert_pool_refresh_events(&host);
+}
+
+#[test]
+fn passive_root_watch_attaches_for_active_descendant_and_preserves_statuses() {
+    let host = enrolled();
+    put(&host, "sessions", "root", session_meta_value("root", "thread", None));
+    put(
+        &host,
+        "sessions",
+        "child",
+        session_meta_value("child", "subagent", Some("root")),
+    );
+    put(&host, "runtime_threads", "root", json!(RUNTIME_ID));
+    put(&host, "runtime_threads", "child", json!(RUNTIME_ID));
+    select(&host, "root", "chat");
+    block_on(api::mount(&host)).unwrap();
+    watch_event(&host, "account", 1, json!({"kind":"open","status":101}));
+    frame(
+        &host,
+        1,
+        json!({"type":"hello","rev":8,"active_sessions":["child"]}),
+    );
+    assert_eq!(host.stored("loop_status", "child").unwrap()["running"], true);
+    assert_eq!(host.stored("loop_status", "child").unwrap()["owner"], "remote");
+    assert!(host.stored("loop_status", "root").is_none());
+    let watch = host
+        .watches
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|watch| watch["key"] == "turn")
+        .cloned()
+        .unwrap();
+    assert_eq!(watch["session_id"], "root");
+    assert_eq!(
+        watch["url"],
+        format!("{}/sessions/root/turn/stream", worker_url())
+    );
+    frame(
+        &host,
+        1,
+        json!({"type":"hello","rev":9,"active_sessions":[]}),
+    );
+    assert_eq!(host.stored("loop_status", "child").unwrap()["running"], false);
+}
+
+#[test]
+fn replay_deduplicates_child_family_through_root_events_url_and_cursor_key() {
+    let host = enrolled();
+    let threads = vec![
+        json!({"session_id":"root","title":"Root","title_source":"seed","kind":"thread",
+            "parent_session_id":null,"forked_from_seq":null,"runtime_id":RUNTIME_ID,
+            "created_at_ms":0,"updated_at_ms":2,"last_seq":2,"archived":false,"deleted":false,
+            "model_json":null,"project_id":null}),
+        json!({"session_id":"child","title":"Child","title_source":"seed","kind":"subagent",
+            "parent_session_id":"root","forked_from_seq":null,"runtime_id":RUNTIME_ID,
+            "created_at_ms":0,"updated_at_ms":1,"last_seq":3,"archived":false,"deleted":false,
+            "model_json":null,"project_id":null}),
+    ];
+    host.http_responses
+        .lock()
+        .unwrap()
+        .push_back(reply(json!({"rev":2,"config_items":[],"threads":threads})));
+    dispatch(&host, "sync_now", Value::Null).unwrap();
+    assert_eq!(*host.replayed.lock().unwrap(), ["root"]);
+    let trace = host.trace.lock().unwrap();
+    let replay = trace
+        .iter()
+        .find(|(method, _)| method == "replay_session")
+        .unwrap()
+        .1
+        .clone();
+    assert_eq!(replay["session_id"], "root");
+    assert_eq!(
+        replay["url"],
+        format!("{}/sessions/root/events", worker_url())
+    );
+
+    let host = enrolled();
+    let root_events = format!("{}/sessions/root/events", worker_url());
+    put(
+        &host,
+        "remote_event_cursor",
+        &json!([root_events, "root"]).to_string(),
+        json!(2),
+    );
+    put(
+        &host,
+        "remote_event_cursor",
+        &json!([root_events, "child"]).to_string(),
+        json!(3),
+    );
+    let threads = vec![
+        json!({"session_id":"root","title":"Root","title_source":"seed","kind":"thread",
+            "parent_session_id":null,"forked_from_seq":null,"runtime_id":RUNTIME_ID,
+            "created_at_ms":0,"updated_at_ms":2,"last_seq":2,"archived":false,"deleted":false,
+            "model_json":null,"project_id":null}),
+        json!({"session_id":"child","title":"Child","title_source":"seed","kind":"subagent",
+            "parent_session_id":"root","forked_from_seq":null,"runtime_id":RUNTIME_ID,
+            "created_at_ms":0,"updated_at_ms":1,"last_seq":3,"archived":false,"deleted":false,
+            "model_json":null,"project_id":null}),
+    ];
+    host.http_responses
+        .lock()
+        .unwrap()
+        .push_back(reply(json!({"rev":2,"config_items":[],"threads":threads})));
+    dispatch(&host, "sync_now", Value::Null).unwrap();
+    assert!(host.replayed.lock().unwrap().is_empty());
+}
+
+fn install_child_family(host: &FakeHost) {
+    put(host, "sessions", "root", session_meta_value("root", "thread", None));
+    put(
+        host,
+        "sessions",
+        "child",
+        session_meta_value("child", "subagent", Some("root")),
+    );
+}
+
+#[test]
+fn child_follow_up_uses_root_session_url() {
+    let host = with_http(turn_body("child"));
+    install_child_family(&host);
+    let value = dispatch(&host, "run_turn", run_input("child")).expect("turn");
+    assert_eq!(value["session_id"], "child");
+    let requests = host.http_requests();
+    let post = requests.iter().find(|r| r["method"] == "POST").unwrap();
+    assert_eq!(
+        post["url"],
+        format!("{}/sessions/root/turn/stream", worker_url())
+    );
+    assert!(post["body"].as_str().unwrap().contains("\"child\""));
+}
+
+#[test]
+fn child_status_probes_root_session_with_child_query() {
+    let host = with_config();
+    put(
+        &host,
+        "sessions",
+        "root-status",
+        json!({"id":"root-status","title":"Root","kind":"thread","parent_session_id":null,"archived":false,"created_at_ms":1,"updated_at_ms":1}),
+    );
+    put(
+        &host,
+        "sessions",
+        "child-status",
+        json!({"id":"child-status","title":"Child","kind":"subagent","parent_session_id":"root-status","archived":false,"created_at_ms":2,"updated_at_ms":2}),
+    );
+    put(
+        &host,
+        "loop_status",
+        "child-status",
+        json!({"running":true,"external":true,"step":0,"detail":"child"}),
+    );
+    *host.http.lock().unwrap() = Some(json!({
+        "status": 200,
+        "headers": {},
+        "body": json!({"session_id":"child-status","running":false,"step":0,"detail":null}).to_string()
+    }));
+    dispatch(&host, "turn_status", json!({"session_id":"child-status"})).unwrap();
+    assert_eq!(
+        host.http_requests()[0]["url"],
+        format!("{}/sessions/root-status/turn/status?child=child-status", worker_url())
+    );
+}
+
+#[test]
+fn child_cancel_uses_root_session_urls() {
+    let host = with_http(Value::Null);
+    install_child_family(&host);
+    dispatch(&host, "cancel_turn", json!({"session_id":"child"})).unwrap();
+    let requests = host.http_requests();
+    assert!(
+        requests.iter().any(|req| req["url"]
+            == format!(
+                "{}/sessions/root/service/service.loop/cancel_turn",
+                worker_url()
+            ))
+    );
+    assert!(
+        requests.iter().any(|req| req["url"]
+            == format!(
+                "{}/sessions/root/service/service.acp_remote/cancel_session",
+                worker_url()
+            ))
+    );
 }

@@ -49,9 +49,10 @@ pub(super) async fn hint(host: &impl Host, id: &str, running: bool) -> Result<bo
     if old["owner"] == "local" && old["running"] == true || local_writer(host, id, &old).await {
         return Ok(false);
     }
+    let root = crate::profile_sync::root_session_id(host, id).await?;
     if old["owner"] != "remote"
         && (old["running"] == true || !running)
-        && Watch::read(host, TURN).await?.session.as_deref() != Some(id)
+        && Watch::read(host, TURN).await?.session.as_deref() != Some(root.as_str())
     {
         return Ok(false);
     }
@@ -107,6 +108,32 @@ async fn selected(host: &impl Host) -> Result<Option<String>, HostError> {
     Ok(Some(id))
 }
 
+async fn remote_running(host: &impl Host, id: &str, watch: Option<&Watch>) -> Result<bool, HostError> {
+    let state = status(host, id).await?;
+    let remote = state["owner"] == "remote"
+        || state["owner"].is_null()
+            && watch.is_some_and(|watch| watch.session.as_deref() == Some(id));
+    Ok(state["running"] == true && remote && !local_writer(host, id, &state).await)
+}
+
+async fn descendants_running(host: &impl Host, root: &str) -> Result<bool, HostError> {
+    for (id, state) in collections::list(host, "loop_status").await? {
+        if id == root {
+            continue;
+        }
+        let resolved = crate::profile_sync::root_session_id(host, &id).await?;
+        if resolved != root
+            || state["running"] != true
+            || state["owner"] != "remote"
+            || local_writer(host, &id, &state).await
+        {
+            continue;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 async fn desired(host: &impl Host, watch: &Watch) -> Result<Option<String>, HostError> {
     let Some(id) = selected(host).await? else {
         return Ok(None);
@@ -114,10 +141,7 @@ async fn desired(host: &impl Host, watch: &Watch) -> Result<Option<String>, Host
     if !assigned(host, &id).await? {
         return Ok(None);
     }
-    let state = status(host, &id).await?;
-    let remote = state["owner"] == "remote"
-        || state["owner"].is_null() && watch.session.as_ref() == Some(&id);
-    if remote && state["running"] == true && !local_writer(host, &id, &state).await {
+    if remote_running(host, &id, Some(watch)).await? || descendants_running(host, &id).await? {
         return Ok(Some(id));
     }
     Ok(None)
@@ -227,8 +251,11 @@ pub(crate) async fn busy(host: &impl Host, c: &CloudflareConfig, id: &str) {
     {
         return;
     }
+    let root = crate::profile_sync::root_session_id(host, id)
+        .await
+        .unwrap_or_else(|_| id.to_owned());
     if let Ok(watch) = Watch::read(host, TURN).await
-        && watch.session.as_deref() == Some(id)
+        && watch.session.as_deref() == Some(root.as_str())
     {
         watch.stop(host, TURN).await;
     }

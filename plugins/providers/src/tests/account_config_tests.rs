@@ -1,4 +1,5 @@
 use nacho_contracts::llm::ReasoningEffort;
+use nacho_contracts::providers::KeySource;
 
 use super::{
     FakeHost, ResolveModelRes, TestProviderRes, Value, dispatch, find, json, preset, register,
@@ -130,4 +131,93 @@ fn resolve_probe_and_refresh_use_only_the_requested_accounts_models() {
     assert_eq!(host.requests()[0].config.model, "work-model");
     let _ = dispatch(&host, "refresh_models", target);
     assert_eq!(state(&host).active_model, "default-model");
+}
+
+
+#[test]
+fn sole_connected_named_account_sets_readiness_and_resolve_model() {
+    let host = FakeHost::default();
+    register(&host, preset("alpha", true));
+    put_config(
+        &host,
+        "acct:alpha:work",
+        json!({
+            "api_key": "work-key",
+            "base_url": "https://work.example.com/v1",
+            "fetched_models": ["work-model"],
+            "connected": true
+        }),
+    );
+    let current = state(&host);
+    assert_eq!(find(&current, "alpha").key_source, KeySource::Stored);
+    assert_eq!(find(&current, "alpha").models, ["work-model"]);
+    assert_eq!(current.active_provider_id, "alpha");
+    assert_eq!(current.active_account_id.as_deref(), Some("work"));
+    assert_eq!(current.active_model, "work-model");
+    assert!(current.ready);
+    let resolved: ResolveModelRes =
+        serde_json::from_value(dispatch(&host, "resolve_model", json!({ "provider_id": "alpha" })))
+            .unwrap();
+    assert!(resolved.ready);
+    assert_eq!(resolved.config.account_id.as_deref(), Some("work"));
+    assert_eq!(resolved.config.model, "work-model");
+    assert_eq!(resolved.config.api_key.as_deref(), Some("work-key"));
+}
+
+#[test]
+fn connected_default_account_wins_over_named_accounts() {
+    let host = FakeHost::default();
+    register(&host, preset("alpha", true));
+    put_config(
+        &host,
+        "cfg:alpha",
+        json!({"api_key": "default-key", "fetched_models": ["default-model"]}),
+    );
+    put_config(
+        &host,
+        "acct:alpha:work",
+        json!({"api_key": "work-key", "fetched_models": ["work-model"]}),
+    );
+    let resolved: ResolveModelRes =
+        serde_json::from_value(dispatch(&host, "resolve_model", json!({ "provider_id": "alpha" })))
+            .unwrap();
+    assert!(resolved.ready);
+    assert_eq!(resolved.config.account_id, None);
+    assert_eq!(resolved.config.model, "default-model");
+    assert_eq!(resolved.config.api_key.as_deref(), Some("default-key"));
+}
+
+#[test]
+fn multiple_connected_named_accounts_require_an_explicit_account_id() {
+    let host = FakeHost::default();
+    register(&host, preset("alpha", true));
+    put_config(
+        &host,
+        "acct:alpha:work",
+        json!({"api_key": "work-key", "fetched_models": ["work-model"]}),
+    );
+    put_config(
+        &host,
+        "acct:alpha:personal",
+        json!({"api_key": "personal-key", "fetched_models": ["personal-model"]}),
+    );
+    let current = state(&host);
+    assert_eq!(find(&current, "alpha").key_source, KeySource::Missing);
+    let ambiguous = super::block_on(crate::api::dispatch(
+        &host,
+        crate::manifest::SERVICE,
+        "resolve_model",
+        json!({ "provider_id": "alpha" }),
+    ));
+    assert_eq!(ambiguous.unwrap_err().code, "ambiguous_account");
+    let resolved: ResolveModelRes = serde_json::from_value(dispatch(
+        &host,
+        "resolve_model",
+        json!({ "provider_id": "alpha", "account_id": "personal" }),
+    ))
+    .unwrap();
+    assert!(resolved.ready);
+    assert_eq!(resolved.config.account_id.as_deref(), Some("personal"));
+    assert_eq!(resolved.config.model, "personal-model");
+    assert_eq!(resolved.config.api_key.as_deref(), Some("personal-key"));
 }

@@ -1,10 +1,13 @@
+use futures_util::lock::Mutex as AsyncMutex;
+use nacho_contracts::storage::{KvComparePutReq, KvListReq, KvListRes};
 use nacho_contracts::{services, storage};
 use nacho_kernel::{BoxFuture, Caller, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::json;
+use serde_json::{Value, json};
 use worker::{SqlStorage, SqlStorageValue};
 
+use crate::storage_overlay::{ProviderOverlay, is_overlay_namespace, PROVIDERS_NAMESPACE};
 use crate::stream_cf::StreamHub;
 
 pub(crate) const SCHEMA_VERSION: u32 = 1;
@@ -19,7 +22,9 @@ pub struct DoSqliteStoragePlugin {
     sql: SqlStorage,
     hub: StreamHub,
     pool: bool,
+    session: bool,
     env: worker::Env,
+    overlay: AsyncMutex<ProviderOverlay>,
 }
 
 #[derive(Deserialize)]
@@ -64,6 +69,17 @@ fn char_count(text: &str) -> i64 {
     text.chars().count() as i64
 }
 
+fn now_ms() -> u64 {
+    js_sys::Date::now() as u64
+}
+
+fn provider_caller(caller: &Caller) -> bool {
+    matches!(
+        caller.plugin_id(),
+        Some("nacho.providers" | "nacho.acp-remote")
+    )
+}
+
 pub(crate) fn ensure_tables(sql: &SqlStorage) -> Result<(), KernelError> {
     sql.exec(CREATE_KV, Vec::new()).map_err(storage_failure)?;
     sql.exec(CREATE_LOGS, Vec::new()).map_err(storage_failure)?;
@@ -106,12 +122,19 @@ impl DoSqliteStoragePlugin {
             sql,
             hub,
             pool: false,
+            session: false,
             env,
+            overlay: AsyncMutex::new(ProviderOverlay::default()),
         }
     }
 
     pub(crate) fn for_pool(mut self) -> Self {
         self.pool = true;
+        self
+    }
+
+    pub(crate) fn for_session(mut self) -> Self {
+        self.session = true;
         self
     }
 
@@ -157,6 +180,12 @@ impl DoSqliteStoragePlugin {
                 Vec::new(),
             )?;
         }
+        if self.session {
+            self.exec(
+                "DELETE FROM kv WHERE namespace = ?",
+                vec![PROVIDERS_NAMESPACE.into()],
+            )?;
+        }
         if versions.is_empty() {
             self.exec(
                 "INSERT INTO nacho_schema (id, version) VALUES (1, ?)",
@@ -166,7 +195,92 @@ impl DoSqliteStoragePlugin {
         Ok(())
     }
 
-    fn kv_get(
+    async fn refresh_provider_overlay(&self, force: bool) {
+        let now = now_ms();
+        let mut overlay = self.overlay.lock().await;
+        if !overlay.needs_refresh(now, force) {
+            return;
+        }
+        match crate::account::fetch_provider_config(&self.env).await {
+            Some(response) => {
+                overlay.apply_response(&response, now);
+            }
+            None => overlay.record_failure(now),
+        }
+    }
+
+    async fn provider_get(&self, caller: &Caller, req: storage::KvGetReq) -> Result<storage::KvGetRes, KernelError> {
+        if !provider_caller(caller) {
+            return Ok(storage::KvGetRes { value: None });
+        }
+        self.refresh_provider_overlay(false).await;
+        let overlay = self.overlay.lock().await;
+        Ok(storage::KvGetRes {
+            value: overlay.get(&req.key),
+        })
+    }
+
+    async fn provider_list(&self, caller: &Caller, req: KvListReq) -> Result<KvListRes, KernelError> {
+        if !provider_caller(caller) {
+            return Ok(KvListRes { entries: Vec::new() });
+        }
+        self.refresh_provider_overlay(false).await;
+        let overlay = self.overlay.lock().await;
+        Ok(KvListRes {
+            entries: overlay.list(&req.prefix),
+        })
+    }
+
+    async fn provider_write(&self, caller: &Caller, req: storage::KvPutReq) -> Result<serde_json::Value, KernelError> {
+        if provider_caller(caller) {
+            let mut overlay = self.overlay.lock().await;
+            overlay.put(&req.key, req.value);
+        }
+        Ok(json!({ "ok": true }))
+    }
+
+    async fn provider_delete(&self, caller: &Caller, req: storage::KvDeleteReq) -> Result<serde_json::Value, KernelError> {
+        if provider_caller(caller) {
+            let mut overlay = self.overlay.lock().await;
+            overlay.remove(&req.key);
+        }
+        Ok(json!({ "ok": true }))
+    }
+
+    async fn provider_compare_put(
+        &self,
+        caller: &Caller,
+        req: KvComparePutReq,
+    ) -> Result<bool, KernelError> {
+        if !provider_caller(caller) {
+            return Ok(false);
+        }
+        let mut overlay = self.overlay.lock().await;
+        let current = overlay.get(&req.write.key);
+        if current != req.expected {
+            return Ok(false);
+        }
+        overlay.put(&req.write.key, req.write.value);
+        Ok(true)
+    }
+
+    async fn overlay_refresh(
+        &self,
+        caller: &Caller,
+        force: bool,
+    ) -> Result<serde_json::Value, KernelError> {
+        if !self.session {
+            return Err(KernelError::plugin("unknown_method", "providers_overlay_refresh"));
+        }
+        if !caller.is_host() && !provider_caller(caller) {
+            return Err(KernelError::plugin("forbidden", "provider overlay refresh is internal"));
+        }
+        self.refresh_provider_overlay(force).await;
+        let rev = self.overlay.lock().await.rev();
+        Ok(json!({ "rev": rev }))
+    }
+
+    fn kv_get_sync(
         &self,
         caller: &Caller,
         req: storage::KvGetReq,
@@ -187,7 +301,7 @@ impl DoSqliteStoragePlugin {
         Ok(storage::KvGetRes { value })
     }
 
-    fn kv_put(&self, mut req: storage::KvPutReq) -> Result<serde_json::Value, KernelError> {
+    fn kv_put_sync(&self, mut req: storage::KvPutReq) -> Result<serde_json::Value, KernelError> {
         if req.namespace == "sandbox_boat"
             && req.key == "config"
             && let Some(obj) = req.value.as_object_mut()
@@ -215,7 +329,7 @@ impl DoSqliteStoragePlugin {
         Ok(serde_json::json!({ "ok": true }))
     }
 
-    fn kv_delete(&self, req: storage::KvDeleteReq) -> Result<serde_json::Value, KernelError> {
+    fn kv_delete_sync(&self, req: storage::KvDeleteReq) -> Result<serde_json::Value, KernelError> {
         if self.pool && crate::pool::legacy_change(&self.sql, &req.namespace, &req.key, None)? {
             return Ok(json!({ "ok": true }));
         }
@@ -226,7 +340,7 @@ impl DoSqliteStoragePlugin {
         Ok(serde_json::json!({ "ok": true }))
     }
 
-    fn kv_list(&self, req: storage::KvListReq) -> Result<storage::KvListRes, KernelError> {
+    fn kv_list_sync(&self, req: storage::KvListReq) -> Result<storage::KvListRes, KernelError> {
         let rows: Vec<KvRow> = if req.prefix.is_empty() {
             self.rows(
                 "SELECT key, value FROM kv WHERE namespace = ? ORDER BY key",
@@ -252,6 +366,66 @@ impl DoSqliteStoragePlugin {
             })
             .collect::<Result<Vec<_>, KernelError>>()?;
         Ok(storage::KvListRes { entries })
+    }
+
+    async fn kv_get(
+        &self,
+        caller: &Caller,
+        req: storage::KvGetReq,
+    ) -> Result<storage::KvGetRes, KernelError> {
+        if self.session && is_overlay_namespace(&req.namespace) {
+            return self.provider_get(caller, req).await;
+        }
+        self.kv_get_sync(caller, req)
+    }
+
+    async fn kv_put(
+        &self,
+        caller: &Caller,
+        req: storage::KvPutReq,
+    ) -> Result<serde_json::Value, KernelError> {
+        if self.session && is_overlay_namespace(&req.namespace) {
+            return self.provider_write(caller, req).await;
+        }
+        self.kv_put_sync(req)
+    }
+
+    async fn kv_delete(
+        &self,
+        caller: &Caller,
+        req: storage::KvDeleteReq,
+    ) -> Result<serde_json::Value, KernelError> {
+        if self.session && is_overlay_namespace(&req.namespace) {
+            return self.provider_delete(caller, req).await;
+        }
+        self.kv_delete_sync(req)
+    }
+
+    async fn kv_list(
+        &self,
+        caller: &Caller,
+        req: storage::KvListReq,
+    ) -> Result<storage::KvListRes, KernelError> {
+        if self.session && is_overlay_namespace(&req.namespace) {
+            return self.provider_list(caller, req).await;
+        }
+        self.kv_list_sync(req)
+    }
+
+    async fn kv_compare_put(
+        &self,
+        caller: &Caller,
+        req: KvComparePutReq,
+    ) -> Result<bool, KernelError> {
+        if self.session && is_overlay_namespace(&req.write.namespace) {
+            return self.provider_compare_put(caller, req).await;
+        }
+        let current = read_kv(&self.sql, &req.write.namespace, &req.write.key)?;
+        if current != req.expected {
+            return Ok(false);
+        }
+        self.kv_put(caller, req.write).await?;
+        Ok(true)
     }
 
     fn log_append(&self, req: storage::LogAppendReq) -> Result<storage::LogAppendRes, KernelError> {
@@ -288,7 +462,7 @@ impl DoSqliteStoragePlugin {
     }
 }
 
-fn dispatch(
+async fn dispatch(
     plugin: &DoSqliteStoragePlugin,
     caller: &Caller,
     method: &str,
@@ -296,18 +470,25 @@ fn dispatch(
 ) -> Result<Payload, KernelError> {
     match method {
         "kv_compare_put" => {
-            let req: storage::KvComparePutReq = input.parse_json()?;
-            let current = read_kv(&plugin.sql, &req.write.namespace, &req.write.key)?;
-            if current != req.expected {
-                return Payload::json(&false);
-            }
-            plugin.kv_put(req.write)?;
-            Payload::json(&true)
+            let req: KvComparePutReq = input.parse_json()?;
+            Payload::json(&plugin.kv_compare_put(caller, req).await?)
         }
-        "kv_get" => Payload::json(&plugin.kv_get(caller, input.parse_json()?)?),
-        "kv_put" => Payload::json(&plugin.kv_put(input.parse_json()?)?),
-        "kv_delete" => Payload::json(&plugin.kv_delete(input.parse_json()?)?),
-        "kv_list" => Payload::json(&plugin.kv_list(input.parse_json()?)?),
+        "kv_get" => Payload::json(&plugin.kv_get(caller, input.parse_json()?).await?),
+        "kv_put" => Payload::json(&plugin.kv_put(caller, input.parse_json()?).await?),
+        "kv_delete" => Payload::json(&plugin.kv_delete(caller, input.parse_json()?).await?),
+        "kv_list" => Payload::json(&plugin.kv_list(caller, input.parse_json()?).await?),
+        "providers_overlay_refresh" => {
+            let request = if input.body.is_empty() {
+                Value::Null
+            } else {
+                input.parse_json::<Value>()?
+            };
+            let force = request
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            Payload::json(&plugin.overlay_refresh(caller, force).await?)
+        }
         "log_append" => Payload::json(&plugin.log_append(input.parse_json()?)?),
         "log_read" => Payload::json(&plugin.log_read(input.parse_json()?)?),
         other => Err(KernelError::plugin("unknown_method", other)),
@@ -367,7 +548,7 @@ impl PluginInstance for DoSqliteStoragePlugin {
                 .map_err(|_| KernelError::plugin("pool", "Workspace evidence unavailable"))?;
                 return Payload::json(&result);
             }
-            dispatch(self, caller, method, input)
+            dispatch(self, caller, method, input).await
         })
     }
 }

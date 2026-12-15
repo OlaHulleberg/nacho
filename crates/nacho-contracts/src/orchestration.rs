@@ -81,6 +81,10 @@ pub struct DelegatedTask {
     pub worktree_branch: Option<String>,
     #[serde(default)]
     pub delivered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
     pub created_seq: u64,
     pub updated_seq: u64,
 }
@@ -148,6 +152,43 @@ pub struct ListTasksReq {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ListTasksRes {
     pub tasks: Vec<DelegatedTask>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListTaskViewsReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskView {
+    pub task_id: String,
+    pub parent_session_id: String,
+    pub child_session_id: String,
+    pub title: String,
+    pub work_state: WorkState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
+    #[serde(default)]
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListTaskViewsRes {
+    #[serde(default)]
+    pub tasks: Vec<TaskView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -292,4 +333,79 @@ pub struct OrchestratorRuntimeCap {
 
 fn is_zero_usize(value: &usize) -> bool {
     *value == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DelegatedTask, TaskMode, TaskRole, TaskView, WorkState, WorkspaceIsolation};
+    use serde_json::json;
+
+    #[test]
+    fn delegated_task_timestamps_are_backward_compatible() {
+        let legacy = json!({
+            "task_id": "task-1",
+            "parent_session_id": "root",
+            "child_session_id": "sub-1",
+            "title": "Legacy task",
+            "role": "general",
+            "task": "Do work",
+            "depth": 1,
+            "work_state": "working",
+            "created_seq": 1,
+            "updated_seq": 1
+        });
+        let task: DelegatedTask = serde_json::from_value(legacy.clone()).expect("legacy task");
+        assert_eq!(task.started_at_ms, None);
+        assert_eq!(task.finished_at_ms, None);
+        assert_eq!(task.role, TaskRole::General);
+        assert_eq!(task.isolation, WorkspaceIsolation::Shared);
+        assert!(!task.delivered);
+        let encoded = serde_json::to_value(&task).expect("encoded task");
+        assert!(encoded.get("started_at_ms").is_none());
+        assert!(encoded.get("finished_at_ms").is_none());
+        let round_trip: DelegatedTask = serde_json::from_value(encoded).expect("round trip");
+        assert_eq!(round_trip.task_id, "task-1");
+        assert_eq!(round_trip.work_state, WorkState::Working);
+        let with_stamps: DelegatedTask = serde_json::from_value(json!({
+            "task_id": "task-2",
+            "parent_session_id": "root",
+            "child_session_id": "sub-2",
+            "title": "Stamped task",
+            "role": "research",
+            "task": "Do work",
+            "depth": 1,
+            "work_state": "result_available",
+            "started_at_ms": 100,
+            "finished_at_ms": 200,
+            "created_seq": 2,
+            "updated_seq": 3
+        }))
+        .expect("stamped task");
+        assert_eq!(with_stamps.started_at_ms, Some(100));
+        assert_eq!(with_stamps.finished_at_ms, Some(200));
+    }
+
+    #[test]
+    fn task_view_round_trips_with_optional_fields() {
+        let view = TaskView {
+            task_id: "task-1".to_owned(),
+            parent_session_id: "root".to_owned(),
+            child_session_id: "sub-1".to_owned(),
+            title: "Review".to_owned(),
+            work_state: WorkState::Failed,
+            provider_id: Some("acp_claude".to_owned()),
+            model: Some("claude-sonnet".to_owned()),
+            summary: None,
+            error: Some("boom".to_owned()),
+            started_at_ms: Some(10),
+            finished_at_ms: Some(20),
+            revision: 4,
+        };
+        let encoded = serde_json::to_value(&view).expect("encoded view");
+        assert!(encoded.get("summary").is_none());
+        let decoded: TaskView = serde_json::from_value(encoded).expect("decoded view");
+        assert_eq!(decoded, view);
+        let mode: TaskMode = serde_json::from_value(json!("async")).expect("mode");
+        assert_eq!(mode, TaskMode::Async);
+    }
 }

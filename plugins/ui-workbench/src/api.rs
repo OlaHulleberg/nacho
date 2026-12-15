@@ -72,6 +72,7 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         "set_drawer" => set_drawer(host, &request.payload).await?,
         "select_file" => select_file(host, &request.payload).await?,
         "toggle_changes" => toggle_changes(host, &request.payload).await?,
+        "toggle_lineage" => toggle_lineage(host).await?,
         "toggle_previous_agents" => toggle_previous_agents(host).await?,
         "show_all_previous_agents" => show_all_previous_agents(host).await?,
         "sleep_compute" => sleep_compute(host, &request.payload).await?,
@@ -90,6 +91,13 @@ async fn refresh_workbench<H: Host>(host: &H, payload: &Value) -> Result<UiActio
     let view = projects::load(host, studio.selected_session_id.as_deref()).await;
     cache::force_refresh(host, &studio, &view).await?;
     Ok(done(json!({ "refreshed": true })))
+}
+
+async fn toggle_lineage<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let next = !state::load_lineage_collapsed(host).await;
+    state::save_lineage_collapsed(host, next).await?;
+    state::emit_updated(host).await?;
+    Ok(done(json!({ "lineage_collapsed": next })))
 }
 
 async fn toggle_previous_agents<H: Host>(host: &H) -> Result<UiActionRes, HostError> {

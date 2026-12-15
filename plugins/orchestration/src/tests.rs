@@ -1,19 +1,29 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use nacho_contracts::agent::{LoopPhase, RunTurnReq, TurnRes};
+use nacho_contracts::llm::{ModelConfig, PermissionMode, ReasoningEffort};
 use nacho_contracts::orchestration::{
     DelegateTaskReq, LaunchThreadReq, ReadThreadReq, SendThreadReq, TaskCancelReq, TaskMode,
     TaskRole, TaskStatusReq, ThreadSendMode, WaitThreadReq, WorkState, WorkspaceIsolation,
 };
+use nacho_contracts::providers::{
+    KeySource, ProviderPreset, ProviderStateRes, ResolveModelReq, ResolveModelRes,
+};
+use nacho_contracts::runtime::{
+    GetThreadRuntimeReq, ListRuntimesRes, RuntimeReadiness, RuntimeTarget, SetThreadRuntimeReq,
+    ThreadRuntimeRes,
+};
 use nacho_contracts::services;
 use nacho_contracts::session::{
-    CreateChildSessionReq, CreateSessionReq, GetEventsReq, GetEventsRes, GetSessionReq,
-    GetSessionRes, ListSessionsRes, SessionEvent, SessionKind, SessionMeta,
+    AppendEventReq, CreateChildSessionReq, CreateSessionReq, GetEventsReq, GetEventsRes,
+    GetSessionReq, GetSessionRes, ListSessionsRes, SessionEvent, SessionKind, SessionMeta,
 };
-use nacho_contracts::storage::{KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
+use nacho_contracts::storage::{
+    KvComparePutReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
+};
 use nacho_contracts::tools::{InvokeToolReq, TurnStatusRes};
 use serde_json::{Value, json};
 
@@ -21,7 +31,9 @@ use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 
 mod empty_response;
+mod executor;
 mod remote;
+mod wave1;
 
 #[derive(Default)]
 struct FakeHost {
@@ -35,6 +47,15 @@ struct FakeHost {
     running_sessions: Mutex<Vec<String>>,
     remote_running: Mutex<Option<Vec<String>>>,
     remote_cancelled: Mutex<Vec<String>>,
+    provider_state: Mutex<Option<ProviderStateRes>>,
+    runtimes: Mutex<Option<ListRuntimesRes>>,
+    thread_runtimes: Mutex<BTreeMap<String, String>>,
+    fail_sessions: Mutex<BTreeSet<String>>,
+    emitted: Mutex<Vec<(String, Value)>>,
+    run_turns: Mutex<Vec<RunTurnReq>>,
+    resolve_requests: Mutex<Vec<Value>>,
+    spawn_enabled: Mutex<bool>,
+    spawn_calls: Mutex<Vec<(String, String, Value)>>,
 }
 
 impl FakeHost {
@@ -64,6 +85,17 @@ impl FakeHost {
                     .insert((req.namespace, req.key), req.value);
                 Ok(Value::Null)
             }
+            "kv_compare_put" => {
+                let req: KvComparePutReq = serde_json::from_value(input).unwrap();
+                let key = (req.write.namespace, req.write.key);
+                let mut kv = self.kv.lock().unwrap();
+                let current = kv.get(&key).cloned();
+                if current != req.expected {
+                    return Ok(Value::Bool(false));
+                }
+                kv.insert(key, req.write.value);
+                Ok(Value::Bool(true))
+            }
             "kv_list" => {
                 let req: KvListReq = serde_json::from_value(input).unwrap();
                 let entries = self
@@ -83,12 +115,126 @@ impl FakeHost {
         }
     }
 
+    fn handle_providers(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        match method {
+            "get_state" => {
+                let state = self.provider_state.lock().unwrap().clone();
+                match state {
+                    Some(state) => Ok(serde_json::to_value(state).unwrap()),
+                    None => Err(HostError::new("service_not_found", "providers unavailable")),
+                }
+            }
+            "resolve_model" => self.handle_resolve_model(input),
+            _ => Err(HostError::new("service_not_found", "providers unavailable")),
+        }
+    }
+
+    fn handle_resolve_model(&self, input: Value) -> Result<Value, HostError> {
+        self.resolve_requests.lock().unwrap().push(input.clone());
+        if *self.providers_unready.lock().unwrap() {
+            return Ok(json!({
+                "config": { "provider": "", "model": "" },
+                "provider_label": "",
+                "ready": false
+            }));
+        }
+        let Some(state) = self.provider_state.lock().unwrap().clone() else {
+            return Err(HostError::new("service_not_found", "providers unavailable"));
+        };
+        let req: ResolveModelReq = serde_json::from_value(input).unwrap_or_default();
+        let provider_id = req.provider_id.unwrap_or_else(|| state.active_provider_id.clone());
+        let Some(preset) = state.providers.iter().find(|preset| preset.id == provider_id) else {
+            return Ok(serde_json::to_value(unready_resolve("", None, None)).unwrap());
+        };
+        let model = req
+            .model
+            .or_else(|| {
+                (preset.id == state.active_provider_id && !state.active_model.is_empty())
+                    .then(|| state.active_model.clone())
+            })
+            .or_else(|| preset.models.first().cloned())
+            .unwrap_or_default();
+        let reasoning = resolve_reasoning(preset, &model, req.reasoning_effort);
+        let perm = resolve_permission(
+            preset,
+            req.permission_mode.unwrap_or(state.active_permission_mode),
+        );
+        let base_url = preset
+            .base_url_override
+            .clone()
+            .filter(|url| !url.trim().is_empty())
+            .unwrap_or_else(|| preset.default_base_url.clone());
+        let ready = preset.key_source != KeySource::Missing && !model.is_empty();
+        let config = ModelConfig {
+            provider: if ready {
+                preset.protocol.clone()
+            } else {
+                String::new()
+            },
+            model: if ready { model } else { String::new() },
+            base_url: Some(base_url),
+            api_key: None,
+            max_tokens: None,
+            reasoning_effort: reasoning,
+            permission_mode: Some(perm),
+            account_id: req.account_id,
+        };
+        Ok(serde_json::to_value(ResolveModelRes {
+            config,
+            provider_label: preset.label.clone(),
+            supports_vision: false,
+            context_window: None,
+            ready,
+        })
+        .unwrap())
+    }
+
+    fn handle_runtimes(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        let runtimes = self.runtimes.lock().unwrap().clone();
+        match method {
+            "list" => match runtimes {
+                Some(res) => Ok(serde_json::to_value(res).unwrap()),
+                None => Err(HostError::new("service_not_found", "runtimes unavailable")),
+            },
+            "get_thread_runtime" => {
+                let Some(res) = runtimes else {
+                    return Err(HostError::new("service_not_found", "runtimes unavailable"));
+                };
+                let req: GetThreadRuntimeReq = serde_json::from_value(input).unwrap();
+                let runtime_id = self
+                    .thread_runtimes
+                    .lock()
+                    .unwrap()
+                    .get(&req.session_id)
+                    .cloned()
+                    .unwrap_or_else(|| res.default_runtime_id.clone());
+                Ok(serde_json::to_value(ThreadRuntimeRes {
+                    session_id: req.session_id,
+                    runtime_id,
+                })
+                .unwrap())
+            }
+            "set_thread_runtime" => {
+                if runtimes.is_none() {
+                    return Err(HostError::new("service_not_found", "runtimes unavailable"));
+                }
+                let req: SetThreadRuntimeReq = serde_json::from_value(input).unwrap();
+                self.thread_runtimes
+                    .lock()
+                    .unwrap()
+                    .insert(req.session_id, req.runtime_id);
+                Ok(Value::Null)
+            }
+            _ => Err(HostError::new("service_not_found", "runtimes unavailable")),
+        }
+    }
+
     fn handle_session(&self, method: &str, input: Value) -> Result<Value, HostError> {
         match method {
             "create_session" => {
                 let req: CreateSessionReq = serde_json::from_value(input).unwrap();
-                let meta = SessionMeta {
-                    id: req.id.clone(),
+                Ok(self.insert_session(SessionMeta {
+                    id: req.id,
                     title: req.title,
                     title_source: Default::default(),
                     parent_session_id: None,
@@ -97,14 +243,12 @@ impl FakeHost {
                     archived: false,
                     created_at_ms: 0,
                     updated_at_ms: 0,
-                };
-                self.sessions.lock().unwrap().insert(req.id, meta.clone());
-                Ok(serde_json::to_value(meta).unwrap())
+                }))
             }
             "create_child_session" => {
                 let req: CreateChildSessionReq = serde_json::from_value(input).unwrap();
-                let meta = SessionMeta {
-                    id: req.id.clone(),
+                Ok(self.insert_session(SessionMeta {
+                    id: req.id,
                     title: req.title,
                     title_source: Default::default(),
                     parent_session_id: Some(req.parent_session_id),
@@ -113,9 +257,7 @@ impl FakeHost {
                     archived: false,
                     created_at_ms: 0,
                     updated_at_ms: 0,
-                };
-                self.sessions.lock().unwrap().insert(req.id, meta.clone());
-                Ok(serde_json::to_value(meta).unwrap())
+                }))
             }
             "get_session" => {
                 let req: GetSessionReq = serde_json::from_value(input).unwrap();
@@ -142,8 +284,32 @@ impl FakeHost {
                 let checkpoint = self.checkpoints.lock().unwrap().get(sid).cloned();
                 Ok(json!({ "checkpoint": checkpoint }))
             }
+            "append_event" => Ok(self.append_event(input)),
             _ => Err(HostError::new("unknown_method", method)),
         }
+    }
+
+    fn insert_session(&self, meta: SessionMeta) -> Value {
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(meta.id.clone(), meta.clone());
+        serde_json::to_value(meta).unwrap()
+    }
+
+    fn append_event(&self, input: Value) -> Value {
+        let req: AppendEventReq = serde_json::from_value(input).unwrap();
+        let mut map = self.events.lock().unwrap();
+        let list = map.entry(req.session_id.clone()).or_default();
+        let seq = list.len() as u64 + 1;
+        let event = SessionEvent {
+            seq,
+            session_id: req.session_id,
+            kind: req.kind,
+            payload: req.payload,
+        };
+        list.push(event.clone());
+        serde_json::to_value(event).unwrap()
     }
 
     fn handle_remote(&self, method: &str, input: &Value) -> Result<Value, HostError> {
@@ -170,6 +336,13 @@ impl FakeHost {
         match method {
             "run_turn" => {
                 let req: RunTurnReq = serde_json::from_value(input).unwrap();
+                self.run_turns.lock().unwrap().push(req.clone());
+                if self.fail_sessions.lock().unwrap().contains(&req.session_id) {
+                    return Err(HostError::new(
+                        "turn_busy",
+                        "Another turn is already running on this thread.",
+                    ));
+                }
                 let answer = format!("Handled: {}", req.prompt.lines().last().unwrap_or(""));
                 let mut map = self.events.lock().unwrap();
                 let list = map.entry(req.session_id.clone()).or_default();
@@ -222,12 +395,11 @@ impl Host for FakeHost {
             services::STORAGE => self.handle_storage(method, input),
             services::SESSION => self.handle_session(method, input),
             services::LOOP => self.handle_loop(method, input),
-            services::PROVIDERS if method == "resolve_model" && *self.providers_unready.lock().unwrap() => {
-                Ok(json!({
-                    "config": { "provider": "", "model": "" },
-                    "provider_label": "",
-                    "ready": false
-                }))
+            services::PROVIDERS => self.handle_providers(method, input),
+            services::RUNTIMES
+                if matches!(method, "list" | "get_thread_runtime" | "set_thread_runtime") =>
+            {
+                self.handle_runtimes(method, input)
             }
             services::RUNTIMES if self.remote_running.lock().unwrap().is_some() => {
                 self.handle_remote(method, &input)
@@ -247,8 +419,147 @@ impl Host for FakeHost {
         Box::pin(async move { out })
     }
 
-    fn emit<'a>(&'a self, _topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        self.emitted
+            .lock()
+            .unwrap()
+            .push((topic.to_owned(), data));
         Box::pin(async { Ok(()) })
+    }
+
+    fn can_spawn(&self) -> bool {
+        *self.spawn_enabled.lock().unwrap()
+    }
+
+    fn spawn_call(&self, service: String, method: String, input: Value) -> bool {
+        if !self.can_spawn() {
+            return false;
+        }
+        self.spawn_calls
+            .lock()
+            .unwrap()
+            .push((service, method, input));
+        true
+    }
+}
+
+fn resolve_reasoning(
+    preset: &ProviderPreset,
+    model: &str,
+    requested: Option<ReasoningEffort>,
+) -> Option<ReasoningEffort> {
+    let levels = preset
+        .model_reasoning_levels
+        .get(model)
+        .cloned()
+        .unwrap_or_default();
+    requested.and_then(|effort| {
+        if levels.contains(&effort) {
+            Some(effort)
+        } else if effort == ReasoningEffort::Extra && levels.contains(&ReasoningEffort::High) {
+            Some(ReasoningEffort::High)
+        } else {
+            None
+        }
+    })
+}
+
+fn resolve_permission(preset: &ProviderPreset, requested: PermissionMode) -> PermissionMode {
+    let allowed = if preset.supported_permission_modes.is_empty() {
+        PermissionMode::ALL.to_vec()
+    } else {
+        preset.supported_permission_modes.clone()
+    };
+    if allowed.contains(&requested) {
+        requested
+    } else {
+        allowed.first().copied().unwrap_or(PermissionMode::Supervised)
+    }
+}
+
+fn unready_resolve(
+    model: &str,
+    reasoning_effort: Option<ReasoningEffort>,
+    permission_mode: Option<PermissionMode>,
+) -> ResolveModelRes {
+    ResolveModelRes {
+        config: ModelConfig {
+            provider: String::new(),
+            model: model.to_owned(),
+            base_url: None,
+            api_key: None,
+            max_tokens: None,
+            reasoning_effort,
+            permission_mode,
+            account_id: None,
+        },
+        provider_label: String::new(),
+        supports_vision: false,
+        context_window: None,
+        ready: false,
+    }
+}
+
+fn provider_preset(
+    id: &str,
+    protocol: &str,
+    base_url: &str,
+    models: &[&str],
+) -> ProviderPreset {
+    let mut model_reasoning_levels = BTreeMap::new();
+    let mut model_labels = BTreeMap::new();
+    for model in models {
+        model_labels.insert((*model).to_owned(), (*model).to_owned());
+        model_reasoning_levels.insert(
+            (*model).to_owned(),
+            vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+            ],
+        );
+    }
+    ProviderPreset {
+        id: id.to_owned(),
+        plugin_id: "test".to_owned(),
+        service: "test".to_owned(),
+        label: id.to_owned(),
+        icon: None,
+        protocol: protocol.to_owned(),
+        default_base_url: base_url.to_owned(),
+        requires_key: false,
+        env_var: None,
+        models: models.iter().map(|model| (*model).to_owned()).collect(),
+        fast_models: Vec::new(),
+        fast_text_ready: false,
+        model_labels,
+        key_source: KeySource::NotRequired,
+        base_url_override: None,
+        masked_key: None,
+        model_reasoning_levels,
+        model_vision: BTreeMap::new(),
+        supported_permission_modes: Vec::new(),
+    }
+}
+
+fn runtime_target(id: &str) -> RuntimeTarget {
+    RuntimeTarget {
+        id: id.to_owned(),
+        plugin_id: "test".to_owned(),
+        service: "test".to_owned(),
+        label: id.to_owned(),
+        icon: String::new(),
+        description: String::new(),
+        connection_id: None,
+        priority: 0,
+        enabled: true,
+        readiness: RuntimeReadiness::Ready,
+        status_detail: None,
+        connect_action: None,
+        connect_label: None,
+        disconnect_action: None,
+        deploy_plan: None,
+        inventory: None,
     }
 }
 
@@ -337,6 +648,8 @@ fn sample_task(
         worktree_path: None,
         worktree_branch: None,
         delivered: false,
+        started_at_ms: None,
+        finished_at_ms: None,
         created_seq: u64::from(depth),
         updated_seq: u64::from(depth),
     }

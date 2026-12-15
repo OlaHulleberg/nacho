@@ -16,6 +16,7 @@ pub(crate) struct LoadedState {
     pub registered: BTreeMap<String, ProviderPreset>,
     pub presets: Vec<ProviderPreset>,
     pub configs: BTreeMap<String, ProviderConfig>,
+    pub accounts: BTreeMap<String, BTreeMap<String, ProviderConfig>>,
     pub active_caps: Option<ModelCapabilities>,
     pub active: ActiveChoice,
     active_account: Option<ProviderConfig>,
@@ -31,6 +32,53 @@ impl LoadedState {
     }
 }
 
+struct AccountLookup<'a> {
+    registered: &'a BTreeMap<String, ProviderPreset>,
+    configs: &'a BTreeMap<String, ProviderConfig>,
+    accounts: &'a BTreeMap<String, BTreeMap<String, ProviderConfig>>,
+}
+
+impl AccountLookup<'_> {
+    fn select(
+        &self,
+        provider_id: &str,
+        selected_account: Option<&str>,
+    ) -> Result<Option<String>, Vec<String>> {
+        if let Some(account) = selected_account {
+            return Ok(Some(account.to_owned()));
+        }
+        let preset = self.registered.get(provider_id);
+        let default_connected = preset.is_some_and(|preset| {
+            presets::key_source(preset, self.configs.get(provider_id)) != KeySource::Missing
+        });
+        if default_connected {
+            return Ok(None);
+        }
+        let connected = connected_named(preset, self.accounts.get(provider_id));
+        if connected.len() > 1 {
+            return Err(connected);
+        }
+        Ok(connected.into_iter().next())
+    }
+}
+
+pub(crate) fn resolve_account_choice(
+    loaded: &LoadedState,
+    provider_id: &str,
+) -> Result<Option<String>, Vec<String>> {
+    let lookup = AccountLookup {
+        registered: &loaded.registered,
+        configs: &loaded.configs,
+        accounts: &loaded.accounts,
+    };
+    let selected = loaded
+        .active
+        .account_id
+        .as_deref()
+        .filter(|_| loaded.active.provider_id == provider_id);
+    lookup.select(provider_id, selected)
+}
+
 pub(crate) async fn load<H: Host>(host: &H) -> Result<LoadedState, HostError> {
     let ((raw_presets, keys), all) = join2(
         join2(store::list_presets(host), kernel::active_keys(host)),
@@ -38,37 +86,42 @@ pub(crate) async fn load<H: Host>(host: &H) -> Result<LoadedState, HostError> {
     )
     .await;
     let visible = kernel::filter_visible(raw_presets?, keys.as_ref());
-    let (stored_active, mut raw_configs) = all?;
+    let (stored_active, mut raw_configs, mut raw_accounts) = all?;
     let mut registered = BTreeMap::new();
     let mut configs = BTreeMap::new();
-    let mut presets = Vec::with_capacity(visible.len());
+    let mut accounts = BTreeMap::new();
+    let mut ids = Vec::with_capacity(visible.len());
     for entry in visible {
-        let config = raw_configs.remove(&entry.id);
-        presets.push(presets::respond(&entry, config.as_ref()));
-        configs.insert(entry.id.clone(), config.unwrap_or_default());
-        registered.insert(entry.id.clone(), entry);
+        let id = entry.id.clone();
+        ids.push(id.clone());
+        configs.insert(id.clone(), raw_configs.remove(&id).unwrap_or_default());
+        accounts.insert(id.clone(), raw_accounts.remove(&id).unwrap_or_default());
+        registered.insert(id, entry);
     }
-    let active_account = match stored_active.as_ref() {
-        Some(choice)
-            if choice.account_id.is_some() && registered.contains_key(&choice.provider_id) =>
-        {
-            store::load_config(host, &choice.provider_id, choice.account_id.as_deref())
-                .await
-                .ok()
-                .flatten()
-        }
-        _ => None,
+    let lookup = AccountLookup {
+        registered: &registered,
+        configs: &configs,
+        accounts: &accounts,
     };
-    let active = choose_active(
-        stored_active.as_ref(),
-        active_account.as_ref(),
-        &registered,
-        &presets,
-    );
+    let active = choose_active(stored_active.as_ref(), &lookup);
+    let mut presets = Vec::with_capacity(ids.len());
+    for id in &ids {
+        if let Some(entry) = registered.get(id) {
+            let config = row_config(&lookup, id, &active);
+            presets.push(presets::respond(entry, config.as_ref()));
+        }
+    }
+    let active_account = active.account_id.as_ref().and_then(|account| {
+        accounts
+            .get(&active.provider_id)
+            .and_then(|provider_accounts| provider_accounts.get(account))
+            .cloned()
+    });
     let mut loaded = LoadedState {
         registered,
         presets,
         configs,
+        accounts,
         active_caps: None,
         active,
         active_account,
@@ -106,45 +159,97 @@ async fn lookup_active_caps<H: Host>(host: &H, loaded: &LoadedState) -> Option<M
     lookup_catalog_caps(host, &preset.id, &loaded.active.model, base_url).await
 }
 
-fn choose_active(
-    stored: Option<&ActiveChoice>,
-    active_account: Option<&ProviderConfig>,
-    registered: &BTreeMap<String, ProviderPreset>,
-    presets: &[ProviderPreset],
-) -> ActiveChoice {
+fn choose_active(stored: Option<&ActiveChoice>, lookup: &AccountLookup<'_>) -> ActiveChoice {
     let reasoning = stored.and_then(|choice| choice.reasoning_effort);
     let perm_mode = stored.map_or(PermissionMode::FullAccess, |choice| choice.permission_mode);
     if let Some(choice) = stored.filter(|choice| !choice.provider_id.is_empty())
-        && let Some(base) = registered.get(&choice.provider_id)
+        && let Ok(account_id) = lookup.select(&choice.provider_id, choice.account_id.as_deref())
+        && let Some(preset) = respond_account(lookup, &choice.provider_id, account_id.as_deref())
+        && is_connected(&preset)
     {
-        let account_preset = choice
-            .account_id
-            .as_ref()
-            .map(|_| presets::respond(base, active_account));
-        let preset = account_preset
-            .as_ref()
-            .or_else(|| presets.iter().find(|preset| preset.id == base.id));
-        if let Some(preset) = preset.filter(|preset| is_connected(preset)) {
-            return choice_for(
-                preset,
-                Some(&choice.model),
-                choice.account_id.clone(),
-                reasoning,
-                perm_mode,
-            );
+        return choice_for(
+            &preset,
+            Some(&choice.model),
+            account_id,
+            reasoning,
+            perm_mode,
+        );
+    }
+    for provider_id in lookup.registered.keys() {
+        let Ok(account_id) = lookup.select(provider_id, None) else {
+            continue;
+        };
+        let Some(preset) = respond_account(lookup, provider_id, account_id.as_deref()) else {
+            continue;
+        };
+        if is_connected(&preset) {
+            return choice_for(&preset, None, account_id, reasoning, perm_mode);
         }
     }
-    presets
-        .iter()
-        .find(|preset| is_connected(preset))
-        .map(|preset| choice_for(preset, None, None, reasoning, perm_mode))
-        .unwrap_or(ActiveChoice {
-            provider_id: String::new(),
-            model: String::new(),
-            account_id: None,
-            reasoning_effort: reasoning,
-            permission_mode: perm_mode,
-        })
+    ActiveChoice {
+        provider_id: String::new(),
+        model: String::new(),
+        account_id: None,
+        reasoning_effort: reasoning,
+        permission_mode: perm_mode,
+    }
+}
+
+fn respond_account(
+    lookup: &AccountLookup<'_>,
+    provider_id: &str,
+    account_id: Option<&str>,
+) -> Option<ProviderPreset> {
+    let entry = lookup.registered.get(provider_id)?;
+    let config = match account_id {
+        Some(account) => lookup
+            .accounts
+            .get(provider_id)
+            .and_then(|provider_accounts| provider_accounts.get(account)),
+        None => lookup.configs.get(provider_id),
+    };
+    Some(presets::respond(entry, config))
+}
+
+fn row_config(
+    lookup: &AccountLookup<'_>,
+    provider_id: &str,
+    active: &ActiveChoice,
+) -> Option<ProviderConfig> {
+    let preset = lookup.registered.get(provider_id)?;
+    let default_config = lookup.configs.get(provider_id);
+    if default_config
+        .is_some_and(|config| presets::key_source(preset, Some(config)) != KeySource::Missing)
+    {
+        return default_config.cloned();
+    }
+    let selected = active
+        .account_id
+        .as_deref()
+        .filter(|_| active.provider_id == provider_id);
+    match lookup.select(provider_id, selected) {
+        Ok(Some(account)) => lookup
+            .accounts
+            .get(provider_id)
+            .and_then(|provider_accounts| provider_accounts.get(&account))
+            .cloned(),
+        _ => default_config.cloned(),
+    }
+}
+
+fn connected_named(
+    preset: Option<&ProviderPreset>,
+    accounts: Option<&BTreeMap<String, ProviderConfig>>,
+) -> Vec<String> {
+    let Some(preset) = preset else {
+        return Vec::new();
+    };
+    accounts
+        .into_iter()
+        .flat_map(|provider_accounts| provider_accounts.iter())
+        .filter(|(_, config)| presets::key_source(preset, Some(config)) != KeySource::Missing)
+        .map(|(id, _)| id.clone())
+        .collect()
 }
 
 fn is_connected(preset: &ProviderPreset) -> bool {

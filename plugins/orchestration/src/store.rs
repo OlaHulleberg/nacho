@@ -1,15 +1,29 @@
 use std::collections::{BTreeSet, VecDeque};
 
-use nacho_contracts::orchestration::{DelegatedTask, WorkState};
+use nacho_contracts::orchestration::{DelegatedTask, TaskView, WorkState};
 use nacho_contracts::services;
-use nacho_contracts::storage::{KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
-use serde_json::json;
+use nacho_contracts::storage::{
+    KvComparePutReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 
 const NAMESPACE_TASKS: &str = "orchestration_tasks";
 const NAMESPACE_META: &str = "orchestration_meta";
+const NAMESPACE_PENDING: &str = "orchestration_pending";
+const NAMESPACE_WORKSPACE: &str = "orchestration_workspace";
+const NAMESPACE_VIEWS: &str = "orchestration_task_views";
 const SEQ_KEY: &str = "seq";
+const WAKEUP_KEY_PREFIX: &str = "pending_wakeups:";
+const VIEW_KEY_PREFIX: &str = "task_views:";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingWakeup {
+    pub task_id: String,
+    pub updated_seq: u64,
+}
 
 pub(crate) async fn next_seq<H: Host>(host: &H) -> Result<u64, HostError> {
     let req = KvGetReq {
@@ -120,24 +134,6 @@ pub(crate) async fn has_active_task_for_session<H: Host>(
     Ok(task.work_state == WorkState::Working)
 }
 
-pub(crate) async fn undelivered_settled_children<H: Host>(
-    host: &H,
-    parent_session_id: &str,
-) -> Result<Vec<DelegatedTask>, HostError> {
-    let tasks = list_tasks(host).await?;
-    Ok(tasks
-        .into_iter()
-        .filter(|task| {
-            task.parent_session_id == parent_session_id
-                && !task.delivered
-                && matches!(
-                    task.work_state,
-                    WorkState::ResultAvailable | WorkState::Failed
-                )
-        })
-        .collect())
-}
-
 pub(crate) async fn descendants_of<H: Host>(
     host: &H,
     root_task_id: &str,
@@ -162,4 +158,238 @@ pub(crate) async fn descendants_of<H: Host>(
         }
     }
     Ok(descendants)
+}
+
+pub(crate) async fn claim_task_execution<H: Host>(
+    host: &H,
+    task_id: &str,
+) -> Result<bool, HostError> {
+    let request = KvComparePutReq {
+        write: KvPutReq {
+            namespace: NAMESPACE_META.to_owned(),
+            key: format!("exec_claim:{task_id}"),
+            value: json!(true),
+        },
+        expected: None,
+    };
+    call_json(host, services::STORAGE, "kv_compare_put", &request).await
+}
+
+pub(crate) async fn is_task_claimed<H: Host>(
+    host: &H,
+    task_id: &str,
+) -> Result<bool, HostError> {
+    let req = KvGetReq {
+        namespace: NAMESPACE_META.to_owned(),
+        key: format!("exec_claim:{task_id}"),
+    };
+    let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await?;
+    Ok(res.value.is_some())
+}
+
+fn wakeup_key(parent_session_id: &str) -> String {
+    format!("{WAKEUP_KEY_PREFIX}{parent_session_id}")
+}
+
+pub(crate) async fn load_pending_wakeups<H: Host>(
+    host: &H,
+    parent_session_id: &str,
+) -> Result<Vec<PendingWakeup>, HostError> {
+    let req = KvGetReq {
+        namespace: NAMESPACE_PENDING.to_owned(),
+        key: wakeup_key(parent_session_id),
+    };
+    let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await?;
+    Ok(res
+        .value
+        .and_then(|value| serde_json::from_value::<Vec<PendingWakeup>>(value).ok())
+        .unwrap_or_default())
+}
+
+pub(crate) async fn save_pending_wakeups<H: Host>(
+    host: &H,
+    parent_session_id: &str,
+    entries: &[PendingWakeup],
+) -> Result<(), HostError> {
+    let put = KvPutReq {
+        namespace: NAMESPACE_PENDING.to_owned(),
+        key: wakeup_key(parent_session_id),
+        value: encode(&entries.to_vec())?,
+    };
+    call_void(host, services::STORAGE, "kv_put", &put).await
+}
+
+pub(crate) async fn enqueue_pending_wakeup<H: Host>(
+    host: &H,
+    parent_session_id: &str,
+    task_id: &str,
+    updated_seq: u64,
+) -> Result<(), HostError> {
+    let mut entries = load_pending_wakeups(host, parent_session_id).await?;
+    if let Some(existing) = entries.iter_mut().find(|entry| entry.task_id == task_id) {
+        if existing.updated_seq >= updated_seq {
+            return Ok(());
+        }
+        existing.updated_seq = updated_seq;
+    } else {
+        entries.push(PendingWakeup {
+            task_id: task_id.to_owned(),
+            updated_seq,
+        });
+    }
+    entries.sort_by(|left, right| left.task_id.cmp(&right.task_id));
+    save_pending_wakeups(host, parent_session_id, &entries).await
+}
+
+pub(crate) async fn remove_pending_wakeups<H: Host>(
+    host: &H,
+    parent_session_id: &str,
+    delivered: &[(String, u64)],
+) -> Result<(), HostError> {
+    let mut entries = load_pending_wakeups(host, parent_session_id).await?;
+    entries.retain(|entry| {
+        !delivered.iter().any(|(task_id, seq)| {
+            entry.task_id == *task_id && entry.updated_seq <= *seq
+        })
+    });
+    save_pending_wakeups(host, parent_session_id, &entries).await
+}
+
+pub(crate) async fn remove_pending_task<H: Host>(
+    host: &H,
+    parent_session_id: &str,
+    task_id: &str,
+) -> Result<(), HostError> {
+    let mut entries = load_pending_wakeups(host, parent_session_id).await?;
+    let before = entries.len();
+    entries.retain(|entry| entry.task_id != task_id);
+    if entries.len() == before {
+        return Ok(());
+    }
+    save_pending_wakeups(host, parent_session_id, &entries).await
+}
+
+pub(crate) async fn list_pending_parents<H: Host>(host: &H) -> Result<Vec<String>, HostError> {
+    let req = KvListReq {
+        namespace: NAMESPACE_PENDING.to_owned(),
+        prefix: WAKEUP_KEY_PREFIX.to_owned(),
+    };
+    let res: KvListRes = call_json(host, services::STORAGE, "kv_list", &req).await?;
+    let mut parents = Vec::new();
+    for entry in res.entries {
+        let has_entries = serde_json::from_value::<Vec<PendingWakeup>>(entry.value)
+            .is_ok_and(|entries| !entries.is_empty());
+        if !has_entries {
+            continue;
+        }
+        if let Some(parent) = entry.key.strip_prefix(WAKEUP_KEY_PREFIX) {
+            parents.push(parent.to_owned());
+        }
+    }
+    parents.sort();
+    Ok(parents)
+}
+
+async fn load_workspace_root<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<Option<String>, HostError> {
+    let req = KvGetReq {
+        namespace: NAMESPACE_WORKSPACE.to_owned(),
+        key: session_id.to_owned(),
+    };
+    let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await?;
+    Ok(res
+        .value
+        .and_then(|value| {
+            value
+                .get("root_session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|root| !root.is_empty())
+                .map(str::to_owned)
+        }))
+}
+
+pub(crate) async fn resolve_workspace_root<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<String, HostError> {
+    if let Some(root) = load_workspace_root(host, session_id).await? {
+        return Ok(root);
+    }
+    let tasks = list_tasks(host).await?;
+    let mut current = session_id.to_owned();
+    let mut visited = BTreeSet::new();
+    while visited.insert(current.clone()) {
+        let Some(task) = tasks
+            .iter()
+            .find(|task| task.child_session_id == current)
+        else {
+            break;
+        };
+        current = task.parent_session_id.clone();
+        if let Some(root) = load_workspace_root(host, &current).await? {
+            return Ok(root);
+        }
+    }
+    Ok(current)
+}
+
+pub(crate) async fn bind_workspace_root<H: Host>(
+    host: &H,
+    child_session_id: &str,
+    parent_session_id: &str,
+) -> Result<String, HostError> {
+    let root = resolve_workspace_root(host, parent_session_id).await?;
+    let put = KvPutReq {
+        namespace: NAMESPACE_WORKSPACE.to_owned(),
+        key: child_session_id.to_owned(),
+        value: json!({ "root_session_id": root }),
+    };
+    call_void(host, services::STORAGE, "kv_put", &put).await?;
+    Ok(root)
+}
+
+fn view_key(task_id: &str) -> String {
+    format!("{VIEW_KEY_PREFIX}{task_id}")
+}
+
+pub(crate) async fn project_task_view<H: Host>(
+    host: &H,
+    view: &TaskView,
+) -> Result<(), HostError> {
+    let req = KvGetReq {
+        namespace: NAMESPACE_VIEWS.to_owned(),
+        key: view_key(&view.task_id),
+    };
+    let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await?;
+    if let Some(existing) = res
+        .value
+        .and_then(|value| serde_json::from_value::<TaskView>(value).ok())
+        && existing.revision >= view.revision
+    {
+        return Ok(());
+    }
+    let put = KvPutReq {
+        namespace: NAMESPACE_VIEWS.to_owned(),
+        key: view_key(&view.task_id),
+        value: encode(view)?,
+    };
+    call_void(host, services::STORAGE, "kv_put", &put).await
+}
+
+pub(crate) async fn list_projected_views<H: Host>(host: &H) -> Result<Vec<TaskView>, HostError> {
+    let req = KvListReq {
+        namespace: NAMESPACE_VIEWS.to_owned(),
+        prefix: VIEW_KEY_PREFIX.to_owned(),
+    };
+    let res: KvListRes = call_json(host, services::STORAGE, "kv_list", &req).await?;
+    let mut views = Vec::with_capacity(res.entries.len());
+    for entry in res.entries {
+        if let Ok(view) = serde_json::from_value::<TaskView>(entry.value) {
+            views.push(view);
+        }
+    }
+    Ok(views)
 }

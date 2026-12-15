@@ -18,6 +18,8 @@ pub(crate) struct Grant {
     pub catalog: Option<AcpDiscoveredCatalog>,
     idle_timeout_secs: u64,
     mcp_public_base_url: Option<String>,
+    #[serde(default, alias = "mcp_root_session_id")]
+    root_session_id: Option<String>,
 }
 
 impl Grant {
@@ -28,6 +30,13 @@ impl Grant {
             mcp_public_base_url: self.mcp_public_base_url.clone(),
             ..Default::default()
         }
+    }
+
+    pub fn mcp_root_session_id(&self) -> Option<&str> {
+        self.root_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|root| !root.is_empty())
     }
 }
 

@@ -10,6 +10,7 @@ pub(crate) const KEY: &str = "studio";
 pub(crate) const CHANGES_EXPANDED_KEY: &str = "workbench_changes_expanded";
 pub(crate) const PREV_AGENTS_EXPANDED_KEY: &str = "workbench_prev_agents_expanded";
 pub(crate) const PREV_AGENTS_ALL_KEY: &str = "workbench_prev_agents_all";
+pub(crate) const LINEAGE_COLLAPSED_KEY: &str = "workbench_lineage_collapsed";
 pub(crate) const CHANGES: &str = "changes";
 pub(crate) const CHAT: &str = "chat";
 
@@ -112,6 +113,17 @@ pub(crate) async fn save_prev_agents_all<H: Host>(
     show_all: bool,
 ) -> Result<(), HostError> {
     save_flag(host, PREV_AGENTS_ALL_KEY, show_all).await
+}
+
+pub(crate) async fn load_lineage_collapsed<H: Host>(host: &H) -> bool {
+    load_flag(host, LINEAGE_COLLAPSED_KEY).await
+}
+
+pub(crate) async fn save_lineage_collapsed<H: Host>(
+    host: &H,
+    collapsed: bool,
+) -> Result<(), HostError> {
+    save_flag(host, LINEAGE_COLLAPSED_KEY, collapsed).await
 }
 
 async fn load_flag<H: Host>(host: &H, key: &str) -> bool {

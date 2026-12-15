@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures_channel::mpsc::{self, Receiver, Sender};
@@ -23,8 +23,7 @@ struct ExecDraft {
 }
 
 #[derive(Default)]
-struct ActiveRun {
-    identity: Arc<()>,
+struct Channel {
     root_seq: u64,
     has_child_events: bool,
     status: Value,
@@ -33,13 +32,7 @@ struct ActiveRun {
     sinks: Vec<Sender<SseChunk>>,
 }
 
-#[derive(Clone, Copy)]
-pub struct DoneMeta {
-    pub seq: u64,
-    pub has_children: bool,
-}
-
-impl ActiveRun {
+impl Channel {
     fn subscribe(&mut self, snapshot: bool) -> Option<Receiver<SseChunk>> {
         let (mut tx, rx) = mpsc::channel(CAPACITY - 1);
         if snapshot {
@@ -66,13 +59,71 @@ impl ActiveRun {
             return;
         }
         self.sinks
-            .retain_mut(|tx| tx.try_send(Ok(bytes.clone())).is_ok());
+            .retain_mut(|tx| try_send_frame(tx, &bytes));
     }
+
+    fn apply_delta(&mut self, sid: &str, delta: &str) {
+        self.drafts
+            .entry(sid.to_owned())
+            .or_default()
+            .push_str(delta);
+    }
+
+    fn apply_exec(&mut self, sid: &str, chunk: &str, backend: Option<&str>) {
+        let draft = self.exec_drafts.entry(sid.to_owned()).or_default();
+        draft.text.push_str(chunk);
+        if draft.text.len() > MAX_EXEC_BYTES {
+            let start = draft
+                .text
+                .ceil_char_boundary(draft.text.len() - MAX_EXEC_BYTES);
+            draft.text.drain(..start);
+        }
+        if let Some(name) = backend {
+            draft.backend = Some(name.to_owned());
+        }
+    }
+
+    fn apply_event(&mut self, sid: &str, event: &Value, is_root: bool) {
+        if is_root {
+            if let Some(seq) = event["seq"].as_u64() {
+                self.root_seq = self.root_seq.max(seq);
+            }
+        } else {
+            self.has_child_events = true;
+        }
+        if event["kind"] != "usage_recorded" {
+            self.drafts.remove(sid);
+            self.exec_drafts.remove(sid);
+        }
+    }
+}
+
+fn try_send_frame(tx: &mut Sender<SseChunk>, bytes: &[u8]) -> bool {
+    tx.try_send(Ok(bytes.to_vec())).is_ok()
+}
+
+struct ActiveRun {
+    identity: Arc<()>,
+    root_id: String,
+    channel: Channel,
+}
+
+#[derive(Default)]
+struct HubState {
+    runs: BTreeMap<String, ActiveRun>,
+    passive: BTreeMap<String, Channel>,
+    roots: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy)]
+pub struct DoneMeta {
+    pub seq: u64,
+    pub has_children: bool,
 }
 
 #[derive(Clone, Default)]
 pub struct StreamHub {
-    active_runs: Arc<Mutex<BTreeMap<String, ActiveRun>>>,
+    state: Arc<Mutex<HubState>>,
 }
 
 pub struct ActiveTurnGuard {
@@ -83,19 +134,66 @@ pub struct ActiveTurnGuard {
 
 impl Drop for ActiveTurnGuard {
     fn drop(&mut self) {
-        let mut runs = self.hub.runs();
-        if runs
+        let mut state = self.hub.state();
+        if state
+            .runs
             .get(&self.session_id)
             .is_some_and(|run| Arc::ptr_eq(&run.identity, &self.identity))
         {
-            runs.remove(&self.session_id);
+            state.runs.remove(&self.session_id);
         }
     }
 }
 
+impl HubState {
+    fn resolve_root(&self, sid: &str) -> Option<String> {
+        if let Some(run) = self.runs.get(sid) {
+            return Some(run.root_id.clone());
+        }
+        self.roots.get(sid).cloned()
+    }
+
+    fn deliver_root(&mut self, root_id: &str, frame: &Value, update: impl FnOnce(&mut Channel)) {
+        if let Some(run) = self.runs.get_mut(root_id) {
+            update(&mut run.channel);
+            run.channel.send(frame);
+        } else if let Some(passive) = self.passive.get_mut(root_id) {
+            update(passive);
+            passive.send(frame);
+        }
+    }
+
+    fn aggregate_descendants(&self, root_id: &str) -> (BTreeMap<String, String>, BTreeMap<String, ExecDraft>) {
+        let mut drafts = BTreeMap::new();
+        let mut exec_drafts = BTreeMap::new();
+        for (sid, run) in &self.runs {
+            if sid == root_id || run.root_id != root_id {
+                continue;
+            }
+            drafts.extend(run.channel.drafts.clone());
+            for (key, draft) in &run.channel.exec_drafts {
+                exec_drafts.insert(
+                    key.clone(),
+                    ExecDraft {
+                        text: draft.text.clone(),
+                        backend: draft.backend.clone(),
+                    },
+                );
+            }
+        }
+        (drafts, exec_drafts)
+    }
+
+    fn has_active_descendant(&self, root_id: &str) -> bool {
+        self.runs
+            .iter()
+            .any(|(sid, run)| sid != root_id && run.root_id == root_id)
+    }
+}
+
 impl StreamHub {
-    fn runs(&self) -> MutexGuard<'_, BTreeMap<String, ActiveRun>> {
-        self.active_runs
+    fn state(&self) -> MutexGuard<'_, HubState> {
+        self.state
             .lock()
             .unwrap_or_else(|err| err.into_inner())
     }
@@ -105,119 +203,201 @@ impl StreamHub {
         session_id: &str,
         initial_root_seq: u64,
     ) -> Option<ActiveTurnGuard> {
-        let mut runs = self.runs();
-        let Entry::Vacant(slot) = runs.entry(session_id.to_owned()) else {
+        self.try_begin_logical_turn(session_id, session_id, initial_root_seq)
+    }
+
+    pub fn try_begin_logical_turn(
+        &self,
+        session_id: &str,
+        root_id: &str,
+        initial_root_seq: u64,
+    ) -> Option<ActiveTurnGuard> {
+        let mut state = self.state();
+        if state.runs.contains_key(session_id) {
             return None;
-        };
-        let run = slot.insert(ActiveRun {
+        }
+        let mut channel = Channel {
             root_seq: initial_root_seq,
             status: json!({"session_id":session_id,"running":true,"step":0,"detail":null}),
-            ..ActiveRun::default()
-        });
+            ..Channel::default()
+        };
+        if let Some(passive) = state.passive.remove(session_id) {
+            channel.sinks = passive.sinks;
+            channel.drafts = passive.drafts;
+            channel.exec_drafts = passive.exec_drafts;
+        }
+        state.roots.insert(session_id.to_owned(), root_id.to_owned());
+        state
+            .roots
+            .entry(root_id.to_owned())
+            .or_insert_with(|| root_id.to_owned());
+        let identity = Arc::new(());
+        state.runs.insert(
+            session_id.to_owned(),
+            ActiveRun {
+                identity: identity.clone(),
+                root_id: root_id.to_owned(),
+                channel,
+            },
+        );
         Some(ActiveTurnGuard {
             hub: self.clone(),
             session_id: session_id.to_owned(),
-            identity: run.identity.clone(),
+            identity,
         })
     }
 
     pub fn is_root_session(&self, session_id: &str) -> bool {
-        self.runs().contains_key(session_id)
+        self.state().runs.contains_key(session_id)
     }
 
     pub fn attach(&self, session_id: &str) -> Option<Receiver<SseChunk>> {
-        self.runs().get_mut(session_id)?.subscribe(true)
+        let mut state = self.state();
+        if state.runs.contains_key(session_id) {
+            return state.runs.get_mut(session_id)?.channel.subscribe(true);
+        }
+        if !state.has_active_descendant(session_id) {
+            return None;
+        }
+        if !state.passive.contains_key(session_id) {
+            let (drafts, exec_drafts) = state.aggregate_descendants(session_id);
+            state.passive.insert(
+                session_id.to_owned(),
+                Channel {
+                    status: json!({"session_id":session_id,"running":false,"step":0,"detail":null}),
+                    drafts,
+                    exec_drafts,
+                    ..Channel::default()
+                },
+            );
+        }
+        state.passive.get_mut(session_id)?.subscribe(true)
     }
 
     pub fn open(&self, session_id: &str) -> Option<Receiver<SseChunk>> {
-        self.runs().get_mut(session_id)?.subscribe(false)
+        self.state()
+            .runs
+            .get_mut(session_id)?
+            .channel
+            .subscribe(false)
     }
 
     pub fn finish_turn(&self, session_id: &str, terminal: &Value) {
-        if let Some(mut run) = self.runs().remove(session_id) {
-            run.send(terminal);
+        if let Some(mut run) = self.state().runs.remove(session_id) {
+            run.channel.send(terminal);
         }
     }
 
     pub fn finish_turn_with_meta(&self, session_id: &str, mut terminal: Value, meta: DoneMeta) {
-        if let Some(mut run) = self.runs().remove(session_id) {
+        if let Some(mut run) = self.state().runs.remove(session_id) {
             if terminal.get("type").and_then(Value::as_str) == Some("done")
                 && let Some(obj) = terminal.as_object_mut()
             {
-                obj.insert("seq".into(), json!(meta.seq.max(run.root_seq)));
+                obj.insert("seq".into(), json!(meta.seq.max(run.channel.root_seq)));
                 obj.insert(
                     "has_children".into(),
-                    json!(run.has_child_events || meta.has_children),
+                    json!(run.channel.has_child_events || meta.has_children),
                 );
             }
-            run.send(&terminal);
+            run.channel.send(&terminal);
         }
     }
 
     pub fn broadcast_status(&self, sid: &str, status: Value) {
-        if let Some(run) = self.runs().get_mut(sid) {
-            run.status = status;
-            run.send(&json!({"type":"status","status":run.status}));
-        }
-    }
-
-    fn broadcast(&self, sid: &str, frame: Value, update: impl Fn(&mut ActiveRun, bool)) {
-        let mut runs = self.runs();
-        if let Some(run) = runs.get_mut(sid) {
-            update(run, true);
-            run.send(&frame);
-        } else {
-            for run in runs.values_mut() {
-                update(run, false);
-                run.send(&frame);
-            }
+        if let Some(run) = self.state().runs.get_mut(sid) {
+            run.channel.status = status;
+            run.channel
+                .send(&json!({"type":"status","status":run.channel.status}));
         }
     }
 
     pub fn broadcast_delta(&self, sid: &str, delta: &str) {
         let frame = json!({"type":"delta", "session_id":sid, "delta":delta});
-        self.broadcast(sid, frame, |run, _| {
-            run.drafts
-                .entry(sid.to_owned())
-                .or_default()
-                .push_str(delta);
-        });
+        let mut state = self.state();
+        let Some(root_id) = state.resolve_root(sid) else {
+            for run in state.runs.values_mut() {
+                run.channel.apply_delta(sid, delta);
+                run.channel.send(&frame);
+            }
+            for passive in state.passive.values_mut() {
+                passive.apply_delta(sid, delta);
+                passive.send(&frame);
+            }
+            return;
+        };
+        let child_active = state.runs.contains_key(sid);
+        if child_active && let Some(run) = state.runs.get_mut(sid) {
+            run.channel.apply_delta(sid, delta);
+            run.channel.send(&frame);
+        }
+        if root_id != sid {
+            state.deliver_root(&root_id, &frame, |channel| {
+                channel.apply_delta(sid, delta);
+            });
+        } else if !child_active && let Some(passive) = state.passive.get_mut(&root_id) {
+            passive.apply_delta(sid, delta);
+            passive.send(&frame);
+        }
     }
 
     pub fn broadcast_exec(&self, sid: &str, stream: &str, chunk: &str, backend: Option<&str>) {
         let frame = json!({
             "type":"exec_output","session_id":sid,"stream":stream,"chunk":chunk,"backend":backend
         });
-        self.broadcast(sid, frame, |run, _| {
-            let draft = run.exec_drafts.entry(sid.to_owned()).or_default();
-            draft.text.push_str(chunk);
-            if draft.text.len() > MAX_EXEC_BYTES {
-                let start = draft
-                    .text
-                    .ceil_char_boundary(draft.text.len() - MAX_EXEC_BYTES);
-                draft.text.drain(..start);
+        let mut state = self.state();
+        let Some(root_id) = state.resolve_root(sid) else {
+            for run in state.runs.values_mut() {
+                run.channel.apply_exec(sid, chunk, backend);
+                run.channel.send(&frame);
             }
-            if let Some(name) = backend {
-                draft.backend = Some(name.to_owned());
+            for passive in state.passive.values_mut() {
+                passive.apply_exec(sid, chunk, backend);
+                passive.send(&frame);
             }
-        });
+            return;
+        };
+        let child_active = state.runs.contains_key(sid);
+        if child_active && let Some(run) = state.runs.get_mut(sid) {
+            run.channel.apply_exec(sid, chunk, backend);
+            run.channel.send(&frame);
+        }
+        if root_id != sid {
+            state.deliver_root(&root_id, &frame, |channel| {
+                channel.apply_exec(sid, chunk, backend);
+            });
+        } else if !child_active && let Some(passive) = state.passive.get_mut(&root_id) {
+            passive.apply_exec(sid, chunk, backend);
+            passive.send(&frame);
+        }
     }
 
     pub fn broadcast_event(&self, sid: &str, event: &Value) {
         let frame = json!({"type":"event","event":event});
-        self.broadcast(sid, frame, |run, root| {
-            if root {
-                if let Some(seq) = event["seq"].as_u64() {
-                    run.root_seq = run.root_seq.max(seq);
-                }
-            } else {
-                run.has_child_events = true;
+        let mut state = self.state();
+        let Some(root_id) = state.resolve_root(sid) else {
+            for run in state.runs.values_mut() {
+                run.channel.apply_event(sid, event, false);
+                run.channel.send(&frame);
             }
-            if event["kind"] != "usage_recorded" {
-                run.drafts.remove(sid);
-                run.exec_drafts.remove(sid);
+            for passive in state.passive.values_mut() {
+                passive.apply_event(sid, event, false);
+                passive.send(&frame);
             }
-        });
+            return;
+        };
+        let child_active = state.runs.contains_key(sid);
+        if child_active && let Some(run) = state.runs.get_mut(sid) {
+            run.channel.apply_event(sid, event, true);
+            run.channel.send(&frame);
+        }
+        if root_id != sid {
+            state.deliver_root(&root_id, &frame, |channel| {
+                channel.apply_event(sid, event, false);
+            });
+        } else if !child_active && let Some(passive) = state.passive.get_mut(&root_id) {
+            passive.apply_event(sid, event, false);
+            passive.send(&frame);
+        }
     }
 }
 

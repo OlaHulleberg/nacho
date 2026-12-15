@@ -48,6 +48,7 @@ pub(crate) async fn orchestrator_capabilities<H: Host>(
         req.search.as_deref(),
     );
     let runtimes = build_runtime_caps(runtimes_res.as_ref());
+    let isolation_modes = isolation_modes_for(inherited_runtime_id.as_deref());
     Ok(OrchestratorCapabilitiesRes {
         parent_session_id,
         inherited_provider_id: inherited.provider_id,
@@ -57,8 +58,20 @@ pub(crate) async fn orchestrator_capabilities<H: Host>(
         inherited_runtime_id,
         providers,
         runtimes,
-        isolation_modes: vec![WorkspaceIsolation::Shared, WorkspaceIsolation::Worktree],
+        isolation_modes,
     })
+}
+
+fn isolation_modes_for(runtime_id: Option<&str>) -> Vec<WorkspaceIsolation> {
+    let non_local = runtime_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .is_some_and(|id| id != "local");
+    if non_local {
+        vec![WorkspaceIsolation::Shared]
+    } else {
+        vec![WorkspaceIsolation::Shared, WorkspaceIsolation::Worktree]
+    }
 }
 
 struct InheritedTarget {

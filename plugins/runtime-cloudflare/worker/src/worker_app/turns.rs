@@ -1,27 +1,117 @@
+use std::future::Future;
+
+use worker::send::SendWrapper;
+
 use super::*;
 use futures_channel::mpsc::Receiver;
 use futures_util::{StreamExt, stream};
+use nacho_contracts::session::{SessionKind, SessionMeta};
+use nacho_contracts::tools::CancelTurnReq;
 use stream_cf::SseChunk;
 
 struct Turn {
+    session_id: String,
+    root_id: String,
     method: &'static str,
     payload: Payload,
     fallback_title: Option<String>,
 }
 
+#[derive(Clone)]
+pub(crate) struct TurnHost {
+    state: SendWrapper<Arc<State>>,
+    env: Env,
+    hub: StreamHub,
+}
+
+impl TurnHost {
+    pub(crate) fn new(state: Arc<State>, env: Env, hub: StreamHub) -> Self {
+        Self {
+            state: SendWrapper::new(state),
+            env,
+            hub,
+        }
+    }
+
+    fn state(&self) -> &State {
+        self.state.0.as_ref()
+    }
+
+    pub(crate) fn sql(&self) -> SqlStorage {
+        self.state().storage().sql()
+    }
+
+    fn wait_until(&self, future: impl Future<Output = ()> + 'static) {
+        self.state.wait_until(future);
+    }
+}
+
+pub(crate) fn session_meta(sql: &SqlStorage, session_id: &str) -> Option<SessionMeta> {
+    crate::storage_do::read_kv::<SessionMeta>(sql, "sessions", session_id)
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn session_root(sql: &SqlStorage, session_id: &str) -> String {
+    let mut current = session_id.to_owned();
+    for _ in 0..16 {
+        let Some(meta) = session_meta(sql, &current) else {
+            break;
+        };
+        if !meta.is_subagent() {
+            break;
+        }
+        let Some(parent) = meta
+            .parent_session_id
+            .filter(|parent| !parent.trim().is_empty() && *parent != current)
+        else {
+            break;
+        };
+        current = parent;
+    }
+    current
+}
+
+async fn resolve_logical(
+    kernel: &Kernel,
+    path_id: &str,
+    requested: &str,
+) -> Result<String, KernelError> {
+    let requested = requested.trim();
+    if requested.is_empty() || requested == path_id {
+        return Ok(path_id.to_owned());
+    }
+    let target = crate::mcp_route::McpTarget {
+        root: path_id.to_owned(),
+        child: Some(requested.to_owned()),
+    };
+    crate::mcp_route::resolve_mcp_session(kernel, &target)
+        .await
+        .map_err(|(_, message)| KernelError::plugin("invalid_session", message))
+}
+
 impl Turn {
-    async fn read(req: &mut Request, id: &str, endpoint: &str) -> Result<Self, KernelError> {
+    async fn read(
+        kernel: &Kernel,
+        req: &mut Request,
+        path_id: &str,
+        endpoint: &str,
+    ) -> Result<Self, KernelError> {
         if endpoint.starts_with("resume") {
             let mut resume: ResumeReq = read_json(req).await?;
-            resume.session_id = id.to_owned();
+            let logical = resolve_logical(kernel, path_id, &resume.session_id).await?;
+            resume.session_id = logical.clone();
             return Ok(Self {
+                session_id: logical,
+                root_id: path_id.to_owned(),
                 method: "resume",
                 payload: Payload::json(&resume)?,
                 fallback_title: None,
             });
         }
         let mut turn: RunTurnReq = read_json(req).await?;
-        turn.session_id = id.to_owned();
+        let logical = resolve_logical(kernel, path_id, &turn.session_id).await?;
+        turn.session_id = logical.clone();
         let title: String = turn
             .prompt
             .split_whitespace()
@@ -31,6 +121,8 @@ impl Turn {
             .take(40)
             .collect();
         Ok(Self {
+            session_id: logical,
+            root_id: path_id.to_owned(),
             method: "run_turn",
             payload: Payload::json(&turn)?,
             fallback_title: Some(if title.is_empty() {
@@ -42,55 +134,38 @@ impl Turn {
     }
 }
 
-impl NachoSessionDo {
-    pub(super) async fn start_turn(
+impl TurnHost {
+    pub(crate) async fn start_turn(
         &self,
         kernel: &Kernel,
         session_id: &str,
         endpoint: &str,
         req: &mut Request,
     ) -> Result<Response, KernelError> {
-        let turn = Turn::read(req, session_id, endpoint).await?;
-        let sql = self.state.storage().sql();
-        let seq = account::root_seq(sql.clone(), session_id)?;
-        let Some(guard) = self.hub.try_begin_turn(session_id, seq) else {
+        let turn = Turn::read(kernel, req, session_id, endpoint).await?;
+        let sql = self.sql();
+        let root_id = session_root(&sql, &turn.session_id);
+        let seq = account::root_seq(sql.clone(), &turn.session_id)?;
+        let Some(guard) = self
+            .hub
+            .try_begin_logical_turn(&turn.session_id, &root_id, seq)
+        else {
             return json_response(&json!({"error":"turn_busy"}), 409);
         };
         let stream = if endpoint.ends_with("/stream") {
-            Some(sse_response(self.hub.open(session_id))?)
+            Some(sse_response(self.hub.open(&turn.session_id))?)
         } else {
             None
         };
         let (tx, rx) = oneshot::channel();
+        let turn = Turn {
+            root_id,
+            ..turn
+        };
         let kernel = kernel.clone();
-        let hub = self.hub.clone();
-        let sid = session_id.to_owned();
-        let env = self.env.clone();
-        self.state.wait_until(async move {
-            let heartbeat = crate::busy::heartbeat(&env, sid.clone());
-            let start = account::Publication {
-                running: Some(true),
-                fallback_title: turn.fallback_title,
-                ..Default::default()
-            };
-            let (_, (frame, output)) = futures_util::future::join(
-                account::publish(env.clone(), sql.clone(), sid.clone(), start),
-                run_loop_frame(&kernel, turn.method, turn.payload),
-            )
-            .await;
-            let done_meta = stream_cf::DoneMeta {
-                seq: account::root_seq(sql.clone(), &sid).unwrap_or_default(),
-                has_children: has_other_sessions(&sql, &sid),
-            };
-            hub.finish_turn_with_meta(&sid, frame, done_meta);
-            drop(guard);
-            drop(heartbeat);
-            let _ = tx.send(output);
-            let end = account::Publication {
-                running: Some(false),
-                ..Default::default()
-            };
-            account::publish(env, sql, sid, end).await;
+        let host = self.clone();
+        self.wait_until(async move {
+            host.execute_turn(kernel, turn, guard, tx).await;
         });
         if let Some(response) = stream {
             return Ok(response);
@@ -100,6 +175,135 @@ impl NachoSessionDo {
                 .map_err(|_| KernelError::plugin("worker", "turn cancelled"))??,
         )
     }
+
+    pub(crate) async fn run_logical_turn(
+        &self,
+        kernel: &Kernel,
+        session_id: &str,
+        method: &'static str,
+        payload: Payload,
+    ) -> Result<Payload, KernelError> {
+        let sql = self.sql();
+        let root_id = session_root(&sql, session_id);
+        let seq = account::root_seq(sql.clone(), session_id)?;
+        let guard = self
+            .hub
+            .try_begin_logical_turn(session_id, &root_id, seq)
+            .ok_or_else(|| {
+                KernelError::plugin(
+                    "turn_busy",
+                    "Another turn is already running on this thread.",
+                )
+            })?;
+        let turn = Turn {
+            session_id: session_id.to_owned(),
+            root_id,
+            method,
+            payload,
+            fallback_title: None,
+        };
+        let (tx, rx) = oneshot::channel();
+        let kernel = kernel.clone();
+        let host = self.clone();
+        host.execute_turn(kernel, turn, guard, tx).await;
+        rx.await
+            .map_err(|_| KernelError::plugin("worker", "turn cancelled"))?
+    }
+
+    async fn execute_turn(
+        &self,
+        kernel: Kernel,
+        turn: Turn,
+        guard: stream_cf::ActiveTurnGuard,
+        notify: oneshot::Sender<Result<Payload, KernelError>>,
+    ) {
+        let Turn {
+            session_id,
+            root_id,
+            method,
+            payload,
+            fallback_title,
+        } = turn;
+        let sql = self.sql();
+        let meta = session_meta(&sql, &session_id);
+        let kind: Option<SessionKind> = meta.as_ref().map(|meta| meta.kind);
+        let parent_session_id = meta.and_then(|meta| meta.parent_session_id);
+        let heartbeat = crate::busy::heartbeat(&self.env, session_id.clone());
+        let start = account::Publication {
+            running: Some(true),
+            fallback_title,
+            kind,
+            parent_session_id: parent_session_id.clone(),
+            ..Default::default()
+        };
+        let (_, (frame, output)) = futures_util::future::join(
+            account::publish(self.env.clone(), sql.clone(), session_id.clone(), start),
+            run_loop_frame(&kernel, method, payload),
+        )
+        .await;
+        let done_meta = stream_cf::DoneMeta {
+            seq: account::root_seq(sql.clone(), &session_id).unwrap_or_default(),
+            has_children: session_id == root_id && has_other_sessions(&sql, &root_id),
+        };
+        self.hub
+            .finish_turn_with_meta(&session_id, frame, done_meta);
+        drop(guard);
+        drop(heartbeat);
+        let _ = notify.send(output);
+        let end = account::Publication {
+            running: Some(false),
+            kind,
+            parent_session_id,
+            ..Default::default()
+        };
+        account::publish(self.env.clone(), sql, session_id, end).await;
+    }
+
+    pub(crate) async fn turn_status(
+        &self,
+        kernel: &Kernel,
+        session_id: &str,
+    ) -> Result<nacho_contracts::tools::TurnStatusRes, KernelError> {
+        let req = TurnStatusReq {
+            session_id: session_id.to_owned(),
+        };
+        let mut status = kernel
+            .call_service(services::LOOP, "turn_status", Payload::json(&req)?)
+            .await
+            .ok()
+            .and_then(|out| out.parse_json::<TurnStatusRes>().ok())
+            .unwrap_or_else(|| TurnStatusRes {
+                session_id: session_id.to_owned(),
+                ..TurnStatusRes::default()
+            });
+        if status.running && !self.hub.is_root_session(session_id) {
+            clear_stale_loop_status(kernel, session_id).await;
+            status.running = false;
+            status.detail = None;
+        }
+        Ok(status)
+    }
+
+    pub(crate) async fn cancel_turn(
+        &self,
+        kernel: &Kernel,
+        session_id: &str,
+    ) -> Result<Value, KernelError> {
+        let req = CancelTurnReq {
+            session_id: session_id.to_owned(),
+        };
+        let result = kernel
+            .call_service(services::LOOP, "cancel_turn", Payload::json(&req)?)
+            .await;
+        let acp_req = json!({ "session_id": session_id });
+        if let Ok(payload) = Payload::json(&acp_req) {
+            let _ = kernel
+                .call_service(services::ACP_REMOTE, "cancel_session", payload)
+                .await;
+        }
+        let payload = result?;
+        Ok(payload.parse_json::<Value>().unwrap_or(Value::Null))
+    }
 }
 
 async fn run_loop_frame(
@@ -107,6 +311,7 @@ async fn run_loop_frame(
     method: &'static str,
     payload: Payload,
 ) -> (Value, Result<Payload, KernelError>) {
+    crate::worker_app::hydrate_session_providers(kernel).await;
     let output = kernel.call_service(services::LOOP, method, payload).await;
     let frame = match &output {
         Ok(out) => match out.parse_json::<Value>() {

@@ -2121,7 +2121,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "getrandom 0.3.4",
  "js-sys",
@@ -2174,7 +2174,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-codemode"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2330,7 +2330,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-orchestration"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2481,7 +2481,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-providers"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2492,7 +2492,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -2641,7 +2641,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "getrandom 0.3.4",
  "nacho-contracts",
@@ -2708,7 +2708,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-workbench"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

@@ -54,7 +54,7 @@ mod boot;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod fast_sql;
 #[cfg(target_arch = "wasm32")]
-mod turns;
+pub(crate) mod turns;
 #[cfg(target_arch = "wasm32")]
 use boot::Role;
 
@@ -540,7 +540,8 @@ pub struct NachoSessionDo {
     alarms: Arc<alarm::Owner>,
     updates: Rc<pool::updates::Coordinator>,
     hub: StreamHub,
-    state: State,
+    turns: turns::TurnHost,
+    state: Arc<State>,
     env: Env,
 }
 
@@ -622,12 +623,18 @@ impl NachoSessionDo {
         if pool::blocked(service, method, &value, self.role == Role::Pool) {
             return json_response(&json!({"error":"use_pool_management"}), 403);
         }
+        if self.role == Role::Session
+            && service == services::ORCHESTRATION
+            && matches!(method, "orchestrator_capabilities" | "delegate_task")
+        {
+            hydrate_session_providers(kernel).await;
+        }
         if self.role == Role::Pool
             && service == services::SANDBOXES
             && method == "record_usage"
             && value.get("operation_id").is_some()
         {
-            return pool::usage_request(kernel, &self.state, value);
+            return pool::usage_request(kernel, self.state.as_ref(), value);
         }
         let target = match (service, method) {
             (services::SESSION, "create_session" | "set_title" | "set_archived" | "delete_session") => {
@@ -649,24 +656,33 @@ impl NachoSessionDo {
         &self,
         kernel: &Kernel,
         session_id: &str,
+        req: &Request,
     ) -> Result<Response, KernelError> {
-        let req = TurnStatusReq {
-            session_id: session_id.to_owned(),
+        let url = req.url().map_err(worker_failure)?;
+        let logical = query_str(&url, "child")
+            .or_else(|| query_str(&url, "session_id"))
+            .filter(|child| !child.trim().is_empty() && child != session_id);
+        let logical = match logical {
+            None => session_id.to_owned(),
+            Some(child) => {
+                let target = crate::mcp_route::McpTarget {
+                    root: session_id.to_owned(),
+                    child: Some(child),
+                };
+                match crate::mcp_route::resolve_mcp_session(kernel, &target).await {
+                    Ok(id) => id,
+                    Err((code, message)) => {
+                        let status = match code {
+                            403 => 403,
+                            404 => 404,
+                            _ => 400,
+                        };
+                        return json_response(&json!({"error": message}), status);
+                    }
+                }
+            }
         };
-        let mut status = kernel
-            .call_service(services::LOOP, "turn_status", Payload::json(&req)?)
-            .await
-            .ok()
-            .and_then(|out| out.parse_json::<TurnStatusRes>().ok())
-            .unwrap_or_else(|| TurnStatusRes {
-                session_id: session_id.to_owned(),
-                ..TurnStatusRes::default()
-            });
-        if status.running && !self.hub.is_root_session(session_id) {
-            clear_stale_loop_status(kernel, session_id).await;
-            status.running = false;
-            status.detail = None;
-        }
+        let status = self.turns.turn_status(kernel, &logical).await?;
         json_response(&status, 200)
     }
 
@@ -704,7 +720,7 @@ impl NachoSessionDo {
                 Some(rev) => clean_vfs_revision(&sql, session_id).as_deref() == Some(rev),
                 None => vfs_is_empty(&sql, session_id),
             };
-        match workspace_commit::commit(&self.state, session_id, body) {
+        match workspace_commit::commit(self.state.as_ref(), session_id, body) {
             Ok(ack) => {
                 if clean_before
                     && let Some(rev) =
@@ -728,7 +744,13 @@ impl NachoSessionDo {
         match (req.method().as_ref(), endpoint) {
             ("GET", "turn/stream") => Ok(Some(turns::sse_response(self.hub.attach(session_id))?)),
             ("GET", "events") => Ok(Some(self.fast_events(session_id, req)?)),
-            ("GET", "turn/status") if !self.hub.is_root_session(session_id) => {
+            ("GET", "turn/status") => {
+                let url = req.url().map_err(worker_failure)?;
+                let has_child = query_str(&url, "child").is_some()
+                    || query_str(&url, "session_id").is_some();
+                if has_child || self.hub.is_root_session(session_id) {
+                    return Ok(None);
+                }
                 let sql = self.state.storage().sql();
                 self.ensure_fast_tables(&sql)?;
                 let status = fast_sql::idle_turn_status(&sql, session_id)?;
@@ -975,23 +997,42 @@ impl NachoSessionDo {
         let Some((session_id, endpoint)) = split_session_path(path) else {
             return json_response(&json!({ "error": NOT_FOUND }), 404);
         };
+        self.remember_origin(req);
         if let Some(response) = self.try_fast_session(session_id, endpoint, req).await? {
             return Ok(response);
-        }
-        if matches!(
-            endpoint,
-            "turn" | "turn/stream" | "resume" | "resume/stream"
-        ) {
-            let origin = req
-                .url()
-                .map_err(worker_failure)?
-                .origin()
-                .ascii_serialization();
-            let _ = self.origin.set(origin);
         }
         let kernel = self.kernel().await?;
         self.dispatch_session(&kernel, session_id, endpoint, req)
             .await
+    }
+
+    fn remember_origin(&self, req: &Request) {
+        if self.role != Role::Session {
+            return;
+        }
+        let Ok(url) = req.url() else {
+            return;
+        };
+        let origin = url.origin().ascii_serialization();
+        if origin.is_empty() || self.origin.set(origin.clone()).is_err() {
+            return;
+        }
+        let sql = self.state.storage().sql();
+        let _ = storage_do::ensure_tables(&sql);
+        let _ = storage_do::write_rows(&sql, &[("session_meta", "origin", json!(origin))]);
+    }
+
+    fn restore_origin(&self) {
+        if self.role != Role::Session || self.origin.get().is_some() {
+            return;
+        }
+        let sql = self.state.storage().sql();
+        let _ = storage_do::ensure_tables(&sql);
+        if let Ok(Some(origin)) = storage_do::read_kv::<String>(&sql, "session_meta", "origin")
+            && !origin.trim().is_empty()
+        {
+            let _ = self.origin.set(origin);
+        }
     }
 
     async fn handle_mcp(
@@ -1000,11 +1041,30 @@ impl NachoSessionDo {
         session_id: &str,
         req: &mut Request,
     ) -> Result<Response, KernelError> {
-        if !mcp_cf::authorize_mcp(req, kernel, session_id).await {
+        let url = req.url().map_err(worker_failure)?;
+        let Some(target) = crate::mcp_route::parse_mcp_target(url.as_str()) else {
+            return json_response(&json!({ "error": NOT_FOUND }), 404);
+        };
+        if target.root != session_id {
+            return json_response(&json!({ "error": NOT_FOUND }), 404);
+        }
+        let logical = match crate::mcp_route::resolve_mcp_session(kernel, &target).await {
+            Ok(id) => id,
+            Err((code, message)) => {
+                let status = match code {
+                    403 => 403,
+                    404 => 404,
+                    _ => 400,
+                };
+                return json_response(&json!({ "error": message }), status);
+            }
+        };
+        let require_token = target.child.is_some();
+        if !mcp_cf::authorize_mcp(req, kernel, &logical, require_token).await {
             return json_response(&json!({ "error": "unauthorized" }), 401);
         }
         let body: Value = read_json(req).await?;
-        mcp_cf::handle_mcp(kernel, session_id, body).await
+        mcp_cf::handle_mcp(kernel, &logical, body).await
     }
 
     async fn dispatch_session(
@@ -1036,7 +1096,7 @@ impl NachoSessionDo {
     ) -> Result<Response, KernelError> {
         match endpoint {
             "status" => self.status(kernel),
-            "turn/status" => self.turn_status(kernel, session_id).await,
+            "turn/status" => self.turn_status(kernel, session_id, req).await,
             "workspace" => self.get_workspace(kernel, session_id).await,
             "compute/status" => self.compute_status(kernel, session_id).await,
             "changes" => self.remote_changes(kernel, session_id, req).await,
@@ -1053,7 +1113,7 @@ impl NachoSessionDo {
     ) -> Result<Response, KernelError> {
         match endpoint {
             "turn" | "turn/stream" | "resume" | "resume/stream" => {
-                self.start_turn(kernel, session_id, endpoint, req).await
+                self.turns.start_turn(kernel, session_id, endpoint, req).await
             }
             "compute/sleep" => self.compute_sleep(kernel, session_id).await,
             "mcp" => self.handle_mcp(kernel, session_id, req).await,
@@ -1074,6 +1134,9 @@ impl DurableObject for NachoSessionDo {
         {
             state.set_websocket_auto_response(&pair);
         }
+        let state = Arc::new(state);
+        let hub = StreamHub::default();
+        let turns = turns::TurnHost::new(state.clone(), env.clone(), hub.clone());
         Self {
             role,
             account_ready: Default::default(),
@@ -1083,9 +1146,10 @@ impl DurableObject for NachoSessionDo {
             origin: Arc::default(),
             kernel: std::cell::OnceCell::new(),
             boot: LeaseLock::default(),
-            alarms: Arc::new(alarm::Owner::new(&state, &env, role == Role::Pool)),
+            alarms: Arc::new(alarm::Owner::new(state.as_ref(), &env, role == Role::Pool)),
             updates: Rc::new(pool::updates::Coordinator::default()),
-            hub: StreamHub::default(),
+            hub,
+            turns,
             state,
             env,
         }
@@ -1138,25 +1202,14 @@ impl DurableObject for NachoSessionDo {
             .await
             .map_err(|e| worker::Error::RustError(e.to_string()))?;
         let timers = outcome.timers;
-        if !timers.is_empty() {
+        let recovering = self.role == Role::Session;
+        if !timers.is_empty() || recovering {
             let kernel = self
                 .load_kernel(true)
                 .await
                 .map_err(|e| worker::Error::RustError(e.to_string()))?;
-            self.state.wait_until(async move {
-                let _ = crate::deadline::within(alarm::ALARM_BUDGET_MS, async {
-                    for timer in timers {
-                        let active = kernel.status().plugins.into_iter().any(|plugin| {
-                            plugin.id == timer.owner_plugin_id
-                                && plugin.state == nacho_kernel::PluginState::Active
-                        });
-                        if active && let Ok(data) = Payload::json(&timer.payload) {
-                            let _ = kernel.emit(&timer.topic, data).await;
-                        }
-                    }
-                })
-                .await;
-            });
+            self.state
+                .wait_until(run_alarm_timers(kernel, timers, recovering));
         }
         if self.role == Role::Pool && outcome.idle_maintenance {
             self.updates.mark_idle_started(&sql, now);
@@ -1181,12 +1234,77 @@ impl DurableObject for NachoSessionDo {
 
     async fn fetch(&self, mut req: Request) -> worker::Result<Response> {
         if self.role == Role::Account {
-            return account::dispatch(&self.state, &self.env, &mut req, &self.account_ready).await;
+            return account::dispatch(self.state.as_ref(), &self.env, &mut req, &self.account_ready).await;
         }
         match self.dispatch(&mut req).await {
             Ok(response) => Ok(response),
             Err(error) => error_response(&error, (self.role == Role::Pool).then_some(&self.env)),
         }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn run_alarm_timers(
+    kernel: Kernel,
+    timers: Vec<nacho_contracts::timer::ScheduleTimerReq>,
+    recovering: bool,
+) {
+    let _ = crate::deadline::within(alarm::ALARM_BUDGET_MS, async {
+        for timer in timers {
+            let active = kernel.status().plugins.into_iter().any(|plugin| {
+                plugin.id == timer.owner_plugin_id
+                    && plugin.state == nacho_kernel::PluginState::Active
+            });
+            if active && let Ok(data) = Payload::json(&timer.payload) {
+                let _ = kernel.emit(&timer.topic, data).await;
+            }
+        }
+        if recovering {
+            recover_orchestration(&kernel).await;
+        }
+    })
+    .await;
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn hydrate_session_providers(kernel: &Kernel) {
+    let acp_payload = Payload::json(&json!({"cached_only":false}));
+    let overlay_payload = Payload::json(&json!({"force":false}));
+    let (Ok(acp_payload), Ok(overlay_payload)) = (acp_payload, overlay_payload) else {
+        return;
+    };
+    let acp = crate::deadline::within(
+        10_000,
+        kernel.call_service(services::ACP_REMOTE, "list", acp_payload),
+    );
+    let overlay = crate::deadline::within(
+        10_000,
+        kernel.call_service(services::STORAGE, "providers_overlay_refresh", overlay_payload),
+    );
+    let _ = futures_util::future::join(acp, overlay).await;
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn recover_orchestration(kernel: &Kernel) {
+    let Ok(payload) = Payload::json(&json!({})) else {
+        return;
+    };
+    let Ok(out) = kernel
+        .call_service(services::ORCHESTRATION, "list_tasks", payload)
+        .await
+    else {
+        return;
+    };
+    let Ok(value) = out.parse_json::<Value>() else {
+        return;
+    };
+    let has_tasks = value["tasks"]
+        .as_array()
+        .is_some_and(|tasks| !tasks.is_empty());
+    if has_tasks {
+        let _ = kernel
+            .call_service(services::ORCHESTRATION, "recover_pending", Payload::empty())
+            .await;
     }
 }
 

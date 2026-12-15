@@ -36,11 +36,6 @@ pub(crate) struct AgentsView {
     pub icons: AgentIcons,
 }
 
-impl AgentsView {
-    fn use_lineage_panel(&self) -> bool {
-        self.tasks.is_empty() && self.board.is_none() && self.lineage.has_any()
-    }
-}
 
 pub(crate) fn sessions_call() -> ParallelCall {
     ParallelCall {
@@ -74,7 +69,7 @@ pub(crate) async fn load_from_batch<H: Host>(
     let tasks = filter_tasks(raw_tasks, scope);
     let (board, messages) = load_swarm(host, selected, scope).await;
     let mut active = active_sessions(&tasks, board.as_ref());
-    let lineage = lineage::load(host, studio, &sessions, &active).await;
+    let lineage = lineage::load(host, studio, &sessions, &active, &tasks).await;
     active.extend(lineage.running.iter().map(|e| e.session.id.clone()));
     let mut view = AgentsView {
         tasks,
@@ -164,7 +159,7 @@ async fn load_swarm<H: Host>(
 
 pub(crate) fn panel(view: &AgentsView, studio: &StudioState) -> Vec<UiNode> {
     let mut children = Vec::new();
-    if view.use_lineage_panel() {
+    if view.lineage.has_any() {
         children.push(lineage::section(&view.lineage, &view.icons, None));
     } else if !view.tasks.is_empty() {
         children.push(section_header("bot", "Subagents", view.tasks.len()));

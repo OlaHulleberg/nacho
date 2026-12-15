@@ -187,6 +187,7 @@ async fn handle(state: &State, env: &Env, req: &mut Request) -> Result<Value> {
             watch::broadcast(state, json!({"type":"pool_changed"}), None);
             return Ok(json!({"ok": true}));
         }
+        ("GET", "/internal/providers/config") => return db.provider_config(),
         ("POST", "/sync/enroll") => return summary(env, &db, enroll(state, env, req).await?).await,
         _ => {}
     }

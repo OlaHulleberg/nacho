@@ -8,10 +8,28 @@ use crate::manifest::MCP_TOKENS_NAMESPACE;
 use crate::store;
 use crate::usage;
 
+pub(crate) fn mcp_endpoint_url(
+    base: &str,
+    session_id: &str,
+    root_session_id: Option<&str>,
+) -> String {
+    let base = base.trim_end_matches('/');
+    let root = root_session_id
+        .map(str::trim)
+        .filter(|root| !root.is_empty());
+    match root {
+        Some(root) if root != session_id => {
+            format!("{base}/sessions/{root}/mcp?child={session_id}")
+        }
+        _ => format!("{base}/sessions/{session_id}/mcp"),
+    }
+}
+
 pub(crate) async fn mint_mcp_binding<H: Host>(
     host: &H,
     base_url: Option<&str>,
     session_id: &str,
+    root_session_id: Option<&str>,
     operation_id: &str,
 ) -> Option<AcpMcpBinding> {
     let base = base_url.map(str::trim).filter(|s| !s.is_empty())?;
@@ -23,7 +41,7 @@ pub(crate) async fn mint_mcp_binding<H: Host>(
         return None;
     }
     Some(AcpMcpBinding {
-        url: format!("{}/sessions/{session_id}/mcp", base.trim_end_matches('/')),
+        url: mcp_endpoint_url(base, session_id, root_session_id),
         token,
         server_name: "nacho".to_owned(),
     })

@@ -44,7 +44,13 @@ impl CfContainerBackendPlugin {
             pending_deletes: &req.pending_deletes,
             synced_hashes: &req.synced_hashes,
         };
-        let result = container_cf::exec_streaming(&self.env, &self.hub, &req.exec, &exec_ctx)
+        let result = container_cf::exec_streaming(
+            &self.env,
+            &self.hub,
+            &req.exec,
+            &exec_ctx,
+            &req.exec.session_id,
+        )
             .await
             .map_err(|err| KernelError::plugin("cf_container", err))?;
         let elapsed_secs = ((js_sys::Date::now() - start_ms).max(0.0) / 1000.0)

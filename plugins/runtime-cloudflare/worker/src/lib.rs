@@ -17,12 +17,16 @@ mod kernel_control_cf;
 #[cfg(target_arch = "wasm32")]
 mod mcp_cf;
 #[cfg(any(test, target_arch = "wasm32"))]
+mod mcp_route;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod pool;
 #[cfg(target_arch = "wasm32")]
 mod sandbox_cf;
 pub mod shell;
 #[cfg(target_arch = "wasm32")]
 mod storage_do;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod storage_overlay;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod stream_cf;
 #[cfg(any(test, target_arch = "wasm32"))]

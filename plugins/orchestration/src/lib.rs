@@ -24,4 +24,4 @@ mod threads;
 mod tools;
 
 #[cfg(feature = "native")]
-pub use native::OrchestrationNativePlugin;
+pub use native::{BackgroundExecutor, OrchestrationNativePlugin};

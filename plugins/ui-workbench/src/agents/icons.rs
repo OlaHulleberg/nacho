@@ -47,7 +47,16 @@ pub(super) async fn load<H: Host>(host: &H, view: &AgentsView, detailed: bool) -
 }
 
 fn visible_agents(view: &AgentsView, detailed: bool) -> Vec<&str> {
-    if detailed && !view.use_lineage_panel() {
+    let mut ids = Vec::new();
+    let lineage = view
+        .lineage
+        .running
+        .iter()
+        .chain(&view.lineage.previous)
+        .filter(|entry| entry.session.is_subagent() || entry.session.title.starts_with('@'))
+        .map(|entry| entry.session.id.as_str());
+    ids.extend(lineage);
+    if detailed || !view.lineage.has_any() {
         let tasks = view
             .tasks
             .iter()
@@ -58,18 +67,27 @@ fn visible_agents(view: &AgentsView, detailed: bool) -> Vec<&str> {
             .iter()
             .flat_map(|board| &board.members)
             .map(|m| m.session_id.as_str());
-        return tasks.chain(members).collect();
+        for id in tasks.chain(members) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
     }
-    view.lineage
-        .running
-        .iter()
-        .chain(&view.lineage.previous)
-        .filter(|entry| entry.session.is_subagent() || entry.session.title.starts_with('@'))
-        .map(|entry| entry.session.id.as_str())
-        .collect()
+    ids
 }
 
 fn assignment<'a>(view: &'a AgentsView, session_id: &str) -> Option<(&'a str, Option<&'a str>)> {
+    if let Some(task) = view
+        .lineage
+        .running
+        .iter()
+        .chain(&view.lineage.previous)
+        .filter_map(|entry| entry.task.as_ref())
+        .find(|task| task.child_session_id == session_id)
+        && let Some(id) = task.provider_id.as_deref().filter(|s| !s.is_empty())
+    {
+        return Some((id, task.model.as_deref()));
+    }
     let task = view
         .tasks
         .iter()
@@ -134,13 +152,9 @@ fn harness_icon<'a>(
     preset: &'a ProviderPreset,
     engine: Option<&'a AgentEngineDescriptor>,
 ) -> Option<&'a str> {
-    if preset.service != services::ACP_REMOTE
-        && let Some(engine) = engine
-    {
-        return Some(&engine.icon);
-    }
     preset
         .icon
         .as_deref()
         .filter(|icon| !icon.trim().is_empty())
+        .or_else(|| (preset.service != services::ACP_REMOTE).then(|| engine.map(|e| e.icon.as_str())).flatten())
 }

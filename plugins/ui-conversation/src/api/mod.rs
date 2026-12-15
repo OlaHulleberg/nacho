@@ -70,6 +70,7 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
             .await?;
             done(json!({"artwork": enabled}))
         }
+        "toggle_subagents_group" => toggle_subagents_group(host, &request.payload).await?,
         "set_settings_tab" => set_settings_tab(host, &request.payload).await?,
         "send_prompt" | "send_quick_prompt" | "stop_turn" | "fork_session" | "open_file" => {
             thread_action(host, &request).await?
@@ -131,6 +132,19 @@ async fn thread_action<H: Host>(
     }
 }
 
+
+async fn toggle_subagents_group<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let Some(key) = state::payload_string(payload, "key").filter(|key| !key.trim().is_empty())
+    else {
+        return Ok(failed("missing group key".to_owned()));
+    };
+    let expanded = crate::events::subagents::toggle_expanded_persisted(host, &key).await?;
+    state::emit_center_updated(host).await?;
+    Ok(done(json!({ "key": key, "expanded": expanded })))
+}
 
 async fn set_settings_tab<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
     let Some(tab) = state::payload_string(payload, "tab") else {

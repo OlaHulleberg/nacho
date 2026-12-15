@@ -94,7 +94,8 @@ export async function exercisePool(config) {
         assert.ok(ids.includes("nacho.sandbox-registry"));
         assert.ok(ids.includes("nacho.acp-remote"));
         assert.equal(ids.includes("nacho.acp-host-boat"), role === "pool");
-        assert.equal(ids.includes("nacho.cf.timer"), role === "pool");
+        assert.equal(ids.includes("nacho.cf.timer"), role !== "ui");
+        assert.equal(ids.includes("nacho.providers"), role !== "pool");
         assert.equal(ids.includes("nacho.durable-loop"), role !== "pool");
         assert.equal(ids.includes("nacho.cf.exec"), role !== "pool");
         assert.equal(ids.includes("nacho.ui-registry"), role === "ui");

@@ -4,8 +4,8 @@ use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
 use serde_json::{Value, json};
 
 use crate::api::{
-    CloudflareConfig, auth_headers, emit_updated, finish_turn_local, load_config, post_json,
-    sync_remote_events, worker_endpoint,
+    CloudflareConfig, auth_headers, emit_updated, finish_turn_local, load_config, logical_endpoint,
+    post_json, sync_remote_events, worker_endpoint,
 };
 use crate::host::{Host, HostError, call_json, encode};
 use crate::store;
@@ -30,7 +30,7 @@ pub(crate) async fn cancel_turn<H: Host>(
     let config = load_config(host).await?;
     let _ = store::put_ephemeral(host, "loop_cancel", &request.session_id, &true).await;
     let action = format!("service/{}/cancel_turn", services::LOOP);
-    let url = worker_endpoint(&config, &request.session_id, &action);
+    let url = logical_endpoint(host, &config, &request.session_id, &action).await?;
     let remote = post_json::<_, _, Value>(host, &config, &url, &request).await;
     cancel_remote_acp(host, &config, &request.session_id).await;
     if !is_local_turn_active(&request.session_id) {
@@ -43,7 +43,9 @@ pub(crate) async fn cancel_turn<H: Host>(
 
 async fn cancel_remote_acp<H: Host>(host: &H, config: &CloudflareConfig, session_id: &str) {
     let action = format!("service/{}/cancel_session", services::ACP_REMOTE);
-    let url = worker_endpoint(config, session_id, &action);
+    let Ok(url) = logical_endpoint(host, config, session_id, &action).await else {
+        return;
+    };
     let body = json!({ "session_id": session_id }).to_string();
     let mut headers = auth_headers(config);
     headers.insert("content-type".to_owned(), "application/json".to_owned());
@@ -143,7 +145,13 @@ async fn reconcile_orphaned_status<H: Host>(
     config: &CloudflareConfig,
     local: TurnStatusRes,
 ) -> TurnStatusRes {
-    let url = worker_endpoint(config, &local.session_id, "turn/status");
+    let root = crate::profile_sync::root_session_id(host, &local.session_id)
+        .await
+        .unwrap_or_else(|_| local.session_id.clone());
+    let mut url = worker_endpoint(config, &root, "turn/status");
+    if root != local.session_id {
+        url = format!("{url}?child={}", local.session_id);
+    }
     let req = HttpRequest {
         method: "GET".to_owned(),
         url,

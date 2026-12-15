@@ -16,19 +16,25 @@ fn sandbox_session_method(method: &str) -> bool {
 
 pub(crate) fn blocked(service: &str, method: &str, input: &Value, pool: bool) -> bool {
     match service {
-        services::STORAGE => matches!(
-            input["namespace"].as_str(),
-            Some(
-                "boat_lifecycle"
-                    | "acp_host_boat"
-                    | "sandbox_boat"
-                    | "acp_remote"
-                    | "sandbox_registry"
-                    | "runtime_pool_v1"
-                    | "sandbox_usage"
-                    | "runtimes"
-            )
-        ),
+        services::STORAGE => {
+            method == "providers_overlay_refresh"
+                || matches!(
+                    input["namespace"].as_str(),
+                    Some(
+                        "boat_lifecycle"
+                            | "acp_host_boat"
+                            | "sandbox_boat"
+                            | "acp_remote"
+                            | "sandbox_registry"
+                            | "runtime_pool_v1"
+                            | "sandbox_usage"
+                            | "runtimes"
+                            | "providers"
+                            | "providers_reg"
+                    )
+                )
+        }
+        services::PROVIDERS => true,
         HOST | ACP_UI | SANDBOX_UI | services::RUNTIMES | PROXY_UPDATES | HARNESS_UPDATES => true,
         "service.sandbox.boat" => !sandbox_session_method(method),
         services::ACP_REMOTE => {
@@ -249,5 +255,29 @@ mod tests {
             assert!(allowed(HARNESS_UPDATES, method));
             assert!(allowed(PROXY_UPDATES, method));
         }
+    }
+
+    #[test]
+    fn public_routes_block_provider_credentials_and_internal_overlay_methods() {
+        assert!(blocked(services::PROVIDERS, "get_state", &Value::Null, false));
+        assert!(blocked(services::PROVIDERS, "resolve_model", &Value::Null, false));
+        assert!(blocked(
+            services::STORAGE,
+            "kv_get",
+            &json!({"namespace":"providers","key":"cfg:openai"}),
+            false
+        ));
+        assert!(blocked(
+            services::STORAGE,
+            "providers_overlay_refresh",
+            &Value::Null,
+            false
+        ));
+        assert!(blocked(
+            services::STORAGE,
+            "kv_get",
+            &json!({"namespace":"providers_reg","key":"openai"}),
+            false
+        ));
     }
 }

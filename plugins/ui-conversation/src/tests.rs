@@ -36,7 +36,10 @@ struct FakeHost {
     runtimes: Mutex<ListRuntimesRes>,
     assignments: Mutex<BTreeMap<String, String>>,
     runtime_turns: Mutex<Vec<RunTurnReq>>,
+    task_views: Mutex<Vec<Value>>,
+    timers: Mutex<Vec<Value>>,
     registry_missing: bool,
+    orchestration_missing: bool,
     turn_error: Option<HostError>,
     bindings: Mutex<Vec<Value>>,
     runtime_sets: Mutex<Vec<SetThreadRuntimeReq>>,
@@ -74,13 +77,7 @@ impl FakeHost {
             (services::PROVIDERS, method) => self.handle_providers(method, input),
             (services::PROJECTS, "list_files") => Ok(self.project_files.lock().unwrap_or_else(|e| e.into_inner()).clone()),
             (services::PROJECTS, "list") => Ok(self.projects()),
-            (services::PROJECTS, "git_status") => Ok(json!({
-                "is_repo": true,
-                "branch": "main",
-                "files": [],
-                "total_additions": 7,
-                "total_deletions": 2
-            })),
+            (services::PROJECTS, "git_status") => Ok(self.git_status()),
             (services::PROJECTS, "bind_session") => self.bind(input),
             (services::PROJECTS, _) => Ok(Value::Null),
             (services::RUNTIMES, "list") => Ok(json!(self.runtimes())),
@@ -95,6 +92,10 @@ impl FakeHost {
             }
             (services::COMMANDS, "run") => self.run_command(input),
             (services::COMMANDS, "list") => Ok(self.command_list()),
+            (services::ORCHESTRATION, "list_task_views") => self.list_task_views(input),
+            (services::TIMER, method @ ("schedule" | "cancel" | "cancel_owner")) => {
+                self.handle_timer(method, input)
+            }
             (services::LOOP, m) => self.handle_loop(m, input),
             ("service.ui.shell", m) => self.handle_shell(m, input),
             (services::PLUGIN_REPOS, "get_state" | "update_all") => {
@@ -110,6 +111,46 @@ impl FakeHost {
             (services::BROWSER_AUTH, "open_url") => Ok(json!({ "opened": true })),
             _ => Err(HostError::new("unknown", format!("unknown call {service}.{method}"))),
         }
+    }
+
+    fn handle_timer(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        if method == "schedule" {
+            self.timers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(input);
+            return Ok(json!({ "timer_id": "t", "delay_ms": 1000 }));
+        }
+        Ok(json!({ "cancelled": true }))
+    }
+
+    fn git_status(&self) -> Value {
+        json!({
+            "is_repo": true,
+            "branch": "main",
+            "files": [],
+            "total_additions": 7,
+            "total_deletions": 2
+        })
+    }
+
+    fn list_task_views(&self, input: Value) -> Result<Value, HostError> {
+        if self.orchestration_missing {
+            return Err(HostError::new(
+                "service_not_found",
+                "service 'service.orchestration' not found",
+            ));
+        }
+        let parent = input.get("parent_session_id").and_then(Value::as_str);
+        let views = self.task_views.lock().unwrap_or_else(|e| e.into_inner());
+        let tasks: Vec<Value> = views
+            .iter()
+            .filter(|view| {
+                parent.is_none_or(|id| view.get("parent_session_id").and_then(Value::as_str) == Some(id))
+            })
+            .cloned()
+            .collect();
+        Ok(json!({ "tasks": tasks }))
     }
 
     fn title_activity(&self) -> Value {
@@ -1409,6 +1450,121 @@ fn running_remote_turn_routes_steer_through_runtimes() {
     assert_eq!(steers[0]["content"], "check remote");
 }
 
+fn subagent_host(orchestration_missing: bool) -> FakeHost {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        orchestration_missing,
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({ "selected_session_id": "sess-tools" }));
+    host.events
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            "sess-tools".to_owned(),
+            vec![
+                tool_event(1, "user_message", json!({ "content": "go" })),
+                tool_event(
+                    2,
+                    "tool_call",
+                    json!({
+                        "call_id": "d1",
+                        "name": "delegate_task",
+                        "arguments": { "title": "Investigate", "task": "Do work" }
+                    }),
+                ),
+                tool_event(
+                    3,
+                    "tool_result",
+                    json!({
+                        "call_id": "d1",
+                        "ok": true,
+                        "result": {
+                            "ok": true,
+                            "summary": "Delegated task-1",
+                            "output": "{\"task\":{\"task_id\":\"task-1\",\"child_session_id\":\"child-1\"}}"
+                        }
+                    }),
+                ),
+            ],
+        );
+    host
+}
+
+fn assert_contains_all(tree: &str, needles: &[&str]) {
+    for needle in needles {
+        assert!(tree.contains(needle), "missing {needle}");
+    }
+}
+
+#[test]
+fn subagent_cards_group_schedule_timer_and_toggle_children() {
+    let host = subagent_host(false);
+    host.task_views
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(json!({
+            "task_id": "task-1",
+            "parent_session_id": "sess-tools",
+            "child_session_id": "child-1",
+            "title": "Investigate workspace sync",
+            "work_state": "working",
+            "provider_id": "anthropic",
+            "started_at_ms": 1_000,
+            "revision": 2
+        }));
+    let tree = render(&host);
+    assert_contains_all(
+        &tree,
+        &[
+            "1 subagent",
+            "1 working · 0 done",
+            "subagents-group-sess-tools-2",
+            "conv-drawer-agents",
+            "chevron-down",
+        ],
+    );
+    assert!(!tree.contains("subagent-row-task-1"));
+    let timers = host.timers.lock().expect("timers").clone();
+    assert!(timers.iter().any(|timer| {
+        timer["delay_ms"] == 1000
+            && timer["payload"]["session_id"] == "sess-tools"
+            && timer["payload"]["kind"] == "subagents_tick"
+            && timer["topic"] == nacho_contracts::topics::UI_SLOT_UPDATED
+    }));
+    let key = "subagents-group-sess-tools-2";
+    assert_eq!(
+        action(&host, "toggle_subagents_group", json!({ "key": key })).data["expanded"],
+        json!(true)
+    );
+    let expanded = render(&host);
+    assert_contains_all(
+        &expanded,
+        &[
+            "subagent-row-task-1",
+            "Investigate workspace sync",
+            "\"action_id\":\"select_session\"",
+            "\"session_id\":\"child-1\"",
+            "chevron-up",
+        ],
+    );
+    assert_eq!(
+        action(&host, "toggle_subagents_group", json!({ "key": key })).data["expanded"],
+        json!(false)
+    );
+}
+
+#[test]
+fn subagent_grouping_degrades_when_orchestration_is_unavailable() {
+    let host = subagent_host(true);
+    let tree = render(&host);
+    assert!(!tree.contains("subagents-group"));
+    assert!(tree.contains("tool-d1"));
+    assert!(tree.contains("Delegate: Investigate"));
+}
+
 fn seeded_conversation_cache() -> crate::cache::ConversationCache {
     use crate::cache::{CachedChatFrame, ConversationCache, LiveDraftState, LivePhase};
     use nacho_contracts::ui::{UiNode, UiTone};
@@ -1438,6 +1594,7 @@ fn seeded_conversation_cache() -> crate::cache::ConversationCache {
         }],
         dock: Some(UiNode::Spacer),
         drawer_nodes: Vec::new(),
+        subagents_fp: 0,
     };
     cache.store_frame(v1, Some(frame));
     cache
@@ -1488,6 +1645,7 @@ fn conversation_cache_ignores_unrelated_slot_updates_and_matches_fast_key() {
         events_fp: (10, 99),
         action_gen: 1,
         has_pending: false,
+        subagents_fp: 0,
     };
     cache.store_fast_frame(v1, Some(frame), Some(key));
     assert!(cache.matching_fast_frame(Some("sess-active"), key).is_some());
@@ -2115,6 +2273,7 @@ fn title_event_invalidates_other_wasm_instances_stream_keys() {
         events_fp: (10, 99),
         action_gen: block_on(load_action_gen(&host)),
         has_pending: false,
+        subagents_fp: 0,
     };
     cache.store_fast_frame(version, Some(frame), Some(key()));
     assert!(!block_on(title_updated(&host, br#"{"kind":"stream"}"#)));

@@ -105,19 +105,47 @@ pub(crate) async fn cached<H: Host>(
     cached.map(|entry| decode(entry.result)).transpose()
 }
 
-pub(crate) async fn sync_cached_providers<H: Host>(
+pub(crate) async fn ensure_synced_for_discovery<H: Host>(
     host: &H,
     runtime: &str,
 ) -> Result<bool, HostError> {
     let key = cache_key(host, runtime).await?;
-    if let Some(entry) = store::get::<CachedList, _>(host, NAMESPACE, &key).await?
+    let cached = store::get::<CachedList, _>(host, NAMESPACE, &key).await?;
+    if let Some(entry) = &cached
+        && entry.fresh(&Value::Null)
         && let Ok(projection) = decode::<Projection>(entry.result.clone())
     {
         sync_providers(host, projection.snapshot, &entry.result).await?;
         return Ok(true);
     }
-    schedule_refresh(host, runtime, &key).await;
-    Ok(false)
+    match fetch_list(host).await {
+        Ok(result) => {
+            project(host, &key, result).await?;
+            Ok(true)
+        }
+        Err(error) if transient(&error) => {
+            if let Some(entry) = cached
+                && let Ok(projection) = decode::<Projection>(entry.result.clone())
+            {
+                sync_providers(host, projection.snapshot, &entry.result).await?;
+                schedule_refresh(host, runtime, &key).await;
+                return Ok(true);
+            }
+            schedule_refresh(host, runtime, &key).await;
+            Ok(false)
+        }
+        Err(error) => {
+            schedule_refresh(host, runtime, &key).await;
+            Err(error)
+        }
+    }
+}
+
+pub(crate) async fn sync_cached_providers<H: Host>(
+    host: &H,
+    runtime: &str,
+) -> Result<bool, HostError> {
+    ensure_synced_for_discovery(host, runtime).await
 }
 
 pub(crate) async fn reconcile_on_update<H: Host>(
@@ -135,7 +163,7 @@ pub(crate) async fn reconcile_on_update<H: Host>(
         }
         return Ok(());
     }
-    schedule_refresh(host, runtime, &key).await;
+    let _ = ensure_synced_for_discovery(host, runtime).await;
     Ok(())
 }
 
@@ -387,30 +415,49 @@ async fn sync_providers<H: Host>(
     snapshot: ListAcpRemoteRes,
     result: &Value,
 ) -> Result<(), HostError> {
-    let ready = snapshot.hosts.iter().any(|desc| {
+    let host_ready = snapshot.hosts.iter().any(|desc| {
         desc.id == snapshot.active_host_id
             && desc.enabled
             && desc.readiness == AcpHostReadiness::Ready
     });
+    let mut desired = std::collections::BTreeMap::new();
     for harness in snapshot.harnesses {
         let signed_in = harness.auth.is_none()
             || snapshot.auth_statuses.iter().any(|status| {
                 status.harness_id == harness.id && status.state == AcpAuthState::SignedIn
             });
+        if !host_ready || !harness.enabled || !signed_in {
+            continue;
+        }
         let catalog = decode(result["catalogs"][&harness.id].clone()).ok();
         let preset = preset_for_harness(
             &harness,
             catalog.as_ref(),
-            ready && harness.enabled && signed_in,
+            true,
             result["fast_text_ready"] == true,
         );
-        if store::get::<ProviderPreset, _>(host, "providers_reg", &preset.id)
-            .await?
-            .as_ref()
-            != Some(&preset)
-        {
-            let req = RegisterProviderReq { preset };
+        desired.insert(preset.id.clone(), preset);
+    }
+    let existing = store::list::<ProviderPreset, _>(host, "providers_reg", "acp_").await?;
+    let existing: std::collections::BTreeMap<String, ProviderPreset> =
+        existing.into_iter().collect();
+    for (id, preset) in &desired {
+        if existing.get(id) != Some(preset) {
+            let req = RegisterProviderReq {
+                preset: preset.clone(),
+            };
             let _ = call_void(host, services::PROVIDERS, "register_provider", &req).await;
+        }
+    }
+    for id in existing.keys() {
+        if !desired.contains_key(id) {
+            let _ = call_void(
+                host,
+                services::PROVIDERS,
+                "unregister_provider",
+                &json!({ "id": id }),
+            )
+            .await;
         }
     }
     Ok(())

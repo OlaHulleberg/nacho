@@ -17,6 +17,7 @@ mod projection;
 pub(crate) use projection::setup;
 #[cfg(target_arch = "wasm32")]
 mod rpc;
+mod session_runtime;
 pub(crate) mod updates;
 
 #[cfg(target_arch = "wasm32")]

@@ -3,20 +3,24 @@ use collections::list;
 use nacho_contracts::http::SessionReplayReq;
 use nacho_contracts::protocol::ParallelCall;
 
-pub(super) fn cursor_key(base: &str, id: &str) -> String {
-    json!([
-        format!("{}/sessions/{id}/events", base.trim_end_matches('/')),
-        id
-    ])
-    .to_string()
+pub(super) fn events_url(base: &str, root_id: &str) -> String {
+    format!(
+        "{}/sessions/{root_id}/events",
+        base.trim_end_matches('/')
+    )
+}
+
+pub(super) fn cursor_key(base: &str, root_id: &str, id: &str) -> String {
+    json!([events_url(base, root_id), id]).to_string()
 }
 
 pub(super) async fn cursor(
     host: &impl Host,
     base: &str,
+    root_id: &str,
     id: &str,
 ) -> Result<Option<u64>, HostError> {
-    store::get(host, "remote_event_cursor", &cursor_key(base, id)).await
+    store::get(host, "remote_event_cursor", &cursor_key(base, root_id, id)).await
 }
 
 pub(super) async fn migrate(
@@ -29,12 +33,14 @@ pub(super) async fn migrate(
             if runtime != RUNTIME_ID {
                 continue;
             }
-            let previous = cursor(host, &state.source, &id).await?.unwrap_or_default();
-            if previous > cursor(host, &c.worker_url, &id).await?.unwrap_or_default() {
+            let root = crate::profile_sync::root_session_id(host, &id).await?;
+            let previous = cursor(host, &state.source, &root, &id).await?.unwrap_or_default();
+            let next = cursor(host, &c.worker_url, &root, &id).await?.unwrap_or_default();
+            if previous > next {
                 store::put(
                     host,
                     "remote_event_cursor",
-                    &cursor_key(&c.worker_url, &id),
+                    &cursor_key(&c.worker_url, &root, &id),
                     &previous,
                 )
                 .await?;
@@ -91,10 +97,10 @@ async fn restore_updated_at(
     Ok(())
 }
 
-fn replay_call(c: &CloudflareConfig, id: &str) -> Result<ParallelCall, HostError> {
+fn replay_call(c: &CloudflareConfig, root_id: &str) -> Result<ParallelCall, HostError> {
     let req = SessionReplayReq {
-        session_id: id.to_owned(),
-        url: api::worker_endpoint(c, id, "events"),
+        session_id: root_id.to_owned(),
+        url: events_url(&c.worker_url, root_id),
         headers: api::auth_headers(c),
     };
     Ok(ParallelCall {
@@ -108,11 +114,11 @@ async fn replay_parallel(
     host: &impl Host,
     c: &CloudflareConfig,
     state: &mut Baseline,
-    ids: &[String],
+    roots: &[String],
 ) -> Result<bool, HostError> {
-    let calls: Vec<ParallelCall> = ids
+    let calls: Vec<ParallelCall> = roots
         .iter()
-        .map(|id| replay_call(c, id))
+        .map(|root| replay_call(c, root))
         .collect::<Result<_, _>>()?;
     let before = list(host, "sessions").await?;
     let Ok(results) = call_json::<_, _, Vec<Result<Value, String>>>(
@@ -125,15 +131,26 @@ async fn replay_parallel(
     else {
         return Ok(false);
     };
-    if results.len() != ids.len() {
+    if results.len() != roots.len() {
         return Ok(false);
     }
+    let succeeded: std::collections::BTreeSet<&str> = roots
+        .iter()
+        .zip(results.iter())
+        .filter_map(|(root, result)| result.is_ok().then_some(root.as_str()))
+        .collect();
     let after = list(host, "sessions").await?;
-    for (id, result) in ids.iter().zip(results) {
-        if result.is_ok() {
-            let _ = restore_updated_at(host, id, before.get(id), after.get(id)).await;
-            state.replay.remove(id);
+    for root in &succeeded {
+        restore_updated_at(host, root, before.get(*root), after.get(*root)).await?;
+    }
+    let pending: Vec<String> = state.replay.keys().cloned().collect();
+    for id in pending {
+        let root = crate::profile_sync::root_session_id(host, &id).await?;
+        if !succeeded.contains(root.as_str()) {
+            continue;
         }
+        restore_updated_at(host, &id, before.get(&id), after.get(&id)).await?;
+        state.replay.remove(&id);
     }
     Ok(true)
 }
@@ -152,28 +169,53 @@ pub(super) async fn pending(
         return Ok(());
     }
     let cursors = list(host, "remote_event_cursor").await?;
-    let mut to_replay = Vec::new();
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
     for id in ids {
         let Some((_, last)) = state.replay.get(&id) else {
             continue;
         };
+        let root = crate::profile_sync::root_session_id(host, &id).await?;
         let current = cursors
-            .get(&cursor_key(&c.worker_url, &id))
+            .get(&cursor_key(&c.worker_url, &root, &id))
             .and_then(Value::as_u64)
             .unwrap_or_default();
         if current >= *last {
             state.replay.remove(&id);
+        } else if let Some((_, ids)) = groups.iter_mut().find(|(existing, _)| *existing == root) {
+            ids.push(id);
         } else {
-            to_replay.push(id);
+            groups.push((root, vec![id]));
         }
     }
-    if to_replay.len() > 1 && replay_parallel(host, c, state, &to_replay).await? {
+    if groups.is_empty() {
         return Ok(());
     }
-    for id in to_replay {
-        if catch_up(host, c, &id).await.is_ok() {
-            state.replay.remove(&id);
+    let roots: Vec<String> = groups.iter().map(|(root, _)| root.clone()).collect();
+    if roots.len() > 1 && replay_parallel(host, c, state, &roots).await? {
+        return Ok(());
+    }
+    for (root, ids) in groups {
+        if catch_up_root(host, c, &root, &ids).await.is_ok() {
+            for id in ids {
+                state.replay.remove(&id);
+            }
         }
+    }
+    Ok(())
+}
+
+async fn catch_up_root(
+    host: &impl Host,
+    c: &CloudflareConfig,
+    root: &str,
+    ids: &[String],
+) -> Result<(), HostError> {
+    let before = list(host, "sessions").await?;
+    api::sync_remote_events(host, c, root).await?;
+    let after = list(host, "sessions").await?;
+    restore_updated_at(host, root, before.get(root), after.get(root)).await?;
+    for id in ids {
+        restore_updated_at(host, id, before.get(id), after.get(id)).await?;
     }
     Ok(())
 }
@@ -183,8 +225,6 @@ pub(super) async fn catch_up(
     c: &CloudflareConfig,
     id: &str,
 ) -> Result<(), HostError> {
-    let before = store::get::<Value, _>(host, "sessions", id).await?;
-    api::sync_remote_events(host, c, id).await?;
-    let after = store::get::<Value, _>(host, "sessions", id).await?;
-    restore_updated_at(host, id, before.as_ref(), after.as_ref()).await
+    let root = crate::profile_sync::root_session_id(host, id).await?;
+    catch_up_root(host, c, &root, &[id.to_owned()]).await
 }

@@ -13,6 +13,7 @@ use crate::{
     manifest::{NAMESPACE, RUNTIME_ID},
     release, store,
 };
+use nacho_contracts::session::SessionMeta;
 use nacho_contracts::{services, topics};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -40,6 +41,54 @@ struct Baseline {
     plugin_config: Rows,
     managed_plugins: std::collections::BTreeSet<String>,
     summary: Value,
+}
+
+pub(crate) async fn root_session_id(host: &impl Host, id: &str) -> Result<String, HostError> {
+    let mut current = id.trim().to_owned();
+    if current.is_empty() {
+        return Ok(current);
+    }
+    for _ in 0..16 {
+        let Some(meta) = store::get::<SessionMeta, _>(host, "sessions", &current).await? else {
+            break;
+        };
+        if !meta.is_subagent() {
+            break;
+        }
+        let Some(parent) = meta.parent_session_id else {
+            break;
+        };
+        let parent = parent.trim().to_owned();
+        if parent.is_empty() || parent == current {
+            break;
+        }
+        current = parent;
+    }
+    Ok(current)
+}
+
+pub(super) fn root_in_map(sessions: &Rows, id: &str) -> String {
+    let mut current = id.trim().to_owned();
+    for _ in 0..16 {
+        let Some(value) = sessions.get(&current) else {
+            break;
+        };
+        let Ok(meta) = decode::<SessionMeta>(value.clone()) else {
+            break;
+        };
+        if !meta.is_subagent() {
+            break;
+        }
+        let Some(parent) = meta.parent_session_id else {
+            break;
+        };
+        let parent = parent.trim().to_owned();
+        if parent.is_empty() || parent == current {
+            break;
+        }
+        current = parent;
+    }
+    current
 }
 
 fn invalid() -> HostError {

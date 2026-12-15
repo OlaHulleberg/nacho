@@ -33,6 +33,7 @@ pub(crate) struct CachedChatFrame {
     pub history_nodes: Vec<UiNode>,
     pub dock: Option<UiNode>,
     pub drawer_nodes: Vec<UiNode>,
+    pub subagents_fp: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +42,7 @@ pub(crate) struct StreamFastKey {
     pub events_fp: (usize, u64),
     pub action_gen: u64,
     pub has_pending: bool,
+    pub subagents_fp: u64,
 }
 
 #[cfg_attr(not(feature = "native"), allow(dead_code))]

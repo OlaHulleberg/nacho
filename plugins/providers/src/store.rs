@@ -54,7 +54,14 @@ pub(crate) async fn load_active<H: Host>(host: &H) -> Result<Option<ActiveChoice
 
 pub(crate) async fn load_all<H: Host>(
     host: &H,
-) -> Result<(Option<ActiveChoice>, BTreeMap<String, ProviderConfig>), HostError> {
+) -> Result<
+    (
+        Option<ActiveChoice>,
+        BTreeMap<String, ProviderConfig>,
+        BTreeMap<String, BTreeMap<String, ProviderConfig>>,
+    ),
+    HostError,
+> {
     let request = KvListReq {
         namespace: NAMESPACE.to_owned(),
         prefix: String::new(),
@@ -62,16 +69,33 @@ pub(crate) async fn load_all<H: Host>(
     let response: KvListRes = call_json(host, services::STORAGE, "kv_list", &request).await?;
     let mut active = None;
     let mut configs = BTreeMap::new();
+    let mut accounts: BTreeMap<String, BTreeMap<String, ProviderConfig>> = BTreeMap::new();
     for entry in response.entries {
         if entry.key == ACTIVE {
             active = serde_json::from_value(entry.value).ok();
-        } else if let Some(provider_id) = entry.key.strip_prefix("cfg:")
+        } else if let Some(provider_id) = entry.key.strip_prefix("cfg:") {
+            if let Ok(cfg) = serde_json::from_value(entry.value) {
+                configs.insert(provider_id.to_owned(), cfg);
+            }
+        } else if let Some((provider_id, account_id)) = parse_account_key(&entry.key)
             && let Ok(cfg) = serde_json::from_value(entry.value)
         {
-            configs.insert(provider_id.to_owned(), cfg);
+            accounts
+                .entry(provider_id)
+                .or_default()
+                .insert(account_id, cfg);
         }
     }
-    Ok((active, configs))
+    Ok((active, configs, accounts))
+}
+
+fn parse_account_key(key: &str) -> Option<(String, String)> {
+    let rest = key.strip_prefix("acct:")?;
+    let (provider_id, account_id) = rest.split_once(':')?;
+    if provider_id.is_empty() || account_id.is_empty() {
+        return None;
+    }
+    Some((provider_id.to_owned(), account_id.to_owned()))
 }
 
 pub(crate) async fn save_active<H: Host>(

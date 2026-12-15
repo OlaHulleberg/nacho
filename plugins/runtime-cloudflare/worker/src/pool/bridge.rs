@@ -2,6 +2,7 @@ use super::Runtime;
 use super::ledger;
 use crate::sandbox_cf::{SANDBOX_POOL_OBJECT, pool_request};
 use crate::worker_app::{json_response, worker_failure};
+use std::sync::{Arc, OnceLock};
 use nacho_contracts::services;
 use nacho_kernel::{
     BoxFuture, Caller, Context, Kernel, KernelError, Manifest, Payload, PluginInstance,
@@ -60,13 +61,32 @@ pub(crate) async fn grant(runtime: &Runtime<'_>, input: Value) -> Result<Respons
     json_response(&result, 200)
 }
 
-pub(crate) struct Bridge(pub Env, pub std::sync::Arc<std::sync::OnceLock<String>>);
+pub(crate) struct Bridge {
+    env: Env,
+    origin: Arc<OnceLock<String>>,
+    kernel: Kernel,
+    turns: crate::worker_app::turns::TurnHost,
+}
 
 impl Bridge {
+    pub(crate) fn new(
+        env: Env,
+        origin: Arc<OnceLock<String>>,
+        kernel: Kernel,
+        turns: crate::worker_app::turns::TurnHost,
+    ) -> Self {
+        Self {
+            env,
+            origin,
+            kernel,
+            turns,
+        }
+    }
+
     async fn request(&self, path: &str, input: &Value) -> Result<Value, KernelError> {
-        pool_request(&self.0, &format!("https://nacho.internal{path}"), input)
+        pool_request(&self.env, &format!("https://nacho.internal{path}"), input)
             .await
-            .map_err(|body| super::error::parse(&body, |s| super::error::sanitize(&self.0, s)))
+            .map_err(|body| super::error::parse(&body, |s| super::error::sanitize(&self.env, s)))
     }
 
     async fn management(&self, mut input: Value) -> Result<Payload, KernelError> {
@@ -74,7 +94,7 @@ impl Bridge {
             let projection = self.request("/internal/projection", &Value::Null).await?;
             input["expected_revision"] = projection["revision"].clone();
             let id = self
-                .0
+                .env
                 .durable_object("NACHO_SESSION")
                 .and_then(|ns| ns.unique_id().map(|id| id.to_string()))
                 .map_err(worker_failure)?;
@@ -83,21 +103,82 @@ impl Bridge {
         Payload::json(&self.request("/pool/manage", &input).await?)
     }
 
+    async fn run_turn(&self, method: &'static str, input: Value) -> Result<Payload, KernelError> {
+        let session_id = input
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| KernelError::plugin("invalid_request", "missing session_id"))?
+            .to_owned();
+        let payload = Payload::json(&input)?;
+        self.turns
+            .run_logical_turn(&self.kernel, &session_id, method, payload)
+            .await
+    }
+
+    async fn turn_status(&self, input: Value) -> Result<Payload, KernelError> {
+        let session_id = input
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| KernelError::plugin("invalid_request", "missing session_id"))?;
+        let status = self.turns.turn_status(&self.kernel, session_id).await?;
+        Payload::json(&status)
+    }
+
+    async fn cancel_turn(&self, input: Value) -> Result<Payload, KernelError> {
+        let session_id = input
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| KernelError::plugin("invalid_request", "missing session_id"))?;
+        let value = self.turns.cancel_turn(&self.kernel, session_id).await?;
+        Payload::json(&value)
+    }
+
+    async fn runtimes(&self, method: &str, input: Value) -> Result<Option<Payload>, KernelError> {
+        let value = match method {
+            "list" => super::session_runtime::list_runtimes(),
+            "get_thread_runtime" => super::session_runtime::get_thread_runtime(&input)?,
+            "set_thread_runtime" => super::session_runtime::set_thread_runtime(&input)?,
+            "list_thread_runtimes" => super::session_runtime::list_thread_runtimes(),
+            "run_turn" => return self.run_turn("run_turn", input).await.map(Some),
+            "resume" => return self.run_turn("resume", input).await.map(Some),
+            "turn_status" => return self.turn_status(input).await.map(Some),
+            "cancel_turn" => return self.cancel_turn(input).await.map(Some),
+            _ => return Ok(None),
+        };
+        Payload::json(&value).map(Some)
+    }
+
+    async fn grant_request(&self, input: &Value) -> Result<Value, KernelError> {
+        let mut grant = self.request("/internal/acp-grant", input).await?;
+        if grant["mcp_public_base_url"].is_null() {
+            grant["mcp_public_base_url"] = json!(self.origin.get());
+        }
+        let session_id = input["session_id"].as_str().unwrap_or_default();
+        if !session_id.is_empty() {
+            let root = crate::worker_app::turns::session_root(&self.turns.sql(), session_id);
+            super::session_runtime::augment_acp_grant(&mut grant, session_id, &root);
+        }
+        Ok(grant)
+    }
+
     async fn forward(
         &self,
         caller: &Caller,
         method: &str,
         input: Value,
     ) -> Result<Payload, KernelError> {
+        if let Some(result) = self.runtimes(method, input.clone()).await? {
+            return Ok(result);
+        }
         let acp = caller.plugin_id() == Some("nacho.acp-remote");
         let result = match method {
-            "acp_grant" if acp => {
-                let mut grant = self.request("/internal/acp-grant", &input).await?;
-                if grant["mcp_public_base_url"].is_null() {
-                    grant["mcp_public_base_url"] = json!(self.1.get());
-                }
-                grant
-            }
+            "acp_grant" if acp => self.grant_request(&input).await?,
             "acp_release" if acp => {
                 self.request(
                     crate::alarm::INTERNAL_PATH,
@@ -138,7 +219,11 @@ impl PluginInstance for Bridge {
         input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
-            let input: Value = input.parse_json()?;
+            let input: Value = if input.body.is_empty() {
+                Value::Null
+            } else {
+                input.parse_json()?
+            };
             if service == super::management::HOST {
                 if method == "peek_endpoint" {
                     return Payload::json(&Value::Null);

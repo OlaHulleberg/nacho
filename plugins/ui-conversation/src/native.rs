@@ -8,12 +8,13 @@ use serde_json::Value;
 use crate::api;
 use crate::cache::{CacheMode, ConversationCache, StreamEventOutcome};
 use crate::chat;
+use crate::events::subagents;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 use crate::render;
 
 const SLOT_ID: &str = "center_stage";
-const SUBSCRIBED_TOPICS: [&str; 14] = [
+const SUBSCRIBED_TOPICS: [&str; 15] = [
     topics::AGENT_DELTA,
     topics::EXEC_OUTPUT,
     topics::SESSION_EVENT,
@@ -28,6 +29,7 @@ const SUBSCRIBED_TOPICS: [&str; 14] = [
     topics::SWARM_UPDATED,
     topics::GITHUB_UPDATED,
     topics::PLUGIN_DEACTIVATED,
+    topics::UI_SLOT_UPDATED,
 ];
 
 pub struct ConversationNativePlugin {
@@ -81,6 +83,17 @@ impl ConversationNativePlugin {
                 _ => StreamEventOutcome::NoOp,
             },
             topics::UI_UPDATED => cache.on_ui_updated(parsed.as_ref()),
+            topics::UI_SLOT_UPDATED
+                if parsed
+                    .as_ref()
+                    .and_then(|v| v.get("kind"))
+                    .and_then(Value::as_str)
+                    == Some("subagents_tick") =>
+            {
+                cache.invalidate_full();
+                StreamEventOutcome::NoOp
+            }
+            topics::UI_SLOT_UPDATED => StreamEventOutcome::NoOp,
             _ => {
                 cache.invalidate_full();
                 StreamEventOutcome::NoOp
@@ -126,15 +139,18 @@ impl ConversationNativePlugin {
             cache.cached_tail_plan()
         };
         if let Some((version, mode, mut frame)) = tail_plan {
-            if mode == CacheMode::TailReloadDrafts {
-                frame.live = chat::reload_live_drafts(host, frame.session_id.as_deref()).await;
+            let fp = chat::subagents_fingerprint(host, frame.session_id.as_deref()).await;
+            if frame.subagents_fp == fp {
+                if mode == CacheMode::TailReloadDrafts {
+                    frame.live = chat::reload_live_drafts(host, frame.session_id.as_deref()).await;
+                }
+                let root = chat::assemble_stage_from_frame(&frame);
+                self.cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .store_frame(version, Some(frame));
+                return Payload::json(&render::wrap_surface(root));
             }
-            let root = chat::assemble_stage_from_frame(&frame);
-            self.cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .store_frame(version, Some(frame));
-            return Payload::json(&render::wrap_surface(root));
         }
         let version = self
             .cache
@@ -259,6 +275,10 @@ impl PluginInstance for ConversationNativePlugin {
 
     fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
+            if let Ok(ctx) = self.context() {
+                let host = ContextHost { ctx };
+                subagents::stop_timer(&host).await;
+            }
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = None;
             self.cache
                 .lock()
