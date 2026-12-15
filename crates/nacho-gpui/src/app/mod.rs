@@ -36,7 +36,7 @@ use crate::ui_renderer::render_ui_root;
 
 #[cfg(test)]
 use self::sync::is_session_update;
-use self::sync::{run_ws_listener, ws_target_for};
+use self::sync::run_ws_listener;
 
 const NACHO_LOGO_BYTES: &[u8] = include_bytes!("../../../../assets/nacho-logo.png");
 const NACHO_SPINNER_BYTES: &[u8] = include_bytes!("../../../../assets/nacho-spinner.webp");
@@ -61,12 +61,6 @@ impl ConnectionStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum WsTarget {
-    LocalWs(String),
-    PollRemote,
-}
-
 pub struct TextInputSpec<'a> {
     pub field_id: &'a str,
     pub placeholder: &'a str,
@@ -89,7 +83,7 @@ pub struct ComposerSpec<'a> {
 type ModeSetup = (
     Option<Arc<UiTransport>>,
     Option<Entity<InputState>>,
-    Option<watch::Sender<Option<WsTarget>>>,
+    Option<watch::Sender<EndpointKind>>,
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -177,7 +171,7 @@ pub struct NachoApp {
     pub window_drag: DragState,
     pub focus_handle: FocusHandle,
     pub fallback_endpoint_input: Option<Entity<InputState>>,
-    ws_target_tx: Option<watch::Sender<Option<WsTarget>>>,
+    ws_target_tx: Option<watch::Sender<EndpointKind>>,
     notify_tx: mpsc::UnboundedSender<RefreshSignal>,
     snapshot_gen: Arc<AtomicU64>,
     applied_gen: u64,
@@ -466,12 +460,13 @@ fn setup_mode_transport(
     });
     cx.subscribe_in(&input, window, NachoApp::on_fallback_enter)
         .detach();
+    let client = Arc::new(NachoClient::for_remote(endpoint));
     let transport = Arc::new(UiTransport::Remote {
-        client: Arc::new(NachoClient::new()),
+        client: Arc::clone(&client),
         endpoint: endpoint.clone(),
     });
-    let (ws_target_tx, ws_target_rx) = watch::channel(ws_target_for(endpoint));
-    runtime.spawn(run_ws_listener(ws_target_rx, notify_tx.clone()));
+    let (ws_target_tx, ws_target_rx) = watch::channel(endpoint.clone());
+    runtime.spawn(run_ws_listener(client, ws_target_rx, notify_tx.clone()));
     (Some(transport), Some(input), Some(ws_target_tx))
 }
 
