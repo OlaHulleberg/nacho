@@ -1,4 +1,5 @@
 use super::*;
+use worker::send::SendWrapper;
 use crate::{kernel_control_cf, stream_cf::CfStreamBridgePlugin};
 use llm::LlmNativePlugin;
 use nacho_accounts::AccountsNativePlugin;
@@ -9,8 +10,8 @@ use nacho_codemode::CodeModeNativePlugin;
 use nacho_commands::CommandsNativePlugin;
 use nacho_durable_loop::DurableLoopNativePlugin;
 use nacho_github::GithubNativePlugin;
-use nacho_kernel::PluginInstance;
-use nacho_orchestration::OrchestrationNativePlugin;
+use nacho_kernel::{BoxFuture, PluginInstance};
+use nacho_orchestration::{BackgroundExecutor, OrchestrationNativePlugin};
 use nacho_projects::ProjectsNativePlugin;
 use nacho_provider_alibaba_token_plan::ProviderAlibabaTokenPlanNativePlugin;
 use nacho_provider_anthropic::ProviderAnthropicNativePlugin;
@@ -64,11 +65,8 @@ impl Role {
 
 type Plugins = Vec<Arc<dyn PluginInstance>>;
 
-fn ui_plugins() -> Plugins {
+fn provider_plugins() -> Plugins {
     vec![
-        Arc::new(UiRegistryNativePlugin::new()),
-        Arc::new(AccountsNativePlugin::new()),
-        Arc::new(CatalogModelsDevNativePlugin::new()),
         Arc::new(ProviderAnthropicNativePlugin::new()),
         Arc::new(ProviderDeepseekNativePlugin::new()),
         Arc::new(ProviderOpenaiNativePlugin::new()),
@@ -76,6 +74,14 @@ fn ui_plugins() -> Plugins {
         Arc::new(ProviderGeminiNativePlugin::new()),
         Arc::new(ProviderAlibabaTokenPlanNativePlugin::new()),
         Arc::new(ProviderOpencodeGoNativePlugin::new()),
+    ]
+}
+
+fn ui_plugins() -> Plugins {
+    vec![
+        Arc::new(UiRegistryNativePlugin::new()),
+        Arc::new(AccountsNativePlugin::new()),
+        Arc::new(CatalogModelsDevNativePlugin::new()),
         Arc::new(ThemeObsidianNativePlugin::new()),
         Arc::new(ShellNativePlugin::new()),
         Arc::new(nacho_ui_compute::UiComputeNativePlugin::new()),
@@ -84,6 +90,36 @@ fn ui_plugins() -> Plugins {
         Arc::new(WorkbenchNativePlugin::new()),
         Arc::new(nacho_plugin_usage::UsageNativePlugin::new()),
     ]
+}
+
+struct WorkerExecutor {
+    state: SendWrapper<Arc<State>>,
+}
+
+impl BackgroundExecutor for WorkerExecutor {
+    fn spawn(&self, future: BoxFuture<'static, ()>) {
+        let state = self.state.clone();
+        state.wait_until(future);
+    }
+
+    fn sleep_ms(&self, ms: u64) -> BoxFuture<'static, ()> {
+        Box::pin(async move {
+            worker::Delay::from(std::time::Duration::from_millis(ms)).await;
+        })
+    }
+
+    fn now_ms(&self) -> u64 {
+        js_sys::Date::now() as u64
+    }
+}
+
+fn mount_timer(plugins: &mut Plugins, alarms: Arc<alarm::Owner>, restoring: bool) {
+    let timer = Arc::new(alarm::TimerPlugin(alarms));
+    if restoring {
+        plugins.push(timer);
+    } else {
+        plugins.insert(0, timer);
+    }
 }
 
 fn compute_plugins() -> Plugins {
@@ -101,6 +137,9 @@ fn compute_plugins() -> Plugins {
 
 impl NachoSessionDo {
     fn session_plugins(&self, kernel: &Kernel) -> Plugins {
+        let executor: Arc<dyn BackgroundExecutor> = Arc::new(WorkerExecutor {
+            state: SendWrapper::new(self.state.clone()),
+        });
         vec![
             Arc::new(CfExecRouterPlugin::new(self.env.clone(), self.hub.clone())),
             Arc::new(CfStreamBridgePlugin::new(kernel.clone(), self.hub.clone())),
@@ -111,7 +150,7 @@ impl NachoSessionDo {
             Arc::new(ToolsCoreNativePlugin::new()),
             Arc::new(CommandsNativePlugin::new()),
             Arc::new(DurableLoopNativePlugin::new()),
-            Arc::new(OrchestrationNativePlugin::new()),
+            Arc::new(OrchestrationNativePlugin::with_executor(executor)),
             Arc::new(SwarmNativePlugin::new()),
             Arc::new(GithubNativePlugin::new()),
             Arc::new(ProvidersNativePlugin::new()),
@@ -124,10 +163,10 @@ impl NachoSessionDo {
             self.hub.clone(),
             self.env.clone(),
         );
-        let storage = if self.role == Role::Pool {
-            storage.for_pool()
-        } else {
-            storage
+        let storage = match self.role {
+            Role::Pool => storage.for_pool(),
+            Role::Session => storage.for_session(),
+            Role::Ui | Role::Account => storage,
         };
         let mut plugins: Plugins = vec![
             Arc::new(storage),
@@ -141,25 +180,24 @@ impl NachoSessionDo {
             )),
         ];
         if self.role != Role::Pool {
-            plugins.push(Arc::new(pool::Bridge(
+            plugins.push(Arc::new(pool::Bridge::new(
                 self.env.clone(),
                 self.origin.clone(),
+                kernel.clone(),
+                self.turns.clone(),
             )));
             plugins.extend(self.session_plugins(kernel));
+            plugins.extend(provider_plugins());
         }
         plugins.extend(compute_plugins());
         match self.role {
             Role::Pool => {
                 plugins.push(Arc::new(AcpHostBoatNativePlugin::new()));
-                let timer = Arc::new(alarm::TimerPlugin(self.alarms.clone()));
-                if restoring {
-                    plugins.push(timer);
-                } else {
-                    plugins.insert(0, timer);
-                }
+                mount_timer(&mut plugins, self.alarms.clone(), restoring);
             }
+            Role::Session => mount_timer(&mut plugins, self.alarms.clone(), restoring),
             Role::Ui => plugins.extend(ui_plugins()),
-            Role::Session | Role::Account => {}
+            Role::Account => {}
         }
         if self.role != Role::Pool {
             plugins.push(Arc::new(nacho_thread_titles::ThreadTitlesNativePlugin::new()));
@@ -189,6 +227,7 @@ impl NachoSessionDo {
     }
 
     pub(super) async fn load_kernel(&self, restoring: bool) -> Result<Kernel, KernelError> {
+        self.restore_origin();
         if let Some(kernel) = self.kernel.get() {
             return Ok(kernel.clone());
         }

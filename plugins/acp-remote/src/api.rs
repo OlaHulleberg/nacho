@@ -718,6 +718,7 @@ async fn run_granted_turn<H: Host>(
     let (receipt, attach) = crate::operation::claim(host, &req, grant, pending).await?;
     let selected_model = selected_turn_model(&harness, &req.model_config.model);
     let key = ext_session_key(&req.session_id);
+    let root_session_id = grant.mcp_root_session_id().map(str::to_owned);
     let (stored_ext_id, mcp) = if attach {
         (None, None)
     } else {
@@ -729,6 +730,7 @@ async fn run_granted_turn<H: Host>(
                 host,
                 cfg.mcp_public_base_url.as_deref(),
                 &req.session_id,
+                root_session_id.as_deref(),
                 &receipt.operation_id,
             ),
         )

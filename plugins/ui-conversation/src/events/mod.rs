@@ -1,10 +1,12 @@
 mod model_switch;
 mod patch;
+pub(crate) mod subagents;
 mod tools;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nacho_contracts::llm::ImageAttachment;
+use nacho_contracts::orchestration::TaskView;
 use nacho_contracts::session::SessionEvent;
 use nacho_contracts::ui::{
     Align, Axis, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
@@ -46,64 +48,157 @@ pub(super) struct ToolResult {
     files_modified: Vec<String>,
 }
 
+pub(crate) struct SubagentsInput<'a> {
+    pub(crate) tasks: &'a [TaskView],
+    pub(crate) expanded: &'a BTreeSet<String>,
+    pub(crate) now_ms: u64,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build(
     events: &[SessionEvent],
     files: &BTreeMap<String, usize>,
     providers: &ProvidersView,
 ) -> Vec<UiNode> {
+    let expanded = BTreeSet::new();
+    build_with_subagents(
+        events,
+        files,
+        providers,
+        SubagentsInput {
+            tasks: &[],
+            expanded: &expanded,
+            now_ms: subagents::now_ms(),
+        },
+    )
+}
+
+pub(crate) fn build_with_subagents(
+    events: &[SessionEvent],
+    files: &BTreeMap<String, usize>,
+    providers: &ProvidersView,
+    sub: SubagentsInput<'_>,
+) -> Vec<UiNode> {
     let results = collect_results(events);
-    let mut seen_calls = std::collections::HashSet::<String>::new();
-    let mut nodes: Vec<UiNode> = Vec::new();
-    let mut turn_items: Vec<UiNode> = Vec::new();
-    let mut pending_tools: Vec<&SessionEvent> = Vec::new();
-    let mut last_model: Option<model_switch::TurnModelMeta> = None;
+    let plan = subagents::GroupPlan::build(events, sub.tasks, &results, sub.expanded);
+    let mut nodes = render_events(events, &results, &plan, providers, sub.now_ms);
+    if !files.is_empty() {
+        nodes.push(changed_files(files));
+    }
+    nodes
+}
+
+fn render_events(
+    events: &[SessionEvent],
+    results: &BTreeMap<String, ToolResult>,
+    plan: &subagents::GroupPlan,
+    providers: &ProvidersView,
+    now_ms: u64,
+) -> Vec<UiNode> {
+    let mut state = EventRenderState {
+        results,
+        plan,
+        providers,
+        now_ms,
+        emitted_groups: BTreeSet::new(),
+        nodes: Vec::new(),
+        turn_items: Vec::new(),
+        pending_tools: Vec::new(),
+        seen_calls: std::collections::HashSet::new(),
+        last_model: None,
+    };
     for (idx, event) in events.iter().enumerate() {
+        if event.kind == "delegated_task_updated" {
+            continue;
+        }
         if event.kind == "tool_call" {
-            let call_id = event
-                .payload
-                .get("call_id")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if call_id.is_empty() || seen_calls.insert(call_id.to_owned()) {
-                pending_tools.push(event);
-            }
+            state.record_call(event);
             continue;
         }
         if event.kind == "tool_result" {
             continue;
         }
-        flush_tool_run(&mut pending_tools, &results, &mut turn_items);
+        state.flush_tools();
+        state.apply_event(idx, events, event);
+    }
+    state.flush_tools();
+    state.flush_reply();
+    state.nodes
+}
+
+struct EventRenderState<'a> {
+    results: &'a BTreeMap<String, ToolResult>,
+    plan: &'a subagents::GroupPlan,
+    providers: &'a ProvidersView,
+    now_ms: u64,
+    emitted_groups: BTreeSet<usize>,
+    nodes: Vec<UiNode>,
+    turn_items: Vec<UiNode>,
+    pending_tools: Vec<&'a SessionEvent>,
+    seen_calls: std::collections::HashSet<String>,
+    last_model: Option<model_switch::TurnModelMeta>,
+}
+
+impl<'a> EventRenderState<'a> {
+    fn record_call(&mut self, event: &'a SessionEvent) {
+        let call_id = event_call_id(event);
+        if call_id.is_empty() || self.seen_calls.insert(call_id.to_owned()) {
+            self.pending_tools.push(event);
+        }
+    }
+
+    fn flush_tools(&mut self) {
+        if self.pending_tools.is_empty() {
+            return;
+        }
+        let ctx = ToolRunCtx {
+            results: self.results,
+            plan: self.plan,
+            providers: self.providers,
+            now_ms: self.now_ms,
+        };
+        flush_tool_run(
+            &mut self.pending_tools,
+            &ctx,
+            &mut self.emitted_groups,
+            &mut self.turn_items,
+        );
+    }
+
+    fn flush_reply(&mut self) {
+        flush_assistant_turn(&mut self.turn_items, &mut self.nodes);
+    }
+
+    fn apply_event(&mut self, idx: usize, events: &[SessionEvent], event: &SessionEvent) {
         match event.kind.as_str() {
-            "user_message" => {
-                flush_assistant_turn(&mut turn_items, &mut nodes);
-                if let Some(current) = model_switch::extract(event) {
-                    if let Some(prev) = &last_model
-                        && prev != &current
-                    {
-                        nodes.push(model_switch::render_switch(prev, &current, providers));
-                    }
-                    last_model = Some(current);
-                }
-                nodes.push(user_message(event));
-            }
+            "user_message" => self.apply_user_message(event),
             "assistant_message" => {
                 let show_actions = !next_in_same_turn(&events[idx + 1..]);
-                turn_items.push(assistant_message(event, show_actions));
+                self.turn_items.push(assistant_message(event, show_actions));
             }
-            "cancelled" => turn_items.push(cancelled_note()),
-            "empty_response" => turn_items.push(empty_response_note(event)),
-            "error" => {
-                turn_items.push(error_note(event, retry_source(events, event.seq).is_some()))
-            }
+            "cancelled" => self.turn_items.push(cancelled_note()),
+            "empty_response" => self.turn_items.push(empty_response_note(event)),
+            "error" => self.turn_items.push(error_note(
+                event,
+                retry_source(events, event.seq).is_some(),
+            )),
             _ => {}
         }
     }
-    flush_tool_run(&mut pending_tools, &results, &mut turn_items);
-    flush_assistant_turn(&mut turn_items, &mut nodes);
-    if !files.is_empty() {
-        nodes.push(changed_files(files));
+
+    fn apply_user_message(&mut self, event: &SessionEvent) {
+        self.flush_reply();
+        if let Some(current) = model_switch::extract(event) {
+            if let Some(prev) = &self.last_model
+                && prev != &current
+            {
+                self.nodes
+                    .push(model_switch::render_switch(prev, &current, self.providers));
+            }
+            self.last_model = Some(current);
+        }
+        self.nodes.push(user_message(event));
     }
-    nodes
 }
 
 fn next_in_same_turn(rest: &[SessionEvent]) -> bool {
@@ -135,35 +230,27 @@ fn flush_assistant_turn(turn_items: &mut Vec<UiNode>, out: &mut Vec<UiNode>) {
     ));
 }
 
+struct ToolRunCtx<'a> {
+    results: &'a BTreeMap<String, ToolResult>,
+    plan: &'a subagents::GroupPlan,
+    providers: &'a ProvidersView,
+    now_ms: u64,
+}
+
 fn flush_tool_run(
     pending: &mut Vec<&SessionEvent>,
-    results: &BTreeMap<String, ToolResult>,
+    ctx: &ToolRunCtx<'_>,
+    emitted_groups: &mut BTreeSet<usize>,
     out: &mut Vec<UiNode>,
 ) {
     if pending.is_empty() {
         return;
     }
     let batch = std::mem::take(pending);
-    let mut rows = Vec::new();
-    let mut idx = 0;
-    while idx < batch.len() {
-        if is_file_rw(batch[idx]) {
-            let start = idx;
-            while idx < batch.len() && is_file_rw(batch[idx]) {
-                idx += 1;
-            }
-            let slice = &batch[start..idx];
-            if slice.len() > 1 {
-                rows.push(file_rw_group(slice, results));
-            } else {
-                rows.push(tool_call(slice[0], results));
-            }
-        } else {
-            rows.push(tool_call(batch[idx], results));
-            idx += 1;
-        }
+    let rows = build_tool_rows(&batch, ctx, emitted_groups);
+    if rows.is_empty() {
+        return;
     }
-    rows.extend(batch.iter().filter_map(|event| patch::preview(event, results)));
     let first_seq = batch.first().map_or(0, |event| event.seq);
     out.push(nodes::boxed(
         NodeStyle {
@@ -176,6 +263,74 @@ fn flush_tool_run(
         },
         rows,
     ));
+}
+
+fn build_tool_rows(
+    batch: &[&SessionEvent],
+    ctx: &ToolRunCtx<'_>,
+    emitted_groups: &mut BTreeSet<usize>,
+) -> Vec<UiNode> {
+    let mut rows = Vec::new();
+    let mut idx = 0;
+    while idx < batch.len() {
+        let event = batch[idx];
+        push_group_card(event, ctx, emitted_groups, &mut rows);
+        if ctx.plan.grouped_calls.contains(event_call_id(event)) {
+            idx += 1;
+            continue;
+        }
+        if is_file_rw(event) {
+            idx = push_file_rw_rows(batch, idx, ctx.results, &mut rows);
+        } else {
+            rows.push(tool_call(event, ctx.results));
+            idx += 1;
+        }
+    }
+    rows.extend(batch.iter().filter_map(|event| {
+        if ctx.plan.grouped_calls.contains(event_call_id(event)) {
+            None
+        } else {
+            patch::preview(event, ctx.results)
+        }
+    }));
+    rows
+}
+
+fn push_group_card(
+    event: &SessionEvent,
+    ctx: &ToolRunCtx<'_>,
+    emitted_groups: &mut BTreeSet<usize>,
+    rows: &mut Vec<UiNode>,
+) {
+    let Some(index) = ctx.plan.first_seq.get(&event.seq).copied() else {
+        return;
+    };
+    if !emitted_groups.insert(index) {
+        return;
+    }
+    if let Some(group) = ctx.plan.groups.get(index) {
+        let expanded = ctx.plan.expanded.contains(&group.key);
+        rows.push(subagents::card(group, ctx.providers, ctx.now_ms, expanded));
+    }
+}
+
+fn push_file_rw_rows(
+    batch: &[&SessionEvent],
+    start: usize,
+    results: &BTreeMap<String, ToolResult>,
+    rows: &mut Vec<UiNode>,
+) -> usize {
+    let mut idx = start;
+    while idx < batch.len() && is_file_rw(batch[idx]) {
+        idx += 1;
+    }
+    let slice = &batch[start..idx];
+    if slice.len() > 1 {
+        rows.push(file_rw_group(slice, results));
+    } else if let Some(first) = slice.first() {
+        rows.push(tool_call(first, results));
+    }
+    idx
 }
 
 pub(crate) fn has_active_tool(nodes: &[UiNode]) -> bool {

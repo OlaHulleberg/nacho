@@ -1,5 +1,6 @@
 use std::sync::Mutex;
 
+use crate::events::subagents;
 use crate::generation::{bump_action_gen, load_action_gen, title_updated};
 use nacho_contracts::topics;
 use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once};
@@ -41,17 +42,27 @@ impl ConversationPlugin {
         if studio.active_view == state::CHAT {
             let sid = studio.selected_session_id.as_deref();
             let action_gen = poll_once(load_action_gen(host))?;
-            if let Some(surface) = self.try_fast_stream_render(host, &studio, sid, action_gen)? {
+            let tasks = poll_once(chat::load_task_views(host, sid))?;
+            let expanded = poll_once(subagents::load_expanded(host))?;
+            let subagents_fp = subagents::cache_fingerprint(&tasks, &expanded, subagents::now_ms());
+            if let Some(surface) = self.try_fast_stream_render(
+                host,
+                &studio,
+                action_gen,
+                subagents_fp,
+            )? {
                 return Payload::json(&surface);
             }
             let version = self.lock_cache().version();
             let (node, frame, info) =
-                poll_once(chat::stage_with_frame_info(host))?.map_err(plugin_error)?;
+                poll_once(chat::stage_with_frame_info_preloaded(host, Some((tasks, expanded))))?
+                    .map_err(plugin_error)?;
             let fast_key = info.running.then(|| StreamFastKey {
                 studio_fp: chat::studio_fingerprint(&studio),
                 events_fp: info.events_fp,
                 action_gen,
                 has_pending: info.has_pending,
+                subagents_fp: info.subagents_fp,
             });
             self.lock_cache()
                 .store_fast_frame(version, Some(frame), fast_key);
@@ -66,9 +77,10 @@ impl ConversationPlugin {
         &self,
         host: &WasmHost,
         studio: &state::StudioState,
-        sid: Option<&str>,
         action_gen: u64,
+        subagents_fp: u64,
     ) -> Result<Option<nacho_contracts::ui::UiSurface>, PluginError> {
+        let sid = studio.selected_session_id.as_deref();
         if !self.lock_cache().has_fast_frame(sid) {
             return Ok(None);
         }
@@ -79,6 +91,7 @@ impl ConversationPlugin {
             events_fp,
             action_gen,
             has_pending,
+            subagents_fp,
         };
         let Some((version, mut frame)) = self.lock_cache().matching_fast_frame(sid, key) else {
             return Ok(None);
@@ -156,7 +169,9 @@ impl NachoPlugin for ConversationPlugin {
         poll_once(api::mount(&host, false))?.map_err(plugin_error)
     }
 
-    fn unmount(&self, _ctx: PluginCtx) -> Result<(), PluginError> {
+    fn unmount(&self, ctx: PluginCtx) -> Result<(), PluginError> {
+        let host = WasmHost { ctx };
+        poll_once(subagents::stop_timer(&host))?;
         self.lock_cache().invalidate_full();
         Ok(())
     }

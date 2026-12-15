@@ -1,5 +1,5 @@
 use super::{Db, Result, STORAGE, threads::Thread};
-use nacho_contracts::session::SessionMeta;
+use nacho_contracts::session::{SessionKind, SessionMeta};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize)]
@@ -91,11 +91,19 @@ pub(crate) struct Publication {
     pub deleted: bool,
     pub running: Option<bool>,
     pub fallback_title: Option<String>,
+    pub kind: Option<SessionKind>,
+    pub parent_session_id: Option<String>,
 }
 
 impl Update {
     pub fn prepare(&mut self, publication: Publication) {
         self.running = publication.running;
+        if let Some(kind) = publication.kind {
+            self.thread.kind = kind;
+        }
+        if publication.parent_session_id.is_some() {
+            self.thread.parent_session_id = publication.parent_session_id;
+        }
         if self.thread.title.trim().is_empty()
             && !publication.deleted
             && let Some(title) = publication.fallback_title
@@ -116,6 +124,27 @@ pub(crate) fn root_seq(
         .ok()
         .and_then(|seq| seq.try_into().ok())
         .ok_or_else(|| nacho_kernel::KernelError::plugin("worker", "cannot read session sequence"))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn fetch_provider_config(env: &worker::Env) -> Option<serde_json::Value> {
+    let ns = env.durable_object("NACHO_SESSION").ok()?;
+    let stub = ns.id_from_name(super::edge::OBJECT).ok()?.get_stub().ok()?;
+    let mut init = worker::RequestInit::new();
+    init.with_method(worker::Method::Get);
+    let req = worker::Request::new_with_init(
+        "https://nacho.internal/internal/providers/config",
+        &init,
+    )
+    .ok()?;
+    let work = async {
+        let mut resp = stub.fetch_with_request(req).await.ok()?;
+        if resp.status_code() >= 400 {
+            return None;
+        }
+        resp.json::<serde_json::Value>().await.ok()
+    };
+    crate::deadline::within(3000, work).await.flatten()
 }
 
 #[cfg(target_arch = "wasm32")]

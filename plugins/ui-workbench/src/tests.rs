@@ -15,6 +15,7 @@ use crate::manifest::SERVICE;
 mod agent_icons;
 mod card;
 mod drawer;
+mod lineage;
 mod remote;
 mod swr;
 
@@ -404,7 +405,7 @@ fn subagents_section_shows_only_running_and_collapses_previous_agents() {
         "drawer": "changes"
     }));
     let tree = render(&host);
-    assert!(tree.contains("Subagents · 1 running"));
+    assert!(tree.contains("Lineage · 1 running"));
     assert!(tree.contains("Running worker"));
     assert!(tree.contains("Previous agents"));
     assert!(!tree.contains("lineage-sess-1"));

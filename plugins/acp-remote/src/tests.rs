@@ -38,6 +38,8 @@ struct FakeHost {
     kv: Mutex<BTreeMap<(String, String), Value>>,
     emitted: Mutex<Vec<String>>,
     preset: Mutex<Option<nacho_contracts::providers::ProviderPreset>>,
+    registered_presets: Mutex<BTreeMap<String, nacho_contracts::providers::ProviderPreset>>,
+    provider_calls: Mutex<Vec<String>>,
     warm_endpoint: Mutex<Option<AcpHostEndpoint>>,
     last_proxy_req: Mutex<Option<AcpProxyTurnReq>>,
     last_headers: Mutex<BTreeMap<String, String>>,
@@ -165,6 +167,43 @@ impl FakeHost {
             assert_eq!(input["include_acp_projection"], true);
             Ok(serde_json::json!({"result":{"ok":true},"acp_projection":snapshot}))
         }
+    }
+
+    fn handle_register_provider(&self, input: Value) -> Result<Value, HostError> {
+        let preset: nacho_contracts::providers::ProviderPreset =
+            serde_json::from_value(input["preset"].clone()).unwrap();
+        let id = preset.id.clone();
+        self.provider_calls
+            .lock()
+            .unwrap()
+            .push(format!("register:{id}"));
+        *self.preset.lock().unwrap() = Some(preset.clone());
+        self.registered_presets.lock().unwrap().insert(id, preset);
+        Ok(Value::Null)
+    }
+
+    fn handle_unregister_provider(&self, input: Value) -> Result<Value, HostError> {
+        let id = input["id"].as_str().unwrap_or_default().to_owned();
+        self.provider_calls
+            .lock()
+            .unwrap()
+            .push(format!("unregister:{id}"));
+        self.registered_presets.lock().unwrap().remove(&id);
+        let mut last = self.preset.lock().unwrap();
+        if last.as_ref().is_some_and(|preset| preset.id == id) {
+            *last = None;
+        }
+        Ok(Value::Null)
+    }
+
+    fn handle_timer_schedule(&self, input: Value) -> Result<Value, HostError> {
+        if let Some(topic) = input.get("topic").and_then(Value::as_str) {
+            self.scheduled_timers.lock().unwrap().push(topic.to_owned());
+        }
+        if let Ok(req) = serde_json::from_value::<nacho_contracts::timer::ScheduleTimerReq>(input) {
+            self.scheduled_timer_reqs.lock().unwrap().push(req);
+        }
+        Ok(Value::Null)
     }
 
     fn handle_complete(&self, req: nacho_contracts::http::HttpRequest) -> Result<Value, HostError> {
@@ -406,22 +445,13 @@ impl Host for FakeHost {
             (services::STORAGE, _) => self.handle_storage(method, input),
             (services::HTTP, "request_stream") => self.handle_stream(input),
             (services::HTTP, "request") => self.handle_http_request(input),
-            (services::TIMER, "schedule") => {
-                if let Some(topic) = input.get("topic").and_then(Value::as_str) {
-                    self.scheduled_timers.lock().unwrap().push(topic.to_owned());
-                }
-                if let Ok(req) = serde_json::from_value::<nacho_contracts::timer::ScheduleTimerReq>(input) {
-                    self.scheduled_timer_reqs.lock().unwrap().push(req);
-                }
-                Ok(Value::Null)
-            }
+            (services::TIMER, "schedule") => self.handle_timer_schedule(input),
             ("service.acp_host.custom", "peek_endpoint") => {
                 encode(&*self.warm_endpoint.lock().unwrap())
             }
-            (services::PROVIDERS, "register_provider") => {
-                let preset = serde_json::from_value(input["preset"].clone()).unwrap();
-                *self.preset.lock().unwrap() = Some(preset);
-                Ok(Value::Null)
+            (services::PROVIDERS, "register_provider") => self.handle_register_provider(input),
+            (services::PROVIDERS, "unregister_provider") => {
+                self.handle_unregister_provider(input)
             }
             ("service.acp_host.custom", "ensure_endpoint") => {
                 let force = input["force_refresh"] == true;
@@ -2202,4 +2232,201 @@ fn cloud_mode_lifecycle_never_clobbers_providers_with_local_missing() {
         let reprojected = host.preset.lock().unwrap().clone().unwrap();
         assert_eq!((reprojected.id, reprojected.key_source), (preset.id.clone(), KeySource::NotRequired));
     }
+}
+
+
+fn cloud_test_harness(id: &str, label: &str, enabled: bool) -> Value {
+    let mut harness = sample_harness();
+    harness.id = id.to_owned();
+    harness.label = label.to_owned();
+    harness.command = id.to_owned();
+    harness.enabled = enabled;
+    serde_json::to_value(harness).unwrap()
+}
+
+fn cloud_cold_projection() -> Value {
+    serde_json::json!({
+        "active_host_id": "remote",
+        "idle_timeout_secs": 120,
+        "hosts": [{
+            "id": "remote", "label": "Remote host", "service": "fixture",
+            "plugin_id": "test", "icon": "", "description": "",
+            "enabled": true, "readiness": "ready"
+        }],
+        "harnesses": [
+            cloud_test_harness("claude", "Claude", true),
+            cloud_test_harness("codex", "Codex", true),
+            cloud_test_harness("opencode", "OpenCode", true),
+            cloud_test_harness("vibe", "Vibe", true),
+            cloud_test_harness("disabled", "Disabled", false)
+        ],
+        "catalogs": {
+            "claude": {
+                "models": [{"id": "claude-opus", "label": "Claude Opus", "reasoning_levels": ["low", "high"]}],
+                "available_modes": ["supervised", "full_access"]
+            },
+            "codex": {"models": [{"id": "gpt-5", "label": "GPT-5"}]},
+            "opencode": {"models": [{"id": "opencode-pro", "label": "OpenCode Pro"}]},
+            "vibe": {"models": [{"id": "vibe-max", "label": "Vibe Max"}]}
+        },
+        "dismissed": {},
+        "fast_text_ready": true
+    })
+}
+
+fn assert_reconciled_cloud_presets(host: &FakeHost) {
+    let presets = host.registered_presets.lock().unwrap().clone();
+    for id in ["claude", "codex", "opencode", "vibe"] {
+        assert!(presets.contains_key(&format!("acp_{id}")));
+    }
+    assert!(!presets.contains_key("acp_disabled"));
+    assert!(!presets.contains_key("acp_removed"));
+    let claude = presets.get("acp_claude").unwrap();
+    assert_eq!(claude.models, vec!["claude-opus"]);
+    assert_eq!(
+        claude.model_reasoning_levels.get("claude-opus"),
+        Some(&vec![
+            nacho_contracts::llm::ReasoningEffort::Low,
+            nacho_contracts::llm::ReasoningEffort::High
+        ])
+    );
+    assert_eq!(
+        claude.supported_permission_modes,
+        vec![
+            nacho_contracts::llm::PermissionMode::Supervised,
+            nacho_contracts::llm::PermissionMode::FullAccess
+        ]
+    );
+    let calls = host.provider_calls.lock().unwrap().clone();
+    assert!(calls.contains(&"unregister:acp_disabled".to_owned()));
+    assert!(calls.contains(&"unregister:acp_removed".to_owned()));
+}
+
+#[test]
+fn cloud_cold_list_fetches_catalogs_and_reconciles_harness_presets() {
+    use serde_json::json;
+
+    let host = FakeHost::default();
+    block_on(crate::store::put(&host, "runtimes", "default", &"cloud")).unwrap();
+    for (id, label) in [("disabled", "Disabled"), ("removed", "Removed")] {
+        let mut harness = sample_harness();
+        harness.id = id.to_owned();
+        harness.label = label.to_owned();
+        let preset = api::preset_for_harness(&harness, None, true, true);
+        block_on(crate::store::put(&host, "providers_reg", &preset.id, &preset)).unwrap();
+    }
+    let projection = cloud_cold_projection();
+    *host.pool_projection.lock().unwrap() = projection.clone();
+    let listed = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "list",
+        Value::Null,
+    ))
+    .unwrap();
+    assert_eq!(listed, projection);
+    assert_eq!(host.remote_calls.lock().unwrap().as_slice(), ["pool_operation"]);
+    assert_eq!(
+        host.pool_inputs.lock().unwrap()[0]["input"]["include_catalogs"],
+        json!(true)
+    );
+    assert_reconciled_cloud_presets(&host);
+    let _ = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "list",
+        Value::Null,
+    ))
+    .unwrap();
+    assert_eq!(host.remote_calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn cloud_mount_cold_fetches_and_registers_provider_presets() {
+    use serde_json::json;
+
+    let host = FakeHost::default();
+    block_on(crate::store::put(&host, "runtimes", "default", &"cloud")).unwrap();
+    let projection = json!({
+        "active_host_id": "remote",
+        "idle_timeout_secs": 120,
+        "hosts": [{
+            "id": "remote", "label": "Remote host", "service": "fixture",
+            "plugin_id": "test", "icon": "", "description": "",
+            "enabled": true, "readiness": "ready"
+        }],
+        "harnesses": [sample_harness()],
+        "catalogs": {"demo-cli": {"models": [{"id": "demo-live", "label": "Demo Live"}]}},
+        "dismissed": {},
+        "fast_text_ready": true
+    });
+    *host.pool_projection.lock().unwrap() = projection;
+    block_on(api::mount(&host)).unwrap();
+    assert_eq!(
+        host.remote_calls.lock().unwrap().as_slice(),
+        ["pool_operation"]
+    );
+    let presets = host.registered_presets.lock().unwrap().clone();
+    assert_eq!(presets["acp_demo-cli"].models, vec!["demo-live"]);
+}
+
+#[test]
+fn delegated_child_grant_routes_mcp_callback_to_root_session() {
+    use serde_json::json;
+
+    let host = FakeHost::default();
+    let child_grant: crate::grant::Grant = serde_json::from_value(json!({
+        "endpoint": {
+            "host_id": "remote",
+            "endpoint_url": "https://acp.example.com",
+            "headers": {},
+            "ephemeral": false
+        },
+        "idle_timeout_secs": 60,
+        "mcp_public_base_url": "https://worker.example.com",
+        "root_session_id": "root-1"
+    }))
+    .unwrap();
+    let child = block_on(crate::stream::mint_mcp_binding(
+        &host,
+        Some("https://worker.example.com"),
+        "child-1",
+        child_grant.mcp_root_session_id(),
+        "op-child",
+    ))
+    .unwrap();
+    assert_eq!(
+        child.url,
+        "https://worker.example.com/sessions/root-1/mcp?child=child-1"
+    );
+    let root_grant: crate::grant::Grant = serde_json::from_value(json!({
+        "endpoint": {
+            "host_id": "remote",
+            "endpoint_url": "https://acp.example.com",
+            "headers": {},
+            "ephemeral": false
+        },
+        "idle_timeout_secs": 60,
+        "mcp_public_base_url": "https://worker.example.com",
+        "mcp_root_session_id": "root-1"
+    }))
+    .unwrap();
+    let root = block_on(crate::stream::mint_mcp_binding(
+        &host,
+        Some("https://worker.example.com"),
+        "root-1",
+        root_grant.mcp_root_session_id(),
+        "op-root",
+    ))
+    .unwrap();
+    assert_eq!(root.url, "https://worker.example.com/sessions/root-1/mcp");
+    let legacy = block_on(crate::stream::mint_mcp_binding(
+        &host,
+        Some("https://worker.example.com"),
+        "root-2",
+        None,
+        "op-legacy",
+    ))
+    .unwrap();
+    assert_eq!(legacy.url, "https://worker.example.com/sessions/root-2/mcp");
 }

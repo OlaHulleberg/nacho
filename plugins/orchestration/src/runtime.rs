@@ -1,11 +1,14 @@
 use nacho_contracts::agent::{LoopCheckpoint, RunTurnReq, TurnRes};
 use nacho_contracts::llm::{ModelConfig, PermissionMode, ReasoningEffort};
+use nacho_contracts::orchestration::WorkspaceIsolation;
 use nacho_contracts::projects::{
     GetSessionProjectReq, GitWorktreeAddReq, GitWorktreeAddRes, GitWorktreeRemoveReq,
     SessionProjectRes, SetSessionRootReq,
 };
 use nacho_contracts::providers::{KeySource, ProviderPreset, ProviderStateRes, ResolveModelRes};
-use nacho_contracts::runtime::{GetThreadRuntimeReq, SetThreadRuntimeReq, ThreadRuntimeRes};
+use nacho_contracts::runtime::{
+    GetThreadRuntimeReq, ListRuntimesRes, SetThreadRuntimeReq, ThreadRuntimeRes,
+};
 use nacho_contracts::services;
 use nacho_contracts::session::{
     CheckpointGetReq, CheckpointGetRes, GetEventsReq, GetEventsRes,
@@ -85,6 +88,22 @@ pub(crate) async fn resolve_target_for_session<H: Host>(
     resolve_target(host, Some(session_id), spec).await
 }
 
+struct ReasoningSelection<'a> {
+    preset: &'a ProviderPreset,
+    state: &'a ProviderStateRes,
+    parent_cfg: Option<&'a ModelConfig>,
+    same_provider: bool,
+    model: &'a str,
+}
+
+struct ResolveCheck<'a> {
+    preset: &'a ProviderPreset,
+    parent_perm: PermissionMode,
+    spec: TargetSpec<'a>,
+    model: Option<&'a str>,
+    reasoning: Option<ReasoningEffort>,
+}
+
 async fn resolve_with_state<H: Host>(
     host: &H,
     state: &ProviderStateRes,
@@ -97,23 +116,18 @@ async fn resolve_with_state<H: Host>(
     check_permission_ceiling(spec.permission_mode, parent_perm)?;
     let parent_preset = parent_cfg.and_then(|c| find_preset_for_config(&state.providers, c));
     let Some(preset) = select_preset(state, parent_preset, spec.provider_id)? else {
-        if let Some(cfg) = parent_cfg {
-            return Ok(inherit_raw_checkpoint(cfg, spec, parent_perm));
-        }
-        return Err(HostError::new(
-            "provider_not_ready",
-            "No ready model provider is configured. Call orchestrator_capabilities to inspect available providers.",
-        ));
+        return missing_preset_target(parent_cfg, spec, parent_perm);
     };
     let same_provider = parent_preset.is_some_and(|p| p.id == preset.id);
-    let model = select_model(preset, parent_cfg, same_provider, spec.model)?;
-    let reasoning = select_reasoning(
+    let model = select_model(preset, state, parent_cfg, same_provider, spec.model)?;
+    let selection = ReasoningSelection {
         preset,
+        state,
         parent_cfg,
         same_provider,
-        model.as_deref(),
-        spec.reasoning_effort,
-    )?;
+        model: model.as_deref().unwrap_or(""),
+    };
+    let reasoning = select_reasoning(&selection, spec.reasoning_effort)?;
     let perm = select_permission_mode(preset, spec.permission_mode, parent_perm)?;
     let account_id = same_provider
         .then(|| parent_cfg.and_then(|c| c.account_id.clone()))
@@ -127,16 +141,97 @@ async fn resolve_with_state<H: Host>(
     });
     let res: ResolveModelRes =
         call_json(host, services::PROVIDERS, "resolve_model", &request).await?;
-    if !res.ready || res.config.provider.is_empty() || res.config.model.is_empty() {
-        return Err(HostError::new(
-            "provider_not_ready",
-            format!("Provider `{}` ({}) is not ready.", preset.id, preset.label),
-        ));
-    }
+    let check = ResolveCheck {
+        preset,
+        parent_perm,
+        spec,
+        model: model.as_deref(),
+        reasoning,
+    };
+    validate_resolved(&res, &check)?;
     Ok(ResolvedTarget {
         provider_id: preset.id.clone(),
         config: res.config,
     })
+}
+
+fn missing_preset_target(
+    parent_cfg: Option<&ModelConfig>,
+    spec: TargetSpec<'_>,
+    parent_perm: PermissionMode,
+) -> Result<ResolvedTarget, HostError> {
+    if !has_explicit_model_target(spec)
+        && let Some(cfg) = parent_cfg
+    {
+        return Ok(inherit_raw_checkpoint(cfg, spec, parent_perm));
+    }
+    Err(HostError::new(
+        "provider_not_ready",
+        "No ready model provider is configured. Call orchestrator_capabilities to inspect available providers.",
+    ))
+}
+
+fn validate_resolved(res: &ResolveModelRes, check: &ResolveCheck<'_>) -> Result<(), HostError> {
+    if !res.ready || res.config.provider.is_empty() || res.config.model.is_empty() {
+        return Err(HostError::new(
+            "provider_not_ready",
+            format!(
+                "Provider `{}` ({}) is not ready.",
+                check.preset.id, check.preset.label
+            ),
+        ));
+    }
+    if let Some(perm) = res.config.permission_mode
+        && perm > check.parent_perm
+    {
+        return Err(permission_exceeds(perm, check.parent_perm));
+    }
+    validate_explicit_model(res, check)?;
+    validate_explicit_reasoning(res, check)
+}
+
+fn validate_explicit_model(
+    res: &ResolveModelRes,
+    check: &ResolveCheck<'_>,
+) -> Result<(), HostError> {
+    let Some(wanted) = check
+        .spec
+        .model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    else {
+        return Ok(());
+    };
+    if res.config.model.eq_ignore_ascii_case(wanted) {
+        return Ok(());
+    }
+    Err(HostError::new(
+        "invalid_model",
+        format!(
+            "Provider `{}` resolved a different model than requested.",
+            check.preset.id
+        ),
+    ))
+}
+
+fn validate_explicit_reasoning(
+    res: &ResolveModelRes,
+    check: &ResolveCheck<'_>,
+) -> Result<(), HostError> {
+    if check.spec.reasoning_effort.is_none() {
+        return Ok(());
+    }
+    if res.config.reasoning_effort == check.reasoning {
+        return Ok(());
+    }
+    let model = check.model.unwrap_or_default();
+    Err(HostError::new(
+        "invalid_reasoning_effort",
+        format!(
+            "Requested reasoning effort is not supported by `{model}` on `{}`.",
+            check.preset.id
+        ),
+    ))
 }
 
 async fn resolve_without_state<H: Host>(
@@ -161,6 +256,8 @@ async fn resolve_without_state<H: Host>(
         Ok(res) if res.ready && !res.config.provider.is_empty() && !res.config.model.is_empty() => {
             let pid = spec
                 .provider_id
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
                 .map(str::to_owned)
                 .unwrap_or_else(|| res.config.provider.clone());
             Ok(ResolvedTarget {
@@ -176,6 +273,16 @@ async fn resolve_without_state<H: Host>(
     }
 }
 
+fn has_explicit_model_target(spec: TargetSpec<'_>) -> bool {
+    [
+        spec.provider_id.map(str::trim).filter(|value| !value.is_empty()),
+        spec.model.map(str::trim).filter(|value| !value.is_empty()),
+    ]
+    .into_iter()
+    .any(|value| value.is_some())
+        || spec.reasoning_effort.is_some()
+}
+
 fn fallback_checkpoint_or_err(
     parent_cfg: Option<ModelConfig>,
     spec: TargetSpec<'_>,
@@ -183,16 +290,21 @@ fn fallback_checkpoint_or_err(
     allow_mock: bool,
 ) -> Result<ResolvedTarget, HostError> {
     if let Some(cfg) = parent_cfg {
-        let same = spec
+        let provider_same = spec
             .provider_id
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .is_none_or(|wanted| wanted.eq_ignore_ascii_case(&cfg.provider));
-        if same {
+        let model_same = spec
+            .model
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .is_none_or(|wanted| wanted.eq_ignore_ascii_case(&cfg.model));
+        if provider_same && model_same {
             return Ok(inherit_raw_checkpoint(&cfg, spec, parent_perm));
         }
     }
-    if allow_mock {
+    if allow_mock && !has_explicit_model_target(spec) {
         let cfg = mock_model_config(
             spec.provider_id,
             spec.model,
@@ -236,17 +348,21 @@ fn check_permission_ceiling(
     if let Some(perm) = requested
         && perm > parent_perm
     {
-        return Err(HostError::new(
-            "permission_mode_exceeds_parent",
-            format!(
-                "Requested permission_mode `{}` exceeds parent's `{}`. Omit permission_mode to inherit or choose `{}` or narrower.",
-                perm.as_str(),
-                parent_perm.as_str(),
-                parent_perm.as_str(),
-            ),
-        ));
+        return Err(permission_exceeds(perm, parent_perm));
     }
     Ok(())
+}
+
+fn permission_exceeds(requested: PermissionMode, parent_perm: PermissionMode) -> HostError {
+    HostError::new(
+        "permission_mode_exceeds_parent",
+        format!(
+            "Requested permission_mode `{}` exceeds parent's `{}`. Omit permission_mode to inherit or choose `{}` or narrower.",
+            requested.as_str(),
+            parent_perm.as_str(),
+            parent_perm.as_str(),
+        ),
+    )
 }
 
 fn select_preset<'a>(
@@ -290,80 +406,148 @@ fn select_preset<'a>(
 
 fn select_model(
     preset: &ProviderPreset,
+    state: &ProviderStateRes,
     parent_cfg: Option<&ModelConfig>,
     same_provider: bool,
     explicit_model: Option<&str>,
 ) -> Result<Option<String>, HostError> {
     if let Some(wanted) = explicit_model.map(str::trim).filter(|s| !s.is_empty()) {
-        if preset.models.is_empty() {
-            return Ok(Some(wanted.to_owned()));
-        }
-        if let Some(canonical) = preset
-            .models
-            .iter()
-            .find(|m| m.eq_ignore_ascii_case(wanted))
-        {
-            return Ok(Some(canonical.clone()));
-        }
-        let sample = preset
-            .models
-            .iter()
-            .take(12)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(HostError::new(
-            "invalid_model",
-            format!(
-                "Model `{wanted}` is not available on provider `{}` ({}). Sample models: {sample}. Call orchestrator_capabilities for the full list.",
-                preset.id, preset.label
-            ),
-        ));
+        return select_explicit_model(preset, wanted).map(Some);
     }
     if same_provider
         && let Some(model) = parent_cfg
             .map(|c| c.model.trim())
             .filter(|m| !m.is_empty())
+        && (preset.models.is_empty() || model_in_preset(preset, model))
     {
-        return Ok(Some(model.to_owned()));
+        return Ok(Some(canonical_model(preset, model)));
     }
-    Ok(preset.models.first().cloned())
+    Ok(default_model(preset, state))
+}
+
+fn select_explicit_model(preset: &ProviderPreset, wanted: &str) -> Result<String, HostError> {
+    if preset.models.is_empty() {
+        return Ok(wanted.to_owned());
+    }
+    if let Some(canonical) = canonical_model_if_present(preset, wanted) {
+        return Ok(canonical);
+    }
+    let sample = preset
+        .models
+        .iter()
+        .take(12)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(HostError::new(
+        "invalid_model",
+        format!(
+            "Model `{wanted}` is not available on provider `{}` ({}). Sample models: {sample}. Call orchestrator_capabilities for the full list.",
+            preset.id, preset.label
+        ),
+    ))
+}
+
+fn default_model(preset: &ProviderPreset, state: &ProviderStateRes) -> Option<String> {
+    let active = state.active_model.trim();
+    if preset.id == state.active_provider_id
+        && !active.is_empty()
+        && (preset.models.is_empty() || model_in_preset(preset, active))
+    {
+        return Some(canonical_model(preset, active));
+    }
+    preset.models.first().cloned()
+}
+
+fn canonical_model(preset: &ProviderPreset, model: &str) -> String {
+    canonical_model_if_present(preset, model).unwrap_or_else(|| model.trim().to_owned())
+}
+
+fn canonical_model_if_present(preset: &ProviderPreset, model: &str) -> Option<String> {
+    preset
+        .models
+        .iter()
+        .find(|candidate| candidate.eq_ignore_ascii_case(model.trim()))
+        .cloned()
+}
+
+fn model_in_preset(preset: &ProviderPreset, model: &str) -> bool {
+    canonical_model_if_present(preset, model).is_some()
+}
+
+fn reasoning_levels<'a>(
+    preset: &'a ProviderPreset,
+    model: &str,
+) -> Option<&'a Vec<ReasoningEffort>> {
+    let trimmed = model.trim();
+    preset.model_reasoning_levels.get(trimmed).or_else(|| {
+        preset
+            .model_reasoning_levels
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(trimmed))
+            .map(|(_, levels)| levels)
+    })
 }
 
 fn select_reasoning(
-    preset: &ProviderPreset,
-    parent_cfg: Option<&ModelConfig>,
-    same_provider: bool,
-    model: Option<&str>,
+    selection: &ReasoningSelection<'_>,
     explicit_reasoning: Option<ReasoningEffort>,
 ) -> Result<Option<ReasoningEffort>, HostError> {
     if let Some(wanted) = explicit_reasoning {
-        if let Some(model_id) = model
-            && let Some(levels) = preset.model_reasoning_levels.get(model_id)
-            && !levels.is_empty()
-            && !levels.contains(&wanted)
-        {
-            let allowed = levels
+        return validate_explicit_reasoning_selection(selection, wanted).map(Some);
+    }
+    if selection.same_provider
+        && let Some(parent) = selection.parent_cfg
+        && parent
+            .model
+            .trim()
+            .eq_ignore_ascii_case(selection.model.trim())
+    {
+        return Ok(match reasoning_levels(selection.preset, selection.model) {
+            Some(levels) => parent
+                .reasoning_effort
+                .filter(|effort| levels.contains(effort)),
+            None => parent.reasoning_effort,
+        });
+    }
+    if selection.preset.id == selection.state.active_provider_id
+        && let Some(levels) = reasoning_levels(selection.preset, selection.model)
+    {
+        return Ok(selection
+            .state
+            .active_reasoning_effort
+            .filter(|effort| levels.contains(effort)));
+    }
+    Ok(None)
+}
+
+fn validate_explicit_reasoning_selection(
+    selection: &ReasoningSelection<'_>,
+    wanted: ReasoningEffort,
+) -> Result<ReasoningEffort, HostError> {
+    let levels = reasoning_levels(selection.preset, selection.model);
+    if levels.is_some_and(|allowed| allowed.contains(&wanted)) {
+        return Ok(wanted);
+    }
+    let allowed = levels
+        .map(|values| {
+            values
                 .iter()
                 .map(|level| level.as_str())
                 .collect::<Vec<_>>()
-                .join(", ");
-            return Err(HostError::new(
-                "invalid_reasoning_effort",
-                format!(
-                    "Reasoning effort `{}` is not supported by `{}` on `{}`. Supported levels: {allowed}.",
-                    wanted.as_str(),
-                    model_id,
-                    preset.id
-                ),
-            ));
-        }
-        return Ok(Some(wanted));
-    }
-    if same_provider {
-        return Ok(parent_cfg.and_then(|c| c.reasoning_effort));
-    }
-    Ok(None)
+                .join(", ")
+        })
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "none".to_owned());
+    Err(HostError::new(
+        "invalid_reasoning_effort",
+        format!(
+            "Reasoning effort `{}` is not supported by `{}` on `{}`. Supported levels: {allowed}.",
+            wanted.as_str(),
+            selection.model,
+            selection.preset.id
+        ),
+    ))
 }
 
 fn select_permission_mode(
@@ -429,16 +613,61 @@ pub(crate) fn find_preset_for_config<'a>(
     if let Some(exact) = providers.iter().find(|p| p.id == cfg.provider) {
         return Some(exact);
     }
+    if let Some(ci) = providers
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(&cfg.provider))
+    {
+        return Some(ci);
+    }
     let matches: Vec<&ProviderPreset> = providers
         .iter()
-        .filter(|p| p.protocol == cfg.provider)
+        .filter(|p| p.protocol.eq_ignore_ascii_case(&cfg.provider))
         .collect();
     if matches.len() == 1 {
         return matches.first().copied();
     }
     matches
-        .into_iter()
-        .find(|p| p.models.iter().any(|m| m == &cfg.model))
+        .iter()
+        .copied()
+        .find(|preset| preset_base_url_matches(preset, cfg) && model_in_preset(preset, &cfg.model))
+        .or_else(|| {
+            matches
+                .iter()
+                .copied()
+                .find(|preset| preset_base_url_matches(preset, cfg))
+        })
+        .or_else(|| {
+            matches
+                .iter()
+                .copied()
+                .find(|preset| model_in_preset(preset, &cfg.model))
+        })
+}
+
+fn preset_effective_base_url(preset: &ProviderPreset) -> &str {
+    preset
+        .base_url_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| preset.default_base_url.trim())
+}
+
+fn normalize_base_url(url: &str) -> &str {
+    url.trim().trim_end_matches('/')
+}
+
+fn preset_base_url_matches(preset: &ProviderPreset, cfg: &ModelConfig) -> bool {
+    let Some(cfg_url) = cfg
+        .base_url
+        .as_deref()
+        .map(normalize_base_url)
+        .filter(|url| !url.is_empty())
+    else {
+        return false;
+    };
+    let preset_url = normalize_base_url(preset_effective_base_url(preset));
+    !preset_url.is_empty() && preset_url.eq_ignore_ascii_case(cfg_url)
 }
 
 fn ready_provider_summary(providers: &[ProviderPreset]) -> String {
@@ -611,23 +840,90 @@ pub(crate) async fn cleanup_worktree<H: Host>(
     let _ = call_json::<_, _, Value>(host, services::GIT_LOCAL, "worktree_remove", &remove).await;
 }
 
-pub(crate) async fn bind_runtime<H: Host>(
+pub(crate) fn validate_isolation(
+    isolation: WorkspaceIsolation,
+    runtime_id: Option<&str>,
+) -> Result<(), HostError> {
+    if isolation != WorkspaceIsolation::Worktree {
+        return Ok(());
+    }
+    let Some(runtime_id) = runtime_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(());
+    };
+    if runtime_id == LOCAL_RUNTIME_ID {
+        return Ok(());
+    }
+    Err(HostError::new(
+        "worktree_unsupported_runtime",
+        format!(
+            "Worktree isolation is currently supported only on local workspaces (target runtime is `{runtime_id}`). Use isolation `shared` on remote runtimes."
+        ),
+    ))
+}
+
+pub(crate) async fn resolve_runtime_id<H: Host>(
     host: &H,
     parent_session_id: Option<&str>,
-    target_session_id: &str,
     explicit_runtime_id: Option<&str>,
-) -> Option<String> {
-    let runtime_id = match explicit_runtime_id.map(str::trim).filter(|id| !id.is_empty()) {
-        Some(id) => Some(id.to_owned()),
-        None => parent_runtime_id(host, parent_session_id).await,
+) -> Result<Option<String>, HostError> {
+    let explicit = explicit_runtime_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let runtimes = call_json::<_, _, ListRuntimesRes>(host, services::RUNTIMES, "list", &Value::Null)
+        .await;
+    let listed = match runtimes {
+        Ok(res) => Some(res),
+        Err(error) if service_unavailable(&error) => None,
+        Err(error) => return Err(error),
     };
-    let runtime_id = runtime_id?;
+    if let Some(wanted) = explicit {
+        validate_known_runtime(listed.as_ref(), wanted)?;
+        return Ok(Some(wanted.to_owned()));
+    }
+    if let Some(inherited) = parent_runtime_id(host, parent_session_id).await {
+        return Ok(Some(inherited));
+    }
+    Ok(listed.and_then(|res| {
+        (!res.default_runtime_id.trim().is_empty()).then_some(res.default_runtime_id)
+    }))
+}
+
+fn validate_known_runtime(listed: Option<&ListRuntimesRes>, wanted: &str) -> Result<(), HostError> {
+    let Some(listed) = listed else {
+        if wanted == LOCAL_RUNTIME_ID {
+            return Ok(());
+        }
+        return Err(HostError::new(
+            "unknown_runtime",
+            format!("Unknown runtime `{wanted}`. Runtime registry is unavailable."),
+        ));
+    };
+    let found = listed
+        .runtimes
+        .iter()
+        .find(|runtime| runtime.id == wanted && runtime.enabled);
+    if found.is_some() {
+        return Ok(());
+    }
+    Err(HostError::new(
+        "unknown_runtime",
+        format!("Unknown runtime `{wanted}`. Call orchestrator_capabilities to inspect available runtimes."),
+    ))
+}
+
+pub(crate) async fn bind_runtime_id<H: Host>(
+    host: &H,
+    target_session_id: &str,
+    runtime_id: Option<&str>,
+) {
+    let Some(runtime_id) = runtime_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return;
+    };
     let req = SetThreadRuntimeReq {
         session_id: target_session_id.to_owned(),
-        runtime_id: runtime_id.clone(),
+        runtime_id: runtime_id.to_owned(),
     };
     let _ = call_json::<_, _, Value>(host, services::RUNTIMES, "set_thread_runtime", &req).await;
-    Some(runtime_id)
 }
 
 pub(crate) async fn parent_runtime_id<H: Host>(

@@ -5,6 +5,7 @@ use serde_json::Value;
 use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
+use crate::tasks;
 
 #[derive(Clone, Copy)]
 struct WasmHost {
@@ -53,6 +54,7 @@ impl NachoPlugin for OrchestrationPlugin {
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(services::ORCHESTRATION)?;
         let _ = ctx.subscribe(topics::AGENT_DONE)?;
+        let _ = ctx.subscribe(topics::SESSION_EVENT)?;
         let host = WasmHost { ctx };
         poll_once(api::mount(&host))?.map_err(plugin_error)?;
         Ok(())
@@ -60,16 +62,6 @@ impl NachoPlugin for OrchestrationPlugin {
 
     fn unmount(&self, ctx: PluginCtx) -> Result<(), PluginError> {
         poll_once(api::unmount(&WasmHost { ctx }))?.map_err(plugin_error)
-    }
-
-    fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
-        if topic == topics::AGENT_DONE
-            && let Ok(value) = request_json(&data)
-            && let Some(session_id) = value.get("session_id").and_then(Value::as_str)
-        {
-            poll_once(crate::tasks::on_session_done(&WasmHost { ctx }, session_id))?;
-        }
-        Ok(())
     }
 
     fn invoke_service(
@@ -84,6 +76,29 @@ impl NachoPlugin for OrchestrationPlugin {
         let output =
             poll_once(api::dispatch(&host, service, method, value))?.map_err(plugin_error)?;
         Payload::json(&output)
+    }
+
+    fn on_event(
+        &self,
+        ctx: PluginCtx,
+        topic: &str,
+        data: Payload,
+    ) -> Result<(), PluginError> {
+        if topic != topics::AGENT_DONE && topic != topics::SESSION_EVENT {
+            return Ok(());
+        }
+        let Ok(value) = request_json(&data) else {
+            return Ok(());
+        };
+        let host = WasmHost { ctx };
+        poll_once(async {
+            if topic == topics::SESSION_EVENT {
+                tasks::ingest_session_event(&host, &value).await;
+            } else if let Some(session_id) = value.get("session_id").and_then(Value::as_str) {
+                tasks::on_session_done(&host, session_id).await;
+            }
+        })?;
+        Ok(())
     }
 }
 

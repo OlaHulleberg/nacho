@@ -405,6 +405,7 @@ mod wasm {
         hub: &StreamHub,
         req: &ExecRequest,
         ctx: &ExecContext<'_>,
+        event_session_id: &str,
     ) -> Result<ExecResult, String> {
         ensure_hydrated(env, req, ctx).await?;
         let stub = container_stub(env, &req.session_id)?;
@@ -430,7 +431,7 @@ mod wasm {
                     resp.status_code()
                 ));
             }
-            stream_sse_response(&req.session_id, &mut resp, hub).await
+            stream_sse_response(event_session_id, &mut resp, hub).await
         };
         deadline::within(deadline::exec_ms(req.timeout_ms), work)
             .await

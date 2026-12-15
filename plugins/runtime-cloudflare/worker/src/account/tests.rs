@@ -401,6 +401,7 @@ fn publication_seeds_only_missing_titles() {
             deleted: false,
             running: Some(true),
             fallback_title: Some(title.into()),
+            ..Default::default()
         });
         assert_eq!(update.thread.title, "First");
         assert_eq!(update.running, Some(true));
@@ -421,4 +422,34 @@ fn seed_fills_blank_index_title_and_survives_empty_completion_metadata() {
             "Prompt"
         );
     }
+}
+
+#[test]
+fn provider_config_returns_only_live_provider_rows() {
+    let db = Db::memory();
+    db.initialize().unwrap();
+    db.set_rev(9).unwrap();
+    for (collection, key, value) in [
+        ("providers", "active", json!(r#"{"provider_id":"openai","model":"gpt-4.1"}"#)),
+        ("providers", "cfg:openai", json!(r#"{"api_key":"sk-live","connected":true}"#)),
+        ("providers", "acct:openai:work", json!(r#"{"api_key":"sk-work","connected":true}"#)),
+        ("providers", "cfg:gone", Value::Null),
+        ("providers", "other", json!(r#"{"api_key":"ignored"}"#)),
+        ("github", "config", json!(r#"{"token":"ignored"}"#)),
+    ] {
+        db.rows(
+            "INSERT INTO config_items(collection,item_key,value_json,updated_at_ms,updated_by,rev) VALUES(?,?,?,?,?,?)",
+            vec![collection.into(), key.into(), value, 1.into(), "dev".into(), 1.into()],
+        )
+        .unwrap();
+    }
+    let result = db.provider_config().unwrap();
+    assert_eq!(result["rev"], 9);
+    let entries = result["entries"].as_object().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries["active"]["provider_id"], "openai");
+    assert_eq!(entries["cfg:openai"]["api_key"], "sk-live");
+    assert_eq!(entries["acct:openai:work"]["api_key"], "sk-work");
+    assert!(!entries.contains_key("cfg:gone"));
+    assert!(!entries.contains_key("other"));
 }

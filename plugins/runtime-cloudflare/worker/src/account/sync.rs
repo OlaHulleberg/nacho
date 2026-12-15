@@ -100,6 +100,27 @@ impl Db {
         Ok(())
     }
 
+    pub fn provider_config(&self) -> Result<Value> {
+        let rows = self.rows(
+            "SELECT item_key, value_json FROM config_items WHERE collection='providers' AND value_json IS NOT NULL AND (item_key='active' OR item_key LIKE 'cfg:%' OR item_key LIKE 'acct:%') ORDER BY item_key",
+            vec![],
+        )?;
+        let mut entries = serde_json::Map::new();
+        for row in rows {
+            let Some(key) = row["item_key"].as_str() else {
+                continue;
+            };
+            let Some(raw) = row["value_json"].as_str() else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(raw) else {
+                continue;
+            };
+            entries.insert(key.to_owned(), value);
+        }
+        Ok(json!({"rev":self.rev()?,"entries":entries}))
+    }
+
     pub fn changes(&self, after: i64, device: &str, now: i64) -> Result<Value> {
         if !(0..=MAX_INT).contains(&after) {
             return Err(INVALID);

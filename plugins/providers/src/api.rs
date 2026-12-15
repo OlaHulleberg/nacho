@@ -317,7 +317,7 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
             reasoning_effort,
         ));
     };
-    let account_id = resolve_account_id(&override_req, &loaded, &preset.id);
+    let account_id = resolve_account_id(&override_req, &loaded, &preset.id)?;
     let account_config =
         load_account_config(host, &loaded, &preset.id, account_id.as_deref()).await?;
     let model = target_model(
@@ -396,14 +396,19 @@ fn resolve_account_id(
     override_req: &ResolveModelReq,
     loaded: &LoadedState,
     provider_id: &str,
-) -> Option<String> {
+) -> Result<Option<String>, HostError> {
     if override_req.account_id.is_some() {
-        return non_default_account_id(override_req.account_id.as_deref());
+        return Ok(non_default_account_id(override_req.account_id.as_deref()));
     }
-    if provider_id == loaded.active.provider_id {
-        return loaded.active.account_id.clone();
-    }
-    None
+    state::resolve_account_choice(loaded, provider_id).map_err(|accounts| {
+        HostError::new(
+            "ambiguous_account",
+            format!(
+                "Multiple connected accounts for {provider_id} ({}); specify account_id.",
+                accounts.join(", ")
+            ),
+        )
+    })
 }
 
 async fn load_account_config<H: Host>(

@@ -26,6 +26,15 @@ fn with_providers() -> FakeHost {
             "work_state":"working","depth":1,"created_seq":1,"updated_seq":2
         }]}),
     );
+    host.respond(
+        services::ORCHESTRATION,
+        "list_task_views",
+        json!({"tasks":[{
+            "task_id":"task-a","parent_session_id":"sess-1","child_session_id":"sess-2",
+            "title":"Check results","provider_id":"one","model":"fast",
+            "work_state":"working","revision":2
+        }]}),
+    );
     host
 }
 
@@ -89,10 +98,10 @@ fn agent_details_and_swarm_use_their_individual_icons_and_keep_controls() {
             }, "messages":[]
         }),
     );
-    assert!(render(&host).contains("Subagents · 2 running"));
+    assert!(render(&host).contains("Lineage · 2 running"));
     assert_icon(&host, "lineage-sess-4", "second-logo");
     assert!(action(&host, "set_drawer", json!({"drawer":"agents"})).ok);
-    assert_icon(&host, "agent-task-task-a", "first-logo");
+    assert_icon(&host, "lineage-sess-2", "first-logo");
     assert_icon(&host, "swarm-member-worker", "second-logo");
     let tree = render(&host);
     for control in [

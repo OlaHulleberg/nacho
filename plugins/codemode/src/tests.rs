@@ -291,3 +291,43 @@ fn run_forwards_compute_tier_and_raises_auto_timeout() {
     assert_eq!(req.compute_tier, Some(ComputeTier::Large));
     assert_eq!(req.timeout_ms, 300_000);
 }
+
+#[test]
+fn child_session_with_workspace_binding_uses_root_workspace() {
+    let host = FakeHost::default();
+    let bind = json!({
+        "namespace": "orchestration_workspace",
+        "key": "child-1",
+        "value": { "root_session_id": "root-1" }
+    });
+    assert!(host.handle(services::STORAGE, "kv_put", bind).is_ok());
+    let write = json!({
+        "session_id": "child-1",
+        "path": "shared.txt",
+        "content": "from child"
+    });
+    assert!(call(&host, services::WORKSPACE, "write_file", write).is_ok());
+    let read = json!({"session_id": "root-1", "path": "shared.txt"});
+    assert_eq!(
+        call(&host, services::WORKSPACE, "read_file", read).ok(),
+        Some(json!({"content": "from child"}))
+    );
+    let root_write = json!({
+        "session_id": "root-1",
+        "path": "notes.txt",
+        "content": "from root"
+    });
+    assert!(call(&host, services::WORKSPACE, "write_file", root_write).is_ok());
+    let child_read = json!({"session_id": "child-1", "path": "notes.txt"});
+    assert_eq!(
+        call(&host, services::WORKSPACE, "read_file", child_read).ok(),
+        Some(json!({"content": "from root"}))
+    );
+    let store = host
+        .store
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert!(store.contains_key(&("vfs:root-1".to_owned(), "shared.txt".to_owned())));
+    assert!(store.contains_key(&("vfs:root-1".to_owned(), "notes.txt".to_owned())));
+    assert!(!store.contains_key(&("vfs:child-1".to_owned(), "shared.txt".to_owned())));
+}

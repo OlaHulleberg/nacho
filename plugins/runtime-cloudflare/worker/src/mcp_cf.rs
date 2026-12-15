@@ -3,14 +3,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use nacho_contracts::exec::{CodeModeRunReq, CodeModeRunRes};
 use nacho_contracts::llm::ToolDef;
 use nacho_contracts::services;
-use nacho_contracts::session::AppendEventReq;
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes};
 use nacho_kernel::{Kernel, KernelError, Payload};
 use serde_json::{Value, json};
 use worker::{Request, Response};
 
-const MCP_TOKENS_NAMESPACE: &str = "mcp_turn_tokens";
 const LOOP_STATUS_NAMESPACE: &str = "loop_status";
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const CODE_EXEC: &str = "code_exec";
@@ -18,29 +16,28 @@ const CODE_EXEC: &str = "code_exec";
 static NEXT_MCP_CALL_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn is_mcp_path(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("/sessions/") else {
-        return false;
-    };
-    let Some(session) = rest.strip_suffix("/mcp") else {
-        return false;
-    };
-    !session.is_empty() && !session.contains('/')
+    crate::mcp_route::is_mcp_path(path)
 }
 
-pub(crate) async fn authorize_mcp(req: &Request, kernel: &Kernel, session_id: &str) -> bool {
-    if req
+pub(crate) async fn authorize_and_resolve_mcp(
+    req: &Request,
+    kernel: &Kernel,
+    target: &crate::mcp_route::McpTarget,
+) -> Result<String, (u16, String)> {
+    let has_device = req
         .headers()
         .get(crate::account::edge::DEVICE)
         .ok()
         .flatten()
-        .is_some()
-    {
-        return true;
-    }
-    let Some(token) = bearer_token(req) else {
-        return false;
-    };
-    verify_scoped_token(kernel, session_id, &token).await
+        .is_some();
+    let token = bearer_token(req);
+    crate::mcp_route::authorize_and_resolve_mcp_session(
+        kernel,
+        target,
+        has_device,
+        token.as_deref(),
+    )
+    .await
 }
 
 pub(crate) async fn handle_mcp(
@@ -138,8 +135,11 @@ async fn call_tool(
         .cloned()
         .unwrap_or_else(|| json!({}));
     let call_id = next_call_id();
+    if matches!(name, "orchestrator_capabilities" | "delegate_task") {
+        crate::worker_app::hydrate_session_providers(kernel).await;
+    }
     set_tool_status(kernel, session_id, &tool_status_label(name, &arguments)).await;
-    append_session_event(
+    crate::mcp_route::append_session_event(
         kernel,
         session_id,
         "tool_call",
@@ -155,7 +155,7 @@ async fn call_tool(
         Ok(done) => done,
         Err(err) => {
             let err_val = json!({ "ok": false, "summary": "tool failed", "output": err.1 });
-            append_session_event(
+            crate::mcp_route::append_session_event(
                 kernel,
                 session_id,
                 "tool_result",
@@ -166,7 +166,7 @@ async fn call_tool(
             return Err(err);
         }
     };
-    append_session_event(
+    crate::mcp_route::append_session_event(
         kernel,
         session_id,
         "tool_result",
@@ -331,44 +331,11 @@ async fn is_turn_running(kernel: &Kernel, session_id: &str) -> bool {
         == Some(true)
 }
 
-async fn append_session_event(kernel: &Kernel, session_id: &str, kind: &str, payload: Value) {
-    let req = AppendEventReq {
-        session_id: session_id.to_owned(),
-        kind: kind.to_owned(),
-        payload,
-    };
-    if let Ok(body) = Payload::json(&req) {
-        let _ = kernel
-            .call_service(services::SESSION, "append_event", body)
-            .await;
-    }
-}
-
 fn mcp_tool_error(message: &str) -> Value {
     json!({
         "content": [{ "type": "text", "text": message }],
         "isError": true,
     })
-}
-
-async fn verify_scoped_token(kernel: &Kernel, session_id: &str, token: &str) -> bool {
-    let req = KvGetReq {
-        namespace: MCP_TOKENS_NAMESPACE.to_owned(),
-        key: token.to_owned(),
-    };
-    let Ok(payload) = Payload::json(&req) else {
-        return false;
-    };
-    let Ok(out) = kernel.call_service(services::STORAGE, "kv_get", payload).await else {
-        return false;
-    };
-    let Ok(res) = out.parse_json::<KvGetRes>() else {
-        return false;
-    };
-    res.value
-        .as_ref()
-        .and_then(Value::as_str)
-        .is_some_and(|bound| bound == session_id)
 }
 
 fn bearer_token(req: &Request) -> Option<String> {

@@ -64,6 +64,12 @@ pub(crate) async fn launch_thread<H: Host>(
     if title.is_empty() {
         return Err(HostError::new("invalid_title", "title must not be empty"));
     }
+    let runtime_id = runtime::resolve_runtime_id(
+        host,
+        request.caller_session_id.as_deref(),
+        request.runtime_id.as_deref(),
+    )
+    .await?;
     let seq = store::next_seq(host).await?;
     let id = format!("thr-{seq}");
     let create = CreateSessionReq {
@@ -79,13 +85,7 @@ pub(crate) async fn launch_thread<H: Host>(
         request.project_id.as_deref(),
     )
     .await;
-    runtime::bind_runtime(
-        host,
-        request.caller_session_id.as_deref(),
-        &id,
-        request.runtime_id.as_deref(),
-    )
-    .await;
+    runtime::bind_runtime_id(host, &id, runtime_id.as_deref()).await;
     let _ = host
         .emit(topics::UI_UPDATED, json!({ "session_id": &id }))
         .await;

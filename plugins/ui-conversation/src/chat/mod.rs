@@ -1,9 +1,10 @@
 mod composer;
 mod suggest;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, OnceLock};
 
+use nacho_contracts::orchestration::{ListTaskViewsReq, ListTaskViewsRes, TaskView};
 use nacho_contracts::projects::{GitStatusRes, ProjectInfo};
 use nacho_contracts::runtime::{RuntimeReadiness, RuntimeTarget};
 use nacho_contracts::services;
@@ -23,6 +24,7 @@ use serde_json::{Value, json};
 
 use crate::cache::{CachedChatFrame, LiveDraftState, LivePhase};
 use crate::events;
+use crate::events::subagents;
 use crate::host::{Host, HostError, call_json, join2};
 use crate::nodes::{self, Action};
 use crate::pending::{self, PendingUser};
@@ -40,10 +42,58 @@ struct CachedEventUi {
     fingerprint: (usize, u64),
     tail_fp: Option<(usize, u64)>,
     providers_fp: u64,
+    subagents_fp: u64,
     has_events: bool,
     files: BTreeMap<String, usize>,
     nodes: Vec<UiNode>,
     raw: Vec<u8>,
+}
+
+struct EventsRenderInputs<'a> {
+    files: &'a BTreeMap<String, usize>,
+    providers: &'a providers::ProvidersView,
+    tasks: &'a [TaskView],
+    expanded: &'a BTreeSet<String>,
+    now_ms: u64,
+    subagents_fp: u64,
+}
+
+struct CacheChunk {
+    session_id: String,
+    fingerprint: (usize, u64),
+    tail_fp: Option<(usize, u64)>,
+    has_events: bool,
+    raw: Vec<u8>,
+}
+
+fn build_and_store(
+    chunk: CacheChunk,
+    input: &EventsRenderInputs<'_>,
+    providers_fp: u64,
+    events: &[SessionEvent],
+) -> Vec<UiNode> {
+    let built = events::build_with_subagents(
+        events,
+        input.files,
+        input.providers,
+        events::SubagentsInput {
+            tasks: input.tasks,
+            expanded: input.expanded,
+            now_ms: input.now_ms,
+        },
+    );
+    store_events_cache(CachedEventUi {
+        session_id: chunk.session_id,
+        fingerprint: chunk.fingerprint,
+        tail_fp: chunk.tail_fp,
+        providers_fp,
+        subagents_fp: input.subagents_fp,
+        has_events: chunk.has_events,
+        files: input.files.clone(),
+        nodes: built.clone(),
+        raw: chunk.raw,
+    });
+    built
 }
 
 enum LoadedEvents {
@@ -53,6 +103,7 @@ enum LoadedEvents {
         fingerprint: (usize, u64),
         tail_fp: Option<(usize, u64)>,
         providers_fp: u64,
+        subagents_fp: u64,
         has_events: bool,
         files: BTreeMap<String, usize>,
         nodes: Vec<UiNode>,
@@ -102,12 +153,8 @@ impl LoadedEvents {
         }
     }
 
-    fn into_nodes(
-        self,
-        files: &BTreeMap<String, usize>,
-        providers: &providers::ProvidersView,
-    ) -> Vec<UiNode> {
-        let pfp = providers_fingerprint(providers);
+    fn into_nodes(self, input: &EventsRenderInputs<'_>) -> Vec<UiNode> {
+        let pfp = providers_fingerprint(input.providers);
         match self {
             Self::Empty => Vec::new(),
             Self::Cached {
@@ -115,27 +162,31 @@ impl LoadedEvents {
                 fingerprint,
                 tail_fp,
                 providers_fp,
+                subagents_fp,
                 has_events,
                 files: cached_files,
                 nodes,
                 raw,
             } => {
-                if &cached_files == files && providers_fp == pfp {
+                if &cached_files == input.files
+                    && providers_fp == pfp
+                    && subagents_fp == input.subagents_fp
+                {
                     return nodes;
                 }
                 let events = parse_events_bytes(&raw);
-                let built = events::build(&events, files, providers);
-                store_events_cache(CachedEventUi {
-                    session_id,
-                    fingerprint,
-                    tail_fp,
-                    providers_fp: pfp,
-                    has_events,
-                    files: files.clone(),
-                    nodes: built.clone(),
-                    raw,
-                });
-                built
+                build_and_store(
+                    CacheChunk {
+                        session_id,
+                        fingerprint,
+                        tail_fp,
+                        has_events,
+                        raw,
+                    },
+                    input,
+                    pfp,
+                    &events,
+                )
             }
             Self::Fresh {
                 session_id,
@@ -145,18 +196,18 @@ impl LoadedEvents {
                 events,
             } => {
                 let has_events = !events.is_empty();
-                let built = events::build(&events, files, providers);
-                store_events_cache(CachedEventUi {
-                    session_id,
-                    fingerprint,
-                    tail_fp,
-                    providers_fp: pfp,
-                    has_events,
-                    files: files.clone(),
-                    nodes: built.clone(),
-                    raw,
-                });
-                built
+                build_and_store(
+                    CacheChunk {
+                        session_id,
+                        fingerprint,
+                        tail_fp,
+                        has_events,
+                        raw,
+                    },
+                    input,
+                    pfp,
+                    &events,
+                )
             }
         }
     }
@@ -257,6 +308,8 @@ struct StageInputs {
     projects: ProjectsView,
     slash: Vec<SuggestGroup>,
     loaded_events: LoadedEvents,
+    task_views: Vec<TaskView>,
+    expanded_groups: BTreeSet<String>,
     pending: Option<PendingUser>,
     running: bool,
     turn_detail: Option<String>,
@@ -283,9 +336,39 @@ async fn load_projects_and_suggestions<H: Host>(
     (projects, suggest::build_groups(commands, files))
 }
 
+pub(crate) async fn load_task_views<H: Host>(
+    host: &H,
+    session_id: Option<&str>,
+) -> Vec<TaskView> {
+    let Some(session_id) = session_id else {
+        return Vec::new();
+    };
+    let request = ListTaskViewsReq {
+        root_session_id: None,
+        parent_session_id: Some(session_id.to_owned()),
+    };
+    call_json::<_, _, ListTaskViewsRes>(host, services::ORCHESTRATION, "list_task_views", &request)
+        .await
+        .map_or_else(|_| Vec::new(), |response| response.tasks)
+}
+
+#[cfg_attr(all(target_arch = "wasm32", target_os = "wasi"), allow(dead_code))]
+pub(crate) async fn subagents_fingerprint<H: Host>(
+    host: &H,
+    session_id: Option<&str>,
+) -> u64 {
+    let (tasks, expanded) = join2(
+        load_task_views(host, session_id),
+        subagents::load_expanded(host),
+    )
+    .await;
+    subagents::cache_fingerprint(&tasks, &expanded, subagents::now_ms())
+}
+
 async fn load_stage_inputs<H: Host>(
     host: &H,
     studio: &StudioState,
+    preloaded: Option<(Vec<TaskView>, BTreeSet<String>)>,
 ) -> Result<StageInputs, HostError> {
     let sid = studio.selected_session_id.as_deref();
     let pending = pending::load(host, sid).await;
@@ -313,6 +396,16 @@ async fn load_stage_inputs<H: Host>(
         TurnStatus::default()
     };
     let loaded_events = loaded_events?;
+    let (task_views, expanded_groups) = match preloaded {
+        Some(pair) => pair,
+        None => {
+            join2(
+                load_task_views(host, sid),
+                subagents::load_expanded(host),
+            )
+            .await
+        }
+    };
     let pending = pending.filter(|draft| !loaded_events.has_user_after(draft.after_seq));
     Ok(StageInputs {
         context,
@@ -323,6 +416,8 @@ async fn load_stage_inputs<H: Host>(
         projects,
         slash,
         loaded_events,
+        task_views,
+        expanded_groups,
         running: status.turn.running,
         cancel_action: status.cancel_action,
         turn_detail: pending
@@ -339,6 +434,7 @@ pub(crate) struct StageFrameInfo {
     pub events_fp: (usize, u64),
     pub has_pending: bool,
     pub running: bool,
+    pub subagents_fp: u64,
 }
 
 pub(crate) async fn stage_with_frame<H: Host>(
@@ -351,15 +447,73 @@ pub(crate) async fn stage_with_frame<H: Host>(
 pub(crate) async fn stage_with_frame_info<H: Host>(
     host: &H,
 ) -> Result<(UiNode, CachedChatFrame, StageFrameInfo), HostError> {
+    stage_with_frame_info_preloaded(host, None).await
+}
+
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "wasi")), allow(dead_code))]
+pub(crate) async fn stage_with_frame_info_preloaded<H: Host>(
+    host: &H,
+    preloaded: Option<(Vec<TaskView>, BTreeSet<String>)>,
+) -> Result<(UiNode, CachedChatFrame, StageFrameInfo), HostError> {
     let studio = state::load(host).await?;
-    let inputs = load_stage_inputs(host, &studio).await?;
+    let inputs = load_stage_inputs(host, &studio, preloaded).await?;
+    let active_subagents = subagents::any_active(&inputs.task_views);
+    subagents::sync_timer(host, active_subagents, studio.selected_session_id.as_deref()).await;
+    let now_ms = subagents::now_ms();
     let info = StageFrameInfo {
         events_fp: inputs.loaded_events.fingerprint(),
         has_pending: inputs.pending.is_some(),
         running: inputs.running,
+        subagents_fp: subagents::cache_fingerprint(
+            &inputs.task_views,
+            &inputs.expanded_groups,
+            now_ms,
+        ),
     };
     let has_messages =
         inputs.loaded_events.has_events() || inputs.pending.is_some() || inputs.running;
+    let extras = load_stage_extras(host, &studio, &inputs, has_messages).await?;
+    let live = LiveDraftState {
+        phase: if inputs.running || inputs.pending.is_some() {
+            LivePhase::Running
+        } else {
+            LivePhase::Idle
+        },
+        detail: inputs.turn_detail.clone(),
+        markdown: extras.stream_draft,
+        exec_text: extras.exec_draft.as_ref().map(|d| d.text.clone()),
+        exec_backend: extras.exec_draft.and_then(|d| d.backend),
+    };
+    let (node, frame) = finalize_chat_stage(StageBuildContext {
+        studio,
+        inputs,
+        live,
+        has_messages,
+        files: extras.files,
+        git: extras.git,
+        header_extra: extras.header_extra,
+        composer_top: extras.composer_top,
+        drawer_nodes: extras.drawer_nodes,
+    });
+    Ok((node, frame, info))
+}
+
+struct StageExtras {
+    stream_draft: Option<String>,
+    exec_draft: Option<ExecStreamDraft>,
+    files: BTreeMap<String, usize>,
+    git: GitStatusRes,
+    header_extra: Vec<UiNode>,
+    composer_top: Vec<UiNode>,
+    drawer_nodes: Vec<UiNode>,
+}
+
+async fn load_stage_extras<H: Host>(
+    host: &H,
+    studio: &StudioState,
+    inputs: &StageInputs,
+    has_messages: bool,
+) -> Result<StageExtras, HostError> {
     let load_drawer = has_messages
         && studio.selected_session_id.is_some()
         && !studio.focused()
@@ -367,8 +521,8 @@ pub(crate) async fn stage_with_frame_info<H: Host>(
     let (((stream_draft, exec_draft), extras), ((header_extra, composer_top), drawer_nodes)) =
         join2(
             join2(
-                load_live_drafts(host, &studio, inputs.running),
-                load_thread_extras(host, &studio, &inputs.projects, has_messages),
+                load_live_drafts(host, studio, inputs.running),
+                load_thread_extras(host, studio, &inputs.projects, has_messages),
             ),
             join2(
                 join2(
@@ -386,29 +540,15 @@ pub(crate) async fn stage_with_frame_info<H: Host>(
         )
         .await;
     let (files, git) = extras?;
-    let live = LiveDraftState {
-        phase: if inputs.running || inputs.pending.is_some() {
-            LivePhase::Running
-        } else {
-            LivePhase::Idle
-        },
-        detail: inputs.turn_detail.clone(),
-        markdown: stream_draft,
-        exec_text: exec_draft.as_ref().map(|d| d.text.clone()),
-        exec_backend: exec_draft.and_then(|d| d.backend),
-    };
-    let (node, frame) = finalize_chat_stage(StageBuildContext {
-        studio,
-        inputs,
-        live,
-        has_messages,
+    Ok(StageExtras {
+        stream_draft,
+        exec_draft,
         files,
         git,
         header_extra,
         composer_top,
         drawer_nodes,
-    });
-    Ok((node, frame, info))
+    })
 }
 
 struct StageBuildContext {
@@ -423,20 +563,10 @@ struct StageBuildContext {
     drawer_nodes: Vec<UiNode>,
 }
 
-fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
+fn stage_header(ctx: &StageBuildContext, has_subagents: bool) -> (UiNode, Option<UiNode>) {
     let sid = ctx.studio.selected_session_id.as_deref();
     let (title, text_motion) = thread_title(sid, &ctx.inputs);
     let parent_link = subagent_parent(&ctx.studio, &ctx.inputs.sessions);
-    let attachment_scope = ctx.inputs.has_file_store.then(|| sid.unwrap_or("default"));
-    let composer = ComposerData {
-        context: &ctx.inputs.context,
-        runtimes: &ctx.inputs.runtimes,
-        providers: &ctx.inputs.providers,
-        projects: (!ctx.has_messages).then_some(&ctx.inputs.projects),
-        suggest: &ctx.inputs.slash,
-        running: ctx.inputs.running,
-        attachment_scope,
-    };
     let banner = ctx.studio.status_banner.as_deref().map(banner_row);
     let top = header(HeaderData {
         title: &title,
@@ -447,22 +577,49 @@ fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
         git: &ctx.git,
         studio: &ctx.studio,
         has_messages: ctx.has_messages,
-        header_extra: ctx.header_extra,
+        has_subagents,
+        header_extra: ctx.header_extra.clone(),
     });
+    (top, banner)
+}
+
+fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
+    let sid = ctx.studio.selected_session_id.as_deref();
+    let now_ms = subagents::now_ms();
+    let subagents_fp =
+        subagents::cache_fingerprint(&ctx.inputs.task_views, &ctx.inputs.expanded_groups, now_ms);
+    let has_subagents = !ctx.inputs.task_views.is_empty();
+    let attachment_scope = ctx.inputs.has_file_store.then(|| sid.unwrap_or("default"));
+    let composer = ComposerData {
+        context: &ctx.inputs.context,
+        runtimes: &ctx.inputs.runtimes,
+        providers: &ctx.inputs.providers,
+        projects: (!ctx.has_messages).then_some(&ctx.inputs.projects),
+        suggest: &ctx.inputs.slash,
+        running: ctx.inputs.running,
+        attachment_scope,
+    };
+    let (top, banner) = stage_header(&ctx, has_subagents);
     if !ctx.has_messages {
         let hero_node = hero(composer, &ctx.studio, ctx.composer_top);
-        return build_hero_frame(
+        let (root, mut frame) = build_hero_frame(
             ctx.studio.selected_session_id,
             ctx.live,
             top,
             banner,
             (hero_node, ctx.drawer_nodes),
         );
+        frame.subagents_fp = subagents_fp;
+        return (root, frame);
     }
-    let mut history_nodes = ctx
-        .inputs
-        .loaded_events
-        .into_nodes(&ctx.files, &ctx.inputs.providers);
+    let mut history_nodes = ctx.inputs.loaded_events.into_nodes(&EventsRenderInputs {
+        files: &ctx.files,
+        providers: &ctx.inputs.providers,
+        tasks: &ctx.inputs.task_views,
+        expanded: &ctx.inputs.expanded_groups,
+        now_ms,
+        subagents_fp,
+    });
     if let Some(draft) = ctx.inputs.pending {
         history_nodes.push(events::pending_message(draft));
     }
@@ -476,6 +633,7 @@ fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
         history_nodes,
         dock: Some(dock_node),
         drawer_nodes: ctx.drawer_nodes,
+        subagents_fp,
     };
     let root = assemble_stage_from_frame(&frame);
     (root, frame)
@@ -504,6 +662,7 @@ fn build_hero_frame(
         history_nodes: Vec::new(),
         dock: None,
         drawer_nodes,
+        subagents_fp: 0,
     };
     (root, frame)
 }
@@ -769,6 +928,7 @@ fn cached_events_by_tail(session_id: &str, tail_fp: Option<(usize, u64)>) -> Opt
         fingerprint: cached.fingerprint,
         tail_fp: cached.tail_fp,
         providers_fp: cached.providers_fp,
+        subagents_fp: cached.subagents_fp,
         has_events: cached.has_events,
         files: cached.files.clone(),
         nodes: cached.nodes.clone(),
@@ -792,6 +952,7 @@ fn cached_events_by_raw(
         fingerprint,
         tail_fp,
         providers_fp: cached.providers_fp,
+        subagents_fp: cached.subagents_fp,
         has_events: cached.has_events,
         files: cached.files.clone(),
         nodes: cached.nodes.clone(),
@@ -1062,12 +1223,16 @@ struct HeaderData<'a> {
     git: &'a GitStatusRes,
     studio: &'a StudioState,
     has_messages: bool,
+    has_subagents: bool,
     header_extra: Vec<UiNode>,
 }
 
 fn header(data: HeaderData<'_>) -> UiNode {
     let left = header_identity(&data);
     let mut right = data.header_extra;
+    if data.has_subagents {
+        right.push(agents_drawer_button(data.studio));
+    }
     let focus = data.studio.focused();
     right.push(
         Action::new("conv-focus", "service.ui.shell", "toggle_focus")
@@ -1114,6 +1279,26 @@ fn header_style() -> NodeStyle {
         window_region: WindowRegion::Drag,
         ..NodeStyle::default()
     }
+}
+
+fn agents_drawer_button(studio: &StudioState) -> UiNode {
+    let open = studio.drawer == "agents" && is_drawer_open(&studio.drawer);
+    if open {
+        return Action::new("conv-drawer-agents", "service.ui.shell", "close_drawer")
+            .icon("bot")
+            .tooltip("Hide agents")
+            .variant(ButtonVariant::Icon)
+            .build();
+    }
+    Action::new("conv-drawer-agents", "service.ui.workbench", "set_drawer")
+        .icon("bot")
+        .tooltip("Show agents")
+        .variant(ButtonVariant::Icon)
+        .payload(json!({
+            "drawer": "agents",
+            "session_id": studio.selected_session_id,
+        }))
+        .build()
 }
 
 fn right_actions(git: &GitStatusRes, drawer_open: bool) -> UiNode {

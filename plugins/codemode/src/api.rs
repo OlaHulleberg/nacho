@@ -20,6 +20,26 @@ const AUTO_TIMEOUT_MS: u64 = 180_000;
 const CONTAINER_TIMEOUT_MS: u64 = 300_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
 const HYDRATION_NAMESPACE: &str = "repo_hydration";
+const WORKSPACE_BINDING_NAMESPACE: &str = "orchestration_workspace";
+
+pub(crate) async fn resolve_workspace_session_id<H: Host>(host: &H, session_id: &str) -> String {
+    let req = KvGetReq {
+        namespace: WORKSPACE_BINDING_NAMESPACE.to_owned(),
+        key: session_id.to_owned(),
+    };
+    let Ok(res) = call_json::<_, _, KvGetRes>(host, services::STORAGE, "kv_get", &req).await
+    else {
+        return session_id.to_owned();
+    };
+    res.value
+        .as_ref()
+        .and_then(|value| value.get("root_session_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|root| !root.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| session_id.to_owned())
+}
 
 #[derive(Deserialize)]
 struct SetHydrationReq {
@@ -56,9 +76,10 @@ pub(crate) async fn dispatch<H: Host>(
 async fn set_hydration<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: SetHydrationReq = decode(input)?;
     let value = encode(&request.hydration)?;
+    let key = resolve_workspace_session_id(host, &request.session_id).await;
     let put = KvPutReq {
         namespace: HYDRATION_NAMESPACE.to_owned(),
-        key: request.session_id,
+        key,
         value,
     };
     call_void(host, services::STORAGE, "kv_put", &put).await?;
@@ -67,7 +88,8 @@ async fn set_hydration<H: Host>(host: &H, input: Value) -> Result<Value, HostErr
 
 async fn get_hydration<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: GetHydrationReq = decode(input)?;
-    let hydration = load_hydration(host, &request.session_id).await;
+    let key = resolve_workspace_session_id(host, &request.session_id).await;
+    let hydration = load_hydration(host, &key).await;
     encode(&hydration)
 }
 
@@ -104,37 +126,43 @@ fn effective_timeout_ms(
 
 async fn read_file<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: ReadFileReq = decode(input)?;
-    let content = vfs::read(host, &request.session_id, &request.path).await?;
+    let session = resolve_workspace_session_id(host, &request.session_id).await;
+    let content = vfs::read(host, &session, &request.path).await?;
     encode(&ReadFileRes { content })
 }
 
 async fn write_file<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: WriteFileReq = decode(input)?;
-    vfs::write(host, &request.session_id, &request.path, &request.content).await?;
+    let session = resolve_workspace_session_id(host, &request.session_id).await;
+    vfs::write(host, &session, &request.path, &request.content).await?;
     Ok(Value::Null)
 }
 
 async fn delete_file<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: DeleteFileReq = decode(input)?;
-    vfs::remove(host, &request.session_id, &request.path).await?;
+    let session = resolve_workspace_session_id(host, &request.session_id).await;
+    vfs::remove(host, &session, &request.path).await?;
     Ok(Value::Null)
 }
 
 async fn list_files<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: ListFilesReq = decode(input)?;
-    let files = vfs::list(host, &request.session_id, &request.prefix).await?;
+    let session = resolve_workspace_session_id(host, &request.session_id).await;
+    let files = vfs::list(host, &session, &request.prefix).await?;
     encode(&ListFilesRes { files })
 }
 
 async fn snapshot<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: SnapshotReq = decode(input)?;
-    let files = vfs::snapshot(host, &request.session_id).await?;
+    let session = resolve_workspace_session_id(host, &request.session_id).await;
+    let files = vfs::snapshot(host, &session).await?;
     encode(&SnapshotRes { files })
 }
 
 async fn file_sizes<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: SnapshotReq = decode(input)?;
-    let files = vfs::file_sizes(host, &request.session_id).await?;
+    let session = resolve_workspace_session_id(host, &request.session_id).await;
+    let files = vfs::file_sizes(host, &session).await?;
     Ok(json!({ "files": files }))
 }
 
@@ -165,11 +193,12 @@ fn tool_def() -> Result<Value, HostError> {
 
 async fn run<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: CodeModeRunReq = decode(input)?;
-    let workspace_files = vfs::snapshot(host, &request.session_id).await?;
-    let hydration = load_hydration(host, &request.session_id).await;
+    let session = resolve_workspace_session_id(host, &request.session_id).await;
+    let workspace_files = vfs::snapshot(host, &session).await?;
+    let hydration = load_hydration(host, &session).await;
     let timeout_ms = effective_timeout_ms(request.backend, request.compute_tier, request.timeout_ms);
     let exec_request = ExecRequest {
-        session_id: request.session_id.clone(),
+        session_id: session.clone(),
         code: request.code,
         language: request.language,
         workspace_files,
@@ -179,13 +208,7 @@ async fn run<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
         hydration,
     };
     let result: ExecResult = call_json(host, services::EXEC, "exec", &exec_request).await?;
-    let report = vfs::commit(
-        host,
-        &request.session_id,
-        result.file_changes,
-        result.deleted_files,
-    )
-    .await?;
+    let report = vfs::commit(host, &session, result.file_changes, result.deleted_files).await?;
     encode(&CodeModeRunRes {
         stdout: result.stdout,
         stderr: result.stderr,

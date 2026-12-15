@@ -47,6 +47,20 @@ pub(crate) trait Host: Sync {
     fn sleep_ms<'a>(&'a self, _ms: u64) -> HostFuture<'a, ()> {
         Box::pin(async {})
     }
+
+    fn now_ms(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as u64)
+                .unwrap_or(0)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    }
 }
 
 pub(crate) async fn call_json<H, Req, Res>(

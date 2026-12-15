@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use nacho_contracts::{services, topics};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
@@ -9,14 +9,29 @@ use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 use crate::tasks;
 
+pub trait BackgroundExecutor: Send + Sync + 'static {
+    fn spawn(&self, fut: BoxFuture<'static, ()>);
+    fn sleep_ms(&self, ms: u64) -> BoxFuture<'static, ()>;
+    fn now_ms(&self) -> u64;
+}
+
 pub struct OrchestrationNativePlugin {
     ctx: Mutex<Option<Context>>,
+    executor: Option<Arc<dyn BackgroundExecutor>>,
 }
 
 impl OrchestrationNativePlugin {
     pub fn new() -> Self {
         Self {
             ctx: Mutex::new(None),
+            executor: None,
+        }
+    }
+
+    pub fn with_executor(executor: Arc<dyn BackgroundExecutor>) -> Self {
+        Self {
+            ctx: Mutex::new(None),
+            executor: Some(executor),
         }
     }
 
@@ -29,6 +44,13 @@ impl OrchestrationNativePlugin {
                 KernelError::plugin("not_mounted", "orchestration plugin is not mounted")
             })
     }
+
+    fn host(&self, ctx: Context) -> ContextHost {
+        ContextHost {
+            ctx,
+            executor: self.executor.clone(),
+        }
+    }
 }
 
 impl Default for OrchestrationNativePlugin {
@@ -39,6 +61,17 @@ impl Default for OrchestrationNativePlugin {
 
 struct ContextHost {
     ctx: Context,
+    executor: Option<Arc<dyn BackgroundExecutor>>,
+}
+
+impl ContextHost {
+    fn spawn_future(&self, service: String, method: String, input: Value) -> Option<BoxFuture<'static, ()>> {
+        let payload = Payload::json(&input).ok()?;
+        let ctx = self.ctx.clone();
+        Some(Box::pin(async move {
+            let _ = ctx.call_service(&service, &method, payload).await;
+        }))
+    }
 }
 
 impl Host for ContextHost {
@@ -68,30 +101,78 @@ impl Host for ContextHost {
         })
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn can_spawn(&self) -> bool {
-        tokio::runtime::Handle::try_current().is_ok()
+        if self.executor.is_some() {
+            return true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            tokio::runtime::Handle::try_current().is_ok()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn spawn_call(&self, service: String, method: String, input: Value) -> bool {
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return false;
-        };
-        let ctx = self.ctx.clone();
-        handle.spawn(async move {
-            if let Ok(payload) = Payload::json(&input) {
-                let _ = ctx.call_service(&service, &method, payload).await;
-            }
-        });
-        true
+        if let Some(executor) = &self.executor {
+            let Some(future) = self.spawn_future(service, method, input) else {
+                return false;
+            };
+            executor.spawn(future);
+            return true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                return false;
+            };
+            let Some(future) = self.spawn_future(service, method, input) else {
+                return false;
+            };
+            handle.spawn(future);
+            true
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (service, method, input);
+            false
+        }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn sleep_ms<'a>(&'a self, ms: u64) -> HostFuture<'a, ()> {
-        Box::pin(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-        })
+        if let Some(executor) = &self.executor {
+            return executor.sleep_ms(ms);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = ms;
+            Box::pin(async {})
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        if let Some(executor) = &self.executor {
+            return executor.now_ms();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as u64)
+                .unwrap_or(0)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
     }
 }
 
@@ -117,8 +198,9 @@ impl PluginInstance for OrchestrationNativePlugin {
         Box::pin(async move {
             let _ = ctx.provide_service(services::ORCHESTRATION)?;
             let _ = ctx.subscribe(topics::AGENT_DONE)?;
+            let _ = ctx.subscribe(topics::SESSION_EVENT)?;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx.clone());
-            let host = ContextHost { ctx };
+            let host = self.host(ctx);
             api::mount(&host).await.map_err(kernel_error)?;
             Ok(())
         })
@@ -127,7 +209,7 @@ impl PluginInstance for OrchestrationNativePlugin {
     fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             if let Ok(ctx) = self.context() {
-                let host = ContextHost { ctx };
+                let host = self.host(ctx);
                 let _ = api::unmount(&host).await;
             }
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = None;
@@ -143,7 +225,7 @@ impl PluginInstance for OrchestrationNativePlugin {
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             let ctx = self.context()?;
-            let host = ContextHost { ctx };
+            let host = self.host(ctx);
             let value = request_json(&input)?;
             let output = api::dispatch(&host, service, method, value)
                 .await
@@ -159,7 +241,7 @@ impl PluginInstance for OrchestrationNativePlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         let ctx = self.context();
         Box::pin(async move {
-            if topic != topics::AGENT_DONE {
+            if topic != topics::AGENT_DONE && topic != topics::SESSION_EVENT {
                 return Ok(());
             }
             let Ok(ctx) = ctx else {
@@ -168,14 +250,22 @@ impl PluginInstance for OrchestrationNativePlugin {
             let Ok(value) = request_json(&data) else {
                 return Ok(());
             };
-            let Some(session_id) = value.get("session_id").and_then(Value::as_str) else {
-                return Ok(());
-            };
-            let host = ContextHost { ctx };
-            tasks::on_session_done(&host, session_id).await;
+            let host = self.host(ctx);
+            handle_event(&host, topic, &value).await;
             Ok(())
         })
     }
+}
+
+async fn handle_event<H: Host>(host: &H, topic: &str, value: &Value) {
+    if topic == topics::SESSION_EVENT {
+        tasks::ingest_session_event(host, value).await;
+        return;
+    }
+    let Some(session_id) = value.get("session_id").and_then(Value::as_str) else {
+        return;
+    };
+    tasks::on_session_done(host, session_id).await;
 }
 
 fn request_json(payload: &Payload) -> Result<Value, KernelError> {

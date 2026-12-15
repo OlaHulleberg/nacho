@@ -5,6 +5,7 @@ use js_sys::{Array, Object, Reflect};
 use nacho_contracts::exec::{ComputeTier, ExecBackendHint, ExecRequest, ExecResult};
 use nacho_contracts::sandbox::SandboxExecReq;
 use nacho_contracts::services;
+use nacho_contracts::storage::{KvGetReq, KvGetRes};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde::Serialize;
 use wasm_bindgen::JsValue;
@@ -307,6 +308,33 @@ impl CfExecRouterPlugin {
         parse_result(&text, ISOLATE_BACKEND)
     }
 
+    async fn workspace_session_id(&self, session_id: &str) -> String {
+        let Some(ctx) = self.mounted_ctx() else {
+            return session_id.to_owned();
+        };
+        let request = KvGetReq {
+            namespace: "orchestration_workspace".to_owned(),
+            key: session_id.to_owned(),
+        };
+        let Ok(payload) = Payload::json(&request) else {
+            return session_id.to_owned();
+        };
+        let Ok(out) = ctx.call_service(services::STORAGE, "kv_get", payload).await else {
+            return session_id.to_owned();
+        };
+        let Ok(res) = out.parse_json::<KvGetRes>() else {
+            return session_id.to_owned();
+        };
+        res.value
+            .as_ref()
+            .and_then(|value| value.get("root_session_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|root| !root.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| session_id.to_owned())
+    }
+
     async fn has_tier2_sandbox(&self, session_id: &str) -> bool {
         if self.mounted_ctx().is_some() && sandbox_cf::has_any_sandbox(&self.env).await {
             return true;
@@ -314,7 +342,11 @@ impl CfExecRouterPlugin {
         is_available(&self.env, session_id).await
     }
 
-    async fn run_container(&self, req: &ExecRequest) -> Result<ExecResult, KernelError> {
+    async fn run_container(
+        &self,
+        req: &ExecRequest,
+        event_session_id: &str,
+    ) -> Result<ExecResult, KernelError> {
         let (cwd, env_vars, pending_deletes, synced_hashes) = self.session_ctx(&req.session_id);
         if let Some(ctx) = self.mounted_ctx() {
             let sandbox_req = SandboxExecReq {
@@ -351,7 +383,15 @@ impl CfExecRouterPlugin {
             pending_deletes: &pending_deletes,
             synced_hashes: &synced_hashes,
         };
-        match container_cf::exec_streaming(&self.env, &self.hub, req, &exec_ctx).await {
+        match container_cf::exec_streaming(
+            &self.env,
+            &self.hub,
+            req,
+            &exec_ctx,
+            event_session_id,
+        )
+        .await
+        {
             Ok(res) => {
                 self.record_container_sync(&req.session_id, &req.workspace_files, &res);
                 Ok(res)
@@ -360,21 +400,25 @@ impl CfExecRouterPlugin {
         }
     }
 
-    async fn run_shell_tiered(&self, req: ExecRequest) -> Result<ExecResult, KernelError> {
+    async fn run_shell_tiered(
+        &self,
+        req: ExecRequest,
+        event_session_id: &str,
+    ) -> Result<ExecResult, KernelError> {
         if req.backend == ExecBackendHint::Container {
-            return self.run_container(&req).await;
+            return self.run_container(&req, event_session_id).await;
         }
         if req.backend == ExecBackendHint::Auto
             && wants_elevated_tier(req.compute_tier)
             && self.has_tier2_sandbox(&req.session_id).await
         {
-            return self.run_container(&req).await;
+            return self.run_container(&req, event_session_id).await;
         }
         if req.backend == ExecBackendHint::Auto
             && let Some(missing) = shell::command_needs_container(&req.code)
         {
             if self.has_tier2_sandbox(&req.session_id).await {
-                return self.run_container(&req).await;
+                return self.run_container(&req, event_session_id).await;
             }
             return Ok(ExecResult {
                 stdout: String::new(),
@@ -394,7 +438,7 @@ impl CfExecRouterPlugin {
             && req.backend == ExecBackendHint::Auto
             && self.has_tier2_sandbox(&req.session_id).await
         {
-            return self.run_container(&req).await;
+            return self.run_container(&req, event_session_id).await;
         }
         self.save_session_ctx(&req.session_id, &outcome);
         Ok(outcome.result)
@@ -409,10 +453,20 @@ async fn dispatch(
     match method {
         "exec" => {
             let req: ExecRequest = input.parse_json()?;
+            let logical_id = req.session_id.clone();
+            let workspace_id = plugin.workspace_session_id(&logical_id).await;
+            let req = if workspace_id != logical_id {
+                ExecRequest {
+                    session_id: workspace_id,
+                    ..req
+                }
+            } else {
+                req
+            };
             let result = if req.backend == ExecBackendHint::Container {
-                plugin.run_container(&req).await?
+                plugin.run_container(&req, &logical_id).await?
             } else if is_shell(&req.language) {
-                plugin.run_shell_tiered(req).await?
+                plugin.run_shell_tiered(req, &logical_id).await?
             } else if is_javascript(&req.language) {
                 crate::deadline::within(
                     crate::deadline::exec_ms(req.timeout_ms),
