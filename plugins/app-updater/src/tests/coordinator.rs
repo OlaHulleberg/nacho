@@ -64,7 +64,6 @@ async fn pin(host: &MockHost) {
 #[tokio::test]
 async fn migrates_explicit_false_once_and_never_applies_while_off() {
     for (ns, key, value) in [
-        ("plugin_repos", "settings", json!({"auto_update":false})),
         ("app_updater", "state", json!({"auto_check":false})),
         ("app_updater", "state", json!({"auto_update":false})),
     ] {

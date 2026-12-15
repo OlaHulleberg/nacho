@@ -20,19 +20,6 @@ fn is_unknown_method(err: &HostError) -> bool {
         || err.message.contains("unsupported call")
 }
 
-pub(crate) fn apply_titles(studio: &StudioState, sessions: &mut [SessionMeta]) {
-    let Some(names) = studio.preferences.get("thread_titles") else {
-        return;
-    };
-    for session in sessions {
-        if session.title_source == nacho_contracts::session::TitleSource::Seed
-            && let Some(title) = names[&session.id].as_str()
-        {
-            session.title = title.into();
-        }
-    }
-}
-
 pub(super) fn search_button() -> UiNode {
     Action::new("rail-search", SERVICE, "open_search")
         .icon("search")

@@ -3,10 +3,9 @@ mod commands;
 mod plugins;
 mod turns;
 
-use nacho_contracts::projects::{AddProjectReq, ProjectInfo, SelectProjectReq};
+use nacho_contracts::projects::SelectProjectReq;
 use nacho_contracts::providers::{
-    ProviderStateRes, SaveProviderReq, SelectModelReq, SetPermissionModeReq, SetReasoningReq, TestProviderReq,
-    TestProviderRes,
+    ProviderStateRes, SelectModelReq, SetPermissionModeReq, SetReasoningReq,
 };
 use nacho_contracts::runtime::{SetDefaultRuntimeReq, SetThreadRuntimeReq};
 use nacho_contracts::services;
@@ -21,7 +20,7 @@ use crate::settings_page;
 use crate::state::{self, StudioState};
 
 use self::plugins::plugin_action;
-use self::turns::{fork_session, open_file, quick_prompt, resume, send_prompt, stop_turn};
+use self::turns::{fork_session, open_file, quick_prompt, send_prompt, stop_turn};
 
 pub(crate) const PRIORITY: i32 = 100;
 
@@ -56,11 +55,10 @@ pub(crate) async fn dispatch<H: Host>(
 
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
     let response = match request.action_id.as_str() {
-        "set_provider" | "save_provider" | "test_provider" | "refresh_models"
-        | "sync_stale_models" | "clear_provider_key" | "set_model" | "set_reasoning"
+        "refresh_models" | "sync_stale_models" | "set_model" | "set_reasoning"
         | "set_permission_mode" | "toggle_pin_model" => provider_action(host, &request).await?,
         "set_runtime" | "set_default_runtime" => runtime_action(host, &request).await?,
-        "set_project" | "add_project" => project_action(host, &request).await?,
+        "set_project" => set_project(host, &request.payload).await?,
         "submit_workspace_folder" | "toggle_scope" | "reset_overrides" => {
             settings_page::action(host, request).await?
         }
@@ -73,7 +71,7 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
             done(json!({"artwork": enabled}))
         }
         "set_settings_tab" => set_settings_tab(host, &request.payload).await?,
-        "send_prompt" | "send_quick_prompt" | "stop_turn" | "resume" | "fork_session" | "open_file" => {
+        "send_prompt" | "send_quick_prompt" | "stop_turn" | "fork_session" | "open_file" => {
             thread_action(host, &request).await?
         }
         "browse_plugins" | "set_plugin_search" | "set_plugin_filter" | "set_plugin_tab" | "set_plugin_category"
@@ -95,12 +93,8 @@ async fn provider_action<H: Host>(
     request: &UiActionReq,
 ) -> Result<UiActionRes, HostError> {
     match request.action_id.as_str() {
-        "set_provider" => set_provider(host, &request.payload).await,
-        "save_provider" => save_provider(host, &request.payload).await,
-        "test_provider" => test_provider(host, &request.payload).await,
         "refresh_models" => refresh_models(host, &request.payload).await,
         "sync_stale_models" => sync_stale_models(host, &request.payload).await,
-        "clear_provider_key" => clear_provider_key(host, &request.payload).await,
         "set_reasoning" => set_reasoning(host, &request.payload).await,
         "set_permission_mode" => set_permission_mode(host, &request.payload).await,
         "toggle_pin_model" => toggle_pin_model(host, &request.payload).await,
@@ -119,17 +113,6 @@ async fn runtime_action<H: Host>(
     }
 }
 
-async fn project_action<H: Host>(
-    host: &H,
-    request: &UiActionReq,
-) -> Result<UiActionRes, HostError> {
-    if request.action_id == "add_project" {
-        add_project(host, &request.payload).await
-    } else {
-        set_project(host, &request.payload).await
-    }
-}
-
 async fn thread_action<H: Host>(
     host: &H,
     request: &UiActionReq,
@@ -143,7 +126,6 @@ async fn thread_action<H: Host>(
         }
         "send_quick_prompt" => quick_prompt(host, &request.payload).await,
         "stop_turn" => stop_turn(host).await,
-        "resume" => resume(host).await,
         "fork_session" => fork_session(host, &request.payload).await,
         _ => open_file(host, &request.payload).await,
     }
@@ -169,23 +151,6 @@ async fn set_settings_tab<H: Host>(host: &H, payload: &Value) -> Result<UiAction
 
 async fn resolve_settings_tab<H: Host>(host: &H, tab: &str) -> String {
     settings_page::resolve_tab(host, tab).await
-}
-
-async fn set_provider<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    let Some(provider_id) = state::payload_string(payload, "provider_id") else {
-        return Ok(failed("missing provider_id".to_owned()));
-    };
-    let mut expanded = provider_id.clone();
-    update(host, |studio| {
-        if studio.selected_provider_id == provider_id {
-            studio.selected_provider_id = state::NONE_SELECTED.to_owned();
-            expanded = String::new();
-        } else {
-            studio.selected_provider_id = provider_id.clone();
-        }
-    })
-    .await?;
-    Ok(done(json!({ "provider_id": expanded })))
 }
 
 async fn toggle_pin_model<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
@@ -290,160 +255,6 @@ fn summarize_refresh_result(value: &Value, provider_id: Option<&str>) -> (String
         format!("Synced {model_count} models across {provider_count} {noun}."),
         json!({ "providers": provider_count, "count": model_count }),
     )
-}
-
-fn provider_id_from_payload(payload: &Value) -> Option<String> {
-    state::payload_string(payload, "provider_id").or_else(|| {
-        let field_id = state::payload_string(payload, "field_id")?;
-        field_id
-            .strip_prefix("provider_api_key_")
-            .or_else(|| field_id.strip_prefix("provider_base_url_"))
-            .map(str::to_owned)
-    })
-}
-
-fn save_request_from_payload(
-    provider_id: &str,
-    model: Option<String>,
-    payload: &Value,
-) -> SaveProviderReq {
-    let key_field = format!("provider_api_key_{provider_id}");
-    let url_field = format!("provider_base_url_{provider_id}");
-    let field_id = state::payload_string(payload, "field_id");
-    let direct_key = field_id
-        .as_deref()
-        .filter(|id| *id == key_field)
-        .and_then(|_| state::payload_text(payload, "value"));
-    let direct_url = field_id
-        .as_deref()
-        .filter(|id| *id == url_field)
-        .and_then(|_| state::payload_text(payload, "value"));
-    SaveProviderReq {
-        provider_id: provider_id.to_owned(),
-        model,
-        api_key: field(payload, &key_field)
-            .or_else(|| field(payload, "provider_api_key"))
-            .or(direct_key),
-        base_url: field(payload, &url_field)
-            .or_else(|| field(payload, "provider_base_url"))
-            .or(direct_url),
-        account_id: None,
-    }
-}
-
-async fn save_provider<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    let Some(provider_id) = provider_id_from_payload(payload) else {
-        return Ok(failed("missing provider_id".to_owned()));
-    };
-    let view = providers::load_for_session(host, &provider_id, None).await;
-    let model = view.selected.as_ref().and_then(|provider| {
-        if provider.id == view.state.active_provider_id && !view.state.active_model.is_empty() {
-            Some(view.state.active_model.clone())
-        } else {
-            provider.models.first().cloned()
-        }
-    });
-    let request = save_request_from_payload(&provider_id, model, payload);
-    match call_json::<_, _, Value>(host, services::PROVIDERS, "save_provider", &request).await {
-        Ok(value) => {
-            let banner = connected_banner(&value, &provider_id);
-            update(host, |studio| {
-                studio.selected_provider_id = provider_id.clone();
-                studio.status_banner = Some(banner);
-            })
-            .await?;
-            Ok(done(json!({ "provider_id": provider_id })))
-        }
-        Err(error) => {
-            let res = failure(error);
-            let msg = res.message.clone();
-            let _ = update(host, |studio| studio.status_banner = msg).await;
-            Ok(res)
-        }
-    }
-}
-
-fn connected_banner(value: &Value, provider_id: &str) -> String {
-    let parsed = serde_json::from_value::<nacho_contracts::providers::ProviderStateRes>(
-        value.clone(),
-    )
-    .ok();
-    let Some(provider) = parsed.and_then(|state| {
-        state
-            .providers
-            .into_iter()
-            .find(|preset| preset.id == provider_id)
-    }) else {
-        return format!("Connected {provider_id}.");
-    };
-    let count = provider.models.len();
-    if count > 0 {
-        format!("Connected {} — {count} models loaded.", provider.label)
-    } else {
-        format!("Connected {}.", provider.label)
-    }
-}
-
-async fn test_provider<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    let Some(provider_id) = state::payload_string(payload, "provider_id") else {
-        return Ok(failed("missing provider_id".to_owned()));
-    };
-    let request = TestProviderReq {
-        provider_id,
-        model: None,
-        account_id: None,
-    };
-    match call_json::<_, _, TestProviderRes>(
-        host,
-        services::PROVIDERS,
-        "test_provider",
-        &request,
-    )
-    .await
-    {
-        Ok(response) => {
-            let banner = response.message.clone();
-            let _ = update(host, |studio| studio.status_banner = Some(banner)).await;
-            if response.ok {
-                Ok(done(json!({ "message": response.message })))
-            } else {
-                Ok(failed(response.message))
-            }
-        }
-        Err(error) => {
-            let res = failure(error);
-            let msg = res.message.clone();
-            let _ = update(host, |studio| studio.status_banner = msg).await;
-            Ok(res)
-        }
-    }
-}
-
-async fn clear_provider_key<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    let Some(provider_id) = state::payload_string(payload, "provider_id") else {
-        return Ok(failed("missing provider_id".to_owned()));
-    };
-    let view = providers::load_for_session(host, &provider_id, None).await;
-    let label = view
-        .selected
-        .as_ref()
-        .filter(|preset| preset.id == provider_id)
-        .map_or(provider_id.as_str(), |preset| preset.label.as_str())
-        .to_owned();
-    let request = json!({ "provider_id": &provider_id });
-    if host
-        .call(services::PROVIDERS, "clear_key", request)
-        .await
-        .is_ok()
-    {
-        let _ = update(host, |studio| {
-            studio.selected_provider_id = state::NONE_SELECTED.to_owned();
-            studio.status_banner = Some(format!("Disconnected {label}."));
-        })
-        .await;
-        return Ok(done(json!({ "cleared": provider_id })));
-    }
-    Ok(failed("Could not disconnect provider.".to_owned()))
 }
 
 async fn selection_session<H: Host>(
@@ -620,30 +431,6 @@ async fn set_project<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, 
     }
     state::emit_updated(host).await?;
     Ok(done(json!({ "project_id": project_id })))
-}
-
-async fn add_project<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    let Some(path) = field(payload, "workspace_path")
-        .or_else(|| state::payload_text(payload, "path"))
-    else {
-        return Ok(failed("workspace path is required".to_owned()));
-    };
-    let request = AddProjectReq {
-        path,
-        name: None,
-        remote_url: None,
-    };
-    match call_json::<_, _, ProjectInfo>(host, services::PROJECTS, "add", &request).await {
-        Ok(project) => {
-            let select = SelectProjectReq {
-                project_id: project.id.clone(),
-            };
-            let _ = call_json::<_, _, Value>(host, services::PROJECTS, "select", &select).await;
-            state::emit_updated(host).await?;
-            Ok(done(json!({ "project_id": project.id })))
-        }
-        Err(error) => Ok(failure(error)),
-    }
 }
 
 pub(super) fn field(payload: &Value, key: &str) -> Option<String> {

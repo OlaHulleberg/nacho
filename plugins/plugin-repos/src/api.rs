@@ -58,7 +58,6 @@ pub(crate) async fn dispatch<H: Host>(
         ));
     }
     match method {
-        "get_update_notice" | "dismiss_update_notice" => Ok(Value::Null),
         "summary" => summary::load(host).await,
         "get_state" => {
             let mut state = build_state(host).await?;

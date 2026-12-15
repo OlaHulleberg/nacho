@@ -140,7 +140,6 @@ impl FakeHost {
                 }
                 Ok(state.clone())
             }
-            "test_provider" => Ok(json!({"ok": true, "message": "reachable"})),
             _ => Ok(Value::Null),
         }
     }
@@ -549,7 +548,6 @@ fn target(
         connect_label: connect.map(|_| "Sign in".to_owned()),
         disconnect_action: connect.map(|_| "sign_out".to_owned()),
         deploy_plan: None,
-        auth_prompt: None,
         inventory: None,
     }
 }
@@ -837,36 +835,6 @@ fn settings_page_switches_between_runtimes_and_workspaces_tabs() {
     let workspaces_tree = render(&host);
     assert!(workspaces_tree.contains("Local Workspaces"));
     assert!(workspaces_tree.contains("workspace_path"));
-}
-
-#[test]
-fn settings_runtimes_renders_auth_prompt_panel() {
-    let mut list = runtimes(false);
-    list.runtimes[1].readiness = RuntimeReadiness::SettingUp;
-    list.runtimes[1].auth_prompt = Some(nacho_contracts::runtime::RuntimeAuthPrompt {
-        title: "Sign in to Remote".to_owned(),
-        instructions: "Open the link below.".to_owned(),
-        auth_url: ["https:", "/", "/auth.example.test/oauth2/auth?state=s1"].concat(),
-        callback_placeholder: Some("Paste redirect URL".to_owned()),
-        submit_action: "submit_auth_callback".to_owned(),
-        submit_label: "Complete sign-in".to_owned(),
-        cancel_action: Some("cancel_auth".to_owned()),
-        error: None,
-    });
-    let host = FakeHost {
-        providers: Mutex::new(provider_state(true)),
-        runtimes: Mutex::new(list),
-        projects: Mutex::new(projects()),
-        ..FakeHost::default()
-    };
-    assert!(action(&host, "set_settings_tab", json!({ "tab": "runtimes" })).ok);
-    let tree = render(&host);
-    assert!(tree.contains("Sign in to Remote"));
-    assert!(tree.contains("Open sign-in page"));
-    assert!(tree.contains("runtime-auth-copy-remote"));
-    assert!(tree.contains("runtime-auth-callback-remote"));
-    assert!(tree.contains("runtime-auth-submit-remote"));
-    assert!(tree.contains("runtime-auth-cancel-remote"));
 }
 
 #[test]
@@ -2042,7 +2010,7 @@ fn unavailable_thread_provider_never_borrows_default_capabilities() {
         &host, "existing", "absent", "first", None,
     ))
     .expect("save");
-    let view = block_on(crate::providers::load(&host, ""));
+    let view = block_on(crate::providers::load(&host));
     assert_eq!(view.state.active_provider_id, "absent");
     assert_eq!(view.state.active_model, "first");
     assert!(!view.state.ready);
@@ -2074,7 +2042,7 @@ fn legacy_threads_follow_the_default_until_selected_and_draft_actions_stay_unsco
             .is_none()
     );
     assert_eq!(
-        block_on(crate::providers::load(&host, ""))
+        block_on(crate::providers::load(&host))
             .state
             .active_model,
         "first"

@@ -56,8 +56,7 @@ class Deployment(unittest.TestCase):
             self.port = sock.getsockname()[1]
         url = f"http://127.0.0.1:{server.server_port}/"
         self.spec = dict(binary_url=url + ASSET, checksums_url=url + "SHA256SUMS",
-                         expected_sha256=None, port=self.port, minimum=16, idle=60,
-                         start_command="nacho-acp-proxy")
+                         expected_sha256=None, port=self.port, minimum=17, idle=60)
         self.addCleanup(self.stop)
 
     def stop(self):
@@ -88,7 +87,7 @@ class Deployment(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)
 
-    def manifest(self, digest, size, build="abcdef123456", version="0.1.1", proxy_api=16):
+    def manifest(self, digest, size, build="abcdef123456", version="0.1.1", proxy_api=17):
         item = dict(filename=ASSET, sha256=digest, size=size)
         data = dict(schema_version=1, proxy_api=proxy_api, version=version, build_id=build,
                     git_sha=build.ljust(40, "0"), artifacts={ARCH: item})
@@ -106,7 +105,7 @@ class ReleaseTests(Deployment):
         digest = hashlib.sha256(self.asset.read_bytes()).hexdigest()
         item = dict(filename=ASSET, url=self.spec["binary_url"], sha256=digest,
                     size=self.asset.stat().st_size)
-        data = dict(schema_version=1, proxy_api=16, proxy_api_min=15, version=version,
+        data = dict(schema_version=1, proxy_api=17, proxy_api_min=15, version=version,
                     build_id=build, artifacts={ARCH: item})
         (self.dist / "manifest.json").write_text(json.dumps(data))
         (self.dist / "SHA256SUMS").write_text(f"{digest}  {ASSET}\n")
@@ -118,7 +117,7 @@ class ReleaseTests(Deployment):
         self.publish("0.1.2", "old-1")
         old = self.deploy()
         self.assertEqual(old["build_id"], "old-1")
-        self.assertEqual(old["proxy_api"], 16)
+        self.assertEqual(old["proxy_api"], 17)
         digest = self.publish("0.1.3", "new-2")
         busy = self.home / "busy"
         busy.touch()
@@ -129,7 +128,7 @@ class ReleaseTests(Deployment):
         self.spec["release"]["artifacts"][ARCH]["sha256"] = digest
         current = self.deploy()
         self.assertEqual((current["version"], current["build_id"], current["proxy_api"]),
-                         ("0.1.3", "new-2", 16))
+                         ("0.1.3", "new-2", 17))
         metadata = self.root / "current/identity"
         self.assertEqual(json.loads(metadata.read_text())["sha256"], digest)
         requests = len(self.requests)
@@ -148,10 +147,7 @@ class ReleaseTests(Deployment):
         finally:
             conn.close()
 
-    def test_reject_bad_assets_before_replacing_legacy(self):
-        legacy = self.home / ".local/bin/nacho-acp-proxy"
-        legacy.parent.mkdir(parents=True)
-        legacy.write_text("old-api-14")
+    def test_reject_bad_assets_before_activation(self):
         bad = b"unrunnable"
         digest = hashlib.sha256(bad).hexdigest()
         self.manifest(digest, len(bad))
@@ -165,7 +161,6 @@ class ReleaseTests(Deployment):
         self.deploy("Exec format error")
         self.assertFalse((self.root / "current").exists())
         self.assertFalse(list(self.root.glob(".candidate-*")))
-        self.assertEqual(legacy.read_text(), "old-api-14")
 
     def test_unit_installed_once(self):
         scope = {"root": self.root, "UNIT_DIR": self.home}

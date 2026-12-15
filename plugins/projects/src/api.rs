@@ -10,7 +10,6 @@ use nacho_contracts::projects::{
 use nacho_contracts::providers::DetectEnvRes;
 use nacho_contracts::services;
 use nacho_contracts::topics;
-use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -93,7 +92,6 @@ pub(crate) async fn dispatch<H: Host>(
         "git_diff" => git_diff(host, decode(input)?).await,
         "list_files" => list_files(host, decode(input)?).await,
         "read_file" => read_file(host, decode(input)?).await,
-        "ui_action" => ui_action(host, decode(input)?).await,
         _ => Err(unknown(service, method)),
     }
 }
@@ -115,12 +113,6 @@ struct ReadFileInput {
     #[serde(default)]
     session_id: Option<String>,
     path: String,
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct SelectPayload {
-    #[serde(default, alias = "id")]
-    project_id: Option<String>,
 }
 
 async fn list_projects<H: Host>(host: &H) -> Result<Value, HostError> {
@@ -389,91 +381,6 @@ async fn read_file<H: Host>(host: &H, input: ReadFileInput) -> Result<Value, Hos
     };
     let response: LocalFsReadRes = call_json(host, services::FS_LOCAL, "read", &request).await?;
     encode(&response)
-}
-
-async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
-    let result = match request.action_id.as_str() {
-        "select_project" => ui_select(host, request.payload).await?,
-        "add_project" => ui_add(host, request.payload).await?,
-        "remove_project" => ui_remove(host, request.payload).await?,
-        other => ui_failure(format!("unsupported project action {other}")),
-    };
-    encode(&result)
-}
-
-async fn ui_select<H: Host>(host: &H, payload: Value) -> Result<UiActionRes, HostError> {
-    let request: SelectPayload = match decode(payload) {
-        Ok(value) => value,
-        Err(_) => return Ok(ui_failure("invalid select_project payload")),
-    };
-    let Some(project_id) = request.project_id else {
-        return Ok(ui_failure("select_project requires project_id"));
-    };
-    match select_project(
-        host,
-        SelectProjectReq {
-            project_id: project_id.clone(),
-        },
-    )
-    .await
-    {
-        Ok(_) => Ok(ui_success(
-            "Project selected",
-            json!({"project_id": project_id}),
-        )),
-        Err(error) => Ok(ui_failure(error.message)),
-    }
-}
-
-async fn ui_add<H: Host>(host: &H, payload: Value) -> Result<UiActionRes, HostError> {
-    let request: AddProjectReq = match decode(payload) {
-        Ok(value) => value,
-        Err(_) => return Ok(ui_failure("add_project requires a path")),
-    };
-    match add_project(host, request).await {
-        Ok(info) => Ok(ui_success("Project added", info)),
-        Err(error) => Ok(ui_failure(error.message)),
-    }
-}
-
-async fn ui_remove<H: Host>(host: &H, payload: Value) -> Result<UiActionRes, HostError> {
-    let request: SelectPayload = match decode(payload) {
-        Ok(value) => value,
-        Err(_) => return Ok(ui_failure("invalid remove_project payload")),
-    };
-    let Some(project_id) = request.project_id else {
-        return Ok(ui_failure("remove_project requires project_id"));
-    };
-    match remove_project(
-        host,
-        SelectProjectReq {
-            project_id: project_id.clone(),
-        },
-    )
-    .await
-    {
-        Ok(_) => Ok(ui_success(
-            "Project removed",
-            json!({"project_id": project_id}),
-        )),
-        Err(error) => Ok(ui_failure(error.message)),
-    }
-}
-
-fn ui_success(message: impl Into<String>, data: Value) -> UiActionRes {
-    UiActionRes {
-        ok: true,
-        message: Some(message.into()),
-        data,
-    }
-}
-
-fn ui_failure(message: impl Into<String>) -> UiActionRes {
-    UiActionRes {
-        ok: false,
-        message: Some(message.into()),
-        data: Value::Null,
-    }
 }
 
 async fn ensure_initial<H: Host>(host: &H) -> Result<(), HostError> {

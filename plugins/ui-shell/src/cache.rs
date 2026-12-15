@@ -479,12 +479,8 @@ fn is_center_only_action(action_id: Option<&str>) -> bool {
         action_id,
         Some(
             "toggle_pin_model"
-                | "set_provider"
-                | "save_provider"
-                | "test_provider"
                 | "refresh_models"
                 | "sync_stale_models"
-                | "clear_provider_key"
                 | "set_model"
                 | "set_reasoning"
                 | "set_permission_mode"
@@ -492,7 +488,6 @@ fn is_center_only_action(action_id: Option<&str>) -> bool {
                 | "set_default_runtime"
                 | "open_file"
                 | "stop_turn"
-                | "resume"
                 | "toggle_scope"
                 | "reset_overrides"
         )

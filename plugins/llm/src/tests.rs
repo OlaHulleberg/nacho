@@ -18,7 +18,6 @@ pub(crate) struct FakeTransport {
     direct: Mutex<Vec<CompleteReq>>,
     providers: Mutex<Option<ProviderStateRes>>,
     streams: Mutex<Vec<Value>>,
-    stream_available: bool,
     status: u16,
     body: String,
 }
@@ -31,15 +30,9 @@ impl FakeTransport {
             direct: Mutex::new(Vec::new()),
             providers: Mutex::new(None),
             streams: Mutex::new(Vec::new()),
-            stream_available: true,
             status,
             body: body.to_owned(),
         }
-    }
-
-    fn without_stream(mut self) -> Self {
-        self.stream_available = false;
-        self
     }
 
     fn with_providers(self, state: ProviderStateRes) -> Self {
@@ -102,12 +95,6 @@ impl Transport for FakeTransport {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(input.clone());
-            if !self.stream_available {
-                return Err(Fault::new(
-                    "unknown_method",
-                    "unsupported http method request_stream",
-                ));
-            }
             let response = HttpResponse {
                 status: self.status,
                 headers: BTreeMap::new(),
@@ -536,19 +523,6 @@ fn openai_stream_falls_back_to_json_payload() {
     assert_eq!(reply["content"], json!("plain"));
     assert_eq!(reply["finish_reason"], json!("stop"));
     assert!(transport.sent().is_empty());
-}
-
-#[test]
-fn openai_stream_falls_back_when_host_lacks_method() {
-    let transport = FakeTransport::new(200, OPENAI_SSE).without_stream();
-    let reply = call(&transport, &stream_request("openai-compatible", "m"));
-    assert_eq!(reply["content"], json!("Hello"));
-    let sent = transport.sent();
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].url, "https://api.openai.com/v1/chat/completions");
-    let body: Value =
-        serde_json::from_str(sent[0].body.as_deref().unwrap_or_default()).expect("body");
-    assert_eq!(body["stream"], json!(true));
 }
 
 #[test]

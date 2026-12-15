@@ -121,9 +121,6 @@ async fn navigation<H: Host>(host: &H, req: &UiActionReq) -> Result<UiActionRes,
             if let Err(message) = titles::save(host, &id, &field, &req.payload).await {
                 return Ok(failed(message));
             }
-            if let Some(Value::Object(names)) = studio.preferences.get_mut("thread_titles") {
-                names.remove(&id);
-            }
         }
         _ => {
             if req.action_id == "pick_thread" && id.is_some() {

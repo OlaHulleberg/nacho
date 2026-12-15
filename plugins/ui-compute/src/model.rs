@@ -41,7 +41,6 @@ impl ComputeRow {
         self.runtime.as_ref().is_some_and(|rt| {
             rt.connect_action.is_some()
                 || rt.disconnect_action.is_some()
-                || rt.auth_prompt.is_some()
                 || rt.deploy_plan.is_some()
                 || rt.inventory.is_some()
         })

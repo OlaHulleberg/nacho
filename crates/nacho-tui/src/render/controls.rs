@@ -14,7 +14,6 @@ use crate::state::{ActionSpec, DropdownPopupSpec, HitAction, HitRegion};
 pub fn render<'a>(ctx: &mut RenderCtx<'a>, node: &'a UiNode, area: Rect, buf: &mut Buffer) {
     match node {
         UiNode::ActionButton { .. } => render_action_button(ctx, node, area, buf),
-        UiNode::Button { .. } => render_button(ctx, node, area, buf),
         UiNode::ListItem { .. } => render_list_item(ctx, node, area, buf),
         UiNode::ToggleSwitch { .. } => render_toggle(ctx, node, area, buf),
         UiNode::Collapsible { .. } => render_collapsible(ctx, node, area, buf),
@@ -107,42 +106,6 @@ fn button_colors(
             if focused { ctx.palette.hover } else { ctx.parent_bg },
         ),
     }
-}
-
-fn render_button(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, buf: &mut Buffer) {
-    let UiNode::Button {
-        label,
-        action_id,
-        tone,
-        payload,
-    } = node
-    else {
-        return;
-    };
-    let id = format!("btn:{action_id}");
-    let focused = ctx.is_focused(&id);
-    let fg = if focused {
-        ctx.palette.accent
-    } else {
-        ctx.palette.tone(*tone)
-    };
-    let text = markdown::truncate(&format!("[ {label} ]"), usize::from(area.width));
-    Paragraph::new(text)
-        .style(Style::default().fg(fg).bg(ctx.palette.hover))
-        .render(area, buf);
-    ctx.record_hit(HitRegion {
-        id: id.clone(),
-        rect: area,
-        action: HitAction::Dispatch(ActionSpec {
-            surface_id: id,
-            service: String::new(),
-            plugin_id: String::new(),
-            action_id: action_id.clone(),
-            payload: payload.clone(),
-            field_ids: Vec::new(),
-        }),
-        focusable: true,
-    });
 }
 
 fn render_list_item(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, buf: &mut Buffer) {

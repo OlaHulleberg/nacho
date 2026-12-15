@@ -4,7 +4,7 @@ use gpui::{
 };
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, h_flex};
-use nacho_contracts::ui::{ButtonVariant, UiActionReq, UiNode, UiTone};
+use nacho_contracts::ui::{ButtonVariant, UiActionReq, UiNode};
 use serde_json::Value;
 
 use crate::app::NachoApp;
@@ -92,66 +92,6 @@ fn danger_button_style(palette: NachoPalette) -> ButtonStyle {
         icon_fg: palette.failed_fg,
         hover_fg: palette.failed_fg,
     }
-}
-
-pub(super) fn render_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
-    let UiNode::Button {
-        label,
-        action_id,
-        tone,
-        payload,
-    } = node
-    else {
-        return div().into_any_element();
-    };
-    let req = UiActionReq {
-        surface_id: String::new(),
-        plugin_id: String::new(),
-        service: String::new(),
-        action_id: action_id.clone(),
-        payload: payload.clone(),
-    };
-    let variant = match tone {
-        UiTone::Accent => ButtonVariant::Primary,
-        UiTone::Danger => ButtonVariant::Danger,
-        UiTone::Muted => ButtonVariant::Ghost,
-        UiTone::Default | UiTone::Success | UiTone::Warning => ButtonVariant::Secondary,
-    };
-    let style = button_style(variant, rctx.palette);
-    let hover_border = style.hover_border;
-    let mut el = h_flex()
-        .id(SharedString::from(format!("ui-btn-{path}-{action_id}")))
-        .h(px(28.))
-        .px_2p5()
-        .rounded(px(8.))
-        .items_center()
-        .justify_center()
-        .bg(style.bg)
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(style.fg)
-        .cursor_pointer()
-        .hover(move |s| {
-            let s = s.bg(style.hover_bg).text_color(style.hover_fg);
-            if let Some(border) = hover_border {
-                s.border_color(border)
-            } else {
-                s
-            }
-        })
-        .active(move |s| s.bg(style.pressed_bg))
-        .child(label.clone());
-    if let Some(border) = style.border {
-        el = el.border_1().border_color(border);
-    }
-    let ring = rctx.palette.ring();
-    el.focusable()
-        .tab_stop(true)
-        .focus_visible(move |s| s.shadow(vec![ring]))
-        .on_click(rctx.cx.listener(move |this, _, _, cx| {
-            this.dispatch_ui_action(req.clone(), cx);
-        }))
-        .into_any_element()
 }
 
 fn apply_button_interactions(

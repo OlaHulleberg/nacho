@@ -353,14 +353,13 @@ fn toggle_sidebar_and_drawer_and_reject_unknown_view() {
     assert_eq!(host.studio()["sidebar_open"], json!(false));
     assert_eq!(host.emitted(), vec![topics::UI_UPDATED.to_owned()]);
 
-    action(&host, "set_view", json!({ "view": "plugins" }));
-    action(&host, "toggle_drawer", json!({ "drawer": "files" }));
-    assert_eq!(host.studio()["drawer"], "files");
-    assert_eq!(host.studio()["active_view"], "chat");
-    action(&host, "toggle_drawer", json!({ "drawer": "files" }));
+    assert!(action(&host, "close_drawer", Value::Null).ok);
     assert_eq!(host.studio()["drawer"], "closed");
+    action(&host, "set_view", json!({ "view": "plugins" }));
+    assert!(action(&host, "toggle_panel", Value::Null).ok);
+    assert_eq!(host.studio()["drawer"], "changes");
+    assert_eq!(host.studio()["active_view"], "chat");
 
-    action(&host, "close_drawer", Value::Null);
     action(&host, "dismiss_banner", Value::Null);
     assert!(host.studio()["status_banner"].is_null());
 

@@ -122,7 +122,7 @@ async fn read_sandbox<H: Host>(
         .map_err(|_| mismatch())
 }
 
-async fn get_verified<H: Host>(
+pub(crate) async fn get_verified<H: Host>(
     host: &H,
     cfg: &Connection,
     labels: &Value,
@@ -132,47 +132,6 @@ async fn get_verified<H: Host>(
         .await?
         .map(|val| verified(&val, cfg, labels, id))
         .transpose()
-}
-
-fn legacy_labels(row: &Value, cfg: &Connection, labels: &Value) -> Result<Value, HostError> {
-    let actual = &row["labels"];
-    if labels["nacho_role"] != "acp-proxy"
-        || actual["nacho_managed"] != "true"
-        || actual["nacho_acp_proxy"] != "true"
-        || actual.get("nacho_session").is_some()
-        || actual.get("nacho_restored_from").is_some()
-        || labels.get("nacho_restored_from").is_some()
-        || !org_matches(row, cfg)
-    {
-        return Err(mismatch());
-    }
-    let mut merged = actual.clone();
-    for (key, value) in labels.as_object().ok_or_else(mismatch)? {
-        if actual.get(key).is_some_and(|old| old != value) {
-            return Err(mismatch());
-        }
-        merged[key] = value.clone();
-    }
-    Ok(merged)
-}
-
-pub(crate) async fn get_bound<H: Host>(
-    host: &H,
-    cfg: &Connection,
-    labels: &Value,
-    id: &str,
-) -> Result<Option<(SandboxRecord, Option<Value>)>, HostError> {
-    let Some(val) = read_sandbox(host, cfg, id).await? else {
-        return Ok(None);
-    };
-    let row = val.get("sandbox").unwrap_or(&val);
-    let record = checked_record(&val, labels, id)?;
-    let patch = if matches_scope(row, cfg, labels) {
-        None
-    } else {
-        Some(legacy_labels(row, cfg, labels)?)
-    };
-    Ok(Some((record, patch)))
 }
 
 impl Scope {
@@ -292,13 +251,9 @@ impl Scope {
             return Err(mismatch());
         }
         if row.get("labels").is_some_and(Value::is_object) {
-            if matches_scope(row, cfg, &self.labels) || legacy_labels(row, cfg, &self.labels).is_ok()
-            {
-                return checked_record(val, &self.labels, id).map(Some);
-            }
-            return Err(mismatch());
+            return verified(val, cfg, &self.labels, id).map(Some);
         }
-        let Some((mut bound, _)) = get_bound(host, cfg, &self.labels, id).await? else {
+        let Some(mut bound) = get_verified(host, cfg, &self.labels, id).await? else {
             return Ok(None);
         };
         let parsed = parse_sandbox_record(val);
@@ -327,7 +282,7 @@ impl Scope {
             State::Vacant if self.labels["nacho_role"] == "acp-proxy" => {}
             _ => return Err(mismatch()),
         }
-        let Some((record, patch)) = get_bound(host, cfg, &self.labels, id).await? else {
+        let Some(record) = get_verified(host, cfg, &self.labels, id).await? else {
             return Ok(None);
         };
         if matches!(journal.state, State::Vacant)
@@ -337,20 +292,6 @@ impl Scope {
             && !matches!(&journal.state, State::Bound(bound) if bound == id)
         {
             return Err(mismatch());
-        }
-        if let Some(merged) = patch {
-            let _ = send_raw(
-                host,
-                cfg,
-                BoatCall {
-                    method: "PATCH",
-                    path: &format!("/sandboxes/{id}"),
-                    body: Some(json!({"labels":merged})),
-                    idem_key: None,
-                    timeout_ms: Some(3_000),
-                },
-            )
-            .await;
         }
         Ok(Some(record))
     }
@@ -539,38 +480,6 @@ mod tests {
         }
         row["orgId"] = json!("beta");
         assert!(verified(&row, &cfg, scope.labels(), "vm1").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn only_compatible_legacy_acp_labels_can_be_merged() -> Result<(), HostError> {
-        let cfg = config();
-        let acp = block_on(Scope::new(&Fake, &cfg, None))?;
-        let workspace = block_on(Scope::new(&Fake, &cfg, Some("session")))?;
-        let row = json!({"orgId":"alpha","labels":{
-            "nacho_managed":"true","nacho_acp_proxy":"true","extra":"keep"
-        }});
-        assert!(!matches_scope(&row, &cfg, acp.labels()));
-        let mut wrong_org = row.clone();
-        wrong_org["orgId"] = json!("other");
-        assert!(legacy_labels(&wrong_org, &cfg, acp.labels()).is_err());
-        let merged = legacy_labels(&row, &cfg, acp.labels())?;
-        assert_eq!(merged["extra"], "keep");
-        assert!(matches_scope(&json!({"labels":merged}), &cfg, acp.labels()));
-        assert!(legacy_labels(&row, &cfg, workspace.labels()).is_err());
-        for key in [
-            "nacho_managed",
-            "nacho_acp_proxy",
-            "nacho_deployment",
-            "nacho_claim",
-            "nacho_role",
-            "nacho_session",
-        ] {
-            let mut foreign = row.clone();
-            foreign["labels"][key] = json!("other");
-            assert!(legacy_labels(&foreign, &cfg, acp.labels()).is_err());
-        }
-        assert!(legacy_labels(&json!({"labels":row["labels"]}), &cfg, acp.labels()).is_err());
         Ok(())
     }
 

@@ -134,76 +134,18 @@ fn read_usage_limits_uses_batch_forwards_force_and_retries_stale_endpoint() {
     assert!(reqs.iter().all(|(u, _)| !u.ends_with("/v1/usage/limits")));
 }
 
-struct BarrierUsageHost {
-    inner: FakeHost,
-    beta_started: Arc<AtomicBool>,
-    single_calls: Arc<AtomicUsize>,
-}
-
-impl Host for BarrierUsageHost {
-    fn call<'a>(
-        &'a self,
-        service: &'a str,
-        method: &'a str,
-        input: Value,
-    ) -> HostFuture<'a, Result<Value, HostError>> {
-        if service == services::HTTP && method == "request" {
-            let url = input["url"].as_str().unwrap_or_default().to_owned();
-            let body: Value = input["body"]
-                .as_str()
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or(Value::Null);
-            if url.ends_with("/v1/usage/limits") {
-                self.single_calls.fetch_add(1, Ordering::SeqCst);
-                let id = body["harness"]["id"].as_str().unwrap_or_default().to_owned();
-                if id == "beta" {
-                    self.beta_started.store(true, Ordering::SeqCst);
-                    return self.inner.call(service, method, input);
-                }
-                if id == "alpha" {
-                    let flag = self.beta_started.clone();
-                    return Box::pin(async move {
-                        WaitForFlag(flag).await;
-                        self.inner.call(service, method, input).await
-                    });
-                }
-            }
-        }
-        self.inner.call(service, method, input)
-    }
-
-    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
-        self.inner.emit(topic, data)
-    }
-}
-
 #[test]
-fn read_usage_limits_falls_back_concurrently_on_404() {
-    let inner = setup_configured_host();
+fn read_usage_limits_reports_batch_404_without_single_requests() {
+    let host = setup_configured_host();
     register_harnesses(
-        &inner,
+        &host,
         vec![usage_harness("alpha", "Alpha"), usage_harness("beta", "Beta")],
     );
-    *inner.usage_batch_response.lock().unwrap() = Some(HttpResponse {
+    *host.usage_batch_response.lock().unwrap() = Some(HttpResponse {
         status: 404,
         headers: BTreeMap::new(),
         body: "not found".to_owned(),
     });
-    set_json_resp(
-        &inner.usage_single_response,
-        serde_json::to_string(&AcpProxyUsageLimitsRes {
-            plan: Some("legacy".to_owned()),
-            banked_resets: None,
-            windows: vec![sample_window("5h", 15.0)],
-            detail: None,
-        })
-        .unwrap(),
-    );
-    let host = BarrierUsageHost {
-        inner,
-        beta_started: Arc::new(AtomicBool::new(false)),
-        single_calls: Arc::new(AtomicUsize::new(0)),
-    };
     let res: UsageLimitsRes = serde_json::from_value(
         block_on(api::dispatch(
             &host,
@@ -215,9 +157,8 @@ fn read_usage_limits_falls_back_concurrently_on_404() {
     )
     .unwrap();
     assert_eq!(res.snapshots.len(), 2);
-    assert!(host.beta_started.load(Ordering::SeqCst));
-    assert_eq!(host.single_calls.load(Ordering::SeqCst), 2);
-    assert!(res.snapshots.iter().all(|s| s.plan.as_deref() == Some("legacy")));
+    assert!(res.snapshots.iter().all(|s| s.detail.is_some()));
+    assert!(host.http_requests.lock().unwrap().iter().all(|(url, _)| !url.ends_with("/v1/usage/limits")));
 }
 
 fn sample_batch_models_response() -> AcpProxyModelsBatchRes {
@@ -286,7 +227,7 @@ fn list_models_batch_matches_providers_schema_updates_cache_and_isolates_errors(
 }
 
 #[test]
-fn list_models_batch_falls_back_to_v1_models_on_404() {
+fn list_models_batch_reports_404_without_single_requests() {
     let host = setup_configured_host();
     let mut a = sample_harness();
     a.id = "alpha".to_owned();
@@ -298,10 +239,6 @@ fn list_models_batch_falls_back_to_v1_models_on_404() {
         headers: BTreeMap::new(),
         body: "not found".to_owned(),
     });
-    set_json_resp(
-        &host.models_response,
-        serde_json::to_string(&single_model_catalog("legacy-m", "Legacy M")).unwrap(),
-    );
     host.http_requests.lock().unwrap().clear();
     let req = json!({
         "items": [
@@ -310,18 +247,10 @@ fn list_models_batch_falls_back_to_v1_models_on_404() {
         ],
         "force": true
     });
-    let res = block_on(api::dispatch(&host, services::ACP_REMOTE, "list_models_batch", req))
-        .unwrap();
-    let items = res["items"].as_array().unwrap();
-    assert_eq!(items[0]["models"], json!(["legacy-m"]));
-    assert_eq!(items[1]["models"], json!(["legacy-m"]));
-    let reqs = host.http_requests.lock().unwrap();
-    let single_calls: Vec<_> = reqs
-        .iter()
-        .filter(|(u, _)| u.ends_with("/v1/models"))
-        .collect();
-    assert_eq!(single_calls.len(), 2);
-    assert_eq!(single_calls[0].1.as_ref().unwrap()["force"], true);
+    let error = block_on(api::dispatch(&host, services::ACP_REMOTE, "list_models_batch", req))
+        .unwrap_err();
+    assert_eq!(error.code, "acp_models_http");
+    assert!(model_requests(&host).is_empty());
 }
 
 fn setup_signed_in_auth_and_multi_host() -> FakeHost {

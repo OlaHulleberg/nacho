@@ -927,8 +927,8 @@ async fn invoke_proxy_turn_with_refresh<H: Host>(
     )
     .await;
     match response {
-        Ok((resp_body, streamed)) => {
-            let parsed = parse_turn(host, &grant.endpoint, proxy_req, &resp_body, streamed).await;
+        Ok(resp_body) => {
+            let parsed = parse_turn(host, &grant.endpoint, proxy_req, &resp_body).await;
             recover_on_stream_err(host, &grant.endpoint, proxy_req, receipt, parsed).await
         }
         Err(ProxyStreamError::PreFirstByte(_)) if grant.endpoint.ephemeral => {
@@ -970,9 +970,7 @@ async fn invoke_proxy_turn_once<H: Host>(
     .await
     .map_err(ProxyStreamError::into_host_error);
     let result = match response {
-        Ok((resp_body, streamed)) => {
-            parse_turn(host, endpoint, proxy_req, &resp_body, streamed).await
-        }
+        Ok(resp_body) => parse_turn(host, endpoint, proxy_req, &resp_body).await,
         Err(err) => Err(err),
     };
     recover_on_stream_err(host, endpoint, proxy_req, receipt, result).await
@@ -1001,7 +999,6 @@ pub(crate) async fn parse_turn<H: Host>(
     endpoint: &AcpHostEndpoint,
     proxy_req: &AcpProxyTurnReq,
     body: &str,
-    streamed: bool,
 ) -> Result<stream::SseTurnOutcome, HostError> {
     let ctx = stream::SseContext {
         session_id: &proxy_req.session_id,
@@ -1010,7 +1007,6 @@ pub(crate) async fn parse_turn<H: Host>(
         harness_id: &proxy_req.harness.id,
         harness_label: &proxy_req.harness.label,
         model: proxy_req.model.as_deref().unwrap_or(""),
-        emit_deltas: !streamed,
     };
     stream::parse_and_emit_sse(host, &ctx, body).await
 }
@@ -1021,7 +1017,7 @@ pub(crate) async fn proxy_stream<H: Host>(
     session: &str,
     path: &str,
     body: Option<String>,
-) -> Result<(String, bool), HostError> {
+) -> Result<String, HostError> {
     proxy_stream_detail(host, endpoint, session, path, body)
         .await
         .map_err(ProxyStreamError::into_host_error)
@@ -1033,7 +1029,7 @@ async fn proxy_stream_detail<H: Host>(
     session: &str,
     path: &str,
     body: Option<String>,
-) -> Result<(String, bool), ProxyStreamError> {
+) -> Result<String, ProxyStreamError> {
     let url = append_url_path(&endpoint.endpoint_url, path);
     let method = if body.is_some() { "POST" } else { "GET" };
     let mut headers = endpoint.headers.clone();
@@ -1041,33 +1037,16 @@ async fn proxy_stream_detail<H: Host>(
     headers.insert("accept".to_owned(), "text/event-stream".to_owned());
     let stream_req = HttpStreamReq {
         method: method.to_owned(),
-        url: url.clone(),
-        headers: headers.clone(),
-        body: body.clone(),
+        url,
+        headers,
+        body,
         session_id: session.to_owned(),
         protocol: "acp-proxy".to_owned(),
         delta_extractor: Some(acp_delta_extractor()),
     };
-    let (resp, streamed) =
-        match call_json::<_, _, HttpResponse>(host, services::HTTP, "request_stream", &stream_req)
-            .await
-        {
-            Ok(resp) => (resp, true),
-            Err(err) if err.code == "unknown_method" => {
-                let fallback = HttpRequest {
-                    method: method.to_owned(),
-                    url: url.clone(),
-                    headers,
-                    body,
-                    timeout_ms: None,
-                };
-                match call_json(host, services::HTTP, "request", &fallback).await {
-                    Ok(resp) => (resp, false),
-                    Err(err) => return Err(classify_stream_transport_error(err)),
-                }
-            }
-            Err(err) => return Err(classify_stream_transport_error(err)),
-        };
+    let resp: HttpResponse = call_json(host, services::HTTP, "request_stream", &stream_req)
+        .await
+        .map_err(classify_stream_transport_error)?;
     if resp.status >= 400 {
         let snippet: String = resp.body.trim().chars().take(240).collect();
         let err = HostError::new(
@@ -1080,7 +1059,7 @@ async fn proxy_stream_detail<H: Host>(
             Err(ProxyStreamError::Other(err))
         };
     }
-    Ok((resp.body, streamed))
+    Ok(resp.body)
 }
 
 fn classify_stream_transport_error(err: HostError) -> ProxyStreamError {

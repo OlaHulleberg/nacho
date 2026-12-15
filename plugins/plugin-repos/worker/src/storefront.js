@@ -20,13 +20,12 @@ const tabs = $$("#categories button");
 
 function readPlugin(card) {
   const item = {category: "", summary: "", requires: [], provides: [], size_bytes: 0, ...records.get(card.dataset.id)};
-  const plugin = {
+  return {
     ...item, card, group: card.dataset.cat, title: $(".name span", card).textContent,
     type: $(".type", card).textContent, description: $(".desc", card).textContent,
     short: $(".mono", card).textContent, tile: $(".tile", card).outerHTML,
     app: $(".jump", card).getAttribute("href"), route: $(".name", card).getAttribute("href")
   };
-  return withManifest(plugin);
 }
 
 const catalog = $$("#results .entry").map(readPlugin);

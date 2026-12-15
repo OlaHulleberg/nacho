@@ -96,7 +96,6 @@ pub fn measure_width(node: &UiNode, state: &TuiState) -> u16 {
         UiNode::Spinner { label, .. } => label
             .as_deref()
             .map_or(2, |text| str_cols(text).saturating_add(2)),
-        UiNode::Button { label, .. } => str_cols(label).saturating_add(4),
         UiNode::ActionButton { label, icon, .. } => measure_action_btn_w(label.as_deref(), icon.as_deref()),
         UiNode::Dropdown { label, icon, .. } => measure_dropdown_w(label, icon.as_deref()),
         UiNode::ToggleSwitch { label, .. } => label
@@ -229,7 +228,6 @@ fn is_single_row_leaf(node: &UiNode) -> bool {
             | UiNode::Avatar { .. }
             | UiNode::Badge { .. }
             | UiNode::Spinner { .. }
-            | UiNode::Button { .. }
             | UiNode::ActionButton { .. }
             | UiNode::Dropdown { .. }
             | UiNode::ToggleSwitch { .. }

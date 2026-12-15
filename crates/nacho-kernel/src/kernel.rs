@@ -602,21 +602,6 @@ impl Kernel {
         self.register_plugin(instance, config).await
     }
 
-    pub async fn load_or_reload_instance(
-        &self,
-        instance: Arc<dyn PluginInstance>,
-        config: Payload,
-    ) -> Result<(PluginId, bool), KernelError> {
-        match self.register_plugin(Arc::clone(&instance), config).await {
-            Ok(id) => Ok((id, false)),
-            Err(KernelError::AlreadyRegistered(id)) => {
-                self.reload_plugin(&id, instance, None).await?;
-                Ok((id, true))
-            }
-            Err(error) => Err(error),
-        }
-    }
-
     pub async fn register_plugin(
         &self,
         instance: Arc<dyn PluginInstance>,
@@ -706,17 +691,6 @@ impl Kernel {
             self.reconcile().await;
         }
         Ok(())
-    }
-
-    pub async fn reload_bytes(
-        &self,
-        plugin_id: &str,
-        bytes: &[u8],
-        new_config: Option<Payload>,
-    ) -> Result<(), KernelError> {
-        let new_instance = self.load_instance_bytes(bytes)?;
-        self.reload_plugin(plugin_id, new_instance, new_config)
-            .await
     }
 
     pub async fn reload_plugin(
@@ -820,15 +794,6 @@ impl Kernel {
             }
         }
         owners
-    }
-
-    pub fn plugin_requires(&self, plugin_id: &str) -> Vec<String> {
-        self.inner
-            .read_reg()
-            .plugins
-            .get(plugin_id)
-            .map(|slot| slot.manifest.requires.clone())
-            .unwrap_or_default()
     }
 
     pub fn has_plugin(&self, plugin_id: &str) -> bool {

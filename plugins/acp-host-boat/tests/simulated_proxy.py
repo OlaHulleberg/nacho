@@ -11,11 +11,11 @@ BUILD = "old-1"
 FAIL_LIVE = False
 
 if "--version" in sys.argv:
-    print(f"nacho-acp-proxy {VERSION} (proxy_api=16, build_id={BUILD})")
+    print(f"nacho-acp-proxy {VERSION} (proxy_api=17, build_id={BUILD})")
     sys.exit()
 
 port = int(os.environ["NACHO_ACP_PORT"])
-identity = dict(ok=True, proxy_api=16, version=VERSION, build_id=BUILD,
+identity = dict(ok=True, proxy_api=17, version=VERSION, build_id=BUILD,
                 instance_generation=secrets.token_hex(8))
 if FAIL_LIVE and port:
     identity["build_id"] = "unexpected"

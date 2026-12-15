@@ -44,14 +44,9 @@ impl FakeHost {
 }
 
 #[test]
-fn rename_uses_manual_source_and_retires_only_the_selected_legacy_override() {
+fn rename_uses_manual_source() {
     let host = FakeHost::default();
     host.seed_session("s", "Seed", None);
-    host.store.lock().expect("store").insert(
-        ("ui_state".into(), "studio".into()),
-        json!({"thread_titles":{"s":"Legacy", "other":"Keep"}}),
-    );
-    assert!(render(&host).contains("Legacy"));
     action(&host, "rename_thread", json!({"session_id":"s"}));
     assert!(action(&host, "save_title", json!({"value":"  New name  "})).ok);
     assert_eq!(
@@ -64,7 +59,6 @@ fn rename_uses_manual_source_and_retires_only_the_selected_legacy_override() {
             expected_title: None,
         }]
     );
-    assert_eq!(host.studio()["thread_titles"], json!({"other":"Keep"}));
     assert!(render(&host).contains("New name"));
 }
 
@@ -83,5 +77,4 @@ fn failed_save_keeps_the_rename_editor_open() {
             .as_deref(),
         Some("s")
     );
-    assert!(host.studio().get("thread_titles").is_none());
 }

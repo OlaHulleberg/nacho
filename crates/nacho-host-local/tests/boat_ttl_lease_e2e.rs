@@ -89,7 +89,6 @@ struct MockBoatTelemetry {
     next_get_status: Option<StatusCode>,
     create_bodies: Vec<Value>,
     patch_bodies: Vec<(String, Value)>,
-    label_patch_status: Option<StatusCode>,
     resume_calls: usize,
     legacy_extend_calls: usize,
     get_polls: usize,
@@ -305,18 +304,6 @@ async fn handle_get(
     (StatusCode::OK, Json(sandbox_json(sb)))
 }
 
-fn patch_labels(state: &MockBoatState, id: &str, body: Value) -> (StatusCode, Json<Value>) {
-    if let Some(status) = state.lock_telemetry().label_patch_status {
-        return (status, Json(json!({"message":"unsupported labels"})));
-    }
-    let mut map = state.lock_sandboxes();
-    let Some(sb) = map.get_mut(id) else {
-        return (StatusCode::NOT_FOUND, Json(Value::Null));
-    };
-    sb.labels = body["labels"].clone();
-    (StatusCode::OK, Json(sandbox_json(sb)))
-}
-
 async fn handle_patch(
     State(state): State<Arc<MockBoatState>>,
     Path(id): Path<String>,
@@ -329,9 +316,6 @@ async fn handle_patch(
         tel.patch_bodies.push((id.clone(), body.clone()));
         tel.patch_bodies.len()
     };
-    if body["labels"].is_object() {
-        return patch_labels(&state, &id, body);
-    }
     if extend_only != Some(true) || ttl_secs.is_none_or(|v| v == 0) {
         return (
             StatusCode::BAD_REQUEST,
@@ -501,7 +485,7 @@ async fn handle_host(
 }
 
 fn proxy_identity() -> Value {
-    json!({"ok": true, "proxy_api": 16, "version": "0.1.1",
+    json!({"ok": true, "proxy_api": 17, "version": "0.1.1",
         "build_id": release::BUILD_ID, "instance_generation": "boot1"})
 }
 
@@ -515,7 +499,7 @@ async fn handle_proxy_health(
         .get("authorization")
         .is_some_and(|v| v.as_bytes().starts_with(b"Bearer nacp_"))
     {
-        return (StatusCode::OK, Json(json!({"ok": true, "proxy_api": 16})));
+        return (StatusCode::OK, Json(json!({"ok": true, "proxy_api": 17})));
     }
     let delay_ms = state.lock_cfg().health_delay_ms;
     if delay_ms > 0 {

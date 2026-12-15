@@ -1070,7 +1070,6 @@ fn target(state: TargetState) -> RuntimeTarget {
         connect_label: Some("Review & deploy".to_owned()),
         disconnect_action: Some("sign_out".to_owned()),
         deploy_plan: state.deploy_plan,
-        auth_prompt: None,
         inventory: state.inventory,
     }
 }

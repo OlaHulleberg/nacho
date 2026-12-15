@@ -4247,7 +4247,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "llm"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -4615,7 +4615,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-host-boat"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "base64 0.22.1",
  "nacho-boat-client",
@@ -4629,7 +4629,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.30"
+version = "0.1.31"
 dependencies = [
  "getrandom 0.3.4",
  "js-sys",
@@ -4656,7 +4656,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-boat-client"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "getrandom 0.3.4",
  "js-sys",
@@ -4712,7 +4712,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-durable-loop"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "js-sys",
  "nacho-contracts",
@@ -4868,7 +4868,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-plugin-repos"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -4896,7 +4896,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-projects"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -4996,7 +4996,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-providers"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -5025,7 +5025,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-local"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -5036,7 +5036,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-registry"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -5047,7 +5047,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-boat"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "nacho-boat-client",
  "nacho-contracts",
@@ -5127,7 +5127,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-compute"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -5138,7 +5138,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.33"
+version = "0.1.34"
 dependencies = [
  "getrandom 0.3.4",
  "nacho-contracts",
@@ -5172,7 +5172,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-shell"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -5183,7 +5183,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-sidebar"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -5205,7 +5205,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-workbench"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -8217,7 +8217,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",

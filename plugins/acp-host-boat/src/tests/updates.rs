@@ -9,7 +9,7 @@ fn manifest(build: &str, version: &str) -> Value {
     let tag = format!("acp-proxy-{build}-1-1");
     let base = PROXY_RELEASE_BASE.trim_end_matches("acp-proxy-latest");
     json!({
-        "schema_version":1, "proxy_api":16, "proxy_api_min":15, "version":version,
+        "schema_version":1, "proxy_api":17, "proxy_api_min":15, "version":version,
         "build_id":build, "git_sha":format!("{build}{}", "0".repeat(28)),
         "tag":"acp-proxy-latest", "immutable_tag":tag,
         "artifacts":{"aarch64":{"filename":name,"size":256,

@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { FakeEvent, installFakeDom } from "./fake-dom.js";
 import { fakeTransport, tick } from "./harness.js";
 import { boot } from "../app.js";
-import { clearComposerFields } from "../state.js";
+import { takeDrafts } from "../state.js";
 import { MAX_SUGGESTIONS, applySuggestion, matchingSuggestions, nextSuggestPopup, openSuggest, suggestToken, tokenRange } from "../render/suggest.js";
 
 const TRIGGERS = ["/", "@"];
@@ -251,14 +251,14 @@ test("suggest: cancelled press or touch-scroll does not leave pressed stuck on b
   app.destroy();
 });
 
-test("suggest: clearComposerFields closes an open popup for that composer", async () => {
+test("suggest: takeDrafts closes an open popup for that composer", async () => {
   const { win, root, app, area } = await bootSuggest();
   type(area, "/c");
   win.flushFrames();
   assert.ok(root.querySelector(".n-suggest"));
-  clearComposerFields(app.state, ["other.composer"]);
+  takeDrafts(app.state, ["other.composer"])(true);
   assert.ok(app.state.suggest);
-  clearComposerFields(app.state, ["fixture.composer"]);
+  takeDrafts(app.state, ["fixture.composer"])(true);
   assert.equal(app.state.suggest, null);
   app.destroy();
 });

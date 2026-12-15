@@ -20,7 +20,7 @@ use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, render_children, tone_badge_colors, tone_fg};
 
 pub(crate) use self::buttons::render_ui_icon;
-use self::buttons::{hover_icon, hover_icon_path, render_action_button, render_button};
+use self::buttons::{hover_icon, hover_icon_path, render_action_button};
 use self::dropdown::render_dropdown;
 pub(crate) use self::dropdown::{dropdown_menu_shell, render_dropdown_anchor};
 pub(crate) use self::dropdown_detail::DropdownCursor;
@@ -34,7 +34,6 @@ pub fn render_control_node(
 ) -> AnyElement {
     match node {
         UiNode::Dropdown { .. } => render_dropdown(rctx, node, path),
-        UiNode::Button { .. } => render_button(rctx, node, path),
         UiNode::ActionButton { .. } => render_action_button(rctx, node, path),
         UiNode::ListItem { .. } => render_list_item(rctx, node, path),
         UiNode::ToggleSwitch { .. } => render_toggle_switch(rctx, node, path),

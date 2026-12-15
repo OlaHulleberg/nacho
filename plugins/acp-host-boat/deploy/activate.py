@@ -13,9 +13,6 @@ def identity(path):
 def drain(port, token, live):
     if not live:
         return
-    if not live.get("instance_generation"):
-        require(live.get("active_sessions") == 0, "legacy proxy busy or authentication failed")
-        return
     deadline = time.monotonic() + 15
     while True:
         status = request(port, token, drain=True)
@@ -110,8 +107,6 @@ def ensure():
         require(status == 204, "proxy drain failed")
     else:
         drain(old_port, old_token, live)
-    if not known and live and not running():
-        stop_legacy(old_port)
     atomic_write(env_path, "".join(f"{k}={json.dumps(v, ensure_ascii=False)}\n"
                                    for k, v in service_env.items()))
     return activate(candidate, stale)

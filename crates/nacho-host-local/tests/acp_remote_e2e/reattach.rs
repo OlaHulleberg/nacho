@@ -40,6 +40,7 @@ async fn start_proxy(dir: &Path, addr: SocketAddr) -> TestResult<Child> {
 
 async fn setup(dir: &Path, addr: SocketAddr) -> TestResult<Kernel> {
     let (kernel, _) = boot_full_kernel(Some(&dir.join("host.db"))).await?;
+    kv_put(&kernel, "thread_titles", "settings", json!({"mode":"off"})).await?;
     let cfg = AcpRemoteConfig {
         active_host_id: "http".into(),
         idle_timeout_secs: 300,

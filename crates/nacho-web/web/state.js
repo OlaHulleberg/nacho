@@ -131,14 +131,6 @@ export function composersAcceptImages(state, fieldIds) {
 }
 
 /**
- * @param {ClientState} state
- * @param {string[]} fieldIds
- */
-export function clearComposerFields(state, fieldIds) {
-  takeDrafts(state, fieldIds)(true);
-}
-
-/**
  * Hold the submitted objects until dispatch settles. An edit, even back to
  * the empty string, owns the new draft and must win over late failures.
  * @param {ClientState} state
@@ -177,10 +169,4 @@ export function clearMaskedFields(state, fieldIds) {
     const entry = state.fields.get(id);
     if (entry && state.masked.has(id)) entry.value = "";
   }
-}
-
-/** @param {ClientState} state */
-export function closeTransientMenus(state) {
-  state.dropdown = null;
-  state.contextMenu = null;
 }

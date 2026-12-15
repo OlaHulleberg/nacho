@@ -255,14 +255,6 @@ pub enum UiNode {
         #[serde(default)]
         tone: UiTone,
     },
-    Button {
-        label: String,
-        action_id: String,
-        #[serde(default)]
-        tone: UiTone,
-        #[serde(default)]
-        payload: serde_json::Value,
-    },
     ActionButton {
         id: String,
         #[serde(default)]

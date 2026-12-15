@@ -10,7 +10,7 @@ fn empty_response_ends_the_turn_with_a_muted_note() {
         tool_event(1, "assistant_message", json!({"content": "Checking."})),
         tool_event(2, "empty_response", json!({"content": "No reply."})),
     ];
-    let providers = block_on(providers::load(&FakeHost::default(), ""));
+    let providers = block_on(providers::load(&FakeHost::default()));
     let tree = events::build(&events, &Default::default(), &providers);
     let [UiNode::Box { children, .. }] = tree.as_slice() else {
         panic!("expected one assistant turn");
@@ -30,7 +30,7 @@ fn missing_content_uses_the_default_note_but_old_errors_stay_errors() {
         tool_event(1, "empty_response", json!({})),
         tool_event(2, "error", json!({"content": message})),
     ];
-    let providers = block_on(providers::load(&FakeHost::default(), ""));
+    let providers = block_on(providers::load(&FakeHost::default()));
     let tree = events::build(&events, &Default::default(), &providers);
     let [UiNode::Box { children, .. }] = tree.as_slice() else {
         panic!("expected one assistant turn");

@@ -55,6 +55,15 @@ fn identity() -> Value {
         "version": "0.1.1", "build_id": "abc123", "instance_generation": "boot1"})
 }
 
+#[test]
+fn proxy_identity_requires_api_17() {
+    let mut health = identity();
+    health["proxy_api"] = json!(16);
+    assert!(crate::provision::Identity::parse(&health.to_string()).is_none());
+    health["proxy_api"] = json!(17);
+    assert!(crate::provision::Identity::parse(&health.to_string()).is_some());
+}
+
 impl FakeHost {
     fn seed_owned(&self, id: &str) {
         let cfg = nacho_boat_client::Connection {
@@ -486,7 +495,7 @@ fn hosted_route_must_match_verified_loopback_even_in_hot_cache() {
         };
         *host.health_override.lock().unwrap() = Some(mismatch);
         assert_eq!(ensure(false).unwrap_err().code, "boat_acp_route");
-        *host.health_override.lock().unwrap() = Some(json!({"ok":true, "proxy_api":16}));
+        *host.health_override.lock().unwrap() = Some(json!({"ok":true, "proxy_api":17}));
         assert_eq!(ensure(false).unwrap_err().code, "boat_acp_route");
         assert_eq!(ensure(true).unwrap_err().code, "boat_acp_route");
     }

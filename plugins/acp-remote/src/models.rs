@@ -19,15 +19,12 @@ use crate::host::{Host, HostError, call_json, encode, join_all};
 use crate::manifest::{NAMESPACE, STATIC_HOST_ID};
 use crate::store;
 
-const LEGACY_MODELS_CACHE_KEY: &str = "discovered_models";
 const MODELS_CACHE_PREFIX: &str = "discovered_models:";
 
-type ModelsCacheMap = BTreeMap<String, AcpDiscoveredCatalog>;
 type BatchCatalogMap = BTreeMap<String, Result<AcpDiscoveredCatalog, String>>;
 
 enum BatchModelsAttempt {
     Ok(AcpProxyModelsBatchRes),
-    NotFound,
     Retryable(HostError),
     Fatal(HostError),
 }
@@ -43,10 +40,6 @@ enum BatchInputSlot {
     },
 }
 
-fn cache_key(host_id: &str, harness_id: &str) -> String {
-    format!("{host_id}:{harness_id}")
-}
-
 fn entry_kv_key(host_id: &str, harness_id: &str) -> String {
     format!("{MODELS_CACHE_PREFIX}{host_id}:{harness_id}")
 }
@@ -55,16 +48,7 @@ pub(crate) async fn load_cached_for_host<H: Host>(
     host: &H,
     host_id: &str,
 ) -> BTreeMap<String, AcpDiscoveredCatalog> {
-    let legacy: ModelsCacheMap = store::get(host, NAMESPACE, LEGACY_MODELS_CACHE_KEY)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    let legacy_prefix = format!("{host_id}:");
-    let mut out: BTreeMap<String, AcpDiscoveredCatalog> = legacy
-        .into_iter()
-        .filter_map(|(k, v)| k.strip_prefix(&legacy_prefix).map(|h| (h.to_owned(), v)))
-        .collect();
+    let mut out = BTreeMap::new();
     let kv_prefix = format!("{MODELS_CACHE_PREFIX}{host_id}:");
     if let Ok(entries) = store::list::<AcpDiscoveredCatalog, _>(host, NAMESPACE, &kv_prefix).await {
         for (k, v) in entries {
@@ -81,15 +65,10 @@ pub(crate) async fn load_cached_catalog<H: Host>(
     host_id: &str,
     harness_id: &str,
 ) -> Option<AcpDiscoveredCatalog> {
-    if let Ok(Some(cat)) = store::get(host, NAMESPACE, &entry_kv_key(host_id, harness_id)).await {
-        return Some(cat);
-    }
-    let legacy: ModelsCacheMap = store::get(host, NAMESPACE, LEGACY_MODELS_CACHE_KEY)
+    store::get(host, NAMESPACE, &entry_kv_key(host_id, harness_id))
         .await
         .ok()
         .flatten()
-        .unwrap_or_default();
-    legacy.get(&cache_key(host_id, harness_id)).cloned()
 }
 
 pub(crate) async fn save_cached_catalog<H: Host>(
@@ -103,14 +82,6 @@ pub(crate) async fn save_cached_catalog<H: Host>(
 
 pub(crate) async fn clear_cached_catalog<H: Host>(host: &H, host_id: &str, harness_id: &str) {
     let _ = store::delete(host, NAMESPACE, &entry_kv_key(host_id, harness_id)).await;
-    let Ok(Some(mut map)) =
-        store::get::<ModelsCacheMap, _>(host, NAMESPACE, LEGACY_MODELS_CACHE_KEY).await
-    else {
-        return;
-    };
-    if map.remove(&cache_key(host_id, harness_id)).is_some() {
-        let _ = store::put(host, NAMESPACE, LEGACY_MODELS_CACHE_KEY, &map).await;
-    }
 }
 
 pub(crate) async fn refresh_models_rpc<H: Host>(
@@ -230,7 +201,6 @@ async fn fetch_models_batch_with_retry<H: Host>(
     }
     let results = match attempt {
         BatchModelsAttempt::Ok(batch) => collect_batch_catalogs(batch),
-        BatchModelsAttempt::NotFound => fetch_models_fallback(host, &endpoint, targets).await,
         BatchModelsAttempt::Retryable(err) | BatchModelsAttempt::Fatal(err) => return Err(err),
     };
     Ok((endpoint, results))
@@ -269,9 +239,6 @@ async fn post_models_batch<H: Host>(
         Ok(resp) => resp,
         Err(err) => return BatchModelsAttempt::Retryable(err),
     };
-    if resp.status == 404 {
-        return BatchModelsAttempt::NotFound;
-    }
     if resp.status >= 400 {
         let err = HostError::new(
             "acp_models_http",
@@ -303,23 +270,6 @@ fn collect_batch_catalogs(batch: AcpProxyModelsBatchRes) -> BatchCatalogMap {
         out.insert(item.harness_id, entry);
     }
     out
-}
-
-async fn fetch_models_fallback<H: Host>(
-    host: &H,
-    endpoint: &AcpHostEndpoint,
-    targets: &[(AcpHarnessProfile, bool)],
-) -> BatchCatalogMap {
-    let futures: Vec<_> = targets
-        .iter()
-        .map(|(harness, item_force)| async move {
-            let res = fetch_models_on_endpoint(host, endpoint, harness, *item_force)
-                .await
-                .map_err(|err| err.message);
-            (harness.id.clone(), res)
-        })
-        .collect();
-    join_all(futures).await.into_iter().collect()
 }
 
 async fn save_batch_catalogs<H: Host>(host: &H, host_id: &str, results: &BatchCatalogMap) {

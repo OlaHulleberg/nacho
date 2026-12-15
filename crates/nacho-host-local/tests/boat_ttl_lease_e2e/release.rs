@@ -77,7 +77,7 @@ pub(super) async fn manifest(
     let filename = "nacho-acp-proxy-linux-x86_64";
     let body = json!({
         "schema_version":1, "tag":"acp-proxy-latest", "immutable_tag":tag,
-        "version":"0.1.1", "proxy_api":16, "proxy_api_min":15,
+        "version":"0.1.1", "proxy_api":17, "proxy_api_min":15,
         "build_id":BUILD_ID, "git_sha":format!("{BUILD_ID}{}", "0".repeat(28)),
         "artifacts":{"x86_64":{
             "filename":filename,"url":format!("{base}/{tag}/{filename}"),

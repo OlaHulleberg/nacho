@@ -41,20 +41,8 @@ pub trait Transport {
     {
         async move {
             let input = serde_json::to_value(request)?;
-            match self.call(services::HTTP, "request_stream", &input).await {
-                Ok(value) => Ok(serde_json::from_value(value)?),
-                Err(error) if error.code == "unknown_method" => {
-                    let plain = HttpRequest {
-                        method: request.method.clone(),
-                        url: request.url.clone(),
-                        headers: request.headers.clone(),
-                        body: request.body.clone(),
-                        timeout_ms: None,
-                    };
-                    self.request(&plain).await
-                }
-                Err(error) => Err(error),
-            }
+            let value = self.call(services::HTTP, "request_stream", &input).await?;
+            Ok(serde_json::from_value(value)?)
         }
     }
 }

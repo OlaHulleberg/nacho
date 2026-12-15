@@ -2,7 +2,7 @@
 
 [package]
 name = "nacho-plugin-repo-worker"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "Zero-cost pure-Rust Cloudflare Worker serving the signed Nacho F-Droid plugin repository index."

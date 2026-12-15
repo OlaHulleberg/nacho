@@ -4,6 +4,7 @@ use nacho_host_local::boot_full_kernel;
 use nacho_kernel::{Kernel, Payload};
 use serde_json::{Value, json};
 use std::error::Error;
+use std::sync::Arc;
 
 const SHELL: &str = "service.ui.shell";
 
@@ -16,10 +17,7 @@ async fn render(kernel: &Kernel) -> Result<String, Box<dyn Error>> {
 }
 
 async fn load_components(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
-    for (name, id) in [
-        ("shell", "nacho.ui.shell"),
-        ("onboarding", "nacho.ui-onboarding"),
-    ] {
+    for name in ["shell", "onboarding"] {
         let bytes = common::build_wasm(
             &format!("plugins/ui-{name}"),
             &format!("nacho_ui_{name}"),
@@ -27,7 +25,10 @@ async fn load_components(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
             "release",
             &["--release", "--locked"],
         )?;
-        kernel.reload_bytes(id, &bytes, None).await?;
+        let instance = kernel.load_instance_bytes(&bytes)?;
+        kernel
+            .replace_batch(vec![instance], Arc::new(()), async { Ok(()) }, || Ok(()))
+            .await?;
         assert!(render(kernel).await?.contains("Skip — use locally"));
     }
     Ok(())

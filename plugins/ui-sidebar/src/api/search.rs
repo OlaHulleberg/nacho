@@ -23,9 +23,8 @@ pub(super) async fn navigate<H: Host>(
     }
     let studio = state::load(host).await?;
     let query = extract_search_text(&req.payload).unwrap_or_else(|| studio.search_query.clone());
-    let (mut sessions, projects) =
+    let (sessions, projects) =
         join2(render::load_sessions(host), crate::projects::load(host)).await;
-    render::navigation::apply_titles(&studio, &mut sessions);
     let mut hits = index(&sessions, &projects, &query);
     if !ui.search_open {
         hits.retain(|hit| matches!(hit, Match::Thread(s,_) if !s.archived));

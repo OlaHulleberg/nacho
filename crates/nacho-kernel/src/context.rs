@@ -112,7 +112,4 @@ impl Context {
         self.inner.dispose_handle(handle);
     }
 
-    pub fn dispose_self(&self) {
-        self.inner.dispose_scope(self.scope);
-    }
 }

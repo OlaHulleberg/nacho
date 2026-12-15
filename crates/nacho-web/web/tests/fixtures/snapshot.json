@@ -253,8 +253,8 @@
                     "columns": 2,
                     "gap": 8,
                     "children": [
-                      { "type": "button", "label": "Run", "action_id": "run", "tone": "accent" },
-                      { "type": "button", "label": "Stop", "action_id": "stop", "tone": "danger" }
+                      { "type": "action_button", "id": "fixture-run", "label": "Run", "action_id": "run", "variant": "primary" },
+                      { "type": "action_button", "id": "fixture-stop", "label": "Stop", "action_id": "stop", "variant": "danger" }
                     ]
                   },
                   {

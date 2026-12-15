@@ -225,8 +225,9 @@ async fn durable_loop_survives_full_kernel_restart_and_hot_swap() -> Result<(), 
     .await?;
     assert!(matches!(completed.phase, LoopPhase::Completed { .. }));
 
+    let instance = kernel_b.load_instance_bytes(&plugins.durable_loop)?;
     kernel_b
-        .reload_bytes("nacho.durable-loop", &plugins.durable_loop, None)
+        .replace_batch(vec![instance], Arc::new(()), async { Ok(()) }, || Ok(()))
         .await?;
     verify_workspace_and_fork(&kernel_b).await?;
 

@@ -1428,10 +1428,6 @@ button {
   border-radius: 6px;
 }
 
-.n-btn.n-btn-plain {
-  height: 28px;
-}
-
 .n-btn-circle-send,
 .n-btn-circle-stop {
   width: 30px;

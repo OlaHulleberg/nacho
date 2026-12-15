@@ -22,36 +22,6 @@ pub(crate) struct BoatSessionState {
     pub inputs: BTreeMap<String, String>,
     #[serde(default)]
     pub revision: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub synced_hashes: Option<BTreeMap<String, u64>>,
-}
-
-fn recover_legacy(
-    session: &BoatSessionState,
-    req: &ExecRequest,
-    deletes: &[String],
-) -> Result<bool, HostError> {
-    let Some(hashes) = session
-        .synced_hashes
-        .as_ref()
-        .filter(|_| session.hydrated && session.revision.is_none())
-    else {
-        return Ok(false);
-    };
-    let matches = hashes.len() == req.workspace_files.len()
-        && req.workspace_files.iter().all(|(path, text)| {
-            let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-            });
-            hashes.get(path) == Some(&hash)
-        });
-    if !matches || !deletes.is_empty() {
-        return Err(HostError::new(
-            "boat_workspace",
-            "Legacy workspace inputs changed. Restore the original inputs to recover the VM baseline without overwriting edits.",
-        ));
-    }
-    Ok(true)
 }
 
 pub(crate) async fn ensure_workspace_synced<H: Host>(
@@ -61,7 +31,6 @@ pub(crate) async fn ensure_workspace_synced<H: Host>(
     req: &ExecRequest,
     pending_deletes: &[String],
 ) -> Result<(), HostError> {
-    let recover = recover_legacy(session, req, pending_deletes)?;
     let mut deleted: BTreeSet<_> = pending_deletes.iter().collect();
     deleted.extend(
         session
@@ -81,14 +50,13 @@ pub(crate) async fn ensure_workspace_synced<H: Host>(
         }
         inputs.insert(path.clone(), hash);
     }
-    if session.hydrated && !recover && files.is_empty() && deleted.is_empty() {
+    if session.hydrated && files.is_empty() && deleted.is_empty() {
         return Ok(());
     }
     let update = json!({
         "initial": !session.hydrated,
-        "recover": recover,
         "previous": session.revision,
-        "hydration": req.hydration.as_ref().filter(|_| !session.hydrated || recover),
+        "hydration": req.hydration.as_ref().filter(|_| !session.hydrated),
         "files": files,
         "deleted": deleted,
     })
@@ -97,7 +65,6 @@ pub(crate) async fn ensure_workspace_synced<H: Host>(
     let staged = format!("/tmp/nacho-{revision}.json");
     client::write_file(host, cfg, &session.sandbox_id, &staged, &update).await?;
     workspace_command(host, cfg, &session.sandbox_id, &revision).await?;
-    session.synced_hashes = None;
     session.hydrated = true;
     session.revision = Some(revision);
     session.inputs = inputs;
