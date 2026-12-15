@@ -90,6 +90,13 @@ impl Store for NativeStore<'_> {
         self.call("log_compare_append", &request).await
     }
 
+    async fn log_compare_append_batch(
+        &self,
+        request: nacho_contracts::storage::LogCompareAppendBatchReq,
+    ) -> Result<Vec<u64>, Fault> {
+        self.call("log_compare_append_batch", &request).await
+    }
+
     async fn log_append(&self, stream: &str, data: Value) -> Result<u64, Fault> {
         let request = LogAppendReq {
             stream: stream.to_owned(),
@@ -176,7 +183,11 @@ impl SessionLogNativePlugin {
     fn invalidate_from_input(&self, method: &str, body: &[u8]) {
         if !matches!(
             method,
-            "project_remote" | "append_event" | "delete_session" | "fork_session"
+            "project_remote"
+                | "project_remote_batch"
+                | "append_event"
+                | "delete_session"
+                | "fork_session"
         ) {
             return;
         }

@@ -78,7 +78,11 @@ impl NachoSessionDo {
                 run_loop_frame(&kernel, turn.method, turn.payload),
             )
             .await;
-            hub.finish_turn(&sid, &frame);
+            let done_meta = stream_cf::DoneMeta {
+                seq: account::root_seq(sql.clone(), &sid).unwrap_or_default(),
+                has_children: has_other_sessions(&sql, &sid),
+            };
+            hub.finish_turn_with_meta(&sid, frame, done_meta);
             drop(guard);
             drop(heartbeat);
             let _ = tx.send(output);

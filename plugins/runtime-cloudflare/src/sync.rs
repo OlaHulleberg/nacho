@@ -38,10 +38,6 @@ pub(crate) struct RemoteChangesPayload {
     pub files: BTreeMap<String, String>,
     #[serde(default)]
     pub deleted_files: Vec<String>,
-    #[serde(default)]
-    pub status: GitStatusRes,
-    #[serde(default)]
-    pub diffs: BTreeMap<String, GitDiffRes>,
 }
 
 async fn read_local_file<H: Host>(host: &H, root: &str, path: &str) -> Result<String, HostError> {
@@ -154,6 +150,30 @@ pub(crate) async fn sleep_compute<H: Host>(
     post_json(host, config, &url, &json!({})).await
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RemoteStatusPayload {
+    #[serde(default)]
+    status: GitStatusRes,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RemoteDiffsPayload {
+    #[serde(default)]
+    diffs: BTreeMap<String, GitDiffRes>,
+}
+
+fn encode_query_value(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
 pub(crate) async fn fetch_remote_changes<H: Host>(
     host: &H,
     config: &CloudflareConfig,
@@ -169,7 +189,10 @@ pub(crate) async fn remote_git_status<H: Host>(
     config: &CloudflareConfig,
     session_id: &str,
 ) -> Result<GitStatusRes, HostError> {
-    Ok(fetch_remote_changes(host, config, session_id).await?.status)
+    let url = worker_endpoint(config, session_id, "changes?view=status");
+    let payload: RemoteStatusPayload =
+        get_json_with_timeout(host, config, &url, Some(CHANGES_TIMEOUT_MS)).await?;
+    Ok(payload.status)
 }
 
 pub(crate) async fn remote_git_diff<H: Host>(
@@ -181,11 +204,11 @@ pub(crate) async fn remote_git_diff<H: Host>(
     let Some(path) = path else {
         return Ok(GitDiffRes::default());
     };
-    Ok(fetch_remote_changes(host, config, session_id)
-        .await?
-        .diffs
-        .remove(path)
-        .unwrap_or_default())
+    let endpoint = format!("changes?view=diff&path={}", encode_query_value(path));
+    let url = worker_endpoint(config, session_id, &endpoint);
+    let mut payload: RemoteDiffsPayload =
+        get_json_with_timeout(host, config, &url, Some(CHANGES_TIMEOUT_MS)).await?;
+    Ok(payload.diffs.remove(path).unwrap_or_default())
 }
 
 pub(crate) async fn get_json<H, Res>(

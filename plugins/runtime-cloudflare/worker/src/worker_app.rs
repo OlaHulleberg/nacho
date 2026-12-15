@@ -21,6 +21,7 @@ use nacho_contracts::runtime::ComputeState;
 #[cfg(target_arch = "wasm32")]
 use nacho_contracts::sandbox::SandboxSessionReq;
 use nacho_contracts::services;
+#[cfg(test)]
 use nacho_contracts::session::{GetEventsReq, GetSessionReq, GetSessionRes, ListSessionsRes};
 #[cfg(target_arch = "wasm32")]
 use nacho_contracts::storage::KvPutReq;
@@ -50,6 +51,8 @@ use stream_cf::{StreamHub, sse_frame};
 
 #[cfg(target_arch = "wasm32")]
 mod boot;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod fast_sql;
 #[cfg(target_arch = "wasm32")]
 mod turns;
 #[cfg(target_arch = "wasm32")]
@@ -81,6 +84,7 @@ pub(crate) struct ChangesContext<'a> {
     pub vfs_empty: bool,
 }
 
+#[cfg(test)]
 pub(crate) async fn load_events_page(
     kernel: &Kernel,
     poll: EventPoll,
@@ -197,6 +201,46 @@ fn changes_are_empty(changes: &Value) -> bool {
         .and_then(Value::as_array)
         .is_some_and(Vec::is_empty);
     files_empty && deleted_empty && conflicts_empty
+}
+
+pub(crate) fn project_changes_view(
+    val: &Value,
+    view: Option<&str>,
+    path: Option<&str>,
+) -> Option<Value> {
+    match view {
+        Some("status") => {
+            let source = val
+                .get("source")
+                .cloned()
+                .unwrap_or_else(|| json!("isolate_vfs"));
+            let status = val
+                .get("status")
+                .cloned()
+                .unwrap_or_else(|| json!(nacho_contracts::projects::GitStatusRes::default()));
+            Some(json!({ "source": source, "status": status }))
+        }
+        Some("diff") => {
+            let source = val
+                .get("source")
+                .cloned()
+                .unwrap_or_else(|| json!("isolate_vfs"));
+            let mut diffs = val
+                .get("diffs")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(target) = path {
+                let entry = diffs.remove(target);
+                diffs.clear();
+                if let Some(diff) = entry {
+                    diffs.insert(target.to_owned(), diff);
+                }
+            }
+            Some(json!({ "source": source, "diffs": diffs }))
+        }
+        _ => None,
+    }
 }
 
 pub(crate) async fn resolve_remote_changes_with<F>(
@@ -409,6 +453,13 @@ fn object_name(path: &str) -> Option<&str> {
 }
 
 #[cfg(target_arch = "wasm32")]
+fn query_str(url: &worker::Url, key: &str) -> Option<String> {
+    url.query_pairs()
+        .find(|(name, _)| name.as_ref() == key)
+        .map(|(_, value)| value.into_owned())
+}
+
+#[cfg(target_arch = "wasm32")]
 fn query_u64(url: &worker::Url, key: &str) -> u64 {
     url.query_pairs()
         .find(|(name, _)| name.as_ref() == key)
@@ -479,6 +530,7 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
 pub struct NachoSessionDo {
     role: Role,
     account_ready: std::cell::Cell<bool>,
+    fast_tables_ready: std::cell::Cell<bool>,
     last_turn: std::cell::Cell<Option<u64>>,
     vfs_tracker_ready: std::cell::Cell<bool>,
     origin: Arc<std::sync::OnceLock<String>>,
@@ -492,6 +544,14 @@ pub struct NachoSessionDo {
 
 #[cfg(target_arch = "wasm32")]
 impl NachoSessionDo {
+    fn ensure_fast_tables(&self, sql: &SqlStorage) -> Result<(), KernelError> {
+        if !self.fast_tables_ready.get() {
+            storage_do::ensure_tables(sql)?;
+            self.fast_tables_ready.set(true);
+        }
+        Ok(())
+    }
+
     fn ensure_vfs_tracker(&self, sql: &SqlStorage) -> bool {
         if self.vfs_tracker_ready.get() {
             return true;
@@ -600,19 +660,12 @@ impl NachoSessionDo {
         json_response(&status, 200)
     }
 
-    async fn get_events(
-        &self,
-        kernel: &Kernel,
-        session_id: &str,
-        req: &Request,
-    ) -> Result<Response, KernelError> {
+    fn fast_events(&self, session_id: &str, req: &Request) -> Result<Response, KernelError> {
+        let sql = self.state.storage().sql();
+        self.ensure_fast_tables(&sql)?;
         let url = req.url().map_err(worker_failure)?;
-        let child = url
-            .query_pairs()
-            .find(|(k, _)| k == "child")
-            .map(|(_, v)| v.into_owned());
-        let may_have_children =
-            child.is_none() && has_other_sessions(&self.state.storage().sql(), session_id);
+        let child = query_str(&url, "child");
+        let may_have_children = child.is_none() && has_other_sessions(&sql, session_id);
         let poll = EventPoll {
             session_id: session_id.to_owned(),
             child,
@@ -620,8 +673,75 @@ impl NachoSessionDo {
             limit: query_usize(&url, "limit"),
             may_have_children,
         };
-        let (status, page) = load_events_page(kernel, poll).await?;
+        let (status, page) = fast_sql::events_page(&sql, poll)?;
         json_response(&page, status)
+    }
+
+    async fn commit_workspace(
+        &self,
+        session_id: &str,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        let sql = self.state.storage().sql();
+        self.ensure_fast_tables(&sql)?;
+        let body = read_json(req).await?;
+        let tracker_ready = self.ensure_vfs_tracker(&sql);
+        let previous_rev = workspace_commit::receipt(&sql, session_id)?
+            .map(|r| r.revision)
+            .filter(|r| !r.is_empty());
+        let clean_before = tracker_ready
+            && match previous_rev.as_deref() {
+                Some(rev) => clean_vfs_revision(&sql, session_id).as_deref() == Some(rev),
+                None => vfs_is_empty(&sql, session_id),
+            };
+        match workspace_commit::commit(&self.state, session_id, body) {
+            Ok(ack) => {
+                if clean_before
+                    && let Some(rev) =
+                        ack["committed"]["revision"].as_str().filter(|s| !s.is_empty())
+                    && previous_rev.as_deref() != Some(rev)
+                {
+                    mark_vfs_clean(&sql, session_id, rev);
+                }
+                json_response(&ack, 200)
+            }
+            Err(err) => json_response(&json!({"error": err.to_string()}), 409),
+        }
+    }
+
+    async fn try_fast_session(
+        &self,
+        session_id: &str,
+        endpoint: &str,
+        req: &mut Request,
+    ) -> Result<Option<Response>, KernelError> {
+        match (req.method().as_ref(), endpoint) {
+            ("GET", "turn/stream") => Ok(Some(turns::sse_response(self.hub.attach(session_id))?)),
+            ("GET", "events") => Ok(Some(self.fast_events(session_id, req)?)),
+            ("GET", "turn/status") if !self.hub.is_root_session(session_id) => {
+                let sql = self.state.storage().sql();
+                self.ensure_fast_tables(&sql)?;
+                let status = fast_sql::idle_turn_status(&sql, session_id)?;
+                Ok(Some(json_response(&status, 200)?))
+            }
+            ("GET", "workspace/manifest") => {
+                let sql = self.state.storage().sql();
+                self.ensure_fast_tables(&sql)?;
+                let head = workspace_commit::head(&sql, session_id)?;
+                Ok(Some(json_response(&head, 200)?))
+            }
+            ("POST", "workspace/batch") => {
+                let sql = self.state.storage().sql();
+                self.ensure_fast_tables(&sql)?;
+                let batch = read_json(req).await?;
+                let ack = workspace_commit::stage(&sql, session_id, batch)?;
+                Ok(Some(json_response(&ack, 200)?))
+            }
+            ("POST", "workspace/commit") => {
+                Ok(Some(self.commit_workspace(session_id, req).await?))
+            }
+            _ => Ok(None),
+        }
     }
 
     async fn sync_workspace(
@@ -750,18 +870,29 @@ impl NachoSessionDo {
         &self,
         kernel: &Kernel,
         session_id: &str,
+        req: &Request,
     ) -> Result<Response, KernelError> {
-        let req = SandboxSessionReq {
+        let url = req.url().map_err(worker_failure)?;
+        let view = query_str(&url, "view");
+        let path = query_str(&url, "path");
+        let sandbox_req = SandboxSessionReq {
             session_id: session_id.to_owned(),
         };
         let out = kernel
-            .call_service(services::SANDBOXES, "remote_changes", Payload::json(&req)?)
+            .call_service(
+                services::SANDBOXES,
+                "remote_changes",
+                Payload::json(&sandbox_req)?,
+            )
             .await?;
         let mut val = out.parse_json::<Value>()?;
         if val.is_null()
             && let Ok(Some(changes)) = container_cf::fetch_changes(&self.env, session_id).await
         {
             val = changes;
+        }
+        if let Some(projected) = project_changes_view(&val, view.as_deref(), path.as_deref()) {
+            return json_response(&projected, 200);
         }
         let sql = self.state.storage().sql();
         let tracker_ready = self.ensure_vfs_tracker(&sql);
@@ -903,8 +1034,8 @@ impl NachoSessionDo {
         let Some((session_id, endpoint)) = split_session_path(path) else {
             return json_response(&json!({ "error": NOT_FOUND }), 404);
         };
-        if endpoint == "turn/stream" && req.method() == worker::Method::Get {
-            return turns::sse_response(self.hub.attach(session_id));
+        if let Some(response) = self.try_fast_session(session_id, endpoint, req).await? {
+            return Ok(response);
         }
         if matches!(
             endpoint,
@@ -965,14 +1096,9 @@ impl NachoSessionDo {
         match endpoint {
             "status" => self.status(kernel),
             "turn/status" => self.turn_status(kernel, session_id).await,
-            "events" => self.get_events(kernel, session_id, req).await,
-            "workspace/manifest" => {
-                let head = workspace_commit::head(&self.state.storage().sql(), session_id)?;
-                json_response(&head, 200)
-            }
             "workspace" => self.get_workspace(kernel, session_id).await,
             "compute/status" => self.compute_status(kernel, session_id).await,
-            "changes" => self.remote_changes(kernel, session_id).await,
+            "changes" => self.remote_changes(kernel, session_id, req).await,
             _ => json_response(&json!({ "error": NOT_FOUND }), 404),
         }
     }
@@ -985,37 +1111,6 @@ impl NachoSessionDo {
         req: &mut Request,
     ) -> Result<Response, KernelError> {
         match endpoint {
-            "workspace/batch" => {
-                let batch = read_json(req).await?;
-                let ack = workspace_commit::stage(&self.state.storage().sql(), session_id, batch)?;
-                json_response(&ack, 200)
-            }
-            "workspace/commit" => {
-                let body = read_json(req).await?;
-                let sql = self.state.storage().sql();
-                let tracker_ready = self.ensure_vfs_tracker(&sql);
-                let previous_rev = workspace_commit::receipt(&sql, session_id)?
-                    .map(|r| r.revision)
-                    .filter(|r| !r.is_empty());
-                let clean_before = tracker_ready
-                    && match previous_rev.as_deref() {
-                        Some(rev) => clean_vfs_revision(&sql, session_id).as_deref() == Some(rev),
-                        None => vfs_is_empty(&sql, session_id),
-                    };
-                match workspace_commit::commit(&self.state, session_id, body) {
-                    Ok(ack) => {
-                        if clean_before
-                            && let Some(rev) =
-                                ack["committed"]["revision"].as_str().filter(|s| !s.is_empty())
-                            && previous_rev.as_deref() != Some(rev)
-                        {
-                            mark_vfs_clean(&sql, session_id, rev);
-                        }
-                        json_response(&ack, 200)
-                    }
-                    Err(err) => json_response(&json!({"error": err.to_string()}), 409),
-                }
-            }
             _ if workspace_commit::receipt(&self.state.storage().sql(), session_id)?.is_some() => {
                 json_response(&json!({"error": "Use a revisioned workspace upload"}), 409)
             }
@@ -1040,8 +1135,7 @@ impl NachoSessionDo {
             "turn" | "turn/stream" | "resume" | "resume/stream" => {
                 self.start_turn(kernel, session_id, endpoint, req).await
             }
-            "workspace" | "hydrate" | "workspace/batch" | "workspace/commit"
-            | "workspace/restore-cache" | "workspace/save-cache" => {
+            "workspace" | "hydrate" | "workspace/restore-cache" | "workspace/save-cache" => {
                 self.workspace_post(kernel, session_id, endpoint, req).await
             }
             "compute/sleep" => self.compute_sleep(kernel, session_id).await,
@@ -1066,6 +1160,7 @@ impl DurableObject for NachoSessionDo {
         Self {
             role,
             account_ready: Default::default(),
+            fast_tables_ready: Default::default(),
             last_turn: Default::default(),
             vfs_tracker_ready: std::cell::Cell::new(false),
             origin: Arc::default(),
@@ -1528,5 +1623,41 @@ mod tests {
         .unwrap();
         assert_eq!(*snapshots.lock().unwrap(), 2);
         assert!(became_clean);
+    }
+
+    #[test]
+    fn changes_view_projects_status_and_filtered_diff_without_files_payload() {
+        let full = json!({
+            "source": "boat_vm",
+            "files": { "a.rs": "huge", "b.rs": "huge2" },
+            "deleted_files": [],
+            "status": {
+                "is_repo": true,
+                "branch": "main",
+                "files": [],
+                "total_additions": 3,
+                "total_deletions": 1
+            },
+            "diffs": {
+                "a.rs": { "path": "a.rs", "diff": "+a" },
+                "b.rs": { "path": "b.rs", "diff": "+b" }
+            }
+        });
+        assert!(project_changes_view(&full, None, None).is_none());
+
+        let status = project_changes_view(&full, Some("status"), None).unwrap();
+        assert_eq!(status["source"], "boat_vm");
+        assert_eq!(status["status"]["total_additions"], 3);
+        assert!(status.get("files").is_none());
+        assert!(status.get("diffs").is_none());
+
+        let diff = project_changes_view(&full, Some("diff"), Some("a.rs")).unwrap();
+        assert_eq!(diff["diffs"]["a.rs"]["diff"], "+a");
+        assert!(diff["diffs"].get("b.rs").is_none());
+        assert!(diff.get("files").is_none());
+
+        let isolate_status = project_changes_view(&Value::Null, Some("status"), None).unwrap();
+        assert_eq!(isolate_status["source"], "isolate_vfs");
+        assert_eq!(isolate_status["status"]["is_repo"], false);
     }
 }

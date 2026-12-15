@@ -169,6 +169,13 @@ pub struct RemoteEventReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteEventBatchReq {
+    pub source: String,
+    pub session_id: String,
+    pub events: Vec<SessionEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteEventPage {
     pub events: Vec<SessionEvent>,
     #[serde(default)]

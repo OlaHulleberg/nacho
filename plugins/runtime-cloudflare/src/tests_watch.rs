@@ -485,3 +485,40 @@ fn passive_snapshots_survive_navigation_and_remount_without_an_orphan_probe() {
     assert_eq!(host.watches.lock().unwrap().len(), 5);
     assert_eq!(host.stored("loop_status", "root").unwrap()["step"], 6);
 }
+
+#[test]
+fn caught_up_stream_and_passive_watch_skip_redundant_post_turn_replay() {
+    let host = mounted();
+    watch_event(
+        &host,
+        "turn",
+        2,
+        json!({"kind":"closed","terminal":"done","caught_up":true}),
+    );
+    assert!(host.replayed.lock().unwrap().is_empty());
+    assert_eq!(
+        host.stored("loop_status", "root").unwrap()["running"],
+        false
+    );
+
+    let host = enrolled();
+    let done = json!({
+        "type": "done",
+        "turn": TurnRes {
+            session_id: "s1".into(),
+            turn_id: 1,
+            step: 1,
+            phase: nacho_contracts::agent::LoopPhase::Completed {
+                answer: "ok".into(),
+            },
+            steps_executed: 1,
+        }
+    });
+    host.http_responses.lock().unwrap().push_back(json!({
+        "status": 200,
+        "headers": { "x-nacho-replay-caught-up": "1" },
+        "body": format!("data: {done}\n\n")
+    }));
+    dispatch(&host, "run_turn", run_input("s1")).unwrap();
+    assert!(host.replayed.lock().unwrap().is_empty());
+}

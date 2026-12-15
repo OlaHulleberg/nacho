@@ -1,5 +1,7 @@
-use nacho_contracts::session::{RemoteEventReq, SessionEvent};
-use nacho_contracts::storage::{KvComparePutReq, KvPutReq, LogAppendReq, LogCompareAppendReq};
+use nacho_contracts::session::{RemoteEventBatchReq, RemoteEventReq, SessionEvent};
+use nacho_contracts::storage::{
+    KvComparePutReq, KvPutReq, LogAppendReq, LogCompareAppendBatchReq, LogCompareAppendReq,
+};
 use nacho_contracts::topics;
 use nacho_contracts::usage::{REMOTE_USAGE_STREAM, UsageRecord};
 use serde_json::{Value, json};
@@ -46,6 +48,122 @@ pub(crate) async fn project<S: Store + Sync>(
     }
     let remote_seq = event.seq;
     event.seq = local_seq;
+    emit_projected(store, &event, true).await?;
+    Ok(json!(remote_seq))
+}
+
+pub(crate) async fn project_batch<S: Store + Sync>(
+    store: &S,
+    req: RemoteEventBatchReq,
+) -> Result<Value, Fault> {
+    let key = json!([req.source, req.session_id]).to_string();
+    let current = store.kv_get(CURSORS, &key).await?;
+    let cursor = current
+        .as_ref()
+        .map_or(0, |v| v.as_u64().unwrap_or_default());
+    let todo = collect_contiguous(&req.session_id, cursor, req.events)?;
+    let Some(last_remote) = todo.last().map(|ev| ev.seq) else {
+        return Ok(json!(cursor));
+    };
+    let appends = todo
+        .iter()
+        .map(projection)
+        .collect::<Result<Vec<_>, _>>()?;
+    let checkpoint = KvComparePutReq {
+        write: KvPutReq {
+            namespace: CURSORS.to_owned(),
+            key: key.clone(),
+            value: json!(last_remote),
+        },
+        expected: current,
+    };
+    match store
+        .log_compare_append_batch(LogCompareAppendBatchReq {
+            checkpoint,
+            appends,
+        })
+        .await
+    {
+        Ok(seqs) if seqs.len() == todo.len() => {
+            finish_batch(store, &req.session_id, todo, seqs, last_remote).await
+        }
+        Ok(_) => Ok(store.kv_get(CURSORS, &key).await?.unwrap_or(json!(0))),
+        Err(err) if err.code == "unknown_method" => {
+            project_sequential_fallback(store, &req.source, &req.session_id, todo, cursor).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn collect_contiguous(
+    session_id: &str,
+    cursor: u64,
+    events: Vec<SessionEvent>,
+) -> Result<Vec<SessionEvent>, Fault> {
+    let mut expected = cursor.saturating_add(1);
+    let mut out = Vec::with_capacity(events.len());
+    for event in events {
+        if event.session_id != session_id || event.seq == 0 {
+            return Err(Fault::new("remote_event", "Invalid remote event identity"));
+        }
+        if event.seq <= cursor {
+            continue;
+        }
+        if event.seq != expected {
+            break;
+        }
+        expected = expected.saturating_add(1);
+        out.push(event);
+    }
+    Ok(out)
+}
+
+async fn finish_batch<S: Store + Sync>(
+    store: &S,
+    session_id: &str,
+    events: Vec<SessionEvent>,
+    seqs: Vec<u64>,
+    last_remote: u64,
+) -> Result<Value, Fault> {
+    if events.iter().any(|ev| ev.kind != "usage_recorded") {
+        touch_session(store, session_id).await?;
+    }
+    for (mut event, local_seq) in events.into_iter().zip(seqs) {
+        event.seq = local_seq;
+        emit_projected(store, &event, false).await?;
+    }
+    Ok(json!(last_remote))
+}
+
+async fn project_sequential_fallback<S: Store + Sync>(
+    store: &S,
+    source: &str,
+    session_id: &str,
+    events: Vec<SessionEvent>,
+    mut cursor: u64,
+) -> Result<Value, Fault> {
+    for event in events {
+        let next = project(
+            store,
+            RemoteEventReq {
+                source: source.to_owned(),
+                session_id: session_id.to_owned(),
+                event: Some(event),
+            },
+        )
+        .await?
+        .as_u64()
+        .unwrap_or(cursor);
+        cursor = next;
+    }
+    Ok(json!(cursor))
+}
+
+async fn emit_projected<S: Store + Sync>(
+    store: &S,
+    event: &SessionEvent,
+    touch: bool,
+) -> Result<(), Fault> {
     if event.kind == "usage_recorded" {
         store
             .emit(
@@ -54,12 +172,14 @@ pub(crate) async fn project<S: Store + Sync>(
             )
             .await?;
     } else {
-        touch_session(store, &event.session_id).await?;
-        let mut notification = codec::encode(&event)?;
+        if touch {
+            touch_session(store, &event.session_id).await?;
+        }
+        let mut notification = codec::encode(event)?;
         notification["replayed"] = Value::Bool(true);
         store.emit(topics::SESSION_EVENT, notification).await?;
     }
-    Ok(json!(remote_seq))
+    Ok(())
 }
 
 fn projection(event: &SessionEvent) -> Result<LogAppendReq, Fault> {

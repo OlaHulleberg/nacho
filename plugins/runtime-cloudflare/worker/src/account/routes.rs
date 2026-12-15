@@ -154,6 +154,32 @@ async fn push(state: &State, req: &mut Request, device: Option<String>) -> Resul
     Ok(result)
 }
 
+pub(super) fn resolve_device(
+    db: &Db,
+    req: &Request,
+    allow_legacy: Option<&Env>,
+) -> Result<Option<String>> {
+    if let Some(id) = req.headers().get(edge::DEVICE).map_err(|_| DENIED)? {
+        db.active(&id)?;
+        return Ok(Some(id));
+    }
+    let token = edge::bearer(req).unwrap_or_default();
+    if token.starts_with("ndev_") {
+        let verified = db.verify(&token, edge::now())?;
+        let id = verified["device_id"]
+            .as_str()
+            .filter(|_| verified["valid"] == true)
+            .ok_or(DENIED)?;
+        return Ok(Some(id.to_owned()));
+    }
+    if let Some(env) = allow_legacy
+        && secret_matches(&token, edge::legacy(env).as_deref())
+    {
+        return Ok(None);
+    }
+    Err(DENIED)
+}
+
 async fn handle(state: &State, env: &Env, req: &mut Request) -> Result<Value> {
     let db = Db(state.storage().sql());
     let method = req.method();
@@ -174,15 +200,7 @@ async fn handle(state: &State, env: &Env, req: &mut Request) -> Result<Value> {
         ("POST", "/sync/enroll") => return summary(env, &db, enroll(state, env, req).await?).await,
         _ => {}
     }
-    let device = req.headers().get(edge::DEVICE).map_err(|_| DENIED)?;
-    if let Some(id) = device.as_deref() {
-        db.active(id)?;
-    } else if !secret_matches(
-        &edge::bearer(req).unwrap_or_default(),
-        edge::legacy(env).as_deref(),
-    ) {
-        return Err(DENIED);
-    }
+    let device = resolve_device(&db, req, Some(env))?;
     match route {
         ("GET", "/sync/changes") => {
             let after = query(req, "after_rev")?

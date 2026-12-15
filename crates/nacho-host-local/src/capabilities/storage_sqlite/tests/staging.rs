@@ -22,6 +22,14 @@ fn checkpoint(expected: Value, value: u64) -> Value {
     json!({"checkpoint":compare(expected, value),"append":{"stream":"s","data":value}})
 }
 
+fn checkpoint_batch(expected: Value, value: u64, items: &[u64]) -> Value {
+    let appends: Vec<Value> = items
+        .iter()
+        .map(|item| json!({"stream":"s","data":item}))
+        .collect();
+    json!({"checkpoint":compare(expected, value),"appends":appends})
+}
+
 #[test]
 fn every_storage_data_method_matches_live_dispatch() {
     let live = SqliteStoragePlugin::in_memory().unwrap();
@@ -32,7 +40,9 @@ fn every_storage_data_method_matches_live_dispatch() {
         ("kv_put", json!({"namespace":"n","key":"k","value":1})),
         ("kv_compare_put", compare(json!(1), 2)),
         ("log_append", json!({"stream":"s","data":2})),
-        ("log_compare_append", checkpoint(json!(2), 3)),
+        ("log_compare_append", json!({"checkpoint":compare(json!(2), 3),"append":{"stream":"s","data":3}})),
+        ("log_compare_append_batch", checkpoint_batch(json!(3), 5, &[4, 5])),
+        ("log_compare_append_batch", checkpoint_batch(json!(1), 9, &[9, 10])),
         ("kv_get", key.clone()),
         ("kv_list", json!({"namespace":"n"})),
         ("log_read", json!({"stream":"s"})),

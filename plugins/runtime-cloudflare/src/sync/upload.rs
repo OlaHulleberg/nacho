@@ -3,7 +3,12 @@ use super::{
     CloudflareConfig, Host, HostError, NAMESPACE, active_project, get_json, is_syncable_path,
     join_all, post_json, read_local_file, run_git_with_limit, store, worker_endpoint,
 };
+use crate::api::{auth_headers, http_status_error};
+use crate::host::{call_json, encode, join2};
 use crate::workspace::{Ack, Batch, Commit, Files, Receipt, Stamp, stamps, valid_path};
+use nacho_contracts::http::{HttpRequest, HttpResponse};
+use nacho_contracts::protocol::ParallelCall;
+use nacho_contracts::services;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,6 +21,7 @@ const ROW_OVERHEAD: usize = 1024;
 const BATCH_MAX_FILES: usize = 300;
 const BATCH_MAX_BYTES: usize = 2 * 1024 * 1024;
 const READ_CONCURRENCY: usize = 64;
+const BATCH_UPLOAD_CONCURRENCY: usize = 4;
 
 fn failure(message: impl Into<String>) -> HostError {
     HostError::new("workspace_sync", message)
@@ -56,8 +62,13 @@ pub(crate) async fn sync_project_workspace<H: Host>(
     };
     let key = key(config, session);
     let local: Option<Receipt> = store::get(host, NAMESPACE, &key).await?;
-    let (remote, pending) = head(host, config, session).await?;
-    let (files, skipped) = snapshot(host, &project.root_path, session).await?;
+    let (head_res, snap_res) = join2(
+        head(host, config, session),
+        snapshot(host, &project.root_path, session),
+    )
+    .await;
+    let (remote, pending) = head_res?;
+    let (files, skipped) = snap_res?;
     let metadata = snapshot_stamps(
         &files,
         skipped,
@@ -150,6 +161,76 @@ fn missing<'a>(
         .filter(move |(p, _)| old.get(p) != next.files.get(p) && staged.get(p) != next.files.get(p))
 }
 
+fn batch_call(config: &CloudflareConfig, url: &str, batch: &Batch) -> Result<ParallelCall, HostError> {
+    let body = serde_json::to_string(batch).map_err(|e| HostError::new("serialize", e.to_string()))?;
+    let mut headers = auth_headers(config);
+    headers.insert("content-type".to_owned(), "application/json".to_owned());
+    let req = HttpRequest {
+        method: "POST".to_owned(),
+        url: url.to_owned(),
+        headers,
+        timeout_ms: Some(60_000),
+        body: Some(body),
+    };
+    Ok(ParallelCall {
+        service: services::HTTP.to_owned(),
+        method: "request".to_owned(),
+        input: encode(&req)?,
+    })
+}
+
+fn verify_batch_response(url: &str, batch: &Batch, slot: Result<Value, String>) -> Result<(), HostError> {
+    let value = slot.map_err(|msg| HostError::new("cloudflare_http", msg))?;
+    let response: HttpResponse =
+        serde_json::from_value(value).map_err(|e| HostError::new("cloudflare_decode", e.to_string()))?;
+    if !(200..300).contains(&response.status) {
+        return Err(http_status_error(url, response.status, &response.body));
+    }
+    let ack: Ack = serde_json::from_str(&response.body)
+        .map_err(|e| HostError::new("cloudflare_decode", e.to_string()))?;
+    if ack != batch.ack() {
+        return Err(failure("Invalid workspace batch acknowledgment"));
+    }
+    Ok(())
+}
+
+async fn upload_batches<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    url: &str,
+    batches: &[Batch],
+) -> Result<(), HostError> {
+    for chunk in batches.chunks(BATCH_UPLOAD_CONCURRENCY) {
+        if chunk.len() > 1 {
+            let calls: Vec<ParallelCall> = chunk
+                .iter()
+                .map(|batch| batch_call(config, url, batch))
+                .collect::<Result<_, _>>()?;
+            if let Ok(results) = call_json::<_, _, Vec<Result<Value, String>>>(
+                host,
+                services::KERNEL_CONTROL,
+                "call_parallel",
+                &calls,
+            )
+            .await
+                && results.len() == chunk.len()
+            {
+                for (batch, slot) in chunk.iter().zip(results) {
+                    verify_batch_response(url, batch, slot)?;
+                }
+                continue;
+            }
+        }
+        for batch in chunk {
+            let ack: Ack = post_json(host, config, url, batch).await?;
+            if ack != batch.ack() {
+                return Err(failure("Invalid workspace batch acknowledgment"));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn publish<H: Host>(
     host: &H,
     config: &CloudflareConfig,
@@ -158,13 +239,8 @@ async fn publish<H: Host>(
     commit: Commit,
 ) -> Result<(), HostError> {
     let key = key(config, session);
-    for batch in batches {
-        let url = worker_endpoint(config, session, "workspace/batch");
-        let ack: Ack = post_json(host, config, &url, &batch).await?;
-        if ack != batch.ack() {
-            return Err(failure("Invalid workspace batch acknowledgment"));
-        }
-    }
+    let batch_url = worker_endpoint(config, session, "workspace/batch");
+    upload_batches(host, config, &batch_url, &batches).await?;
     let url = worker_endpoint(config, session, "workspace/commit");
     let response: Value = post_json(host, config, &url, &commit).await?;
     let receipt: Receipt = serde_json::from_value(response["committed"].clone())

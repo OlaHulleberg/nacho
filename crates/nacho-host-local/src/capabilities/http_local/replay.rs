@@ -1,11 +1,13 @@
 use super::*;
+use futures_util::stream::{self, TryStreamExt};
 use nacho_contracts::http::SessionReplayReq;
 use nacho_contracts::session::{
-    CreateChildSessionReq, GetSessionReq, GetSessionRes, RemoteEventPage, RemoteEventReq,
-    SessionMeta,
+    CreateChildSessionReq, GetSessionReq, GetSessionRes, RemoteEventBatchReq, RemoteEventPage,
+    RemoteEventReq, SessionMeta,
 };
 
 const PAGE_SIZE: usize = 256;
+const CHILD_REPLAY_CONCURRENCY: usize = 4;
 
 pub(super) struct Replay<'a> {
     pub client: &'a reqwest::Client,
@@ -48,13 +50,20 @@ impl<'a> Replay<'a> {
     pub async fn catch_up(&self, ctx: &Context) -> Result<(), KernelError> {
         let root = &self.request.session_id;
         let (children, _) = self.read_until(ctx, root, None).await?;
-        for child in children {
+        for child in &children {
             if child.id == *root || !child.is_subagent() {
                 return Err(invalid("Unexpected child session"));
             }
-            ensure_child(ctx, &child).await?;
-            let _ = self.read_until(ctx, &child.id, None).await?;
+            ensure_child(ctx, child).await?;
         }
+        stream::iter(children)
+            .map(|child| async move {
+                let _ = self.read_until(ctx, &child.id, None).await?;
+                Ok::<(), KernelError>(())
+            })
+            .buffer_unordered(CHILD_REPLAY_CONCURRENCY)
+            .try_collect::<Vec<_>>()
+            .await?;
         Ok(())
     }
 
@@ -125,6 +134,98 @@ impl<'a> Replay<'a> {
         Ok(cursor)
     }
 
+    async fn project_page(
+        &self,
+        ctx: &Context,
+        sid: &str,
+        cursor: u64,
+        events: Vec<SessionEvent>,
+    ) -> Result<u64, KernelError> {
+        let (validated, page_error) = split_contiguous_events(sid, cursor, events);
+        let committed = if validated.is_empty() {
+            cursor
+        } else if validated.len() == 1 {
+            self.project_single(ctx, sid, &validated[0]).await?
+        } else {
+            self.project_batch(ctx, sid, cursor, validated).await?
+        };
+        if let Some(message) = page_error {
+            return Err(invalid(message));
+        }
+        Ok(committed)
+    }
+
+    async fn project_single(
+        &self,
+        ctx: &Context,
+        sid: &str,
+        event: &SessionEvent,
+    ) -> Result<u64, KernelError> {
+        let next = self.project(ctx, sid, Some(event)).await?;
+        if next < event.seq {
+            return Err(invalid("Remote event was not committed"));
+        }
+        Ok(next)
+    }
+
+    async fn project_batch(
+        &self,
+        ctx: &Context,
+        sid: &str,
+        cursor: u64,
+        validated: Vec<SessionEvent>,
+    ) -> Result<u64, KernelError> {
+        let target_seq = validated.last().map_or(cursor, |ev| ev.seq);
+        let has_user = validated.iter().any(|ev| ev.kind == "user_message");
+        let req = RemoteEventBatchReq {
+            source: self.request.url.clone(),
+            session_id: sid.to_owned(),
+            events: validated.clone(),
+        };
+        match ctx
+            .call_service(
+                services::SESSION,
+                "project_remote_batch",
+                Payload::json(&req)?,
+            )
+            .await
+        {
+            Ok(out) => {
+                let next: u64 = out.parse_json()?;
+                if next < target_seq {
+                    return self.project_each(ctx, sid, next, validated).await;
+                }
+                if has_user {
+                    clear_pending_user(ctx, sid).await;
+                }
+                Ok(next)
+            }
+            Err(KernelError::Plugin { code, .. }) if code == "unknown_method" => {
+                self.project_each(ctx, sid, cursor, validated).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn project_each(
+        &self,
+        ctx: &Context,
+        sid: &str,
+        mut cursor: u64,
+        events: Vec<SessionEvent>,
+    ) -> Result<u64, KernelError> {
+        for event in events {
+            if event.seq <= cursor {
+                continue;
+            }
+            cursor = self.project(ctx, sid, Some(&event)).await?;
+            if cursor < event.seq {
+                return Err(invalid("Remote event was not committed"));
+            }
+        }
+        Ok(cursor)
+    }
+
     pub(super) async fn read_until(
         &self,
         ctx: &Context,
@@ -141,21 +242,7 @@ impl<'a> Replay<'a> {
             let page = self.page(sid, cursor, limit).await?;
             let count = page.events.len();
             let start = cursor;
-            for event in page.events {
-                if event.session_id != sid {
-                    return Err(invalid("Mismatched event stream"));
-                }
-                if event.seq <= cursor {
-                    continue;
-                }
-                if event.seq != cursor + 1 {
-                    return Err(invalid("Gap in ordered remote log"));
-                }
-                cursor = self.project(ctx, sid, Some(&event)).await?;
-                if cursor < event.seq {
-                    return Err(invalid("Remote event was not committed"));
-                }
-            }
+            cursor = self.project_page(ctx, sid, cursor, page.events).await?;
             if through.is_none() && count < limit {
                 return Ok((page.children, cursor));
             }
@@ -193,6 +280,39 @@ impl<'a> Replay<'a> {
 
 fn invalid(message: &str) -> KernelError {
     KernelError::plugin("session_replay", message)
+}
+
+fn split_contiguous_events(
+    sid: &str,
+    cursor: u64,
+    events: Vec<SessionEvent>,
+) -> (Vec<SessionEvent>, Option<&'static str>) {
+    let mut expected = cursor;
+    let mut out = Vec::with_capacity(events.len());
+    for event in events {
+        if event.session_id != sid {
+            return (out, Some("Mismatched event stream"));
+        }
+        if event.seq <= expected {
+            continue;
+        }
+        if event.seq != expected + 1 {
+            return (out, Some("Gap in ordered remote log"));
+        }
+        expected = event.seq;
+        out.push(event);
+    }
+    (out, None)
+}
+
+async fn clear_pending_user(ctx: &Context, sid: &str) {
+    let request = KvDeleteReq {
+        namespace: "loop_pending_user".to_owned(),
+        key: sid.to_owned(),
+    };
+    if let Ok(payload) = Payload::json(&request) {
+        let _ = ctx.call_service(services::STORAGE, "kv_delete", payload).await;
+    }
 }
 
 async fn ensure_child(ctx: &Context, child: &SessionMeta) -> Result<(), KernelError> {

@@ -496,6 +496,18 @@ async fn require_compatible_worker<H: Host>(
     Ok(())
 }
 
+async fn sync_events_if_needed<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+    result: &Result<(TurnRes, bool), HostError>,
+) -> Result<(), HostError> {
+    if matches!(result, Ok((_, true))) {
+        return Ok(());
+    }
+    sync_remote_events(host, config, session_id).await
+}
+
 async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostError> {
     let config = load_config(host).await?;
     let _turn_guard = cancel::begin_local_turn(&request.session_id);
@@ -511,9 +523,9 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
     }
     let was_cancelled = cancel::is_locally_cancelled(host, &request.session_id).await;
     finish_turn_local(host, &request.session_id).await;
-    let replay = sync_remote_events(host, &config, &request.session_id).await;
+    let replay = sync_events_if_needed(host, &config, &request.session_id, &result).await;
     match result {
-        Ok(turn) => {
+        Ok((turn, _)) => {
             replay?;
             emit_updated(host).await?;
             encode(&turn)
@@ -541,7 +553,7 @@ async fn run_turn_synced<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     request: &RunTurnReq,
-) -> Result<TurnRes, HostError> {
+) -> Result<(TurnRes, bool), HostError> {
     sync::sync_project_workspace(host, config, &request.session_id).await?;
     execute_turn_with_recovery(host, config, request).await
 }
@@ -584,7 +596,7 @@ async fn execute_turn_with_recovery<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     request: &RunTurnReq,
-) -> Result<TurnRes, HostError> {
+) -> Result<(TurnRes, bool), HostError> {
     let mut result = post_stream(host, config, &request.session_id, "turn", request).await;
     let resume_req = ResumeReq {
         session_id: request.session_id.clone(),
@@ -657,7 +669,7 @@ async fn post_stream<H, Req>(
     session_id: &str,
     action: &str,
     request: &Req,
-) -> Result<TurnRes, HostError>
+) -> Result<(TurnRes, bool), HostError>
 where
     H: Host,
     Req: Serialize,
@@ -679,11 +691,21 @@ where
     };
     match call_json::<_, _, HttpResponse>(host, services::HTTP, "request_stream", &stream_req).await
     {
-        Ok(resp) if resp.status < 400 => parse_stream_turn(&resp.body),
-        Ok(resp) if resp.status == 404 => post_json(host, config, &fallback_url, request).await,
+        Ok(resp) if resp.status < 400 => {
+            let caught_up = resp
+                .headers
+                .get("x-nacho-replay-caught-up")
+                .is_some_and(|v| v == "1");
+            parse_stream_turn(&resp.body).map(|turn| (turn, caught_up))
+        }
+        Ok(resp) if resp.status == 404 => post_json(host, config, &fallback_url, request)
+            .await
+            .map(|turn| (turn, false)),
         Ok(resp) => Err(http_status_error(&stream_url, resp.status, &resp.body)),
         Err(err) if err.code == "unknown_method" || err.code == "unknown" => {
-            post_json(host, config, &fallback_url, request).await
+            post_json(host, config, &fallback_url, request)
+                .await
+                .map(|turn| (turn, false))
         }
         Err(err) => Err(err),
     }
@@ -837,8 +859,8 @@ async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostErro
         return Err(error.clone());
     }
     finish_turn_local(host, &request.session_id).await;
-    let replay = sync_remote_events(host, &config, &request.session_id).await;
-    let response = result?;
+    let replay = sync_events_if_needed(host, &config, &request.session_id, &result).await;
+    let (response, _) = result?;
     replay?;
     emit_updated(host).await?;
     encode(&response)

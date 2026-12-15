@@ -4,12 +4,7 @@ use worker::{Request, Response, State, WebSocketPair};
 
 pub(super) fn open(state: &State, req: &Request) -> Result<Response> {
     let db = Db(state.storage().sql());
-    let id = req
-        .headers()
-        .get(edge::DEVICE)
-        .map_err(|_| DENIED)?
-        .ok_or(DENIED)?;
-    db.active(&id)?;
+    let id = super::routes::resolve_device(&db, req, None)?.ok_or(DENIED)?;
     if !req
         .headers()
         .get("Upgrade")

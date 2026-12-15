@@ -35,6 +35,7 @@ enum StorageMethod {
     KvList,
     LogAppend,
     LogCompareAppend,
+    LogCompareAppendBatch,
     LogRead,
     LogTail,
     ScopeNamespace,
@@ -372,6 +373,60 @@ impl SqliteStoragePlugin {
         Payload::json(&true)
     }
 
+    fn compare_write_batch(
+        &self,
+        caller: &Caller,
+        request: nacho_contracts::storage::LogCompareAppendBatchReq,
+    ) -> Result<Payload, KernelError> {
+        let req = request.checkpoint.write;
+        self.authorize_namespace(caller, &req.namespace)?;
+        if request.appends.is_empty() {
+            return Payload::json(&Vec::<u64>::new());
+        }
+        let mut connection = self.connection()?;
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
+        if stored_value(&tx, &req.namespace, &req.key)? != request.checkpoint.expected {
+            return Payload::json(&Vec::<u64>::new());
+        }
+        let mut seqs = Vec::with_capacity(request.appends.len());
+        let mut positions: HashMap<&str, u64> = HashMap::new();
+        for entry in &request.appends {
+            let next = match positions.get(entry.stream.as_str()).copied() {
+                Some(prev) => next_log_seq(prev)?,
+                None => next_log_seq(log_position(&tx, &entry.stream)?)?,
+            };
+            insert_log_at(&tx, &entry.stream, next, &entry.data.to_string())?;
+            positions.insert(entry.stream.as_str(), next);
+            seqs.push(next);
+        }
+        tx.execute(
+            "INSERT INTO kv (namespace, key, value) VALUES (?1, ?2, ?3)
+             ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value",
+            params![req.namespace, req.key, req.value.to_string()],
+        )
+        .map_err(storage_err)?;
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        tx.commit().map_err(storage_err)?;
+        guard.bump_generation();
+        if let Some(ns) = guard.kv.get_mut(&req.namespace) {
+            ns.insert(req.key.clone(), req.value);
+        }
+        guard.kv_get_bytes.remove(&(req.namespace.clone(), req.key));
+        guard.invalidate_namespace_lists(&req.namespace);
+        for (entry, &seq) in request.appends.into_iter().zip(&seqs) {
+            if let Some(entries) = guard.logs.get_mut(&entry.stream) {
+                entries.push(LogEntry {
+                    seq,
+                    data: entry.data,
+                });
+            }
+            guard.log_full_bytes.remove(&entry.stream);
+        }
+        Payload::json(&seqs)
+    }
+
     fn kv_delete(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
         let req: KvDeleteReq = input.parse_json()?;
         self.authorize_namespace(caller, &req.namespace)?;
@@ -554,6 +609,9 @@ impl SqliteStoragePlugin {
                 let req: nacho_contracts::storage::LogCompareAppendReq = input.parse_json()?;
                 self.compare_write(caller, req.checkpoint, Some(req.append))
             }
+            StorageMethod::LogCompareAppendBatch => {
+                self.compare_write_batch(caller, input.parse_json()?)
+            }
             StorageMethod::LogTail => self.log_tail(input),
             StorageMethod::KvDelete => self.kv_delete(caller, input),
             StorageMethod::KvList => self.kv_list(caller, input),
@@ -672,20 +730,28 @@ fn next_log_seq(current: u64) -> Result<u64, KernelError> {
     Ok(current + 1)
 }
 
+fn insert_log_at(
+    tx: &rusqlite::Transaction<'_>,
+    stream: &str,
+    next_seq: u64,
+    data_text: &str,
+) -> Result<(), KernelError> {
+    let mut ins_stmt = tx
+        .prepare_cached("INSERT INTO logs (stream, seq, data) VALUES (?1, ?2, ?3)")
+        .map_err(storage_err)?;
+    ins_stmt
+        .execute(params![stream, next_seq as i64, data_text])
+        .map_err(storage_err)?;
+    Ok(())
+}
+
 fn insert_log(
     tx: &rusqlite::Transaction<'_>,
     stream: &str,
     data_text: &str,
 ) -> Result<u64, KernelError> {
     let next_seq = next_log_seq(log_position(tx, stream)?)?;
-    {
-        let mut ins_stmt = tx
-            .prepare_cached("INSERT INTO logs (stream, seq, data) VALUES (?1, ?2, ?3)")
-            .map_err(storage_err)?;
-        ins_stmt
-            .execute(params![stream, next_seq as i64, data_text])
-            .map_err(storage_err)?;
-    }
+    insert_log_at(tx, stream, next_seq, data_text)?;
     Ok(next_seq)
 }
 

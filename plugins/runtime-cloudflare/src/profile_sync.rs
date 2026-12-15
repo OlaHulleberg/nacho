@@ -291,6 +291,27 @@ fn delta(state: &Baseline, mut rows: Rows) -> Rows {
     rows
 }
 
+fn advance_push_rev(state: &mut Baseline, response: &Value, batch_len: u64) {
+    let Some(rev) = response["rev"].as_u64() else {
+        return;
+    };
+    let Some(config) = response["applied_config"].as_u64() else {
+        return;
+    };
+    let Some(threads) = response["applied_threads"].as_u64() else {
+        return;
+    };
+    let Some(applied) = config.checked_add(threads) else {
+        return;
+    };
+    if state.hydrated
+        && applied == batch_len
+        && state.last_pull_rev.checked_add(applied) == Some(rev)
+    {
+        state.last_pull_rev = rev;
+    }
+}
+
 async fn push(
     host: &impl Host,
     c: &CloudflareConfig,
@@ -332,7 +353,9 @@ async fn push(
         if batch.is_empty() {
             return Err(invalid());
         }
-        account::request(host, c, "/sync/push", Some(data)).await?;
+        let batch_len = batch.len() as u64;
+        let response = account::request(host, c, "/sync/push", Some(data)).await?;
+        advance_push_rev(state, &response, batch_len);
         for (key, value) in batch {
             state.track(&key, &value);
         }

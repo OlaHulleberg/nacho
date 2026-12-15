@@ -501,6 +501,60 @@ fn replay_is_eager_for_five_then_lazy_and_keeps_cursors_on_domain_change() {
 }
 
 #[test]
+fn push_advances_last_pull_rev_only_when_contiguous_and_complete() {
+    let host = enrolled();
+    put(&host, "github", "config", json!({"token":"t1"}));
+    *host.http_responses.lock().unwrap() = [
+        changes(10, json!([])),
+        reply(json!({"rev":11,"applied_config":1,"applied_threads":0})),
+        changes(11, json!([])),
+    ]
+    .into();
+    let first = dispatch(&host, "sync_now", Value::Null).unwrap();
+    assert_eq!(first["last_pull_rev"], 11);
+    dispatch(&host, "sync_now", Value::Null).unwrap();
+    assert!(
+        host.http_requests()[2]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("after_rev=11")
+    );
+
+    put(&host, "github", "config", json!({"token":"t2"}));
+    *host.http_responses.lock().unwrap() = [
+        changes(11, json!([])),
+        reply(json!({"rev":15,"applied_config":1,"applied_threads":0})),
+    ]
+    .into();
+    let gapped = dispatch(&host, "sync_now", Value::Null).unwrap();
+    assert_eq!(gapped["last_pull_rev"], 11);
+}
+
+#[test]
+fn replay_pending_uses_call_parallel_when_available() {
+    let host = enrolled();
+    *host.enable_parallel.lock().unwrap() = true;
+    let threads: Vec<_> = (1..=3)
+        .map(|n| {
+            json!({"session_id":format!("p{n}"),"title":"Seed","title_source":"seed",
+            "kind":"thread","runtime_id":"cloudflare","created_at_ms":0,"updated_at_ms":n,
+            "archived":false,"deleted":false,"last_seq":2,"model_json":null,"project_id":null,
+            "parent_session_id":null,"forked_from_seq":null,"rev":n})
+        })
+        .collect();
+    host.http_responses
+        .lock()
+        .unwrap()
+        .push_back(reply(json!({"rev":3,"config_items":[],"threads":threads})));
+    dispatch(&host, "sync_now", Value::Null).unwrap();
+    assert!(
+        host.calls()
+            .contains(&format!("{}.call_parallel", services::KERNEL_CONTROL))
+    );
+    assert_eq!(*host.replayed.lock().unwrap(), ["p3", "p2", "p1"]);
+}
+
+#[test]
 fn switching_accounts_requests_interactive_login_before_discovery() {
     let host = with_shell(vec![shell_ok(""), identity_response(), shell_err("404 Not Found")]);
     let account = dispatch(&host, "discover_account", json!({"switch_account":true})).unwrap();

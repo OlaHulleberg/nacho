@@ -27,11 +27,22 @@ pub async fn handle<S: Store + Sync>(
         "delete_session" => delete_session(store, codec::decode(body)?).await,
         "set_title" => metadata::set_title(store, codec::decode(body)?).await,
         "set_archived" => metadata::set_archived(store, codec::decode(body)?).await,
-        "project_remote" => crate::remote::project(store, codec::decode(body)?).await,
-        "append_event" => append_event(store, codec::decode(body)?).await,
-        "get_events" => get_events(store, codec::decode(body)?).await,
         "fork_session" => fork_session(store, codec::decode(body)?).await,
         "list_sessions" => list_sessions(store).await,
+        _ => handle_events(store, method, body).await,
+    }
+}
+
+async fn handle_events<S: Store + Sync>(
+    store: &S,
+    method: &str,
+    body: &[u8],
+) -> Result<Value, Fault> {
+    match method {
+        "project_remote" => crate::remote::project(store, codec::decode(body)?).await,
+        "project_remote_batch" => crate::remote::project_batch(store, codec::decode(body)?).await,
+        "append_event" => append_event(store, codec::decode(body)?).await,
+        "get_events" => get_events(store, codec::decode(body)?).await,
         "get_checkpoint" => get_checkpoint(store, codec::decode(body)?).await,
         "save_checkpoint" => save_checkpoint(store, codec::decode(body)?).await,
         other => Err(Fault::new(

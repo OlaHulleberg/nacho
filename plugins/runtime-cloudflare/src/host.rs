@@ -121,6 +121,117 @@ pub(crate) async fn join_all<F: Future>(futs: Vec<F>) -> Vec<F::Output> {
     .await
 }
 
+struct Join2<A: Future, B: Future> {
+    a: Option<Pin<Box<A>>>,
+    b: Option<Pin<Box<B>>>,
+    out_a: Option<A::Output>,
+    out_b: Option<B::Output>,
+}
+
+impl<A: Future, B: Future> Unpin for Join2<A, B> {}
+
+impl<A: Future, B: Future> Future for Join2<A, B> {
+    type Output = (A::Output, B::Output);
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        if let Some(fut) = self.a.as_mut()
+            && let std::task::Poll::Ready(val) = fut.as_mut().poll(cx)
+        {
+            self.out_a = Some(val);
+            self.a = None;
+        }
+        if let Some(fut) = self.b.as_mut()
+            && let std::task::Poll::Ready(val) = fut.as_mut().poll(cx)
+        {
+            self.out_b = Some(val);
+            self.b = None;
+        }
+        if self.out_a.is_some()
+            && self.out_b.is_some()
+            && let (Some(a), Some(b)) = (self.out_a.take(), self.out_b.take())
+        {
+            return std::task::Poll::Ready((a, b));
+        }
+        std::task::Poll::Pending
+    }
+}
+
+pub(crate) async fn join2<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
+    Join2 {
+        a: Some(Box::pin(a)),
+        b: Some(Box::pin(b)),
+        out_a: None,
+        out_b: None,
+    }
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::join2;
+    use std::future::Future;
+    use std::pin::{Pin, pin};
+    use std::task::{Context, Poll, Waker};
+
+    struct Countdown<T> {
+        remaining: usize,
+        value: Option<T>,
+    }
+
+    impl<T: Unpin> Future for Countdown<T> {
+        type Output = T;
+
+        fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<T> {
+            if self.remaining > 0 {
+                self.remaining -= 1;
+                return Poll::Pending;
+            }
+            Poll::Ready(self.value.take().unwrap_or_else(|| unreachable!()))
+        }
+    }
+
+    fn drive<F: Future>(fut: F) -> F::Output {
+        let mut fut = pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..16 {
+            if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                return out;
+            }
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn join2_preserves_ready_output_across_pending_polls_in_either_order() {
+        let first = drive(join2(
+            Countdown {
+                remaining: 0,
+                value: Some("fast"),
+            },
+            Countdown {
+                remaining: 3,
+                value: Some("slow"),
+            },
+        ));
+        assert_eq!(first, ("fast", "slow"));
+
+        let second = drive(join2(
+            Countdown {
+                remaining: 3,
+                value: Some("slow"),
+            },
+            Countdown {
+                remaining: 0,
+                value: Some("fast"),
+            },
+        ));
+        assert_eq!(second, ("slow", "fast"));
+    }
+}
+
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);

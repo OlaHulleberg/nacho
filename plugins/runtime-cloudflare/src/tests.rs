@@ -42,6 +42,7 @@ struct FakeHost {
     http_responses: Mutex<VecDeque<Value>>,
     http_requests: Mutex<Vec<Value>>,
     appended_events: Mutex<Vec<Value>>,
+    enable_parallel: Mutex<bool>,
 }
 
 impl FakeHost {
@@ -58,23 +59,10 @@ impl FakeHost {
                 let count = *self.active_work.lock().unwrap();
                 Ok(json!({"active_work_count":count, "is_idle":count == 0}))
             }
-            (services::STORAGE, "log_append") => {
-                let mut log = self.deployment_log.lock().unwrap();
-                log.push(input);
-                Ok(json!({"seq": log.len()}))
+            (services::KERNEL_CONTROL, "call_parallel") if *self.enable_parallel.lock().unwrap() => {
+                self.handle_parallel(input)
             }
-            (services::STORAGE, "kv_list") => self.list_entries(input),
-            (services::STORAGE, "log_tail") => Ok(json!({"entries":[]})),
-            (services::STORAGE, "kv_get") => self.kv_get(input),
-            (services::STORAGE, "kv_put") => self.kv_put(input),
-            (services::STORAGE, "kv_compare_put") => {
-                if self.kv_get(input.clone())?["value"] != input["expected"] {
-                    return Ok(json!(false));
-                }
-                self.kv_put(input)?;
-                Ok(json!(true))
-            }
-            (services::STORAGE, "kv_delete") => self.kv_delete(input),
+            (services::STORAGE, _) => self.handle_storage(method, input),
             (services::SESSION, "append_event") => {
                 self.appended_events
                     .lock()
@@ -101,6 +89,42 @@ impl FakeHost {
                 Ok(Value::Null)
             }
             (services::HTTP, "request_stream") => self.http_stream(input),
+            _ => Err(HostError::new("unknown", "unknown call")),
+        }
+    }
+
+    fn handle_parallel(&self, input: Value) -> Result<Value, HostError> {
+        let calls: Vec<nacho_contracts::protocol::ParallelCall> =
+            serde_json::from_value(input).unwrap();
+        let results: Vec<Result<Value, String>> = calls
+            .into_iter()
+            .map(|call| {
+                self.handle(&call.service, &call.method, call.input)
+                    .map_err(|e| e.message)
+            })
+            .collect();
+        Ok(json!(results))
+    }
+
+    fn handle_storage(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        match method {
+            "log_append" => {
+                let mut log = self.deployment_log.lock().unwrap();
+                log.push(input);
+                Ok(json!({"seq": log.len()}))
+            }
+            "kv_list" => self.list_entries(input),
+            "log_tail" => Ok(json!({"entries":[]})),
+            "kv_get" => self.kv_get(input),
+            "kv_put" => self.kv_put(input),
+            "kv_compare_put" => {
+                if self.kv_get(input.clone())?["value"] != input["expected"] {
+                    return Ok(json!(false));
+                }
+                self.kv_put(input)?;
+                Ok(json!(true))
+            }
+            "kv_delete" => self.kv_delete(input),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
     }

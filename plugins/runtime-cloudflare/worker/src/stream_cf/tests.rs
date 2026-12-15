@@ -146,3 +146,39 @@ fn attaching_during_broadcast_never_loses_or_duplicates_a_delta() {
     }
     assert_eq!(draft, "x".repeat(128));
 }
+
+#[test]
+fn finish_turn_with_meta_enriches_done_and_tracks_child_events() {
+    let hub = StreamHub::default();
+    let _guard = hub.try_begin_turn("root", 5).unwrap();
+    let mut rx = hub.open("root").unwrap();
+    hub.broadcast_event("root", &json!({"kind":"message","seq":7}));
+    hub.finish_turn_with_meta(
+        "root",
+        json!({"type":"done","turn":{}}),
+        DoneMeta {
+            seq: 8,
+            has_children: false,
+        },
+    );
+    assert_eq!(next(&mut rx)["event"]["seq"], 7);
+    let done = next(&mut rx);
+    assert_eq!(done["type"], "done");
+    assert_eq!(done["seq"], 8);
+    assert_eq!(done["has_children"], false);
+
+    let _guard = hub.try_begin_turn("root", 8).unwrap();
+    let mut rx = hub.open("root").unwrap();
+    hub.broadcast_event("child", &json!({"kind":"message","seq":1}));
+    hub.finish_turn_with_meta(
+        "root",
+        json!({"type":"done","turn":{}}),
+        DoneMeta {
+            seq: 8,
+            has_children: false,
+        },
+    );
+    assert_eq!(next(&mut rx)["event"]["seq"], 1);
+    let done = next(&mut rx);
+    assert_eq!(done["has_children"], true);
+}

@@ -63,6 +63,9 @@ impl Events {
         let mut close = json!({"status":status});
         if let Some((terminal, message)) = tracker.terminal {
             close["terminal"] = json!(terminal);
+            if tracker.caught_up {
+                close["caught_up"] = json!(true);
+            }
             if let Some(message) = message {
                 close["error"] = json!(message);
             }
