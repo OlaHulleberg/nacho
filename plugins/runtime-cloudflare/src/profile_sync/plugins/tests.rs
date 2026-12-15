@@ -84,6 +84,7 @@ fn reconciles_only_successful_changes_once_and_tolerates_missing_updater() {
         assert_eq!(req["skip_reconcile"], true);
     }
     assert_eq!(calls[6].1["count"], 3);
+    assert_eq!(calls[6].1["background"], true);
     runtime.block_on(reconcile(&host, &mut state)).unwrap();
     assert!(
         host.calls
@@ -124,4 +125,5 @@ fn reconciles_multiple_plugins_via_single_install_plugins_batch() {
     );
     assert_eq!(calls[1].1["plugins"].as_array().unwrap().len(), 3);
     assert_eq!(calls[3].1["count"], 3);
+    assert_eq!(calls[3].1["background"], true);
 }

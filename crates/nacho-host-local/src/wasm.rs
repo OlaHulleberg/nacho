@@ -19,6 +19,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 const EPOCH_TICK_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_REENTRANT_POOL: usize = 4;
+const MAX_QUEUED_EVENTS: usize = 256;
 
 mod bindings {
     wasmtime::component::bindgen!({
@@ -487,6 +488,39 @@ impl WasmPluginInstance {
             })
     }
 
+    fn enqueue_event(&self, topic: &str, data: Payload) {
+        let mut queue = self.reentrant_events();
+        if queue
+            .back()
+            .is_some_and(|(last_topic, last_data)| last_topic == topic && last_data == &data)
+        {
+            return;
+        }
+        if queue.len() >= MAX_QUEUED_EVENTS {
+            queue.pop_front();
+        }
+        queue.push_back((topic.to_owned(), data));
+    }
+
+    async fn flush_queued_events(&self) {
+        loop {
+            if self.reentrant_events().is_empty() {
+                return;
+            }
+            let Ok(mut rt) = self.runtime.try_lock() else {
+                return;
+            };
+            if self.recover_if_poisoned(&mut rt).await.is_err() {
+                return;
+            }
+            let Ok(guard) = GuestCallGuard::enter(&self.poisoned) else {
+                return;
+            };
+            self.deliver_reentrant_events(&mut rt).await;
+            guard.complete();
+        }
+    }
+
     async fn deliver_reentrant_events(&self, rt: &mut WasmRuntime) {
         if tokio::time::timeout(DEFAULT_LONG_RUNNING_TIMEOUT, self.drain_events(rt))
             .await
@@ -581,6 +615,8 @@ impl PluginInstance for WasmPluginInstance {
             }
             self.parallel_actions
                 .store(!rt.store.data().has_event_handlers, Ordering::Release);
+            drop(rt);
+            self.flush_queued_events().await;
             Ok(())
         }))
     }
@@ -675,6 +711,8 @@ impl PluginInstance for WasmPluginInstance {
             let res = res.map_err(trap_to_kernel_err)?;
             self.deliver_reentrant_events(&mut rt).await;
             guard.complete();
+            drop(rt);
+            self.flush_queued_events().await;
             res.map(wit_to_payload).map_err(wit_to_kernel_err)
         })
     }
@@ -686,10 +724,14 @@ impl PluginInstance for WasmPluginInstance {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(event_call(DEFAULT_LONG_RUNNING_TIMEOUT, async move {
             if self.is_reentrant_call() {
-                self.reentrant_events().push_back((topic.to_owned(), data));
+                self.enqueue_event(topic, data);
                 return Ok(());
             }
-            let mut rt = self.event_runtime().await?;
+            let Ok(mut rt) = self.runtime.try_lock() else {
+                self.enqueue_event(topic, data);
+                self.flush_queued_events().await;
+                return Ok(());
+            };
             self.recover_if_poisoned(&mut rt).await?;
             let guard = GuestCallGuard::enter(&self.poisoned)?;
             let res = self.hold(rt.deliver_event(topic, data)).await;
@@ -698,6 +740,8 @@ impl PluginInstance for WasmPluginInstance {
             }
             self.deliver_reentrant_events(&mut rt).await;
             guard.complete();
+            drop(rt);
+            self.flush_queued_events().await;
             res
         }))
     }
@@ -724,6 +768,8 @@ impl PluginInstance for WasmPluginInstance {
             let res = res.map_err(trap_to_kernel_err)?;
             self.deliver_reentrant_events(&mut rt).await;
             guard.complete();
+            drop(rt);
+            self.flush_queued_events().await;
             res.map(|outcome| match outcome {
                 wit::InterceptOutcome::Pass(p) => InterceptOutcome::Pass(wit_to_payload(p)),
                 wit::InterceptOutcome::Halt(p) => InterceptOutcome::Halt(wit_to_payload(p)),

@@ -134,7 +134,7 @@ pub(super) async fn reconcile(host: &impl Host, state: &mut Baseline) -> Result<
             .call(
                 "service.ui.app_updater",
                 "update_components",
-                json!({"count":changed}),
+                json!({"count": changed, "background": true}),
             )
             .await;
     }

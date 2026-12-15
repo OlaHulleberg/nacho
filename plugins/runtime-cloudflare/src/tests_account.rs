@@ -579,5 +579,56 @@ fn sync_notifies_runtime_consumers_when_only_the_summary_changes() {
     }
 }
 
+#[test]
+fn foreground_sync_defers_plugin_reconciliation_to_background_timer() {
+    let host = enrolled();
+    let installed = json!({
+        "nacho.demo": {
+            "plugin_id": "nacho.demo",
+            "repo_id": "nacho-official",
+            "version": "0.1.1",
+            "repo_public_key": "pk",
+            "sha256": "abc"
+        }
+    });
+    let items = json!([{
+        "collection": "plugins",
+        "item_key": "plugin_repos.installed",
+        "value_json": installed.to_string(),
+        "updated_at_ms": 1,
+        "rev": 1
+    }]);
+    host.http_responses
+        .lock()
+        .unwrap()
+        .push_back(reply(json!({"rev":1,"config_items":items,"threads":[]})));
+    let res = dispatch(&host, "sync_now", Value::Null).unwrap();
+    assert_eq!(res["hydrated"], true);
+    assert_eq!(res["pushed"], 0);
+    assert!(
+        !host
+            .calls()
+            .iter()
+            .any(|call| call.starts_with(services::PLUGIN_REPOS))
+    );
+    assert!(
+        host.calls()
+            .contains(&format!("{}.schedule", services::TIMER))
+    );
+    let cfg = host.config().unwrap();
+    let id = cfg.deployment_id.or(cfg.account_id).unwrap();
+    let key = format!("sync_baseline:{id}");
+    let saved = block_on(crate::store::get::<Value, _>(&host, "runtime_cf", &key))
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved["pending"]["nacho.demo"]["version"], "0.1.1");
+    let timers = host.timers.lock().unwrap().clone();
+    assert!(
+        timers
+            .iter()
+            .any(|t| t["topic"] == "runtime_cloudflare.profile_sync_reconcile")
+    );
+}
+
 #[path = "tests_watch.rs"]
 mod watch;

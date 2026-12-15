@@ -162,17 +162,29 @@ async fn track_applied(
     Ok(())
 }
 
-async fn reconcile_plugins(host: &impl Host, state: &mut Baseline) -> Result<(), HostError> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncMode {
+    Foreground,
+    Background,
+    PushOnly,
+}
+
+async fn apply_plugin_metadata(host: &impl Host, state: &mut Baseline) -> Result<(), HostError> {
     let mut touched = Vec::new();
     for (id, value) in std::mem::take(&mut state.plugin_config) {
         collections::apply(host, state, &id, value).await?;
         touched.push(id);
     }
+    track_applied(host, state, touched).await
+}
+
+async fn reconcile_plugins(host: &impl Host, state: &mut Baseline) -> Result<(), HostError> {
+    apply_plugin_metadata(host, state).await?;
     if !state.pending.is_empty() {
         plugins::reconcile(host, state).await?;
-        touched.push("plugins:plugin_repos.installed".into());
+        track_applied(host, state, vec!["plugins:plugin_repos.installed".into()]).await?;
     }
-    track_applied(host, state, touched).await
+    Ok(())
 }
 
 async fn baseline(host: &impl Host, c: &CloudflareConfig) -> Result<Baseline, HostError> {
@@ -227,6 +239,7 @@ async fn pull(
     host: &impl Host,
     c: &CloudflareConfig,
     state: &mut Baseline,
+    reconcile_now: bool,
 ) -> Result<Value, HostError> {
     let after = if state.hydrated {
         state.last_pull_rev
@@ -249,6 +262,7 @@ async fn pull(
     if summary_changed {
         state.summary = changes["summary"].clone();
     }
+    apply_plugin_metadata(host, state).await?;
     if applied || rev_changed || summary_changed {
         store::put(host, NAMESPACE, &state_key(c)?, state).await?;
         emit_pull(host).await?;
@@ -257,12 +271,29 @@ async fn pull(
     if summary_changed {
         account::emit_pool_updated(host).await?;
     }
-    if !state.replay.is_empty() || !state.pending.is_empty() || !state.plugin_config.is_empty() {
-        replay::pending(host, c, state, !threads.is_empty()).await?;
-        reconcile_plugins(host, state).await?;
-        store::put(host, NAMESPACE, &state_key(c)?, state).await?;
-    }
+    finish_pull(host, c, state, !threads.is_empty(), reconcile_now).await?;
     Ok(state.summary.clone())
+}
+
+async fn finish_pull(
+    host: &impl Host,
+    c: &CloudflareConfig,
+    state: &mut Baseline,
+    eager: bool,
+    reconcile_now: bool,
+) -> Result<(), HostError> {
+    if state.replay.is_empty() && state.pending.is_empty() {
+        return Ok(());
+    }
+    replay::pending(host, c, state, eager).await?;
+    if !state.pending.is_empty() {
+        if reconcile_now {
+            reconcile_plugins(host, state).await?;
+        } else {
+            timers::schedule_reconcile(host, c).await;
+        }
+    }
+    store::put(host, NAMESPACE, &state_key(c)?, state).await
 }
 
 fn wire(key: &str, value: &Value, known: bool) -> Result<Value, HostError> {
@@ -365,27 +396,54 @@ async fn push(
 }
 
 pub(crate) async fn run(host: &impl Host, c: &CloudflareConfig) -> Result<Value, HostError> {
-    sync(host, c, true).await
+    sync(host, c, SyncMode::Foreground).await
 }
 
-async fn sync(host: &impl Host, c: &CloudflareConfig, refresh: bool) -> Result<Value, HostError> {
+async fn run_background(host: &impl Host, c: &CloudflareConfig) -> Result<Value, HostError> {
+    sync(host, c, SyncMode::Background).await
+}
+
+async fn reconcile_background(host: &impl Host, c: &CloudflareConfig) -> Result<(), HostError> {
+    let key = state_key(c)?;
+    let mut state = baseline(host, c).await?;
+    if state.plugin_config.is_empty() && state.pending.is_empty() {
+        return Ok(());
+    }
+    reconcile_plugins(host, &mut state).await?;
+    store::put(host, NAMESPACE, &key, &state).await
+}
+
+async fn prepare_push(
+    host: &impl Host,
+    c: &CloudflareConfig,
+    state: &mut Baseline,
+    key: &str,
+) -> Result<Value, HostError> {
+    replay::pending(host, c, state, false).await?;
+    if !state.plugin_config.is_empty() {
+        apply_plugin_metadata(host, state).await?;
+    }
+    if !state.pending.is_empty() {
+        timers::schedule_reconcile(host, c).await;
+    }
+    store::put(host, NAMESPACE, key, state).await?;
+    Ok(state.summary.clone())
+}
+
+async fn sync(host: &impl Host, c: &CloudflareConfig, mode: SyncMode) -> Result<Value, HostError> {
     let key = state_key(c)?;
     let mut state = baseline(host, c).await?;
     replay::migrate(host, &mut state, c).await?;
-    let mut summary = if refresh || !state.hydrated {
-        pull(host, c, &mut state).await?
+    let reconcile_now = mode == SyncMode::Background;
+    let mut summary = if mode != SyncMode::PushOnly || !state.hydrated {
+        pull(host, c, &mut state, reconcile_now).await?
     } else {
-        replay::pending(host, c, &mut state, false).await?;
-        if !state.plugin_config.is_empty() {
-            reconcile_plugins(host, &mut state).await?;
-        }
-        store::put(host, NAMESPACE, &key, &state).await?;
-        state.summary.clone()
+        prepare_push(host, c, &mut state, &key).await?
     };
     let count = match push(host, c, &mut state).await {
         Err(err) if err.code == "hydrate_required" => {
             state.hydrated = false;
-            summary = pull(host, c, &mut state).await?;
+            summary = pull(host, c, &mut state, reconcile_now).await?;
             push(host, c, &mut state).await?
         }
         other => other?,

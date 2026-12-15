@@ -143,6 +143,17 @@ fn enrollment(s: &State, payload: &Value) -> Result<Value, HostError> {
     Ok(input)
 }
 
+fn merge_summary(target: &mut Value, summary: &Value) {
+    if !summary.is_object() {
+        return;
+    }
+    for key in ["boat_ready", "signed_in_harnesses"] {
+        if !summary[key].is_null() {
+            target[key] = summary[key].clone();
+        }
+    }
+}
+
 async fn connect(
     host: &impl Host,
     c: &Contributors,
@@ -150,6 +161,7 @@ async fn connect(
     req: &UiActionReq,
 ) -> Result<(), HostError> {
     let new = s.page == Page::New;
+    let mut hydrated = false;
     if s.page != Page::Restore {
         let input = enrollment(s, &req.payload)?;
         let (action, progress) = if new {
@@ -160,7 +172,7 @@ async fn connect(
         } else {
             (
                 "enroll_existing_account",
-                "Enrolling this device → Restoring settings & threads → Reconciling plugins",
+                "Enrolling this device → Syncing your workspace",
             )
         };
         s.progress = Some(progress.into());
@@ -173,24 +185,22 @@ async fn connect(
             ));
         }
         if result["summary"].is_object() {
-            s.account["summary"] = result["summary"].clone()
+            s.account["summary"] = result["summary"].clone();
+        }
+        if result["sync"]["ok"] == true && result["sync"]["hydrated"] == true {
+            hydrated = true;
+            merge_summary(&mut s.account["summary"], &result["sync"]["summary"]);
         }
         s.page = if new { Page::Cloud } else { Page::Restore };
     }
-    if !new {
-        s.progress = Some("Restoring settings & threads → Reconciling plugins".into());
+    if !new && !hydrated {
+        s.progress = Some("Restoring settings & threads…".into());
         s.save(host).await?;
         let sync = c.entry.action(host, "sync_now", json!({})).await?;
         if sync["ok"] != true || sync["hydrated"] == false {
             return Err(HostError::new("sync", "Settings could not be restored."));
         }
-        if sync["summary"].is_object() {
-            for key in ["boat_ready", "signed_in_harnesses"] {
-                if !sync["summary"][key].is_null() {
-                    s.account["summary"][key] = sync["summary"][key].clone()
-                }
-            }
-        }
+        merge_summary(&mut s.account["summary"], &sync["summary"]);
     }
     state::select(host, &c.entry.metadata.runtime_id).await?;
     s.page = if c.compute.is_some() && s.account["summary"]["boat_ready"] != true {

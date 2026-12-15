@@ -120,7 +120,7 @@ pub(crate) async fn handle_event<H: Host>(
         emit_updated(host).await;
         Ok(())
     } else {
-        schedule::event(host, topic).await
+        schedule::event(host, topic, payload).await
     }
 }
 
@@ -139,14 +139,14 @@ pub(crate) async fn dispatch<H: Host>(
         "check_now" => coordinator::run(host, Mode::Check).await,
         "progress" => encode(&host.live().view().progress),
         "update_components" => {
-            coordinator::run(
-                host,
-                Mode::Components(
-                    input["count"].as_u64().unwrap_or_default() as usize,
-                    input["owner"].as_str().map(str::to_owned),
-                ),
-            )
-            .await
+            let count = input["count"].as_u64().unwrap_or_default() as usize;
+            let owner = input["owner"].as_str().map(str::to_owned);
+            if input["background"] == true {
+                schedule::components(host, count, owner).await?;
+                Ok(Value::Null)
+            } else {
+                coordinator::run(host, Mode::Components(count, owner)).await
+            }
         }
         "get_state" => encode(&state::load(host).await?),
         _ => Err(unknown(service, method)),

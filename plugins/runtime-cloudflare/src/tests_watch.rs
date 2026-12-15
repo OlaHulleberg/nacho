@@ -422,6 +422,16 @@ fn pull_publishes_threads_and_revision_before_attachment_replay_and_plugins() {
     );
     assert!(revision < published && published < index("watch"));
     assert!(index("watch") < index("replay_session"));
+    assert!(!trace.iter().any(|(method, _)| method == "refresh_repos"));
+    drop(trace);
+    block_on(api::handle_event(
+        &host,
+        "runtime_cloudflare.profile_sync_reconcile",
+        Value::Null,
+    ))
+    .unwrap();
+    let trace = host.trace.lock().unwrap();
+    let index = |name: &str| trace.iter().position(|(method, _)| method == name).unwrap();
     assert!(index("replay_session") < index("refresh_repos"));
 }
 
