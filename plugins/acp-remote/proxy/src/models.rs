@@ -18,11 +18,13 @@ pub(crate) async fn discover_models(
     harness: &AcpHarnessProfile,
     force: bool,
 ) -> Result<AcpDiscoveredCatalog, String> {
+    let guard = crate::readiness::ready_command(state, harness).await?;
     let task_state = state.clone();
     let task_harness = harness.clone();
     state
         .probe_cache
         .get_or_fetch_models(harness, force, move || async move {
+            let _guard = guard;
             discover_models_live(&task_state, &task_harness).await
         })
         .await

@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::api::{emit_updated, find_harness, load_config, sync_provider_preset};
 use crate::auth::{
-    PROXY_INSTALL_TIMEOUT_MS, PROXY_JSON_TIMEOUT_MS, ProxyCall, load_cached_status,
+    PROXY_INSTALL_TIMEOUT_MS, ProxyCall, proxy_timeout, load_cached_status,
     post_proxy_json_on_endpoint, post_proxy_json_with_retry, resolve_signed_in_model_note,
     save_cached_status,
 };
@@ -85,7 +85,7 @@ pub(crate) async fn probe_integrations_on_endpoint<H: Host>(
         endpoint,
         "/v1/integrations/list",
         &body,
-        Some(PROXY_JSON_TIMEOUT_MS),
+        Some(proxy_timeout(harness)),
     )
     .await?;
     res.host_id = endpoint.host_id.clone();
@@ -155,7 +155,7 @@ pub(crate) async fn connect_integration_key<H: Host>(
     let (endpoint, mut res): (AcpHostEndpoint, AcpHarnessIntegrations) = post_proxy_json_with_retry(
         host,
         &cfg,
-        ProxyCall::new("/v1/integrations/connect/key", &body),
+        ProxyCall::new("/v1/integrations/connect/key", &body).with_timeout(proxy_timeout(&body.harness)),
     )
     .await?;
     res.host_id = endpoint.host_id.clone();
@@ -186,7 +186,7 @@ pub(crate) async fn start_integration_oauth<H: Host>(
     let (endpoint, mut attempt): (AcpHostEndpoint, AcpAuthAttempt) = post_proxy_json_with_retry(
         host,
         &cfg,
-        ProxyCall::new("/v1/integrations/connect/oauth", &body),
+        ProxyCall::new("/v1/integrations/connect/oauth", &body).with_timeout(proxy_timeout(&body.harness)),
     )
     .await?;
     attempt.host_id = endpoint.host_id;
@@ -206,7 +206,7 @@ pub(crate) async fn disconnect_integration<H: Host>(
     let (endpoint, mut res): (AcpHostEndpoint, AcpHarnessIntegrations) = post_proxy_json_with_retry(
         host,
         &cfg,
-        ProxyCall::new("/v1/integrations/disconnect", &body),
+        ProxyCall::new("/v1/integrations/disconnect", &body).with_timeout(proxy_timeout(&body.harness)),
     )
     .await?;
     res.host_id = endpoint.host_id.clone();
@@ -243,7 +243,7 @@ async fn fetch_and_sync_integrations<H: Host>(
     let (endpoint, mut res): (AcpHostEndpoint, AcpHarnessIntegrations) = post_proxy_json_with_retry(
         host,
         cfg,
-        ProxyCall::new("/v1/integrations/list", &body),
+        ProxyCall::new("/v1/integrations/list", &body).with_timeout(proxy_timeout(&body.harness)),
     )
     .await?;
     res.host_id = endpoint.host_id.clone();
@@ -288,7 +288,8 @@ pub(crate) fn derive_auth_status(
     model_note: Option<&Result<usize, String>>,
 ) -> AcpAuthStatus {
     if !res.installed {
-        return make_status(harness, res, AcpAuthState::SignedOut, None, "Not installed");
+        let detail = res.detail.as_deref().unwrap_or("Not installed");
+        return make_status(harness, res, AcpAuthState::SignedOut, None, detail);
     }
     if let Some(identity) = summarize_connected_names(&res.integrations) {
         let detail = match model_note {

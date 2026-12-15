@@ -577,6 +577,8 @@ pub enum AcpLatestVersionSource {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpHarnessUpdateSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_major_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub version_args: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

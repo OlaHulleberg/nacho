@@ -30,7 +30,6 @@ const INITIAL_WAIT_MS: u64 = 2500;
 const RESPOND_WAIT_MS: u64 = 3000;
 const LOOPBACK_WAIT_MS: u64 = 15_000;
 const STATUS_TIMEOUT_SECS: u64 = 10;
-const INSTALL_TIMEOUT_SECS: u64 = 180;
 
 pub(crate) struct AuthAttemptRecord {
     pub command_guard: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
@@ -49,6 +48,20 @@ pub(crate) async fn check_status(
 ) -> AcpAuthStatus {
     let harness = &req.harness;
     let checked_at_ms = Some(now_ms());
+    if harness.auth.as_ref().is_some_and(|s| s.integration_api.is_some()) {
+        return integrations::check_integration_status(state, harness).await;
+    }
+    let _guard = match crate::readiness::ready_command(state, harness).await {
+        Ok(guard) => guard,
+        Err(detail) => return AcpAuthStatus {
+            harness_id: harness.id.clone(),
+            host_id: String::new(),
+            state: AcpAuthState::Error,
+            identity: None,
+            detail: Some(detail),
+            checked_at_ms,
+        },
+    };
     let Some(spec) = harness.auth.as_ref() else {
         return AcpAuthStatus {
             harness_id: harness.id.clone(),
@@ -59,9 +72,6 @@ pub(crate) async fn check_status(
             checked_at_ms,
         };
     };
-    if spec.integration_api.is_some() {
-        return integrations::check_integration_status(state, harness).await;
-    }
     if let Some(env_var) = spec.api_key_env.as_deref()
         && has_configured_env_secret(&harness.id, env_var)
     {
@@ -149,10 +159,10 @@ pub(crate) async fn start_auth(
         return acp_auth::start_auth(state, req, &spec, &method_id).await;
     }
     if spec.challenge_kind == AcpAuthChallengeKind::Secret || spec.login_args.is_empty() {
+        let _guard = crate::readiness::ready_command(state, &req.harness).await?;
         return Err("Harness uses secret key authentication rather than interactive login".to_owned());
     }
-    let command_guard = state.command_lock(&req.harness.command).read_owned().await;
-    ensure_cli_installed(&req.harness.command, &spec).await?;
+    let command_guard = crate::readiness::ensure_cli_installed_with(state, &req.harness).await?;
     let attempt_id = format!("auth_{}", random_hex_secret()?);
     let timeout_secs = req.timeout_secs.unwrap_or(DEFAULT_AUTH_TIMEOUT_SECS).clamp(30, 900);
     let extra = &req.harness.launch.extra_path_dirs;
@@ -443,9 +453,10 @@ pub(crate) async fn logout_auth(req: &AcpProxyAuthStatusReq) -> Result<AcpAuthSt
         if let Some(method_id) = spec.acp_auth_method.as_deref() {
             acp_auth::logout(&req.harness, method_id).await;
         } else if !spec.logout_args.is_empty() {
-            let mut cmd = Command::new(&req.harness.command);
+            let extra = &req.harness.launch.extra_path_dirs;
+            let mut cmd = Command::new(resolve_binary_with(&req.harness.command, extra));
             cmd.args(&spec.logout_args)
-                .env("PATH", extended_path())
+                .env("PATH", extended_path_with(extra))
                 .env("NO_COLOR", "1")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -497,54 +508,6 @@ fn spawn_login_command(
     apply_saved_env(&mut cmd, harness_id);
     cmd.spawn()
         .map_err(|err| format!("Failed spawning `{program}` for sign-in: {err}"))
-}
-
-pub(crate) async fn ensure_cli_installed(
-    program: &str,
-    spec: &AcpHarnessAuthSpec,
-) -> Result<(), String> {
-    ensure_cli_installed_with(program, &[], spec).await
-}
-
-pub(crate) async fn ensure_cli_installed_with(
-    program: &str,
-    extra_dirs: &[String],
-    spec: &AcpHarnessAuthSpec,
-) -> Result<(), String> {
-    if binary_exists_with(program, extra_dirs) {
-        return Ok(());
-    }
-    let Some(install_cmd) = spec
-        .install_command
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return Ok(());
-    };
-    let mut cmd = Command::new("sh");
-    cmd.args(["-lc", install_cmd])
-        .env("PATH", extended_path_with(extra_dirs))
-        .env("NONINTERACTIVE", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(INSTALL_TIMEOUT_SECS), cmd.output())
-        .await
-        .map_err(|_| format!("Installing `{program}` timed out"))?
-        .map_err(|err| format!("Failed running installer for `{program}`: {err}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = first_error_line(&strip_ansi(&stderr))
-            .unwrap_or_else(|| format!("installer exited with {}", output.status));
-        return Err(format!("Failed installing `{program}` on host: {detail}"));
-    }
-    Ok(())
-}
-
-pub(crate) fn extended_path() -> String {
-    extended_path_with(&[])
 }
 
 pub(crate) fn extended_path_with(extra_dirs: &[String]) -> String {

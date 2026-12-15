@@ -829,6 +829,7 @@ fn updatable_harness(id: &str, label: &str) -> AcpHarnessProfile {
     h.label = label.to_owned();
     h.command = id.to_owned();
     h.update = Some(AcpHarnessUpdateSpec {
+        min_major_version: None,
         version_args: vec!["--version".to_owned()],
         latest_source: Some(AcpLatestVersionSource::JsonHttp {
             url: "https://upstream.example.com/latest".to_owned(),
@@ -1939,6 +1940,7 @@ fn cloud_list_retains_harnesses_on_timeout_and_refreshes_after_mutation() {
 }
 
 mod complete;
+mod minimum;
 mod perf;
 
 #[test]

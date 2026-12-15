@@ -139,6 +139,7 @@ fn auth_spec() -> AcpHarnessAuthSpec {
 
 fn update_spec() -> AcpHarnessUpdateSpec {
     AcpHarnessUpdateSpec {
+        min_major_version: None,
         version_args: vec!["--version".to_owned()],
         latest_source: Some(AcpLatestVersionSource::JsonHttp {
             url: "https://registry.npmjs.org/@openai/codex/latest".to_owned(),

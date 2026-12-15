@@ -32,6 +32,7 @@ pub(crate) async fn probe_usage_limits(
             detail: Some("Usage limits probe not configured".to_owned()),
         });
     }
+    let guard = crate::readiness::ready_command(state, harness).await?;
     if !auth::binary_exists_with(&harness.command, &harness.launch.extra_path_dirs) {
         return Ok(AcpProxyUsageLimitsRes {
             banked_resets: None,
@@ -45,6 +46,7 @@ pub(crate) async fn probe_usage_limits(
     state
         .probe_cache
         .get_or_fetch_usage(harness, force, move || async move {
+            let _guard = guard;
             probe_usage_limits_live(&task_state, &task_harness).await
         })
         .await

@@ -24,7 +24,10 @@ pub(crate) async fn handle(
 }
 
 pub(crate) async fn respond(state: &ProxyState, mut req: AcpProxyTurnReq) -> Response {
-    let _guard = state.command_lock(&req.harness.command).read_owned().await;
+    let _guard = match crate::readiness::ready_command(state, &req.harness).await {
+        Ok(guard) => guard,
+        Err(error) => return (StatusCode::BAD_GATEWAY, Json(json!({"error":error}))).into_response(),
+    };
     req.ephemeral = true;
     req.fresh = true;
     req.external_session_id = None;

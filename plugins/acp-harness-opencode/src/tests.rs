@@ -41,7 +41,8 @@ fn opencode_profile_uses_native_acp_and_all_permission_modes() {
 
 #[test]
 fn install_and_update_use_native_v2_release() {
-    let update = update_spec();
+    let update = profile().update.expect("update spec");
+    assert_eq!(update.min_major_version, Some(2));
     let install = auth_spec().install_command.unwrap_or_default();
     assert_eq!(update.update_command.as_deref(), Some(install.as_str()));
     assert!(

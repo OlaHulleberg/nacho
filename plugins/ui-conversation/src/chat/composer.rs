@@ -458,8 +458,8 @@ fn model_sync_stale_action(providers: &ProvidersView) -> Option<DropdownAction> 
         tooltip: "Sync models".to_owned(),
         spin_while_pending: false,
         keep_open: true,
-        service: nacho_contracts::services::PROVIDERS.to_owned(),
-        plugin_id: "nacho.providers".to_owned(),
+        service: SERVICE.to_owned(),
+        plugin_id: ID.to_owned(),
         action_id: "sync_stale_models".to_owned(),
         payload: json!({}),
     })

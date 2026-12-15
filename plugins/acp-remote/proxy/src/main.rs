@@ -13,6 +13,7 @@ mod operations;
 mod persistent_cli;
 mod probe_cache;
 mod probe_pool;
+mod readiness;
 mod standby_pool;
 mod state;
 mod thread_rpc;
@@ -219,10 +220,14 @@ async fn run_turn_stream(
     };
     let (tx, rx) = mpsc::unbounded_channel::<Value>();
     let (cancel_tx, cancel_rx) = oneshot::channel();
-    let reader = state.register_turn(&req, cancel_tx).await;
+    let access = state.register_turn(&req, cancel_tx).await;
     let task_state = state.clone();
     tokio::spawn(async move {
-        let run = run_harness(&task_state, &req, &tx, cancel_rx);
+        let reader = access.prepare(&task_state, &req.harness, false).await;
+        let run = async {
+            reader.as_ref().map_err(Clone::clone)?;
+            run_harness(&task_state, &req, &tx, cancel_rx).await
+        };
         let outcome = if operation.is_some() {
             tokio::time::timeout(Duration::from_secs(3600), run)
                 .await
@@ -337,6 +342,9 @@ async fn delete_session(
     };
     let ext_id = cached_ext.or(req.external_session_id);
     if let (Some(harness), Some(ext_id)) = (req.harness.as_ref(), ext_id.as_deref()) {
+        let Ok(_guard) = readiness::ready_command(&state, harness).await else {
+            return Json(json!({ "ok": true, "deleted": false })).into_response();
+        };
         match harness.protocol {
             AcpProtocol::AcpStdio => acp_stdio::delete_acp_session(warm_proc, harness, ext_id).await,
             AcpProtocol::CliJsonStream | AcpProtocol::JsonRpcThreadStream => {
@@ -356,7 +364,6 @@ async fn auth_status(
         return unauthorized();
     }
     state.touch_global().await;
-    let _guard = state.command_lock(&req.harness.command).read_owned().await;
     Json(auth::check_status(&state, &req).await).into_response()
 }
 
@@ -427,7 +434,10 @@ async fn auth_set_key(
         return unauthorized();
     }
     state.touch_global().await;
-    let _guard = state.command_lock(&req.harness.command).read_owned().await;
+    let _guard = match readiness::ready_command(&state, &req.harness).await {
+        Ok(guard) => guard,
+        Err(message) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
+    };
     match auth::set_auth_key(&req).await {
         Ok(status) => {
             state.evict_warm_for_harness(&req.harness.id).await;
@@ -446,7 +456,10 @@ async fn auth_logout(
         return unauthorized();
     }
     state.touch_global().await;
-    let _guard = state.command_lock(&req.harness.command).read_owned().await;
+    let _guard = match readiness::ready_command(&state, &req.harness).await {
+        Ok(guard) => guard,
+        Err(message) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
+    };
     match auth::logout_auth(&req).await {
         Ok(status) => {
             state.evict_warm_for_harness(&req.harness.id).await;
@@ -537,7 +550,6 @@ async fn integrations_list(
         return unauthorized();
     }
     state.touch_global().await;
-    let _guard = state.command_lock(&req.harness.command).read_owned().await;
     match integrations::list_integrations(&state, &req.harness).await {
         Ok(res) => Json(res).into_response(),
         Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
@@ -553,7 +565,6 @@ async fn integrations_connect_key(
         return unauthorized();
     }
     state.touch_global().await;
-    let _guard = state.command_lock(&req.harness.command).read_owned().await;
     match integrations::connect_key(&state, &req).await {
         Ok(res) => Json(res).into_response(),
         Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
@@ -584,7 +595,6 @@ async fn integrations_disconnect(
         return unauthorized();
     }
     state.touch_global().await;
-    let _guard = state.command_lock(&req.harness.command).read_owned().await;
     match integrations::disconnect_credential(&state, &req).await {
         Ok(res) => Json(res).into_response(),
         Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
