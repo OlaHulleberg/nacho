@@ -99,6 +99,7 @@ impl PluginInstance for AcpRemoteNativePlugin {
             let _ = ctx.subscribe(CLEAR_UPDATE_NOTICE_TOPIC)?;
             let _ = ctx.subscribe(REFRESH_CLOUD_LIST_TOPIC)?;
             let _ = ctx.subscribe(SYNC_STALE_STATUS_TOPIC)?;
+            let _ = ctx.subscribe(topics::UI_UPDATED)?;
             let host = ContextHost { ctx: ctx.clone() };
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
             api::mount(&host).await.map_err(kernel_error)?;

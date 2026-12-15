@@ -30,7 +30,27 @@ use crate::app::NachoApp;
 use crate::theme::{NachoThemeMode, apply_gpui_theme};
 use crate::transport::parse_launch_args;
 
+fn restore_appimage_cwd() {
+    let in_appimage = std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("APPDIR").is_some_and(|v| !v.is_empty());
+    if !in_appimage {
+        return;
+    }
+    let appdir = std::env::var_os("APPDIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(owd) = std::env::var_os("OWD")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        && owd.is_dir()
+        && appdir.as_deref().is_none_or(|dir| !owd.starts_with(dir))
+    {
+        let _ = std::env::set_current_dir(&owd);
+    }
+}
+
 fn main() {
+    restore_appimage_cwd();
     nacho_host_local::init_tracing_default();
     let launch_mode = parse_launch_args(std::env::args().skip(1));
     let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()

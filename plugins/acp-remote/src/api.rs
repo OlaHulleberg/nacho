@@ -136,10 +136,25 @@ pub(crate) async fn handle_event<H: Host>(
     if topic == SYNC_STALE_STATUS_TOPIC {
         return run_deferred_stale_sync(host, payload).await;
     }
+    if topic == topics::UI_UPDATED {
+        return handle_ui_updated(host, &payload).await;
+    }
     if cloud::selected(host).await? {
         return Ok(());
     }
     updates::handle_event(host, topic, payload).await
+}
+
+async fn handle_ui_updated<H: Host>(host: &H, payload: &Value) -> Result<(), HostError> {
+    if !matches!(payload["kind"].as_str(), Some("runtime" | "sync_pull")) {
+        return Ok(());
+    }
+    if let Some(runtime) = cloud::runtime(host).await? {
+        return cloud::reconcile_on_update(host, &runtime, payload["pool_changed"] == true).await;
+    }
+    let cfg = load_config(host).await?;
+    sync_provider_preset(host, &cfg).await;
+    Ok(())
 }
 
 #[cfg(feature = "native")]
@@ -161,7 +176,9 @@ pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
         &json!({ "id": PROVIDER_ID }),
     )
     .await;
-    if let Ok(harnesses) = load_harnesses(host).await {
+    if !cloud::selected(host).await.unwrap_or(false)
+        && let Ok(harnesses) = load_harnesses(host).await
+    {
         for id in harnesses.keys() {
             let _ = call_void(
                 host,
@@ -552,13 +569,15 @@ async fn unregister_harness<H: Host>(
     let mut harnesses = load_harnesses(host).await?;
     harnesses.remove(&req.id);
     store::put(host, NAMESPACE, HARNESSES_KEY, &harnesses).await?;
-    let _ = call_void(
-        host,
-        services::PROVIDERS,
-        "unregister_provider",
-        &json!({ "id": harness_provider_id(&req.id) }),
-    )
-    .await;
+    if !cloud::selected(host).await.unwrap_or(false) {
+        let _ = call_void(
+            host,
+            services::PROVIDERS,
+            "unregister_provider",
+            &json!({ "id": harness_provider_id(&req.id) }),
+        )
+        .await;
+    }
     let cfg = load_config(host).await?;
     sync_provider_preset(host, &cfg).await;
     emit_updated(host).await?;
@@ -1590,6 +1609,10 @@ pub(crate) async fn sync_provider_preset<H: Host>(host: &H, cfg: &AcpRemoteConfi
         &json!({ "id": PROVIDER_ID }),
     )
     .await;
+    if let Some(runtime) = cloud::runtime(host).await.ok().flatten() {
+        let _ = cloud::sync_cached_providers(host, &runtime).await;
+        return;
+    }
     let harnesses = effective_harnesses(host, cfg).await.unwrap_or_default();
     let host_ready = is_host_configured(host, cfg).await;
     let auth_by_harness: BTreeMap<String, AcpAuthState> =
