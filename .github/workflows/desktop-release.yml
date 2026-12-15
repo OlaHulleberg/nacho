@@ -62,19 +62,27 @@ jobs:
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: bash scripts/resolve-desktop-release.sh
 
+  build-linux-x86_64:
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    uses: ./.github/workflows/_desktop-build.yml
+    with:
+      platform: linux-x86_64
+      os: ubuntu-22.04
+      target: x86_64-unknown-linux-gnu
+      formats: appimage,deb
+      updater_format: appimage
+      version: ${{ needs.prepare.outputs.version }}
+      upload_raw_binary: true
+    secrets: inherit
+
   build:
     needs: prepare
     if: needs.prepare.outputs.should_release == 'true'
-    environment: production
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: linux-x86_64
-            os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            formats: appimage,deb
-            updater_format: appimage
           - platform: linux-aarch64
             os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
@@ -95,184 +103,20 @@ jobs:
             target: x86_64-pc-windows-msvc
             formats: nsis
             updater_format: nsis
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Exclude workspace and Cargo paths from Windows Defender
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          try {
-            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:RUNNER_TEMP"
-          } catch {
-            Write-Warning "Failed to configure Windows Defender exclusions: $_"
-          }
-
-      - name: Install Linux GUI dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang pkg-config libasound2-dev libfontconfig1-dev libvulkan-dev \
-            libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev \
-            libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
-            libxkbcommon-x11-dev libfuse2 file desktop-file-utils
-
-      - name: Install mold linker
-        if: runner.os == 'Linux'
-        uses: taiki-e/install-action@v2
-        with:
-          tool: mold
-
-      - name: Configure lld-link on Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          if (-not (Get-Command lld-link -ErrorAction SilentlyContinue)) {
-            $llvmBin = "C:\Program Files\LLVM\bin"
-            if (Test-Path "$llvmBin\lld-link.exe") {
-              Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
-              $env:PATH = "$llvmBin;$env:PATH"
-            }
-          }
-          lld-link --version
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "crates/nacho-gpui -> target"
-          shared-key: desktop-${{ matrix.platform }}
-          cache-all-crates: false
-          cache-on-failure: false
-
-      - name: Install cargo-packager
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-packager
-
-      - name: Build nacho-gpui (${{ matrix.platform }})
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-          NACHO_APP_VERSION: ${{ needs.prepare.outputs.version }}
-          NACHO_UPDATER_PUBKEY: ${{ secrets.NACHO_UPDATER_PUBKEY }}
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
-          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: lld-link
-        run: |
-          cargo build --release --locked \
-            --manifest-path crates/nacho-gpui/Cargo.toml \
-            --target "$TARGET"
-
-      - name: Package and sign (${{ matrix.platform }})
-        shell: bash
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-          PLATFORM: ${{ matrix.platform }}
-          TARGET: ${{ matrix.target }}
-          FORMATS: ${{ matrix.formats }}
-          UPDATER_FORMAT: ${{ matrix.updater_format }}
-          CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ secrets.NACHO_UPDATER_SIGNING_KEY }}
-          CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.NACHO_UPDATER_SIGNING_PASSWORD }}
-        run: |
-          PYTHON=$(command -v python3 || command -v python)
-          if [ -z "${CARGO_PACKAGER_SIGN_PRIVATE_KEY:-}" ]; then
-            unset CARGO_PACKAGER_SIGN_PRIVATE_KEY
-            unset CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD
-          fi
-          "$PYTHON" -c '
-          import os, pathlib, re
-          p = pathlib.Path("Packager.toml")
-          ver = os.environ["VERSION"]
-          target = os.environ["TARGET"]
-          txt = p.read_text()
-          txt = re.sub(r"^version\s*=\s*\"[^\"]+\"", f"version = \"{ver}\"", txt, count=1, flags=re.M)
-          txt = re.sub(
-              r"^binaries-dir\s*=\s*\"[^\"]+\"",
-              f"binaries-dir = \"./crates/nacho-gpui/target/{target}/release\"",
-              txt,
-              count=1,
-              flags=re.M,
-          )
-          p.write_text(txt)
-          '
-          mkdir -p dist upload
-          if [ "$UPDATER_FORMAT" = "appimage" ]; then
-            APPIMAGE_ARCH="${TARGET%%-*}"
-            CACHE_DIR="$HOME/.cache/.cargo-packager/AppImage"
-            mkdir -p "$CACHE_DIR"
-            curl -fsSL "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-${APPIMAGE_ARCH}" \
-              -o "${CACHE_DIR}/AppRun-${APPIMAGE_ARCH}"
-            chmod 0755 "${CACHE_DIR}/AppRun-${APPIMAGE_ARCH}"
-          fi
-          cargo packager \
-            --config Packager.toml \
-            --formats "$FORMATS" \
-            --target "$TARGET" \
-            --out-dir dist
-
-          UPDATER_FILE=""
-          if [ "$UPDATER_FORMAT" = "app" ]; then
-            TAR_NAME="Nacho_${VERSION}_${PLATFORM}.app.tar.gz"
-            tar -czf "dist/${TAR_NAME}" -C dist Nacho.app
-            if [ -n "${CARGO_PACKAGER_SIGN_PRIVATE_KEY:-}" ]; then
-              cargo packager signer sign "dist/${TAR_NAME}"
-            fi
-            UPDATER_FILE="dist/${TAR_NAME}"
-            for f in dist/*.dmg "dist/${TAR_NAME}" "dist/${TAR_NAME}.sig" dist/*.dmg.sig; do
-              [ -f "$f" ] && cp "$f" upload/
-            done
-          elif [ "$UPDATER_FORMAT" = "appimage" ]; then
-            UPDATER_FILE=$(find dist -maxdepth 1 -type f -name '*.AppImage' | head -n1)
-            for f in dist/*.AppImage dist/*.deb dist/*.sig; do
-              [ -f "$f" ] && cp "$f" upload/
-            done
-          elif [ "$UPDATER_FORMAT" = "nsis" ]; then
-            UPDATER_FILE=$(find dist -maxdepth 1 -type f -name '*-setup.exe' | head -n1)
-            for f in dist/*-setup.exe dist/*.msi dist/*.sig; do
-              [ -f "$f" ] && cp "$f" upload/
-            done
-          fi
-
-          SIG_CONTENT=""
-          if [ -n "$UPDATER_FILE" ] && [ -f "${UPDATER_FILE}.sig" ]; then
-            SIG_CONTENT=$(cat "${UPDATER_FILE}.sig")
-          fi
-          UPDATER_BASENAME=$(basename "${UPDATER_FILE:-}")
-          export SIG_CONTENT UPDATER_BASENAME
-          "$PYTHON" -c '
-          import json, os, pathlib
-          platform = os.environ["PLATFORM"]
-          meta = {
-              "platform": platform,
-              "format": os.environ["UPDATER_FORMAT"],
-              "asset_name": os.environ["UPDATER_BASENAME"],
-              "signature": os.environ["SIG_CONTENT"],
-          }
-          pathlib.Path(f"upload/platform-meta-{platform}.json").write_text(json.dumps(meta, indent=2))
-          '
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: desktop-${{ matrix.platform }}
-          path: upload/*
-
-      - name: Upload raw Linux x86_64 binary for Flatpak
-        if: matrix.platform == 'linux-x86_64'
-        uses: actions/upload-artifact@v4
-        with:
-          name: raw-bin-linux-x86_64
-          path: crates/nacho-gpui/target/${{ matrix.target }}/release/nacho-gpui
+    uses: ./.github/workflows/_desktop-build.yml
+    with:
+      platform: ${{ matrix.platform }}
+      os: ${{ matrix.os }}
+      target: ${{ matrix.target }}
+      formats: ${{ matrix.formats }}
+      updater_format: ${{ matrix.updater_format }}
+      version: ${{ needs.prepare.outputs.version }}
+      upload_raw_binary: false
+    secrets: inherit
 
   build-flatpak:
-    needs: [prepare, build]
-    if: needs.prepare.outputs.should_release == 'true'
+    needs: [prepare, build-linux-x86_64]
+    if: needs.prepare.outputs.should_release == 'true' && needs.build-linux-x86_64.result == 'success'
     runs-on: ubuntu-24.04
     continue-on-error: true
     steps:
@@ -308,8 +152,8 @@ jobs:
           path: flatpak-out/*.flatpak
 
   publish:
-    needs: [prepare, build, build-flatpak]
-    if: needs.prepare.outputs.should_release == 'true' && needs.build.result == 'success' && !cancelled()
+    needs: [prepare, build-linux-x86_64, build, build-flatpak]
+    if: needs.prepare.outputs.should_release == 'true' && needs.build-linux-x86_64.result == 'success' && needs.build.result == 'success' && !cancelled()
     environment: production
     runs-on: ubuntu-latest
     steps:
