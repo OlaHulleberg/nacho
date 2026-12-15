@@ -44,6 +44,7 @@ struct CachedEventUi {
     providers_fp: u64,
     subagents_fp: u64,
     has_events: bool,
+    latest_context: Option<(u64, Option<u64>)>,
     files: BTreeMap<String, usize>,
     nodes: Vec<UiNode>,
     raw: Vec<u8>,
@@ -63,6 +64,7 @@ struct CacheChunk {
     fingerprint: (usize, u64),
     tail_fp: Option<(usize, u64)>,
     has_events: bool,
+    latest_context: Option<(u64, Option<u64>)>,
     raw: Vec<u8>,
 }
 
@@ -89,6 +91,7 @@ fn build_and_store(
         providers_fp,
         subagents_fp: input.subagents_fp,
         has_events: chunk.has_events,
+        latest_context: chunk.latest_context,
         files: input.files.clone(),
         nodes: built.clone(),
         raw: chunk.raw,
@@ -105,6 +108,7 @@ enum LoadedEvents {
         providers_fp: u64,
         subagents_fp: u64,
         has_events: bool,
+        latest_context: Option<(u64, Option<u64>)>,
         files: BTreeMap<String, usize>,
         nodes: Vec<UiNode>,
         raw: Vec<u8>,
@@ -141,7 +145,7 @@ impl LoadedEvents {
     fn latest_context(&self) -> Option<(u64, Option<u64>)> {
         match self {
             Self::Empty => None,
-            Self::Cached { raw, .. } => events::latest_context_snapshot(&parse_events_bytes(raw)),
+            Self::Cached { latest_context, .. } => *latest_context,
             Self::Fresh { events, .. } => events::latest_context_snapshot(events),
         }
     }
@@ -174,6 +178,7 @@ impl LoadedEvents {
                 providers_fp,
                 subagents_fp,
                 has_events,
+                latest_context,
                 files: cached_files,
                 nodes,
                 raw,
@@ -191,6 +196,7 @@ impl LoadedEvents {
                         fingerprint,
                         tail_fp,
                         has_events,
+                        latest_context,
                         raw,
                     },
                     input,
@@ -206,12 +212,14 @@ impl LoadedEvents {
                 events,
             } => {
                 let has_events = !events.is_empty();
+                let latest_context = events::latest_context_snapshot(&events);
                 build_and_store(
                     CacheChunk {
                         session_id,
                         fingerprint,
                         tail_fp,
                         has_events,
+                        latest_context,
                         raw,
                     },
                     input,
@@ -961,6 +969,7 @@ fn cached_events_by_tail(session_id: &str, tail_fp: Option<(usize, u64)>) -> Opt
         providers_fp: cached.providers_fp,
         subagents_fp: cached.subagents_fp,
         has_events: cached.has_events,
+        latest_context: cached.latest_context,
         files: cached.files.clone(),
         nodes: cached.nodes.clone(),
         raw: cached.raw.clone(),
@@ -985,6 +994,7 @@ fn cached_events_by_raw(
         providers_fp: cached.providers_fp,
         subagents_fp: cached.subagents_fp,
         has_events: cached.has_events,
+        latest_context: cached.latest_context,
         files: cached.files.clone(),
         nodes: cached.nodes.clone(),
         raw: raw.to_vec(),

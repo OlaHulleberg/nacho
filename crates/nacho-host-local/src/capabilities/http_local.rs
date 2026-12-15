@@ -764,8 +764,9 @@ async fn flush_frames(
             TurnFrame::Event { event } => {
                 let sid = event.session_id.clone();
                 let tool = matches!(event.kind.as_str(), "tool_result" | "tool_call");
-                let usage = event.kind == "usage_recorded";
-                if replay.live(ctx, &mut tracker.cursors, event, live).await? && !usage {
+                let keep_draft =
+                    matches!(event.kind.as_str(), "usage_recorded" | "context_updated");
+                if replay.live(ctx, &mut tracker.cursors, event, live).await? && !keep_draft {
                     clear_draft(ctx, tracker, &sid, tool).await?;
                 }
             }

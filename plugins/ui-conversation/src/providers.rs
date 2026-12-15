@@ -171,7 +171,13 @@ async fn overlay_model<H: Host>(host: &H, state: &mut ProviderStateRes, mut choi
     let preset = state
         .providers
         .iter()
-        .find(|p| p.id == choice.provider_id || p.protocol == choice.provider_id);
+        .find(|p| p.id == choice.provider_id)
+        .or_else(|| {
+            state
+                .providers
+                .iter()
+                .find(|p| p.protocol == choice.provider_id)
+        });
     if let Some(matched) = preset {
         choice.provider_id = matched.id.clone();
     }

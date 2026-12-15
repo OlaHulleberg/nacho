@@ -952,3 +952,32 @@ fn external_turn_records_context_usage_and_emits_context_updated_event() {
             && payload["context_window"] == 131_072
     }));
 }
+
+#[test]
+fn follow_up_external_turn_preserves_learned_context_window_on_same_model() {
+    let host = ExternalHost::default();
+    *host.ext_reply.lock().unwrap() = Some(Ok(ExternalTurnRes {
+        answer: "turn 1".to_owned(),
+        prompt_tokens: Some(40_000),
+        context_window: Some(200_000),
+    }));
+    block_on(driver::run_turn(&host, request(4, None))).expect("turn 1");
+    *host.ext_reply.lock().unwrap() = Some(Ok(ExternalTurnRes {
+        answer: "turn 2".to_owned(),
+        prompt_tokens: Some(55_000),
+        context_window: None,
+    }));
+    block_on(driver::run_turn(&host, request(4, None))).expect("turn 2");
+    let checkpoint = stored_checkpoint(&host.fake);
+    assert_eq!(
+        checkpoint.prompt_usage.map(|u| u.prompt_tokens),
+        Some(55_000)
+    );
+    assert_eq!(checkpoint.context_window, Some(200_000));
+    let events = host.fake.events.lock().unwrap();
+    assert!(events.iter().any(|(kind, payload)| {
+        kind == "context_updated"
+            && payload["prompt_tokens"] == 55_000
+            && payload["context_window"] == 200_000
+    }));
+}
