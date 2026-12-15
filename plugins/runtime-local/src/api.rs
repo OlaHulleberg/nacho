@@ -1,6 +1,4 @@
-use nacho_contracts::runtime::{
-    RegisterRuntimeReq, RuntimeReadiness, RuntimeTarget, UnregisterRuntimeReq,
-};
+use nacho_contracts::runtime::{RegisterRuntimeReq, RuntimeReadiness, RuntimeTarget};
 use nacho_contracts::services;
 use serde_json::Value;
 
@@ -13,8 +11,9 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     Ok(())
 }
 
+#[cfg(feature = "native")]
 pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
-    let request = UnregisterRuntimeReq {
+    let request = nacho_contracts::runtime::UnregisterRuntimeReq {
         id: RUNTIME_ID.to_owned(),
     };
     let _ = call_void(host, services::RUNTIMES, "unregister", &request).await;
@@ -61,7 +60,6 @@ fn target() -> RuntimeTarget {
         connect_label: None,
         disconnect_action: None,
         deploy_plan: None,
-        auth_prompt: None,
         inventory: None,
     }
 }

@@ -1,5 +1,5 @@
 use nacho_contracts::runtime::{
-    ListRuntimesRes, RuntimeAuthPrompt, RuntimeDeployedResource, RuntimeDeploymentInventory,
+    ListRuntimesRes, RuntimeDeployedResource, RuntimeDeploymentInventory,
     RuntimeReadiness, RuntimeTarget,
 };
 use nacho_contracts::ui::{
@@ -87,9 +87,7 @@ fn runtime_row(target: &RuntimeTarget, default_id: &str) -> UiNode {
         vec![info, action],
     );
     let mut blocks = vec![header];
-    if let Some(prompt) = target.auth_prompt.as_ref() {
-        blocks.push(runtime_auth_prompt_panel(target, prompt));
-    } else if let Some(plan) = target.deploy_plan.as_ref() {
+    if let Some(plan) = target.deploy_plan.as_ref() {
         blocks.push(review::panel(target, plan));
     } else if target.readiness == RuntimeReadiness::Ready
         && let Some(inventory) = target.inventory.as_ref()
@@ -106,107 +104,6 @@ fn runtime_row(target: &RuntimeTarget, default_id: &str) -> UiNode {
         },
         blocks,
     )
-}
-
-fn runtime_auth_prompt_panel(target: &RuntimeTarget, prompt: &RuntimeAuthPrompt) -> UiNode {
-    let field_id = format!("runtime-auth-callback-{}", target.id);
-    let link = if is_safe_auth_url(&prompt.auth_url) {
-        UiNode::Markdown {
-            id: format!("runtime-auth-link-{}", target.id),
-            content: format!("[Open sign-in page](<{}>)", prompt.auth_url),
-            stream_smooth: false,
-        }
-    } else {
-        nodes::text(prompt.auth_url.as_str(), TextSize::Xs, UiTone::Muted)
-    };
-    let copy = Action::new(
-        &format!("runtime-auth-copy-{}", target.id),
-        "client.clipboard",
-        "copy",
-    )
-    .plugin_id(&target.plugin_id)
-    .icon("copy")
-    .label("Copy link")
-    .variant(ButtonVariant::Secondary)
-    .payload(json!({ "text": &prompt.auth_url }))
-    .build();
-    let mut children = vec![
-        nodes::bold(prompt.title.as_str(), TextSize::Sm, UiTone::Default),
-        nodes::text(prompt.instructions.as_str(), TextSize::Xs, UiTone::Muted),
-        nodes::row(8, vec![link, copy]),
-    ];
-    if let Some(error) = prompt.error.as_deref().filter(|s| !s.trim().is_empty()) {
-        children.push(nodes::text(error, TextSize::Xs, UiTone::Danger));
-    }
-    children.push(auth_callback_input(target, prompt, &field_id));
-    children.push(auth_prompt_actions(target, prompt, &field_id));
-    nodes::boxed(expanded_panel_style(), children)
-}
-
-fn is_safe_auth_url(url: &str) -> bool {
-    let Some((scheme, rest)) = url.split_once(":/") else {
-        return false;
-    };
-    scheme == "https"
-        && rest.starts_with('/')
-        && !url
-            .chars()
-            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>' | '(' | ')'))
-}
-
-fn auth_callback_input(
-    target: &RuntimeTarget,
-    prompt: &RuntimeAuthPrompt,
-    field_id: &str,
-) -> UiNode {
-    UiNode::TextInput {
-        field_id: field_id.to_owned(),
-        placeholder: prompt
-            .callback_placeholder
-            .clone()
-            .unwrap_or_else(|| "Paste redirect URL".to_owned()),
-        value: String::new(),
-        icon: Some("link".to_owned()),
-        shortcut_hint: None,
-        masked: false,
-        service: target.service.clone(),
-        plugin_id: target.plugin_id.clone(),
-        submit_action: Some(prompt.submit_action.clone()),
-    }
-}
-
-fn auth_prompt_actions(
-    target: &RuntimeTarget,
-    prompt: &RuntimeAuthPrompt,
-    field_id: &str,
-) -> UiNode {
-    let mut buttons = vec![
-        Action::new(
-            &format!("runtime-auth-submit-{}", target.id),
-            &target.service,
-            &prompt.submit_action,
-        )
-        .plugin_id(&target.plugin_id)
-        .icon("check")
-        .label(&prompt.submit_label)
-        .variant(ButtonVariant::Primary)
-        .fields(&[field_id])
-        .build(),
-    ];
-    if let Some(cancel) = prompt.cancel_action.as_deref() {
-        buttons.push(
-            Action::new(
-                &format!("runtime-auth-cancel-{}", target.id),
-                &target.service,
-                cancel,
-            )
-            .plugin_id(&target.plugin_id)
-            .label("Cancel")
-            .variant(ButtonVariant::Ghost)
-            .build(),
-        );
-    }
-    nodes::row(8, buttons)
 }
 
 fn runtime_inventory_panel(
@@ -398,9 +295,6 @@ fn runtime_tone(target: &RuntimeTarget) -> UiTone {
 }
 
 fn runtime_action(target: &RuntimeTarget, default_id: &str) -> UiNode {
-    if target.auth_prompt.is_some() {
-        return nodes::badge("Signing in…", UiTone::Warning);
-    }
     if let Some(plan) = &target.deploy_plan {
         return review::cancel(target, plan, "header")
             .unwrap_or_else(|| nodes::badge("Review", UiTone::Muted));

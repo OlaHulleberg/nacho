@@ -81,13 +81,6 @@ pub struct ManagedUpdateRes {
     pub items: Vec<ManagedUpdateItemRes>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ManagedUpdateNotice {
-    pub message: String,
-    pub running: bool,
-    pub warning: bool,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

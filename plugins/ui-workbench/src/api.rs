@@ -76,7 +76,7 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         "show_all_previous_agents" => show_all_previous_agents(host).await?,
         "sleep_compute" => sleep_compute(host, &request.payload).await?,
         "pull_changes" => pull_changes(host, &request.payload).await?,
-        "refresh" | "refresh_workbench" => refresh_workbench(host, &request.payload).await?,
+        "refresh" => refresh_workbench(host, &request.payload).await?,
         other => failed(format!("unsupported action {other}")),
     };
     encode(&response)

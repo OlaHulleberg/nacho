@@ -382,7 +382,6 @@ function renderVariant(node, ctx) {
       return renderDropdown(node, ctx);
     case "composer":
       return renderComposer(node, ctx);
-    case "button":
     case "action_button":
     case "list_item":
     case "toggle_switch":

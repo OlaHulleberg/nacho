@@ -36,7 +36,6 @@ pub(crate) struct SseContext<'a> {
     pub harness_id: &'a str,
     pub harness_label: &'a str,
     pub model: &'a str,
-    pub emit_deltas: bool,
 }
 
 pub(crate) struct SseTurnOutcome {
@@ -92,14 +91,6 @@ async fn handle_sse_value<H: Host>(
         Some("delta") => {
             if let Some(delta) = value.get("text").and_then(Value::as_str) {
                 accumulated.push_str(delta);
-                if ctx.emit_deltas {
-                    emit_best_effort(
-                        host,
-                        topics::AGENT_DELTA,
-                        json!({ "session_id": ctx.session_id, "delta": delta }),
-                    )
-                    .await;
-                }
             }
             Ok(None)
         }

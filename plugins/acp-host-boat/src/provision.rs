@@ -14,7 +14,7 @@ const PROXY_CHECKSUMS_FILE: &str = "SHA256SUMS";
 const DEPLOY_SECONDS: u64 = 270;
 pub(crate) const DEPLOY_TIMEOUT_MS: u64 = (DEPLOY_SECONDS + 30) * 1000;
 
-pub(crate) const MIN_PROXY_API: u32 = 16;
+pub(crate) const MIN_PROXY_API: u32 = 17;
 
 pub(crate) const DEPLOY_COMMAND: &str = concat!(
     "exec python3 -I - <<'NACHO_DEPLOY'\n",
@@ -71,7 +71,6 @@ pub(crate) fn deployment_config(
         "binary_url": spec.binary_url,
         "expected_sha256": spec.expected_sha256,
         "checksums_url": spec.checksums_url,
-        "start_command": cfg.start_command,
         "minimum": MIN_PROXY_API,
         "port": cfg.proxy_port,
         "idle": opts.idle_secs,

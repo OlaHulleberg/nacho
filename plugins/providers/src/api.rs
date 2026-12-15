@@ -10,7 +10,6 @@ use nacho_contracts::providers::{
 };
 use nacho_contracts::services;
 use nacho_contracts::topics;
-use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -48,7 +47,7 @@ pub(crate) async fn dispatch<H: Host>(
         "register_provider" => register_provider(host, decode(input)?).await,
         "unregister_provider" => unregister_provider(host, decode(input)?).await,
         "save_provider" => encode(&save_provider(host, decode(input)?).await?),
-        "select_model" | "set_model" => encode(&select_model(host, decode(input)?).await?),
+        "select_model" => encode(&select_model(host, decode(input)?).await?),
         "set_reasoning" => encode(&set_reasoning(host, decode(input)?).await?),
         "set_permission_mode" => encode(&set_permission_mode(host, decode(input)?).await?),
         "resolve_model" => encode(&resolve_model(host, input).await?),
@@ -57,15 +56,14 @@ pub(crate) async fn dispatch<H: Host>(
             let (state, _) = sync::refresh_models(host, sync::decode_refresh_req(input)?, true).await?;
             encode(&state)
         }
-        "sync_models" | "sync_stale_models" => {
+        "sync_stale_models" => {
             let (state, changed) =
                 sync::refresh_models(host, sync::decode_refresh_req(input)?, false).await?;
             sync::encode_sync_res(&state, changed)
         }
-        "clear_key" | "clear_provider_key" => {
+        "clear_key" => {
             encode(&clear_key(host, decode(input)?).await?)
         }
-        "ui_action" => encode(&ui_action(host, decode(input)?).await?),
         _ => Err(unknown(service, method)),
     }
 }
@@ -504,115 +502,6 @@ async fn test_provider<H: Host>(
     }
 }
 
-async fn ui_action<H: Host>(
-    host: &H,
-    request: UiActionReq,
-) -> Result<UiActionRes, HostError> {
-    match request.action_id.as_str() {
-        "select_model" | "set_model" => select_action(host, request.payload).await,
-        "set_reasoning" => reasoning_action(host, request.payload).await,
-        "set_permission_mode" => permission_mode_action(host, request.payload).await,
-        "save_provider" => save_action(host, request.payload).await,
-        "test_provider" => test_action(host, request.payload).await,
-        "refresh_models" => refresh_action(host, request.payload, true).await,
-        "sync_stale_models" => refresh_action(host, request.payload, false).await,
-        "clear_key" | "clear_provider_key" => clear_action(host, request.payload).await,
-        other => Ok(failed_action(format!("unsupported action {other}"))),
-    }
-}
-
-async fn select_action<H: Host>(host: &H, payload: Value) -> Result<UiActionRes, HostError> {
-    match decode::<SelectModelReq>(payload) {
-        Ok(request) => match select_model(host, request).await {
-            Ok(state) => state_action("model selected", &state),
-            Err(error) => Ok(failed_action(error.message)),
-        },
-        Err(error) => Ok(failed_action(error.message)),
-    }
-}
-
-async fn reasoning_action<H: Host>(host: &H, payload: Value) -> Result<UiActionRes, HostError> {
-    match decode::<SetReasoningReq>(payload) {
-        Ok(request) => match set_reasoning(host, request).await {
-            Ok(state) => state_action("reasoning updated", &state),
-            Err(error) => Ok(failed_action(error.message)),
-        },
-        Err(error) => Ok(failed_action(error.message)),
-    }
-}
-
-async fn permission_mode_action<H: Host>(
-    host: &H,
-    payload: Value,
-) -> Result<UiActionRes, HostError> {
-    match decode::<SetPermissionModeReq>(payload) {
-        Ok(request) => match set_permission_mode(host, request).await {
-            Ok(state) => state_action("permission mode updated", &state),
-            Err(error) => Ok(failed_action(error.message)),
-        },
-        Err(error) => Ok(failed_action(error.message)),
-    }
-}
-
-async fn save_action<H: Host>(host: &H, payload: Value) -> Result<UiActionRes, HostError> {
-    match decode::<SaveProviderReq>(payload) {
-        Ok(request) => match save_provider(host, request).await {
-            Ok(state) => state_action("provider saved", &state),
-            Err(error) => Ok(failed_action(error.message)),
-        },
-        Err(error) => Ok(failed_action(error.message)),
-    }
-}
-
-async fn test_action<H: Host>(host: &H, payload: Value) -> Result<UiActionRes, HostError> {
-    match decode::<TestProviderReq>(payload) {
-        Ok(request) => match test_provider(host, request).await {
-            Ok(result) => Ok(UiActionRes {
-                ok: result.ok,
-                message: Some(result.message.clone()),
-                data: encode(&result)?,
-            }),
-            Err(error) => Ok(failed_action(error.message)),
-        },
-        Err(error) => Ok(failed_action(error.message)),
-    }
-}
-
-async fn refresh_action<H: Host>(
-    host: &H,
-    payload: Value,
-    force: bool,
-) -> Result<UiActionRes, HostError> {
-    match sync::decode_refresh_req(payload) {
-        Ok(request) => match sync::refresh_models(host, request, force).await {
-            Ok((state, changed)) => {
-                let data = if force {
-                    encode(&state)?
-                } else {
-                    sync::encode_sync_res(&state, changed)?
-                };
-                Ok(UiActionRes {
-                    ok: true,
-                    message: force.then(|| "models refreshed".to_owned()),
-                    data,
-                })
-            }
-            Err(error) => Ok(failed_action(error.message)),
-        },
-        Err(error) => Ok(failed_action(error.message)),
-    }
-}
-
-async fn clear_action<H: Host>(host: &H, payload: Value) -> Result<UiActionRes, HostError> {
-    match decode::<ProviderKeyReq>(payload) {
-        Ok(request) => match clear_key(host, request).await {
-            Ok(state) => state_action("key cleared", &state),
-            Err(error) => Ok(failed_action(error.message)),
-        },
-        Err(error) => Ok(failed_action(error.message)),
-    }
-}
-
 async fn clear_key<H: Host>(
     host: &H,
     request: ProviderKeyReq,
@@ -815,22 +704,6 @@ fn failed_test(message: String, error_kind: Option<ProviderErrorKind>) -> TestPr
         ok: false,
         message,
         error_kind,
-    }
-}
-
-fn state_action(message: &str, state: &ProviderStateRes) -> Result<UiActionRes, HostError> {
-    Ok(UiActionRes {
-        ok: true,
-        message: Some(message.to_owned()),
-        data: encode(state)?,
-    })
-}
-
-fn failed_action(message: String) -> UiActionRes {
-    UiActionRes {
-        ok: false,
-        message: Some(message),
-        data: Value::Null,
     }
 }
 

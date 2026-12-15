@@ -107,7 +107,6 @@ pub fn render_node<'a>(ctx: &mut RenderCtx<'a>, node: &'a UiNode, area: Rect, bu
         | UiNode::Grid { .. }
         | UiNode::Card { .. } => layout::render(ctx, node, area, buf),
         UiNode::ActionButton { .. }
-        | UiNode::Button { .. }
         | UiNode::ListItem { .. }
         | UiNode::ToggleSwitch { .. }
         | UiNode::Collapsible { .. }

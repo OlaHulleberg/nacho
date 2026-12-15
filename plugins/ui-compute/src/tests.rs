@@ -253,7 +253,6 @@ fn sample_runtimes() -> ListRuntimesRes {
                 connect_label: None,
                 disconnect_action: None,
                 deploy_plan: None,
-                auth_prompt: None,
                 inventory: None,
             },
             RuntimeTarget {
@@ -280,7 +279,6 @@ fn sample_runtimes() -> ListRuntimesRes {
                     confirm_action: "confirm_deploy".to_owned(),
                     cancel_action: Some("cancel_deploy".to_owned()),
                 }),
-                auth_prompt: None,
                 inventory: None,
             },
         ],

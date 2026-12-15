@@ -337,11 +337,13 @@ async fn compiled_conversation_streams_during_send_with_native_and_compiled_shel
     for wasm_shell in [false, true] {
         eprintln!("Compiled conversation with WASM shell = {wasm_shell}");
         let (kernel, rpc) = boot_full_kernel(None).await?;
+        let mut instances = Vec::new();
         if wasm_shell {
-            kernel.reload_bytes("nacho.ui.shell", &shell, None).await?;
+            instances.push(kernel.load_instance_bytes(&shell)?);
         }
+        instances.push(kernel.load_instance_bytes(&conversation)?);
         kernel
-            .reload_bytes("nacho.ui.conversation", &conversation, None)
+            .replace_batch(instances, Arc::new(()), async { Ok(()) }, || Ok(()))
             .await?;
         let (url, tx) = serve().await?;
         configure(&kernel, &url).await?;

@@ -56,7 +56,6 @@ pub fn default_host_dispatch_policy() -> DispatchPolicy {
         .with_method_class(services::ACP_REMOTE, "run_external_turn", CallClass::Stream)
         .with_method_class(services::PROVIDERS, "refresh_models", CallClass::LongRunning)
         .with_method_class(services::PROVIDERS, "sync_stale_models", CallClass::LongRunning)
-        .with_method_class(services::PROVIDERS, "sync_models", CallClass::LongRunning)
         .with_method_class(services::PROVIDERS, "save_provider", CallClass::LongRunning)
         .with_method_class(services::PROVIDERS, "test_provider", CallClass::LongRunning)
         .with_method_class(services::RPC, "handle", CallClass::Stream);

@@ -87,18 +87,15 @@ def sync(request, state, temp):
     repo = request["hydration"] or {}
     updates = {**repo.get("untracked_files", {}), **request["files"]}
     updates.update(dict.fromkeys(request["deleted"]))
-    if request["initial"] or request["recover"]:
-        if request["recover"] and not root.is_dir():
-            raise ValueError("Legacy workspace is missing")
-        if state or (request["initial"] and root.exists() and any(root.iterdir())):
+    if request["initial"]:
+        if state or (root.exists() and any(root.iterdir())):
             raise ValueError("Workspace already exists without a matching baseline")
         directory = temp / "checkout"
         directory.mkdir()
         hydrate(directory, repo)
         apply(directory, updates)
         files = snapshot(directory)
-        if request["initial"]:
-            directory.replace(root)
+        directory.replace(root)
     else:
         if not state or state["revision"] != request["previous"] or not root.is_dir():
             raise ValueError("Missing or stale workspace baseline")

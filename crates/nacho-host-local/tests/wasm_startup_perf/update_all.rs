@@ -26,16 +26,20 @@ async fn store(kernel: &Kernel, key: &str, value: Value) -> Result<(), Box<dyn E
     Ok(())
 }
 
-async fn receipt(kernel: &Kernel) -> Result<Value, Box<dyn Error>> {
+async fn stored(kernel: &Kernel, key: &str) -> Result<Option<Value>, Box<dyn Error>> {
     let req = Payload::json(&KvGetReq {
         namespace: "plugin_repos".to_owned(),
-        key: "installed".to_owned(),
+        key: key.to_owned(),
     })?;
     let res: KvGetRes = kernel
         .call_service(services::STORAGE, "kv_get", req)
         .await?
         .parse_json()?;
-    res.value.ok_or_else(|| "missing receipt".into())
+    Ok(res.value)
+}
+
+async fn receipt(kernel: &Kernel) -> Result<Value, Box<dyn Error>> {
+    stored(kernel, "installed").await?.ok_or_else(|| "missing receipt".into())
 }
 
 async fn seed_catalog(
@@ -175,10 +179,6 @@ async fn reloading_native_and_wasm_repositories_preserves_active_operations()
         ("updating_plugins", json!([REPOS])),
         ("syncing", json!(["repo"])),
         ("add_error", json!("retry")),
-        (
-            "update_notice",
-            json!({"message":"pending","running":true,"warning":false}),
-        ),
     ];
     for (key, value) in &active {
         store(&kernel, key, value.clone()).await?;
@@ -195,23 +195,13 @@ async fn reloading_native_and_wasm_repositories_preserves_active_operations()
     ] {
         kernel.reload_plugin(REPOS, candidate, None).await?;
         for (key, value) in &active {
-            let input = Payload::json(&KvGetReq {
-                namespace: "plugin_repos".into(),
-                key: (*key).into(),
-            })?;
-            let res: KvGetRes = kernel
-                .call_service(services::STORAGE, "kv_get", input)
-                .await?
-                .parse_json()?;
-            assert_eq!(res.value.as_ref(), Some(value), "{key}");
+            assert_eq!(stored(&kernel, key).await?.as_ref(), Some(value), "{key}");
         }
     }
     let (restarted, _) = boot_full_kernel_with_options(Some(&db), true).await?;
-    let notice: Value = restarted
-        .call_service(services::PLUGIN_REPOS, "get_update_notice", Payload::empty())
-        .await?
-        .parse_json()?;
-    assert!(notice.is_null());
+    for (key, _) in active {
+        assert!(stored(&restarted, key).await?.is_none(), "{key}");
+    }
     cleanup_db(&db);
     Ok(())
 }

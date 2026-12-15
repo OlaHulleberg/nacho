@@ -120,19 +120,3 @@ def restart():
 
 def running():
     return control("is-active", False) if SYSTEMD else fallback_pid() is not None
-
-
-def stop_legacy(port):
-    executable = shutil.which(spec["start_command"], path=service_env["PATH"])
-    if not executable:
-        return
-    for proc in Path("/proc").glob("[0-9]*"):
-        try:
-            if proc.stat().st_uid != os.getuid() or not (proc / "exe").samefile(executable):
-                continue
-            args = (proc / "cmdline").read_bytes().split(b"\0")
-            if b"--port" in args and args[args.index(b"--port") + 1] == str(port).encode():
-                os.kill(int(proc.name), signal.SIGTERM)
-                return
-        except (FileNotFoundError, PermissionError, ProcessLookupError):
-            continue

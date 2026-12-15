@@ -2,7 +2,7 @@ use nacho_contracts::app_update::{AppEnvironment, AvailableUpdate};
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::collections::BTreeSet;
 
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
@@ -132,32 +132,20 @@ impl UpdaterState {
     }
 }
 
-async fn get<H: Host>(host: &H, namespace: &str, key: &str) -> Result<Value, HostError> {
+pub(crate) async fn load<H: Host>(host: &H) -> Result<UpdaterState, HostError> {
     let req = KvGetReq {
-        namespace: namespace.into(),
-        key: key.into(),
+        namespace: NAMESPACE.into(),
+        key: STATE_KEY.into(),
     };
     let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await?;
-    Ok(res.value.unwrap_or_default())
-}
-
-pub(crate) async fn load<H: Host>(host: &H) -> Result<UpdaterState, HostError> {
-    let mut value = get(host, NAMESPACE, STATE_KEY).await?;
-    if value.is_null() {
-        value = json!({});
-    }
+    let Some(value) = res.value.filter(|value| !value.is_null()) else {
+        return Ok(UpdaterState::default());
+    };
     if !value.is_object() {
         return Err(HostError::new(
             "invalid_state",
             "Cannot read update preferences.",
         ));
-    }
-    if value.get("auto_update").is_none() {
-        let old = get(host, "plugin_repos", "settings").await?;
-        value["auto_update"] = json!(value["auto_check"] != false && old["auto_update"] != false);
-    }
-    if let Some(map) = value.as_object_mut() {
-        map.remove("auto_check");
     }
     decode(value)
 }

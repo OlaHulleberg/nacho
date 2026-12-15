@@ -250,9 +250,7 @@ impl KernelControlPlugin {
     }
 
     async fn list_persisted(&self) -> Result<Payload, KernelError> {
-        let plugins =
-            read_persisted_entries(&self.kernel, self.storage.as_deref(), &self.persisted_cache)
-                .await;
+        let plugins = read_persisted_entries(&self.kernel, &self.persisted_cache).await;
         Payload::json(&PersistedPluginsRes {
             contracts_version: CONTRACTS_VERSION.to_owned(),
             plugins,
@@ -335,7 +333,6 @@ impl PluginInstance for KernelControlPlugin {
                 "load_plugin" => self.load_plugin(input).await,
                 "load_plugin_file" => self.load_plugin_file(input).await,
                 "reload_plugin" => self.reload_plugin(input).await,
-                "schedule_reload_plugin" => self.reload_plugin(input).await,
                 "enable_plugin" => self.enable_plugin(input).await,
                 "disable_plugin" => self.disable_plugin(input).await,
                 "unload_plugin" => self.unload_plugin(input).await,
@@ -450,7 +447,6 @@ fn remove_persisted_cache(cache: &PersistedCache, plugin_id: &str) {
 
 async fn read_persisted_entries(
     kernel: &Kernel,
-    storage: Option<&SqliteStoragePlugin>,
     cache: &PersistedCache,
 ) -> Vec<PersistedPluginEntry> {
     let staging = nacho_kernel::dispatch::is_staging();
@@ -460,12 +456,7 @@ async fn read_persisted_entries(
             return map.values().cloned().collect();
         }
     }
-    let meta = load_persisted_meta(kernel).await;
-    let map = if meta.is_empty() {
-        backfill_persisted_meta(kernel, storage).await
-    } else {
-        meta
-    };
+    let map = load_persisted_meta(kernel).await;
     let entries: Vec<PersistedPluginEntry> = map.values().cloned().collect();
     if !staging {
         set_persisted_cache(cache, map);
@@ -492,20 +483,6 @@ async fn sync_persisted_meta_on_boot(
         }
     }
     desired
-}
-
-async fn backfill_persisted_meta(
-    kernel: &Kernel,
-    storage: Option<&SqliteStoragePlugin>,
-) -> BTreeMap<String, PersistedPluginEntry> {
-    let records = load_persisted_records(kernel, storage).await;
-    let mut entries = BTreeMap::new();
-    for rec in records {
-        let meta = rec.meta();
-        put_persisted_meta(kernel, &meta).await;
-        entries.insert(meta.plugin_id.clone(), meta);
-    }
-    entries
 }
 
 async fn delete_persisted_wasm(kernel: &Kernel, cache: &PersistedCache, plugin_id: &str) {

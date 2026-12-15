@@ -105,12 +105,11 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
     let studio = studio?;
     let dock = profile::dock(&studio, &runtimes, &accounts, &extensions.views);
     let needs_data = studio.sidebar_open || sidebar_ui.search_open || sidebar_ui.rename.is_some();
-    let (mut sessions, projects) = if needs_data {
+    let (sessions, projects) = if needs_data {
         join2(load_sessions(host), projects::load(host)).await
     } else {
         Default::default()
     };
-    navigation::apply_titles(&studio, &mut sessions);
     let mut root = if studio.sidebar_open {
         let ((icons, can_regenerate_title), (updates, running_ids)) = join2(
             join2(ThreadIcons::load(host), title_service_active(host)),

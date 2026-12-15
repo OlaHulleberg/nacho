@@ -12,7 +12,6 @@ use crate::state;
 pub(crate) struct ProvidersView {
     pub state: ProviderStateRes,
     pub session_id: Option<String>,
-    pub selected: Option<ProviderPreset>,
     pub pinned: Vec<String>,
     pub engine: Option<AgentEngineDescriptor>,
 }
@@ -168,23 +167,21 @@ async fn resolve_choice<H: Host>(host: &H, choice: &ThreadModel) -> Option<Resol
     Some(response)
 }
 
-pub(crate) async fn load<H: Host>(host: &H, selected_id: &str) -> ProvidersView {
+pub(crate) async fn load<H: Host>(host: &H) -> ProvidersView {
     let session_id = state::load(host)
         .await
         .ok()
         .and_then(|studio| studio.selected_session_id);
-    load_for_session(host, selected_id, session_id).await
+    load_for_session(host, session_id).await
 }
 
 pub(crate) async fn load_for_session<H: Host>(
     host: &H,
-    selected_id: &str,
     session_id: Option<String>,
 ) -> ProvidersView {
     let state = thread_state(host, session_id.as_deref())
         .await
         .unwrap_or_else(|_| fallback());
-    let selected = pick(&state, selected_id);
     let pinned = state::load_pinned_models(host).await;
     let engine =
         call_json::<_, _, AgentEngineDescriptor>(host, services::LOOP, "describe", &Value::Null)
@@ -193,7 +190,6 @@ pub(crate) async fn load_for_session<H: Host>(
     ProvidersView {
         session_id,
         state,
-        selected,
         pinned,
         engine,
     }
@@ -209,17 +205,6 @@ pub(crate) fn split_model_display(model: &str) -> (&str, Option<&str>) {
         Some((vendor, name)) if !vendor.is_empty() && !name.is_empty() => (name, Some(vendor)),
         _ => (model, None),
     }
-}
-
-fn pick(state: &ProviderStateRes, selected_id: &str) -> Option<ProviderPreset> {
-    if selected_id.is_empty() || selected_id == state::NONE_SELECTED {
-        return None;
-    }
-    state
-        .providers
-        .iter()
-        .find(|provider| provider.id == selected_id)
-        .cloned()
 }
 
 pub(crate) fn ready(provider: &ProviderPreset) -> bool {

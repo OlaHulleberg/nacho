@@ -72,7 +72,6 @@ pub fn render_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
         | UiNode::Spinner { .. }
         | UiNode::ImageGallery { .. } => render_content_node(rctx, node, path),
         UiNode::Dropdown { .. }
-        | UiNode::Button { .. }
         | UiNode::ActionButton { .. }
         | UiNode::ListItem { .. }
         | UiNode::ToggleSwitch { .. }

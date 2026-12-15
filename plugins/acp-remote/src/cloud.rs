@@ -214,7 +214,6 @@ pub(crate) async fn forward<H: Host>(
         .call(services::RUNTIMES, "pool_operation", request)
         .await;
     if !refresh {
-        let response = normalize_unsupported_batch(method, response);
         if let Ok(result) = &response {
             patch_cached_read(host, runtime, &key, method, result).await;
         }
@@ -236,21 +235,6 @@ pub(crate) async fn forward<H: Host>(
         project(host, &key, snapshot).await?;
     }
     Ok(result)
-}
-
-fn normalize_unsupported_batch(
-    method: &str,
-    response: Result<Value, HostError>,
-) -> Result<Value, HostError> {
-    match response {
-        Err(err)
-            if method == "list_models_batch"
-                && err.message.contains("unsupported_pool_operation") =>
-        {
-            Err(HostError::new("unknown_method", err.message))
-        }
-        other => other,
-    }
 }
 
 enum PatchChange {

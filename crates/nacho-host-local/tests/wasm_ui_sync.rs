@@ -6,10 +6,8 @@ use std::time::{Duration, Instant};
 use axum::routing::get;
 use axum::{Json, Router};
 use nacho_contracts::services;
-use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use nacho_host_local::{
     LocalHttpPlugin, SqliteStoragePlugin, WasmtimeLoader, default_host_dispatch_policy,
-    dispatch_ui_action,
 };
 use nacho_kernel::{Kernel, Payload};
 use serde_json::{Value, json};
@@ -48,16 +46,6 @@ async fn call(kernel: &Kernel, method: &str, input: Value) -> Result<Value> {
         .parse_json()?)
 }
 
-fn action(action_id: &str, payload: Value) -> UiActionReq {
-    UiActionReq {
-        surface_id: "picker".into(),
-        plugin_id: "nacho.providers".into(),
-        service: services::PROVIDERS.into(),
-        action_id: action_id.into(),
-        payload,
-    }
-}
-
 async fn register_delayed_source(kernel: &Kernel, entered: Arc<Notify>) -> Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}", listener.local_addr()?);
@@ -83,39 +71,30 @@ async fn compiled_registry_serves_selection_and_reads_during_stale_sync() -> Res
     let kernel = load_registry().await?;
     let entered = Arc::new(Notify::new());
     register_delayed_source(&kernel, entered.clone()).await?;
-    let background = kernel.clone();
-    let sync = tokio::spawn(async move {
-        dispatch_ui_action(&background, &action("sync_stale_models", json!({}))).await
-    });
+    let start_sync = || {
+        let background = kernel.clone();
+        tokio::spawn(async move {
+            background
+                .call_service(services::PROVIDERS, "sync_stale_models", Payload::empty())
+                .await
+        })
+    };
+    let sync = start_sync();
     timeout(Duration::from_secs(5), entered.notified()).await?;
-    let duplicate = kernel.clone();
-    let queued = tokio::spawn(async move {
-        duplicate
-            .call_service(services::PROVIDERS, "sync_stale_models", Payload::empty())
-            .await
-    });
+    let queued = start_sync();
     let selection = json!({"provider_id":"delayed","model":"chosen"});
     let start = Instant::now();
-    let selected = call(&kernel, "select_model", selection.clone()).await?;
+    let selected = call(&kernel, "select_model", selection).await?;
     assert_eq!(selected["active_model"], "chosen");
     assert!(start.elapsed() < Duration::from_millis(150));
     let start = Instant::now();
     let state = call(&kernel, "get_state", json!({})).await?;
     assert_eq!(state["active_model"], "chosen");
     assert!(start.elapsed() < Duration::from_millis(150));
-    let start = Instant::now();
-    let response: UiActionRes = dispatch_ui_action(&kernel, &action("select_model", selection))
-        .await?
-        .parse_json()?;
-    assert!(response.ok);
-    let elapsed = start.elapsed();
-    eprintln!("Selection UI action during sync took {elapsed:?}");
-    assert!(elapsed < Duration::from_millis(150));
     assert!(!sync.is_finished());
-    let result: UiActionRes = sync.await??.parse_json()?;
-    assert!(result.ok);
-    assert_eq!(result.data["changed"], true);
-    assert_eq!(result.data["active_model"], "chosen");
+    let result: Value = sync.await??.parse_json()?;
+    assert_eq!(result["changed"], true);
+    assert_eq!(result["active_model"], "chosen");
     let next: Value = queued.await??.parse_json()?;
     assert_eq!(next["changed"], false);
     Ok(())

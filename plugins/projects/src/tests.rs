@@ -13,7 +13,6 @@ use nacho_contracts::providers::DetectEnvRes;
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
 use nacho_contracts::topics;
-use nacho_contracts::ui::UiActionReq;
 use nacho_kernel::PluginInstance;
 use serde_json::{Value, json};
 
@@ -381,50 +380,6 @@ fn read_and_list_forward_to_local_fs() {
     let listing: LocalFsListRes =
         decode(call(&host, "list_files", json!({"path": "src"})).unwrap()).unwrap();
     assert!(listing.entries.is_empty());
-}
-
-#[test]
-fn ui_actions_cover_project_lifecycle() {
-    let host = FakeHost::new();
-    let add = UiActionReq {
-        surface_id: "sidebar".to_owned(),
-        plugin_id: ID.to_owned(),
-        service: services::PROJECTS.to_owned(),
-        action_id: "add_project".to_owned(),
-        payload: json!({"path": "/work/two", "name": "Two"}),
-    };
-    let response = call(&host, "ui_action", encode(&add).unwrap()).unwrap();
-    assert_eq!(response["ok"], true);
-    let project_id = response["data"]["id"].as_str().unwrap().to_owned();
-    let select = UiActionReq {
-        action_id: "select_project".to_owned(),
-        payload: json!({"project_id": project_id}),
-        ..add.clone()
-    };
-    let response = call(&host, "ui_action", encode(&select).unwrap()).unwrap();
-    assert_eq!(response["ok"], true);
-    let remove = UiActionReq {
-        action_id: "remove_project".to_owned(),
-        payload: json!({"project_id": project_id}),
-        ..select
-    };
-    let response = call(&host, "ui_action", encode(&remove).unwrap()).unwrap();
-    assert_eq!(response["ok"], true);
-    assert_eq!(list(&host).projects.len(), 1);
-}
-
-#[test]
-fn ui_action_reports_unknown_action() {
-    let host = FakeHost::new();
-    let request = UiActionReq {
-        surface_id: "sidebar".to_owned(),
-        plugin_id: ID.to_owned(),
-        service: services::PROJECTS.to_owned(),
-        action_id: "explode".to_owned(),
-        payload: Value::Null,
-    };
-    let response = call(&host, "ui_action", encode(&request).unwrap()).unwrap();
-    assert_eq!(response["ok"], false);
 }
 
 #[test]

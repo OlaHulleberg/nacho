@@ -110,7 +110,7 @@ fn missing_registry_never_falls_back_or_appends_local_history_for_remote_thread(
         .lock()
         .unwrap()
         .insert(("runtime_threads".into(), "s".into()), json!("remote"));
-    for method in ["send_prompt", "resume", "stop_turn"] {
+    for method in ["send_prompt", "stop_turn"] {
         let result = action(&host, method, json!({"text":"continue"}));
         assert!(!result.ok);
         assert!(result.message.unwrap().contains("remote"));
@@ -173,11 +173,9 @@ fn assert_busy_failure(error: super::HostError, message: &str) {
         .lock()
         .unwrap()
         .insert(("runtime_threads".into(), "s".into()), json!("remote"));
-    for method in ["send_prompt", "resume"] {
-        let result = action(&host, method, json!({"text":"continue"}));
-        assert!(!result.ok);
-        assert_eq!(result.message.as_deref(), Some(message));
-    }
+    let result = action(&host, "send_prompt", json!({"text":"continue"}));
+    assert!(!result.ok);
+    assert_eq!(result.message.as_deref(), Some(message));
     let calls = host.calls.lock().unwrap();
     assert!(!calls.contains(&"service.session.append_event".to_owned()));
 }

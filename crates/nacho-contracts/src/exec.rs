@@ -75,15 +75,6 @@ pub struct ExecResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExecOutputChunk {
-    pub session_id: String,
-    pub stream: String,
-    pub chunk: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backend: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeModeRunReq {
     pub session_id: String,
     pub code: String,

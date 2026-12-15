@@ -1,4 +1,4 @@
-use nacho_contracts::agent::{ResumeReq, RunTurnReq, SteerReq, SteerRes, TurnRes};
+use nacho_contracts::agent::{RunTurnReq, SteerReq, SteerRes, TurnRes};
 use nacho_contracts::file_store::AttachmentRef;
 use nacho_contracts::llm::ImageAttachment;
 use nacho_contracts::runtime::SetThreadRuntimeReq;
@@ -218,7 +218,7 @@ async fn dispatch_prompt<H: Host>(
         supports_vision: Some(resolved.supports_vision),
         context_window: resolved.context_window,
     };
-    let result = dispatch_turn(host, "run_turn", &request, &request.session_id, after_seq).await;
+    let result = dispatch_turn(host, &request, after_seq).await;
     pending::clear(host, &request.session_id).await;
     state::emit_updated(host).await?;
     result
@@ -261,14 +261,13 @@ fn title_seed(prompt: &str, images: &[ImageAttachment], files: &[AttachmentRef])
         .unwrap_or_else(|| "Image".to_owned())
 }
 
-async fn dispatch_turn<H: Host, R: serde::Serialize>(
+async fn dispatch_turn<H: Host>(
     host: &H,
-    method: &str,
-    request: &R,
-    session_id: &str,
+    request: &RunTurnReq,
     after_seq: u64,
 ) -> Result<UiActionRes, HostError> {
-    let result = runtime::turn_call::<TurnRes>(host, session_id, method, request).await;
+    let session_id = &request.session_id;
+    let result = runtime::turn_call::<TurnRes>(host, session_id, "run_turn", request).await;
     match result {
         Ok(turn) => Ok(done(encode(&turn)?)),
         Err(error) if runtime::turn_rejected(&error) => Ok(failure(error)),
@@ -415,22 +414,6 @@ async fn needs_provider<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
         message: None,
         data: Value::Null,
     })
-}
-
-pub(super) async fn resume<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    let studio = state::load(host).await?;
-    let Some(session_id) = studio.selected_session_id.clone() else {
-        return Ok(failed("no session selected".to_owned()));
-    };
-    state::emit_updated(host).await?;
-    let request = ResumeReq {
-        session_id: session_id.clone(),
-        step_budget: None,
-    };
-    let after_seq = pending::last_sequence(host, &session_id).await;
-    let response = dispatch_turn(host, "resume", &request, &session_id, after_seq).await?;
-    state::emit_updated(host).await?;
-    Ok(response)
 }
 
 pub(super) async fn stop_turn<H: Host>(host: &H) -> Result<UiActionRes, HostError> {

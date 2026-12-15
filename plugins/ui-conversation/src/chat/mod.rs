@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock};
 use nacho_contracts::projects::{GitStatusRes, ProjectInfo};
 use nacho_contracts::runtime::RuntimeTarget;
 use nacho_contracts::services;
-use nacho_contracts::session::{GetEventsReq, GetEventsRes, ListSessionsRes, SessionEvent, SessionMeta, TitleSource};
+use nacho_contracts::session::{GetEventsReq, GetEventsRes, ListSessionsRes, SessionEvent, SessionMeta};
 use nacho_contracts::storage::{KvGetReq, KvGetRes, LogTailReq};
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
@@ -261,10 +261,9 @@ struct StageInputs {
 }
 
 async fn stage_providers<H: Host>(host: &H, studio: &StudioState) -> providers::ProvidersView {
-    let provider = &studio.selected_provider_id;
     match &studio.selected_session_id {
-        Some(id) => providers::load_for_session(host, provider, Some(id.clone())).await,
-        None => providers::load(host, provider).await,
+        Some(id) => providers::load_for_session(host, Some(id.clone())).await,
+        None => providers::load(host).await,
     }
 }
 
@@ -889,17 +888,7 @@ fn thread_title(studio: &StudioState, sessions: &[SessionMeta]) -> String {
     else {
         return "New Thread".into();
     };
-    let raw = if session.title_source == TitleSource::Seed {
-        studio
-            .preferences
-            .get("thread_titles")
-            .and_then(|titles| titles.get(&session.id))
-            .and_then(Value::as_str)
-            .unwrap_or(&session.title)
-    } else {
-        &session.title
-    };
-    let single = events::display_title(raw);
+    let single = events::display_title(&session.title);
     if single.is_empty() {
         "New Thread".to_owned()
     } else {
@@ -1365,27 +1354,4 @@ fn header_identity(data: &HeaderData<'_>) -> Vec<UiNode> {
         left.push(nodes::badge(data.active.label.as_str(), UiTone::Muted));
     }
     left
-}
-
-#[cfg(test)]
-mod title_tests {
-    use super::*;
-
-    #[test]
-    fn legacy_titles_only_override_seed_titles() {
-        let mut studio = StudioState {
-            selected_session_id: Some("s".into()),
-            ..Default::default()
-        };
-        studio.preferences.insert("thread_titles".into(), json!({"s":"Legacy"}));
-        let mut session: SessionMeta = serde_json::from_value(json!({
-            "id": "s", "title": "Current"
-        }))
-        .expect("session");
-        assert_eq!(thread_title(&studio, std::slice::from_ref(&session)), "Legacy");
-        for source in [TitleSource::Auto, TitleSource::Manual] {
-            session.title_source = source;
-            assert_eq!(thread_title(&studio, std::slice::from_ref(&session)), "Current");
-        }
-    }
 }

@@ -44,8 +44,6 @@ pub(crate) struct BoatAcpConfig {
     pub snapshot_name: Option<String>,
     #[serde(default = "default_port")]
     pub proxy_port: u16,
-    #[serde(default = "default_start_cmd")]
-    pub start_command: String,
     #[serde(default)]
     pub proxy_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -65,7 +63,6 @@ impl Default for BoatAcpConfig {
             machine_type: default_machine(),
             snapshot_name: None,
             proxy_port: default_port(),
-            start_command: default_start_cmd(),
             proxy_token: String::new(),
             proxy_binary_url: None,
             proxy_binary_sha256: None,
@@ -80,10 +77,6 @@ fn default_machine() -> String {
 
 fn default_port() -> u16 {
     DEFAULT_PROXY_PORT
-}
-
-fn default_start_cmd() -> String {
-    "nacho-acp-proxy".to_owned()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

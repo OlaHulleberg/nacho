@@ -236,7 +236,7 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostErr
         "check_updates" => action_check(host).await?,
         "install_update" => action_install(host, &req.payload).await?,
         "dismiss_banner" => action_dismiss(host, &req.payload).await?,
-        "toggle_auto_check" | "set_auto_update" => action_toggle_auto(host, &req.payload).await?,
+        "set_auto_update" => action_toggle_auto(host, &req.payload).await?,
         "save_config" => action_save_config(host, &req.payload).await?,
         "reset_feed" => action_reset_feed(host).await?,
         other => failed(format!("unsupported updater action: {other}")),

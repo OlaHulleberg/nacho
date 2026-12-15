@@ -388,7 +388,7 @@ fn sync_never_installs_and_manual_updates_work_without_coordinator() {
             .lock()
             .unwrap()
             .keys()
-            .all(|(_, k)| !matches!(k.as_str(), "updating_plugins" | "syncing" | "update_notice"))
+            .all(|(_, k)| !matches!(k.as_str(), "updating_plugins" | "syncing"))
     );
 }
 

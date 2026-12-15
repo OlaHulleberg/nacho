@@ -227,11 +227,10 @@ impl Receipt {
                     None,
                 )
                 .await?
-                .0
             }
             Some("terminal") => format!("data: {}\n\n", state["receipt"]),
             _ => return Err(interrupted()),
         };
-        crate::api::parse_turn(host, endpoint, req, &body, true).await
+        crate::api::parse_turn(host, endpoint, req, &body).await
     }
 }

@@ -238,7 +238,6 @@ fn target(
         connect_label: None,
         disconnect_action: None,
         deploy_plan: None,
-        auth_prompt: None,
         inventory: None,
     }
 }

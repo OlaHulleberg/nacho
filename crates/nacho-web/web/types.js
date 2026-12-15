@@ -86,7 +86,6 @@
  * @typedef {{ type: "code", value: string, language?: string | null }} CodeNode
  * @typedef {{ type: "diff_view", path: string, additions?: number, deletions?: number, lines?: DiffLine[] }} DiffViewNode
  * @typedef {{ type: "badge", label: string, tone?: UiTone }} BadgeNode
- * @typedef {{ type: "button", label: string, action_id: string, tone?: UiTone, payload?: unknown }} ButtonNode
  * @typedef {{ type: "action_button", id: string, label?: string | null, icon?: string | null, tooltip?: string | null, variant?: ButtonVariant, service?: string, plugin_id?: string, action_id: string, payload?: unknown, field_ids?: string[], disabled?: boolean, loading?: boolean }} ActionButtonNode
  * @typedef {{ type: "list_item", id: string, icon?: string | null, title: string, subtitle?: string | null, trailing?: string | null, badge?: string | null, active?: boolean, service?: string, plugin_id?: string, action_id: string, payload?: unknown }} ListItemNode
  * @typedef {{ type: "toggle_switch", id: string, label?: string | null, checked: boolean, service?: string, plugin_id?: string, action_id: string, payload?: unknown }} ToggleSwitchNode
@@ -101,7 +100,7 @@
  * @typedef {{ type: "window_controls" }} WindowControlsNode
  * @typedef {{ type: "divider" }} DividerNode
  *
- * @typedef {BoxNode | ClickableNode | ScrollNode | OverlayNode | SplitPaneNode | SpacerNode | ColumnNode | RowNode | GridNode | SpinnerNode | DropdownNode | CardNode | TextNode | SelectableTextNode | RichTextNode | MarkdownNode | IconNode | ImageNode | AvatarNode | StatusDotNode | CodeNode | DiffViewNode | BadgeNode | ButtonNode | ActionButtonNode | ListItemNode | ToggleSwitchNode | CollapsibleNode | TextInputNode | ComposerNode | ImageGalleryNode | KeyValueNode | ProgressNode | WindowControlsNode | DividerNode} UiNode
+ * @typedef {BoxNode | ClickableNode | ScrollNode | OverlayNode | SplitPaneNode | SpacerNode | ColumnNode | RowNode | GridNode | SpinnerNode | DropdownNode | CardNode | TextNode | SelectableTextNode | RichTextNode | MarkdownNode | IconNode | ImageNode | AvatarNode | StatusDotNode | CodeNode | DiffViewNode | BadgeNode | ActionButtonNode | ListItemNode | ToggleSwitchNode | CollapsibleNode | TextInputNode | ComposerNode | ImageGalleryNode | KeyValueNode | ProgressNode | WindowControlsNode | DividerNode} UiNode
  *
  * @typedef {{
  *   mode?: string | null, canvas?: string | null, surface?: string | null, panel?: string | null,

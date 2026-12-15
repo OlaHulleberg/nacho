@@ -17,7 +17,6 @@ use crate::state::{self, CHANGES, CHAT, CLOSED};
 
 pub(crate) const PRIORITY: i32 = 100;
 pub(crate) const BUILTIN_VIEWS: [&str; 3] = ["chat", "plugins", "settings"];
-const BUILTIN_DRAWERS: [&str; 3] = ["changes", "files", "agents"];
 
 pub(crate) async fn mount<H: Host>(host: &H, scoped_invalidation: bool) -> Result<(), HostError> {
     let request = RegisterUiProviderReq {
@@ -130,7 +129,6 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         "set_view" => set_view(host, &request.payload).await?,
         "back" => back(host).await?,
         "select_session" => select_session(host, &request.payload).await?,
-        "toggle_drawer" => toggle_drawer(host, &request.payload).await?,
         "toggle_panel" => toggle_panel(host).await?,
         "close_drawer" => close_drawer(host).await?,
         "dismiss_banner" => dismiss_banner(host).await?,
@@ -223,33 +221,6 @@ async fn is_valid_view<H: Host>(host: &H, view: &str) -> bool {
             .iter()
             .any(|item| item.id == view && !item.slot.trim().is_empty())
     })
-}
-
-async fn toggle_drawer<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    let Some(target) = state::payload_string(payload, "drawer") else {
-        return Ok(failed("missing drawer".to_owned()));
-    };
-    if !is_valid_drawer(host, &target).await {
-        return Ok(failed(format!("unknown drawer {target}")));
-    }
-    let mut studio = state::load(host).await?;
-    studio.drawer = if studio.drawer == target {
-        CLOSED.to_owned()
-    } else {
-        target
-    };
-    studio.navigate(CHAT);
-    persist(host, &studio).await?;
-    Ok(done(json!({ "drawer": studio.drawer })))
-}
-
-async fn is_valid_drawer<H: Host>(host: &H, target: &str) -> bool {
-    if BUILTIN_DRAWERS.contains(&target) {
-        return true;
-    }
-    extensions::list_extensions(host)
-        .await
-        .is_ok_and(|ext| ext.drawer_tabs.iter().any(|item| item.id == target))
 }
 
 async fn toggle_panel<H: Host>(host: &H) -> Result<UiActionRes, HostError> {

@@ -3,20 +3,6 @@ const closeButton = `<button class="square" data-act="close" aria-label="Close">
 const verification = { text: "Ed25519 index", symbol: "repo" };
 const originalTitle = () => ($("#editorial h1")?.textContent || "Plugin Store") + " · " + repo.name;
 
-function withManifest(plugin) {
-  if (plugin.provides.length || !signedIndex || repo.url !== "https://repo.nachoapp.dev") return plugin;
-  const legacy = new Map([
-    ["llm", ["service.llm", "service.http"]],
-    ["session-log", ["service.session", "service.storage"]],
-    ["nacho.providers", ["service.providers"]],
-    ["nacho.plugin-repos", ["service.plugin_repos"]]
-  ]).get(plugin.id);
-  if (!legacy) return plugin;
-  const [provided, required] = legacy;
-  return { ...plugin, provides: [provided], supplemented: true,
-    requires: !plugin.requires.length && required ? [required] : plugin.requires };
-}
-
 function hexBytes(hex) {
   if (!/^(?:[a-fA-F0-9]{2})+$/.test(hex)) throw new Error("Invalid hex");
   return Uint8Array.from(hex.match(/../g), pair => parseInt(pair, 16));
@@ -177,13 +163,12 @@ function dependencies(p) {
   const rows = p.requires.map(s => {
     const providers = catalog.filter(other => other.id !== p.id && other.provides.includes(s));
     const links = providers.map(other =>
-      `<a href="${other.route}">${esc(other.title)}${other.supplemented ? "*" : ""} ${icon("chevron-right", 13)}</a>`);
+      `<a href="${other.route}">${esc(other.title)} ${icon("chevron-right", 13)}</a>`);
     const fallback = hostAccess.has(s) ? "Nacho host" : "Not in this index";
     return `<tr><td><code>${esc(s)}</code></td><td>${links.join(", ") || fallback}</td></tr>`;
   });
-  const note = catalog.some(other => other.supplemented && other.provides.some(s => p.requires.includes(s)));
   return `<table><thead><tr><th>Required service</th><th>Provided by</th></tr></thead>
-    <tbody>${rows.join("")}</tbody></table>${note ? '<p class="hint">* From the plugin manifest.</p>' : ""}`;
+    <tbody>${rows.join("")}</tbody></table>`;
 }
 
 function security(p) {
@@ -223,7 +208,6 @@ function detail(p) {
     <div class="row between origin"><span class="row">${icon(verification.symbol, 16)}${esc(repo.name)}</span>
       ${webLink(p.wasm_url, "Download .wasm", "download", true)}</div>
     <section class="panel"><h3>Access</h3>${accessList(p)}
-      ${p.supplemented ? '<p class="hint">Service information includes declarations from the plugin manifest.</p>' : ""}
       <h3>Dependencies</h3>${dependencies(p)}</section>
     ${security(p)}${pluginFacts(p)}
   </div>`, "webdetail");

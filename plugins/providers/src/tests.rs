@@ -557,15 +557,7 @@ fn clear_key_and_unregister_remove_persisted_state() {
     let host = FakeHost::default();
     register(&host, preset("alpha", true));
     save(&host, "alpha", Some("sk-test-abcd"), None, None);
-    let action = json!({
-        "surface_id": "providers",
-        "plugin_id": "nacho.providers",
-        "service": "service.providers",
-        "action_id": "clear_key",
-        "payload": { "provider_id": "alpha" }
-    });
-    let response = dispatch(&host, "ui_action", action);
-    assert_eq!(response["ok"], json!(true));
+    dispatch(&host, "clear_key", json!({"provider_id": "alpha"}));
     assert_eq!(find(&state(&host), "alpha").key_source, KeySource::Missing);
     let _ = dispatch(&host, "unregister_provider", json!({ "id": "alpha" }));
     assert!(state(&host).providers.is_empty());

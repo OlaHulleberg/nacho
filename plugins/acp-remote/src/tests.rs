@@ -48,7 +48,6 @@ struct FakeHost {
     models_response: Mutex<Option<HttpResponse>>,
     models_batch_response: Mutex<Option<HttpResponse>>,
     usage_batch_response: Mutex<Option<HttpResponse>>,
-    usage_single_response: Mutex<Option<HttpResponse>>,
     auth_response: Mutex<Option<HttpResponse>>,
     stream_response: Mutex<Option<HttpResponse>>,
     versions_response: Mutex<Option<HttpResponse>>,
@@ -189,8 +188,6 @@ impl FakeHost {
             &self.models_batch_response
         } else if url.ends_with("/v1/usage/limits/batch") {
             &self.usage_batch_response
-        } else if url.ends_with("/v1/usage/limits") {
-            &self.usage_single_response
         } else if url.ends_with("/v1/versions/check") {
             &self.versions_response
         } else if url.contains("upstream.example.com") {
@@ -726,17 +723,13 @@ fn single_model_catalog(
 }
 
 #[test]
-fn per_harness_model_cache_isolates_writes_and_overrides_legacy_map() {
+fn per_harness_model_cache_isolates_writes() {
     let host = setup_configured_host();
-    let legacy = BTreeMap::from([
-        ("http:codex".to_owned(), single_model_catalog("gpt-6.2-sol", "GPT-6.2-Sol")),
-        ("http:claude".to_owned(), single_model_catalog("claude-old", "Claude Old")),
-    ]);
-    block_on(crate::store::put(
+    block_on(crate::models::save_cached_catalog(
         &host,
-        crate::manifest::NAMESPACE,
-        "discovered_models",
-        &legacy,
+        "http",
+        "claude",
+        &single_model_catalog("claude-old", "Claude Old"),
     ))
     .unwrap();
     block_on(crate::models::save_cached_catalog(
@@ -1172,7 +1165,6 @@ fn stream_drop_after_first_text_delta_without_done_errors_without_replaying_post
         harness_id: "demo-cli",
         harness_label: "Demo CLI",
         model: "demo-model",
-        emit_deltas: true,
     };
     let partial_err = block_on(crate::stream::parse_and_emit_sse(&parse_host, &ctx, sse))
         .err()
@@ -1180,7 +1172,7 @@ fn stream_drop_after_first_text_delta_without_done_errors_without_replaying_post
     assert_eq!(partial_err.code, "acp_stream_incomplete");
     let emitted = parse_host.emitted.lock().unwrap();
     assert!(emitted.iter().any(|t| t == topics::AGENT_TOOL_CALL));
-    assert!(emitted.iter().any(|t| t == topics::AGENT_DELTA));
+    assert!(!emitted.iter().any(|t| t == topics::AGENT_DELTA));
 
     let keepalive_err = block_on(crate::stream::parse_and_emit_sse(
         &parse_host,

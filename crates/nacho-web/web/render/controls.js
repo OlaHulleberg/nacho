@@ -345,25 +345,6 @@ function renderTextInput(node, ctx) {
  */
 export function renderControlNode(node, ctx) {
   switch (node.type) {
-    case "button": {
-      const inDrawer = ctx.inDrawer;
-      const variant = node.tone === "accent" ? "primary" : node.tone === "danger" ? "danger" : node.tone === "muted" ? "ghost" : "secondary";
-      return h(
-        "button",
-        {
-          type: "button",
-          class: cx("n-btn", "n-btn-plain", `n-btn-${variant}`),
-          on: {
-            click: (/** @type {MouseEvent} */ event) => {
-              event.stopPropagation();
-              if (inDrawer) ctx.closeDrawers();
-              void ctx.dispatch({ surface_id: "", plugin_id: "", service: "", action_id: node.action_id, payload: node.payload ?? null });
-            },
-          },
-        },
-        h("span", { class: "n-btn-label" }, node.label),
-      );
-    }
     case "action_button":
       return renderActionButton(node, ctx);
     case "list_item":

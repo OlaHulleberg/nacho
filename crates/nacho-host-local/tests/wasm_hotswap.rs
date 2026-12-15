@@ -38,8 +38,9 @@ async fn wasm_reactive_di_hotswap_toggle_and_zero_leak() -> Result<(), Box<dyn E
         .await?;
     assert!(list_accounts(&kernel).await?.accounts.is_empty());
 
+    let instance = kernel.load_instance_bytes(&accounts_wasm)?;
     kernel
-        .reload_bytes(&plugin_id, &accounts_wasm, None)
+        .replace_batch(vec![instance], Arc::new(()), async { Ok(()) }, || Ok(()))
         .await?;
     assert!(list_accounts(&kernel).await?.accounts.is_empty());
 

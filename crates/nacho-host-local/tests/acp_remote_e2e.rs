@@ -807,29 +807,6 @@ async fn seed_pr4_acp_and_updater(kernel: &Kernel, base_url: &str) -> Result<(),
     .await
 }
 
-async fn seed_pr4_orphan_statuses(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
-    for id in [
-        "auth-start",
-        "harness-install",
-        "integrations-list",
-        "list-models",
-    ] {
-        kv_put(
-            kernel,
-            "loop_status",
-            id,
-            json!({
-                "running": true,
-                "external": true,
-                "step": 0,
-                "detail": "Waking Boat.dev VM..."
-            }),
-        )
-        .await?;
-    }
-    Ok(())
-}
-
 async fn seed_pr4_genuine_session(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
     let _: SessionMeta = call_json(
         kernel,
@@ -888,23 +865,7 @@ async fn hot_swap_plugin(kernel: &Kernel, plugin_id: &str) -> Result<(), Box<dyn
     Ok(())
 }
 
-async fn assert_pr4_orphans_quarantined(kernel: &Kernel) -> Result<Option<Value>, Box<dyn Error>> {
-    for id in [
-        "auth-start",
-        "harness-install",
-        "integrations-list",
-        "list-models",
-    ] {
-        assert!(kv_get(kernel, "loop_status", id).await?.is_none());
-        let quarantined = kv_get(kernel, "loop_status_quarantine", id).await?;
-        assert_eq!(
-            quarantined
-                .as_ref()
-                .and_then(|v| v.get("reason"))
-                .and_then(Value::as_str),
-            Some("legacy_orphan_synthetic_status")
-        );
-    }
+async fn assert_pr4_genuine_session_preserved(kernel: &Kernel) -> Result<Option<Value>, Box<dyn Error>> {
     let genuine = kv_get(kernel, "loop_status", "real-session-pr4").await?;
     assert_eq!(
         genuine
@@ -917,7 +878,7 @@ async fn assert_pr4_orphans_quarantined(kernel: &Kernel) -> Result<Option<Value>
 }
 
 #[tokio::test]
-async fn pr4_restart_and_hot_swap_migrates_orphans_clears_updater_and_skips_reinstall()
+async fn pr4_restart_and_hot_swap_preserves_session_clears_updater_and_skips_reinstall()
 -> Result<(), Box<dyn Error>> {
     let db = pr4_temp_db_path();
     let (addr, version_checks, update_calls) = spawn_pr4_version_server("2.0.0").await?;
@@ -926,12 +887,11 @@ async fn pr4_restart_and_hot_swap_migrates_orphans_clears_updater_and_skips_rein
     {
         let (kernel1, _rpc1) = boot_full_kernel(Some(&db)).await?;
         seed_pr4_acp_and_updater(&kernel1, &base_url).await?;
-        seed_pr4_orphan_statuses(&kernel1).await?;
         seed_pr4_genuine_session(&kernel1).await?;
     }
 
     let (kernel2, _rpc2) = boot_full_kernel(Some(&db)).await?;
-    let genuine = assert_pr4_orphans_quarantined(&kernel2).await?;
+    let genuine = assert_pr4_genuine_session_preserved(&kernel2).await?;
     hot_swap_plugin(&kernel2, "nacho.durable-loop").await?;
     hot_swap_plugin(&kernel2, "nacho.acp-remote").await?;
     assert_eq!(kv_get(&kernel2, "loop_status", "real-session-pr4").await?, genuine);

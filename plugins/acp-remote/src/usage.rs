@@ -17,7 +17,7 @@ use crate::api::{
     resolve_active_endpoint_opt,
 };
 use crate::auth::is_retryable_http_status;
-use crate::host::{Host, HostError, call_json, decode, encode, join_all};
+use crate::host::{Host, HostError, call_json, decode, encode};
 use crate::manifest::{NAMESPACE, STATIC_HOST_ID};
 use crate::store;
 
@@ -28,7 +28,6 @@ type PassiveLimitsMap = BTreeMap<String, Vec<UsageLimitWindow>>;
 
 enum BatchLimitsAttempt {
     Ok(AcpProxyUsageLimitsBatchRes),
-    NotFound,
     Retryable(HostError),
     Fatal(HostError),
 }
@@ -114,9 +113,6 @@ async fn fetch_usage_snapshots<H: Host>(
         BatchLimitsAttempt::Ok(batch) => {
             build_batch_snapshots(&endpoint, targets, batch, passive, checked_at_ms)
         }
-        BatchLimitsAttempt::NotFound => {
-            fetch_fallback_concurrent(host, &endpoint, targets, force, passive).await
-        }
         BatchLimitsAttempt::Retryable(err) | BatchLimitsAttempt::Fatal(err) => targets
             .iter()
             .map(|harness| {
@@ -180,9 +176,6 @@ async fn post_limits_batch<H: Host>(
         Ok(resp) => resp,
         Err(err) => return BatchLimitsAttempt::Retryable(err),
     };
-    if resp.status == 404 {
-        return BatchLimitsAttempt::NotFound;
-    }
     if resp.status >= 400 {
         let err = HostError::new("acp_usage_http", extract_http_error(resp.status, &resp.body));
         return if is_retryable_http_status(resp.status) {
@@ -245,72 +238,6 @@ fn build_batch_snapshots(
             }
         })
         .collect()
-}
-
-async fn fetch_fallback_concurrent<H: Host>(
-    host: &H,
-    endpoint: &AcpHostEndpoint,
-    targets: &[AcpHarnessProfile],
-    force: bool,
-    passive: &PassiveLimitsMap,
-) -> Vec<UsageLimitSnapshot> {
-    let futures: Vec<_> = targets
-        .iter()
-        .map(|harness| {
-            let passive_windows = passive_for(passive, &endpoint.host_id, &harness.id);
-            probe_harness_limits(host, endpoint, harness, force, passive_windows)
-        })
-        .collect();
-    join_all(futures).await
-}
-
-async fn probe_harness_limits<H: Host>(
-    host: &H,
-    endpoint: &AcpHostEndpoint,
-    harness: &AcpHarnessProfile,
-    force: bool,
-    passive_windows: Vec<UsageLimitWindow>,
-) -> UsageLimitSnapshot {
-    let checked_at_ms = crate::updates::now_epoch_ms();
-    match fetch_proxy_limits(host, endpoint, harness, force).await {
-        Ok(res) => ok_snapshot(endpoint, harness, res, passive_windows, checked_at_ms),
-        Err(err) => error_snapshot(endpoint, harness, passive_windows, checked_at_ms, err.message),
-    }
-}
-
-async fn fetch_proxy_limits<H: Host>(
-    host: &H,
-    endpoint: &AcpHostEndpoint,
-    harness: &AcpHarnessProfile,
-    force: bool,
-) -> Result<AcpProxyUsageLimitsRes, HostError> {
-    let mut headers = endpoint.headers.clone();
-    headers.insert("content-type".to_owned(), "application/json".to_owned());
-    let body = serde_json::to_string(&AcpProxyUsageLimitsReq {
-        harness: harness.clone(),
-        force,
-    })
-    .map_err(|e| HostError::new("encode_error", e.to_string()))?;
-    let http_req = HttpRequest {
-        method: "POST".to_owned(),
-        url: append_url_path(&endpoint.endpoint_url, "/v1/usage/limits"),
-        headers,
-        body: Some(body),
-        timeout_ms: Some(PROBE_TIMEOUT_MS),
-    };
-    let resp: HttpResponse = call_json(host, services::HTTP, "request", &http_req).await?;
-    if resp.status >= 400 {
-        return Err(HostError::new(
-            "acp_usage_http",
-            extract_http_error(resp.status, &resp.body),
-        ));
-    }
-    serde_json::from_str(&resp.body).map_err(|e| {
-        HostError::new(
-            "acp_usage_decode",
-            format!("Invalid usage limits response: {e}"),
-        )
-    })
 }
 
 fn ok_snapshot(

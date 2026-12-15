@@ -9,7 +9,6 @@ pub(crate) const NAMESPACE: &str = "ui_state";
 pub(crate) const KEY: &str = "studio";
 pub(crate) const PLUGINS_VIEW_KEY: &str = "plugins_view";
 pub(crate) const PINNED_MODELS_KEY: &str = "pinned_models";
-pub(crate) const NONE_SELECTED: &str = "__none__";
 pub(crate) const CHANGES: &str = "changes";
 pub(crate) const CHAT: &str = "chat";
 

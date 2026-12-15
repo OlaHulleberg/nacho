@@ -295,7 +295,7 @@ async fn spinning_wasm_plugin_times_out_without_starving_healthy_plugin()
         .with_class_timeout(CallClass::Standard, Some(Duration::from_millis(120)));
     let loader = Arc::new(WasmtimeLoader::new(tokio::runtime::Handle::current())?);
     let kernel = Kernel::with_loader_and_policy(loader, policy);
-    let plugin_id = kernel.load_bytes(&wasm, Payload::empty()).await?;
+    kernel.load_bytes(&wasm, Payload::empty()).await?;
     kernel
         .register_plugin(Arc::new(HealthyService), Payload::empty())
         .await?;
@@ -343,7 +343,10 @@ async fn spinning_wasm_plugin_times_out_without_starving_healthy_plugin()
         .parse_json()?;
     assert_eq!(bounced, "pong");
 
-    kernel.reload_bytes(&plugin_id, &wasm, None).await?;
+    let instance = kernel.load_instance_bytes(&wasm)?;
+    kernel
+        .replace_batch(vec![instance], Arc::new(()), async { Ok(()) }, || Ok(()))
+        .await?;
     let reloaded: String = kernel
         .call_service("fixture.spin", "ping", Payload::empty())
         .await?

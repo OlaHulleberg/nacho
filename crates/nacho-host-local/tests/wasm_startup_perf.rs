@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use nacho_contracts::protocol::{PersistedPluginsRes, PluginRevertReq};
+use nacho_contracts::protocol::PersistedPluginsRes;
 use nacho_contracts::services;
-use nacho_contracts::storage::{KvListReq, KvListRes, KvPutReq};
+use nacho_contracts::storage::KvPutReq;
 use nacho_contracts::ui::UiSnapshot;
 use nacho_host_local::boot_full_kernel_with_options;
 use nacho_kernel::{Kernel, Payload};
@@ -68,58 +68,6 @@ async fn get_snapshot(kernel: &Kernel) -> Result<UiSnapshot, Box<dyn Error>> {
     let req = Payload::json(&json!({ "include_surfaces": false }))?;
     let res = kernel.call_service(services::UI, "get_snapshot", req).await?;
     Ok(res.parse_json()?)
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn persisted_wasm_meta_backfills_lazily_and_stays_in_sync() -> Result<(), Box<dyn Error>> {
-    let db = temp_db_path("meta-backfill");
-    let fake_bytes = vec![0x61_u8; 64 * 1024];
-    {
-        let (kernel, _rpc) = boot_full_kernel_with_options(Some(&db), true).await?;
-        seed_legacy_wasm_record(&kernel, "test.legacy-a", &fake_bytes).await?;
-        seed_legacy_wasm_record(&kernel, "test.legacy-b", &fake_bytes).await?;
-    }
-
-    let (kernel, _rpc) = boot_full_kernel_with_options(Some(&db), true).await?;
-    let first: PersistedPluginsRes = kernel
-        .call_service(services::KERNEL_CONTROL, "list_persisted", Payload::empty())
-        .await?
-        .parse_json()?;
-    assert_eq!(first.plugins.len(), 2);
-
-    let meta_req = Payload::json(&KvListReq {
-        namespace: "kernel_wasm_meta".to_owned(),
-        prefix: String::new(),
-    })?;
-    let meta_res: KvListRes = kernel
-        .call_service(services::STORAGE, "kv_list", meta_req)
-        .await?
-        .parse_json()?;
-    assert_eq!(meta_res.entries.len(), 2);
-
-    let started = Instant::now();
-    let cached: PersistedPluginsRes = kernel
-        .call_service(services::KERNEL_CONTROL, "list_persisted", Payload::empty())
-        .await?
-        .parse_json()?;
-    assert_eq!(cached.plugins.len(), 2);
-    assert!(started.elapsed() < Duration::from_millis(5));
-
-    let revert = Payload::json(&PluginRevertReq {
-        plugin_id: "test.legacy-a".to_owned(),
-    })?;
-    kernel
-        .call_service(services::KERNEL_CONTROL, "revert_plugin", revert)
-        .await?;
-    let after: PersistedPluginsRes = kernel
-        .call_service(services::KERNEL_CONTROL, "list_persisted", Payload::empty())
-        .await?
-        .parse_json()?;
-    assert_eq!(after.plugins.len(), 1);
-    assert_eq!(after.plugins[0].plugin_id, "test.legacy-b");
-
-    cleanup_db(&db);
-    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
