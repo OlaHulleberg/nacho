@@ -90,7 +90,10 @@ async fn configure(kernel: &Kernel, url: &str) -> Result<()> {
         (
             "runtime_cf",
             "config",
-            json!({"account":"test","worker_url":url,"worker_api":5}),
+            json!({
+                "account":"test","worker_url":url,"worker_api":6,
+                "device_id":"dev_test","api_token":"ndev_test"
+            }),
         ),
     ] {
         call(

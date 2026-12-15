@@ -4,7 +4,7 @@ use worker::{Request, Response, State, WebSocketPair};
 
 pub(super) fn open(state: &State, req: &Request) -> Result<Response> {
     let db = Db(state.storage().sql());
-    let id = super::routes::resolve_device(&db, req, None)?.ok_or(DENIED)?;
+    let id = super::routes::resolve_device(&db, req)?;
     if !req
         .headers()
         .get("Upgrade")

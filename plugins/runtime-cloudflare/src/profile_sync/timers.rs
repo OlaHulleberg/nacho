@@ -27,7 +27,7 @@ pub(crate) fn serialized(topic: &str, data: &Value) -> bool {
 }
 
 pub(crate) fn enabled(c: &CloudflareConfig) -> bool {
-    (c.device_id.is_some() || c.worker_api >= 6) && c.api_token.is_some() && state_key(c).is_ok()
+    c.enrolled() && state_key(c).is_ok()
 }
 
 pub(super) async fn schedule(host: &impl Host, topic: &str, delay_ms: u64) {

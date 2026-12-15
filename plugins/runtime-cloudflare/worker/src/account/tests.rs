@@ -50,7 +50,7 @@ fn thread(title: &str, source: &str, time: i64, seq: i64) -> Value {
         "created_at_ms":1,"updated_at_ms":time,"last_seq":seq,"project_id":"work","model_json":"{}"})
 }
 
-fn push(db: &Db, body: Value, device: Option<&str>) -> Result<Value> {
+fn push(db: &Db, body: Value, device: &str) -> Result<Value> {
     db.push(serde_json::from_value(body).unwrap(), device)
 }
 
@@ -157,15 +157,13 @@ fn pair_code_is_normalized_single_use_and_expires() {
 }
 
 #[test]
-fn legacy_and_device_auth_throttle_and_revoke() {
+fn device_auth_throttle_and_revoke() {
     let db = Db::memory();
     let result = db.mint("phone", 1).unwrap();
     let id = result["device_id"].as_str().unwrap();
     let token = result["device_token"].as_str().unwrap();
     assert!(token.starts_with("ndev_"));
     assert_eq!(token.len(), 69);
-    assert!(devices::secret_matches("legacy", Some("legacy")));
-    assert!(!devices::secret_matches(token, Some("legacy")));
     assert_eq!(
         db.verify("ndev_invalid", 99).unwrap(),
         json!({"valid":false})
@@ -174,7 +172,7 @@ fn legacy_and_device_auth_throttle_and_revoke() {
         db.verify(token, 60_000).unwrap(),
         json!({"device_id":id,"valid":true,"hydrated":false})
     );
-    let list = db.devices(Some(id)).unwrap();
+    let list = db.devices(id).unwrap();
     assert_eq!(list["devices"][0]["last_seen_ms"], 1);
     assert_eq!(list["devices"][0]["current"], true);
     assert!(!list.to_string().contains("token"));
@@ -187,32 +185,47 @@ fn legacy_and_device_auth_throttle_and_revoke() {
     db.revoke(id, 60_002).unwrap();
     assert_eq!(db.verify(token, 60_003).unwrap(), json!({"valid":false}));
     assert_eq!(db.active(id), Err(DENIED));
-    let list = db.devices(None).unwrap();
+    let list = db.devices(id).unwrap();
     assert_eq!(list["devices"][0]["last_seen_ms"], 60_001);
     assert_eq!(list["devices"][0]["revoked_at_ms"], 60_002);
+}
+
+fn hydrated_device(db: &Db) -> String {
+    let device = db.mint("desktop", 1).unwrap();
+    let id = device["device_id"].as_str().unwrap();
+    db.changes(0, id, 1).unwrap();
+    id.to_owned()
 }
 
 #[test]
 fn only_full_hydration_unlocks_device_push() {
     let db = Db::memory();
     let device = db.mint("phone", 1).unwrap();
-    let id = device["device_id"].as_str();
+    let id = device["device_id"].as_str().unwrap();
     let batch = json!({"config_items":[config(15,json!("true"))]});
-    push(&db, batch.clone(), None).unwrap();
+    let sender = hydrated_device(&db);
+    push(&db, batch.clone(), &sender).unwrap();
     db.changes(1, id, 5).unwrap();
     assert_eq!(
         push(&db, batch.clone(), id),
         Err(Failure(409, "hydrate_required"))
     );
     let snapshot = db.changes(0, id, 6).unwrap();
-    assert_eq!(snapshot["config_items"][0]["updated_by"], "legacy");
+    assert_eq!(snapshot["config_items"][0]["updated_by"], sender);
     assert_eq!(snapshot["rev"], 1);
     assert_eq!(push(&db, batch, id).unwrap()["rev"], 2);
     assert_eq!(
         db.changes(1, id, 8).unwrap()["config_items"][0]["updated_by"],
         device["device_id"]
     );
-    assert_eq!(db.devices(id).unwrap()["devices"][0]["last_seen_ms"], 6);
+    let list = db.devices(id).unwrap();
+    let current = list["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["current"] == true)
+        .unwrap();
+    assert_eq!(current["last_seen_ms"], 6);
     let other = db.mint("other", 7).unwrap();
     assert!(!db.active(other["device_id"].as_str().unwrap()).unwrap());
 }
@@ -220,48 +233,51 @@ fn only_full_hydration_unlocks_device_push() {
 #[test]
 fn delta_uses_one_ordered_clock_and_retains_tombstones() {
     let db = Db::memory();
+    let id = &hydrated_device(&db);
     let initial =
         json!({"config_items":[config(5,json!("{}"))],"threads":[thread("Seed","seed",5,1)]});
     assert_eq!(
-        push(&db, initial, None).unwrap(),
+        push(&db, initial, id).unwrap(),
         json!({"rev":2,"applied_config":1,"applied_threads":1})
     );
     let mut other = config(1, json!("42"));
     other["item_key"] = json!("other");
     let items = json!({"config_items":[config(4,Value::Null),other,config(5,Value::Null)]});
-    assert_eq!(push(&db, items, None).unwrap()["applied_config"], 2);
-    let changes = db.changes(2, None, 10).unwrap();
+    assert_eq!(push(&db, items, id).unwrap()["applied_config"], 2);
+    let changes = db.changes(2, id, 10).unwrap();
     assert_eq!(changes["threads"], json!([]));
     assert_eq!(changes["config_items"][0]["rev"], 3);
     assert_eq!(changes["config_items"][1]["rev"], 4);
     assert!(changes["config_items"][1]["value_json"].is_null());
     let stale = json!({"config_items":[config(4,json!("{}"))]});
-    assert_eq!(push(&db, stale, None).unwrap()["rev"], 4);
-    assert_eq!(db.changes(4, None, 11).unwrap()["config_items"], json!([]));
+    assert_eq!(push(&db, stale, id).unwrap()["rev"], 4);
+    assert_eq!(db.changes(4, id, 11).unwrap()["config_items"], json!([]));
 }
 
 #[test]
 fn validates_entire_batch_before_writing() {
     let db = Db::memory();
+    let id = &hydrated_device(&db);
     for bad in [json!("invalid"), json!(" ".repeat(65536) + "1")] {
         let batch = json!({"config_items":[config(1,json!("true")),config(2,bad)]});
-        assert_eq!(push(&db, batch, None), Err(INVALID));
+        assert_eq!(push(&db, batch, id), Err(INVALID));
     }
     let mut missing = config(3, Value::Null);
     missing.as_object_mut().unwrap().remove("value_json");
     assert!(serde_json::from_value::<sync::Push>(json!({"config_items":[missing]})).is_err());
     let batch = json!({"config_items":vec![config(1,Value::Null);257]});
-    assert_eq!(push(&db, batch, None), Err(INVALID));
+    assert_eq!(push(&db, batch, id), Err(INVALID));
     assert_eq!(db.rev().unwrap(), 0);
 }
 
 #[test]
 fn title_priority_is_independent_of_timestamp_and_seq() {
     let db = Db::memory();
+    let id = &hydrated_device(&db);
     let put = |title: &str, source: &str, time, seq| {
         let item = thread(title, source, time, seq);
-        push(&db, json!({"threads":[item]}), None).unwrap();
-        db.changes(0, None, 10).unwrap()["threads"][0].clone()
+        push(&db, json!({"threads":[item]}), id).unwrap();
+        db.changes(0, id, 10).unwrap()["threads"][0].clone()
     };
     put("first", "seed", 5, 3);
     assert_eq!(put("auto", "auto", 4, 2)["title"], "auto");
@@ -282,6 +298,7 @@ fn title_priority_is_independent_of_timestamp_and_seq() {
 #[test]
 fn fts_tracks_boundaries_renames_and_deletion() {
     let db = Db::memory();
+    let id = &hydrated_device(&db);
     let content = format!("needle {} invisible", "🦀".repeat(1100));
     let item = thread("Café", "auto", 2, 1);
     db.upsert(serde_json::from_value(item).unwrap(), Some((content, true)))
@@ -303,14 +320,14 @@ fn fts_tracks_boundaries_renames_and_deletion() {
     }
     let mut renamed = thread("Next", "manual", 3, 2);
     renamed["archived"] = json!(true);
-    push(&db, json!({"threads":[renamed]}), None).unwrap();
+    push(&db, json!({"threads":[renamed]}), id).unwrap();
     assert_eq!(db.search("cafe").unwrap()["items"], json!([]));
     let hit = db.search("needle*\":()").unwrap();
     assert_eq!(hit["items"][0]["title"], "Next");
     assert_eq!(hit["items"][0]["archived"], true);
     assert_eq!(db.thread_count().unwrap(), 1);
     renamed["deleted"] = json!(true);
-    push(&db, json!({"threads":[renamed]}), None).unwrap();
+    push(&db, json!({"threads":[renamed]}), id).unwrap();
     assert_eq!(db.thread_count().unwrap(), 0);
     assert_eq!(db.search("needle").unwrap()["items"], json!([]));
     assert!(
@@ -323,6 +340,7 @@ fn fts_tracks_boundaries_renames_and_deletion() {
 #[test]
 fn session_snapshot_indexes_only_messages_and_preserves_desktop_context() {
     let db = Db::memory();
+    let id = &hydrated_device(&db);
     db.0.execute_batch("CREATE TABLE kv(namespace TEXT,key TEXT,value TEXT); CREATE TABLE logs(stream TEXT,seq INTEGER,data TEXT);").unwrap();
     for (seq, kind, content) in [
         (1, "user_message", "first"),
@@ -337,7 +355,7 @@ fn session_snapshot_indexes_only_messages_and_preserves_desktop_context() {
         .unwrap();
     }
     let item = thread("Desktop", "manual", 2, 1);
-    push(&db, json!({"threads":[item]}), None).unwrap();
+    push(&db, json!({"threads":[item]}), id).unwrap();
     let update = db.snapshot("session", false, 3).unwrap();
     assert_eq!(update.body, "last\nfirst");
     assert_eq!(update.thread.last_seq, 3);
@@ -351,9 +369,9 @@ fn session_snapshot_indexes_only_messages_and_preserves_desktop_context() {
     let update = db.snapshot("session", true, 4).unwrap();
     db.upsert(update.thread, Some((update.body, update.has_meta)))
         .unwrap();
-    let item = db.changes(3, None, 5).unwrap();
+    let item = db.changes(3, id, 5).unwrap();
     assert_eq!(item["threads"], json!([]));
-    let deleted = db.changes(2, None, 5).unwrap();
+    let deleted = db.changes(2, id, 5).unwrap();
     assert_eq!(deleted["threads"][0]["deleted"], true);
     assert_eq!(deleted["threads"][0]["title"], "Desktop");
 }
@@ -361,11 +379,9 @@ fn session_snapshot_indexes_only_messages_and_preserves_desktop_context() {
 #[test]
 fn live_session_transitions_and_heartbeats_have_distinct_revision_semantics() {
     let db = Db::memory();
+    let id = &hydrated_device(&db);
     db.initialize().unwrap();
-    assert_eq!(
-        db.changes(0, None, 0).unwrap()["active_sessions"],
-        json!([])
-    );
+    assert_eq!(db.changes(0, id, 0).unwrap()["active_sessions"], json!([]));
     assert!(!db.set_active("one", false, 1).unwrap());
     assert!(db.set_active("one", true, 2).unwrap());
     assert!(!db.set_active("one", true, 3).unwrap());
@@ -376,7 +392,7 @@ fn live_session_transitions_and_heartbeats_have_distinct_revision_semantics() {
     assert_eq!(db.rev().unwrap(), 2);
     assert_eq!(db.active_sessions(90_003).unwrap(), ["one", "two"]);
     assert_eq!(
-        db.changes(2, None, 90_004).unwrap()["active_sessions"],
+        db.changes(2, id, 90_004).unwrap()["active_sessions"],
         json!(["one"])
     );
     db.renew_active("two", 90_005).unwrap();
@@ -424,13 +440,14 @@ fn publication_seeds_only_missing_titles() {
 #[test]
 fn seed_fills_blank_index_title_and_survives_empty_completion_metadata() {
     let db = Db::memory();
+    let id = &hydrated_device(&db);
     let blank = thread("", "seed", 1, 0);
-    push(&db, json!({"threads":[blank]}), None).unwrap();
+    push(&db, json!({"threads":[blank]}), id).unwrap();
     for (title, now, has_meta) in [("Prompt", 2, false), ("", 3, true)] {
         let item = serde_json::from_value(thread(title, "seed", now, now)).unwrap();
         db.upsert(item, Some((String::new(), has_meta))).unwrap();
         assert_eq!(
-            db.changes(0, None, now).unwrap()["threads"][0]["title"],
+            db.changes(0, id, now).unwrap()["threads"][0]["title"],
             "Prompt"
         );
     }

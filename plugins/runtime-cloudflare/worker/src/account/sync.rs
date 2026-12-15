@@ -100,7 +100,7 @@ impl Db {
         Ok(())
     }
 
-    pub fn changes(&self, after: i64, device: Option<&str>, now: i64) -> Result<Value> {
+    pub fn changes(&self, after: i64, device: &str, now: i64) -> Result<Value> {
         if !(0..=MAX_INT).contains(&after) {
             return Err(INVALID);
         }
@@ -117,11 +117,9 @@ impl Db {
             flag(thread, "deleted");
         }
         let rev = self.rev()?;
-        if full_sync(after)
-            && let Some(id) = device
-        {
+        if full_sync(after) {
             self.rows("UPDATE devices SET hydrated=1,last_seen_ms=? WHERE device_id=? AND revoked_at_ms IS NULL",
-                vec![now.into(),id.into()])?;
+                vec![now.into(),device.into()])?;
         }
         Ok(
             json!({"rev":rev,"config_items":config,"threads":threads,"active_sessions":self.active_sessions(now)?}),
@@ -155,10 +153,8 @@ impl Db {
         Ok(!rows.is_empty())
     }
 
-    pub fn push(&self, push: Push, device: Option<&str>) -> Result<Value> {
-        if let Some(id) = device
-            && !self.active(id)?
-        {
+    pub fn push(&self, push: Push, device: &str) -> Result<Value> {
+        if !self.active(device)? {
             return Err(Failure(409, "hydrate_required"));
         }
         if !push.valid() {
@@ -168,9 +164,8 @@ impl Db {
         let mut rev = start_rev;
         let mut config = 0;
         let mut threads = 0;
-        let author = device.unwrap_or("legacy");
         for item in push.config_items {
-            if self.config_at(item, author, rev + 1)? {
+            if self.config_at(item, device, rev + 1)? {
                 rev += 1;
                 config += 1;
             }

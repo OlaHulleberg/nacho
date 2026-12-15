@@ -24,7 +24,8 @@ async fn open_settings(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
         "runtime_cf",
         "config",
         json!({
-            "account":"test", "worker_url":"http://127.0.0.1:1", "worker_api":5
+            "account":"test", "worker_url":"http://127.0.0.1:1", "worker_api":6,
+            "device_id":"dev_test", "api_token":"ndev_test"
         }),
     )
     .await?;

@@ -1,4 +1,4 @@
-"""Build and round-trip the legacy assets and account-neutral cf release."""
+"""Build and round-trip the account-neutral cf release."""
 
 import argparse
 import json
@@ -10,7 +10,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from verify import OUTPUT, PINS, WORKER, check_legacy_config, check_neutral, check_output, require, sha256
+from verify import OUTPUT, PINS, WORKER, check_neutral, check_output, require, sha256
 
 HERE = Path(__file__).resolve().parent
 IMAGE = "cf-sandbox-image.tar.gz"
@@ -20,37 +20,12 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2) + "\n")
 
 
-def package_legacy(dist):
-    config = check_legacy_config()
-    source = (WORKER / "src/worker_app.rs").read_text()
-    api = int(re.search(r"const\s+WORKER_API_VERSION:\s*u32\s*=\s*(\d+)", source)[1])
-    modules = []
-    for name, kind in {
-        "entry.mjs": "application/javascript+module",
-        "build/index.js": "application/javascript+module",
-        "build/index_bg.wasm": "application/wasm",
-        "build/package.json": "application/json",
-        "build/worker/shim.mjs": "application/javascript+module",
-    }.items():
-        asset = name.removeprefix("build/").replace("/", "__")
-        check_neutral(WORKER / name)
-        shutil.copyfile(WORKER / name, dist / asset)
-        modules.append({"name": name, "asset": asset, "content_type": kind})
-    write_json(dist / "manifest.json", {
-        "worker_api": api,
-        "main_module": config["main"],
-        "compatibility_date": config["compatibility_date"],
-        "compatibility_flags": config["compatibility_flags"],
-        "modules": modules,
-    })
-    return api
-
-
 def stage_project(project, env):
     for name in ("package.json", "package-lock.json", "cloudflare.config.ts", "smoke.mjs", "account.mjs", "leases.mjs", "pool.mjs", "ownership.mjs", "reattach.mjs"):
         shutil.copyfile(HERE / name, project / name)
     (project / "build").mkdir()
     for name in ("entry.mjs", "build/index.js", "build/index_bg.wasm", "build/package.json"):
+        check_neutral(WORKER / name)
         shutil.copyfile(WORKER / name, project / name)
     subprocess.run(["npm", "ci", "--ignore-scripts", "--no-fund", "--no-audit"], cwd=project, env=env, check=True)
     cf = project / "node_modules/.bin/cf"
@@ -117,9 +92,8 @@ def build_variant(project, cf, env, variant, dist):
         restore(archive, hashes, Path(clean))
         subprocess.run([cf, "deploy", "--prebuilt", "--dry-run"], cwd=clean, env=env, check=True)
         if not tag:
-            api = json.loads((dist / "manifest.json").read_bytes())["worker_api"]
             observed = Path(clean) / "release.json"
-            subprocess.run(["node", project / "smoke.mjs", str(api), observed], cwd=clean, env=env, check=True)
+            subprocess.run(["node", project / "smoke.mjs", observed], cwd=clean, env=env, check=True)
             release = json.loads(observed.read_bytes())
             require(release["git_sha"] == os.environ.get("GITHUB_SHA", "local")
                     and release["sequence"] == int(os.environ.get("GITHUB_RUN_NUMBER", 0))
@@ -136,7 +110,6 @@ def build_variant(project, cf, env, variant, dist):
 
 def package(dist, desktop_only):
     dist.mkdir(parents=True, exist_ok=False)
-    api = package_legacy(dist)
     variants = {}
     with tempfile.TemporaryDirectory() as temp:
         project = Path(temp)
@@ -149,7 +122,7 @@ def package(dist, desktop_only):
             stage_container(project)
             variants["container"] = build_variant(project, cf, env, "container", dist)
     write_json(dist / "cf-build-output.json", {
-        "worker_api": api, "release": release, "tools": PINS, "root": str(OUTPUT), "variants": variants,
+        "worker_api": release["worker_api"], "release": release, "tools": PINS, "root": str(OUTPUT), "variants": variants,
     })
     sums = "".join(f"{sha256(path)}  {path.name}\n" for path in sorted(dist.iterdir()))
     (dist / "SHA256SUMS").write_text(sums)

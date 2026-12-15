@@ -8,7 +8,7 @@ use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes};
 use nacho_kernel::{Kernel, KernelError, Payload};
 use serde_json::{Value, json};
-use worker::{Env, Request, Response};
+use worker::{Request, Response};
 
 const MCP_TOKENS_NAMESPACE: &str = "mcp_turn_tokens";
 const LOOP_STATUS_NAMESPACE: &str = "loop_status";
@@ -27,12 +27,7 @@ pub(crate) fn is_mcp_path(path: &str) -> bool {
     !session.is_empty() && !session.contains('/')
 }
 
-pub(crate) async fn authorize_mcp(
-    req: &Request,
-    env: &Env,
-    kernel: &Kernel,
-    session_id: &str,
-) -> bool {
+pub(crate) async fn authorize_mcp(req: &Request, kernel: &Kernel, session_id: &str) -> bool {
     if req
         .headers()
         .get(crate::account::edge::DEVICE)
@@ -45,9 +40,6 @@ pub(crate) async fn authorize_mcp(
     let Some(token) = bearer_token(req) else {
         return false;
     };
-    if crate::account::secret_matches(&token, crate::account::edge::legacy(env).as_deref()) {
-        return true;
-    }
     verify_scoped_token(kernel, session_id, &token).await
 }
 

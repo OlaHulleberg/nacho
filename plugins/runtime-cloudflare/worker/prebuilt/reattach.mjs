@@ -1,4 +1,4 @@
-import { exerciseTurnWatch } from "./account.mjs";
+import { enrollDevice, exerciseTurnWatch } from "./account.mjs";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { Miniflare } from "miniflare";
@@ -25,7 +25,7 @@ export class NachoSessionDo {
 }
 `;
 
-export async function exerciseReattach(config, token) {
+export async function exerciseReattach(config) {
   config.manifest.modules["reattach.js"] = {type:"esm", contents:Buffer.from(driver)};
   config.manifest.mainModule = "reattach.js";
   const operations = new Map();
@@ -68,6 +68,7 @@ export async function exerciseReattach(config, token) {
     return Response.json({operation_id, phase:"terminal", receipt:terminal});
   };
   const mf = new Miniflare({cf:false,workers:[{config,dev:{outboundService:{type:"fetcher",handler:outbound}}}]});
+  const { device_token: token } = await enrollDevice(mf, config);
   const request = (path, body) => mf.dispatchFetch("http://localhost"+path,{
     headers:{authorization:"Bearer "+token},
     ...(body && {method:"POST",body:JSON.stringify(body)}),
@@ -95,7 +96,7 @@ export async function exerciseReattach(config, token) {
     }
     assert.deepEqual(posts,["before","running","executed","completed"]);
     assert.deepEqual(effects,["running","executed","completed"]);
-    await exerciseTurnWatch(mf, request, streams, config.env.NACHO_BOOTSTRAP_TOKEN.value);
+    await exerciseTurnWatch(mf, request, streams);
     console.log("Session DO resets at four stages used GET recovery with one effect per accepted turn");
   } finally {
     for (const controller of streams.values()) {

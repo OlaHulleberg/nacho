@@ -114,17 +114,7 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
             let host = ContextHost { ctx: ctx.clone() };
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx.clone());
             let _sync = self.sync_lock.lock().await;
-            api::mount(&host).await.map_err(kernel_error)?;
-            if let Ok(config) = api::load_config(&host).await
-                && config.observed.is_none()
-                && let Ok(guard) = self.update_lock.clone().try_lock_owned()
-            {
-                tokio::spawn(async move {
-                    let _guard = guard;
-                    update::observe_legacy(&host, config).await;
-                });
-            }
-            Ok(())
+            api::mount(&host).await.map_err(kernel_error)
         })
     }
 
@@ -162,7 +152,6 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
                 "sync_now"
                     | "deploy_new_account"
                     | "enroll_existing_account"
-                    | "sign_in"
                     | "confirm_deploy"
                     | "sign_out"
             ) {

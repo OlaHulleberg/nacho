@@ -1,4 +1,4 @@
-use super::devices::{equal, hash, secret_matches};
+use super::devices::{equal, hash};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use worker::{Env, Method, Request, RequestInit, Response, Result};
@@ -34,13 +34,6 @@ pub(super) fn bearer(req: &Request) -> Option<String> {
         .flatten()?
         .strip_prefix("Bearer ")
         .map(str::to_owned)
-}
-
-pub(crate) fn legacy(env: &Env) -> Option<String> {
-    env.secret("NACHO_API_TOKEN")
-        .ok()
-        .map(|s| s.to_string())
-        .filter(|s| !s.trim().is_empty())
 }
 
 pub(super) async fn internal(
@@ -108,11 +101,7 @@ pub(crate) async fn authorize(
     if req.method() == Method::Post && path == "/sync/enroll" {
         return Ok(None);
     }
-    let expected = legacy(env);
     let token = bearer(req).unwrap_or_default();
-    if secret_matches(&token, expected.as_deref()) {
-        return Ok(None);
-    }
     if token.starts_with("ndev_") {
         if path.starts_with("/sync/") {
             if let (_, _, Some(id)) = lookup_cached(&token, now()) {
@@ -127,12 +116,7 @@ pub(crate) async fn authorize(
     } else if req.method() == Method::Post && crate::mcp_cf::is_mcp_path(path) {
         return Ok(None);
     }
-    let (status, reason) = if expected.is_none() && !token.starts_with("ndev_") {
-        (503, "auth_unconfigured")
-    } else {
-        (401, "unauthorized")
-    };
     Ok(Some(
-        Response::from_json(&json!({"error":reason}))?.with_status(status),
+        Response::from_json(&json!({"error":"unauthorized"}))?.with_status(401),
     ))
 }

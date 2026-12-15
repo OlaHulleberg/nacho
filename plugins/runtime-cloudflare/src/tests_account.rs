@@ -11,7 +11,17 @@ fn reply(value: Value) -> Value {
 }
 
 fn worker(r2: bool) -> Value {
-    shell_ok(&json!({"name":"nacho-host-cf","worker_url":worker_url(),"r2":r2}).to_string())
+    let mut bindings = vec![json!({"name":"NACHO_SESSION","class_name":"NachoSessionDo"})];
+    if r2 {
+        bindings.push(json!({"name":"NACHO_STORAGE","bucket_name":"nacho-storage"}));
+    }
+    shell_ok(
+        &json!({"name":"nacho-host-cf","worker_url":worker_url(),"bindings":bindings}).to_string(),
+    )
+}
+
+fn probe() -> Value {
+    http(400, json!({"error":"invalid_request"}))
 }
 
 fn live() -> Value {
@@ -42,7 +52,7 @@ fn account_detection_is_read_only_and_requires_an_explicit_404() {
         "NewAccount"
     );
     let host = with_shell(vec![identity_response(), worker(true)]);
-    host.http_responses.lock().unwrap().push_back(live());
+    host.http_responses.lock().unwrap().push_back(probe());
     let result = dispatch(&host, "check_account", json!({})).unwrap();
     assert_eq!(result["status"], "ExistingAccount");
     assert_eq!(result["needs_upgrade"], false);
@@ -74,10 +84,57 @@ fn account_detection_is_read_only_and_requires_an_explicit_404() {
 }
 
 #[test]
+fn reconnect_uses_anonymous_discovery_then_the_new_device_token() {
+    let host = with_shell(vec![identity_response(), worker(true), shell_ok("")]);
+    let saved = CloudflareConfig {
+        api_token: Some("old-token".into()),
+        device_id: None,
+        ..config()
+    };
+    put(&host, "runtime_cf", "config", json!(saved));
+    block_on(api::mount(&host)).unwrap();
+    *host.http_responses.lock().unwrap() =
+        [probe(), device(), live(), changes(0, json!([]))].into();
+    assert!(ui_action(&host, "enroll_existing_account").ok);
+    let requests = host.http_requests();
+    for request in &requests[..2] {
+        assert!(request["url"].as_str().unwrap().ends_with("/sync/enroll"));
+        assert!(request["headers"].get("authorization").is_none());
+    }
+    assert_eq!(body(&host, 0), json!({}));
+    assert_eq!(
+        requests[2]["headers"]["authorization"],
+        "Bearer ndev_laptop"
+    );
+    assert!(host.config().unwrap().enrolled());
+    assert_eq!(
+        host.last_registered().target.readiness,
+        RuntimeReadiness::Ready
+    );
+}
+
+#[test]
+fn discovery_requires_the_session_binding_and_an_enrollment_endpoint() {
+    let foreign =
+        shell_ok(&json!({"name":"nacho-host-cf","url":worker_url(),"bindings":[]}).to_string());
+    for (metadata, response) in [
+        (foreign, probe()),
+        (worker(true), http(401, json!({"error":"unauthorized"}))),
+    ] {
+        let host = with_shell(vec![identity_response(), metadata]);
+        host.http_responses.lock().unwrap().push_back(response);
+        let result = dispatch(&host, "discover_account", json!({})).unwrap();
+        assert_eq!(result["kind"], "foreign_worker");
+        assert_eq!(host.shell_requests().len(), 2);
+        assert!(host.config().is_none());
+    }
+}
+
+#[test]
 fn enroll_r2_sends_only_the_hash_to_storage_and_hydrates_at_zero() {
     let host = with_shell(vec![identity_response(), worker(true), shell_ok("")]);
     *host.http_responses.lock().unwrap() =
-        [live(), device(), live(), changes(10, json!([]))].into();
+        [probe(), device(), live(), changes(10, json!([]))].into();
     dispatch(
         &host,
         "enroll_existing_account",
@@ -122,7 +179,7 @@ fn bootstrap_uses_stdin_and_is_removed_on_failure() {
             http(status, json!({}))
         };
         *host.http_responses.lock().unwrap() =
-            [live(), enrolled, live(), changes(1, json!([]))].into();
+            [probe(), enrolled, live(), changes(1, json!([]))].into();
         assert_eq!(
             dispatch(&host, "enroll_existing_account", json!({})).is_ok(),
             status == 200
@@ -143,7 +200,7 @@ fn bootstrap_uses_stdin_and_is_removed_on_failure() {
 }
 
 #[test]
-fn pair_code_needs_no_cli_and_secret_writes_cannot_rotate_the_legacy_token() {
+fn pair_code_needs_no_cli_and_worker_secrets_reject_reserved_names() {
     let host = FakeHost::default();
     *host.http_responses.lock().unwrap() = [device(), live(), changes(9, json!([]))].into();
     let input = json!({"worker_url":worker_url(),"pair_code":"AAAA-BBBB","deployment_id":"stable"});
@@ -151,17 +208,16 @@ fn pair_code_needs_no_cli_and_secret_writes_cannot_rotate_the_legacy_token() {
     assert_eq!(body(&host, 0)["pair_code"], "AAAA-BBBB");
     assert_eq!(result["deployment_id"], "stable");
     assert_eq!(result["sync"]["last_pull_rev"], 9);
-    let input = json!({"name":"NACHO_API_TOKEN","value":"deny"});
+    let input = json!({"name":"NACHO_BOOTSTRAP_TOKEN","value":"deny"});
     assert!(dispatch(&host, "set_worker_secret", input).is_err());
     assert!(host.shell_requests().is_empty());
 }
 
-fn bundle(api: u32) -> (Vec<Value>, Value) {
+fn bundle() -> (Vec<Value>, Value) {
     let (archive, files) = tests_updates::busy::archive();
     let asset = "cf-build-output-isolate.tar.gz";
-    let mut release = tests_updates::release(2);
-    release.worker_api = api;
-    release.max_api = api;
+    let release = tests_updates::release(2);
+    let api = release.worker_api;
     let index = json!({"worker_api":api,"release":release,"root":".cloudflare/output/v1",
         "tools":{"cf":"1.1.0"},"variants":{"isolate":{"asset":asset,"files":files}}});
     let sums = format!(
@@ -184,36 +240,6 @@ fn bundle(api: u32) -> (Vec<Value>, Value) {
 }
 
 #[test]
-fn legacy_upgrade_rechecks_identity_and_preserves_secrets() {
-    let host = with_shell(vec![
-        identity_response(),
-        worker(false),
-        shell_ok(""),
-        identity_response(),
-        worker(false),
-        shell_ok(""),
-        shell_ok(""),
-        shell_ok(""),
-        shell_ok(""),
-    ]);
-    let legacy = reply(json!({"ok":true,"worker_api":5,"release":tests_updates::release(1)}));
-    let (bundle, target) = bundle(6);
-    let mut replies = vec![legacy.clone()];
-    replies.extend(bundle);
-    replies.extend([legacy, device(), target, changes(1, json!([]))]);
-    *host.http_responses.lock().unwrap() = replies.into();
-    dispatch(&host, "enroll_existing_account", json!({})).unwrap();
-    let commands = host.shell_requests();
-    assert!(commands[6].command.contains("cf deploy --prebuilt"));
-    assert!(
-        commands
-            .iter()
-            .all(|r| !r.command.contains("--secrets-file"))
-    );
-    assert_eq!(host.config().unwrap().worker_api, 6);
-}
-
-#[test]
 fn signed_deploy_requires_a_second_404_after_staging() {
     for absent in [true, false] {
         let host = with_shell(vec![
@@ -231,19 +257,36 @@ fn signed_deploy_requires_a_second_404_after_staging() {
             shell_ok(""),
             shell_ok(""),
         ]);
-        let (mut replies, target) = bundle(6);
-        replies.extend([target, device(), live(), changes(0, json!([]))]);
+        let (mut replies, target) = bundle();
+        replies.extend([device(), target, changes(0, json!([]))]);
         *host.http_responses.lock().unwrap() = replies.into();
         let result = dispatch(&host, "deploy_new_account", json!({}));
         assert_eq!(result.is_ok(), absent, "{result:?}");
         let commands = host.shell_requests();
+        assert!(
+            commands
+                .iter()
+                .all(|r| !r.command.contains("--secrets-file"))
+        );
         assert_eq!(
             commands
                 .iter()
-                .any(|r| r.command.contains("--secrets-file")),
+                .any(|r| r.command.contains("cf deploy --prebuilt")),
             absent
         );
         if absent {
+            let requests = host.http_requests();
+            assert!(
+                requests[4]["url"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("/sync/enroll")
+            );
+            assert!(requests[5]["url"].as_str().unwrap().ends_with("/health"));
+            assert_eq!(
+                requests[5]["headers"]["authorization"],
+                "Bearer ndev_laptop"
+            );
             assert_eq!(
                 host.config().unwrap().api_token.as_deref(),
                 Some("ndev_laptop")
@@ -379,12 +422,7 @@ fn batches_and_local_deletions_use_wire_limits_and_null() {
 }
 
 #[test]
-fn login_only_discovers_and_boat_secret_stays_on_stdin() {
-    let host = with_shell(vec![identity_response(), shell_err("404 Not Found")]);
-    let signed_in = ui_action(&host, "sign_in");
-    assert_eq!(signed_in.data["status"], "NewAccount");
-    assert_eq!(host.shell_requests().len(), 2);
-    assert!(host.config().is_none());
+fn boat_secret_stays_on_stdin() {
     let host = with_config();
     *host.shell_responses.lock().unwrap() =
         [identity_response(), worker(false), shell_ok("")].into();

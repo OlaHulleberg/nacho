@@ -5,7 +5,7 @@ use std::sync::Arc;
 #[cfg(target_arch = "wasm32")]
 use crate::{
     account, alarm, container_cf, exec_cf, http_cf, mcp_cf, pool, sandbox_cf, storage_do,
-    stream_cf, workspace_cache_cf, workspace_commit,
+    stream_cf, workspace_commit,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -14,8 +14,6 @@ use futures_channel::oneshot;
 use nacho_acp_host_boat::LeaseLock;
 #[cfg(target_arch = "wasm32")]
 use nacho_contracts::agent::{ResumeReq, RunTurnReq};
-#[cfg(target_arch = "wasm32")]
-use nacho_contracts::exec::RepoHydration;
 #[cfg(target_arch = "wasm32")]
 use nacho_contracts::runtime::ComputeState;
 #[cfg(target_arch = "wasm32")]
@@ -349,7 +347,7 @@ fn release() -> Value {
     let sha = option_env!("GITHUB_SHA").unwrap_or("local");
     json!({
         "worker_api": WORKER_API_VERSION,
-        "min_api": 5,
+        "min_api": 6,
         "max_api": WORKER_API_VERSION,
         "do_schema": storage_do::SCHEMA_VERSION,
         "tag": option_env!("NACHO_CF_RELEASE_TAG").unwrap_or("cf-worker-latest"),
@@ -744,88 +742,6 @@ impl NachoSessionDo {
         }
     }
 
-    async fn sync_workspace(
-        &self,
-        _kernel: &Kernel,
-        session_id: &str,
-        req: &mut Request,
-    ) -> Result<Response, KernelError> {
-        let body: serde_json::Value = read_json(req).await?;
-        let mut files = std::collections::BTreeMap::new();
-        if let Some(map) = body.get("files").and_then(Value::as_object) {
-            for (path, content) in map {
-                if let Some(text) = content.as_str() {
-                    files.insert(path.clone(), text.to_owned());
-                }
-            }
-        }
-        let sql = self.state.storage().sql();
-        let count = workspace_cache_cf::write_vfs_batch(&sql, session_id, &files)?;
-        json_response(&json!({ "synced": count }), 200)
-    }
-
-    async fn restore_workspace_cache(
-        &self,
-        kernel: &Kernel,
-        session_id: &str,
-        req: &mut Request,
-    ) -> Result<Response, KernelError> {
-        let body: Value = read_json(req).await?;
-        let key = body
-            .get("cache_key")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let sql = self.state.storage().sql();
-        let hit =
-            workspace_cache_cf::restore_cache(&self.env, &sql, kernel, session_id, key).await?;
-        json_response(&json!({ "hit": hit }), 200)
-    }
-
-    async fn save_workspace_cache(
-        &self,
-        kernel: &Kernel,
-        session_id: &str,
-        req: &mut Request,
-    ) -> Result<Response, KernelError> {
-        let body: Value = read_json(req).await?;
-        let key = body
-            .get("cache_key")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        if key.trim().is_empty() {
-            return json_response(&json!({ "saved": false }), 200);
-        }
-        let env = self.env.clone();
-        let kernel = kernel.clone();
-        let sid = session_id.to_owned();
-        wasm_bindgen_futures::spawn_local(async move {
-            let _ = workspace_cache_cf::save_cache(&env, &kernel, &sid, &key).await;
-        });
-        json_response(&json!({ "saved": true }), 200)
-    }
-
-    async fn set_hydration(
-        &self,
-        kernel: &Kernel,
-        session_id: &str,
-        req: &mut Request,
-    ) -> Result<Response, KernelError> {
-        let hydration: RepoHydration = read_json(req).await?;
-        let payload = json!({
-            "session_id": session_id,
-            "hydration": hydration,
-        });
-        let _ = kernel
-            .call_service(
-                services::WORKSPACE,
-                "set_hydration",
-                Payload::json(&payload)?,
-            )
-            .await?;
-        json_response(&json!({ "ok": true }), 200)
-    }
-
     async fn compute_status(
         &self,
         kernel: &Kernel,
@@ -1059,7 +975,7 @@ impl NachoSessionDo {
         session_id: &str,
         req: &mut Request,
     ) -> Result<Response, KernelError> {
-        if !mcp_cf::authorize_mcp(req, &self.env, kernel, session_id).await {
+        if !mcp_cf::authorize_mcp(req, kernel, session_id).await {
             return json_response(&json!({ "error": "unauthorized" }), 401);
         }
         let body: Value = read_json(req).await?;
@@ -1103,27 +1019,6 @@ impl NachoSessionDo {
         }
     }
 
-    async fn workspace_post(
-        &self,
-        kernel: &Kernel,
-        session_id: &str,
-        endpoint: &str,
-        req: &mut Request,
-    ) -> Result<Response, KernelError> {
-        match endpoint {
-            _ if workspace_commit::receipt(&self.state.storage().sql(), session_id)?.is_some() => {
-                json_response(&json!({"error": "Use a revisioned workspace upload"}), 409)
-            }
-            "workspace" => self.sync_workspace(kernel, session_id, req).await,
-            "workspace/restore-cache" => {
-                self.restore_workspace_cache(kernel, session_id, req).await
-            }
-            "workspace/save-cache" => self.save_workspace_cache(kernel, session_id, req).await,
-            "hydrate" => self.set_hydration(kernel, session_id, req).await,
-            _ => json_response(&json!({ "error": NOT_FOUND }), 404),
-        }
-    }
-
     async fn dispatch_session_post(
         &self,
         kernel: &Kernel,
@@ -1134,9 +1029,6 @@ impl NachoSessionDo {
         match endpoint {
             "turn" | "turn/stream" | "resume" | "resume/stream" => {
                 self.start_turn(kernel, session_id, endpoint, req).await
-            }
-            "workspace" | "hydrate" | "workspace/restore-cache" | "workspace/save-cache" => {
-                self.workspace_post(kernel, session_id, endpoint, req).await
             }
             "compute/sleep" => self.compute_sleep(kernel, session_id).await,
             "mcp" => self.handle_mcp(kernel, session_id, req).await,

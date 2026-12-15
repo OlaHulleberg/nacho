@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    deploy, release,
-    rollout::{Outcome, Record},
-};
+use crate::release;
 use sha2::{Digest, Sha256};
 
 const BOOTSTRAP: &str = "NACHO_BOOTSTRAP_TOKEN";
@@ -77,37 +74,8 @@ fn paired(input: &Value) -> Result<CloudflareConfig, HostError> {
         observed: None,
         available: None,
         channel: release::default_channel(),
-        worker_api: 6,
+        worker_api: provision::REQUIRED_WORKER_API,
     })
-}
-
-async fn upgrade(host: &impl Host, c: &mut CloudflareConfig) -> Result<Record, HostError> {
-    let account = account_id(c)?.to_owned();
-    let mut bundle = deploy::verified_release(host, &account).await?;
-    if bundle.target.release.worker_api < 6 {
-        return Err(invalid());
-    }
-    let record = Record::negotiate(host, c, &account, bundle.target.clone())
-        .await?
-        .ok_or_else(invalid)?;
-    let files = bundle
-        .files(host, if c.r2 == Some(true) { "r2" } else { "isolate" })
-        .await?;
-    let current = discovery::discover(host, &json!({"account_id":account}), false)
-        .await?
-        .config;
-    if current.worker_url != c.worker_url
-        || current.worker_api != c.worker_api
-        || current.observed.as_ref().map(|o| &o.release) != c.observed.as_ref().map(|o| &o.release)
-    {
-        return Err(discovery::unchanged(
-            "foreign_worker",
-            "Worker changed while staging.",
-        ));
-    }
-    record.claim_if_idle(host, c).await?;
-    cli::run(host, &account, Command::Deploy(&files, None)).await?;
-    Ok(record)
 }
 
 async fn prepare(
@@ -128,35 +96,25 @@ async fn prepare(
     if !new {
         return Ok(c);
     }
-    let deployed = provision::deploy_new(host, c).await?;
-    if !discovery::sync_capable(&deployed.config) {
-        return Err(release::unavailable());
-    }
-    Ok(deployed.config)
+    provision::deploy_new(host, c).await
 }
 
-pub(super) async fn connect(
+pub(crate) async fn connect(
     host: &impl Host,
     input: &Value,
     new: bool,
 ) -> Result<Value, HostError> {
     let mut config = prepare(host, input, new).await?;
-    let upgrade = if !input["pair_code"].is_string() && !discovery::sync_capable(&config) {
-        Some(upgrade(host, &mut config).await?)
-    } else {
-        None
-    };
-    let mut result = finish(host, &mut config, input, upgrade).await?;
+    let mut result = finish(host, &mut config, input).await?;
     api::set_default(host, RUNTIME_ID).await?;
     result["ok"] = json!(true);
     Ok(result)
 }
 
-pub(crate) async fn finish(
+async fn finish(
     host: &impl Host,
     c: &mut CloudflareConfig,
     input: &Value,
-    upgrade: Option<Record>,
 ) -> Result<Value, HostError> {
     let enrolled = enroll(host, c, input).await?;
     let token = enrolled["device_token"]
@@ -172,21 +130,7 @@ pub(crate) async fn finish(
     if c.deployment_id.is_none() {
         c.deployment_id = Some(format!("paired-{id}"));
     }
-    let mut live = release::probe(host, c)
-        .await
-        .ok_or_else(release::unavailable)?;
-    if let Some(mut record) = upgrade {
-        if live.release.as_ref() != Some(&record.target.release) {
-            return Err(release::unavailable());
-        }
-        live.manifest_digest = Some(record.target.manifest_digest.clone());
-        c.observe(live);
-        record
-            .finish(host, Outcome::Verified, c.observed.clone())
-            .await?;
-    } else {
-        c.observe(live);
-    }
+    provision::verify_enrollment(host, c).await?;
     if !discovery::sync_capable(c) {
         return Err(release::unavailable());
     }

@@ -230,9 +230,6 @@ async fn manage_read<H: Host>(
 
 pub(crate) async fn operation<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let config = load_config(host).await?;
-    if input["require_enrollment"] == true && config.device_id.is_none() {
-        return Err(HostError::new("pool_unavailable", "Device is not enrolled."));
-    }
     if !config.managed_pool() {
         return Err(HostError::new(
             "pool_unavailable",

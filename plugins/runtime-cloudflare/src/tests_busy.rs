@@ -35,7 +35,7 @@ fn apply(host: &FakeHost, busy: bool, cached_release: bool) -> Value {
     let (archive, files) = archive();
     let asset = "cf-build-output-isolate.tar.gz";
     let index = json!({
-        "worker_api":5, "release":release(2), "root":".cloudflare/output/v1",
+        "worker_api":6, "release":release(2), "root":".cloudflare/output/v1",
         "tools":{"cf":"1.1.0"}, "variants":{"isolate":{"asset":asset,"files":files}}
     })
     .to_string();
@@ -45,7 +45,7 @@ fn apply(host: &FakeHost, busy: bool, cached_release: bool) -> Value {
         hash(&archive)
     );
     let health = |seq| {
-        json!({"ok":true,"worker_api":5,"release":release(seq),"capabilities":["pool_busy_v1"]})
+        json!({"ok":true,"worker_api":6,"release":release(seq),"capabilities":["pool_busy_v1"]})
             .to_string()
     };
     let mut responses = Vec::new();
@@ -123,7 +123,7 @@ fn post_deploy_health_retries_propagation_before_confirming() {
     let (archive, files) = archive();
     let asset = "cf-build-output-isolate.tar.gz";
     let index = json!({
-        "worker_api":5, "release":release(2), "root":".cloudflare/output/v1",
+        "worker_api":6, "release":release(2), "root":".cloudflare/output/v1",
         "tools":{"cf":"1.1.0"}, "variants":{"isolate":{"asset":asset,"files":files}}
     })
     .to_string();
@@ -133,7 +133,7 @@ fn post_deploy_health_retries_propagation_before_confirming() {
         hash(&archive)
     );
     let health = |seq| {
-        json!({"ok":true,"worker_api":5,"release":release(seq),"capabilities":["pool_busy_v1"]})
+        json!({"ok":true,"worker_api":6,"release":release(seq),"capabilities":["pool_busy_v1"]})
             .to_string()
     };
     *host.http_responses.lock().unwrap() = [

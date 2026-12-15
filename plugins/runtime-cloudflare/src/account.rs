@@ -1,25 +1,18 @@
 mod discovery;
 mod enrollment;
-pub(crate) use discovery::sync_capable;
-pub(crate) use enrollment::finish;
+pub(crate) use enrollment::connect;
 
 use crate::api::{self, CloudflareConfig};
 use crate::cli::{self, Command};
 use crate::host::{Host, HostError, call_json};
-use crate::manifest::{CONFIG_KEY, NAMESPACE, RUNTIME_ID};
-use crate::{profile_sync, provision, store};
+use crate::manifest::RUNTIME_ID;
+use crate::{profile_sync, provision};
 pub(crate) use discovery::require_absent;
 use nacho_contracts::{
     http::{HttpRequest, HttpResponse},
     services,
 };
 use serde_json::{Value, json};
-
-pub(crate) async fn sign_in(host: &impl Host) -> Result<Value, HostError> {
-    Ok(discovery::discover(host, &Value::Null, true)
-        .await?
-        .status())
-}
 
 fn invalid() -> HostError {
     HostError::new("cloudflare_sync", "Invalid account sync data.")

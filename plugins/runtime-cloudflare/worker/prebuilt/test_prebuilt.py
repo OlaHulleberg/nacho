@@ -25,6 +25,14 @@ class ReleaseTest(unittest.TestCase):
         record = self.index["variants"][variant]
         restore(self.dist / record["asset"], record["files"], self.root)
 
+    def test_release_assets(self):
+        assets = {"cf-build-output.json", "SHA256SUMS"}
+        for variant in self.index["variants"].values():
+            assets.add(variant["asset"])
+            if "image" in variant:
+                assets.add(variant["image"]["asset"])
+        self.assertEqual({path.name for path in self.dist.iterdir()}, assets)
+
     def test_worker_contract(self):
         self.unpack("r2")
         config = self.root / DEFAULT / "worker.config.json"
@@ -54,7 +62,7 @@ class ReleaseTest(unittest.TestCase):
         self.unpack("isolate")
         entry = self.root / DEFAULT / "bundle/entry.js"
         original = entry.read_text()
-        for extra in ('NACHO_API_TOKEN = "test-value"', "1a" * 16):
+        for extra in ('CLOUDFLARE_API_TOKEN = "test-value"', "1a" * 16):
             entry.write_text(original + "\n" + extra)
             with self.assertRaisesRegex(ValueError, "Potential account data"):
                 check_output(self.root, "isolate")

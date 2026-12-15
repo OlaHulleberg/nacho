@@ -5,12 +5,12 @@ import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
+import { enrollDevice } from "./account.mjs";
 import { Miniflare } from "miniflare";
 
 const dir = resolve(process.argv[2], ".cloudflare/output/v1/workers/default");
 const config = JSON.parse(readFileSync(resolve(dir, "worker.config.json")));
-const token = randomUUID();
-config.env.NACHO_API_TOKEN = { type: "text", value: token };
+config.env.NACHO_BOOTSTRAP_TOKEN = { type: "text", value: randomUUID() };
 config.manifest.modulesRoot = resolve(dir, "bundle");
 delete config.manifest.type;
 for (const [name, module] of Object.entries(config.manifest.modules)) {
@@ -47,6 +47,7 @@ const outbound = async req => {
   return new Response(events.map(frame).join(""), {headers:{"content-type":"text/event-stream"}});
 };
 const mf = new Miniflare({cf:false, workers:[{config, dev:{outboundService:{type:"fetcher",handler:outbound}}}]});
+const { device_token: token, device_id } = await enrollDevice(mf, config);
 const request = (path, body) => mf.dispatchFetch("http://localhost" + path, {
   headers:{authorization:"Bearer " + token},
   ...(body && {method:"POST",body})
@@ -55,7 +56,7 @@ const base = "/sessions/parent";
 const reads = [];
 const statuses = [];
 const sequences = [];
-let resumes = 0;
+const streamPaths = [];
 let duplicate;
 const legacy = [
   {type:"kv_put", namespace:"fixture", key:"unexpected", value:true},
@@ -75,9 +76,9 @@ async function serve(req, res) {
     return res.end(await response.text());
   }
   res.writeHead(200, {"content-type":"text/event-stream"});
+  streamPaths.push(url.pathname);
   const reconnect = req.url.endsWith("/resume/stream");
   if (reconnect) {
-    resumes++;
     res.write(frame(duplicate));
   } else {
     for (const op of legacy) res.write(frame(op));
@@ -129,10 +130,11 @@ try {
   const test = spawn("cargo", ["test", "--locked", "-p", "nacho-host-local", "--test", "remote_sequence_e2e",
     "reconnect_miniflare", "--", "--ignored", "--nocapture"], {
     stdio:"inherit", cwd:new URL("../../../../", import.meta.url),
-    env:{...process.env, NACHO_TEST_SEQUENCE_TOKEN:token, NACHO_TEST_SEQUENCE_URL:"http://127.0.0.1:" + server.address().port},
+    env:{...process.env, NACHO_TEST_SEQUENCE_TOKEN:token, NACHO_TEST_SEQUENCE_DEVICE_ID:device_id,
+      NACHO_TEST_SEQUENCE_URL:"http://127.0.0.1:" + server.address().port},
   });
   assert.equal((await once(test, "exit"))[0], 0);
-  assert.equal(resumes, 1);
+  assert.deepEqual(streamPaths, [base + "/turn/stream", base + "/resume/stream", base + "/resume/stream"]);
   assert.deepEqual(sequences, [1, 2, 3, 4]);
   assert.ok(statuses.some(s => s.running && s.session_id === "parent"));
   assert.equal(statuses.at(-1).running, false);

@@ -14,7 +14,7 @@ use crate::manifest::{NAMESPACE, PENDING_CONFIG_KEY};
 use crate::release::{self, Observation, Release};
 use crate::rollout::{Outcome, Record};
 
-pub(crate) const REQUIRED_WORKER_API: u32 = 5;
+pub(crate) const REQUIRED_WORKER_API: u32 = 6;
 const HEALTH_RETRY_DELAYS_MS: &[u64] = &[300, 600, 1_000, 1_500, 2_000, 2_500];
 
 pub(crate) struct Deployment {
@@ -22,92 +22,44 @@ pub(crate) struct Deployment {
     pub changed: bool,
 }
 
-pub(crate) async fn deploy_worker<H: Host>(
-    host: &H,
-    existing: Option<CloudflareConfig>,
-    interactive: bool,
-) -> Result<Deployment, HostError> {
-    if let Some(config) = existing {
-        return update_existing(host, config, interactive).await;
-    }
-    let account = identity::resolve(host, None, interactive).await?;
-    let config = CloudflareConfig {
-        worker_url: String::new(),
-        device_id: None,
-        deployment_id: Some(account.id.clone()),
-        api_token: None,
-        account: account.name,
-        account_id: Some(account.id.clone()),
-        r2: None,
-        worker_api: 0,
-        observed: None,
-        available: None,
-        channel: release::default_channel(),
-    };
-    prepare(host, config, &account.id, false).await
-}
-
 pub(crate) async fn deploy_new(
     host: &impl Host,
-    config: CloudflareConfig,
-) -> Result<Deployment, HostError> {
-    let account = config.account_id.clone().ok_or_else(release::unavailable)?;
-    prepare(host, config, &account, true).await
-}
-
-async fn prepare(
-    host: &impl Host,
     mut config: CloudflareConfig,
-    account: &str,
-    require_sync: bool,
-) -> Result<Deployment, HostError> {
-    let initial = config.worker_url.is_empty();
-    if initial {
-        crate::api::set_setup_phase(host, "Verifying Cloudflare Worker release...").await?;
-    }
-    let bundle = deploy::verified_release(host, account).await?;
-    if require_sync && bundle.target.release.worker_api < 6 {
-        return Err(release::unavailable());
-    }
-    config.account_id = Some(account.to_owned());
-    config
-        .deployment_id
-        .get_or_insert_with(|| account.to_owned());
-    config.available = None;
-    if !initial {
-        Record::observe(host, &mut config).await?;
-    }
-    let Some(record) = Record::negotiate(host, &mut config, account, bundle.target.clone()).await?
-    else {
-        return Ok(Deployment {
-            config,
-            changed: false,
-        });
+) -> Result<CloudflareConfig, HostError> {
+    let account = config.account_id.clone().ok_or_else(release::unavailable)?;
+    crate::api::set_setup_phase(host, "Verifying Cloudflare Worker release...").await?;
+    let bundle = deploy::verified_release(host, &account).await?;
+    let mut record = Record::negotiate(host, &mut config, &account, bundle.target.clone())
+        .await?
+        .ok_or_else(release::unavailable)?;
+    let files = stage_files(host, &mut config, &account, bundle).await?;
+    crate::account::require_absent(host, &account).await?;
+    crate::api::set_setup_phase(host, "Deploying Cloudflare Worker...").await?;
+    record.claim_if_idle(host, &config).await?;
+    let output = cli::run(host, &account, Command::Deploy(&files)).await;
+    let Some(url) = output.as_deref().ok().and_then(workers_url) else {
+        record.finish(host, Outcome::DeployFailed, None).await?;
+        output?;
+        return Err(HostError::new(
+            "cloudflare_provision",
+            "cf deploy returned no nacho-host-cf workers.dev URL.",
+        ));
     };
-    deploy(host, config, account, bundle, record).await
+    config.worker_url = url;
+    crate::store::put(host, NAMESPACE, PENDING_CONFIG_KEY, &config).await?;
+    Ok(config)
 }
 
-async fn update_existing<H: Host>(
+pub(crate) async fn update_existing<H: Host>(
     host: &H,
     mut config: CloudflareConfig,
     interactive: bool,
 ) -> Result<Deployment, HostError> {
     config.available = None;
-    let (account_id, bundle) = if config.account_id.is_some()
-        && let Some(health_req) = release::health_request(&config, 10_000)
-    {
-        stage_saved_update(host, &mut config, health_req, interactive).await?
-    } else {
-        let account = identity::resolve(host, Some(&config), interactive).await?;
-        config.account_id = Some(account.id.clone());
-        let bundle = deploy::verified_release(host, &account.id).await?;
-        Record::observe(host, &mut config).await?;
-        (account.id, bundle)
-    };
-    config
-        .deployment_id
-        .get_or_insert_with(|| account_id.clone());
-    let Some(record) =
+    let health_req = release::health_request(&config, 10_000).ok_or_else(release::unavailable)?;
+    let (account_id, bundle) =
+        stage_saved_update(host, &mut config, health_req, interactive).await?;
+    let Some(mut record) =
         Record::negotiate(host, &mut config, &account_id, bundle.target.clone()).await?
     else {
         return Ok(Deployment {
@@ -115,7 +67,14 @@ async fn update_existing<H: Host>(
             changed: false,
         });
     };
-    deploy(host, config, &account_id, bundle, record).await
+    let files = stage_files(host, &mut config, &account_id, bundle).await?;
+    record.claim_if_idle(host, &config).await?;
+    let output = cli::run(host, &account_id, Command::Deploy(&files)).await;
+    verify(host, &mut config, &mut record, output.map(|_| ())).await?;
+    Ok(Deployment {
+        config,
+        changed: true,
+    })
 }
 
 async fn stage_saved_update<H: Host>(
@@ -125,7 +84,6 @@ async fn stage_saved_update<H: Host>(
     interactive: bool,
 ) -> Result<(String, deploy::VerifiedRelease), HostError> {
     let account_id = identity::resolve_saved_account(host, config).await?;
-    config.account_id = Some(account_id.clone());
     let prepared = deploy::prepare_sums(host).await?;
     let whoami_req = cli::build_request(&account_id, &Command::Whoami);
     let calls = vec![
@@ -194,13 +152,12 @@ async fn finish_parallel_stage<H: Host>(
     Ok((account_id, bundle))
 }
 
-async fn deploy<H: Host>(
-    host: &H,
-    mut config: CloudflareConfig,
+async fn stage_files(
+    host: &impl Host,
+    config: &mut CloudflareConfig,
     account: &str,
     mut bundle: deploy::VerifiedRelease,
-    mut record: Record,
-) -> Result<Deployment, HostError> {
+) -> Result<String, HostError> {
     let r2 = match config.r2 {
         Some(enabled) => enabled,
         None => match cli::run(host, account, Command::Buckets).await {
@@ -215,27 +172,29 @@ async fn deploy<H: Host>(
         },
     };
     config.r2 = Some(r2);
-    let files = bundle
-        .files(host, if r2 { "r2" } else { "isolate" })
-        .await?;
-    let initial = config.worker_url.is_empty();
-    if initial {
-        crate::account::require_absent(host, account).await?;
-        config.api_token = Some(generate_token()?);
-        crate::api::set_setup_phase(host, "Deploying Cloudflare Worker...").await?;
+    bundle.files(host, if r2 { "r2" } else { "isolate" }).await
+}
+
+pub(crate) async fn verify_enrollment(
+    host: &impl Host,
+    config: &mut CloudflareConfig,
+) -> Result<(), HostError> {
+    if let Some(pending) =
+        crate::store::get::<CloudflareConfig, _>(host, NAMESPACE, PENDING_CONFIG_KEY).await?
+        && pending.worker_url == config.worker_url
+        && pending.account_id == config.account_id
+    {
+        let account = config
+            .account_id
+            .as_deref()
+            .ok_or_else(release::unavailable)?;
+        let key = format!("deployment:{account}");
+        let mut record = crate::store::get(host, NAMESPACE, &key)
+            .await?
+            .ok_or_else(release::unavailable)?;
+        return verify(host, config, &mut record, Ok(())).await;
     }
-    record.claim_if_idle(host, &config).await?;
-    let token = if initial {
-        config.api_token.as_deref()
-    } else {
-        None
-    };
-    let output = cli::run(host, account, Command::Deploy(&files, token)).await;
-    verify(host, &mut config, &mut record, output).await?;
-    Ok(Deployment {
-        config,
-        changed: true,
-    })
+    Record::observe(host, config).await
 }
 
 async fn confirm_deployed_health<H: Host>(
@@ -274,21 +233,8 @@ async fn verify<H: Host>(
     host: &H,
     config: &mut CloudflareConfig,
     record: &mut Record,
-    output: Result<String, HostError>,
+    output: Result<(), HostError>,
 ) -> Result<(), HostError> {
-    if config.worker_url.is_empty() {
-        if let Some(url) = output.as_deref().ok().and_then(workers_url) {
-            config.worker_url = url;
-            crate::store::put(host, NAMESPACE, PENDING_CONFIG_KEY, config).await?;
-        } else {
-            record.finish(host, Outcome::DeployFailed, None).await?;
-            output?;
-            return Err(HostError::new(
-                "cloudflare_provision",
-                "cf deploy returned no nacho-host-cf workers.dev URL.",
-            ));
-        }
-    }
     let observed = confirm_deployed_health(host, config, &record.target.release, output.is_ok()).await;
     if let Some(mut current) = observed.clone()
         && current.release.as_ref() == Some(&record.target.release)

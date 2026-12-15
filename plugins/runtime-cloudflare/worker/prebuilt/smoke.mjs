@@ -7,8 +7,6 @@ import { exerciseAccount } from "./account.mjs";
 
 const dir = resolve(".cloudflare/output/v1/workers/default");
 const config = JSON.parse(readFileSync(resolve(dir, "worker.config.json")));
-const token = randomUUID();
-config.env.NACHO_API_TOKEN = { type: "text", value: token };
 const bootstrap = randomUUID();
 config.env.NACHO_BOOTSTRAP_TOKEN = { type: "text", value: bootstrap };
 config.manifest.modulesRoot = resolve(dir, "bundle");
@@ -27,6 +25,7 @@ const mf = new Miniflare({
 });
 
 try {
+  const token = await exerciseAccount(mf, bootstrap, Boolean(config.env.NACHO_STORAGE));
   const headers = { authorization: `Bearer ${token}` };
   const health = "http://localhost/health";
   assert.equal((await mf.dispatchFetch(health)).status, 401);
@@ -34,91 +33,31 @@ try {
   assert.equal(response.status, 200);
   const { ok, worker_api, release, capabilities } = await response.json();
   assert.equal(ok, true);
-  assert.equal(worker_api, Number(process.argv[2]));
+  assert.equal(worker_api, 6);
   assert.equal(release.worker_api, worker_api);
   assert.ok(capabilities.includes("account_sync_v1"));
-  assert.equal(release.min_api, 5);
+  assert.equal(release.min_api, 6);
   assert.ok(release.min_api <= worker_api && release.max_api >= worker_api);
   assert.equal(release.do_schema, 1);
   assert.equal(release.build_id, `cf-${release.sequence}-${release.git_sha}`);
-  if (process.argv[3]) writeFileSync(process.argv[3], JSON.stringify(release));
+  if (process.argv[2]) writeFileSync(process.argv[2], JSON.stringify(release));
   const session = await mf.dispatchFetch("http://localhost/sessions/test/events", { headers });
   assert.equal(session.status, 200);
   assert.deepEqual((await session.json()).events, []);
   await exerciseWorkspace(headers);
-  await exerciseAccount(mf, token, bootstrap, Boolean(config.env.NACHO_STORAGE));
-  await exerciseLegacyState(headers, release);
 } finally {
   await mf.dispose();
 }
 
 if (!config.env.NACHO_STORAGE) {
   const { exercisePool } = await import("./pool.mjs");
-  await exercisePool(structuredClone(config), token);
+  await exercisePool(structuredClone(config));
   const { exerciseOwnership } = await import("./ownership.mjs");
-  await exerciseOwnership(structuredClone(config),token);
+  await exerciseOwnership(structuredClone(config));
   const { exerciseReattach } = await import("./reattach.mjs");
-  await exerciseReattach(structuredClone(config), token);
+  await exerciseReattach(structuredClone(config));
   const { exerciseLeases } = await import("./leases.mjs");
-  await exerciseLeases(config, token);
-}
-
-async function exerciseLegacyState(headers, release) {
-  const driver = `
-    import { NachoSessionDo as Session } from "./entry.js";
-    export { default, SandboxContainer } from "./entry.js";
-    export class NachoSessionDo {
-      constructor(ctx, env) {
-        this.ctx = ctx;
-        this.env = env;
-      }
-      async fetch(req) {
-        const sql = this.ctx.storage.sql;
-        const path = new URL(req.url).pathname;
-        if (path === "/seed") {
-          sql.exec("CREATE TABLE kv (namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (namespace, key))");
-          sql.exec("CREATE TABLE logs (stream TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (stream, seq))");
-          sql.exec("INSERT INTO kv VALUES ('legacy', 'saved', ?)", JSON.stringify({ keep: true }));
-          sql.exec("INSERT INTO logs VALUES ('session:legacy', 9, ?)", JSON.stringify({ kind: "message", payload: "before" }));
-          return new Response("ok");
-        }
-        if (path === "/schema") {
-          return Response.json(sql.exec("SELECT version FROM nacho_schema").toArray());
-        }
-        return new Session(this.ctx, this.env).fetch(req);
-      }
-    }
-  `;
-  const legacy = structuredClone(config);
-  legacy.manifest.modules["legacy.js"] = { type: "esm", contents: Buffer.from(driver) };
-  legacy.manifest.mainModule = "legacy.js";
-  const local = new Miniflare({
-    cf: false,
-    workers: [{ config: legacy, dev: {
-      outboundService: { type: "fetcher", handler: () => new Response(null, { status: 403 }) },
-    } }],
-  });
-  try {
-    const ns = await local.getDurableObjectNamespace("NACHO_SESSION");
-    const owner = ns.get(ns.idFromName("legacy"));
-    assert.equal((await owner.fetch("http://test/seed")).status, 200);
-    const request = async (path, options = {}) => {
-      const res = await local.dispatchFetch(`http://localhost/sessions/legacy/${path}`, { headers, ...options });
-      if (!res.ok) assert.fail(await res.text());
-      return res.json();
-    };
-    assert.deepEqual((await request("status")).release, release);
-    assert.deepEqual((await request("events")).events, [
-      { seq: 9, session_id: "legacy", kind: "message", payload: "before" },
-    ]);
-    const saved = await request("service/service.storage/kv_get", {
-      method: "POST", body: JSON.stringify({ namespace: "legacy", key: "saved" }),
-    });
-    assert.deepEqual(saved.value, { keep: true });
-    assert.deepEqual(await (await owner.fetch("http://test/schema")).json(), [{ version: release.do_schema }]);
-  } finally {
-    await local.dispose();
-  }
+  await exerciseLeases(config, randomUUID());
 }
 
 async function exerciseWorkspace(headers) {
@@ -131,6 +70,9 @@ async function exerciseWorkspace(headers) {
     assert.equal(res.status, status, JSON.stringify(value));
     return value;
   };
+  for (const path of ["workspace", "workspace/restore-cache", "workspace/save-cache", "hydrate"]) {
+    await request(path, {}, 404);
+  }
   const hash = value => createHash("sha256").update(value).digest("hex");
   const stamp = text => ({sha256: hash(text), size: Buffer.byteLength(text)});
   const manifest = (files, parent = "", deleted_files = []) => ({

@@ -8,9 +8,9 @@ use nacho_contracts::ui::UiSurface;
 
 pub(super) fn release(sequence: u64) -> crate::release::Release {
     crate::release::Release {
-        worker_api: 5,
-        min_api: 5,
-        max_api: 5,
+        worker_api: 6,
+        min_api: 6,
+        max_api: 6,
         do_schema: 1,
         tag: crate::release::default_channel(),
         sequence,
@@ -47,7 +47,6 @@ fn sidebar_strip_renders_outdated_and_updating_states() {
     set_config(
         &host,
         CloudflareConfig {
-            worker_api: 4,
             available: Some(release(2)),
             ..config()
         },
@@ -58,7 +57,7 @@ fn sidebar_strip_renders_outdated_and_updating_states() {
     assert_eq!(surface.id, SIDEBAR_UPDATES_ID);
     let text = outdated.to_string();
     assert!(text.contains("Cloud worker update"));
-    assert!(text.contains("v4 → v5"));
+    assert!(text.contains("API 6 · build 2"));
     assert!(text.contains("update_worker"));
     assert!(text.contains("dismiss_worker_update"));
 
@@ -109,18 +108,17 @@ fn sidebar_strip_renders_failed_and_succeeded_states_and_clears_notice() {
 }
 
 #[test]
-fn dismiss_hides_outdated_worker_strip_and_legacy_version_uses_friendly_subtitle() {
+fn dismiss_hides_available_worker_update() {
     let host = FakeHost::default();
     set_config(
         &host,
         CloudflareConfig {
-            worker_api: 0,
             available: Some(release(2)),
             ..config()
         },
     );
     let outdated = render_slot(&host, SIDEBAR_FOOTER_SLOT).to_string();
-    assert!(outdated.contains("Newer Nacho runtime available"));
+    assert!(outdated.contains("API 6 · build 2"));
 
     let dismiss = ui_action(&host, "dismiss_worker_update");
     assert!(dismiss.ok);
@@ -162,15 +160,15 @@ fn mount_registers_sidebar_slots_and_resets_stale_updating_and_unmount_cleans_up
 #[test]
 fn observes_compatible_range_without_cli() {
     let mut live = release(40);
-    live.worker_api = 6;
-    live.max_api = 6;
-    let host = with_http(json!({"ok":true, "worker_api":6, "release":live}));
+    live.worker_api = 7;
+    live.max_api = 7;
+    let host = with_http(json!({"ok":true, "worker_api":7, "release":live}));
     let mut current = config();
     block_on(crate::rollout::Record::observe(&host, &mut current)).unwrap();
     let observed = current.observed.as_ref().unwrap();
     assert!(observed.observed_at_ms > 0);
     assert_eq!(observed.release.as_ref(), Some(&live));
-    assert!(!current.outdated());
+    assert!(observed.compatible());
     assert_eq!(host.http_requests().len(), 1);
     assert!(host.shell_requests().is_empty());
 }
@@ -179,21 +177,17 @@ fn observes_compatible_range_without_cli() {
 fn invalid_health_cannot_authorize_replacement() {
     for (status, body) in [
         (404, json!({})),
-        (401, json!({"ok":true, "worker_api":4})),
-        (200, json!({"ok":false, "worker_api":4})),
+        (401, json!({"ok":true, "worker_api":6})),
+        (200, json!({"ok":false, "worker_api":6})),
         (
             200,
-            json!({"ok":true, "worker_api":4, "release":release(1)}),
+            json!({"ok":true, "worker_api":7, "release":release(1)}),
         ),
-        (200, json!({"ok":true, "worker_api":4, "release":{}})),
+        (200, json!({"ok":true, "worker_api":6, "release":{}})),
     ] {
         let host = with_config();
         *host.http.lock().unwrap() = Some(json!({"status":status, "body":body.to_string()}));
-        let before = CloudflareConfig {
-            worker_api: 0,
-            ..config()
-        };
-        let mut current = before;
+        let mut current = config();
         assert!(block_on(crate::rollout::Record::observe(&host, &mut current)).is_err());
         assert!(current.observed.is_none());
         assert!(host.shell_requests().is_empty());
@@ -217,12 +211,12 @@ fn signed_release_must_advance_identity_and_preserve_api_and_schema() {
     assert!(!same.newer_than(&old));
     assert!(!next.supported("other-channel"));
     let mut future = next;
-    future.worker_api = 6;
-    future.max_api = 6;
+    future.worker_api = 7;
+    future.max_api = 7;
     assert!(future.supported(&channel));
-    future.min_api = 6;
+    future.min_api = 7;
     assert!(!future.supported(&channel));
-    future.min_api = 5;
+    future.min_api = 6;
     future.do_schema = 2;
     assert!(!future.supported(&channel));
     assert!(!release(9).newer_than(&future));
@@ -230,10 +224,10 @@ fn signed_release_must_advance_identity_and_preserve_api_and_schema() {
 
 #[test]
 fn stale_health_cannot_reauthorize_a_previously_seen_build() {
-    let host = with_http(json!({"ok":true, "worker_api":5, "release":release(8)}));
+    let host = with_http(json!({"ok":true, "worker_api":6, "release":release(8)}));
     let mut cfg = config();
     block_on(crate::rollout::Record::observe(&host, &mut cfg)).unwrap();
-    let stale = with_http(json!({"ok":true, "worker_api":5, "release":release(5)}));
+    let stale = with_http(json!({"ok":true, "worker_api":6, "release":release(5)}));
     block_on(crate::rollout::Record::observe(&stale, &mut cfg)).unwrap();
     for sequence in [6, 8] {
         let target = crate::release::Target {
@@ -252,13 +246,6 @@ fn stale_health_cannot_reauthorize_a_previously_seen_build() {
 #[test]
 fn mount_and_turn_do_not_deploy_releases() {
     let host = with_http(turn_body("active"));
-    set_config(
-        &host,
-        CloudflareConfig {
-            worker_api: 4,
-            ..config()
-        },
-    );
     block_on(api::mount(&host)).unwrap();
     assert!(host.http_requests().is_empty());
     dispatch(&host, "run_turn", run_input("active")).unwrap();
@@ -271,22 +258,11 @@ fn mount_and_turn_do_not_deploy_releases() {
 }
 
 #[test]
-fn legacy_observation_cannot_deploy_or_restore_a_disconnected_worker() {
-    let host = with_http(json!({"ok":true,"worker_api":4}));
-    block_on(crate::update::observe_legacy(&host, config()));
-    assert_eq!(host.config().unwrap().worker_api, 4);
-    assert!(ui_action(&host, "sign_out").ok);
-    block_on(crate::update::observe_legacy(&host, config()));
-    assert!(host.config().is_none());
-    assert!(host.shell_requests().is_empty());
-}
-
-#[test]
 fn pool_revisions_require_a_live_capability_on_this_deployment() {
     let host = with_config();
     let mut cfg = config();
     for advertised in [true, false] {
-        let mut body = json!({"ok": true, "worker_api": 5, "release": release(1)});
+        let mut body = json!({"ok": true, "worker_api": 6, "release": release(1)});
         if advertised {
             body["capabilities"] = json!(["pool_revisions_v1"]);
         }
@@ -306,7 +282,7 @@ fn migrated_turn_never_exports_or_merges_session_configuration() {
     let mut cfg = config();
     cfg.observe(crate::release::Observation {
         capabilities: vec!["pool_revisions_v1".into()],
-        worker_api: 5,
+        worker_api: 6,
         release: Some(release(1)),
         observed_at_ms: crate::release::now_ms(),
         highest_sequence: 1,
@@ -352,7 +328,7 @@ fn managed_pool() -> (FakeHost, Value) {
     let mut cfg = config();
     cfg.observe(crate::release::Observation {
         capabilities: vec!["pool_revisions_v1".into()],
-        worker_api: 5,
+        worker_api: 6,
         release: Some(release(1)),
         observed_at_ms: crate::release::now_ms(),
         highest_sequence: 1,
@@ -434,12 +410,12 @@ fn managed_apply_revalidates_current_worker_without_leaving_ready() {
     set_config(&host, config());
     block_on(api::mount(&host)).unwrap();
     let index = json!({
-        "worker_api":5, "release":release(2), "root":".cloudflare/output/v1",
+        "worker_api":6, "release":release(2), "root":".cloudflare/output/v1",
         "tools":{"cf":"1.1.0"}, "variants":{}
     })
     .to_string();
     let sums = format!("{:x}  cf-build-output.json", Sha256::digest(&index));
-    let health = json!({"ok":true, "worker_api":5, "release":release(2)});
+    let health = json!({"ok":true, "worker_api":6, "release":release(2)});
     *host.http_responses.lock().unwrap() = [sums, "{}".into(), index, health.to_string()]
         .map(|body| json!({"status":200,"body":body,"headers":{}}))
         .into();
@@ -455,7 +431,7 @@ fn automatic_update_failure_keeps_worker_ready_but_initial_setup_reports_progres
     let host = with_shell(vec![identity_response()]);
     set_config(&host, config());
     block_on(api::mount(&host)).unwrap();
-    *host.http.lock().unwrap() = Some(json!({"status":200,"body":r#"{"ok":true,"worker_api":4}"#}));
+    *host.http.lock().unwrap() = Some(json!({"status":200,"body":r#"{"ok":true,"worker_api":6}"#}));
     assert!(
         !block_on(crate::update::run_update_worker(&host, false))
             .unwrap()
@@ -466,7 +442,7 @@ fn automatic_update_failure_keeps_worker_ready_but_initial_setup_reports_progres
     assert_stayed_ready(&host);
 
     let initial = with_shell(vec![identity_response()]);
-    assert!(block_on(provision::deploy_worker(&initial, None, true)).is_err());
+    assert!(block_on(provision::deploy_new(&initial, config())).is_err());
     assert_eq!(
         initial.last_registered().target.readiness,
         RuntimeReadiness::SettingUp
@@ -500,11 +476,11 @@ fn fast_commands_and_version_probe_have_separate_short_deadlines() {
     for command in [
         Command::Whoami,
         Command::Verify(b"", b""),
-        Command::Workers,
+        Command::GetWorker,
         Command::Containers,
         Command::Instances("item"),
         Command::Buckets,
-        Command::Deploy("", None),
+        Command::Deploy(""),
     ] {
         block_on(run(&host, "", command)).unwrap();
     }
@@ -538,7 +514,7 @@ fn signed_bundle(seq: u64) -> (String, String) {
     use sha2::{Digest, Sha256};
 
     let index = json!({
-        "worker_api": 5, "release": release(seq), "root": ".cloudflare/output/v1",
+        "worker_api": 6, "release": release(seq), "root": ".cloudflare/output/v1",
         "tools": {"cf": "1.1.0"}, "variants": {}
     })
     .to_string();
@@ -551,7 +527,7 @@ fn check_worker_skips_whoami_and_reuses_verified_release_on_304_and_same_digest(
     let host = with_shell(vec![shell_ok("")]);
     set_config(&host, config());
     let (sums, index) = signed_bundle(2);
-    let health = json!({"ok": true, "worker_api": 5, "release": release(1)}).to_string();
+    let health = json!({"ok": true, "worker_api": 6, "release": release(1)}).to_string();
     *host.http_responses.lock().unwrap() = [
         json!({"status": 200, "body": health, "headers": {}}),
         json!({"status": 200, "body": sums, "headers": {"etag": "\"v2\""}}),
@@ -585,7 +561,7 @@ fn verified_release_cache_re_verifies_on_digest_url_or_policy_change_and_rejects
     set_config(&host, config());
     let (sums2, idx2) = signed_bundle(2);
     let (sums3, idx3) = signed_bundle(3);
-    let health = json!({"ok": true, "worker_api": 5, "release": release(1)}).to_string();
+    let health = json!({"ok": true, "worker_api": 6, "release": release(1)}).to_string();
     *host.http_responses.lock().unwrap() = [
         json!({"status": 200, "body": health, "headers": {}}),
         json!({"status": 200, "body": sums2, "headers": {"etag": "\"v2\""}}),
@@ -626,7 +602,7 @@ fn verified_release_cache_rejects_stale_policy_version_and_unsolicited_304() {
     let host = with_shell(vec![shell_ok(""), shell_ok("")]);
     set_config(&host, config());
     let (sums, idx) = signed_bundle(2);
-    let health = json!({"ok": true, "worker_api": 5, "release": release(1)}).to_string();
+    let health = json!({"ok": true, "worker_api": 6, "release": release(1)}).to_string();
     *host.http_responses.lock().unwrap() = [
         json!({"status": 200, "body": health, "headers": {}}),
         json!({"status": 200, "body": sums, "headers": {"etag": "\"v2\""}}),

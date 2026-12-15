@@ -17,7 +17,6 @@ const PLUGIN_ID: &str = "nacho.cf.container-backend";
 const VERSION: &str = "0.1.0";
 const BACKEND_SERVICE: &str = "service.cf_container_backend";
 const SESSION_BINDING: &str = "NACHO_SESSION";
-const API_TOKEN_SECRET: &str = "NACHO_API_TOKEN";
 pub(crate) const SANDBOX_POOL_OBJECT: &str = "sandbox-pool";
 const MAX_FAILOVER_ATTEMPTS: usize = 4;
 
@@ -276,12 +275,6 @@ pub(crate) async fn pool_request<Req: Serialize, Res: DeserializeOwned>(
     let body = serde_json::to_string(input).map_err(|e| e.to_string())?;
     let headers = Headers::new();
     let _ = headers.set("content-type", "application/json");
-    if let Ok(secret) = env.secret(API_TOKEN_SECRET) {
-        let token = secret.to_string();
-        if !token.trim().is_empty() {
-            let _ = headers.set("authorization", &format!("Bearer {token}"));
-        }
-    }
     let mut init = RequestInit::new();
     init.with_method(Method::Post);
     init.with_headers(headers);

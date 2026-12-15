@@ -9,7 +9,7 @@ set -euo pipefail
 umask 077
 export PATH="$HOME/.bun/bin:$HOME/.local/bin:$HOME/.volta/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 export CLOUDFLARE_AUTH_PROFILE=default NO_COLOR=1
-unset CF_ACCOUNT_ID CF_API_TOKEN NACHO_API_TOKEN
+unset CF_ACCOUNT_ID CF_API_TOKEN
 stage=$(mktemp -d /tmp/nacho-cf.XXXXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT
 trap 'exit 130' HUP INT TERM
@@ -39,18 +39,11 @@ IFS= read -r size
 head -c "$size" | decode | tar -xzf -
 "#;
 
-const INITIAL: &str = r#"
-cat > secrets.json
-[[ -s secrets.json ]]
-cf deploy --prebuilt --secrets-file secrets.json
-"#;
-
 pub(crate) enum Command<'a> {
     Version,
     Whoami,
     Login,
     Containers,
-    Workers,
     GetWorker,
     Metadata,
     Challenge(&'a str, &'a str),
@@ -59,7 +52,7 @@ pub(crate) enum Command<'a> {
     Instances(&'a str),
     Buckets,
     Verify(&'a [u8], &'a [u8]),
-    Deploy(&'a str, Option<&'a str>),
+    Deploy(&'a str),
 }
 
 impl Command<'_> {
@@ -81,7 +74,6 @@ impl Command<'_> {
 cf auth login --browser --no-device --force --use-keyring"#
                 .into(),
             Self::Containers => "cf containers applications list".into(),
-            Self::Workers => "cf workers list --per-page 100".into(),
             Self::GetWorker => "cf workers get --worker nacho-host-cf".into(),
             Self::Metadata => format!(
                 r#"[[ "$(cf --version)" == "1.1.0" ]] || exit 73
@@ -116,14 +108,9 @@ node --input-type=module -e '{}' "$(command -v cf)""#,
                 STANDARD.encode_string(bundle, input);
                 VERIFY.into()
             }
-            Self::Deploy(files, token) => {
+            Self::Deploy(files) => {
                 input.push_str(files);
-                if let Some(token) = token {
-                    input.push_str(&serde_json::json!({"NACHO_API_TOKEN": token}).to_string());
-                    format!("{STAGE}{INITIAL}")
-                } else {
-                    format!("{STAGE}cf deploy --prebuilt")
-                }
+                format!("{STAGE}cf deploy --prebuilt")
             }
         }
     }

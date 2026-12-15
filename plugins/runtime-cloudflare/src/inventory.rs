@@ -81,7 +81,7 @@ struct SandboxInstanceRow {
 pub(crate) fn deploy_plan() -> RuntimeDeployPlan {
     RuntimeDeployPlan {
         title: "Deploy Nacho to your Cloudflare account".to_owned(),
-        summary: "Deploys a private isolate Worker into your own Cloudflare account, gated by a locally generated 256-bit Bearer token. Nothing is shared with other users.".to_owned(),
+        summary: "Deploys a private isolate Worker in your Cloudflare account and enrolls this device.".to_owned(),
         resources: vec![
             RuntimeDeployResource {
                 kind: "Worker".to_owned(),
@@ -106,12 +106,6 @@ pub(crate) fn deploy_plan() -> RuntimeDeployPlan {
                 name: R2_BUCKET.to_owned(),
                 spec: "Optional /persist snapshots and shared Cargo cache".to_owned(),
                 cost_estimate: "$0 up to 10 GB/mo ($0.015/GB-mo after, $0 egress)".to_owned(),
-            },
-            RuntimeDeployResource {
-                kind: "Secret".to_owned(),
-                name: "NACHO_API_TOKEN".to_owned(),
-                spec: "Random 256-bit Bearer token stored only on your Worker and this machine".to_owned(),
-                cost_estimate: "$0".to_owned(),
             },
         ],
         cost_notes: vec![
@@ -249,10 +243,6 @@ fn update_button_label(outdated: bool) -> &'static str {
 }
 
 fn core_resources(config: &CloudflareConfig) -> Vec<RuntimeDeployedResource> {
-    let has_token = config
-        .api_token
-        .as_deref()
-        .is_some_and(|tok| !tok.trim().is_empty());
     let outdated = config.available.is_some();
     vec![
         RuntimeDeployedResource {
@@ -277,13 +267,6 @@ fn core_resources(config: &CloudflareConfig) -> Vec<RuntimeDeployedResource> {
             status: "bound".to_owned(),
             detail: Some("Per-thread SQLite + virtual workspace".to_owned()),
             tone: "success".to_owned(),
-        },
-        RuntimeDeployedResource {
-            kind: "Secret".to_owned(),
-            name: "NACHO_API_TOKEN".to_owned(),
-            status: if has_token { "configured" } else { "missing" }.to_owned(),
-            detail: Some("256-bit private Bearer authentication".to_owned()),
-            tone: if has_token { "success" } else { "warning" }.to_owned(),
         },
     ]
 }

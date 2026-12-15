@@ -57,10 +57,7 @@ impl Fixture {
             return self.enroll(body);
         }
         let verified = self.db.verify(token, 2)?;
-        let id = verified["device_id"].as_str();
-        if id.is_none() && token != "desktop-legacy" {
-            return Err(DENIED);
-        }
+        let id = verified["device_id"].as_str().ok_or(DENIED)?;
         let arg = uri
             .query()
             .and_then(|s| s.split_once('='))
