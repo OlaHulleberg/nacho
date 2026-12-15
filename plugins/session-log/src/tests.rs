@@ -419,3 +419,22 @@ fn remote_batch_projection_appends_atomically_and_falls_back_when_unsupported() 
         assert_eq!(history["events"].as_array().expect("events").len(), 2);
     }
 }
+
+#[test]
+fn active_remote_writer_notifies_once_without_persisting_live_state() {
+    let store = FakeStore::default();
+    call(&store, "create_session", &session("s", "Seed"));
+    let event = json!({"session_id":"s","kind":"user_message","seq":1,"payload":{"content":"hi"}});
+    let request = json!({"source":"remote","session_id":"s","event":event,"live":true});
+    for _ in 0..2 {
+        assert_eq!(call(&store, "project_remote", &request), 1);
+    }
+    store.with(|state| {
+        assert_eq!(state.emitted.len(), 1);
+        assert_eq!(state.emitted[0].1["replayed"], false);
+    });
+    assert_eq!(
+        call(&store, "get_events", &json!({"session_id":"s"}))["events"][0],
+        event
+    );
+}

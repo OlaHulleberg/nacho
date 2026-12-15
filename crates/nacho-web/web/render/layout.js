@@ -2,7 +2,7 @@ import { cx, h, memo, px } from "./h.js";
 import { renderImage, validAtlas } from "./content.js";
 import { nodeKey, renderChildren, renderNode } from "./index.js";
 import { icon } from "../icons.js";
-import { parseHexColor, toneCard } from "../theme.js";
+import { parseHexColor, toneCard, toneFg } from "../theme.js";
 import { scrollState } from "../state.js";
 import { DRAWER_BREAKPOINT, GRID_MIN_CELL, SPLIT_BREAKPOINT, consumeLongPress, longPressHandlers, swipeHandlers } from "../mobile.js";
 
@@ -719,9 +719,24 @@ function renderBox(node, ctx) {
     rendered = [drawerToggle("left", ctx), drawerToggle("inner", ctx), ...rendered, drawerToggle("right", ctx)].filter((child) => child !== null);
   }
   const dnd = dragAndDrop(style, "", ctx);
+  const playback = ctx.textPlayback;
+  const key = style.key;
+  const spec = style.text_motion;
+  let hooks;
+  if (key && playback && children.length === 1 && (first.type === "rich_text" || first.type === "text")) {
+    if (spec) {
+      const label = /** @type {VElement} */ (rendered[0]);
+      const reduced = playback.preference.matches;
+      const tint = reduced && spec.effect === "tint_pulse" ? "18%" : "var(--n-text-tint, 0%)";
+      label.style.color = `color-mix(in srgb, ${label.style.color}, ${toneFg(spec.tint)} ${tint})`;
+    }
+    styled.attrs["data-text-key"] = key;
+    const sync = (/** @type {HTMLElement} */ el) => playback.update(el, key, spec);
+    hooks = { create: sync, update: sync };
+  }
   return h(
     "div",
-    { class: cx("n-box", ...styled.classes), style: styled.style, ...styled.attrs, ...dnd.attrs, on: dnd.on },
+    { hooks, class: cx("n-box", ...styled.classes), style: styled.style, ...styled.attrs, ...dnd.attrs, on: dnd.on },
     rendered,
   );
 }

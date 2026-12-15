@@ -698,7 +698,7 @@ async fn tick_stream(
     tracker: &mut StreamTracker,
 ) -> Result<bool, KernelError> {
     if let Some(replay) = &spec.replay {
-        flush_frames(ctx, tracker, replay).await?;
+        flush_frames(ctx, tracker, replay, !spec.passive).await?;
     }
     if let Some(status) = tracker.pending_status.take() {
         ctx.call_service(services::STORAGE, "kv_put", Payload::json(&status)?)
@@ -736,6 +736,7 @@ async fn flush_frames(
     ctx: &Context,
     tracker: &mut StreamTracker,
     replay: &Replay<'_>,
+    live: bool,
 ) -> Result<(), KernelError> {
     let root = &replay.request.session_id;
     let target = |id: Option<String>| {
@@ -764,7 +765,7 @@ async fn flush_frames(
                 let sid = event.session_id.clone();
                 let tool = matches!(event.kind.as_str(), "tool_result" | "tool_call");
                 let usage = event.kind == "usage_recorded";
-                if replay.live(ctx, &mut tracker.cursors, event).await? && !usage {
+                if replay.live(ctx, &mut tracker.cursors, event, live).await? && !usage {
                     clear_draft(ctx, tracker, &sid, tool).await?;
                 }
             }

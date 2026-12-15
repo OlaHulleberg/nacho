@@ -48,7 +48,7 @@ pub(crate) async fn project<S: Store + Sync>(
     }
     let remote_seq = event.seq;
     event.seq = local_seq;
-    emit_projected(store, &event, true).await?;
+    emit_projected(store, &event, true, !req.live).await?;
     Ok(json!(remote_seq))
 }
 
@@ -130,7 +130,7 @@ async fn finish_batch<S: Store + Sync>(
     }
     for (mut event, local_seq) in events.into_iter().zip(seqs) {
         event.seq = local_seq;
-        emit_projected(store, &event, false).await?;
+        emit_projected(store, &event, false, true).await?;
     }
     Ok(json!(last_remote))
 }
@@ -146,6 +146,7 @@ async fn project_sequential_fallback<S: Store + Sync>(
         let next = project(
             store,
             RemoteEventReq {
+                live: false,
                 source: source.to_owned(),
                 session_id: session_id.to_owned(),
                 event: Some(event),
@@ -163,6 +164,7 @@ async fn emit_projected<S: Store + Sync>(
     store: &S,
     event: &SessionEvent,
     touch: bool,
+    replayed: bool,
 ) -> Result<(), Fault> {
     if event.kind == "usage_recorded" {
         store
@@ -176,7 +178,7 @@ async fn emit_projected<S: Store + Sync>(
             touch_session(store, &event.session_id).await?;
         }
         let mut notification = codec::encode(event)?;
-        notification["replayed"] = Value::Bool(true);
+        notification["replayed"] = Value::Bool(replayed);
         store.emit(topics::SESSION_EVENT, notification).await?;
     }
     Ok(())

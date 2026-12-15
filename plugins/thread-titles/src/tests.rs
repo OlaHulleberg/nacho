@@ -182,6 +182,8 @@ fn bounds_output_and_rejects_invalid_responses() {
 }
 
 struct Fixture {
+    activity: Value,
+    delays: Vec<u64>,
     settings: Value,
     session: Value,
     providers: Value,
@@ -194,6 +196,8 @@ struct Fixture {
 impl Default for Fixture {
     fn default() -> Self {
         Self {
+            activity: Value::Null,
+            delays: vec![],
             settings: Value::Null,
             session: json!({"id":"s","title":"Original"}),
             providers: json!(state()),
@@ -212,6 +216,18 @@ fn event(seq: u64) -> Value {
 impl Fixture {
     fn handle(&mut self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
         match (service, method) {
+            (services::STORAGE, "kv_get") if input["key"] == "local" => {
+                return Ok(json!({"value":self.activity}));
+            }
+            (services::STORAGE, "kv_compare_put") => {
+                let ok = input["expected"] == self.activity;
+                if ok {
+                    self.activity = input["value"].clone();
+                }
+                return Ok(json!(ok));
+            }
+            (services::TIMER, "schedule" | "cancel") => {}
+            (services::TIMER, "sleep") => self.delays.push(input["delay_ms"].as_u64().unwrap()),
             (services::STORAGE, "kv_get") => return Ok(json!({"value":self.settings})),
             (services::STORAGE, "kv_put") => self.settings = input["value"].clone(),
             (services::SESSION, "get_session") => return Ok(json!({"session":self.session})),
@@ -221,9 +237,9 @@ impl Fixture {
                 ]}));
             }
             (services::SESSION, "set_title") => {
-                let updated = !input["only_if_not_manual"].as_bool().unwrap()
-                    || (self.session["title_source"] != "manual"
-                        && input["expected_title"] == self.session["title"]);
+                let updated = (!input["only_if_not_manual"].as_bool().unwrap()
+                    || self.session["title_source"] != "manual")
+                    && input["expected_title"] == self.session["title"];
                 self.writes.push(input.clone());
                 if updated {
                     self.session["title"] = input["title"].clone();
@@ -315,6 +331,8 @@ async fn retries_transient_errors_twice_skips_quota_then_falls_back() {
         .map(|req| req["config"]["provider"].as_str().unwrap())
         .collect();
     assert_eq!(attempts, ["c", "c", "c", "b", "a"]);
+    assert_eq!(f.delays, [250, 750]);
+    assert_eq!(f.activity["sequence"], 1);
 }
 
 #[tokio::test]
@@ -396,7 +414,7 @@ async fn off_stops_automatic_calls_but_explicit_regeneration_uses_first_message(
     assert_eq!(f.calls.len(), 1);
     assert_eq!(f.calls[0]["messages"][1]["content"], "Message 2");
     assert_eq!(f.writes[0]["only_if_not_manual"], false);
-    assert!(f.writes[0]["expected_title"].is_null());
+    assert_eq!(f.writes[0]["expected_title"], "Original");
     assert_eq!(f.session["title_source"], "auto");
 }
 

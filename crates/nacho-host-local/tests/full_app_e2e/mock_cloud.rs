@@ -103,6 +103,14 @@ impl MockCloudServer {
         }
     }
 
+    pub fn completions(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pool
+            .completions
+    }
+
     pub fn pool_calls(&self) -> usize {
         self.state
             .lock()

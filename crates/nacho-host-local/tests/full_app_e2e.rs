@@ -277,10 +277,7 @@ async fn run_scenario_4() -> Result<(), String> {
         .ok_or_else(|| format!("missing pair_code: {pair}"))?;
     let _ = dev_b.enroll_with_pair_code(code).await?;
 
-    let send = select_codex_and_send(&dev_a, "Hello from Device A").await?;
-    if send["ok"] != true {
-        return Err(format!("Device A send_prompt failed: {send}"));
-    }
+    send_and_wait_for_generated_title(&dev_a).await?;
     let _ = dev_a
         .call("service.runtime.cloudflare", "sync_now", json!({}))
         .await?;
@@ -297,8 +294,44 @@ async fn run_scenario_4() -> Result<(), String> {
         .call("service.runtime.cloudflare", "sync_now", json!({}))
         .await?;
     wait_for_assistant_event(&dev_b, &synced_sid).await?;
+    verify_replayed_title(&dev_b, &cloud).await?;
     dev_a.assert_invariants()?;
     dev_b.assert_invariants()
+}
+
+async fn verify_replayed_title(driver: &AppDriver, cloud: &MockCloudServer) -> Result<(), String> {
+    let activity = driver
+        .call(services::THREAD_TITLES, "activity", json!({}))
+        .await?;
+    let completions = cloud.completions();
+    if completions != 1 || activity["sessions"] != json!({}) {
+        return Err(format!(
+            "Expected one writer completion and no replay activity, got {completions} and {activity}"
+        ));
+    }
+    Ok(())
+}
+
+async fn send_and_wait_for_generated_title(driver: &AppDriver) -> Result<(), String> {
+    let send = select_codex_and_send(driver, "Hello from Device A").await?;
+    if send["ok"] != true {
+        return Err(format!("Device A send_prompt failed: {send}"));
+    }
+    driver
+        .wait_for(
+            Duration::from_secs(10),
+            "writer generates a thread title",
+            || async {
+                let result = driver
+                    .call(services::SESSION, "list_sessions", json!({}))
+                    .await?;
+                let session = &result["sessions"][0];
+                Ok((session["title_source"] == "auto"
+                    && session["title"] == "Mock Cloud Thread Title")
+                    .then_some(()))
+            },
+        )
+        .await
 }
 
 async fn wait_for_synced_thread(driver: &AppDriver) -> Result<String, String> {

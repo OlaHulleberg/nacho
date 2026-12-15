@@ -1,21 +1,24 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use nacho_contracts::topics;
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::Value;
 
-use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
+use crate::{activity, api};
 
 pub struct ThreadTitlesNativePlugin {
     ctx: Mutex<Option<Arc<Context>>>,
+    epoch: AtomicU64,
 }
 
 impl ThreadTitlesNativePlugin {
     pub fn new() -> Self {
         Self {
             ctx: Mutex::new(None),
+            epoch: AtomicU64::new(0),
         }
     }
 
@@ -53,6 +56,17 @@ impl ContextHost {
 }
 
 impl Host for ContextHost {
+    fn cancel(&self, operation: activity::Operation) {
+        let host = Self(self.0.clone());
+        let cleanup = async move { operation.finish(&host, false).await };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(cleanup);
+        }
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(cleanup);
+    }
+
     fn call<'a>(
         &'a self,
         service: &'a str,
@@ -104,9 +118,12 @@ impl PluginInstance for ThreadTitlesNativePlugin {
                 ctx.provide_service(service)?;
             }
             ctx.subscribe(topics::SESSION_EVENT)?;
+            ctx.subscribe(activity::EXPIRE)?;
             let ctx = Arc::new(ctx);
             let host = ContextHost::new(&ctx);
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
+            self.epoch
+                .store(activity::reset(&host, None).await, Ordering::Release);
             api::mount(&host).await;
             Ok(())
         })
@@ -120,7 +137,9 @@ impl PluginInstance for ThreadTitlesNativePlugin {
                 .unwrap_or_else(|error| error.into_inner())
                 .take();
             if let Some(ctx) = ctx {
-                api::unmount(&ContextHost::new(&ctx)).await;
+                let host = ContextHost::new(&ctx);
+                activity::reset(&host, Some(self.epoch.load(Ordering::Acquire))).await;
+                api::unmount(&host).await;
             }
             Ok(())
         })
@@ -132,6 +151,13 @@ impl PluginInstance for ThreadTitlesNativePlugin {
         data: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
+            if topic == activity::EXPIRE
+                && let Ok(host) = self.host()
+            {
+                data.parse_json::<activity::Operation>()?
+                    .expire(&host)
+                    .await;
+            }
             if topic == topics::SESSION_EVENT
                 && let Some(trigger) = api::trigger(&data.body)
                 && let Ok(host) = self.host()

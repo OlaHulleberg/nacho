@@ -23,6 +23,7 @@ mod remote;
 
 #[derive(Default)]
 struct FakeHost {
+    activity: Mutex<Value>,
     store: Mutex<BTreeMap<(String, String), Value>>,
     sessions: Mutex<Vec<SessionMeta>>,
     events: Mutex<BTreeMap<String, Vec<SessionEvent>>>,
@@ -53,14 +54,11 @@ struct FakeHost {
 impl FakeHost {
     fn handle(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
         match (service, method) {
+            (services::THREAD_TITLES, "activity") => Ok(self.title_activity()),
+            (services::STORAGE, "kv_compare_put") => self.kv_compare_put(input),
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
-            (services::STORAGE, "kv_delete") => {
-                let request: nacho_contracts::storage::KvDeleteReq = decode(input)?;
-                self.store.lock().unwrap_or_else(|e| e.into_inner())
-                    .remove(&(request.namespace, request.key));
-                Ok(Value::Null)
-            }
+            (services::STORAGE, "kv_delete") => self.kv_delete(input),
             (services::SESSION, "list_sessions") => Ok(json!({ "sessions": self.sessions() })),
             (services::SESSION, "create_session") => self.create_session(input),
             (services::SESSION, "fork_session") => self.fork_session(input),
@@ -112,6 +110,33 @@ impl FakeHost {
             (services::BROWSER_AUTH, "open_url") => Ok(json!({ "opened": true })),
             _ => Err(HostError::new("unknown", format!("unknown call {service}.{method}"))),
         }
+    }
+
+    fn title_activity(&self) -> Value {
+        self.activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn kv_compare_put(&self, input: Value) -> Result<Value, HostError> {
+        let request: nacho_contracts::storage::KvComparePutReq = decode(input)?;
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (request.write.namespace, request.write.key);
+        if store.get(&key) != request.expected.as_ref() {
+            return Ok(json!(false));
+        }
+        store.insert(key, request.write.value);
+        Ok(json!(true))
+    }
+
+    fn kv_delete(&self, input: Value) -> Result<Value, HostError> {
+        let request: nacho_contracts::storage::KvDeleteReq = decode(input)?;
+        self.store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(request.namespace, request.key));
+        Ok(Value::Null)
     }
 
     fn handle_providers(&self, method: &str, input: Value) -> Result<Value, HostError> {
@@ -2050,4 +2075,61 @@ fn legacy_threads_follow_the_default_until_selected_and_draft_actions_stay_unsco
     assert!(action(&host, "set_reasoning", json!({"reasoning_effort":"high"})).ok);
     let previous = block_on(crate::providers::load_thread_model(&host, "existing")).expect("read");
     assert_eq!(previous.expect("selection").model, "first");
+}
+
+#[test]
+fn header_holds_candidate_until_confirmed_and_yields_to_manual_changes() {
+    let host = FakeHost::default();
+    host.seed_studio(json!({"selected_session_id":"sess-1"}));
+    host.create_session(json!({"id":"sess-1","title":"Fresh title"}))
+        .unwrap();
+    host.sessions.lock().unwrap()[0].title_source = nacho_contracts::session::TitleSource::Auto;
+    host.events.lock().unwrap().insert(
+        "sess-1".into(),
+        vec![tool_event(1, "user_message", json!({"content":"hi"}))],
+    );
+    *host.activity.lock().unwrap() = json!({"sessions":{"sess-1":{
+        "token":"abc","phase":"generating","original_title":"Old title",
+        "candidate_title":"Fresh title","expires_at_ms":9999999999999_u64
+    }}});
+    let tree = render(&host);
+    assert!(tree.contains("header-title-sess-1") && tree.contains("Old title"));
+    assert!(tree.contains("tint_pulse") && !tree.contains("Fresh title"));
+    host.activity.lock().unwrap()["sessions"]["sess-1"]["phase"] = json!("applied");
+    let tree = render(&host);
+    assert!(tree.contains("Fresh title") && tree.contains("tint_rise"));
+    assert_eq!(tree.matches("text_motion").count(), 1);
+    host.sessions.lock().unwrap()[0].title_source = nacho_contracts::session::TitleSource::Manual;
+    let tree = render(&host);
+    assert!(tree.contains("header-title-sess-1") && !tree.contains("text_motion"));
+}
+
+#[test]
+fn title_event_invalidates_other_wasm_instances_stream_keys() {
+    use crate::generation::{load_action_gen, title_updated};
+    let host = FakeHost::default();
+    let mut cache = seeded_conversation_cache();
+    let (version, _, frame) = cache.cached_tail_plan().unwrap();
+    let key = || crate::cache::StreamFastKey {
+        studio_fp: 42,
+        events_fp: (10, 99),
+        action_gen: block_on(load_action_gen(&host)),
+        has_pending: false,
+    };
+    cache.store_fast_frame(version, Some(frame), Some(key()));
+    assert!(!block_on(title_updated(&host, br#"{"kind":"stream"}"#)));
+    assert!(
+        cache
+            .matching_fast_frame(Some("sess-active"), key())
+            .is_some()
+    );
+    assert!(block_on(title_updated(
+        &host,
+        br#"{"kind":"session_title","session_id":"sess-active"}"#
+    )));
+    assert!(
+        cache
+            .matching_fast_frame(Some("sess-active"), key())
+            .is_none()
+    );
 }

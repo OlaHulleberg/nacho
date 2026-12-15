@@ -135,7 +135,12 @@ pub(super) fn search_field(studio: &StudioState, ui: &SidebarUiState, modal: boo
     )
 }
 
-pub(super) fn thread_heading(title: UiNode, selected: bool) -> UiNode {
+pub(super) fn thread_heading(
+    id: &str,
+    title: UiNode,
+    selected: bool,
+    text_motion: Option<Box<TextMotion>>,
+) -> UiNode {
     let mut children = Vec::new();
     if selected {
         children.push(nodes::boxed(
@@ -149,7 +154,16 @@ pub(super) fn thread_heading(title: UiNode, selected: bool) -> UiNode {
             vec![],
         ));
     }
-    children.push(title);
+    children.push(nodes::boxed(
+        NodeStyle {
+            key: Some(format!("sidebar-title-{id}")),
+            text_motion,
+            flex_grow: Some(1),
+            overflow: Some(OverflowMode::Hidden),
+            ..Default::default()
+        },
+        vec![title],
+    ));
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,

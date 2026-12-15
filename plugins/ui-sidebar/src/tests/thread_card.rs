@@ -252,3 +252,52 @@ fn regenerate_menu_tracks_active_services_and_dispatches_the_clicked_thread() {
     assert!(stale.message.is_some());
     assert_eq!(host.regenerated.lock().expect("calls").len(), 1);
 }
+
+#[test]
+fn only_the_selected_title_glyphs_receive_the_inverse_tint() {
+    use nacho_contracts::{
+        services,
+        ui::{TextMotionKind, UiTone},
+    };
+    let host = FakeHost {
+        kernel_status: Some(json!({"active_services":[services::THREAD_TITLES]})),
+        activity: json!({"sessions":{"one":{
+            "token":"abc","phase":"generating","original_title":"First","expires_at_ms":9999999999999_u64
+        }}}),
+        ..Default::default()
+    };
+    host.seed_session("one", "First", None);
+    host.select("one");
+    let (top, bottom) = thread_card_rows(&host, "thread-one").unwrap();
+    let UiNode::Box { children, .. } = &top else {
+        panic!()
+    };
+    let UiNode::Box {
+        children: heading, ..
+    } = &children[0]
+    else {
+        panic!()
+    };
+    let UiNode::Box {
+        style,
+        children: label,
+    } = &heading[1]
+    else {
+        panic!()
+    };
+    assert_eq!(style.key.as_deref(), Some("sidebar-title-one"));
+    assert!(matches!(
+        label.as_slice(),
+        [UiNode::RichText { truncate: true, .. }]
+    ));
+    let motion = style.text_motion.as_ref().unwrap();
+    assert_eq!(motion.token, "abc");
+    assert_eq!(motion.tint, UiTone::Default);
+    assert_eq!(motion.effect, TextMotionKind::TintPulse);
+    assert_eq!((motion.delay_ms, motion.duration_ms), (120, 1800));
+    assert!(
+        !json!([heading[0], children[1], bottom])
+            .to_string()
+            .contains("text_motion")
+    );
+}

@@ -352,3 +352,56 @@ fn render_divider(ctx: &RenderCtx<'_>, area: Rect, buf: &mut Buffer) {
         .style(Style::default().fg(ctx.palette.border).bg(ctx.parent_bg))
         .render(area, buf);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::TuiState;
+    use nacho_contracts::ui::{NodeStyle, TextMotion, TextMotionKind, UiSnapshot};
+
+    #[test]
+    fn keyed_rich_text_ignores_motion_and_preserves_truncation() {
+        let draw = |effect: Option<TextMotionKind>| {
+            let style = NodeStyle {
+                key: Some("label".into()),
+                text_motion: effect.map(|effect| {
+                    Box::new(TextMotion {
+                        token: "op".into(),
+                        effect,
+                        duration_ms: 320,
+                        delay_ms: 0,
+                        tint: UiTone::Accent,
+                    })
+                }),
+                ..Default::default()
+            };
+            let label = UiNode::RichText {
+                value: "Long label".into(),
+                size: TextSize::Sm,
+                tone: UiTone::Default,
+                bold: true,
+                mono: false,
+                truncate: true,
+                color: None,
+                weight: None,
+                size_px: None,
+            };
+            let snapshot = UiSnapshot {
+                root: Some(UiNode::Box {
+                    style,
+                    children: vec![label],
+                }),
+                ..Default::default()
+            };
+            let area = Rect::new(0, 0, 6, 1);
+            let mut buf = Buffer::empty(area);
+            let mut state = TuiState::default();
+            crate::render::render_snapshot(&snapshot, area, &mut buf, &mut state);
+            assert!(state.hit_regions.is_empty());
+            assert_eq!(buf[(0, 0)].symbol(), "L");
+            buf
+        };
+        assert_eq!(draw(None), draw(Some(TextMotionKind::TintPulse)));
+        assert_eq!(draw(None), draw(Some(TextMotionKind::TintRise)));
+    }
+}

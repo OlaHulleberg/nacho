@@ -160,6 +160,12 @@ button {
 
 /* layout */
 
+@property --n-text-tint {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: 0%;
+}
+
 @property --n-bg {
   syntax: "*";
   inherits: false;

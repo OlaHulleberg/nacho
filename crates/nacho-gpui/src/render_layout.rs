@@ -87,6 +87,9 @@ fn box_children(
     path: &str,
 ) -> Vec<AnyElement> {
     match (style.change_action.as_deref(), children) {
+        (_, [label @ (UiNode::Text { .. } | UiNode::RichText { .. })]) if style.key.is_some() => {
+            vec![crate::render_anim::mount_text(rctx, style, label)]
+        }
         (Some(action), [input @ UiNode::TextInput { .. }]) => {
             vec![crate::render_controls::render_text_input(
                 rctx,

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, decode, encode};
 use crate::manifest::{ID, SHELL, SLOT, SURFACE, UI_SERVICE};
-use crate::{generate, models, settings, ui};
+use crate::{activity, generate, models, settings, ui};
 
 pub(crate) async fn mount(host: &impl Host) {
     let section = json!({
@@ -40,6 +40,9 @@ pub(crate) async fn dispatch(
     input: Value,
 ) -> Result<Value, HostError> {
     match (service, method) {
+        (services::THREAD_TITLES, "activity") => {
+            encode(&activity::read(host, input["session_id"].as_str()).await)
+        }
         (services::THREAD_TITLES, "regenerate") => {
             let id = input["session_id"]
                 .as_str()
@@ -110,19 +113,48 @@ async fn rename(host: &impl Host, id: &str, seq: Option<u64>) -> Result<Value, H
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .ok_or_else(|| HostError::new("empty_thread", "No first message"))?;
-    let title = generate::title(host, &prefs, content).await?;
+    let Some(guard) = activity::begin(host, id, &session.title).await else {
+        return Ok(Value::Null);
+    };
+    let result = async {
+        let title = generate::title(host, &prefs, content).await?;
+        guard.candidate(&title).await?;
+        commit(host, &session, seq.is_some(), title).await
+    }
+    .await;
+    guard
+        .finish(result.as_ref().is_ok_and(|(_, changed)| *changed))
+        .await;
+    result.map(|(output, _)| output)
+}
+
+async fn commit(
+    host: &impl Host,
+    session: &nacho_contracts::session::SessionMeta,
+    automatic: bool,
+    title: String,
+) -> Result<(Value, bool), HostError> {
     let request = SetTitleReq {
-        id: id.into(),
+        id: session.id.clone(),
         title,
         source: TitleSource::Auto,
-        only_if_not_manual: seq.is_some(),
-        expected_title: seq.map(|_| session.title),
+        only_if_not_manual: automatic,
+        expected_title: Some(session.title.clone()),
     };
     let result: SetTitleRes = call_json(host, services::SESSION, "set_title", &request).await?;
-    if !result.updated && seq.is_none() {
+    let confirmed = result.updated
+        && result.session.as_ref().is_some_and(|written| {
+            written.id == session.id
+                && written.title == request.title
+                && written.title_source == TitleSource::Auto
+        });
+    if !confirmed && !automatic {
         return Err(HostError::new("title_failed", "Thread unavailable"));
     }
-    encode(&result)
+    Ok((
+        encode(&result)?,
+        confirmed && request.title != session.title,
+    ))
 }
 
 async fn first_message(host: &impl Host, id: &str) -> Result<Option<SessionEvent>, HostError> {

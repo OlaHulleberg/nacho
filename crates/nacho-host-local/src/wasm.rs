@@ -38,7 +38,8 @@ struct HostState {
     table: ResourceTable,
     ctx: Option<Context>,
     current_caller: Option<Caller>,
-    has_event_handlers: bool,
+    has_stateful_handlers: bool,
+    observes_ui: bool,
 }
 
 impl WasiView for HostState {
@@ -102,7 +103,11 @@ impl Host for HostState {
             code: "no_context".into(),
             message: "plugin context is not active".into(),
         })?;
-        self.has_event_handlers = true;
+        if topic == nacho_contracts::topics::UI_UPDATED {
+            self.observes_ui = true;
+        } else {
+            self.has_stateful_handlers = true;
+        }
         ctx.subscribe(topic).map(|h| h.0).map_err(kernel_err_to_wit)
     }
 
@@ -111,7 +116,7 @@ impl Host for HostState {
             code: "no_context".into(),
             message: "plugin context is not active".into(),
         })?;
-        self.has_event_handlers = true;
+        self.has_stateful_handlers = true;
         ctx.intercept(topic, priority)
             .map(|h| h.0)
             .map_err(kernel_err_to_wit)
@@ -469,6 +474,8 @@ impl WasmPluginInstance {
         let saved_ctx = rt.store.data().ctx.clone();
         let mut fresh = create_runtime(&self.engine, &self.pre).await?;
         fresh.store.data_mut().ctx = saved_ctx;
+        fresh.store.data_mut().observes_ui = rt.store.data().observes_ui;
+        fresh.store.data_mut().has_stateful_handlers = rt.store.data().has_stateful_handlers;
         *rt = fresh;
         self.reentrant_events().clear();
         self.clear_reentrant_pool();
@@ -613,8 +620,14 @@ impl PluginInstance for WasmPluginInstance {
                 self.set_mounted_ctx(None);
                 return Err(wit_to_kernel_err(err));
             }
-            self.parallel_actions
-                .store(!rt.store.data().has_event_handlers, Ordering::Release);
+            let state = rt.store.data();
+            let ui = self
+                .manifest
+                .requires
+                .iter()
+                .any(|key| key == nacho_contracts::services::UI);
+            let parallel = !state.has_stateful_handlers && (!state.observes_ui || ui);
+            self.parallel_actions.store(parallel, Ordering::Release);
             drop(rt);
             self.flush_queued_events().await;
             Ok(())
@@ -689,6 +702,16 @@ impl PluginInstance for WasmPluginInstance {
                 Some(ConcurrentAction::Unserialized) | None => None,
             };
             let mut rt = match self.runtime.try_lock() {
+                Ok(rt)
+                    if concurrent.is_some()
+                        && method == "ui_action"
+                        && rt.store.data().observes_ui =>
+                {
+                    drop(rt);
+                    let result = self.invoke_reentrant(caller, service, method, input).await;
+                    self.flush_queued_events().await;
+                    return result;
+                }
                 Ok(rt) => rt,
                 Err(_) if concurrent.is_some() => {
                     return self.invoke_reentrant(caller, service, method, input).await;
@@ -916,7 +939,8 @@ async fn create_runtime(
             table: ResourceTable::new(),
             ctx: None,
             current_caller: None,
-            has_event_handlers: false,
+            has_stateful_handlers: false,
+            observes_ui: false,
         },
     );
     store.set_epoch_deadline(1);

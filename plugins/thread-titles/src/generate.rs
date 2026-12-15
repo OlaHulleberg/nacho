@@ -43,7 +43,12 @@ async fn attempt(host: &impl Host, choice: &Choice, messages: &Value) -> Option<
     }
     resolved.config.max_tokens = Some(128);
     let request = json!({"config":resolved.config,"messages":messages});
-    for _ in 0..3 {
+    for delay_ms in [0, 250, 750] {
+        if delay_ms > 0 {
+            let _ = host
+                .call(services::TIMER, "sleep", json!({"delay_ms":delay_ms}))
+                .await;
+        }
         match host.call(services::LLM, "complete", request.clone()).await {
             Ok(response) => return sanitize::clean(response["content"].as_str()?),
             Err(error) if transient(&error) => continue,

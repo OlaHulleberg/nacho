@@ -8,6 +8,7 @@
  * @typedef {"start" | "center" | "end" | "between"} Justify
  * @typedef {"vertical" | "horizontal"} Axis
  * @typedef {"fade_in" | "slide_up" | "slide_down" | "slide_left" | "slide_right" | "scale_in" | "collapse_out" | "spin" | "pulse"} AnimationKind
+ * @typedef {{ token: string, effect: "tint_pulse" | "tint_rise", duration_ms: number, tint: UiTone, delay_ms?: number }} TextMotion
  * @typedef {"linear" | "ease_out" | "ease_in_out"} AnimationEasing
  * @typedef {{ service: string, action_id: string, field_id: string, text_id: string, skip_prefix?: string, replacement: UiNode }} SubmitPreview
  * @typedef {{ kind: AnimationKind, duration_ms: number, easing?: AnimationEasing, repeat?: boolean, live?: boolean }} AnimationSpec
@@ -36,7 +37,7 @@
  *   height?: number | null, max_height_pct?: number | null, padding_x?: number | null,
  *   padding_y?: number | null, flex_grow?: number | null, bg?: SurfaceBg | null,
  *   border?: BorderSide | null, radius?: number | null, align?: Align | null,
- *   justify?: Justify | null, animation?: AnimationSpec | null, center_x?: boolean,
+ *   justify?: Justify | null, animation?: AnimationSpec | null, text_motion?: TextMotion | null, center_x?: boolean,
  *   full_height?: boolean, hover_group?: string | null, reveal_on_hover_group?: string | null,
  *   window_region?: "none" | "drag", colors?: NodeColors, position?: PositionSpec,
  *   overflow?: OverflowMode, z_index?: number, opacity?: number, shadow?: ShadowSize,

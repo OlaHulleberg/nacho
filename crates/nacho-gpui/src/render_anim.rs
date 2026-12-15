@@ -1,5 +1,8 @@
 mod leaf;
 mod offset;
+mod text;
+
+pub use text::{TextPlayback, mount_text};
 
 pub use leaf::{REPEAT_MAX_FPS, mount_spin_icon_leaf, mount_spinner_leaf};
 pub use offset::{column_transition, transition};

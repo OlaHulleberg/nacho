@@ -115,6 +115,23 @@ pub enum AnimationEasing {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextMotion {
+    pub token: String,
+    pub effect: TextMotionKind,
+    pub duration_ms: u32,
+    pub tint: UiTone,
+    #[serde(default)]
+    pub delay_ms: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextMotionKind {
+    TintPulse,
+    TintRise,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnimationSpec {
     pub kind: AnimationKind,
     pub duration_ms: u32,
@@ -420,6 +437,8 @@ pub struct NodeStyle {
     pub justify: Option<Justify>,
     #[serde(default)]
     pub animation: Option<AnimationSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_motion: Option<Box<TextMotion>>,
     #[serde(default)]
     pub center_x: bool,
     #[serde(default)]

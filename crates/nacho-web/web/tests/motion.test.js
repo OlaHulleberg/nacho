@@ -61,3 +61,112 @@ test("a submitted layout moves once and retains the focused input across acknowl
   assert.equal(capturePositions(root, "save", win), null);
   app.destroy();
 });
+
+function motionBox(effect, token = "first", value = "Label") {
+  const pulse = effect === "tint_pulse";
+  const text_motion = effect && {
+    effect, token, tint: "accent", duration_ms: pulse ? 1800 : 320, delay_ms: pulse ? 120 : 0,
+  };
+  return {
+    type: "box", style: { key: "label", text_motion },
+    children: [{ type: "rich_text", tone: "default", value, truncate: true }],
+  };
+}
+
+async function motionHarness(initial, reduced = false) {
+  const { win, doc } = installFakeDom();
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const animations = [];
+  const preference = {
+    matches: reduced,
+    addEventListener(_, callback) { this.change = callback; },
+    removeEventListener() {},
+  };
+  win.matchMedia = () => preference;
+  const create = doc.createElement.bind(doc);
+  doc.createElement = (tag) => {
+    const el = create(tag);
+    el.animate = (frames, options) => {
+      const animation = { el, frames, options, cancel() { this.cancelled = true; } };
+      animations.push(animation);
+      return animation;
+    };
+    return el;
+  };
+  const snapshot = { root: initial };
+  const app = boot(fakeTransport(snapshot), { root, window: win });
+  await tick();
+  win.flushFrames();
+  return {
+    animations, app, preference, root,
+    async show(node) {
+      snapshot.root = node;
+      await app.refresh();
+      win.flushFrames();
+    },
+    reduce(value) {
+      preference.matches = value;
+      preference.change();
+      win.flushFrames();
+    },
+  };
+}
+
+test("text motion targets only glyphs and plays each operation once", async () => {
+  const { show, animations, app, root } = await motionHarness(motionBox());
+  await show(motionBox("tint_pulse"));
+  await show(motionBox("tint_pulse"));
+  assert.equal(animations.length, 1);
+  const [pulse] = animations;
+  assert.equal(pulse.el, root.querySelector("[data-text-key]").firstChild);
+  assert.equal(pulse.options.delay, 120);
+  assert.equal(pulse.options.duration, 1800);
+  assert.ok(pulse.options.iterations * 1800 + 120 <= 60000);
+  assert.deepEqual(pulse.frames.map((f) => f.offset), [0, 0.4, 0.8, 1]);
+  assert.equal(pulse.frames[1]["--n-text-tint"], "40%");
+  assert.match(pulse.el.style.getPropertyValue("color"), /in srgb.*--nacho-accent.*--n-text-tint/);
+  const selected = motionBox("tint_pulse");
+  selected.style.text_motion.tint = "default";
+  selected.children[0].tone = "accent";
+  await show(selected);
+  assert.equal(animations.length, 1);
+  assert.match(pulse.el.style.getPropertyValue("color"), /in srgb.*--nacho-accent.*--nacho-text/);
+  await show(motionBox("tint_rise", "first", "Replacement"));
+  assert.equal(root.textContent, "Replacement");
+  assert.ok(pulse.cancelled);
+  const rise = animations[1];
+  assert.equal(rise.options.duration, 320);
+  assert.equal(rise.frames[0]["--n-text-tint"], "68%");
+  assert.equal(rise.frames[0].translate, "0 2px");
+  assert.equal(rise.frames[1].offset, 200 / 320);
+  await show(motionBox("tint_rise", "first", "Another label"));
+  await show({ type: "text", value: "Removed" });
+  assert.ok(rise.cancelled);
+  await show(motionBox("tint_rise"));
+  await show(motionBox());
+  await show(motionBox("tint_rise"));
+  assert.equal(animations.length, 2);
+  await show(motionBox("tint_rise", "fast"));
+  assert.equal(animations.length, 3);
+  app.destroy();
+  assert.ok(animations[2].cancelled);
+});
+
+test("initial, unsupported and reduced text transitions stay static", async () => {
+  const { show, animations, app, root, reduce } = await motionHarness(motionBox("tint_rise"));
+  const group = motionBox("tint_pulse");
+  group.children.push({ type: "text", value: "Extra" });
+  await show(group);
+  assert.equal(animations.length, 0);
+  await show(motionBox("tint_pulse", "second"));
+  assert.equal(animations.length, 1);
+  reduce(true);
+  assert.ok(animations[0].cancelled);
+  assert.match(root.querySelector("[data-text-key]").firstChild.style.getPropertyValue("color"), /18%/);
+  await show(motionBox("tint_rise", "second"));
+  reduce(false);
+  await show(motionBox("tint_rise", "second"));
+  assert.equal(animations.length, 1);
+  app.destroy();
+});

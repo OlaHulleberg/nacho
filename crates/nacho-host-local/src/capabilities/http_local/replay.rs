@@ -72,12 +72,13 @@ impl<'a> Replay<'a> {
         ctx: &Context,
         cursors: &mut BTreeMap<String, u64>,
         event: SessionEvent,
+        live: bool,
     ) -> Result<bool, KernelError> {
         let sid = &event.session_id;
         let cursor = match cursors.get(sid).copied() {
             Some(known) => known,
             None => {
-                let loaded = self.project(ctx, sid, None).await?;
+                let loaded = self.project(ctx, sid, None, false).await?;
                 cursors.insert(sid.clone(), loaded);
                 loaded
             }
@@ -92,12 +93,12 @@ impl<'a> Replay<'a> {
                 return Ok(false);
             }
         }
-        let next = self.project(ctx, sid, Some(&event)).await?;
+        let next = self.project(ctx, sid, Some(&event), live).await?;
         cursors.insert(sid.clone(), next);
         if next < event.seq {
             let (_, caught_up) = self.read_until(ctx, sid, Some(event.seq - 1)).await?;
             cursors.insert(sid.clone(), caught_up);
-            let retry = self.project(ctx, sid, Some(&event)).await?;
+            let retry = self.project(ctx, sid, Some(&event), live).await?;
             cursors.insert(sid.clone(), retry);
             if retry < event.seq {
                 return Err(invalid("Incomplete remote event gap"));
@@ -111,8 +112,10 @@ impl<'a> Replay<'a> {
         ctx: &Context,
         sid: &str,
         event: Option<&SessionEvent>,
+        live: bool,
     ) -> Result<u64, KernelError> {
         let request = RemoteEventReq {
+            live,
             source: self.request.url.clone(),
             session_id: sid.to_owned(),
             event: event.cloned(),
@@ -161,7 +164,7 @@ impl<'a> Replay<'a> {
         sid: &str,
         event: &SessionEvent,
     ) -> Result<u64, KernelError> {
-        let next = self.project(ctx, sid, Some(event)).await?;
+        let next = self.project(ctx, sid, Some(event), false).await?;
         if next < event.seq {
             return Err(invalid("Remote event was not committed"));
         }
@@ -218,7 +221,7 @@ impl<'a> Replay<'a> {
             if event.seq <= cursor {
                 continue;
             }
-            cursor = self.project(ctx, sid, Some(&event)).await?;
+            cursor = self.project(ctx, sid, Some(&event), false).await?;
             if cursor < event.seq {
                 return Err(invalid("Remote event was not committed"));
             }
@@ -232,7 +235,7 @@ impl<'a> Replay<'a> {
         sid: &str,
         through: Option<u64>,
     ) -> Result<(Vec<SessionMeta>, u64), KernelError> {
-        let mut cursor = self.project(ctx, sid, None).await?;
+        let mut cursor = self.project(ctx, sid, None, false).await?;
         loop {
             let remaining = through.map_or(u64::MAX, |end| end.saturating_sub(cursor));
             let limit = remaining.min(PAGE_SIZE as u64) as usize;

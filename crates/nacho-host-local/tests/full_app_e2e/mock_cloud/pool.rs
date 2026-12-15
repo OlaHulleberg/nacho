@@ -12,6 +12,7 @@ pub struct PoolSpec {
     pub revision: u64,
     pub delay_ms: u64,
     pub call_count: usize,
+    pub completions: usize,
     pub boat_ready: bool,
 }
 
@@ -21,6 +22,7 @@ impl Default for PoolSpec {
             revision: 1,
             delay_ms: 0,
             call_count: 0,
+            completions: 0,
             boat_ready: true,
         }
     }
@@ -235,7 +237,8 @@ pub fn handle_pool_manage(spec: &mut PoolSpec, body: &Value) -> Value {
             })
         }
         ("service.acp_remote", "complete") => {
-            json!({ "text": "Mock Cloud Thread Title" })
+            spec.completions += 1;
+            json!({ "content": "Mock Cloud Thread Title", "finish_reason": "stop" })
         }
         _ => json!({
             "ok": true,
