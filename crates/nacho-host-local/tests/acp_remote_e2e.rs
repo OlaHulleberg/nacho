@@ -723,6 +723,7 @@ fn pr4_test_harness(base_url: &str) -> AcpHarnessProfile {
         launch: AcpHarnessLaunchSpec::default(),
         auth: None,
         update: Some(AcpHarnessUpdateSpec {
+            min_major_version: None,
             version_args: vec!["--version".to_owned()],
             latest_source: Some(AcpLatestVersionSource::JsonHttp {
                 url: format!("{base_url}/latest"),

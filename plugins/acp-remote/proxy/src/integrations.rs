@@ -16,7 +16,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
 use crate::auth::{
-    AuthAttemptRecord, apply_saved_env, binary_exists_with, ensure_cli_installed_with,
+    AuthAttemptRecord, apply_saved_env, binary_exists_with,
     extended_path_with, parse_loopback_callback_url, replay_loopback_callback, resolve_binary_with,
 };
 use crate::auth_parse::strip_ansi;
@@ -24,6 +24,7 @@ use crate::integrations_parse::{
     classify_oauth_challenge, extract_api_error, extract_oauth_code, is_safe_segment,
     merge_form_answers, parse_integrations_json, render_path, summarize_connections,
 };
+use crate::readiness::{ensure_cli_installed_with, ready_command};
 use crate::state::{ProxyState, random_hex_secret};
 
 const DAEMON_BOOT_TIMEOUT_MS: u64 = 20_000;
@@ -96,41 +97,31 @@ pub(crate) async fn install_harness(
     state: &ProxyState,
     req: &AcpProxyInstallReq,
 ) -> Result<AcpHarnessIntegrations, crate::version::UpdateError> {
-    let spec = req
-        .harness
-        .auth
-        .as_ref()
-        .ok_or_else(|| "Harness does not declare an installation method".to_owned())?;
-    if spec.integration_api.is_some()
-        && let Some(command) = spec.install_command.as_deref().filter(|s| !s.trim().is_empty())
-    {
-        crate::version::run_install_or_update(state, &req.harness, command).await?;
+    let harness = &req.harness;
+    let auth = harness.auth.as_ref();
+    let api = auth.and_then(|spec| spec.integration_api.as_ref());
+    let command = auth.and_then(|spec| spec.install_command.as_deref());
+    if api.is_some() && let Some(command) = command.filter(|s| !s.trim().is_empty()) {
+        crate::version::run_install_or_update(state, harness, command).await?;
     } else {
-        let _guard = state
-            .command_lock(&req.harness.command)
-            .try_write_owned()
-            .map_err(|_| crate::version::UpdateError::Busy)?;
-        ensure_cli_installed_with(&req.harness.command, &req.harness.launch.extra_path_dirs, spec)
-            .await?;
-        state.evict_warm_for_harness(&req.harness.id).await;
+        let _guard = ensure_cli_installed_with(state, harness).await?;
     }
-    if !binary_exists_with(&req.harness.command, &req.harness.launch.extra_path_dirs) {
+    if !binary_exists_with(&harness.command, &harness.launch.extra_path_dirs) {
         return Err(format!(
             "`{}` was not found after running installer",
-            req.harness.command
+            harness.command
         )
         .into());
     }
-    if spec.integration_api.is_some() {
-        let _guard = state.command_lock(&req.harness.command).read_owned().await;
-        return Ok(list_integrations(state, &req.harness).await?);
+    if api.is_some() {
+        return Ok(list_integrations(state, harness).await?);
     }
     Ok(AcpHarnessIntegrations {
-        harness_id: req.harness.id.clone(),
+        harness_id: harness.id.clone(),
         host_id: String::new(),
         installed: true,
         integrations: Vec::new(),
-        detail: Some(format!("{} installed", req.harness.label)),
+        detail: Some(format!("{} installed", harness.label)),
         checked_at_ms: Some(now_ms()),
     })
 }
@@ -140,16 +131,25 @@ pub(crate) async fn list_integrations(
     harness: &AcpHarnessProfile,
 ) -> Result<AcpHarnessIntegrations, String> {
     let api = require_api(harness)?;
-    if !binary_exists_with(&harness.command, &harness.launch.extra_path_dirs) {
+    let guard = ready_command(state, harness).await;
+    if guard.is_err() || !binary_exists_with(&harness.command, &harness.launch.extra_path_dirs) {
         return Ok(AcpHarnessIntegrations {
             harness_id: harness.id.clone(),
             host_id: String::new(),
             installed: false,
             integrations: Vec::new(),
-            detail: Some("Not installed".to_owned()),
+            detail: Some(guard.err().unwrap_or_else(|| "Not installed".to_owned())),
             checked_at_ms: Some(now_ms()),
         });
     }
+    list_ready_integrations(state, harness, api).await
+}
+
+async fn list_ready_integrations(
+    state: &ProxyState,
+    harness: &AcpHarnessProfile,
+    api: &AcpIntegrationApiSpec,
+) -> Result<AcpHarnessIntegrations, String> {
     let integrations = fetch_integrations_populated(state, harness, api).await?;
     let detail = integrations_detail(&integrations);
     Ok(AcpHarnessIntegrations {
@@ -173,7 +173,7 @@ pub(crate) async fn check_integration_status(
             host_id: String::new(),
             state: AcpAuthState::SignedOut,
             identity: None,
-            detail: Some("Not installed".to_owned()),
+            detail: res.detail,
             checked_at_ms,
         },
         Ok(res) => {
@@ -215,6 +215,7 @@ pub(crate) async fn connect_key(
     if secret.is_empty() {
         return Err("API key must not be empty".to_owned());
     }
+    let _guard = ready_command(state, &req.harness).await?;
     let current = fetch_integrations_populated(state, &req.harness, api).await?;
     let method = find_key_method(&current, &req.integration_id);
     let mut answers = merge_form_answers(method, &req.answers);
@@ -230,18 +231,18 @@ pub(crate) async fn connect_key(
         return Err(extract_api_error(&body, status));
     }
     state.evict_warm_for_harness(&req.harness.id).await;
-    list_integrations(state, &req.harness).await
+    list_ready_integrations(state, &req.harness, api).await
 }
 
 pub(crate) async fn start_oauth(
     state: &ProxyState,
     req: &AcpProxyIntegrationOAuthReq,
 ) -> Result<AcpAuthAttempt, String> {
-    let command_guard = state.command_lock(&req.harness.command).read_owned().await;
     let api = require_api(&req.harness)?;
     if !is_safe_segment(&req.integration_id) || !is_safe_segment(&req.method_id) {
         return Err("Invalid integration or method identifier".to_owned());
     }
+    let command_guard = ready_command(state, &req.harness).await?;
     let current = fetch_integrations_populated(state, &req.harness, api).await?;
     let (integration_name, method) = find_oauth_method(&current, &req.integration_id, &req.method_id);
     let answers = merge_form_answers(method, &req.answers);
@@ -447,6 +448,7 @@ pub(crate) async fn disconnect_credential(
     if !is_safe_segment(&req.credential_id) {
         return Err("Invalid credential identifier".to_owned());
     }
+    let _guard = ready_command(state, &req.harness).await?;
     let path = render_path(
         &api.delete_credential_path,
         &[("credential_id", &req.credential_id)],
@@ -457,7 +459,7 @@ pub(crate) async fn disconnect_credential(
         return Err(extract_api_error(&body, status));
     }
     state.evict_warm_for_harness(&req.harness.id).await;
-    list_integrations(state, &req.harness).await
+    list_ready_integrations(state, &req.harness, api).await
 }
 
 pub(crate) async fn get_json_path(

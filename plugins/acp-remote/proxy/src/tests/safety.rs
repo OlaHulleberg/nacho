@@ -10,6 +10,7 @@ pub(crate) async fn update(state: &ProxyState, command: &str) -> StatusCode {
     harness.id = "other-id".into();
     harness.command = command.into();
     harness.update = Some(AcpHarnessUpdateSpec {
+        min_major_version: None,
         version_args: vec!["--version".into()],
         latest_source: None,
         update_command: Some("true".into()),

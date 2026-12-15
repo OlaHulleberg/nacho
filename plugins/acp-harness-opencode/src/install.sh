@@ -18,25 +18,29 @@ if ! major=$(major_version "$HOME/.opencode/bin/opencode") || (( major < 2 )); t
     exit 1
 fi
 
+remove_legacy() {
+    "$@" || echo "Could not remove legacy OpenCode install with $1" >&2
+}
+
 if command -v npm >/dev/null; then
     if npm ls -g --depth=0 opencode-ai >/dev/null 2>&1; then
-        npm uninstall -g opencode-ai
+        remove_legacy npm uninstall -g opencode-ai
     fi
     if [[ -d $HOME/.npm-global/lib/node_modules/opencode-ai ]]; then
-        npm uninstall -g --prefix "$HOME/.npm-global" opencode-ai
+        remove_legacy npm uninstall -g --prefix "$HOME/.npm-global" opencode-ai
     fi
 fi
 if command -v bun >/dev/null; then
     if [[ -d $bun_home/install/global/node_modules/opencode-ai ]] ||
         bun pm ls -g 2>/dev/null | grep -E '(^|[[:space:]])opencode-ai@' >/dev/null; then
-        bun remove -g opencode-ai
+        remove_legacy bun remove -g opencode-ai
     fi
 fi
 
 for dir in "$HOME/.local/bin" "$HOME/.npm-global/bin" "$bun_home/bin" /usr/local/bin; do
     binary="$dir/opencode"
     if [[ -w $dir && -f $binary && -x $binary ]] && major=$(major_version "$binary") && (( major < 2 )); then
-        rm -f -- "$binary"
+        remove_legacy rm -f -- "$binary"
     fi
 done
 INSTALL_OPENCODE

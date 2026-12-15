@@ -1,6 +1,6 @@
 [package]
 name = "nacho-acp-harness-opencode"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 license = "MIT"
 description = "OpenCode v2 ACP harness plugin for Nacho's remote ACP bridge."

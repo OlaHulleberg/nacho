@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::acp_remote::{
     AcpAuthAttempt, AcpAuthPollReq, AcpAuthSetKeyReq, AcpAuthState, AcpAuthStatus,
-    AcpAuthSubmitReq, AcpHarnessAuthReq, AcpHostEndpoint, AcpProxyAuthKeyReq,
+    AcpAuthSubmitReq, AcpHarnessAuthReq, AcpHarnessProfile, AcpHostEndpoint, AcpProxyAuthKeyReq,
     AcpProxyAuthRespondReq, AcpProxyAuthStartReq, AcpProxyAuthStatusReq, AcpRemoteConfig,
 };
 use nacho_contracts::http::{HttpRequest, HttpResponse};
@@ -27,6 +27,18 @@ const SESSION_EXPIRED_DETAIL: &str = "Session expired — sign in again";
 const MAX_TURN_ANSWER_AUTH_LEN: usize = 512;
 pub(crate) const PROXY_JSON_TIMEOUT_MS: u64 = 45_000;
 pub(crate) const PROXY_INSTALL_TIMEOUT_MS: u64 = 240_000;
+
+pub(crate) fn proxy_timeout(harness: &AcpHarnessProfile) -> u64 {
+    probe_timeout(std::slice::from_ref(harness), PROXY_JSON_TIMEOUT_MS)
+}
+
+pub(crate) fn probe_timeout(harnesses: &[AcpHarnessProfile], default: u64) -> u64 {
+    if harnesses.iter().any(|h| h.update.as_ref().is_some_and(|s| s.min_major_version.is_some())) {
+        PROXY_INSTALL_TIMEOUT_MS
+    } else {
+        default
+    }
+}
 
 pub(crate) fn looks_like_auth_error(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
@@ -193,7 +205,7 @@ pub(crate) async fn probe_status_on_endpoint<H: Host>(
         endpoint,
         "/v1/auth/status",
         &body,
-        Some(PROXY_JSON_TIMEOUT_MS),
+        Some(proxy_timeout(harness)),
     )
     .await
     .map_err(ProxyPostError::into_host_error)?;
@@ -225,7 +237,7 @@ pub(crate) async fn auth_status<H: Host>(
     let (endpoint, mut status): (AcpHostEndpoint, AcpAuthStatus) = post_proxy_json_with_retry(
         host,
         &cfg,
-        ProxyCall::new("/v1/auth/status", &body),
+        ProxyCall::new("/v1/auth/status", &body).with_timeout(proxy_timeout(&body.harness)),
     )
     .await?;
     status.host_id = endpoint.host_id.clone();
@@ -262,7 +274,7 @@ pub(crate) async fn start_auth<H: Host>(
     let (endpoint, mut attempt): (AcpHostEndpoint, AcpAuthAttempt) = post_proxy_json_with_retry(
         host,
         &cfg,
-        ProxyCall::new("/v1/auth/start", &body),
+        ProxyCall::new("/v1/auth/start", &body).with_timeout(proxy_timeout(&body.harness)),
     )
     .await?;
     attempt.host_id = endpoint.host_id.clone();
@@ -329,7 +341,7 @@ pub(crate) async fn set_auth_key<H: Host>(
     let (endpoint, mut status): (AcpHostEndpoint, AcpAuthStatus) = post_proxy_json_with_retry(
         host,
         &cfg,
-        ProxyCall::new("/v1/auth/key", &body),
+        ProxyCall::new("/v1/auth/key", &body).with_timeout(proxy_timeout(&body.harness)),
     )
     .await?;
     status.host_id = endpoint.host_id.clone();
@@ -360,7 +372,7 @@ pub(crate) async fn logout_auth<H: Host>(
     let (endpoint, mut status): (AcpHostEndpoint, AcpAuthStatus) = post_proxy_json_with_retry(
         host,
         &cfg,
-        ProxyCall::new("/v1/auth/logout", &body),
+        ProxyCall::new("/v1/auth/logout", &body).with_timeout(proxy_timeout(&body.harness)),
     )
     .await?;
     status.host_id = endpoint.host_id.clone();

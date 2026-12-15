@@ -131,6 +131,7 @@ fn auth_spec() -> AcpHarnessAuthSpec {
 
 fn update_spec() -> AcpHarnessUpdateSpec {
     AcpHarnessUpdateSpec {
+        min_major_version: Some(2),
         version_args: vec!["--version".to_owned()],
         latest_source: Some(AcpLatestVersionSource::JsonHttp {
             url: "https://opencode.ai/update/api/latest/cli/npm".to_owned(),

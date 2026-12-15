@@ -23,7 +23,7 @@ use crate::host::{Host, HostError, call_json, call_void, decode, encode, join_al
 use crate::manifest::{
     AUTO_VERSION_CHECK_TOPIC, CLEAR_UPDATE_NOTICE_TOPIC, ID, NAMESPACE, STATIC_HOST_ID,
 };
-use crate::semver::{extract_semver, is_newer};
+use crate::semver::{extract_semver, is_newer, parse_semver};
 use crate::store;
 use crate::sync;
 
@@ -222,7 +222,7 @@ pub(crate) async fn refresh_warm_versions_for_harnesses<H: Host>(
     let Ok(probed) = probed_res else {
         return false;
     };
-    merge_probed_statuses(host, &endpoint.host_id, &probed.versions, &latest)
+    merge_probed_statuses(host, &endpoint.host_id, targets, &probed.versions, &latest)
         .await
         .is_ok()
 }
@@ -267,7 +267,8 @@ pub(crate) async fn check_versions_batch<H: Host>(
         .await;
         match probe_res {
             Ok(probed) => {
-                merge_probed_statuses(host, &endpoint.host_id, &probed.versions, &latest).await?;
+                merge_probed_statuses(host, &endpoint.host_id, &targets, &probed.versions, &latest)
+                    .await?;
             }
             Err(_) if has_cached => {
                 refresh_cached_latest_only(host, &cfg.active_host_id, &targets, &latest).await?;
@@ -347,7 +348,7 @@ async fn try_complete_already_at_target<H: Host>(
     let Some(target) = target_ver.as_deref() else {
         return Ok(None);
     };
-    if is_newer(installed_ver, target) {
+    if needs_update(harness, Some(installed_ver), Some(target)) {
         return Ok(None);
     }
     let status = complete_already_current(
@@ -522,12 +523,11 @@ async fn finalize_update_success<H: Host>(
     res: AcpProxyUpdateRes,
 ) -> Result<AcpHarnessVersionStatus, HostError> {
     let now = now_epoch_ms();
-    let latest = fetch_latest_version(host, harness, true).await;
+    let latest = fetch_latest_version(host, harness, true)
+        .await
+        .filter(|v| !below_minimum(harness, v));
     let installed_version = res.installed_version.clone();
-    let still_behind = match (installed_version.as_deref(), latest.as_deref()) {
-        (Some(inst), Some(lat)) => is_newer(inst, lat),
-        _ => false,
-    };
+    let still_behind = needs_update(harness, installed_version.as_deref(), latest.as_deref());
     let (phase, message) = if still_behind {
         let msg = match (installed_version.as_deref(), latest.as_deref()) {
             (Some(inst), Some(lat)) => format!("Still on v{inst} (latest v{lat})"),
@@ -674,7 +674,7 @@ async fn probe_proxy_versions<H: Host>(
         url: append_url_path(&endpoint.endpoint_url, "/v1/versions/check"),
         headers,
         body: Some(body),
-        timeout_ms: Some(VERSION_PROBE_TIMEOUT_MS),
+        timeout_ms: Some(crate::auth::probe_timeout(harnesses, VERSION_PROBE_TIMEOUT_MS)),
     };
     let resp: HttpResponse = call_json(host, services::HTTP, "request", &http_req).await?;
     if resp.status >= 400 {
@@ -881,27 +881,48 @@ async fn query_latest_source<H: Host>(
     LatestFetch::Fetched { version, etag }
 }
 
+fn below_minimum(harness: &AcpHarnessProfile, version: &str) -> bool {
+    let Some(min) = harness.update.as_ref().and_then(|spec| spec.min_major_version) else {
+        return false;
+    };
+    extract_semver(version)
+        .and_then(|v| parse_semver(&v))
+        .is_some_and(|v| v.major < u64::from(min))
+}
+
+fn needs_update(
+    harness: &AcpHarnessProfile,
+    installed: Option<&str>,
+    latest: Option<&str>,
+) -> bool {
+    installed.is_some_and(|version| {
+        below_minimum(harness, version) || latest.is_some_and(|lat| is_newer(version, lat))
+    })
+}
+
 async fn merge_probed_statuses<H: Host>(
     host: &H,
     host_id: &str,
+    harnesses: &[AcpHarnessProfile],
     probed: &[AcpProxyInstalledVersion],
     latest: &BTreeMap<String, Option<String>>,
 ) -> Result<(), HostError> {
     let now = now_epoch_ms();
     let mut map = load_status_map(host).await;
     for item in probed {
+        let Some(harness) = harnesses.iter().find(|h| h.id == item.harness_id) else {
+            continue;
+        };
         let key = cache_key(host_id, &item.harness_id);
         let prev = map.get(&key);
         let lat = latest
             .get(&item.harness_id)
             .cloned()
             .flatten()
-            .or_else(|| prev.and_then(|p| p.latest_version.clone()));
+            .or_else(|| prev.and_then(|p| p.latest_version.clone()))
+            .filter(|v| !below_minimum(harness, v));
         let update_available = item.installed
-            && match (item.version.as_deref(), lat.as_deref()) {
-                (Some(inst), Some(l)) => is_newer(inst, l),
-                _ => false,
-            };
+            && needs_update(harness, item.version.as_deref(), lat.as_deref());
         map.insert(
             key,
             AcpHarnessVersionStatus {
@@ -932,18 +953,19 @@ async fn refresh_cached_latest_only<H: Host>(
     let mut changed = false;
     for h in harnesses {
         let key = cache_key(host_id, &h.id);
-        if let Some(st) = map.get_mut(&key)
-            && let Some(Some(lat)) = latest.get(&h.id)
-        {
+        let Some(st) = map.get_mut(&key) else {
+            continue;
+        };
+        if let Some(Some(lat)) = latest.get(&h.id) {
             st.latest_version = Some(lat.clone());
-            st.update_available = st.installed
-                && st
-                    .installed_version
-                    .as_deref()
-                    .is_some_and(|inst| is_newer(inst, lat));
             st.checked_at_ms = Some(now);
-            changed = true;
+        } else if !st.installed_version.as_deref().is_some_and(|v| below_minimum(h, v)) {
+            continue;
         }
+        st.latest_version = st.latest_version.take().filter(|v| !below_minimum(h, v));
+        st.update_available = st.installed
+            && needs_update(h, st.installed_version.as_deref(), st.latest_version.as_deref());
+        changed = true;
     }
     if changed {
         store::put(host, NAMESPACE, VERSION_STATUSES_KEY, &map).await?;
