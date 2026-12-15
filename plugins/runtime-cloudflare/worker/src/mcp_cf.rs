@@ -19,26 +19,25 @@ pub(crate) fn is_mcp_path(path: &str) -> bool {
     crate::mcp_route::is_mcp_path(path)
 }
 
-pub(crate) async fn authorize_mcp(
+pub(crate) async fn authorize_and_resolve_mcp(
     req: &Request,
     kernel: &Kernel,
-    session_id: &str,
-    require_token: bool,
-) -> bool {
-    if !require_token
-        && req
-            .headers()
-            .get(crate::account::edge::DEVICE)
-            .ok()
-            .flatten()
-            .is_some()
-    {
-        return true;
-    }
-    let Some(token) = bearer_token(req) else {
-        return false;
-    };
-    crate::mcp_route::verify_scoped_token(kernel, session_id, &token).await
+    target: &crate::mcp_route::McpTarget,
+) -> Result<String, (u16, String)> {
+    let has_device = req
+        .headers()
+        .get(crate::account::edge::DEVICE)
+        .ok()
+        .flatten()
+        .is_some();
+    let token = bearer_token(req);
+    crate::mcp_route::authorize_and_resolve_mcp_session(
+        kernel,
+        target,
+        has_device,
+        token.as_deref(),
+    )
+    .await
 }
 
 pub(crate) async fn handle_mcp(

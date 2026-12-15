@@ -630,7 +630,9 @@ pub(crate) async fn task_cancel<H: Host>(
     host: &H,
     request: TaskCancelReq,
 ) -> Result<TaskCancelRes, HostError> {
-    let mut task = load_required(host, &request.task_id).await?;
+    let Some(mut task) = store::load_task(host, &request.task_id).await? else {
+        return cancel_projected_task(host, &request).await;
+    };
     let descendants = store::descendants_of(host, &task.task_id).await?;
     let mut cancelled_descendants = 0_usize;
     for mut desc in descendants {
@@ -642,11 +644,81 @@ pub(crate) async fn task_cancel<H: Host>(
     if store::is_active(task.work_state) {
         cancel_task_record(host, &mut task, request.reason.as_deref()).await;
     }
-    emit_updated(host, &task).await;
     Ok(TaskCancelRes {
         task,
         cancelled_descendants,
     })
+}
+
+async fn cancel_projected_task<H: Host>(
+    host: &H,
+    request: &TaskCancelReq,
+) -> Result<TaskCancelRes, HostError> {
+    let Some(view) = store::load_projected_view(host, &request.task_id).await? else {
+        return Err(HostError::new(
+            "task_not_found",
+            format!("delegated task {} not found", request.task_id),
+        ));
+    };
+    let descendants = store::projected_descendants_of(host, &view).await?;
+    let mut cancelled_descendants = 0_usize;
+    for desc in descendants {
+        if store::is_active(desc.work_state) {
+            runtime::cancel_session_turn(host, &desc.child_session_id).await;
+            cancelled_descendants += 1;
+        }
+    }
+    let active = store::is_active(view.work_state);
+    if active {
+        runtime::cancel_session_turn(host, &view.child_session_id).await;
+    }
+    let task = delegated_task_from_view(&view, active, request.reason.as_deref());
+    Ok(TaskCancelRes {
+        task,
+        cancelled_descendants,
+    })
+}
+
+fn delegated_task_from_view(
+    view: &TaskView,
+    cancelled: bool,
+    reason: Option<&str>,
+) -> DelegatedTask {
+    DelegatedTask {
+        task_id: view.task_id.clone(),
+        parent_session_id: view.parent_session_id.clone(),
+        child_session_id: view.child_session_id.clone(),
+        title: view.title.clone(),
+        role: TaskRole::General,
+        task: String::new(),
+        depth: 1,
+        work_state: if cancelled {
+            WorkState::Cancelled
+        } else {
+            view.work_state
+        },
+        summary: view.summary.clone(),
+        error: if cancelled {
+            reason
+                .map(str::to_owned)
+                .or_else(|| Some("Cancelled.".to_owned()))
+        } else {
+            view.error.clone()
+        },
+        provider_id: view.provider_id.clone(),
+        model: view.model.clone(),
+        reasoning_effort: None,
+        permission_mode: None,
+        runtime_id: None,
+        isolation: WorkspaceIsolation::Shared,
+        worktree_path: None,
+        worktree_branch: None,
+        delivered: false,
+        started_at_ms: view.started_at_ms,
+        finished_at_ms: view.finished_at_ms,
+        created_seq: view.revision,
+        updated_seq: view.revision,
+    }
 }
 
 async fn cancel_task_record<H: Host>(

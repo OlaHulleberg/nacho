@@ -818,3 +818,99 @@ fn recover_pending_respawns_only_unclaimed_working_tasks() {
     assert_eq!(second["respawned"], json!(0));
     assert_eq!(host.spawn_calls.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn task_cancel_falls_back_to_projected_cloud_views_and_cancels_descendants() {
+    let host = FakeHost::default();
+    let child_view = TaskView {
+        task_id: "task-cloud-1".to_owned(),
+        parent_session_id: "root-cloud".to_owned(),
+        child_session_id: "sub-cloud-1".to_owned(),
+        title: "Cloud Child".to_owned(),
+        work_state: WorkState::Working,
+        provider_id: Some("openai".to_owned()),
+        model: Some("gpt-5".to_owned()),
+        summary: None,
+        error: None,
+        started_at_ms: Some(1_000),
+        finished_at_ms: None,
+        revision: 3,
+    };
+    let grand_view = TaskView {
+        task_id: "task-cloud-2".to_owned(),
+        parent_session_id: "sub-cloud-1".to_owned(),
+        child_session_id: "sub-cloud-2".to_owned(),
+        title: "Cloud Grandchild".to_owned(),
+        work_state: WorkState::Working,
+        provider_id: Some("openai".to_owned()),
+        model: Some("gpt-5".to_owned()),
+        summary: None,
+        error: None,
+        started_at_ms: Some(1_500),
+        finished_at_ms: None,
+        revision: 4,
+    };
+    run(store::project_task_view(&host, &child_view)).unwrap();
+    run(store::project_task_view(&host, &grand_view)).unwrap();
+    let res: Value = call_orch(
+        &host,
+        "task_cancel",
+        json!({ "task_id": "task-cloud-1", "reason": "user stopped" }),
+    );
+    assert_eq!(res["task"]["work_state"], json!("cancelled"));
+    assert_eq!(res["cancelled_descendants"], json!(1));
+    let cancelled = host.cancelled.lock().unwrap().clone();
+    assert_eq!(cancelled, vec!["sub-cloud-2", "sub-cloud-1"]);
+}
+
+#[test]
+fn task_cancel_does_not_emit_duplicate_or_terminal_events() {
+    let host = FakeHost::default();
+    let task = sample_task("task-once", "parent-once", "child-once", 2);
+    run(store::save_task(&host, &task)).unwrap();
+    let _: Value = call_orch(&host, "task_cancel", json!({ "task_id": "task-once" }));
+    let first_events = host
+        .events
+        .lock()
+        .unwrap()
+        .get("parent-once")
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(first_events.len(), 1);
+    let _: Value = call_orch(&host, "task_cancel", json!({ "task_id": "task-once" }));
+    let second_events = host
+        .events
+        .lock()
+        .unwrap()
+        .get("parent-once")
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(second_events.len(), 1);
+}
+
+#[test]
+fn pending_wakeups_use_disjoint_keys_per_task_and_preserve_siblings() {
+    let host = FakeHost::default();
+    run(store::enqueue_pending_wakeup(&host, "parent:1", "task-1", 2)).unwrap();
+    run(store::enqueue_pending_wakeup(&host, "parent:1", "task-2", 3)).unwrap();
+    run(store::enqueue_pending_wakeup(&host, "parent:10", "task-3", 4)).unwrap();
+    assert_eq!(
+        run(store::list_pending_parents(&host)).unwrap(),
+        vec!["parent:1".to_owned(), "parent:10".to_owned()]
+    );
+    run(store::remove_pending_wakeups(
+        &host,
+        "parent:1",
+        &[("task-1".to_owned(), 2)],
+    ))
+    .unwrap();
+    let remaining = run(store::load_pending_wakeups(&host, "parent:1")).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].task_id, "task-2");
+    assert_eq!(
+        run(store::load_pending_wakeups(&host, "parent:10"))
+            .unwrap()
+            .len(),
+        1
+    );
+}

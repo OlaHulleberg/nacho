@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(target_os = "wasi"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use nacho_contracts::orchestration::{TaskView, WorkState};
@@ -33,7 +34,13 @@ const GREEN: &str = "#22C55E";
 const RED: &str = "#EF4444";
 const MUTED: &str = "#8E8E93";
 
+#[cfg(not(target_os = "wasi"))]
 static TIMER_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "wasi")]
+const TIMER_STATE: nacho_sdk::ephemeral::Ephemeral =
+    nacho_sdk::ephemeral::Ephemeral("ui_conversation_subagents");
+#[cfg(target_os = "wasi")]
+const TIMER_ARMED_KEY: &str = "timer_armed";
 
 pub(crate) struct GroupPlan {
     pub(crate) groups: Vec<SubagentGroup>,
@@ -667,6 +674,28 @@ pub(crate) fn now_ms() -> u64 {
         .map_or(0, |dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX))
 }
 
+fn mark_timer_armed() {
+    #[cfg(not(target_os = "wasi"))]
+    TIMER_ARMED.store(true, Ordering::Relaxed);
+    #[cfg(target_os = "wasi")]
+    let _ = TIMER_STATE.put(TIMER_ARMED_KEY, true);
+}
+
+fn take_timer_armed() -> bool {
+    #[cfg(not(target_os = "wasi"))]
+    {
+        TIMER_ARMED.swap(false, Ordering::Relaxed)
+    }
+    #[cfg(target_os = "wasi")]
+    {
+        let armed = matches!(TIMER_STATE.get::<bool>(TIMER_ARMED_KEY), Ok(Some(true)));
+        if armed {
+            let _ = TIMER_STATE.remove(TIMER_ARMED_KEY);
+        }
+        armed
+    }
+}
+
 pub(crate) async fn sync_timer<H: Host>(
     host: &H,
     active: bool,
@@ -691,17 +720,23 @@ pub(crate) async fn sync_timer<H: Host>(
             .await
             .is_ok()
         {
-            TIMER_ARMED.store(true, Ordering::Relaxed);
+            mark_timer_armed();
         }
         return;
     }
-    if TIMER_ARMED.swap(false, Ordering::Relaxed) {
+    if take_timer_armed() {
         cancel_timer(host).await;
     }
 }
 
 pub(crate) async fn stop_timer<H: Host>(host: &H) {
-    if TIMER_ARMED.swap(false, Ordering::Relaxed) {
+    #[cfg(target_os = "wasi")]
+    {
+        let _ = TIMER_STATE.remove(TIMER_ARMED_KEY);
+        cancel_timer(host).await;
+    }
+    #[cfg(not(target_os = "wasi"))]
+    if take_timer_armed() {
         cancel_timer(host).await;
     }
 }

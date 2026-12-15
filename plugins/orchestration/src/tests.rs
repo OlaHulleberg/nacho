@@ -22,7 +22,7 @@ use nacho_contracts::session::{
     GetSessionReq, GetSessionRes, ListSessionsRes, SessionEvent, SessionKind, SessionMeta,
 };
 use nacho_contracts::storage::{
-    KvComparePutReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
+    KvComparePutReq, KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
 };
 use nacho_contracts::tools::{InvokeToolReq, TurnStatusRes};
 use serde_json::{Value, json};
@@ -84,6 +84,11 @@ impl FakeHost {
                 }
                 kv.insert(key, req.write.value);
                 Ok(Value::Bool(true))
+            }
+            "kv_delete" => {
+                let req: KvDeleteReq = serde_json::from_value(input).unwrap();
+                self.kv.lock().unwrap().remove(&(req.namespace, req.key));
+                Ok(Value::Null)
             }
             "kv_list" => {
                 let req: KvListReq = serde_json::from_value(input).unwrap();

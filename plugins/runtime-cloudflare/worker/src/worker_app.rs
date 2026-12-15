@@ -1048,21 +1048,12 @@ impl NachoSessionDo {
         if target.root != session_id {
             return json_response(&json!({ "error": NOT_FOUND }), 404);
         }
-        let logical = match crate::mcp_route::resolve_mcp_session(kernel, &target).await {
+        let logical = match mcp_cf::authorize_and_resolve_mcp(req, kernel, &target).await {
             Ok(id) => id,
-            Err((code, message)) => {
-                let status = match code {
-                    403 => 403,
-                    404 => 404,
-                    _ => 400,
-                };
+            Err((status, message)) => {
                 return json_response(&json!({ "error": message }), status);
             }
         };
-        let require_token = target.child.is_some();
-        if !mcp_cf::authorize_mcp(req, kernel, &logical, require_token).await {
-            return json_response(&json!({ "error": "unauthorized" }), 401);
-        }
         let body: Value = read_json(req).await?;
         mcp_cf::handle_mcp(kernel, &logical, body).await
     }

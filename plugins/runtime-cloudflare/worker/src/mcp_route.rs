@@ -150,6 +150,36 @@ pub(crate) async fn resolve_mcp_session(
     Ok(child.to_owned())
 }
 
+pub(crate) async fn authorize_and_resolve_mcp_session(
+    kernel: &Kernel,
+    target: &McpTarget,
+    has_device: bool,
+    token: Option<&str>,
+) -> Result<String, (u16, String)> {
+    let candidate = target.child.as_deref().unwrap_or(&target.root);
+    let require_token = target.child.is_some();
+    let authorized = if !require_token && has_device {
+        true
+    } else if let Some(bearer) = token {
+        verify_scoped_token(kernel, candidate, bearer).await
+    } else {
+        false
+    };
+    if !authorized {
+        return Err((401, "unauthorized".to_owned()));
+    }
+    resolve_mcp_session(kernel, target)
+        .await
+        .map_err(|(code, message)| {
+            let status = match code {
+                403 => 403,
+                404 => 404,
+                _ => 400,
+            };
+            (status, message)
+        })
+}
+
 pub(crate) async fn verify_scoped_token(kernel: &Kernel, session_id: &str, token: &str) -> bool {
     let req = KvGetReq {
         namespace: TOKEN_NAMESPACE.to_owned(),
@@ -384,5 +414,40 @@ mod tests {
         assert_eq!(recorded[0].0, "sub");
         assert_eq!(recorded[0].1, "tool_call");
         assert_eq!(recorded[0].2["call_id"], "mcp-1");
+    }
+
+    #[test]
+    fn child_mcp_checks_scoped_token_before_revealing_ancestry_or_existence() {
+        let (kernel, _) = kernel();
+        for url in [
+            "/sessions/root/mcp?child=nope",
+            "/sessions/root/mcp?child=stranger",
+            "/sessions/root/mcp?child=other",
+            "/sessions/root/mcp?child=sub",
+        ] {
+            let target = parse_mcp_target(url).unwrap();
+            let err = block_on(authorize_and_resolve_mcp_session(&kernel, &target, true, None))
+                .unwrap_err();
+            assert_eq!(err.0, 401, "missing token must be 401 for {url}");
+            let wrong = block_on(authorize_and_resolve_mcp_session(
+                &kernel,
+                &target,
+                false,
+                Some("token-root"),
+            ))
+            .unwrap_err();
+            assert_eq!(wrong.0, 401, "wrong token must be 401 for {url}");
+        }
+        let valid = parse_mcp_target("/sessions/root/mcp?child=sub").unwrap();
+        assert_eq!(
+            block_on(authorize_and_resolve_mcp_session(
+                &kernel,
+                &valid,
+                false,
+                Some("token-sub"),
+            ))
+            .unwrap(),
+            "sub"
+        );
     }
 }
