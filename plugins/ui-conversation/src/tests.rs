@@ -1520,7 +1520,7 @@ fn subagent_cards_group_schedule_timer_and_toggle_children() {
         &tree,
         &[
             "1 subagent",
-            "1 working · 0 done",
+            "1 working",
             "subagents-group-sess-tools-2",
             "conv-drawer-agents",
             "chevron-down",

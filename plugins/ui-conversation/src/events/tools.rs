@@ -1,33 +1,23 @@
-use std::collections::BTreeMap;
-
 use nacho_contracts::session::SessionEvent;
 use nacho_contracts::ui::{Axis, ButtonVariant, NodeStyle, TextSize, UiNode, UiTone};
 use serde_json::{Value, json};
 
 use crate::nodes::{self, Action};
 
-use super::ToolResult;
+use super::{ToolIndex, ToolResult};
 
-pub(super) fn tool_call(event: &SessionEvent, results: &BTreeMap<String, ToolResult>) -> UiNode {
-    disclosure(event, results, false)
+pub(super) fn tool_call(event: &SessionEvent, tools: &ToolIndex) -> UiNode {
+    disclosure(event, tools, false)
 }
 
-pub(super) fn grouped_file(event: &SessionEvent, results: &BTreeMap<String, ToolResult>) -> UiNode {
-    disclosure(event, results, true)
+pub(super) fn grouped_file(event: &SessionEvent, tools: &ToolIndex) -> UiNode {
+    disclosure(event, tools, true)
 }
 
-fn disclosure(
-    event: &SessionEvent,
-    results: &BTreeMap<String, ToolResult>,
-    grouped: bool,
-) -> UiNode {
-    let call_id = event
-        .payload
-        .get("call_id")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+fn disclosure(event: &SessionEvent, tools: &ToolIndex, grouped: bool) -> UiNode {
+    let id = tools.ui_id(event, "tool");
     let name = tool_name(event);
-    let result = results.get(call_id);
+    let result = tools.result(event);
     let succeeded = result.is_none_or(is_ok);
     let tone = if succeeded {
         UiTone::Default
@@ -36,7 +26,7 @@ fn disclosure(
     };
     let children = tool_body(event, &name, result);
     let collapsible = UiNode::Collapsible {
-        id: format!("tool-{call_id}"),
+        id: id.clone(),
         title: if grouped {
             arg_str(event, "path")
                 .map(str::to_owned)
@@ -52,7 +42,7 @@ fn disclosure(
         live: result.is_none(),
         children,
     };
-    let links = spawned_thread_links(&name, result, call_id);
+    let links = spawned_thread_links(&name, result, &id);
     if links.is_empty() {
         return collapsible;
     }
@@ -253,6 +243,7 @@ fn tool_title(event: &SessionEvent, name: &str, result: Option<&ToolResult>) -> 
 
 fn orchestration_tool_title(event: &SessionEvent, name: &str) -> String {
     match name {
+        "orchestrator_capabilities" => "Inspect capabilities".to_owned(),
         "delegate_task" => arg_str(event, "title")
             .or_else(|| arg_str(event, "task"))
             .map_or_else(
@@ -366,7 +357,7 @@ fn tool_icon(name: &str, result: Option<&ToolResult>) -> &'static str {
         "list_files" => "folder",
         "search_files" => "search",
         "web_fetch" => "globe",
-        "delegate_task" | "task_status" | "task_cancel" => "bot",
+        "orchestrator_capabilities" | "delegate_task" | "task_status" | "task_cancel" => "bot",
         "launch_thread" | "list_threads" | "read_thread" | "send_to_thread" | "wait_thread" => {
             "git-fork"
         }

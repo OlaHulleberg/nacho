@@ -1,13 +1,11 @@
-use super::{SessionEvent, ToolResult, event_call_id, is_ok, tool_name};
+use super::{SessionEvent, ToolIndex, is_ok, tool_name};
 use crate::manifest::SERVICE;
 use crate::nodes::{self, Action};
 use nacho_contracts::ui::{ButtonVariant, DiffLine, DiffLineKind, NodeStyle, TextSize, UiNode, UiTone};
 use serde_json::json;
-use std::collections::BTreeMap;
 
-pub(super) fn preview(event: &SessionEvent, results: &BTreeMap<String, ToolResult>) -> Option<UiNode> {
-    let id = event_call_id(event);
-    let result = results.get(id).filter(|r| is_ok(r))?;
+pub(super) fn preview(event: &SessionEvent, tools: &ToolIndex) -> Option<UiNode> {
+    let result = tools.result(event).filter(|r| is_ok(r))?;
     if result.additions == 0 && result.deletions == 0 {
         return None;
     }
@@ -35,7 +33,7 @@ pub(super) fn preview(event: &SessionEvent, results: &BTreeMap<String, ToolResul
         actions.push(nodes::text("Preview truncated", TextSize::Xs, UiTone::Muted));
     }
     actions.push(
-        Action::new(&format!("open-patch-{id}"), SERVICE, "open_file")
+        Action::new(&tools.ui_id(event, "open-patch"), SERVICE, "open_file")
             .label("Open file")
             .icon("arrow-up-right")
             .variant(ButtonVariant::Ghost)
