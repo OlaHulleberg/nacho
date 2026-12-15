@@ -16,7 +16,7 @@ def digest(data):
 
 sequence = {"upgrade": 2, "failed-update": 3, "incompatible": 4, "wrong-build": 5}.get(sys.argv[2], 1)
 sha = digest(str(sequence).encode())[:40]
-api = 6 if sys.argv[2] == "incompatible" else 5
+api = 7 if sys.argv[2] == "incompatible" else 6
 release = {
     "tag": "cf-worker-latest", "sequence": sequence, "git_sha": sha,
     "build_id": f"cf-{sequence}-{sha}", "worker_api": api,

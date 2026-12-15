@@ -440,6 +440,28 @@ fn boat_secret_stays_on_stdin() {
     assert!(shell.stdin.as_ref().unwrap().ends_with("boat-private"));
 }
 
+#[test]
+fn paired_device_resolves_account_id_for_worker_secret() {
+    let host = FakeHost::default();
+    *host.http_responses.lock().unwrap() = [device(), live(), changes(9, json!([]))].into();
+    let input = json!({"worker_url":worker_url(),"pair_code":"AAAA-BBBB","deployment_id":"stable"});
+    dispatch(&host, "enroll_existing_account", input).unwrap();
+    assert!(host.config().unwrap().account_id.is_none());
+    *host.shell_responses.lock().unwrap() =
+        [identity_response(), worker(false), shell_ok("")].into();
+    host.http_responses.lock().unwrap().push_back(live());
+    dispatch(
+        &host,
+        "set_worker_secret",
+        json!({"name":"BOAT_API_KEY","value":"boat-private"}),
+    )
+    .unwrap();
+    let shell = &host.shell_requests()[2];
+    assert!(shell.command.contains("secrets update BOAT_API_KEY"));
+    assert!(shell.stdin.as_ref().unwrap().starts_with(&"a".repeat(32)));
+    assert!(shell.stdin.as_ref().unwrap().ends_with("boat-private"));
+}
+
 fn enrolled() -> FakeHost {
     let host = with_config();
     let cfg = CloudflareConfig {

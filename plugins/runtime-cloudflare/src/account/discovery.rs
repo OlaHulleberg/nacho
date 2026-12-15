@@ -185,6 +185,8 @@ pub(super) async fn discover(
     config.worker_url = url(&worker).ok_or_else(foreign)?;
     if let Some(old) = saved.filter(|old| old.enrolled() && old.worker_url == config.worker_url) {
         config = old;
+        config.account_id = Some(account.id.clone());
+        config.deployment_id.get_or_insert(account.id);
     }
     config.r2 = Some(bindings(&worker)?);
     let summary = observe(host, &mut config).await?;

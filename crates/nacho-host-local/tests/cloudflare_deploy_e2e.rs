@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 mod common;
-#[path = "../../../plugins/runtime-cloudflare/tests/fixtures/http.rs"]
+#[path = "cloudflare/http.rs"]
 mod http;
 #[path = "cloudflare/plugin_update.rs"]
 mod plugin_update;
@@ -50,11 +50,7 @@ fn fixture() -> Result<Fixture> {
     let fixture = Fixture(root.clone());
     fs::create_dir_all(root.join(".bun/bin"))?;
     fs::create_dir(root.join("empty"))?;
-    fs::write(root.join("auth.py"), include_str!("cloudflare/cf.py"))?;
-    executable(
-        &root.join(".bun/bin/cf"),
-        include_str!("../../../plugins/runtime-cloudflare/tests/fixtures/cf.py"),
-    )?;
+    executable(&root.join(".bun/bin/cf"), include_str!("cloudflare/cf.py"))?;
     executable(&root.join(".bun/bin/gh"), include_str!("cloudflare/gh.sh"))?;
     Ok(fixture)
 }
@@ -221,13 +217,14 @@ async fn stored(kernel: &Kernel, key: &str) -> Result<Value> {
 }
 
 fn release(root: &Path, variant: &str, scenario: &str) -> Result<()> {
-    let script = include_str!("cloudflare/release.py").replace(
-        "api = 6 if sys.argv[2] == \"incompatible\" else 5",
-        "api = 7 if sys.argv[2] == \"incompatible\" else 6",
-    );
     let status = Command::new("python3")
         .current_dir(root)
-        .args(["-c", &script, variant, scenario])
+        .args([
+            "-c",
+            include_str!("cloudflare/release.py"),
+            variant,
+            scenario,
+        ])
         .status()?;
     assert!(status.success());
     fs::write(root.join("scenario"), scenario)?;

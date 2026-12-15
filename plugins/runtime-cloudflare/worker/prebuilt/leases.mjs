@@ -60,7 +60,7 @@ export class NachoSessionDo {
 }
 `;
 
-export async function exerciseLeases(config, token) {
+export async function exerciseLeases(config) {
   let now = start;
   let expires = 0;
   const shared = ownedSandbox("shared", `key-${digest(token)}`);
