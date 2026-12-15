@@ -38,7 +38,7 @@ fn disclosure(event: &SessionEvent, tools: &ToolIndex, grouped: bool) -> UiNode 
         trailing: Some(tool_trailing(&name, result)),
         icon: Some(tool_icon(&name, result).to_owned()),
         tone,
-        default_open: !succeeded,
+        default_open: false,
         live: result.is_none(),
         children,
     };

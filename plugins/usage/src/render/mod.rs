@@ -51,7 +51,7 @@ pub(crate) fn render_page(data: &UsageRenderData<'_>) -> UiNode {
         children: vec![boxed(
             NodeStyle {
                 axis: Axis::Vertical,
-                max_width: Some(920),
+                max_width: Some(976),
                 center_x: true,
                 gap: Some(16),
                 ..NodeStyle::default()
@@ -213,7 +213,7 @@ fn metric_tabs(active: UsageTab) -> UiNode {
 
 fn provider_color(data: &UsageRenderData<'_>, id: &str) -> &'static str {
     const COLORS: [&str; 6] = [
-        "#D78964", "#59B4A5", "#899CDA", "#D8A454", "#B18AC6", "#97B379",
+        "#CD6A49", "#3086B0", "#8A70CC", "#388D78", "#AF7820", "#AE5C85",
     ];
     let index = data
         .provider_options

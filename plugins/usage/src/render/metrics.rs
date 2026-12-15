@@ -89,6 +89,9 @@ pub(super) fn render_metrics_tab(data: &UsageRenderData<'_>, metric: Metric) -> 
             .take(PROVIDER_LIMIT)
             .map(|row| provider(data, row, metric)),
     );
+    if let Some(other) = other_provider_row(data, &providers, metric) {
+        left.push(other);
+    }
     let overview = UiNode::Grid {
         columns: 2,
         gap: 24,
@@ -163,6 +166,41 @@ fn provider(data: &UsageRenderData<'_>, row: &BreakdownRow, metric: Metric) -> U
         mono(value, TextSize::Base, UiTone::Default),
     );
     vcol(3, vec![title, text(detail, TextSize::Xs, UiTone::Muted)])
+}
+
+fn other_provider_row(
+    data: &UsageRenderData<'_>,
+    providers: &[&BreakdownRow],
+    metric: Metric,
+) -> Option<UiNode> {
+    if providers.len() <= PROVIDER_LIMIT {
+        return None;
+    }
+    let mut total = Amount::default();
+    for row in providers.iter().skip(PROVIDER_LIMIT) {
+        total.merge(&row.total);
+    }
+    let label = vec![
+        dot(chart::OTHER_COLOR),
+        text("Other", TextSize::Base, UiTone::Default),
+    ];
+    let calls = counted(total.calls, "call");
+    let value = metric.display(&total);
+    let share = metric.share(data.summary, &total);
+    let secondary = match metric {
+        Metric::Cost => format!("{} tokens", format_tokens(total.tokens)),
+        Metric::Tokens => total.cost_label(),
+    };
+    let detail = [share, secondary, calls]
+        .into_iter()
+        .filter(|v| v != "—")
+        .collect::<Vec<_>>()
+        .join("  ·  ");
+    let title = section_header(
+        hrow(8, Justify::Start, label),
+        mono(value, TextSize::Base, UiTone::Default),
+    );
+    Some(vcol(3, vec![title, text(detail, TextSize::Xs, UiTone::Muted)]))
 }
 
 pub(super) fn source_icon(data: &UsageRenderData<'_>, id: &str) -> Option<UiNode> {

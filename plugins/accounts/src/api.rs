@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::accounts::{
-    AccountProvider, AccountStatus, ListAccountsRes, RegisterAccountReq, UnregisterAccountReq,
+    AccountProvider, AccountScope, AccountStatus, ListAccountsRes, RegisterAccountReq,
+    UnregisterAccountReq,
 };
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::{services, topics};
@@ -89,16 +90,33 @@ async fn unregister<H: Host>(host: &H, req: UnregisterAccountReq) -> Result<Valu
 async fn list<H: Host>(host: &H) -> Result<Value, HostError> {
     let map = load_map(host).await?;
     let stored_primary = load_primary(host).await;
-    let accounts: Vec<AccountProvider> = map.into_values().collect();
+    let mut accounts: Vec<AccountProvider> = map.into_values().collect();
+    accounts.sort_by(|left, right| {
+        (right.scope == AccountScope::Workspace)
+            .cmp(&(left.scope == AccountScope::Workspace))
+            .then_with(|| right.priority.cmp(&left.priority))
+            .then_with(|| left.id.cmp(&right.id))
+    });
     let primary_id = stored_primary
-        .filter(|id| accounts.iter().any(|acc| &acc.id == id))
+        .filter(|id| {
+            accounts
+                .iter()
+                .any(|acc| &acc.id == id && acc.scope == AccountScope::Workspace)
+        })
         .or_else(|| {
             accounts
                 .iter()
-                .find(|acc| acc.status == AccountStatus::SignedIn)
+                .find(|acc| {
+                    acc.scope == AccountScope::Workspace && acc.status == AccountStatus::SignedIn
+                })
                 .map(|acc| acc.id.clone())
         })
-        .or_else(|| accounts.first().map(|acc| acc.id.clone()));
+        .or_else(|| {
+            accounts
+                .iter()
+                .find(|acc| acc.scope == AccountScope::Workspace)
+                .map(|acc| acc.id.clone())
+        });
     encode(&ListAccountsRes {
         accounts,
         primary_id,
