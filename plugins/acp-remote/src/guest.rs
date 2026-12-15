@@ -62,6 +62,7 @@ impl NachoPlugin for AcpRemotePlugin {
         let _ = ctx.subscribe(CLEAR_UPDATE_NOTICE_TOPIC)?;
         let _ = ctx.subscribe(REFRESH_CLOUD_LIST_TOPIC)?;
         let _ = ctx.subscribe(SYNC_STALE_STATUS_TOPIC)?;
+        let _ = ctx.subscribe(topics::UI_UPDATED)?;
         let host = WasmHost { ctx };
         block_on(api::mount(&host)).map_err(plugin_error)
     }

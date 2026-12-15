@@ -89,7 +89,31 @@ pub fn default_host_dispatch_policy() -> DispatchPolicy {
     for method in ["watch", "unwatch", "stream_state"] {
         policy = policy.with_method_class(services::HTTP, method, CallClass::Interactive);
     }
-    protect_turns(update_policy(policy))
+    protect_turns(update_policy(runtime_prefix_policy(policy)))
+}
+
+fn runtime_prefix_policy(mut policy: DispatchPolicy) -> DispatchPolicy {
+    for method in [
+        "pool_operation",
+        "sync_now",
+        "discover_account",
+        "check_account",
+        "deploy_new_account",
+        "enroll_existing_account",
+        "compute_status",
+        "remote_git_status",
+        "list_sessions",
+        "get_events",
+        "pull_changes",
+        "sleep_sandboxes",
+    ] {
+        policy = policy.with_prefix_method_class(
+            services::RUNTIME_PREFIX,
+            method,
+            CallClass::LongRunning,
+        );
+    }
+    policy
 }
 
 fn update_policy(policy: DispatchPolicy) -> DispatchPolicy {
@@ -122,6 +146,7 @@ pub(crate) fn concurrent_wasm_methods(
         return &[
             "run_turn",
             "resume",
+            "pool_operation",
             "turn_status",
             "cancel_turn",
             "steer",
@@ -206,14 +231,33 @@ pub async fn boot_full_kernel_with_options(
     boot_full_kernel_with_policy(db_path, safe_mode, default_host_dispatch_policy()).await
 }
 
+#[derive(Default)]
+pub struct HostBootOverrides {
+    pub http_plugin: Option<(Arc<LocalHttpPlugin>, Arc<dyn nacho_kernel::PluginInstance>)>,
+    pub env_plugin: Option<Arc<dyn nacho_kernel::PluginInstance>>,
+    pub workspace_plugin: Option<Arc<dyn nacho_kernel::PluginInstance>>,
+}
+
 pub async fn boot_full_kernel_with_policy(
     db_path: Option<&Path>,
     safe_mode: bool,
     policy: DispatchPolicy,
 ) -> Result<(Kernel, Arc<RpcAcpPlugin>), KernelError> {
+    boot_full_kernel_with_overrides(db_path, safe_mode, policy, HostBootOverrides::default()).await
+}
+
+pub async fn boot_full_kernel_with_overrides(
+    db_path: Option<&Path>,
+    safe_mode: bool,
+    policy: DispatchPolicy,
+    overrides: HostBootOverrides,
+) -> Result<(Kernel, Arc<RpcAcpPlugin>), KernelError> {
     let loader = Arc::new(WasmtimeLoader::new(tokio::runtime::Handle::current())?);
-    let kernel = Kernel::with_loader_and_policy(Arc::clone(&loader) as Arc<dyn nacho_kernel::PluginLoader>, policy);
-    let kernel_control = mount_host_capabilities(&kernel, db_path, loader).await?;
+    let kernel = Kernel::with_loader_and_policy(
+        Arc::clone(&loader) as Arc<dyn nacho_kernel::PluginLoader>,
+        policy,
+    );
+    let kernel_control = mount_host_capabilities(&kernel, db_path, loader, overrides).await?;
     mount_standard_plugins(&kernel).await?;
     let rpc = Arc::new(RpcAcpPlugin::new());
     kernel
@@ -233,6 +277,7 @@ async fn mount_host_capabilities(
     kernel: &Kernel,
     db_path: Option<&Path>,
     loader: Arc<WasmtimeLoader>,
+    overrides: HostBootOverrides,
 ) -> Result<Arc<KernelControlPlugin>, KernelError> {
     let storage = match db_path {
         Some(path) => SqliteStoragePlugin::open(path)?,
@@ -242,18 +287,29 @@ async fn mount_host_capabilities(
     kernel
         .register_plugin(storage.clone(), Payload::empty())
         .await?;
-    let http = Arc::new(LocalHttpPlugin::new());
+    let (http, http_instance): (Arc<LocalHttpPlugin>, Arc<dyn nacho_kernel::PluginInstance>) =
+        match overrides.http_plugin {
+            Some(pair) => pair,
+            None => {
+                let plugin = Arc::new(LocalHttpPlugin::new());
+                (plugin.clone(), plugin)
+            }
+        };
     kernel
-        .register_plugin(http.clone(), Payload::empty())
+        .register_plugin(http_instance, Payload::empty())
         .await?;
     kernel
         .register_plugin(Arc::new(LocalWasmExecPlugin::new()), Payload::empty())
         .await?;
+    let env_plugin = overrides
+        .env_plugin
+        .unwrap_or_else(|| Arc::new(LocalEnvPlugin::new()));
+    kernel.register_plugin(env_plugin, Payload::empty()).await?;
+    let workspace_plugin = overrides
+        .workspace_plugin
+        .unwrap_or_else(|| Arc::new(LocalWorkspacePlugin::new()));
     kernel
-        .register_plugin(Arc::new(LocalEnvPlugin::new()), Payload::empty())
-        .await?;
-    kernel
-        .register_plugin(Arc::new(LocalWorkspacePlugin::new()), Payload::empty())
+        .register_plugin(workspace_plugin, Payload::empty())
         .await?;
     kernel
         .register_plugin(Arc::new(LocalBrowserAuthPlugin::new()), Payload::empty())

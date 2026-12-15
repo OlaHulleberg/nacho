@@ -327,7 +327,7 @@ impl WasmPluginInstance {
         let runtime = service == nacho_contracts::services::RUNTIMES
             || service.starts_with(nacho_contracts::services::RUNTIME_PREFIX);
         if runtime && methods.contains(&method) {
-            return Some(if matches!(method, "run_turn" | "resume") {
+            return Some(if matches!(method, "run_turn" | "resume" | "pool_operation") {
                 ConcurrentAction::PooledOnly
             } else {
                 ConcurrentAction::Unserialized

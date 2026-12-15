@@ -50,3 +50,10 @@ These rules are mandatory for all humans and coding agents working in this repos
 
 - Usage-limit providers and external integrations MUST **ONLY** query officially documented public REST endpoints explicitly intended for clients (for example, OpenCode Go's `GET https://opencode.ai/inference/go/v1/usage`, documented at `https://opencode.ai/docs/go/#usage`) or native local CLI/ACP protocols.
 - **NEVER** call undocumented or internal subscription endpoints, scrape web dashboards, or spoof first-party client headers or tokens. Many subscription plans prohibit direct undocumented polling and will suspend or ban user accounts.
+
+## 6. Full-App E2E Verification & Agent Dogfooding
+
+- When touching cloud runtimes, ACP plugins, WASM lifecycle/hot-swap, onboarding, sync, host timeouts, or UI flows, verify end-to-end using the hermetic full-app suite (works in sandboxes and CI with zero credentials):
+  - `cargo test -p nacho-host-local --test full_app_e2e -- --test-threads=1`
+- To interactively dogfood UI state, actions, WASM reloads, restarts, and `diagnostics.jsonl` invariants (hermetic or isolated live profile), use the interactive driver CLI documented in `docs/e2e-harness.md`:
+  - `cargo run -p nacho-host-local --example nacho_driver -- --mode hermetic --onboard-cloud --cmd '{"cmd":"status"}' --cmd '{"cmd":"diagnostics","assert_clean":true}'`

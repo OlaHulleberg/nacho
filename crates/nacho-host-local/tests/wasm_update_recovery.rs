@@ -392,12 +392,18 @@ async fn distinct_check_ids_and_runtime_reads_run_concurrently_without_starvatio
     assert!(!slow_pool.is_finished());
 
     advance(Duration::from_secs(31)).await;
-    for task in [slow_check, dup_check, slow_pool] {
+    for task in [slow_check, dup_check] {
         assert!(matches!(
             timeout(SHORT, task).await??,
             Err(KernelError::CallTimeout { .. })
         ));
     }
+    assert!(!slow_pool.is_finished());
+    advance(Duration::from_secs(600)).await;
+    assert!(matches!(
+        timeout(SHORT, slow_pool).await??,
+        Err(KernelError::CallTimeout { .. })
+    ));
     responsive(&kernel).await
 }
 
@@ -407,10 +413,15 @@ async fn runtime_turns_leave_the_primary_instance_free_for_events() -> TestResul
     kernel
         .register_plugin(loader.load_async(&fixture()?).await?, Payload::empty())
         .await?;
-    for method in ["run_turn", "resume"] {
+    for method in ["run_turn", "resume", "pool_operation"] {
         let k = kernel.clone();
+        let input = if method == "pool_operation" {
+            Payload::json(&json!({"wait":true}))?
+        } else {
+            Payload::empty()
+        };
         let turn = tokio::spawn(async move {
-            k.call_service(RUNTIME_SERVICE, method, Payload::empty()).await
+            k.call_service(RUNTIME_SERVICE, method, input).await
         });
         timeout(Duration::from_secs(5), probe.waiting.notified()).await?;
         timeout(SHORT, kernel.emit("fixture.ack", Payload::empty())).await??;

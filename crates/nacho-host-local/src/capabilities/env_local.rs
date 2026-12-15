@@ -1,3 +1,5 @@
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -24,9 +26,7 @@ impl LocalEnvPlugin {
         if let Some(cached) = self.cached_detect() {
             return Payload::json(&cached);
         }
-        let cwd = std::env::current_dir()
-            .ok()
-            .and_then(|path| path.to_str().map(str::to_owned));
+        let cwd = resolve_workspace_cwd();
         let res = DetectEnvRes {
             detected: Vec::new(),
             cwd,
@@ -60,6 +60,57 @@ fn read_env_var(name: &str) -> Option<String> {
         .ok()
         .map(|val| val.trim().to_owned())
         .filter(|val| !val.is_empty())
+}
+
+fn resolve_workspace_cwd() -> Option<String> {
+    let current = std::env::current_dir().ok();
+    let owd = std::env::var_os("OWD")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let appimage = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty());
+    let appdir = std::env::var_os("APPDIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    resolve_cwd(
+        current.as_deref(),
+        owd.as_deref(),
+        appimage.as_deref(),
+        appdir.as_deref(),
+    )
+}
+
+pub fn resolve_cwd(
+    current: Option<&Path>,
+    owd: Option<&Path>,
+    appimage: Option<&OsStr>,
+    appdir: Option<&Path>,
+) -> Option<String> {
+    let in_appimage = appimage.is_some() || appdir.is_some();
+    if in_appimage
+        && let Some(origin) = owd
+        && origin.is_dir()
+        && !is_appimage_mount_path(origin, appdir)
+    {
+        return origin.to_str().map(str::to_owned);
+    }
+    let dir = current?;
+    if is_appimage_mount_path(dir, appdir) {
+        return None;
+    }
+    dir.to_str().map(str::to_owned)
+}
+
+fn is_appimage_mount_path(path: &Path, appdir: Option<&Path>) -> bool {
+    if appdir.is_some_and(|dir| !dir.as_os_str().is_empty() && path.starts_with(dir)) {
+        return true;
+    }
+    let mut components = path.components();
+    matches!(components.next(), Some(Component::RootDir))
+        && matches!(components.next(), Some(Component::Normal(first)) if first == "tmp")
+        && matches!(
+            components.next(),
+            Some(Component::Normal(second)) if second.to_str().is_some_and(|name| name.starts_with(".mount_"))
+        )
 }
 
 fn is_valid_env_var_name(name: &str) -> bool {
@@ -158,5 +209,36 @@ mod tests {
         .and_then(|p| plugin.read_env_key(p).ok())
         .and_then(|p| p.parse_json::<ReadEnvKeyRes>().ok());
         assert_eq!(missing, Some(ReadEnvKeyRes { value: None }));
+    }
+
+    #[test]
+    fn resolve_cwd_prefers_owd_and_blocks_appimage_mount_paths() {
+        let mount_usr = Path::new("/tmp/.mount_NachoAbc123/usr");
+        let appdir = Path::new("/tmp/.mount_NachoAbc123");
+        let real_dir = std::env::temp_dir();
+
+        assert_eq!(
+            resolve_cwd(
+                Some(mount_usr),
+                Some(real_dir.as_path()),
+                Some(OsStr::new("/home/user/Nacho.AppImage")),
+                Some(appdir),
+            ),
+            real_dir.to_str().map(str::to_owned)
+        );
+        assert_eq!(
+            resolve_cwd(
+                Some(mount_usr),
+                None,
+                Some(OsStr::new("/home/user/Nacho.AppImage")),
+                Some(appdir),
+            ),
+            None
+        );
+        assert_eq!(resolve_cwd(Some(mount_usr), None, None, None), None);
+        assert_eq!(
+            resolve_cwd(Some(real_dir.as_path()), None, None, Some(appdir)),
+            real_dir.to_str().map(str::to_owned)
+        );
     }
 }

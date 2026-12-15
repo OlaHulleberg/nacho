@@ -2119,3 +2119,45 @@ fn cloud_sync_stale_status_defer_schedules_timer_and_runs_on_event() {
     .unwrap();
     assert_eq!(cached, projection);
 }
+
+#[test]
+fn cloud_mode_lifecycle_never_clobbers_providers_with_local_missing() {
+    use nacho_contracts::acp_remote::UnregisterAcpHarnessReq;
+    use nacho_contracts::providers::{KeySource, ProviderPreset};
+    use serde_json::json;
+
+    let host = FakeHost::default();
+    block_on(crate::store::put(&host, "runtimes", "default", &"cloud")).unwrap();
+    let mut harness = sample_harness();
+    harness.auth = Some(serde_json::from_value(json!({"login_args":["login"]})).unwrap());
+    let preset = api::preset_for_harness(&harness, None, true, true);
+    block_on(crate::store::put(&host, "providers_reg", &preset.id, &preset)).unwrap();
+    *host.preset.lock().unwrap() = Some(preset.clone());
+
+    block_on(api::mount(&host)).unwrap();
+    let reg = encode(&RegisterAcpHarnessReq { harness: harness.clone() }).unwrap();
+    block_on(api::dispatch(&host, services::ACP_REMOTE, "register_harness", reg)).unwrap();
+    let unreg = encode(&UnregisterAcpHarnessReq { id: harness.id.clone() }).unwrap();
+    block_on(api::dispatch(&host, services::ACP_REMOTE, "unregister_harness", unreg)).unwrap();
+    assert_eq!(host.preset.lock().unwrap().as_ref().unwrap().key_source, KeySource::NotRequired);
+
+    *host.pool_projection.lock().unwrap() = json!({
+        "active_host_id":"remote", "idle_timeout_secs":120,
+        "hosts":[{"id":"remote","label":"Remote host","service":"fixture","plugin_id":"test",
+            "icon":"","description":"","enabled":true,"readiness":"ready"}],
+        "harnesses":[harness],
+        "auth_statuses":[{"harness_id":"demo-cli","state":"signed_in","detail":"ok"}],
+        "catalogs":{}, "dismissed":{}, "fast_text_ready":true
+    });
+    let timer = pop_acp_timer(&host, crate::manifest::REFRESH_CLOUD_LIST_TOPIC);
+    block_on(api::handle_event(&host, &timer.topic, timer.payload)).unwrap();
+
+    for kind in ["sync_pull", "runtimes"] {
+        let missing = ProviderPreset { key_source: KeySource::Missing, ..preset.clone() };
+        block_on(crate::store::put(&host, "providers_reg", &preset.id, &missing)).unwrap();
+        *host.preset.lock().unwrap() = None;
+        block_on(api::handle_event(&host, topics::UI_UPDATED, json!({"kind":kind}))).unwrap();
+        let reprojected = host.preset.lock().unwrap().clone().unwrap();
+        assert_eq!((reprojected.id, reprojected.key_source), (preset.id.clone(), KeySource::NotRequired));
+    }
+}

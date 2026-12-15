@@ -105,6 +105,40 @@ pub(crate) async fn cached<H: Host>(
     cached.map(|entry| decode(entry.result)).transpose()
 }
 
+pub(crate) async fn sync_cached_providers<H: Host>(
+    host: &H,
+    runtime: &str,
+) -> Result<bool, HostError> {
+    let key = cache_key(host, runtime).await?;
+    if let Some(entry) = store::get::<CachedList, _>(host, NAMESPACE, &key).await?
+        && let Ok(projection) = decode::<Projection>(entry.result.clone())
+    {
+        sync_providers(host, projection.snapshot, &entry.result).await?;
+        return Ok(true);
+    }
+    schedule_refresh(host, runtime, &key).await;
+    Ok(false)
+}
+
+pub(crate) async fn reconcile_on_update<H: Host>(
+    host: &H,
+    runtime: &str,
+    force_refresh: bool,
+) -> Result<(), HostError> {
+    let key = cache_key(host, runtime).await?;
+    if let Some(entry) = store::get::<CachedList, _>(host, NAMESPACE, &key).await?
+        && let Ok(projection) = decode::<Projection>(entry.result.clone())
+    {
+        sync_providers(host, projection.snapshot, &entry.result).await?;
+        if force_refresh || !entry.fresh(&Value::Null) {
+            schedule_refresh(host, runtime, &key).await;
+        }
+        return Ok(());
+    }
+    schedule_refresh(host, runtime, &key).await;
+    Ok(())
+}
+
 fn complete_list(result: &Value) -> bool {
     result["hosts"].is_array() && result["harnesses"].is_array()
 }
