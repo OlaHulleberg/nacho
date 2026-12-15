@@ -463,8 +463,6 @@ fn render_placeholder(
         .items_center()
         .justify_center()
         .bg(palette.card)
-        .border_1()
-        .border_color(palette.border)
         .flex_shrink_0();
     if let Some(w) = spec.width {
         box_el = box_el.w(px(f32::from(w)));

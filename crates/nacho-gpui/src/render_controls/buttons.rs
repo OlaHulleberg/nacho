@@ -28,7 +28,7 @@ fn button_style(variant: ButtonVariant, palette: NachoPalette) -> ButtonStyle {
         ButtonVariant::Primary | ButtonVariant::CircleSend => ButtonStyle {
             bg: palette.accent,
             hover_bg: palette.accent_hover,
-            pressed_bg: palette.accent.blend(palette.accent_ink.opacity(0.24)),
+            pressed_bg: palette.accent_pressed,
             border: None,
             hover_border: None,
             fg: palette.accent_ink,
@@ -36,11 +36,11 @@ fn button_style(variant: ButtonVariant, palette: NachoPalette) -> ButtonStyle {
             hover_fg: palette.accent_ink,
         },
         ButtonVariant::Secondary => ButtonStyle {
-            bg: palette.card,
+            bg: palette.control,
             hover_bg: palette.hover,
             pressed_bg: palette.pressed,
-            border: Some(palette.border),
-            hover_border: Some(palette.border_strong),
+            border: None,
+            hover_border: None,
             fg: palette.text,
             icon_fg: palette.muted,
             hover_fg: palette.text,
@@ -57,10 +57,10 @@ fn button_style(variant: ButtonVariant, palette: NachoPalette) -> ButtonStyle {
         },
         ButtonVariant::CompactIcon => ButtonStyle {
             bg: gpui::transparent_black(),
-            hover_bg: palette.pressed,
-            pressed_bg: palette.border_strong,
-            border: Some(gpui::transparent_black()),
-            hover_border: Some(palette.border_strong),
+            hover_bg: palette.hover,
+            pressed_bg: palette.pressed,
+            border: None,
+            hover_border: None,
             fg: palette.muted,
             icon_fg: palette.muted,
             hover_fg: palette.text,
@@ -73,21 +73,15 @@ fn danger_button_style(palette: NachoPalette) -> ButtonStyle {
     ButtonStyle {
         bg: palette.failed_bg,
         hover_bg: Hsla {
-            a: 0.26,
+            a: 0.24,
             ..palette.failed_fg
         },
         pressed_bg: Hsla {
             a: 0.34,
             ..palette.failed_fg
         },
-        border: Some(Hsla {
-            a: 0.32,
-            ..palette.failed_fg
-        }),
-        hover_border: Some(Hsla {
-            a: 0.55,
-            ..palette.failed_fg
-        }),
+        border: None,
+        hover_border: None,
         fg: palette.failed_fg,
         icon_fg: palette.failed_fg,
         hover_fg: palette.failed_fg,

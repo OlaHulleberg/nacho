@@ -1,5 +1,5 @@
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
+    Align, Axis, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
 };
 use serde_json::json;
 
@@ -59,15 +59,13 @@ pub(super) fn header(
             vec![segments(buttons.collect())],
         ));
     }
-    let height =
-        2 * HEADER_INSET + ROW_HEIGHT + 1 + (ROW_HEIGHT + ROW_GAP) * (rows.len() - 1) as u16;
+    let height = 2 * HEADER_INSET + ROW_HEIGHT + (ROW_HEIGHT + ROW_GAP) * (rows.len() - 1) as u16;
     nodes::boxed(
         NodeStyle {
             height: Some(height),
             padding_x: Some(8),
             padding_y: Some(HEADER_INSET),
             gap: Some(ROW_GAP),
-            border: Some(BorderSide::Bottom),
             ..NodeStyle::default()
         },
         rows,

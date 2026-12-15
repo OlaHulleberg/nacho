@@ -234,11 +234,6 @@ fn profile_trigger_shell(
     is_open: bool,
     palette: NachoPalette,
 ) -> gpui::Stateful<gpui::Div> {
-    let hover_border = if is_open {
-        palette.border_strong
-    } else {
-        palette.border
-    };
     h_flex()
         .id(id)
         .group(group_id)
@@ -249,19 +244,13 @@ fn profile_trigger_shell(
         .px_2()
         .py_1p5()
         .rounded(px(9.))
-        .border_1()
-        .border_color(if is_open {
-            palette.border_strong
-        } else {
-            gpui::transparent_black()
-        })
         .cursor_pointer()
         .bg(if is_open {
             palette.hover
         } else {
             gpui::transparent_black()
         })
-        .hover(move |s| s.bg(palette.hover).border_color(hover_border))
+        .hover(move |s| s.bg(palette.hover))
         .active(move |s| s.bg(palette.pressed))
 }
 
@@ -339,8 +328,6 @@ fn render_profile_avatar(
         .size(px(28.))
         .rounded(px(7.))
         .bg(palette.card)
-        .border_1()
-        .border_color(palette.border)
         .flex()
         .items_center()
         .justify_center()
@@ -409,16 +396,8 @@ fn style_dropdown_trigger(
             .w_full()
             .px_3()
             .py_2()
-            .bg(if is_open { palette.hover } else { palette.card })
-            .border_1()
-            .border_color(if is_open { palette.accent } else { palette.border })
-            .hover(move |s| {
-                s.bg(palette.hover).border_color(if is_open {
-                    palette.accent
-                } else {
-                    palette.border_strong
-                })
-            })
+            .bg(if is_open { palette.hover } else { palette.control })
+            .hover(move |s| s.bg(palette.hover))
     } else {
         trigger
             .max_w(px(260.))
@@ -553,7 +532,7 @@ pub(crate) fn dropdown_menu_shell(
             .rounded(px(15.))
             .bg(palette.card)
             .border_1()
-            .border_color(palette.border)
+            .border_color(palette.floating_edge)
             .shadow_lg()
             .overflow_hidden(),
         width,
@@ -634,7 +613,7 @@ fn render_dropdown_side_panel(
         .flex_shrink_0()
         .justify_between()
         .border_l_1()
-        .border_color(palette.border);
+        .border_color(palette.hairline_soft);
     if !panel.items.is_empty() {
         let rows: Vec<AnyElement> = panel
             .items
@@ -673,7 +652,7 @@ fn render_side_panel_header(panel: &DropdownSidePanel, palette: NachoPalette) ->
         .gap_2()
         .px_3()
         .border_b_1()
-        .border_color(palette.border)
+        .border_color(palette.hairline_soft)
         .bg(palette.panel)
         .child(
             div()
@@ -722,12 +701,10 @@ fn render_side_panel_footer_picker(
         .p(px(2.))
         .rounded(px(8.))
         .bg(palette.panel)
-        .border_1()
-        .border_color(palette.border)
         .children(segs);
     let mut box_el = v_flex().w_full().gap_1p5().px_3().py_2p5();
     if has_top {
-        box_el = box_el.border_t_1().border_color(palette.border);
+        box_el = box_el.border_t_1().border_color(palette.hairline_soft);
     }
     box_el = box_el
         .child(

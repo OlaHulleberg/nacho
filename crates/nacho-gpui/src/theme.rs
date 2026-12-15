@@ -20,17 +20,22 @@ pub struct NachoPalette {
     pub canvas: Hsla,
     pub panel: Hsla,
     pub card: Hsla,
+    pub control: Hsla,
     pub hover: Hsla,
     pub pressed: Hsla,
     pub code_bg: Hsla,
     pub user_bubble: Hsla,
     pub border: Hsla,
     pub border_strong: Hsla,
+    pub hairline: Hsla,
+    pub hairline_soft: Hsla,
+    pub floating_edge: Hsla,
     pub text: Hsla,
     pub muted: Hsla,
     pub accent: Hsla,
     pub accent_soft: Hsla,
     pub accent_hover: Hsla,
+    pub accent_pressed: Hsla,
     pub accent_ink: Hsla,
     pub active_fg: Hsla,
     pub active_bg: Hsla,
@@ -43,7 +48,7 @@ pub struct NachoPalette {
 
 impl NachoPalette {
     pub fn separator(self) -> Hsla {
-        self.border.opacity(0.30)
+        self.hairline
     }
     pub fn ring(self) -> gpui::BoxShadow {
         gpui::BoxShadow::new(gpui::px(0.), gpui::px(0.), self.accent)
@@ -59,21 +64,26 @@ impl NachoPalette {
     }
 
     pub fn dark() -> Self {
-        Self {
+        let mut out = Self {
             canvas: rgb(0x09090B).into(),
             panel: rgb(0x0E0F12).into(),
             card: rgb(0x141519).into(),
+            control: rgb(0x141519).into(),
             hover: rgb(0x1C1E24).into(),
             pressed: rgb(0x24272F).into(),
             code_bg: rgb(0x0C0D10).into(),
             user_bubble: rgb(0x1B1D23).into(),
             border: rgb(0x22242B).into(),
             border_strong: rgb(0x343742).into(),
+            hairline: gpui::transparent_black(),
+            hairline_soft: gpui::transparent_black(),
+            floating_edge: gpui::transparent_black(),
             text: rgb(0xF4F5F7).into(),
             muted: rgb(0x9498A4).into(),
             accent: rgb(0x5B76FF).into(),
             accent_soft: rgba(0x5B76FF24).into(),
             accent_hover: rgb(0x6F88FF).into(),
+            accent_pressed: rgb(0x7D94FF).into(),
             accent_ink: rgb(0xFFFFFF).into(),
             active_fg: rgb(0x34D399).into(),
             active_bg: rgba(0x10B9811E).into(),
@@ -82,25 +92,32 @@ impl NachoPalette {
             failed_fg: rgb(0xF87171).into(),
             failed_bg: rgba(0xEF444422).into(),
             radius: 10.0,
-        }
+        };
+        out.derive_tokens();
+        out
     }
 
     pub fn light() -> Self {
-        Self {
+        let mut out = Self {
             canvas: rgb(0xFAFAFB).into(),
             panel: rgb(0xF4F4F6).into(),
             card: rgb(0xFFFFFF).into(),
+            control: rgb(0xFFFFFF).into(),
             hover: rgb(0xECECEF).into(),
             pressed: rgb(0xE2E2E8).into(),
             code_bg: rgb(0xF2F2F5).into(),
             user_bubble: rgb(0xEBEBF0).into(),
             border: rgb(0xE4E4E8).into(),
             border_strong: rgb(0xCFCFD8).into(),
+            hairline: gpui::transparent_black(),
+            hairline_soft: gpui::transparent_black(),
+            floating_edge: gpui::transparent_black(),
             text: rgb(0x18181B).into(),
             muted: rgb(0x6E6E78).into(),
             accent: rgb(0x3B5BDB).into(),
             accent_soft: rgba(0x3B5BDB1A).into(),
             accent_hover: rgb(0x4C6EF5).into(),
+            accent_pressed: rgb(0x364FC7).into(),
             accent_ink: rgb(0xFFFFFF).into(),
             active_fg: rgb(0x059669).into(),
             active_bg: rgba(0x10B98118).into(),
@@ -109,7 +126,25 @@ impl NachoPalette {
             failed_fg: rgb(0xDC2626).into(),
             failed_bg: rgba(0xEF44441A).into(),
             radius: 10.0,
-        }
+        };
+        out.derive_tokens();
+        out
+    }
+
+    fn derive_tokens(&mut self) {
+        self.hairline = with_alpha(self.text, 0.07);
+        self.hairline_soft = with_alpha(self.text, 0.06);
+        self.floating_edge = with_alpha(self.text, 0.08);
+        self.border_strong = mix_srgb(self.border, self.text, 0.08);
+        self.pressed = mix_srgb(self.hover, self.text, 0.045);
+        self.control = mix_srgb(self.card, self.text, 0.045);
+        self.accent_soft = with_alpha(self.accent, 0.10);
+        self.accent_hover = mix_srgb(self.accent, self.text, 0.08);
+        self.accent_pressed = mix_srgb(self.accent, self.text, 0.14);
+        self.accent_ink = best_contrast_ink(self.accent);
+        self.active_bg = with_alpha(self.active_fg, 0.14);
+        self.pending_bg = with_alpha(self.pending_fg, 0.14);
+        self.failed_bg = with_alpha(self.failed_fg, 0.14);
     }
 
     pub fn apply_patch(&self, patch: &ThemePatch) -> Self {
@@ -121,35 +156,17 @@ impl NachoPalette {
         apply_hex(&mut out.canvas, patch.canvas.as_deref());
         apply_hex(&mut out.card, patch.surface.as_deref());
         apply_hex(&mut out.panel, patch.panel.as_deref());
-        let is_light = patch
-            .mode
-            .as_deref()
-            .is_some_and(|m| m.trim().eq_ignore_ascii_case("light"));
         apply_hex(&mut out.hover, patch.hover.as_deref());
-        if patch.hover.is_some() {
-            out.pressed = shift_lightness(out.hover, if is_light { -0.04 } else { 0.04 });
-        }
         apply_hex(&mut out.code_bg, patch.code_bg.as_deref());
         apply_hex(&mut out.user_bubble, patch.user_bubble.as_deref());
         apply_hex(&mut out.border, patch.border.as_deref());
-        if patch.border.is_some() {
-            out.border_strong = shift_lightness(out.border, if is_light { -0.08 } else { 0.08 });
-        }
         apply_hex(&mut out.text, patch.text.as_deref());
         apply_hex(&mut out.muted, patch.muted.as_deref());
-        if let Some(color) = patch.accent.as_deref().and_then(parse_hex_color) {
-            out.accent = color;
-            out.accent_soft = with_alpha(color, 0.14);
-            out.accent_hover = shift_lightness(color, 0.05);
-            out.accent_ink = if color.l > 0.62 {
-                rgb(0x171619).into()
-            } else {
-                rgb(0xFFFFFF).into()
-            };
-        }
-        apply_tone(&mut out.active_fg, &mut out.active_bg, patch.success.as_deref());
-        apply_tone(&mut out.pending_fg, &mut out.pending_bg, patch.warning.as_deref());
-        apply_tone(&mut out.failed_fg, &mut out.failed_bg, patch.danger.as_deref());
+        apply_hex(&mut out.accent, patch.accent.as_deref());
+        apply_hex(&mut out.active_fg, patch.success.as_deref());
+        apply_hex(&mut out.pending_fg, patch.warning.as_deref());
+        apply_hex(&mut out.failed_fg, patch.danger.as_deref());
+        out.derive_tokens();
         if let Some(radius) = patch.radius {
             out.radius = f32::from(radius);
         }
@@ -303,31 +320,26 @@ pub fn apply_gpui_theme_with_patch(base_mode: NachoThemeMode, patch: &ThemePatch
         theme.mono_font_family = ui_mono().into();
         theme.colors.background = palette.canvas;
         theme.colors.foreground = palette.text;
-        theme.colors.border = palette.border;
+        theme.colors.border = palette.hairline;
         theme.colors.input = palette.border;
         theme.colors.muted = palette.card;
         theme.colors.muted_foreground = palette.muted;
         theme.colors.primary = palette.accent;
         theme.colors.primary_hover = palette.accent_hover;
-        theme.colors.primary_active = palette.accent_hover;
+        theme.colors.primary_active = palette.accent_pressed;
         theme.colors.primary_foreground = palette.accent_ink;
         theme.colors.button_primary = palette.accent;
         theme.colors.button_primary_hover = palette.accent_hover;
-        theme.colors.button_primary_active = palette.accent_hover;
+        theme.colors.button_primary_active = palette.accent_pressed;
         theme.colors.button_primary_foreground = palette.accent_ink;
-        let btn_sec_hover = if mode == NachoThemeMode::Dark {
-            rgb(0x25262B).into()
-        } else {
-            rgb(0xE4E4E7).into()
-        };
-        theme.colors.secondary = palette.hover;
+        theme.colors.secondary = palette.control;
         theme.colors.secondary_foreground = palette.text;
-        theme.colors.secondary_hover = btn_sec_hover;
-        theme.colors.secondary_active = btn_sec_hover;
-        theme.colors.button_secondary = palette.hover;
+        theme.colors.secondary_hover = palette.hover;
+        theme.colors.secondary_active = palette.pressed;
+        theme.colors.button_secondary = palette.control;
         theme.colors.button_secondary_foreground = palette.text;
-        theme.colors.button_secondary_hover = btn_sec_hover;
-        theme.colors.button_secondary_active = btn_sec_hover;
+        theme.colors.button_secondary_hover = palette.hover;
+        theme.colors.button_secondary_active = palette.pressed;
         theme.colors.accent = palette.hover;
         theme.colors.accent_foreground = palette.text;
         theme.colors.popover = palette.panel;
@@ -352,21 +364,48 @@ fn apply_hex(slot: &mut Hsla, raw: Option<&str>) {
     }
 }
 
-fn apply_tone(fg: &mut Hsla, bg: &mut Hsla, raw: Option<&str>) {
-    if let Some(color) = raw.and_then(parse_hex_color) {
-        *fg = color;
-        *bg = with_alpha(color, 0.14);
-    }
-}
-
 fn with_alpha(color: Hsla, a: f32) -> Hsla {
     Hsla { a, ..color }
 }
 
-fn shift_lightness(color: Hsla, delta: f32) -> Hsla {
-    Hsla {
-        l: (color.l + delta).clamp(0.0, 1.0),
-        ..color
+fn mix_srgb(base: Hsla, target: Hsla, weight: f32) -> Hsla {
+    let a: gpui::Rgba = base.into();
+    let b: gpui::Rgba = target.into();
+    let mix = |c0: f32, c1: f32| -> u32 {
+        (((c0 + (c1 - c0) * weight).clamp(0.0, 1.0) * 255.0).round() as u32).min(255)
+    };
+    let r = mix(a.r, b.r);
+    let g = mix(a.g, b.g);
+    let bl = mix(a.b, b.b);
+    rgb((r << 16) | (g << 8) | bl).into()
+}
+
+fn relative_luminance(color: Hsla) -> f64 {
+    let c: gpui::Rgba = color.into();
+    let linear = |v: f32| -> f64 {
+        let ch = f64::from(v.clamp(0.0, 1.0));
+        if ch <= 0.04045 {
+            ch / 12.92
+        } else {
+            ((ch + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+}
+
+fn contrast_ratio(a: Hsla, b: Hsla) -> f64 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+fn best_contrast_ink(bg: Hsla) -> Hsla {
+    let dark_ink: Hsla = rgb(0x171619).into();
+    let light_ink: Hsla = rgb(0xFFFFFF).into();
+    if contrast_ratio(dark_ink, bg) >= contrast_ratio(light_ink, bg) {
+        dark_ink
+    } else {
+        light_ink
     }
 }
 

@@ -8,8 +8,8 @@ mod primitives;
 use std::collections::BTreeMap;
 
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, NodeStyle, ScrollMode, SurfaceBg, TextSize, UiNode,
-    UiTone, WindowRegion,
+    Align, Axis, ButtonVariant, NodeStyle, ScrollMode, SurfaceBg, TextSize, UiNode, UiTone,
+    WindowRegion,
 };
 use nacho_contracts::usage::UsageLimitSnapshot;
 use serde_json::json;
@@ -80,7 +80,6 @@ fn render_header(data: &UsageRenderData<'_>) -> UiNode {
             height: Some(46),
             padding_x: Some(16),
             bg: Some(SurfaceBg::Panel),
-            border: Some(BorderSide::Bottom),
             window_region: WindowRegion::Drag,
             ..NodeStyle::default()
         },

@@ -129,12 +129,18 @@ impl LightboxState {
             .rounded(px(20.))
             .bg(palette.card.opacity(0.96))
             .border_1()
-            .border_color(palette.border_strong)
+            .border_color(palette.floating_edge)
             .shadow_md()
             .child(self.button(Command::Out, palette, cx))
             .child(self.button(Command::Actual, palette, cx))
             .child(self.button(Command::In, palette, cx))
-            .child(div().mx(px(4.)).w(px(1.)).h(px(16.)).bg(palette.border))
+            .child(
+                div()
+                    .mx(px(4.))
+                    .w(px(1.))
+                    .h(px(16.))
+                    .bg(palette.hairline_soft),
+            )
             .child(self.button(Command::Fit, palette, cx))
     }
 

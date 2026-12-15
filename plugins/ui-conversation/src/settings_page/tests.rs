@@ -225,7 +225,7 @@ fn review_keeps_every_cost_and_places_cancel_before_and_after_the_table() {
 }
 
 #[test]
-fn appearance_uses_an_opaque_label_card_inside_the_selected_ring() {
+fn appearance_uses_an_opaque_label_card_and_checkmark_without_accent_ring() {
     for mode in ["light", "dark"] {
         let studio = StudioState {
             theme_mode: mode.into(),
@@ -235,8 +235,9 @@ fn appearance_uses_an_opaque_label_card_inside_the_selected_ring() {
         let themes = tree["children"][1]["children"].as_array().unwrap();
         let selected = themes
             .iter()
-            .find(|node| node["style"]["bg"] == "accent")
+            .find(|node| node["children"][0]["active"] == true)
             .unwrap();
+        assert_eq!(selected["style"]["bg"], Value::Null);
         let choice = &selected["children"][0];
         assert_eq!(choice["payload"]["mode"], mode);
         assert_eq!(choice["style"]["bg"], "card");

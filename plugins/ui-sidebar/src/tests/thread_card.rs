@@ -281,7 +281,7 @@ fn only_the_selected_title_glyphs_receive_the_inverse_tint() {
     let UiNode::Box {
         style,
         children: label,
-    } = &heading[1]
+    } = &heading[0]
     else {
         panic!()
     };
@@ -292,11 +292,11 @@ fn only_the_selected_title_glyphs_receive_the_inverse_tint() {
     ));
     let motion = style.text_motion.as_ref().unwrap();
     assert_eq!(motion.token, "abc");
-    assert_eq!(motion.tint, UiTone::Default);
+    assert_eq!(motion.tint, UiTone::Accent);
     assert_eq!(motion.effect, TextMotionKind::TintPulse);
     assert_eq!((motion.delay_ms, motion.duration_ms), (120, 1800));
     assert!(
-        !json!([heading[0], children[1], bottom])
+        !json!([children[1], bottom])
             .to_string()
             .contains("text_motion")
     );

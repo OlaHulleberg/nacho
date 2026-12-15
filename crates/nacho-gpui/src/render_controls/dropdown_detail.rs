@@ -142,7 +142,7 @@ fn detail_line(
     } else {
         line.border_t_1()
     };
-    line.border_color(palette.border)
+    line.border_color(palette.hairline_soft)
         .max_h(px(120.))
         .overflow_y_scrollbar()
         .id(gpui::SharedString::from(format!("dd-detail-{}", item.id)))

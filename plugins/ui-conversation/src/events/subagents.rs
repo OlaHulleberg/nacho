@@ -9,7 +9,7 @@ use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::timer::{CancelTimerReq, ScheduleTimerReq};
 use nacho_contracts::topics;
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, Justify, NodeColors, NodeStyle, OverflowMode, PositionSpec,
+    Align, Axis, Justify, NodeColors, NodeStyle, OverflowMode, PositionSpec,
     SurfaceBg, TextSize, UiNode, UiSlotUpdatedEvent, UiTone,
 };
 use serde_json::{Value, json};
@@ -338,7 +338,6 @@ pub(crate) fn card(
                 padding_y: Some(6),
                 radius: Some(10),
                 bg: Some(SurfaceBg::Card),
-                border: Some(BorderSide::All),
                 ..NodeStyle::default()
             },
             rows,
@@ -462,7 +461,6 @@ fn icon_tile(icon: &str, offset: i16, index: usize) -> UiNode {
             justify: Some(Justify::Center),
             radius: Some(ICON_SIZE / 2),
             bg: Some(SurfaceBg::Panel),
-            border: Some(BorderSide::All),
             position: Some(PositionSpec::Absolute {
                 top: Some(0),
                 left: Some(offset),
@@ -555,7 +553,6 @@ fn row_icon_badge(icon: &str, dot_color: &str) -> UiNode {
             justify: Some(Justify::Center),
             radius: Some(ROW_ICON_SIZE / 2),
             bg: Some(SurfaceBg::Panel),
-            border: Some(BorderSide::All),
             ..NodeStyle::default()
         },
         vec![nodes::icon(icon, 14, UiTone::Default)],
@@ -588,7 +585,6 @@ fn status_dot(color: &str) -> UiNode {
             width: Some(8),
             height: Some(8),
             radius: Some(4),
-            border: Some(BorderSide::All),
             position: Some(PositionSpec::Absolute {
                 top: None,
                 left: None,

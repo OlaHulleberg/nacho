@@ -73,9 +73,6 @@ fn theme_choice(studio: &StudioState, mode: &str, label: &str) -> UiNode {
         NodeStyle {
             flex_grow: Some(1),
             radius: Some(12),
-            padding_x: Some(2),
-            padding_y: Some(2),
-            bg: active.then_some(SurfaceBg::Accent),
             ..Default::default()
         },
         vec![choice],

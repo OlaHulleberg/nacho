@@ -418,7 +418,7 @@ fn render_toasts_overlay(toasts: &[ToastItem], palette: NachoPalette) -> impl In
                 .rounded(px(10.))
                 .bg(palette.card)
                 .border_1()
-                .border_color(palette.border_strong)
+                .border_color(palette.floating_edge)
                 .shadow_lg()
                 .child(
                     Icon::empty()
@@ -479,9 +479,7 @@ fn render_startup_error_banner(err: &str, palette: NachoPalette) -> impl IntoEle
         .p_3()
         .gap_2()
         .rounded(px(10.))
-        .bg(palette.card)
-        .border_1()
-        .border_color(palette.failed_fg)
+        .bg(palette.failed_bg)
         .child(
             h_flex()
                 .items_center()
@@ -564,9 +562,7 @@ fn render_fallback_connect(
         .p_6()
         .gap_4()
         .rounded(px(14.))
-        .bg(palette.panel)
-        .border_1()
-        .border_color(palette.border)
+        .bg(palette.card)
         .child(render_fallback_header(app, palette))
         .child(
             div()

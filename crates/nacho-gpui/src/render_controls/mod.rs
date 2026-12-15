@@ -132,11 +132,6 @@ fn list_item_shell(
     palette: NachoPalette,
 ) -> gpui::Stateful<gpui::Div> {
     let hover_bg = if active { palette.hover } else { palette.card };
-    let hover_border = if active {
-        palette.border_strong
-    } else {
-        gpui::transparent_black()
-    };
     h_flex()
         .id(id)
         .group(group_id)
@@ -148,20 +143,14 @@ fn list_item_shell(
         .gap_2()
         .px_2p5()
         .py_1p5()
-        .rounded(px(7.))
-        .border_1()
-        .border_color(if active {
-            palette.border_strong
-        } else {
-            gpui::transparent_black()
-        })
+        .rounded(px(8.))
         .cursor_pointer()
         .bg(if active {
-            palette.hover
+            palette.card
         } else {
             gpui::transparent_black()
         })
-        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        .hover(move |s| s.bg(hover_bg))
         .active(move |s| s.bg(palette.pressed))
 }
 
@@ -271,8 +260,6 @@ fn render_list_item_badge(label: &str, palette: NachoPalette) -> AnyElement {
         .py(px(1.))
         .rounded(px(5.))
         .bg(bg)
-        .border_1()
-        .border_color(palette.border)
         .text_size(px(11.))
         .line_height(px(14.))
         .text_color(fg)
@@ -350,7 +337,7 @@ fn render_collapsible(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -
             .pl_4()
             .pt_1()
             .border_l_1()
-            .border_color(palette.separator())
+            .border_color(palette.hairline_soft)
             .children(rendered);
         let animated = reveal(
             body,

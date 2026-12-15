@@ -153,7 +153,6 @@ fn provider_group(data: &UsageRenderData<'_>, snap: &UsageLimitSnapshot) -> UiNo
             NodeStyle {
                 axis: Axis::Vertical,
                 bg: Some(SurfaceBg::Card),
-                border: Some(BorderSide::All),
                 radius: Some(12),
                 ..NodeStyle::default()
             },

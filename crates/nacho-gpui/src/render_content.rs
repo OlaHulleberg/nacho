@@ -274,7 +274,7 @@ fn render_status_dot(tone: UiTone, size: Option<u16>, palette: NachoPalette) -> 
 
 fn render_badge(label: &str, tone: UiTone, palette: NachoPalette) -> AnyElement {
     let (fg, bg) = tone_badge_colors(tone, palette);
-    let mut el = div()
+    div()
         .flex_shrink_0()
         .px_1p5()
         .py_0p5()
@@ -282,11 +282,9 @@ fn render_badge(label: &str, tone: UiTone, palette: NachoPalette) -> AnyElement 
         .bg(bg)
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
-        .text_color(fg);
-    if matches!(tone, UiTone::Default | UiTone::Muted) {
-        el = el.border_1().border_color(palette.border);
-    }
-    el.child(label.to_owned()).into_any_element()
+        .text_color(fg)
+        .child(label.to_owned())
+        .into_any_element()
 }
 
 fn fence_actions(
@@ -359,8 +357,6 @@ fn render_code(
         .p_2p5()
         .rounded(px(palette.radius))
         .bg(palette.code_bg)
-        .border_1()
-        .border_color(palette.separator())
         .child(h_flex().justify_end().child(actions))
         .child(
             div()
@@ -392,8 +388,6 @@ fn render_diff_view(
         .w_full()
         .min_w_0()
         .rounded(px(palette.radius))
-        .border_1()
-        .border_color(palette.border)
         .overflow_hidden()
         .child(header)
         .child(
@@ -459,7 +453,7 @@ fn render_diff_header(
         .py_2()
         .bg(palette.panel)
         .border_b_1()
-        .border_color(palette.border)
+        .border_color(palette.hairline_soft)
         .child(left)
         .child(right)
         .into_any_element()
@@ -585,10 +579,8 @@ fn progress_track(spec: ProgressTrackSpec, palette: NachoPalette) -> AnyElement 
         };
         track = track.bg(gpui::pattern_slash(tint, 1., 5.));
         fill = fill.rounded(px(4.));
-    } else if spec.compact {
-        track = track.bg(palette.border);
     } else {
-        track = track.bg(palette.card).border_1().border_color(palette.border);
+        track = track.bg(palette.code_bg);
     }
     let track = track.child(fill);
     let Some(marker_ratio) = spec.marker_ratio else {

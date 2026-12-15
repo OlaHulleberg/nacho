@@ -143,9 +143,9 @@ pub fn tone_badge_colors(tone: UiTone, palette: NachoPalette) -> (Hsla, Hsla) {
 
 pub fn tone_card_colors(tone: UiTone, palette: NachoPalette) -> (Hsla, Hsla, Hsla) {
     match tone {
-        UiTone::Default => (palette.panel, palette.border, palette.text),
+        UiTone::Default => (palette.card, palette.floating_edge, palette.text),
         UiTone::Accent => (palette.accent_soft, palette.accent, palette.accent),
-        UiTone::Muted => (palette.card, palette.border, palette.muted),
+        UiTone::Muted => (palette.card, palette.floating_edge, palette.muted),
         UiTone::Success => (palette.active_bg, palette.active_fg, palette.active_fg),
         UiTone::Warning => (palette.pending_bg, palette.pending_fg, palette.pending_fg),
         UiTone::Danger => (palette.failed_bg, palette.failed_fg, palette.failed_fg),

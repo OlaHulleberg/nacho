@@ -394,7 +394,6 @@ export function boxStyle(input, options) {
   }
   if (style.border) {
     classes.push(`n-bd-${style.border}`);
-    if (style.bg === "accent_soft") css["--n-bdc"] = "color-mix(in srgb, var(--nacho-accent) 30%, transparent)";
   }
   if (style.radius !== null && style.radius !== undefined) css["border-radius"] = px(style.radius);
   if (style.align) css["align-items"] = style.align === "start" ? "flex-start" : style.align === "end" ? "flex-end" : style.align;
@@ -767,7 +766,6 @@ function renderClickable(node, ctx) {
     styled.attrs["data-layout-key"] = node.id;
   }
   const hasBg = Boolean(style.bg) || Boolean(parseHexColor(style.colors?.bg));
-  const hasBorder = Boolean(style.border) || Boolean(parseHexColor(style.colors?.border));
   const inDrawer = ctx.inDrawer;
   const menu = node.context_menu ?? [];
   const activate = () => {
@@ -807,7 +805,7 @@ function renderClickable(node, ctx) {
   return h(
     "div",
     {
-      class: cx("n-box", "n-click", ...styled.classes, node.active && "is-active", hasBg && "has-bg", !hasBorder && "n-click-bare", menu.length > 0 && "has-menu"),
+      class: cx("n-box", "n-click", ...styled.classes, node.active && "is-active", hasBg && "has-bg", menu.length > 0 && "has-menu"),
       style: styled.style,
       role: "button",
       tabindex: "0",
@@ -1069,7 +1067,7 @@ export function renderLayoutNode(node, ctx) {
     case "card": {
       const colors = toneCard(node.tone);
       const title = node.title?.trim();
-      return h("div", { class: "n-card", style: { background: colors.bg, "border-color": colors.border } }, [
+      return h("div", { class: "n-card", style: { background: colors.bg } }, [
         title ? h("div", { class: "n-card-title", style: { color: colors.title } }, title) : null,
         renderChildren(node.children, ctx),
       ]);

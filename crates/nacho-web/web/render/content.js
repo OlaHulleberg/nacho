@@ -234,8 +234,7 @@ export function renderContentNode(node, ctx) {
     }
     case "badge": {
       const colors = toneBadge(node.tone);
-      const bordered = (node.tone ?? "default") === "default" || node.tone === "muted";
-      return h("span", { class: cx("n-badge", bordered && "is-bordered"), style: { color: colors.fg, background: colors.bg } }, node.label);
+      return h("span", { class: "n-badge", style: { color: colors.fg, background: colors.bg } }, node.label);
     }
     case "code":
       return codeBlock(node.value, node.language?.trim() ?? "", ctx.copyText);
