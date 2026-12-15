@@ -113,12 +113,17 @@ fn is_onboarding_active(actions: &[Value]) -> bool {
 }
 
 fn model_picker_json(snap: &UiSnapshot, providers: &ProviderStateRes) -> Value {
-    let dropdown_options = snap
+    let dropdown = snap
         .root
         .as_ref()
-        .and_then(|root| find_dropdown(root, "composer-model-dd"))
-        .map(extract_dropdown_options)
-        .unwrap_or_default();
+        .and_then(|root| find_dropdown(root, "composer-model-dd"));
+    let dropdown_options = dropdown.map(extract_dropdown_options).unwrap_or_default();
+    let on_open_action = dropdown.and_then(|node| match node {
+        UiNode::Dropdown { on_open_action, .. } => {
+            on_open_action.as_ref().and_then(|a| serde_json::to_value(a).ok())
+        }
+        _ => None,
+    });
     json!({
         "active_provider": providers.active_provider_id,
         "active_model": providers.active_model,
@@ -130,6 +135,7 @@ fn model_picker_json(snap: &UiSnapshot, providers: &ProviderStateRes) -> Value {
             "models": p.models,
         })).collect::<Vec<_>>(),
         "dropdown_options": dropdown_options,
+        "on_open_action": on_open_action,
     })
 }
 

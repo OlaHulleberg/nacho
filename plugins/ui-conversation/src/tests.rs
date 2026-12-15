@@ -1721,8 +1721,8 @@ fn assert_model_sync_and_configure_actions(
             tooltip: "Sync models".to_owned(),
             spin_while_pending: false,
             keep_open: true,
-            service: nacho_contracts::services::PROVIDERS.to_owned(),
-            plugin_id: "nacho.providers".to_owned(),
+            service: SERVICE.to_owned(),
+            plugin_id: crate::manifest::ID.to_owned(),
             action_id: "sync_stale_models".to_owned(),
             payload: json!({}),
         })
