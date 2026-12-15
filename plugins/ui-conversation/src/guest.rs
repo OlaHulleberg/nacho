@@ -1,21 +1,18 @@
 use std::sync::Mutex;
 
-use nacho_contracts::services;
-use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
+use crate::generation::{bump_action_gen, load_action_gen, title_updated};
+use nacho_contracts::topics;
 use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::api;
 use crate::cache::{ConversationCache, StreamFastKey};
 use crate::chat;
-use crate::host::{Host, HostError, HostFuture, block_on, call_json, call_void};
+use crate::host::{Host, HostError, HostFuture, block_on};
 use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 use crate::pending;
 use crate::render;
 use crate::state;
-
-const SYNC_NAMESPACE: &str = "ui_conv_sync";
-const SYNC_GEN_KEY: &str = "gen";
 
 #[derive(Clone, Copy)]
 struct WasmHost {
@@ -93,29 +90,6 @@ impl ConversationPlugin {
     }
 }
 
-async fn load_action_gen<H: Host>(host: &H) -> u64 {
-    let req = KvGetReq {
-        namespace: SYNC_NAMESPACE.to_owned(),
-        key: SYNC_GEN_KEY.to_owned(),
-    };
-    call_json::<_, _, KvGetRes>(host, services::STORAGE, "kv_get", &req)
-        .await
-        .ok()
-        .and_then(|res| res.value)
-        .and_then(|val| val.as_u64())
-        .unwrap_or(0)
-}
-
-async fn bump_action_gen<H: Host>(host: &H) {
-    let next = load_action_gen(host).await.saturating_add(1);
-    let req = KvPutReq {
-        namespace: SYNC_NAMESPACE.to_owned(),
-        key: SYNC_GEN_KEY.to_owned(),
-        value: json!(next),
-    };
-    let _ = call_void(host, services::STORAGE, "kv_put", &req).await;
-}
-
 impl Host for WasmHost {
     fn call<'a>(
         &'a self,
@@ -172,6 +146,7 @@ impl NachoPlugin for ConversationPlugin {
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(SERVICE)?;
+        ctx.subscribe(topics::UI_UPDATED)?;
         self.lock_cache().invalidate_full();
         let host = WasmHost { ctx };
         block_on(api::mount(&host, false)).map_err(plugin_error)
@@ -179,6 +154,13 @@ impl NachoPlugin for ConversationPlugin {
 
     fn unmount(&self, _ctx: PluginCtx) -> Result<(), PluginError> {
         self.lock_cache().invalidate_full();
+        Ok(())
+    }
+
+    fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
+        if topic == topics::UI_UPDATED && block_on(title_updated(&WasmHost { ctx }, &data.body)) {
+            self.lock_cache().invalidate_full();
+        }
         Ok(())
     }
 

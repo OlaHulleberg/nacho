@@ -28,6 +28,7 @@ mod titles;
 
 #[derive(Default)]
 struct FakeHost {
+    activity: Value,
     store: Mutex<BTreeMap<(String, String), Value>>,
     sessions: Mutex<Vec<SessionMeta>>,
     title_requests: Mutex<Vec<SetTitleReq>>,
@@ -53,6 +54,7 @@ struct FakeHost {
 impl FakeHost {
     fn handle(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
         match (service, method) {
+            (services::THREAD_TITLES, "activity") => Ok(self.activity.clone()),
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
             (services::SESSION, "list_sessions") => self.list_sessions(),
@@ -1090,7 +1092,9 @@ fn thread_row_subtitle_truncates_on_single_line_next_to_working_badge() {
     let card = find_clickable(&surface.root, "thread-sess-work").expect("thread card");
     let card_json = serde_json::to_value(card).expect("card json");
     let top = &card_json["children"][0];
-    let title = &top["children"][0]["children"][0];
+    let wrapper = &top["children"][0]["children"][0];
+    assert_eq!(wrapper["style"]["key"], "sidebar-title-sess-work");
+    let title = &wrapper["children"][0];
     assert_eq!(title["truncate"], json!(true));
     let bottom = &card_json["children"][1];
     assert_eq!(bottom["style"]["overflow"], json!("hidden"));

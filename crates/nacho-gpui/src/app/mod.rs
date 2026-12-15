@@ -147,6 +147,7 @@ pub struct NachoApp {
     pub text_inputs: HashMap<String, Entity<InputState>>,
     pub masked_text_inputs: HashSet<String>,
     pub activity: crate::atlas::Activity,
+    pub text_playback: crate::render_anim::TextPlayback,
     pub layers: focus::Layers,
     pub drafts: drafts::Drafts,
     pub composers: HashMap<String, Entity<TextareaState>>,
@@ -237,6 +238,7 @@ impl NachoApp {
             text_inputs: HashMap::new(),
             masked_text_inputs: HashSet::new(),
             activity: Default::default(),
+            text_playback: Default::default(),
             layers: Default::default(),
             drafts: Default::default(),
             composers: HashMap::new(),
@@ -348,6 +350,7 @@ impl Render for NachoApp {
             });
         }
         let palette = self.palette;
+        self.text_playback.begin_frame(std::time::Instant::now());
         self.drafts.active.clear();
         self.dropdown.mounted = false;
         let (content, overlays) = if let Some(root) = self.ui_root.clone() {

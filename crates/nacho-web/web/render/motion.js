@@ -130,3 +130,99 @@ export function settleExits(mount) {
     for (const animation of exits.values()) animation.cancel();
   }
 }
+
+/**
+ * @typedef {import("../types.js").TextMotion} TextMotion
+ * @typedef {{ child: HTMLElement, identity: string, animation?: Animation }} MountedText
+ * @typedef {{ start: number, seen: number, consumed: boolean, pulse: boolean }} Playback
+ */
+
+const LOOP_LIMIT = 60_000;
+const SMOOTH = "cubic-bezier(.33333,0,.66667,1)";
+const OUT = "cubic-bezier(.33333,1,.66667,1)";
+
+/** @param {boolean} pulse @returns {Keyframe[]} */
+function textFrames(pulse) {
+  if (pulse) {
+    return [
+      { offset: 0, "--n-text-tint": "0%", opacity: 1, easing: SMOOTH },
+      { offset: 0.4, "--n-text-tint": "40%", opacity: 0.94, easing: SMOOTH },
+      { offset: 0.8, "--n-text-tint": "0%", opacity: 1 },
+      { offset: 1, "--n-text-tint": "0%", opacity: 1 },
+    ];
+  }
+  return [
+    { offset: 0, "--n-text-tint": "68%", opacity: 0.82, translate: "0 2px", easing: OUT },
+    { offset: 0.625, opacity: 1, translate: "0 0" },
+    { offset: 1, "--n-text-tint": "0%", opacity: 1, translate: "0 0" },
+  ];
+}
+
+export class TextPlayback {
+  /** @type {Map<string, MountedText>} */
+  mounted = new Map();
+  /** @type {Map<string, Playback>} */
+  history = new Map();
+
+  /** @param {MediaQueryList} preference */
+  constructor(preference) {
+    this.preference = preference;
+  }
+
+  /**
+   * @param {HTMLElement} wrapper
+   * @param {string} key
+   * @param {TextMotion | null | undefined} spec
+   */
+  update(wrapper, key, spec) {
+    const child = wrapper.firstChild;
+    if (!(child instanceof HTMLElement)) return;
+    const old = this.mounted.get(key);
+    const identity = spec ? JSON.stringify([key, spec.token, spec.effect]) : "";
+    const same = old?.identity === identity;
+    const reduced = this.preference.matches;
+    const now = performance.now();
+    const pulse = spec?.effect === "tint_pulse";
+    const previous = this.history.get(identity);
+    if (previous) previous.seen = now;
+    if (same && child === old.child && !reduced && (old.animation || !pulse)) return;
+    old?.animation?.cancel();
+    /** @type {MountedText} */
+    const entry = { child, identity };
+    this.mounted.set(key, entry);
+    if (!spec) return;
+    const state = previous ?? { start: now, seen: now, consumed: false, pulse };
+    this.history.set(identity, state);
+    const elapsed = now - state.start;
+    const skip = !pulse && (!old || same || state.consumed);
+    if (!pulse) state.consumed = true;
+    if (skip || reduced || !child.animate || elapsed >= LOOP_LIMIT) return;
+    const duration = Math.max(1, spec.duration_ms);
+    const delay = spec.delay_ms ?? 0;
+    const iterations = pulse ? Math.max(0, LOOP_LIMIT - delay) / duration : 1;
+    entry.animation = child.animate(textFrames(pulse), { duration, delay, iterations });
+    if (previous) entry.animation.currentTime = elapsed;
+  }
+
+  /** @param {HTMLElement} root */
+  settle(root) {
+    for (const [key, entry] of this.mounted) {
+      if (!root.contains(entry.child) || entry.child.parentElement?.getAttribute("data-text-key") !== key) {
+        entry.animation?.cancel();
+        this.mounted.delete(key);
+      }
+    }
+    const now = performance.now();
+    for (const [id, state] of this.history) {
+      if (now - state.seen >= (state.pulse ? LOOP_LIMIT : 3000) || this.history.size > 1024) {
+        this.history.delete(id);
+      }
+    }
+  }
+
+  destroy() {
+    for (const entry of this.mounted.values()) entry.animation?.cancel();
+    this.mounted.clear();
+    this.history.clear();
+  }
+}

@@ -23,6 +23,7 @@ import { renderComposer } from "./composer.js";
  *
  * @typedef {{
  *   state: ClientState,
+ *   textPlayback?: import("./motion.js").TextPlayback,
  *   draftScope?: string[],
  *   submission?: UiActionReq | null,
  *   viewport: Viewport,

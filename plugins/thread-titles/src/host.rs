@@ -27,6 +27,8 @@ impl HostError {
 }
 
 pub(crate) trait Host {
+    fn cancel(&self, _operation: crate::activity::Operation) {}
+
     fn call<'a>(
         &'a self,
         service: &'a str,

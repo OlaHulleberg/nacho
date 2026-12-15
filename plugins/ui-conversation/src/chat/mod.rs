@@ -7,12 +7,15 @@ use std::sync::{Mutex, OnceLock};
 use nacho_contracts::projects::{GitStatusRes, ProjectInfo};
 use nacho_contracts::runtime::{RuntimeReadiness, RuntimeTarget};
 use nacho_contracts::services;
-use nacho_contracts::session::{GetEventsReq, GetEventsRes, ListSessionsRes, SessionEvent, SessionMeta};
+use nacho_contracts::session::{
+    GetEventsReq, GetEventsRes, ListSessionsRes, SessionEvent, SessionMeta, TitleActivity,
+    TitleActivityRes, TitlePhase, TitleSource,
+};
 use nacho_contracts::storage::{KvGetReq, KvGetRes, LogTailReq};
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
     Align, Axis, BorderSide, ButtonVariant, Justify, LayoutTransition, NodeStyle, SuggestGroup,
-    SurfaceBg, TextSize, UiActionReq, UiNode, UiTone, WindowRegion,
+    SurfaceBg, TextMotion, TextMotionKind, TextSize, UiActionReq, UiNode, UiTone, WindowRegion,
 };
 use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
 use serde::Deserialize;
@@ -248,6 +251,7 @@ async fn context_label<H: Host>(host: &H, sid: Option<&str>) -> String {
 struct StageInputs {
     context: String,
     sessions: Vec<SessionMeta>,
+    activity: Option<TitleActivity>,
     runtimes: runtime::RuntimeView,
     providers: providers::ProvidersView,
     projects: ProjectsView,
@@ -313,6 +317,7 @@ async fn load_stage_inputs<H: Host>(
     Ok(StageInputs {
         context,
         sessions,
+        activity: load_activity(host, sid).await,
         runtimes,
         providers,
         projects,
@@ -420,7 +425,7 @@ struct StageBuildContext {
 
 fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
     let sid = ctx.studio.selected_session_id.as_deref();
-    let title = thread_title(&ctx.studio, &ctx.inputs.sessions);
+    let (title, text_motion) = thread_title(sid, &ctx.inputs);
     let parent_link = subagent_parent(&ctx.studio, &ctx.inputs.sessions);
     let attachment_scope = ctx.inputs.has_file_store.then(|| sid.unwrap_or("default"));
     let composer = ComposerData {
@@ -435,6 +440,7 @@ fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
     let banner = ctx.studio.status_banner.as_deref().map(banner_row);
     let top = header(HeaderData {
         title: &title,
+        text_motion,
         parent: parent_link.as_ref(),
         active: &ctx.inputs.runtimes.active,
         project: ctx.inputs.projects.active.as_ref(),
@@ -887,18 +893,60 @@ async fn project_status<H: Host>(host: &H, projects: &ProjectsView) -> GitStatus
     }
 }
 
-fn thread_title(studio: &StudioState, sessions: &[SessionMeta]) -> String {
-    let Some(session) = sessions
-        .iter()
-        .find(|session| Some(session.id.as_str()) == studio.selected_session_id.as_deref())
-    else {
-        return "New Thread".into();
+async fn load_activity(host: &impl Host, sid: Option<&str>) -> Option<TitleActivity> {
+    let id = sid?;
+    let mut response: TitleActivityRes = call_json(
+        host,
+        services::THREAD_TITLES,
+        "activity",
+        &json!({"session_id":id}),
+    )
+    .await
+    .ok()?;
+    response.sessions.remove(id)
+}
+
+fn title_presentation<'a>(
+    session: &'a SessionMeta,
+    activity: Option<&'a TitleActivity>,
+    tint: UiTone,
+) -> (&'a str, Option<Box<TextMotion>>) {
+    let Some(entry) = activity else {
+        return (&session.title, None);
     };
-    let single = events::display_title(&session.title);
+    let candidate = session.title_source == TitleSource::Auto
+        && entry.candidate_title.as_ref() == Some(&session.title);
+    let (text, effect, duration_ms, delay_ms) = match entry.phase {
+        TitlePhase::Generating if session.title == entry.original_title || candidate => {
+            (&entry.original_title, TextMotionKind::TintPulse, 1800, 120)
+        }
+        TitlePhase::Applied if candidate && session.title != entry.original_title => {
+            (&session.title, TextMotionKind::TintRise, 320, 0)
+        }
+        _ => return (&session.title, None),
+    };
+    (
+        text,
+        Some(Box::new(TextMotion {
+            token: entry.token.clone(),
+            effect,
+            duration_ms,
+            delay_ms,
+            tint,
+        })),
+    )
+}
+
+fn thread_title(sid: Option<&str>, inputs: &StageInputs) -> (String, Option<Box<TextMotion>>) {
+    let Some(session) = inputs.sessions.iter().find(|s| Some(s.id.as_str()) == sid) else {
+        return ("New Thread".into(), None);
+    };
+    let (text, motion) = title_presentation(session, inputs.activity.as_ref(), UiTone::Accent);
+    let single = events::display_title(text);
     if single.is_empty() {
-        "New Thread".to_owned()
+        ("New Thread".into(), None)
     } else {
-        single
+        (single, motion)
     }
 }
 
@@ -1007,6 +1055,7 @@ fn clean_title(raw: &str, max_chars: usize) -> String {
 
 struct HeaderData<'a> {
     title: &'a str,
+    text_motion: Option<Box<TextMotion>>,
     parent: Option<&'a (String, String)>,
     active: &'a RuntimeTarget,
     project: Option<&'a ProjectInfo>,
@@ -1310,6 +1359,28 @@ fn bind_stop_action(surface: &mut UiNode, action: UiActionReq) {
     }
 }
 
+fn header_title(data: &HeaderData<'_>) -> UiNode {
+    if !data.has_messages {
+        let label = data
+            .project
+            .and_then(|p| p.git_branch.as_deref())
+            .unwrap_or(data.title);
+        return nodes::bold(label, TextSize::Sm, UiTone::Default);
+    }
+    let label = nodes::bold(data.title, TextSize::Sm, UiTone::Default);
+    let Some(id) = &data.studio.selected_session_id else {
+        return label;
+    };
+    nodes::boxed(
+        NodeStyle {
+            key: Some(format!("header-title-{id}")),
+            text_motion: data.text_motion.clone(),
+            ..Default::default()
+        },
+        vec![label],
+    )
+}
+
 fn header_identity(data: &HeaderData<'_>) -> Vec<UiNode> {
     let project_name = data
         .project
@@ -1342,17 +1413,7 @@ fn header_identity(data: &HeaderData<'_>) -> Vec<UiNode> {
                 nodes::icon("folder", 13, UiTone::Muted),
                 nodes::text(project_name, TextSize::Sm, UiTone::Muted),
                 nodes::text("/", TextSize::Sm, UiTone::Muted),
-                nodes::bold(
-                    if data.has_messages {
-                        data.title
-                    } else {
-                        data.project
-                            .and_then(|p| p.git_branch.as_deref())
-                            .unwrap_or(data.title)
-                    },
-                    TextSize::Sm,
-                    UiTone::Default,
-                ),
+                header_title(data),
             ],
         ));
     }

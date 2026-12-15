@@ -299,11 +299,43 @@ async fn verify_stream(
         assert!(live.contains("\"key\":\"reply-0\""));
         assert!(live.contains(&format!("\"content\":\"{text}\"")));
     }
+    verify_stream_title(kernel, rx, version).await?;
     tx.send(json!({"type":"exec_output","chunk":"line one"}))
         .await?;
     notification(rx, topics::EXEC_OUTPUT, "").await?;
     notification(rx, topics::UI_UPDATED, "exec_stream").await?;
     assert!(update(kernel, version).await?.contains("line one"));
+    Ok(())
+}
+
+fn contains_renamed_header(node: &Value) -> bool {
+    if node["style"]["key"] == format!("header-title-{SID}") {
+        return node["children"][0]["value"] == "Renamed during streaming";
+    }
+    match node {
+        Value::Object(map) => map.values().any(contains_renamed_header),
+        Value::Array(list) => list.iter().any(contains_renamed_header),
+        _ => false,
+    }
+}
+
+async fn verify_stream_title(
+    kernel: &Kernel,
+    rx: &mut broadcast::Receiver<RpcNotification>,
+    version: &mut u64,
+) -> Result<()> {
+    call(
+        kernel,
+        services::SESSION,
+        "set_title",
+        json!({"id":SID,"title":"Renamed during streaming","source":"manual"}),
+    )
+    .await?;
+    notification(rx, topics::UI_UPDATED, "session_title").await?;
+    let renamed = update(kernel, version).await?;
+    assert!(renamed.contains("gold sky"));
+    let root: Value = serde_json::from_str(&renamed)?;
+    assert!(contains_renamed_header(&root));
     Ok(())
 }
 

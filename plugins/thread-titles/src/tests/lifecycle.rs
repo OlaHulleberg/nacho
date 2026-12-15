@@ -28,6 +28,7 @@ impl PluginInstance for Services {
                 services::SESSION,
                 services::PROVIDERS,
                 services::LLM,
+                services::TIMER,
                 SHELL,
             ]
             .map(str::to_owned)
@@ -135,4 +136,104 @@ async fn retired_mount_cannot_commit_late_completion() {
     .await
     .unwrap();
     assert!(services.fixture.lock().unwrap().writes.is_empty());
+}
+
+#[tokio::test]
+async fn blocked_cold_generation_coalesces_and_reuses_token_until_applied() {
+    let (kernel, services) = mount().await;
+    let wait = Duration::from_secs(3);
+    {
+        let mut f = services.fixture.lock().unwrap();
+        f.providers["providers"] = json!([preset("a", false, "a-fast", 100)]);
+        f.errors.push_back("unavailable");
+    }
+    let activity = || async {
+        let out = kernel
+            .call_service(services::THREAD_TITLES, "activity", Payload::empty())
+            .await
+            .unwrap();
+        out.parse_json::<Value>().unwrap()["sessions"]["s"].clone()
+    };
+    kernel
+        .emit(topics::SESSION_EVENT, Payload::json(&event(2)).unwrap())
+        .await
+        .unwrap();
+    timeout(wait, services.started.notified()).await.unwrap();
+    let pending = activity().await;
+    assert_eq!(pending["phase"], "generating");
+    assert_eq!(pending["original_title"], "Original");
+    let req = Payload::json(&json!({"session_id":"s"})).unwrap();
+    timeout(
+        wait,
+        kernel.call_service(services::THREAD_TITLES, "regenerate", req),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    services.release.notify_one();
+    timeout(wait, services.started.notified()).await.unwrap();
+    assert_eq!(pending, activity().await);
+    assert_eq!(services.fixture.lock().unwrap().delays, [250]);
+    services.release.notify_one();
+    timeout(wait, services.committed.notified()).await.unwrap();
+    let applied = activity().await;
+    assert_eq!(applied["token"], pending["token"]);
+    assert_eq!(applied["phase"], "applied");
+    assert_eq!(applied["candidate_title"], "Fresh thread name");
+    kernel.disable(ID).await.unwrap();
+    assert_eq!(
+        services.fixture.lock().unwrap().activity["sessions"],
+        json!({})
+    );
+}
+
+#[tokio::test]
+async fn cancelled_regeneration_clears_pending_activity() {
+    let (kernel, services) = mount().await;
+    let request = Payload::json(&json!({"session_id":"s"})).unwrap();
+    let owner = kernel.clone();
+    let task = tokio::spawn(async move {
+        owner
+            .call_service(services::THREAD_TITLES, "regenerate", request)
+            .await
+    });
+    timeout(Duration::from_secs(3), services.started.notified())
+        .await
+        .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    timeout(Duration::from_secs(3), async {
+        while services.fixture.lock().unwrap().activity["sessions"] != json!({}) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(services.fixture.lock().unwrap().writes.is_empty());
+}
+
+#[tokio::test]
+async fn outdated_timer_and_mount_cannot_remove_a_new_operation() {
+    use crate::activity;
+    let host = Mock::default();
+    let epoch = activity::reset(&host, None).await;
+    let old = activity::begin(&host, "s", "Original").await.unwrap();
+    let state = host.lock().unwrap().activity.clone();
+    let timer: activity::Operation = serde_json::from_value(json!({
+        "epoch":epoch, "id":"s", "token":state["sessions"]["s"]["token"]
+    }))
+    .unwrap();
+    host.lock().unwrap().activity["sessions"]["s"]["expires_at_ms"] = json!(0);
+    assert!(activity::read(&host, None).await.sessions.is_empty());
+    timer.expire(&host).await;
+    assert_eq!(host.lock().unwrap().activity["sessions"], json!({}));
+    activity::reset(&host, None).await;
+    let new = activity::begin(&host, "s", "Original").await.unwrap();
+    activity::reset(&host, Some(epoch)).await;
+    timer.expire(&host).await;
+    assert!(old.candidate("Obsolete").await.is_err());
+    old.finish(false).await;
+    assert_eq!(activity::read(&host, None).await.sessions.len(), 1);
+    new.finish(false).await;
+    assert!(activity::read(&host, None).await.sessions.is_empty());
 }

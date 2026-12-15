@@ -17,14 +17,15 @@ use crate::ui_renderer::{RenderCtx, tone_badge_colors, tone_dot_color, tone_fg};
 pub fn render_content_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
     let palette = rctx.palette;
     match node {
-        UiNode::Text { value, tone, bold } => render_text(value, *tone, *bold, palette),
+        UiNode::Text { .. } | UiNode::RichText { .. } => {
+            text_element(node, text_color(node, palette)).into_any_element()
+        }
         UiNode::SelectableText {
             id,
             value,
             size,
             tone,
         } => render_selectable_text(rctx, id, value, *size, *tone),
-        UiNode::RichText { .. } => render_rich_text(node, palette),
         UiNode::Markdown {
             id,
             content,
@@ -65,33 +66,42 @@ pub fn render_content_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &s
     }
 }
 
-fn render_text(value: &str, tone: UiTone, bold: bool, palette: NachoPalette) -> AnyElement {
-    let mut el = div().min_w_0().text_xs().text_color(tone_fg(tone, palette));
-    if bold {
-        el = el.font_weight(FontWeight::SEMIBOLD);
+pub fn text_color(node: &UiNode, palette: NachoPalette) -> Hsla {
+    match node {
+        UiNode::Text { tone, .. } => tone_fg(*tone, palette),
+        UiNode::RichText { tone, color, .. } => color
+            .as_deref()
+            .and_then(crate::theme::parse_hex_color)
+            .unwrap_or_else(|| tone_fg(*tone, palette)),
+        _ => palette.text,
     }
-    el.child(value.to_owned()).into_any_element()
 }
 
-fn render_rich_text(node: &UiNode, palette: NachoPalette) -> AnyElement {
+pub fn text_element(node: &UiNode, fg: Hsla) -> gpui::Div {
+    let UiNode::Text { value, bold, .. } = node else {
+        return render_rich_text(node, fg);
+    };
+    let mut el = div().min_w_0().text_xs().text_color(fg);
+    if *bold {
+        el = el.font_weight(FontWeight::SEMIBOLD);
+    }
+    el.child(value.clone())
+}
+
+fn render_rich_text(node: &UiNode, fg: Hsla) -> gpui::Div {
     let UiNode::RichText {
         value,
         size,
-        tone,
         bold,
         mono,
         truncate,
-        color,
         size_px,
         weight,
+        ..
     } = node
     else {
-        return div().into_any_element();
+        return div();
     };
-    let fg = color
-        .as_deref()
-        .and_then(crate::theme::parse_hex_color)
-        .unwrap_or_else(|| tone_fg(*tone, palette));
     let mut el = div().min_w_0().text_color(fg);
     el = if let Some(custom_px) = size_px {
         let px_val = f32::from(*custom_px).clamp(8.0, 96.0);
@@ -125,7 +135,7 @@ fn render_rich_text(node: &UiNode, palette: NachoPalette) -> AnyElement {
     if *truncate {
         el = el.truncate();
     }
-    el.child(value.clone()).into_any_element()
+    el.child(value.clone())
 }
 
 fn render_selectable_text(

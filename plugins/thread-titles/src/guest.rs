@@ -1,10 +1,12 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use nacho_contracts::topics;
 use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
 use serde_json::Value;
 
-use crate::api;
 use crate::host::{Host, HostError, HostFuture, block_on};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
+use crate::{activity, api};
 
 const DEFERRED: &str = "thread_titles.generate";
 
@@ -14,7 +16,9 @@ struct WasmHost {
 }
 
 #[derive(Default)]
-struct ThreadTitlesPlugin;
+struct ThreadTitlesPlugin {
+    epoch: AtomicU64,
+}
 
 impl Host for WasmHost {
     fn call<'a>(
@@ -57,28 +61,40 @@ impl NachoPlugin for ThreadTitlesPlugin {
             ctx.provide_service(service)?;
         }
         ctx.subscribe(topics::SESSION_EVENT)?;
+        ctx.subscribe(activity::EXPIRE)?;
         ctx.subscribe(DEFERRED)?;
         let host = WasmHost { ctx };
+        self.epoch
+            .store(block_on(activity::reset(&host, None)), Ordering::Release);
         block_on(api::mount(&host));
         Ok(())
     }
 
     fn unmount(&self, ctx: PluginCtx) -> Result<(), PluginError> {
-        block_on(api::unmount(&WasmHost { ctx }));
+        let host = WasmHost { ctx };
+        block_on(activity::reset(
+            &host,
+            Some(self.epoch.load(Ordering::Acquire)),
+        ));
+        block_on(api::unmount(&host));
         Ok(())
     }
 
     fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
         let host = WasmHost { ctx };
-        if topic == topics::SESSION_EVENT
+        if topic == activity::EXPIRE {
+            block_on(data.parse_json::<activity::Operation>()?.expire(&host));
+        } else if topic == topics::SESSION_EVENT
             && let Some(trigger) = api::trigger(&data.body)
         {
+            let epoch = self.epoch.load(Ordering::Acquire);
             let request = serde_json::json!({
-                "owner_plugin_id": ID, "delay_ms": 1, "topic": DEFERRED, "payload": trigger
+                "owner_plugin_id": ID, "delay_ms": 1, "topic": DEFERRED, "payload": [epoch, trigger]
             });
             let _ = block_on(host.call(nacho_contracts::services::TIMER, "schedule", request));
         } else if topic == DEFERRED
-            && let Ok(trigger) = data.parse_json()
+            && let Ok((epoch, trigger)) = data.parse_json::<(u64, api::Trigger)>()
+            && epoch == self.epoch.load(Ordering::Acquire)
         {
             let _ = block_on(api::automatic(&host, trigger));
         }

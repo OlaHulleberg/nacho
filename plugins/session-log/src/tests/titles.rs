@@ -143,3 +143,19 @@ fn concurrent_conditional_writers_have_only_one_winner() {
     assert_eq!(current(&store), left["session"]);
     assert_eq!(store.with(|state| state.emitted.len()), 1);
 }
+
+#[test]
+fn explicit_regeneration_can_replace_only_the_expected_manual_title() {
+    let store = FakeStore::default();
+    call(&store, "create_session", &session("s", "Seed"));
+    let manual = json!({"id":"s","source":"manual","title":"Original"});
+    let mut request = auto_title();
+    request["only_if_not_manual"] = json!(false);
+    call(&store, "set_title", &manual);
+    assert_eq!(call(&store, "set_title", &request)["updated"], true);
+    call(&store, "set_title", &manual);
+    let edit = json!({"id":"s","source":"manual","title":"Edited"});
+    store.with(|state| state.before_compare = Some(("set_title", edit)));
+    assert_eq!(call(&store, "set_title", &request)["updated"], false);
+    assert_eq!(current(&store)["title"], "Edited");
+}

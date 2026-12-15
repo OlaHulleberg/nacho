@@ -11,12 +11,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use nacho_contracts::accounts::ListAccountsRes;
 use nacho_contracts::providers::ProviderStateRes;
 use nacho_contracts::services;
-use nacho_contracts::session::{ListSessionsRes, SessionMeta};
+use nacho_contracts::session::{
+    ListSessionsRes, SessionMeta, TitleActivity, TitleActivityRes, TitlePhase, TitleSource,
+};
 use nacho_contracts::storage::{KvListReq, KvListRes};
 use nacho_contracts::ui::{
     Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide, ButtonVariant,
-    DropdownItem, Justify, MenuDivider, NodeStyle, OverflowMode, SurfaceBg, TextSize, UiNode,
-    UiSurface, UiTone, WindowRegion,
+    DropdownItem, Justify, MenuDivider, NodeStyle, OverflowMode, SurfaceBg, TextMotion,
+    TextMotionKind, TextSize, UiNode, UiSurface, UiTone, WindowRegion,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -39,6 +41,7 @@ struct ThreadMeta<'a> {
     icons: &'a ThreadIcons,
     child_counts: &'a BTreeMap<String, usize>,
     running_ids: &'a BTreeSet<String>,
+    activity: &'a TitleActivityRes,
     can_regenerate_title: bool,
     active_root_id: Option<&'a str>,
 }
@@ -51,6 +54,7 @@ struct ThreadListInput<'a> {
     projects: &'a ProjectView,
     icons: &'a ThreadIcons,
     running_ids: &'a BTreeSet<String>,
+    activity: &'a TitleActivityRes,
     can_regenerate_title: bool,
 }
 
@@ -111,8 +115,8 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
         Default::default()
     };
     let mut root = if studio.sidebar_open {
-        let ((icons, can_regenerate_title), (updates, running_ids)) = join2(
-            join2(ThreadIcons::load(host), title_service_active(host)),
+        let ((icons, (can_regenerate_title, activity)), (updates, running_ids)) = join2(
+            join2(ThreadIcons::load(host), load_titles(host)),
             join2(
                 navigation::updates(host),
                 load_running_sessions(host, &sessions),
@@ -127,6 +131,7 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
             projects: &projects,
             icons: &icons,
             running_ids: &running_ids,
+            activity: &activity,
             can_regenerate_title,
         };
         expanded_rail(host, &list_input, updates, dock, &extensions).await
@@ -212,14 +217,22 @@ async fn load_shell_views<H: Host>(host: &H) -> ShellExtRes {
     }
 }
 
-async fn title_service_active<H: Host>(host: &H) -> bool {
-    host.call(services::KERNEL_CONTROL, "status", Value::Null)
+async fn load_titles<H: Host>(host: &H) -> (bool, TitleActivityRes) {
+    let active = host
+        .call(services::KERNEL_CONTROL, "status", Value::Null)
         .await
         .is_ok_and(|status| {
             status["active_services"]
                 .as_array()
                 .is_some_and(|keys| keys.iter().any(|key| key == services::THREAD_TITLES))
-        })
+        });
+    if !active {
+        return Default::default();
+    }
+    let activity = call_json(host, services::THREAD_TITLES, "activity", &Value::Null)
+        .await
+        .unwrap_or_default();
+    (true, activity)
 }
 
 async fn load_accounts<H: Host>(host: &H) -> ListAccountsRes {
@@ -463,6 +476,7 @@ fn build_thread_meta<'a>(
         icons: input.icons,
         child_counts,
         running_ids: effective_running,
+        activity: input.activity,
         can_regenerate_title: input.can_regenerate_title,
         active_root_id: active_root,
     }
@@ -635,7 +649,12 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
         && (meta.studio.selected_session_id.as_deref() == Some(session.id.as_str())
             || meta.active_root_id == Some(session.id.as_str()));
     let group_id = format!("thread-row-{}", session.id);
-    let top_row = thread_card_top(session, &group_id, selected);
+    let top_row = thread_card_top(
+        session,
+        &group_id,
+        selected,
+        meta.activity.sessions.get(&session.id),
+    );
     let bottom_row = thread_card_bottom(meta, session);
     let section = if session.archived {
         "archived"
@@ -675,10 +694,52 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
     )
 }
 
-fn thread_card_top(session: &SessionMeta, group_id: &str, selected: bool) -> UiNode {
+fn title_presentation<'a>(
+    session: &'a SessionMeta,
+    activity: Option<&'a TitleActivity>,
+    tint: UiTone,
+) -> (&'a str, Option<Box<TextMotion>>) {
+    let Some(entry) = activity else {
+        return (&session.title, None);
+    };
+    let candidate = session.title_source == TitleSource::Auto
+        && entry.candidate_title.as_ref() == Some(&session.title);
+    let (text, effect, duration_ms, delay_ms) = match entry.phase {
+        TitlePhase::Generating if session.title == entry.original_title || candidate => {
+            (&entry.original_title, TextMotionKind::TintPulse, 1800, 120)
+        }
+        TitlePhase::Applied if candidate && session.title != entry.original_title => {
+            (&session.title, TextMotionKind::TintRise, 320, 0)
+        }
+        _ => return (&session.title, None),
+    };
+    (
+        text,
+        Some(Box::new(TextMotion {
+            token: entry.token.clone(),
+            effect,
+            duration_ms,
+            delay_ms,
+            tint,
+        })),
+    )
+}
+
+fn thread_card_top(
+    session: &SessionMeta,
+    group_id: &str,
+    selected: bool,
+    activity: Option<&TitleActivity>,
+) -> UiNode {
+    let tint = if selected {
+        UiTone::Default
+    } else {
+        UiTone::Accent
+    };
+    let (label, text_motion) = title_presentation(session, activity, tint);
     let max_chars = if selected { 25 } else { 26 };
     let title = nodes::truncated_label(
-        truncate_label(&session.title, max_chars),
+        truncate_label(label, max_chars),
         TextSize::Sm,
         if selected {
             UiTone::Accent
@@ -696,7 +757,7 @@ fn thread_card_top(session: &SessionMeta, group_id: &str, selected: bool) -> UiN
             ..NodeStyle::default()
         },
         vec![
-            navigation::thread_heading(title, selected),
+            navigation::thread_heading(&session.id, title, selected, text_motion),
             archive_trigger(session, group_id),
         ],
     )

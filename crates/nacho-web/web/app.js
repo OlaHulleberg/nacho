@@ -1,4 +1,4 @@
-import { capturePositions, settleExits } from "./render/motion.js";
+import { capturePositions, settleExits, TextPlayback } from "./render/motion.js";
 import { h } from "./render/h.js";
 import { applyPatchOps } from "./patch.js";
 import { deepEqual, patchChildren, renderNode } from "./render/index.js";
@@ -74,11 +74,12 @@ export function boot(transport, options = {}) {
   const focus = focusStack(mount);
   const state = createClientState();
   const reduced = win.matchMedia("(prefers-reduced-motion: reduce)");
+  const textPlayback = new TextPlayback(reduced);
   const settleMotion = () => {
+    schedule(true);
     if (!reduced.matches) return;
     for (const animation of mount.getAnimations?.({ subtree: true }) ?? []) animation.cancel();
     state.collapsing.clear();
-    schedule(true);
   };
   reduced.addEventListener("change", settleMotion);
   /** @type {UiSnapshot | null} */
@@ -133,6 +134,7 @@ export function boot(transport, options = {}) {
   /** @type {RenderCtx} */
   const ctx = {
     state,
+    textPlayback,
     viewport: readViewport(win),
     layout: EMPTY_PLAN,
     overlays: [],
@@ -411,6 +413,7 @@ export function boot(transport, options = {}) {
     animate?.();
     if (state.dropdown && ctx.portalDropdown === null) state.dropdown = null;
     patchChildren(overlayEl, renderOverlayLayer(ctx, mode === "ready" ? status : null));
+    textPlayback.settle(mount);
     settleExits(mount);
     updateFocus();
     const css = Array.from(collectHoverGroups(root), (name) => {
@@ -500,6 +503,7 @@ export function boot(transport, options = {}) {
       }
       syncPlayback(mount);
       state.lightbox?.binding?.dispose();
+      textPlayback.destroy();
       focus.destroy();
       reduced.removeEventListener("change", settleMotion);
       unsubscribe();

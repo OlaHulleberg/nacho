@@ -18,6 +18,28 @@ pub enum TitleSource {
     Manual,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TitlePhase {
+    Generating,
+    Applied,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TitleActivity {
+    pub token: String,
+    pub phase: TitlePhase,
+    pub original_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_title: Option<String>,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TitleActivityRes {
+    pub sessions: std::collections::BTreeMap<String, TitleActivity>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionMeta {
     pub id: String,
@@ -163,6 +185,8 @@ pub struct CheckpointSaveReq {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteEventReq {
+    #[serde(default)]
+    pub live: bool,
     pub source: String,
     pub session_id: String,
     pub event: Option<SessionEvent>,
