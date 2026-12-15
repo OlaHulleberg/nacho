@@ -61,7 +61,6 @@ pub(super) fn existing(s: &State, c: &Contributors) -> Vec<UiNode> {
             Justify::Start,
             vec![icon("lock"), text(disclosure, UiTone::Muted)],
         ),
-        quiet("pair", "Enter pairing code"),
         footer(
             quiet("local", "Start fresh locally"),
             primary("sync", "Sync & Continue"),
@@ -109,34 +108,6 @@ pub(super) fn error(s: &State, c: &Contributors) -> Vec<UiNode> {
                 UiTone::Default,
             )],
         },
-        quiet("pair", "Enter pairing code"),
         footer(quiet("local", "Use locally"), primary("discover", "Retry")),
-    ]
-}
-
-pub(super) fn pair(s: &State) -> Vec<UiNode> {
-    vec![
-        heading(
-            "Enter pairing code",
-            "Use the details from your other device.",
-        ),
-        input(
-            "worker_url",
-            "Worker URL",
-            false,
-            s.account["worker_url"].as_str().unwrap_or_default(),
-        ),
-        input("deployment_id", "Deployment ID (optional)", false, ""),
-        input("pair_code", "Pairing code", true, ""),
-        footer(
-            quiet("back", "Back"),
-            button(
-                "enroll",
-                "Sync & Continue",
-                ButtonVariant::Primary,
-                None,
-                &["worker_url", "deployment_id", "pair_code"],
-            ),
-        ),
     ]
 }

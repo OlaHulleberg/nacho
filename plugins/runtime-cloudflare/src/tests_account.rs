@@ -135,12 +135,14 @@ fn enroll_r2_sends_only_the_hash_to_storage_and_hydrates_at_zero() {
     let host = with_shell(vec![identity_response(), worker(true), shell_ok("")]);
     *host.http_responses.lock().unwrap() =
         [probe(), device(), live(), changes(10, json!([]))].into();
-    dispatch(
+    let result = dispatch(
         &host,
         "enroll_existing_account",
         json!({"device_name":"Book"}),
     )
     .unwrap();
+    assert_eq!(result["deployment_id"], "a".repeat(32));
+    assert_eq!(result["sync"]["last_pull_rev"], 10);
     let proof = &host.shell_requests()[2];
     let enroll = body(&host, 1);
     let nonce = enroll["nonce"].as_str().unwrap();
@@ -200,14 +202,8 @@ fn bootstrap_uses_stdin_and_is_removed_on_failure() {
 }
 
 #[test]
-fn pair_code_needs_no_cli_and_worker_secrets_reject_reserved_names() {
-    let host = FakeHost::default();
-    *host.http_responses.lock().unwrap() = [device(), live(), changes(9, json!([]))].into();
-    let input = json!({"worker_url":worker_url(),"pair_code":"AAAA-BBBB","deployment_id":"stable"});
-    let result = dispatch(&host, "enroll_existing_account", input).unwrap();
-    assert_eq!(body(&host, 0)["pair_code"], "AAAA-BBBB");
-    assert_eq!(result["deployment_id"], "stable");
-    assert_eq!(result["sync"]["last_pull_rev"], 9);
+fn worker_secrets_reject_reserved_names() {
+    let host = with_config();
     let input = json!({"name":"NACHO_BOOTSTRAP_TOKEN","value":"deny"});
     assert!(dispatch(&host, "set_worker_secret", input).is_err());
     assert!(host.shell_requests().is_empty());
@@ -441,12 +437,14 @@ fn boat_secret_stays_on_stdin() {
 }
 
 #[test]
-fn paired_device_resolves_account_id_for_worker_secret() {
+fn saved_device_without_account_id_resolves_it_for_worker_secret() {
     let host = FakeHost::default();
-    *host.http_responses.lock().unwrap() = [device(), live(), changes(9, json!([]))].into();
-    let input = json!({"worker_url":worker_url(),"pair_code":"AAAA-BBBB","deployment_id":"stable"});
-    dispatch(&host, "enroll_existing_account", input).unwrap();
-    assert!(host.config().unwrap().account_id.is_none());
+    let saved = CloudflareConfig {
+        account_id: None,
+        deployment_id: Some("stable".into()),
+        ..config()
+    };
+    put(&host, "runtime_cf", "config", json!(saved));
     *host.shell_responses.lock().unwrap() =
         [identity_response(), worker(false), shell_ok("")].into();
     host.http_responses.lock().unwrap().push_back(live());

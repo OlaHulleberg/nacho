@@ -34,23 +34,15 @@ async fn transition(
     use Page::*;
     let page = s.current(c);
     match (page, req.action_id.as_str()) {
-        (Welcome | Error | Existing | New | Pair | Restore, "local") => {
+        (Welcome | Error | Existing | New | Restore, "local") => {
             state::finish(host, "local").await?;
             return Ok(true);
         }
         (Welcome | Error, "discover") | (Existing | New, "switch") => {
             discover(host, c, s, req.action_id == "switch").await?;
         }
-        (Existing | Error, "pair") => s.page = Pair,
-        (Pair, "back") => {
-            s.page = if s.account["status"] == "ExistingAccount" {
-                Existing
-            } else {
-                Error
-            }
-        }
-        (Existing, "sync") | (New, "deploy") | (Pair, "enroll") | (Restore, "restore") => {
-            connect(host, c, s, req).await?;
+        (Existing, "sync") | (New, "deploy") | (Restore, "restore") => {
+            connect(host, c, s).await?;
             if s.page == Finish {
                 state::finish(host, &c.entry.metadata.runtime_id).await?;
                 return Ok(true);
@@ -119,28 +111,12 @@ fn field<'a>(payload: &'a Value, id: &str) -> &'a str {
         .trim()
 }
 
-fn enrollment(s: &State, payload: &Value) -> Result<Value, HostError> {
-    if s.page != Page::Pair {
-        let id = s.account["account_id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| HostError::new("account", "Check the account again."))?;
-        return Ok(json!({"account_id":id,"device_name":"Desktop"}));
-    }
-    let code = field(payload, "pair_code");
-    let url = field(payload, "worker_url");
-    if code.is_empty() || url.is_empty() {
-        return Err(HostError::new(
-            "pairing",
-            "Enter the Worker URL and pairing code.",
-        ));
-    }
-    let mut input = json!({"pair_code":code,"worker_url":url,"device_name":"Desktop"});
-    let deployment = field(payload, "deployment_id");
-    if !deployment.is_empty() {
-        input["deployment_id"] = json!(deployment)
-    }
-    Ok(input)
+fn enrollment(s: &State) -> Result<Value, HostError> {
+    let id = s.account["account_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| HostError::new("account", "Check the account again."))?;
+    Ok(json!({"account_id":id,"device_name":"Desktop"}))
 }
 
 fn merge_summary(target: &mut Value, summary: &Value) {
@@ -154,16 +130,11 @@ fn merge_summary(target: &mut Value, summary: &Value) {
     }
 }
 
-async fn connect(
-    host: &impl Host,
-    c: &Contributors,
-    s: &mut State,
-    req: &UiActionReq,
-) -> Result<(), HostError> {
+async fn connect(host: &impl Host, c: &Contributors, s: &mut State) -> Result<(), HostError> {
     let new = s.page == Page::New;
     let mut hydrated = false;
     if s.page != Page::Restore {
-        let input = enrollment(s, &req.payload)?;
+        let input = enrollment(s)?;
         let (action, progress) = if new {
             (
                 "deploy_new_account",

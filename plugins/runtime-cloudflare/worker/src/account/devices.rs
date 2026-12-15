@@ -14,7 +14,7 @@ pub(crate) fn secret_matches(input: &str, expected: Option<&str>) -> bool {
     expected.is_some_and(|s| !s.trim().is_empty() && equal(&hash(input), &hash(s)))
 }
 
-pub(super) fn random<const N: usize>() -> Result<[u8; N]> {
+fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(|_| STORAGE)?;
     Ok(bytes)

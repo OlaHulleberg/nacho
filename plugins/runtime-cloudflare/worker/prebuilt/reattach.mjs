@@ -67,7 +67,8 @@ export async function exerciseReattach(config) {
     if (id !== "completed") return Response.json({operation_id, phase:"running"});
     return Response.json({operation_id, phase:"terminal", receipt:terminal});
   };
-  const mf = new Miniflare({cf:false,workers:[{config,dev:{outboundService:{type:"fetcher",handler:outbound}}}]});
+  const options = {cf:false,workers:[{config,dev:{outboundService:{type:"fetcher",handler:outbound}}}]};
+  const mf = new Miniflare(options);
   const { device_token: token } = await enrollDevice(mf, config);
   const request = (path, body) => mf.dispatchFetch("http://localhost"+path,{
     headers:{authorization:"Bearer "+token},
@@ -96,7 +97,7 @@ export async function exerciseReattach(config) {
     }
     assert.deepEqual(posts,["before","running","executed","completed"]);
     assert.deepEqual(effects,["running","executed","completed"]);
-    await exerciseTurnWatch(mf, request, streams);
+    await exerciseTurnWatch(mf, request, streams, options);
     console.log("Session DO resets at four stages used GET recovery with one effect per accepted turn");
   } finally {
     for (const controller of streams.values()) {

@@ -93,7 +93,7 @@ fn r2_validates_path_expiration_and_single_use() {
         db.enroll(input(id), proof("private", 2), None, 1),
         Err(DENIED)
     );
-    db.pair_code(2).unwrap();
+    db.prune(2).unwrap();
     assert!(
         db.rows("SELECT * FROM used_nonces", vec![])
             .unwrap()
@@ -120,39 +120,9 @@ fn bootstrap_requires_nonempty_secret_and_cannot_be_reused() {
     assert!(serde_json::from_value::<enrollment::Enroll>(json!({"device_name":"only"})).is_err());
     assert!(
         serde_json::from_value::<enrollment::Enroll>(
-            json!({"device_name":"x","pair_code":"y","bootstrap_token":"z"})
+            json!({"device_name":"x","challenge_id":"a_B-1234567890XY","nonce":"y","bootstrap_token":"z"})
         )
         .is_err()
-    );
-}
-
-#[test]
-fn pair_code_is_normalized_single_use_and_expires() {
-    let db = Db::memory();
-    let enroll = |code: &str, now| {
-        db.enroll(
-            request(json!({"pair_code":code,"device_name":"phone"})),
-            None,
-            None,
-            now,
-        )
-    };
-    let issued = db.pair_code(12).unwrap();
-    assert_eq!(issued["expires_at_ms"], 300_012);
-    let code = issued["pair_code"].as_str().unwrap();
-    assert_eq!(code.len(), 9);
-    assert_eq!(enroll("invalid", 13), Err(DENIED));
-    assert!(enroll(&code.to_ascii_lowercase().replace('-', " "), 300_011).is_ok());
-    assert_eq!(enroll(code, 300_011), Err(DENIED));
-    let expired = db.pair_code(100).unwrap();
-    assert_eq!(
-        enroll(expired["pair_code"].as_str().unwrap(), 300_100),
-        Err(DENIED)
-    );
-    assert!(
-        db.rows("SELECT * FROM pair_codes", vec![])
-            .unwrap()
-            .is_empty()
     );
 }
 

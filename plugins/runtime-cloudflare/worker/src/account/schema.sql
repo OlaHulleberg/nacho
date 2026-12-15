@@ -4,9 +4,7 @@ CREATE TABLE IF NOT EXISTS devices (
     last_seen_ms INTEGER NOT NULL, revoked_at_ms INTEGER
 );
 CREATE TABLE IF NOT EXISTS used_nonces (nonce_hash TEXT PRIMARY KEY, expires_at_ms INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS pair_codes (code_hash TEXT PRIMARY KEY, expires_at_ms INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS nonce_expiry ON used_nonces(expires_at_ms);
-CREATE INDEX IF NOT EXISTS pair_expiry ON pair_codes(expires_at_ms);
 CREATE TABLE IF NOT EXISTS config_items (
     collection TEXT NOT NULL, item_key TEXT NOT NULL, value_json TEXT, rev INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL, updated_by TEXT NOT NULL, PRIMARY KEY(collection, item_key)

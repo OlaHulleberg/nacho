@@ -75,7 +75,7 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
         "plugin_id": ID, "service": SERVICE, "priority": 10, "scoped_invalidation": true,
         "metadata": {
             "label": "Cloudflare", "icon": include_str!("../../sandbox-cloudflare/icon.svg"),
-            "runtime_id": RUNTIME_ID, "capabilities": ["account_sync", "pairing", "worker_secret"]
+            "runtime_id": RUNTIME_ID, "capabilities": ["account_sync", "worker_secret"]
         }
     });
     let _ = call_void(host, UI_SHELL_SERVICE, "register_slot_provider", &entry).await;

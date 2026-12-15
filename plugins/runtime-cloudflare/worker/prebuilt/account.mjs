@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 
-async function r2Proof(mf, call) {
+async function r2Proof(mf, call, device_name) {
   const bucket = await mf.getR2Bucket("NACHO_STORAGE");
-  const proof = { device_name: "first", challenge_id: randomUUID(), nonce: randomUUID() };
+  const proof = { device_name, challenge_id: randomUUID(), nonce: randomUUID() };
   const key = "nacho/enroll/" + proof.challenge_id;
   const challenge = JSON.stringify({
     nonce_sha256: createHash("sha256").update(proof.nonce).digest("hex"),
@@ -46,7 +46,15 @@ export async function enrollDevice(mf, config) {
   return response.json();
 }
 
-export async function exerciseAccount(mf, bootstrap_token, r2) {
+async function rotateBootstrap(mf, options) {
+  const token = randomUUID();
+  options.workers[0].config.env.NACHO_BOOTSTRAP_TOKEN.value = token;
+  await mf.setOptions(options);
+  return token;
+}
+
+export async function exerciseAccount(mf, options) {
+  const { NACHO_BOOTSTRAP_TOKEN, NACHO_STORAGE: r2 } = options.workers[0].config.env;
   const call = async (path, auth, input, status = 200) => {
     const headers = { "x-nacho-device-id": "forged" };
     if (auth) headers.authorization = "Bearer " + auth;
@@ -58,9 +66,9 @@ export async function exerciseAccount(mf, bootstrap_token, r2) {
   };
   await call("/sync/changes", null, undefined, 401);
   assert.equal((await call("/sync/enroll", null, {}, 400)).error, "invalid_request");
-  const bootstrap = { device_name: "first", bootstrap_token };
+  const bootstrap = { device_name: "first", bootstrap_token: NACHO_BOOTSTRAP_TOKEN.value };
   if (r2) await call("/sync/enroll", null, bootstrap, 401);
-  const proof = r2 ? await r2Proof(mf, call) : bootstrap;
+  const proof = r2 ? await r2Proof(mf, call, "first") : bootstrap;
   const { device_token: token, device_id, summary } = await call("/sync/enroll", null, proof);
   assert.equal(summary.thread_count, 0);
   const ping = { jsonrpc: "2.0", id: 1, method: "ping" };
@@ -85,9 +93,11 @@ export async function exerciseAccount(mf, bootstrap_token, r2) {
   await call("/sync/changes?after_rev=0", token);
   assert.equal((await call("/sync/push", token, batch)).rev, 2);
   assert.equal((await call("/sync/search?q=coffee", token)).items.length, 1);
-  const { pair_code } = await call("/sync/pair-code", token, {});
-  const second = { device_name: "second", pair_code };
+  const second = r2
+    ? await r2Proof(mf, call, "second")
+    : { device_name: "second", bootstrap_token: await rotateBootstrap(mf, options) };
   const other = await call("/sync/enroll", null, second);
+  assert.notEqual(other.device_id, device_id);
   await call("/sync/enroll", null, second, 401);
   const snapshot = await call("/sync/changes?after_rev=0", other.device_token);
   assert.equal(snapshot.threads[0].title, "Coffee");
@@ -185,9 +195,9 @@ function frames(text) {
   return text.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
 }
 
-export async function exerciseTurnWatch(mf, request, streams) {
-  const { pair_code } = await (await request("/sync/pair-code", {})).json();
-  const enroll = await request("/sync/enroll", { device_name: "observer", pair_code });
+export async function exerciseTurnWatch(mf, request, streams, options) {
+  const bootstrap_token = await rotateBootstrap(mf, options);
+  const enroll = await request("/sync/enroll", { device_name: "observer", bootstrap_token });
   const { device_token } = await enroll.json();
   assert.ok(device_token);
   const observe = path => mf.dispatchFetch("http://localhost" + path, {

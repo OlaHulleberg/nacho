@@ -201,7 +201,6 @@ async fn handle(state: &State, env: &Env, req: &mut Request) -> Result<Value> {
             }
         }
         ("POST", "/sync/push") => push(state, req, device).await,
-        ("POST", "/sync/pair-code") => db.pair_code(edge::now()),
         ("GET", "/sync/devices") => db.devices(&device),
         ("POST", "/sync/devices/revoke") => {
             let input: Value = body(req, 4096).await?;

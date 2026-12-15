@@ -126,10 +126,9 @@ pub(crate) async fn dispatch(
         "enroll_existing_account" => enrollment::connect(host, input, false).await?,
         "set_worker_secret" => secret(host, input).await?,
         "sync_now" => profile_sync::run(host, &api::load_config(host).await?).await?,
-        "create_pair_code" | "list_devices" | "revoke_device" | "search_threads" => {
+        "list_devices" | "revoke_device" | "search_threads" => {
             let c = api::load_config(host).await?;
             let (path, body) = match method {
-                "create_pair_code" => ("/sync/pair-code".into(), Some(json!({}))),
                 "list_devices" => ("/sync/devices".into(), None),
                 "revoke_device" => (
                     "/sync/devices/revoke".into(),
@@ -143,12 +142,7 @@ pub(crate) async fn dispatch(
                     None,
                 ),
             };
-            let mut response = request(host, &c, &path, body).await?;
-            if method == "create_pair_code" {
-                response["worker_url"] = json!(c.worker_url);
-                response["deployment_id"] = json!(c.deployment_id.or(c.account_id));
-            }
-            response
+            request(host, &c, &path, body).await?
         }
         _ => return Ok(None),
     };
