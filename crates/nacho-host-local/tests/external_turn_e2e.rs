@@ -186,7 +186,7 @@ fn repo_root() -> Result<PathBuf, Box<dyn Error>> {
 fn build_wasip2(plugin_dir: &str, artifact_name: &str) -> Result<Vec<u8>, Box<dyn Error>> {
     let root = repo_root()?;
     let manifest = root.join("plugins").join(plugin_dir).join("Cargo.toml");
-    let target_dir = root.join("target").join("wasm-phase2-builds");
+    let target_dir = root.join("target").join("wasm-test-builds").join("shared");
     let output = Command::new("cargo")
         .arg("build")
         .arg("--manifest-path")

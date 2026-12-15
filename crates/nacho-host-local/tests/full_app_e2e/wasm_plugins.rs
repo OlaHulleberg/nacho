@@ -1,5 +1,7 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
 use base64::Engine as _;
 use nacho_contracts::protocol::{PluginArtifact, PluginBatchReq, PluginLoadReq, PluginReloadReq};
@@ -7,6 +9,8 @@ use nacho_contracts::{CONTRACTS_VERSION, services};
 use nacho_kernel::{Kernel, Payload};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+static WASM_CACHE: OnceLock<Mutex<BTreeMap<&'static str, Vec<u8>>>> = OnceLock::new();
 
 pub struct WasmPluginSpec {
     pub crate_dir: &'static str,
@@ -41,9 +45,18 @@ fn repo_root() -> Result<PathBuf, String> {
 }
 
 pub fn build_wasm_bytes(spec: &WasmPluginSpec) -> Result<Vec<u8>, String> {
+    let cache = WASM_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Some(bytes) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(spec.plugin_id)
+        .cloned()
+    {
+        return Ok(bytes);
+    }
     let root = repo_root()?;
     let manifest = root.join(spec.crate_dir).join("Cargo.toml");
-    let target_dir = root.join("target").join("wasm-e2e-builds");
+    let target_dir = root.join("target").join("wasm-test-builds").join("shared");
     let output = Command::new("cargo")
         .arg("build")
         .arg("--manifest-path")
@@ -65,8 +78,13 @@ pub fn build_wasm_bytes(spec: &WasmPluginSpec) -> Result<Vec<u8>, String> {
         .join("wasm32-wasip2")
         .join("debug")
         .join(format!("{}.wasm", spec.artifact_name));
-    std::fs::read(&wasm_path)
-        .map_err(|e| format!("read compiled wasm {}: {e}", wasm_path.display()))
+    let bytes = std::fs::read(&wasm_path)
+        .map_err(|e| format!("read compiled wasm {}: {e}", wasm_path.display()))?;
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(spec.plugin_id, bytes.clone());
+    Ok(bytes)
 }
 
 pub async fn load_wasm_plugin(kernel: &Kernel, wasm_bytes: &[u8]) -> Result<Value, String> {

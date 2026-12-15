@@ -12,7 +12,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   changes:
@@ -40,7 +40,7 @@ jobs:
           if [ "$EVENT_NAME" != "pull_request" ]; then
             echo "rust_workspace=true" >> "$GITHUB_OUTPUT"
             echo "plugins_scope=all" >> "$GITHUB_OUTPUT"
-            echo "plugin_shards=[0,1,2,3]" >> "$GITHUB_OUTPUT"
+            echo "plugin_shards=[0,1]" >> "$GITHUB_OUTPUT"
             echo "gpui=true" >> "$GITHUB_OUTPUT"
             echo "workers=true" >> "$GITHUB_OUTPUT"
             echo "web=true" >> "$GITHUB_OUTPUT"
@@ -119,7 +119,7 @@ jobs:
 
           if [ "$plugins_all" = "true" ]; then
             plugins_scope="all"
-            plugin_shards="[0,1,2,3]"
+            plugin_shards="[0,1]"
           elif [ "${#touched_plugins[@]}" -gt 0 ]; then
             plugins_scope="$(printf '%s\n' "${!touched_plugins[@]}" | sort | tr '\n' ' ' | sed 's/ $//')"
             plugin_shards="[0]"
@@ -144,22 +144,38 @@ jobs:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@v4
-      - name: Install mold linker
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mold
+      - name: Install mold and cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: mold,nextest
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
           targets: wasm32-wasip2
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: workspace
+          shared-key: workspace-v2
           cache-all-crates: false
           cache-on-failure: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Restore shared WASM test build cache
+        id: wasm-test-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: target/wasm-test-builds/shared
+          key: wasm-tests-v2-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'plugins/*/Cargo.lock') }}
+          restore-keys: |
+            wasm-tests-v2-${{ runner.os }}-
       - name: Strict Clippy (workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Core Architecture Guardrails & Workspace Tests
-        run: cargo test --workspace
+        run: cargo nextest run --workspace --no-fail-fast
+      - name: Save shared WASM test build cache
+        if: github.ref == 'refs/heads/main' && steps.wasm-test-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: target/wasm-test-builds/shared
+          key: ${{ steps.wasm-test-cache.outputs.cache-primary-key }}
 
   plugins-native:
     name: Native Plugins (shard ${{ matrix.shard }})
@@ -176,14 +192,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install mold linker
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mold
+        uses: taiki-e/install-action@v2
+        with:
+          tool: mold
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target-plugins"
-          shared-key: plugins-shard-${{ matrix.shard }}
+          shared-key: plugins-v2-shard-${{ matrix.shard }}
           cache-all-crates: false
           cache-on-failure: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -191,7 +209,7 @@ jobs:
         env:
           PLUGINS_SCOPE: ${{ needs.changes.outputs.plugins_scope }}
           SHARD: ${{ matrix.shard }}
-          SHARD_COUNT: 4
+          SHARD_COUNT: 2
         run: |
           set -euo pipefail
           if [ "$PLUGINS_SCOPE" = "all" ]; then
@@ -242,7 +260,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "crates/nacho-gpui -> target"
-          shared-key: gpui
+          shared-key: gpui-v2
           cache-all-crates: false
           cache-on-failure: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
