@@ -289,15 +289,28 @@ impl Coordinator {
             && now.saturating_sub(last_idle_ms(store)) >= IDLE_COOLDOWN_MS
     }
 
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn should_run_idle_for_vm<S: Kv>(&self, store: &S, vm: &str, now: u64) -> bool {
+    pub(crate) fn idle_action_for_vm<S: Kv>(
+        &self,
+        store: &S,
+        vm: &str,
+        now: u64,
+    ) -> crate::alarm::IdleAction {
         let is_acp_vm = store
             .get("acp_host_boat", "vm_state")
             .ok()
             .flatten()
             .and_then(|value| value["sandbox_id"].as_str().map(str::to_owned))
             .is_some_and(|id| id == vm);
-        is_acp_vm && self.should_run_idle(store, now)
+        if !is_acp_vm {
+            return crate::alarm::IdleAction::Stop;
+        }
+        if self.is_busy() {
+            return crate::alarm::IdleAction::Hold;
+        }
+        if self.should_run_idle(store, now) {
+            return crate::alarm::IdleAction::Maintenance;
+        }
+        crate::alarm::IdleAction::Stop
     }
 
     pub(crate) fn mark_idle_started<S: Kv>(&self, store: &S, now: u64) {
@@ -626,6 +639,37 @@ mod tests {
         deploy_lease::write_state(&store, &lease).unwrap();
         assert!(!coord.should_run_idle(&store, active_now));
         assert!(coord.should_run_idle(&store, active_now + 60_000));
+    }
+
+    #[test]
+    fn idle_action_holds_acp_vm_while_update_is_active() {
+        let coord = Coordinator::default();
+        let store = MemoryKv::default();
+        store
+            .put("acp_host_boat", "vm_state", &json!({"sandbox_id": "vm-acp"}))
+            .unwrap();
+        let start = 10_000_000;
+        assert_eq!(
+            coord.idle_action_for_vm(&store, "vm-other", start),
+            crate::alarm::IdleAction::Stop
+        );
+        assert_eq!(
+            coord.idle_action_for_vm(&store, "vm-acp", start),
+            crate::alarm::IdleAction::Maintenance
+        );
+        coord.mark_idle_started(&store, start);
+        let guard = coord
+            .begin(UpdateTarget::Harness("claude".into()))
+            .unwrap();
+        assert_eq!(
+            coord.idle_action_for_vm(&store, "vm-acp", start + 60_000),
+            crate::alarm::IdleAction::Hold
+        );
+        drop(guard);
+        assert_eq!(
+            coord.idle_action_for_vm(&store, "vm-acp", start + 60_000),
+            crate::alarm::IdleAction::Stop
+        );
     }
 
     #[test]

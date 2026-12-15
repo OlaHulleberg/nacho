@@ -1129,7 +1129,11 @@ impl DurableObject for NachoSessionDo {
         let outcome = self
             .alarms
             .fire_with_idle_hook(|vm| {
-                role == Role::Pool && updates.should_run_idle_for_vm(&sql, vm, now)
+                if role == Role::Pool {
+                    updates.idle_action_for_vm(&sql, vm, now)
+                } else {
+                    alarm::IdleAction::Stop
+                }
             })
             .await
             .map_err(|e| worker::Error::RustError(e.to_string()))?;

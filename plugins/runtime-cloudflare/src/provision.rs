@@ -104,6 +104,7 @@ async fn deploy_with_lease<H: Host>(
     mut config: CloudflareConfig,
     deploy: LeaseDeploy,
 ) -> Result<Deployment, HostError> {
+    cli::run(host, &deploy.account_id, Command::Version).await?;
     match acquire_deploy_lease(host, &config, &deploy.target, deploy.interactive).await? {
         AcquireOutcome::AlreadyCurrent => {
             Record::observe(host, &mut config).await?;
@@ -116,7 +117,7 @@ async fn deploy_with_lease<H: Host>(
             Err(HostError::new(BUSY, message))
         }
         AcquireOutcome::Acquired(lease_id) => {
-            let output = cli::run(host, &deploy.account_id, Command::Deploy(&deploy.files)).await;
+            let output = cli::deploy_verified(host, &deploy.account_id, &deploy.files).await;
             verify_leased(
                 host,
                 &mut config,

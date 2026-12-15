@@ -873,7 +873,7 @@ fn lease_held_defers_without_deploying_and_overlays_updating_ui() {
     let mut responses = update_prefix(&sums, &index, &archive);
     responses.push(held);
     *host.http_responses.lock().unwrap() = responses.into();
-    *host.shell_responses.lock().unwrap() = [identity_response(), shell_ok("")].into();
+    *host.shell_responses.lock().unwrap() = [identity_response(), shell_ok(""), shell_ok("")].into();
     let result = block_on(crate::managed::dispatch(
         &host,
         "apply",
@@ -888,7 +888,7 @@ fn lease_held_defers_without_deploying_and_overlays_updating_ui() {
             .iter()
             .all(|request| !request.command.contains("cf deploy"))
     );
-    assert_eq!(host.shell_requests().len(), 2);
+    assert_eq!(host.shell_requests().len(), 3);
     let list = block_on(crate::managed::dispatch(&host, "list", json!({}))).unwrap();
     assert_eq!(list[0]["status"], "updating", "{list}");
     assert_eq!(list[0]["can_apply"], false);
@@ -948,10 +948,7 @@ fn background_missing_cf_reports_skipped_without_failed_state() {
     let (sums, index, archive) = lease_bundle();
     let host = FakeHost::default();
     set_config(&host, cloud_config());
-    let mut responses = update_prefix(&sums, &index, &archive);
-    responses.push(lease_acquire_response());
-    responses.push(http_ok(health_body(1)));
-    responses.push(lease_finish_response("deploy_failed"));
+    let responses = update_prefix(&sums, &index, &archive);
     *host.http_responses.lock().unwrap() = responses.into();
     *host.shell_responses.lock().unwrap() =
         [identity_response(), shell_ok(""), shell_exit(127)].into();
@@ -962,6 +959,7 @@ fn background_missing_cf_reports_skipped_without_failed_state() {
     ))
     .unwrap();
     assert_background_skipped(&host, &result);
+    assert!(finish_requests(&host).is_empty());
     assert!(
         host.shell_requests()
             .iter()

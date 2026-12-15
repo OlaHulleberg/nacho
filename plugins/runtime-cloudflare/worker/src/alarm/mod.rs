@@ -69,6 +69,13 @@ pub(crate) struct FireOutcome {
     pub idle_maintenance: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdleAction {
+    Stop,
+    Hold,
+    Maintenance,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LeaseCheck {
     pub ok: bool,
@@ -102,7 +109,7 @@ pub(crate) trait AlarmDriver {
         vm: &'a str,
         epoch: u64,
         remaining_ms: u64,
-        defer_idle_stop: bool,
+        idle_action: IdleAction,
     ) -> AlarmFuture<'a, LeaseCheck>;
     fn take_timers<'a>(&'a self, remaining_ms: u64) -> AlarmFuture<'a, DueTimers>;
     fn reschedule<'a>(&'a self, delay_ms: u64) -> AlarmFuture<'a, ()>;
@@ -124,11 +131,11 @@ async fn defer_alarm<D: AlarmDriver>(
     })
 }
 
-pub(crate) async fn fire_with_driver<D: AlarmDriver, F: Fn(&str) -> bool>(
+pub(crate) async fn fire_with_driver<D: AlarmDriver, F: Fn(&str) -> IdleAction>(
     driver: &D,
     due: &[(String, u64)],
     budget_ms: u64,
-    should_defer_idle_stop: F,
+    idle_action_for_vm: F,
 ) -> Result<FireOutcome, KernelError> {
     let budget = AlarmBudget::new(driver.now_ms(), budget_ms);
     let mut processed = 0;
@@ -138,9 +145,9 @@ pub(crate) async fn fire_with_driver<D: AlarmDriver, F: Fn(&str) -> bool>(
         if remaining == 0 {
             return defer_alarm(driver, processed, due.len() - processed, idle_maintenance).await;
         }
-        let defer_idle_stop = should_defer_idle_stop(vm);
+        let idle_action = idle_action_for_vm(vm);
         let check = driver
-            .check_lease(vm, *epoch, remaining, defer_idle_stop)
+            .check_lease(vm, *epoch, remaining, idle_action)
             .await?;
         idle_maintenance |= check.idle_maintenance;
         if !check.ok {
@@ -229,12 +236,12 @@ impl AlarmDriver for Owner {
         vm: &'a str,
         epoch: u64,
         remaining_ms: u64,
-        defer_idle_stop: bool,
+        idle_action: IdleAction,
     ) -> AlarmFuture<'a, LeaseCheck> {
         Box::pin(async move {
             let work = self.transition.run(
                 TRANSITION_LEASE_MS.min(remaining_ms),
-                self.check(vm, epoch, defer_idle_stop),
+                self.check(vm, epoch, idle_action),
             );
             match crate::deadline::within(remaining_ms, work).await {
                 Some(result) => result,
@@ -467,10 +474,10 @@ impl Owner {
 
     pub async fn fire_with_idle_hook<F>(
         &self,
-        should_defer_idle_stop: F,
+        idle_action_for_vm: F,
     ) -> Result<FireOutcome, KernelError>
     where
-        F: Fn(&str) -> bool,
+        F: Fn(&str) -> IdleAction,
     {
         let due = {
             let schedule = self.load().await?;
@@ -485,7 +492,7 @@ impl Owner {
             self,
             &due,
             ALARM_BUDGET_MS,
-            should_defer_idle_stop,
+            idle_action_for_vm,
         )
         .await?;
         if let Some(delay_ms) = outcome.reschedule_delay_ms {
@@ -513,11 +520,29 @@ impl Owner {
         Ok(timers)
     }
 
+    async fn stop_idle(
+        &self,
+        schedule: &mut Schedule,
+        vm: &str,
+        scope: &str,
+    ) -> Result<LeaseCheck, KernelError> {
+        schedule.leases.remove(vm);
+        if let Ok(cfg) = self.connection(vm, scope) {
+            let response = self.stop(schedule, vm, cfg).await?;
+            if !(200..300).contains(&response.status) {
+                worker::console_warn!("Idle stop unconfirmed, leaving VM to archive");
+            }
+            return Ok(LeaseCheck::ok());
+        }
+        self.save(schedule).await?;
+        Ok(LeaseCheck::ok())
+    }
+
     async fn check(
         &self,
         vm: &str,
         epoch: u64,
-        defer_idle_stop: bool,
+        idle_action: IdleAction,
     ) -> Result<LeaseCheck, KernelError> {
         let mut schedule = self.load().await?;
         let next = schedule.next_epoch();
@@ -531,26 +556,16 @@ impl Owner {
         lease.expire(now);
         lease.owner_epoch = next;
         let scope = lease.scope.clone();
-        let idle_due = lease.idle_at.is_some_and(|idle| idle <= now);
-        if idle_due {
-            if defer_idle_stop {
-                lease.idle_at = Some(now + 60_000);
-                self.save(&mut schedule).await?;
-                return Ok(LeaseCheck {
-                    ok: true,
-                    idle_maintenance: true,
-                });
-            }
-            schedule.leases.remove(vm);
-            if let Ok(cfg) = self.connection(vm, &scope) {
-                let response = self.stop(&mut schedule, vm, cfg).await?;
-                if !(200..300).contains(&response.status) {
-                    worker::console_warn!("Idle stop unconfirmed, leaving VM to archive");
+        let mut idle_maintenance = false;
+        if lease.idle_at.is_some_and(|idle| idle <= now) {
+            match idle_action {
+                IdleAction::Stop => return self.stop_idle(&mut schedule, vm, &scope).await,
+                IdleAction::Hold => lease.idle_at = Some(now + 60_000),
+                IdleAction::Maintenance => {
+                    lease.idle_at = Some(now + 60_000);
+                    idle_maintenance = true;
                 }
-                return Ok(LeaseCheck::ok());
             }
-            self.save(&mut schedule).await?;
-            return Ok(LeaseCheck::ok());
         }
         let cfg = self.connection(vm, &scope);
         if lease.renew_at <= now {
@@ -566,7 +581,10 @@ impl Owner {
             }
         }
         self.save(&mut schedule).await?;
-        Ok(LeaseCheck::ok())
+        Ok(LeaseCheck {
+            ok: true,
+            idle_maintenance,
+        })
     }
 }
 
@@ -625,7 +643,7 @@ mod tests {
             vm: &'a str,
             _epoch: u64,
             remaining_ms: u64,
-            defer_idle_stop: bool,
+            idle_action: IdleAction,
         ) -> AlarmFuture<'a, LeaseCheck> {
             Box::pin(async move {
                 let idx = self.checked.borrow().len();
@@ -634,7 +652,7 @@ mod tests {
                 let ok = self.timeout_lease_at != Some(idx);
                 Ok(LeaseCheck {
                     ok,
-                    idle_maintenance: ok && defer_idle_stop,
+                    idle_maintenance: ok && idle_action == IdleAction::Maintenance,
                 })
             })
         }
@@ -675,7 +693,13 @@ mod tests {
     #[test]
     fn outer_budget_defers_remaining_leases_and_reschedules_gracefully() {
         let driver = FakeDriver::new(15_000);
-        let outcome = block_on(fire_with_driver(&driver, &due_leases(), ALARM_BUDGET_MS, |_| false)).unwrap();
+        let outcome = block_on(fire_with_driver(
+            &driver,
+            &due_leases(),
+            ALARM_BUDGET_MS,
+            |_| IdleAction::Stop,
+        ))
+        .unwrap();
         assert_eq!(outcome.processed_leases, 2);
         assert_eq!(outcome.deferred_leases, 1);
         assert_eq!(outcome.reschedule_delay_ms, Some(ALARM_RESCHEDULE_MS));
@@ -692,8 +716,13 @@ mod tests {
     fn mid_flight_lease_or_timer_timeout_triggers_graceful_reschedule() {
         let mut lease_timeout = FakeDriver::new(1_000);
         lease_timeout.timeout_lease_at = Some(1);
-        let outcome =
-            block_on(fire_with_driver(&lease_timeout, &due_leases(), ALARM_BUDGET_MS, |_| false)).unwrap();
+        let outcome = block_on(fire_with_driver(
+            &lease_timeout,
+            &due_leases(),
+            ALARM_BUDGET_MS,
+            |_| IdleAction::Stop,
+        ))
+        .unwrap();
         assert_eq!(outcome.processed_leases, 1);
         assert_eq!(outcome.deferred_leases, 2);
         assert_eq!(outcome.reschedule_delay_ms, Some(ALARM_RESCHEDULE_MS));
@@ -705,8 +734,13 @@ mod tests {
 
         let mut timer_timeout = FakeDriver::new(1_000);
         timer_timeout.timeout_timers = true;
-        let outcome =
-            block_on(fire_with_driver(&timer_timeout, &due_leases(), ALARM_BUDGET_MS, |_| false)).unwrap();
+        let outcome = block_on(fire_with_driver(
+            &timer_timeout,
+            &due_leases(),
+            ALARM_BUDGET_MS,
+            |_| IdleAction::Stop,
+        ))
+        .unwrap();
         assert_eq!(outcome.processed_leases, 3);
         assert_eq!(outcome.deferred_leases, 0);
         assert_eq!(outcome.reschedule_delay_ms, Some(ALARM_RESCHEDULE_MS));
@@ -721,7 +755,13 @@ mod tests {
     fn alarm_within_budget_drains_all_leases_and_timers_without_rescheduling() {
         let mut driver = FakeDriver::new(100);
         driver.timers_to_return = vec![sample_timer()];
-        let outcome = block_on(fire_with_driver(&driver, &due_leases(), ALARM_BUDGET_MS, |_| false)).unwrap();
+        let outcome = block_on(fire_with_driver(
+            &driver,
+            &due_leases(),
+            ALARM_BUDGET_MS,
+            |_| IdleAction::Stop,
+        ))
+        .unwrap();
         assert_eq!(outcome.processed_leases, 3);
         assert_eq!(outcome.deferred_leases, 0);
         assert_eq!(outcome.reschedule_delay_ms, None);
@@ -735,10 +775,30 @@ mod tests {
     fn idle_hook_marks_maintenance_outcome_without_blocking_budget() {
         let mut driver = FakeDriver::new(100);
         driver.timers_to_return = vec![sample_timer()];
-        let outcome =
-            block_on(fire_with_driver(&driver, &due_leases(), ALARM_BUDGET_MS, |_| true))
-                .unwrap();
+        let outcome = block_on(fire_with_driver(
+            &driver,
+            &due_leases(),
+            ALARM_BUDGET_MS,
+            |_| IdleAction::Maintenance,
+        ))
+        .unwrap();
         assert!(outcome.idle_maintenance);
+        assert_eq!(outcome.processed_leases, 3);
+        assert_eq!(outcome.timers.len(), 1);
+    }
+
+    #[test]
+    fn idle_hold_defers_without_starting_maintenance() {
+        let mut driver = FakeDriver::new(100);
+        driver.timers_to_return = vec![sample_timer()];
+        let outcome = block_on(fire_with_driver(
+            &driver,
+            &due_leases(),
+            ALARM_BUDGET_MS,
+            |_| IdleAction::Hold,
+        ))
+        .unwrap();
+        assert!(!outcome.idle_maintenance);
         assert_eq!(outcome.processed_leases, 3);
         assert_eq!(outcome.timers.len(), 1);
     }

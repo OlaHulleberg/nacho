@@ -151,6 +151,14 @@ pub(crate) async fn run<H: Host>(
     execute(host, account, command).await
 }
 
+pub(crate) async fn deploy_verified<H: Host>(
+    host: &H,
+    account: &str,
+    files: &str,
+) -> Result<String, HostError> {
+    execute(host, account, Command::Deploy(files)).await
+}
+
 pub(crate) fn build_request(account: &str, command: &Command<'_>) -> ShellRunReq {
     let mut input = format!("{account}\n");
     let script = command.script(&mut input);
