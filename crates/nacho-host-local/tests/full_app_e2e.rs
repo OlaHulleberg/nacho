@@ -109,6 +109,15 @@ async fn run_scenario_1() -> Result<(), String> {
             "rendered composer-model-dd dropdown is empty after WASM mount: {picker}"
         ));
     }
+    if let Some(on_open) = picker["on_open_action"].as_object() {
+        let svc = on_open["service"].as_str().unwrap_or_default();
+        let act = on_open["action_id"].as_str().unwrap_or_default();
+        let payload = on_open.get("payload").cloned().unwrap_or_else(|| json!({}));
+        let open_res = driver.act(svc, act, payload).await?;
+        if open_res["ok"] != true {
+            return Err(format!("model picker on_open_action failed: {open_res}"));
+        }
+    }
 
     let send = select_codex_and_send(&driver, "Hello cloud from scenario 1").await?;
     if send["ok"] != true {
