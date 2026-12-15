@@ -7,7 +7,9 @@ use nacho_contracts::services;
 use nacho_contracts::timer::ScheduleTimerReq;
 use serde_json::{Value, json};
 
-use crate::api::{effective_harnesses, emit_updated, load_config, sync_provider_preset};
+use crate::api::{
+    effective_harnesses, emit_updated, is_host_configured, load_config, sync_provider_preset,
+};
 use crate::auth;
 use crate::host::{Host, HostError, call_void, join_all, join2};
 use crate::integrations;
@@ -90,7 +92,7 @@ pub(crate) async fn handle_auto_check_event<H: Host>(
     let cfg = load_config(host).await?;
     let harnesses = effective_harnesses(host, &cfg).await?;
     let Some(endpoint) = updates::resolve_warm_endpoint_no_wake(host, &cfg).await else {
-        if !opportunistic {
+        if !opportunistic && is_host_configured(host, &cfg).await {
             updates::refresh_upstream_latest_for_config(host, &cfg, &harnesses).await?;
         }
         return Ok(());

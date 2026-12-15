@@ -97,6 +97,10 @@ fn is_forbidden_diagnostic(message: &str, fields: &Value) -> bool {
     combined.contains("timed out after 30000ms")
         || combined.contains("recovered interrupted wasm plugin instance")
         || combined.contains("hermetic_egress_blocked")
+        || combined.contains("overloaded handling")
+        || combined.contains("lifecycle_timeout")
+        || combined.contains("workspace directory not found")
+        || combined.contains("returned status 5")
 }
 
 fn check_appimage_fs_leaks(spy: &WorkspaceAccessSpy, violations: &mut Vec<String>) {

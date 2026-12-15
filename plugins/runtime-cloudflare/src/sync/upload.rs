@@ -52,6 +52,13 @@ async fn head<H: Host>(
     Ok((remote, pending))
 }
 
+fn missing_local_workspace(error: &HostError) -> bool {
+    let msg = error.message.to_ascii_lowercase();
+    msg.contains("workspace directory not found")
+        || msg.contains("no such file or directory")
+        || msg.contains("cannot find the path specified")
+}
+
 pub(crate) async fn sync_project_workspace<H: Host>(
     host: &H,
     config: &CloudflareConfig,
@@ -67,8 +74,12 @@ pub(crate) async fn sync_project_workspace<H: Host>(
         snapshot(host, &project.root_path, session),
     )
     .await;
+    let (files, skipped) = match snap_res {
+        Ok(snap) => snap,
+        Err(err) if missing_local_workspace(&err) => return Ok(()),
+        Err(err) => return Err(err),
+    };
     let (remote, pending) = head_res?;
-    let (files, skipped) = snap_res?;
     let metadata = snapshot_stamps(
         &files,
         skipped,

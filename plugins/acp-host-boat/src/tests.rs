@@ -1200,6 +1200,34 @@ fn peek_endpoint_runs_sandbox_get_and_health_probe_concurrently_outside_hot_wind
     assert!(host.health_started.load(std::sync::atomic::Ordering::SeqCst));
 }
 
+#[test]
+fn reset_vm_advances_generation_and_clears_cached_binding() {
+    let host = FakeHost::default();
+    block_on(api::mount(&host)).unwrap();
+    let key = (
+        crate::manifest::NAMESPACE.to_owned(),
+        crate::manifest::STATE_KEY.to_owned(),
+    );
+    host.kv.lock().unwrap().insert(
+        key.clone(),
+        json!({
+            "sandbox_id": "bx_old_legacy",
+            "endpoint_url": "https://old.on.boat.dev",
+            "restored_generation": 2
+        }),
+    );
+    let res: nacho_contracts::ui::UiActionRes = serde_json::from_value(
+        block_on(api::dispatch(&host, SERVICE, "reset_vm", Value::Null)).unwrap(),
+    )
+    .unwrap();
+    assert!(res.ok);
+    assert_eq!(res.data["generation"], json!(3));
+    let stored = host.kv.lock().unwrap().get(&key).cloned().unwrap();
+    assert_eq!(stored["sandbox_id"], json!(""));
+    assert_eq!(stored["restored_generation"], json!(3));
+    assert!(host.http_log.lock().unwrap().is_empty());
+}
+
 #[cfg(feature = "native")]
 #[path = "../../boat-client/tests/support/cloud.rs"]
 mod device;

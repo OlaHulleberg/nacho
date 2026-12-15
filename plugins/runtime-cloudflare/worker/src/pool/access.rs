@@ -92,6 +92,7 @@ pub(super) fn allowed(service: &str, method: &str) -> bool {
                 | "ui_action"
                 | "sleep_now"
                 | "sleep"
+                | "reset_vm"
                 | "set_field"
                 | "refresh"
                 | "inventory"

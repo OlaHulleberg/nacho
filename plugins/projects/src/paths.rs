@@ -60,6 +60,19 @@ fn join_path(prefix: &str, absolute: bool, joined: &str) -> String {
     format!("{prefix}{root}{joined}")
 }
 
+pub(crate) fn is_ephemeral_mount_path(root: &str) -> bool {
+    let trimmed = root.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    Path::new(trimmed).components().any(|component| {
+        matches!(
+            component,
+            Component::Normal(name) if name.to_str().is_some_and(|s| s.starts_with(".mount_"))
+        )
+    })
+}
+
 pub(crate) fn project_name(root: &str) -> String {
     Path::new(root)
         .file_name()
