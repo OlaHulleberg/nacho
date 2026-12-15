@@ -444,10 +444,12 @@ impl KernelInner {
             .unwrap_or_default();
         for entry in subscribers {
             #[cfg(not(target_arch = "wasm32"))]
-            entry
+            if entry
                 .mailbox
-                .enqueue(&self.pending, &entry.instance, topic, &payload);
-            #[cfg(target_arch = "wasm32")]
+                .enqueue(&self.pending, &entry.instance, topic, &payload)
+            {
+                continue;
+            }
             if let Err(error) = entry.instance.on_event(topic, payload.clone()).await {
                 warn!(topic, %error, "subscriber failed");
             }

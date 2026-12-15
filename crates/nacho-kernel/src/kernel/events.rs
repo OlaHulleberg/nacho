@@ -60,15 +60,20 @@ impl Mailbox {
         instance: &Arc<dyn PluginInstance>,
         topic: &str,
         data: &Payload,
-    ) {
+    ) -> bool {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.closed
-            || state
-                .queue
-                .back()
-                .is_some_and(|e| e.topic == topic && e.data == *data)
+        if state.closed {
+            return true;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        if state
+            .queue
+            .back()
+            .is_some_and(|e| e.topic == topic && e.data == *data)
         {
-            return;
+            return true;
         }
         pending.0.send_modify(|n| *n += 1);
         if state.queue.len() == CAPACITY {
@@ -80,9 +85,10 @@ impl Mailbox {
             pending: pending.0.clone(),
         });
         if state.worker.is_none() {
-            let task = tokio::spawn(self.clone().run(instance.clone()));
+            let task = runtime.spawn(self.clone().run(instance.clone()));
             state.worker = Some(task.abort_handle());
         }
+        true
     }
 
     fn next(&self) -> Option<Event> {

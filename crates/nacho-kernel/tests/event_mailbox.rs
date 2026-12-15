@@ -115,3 +115,23 @@ async fn retirement_discards_pending_and_in_flight_events() -> ResultOf {
     }
     Ok(())
 }
+
+fn poll_ready<F: std::future::Future>(future: F) -> ResultOf<F::Output> {
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    let mut future = std::pin::pin!(future);
+    match future.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(output) => Ok(output),
+        std::task::Poll::Pending => Err("future did not resolve without a tokio runtime".into()),
+    }
+}
+
+#[test]
+fn emit_outside_tokio_runtime_delivers_inline() -> ResultOf {
+    let kernel = Kernel::new();
+    let subscriber = Arc::new(Subscriber::default());
+    poll_ready(kernel.register_plugin(subscriber.clone(), Payload::empty()))??;
+    poll_ready(kernel.emit("one", Payload::json(&7)?))??;
+    assert_eq!(*subscriber.seen.lock().map_err(|_| "seen")?, [7]);
+    Ok(())
+}
