@@ -20,10 +20,12 @@ impl LocalWasmExecPlugin {
         Self
     }
 
-    fn execute(&self, input: Payload) -> Result<Payload, KernelError> {
+    async fn execute(&self, input: Payload) -> Result<Payload, KernelError> {
         let request: ExecRequest = input.parse_json()?;
         let result = match request.language.as_str() {
-            "wat" | "wasm" => run_wasm(&request.code)?,
+            "wat" | "wasm" => tokio::task::spawn_blocking(move || run_wasm(&request.code))
+                .await
+                .map_err(|e| KernelError::plugin("wasm", e.to_string()))??,
             "nacho-script" | "js" | "shell" => run_script(&request),
             other => {
                 return Err(KernelError::plugin(
@@ -80,7 +82,7 @@ impl PluginInstance for LocalWasmExecPlugin {
                 return Err(KernelError::ServiceNotFound(service.to_owned()));
             }
             match method {
-                "exec" => self.execute(input),
+                "exec" => self.execute(input).await,
                 other => Err(KernelError::plugin(
                     "unknown_method",
                     format!("unknown exec method: {other}"),
@@ -295,6 +297,29 @@ mod tests {
             timeout_ms: 1_000,
             hydration: None,
         }
+    }
+
+    #[test]
+    fn wasm_service_yields_to_the_blocking_pool() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (release, wait) = std::sync::mpsc::channel();
+            let blocked = tokio::task::spawn_blocking(move || wait.recv().unwrap());
+            let req = request(
+                "wat",
+                r#"(module (func (export "main") (result i32) i32.const 7))"#,
+            );
+            let payload = Payload::json(&req).unwrap();
+            let mut call = LocalWasmExecPlugin.invoke_service(services::EXEC, "exec", payload);
+            assert!(futures_util::poll!(&mut call).is_pending());
+            release.send(()).unwrap();
+            blocked.await.unwrap();
+            let result: ExecResult = call.await.unwrap().parse_json().unwrap();
+            assert_eq!(result.exit_code, 7);
+        });
     }
 
     #[test]

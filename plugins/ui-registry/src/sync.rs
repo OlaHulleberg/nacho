@@ -1,5 +1,5 @@
 use nacho_contracts::services;
-use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::storage::{KvGetReq, KvGetRes, KvMutation, KvPutReq};
 use nacho_contracts::topics;
 use nacho_contracts::ui::{UiPatchEvent, UiSlotUpdatedEvent};
 use serde::{Deserialize, Serialize};
@@ -184,5 +184,11 @@ pub(crate) async fn save_journal<H: Host>(host: &H, journal: &SyncJournal) {
         key: SYNC_KEY.to_owned(),
         value,
     };
-    let _ = call_void(host, services::STORAGE, "kv_put", &req).await;
+    let _ = call_void(
+        host,
+        services::STORAGE,
+        "kv_put",
+        &KvMutation::ephemeral(req),
+    )
+    .await;
 }

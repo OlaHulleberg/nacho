@@ -200,3 +200,90 @@ fn failed_log_insert_rolls_back_both_compares_and_cached_reads() {
         vec![(1, json!(1)), (2, json!(3))]
     );
 }
+
+#[test]
+fn memory_stage_is_private_and_commits_without_a_connection() {
+    let store = SqliteStoragePlugin::in_memory().unwrap();
+    let stage = KvStage::default();
+    let mut request = compare(Value::Null, 1);
+    request["ephemeral"] = json!(true);
+    let call = |method, input| staged(&stage, &store, method, input);
+    let poison = store.clone();
+    let _ = std::thread::spawn(move || {
+        let _connection = poison.connection().unwrap();
+        panic!("poison connection");
+    })
+    .join();
+    assert!(store.connection().is_err());
+    assert_eq!(call("kv_compare_put", request.clone()), true);
+    assert_eq!(call("kv_get", request.clone())["value"], 1);
+    assert_eq!(get(&store, "n", "k"), None);
+    call("kv_delete", json!({"namespace":"n","key":"k"}));
+    assert_eq!(call("kv_get", request.clone())["value"], Value::Null);
+    call("kv_put", request);
+    assert_eq!(
+        call("kv_list", json!({"namespace":"n"}))["entries"][0]["value"],
+        1
+    );
+    stage.commit(&store).unwrap();
+    assert_eq!(get(&store, "n", "k"), Some(json!(1)));
+}
+
+#[test]
+fn mixed_stage_rolls_back_on_either_disk_failure_or_memory_conflict() {
+    let store = SqliteStoragePlugin::in_memory().unwrap();
+    let stage = KvStage::default();
+    let mut request = compare(Value::Null, 1);
+    request["ephemeral"] = json!(true);
+    assert_eq!(
+        staged(&stage, &store, "kv_compare_put", request.clone()),
+        true
+    );
+    stage.put(kv_put_req("receipt", "id", json!(10)));
+    store
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject BEFORE INSERT ON kv BEGIN SELECT RAISE(ABORT,'failed'); END;",
+        )
+        .unwrap();
+    assert!(stage.commit(&store).is_err());
+    assert_eq!(get(&store, "n", "k"), None);
+    store
+        .connection()
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject")
+        .unwrap();
+    request["value"] = json!(2);
+    dispatch_json(&store, &Caller::Host, "kv_put", &request).unwrap();
+    assert!(stage.commit(&store).is_err());
+    assert_eq!(get(&store, "n", "k"), Some(json!(2)));
+    assert!(store.raw_kv_namespace("receipt").unwrap().is_empty());
+    delete(&store, "n", "k");
+    stage.commit(&store).unwrap();
+    assert_eq!(get(&store, "n", "k"), Some(json!(1)));
+    assert!(store.raw_kv_namespace("n").unwrap().is_empty());
+    assert_eq!(get(&store, "receipt", "id"), Some(json!(10)));
+}
+
+#[test]
+fn deleting_only_the_staged_overlay_reveals_durable_data() {
+    let store = SqliteStoragePlugin::in_memory().unwrap();
+    put(&store, "n", "k", json!(1));
+    let mut request = compare(json!(1), 2);
+    request["ephemeral"] = json!(true);
+    dispatch_json(&store, &Caller::Host, "kv_put", &request).unwrap();
+    let stage = KvStage::default();
+    staged(&stage, &store, "kv_delete", request.clone());
+    assert_eq!(
+        staged(&stage, &store, "kv_get", request.clone())["value"],
+        1
+    );
+    assert_eq!(
+        staged(&stage, &store, "kv_list", request)["entries"][0]["value"],
+        1
+    );
+    assert_eq!(get(&store, "n", "k"), Some(json!(2)));
+    stage.commit(&store).unwrap();
+    assert_eq!(get(&store, "n", "k"), Some(json!(1)));
+}

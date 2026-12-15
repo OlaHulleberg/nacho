@@ -42,6 +42,7 @@ pub(super) async fn install_plugin<H: Host>(
         Err(error) => Err(error),
     };
     drop(guard);
+    super::clear_progress(host).await;
     let mut state = complete(host, outcome, updating).await?;
     if updating && !req.skip_reconcile {
         report_update(host, &mut state, Some(&req.plugin_id)).await;
@@ -244,6 +245,7 @@ pub(super) async fn install_plugins<H: Host>(
     }
     let committed = commit(host, prepared, None).await;
     drop(guard);
+    super::clear_progress(host).await;
     let _ = emit_updated(host).await;
     let batch = committed?;
     Ok(InstallPluginsRes {
@@ -333,10 +335,9 @@ pub(super) async fn apply_available_updates<H: Host>(
         .collect();
     let ordered = order_updates(pending);
     let mut remaining_ids: Vec<String> = ordered.iter().map(|item| item.id.clone()).collect();
+    let catalog = BatchCatalog::load(host).await?;
     let guard = host.live().updating.start(&remaining_ids)?;
     let _ = emit_progress(host).await;
-
-    let catalog = BatchCatalog::load(host).await?;
     let (planned, targets) = plan_updates(&catalog, ordered, &state.sources, &installed, automatic);
     let responses = batch_fetch::download_many(host, &targets)
         .await
@@ -348,6 +349,7 @@ pub(super) async fn apply_available_updates<H: Host>(
         collect_update_batch(host, &guard, &mut remaining_ids, planned, &mut fetched).await;
     let outcome = finish(host, prepared, failures, automatic.then_some(&installed)).await;
     drop(guard);
+    super::clear_progress(host).await;
     complete(host, outcome, !automatic).await
 }
 

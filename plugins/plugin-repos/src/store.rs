@@ -14,7 +14,7 @@ use crate::model::{
     InstalledRecord, PendingDeviceAuth, RepoAuthState, RepoSource, SignedRepoIndex, StoredAuthToken,
 };
 
-const NAMESPACE: &str = "plugin_repos";
+pub(crate) const NAMESPACE: &str = "plugin_repos";
 const AUTH_NAMESPACE: &str = "plugin_repos_auth";
 const SOURCES_KEY: &str = "sources";
 const INSTALLED_KEY: &str = "installed";
@@ -180,7 +180,7 @@ fn device_key(repo_id: &str) -> String {
     format!("dev:{repo_id}")
 }
 
-async fn kv_get<H: Host>(host: &H, key: &str) -> Result<Option<Value>, HostError> {
+pub(crate) async fn kv_get<H: Host>(host: &H, key: &str) -> Result<Option<Value>, HostError> {
     kv_get_ns(host, NAMESPACE, key).await
 }
 

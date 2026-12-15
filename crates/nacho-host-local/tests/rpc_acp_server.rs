@@ -437,3 +437,85 @@ async fn remote_http_sse_and_bearer_auth() -> Result<(), Box<dyn Error>> {
     server.abort();
     Ok(())
 }
+
+#[derive(Default)]
+struct BlockedTurn {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl PluginInstance for BlockedTurn {
+    fn describe(&self) -> Manifest {
+        Manifest {
+            id: "test.blocked".into(),
+            version: "1".into(),
+            provides: [
+                services::SESSION,
+                services::LOOP,
+                services::WORKSPACE,
+                services::UI,
+            ]
+            .map(str::to_owned)
+            .into(),
+            requires: Vec::new(),
+        }
+    }
+
+    fn mount<'a>(&'a self, ctx: Context, _: Payload) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            for service in self.describe().provides {
+                ctx.provide_service(service)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn invoke_service<'a>(
+        &'a self,
+        _: &'a str,
+        method: &'a str,
+        _: Payload,
+    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        Box::pin(async move {
+            if method == "run_turn" {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            Payload::json(&json!({"method":method}))
+        })
+    }
+}
+
+#[tokio::test]
+async fn websocket_ui_update_overtakes_blocked_prompt() -> Result<(), Box<dyn Error>> {
+    let kernel =
+        nacho_kernel::Kernel::with_policy(nacho_host_local::default_host_dispatch_policy());
+    let turn = Arc::new(BlockedTurn::default());
+    let rpc = Arc::new(rpc_acp::RpcAcpPlugin::new());
+    kernel
+        .register_plugin(turn.clone(), Payload::empty())
+        .await?;
+    kernel
+        .register_plugin(rpc.clone(), Payload::empty())
+        .await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(kernel, rpc)).await;
+    });
+    let (mut ws, _) = connect_async(format!("ws://{addr}/ws")).await?;
+    let prompt = json!({"jsonrpc":"2.0","id":1,"method":"session/prompt",
+        "params":{"session_id":"test","prompt":"hold"}});
+    ws.send(Message::Text(prompt.to_string().into())).await?;
+    let short = Duration::from_secs(2);
+    tokio::time::timeout(short, turn.started.notified()).await?;
+    let (fast, _) =
+        tokio::time::timeout(short, call(&mut ws, 2, "nacho/ui/update", json!({}))).await??;
+    assert_eq!(fast["result"]["method"], "get_update");
+    turn.release.notify_one();
+    let (slow, _) = read_response(&mut ws, 1).await?;
+    assert_eq!(slow["result"]["method"], "run_turn");
+    ws.close(None).await?;
+    server.abort();
+    Ok(())
+}

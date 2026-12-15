@@ -15,7 +15,9 @@ pub(crate) async fn act(host: &impl Host, req: UiActionReq) -> Result<Value, Hos
     }
     state.error = None;
     let result = transition(host, &plugins, &mut state, &req).await;
-    state.progress = None;
+    if state.progress.take().is_some() {
+        state::clear_progress(host).await?;
+    }
     if let Err(ref error) = result {
         state.error = Some(error.message.clone());
     }
