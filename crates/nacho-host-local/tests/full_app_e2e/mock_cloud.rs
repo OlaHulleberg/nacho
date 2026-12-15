@@ -372,11 +372,18 @@ async fn pool_manage(
     if delay > 0 {
         tokio::time::sleep(Duration::from_millis(delay)).await;
     }
-    let val = {
+    let (val, rev) = {
         let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-        handle_pool_manage(&mut guard.pool, &body)
+        let val = handle_pool_manage(&mut guard.pool, &body);
+        (val, guard.pool.revision)
     };
-    (StatusCode::OK, Json(val)).into_response()
+    let body_bytes = serde_json::to_vec(&val).unwrap_or_default();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-pool-revision", rev.to_string())
+        .body(Body::from(body_bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn post_turn_stream(

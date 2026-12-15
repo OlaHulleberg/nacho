@@ -102,6 +102,13 @@ async fn run_scenario_1() -> Result<(), String> {
             "cloud ACP providers disappeared after concurrent WASM mount: {ready:?}"
         ));
     }
+    let picker = driver.observe(ObserveView::ModelPicker).await?;
+    let rendered_options = picker["dropdown_options"].as_array().map_or(0, Vec::len);
+    if rendered_options == 0 {
+        return Err(format!(
+            "rendered composer-model-dd dropdown is empty after WASM mount: {picker}"
+        ));
+    }
 
     let send = select_codex_and_send(&driver, "Hello cloud from scenario 1").await?;
     if send["ok"] != true {

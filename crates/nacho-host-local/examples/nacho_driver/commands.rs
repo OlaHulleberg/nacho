@@ -129,6 +129,23 @@ async fn handle_wait(driver: &AppDriver, val: &Value) -> Result<CommandOutcome, 
                 })
                 .await?
         }
+        "idle" => {
+            driver
+                .wait_for(timeout, "kernel_idle", || async {
+                    let active_work = driver.kernel.active_work_count();
+                    let ops = driver
+                        .call(services::PLUGIN_REPOS, "operations", Value::Null)
+                        .await
+                        .unwrap_or_else(|_| json!({ "operations": [] }));
+                    let active_ops = ops["operations"].as_array().map_or(0, Vec::len);
+                    let is_idle = active_work == 0 && active_ops == 0;
+                    Ok(is_idle.then_some(json!({
+                        "active_work_count": active_work,
+                        "active_plugin_ops": active_ops,
+                    })))
+                })
+                .await?
+        }
         other => return Err(format!("unknown wait kind '{other}'")),
     };
     Ok(CommandOutcome::Reply(json!({ "ok": true, "data": data })))

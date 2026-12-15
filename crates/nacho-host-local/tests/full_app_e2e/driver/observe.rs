@@ -116,7 +116,7 @@ fn model_picker_json(snap: &UiSnapshot, providers: &ProviderStateRes) -> Value {
     let dropdown_options = snap
         .root
         .as_ref()
-        .and_then(|root| find_dropdown(root, "model_picker"))
+        .and_then(|root| find_dropdown(root, "composer-model-dd"))
         .map(extract_dropdown_options)
         .unwrap_or_default();
     json!({

@@ -19,8 +19,10 @@ pub struct StoredDevice {
     pub device_id: String,
     pub device_name: String,
     pub token: String,
+    pub created_at_ms: i64,
+    pub last_seen_ms: i64,
+    pub revoked_at_ms: Option<i64>,
     pub hydrated: bool,
-    pub revoked: bool,
 }
 
 pub struct AccountStore {
@@ -92,7 +94,7 @@ impl AccountStore {
     pub fn verify_token(&self, token: &str) -> Option<String> {
         let id = self.token_to_device.get(token)?;
         let dev = self.devices.get(id)?;
-        if dev.revoked {
+        if dev.revoked_at_ms.is_some() {
             None
         } else {
             Some(dev.device_id.clone())
@@ -130,12 +132,15 @@ impl AccountStore {
         self.next_seq += 1;
         let device_id = format!("dev_{seq:04}");
         let token = format!("ndev_mock_token_{seq:04}_{:08x}", now_ms());
+        let now = now_ms();
         let dev = StoredDevice {
             device_id: device_id.clone(),
             device_name: name.to_owned(),
             token: token.clone(),
+            created_at_ms: now,
+            last_seen_ms: now,
+            revoked_at_ms: None,
             hydrated: false,
-            revoked: false,
         };
         self.token_to_device.insert(token.clone(), device_id.clone());
         self.devices.insert(device_id.clone(), dev);
@@ -162,13 +167,15 @@ impl AccountStore {
         let items: Vec<Value> = self
             .devices
             .values()
-            .filter(|dev| !dev.revoked)
             .map(|dev| {
                 json!({
                     "device_id": dev.device_id,
-                    "device_name": dev.device_name,
-                    "current": dev.device_id == current_id,
+                    "name": dev.device_name,
                     "hydrated": dev.hydrated,
+                    "created_at_ms": dev.created_at_ms,
+                    "last_seen_ms": dev.last_seen_ms,
+                    "revoked_at_ms": dev.revoked_at_ms,
+                    "current": dev.device_id == current_id,
                 })
             })
             .collect();
@@ -176,8 +183,10 @@ impl AccountStore {
     }
 
     pub fn revoke_device(&mut self, id: &str) -> Value {
-        if let Some(dev) = self.devices.get_mut(id) {
-            dev.revoked = true;
+        if let Some(dev) = self.devices.get_mut(id)
+            && dev.revoked_at_ms.is_none()
+        {
+            dev.revoked_at_ms = Some(now_ms());
         }
         json!({ "ok": true })
     }

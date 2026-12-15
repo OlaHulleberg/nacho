@@ -8,14 +8,17 @@ use std::time::{Duration, Instant};
 
 use nacho_contracts::services;
 use nacho_contracts::ui::UiActionReq;
-use nacho_host_local::diagnostics::default_data_dir;
+use nacho_host_local::diagnostics::{DEFAULT_MAX_LOG_BYTES, default_data_dir};
 use nacho_host_local::{
-    HostBootOverrides, LocalHttpPlugin, boot_full_kernel_with_options,
-    boot_full_kernel_with_overrides, default_host_dispatch_policy, init_tracing,
+    DiagnosticLogLayer, HostBootOverrides, LocalHttpPlugin, boot_full_kernel_with_options,
+    boot_full_kernel_with_overrides, default_host_dispatch_policy,
 };
 use nacho_kernel::{Kernel, Payload};
 use rpc_acp::RpcAcpPlugin;
 use serde_json::{Value, json};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer};
 
 use crate::harness::boundary::{
     AppImageEnvSim, BoundaryEnvPlugin, BoundaryHttpPlugin, BoundaryWorkspacePlugin,
@@ -36,7 +39,16 @@ static ACTIVE_DIAG_PATH: OnceLock<PathBuf> = OnceLock::new();
 fn ensure_tracing_path(preferred: PathBuf) -> PathBuf {
     ACTIVE_DIAG_PATH
         .get_or_init(|| {
-            init_tracing(Some(preferred.clone()));
+            let filter =
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+            let fmt_layer = tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_filter(filter);
+            let diag_layer = DiagnosticLogLayer::new(preferred.clone(), DEFAULT_MAX_LOG_BYTES);
+            let _ = tracing_subscriber::registry()
+                .with(fmt_layer)
+                .with(diag_layer)
+                .try_init();
             preferred
         })
         .clone()

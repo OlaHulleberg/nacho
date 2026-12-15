@@ -108,7 +108,7 @@ fn usage_text() -> String {
         "  {\"cmd\":\"act\",\"service\":\"...\",\"action_id\":\"...\",\"payload\":{}}",
         "  {\"cmd\":\"call\",\"service\":\"...\",\"method\":\"...\",\"input\":{}}",
         "  {\"cmd\":\"onboard_cloud\"}",
-        "  {\"cmd\":\"wait\",\"kind\":\"providers_ready|threads|onboarding_done\",\"timeout_ms\":10000}",
+        "  {\"cmd\":\"wait\",\"kind\":\"providers_ready|threads|onboarding_done|idle\",\"timeout_ms\":10000}",
         "  {\"cmd\":\"diagnostics\",\"assert_clean\":true}",
         "  {\"cmd\":\"load_wasm\",\"plugin\":\"acp-remote|acp-harness-codex|runtime-cloudflare\"}",
         "  {\"cmd\":\"restart\"}",

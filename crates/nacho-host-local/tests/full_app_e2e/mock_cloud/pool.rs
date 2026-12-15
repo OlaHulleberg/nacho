@@ -107,6 +107,47 @@ fn all_catalogs() -> BTreeMap<String, AcpDiscoveredCatalog> {
     ])
 }
 
+fn default_hosts(boat_ready: bool) -> Vec<AcpHostDescriptor> {
+    vec![
+        AcpHostDescriptor {
+            id: "boat".to_owned(),
+            label: "Boat.dev".to_owned(),
+            kind: AcpHostKind::OnDemand,
+            plugin_id: "nacho.acp-host-boat".to_owned(),
+            service: "service.acp_host.boat".to_owned(),
+            icon: "cloud".to_owned(),
+            description: "Mock Boat.dev host".to_owned(),
+            connection_id: None,
+            priority: 10,
+            enabled: true,
+            readiness: if boat_ready {
+                AcpHostReadiness::Ready
+            } else {
+                AcpHostReadiness::NeedsSetup
+            },
+            status_detail: Some("Boat cloud sandbox ready".to_owned()),
+            config_fields: Vec::new(),
+            actions: Vec::new(),
+        },
+        AcpHostDescriptor {
+            id: "http".to_owned(),
+            label: "Static HTTP".to_owned(),
+            kind: AcpHostKind::StaticHttp,
+            plugin_id: "nacho.acp-remote".to_owned(),
+            service: "service.acp_remote".to_owned(),
+            icon: "globe".to_owned(),
+            description: "Static HTTP ACP proxy".to_owned(),
+            connection_id: None,
+            priority: 20,
+            enabled: true,
+            readiness: AcpHostReadiness::NeedsSetup,
+            status_detail: None,
+            config_fields: Vec::new(),
+            actions: Vec::new(),
+        },
+    ]
+}
+
 pub fn build_acp_list_response(boat_ready: bool, revision: u64) -> Value {
     let harnesses = all_harnesses();
     let catalogs = all_catalogs();
@@ -129,26 +170,7 @@ pub fn build_acp_list_response(boat_ready: bool, revision: u64) -> Value {
         active_host_id: "boat".to_owned(),
         idle_timeout_secs: 900,
         mcp_public_base_url: None,
-        hosts: vec![AcpHostDescriptor {
-            id: "boat".to_owned(),
-            label: "Boat.dev".to_owned(),
-            kind: AcpHostKind::OnDemand,
-            plugin_id: "nacho.acp-host-boat".to_owned(),
-            service: "service.acp_host.boat".to_owned(),
-            icon: "cloud".to_owned(),
-            description: "Mock Boat.dev host".to_owned(),
-            connection_id: None,
-            priority: 10,
-            enabled: true,
-            readiness: if boat_ready {
-                AcpHostReadiness::Ready
-            } else {
-                AcpHostReadiness::NeedsSetup
-            },
-            status_detail: Some("Boat cloud sandbox ready".to_owned()),
-            config_fields: Vec::new(),
-            actions: Vec::new(),
-        }],
+        hosts: default_hosts(boat_ready),
         harnesses,
         auth_statuses,
         harness_integrations: Vec::new(),
@@ -156,6 +178,7 @@ pub fn build_acp_list_response(boat_ready: bool, revision: u64) -> Value {
     };
     let mut val = serde_json::to_value(snapshot).unwrap_or_else(|_| json!({}));
     val["catalogs"] = serde_json::to_value(catalogs).unwrap_or_else(|_| json!({}));
+    val["dismissed"] = json!({});
     val["fast_text_ready"] = json!(boat_ready);
     val["pool_revision"] = json!(revision);
     val
