@@ -115,3 +115,30 @@ pub struct LogTailReq {
 pub struct StorageMeta {
     pub fresh_install: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KvMutation<T> {
+    #[serde(flatten)]
+    pub request: T,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ephemeral: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<KvCallLease>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct KvCallLease {
+    pub on_drop: Option<String>,
+    #[serde(default)]
+    pub event: serde_json::Value,
+}
+
+impl<T> KvMutation<T> {
+    pub fn ephemeral(request: T) -> Self {
+        Self {
+            request,
+            ephemeral: true,
+            lease: None,
+        }
+    }
+}

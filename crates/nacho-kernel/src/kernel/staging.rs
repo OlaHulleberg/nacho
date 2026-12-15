@@ -6,8 +6,8 @@ pub struct BatchOptions<T> {
     pub defer_if_busy: bool,
 }
 
-struct Stage<'a> {
-    kernel: &'a Kernel,
+struct Stage {
+    kernel: Kernel,
     revision: u64,
     closed: bool,
     candidates: Vec<PluginSlot>,
@@ -20,7 +20,7 @@ impl Kernel {
         instances: Vec<Arc<dyn PluginInstance>>,
         context: Arc<T>,
         validate: impl Future<Output = Result<(), KernelError>>,
-        commit: impl FnOnce() -> Result<(), KernelError>,
+        commit: impl FnOnce() -> Result<(), KernelError> + Send + 'static,
     ) -> Result<(), KernelError> {
         let options = BatchOptions {
             context,
@@ -36,7 +36,7 @@ impl Kernel {
         instances: Vec<Arc<dyn PluginInstance>>,
         options: BatchOptions<T>,
         validate: impl Future<Output = Result<(), KernelError>>,
-        commit: impl FnOnce() -> Result<(), KernelError>,
+        commit: impl FnOnce() -> Result<(), KernelError> + Send + 'static,
     ) -> Result<bool, KernelError> {
         let committed = STAGE
             .scope(Some(options.context), async {
@@ -46,16 +46,21 @@ impl Kernel {
                 }
                 stage.check_dependencies()?;
                 validate.await?;
-                let _exclusive = if options.defer_if_busy {
-                    let Some(guard) = self.try_hot_swap() else {
-                        return Ok(false);
+                tokio::task::spawn_blocking(move || {
+                    let kernel = stage.kernel.clone();
+                    let _exclusive = if options.defer_if_busy {
+                        let Some(guard) = kernel.try_hot_swap() else {
+                            return Ok(false);
+                        };
+                        Some(guard)
+                    } else {
+                        None
                     };
-                    Some(guard)
-                } else {
-                    None
-                };
-                stage.publish(commit)?;
-                Ok(true)
+                    stage.publish(commit)?;
+                    Ok(true)
+                })
+                .await
+                .map_err(|e| KernelError::plugin("commit", e.to_string()))?
             })
             .await?;
         if committed {
@@ -65,8 +70,8 @@ impl Kernel {
     }
 }
 
-impl<'a> Stage<'a> {
-    fn begin(kernel: &'a Kernel) -> Result<Self, KernelError> {
+impl Stage {
+    fn begin(kernel: &Kernel) -> Result<Self, KernelError> {
         let mut reg = kernel.inner.write_reg();
         if reg.staged.is_some() {
             return Err(KernelError::plugin(
@@ -76,7 +81,7 @@ impl<'a> Stage<'a> {
         }
         reg.staged = Some(reg.live.clone());
         Ok(Self {
-            kernel,
+            kernel: kernel.clone(),
             closed: false,
             revision: reg.revision,
             candidates: Vec::new(),
@@ -182,7 +187,9 @@ impl<'a> Stage<'a> {
         &mut self,
         commit: impl FnOnce() -> Result<(), KernelError>,
     ) -> Result<(), KernelError> {
-        let mut reg = self.kernel.inner.write_reg();
+        let inner = &self.kernel.inner;
+        let _publication = inner.publication.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reg = inner.reg.write();
         if reg.revision != self.revision {
             return Err(KernelError::plugin(
                 "conflict",
@@ -194,7 +201,9 @@ impl<'a> Stage<'a> {
             .take()
             .ok_or_else(|| KernelError::plugin("conflict", "stage closed"))?;
         self.closed = true;
+        drop(reg);
         commit()?;
+        let mut reg = inner.reg.write();
         reg.live = routes;
         reg.revision = reg.revision.wrapping_add(1);
         std::mem::swap(&mut self.candidates, &mut self.previous);
@@ -202,7 +211,7 @@ impl<'a> Stage<'a> {
     }
 }
 
-impl Drop for Stage<'_> {
+impl Drop for Stage {
     fn drop(&mut self) {
         if !self.closed {
             self.kernel.inner.write_reg().staged = None;

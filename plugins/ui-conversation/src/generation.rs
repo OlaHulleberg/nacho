@@ -1,5 +1,5 @@
 use nacho_contracts::services;
-use nacho_contracts::storage::{KvComparePutReq, KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::storage::{KvComparePutReq, KvGetReq, KvGetRes, KvMutation, KvPutReq};
 use serde_json::{Value, json};
 
 use crate::host::{Host, call_json};
@@ -41,7 +41,13 @@ pub(crate) async fn bump_action_gen(host: &impl Host) {
                 value: json!(next),
             },
         };
-        let result = call_json::<_, _, bool>(host, services::STORAGE, "kv_compare_put", &req).await;
+        let result = call_json::<_, _, bool>(
+            host,
+            services::STORAGE,
+            "kv_compare_put",
+            &KvMutation::ephemeral(req),
+        )
+        .await;
         if !matches!(result, Ok(false)) {
             break;
         }

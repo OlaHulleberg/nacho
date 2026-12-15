@@ -75,6 +75,7 @@ pub(super) async fn refresh_repos<H: Host>(
     let guard = host.live().syncing.start(&ids)?;
     let result = sync_sources(host, &ids).await;
     drop(guard);
+    super::clear_progress(host).await;
     emit_updated(host).await?;
     result?;
     build_state(host).await

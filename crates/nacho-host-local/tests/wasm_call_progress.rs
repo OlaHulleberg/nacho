@@ -27,6 +27,7 @@ struct Probe {
     reading: Notify,
     entered: Notify,
     refreshed: Notify,
+    block_update: std::sync::atomic::AtomicBool,
 }
 
 impl Probe {
@@ -74,6 +75,12 @@ impl PluginInstance for Probe {
                 self.refreshed.notify_one();
             } else {
                 self.reading.notify_one();
+                if self
+                    .block_update
+                    .swap(false, std::sync::atomic::Ordering::Relaxed)
+                {
+                    std::future::pending::<()>().await;
+                }
                 self.context()?
                     .call_service(PEER, "whoami", Payload::empty())
                     .await?;
@@ -177,6 +184,43 @@ async fn operations_sees_the_live_install_while_the_installer_waits_for_a_wasm_p
         .parse_json()?;
     assert_eq!(idle["updating"], json!([]));
     assert_eq!(active["revision"], idle["revision"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn timed_out_install_releases_operations_and_allows_retry() -> TestResult {
+    let (kernel, probe, loader) = setup().await?;
+    let repos =
+        common::build_wasm_plugin("plugins/plugin-repos", "nacho_plugin_repos", "plugin-repos")?;
+    kernel
+        .register_plugin(loader.load_async(&repos).await?, Payload::empty())
+        .await?;
+    probe
+        .block_update
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    pause();
+    let input = Payload::json(&json!({"plugin_id":"missing"}))?;
+    let retry = input.clone();
+    let k = kernel.clone();
+    let install = tokio::spawn(async move {
+        k.call_service(services::PLUGIN_REPOS, "install_plugin", input)
+            .await
+    });
+    timeout(SHORT, probe.reading.notified()).await?;
+    let operations = || kernel.call_service(services::PLUGIN_REPOS, "operations", Payload::empty());
+    let active: Value = timeout(SHORT, operations()).await??.parse_json()?;
+    assert_eq!(active["updating"], json!(["missing"]));
+    advance(Duration::from_secs(600)).await;
+    assert!(matches!(
+        timeout(SHORT, install).await??,
+        Err(KernelError::CallTimeout { .. })
+    ));
+    let idle: Value = timeout(SHORT, operations()).await??.parse_json()?;
+    assert_eq!(idle["updating"], json!([]));
+    let result = kernel
+        .call_service(services::PLUGIN_REPOS, "install_plugin", retry)
+        .await;
+    assert!(matches!(result, Err(KernelError::Plugin { code, .. }) if code == "plugin_not_found"));
     Ok(())
 }
 

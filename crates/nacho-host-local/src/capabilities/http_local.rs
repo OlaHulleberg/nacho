@@ -15,7 +15,7 @@ use nacho_contracts::http::{
     HttpWatchReq, SseDeltaExtractor,
 };
 use nacho_contracts::session::SessionEvent;
-use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvMutation, KvPutReq};
 use nacho_contracts::tools::TurnStatusRes;
 use nacho_contracts::{services, topics};
 use nacho_kernel::{BoxFuture, Caller, Context, KernelError, Manifest, Payload, PluginInstance};
@@ -830,7 +830,7 @@ async fn flush_deltas(ctx: &Context, tracker: &mut StreamTracker) {
             key: sid.clone(),
             value: Value::String(draft.clone()),
         };
-        if let Ok(payload) = Payload::json(&put) {
+        if let Ok(payload) = Payload::json(&KvMutation::ephemeral(put)) {
             let _ = ctx.call_service(services::STORAGE, "kv_put", payload).await;
         }
         let event = json!({
@@ -864,7 +864,7 @@ async fn flush_exec_output(ctx: &Context, tracker: &mut StreamTracker) {
                 "backend": stored_backend,
             }),
         };
-        if let Ok(payload) = Payload::json(&put) {
+        if let Ok(payload) = Payload::json(&KvMutation::ephemeral(put)) {
             let _ = ctx.call_service(services::STORAGE, "kv_put", payload).await;
         }
         let event = json!({

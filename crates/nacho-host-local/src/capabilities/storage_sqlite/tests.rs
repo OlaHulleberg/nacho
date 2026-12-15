@@ -493,3 +493,5 @@ fn metadata_reports_pre_schema_state_only() {
     assert!(!fresh(SqliteStoragePlugin::open(&path).unwrap()));
     std::fs::remove_file(path).unwrap();
 }
+
+mod ephemeral;

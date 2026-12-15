@@ -254,6 +254,7 @@ impl KernelControlPlugin {
             context: stage.clone(),
             defer_if_busy,
         };
+        let commit = self.commit_stage(stage.clone(), entries);
         let batch = self.kernel.replace_batch_with_options(
             order_by_dependencies(instances),
             options,
@@ -272,29 +273,41 @@ impl KernelControlPlugin {
                 }
                 Ok(())
             },
-            || {
-                let storage = match self.storage.as_deref() {
-                    Some(storage) => storage,
-                    None => stage.kv.bound_storage()?,
-                };
-                stage.kv.commit(storage)?;
-                if let Some(timers) = &self.timers {
-                    stage.timers.publish(timers, &stage.ids);
-                }
-                if let Some(http) = &self.http {
-                    stage.watches.publish(http, &stage.ids);
-                }
-                for entry in entries {
-                    upsert_persisted_cache(&self.persisted_cache, entry);
-                }
-                Ok(())
-            },
+            commit,
         );
         let committed = batch.await?;
         if committed {
             emit_ui_updated(&self.kernel).await;
         }
         Ok(committed)
+    }
+
+    fn commit_stage(
+        &self,
+        stage: Arc<PluginStage>,
+        entries: Vec<PersistedPluginEntry>,
+    ) -> impl FnOnce() -> Result<(), KernelError> + Send + 'static + use<> {
+        let storage = self.storage.clone();
+        let timers = self.timers.clone();
+        let http = self.http.clone();
+        let cache = self.persisted_cache.clone();
+        move || {
+            let storage = match storage.as_deref() {
+                Some(storage) => storage,
+                None => stage.kv.bound_storage()?,
+            };
+            stage.kv.commit(storage)?;
+            if let Some(timers) = timers {
+                stage.timers.publish(&timers, &stage.ids);
+            }
+            if let Some(http) = http {
+                stage.watches.publish(&http, &stage.ids);
+            }
+            for entry in entries {
+                upsert_persisted_cache(&cache, entry);
+            }
+            Ok(())
+        }
     }
 }
 

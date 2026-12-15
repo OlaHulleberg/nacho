@@ -274,20 +274,31 @@ pub async fn boot_full_kernel_with_overrides(
     Ok((kernel, rpc))
 }
 
+async fn mount_storage(
+    kernel: &Kernel,
+    db_path: Option<&Path>,
+) -> Result<Arc<SqliteStoragePlugin>, KernelError> {
+    let path = db_path.map(Path::to_owned);
+    let storage = tokio::task::spawn_blocking(move || match path {
+        Some(path) => SqliteStoragePlugin::open(path),
+        None => SqliteStoragePlugin::in_memory(),
+    })
+    .await
+    .map_err(|err| KernelError::plugin("storage", err.to_string()))??;
+    let storage = Arc::new(storage);
+    kernel
+        .register_plugin(storage.clone(), Payload::empty())
+        .await?;
+    Ok(storage)
+}
+
 async fn mount_host_capabilities(
     kernel: &Kernel,
     db_path: Option<&Path>,
     loader: Arc<WasmtimeLoader>,
     overrides: HostBootOverrides,
 ) -> Result<Arc<KernelControlPlugin>, KernelError> {
-    let storage = match db_path {
-        Some(path) => SqliteStoragePlugin::open(path)?,
-        None => SqliteStoragePlugin::in_memory()?,
-    };
-    let storage = Arc::new(storage);
-    kernel
-        .register_plugin(storage.clone(), Payload::empty())
-        .await?;
+    let storage = mount_storage(kernel, db_path).await?;
     let (http, http_instance): (Arc<LocalHttpPlugin>, Arc<dyn nacho_kernel::PluginInstance>) =
         match overrides.http_plugin {
             Some(pair) => pair,
@@ -542,8 +553,8 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     ));
     read_requests(state, stream, &outgoing).await;
     forwarder.abort();
-    drop(outgoing);
-    let _ = writer.await;
+    writer.abort();
+    let _ = tokio::join!(forwarder, writer);
 }
 
 async fn write_outbox(
@@ -582,27 +593,44 @@ async fn read_requests(
     mut stream: SplitStream<WebSocket>,
     outgoing: &mpsc::Sender<String>,
 ) {
-    while let Some(incoming) = stream.next().await {
-        let text = match incoming {
-            Ok(Message::Text(text)) => text.as_str().to_owned(),
-            Ok(Message::Binary(bytes)) => match String::from_utf8(bytes.to_vec()) {
-                Ok(text) => text,
-                Err(_) => continue,
-            },
-            Ok(Message::Close(_)) | Err(_) => break,
-            Ok(_) => continue,
+    let permits = Arc::new(tokio::sync::Semaphore::new(16));
+    let mut tasks = tokio::task::JoinSet::new();
+    loop {
+        let incoming = tokio::select! {
+            _ = outgoing.closed() => break,
+            _ = tasks.join_next(), if !tasks.is_empty() => continue,
+            message = stream.next() => message,
         };
-        let response = match serde_json::from_str::<RpcRequest>(&text) {
-            Ok(request) => dispatch_via_kernel(&state.kernel, request).await,
-            Err(error) => parse_error_response(&error.to_string()),
+        let request = match incoming {
+            Some(Ok(Message::Text(text))) => serde_json::from_str::<RpcRequest>(&text),
+            Some(Ok(Message::Binary(bytes))) => serde_json::from_slice(&bytes),
+            Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+            _ => continue,
         };
-        let Ok(serialized) = serde_json::to_string(&response) else {
+        let kernel = state.kernel.clone();
+        let channel = outgoing.clone();
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            let id = request.ok().and_then(|req| req.id);
+            let response = internal_failure(id, "Too many requests in flight");
+            if let Ok(text) = serde_json::to_string(&response)
+                && outgoing.try_send(text).is_err()
+            {
+                break;
+            }
             continue;
         };
-        if outgoing.send(serialized).await.is_err() {
-            break;
-        }
+        tasks.spawn(async move {
+            let _permit = permit;
+            let response = match request {
+                Ok(request) => dispatch_via_kernel(&kernel, request).await,
+                Err(error) => parse_error_response(&error.to_string()),
+            };
+            if let Ok(text) = serde_json::to_string(&response) {
+                let _ = channel.send(text).await;
+            }
+        });
     }
+    tasks.shutdown().await;
 }
 
 fn parse_error_response(detail: &str) -> RpcResponse {

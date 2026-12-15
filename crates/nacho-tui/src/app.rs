@@ -1,4 +1,5 @@
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{
@@ -13,7 +14,7 @@ use futures_util::StreamExt;
 use nacho_contracts::ui::{UiActionReq, UiNode, UiSnapshot, UiUpdateRes, apply_patch_ops};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::events::{self, EventOutcome};
 use crate::render::render_snapshot;
@@ -58,7 +59,7 @@ pub async fn run(mode: LaunchMode) -> Result<(), Box<dyn std::error::Error>> {
     let (notify_tx, notify_rx) = mpsc::unbounded_channel();
     let (toast_tx, toast_rx) = mpsc::unbounded_channel::<String>();
     let transport = transport::connect(mode, notify_tx.clone()).await?;
-    let snapshot = transport.get_ui_snapshot().await.unwrap_or_default();
+    let snapshots = snapshots(transport.clone(), notify_rx, toast_tx.clone());
     let bus = ActionBus {
         transport,
         notify_tx,
@@ -67,19 +68,16 @@ pub async fn run(mode: LaunchMode) -> Result<(), Box<dyn std::error::Error>> {
     let _guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     terminal.clear()?;
-    event_loop(&mut terminal, snapshot, bus, (notify_rx, toast_rx)).await
+    event_loop(&mut terminal, bus, snapshots, toast_rx).await
 }
 
 async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    mut snapshot: UiSnapshot,
     bus: ActionBus,
-    channels: (
-        mpsc::UnboundedReceiver<RefreshSignal>,
-        mpsc::UnboundedReceiver<String>,
-    ),
+    mut snapshots: watch::Receiver<Arc<UiSnapshot>>,
+    mut toast_rx: mpsc::UnboundedReceiver<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (mut notify_rx, mut toast_rx) = channels;
+    let mut snapshot = snapshots.borrow_and_update().clone();
     let mut state = TuiState::default();
     let mut term_events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(120));
@@ -94,7 +92,7 @@ async fn event_loop(
         }
         dirty = poll_next(
             &mut term_events,
-            &mut notify_rx,
+            &mut snapshots,
             &mut toast_rx,
             &mut tick,
             (&mut snapshot, &mut state, &bus),
@@ -105,11 +103,11 @@ async fn event_loop(
 }
 
 async fn poll_next(
-    term_events: &mut EventStream,
-    notify_rx: &mut mpsc::UnboundedReceiver<RefreshSignal>,
+    term_events: &mut (impl futures_util::Stream<Item = io::Result<Event>> + Unpin),
+    snapshots: &mut watch::Receiver<Arc<UiSnapshot>>,
     toast_rx: &mut mpsc::UnboundedReceiver<String>,
     tick: &mut tokio::time::Interval,
-    ctx: (&mut UiSnapshot, &mut TuiState, &ActionBus),
+    ctx: (&mut Arc<UiSnapshot>, &mut TuiState, &ActionBus),
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let (snapshot, state, bus) = ctx;
     tokio::select! {
@@ -120,9 +118,9 @@ async fn poll_next(
                 Ok(false)
             }
         },
-        Some(_) = notify_rx.recv() => {
-            while notify_rx.try_recv().is_ok() {}
-            Ok(refresh_snapshot(snapshot, state, &bus.transport).await)
+        Ok(()) = snapshots.changed() => {
+            *snapshot = snapshots.borrow_and_update().clone();
+            Ok(true)
         }
         Some(msg) = toast_rx.recv() => {
             state.set_toast(msg);
@@ -138,46 +136,68 @@ async fn poll_next(
     }
 }
 
-async fn refresh_snapshot(
-    snapshot: &mut UiSnapshot,
-    state: &mut TuiState,
-    transport: &UiTransport,
-) -> bool {
-    let since = (snapshot.version > 0 && snapshot.root.is_some()).then_some(snapshot.version);
-    match transport.get_ui_update(since).await {
-        Ok(UiUpdateRes::Unchanged { version }) => {
-            snapshot.version = version;
-            false
+fn snapshots(
+    transport: UiTransport,
+    mut signals: mpsc::UnboundedReceiver<RefreshSignal>,
+    toast: mpsc::UnboundedSender<String>,
+) -> watch::Receiver<Arc<UiSnapshot>> {
+    let (tx, rx) = watch::channel(Arc::new(UiSnapshot::default()));
+    tokio::spawn(async move {
+        let refresh = async {
+            let mut current = Arc::new(UiSnapshot::default());
+            loop {
+                match refresh_snapshot(&current, &transport).await {
+                    Ok(Some(next)) => {
+                        current = Arc::new(next);
+                        tx.send_replace(current.clone());
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let _ = toast.send(error.to_string());
+                    }
+                }
+                if signals.recv().await.is_none() {
+                    break;
+                }
+                while signals.try_recv().is_ok() {}
+            }
+        };
+        tokio::select! {
+            _ = tx.closed() => {}
+            _ = refresh => {}
         }
-        Ok(UiUpdateRes::Patch { patch }) => {
+    });
+    rx
+}
+
+async fn refresh_snapshot(
+    snapshot: &UiSnapshot,
+    transport: &UiTransport,
+) -> Result<Option<UiSnapshot>, crate::client::ClientError> {
+    if snapshot.version == 0 || snapshot.root.is_none() {
+        return transport.get_ui_snapshot().await.map(Some);
+    }
+    match transport.get_ui_update(Some(snapshot.version)).await? {
+        UiUpdateRes::Unchanged { version } if version == snapshot.version => Ok(None),
+        UiUpdateRes::Unchanged { version } => Ok(Some(UiSnapshot {
+            version,
+            ..snapshot.clone()
+        })),
+        UiUpdateRes::Patch { patch } => {
+            let mut next = snapshot.clone();
             if patch.base_version == snapshot.version
-                && snapshot
+                && next
                     .root
                     .as_mut()
                     .is_some_and(|root| apply_patch_ops(root, &patch.ops))
             {
-                snapshot.version = patch.version;
-                return true;
-            }
-            match transport.get_ui_snapshot().await {
-                Ok(next) => {
-                    *snapshot = next;
-                    true
-                }
-                Err(err) => {
-                    state.set_toast(err.to_string());
-                    true
-                }
+                next.version = patch.version;
+                Ok(Some(next))
+            } else {
+                transport.get_ui_snapshot().await.map(Some)
             }
         }
-        Ok(UiUpdateRes::Snapshot { snapshot: next }) => {
-            *snapshot = *next;
-            true
-        }
-        Err(err) => {
-            state.set_toast(err.to_string());
-            true
-        }
+        UiUpdateRes::Snapshot { snapshot } => Ok(Some(*snapshot)),
     }
 }
 
@@ -306,3 +326,6 @@ fn install_panic_hook() {
         previous(info);
     }));
 }
+
+#[cfg(test)]
+mod tests;

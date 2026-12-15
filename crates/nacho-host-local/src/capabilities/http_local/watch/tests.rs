@@ -47,6 +47,9 @@ async fn staged_mount_never_connects_until_commit() -> Result<(), Box<dyn std::e
     let first = lock(&http.watches.active)[&id].generation;
     for commit in [false, true] {
         let stage = Arc::new(PluginStage::default());
+        let publish_stage = stage.clone();
+        let publish_http = http.clone();
+        let owners = BTreeSet::from([id.0.clone()]);
         let result = kernel
             .replace_batch(
                 vec![candidate()],
@@ -64,10 +67,8 @@ async fn staged_mount_never_connects_until_commit() -> Result<(), Box<dyn std::e
                     }
                     Ok(())
                 },
-                || {
-                    stage
-                        .watches
-                        .publish(&http, &BTreeSet::from([id.0.clone()]));
+                move || {
+                    publish_stage.watches.publish(&publish_http, &owners);
                     Ok(())
                 },
             )

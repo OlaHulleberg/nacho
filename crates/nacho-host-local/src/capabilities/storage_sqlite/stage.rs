@@ -9,6 +9,8 @@ type Writes = BTreeMap<(String, String), Option<Value>>;
 #[derive(Default)]
 struct Pending {
     writes: Writes,
+    overlay: Writes,
+    memory_expected: Writes,
     expected: Writes,
     logs: BTreeMap<String, Vec<LogEntry>>,
 }
@@ -36,38 +38,88 @@ impl KvStage {
 
     pub(crate) fn put(&self, req: KvPutReq) {
         self.pending()
-            .writes
-            .insert((req.namespace, req.key), Some(req.value));
+            .write((req.namespace, req.key), Some(req.value), false);
     }
 
     pub(crate) fn delete(&self, namespace: &str, key: &str) {
         self.pending()
-            .writes
-            .insert((namespace.to_owned(), key.to_owned()), None);
+            .write((namespace.to_owned(), key.to_owned()), None, false);
     }
 
     pub(crate) fn commit(&self, storage: &SqliteStoragePlugin) -> Result<(), KernelError> {
         let pending = self.pending();
+        if pending.writes.is_empty() && pending.logs.is_empty() && pending.expected.is_empty() {
+            let mut cache = storage.cache.write().unwrap_or_else(|e| e.into_inner());
+            pending.check_memory(&cache)?;
+            pending.publish(&mut cache);
+            return Ok(());
+        }
         let mut connection = storage.connection()?;
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage_err)?;
         pending.persist(&tx)?;
+        if !pending.memory_expected.is_empty() {
+            let mut cache = storage.cache.write().unwrap_or_else(|e| e.into_inner());
+            pending.check_memory(&cache)?;
+            cache
+                .reserved
+                .extend(pending.memory_expected.keys().cloned());
+        }
+        let result = tx.commit().map_err(storage_err);
         let mut cache = storage.cache.write().unwrap_or_else(|e| e.into_inner());
-        tx.commit().map_err(storage_err)?;
-        cache.bump_generation();
-        for (ns, key) in pending.writes.keys() {
-            cache.kv.remove(ns);
-            cache.kv_get_bytes.remove(&(ns.clone(), key.clone()));
-            cache.invalidate_namespace_lists(ns);
+        for key in pending.memory_expected.keys() {
+            cache.reserved.remove(key);
         }
-        for (stream, entries) in &pending.logs {
-            if let Some(cached) = cache.logs.get_mut(stream) {
-                cached.extend_from_slice(entries);
-            }
-            cache.log_full_bytes.remove(stream);
-        }
+        result?;
+        pending.publish(&mut cache);
         Ok(())
+    }
+
+    fn stage_get(
+        &self,
+        storage: &SqliteStoragePlugin,
+        caller: &Caller,
+        input: Payload,
+    ) -> Result<Payload, KernelError> {
+        let req: KvGetReq = input.parse_json()?;
+        storage.authorize_namespace(caller, &req.namespace)?;
+        let key = (req.namespace, req.key);
+        let pending = self.pending();
+        if !pending.overlay.contains_key(&key) && !pending.writes.contains_key(&key) {
+            drop(pending);
+            return storage.kv_get(caller, input);
+        }
+        if pending.overlay.get(&key) == Some(&None)
+            && storage
+                .cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .cold_key(&key.0, &key.1)
+        {
+            storage.ensure_namespace(&key.0)?;
+        }
+        let cache = storage.cache.read().unwrap_or_else(|e| e.into_inner());
+        let value = pending.visible(&key, &cache).cloned();
+        Payload::json(&KvGetRes { value })
+    }
+
+    fn stage_delete(
+        &self,
+        storage: &SqliteStoragePlugin,
+        caller: &Caller,
+        input: Payload,
+    ) -> Result<Payload, KernelError> {
+        let mutation: KvMutation<KvDeleteReq> = input.parse_json()?;
+        let req = mutation.request;
+        storage.authorize_namespace(caller, &req.namespace)?;
+        let key = (req.namespace, req.key);
+        let mut pending = self.pending();
+        let cache = storage.cache.read().unwrap_or_else(|e| e.into_inner());
+        let ephemeral = mutation.ephemeral
+            || (!pending.writes.contains_key(&key) && !cache.might_persist(&key.0, &key.1));
+        pending.write(key, None, ephemeral);
+        ok_payload()
     }
 
     pub(super) fn dispatch(
@@ -80,34 +132,34 @@ impl KvStage {
         match StorageMethod::parse(method)? {
             StorageMethod::Meta => storage.dispatch(caller, method, input),
             StorageMethod::KvPut => {
-                let req: KvPutReq = input.parse_json()?;
-                storage.authorize_namespace(caller, &req.namespace)?;
-                self.put(req);
-                ok_payload()
-            }
-            StorageMethod::KvDelete => {
-                let req: KvDeleteReq = input.parse_json()?;
-                storage.authorize_namespace(caller, &req.namespace)?;
-                self.delete(&req.namespace, &req.key);
-                ok_payload()
-            }
-            StorageMethod::KvGet => {
-                let req: KvGetReq = input.parse_json()?;
-                storage.authorize_namespace(caller, &req.namespace)?;
-                if let Some(value) = self
-                    .pending()
-                    .writes
-                    .get(&(req.namespace, req.key))
-                    .cloned()
-                {
-                    return Payload::json(&KvGetRes { value });
+                let mutation: KvMutation<KvPutReq> = input.parse_json()?;
+                if mutation.lease.is_some() {
+                    return Err(KernelError::plugin("staging", "Cannot stage a call lease"));
                 }
-                storage.kv_get(caller, input)
+                let req = mutation.request;
+                storage.authorize_namespace(caller, &req.namespace)?;
+                self.pending().write(
+                    (req.namespace, req.key),
+                    Some(req.value),
+                    mutation.ephemeral,
+                );
+                ok_payload()
             }
+            StorageMethod::KvDelete => self.stage_delete(storage, caller, input),
+            StorageMethod::KvGet => self.stage_get(storage, caller, input),
             StorageMethod::KvList => self.pending().list(storage, caller, input),
             StorageMethod::KvComparePut => {
-                self.pending()
-                    .compare(storage, caller, input.parse_json()?, None)
+                let mutation: KvMutation<KvComparePutReq> = input.parse_json()?;
+                if mutation.lease.is_some() {
+                    return Err(KernelError::plugin("staging", "Cannot stage a call lease"));
+                }
+                if mutation.ephemeral {
+                    self.pending()
+                        .compare_memory(storage, caller, mutation.request)
+                } else {
+                    self.pending()
+                        .compare(storage, caller, mutation.request, None)
+                }
             }
             StorageMethod::LogCompareAppend => {
                 let req: LogCompareAppendReq = input.parse_json()?;
@@ -132,6 +184,84 @@ impl KvStage {
 }
 
 impl Pending {
+    fn visible<'a>(&'a self, key: &(String, String), cache: &'a MemoryCache) -> Option<&'a Value> {
+        match self.overlay.get(key) {
+            Some(Some(value)) => Some(value),
+            _ => match self.writes.get(key) {
+                Some(value) => value.as_ref(),
+                None => cache.kv.get(&key.0)?.get(&key.1),
+            },
+        }
+    }
+
+    fn write(&mut self, key: (String, String), value: Option<Value>, ephemeral: bool) {
+        if ephemeral {
+            self.overlay.insert(key, value);
+        } else {
+            self.overlay.remove(&key);
+            self.writes.insert(key, value);
+        }
+    }
+
+    fn compare_memory(
+        &mut self,
+        storage: &SqliteStoragePlugin,
+        caller: &Caller,
+        req: KvComparePutReq,
+    ) -> Result<Payload, KernelError> {
+        let key = (req.write.namespace, req.write.key);
+        storage.authorize_namespace(caller, &key.0)?;
+        let cache = storage.cache.read().unwrap_or_else(|e| e.into_inner());
+        if self.overlay.contains_key(&key) || self.writes.contains_key(&key) {
+            let visible = self.visible(&key, &cache);
+            let cold = visible.is_none()
+                && !self.writes.contains_key(&key)
+                && cache.cold_key(&key.0, &key.1);
+            if cold || visible != req.expected.as_ref() {
+                return Payload::json(&false);
+            }
+        } else {
+            if !cache.matches(&key, &req.expected) {
+                return Payload::json(&false);
+            }
+            self.memory_expected.insert(key.clone(), req.expected);
+        }
+        self.write(key, Some(req.write.value), true);
+        Payload::json(&true)
+    }
+
+    fn check_memory(&self, cache: &MemoryCache) -> Result<(), KernelError> {
+        for key in self.overlay.keys() {
+            cache.available(key)?;
+        }
+        if self
+            .memory_expected
+            .iter()
+            .any(|(key, value)| cache.leases.contains_key(key) || !cache.matches(key, value))
+        {
+            return Err(KernelError::plugin(
+                "staging",
+                "checkpoint changed during staging",
+            ));
+        }
+        Ok(())
+    }
+
+    fn publish(&self, cache: &mut MemoryCache) {
+        cache.bump_generation();
+        for (writes, ephemeral) in [(&self.writes, false), (&self.overlay, true)] {
+            for ((ns, key), value) in writes {
+                cache.write(ns, key, value.clone(), ephemeral);
+            }
+        }
+        for (stream, entries) in &self.logs {
+            if let Some(cached) = cache.logs.get_mut(stream) {
+                cached.extend_from_slice(entries);
+            }
+            cache.log_full_bytes.remove(stream);
+        }
+    }
+
     fn persist(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), KernelError> {
         for ((ns, key), expected) in &self.expected {
             if &stored_value(tx, ns, key)? != expected {
@@ -195,7 +325,7 @@ impl Pending {
         if check_at_commit {
             self.expected.insert(key.clone(), req.expected);
         }
-        self.writes.insert(key, Some(req.write.value));
+        self.write(key, Some(req.write.value), false);
         Ok(result)
     }
 
@@ -226,7 +356,7 @@ impl Pending {
         if check_at_commit {
             self.expected.insert(key.clone(), req.checkpoint.expected);
         }
-        self.writes.insert(key, Some(req.checkpoint.write.value));
+        self.write(key, Some(req.checkpoint.write.value), false);
         Payload::json(&seqs)
     }
 
@@ -240,21 +370,24 @@ impl Pending {
         let has_overlay = self
             .writes
             .keys()
+            .chain(self.overlay.keys())
             .any(|(ns, key)| *ns == req.namespace && key.starts_with(&req.prefix));
         if !has_overlay {
             return storage.kv_list(caller, input);
         }
         let res: KvListRes = storage.kv_list(caller, input)?.parse_json()?;
         let mut map: BTreeMap<_, _> = res.entries.into_iter().map(|e| (e.key, e.value)).collect();
-        for ((ns, key), value) in &self.writes {
+        let cache = storage.cache.read().unwrap_or_else(|e| e.into_inner());
+        for pair @ (ns, key) in self.writes.keys().chain(self.overlay.keys()) {
             if *ns == req.namespace && key.starts_with(&req.prefix) {
-                if let Some(v) = value {
+                if let Some(v) = self.visible(pair, &cache) {
                     map.insert(key.clone(), v.clone());
                 } else {
                     map.remove(key);
                 }
             }
         }
+        drop(cache);
         let entries = map
             .into_iter()
             .map(|(key, value)| KvEntry { key, value })

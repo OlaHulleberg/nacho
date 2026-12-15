@@ -3,7 +3,7 @@ use crate::{
     host::{Host, HostError, decode, encode},
     manifest::ID,
 };
-use nacho_contracts::{protocol::CallProgressReq, services, topics};
+use nacho_contracts::{services, topics};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -72,8 +72,7 @@ impl State {
         } else if !unconfigured(host).await.ok()? {
             return None;
         }
-        state.progress = host
-            .call(services::KERNEL_CONTROL, "call_progress", Value::Null)
+        state.progress = get(host, "progress")
             .await
             .ok()
             .and_then(|value| value.as_str().map(str::to_owned));
@@ -82,24 +81,27 @@ impl State {
 
     pub async fn save(&self, host: &impl Host) -> Result<(), HostError> {
         put(host, "flow", encode(self)?).await?;
-        let request = self
-            .progress
-            .as_ref()
-            .map(|progress| CallProgressReq {
-                value: Some(json!(progress)),
-                on_drop: Some(topics::UI_SLOT_UPDATED.into()),
-                event: slot_update(),
-            })
-            .unwrap_or_default();
-        let _ = host
-            .call(
-                services::KERNEL_CONTROL,
-                "set_call_progress",
-                encode(&request)?,
-            )
-            .await;
+        if let Some(progress) = &self.progress {
+            let request = json!({
+                "namespace":"ui_onboarding", "key":"progress", "value":progress,
+                "ephemeral":true, "lease":{"on_drop":topics::UI_SLOT_UPDATED,"event":slot_update()}
+            });
+            host.call(services::STORAGE, "kv_put", request).await?;
+        }
         notify(host).await
     }
+}
+
+pub(crate) async fn clear_progress(host: &impl Host) -> Result<(), HostError> {
+    host.call(
+        services::STORAGE,
+        "kv_delete",
+        json!({
+            "namespace":"ui_onboarding", "key":"progress", "ephemeral":true
+        }),
+    )
+    .await?;
+    Ok(())
 }
 
 async fn unconfigured(host: &impl Host) -> Result<bool, HostError> {

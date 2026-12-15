@@ -146,6 +146,7 @@ impl Registry {
 }
 
 pub(crate) struct KernelInner {
+    publication: std::sync::Mutex<()>,
     reg: OrderedRwLock<Registry>,
     loader: Option<Arc<dyn PluginLoader>>,
     policy: DispatchPolicy,
@@ -158,6 +159,7 @@ impl KernelInner {
     }
 
     fn write_reg(&self) -> OrderedWriteGuard<'_, Registry> {
+        let _publication = self.publication.lock().unwrap_or_else(|e| e.into_inner());
         self.reg.write()
     }
 
@@ -549,6 +551,7 @@ impl Kernel {
     pub fn with_policy(policy: DispatchPolicy) -> Self {
         Self {
             inner: Arc::new(KernelInner {
+                publication: Default::default(),
                 reg: OrderedRwLock::new(Registry::new(), LockRank::Registry),
                 work: Default::default(),
                 loader: None,
@@ -564,6 +567,7 @@ impl Kernel {
     pub fn with_loader_and_policy(loader: Arc<dyn PluginLoader>, policy: DispatchPolicy) -> Self {
         Self {
             inner: Arc::new(KernelInner {
+                publication: Default::default(),
                 reg: OrderedRwLock::new(Registry::new(), LockRank::Registry),
                 work: Default::default(),
                 loader: Some(loader),
@@ -1321,6 +1325,37 @@ mod tests {
             .unwrap()
             .parse_json()
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn publication_allows_live_calls_during_blocking_commit() {
+        let kernel = Kernel::new();
+        kernel
+            .register_plugin(staged_provider("old", false), Payload::empty())
+            .await
+            .unwrap();
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let background = kernel.clone();
+        let update = tokio::spawn(async move {
+            background
+                .replace_batch(
+                    vec![staged_provider("new", false)],
+                    Arc::new(()),
+                    async { Ok(()) },
+                    move || {
+                        entered.send(()).unwrap();
+                        paused.recv_timeout(Duration::from_secs(3)).unwrap();
+                        Ok(())
+                    },
+                )
+                .await
+        });
+        waiting.await.unwrap();
+        assert_eq!(greet(&kernel).await, "old: test");
+        resume.send(()).unwrap();
+        update.await.unwrap().unwrap();
+        assert_eq!(greet(&kernel).await, "new: test");
     }
 
     #[tokio::test]

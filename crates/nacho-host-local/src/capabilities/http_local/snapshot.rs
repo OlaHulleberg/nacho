@@ -50,7 +50,13 @@ impl Snapshot {
             .into_iter()
             .map(|(sid, draft)| (sid, (draft.text, draft.backend)))
             .collect();
-        write(ctx, "loop_status", root, Some(json!(self.status))).await?;
+        let status = KvPutReq {
+            namespace: "loop_status".into(),
+            key: root.clone(),
+            value: json!(self.status),
+        };
+        ctx.call_service(services::STORAGE, "kv_put", Payload::json(&status)?)
+            .await?;
         for sid in sessions {
             let draft = tracker
                 .drafts
@@ -82,11 +88,11 @@ async fn write(
     let (method, req) = match value {
         Some(value) => (
             "kv_put",
-            Payload::json(&KvPutReq {
+            Payload::json(&KvMutation::ephemeral(KvPutReq {
                 namespace,
                 key,
                 value,
-            })?,
+            }))?,
         ),
         None => ("kv_delete", Payload::json(&KvDeleteReq { namespace, key })?),
     };

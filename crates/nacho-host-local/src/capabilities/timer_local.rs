@@ -410,6 +410,7 @@ mod tests {
         for commit in [false, true] {
             let stage = Arc::new(PluginStage::default());
             let owners = BTreeSet::from(["test.owner".to_owned()]);
+            let publish_timer = timer.clone();
             let result = kernel
                 .replace_batch(
                     Vec::new(),
@@ -422,8 +423,8 @@ mod tests {
                         }
                         Ok(())
                     },
-                    || {
-                        stage.timers.publish(&timer, &owners);
+                    move || {
+                        stage.timers.publish(&publish_timer, &owners);
                         Ok(())
                     },
                 )

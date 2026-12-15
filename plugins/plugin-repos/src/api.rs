@@ -89,15 +89,10 @@ pub(crate) async fn dispatch<H: Host>(
 
 async fn operations<H: Host>(host: &H) -> Result<Value, HostError> {
     let receipt = encode(&store::load_installed(host).await?)?;
-    let mut activity = live_operations(host);
-    #[cfg(target_arch = "wasm32")]
-    if let Ok(shared) = host
-        .call(services::KERNEL_CONTROL, "call_progress", Value::Null)
-        .await
-        && shared.is_object()
-    {
-        activity = shared;
-    }
+    let mut activity = store::kv_get(host, "operations")
+        .await?
+        .filter(Value::is_object)
+        .unwrap_or_else(|| live_operations(host));
     activity["revision"] = json!(crypto::sha256_hex(receipt.to_string().as_bytes()));
     Ok(activity)
 }
@@ -846,21 +841,17 @@ fn decode_or_default<T: serde::de::DeserializeOwned + Default>(value: Value) -> 
 }
 
 async fn emit_progress<H: Host>(host: &H) -> Result<(), HostError> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let request = nacho_contracts::protocol::CallProgressReq {
-            value: Some(live_operations(host)),
-            ..Default::default()
-        };
-        let _ = crate::host::call_void(
-            host,
-            services::KERNEL_CONTROL,
-            "set_call_progress",
-            &request,
-        )
-        .await;
-    }
+    let request = json!({
+        "namespace":store::NAMESPACE, "key":"operations", "value":live_operations(host),
+        "ephemeral":true, "lease":{}
+    });
+    host.call(services::STORAGE, "kv_put", request).await?;
     emit_updated(host).await
+}
+
+async fn clear_progress(host: &impl Host) {
+    let request = json!({"namespace":store::NAMESPACE, "key":"operations", "ephemeral":true});
+    let _ = host.call(services::STORAGE, "kv_delete", request).await;
 }
 
 async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {

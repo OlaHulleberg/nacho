@@ -299,11 +299,6 @@ pub(crate) struct DispatchCall<'a> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-mod activity;
-#[cfg(not(target_arch = "wasm32"))]
-pub use activity::{caller_progress, set_caller_progress};
-
-#[cfg(not(target_arch = "wasm32"))]
 mod native_lane {
     use std::sync::Arc;
     use std::time::Duration;
@@ -320,7 +315,7 @@ mod native_lane {
 
     tokio::task_local! {
         static INTERACTIVE: Option<Instant>;
-        static ACTIVE_PLUGINS: Vec<PluginId>;
+        static ACTIVE_PLUGINS: CallStack;
         pub(crate) static STAGE: Option<Arc<dyn std::any::Any + Send + Sync>>;
         pub(crate) static RETIRING: ();
     }
@@ -331,7 +326,13 @@ mod native_lane {
 
     pub(crate) fn plugin_call_depth(plugin_id: &str) -> usize {
         ACTIVE_PLUGINS
-            .try_with(|stack| stack.iter().filter(|id| id.as_str() == plugin_id).count())
+            .try_with(|stack| {
+                stack
+                    .ids
+                    .iter()
+                    .filter(|id| id.as_str() == plugin_id)
+                    .count()
+            })
             .unwrap_or(0)
     }
 
@@ -364,14 +365,55 @@ mod native_lane {
             .flatten()
     }
 
-    fn next_call_stack(caller: &Caller, target_plugin: &str) -> Vec<PluginId> {
-        let mut stack = ACTIVE_PLUGINS.try_with(Clone::clone).unwrap_or_default();
-        if let Caller::Plugin(caller_id) = caller
-            && !stack.iter().any(|id| id == caller_id)
-        {
-            stack.push(caller_id.clone());
+    #[derive(Default)]
+    struct CallDisposables(std::sync::Mutex<Vec<crate::scope::DisposeFn>>);
+
+    impl Drop for CallDisposables {
+        fn drop(&mut self) {
+            let callbacks = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
+            for callback in callbacks.drain(..).rev() {
+                callback();
+            }
         }
-        stack.push(target_plugin.to_owned());
+    }
+
+    #[derive(Default)]
+    struct CallStack {
+        ids: Vec<PluginId>,
+        parent: std::sync::Weak<CallDisposables>,
+        disposables: Arc<CallDisposables>,
+    }
+
+    pub fn on_caller_drop(cleanup: crate::scope::DisposeFn) -> Result<(), KernelError> {
+        let parent = ACTIVE_PLUGINS
+            .try_with(|stack| stack.parent.upgrade())
+            .ok()
+            .flatten()
+            .ok_or_else(|| KernelError::plugin("inactive", "No active caller"))?;
+        parent
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(cleanup);
+        Ok(())
+    }
+
+    fn next_call_stack(caller: &Caller, target_plugin: &str) -> CallStack {
+        let mut stack = CallStack::default();
+        let _ = ACTIVE_PLUGINS.try_with(|current| {
+            stack.ids.clone_from(&current.ids);
+            if let Caller::Plugin(id) = caller
+                && current.ids.last() == Some(id)
+            {
+                stack.parent = Arc::downgrade(&current.disposables);
+            }
+        });
+        if let Caller::Plugin(id) = caller
+            && !stack.ids.contains(id)
+        {
+            stack.ids.push(id.clone());
+        }
+        stack.ids.push(target_plugin.to_owned());
         stack
     }
 
@@ -427,7 +469,6 @@ mod native_lane {
 
     pub(crate) struct PluginLane {
         plugin_id: PluginId,
-        activity: Arc<super::activity::Activity>,
         admission: Arc<Semaphore>,
         exec_slots: Arc<Semaphore>,
     }
@@ -437,7 +478,6 @@ mod native_lane {
             let max_in_flight = policy.max_in_flight.max(1);
             let total_capacity = policy.total_capacity();
             Self {
-                activity: super::activity::Activity::new(plugin_id.clone()),
                 plugin_id,
                 admission: Arc::new(Semaphore::new(total_capacity)),
                 exec_slots: Arc::new(Semaphore::new(max_in_flight)),
@@ -507,8 +547,7 @@ mod native_lane {
                 call.method,
                 call.input,
             );
-            let invocation = self.activity.enter(&call.caller);
-            ACTIVE_PLUGINS.scope(stack, invocation.scope(invoke)).await
+            ACTIVE_PLUGINS.scope(stack, invoke).await
         }
 
         async fn dispatch_isolated(
@@ -529,11 +568,10 @@ mod native_lane {
             let method_owned = call.method.to_owned();
             let stack = next_call_stack(&call.caller, &self.plugin_id);
             let caller = call.caller;
-            let invocation = self.activity.enter(&caller);
             let instance = call.instance;
             let input = call.input;
             let stage = STAGE.try_with(Clone::clone).ok().flatten();
-            let task = ACTIVE_PLUGINS.scope(stack, async move {
+            let task = async move {
                 let work = call.work;
                 let _admission = admission;
                 let _exec = exec;
@@ -543,10 +581,10 @@ mod native_lane {
                     &method_owned,
                     input,
                 );
-                let result = invocation.scope(invoke).await;
+                let result = ACTIVE_PLUGINS.scope(stack, invoke).await;
                 drop(work);
                 let _ = tx.send(result);
-            });
+            };
             let deadline = spec.deadline.filter(|_| call.interactive);
             let join = runtime.spawn(STAGE.scope(stage, INTERACTIVE.scope(deadline, task)));
             await_isolated(join, rx, &spec).await
@@ -701,7 +739,7 @@ pub fn plugin_call_depth(_plugin_id: &str) -> usize {
 pub(crate) use native_lane::{RETIRING, STAGE};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native_lane::{in_plugin_scope, interactive};
+pub use native_lane::{in_plugin_scope, interactive, on_caller_drop};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn staging_context<T: std::any::Any + Send + Sync>() -> Option<Arc<T>> {

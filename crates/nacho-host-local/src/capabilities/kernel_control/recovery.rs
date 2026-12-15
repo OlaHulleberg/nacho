@@ -27,10 +27,18 @@ impl KernelControlPlugin {
         while let Some(result) = tasks.join_next().await {
             match result {
                 Ok((_, Ok(instance))) => instances.push(instance),
-                Ok((id, Err(error))) => self.quarantine(&id, saved.get(&id), error),
+                Ok((id, Err(error))) => self.quarantine(&id, saved.get(&id), error).await,
                 Err(error) => tracing::warn!(%error,"WASM compilation failed"),
             }
         }
+        self.restore_candidates(instances, &saved).await;
+    }
+
+    async fn restore_candidates(
+        &self,
+        instances: Vec<Arc<dyn PluginInstance>>,
+        saved: &BTreeMap<String, Arc<StoredWasmRecord>>,
+    ) {
         let ordered = order_by_dependencies(instances);
         if ordered.is_empty() {
             return;
@@ -42,7 +50,7 @@ impl KernelControlPlugin {
                 if let Some(record) = saved.get(&id)
                     && let Err(error) = self.restore_one(record).await
                 {
-                    self.quarantine(&id, saved.get(&id), error);
+                    self.quarantine(&id, saved.get(&id), error).await;
                 }
             }
         }
@@ -53,7 +61,12 @@ impl KernelControlPlugin {
         self.activate(vec![instance], Vec::new(), None).await
     }
 
-    fn quarantine(&self, id: &str, record: Option<&Arc<StoredWasmRecord>>, error: KernelError) {
+    async fn quarantine(
+        &self,
+        id: &str,
+        record: Option<&Arc<StoredWasmRecord>>,
+        error: KernelError,
+    ) {
         tracing::warn!(plugin=%id,%error,"Rejected saved override, keeping previous services");
         self.recovery
             .lock()
@@ -69,7 +82,12 @@ impl KernelControlPlugin {
         if let Ok(report) = activation::put("kernel_wasm_quarantine", id, &rejected) {
             stage.put(report);
         }
-        if let Err(error) = stage.commit(storage) {
+        let storage = storage.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || stage.commit(&storage))
+            .await
+            .map_err(|e| KernelError::plugin("storage", e.to_string()))
+            .and_then(|r| r)
+        {
             tracing::warn!(%error,"Could not persist quarantine");
         }
         remove_persisted_cache(&self.persisted_cache, id);

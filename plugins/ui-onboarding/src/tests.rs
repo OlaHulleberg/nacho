@@ -64,13 +64,32 @@ impl Host for Harness {
         let mut d = self.data();
         let output = match (service, method) {
             (services::STORAGE, "meta") => json!({"fresh_install":d["fresh"]}),
+            (services::STORAGE, "kv_get") if input["key"] == "progress" => {
+                json!({"value":d["active"]})
+            }
             (services::STORAGE, "kv_get") => {
                 json!({"value":d["kv"][input["key"].as_str().unwrap()]})
             }
             (services::STORAGE, "kv_put") => {
                 assert_eq!(input["namespace"], "ui_onboarding");
-                d["kv"][input["key"].as_str().unwrap()] = input["value"].clone();
+                if input["key"] == "progress" {
+                    assert_eq!(input["ephemeral"], true);
+                    assert_eq!(input["lease"]["on_drop"], topics::UI_SLOT_UPDATED);
+                    d["progress"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(input["value"].clone());
+                    d["active"] = input["value"].clone();
+                } else {
+                    d["kv"][input["key"].as_str().unwrap()] = input["value"].clone();
+                }
                 assert!(input["value"].get("progress").is_none());
+                Value::Null
+            }
+            (services::STORAGE, "kv_delete") => {
+                assert_eq!(input["ephemeral"], true);
+                assert_eq!(input["key"], "progress");
+                d["active"] = Value::Null;
                 Value::Null
             }
             (services::SESSION, "list_sessions") => json!({"sessions":d["sessions"]}),
@@ -81,15 +100,6 @@ impl Host for Harness {
             (services::RUNTIMES, "list") => json!({"runtimes":d["runtimes"]}),
             (services::RUNTIMES, "set_default") => {
                 d["default"] = input["runtime_id"].clone();
-                Value::Null
-            }
-            (services::KERNEL_CONTROL, "call_progress") => d["active"].clone(),
-            (services::KERNEL_CONTROL, "set_call_progress") => {
-                d["active"] = input["value"].clone();
-                d["progress"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(input["value"].clone());
                 Value::Null
             }
             (services::KERNEL_CONTROL, "status") => json!({"active_services":d["services"]}),

@@ -1,3 +1,5 @@
+mod ephemeral;
+mod routing;
 mod stage;
 pub(crate) use stage::KvStage;
 mod cache;
@@ -10,8 +12,9 @@ use std::sync::{Mutex, MutexGuard, RwLock};
 
 use nacho_contracts::services;
 use nacho_contracts::storage::{
-    KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq, LogAppendReq,
-    LogAppendRes, LogEntry, LogReadReq, LogReadRes, NamespaceScopeReq, NamespaceUnscopeReq,
+    KvCallLease, KvComparePutReq, KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes,
+    KvMutation, KvPutReq, LogAppendReq, LogAppendRes, LogEntry, LogReadReq, LogReadRes,
+    NamespaceScopeReq, NamespaceUnscopeReq,
 };
 use nacho_kernel::{
     BoxFuture, Caller, CallerPolicy, Context, KernelError, Manifest, Payload, PluginInstance,
@@ -62,6 +65,7 @@ struct NamespacePolicyEntry {
 #[derive(Clone)]
 pub struct SqliteStoragePlugin {
     fresh_install: bool,
+    context: std::sync::Arc<RwLock<Option<Context>>>,
     connection: std::sync::Arc<Mutex<Connection>>,
     cache: std::sync::Arc<RwLock<MemoryCache>>,
     namespace_policies: std::sync::Arc<RwLock<HashMap<String, NamespacePolicyEntry>>>,
@@ -128,10 +132,12 @@ impl SqliteStoragePlugin {
                 );",
             )
             .map_err(storage_err)?;
+        let cache = MemoryCache::from_connection(&connection).map_err(storage_err)?;
         Ok(Self {
+            context: Default::default(),
             fresh_install,
             connection: Mutex::new(connection).into(),
-            cache: RwLock::new(MemoryCache::default()).into(),
+            cache: RwLock::new(cache).into(),
             namespace_policies: RwLock::new(HashMap::new()).into(),
         })
     }
@@ -208,7 +214,7 @@ impl SqliteStoragePlugin {
     fn ensure_namespace(&self, namespace: &str) -> Result<(), KernelError> {
         {
             let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            if guard.kv.contains_key(namespace) {
+            if !guard.cold.contains_key(namespace) {
                 return Ok(());
             }
         }
@@ -227,7 +233,9 @@ impl SqliteStoragePlugin {
             loaded.insert(key, serde_json::from_str(&text).map_err(json_err)?);
         }
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
-        guard.kv.entry(namespace.to_owned()).or_insert(loaded);
+        if guard.cold.remove(namespace).is_some() {
+            guard.kv.insert(namespace.to_owned(), loaded);
+        }
         Ok(())
     }
 
@@ -263,39 +271,48 @@ impl SqliteStoragePlugin {
     fn kv_get(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
         let req: KvGetReq = input.parse_json()?;
         self.authorize_namespace(caller, &req.namespace)?;
-        let cache_key = (req.namespace.clone(), req.key.clone());
-        {
-            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(bytes) = guard.kv_get_bytes.get(&cache_key) {
-                return Ok(json_payload(bytes));
-            }
+        if let Some(hit) = self.cached_get(&req)? {
+            return Ok(hit);
         }
         self.ensure_namespace(&req.namespace)?;
+        self.cached_get(&req)?
+            .ok_or_else(|| KernelError::plugin("storage", "Namespace unavailable"))
+    }
+
+    fn cached_get(&self, req: &KvGetReq) -> Result<Option<Payload>, KernelError> {
+        let cache_key = (req.namespace.clone(), req.key.clone());
         let (value, observed_gen) = {
             let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            let val = guard
-                .kv
-                .get(&req.namespace)
-                .and_then(|ns| ns.get(&req.key))
-                .cloned();
-            (val, guard.generation)
+            if let Some(bytes) = guard.kv_get_bytes.get(&cache_key) {
+                return Ok(Some(json_payload(bytes)));
+            }
+            let value = guard.value(&req.namespace, &req.key);
+            if value.is_none() && guard.cold_key(&req.namespace, &req.key) {
+                return Ok(None);
+            }
+            (value.cloned(), guard.generation)
         };
         let payload = Payload::json(&KvGetRes { value })?;
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
         guard.cache_kv_get_bytes(cache_key, observed_gen, payload.body.as_slice());
-        Ok(payload)
+        Ok(Some(payload))
     }
 
     fn kv_put(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
-        let req: KvPutReq = input.parse_json()?;
+        let mutation: KvMutation<KvPutReq> = input.parse_json()?;
+        let req = mutation.request;
         self.authorize_namespace(caller, &req.namespace)?;
+        if mutation.ephemeral {
+            self.memory_write(req, None, mutation.lease)?;
+            return ok_payload();
+        }
         {
             let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            if guard
-                .kv
-                .get(&req.namespace)
-                .and_then(|ns| ns.get(&req.key))
-                == Some(&req.value)
+            if guard.kv.get(&req.namespace).and_then(|ns| ns.get(&req.key)) == Some(&req.value)
+                && !guard
+                    .overlay
+                    .get(&req.namespace)
+                    .is_some_and(|ns| ns.contains_key(&req.key))
             {
                 return ok_payload();
             }
@@ -313,12 +330,7 @@ impl SqliteStoragePlugin {
                 .map_err(storage_err)?;
         }
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
-        guard.bump_generation();
-        if let Some(ns) = guard.kv.get_mut(&req.namespace) {
-            ns.insert(req.key.clone(), req.value);
-        }
-        guard.kv_get_bytes.remove(&(req.namespace.clone(), req.key));
-        guard.invalidate_namespace_lists(&req.namespace);
+        guard.write(&req.namespace, &req.key, Some(req.value), false);
         ok_payload()
     }
 
@@ -352,14 +364,9 @@ impl SqliteStoragePlugin {
             params![req.namespace, req.key, req.value.to_string()],
         )
         .map_err(storage_err)?;
-        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
         tx.commit().map_err(storage_err)?;
-        guard.bump_generation();
-        if let Some(ns) = guard.kv.get_mut(&req.namespace) {
-            ns.insert(req.key.clone(), req.value);
-        }
-        guard.kv_get_bytes.remove(&(req.namespace.clone(), req.key));
-        guard.invalidate_namespace_lists(&req.namespace);
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        guard.write(&req.namespace, &req.key, Some(req.value), false);
         if let (Some(entry), Some(seq)) = (append, seq) {
             if let Some(entries) = guard.logs.get_mut(&entry.stream) {
                 entries.push(LogEntry {
@@ -407,14 +414,9 @@ impl SqliteStoragePlugin {
             params![req.namespace, req.key, req.value.to_string()],
         )
         .map_err(storage_err)?;
-        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
         tx.commit().map_err(storage_err)?;
-        guard.bump_generation();
-        if let Some(ns) = guard.kv.get_mut(&req.namespace) {
-            ns.insert(req.key.clone(), req.value);
-        }
-        guard.kv_get_bytes.remove(&(req.namespace.clone(), req.key));
-        guard.invalidate_namespace_lists(&req.namespace);
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        guard.write(&req.namespace, &req.key, Some(req.value), false);
         for (entry, &seq) in request.appends.into_iter().zip(&seqs) {
             if let Some(entries) = guard.logs.get_mut(&entry.stream) {
                 entries.push(LogEntry {
@@ -428,8 +430,12 @@ impl SqliteStoragePlugin {
     }
 
     fn kv_delete(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
-        let req: KvDeleteReq = input.parse_json()?;
+        let mutation: KvMutation<KvDeleteReq> = input.parse_json()?;
+        let req = mutation.request;
         self.authorize_namespace(caller, &req.namespace)?;
+        if self.memory_delete(&req, mutation.ephemeral)? {
+            return ok_payload();
+        }
         let connection = self.connection()?;
         {
             let mut stmt = connection
@@ -439,12 +445,7 @@ impl SqliteStoragePlugin {
                 .map_err(storage_err)?;
         }
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
-        guard.bump_generation();
-        if let Some(ns) = guard.kv.get_mut(&req.namespace) {
-            ns.remove(&req.key);
-        }
-        guard.kv_get_bytes.remove(&(req.namespace.clone(), req.key));
-        guard.invalidate_namespace_lists(&req.namespace);
+        guard.write(&req.namespace, &req.key, None, false);
         ok_payload()
     }
 
@@ -461,19 +462,7 @@ impl SqliteStoragePlugin {
         self.ensure_namespace(&req.namespace)?;
         let (entries, observed_gen): (Vec<KvEntry>, u64) = {
             let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            let items = guard
-                .kv
-                .get(&req.namespace)
-                .map(|ns| {
-                    ns.iter()
-                        .filter(|(k, _)| k.starts_with(&req.prefix))
-                        .map(|(k, v)| KvEntry {
-                            key: k.clone(),
-                            value: v.clone(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let items = guard.entries(&req.namespace, &req.prefix);
             (items, guard.generation)
         };
         let payload = Payload::json(&KvListRes { entries })?;
@@ -604,7 +593,19 @@ impl SqliteStoragePlugin {
             }),
             StorageMethod::KvGet => self.kv_get(caller, input),
             StorageMethod::KvPut => self.kv_put(caller, input),
-            StorageMethod::KvComparePut => self.compare_write(caller, input.parse_json()?, None),
+            StorageMethod::KvComparePut => {
+                let mutation: KvMutation<KvComparePutReq> = input.parse_json()?;
+                let req = mutation.request;
+                if mutation.ephemeral {
+                    self.authorize_namespace(caller, &req.write.namespace)?;
+                    return Payload::json(&self.memory_write(
+                        req.write,
+                        Some(req.expected),
+                        mutation.lease,
+                    )?);
+                }
+                self.compare_write(caller, req, None)
+            }
             StorageMethod::LogCompareAppend => {
                 let req: nacho_contracts::storage::LogCompareAppendReq = input.parse_json()?;
                 self.compare_write(caller, req.checkpoint, Some(req.append))
@@ -646,6 +647,17 @@ impl PluginInstance for SqliteStoragePlugin {
             for service in self.describe().provides {
                 ctx.provide_service(service)?;
             }
+            *self.context.write().unwrap_or_else(|e| e.into_inner()) = Some(ctx);
+            Ok(())
+        })
+    }
+
+    fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            self.context
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
             Ok(())
         })
     }
@@ -670,13 +682,7 @@ impl PluginInstance for SqliteStoragePlugin {
             if service != services::STORAGE {
                 return Err(KernelError::ServiceNotFound(service.to_owned()));
             }
-            if let Some(stage) =
-                nacho_kernel::dispatch::staging_context::<super::kernel_control::PluginStage>()
-            {
-                stage.kv.bind(self);
-                return stage.kv.dispatch(self, caller, method, input);
-            }
-            self.dispatch(caller, method, input)
+            self.execute(caller, method, input).await
         })
     }
 }
