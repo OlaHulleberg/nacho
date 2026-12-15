@@ -57,7 +57,7 @@ if (!config.env.NACHO_STORAGE) {
   const { exerciseReattach } = await import("./reattach.mjs");
   await exerciseReattach(structuredClone(config));
   const { exerciseLeases } = await import("./leases.mjs");
-  await exerciseLeases(config);
+  await exerciseLeases(config, randomUUID());
 }
 
 async function exerciseWorkspace(headers) {
