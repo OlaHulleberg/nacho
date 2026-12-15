@@ -75,6 +75,19 @@ pub(crate) async fn window_cached<H: Host>(
     ))
 }
 
+pub(crate) async fn single_slot<H: Host>(
+    host: &H,
+    meta: &CachedSlotMeta,
+    cache: &Mutex<SlotCache>,
+    version: u64,
+    slot: &str,
+) -> Vec<UiNode> {
+    resolve_slots_cached(host, meta, cache, version, &[slot])
+        .await
+        .remove(slot)
+        .unwrap_or_default()
+}
+
 async fn resolve_slots_cached<H: Host>(
     host: &H,
     meta: &CachedSlotMeta,
@@ -97,7 +110,7 @@ async fn resolve_slots_cached<H: Host>(
     if dirty.is_empty() {
         return resolved;
     }
-    let fresh = extensions::render_slots_with_meta(host, meta, &dirty).await;
+    let fresh = extensions::render_slots_with_meta(host, meta, &dirty, cache, version).await;
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     for (slot, nodes) in fresh {
         guard.store_slot(version, &slot, nodes.clone());

@@ -2,12 +2,12 @@ use std::sync::Mutex;
 
 use nacho_contracts::services;
 use nacho_contracts::ui::{UiSnapshot, UiUpdateReq, UiUpdateRes};
-use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
+use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once};
 use serde_json::Value;
 
 use crate::api;
 use crate::cache::{CompletedBuild, RegistryCache};
-use crate::host::{Host, HostError, HostFuture, block_on};
+use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 use crate::snapshot;
 use crate::sync::{
@@ -44,14 +44,15 @@ impl UiRegistryPlugin {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn sync_from_storage(&self, host: &WasmHost) {
-        let Some(journal) = block_on(load_journal(host)) else {
+    fn sync_from_storage(&self, host: &WasmHost) -> Result<(), PluginError> {
+        let Some(journal) = poll_once(load_journal(host))? else {
             self.lock_state().cache.reset();
-            return;
+            return Ok(());
         };
         let mut state = self.lock_state();
         let GuestState { cache, cursor, .. } = &mut *state;
         journal.apply_to(cache, cursor);
+        Ok(())
     }
 
     fn record_op(&self, op: SyncOp) -> Result<(), PluginError> {
@@ -70,16 +71,16 @@ impl UiRegistryPlugin {
         let plan = self.lock_state().cache.plan_build();
         let meta = match plan.cached_meta {
             Some(meta) => meta,
-            None => block_on(snapshot::load_meta(host)).map_err(plugin_error)?,
+            None => poll_once(snapshot::load_meta(host))?.map_err(plugin_error)?,
         };
         let mut providers = plan.cached_providers;
-        let rendered = block_on(snapshot::render_providers_incremental(
+        let rendered = poll_once(snapshot::render_providers_incremental(
             host,
             &meta,
             &mut providers,
             plan.dirty_providers.as_ref(),
             (&plan.render_req, include_surfaces),
-        ));
+        ))?;
         let built = snapshot::assemble_snapshot(&meta, rendered, include_surfaces, plan.version);
         self.lock_state().cache.finish_build(CompletedBuild {
             version: plan.version,
@@ -97,7 +98,7 @@ impl UiRegistryPlugin {
             .get("include_surfaces")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        self.sync_from_storage(host);
+        self.sync_from_storage(host)?;
         if let Some(body) = self
             .lock_state()
             .cache
@@ -119,7 +120,7 @@ impl UiRegistryPlugin {
             input.parse_json()?
         };
         let include_surfaces = req.include_surfaces.unwrap_or(false);
-        self.sync_from_storage(host);
+        self.sync_from_storage(host)?;
         if let Some(update) = self
             .lock_state()
             .cache
@@ -194,7 +195,7 @@ impl NachoPlugin for UiRegistryPlugin {
             let _ = ctx.subscribe(topic)?;
         }
         let host = WasmHost { ctx };
-        let prev_epoch = block_on(load_journal(&host)).map_or(0, |j| j.epoch);
+        let prev_epoch = poll_once(load_journal(&host))?.map_or(0, |j| j.epoch);
         let journal = SyncJournal::reset(prev_epoch);
         {
             let mut state = self.lock_state();
@@ -204,7 +205,7 @@ impl NachoPlugin for UiRegistryPlugin {
                 seq: journal.seq,
             };
         }
-        block_on(save_journal(&host, &journal));
+        poll_once(save_journal(&host, &journal))?;
         Ok(())
     }
 
@@ -236,7 +237,7 @@ impl NachoPlugin for UiRegistryPlugin {
         }
         let value = request_json(&input)?;
         let output =
-            block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
+            poll_once(api::dispatch(&host, service, method, value))?.map_err(plugin_error)?;
         if service == services::UI && method != "dispatch_action" {
             self.record_op(SyncOp::Domain { refresh_meta: true })?;
         }

@@ -1,9 +1,11 @@
 use nacho_contracts::{services, topics};
-use nacho_sdk::{InterceptOutcome, Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
+use nacho_sdk::{
+    InterceptOutcome, Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once,
+};
 use serde_json::Value;
 
 use crate::api;
-use crate::host::{Host, HostError, HostFuture, block_on};
+use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 
 #[derive(Clone, Copy)]
@@ -54,7 +56,7 @@ impl NachoPlugin for ProjectsPlugin {
         let _ = ctx.provide_service(services::PROJECTS)?;
         let _ = ctx.intercept(topics::AGENT_SYSTEM_PROMPT, 10)?;
         let host = WasmHost { ctx };
-        let _ = block_on(api::mount(&host));
+        let _ = poll_once(api::mount(&host))?;
         Ok(())
     }
 
@@ -68,7 +70,7 @@ impl NachoPlugin for ProjectsPlugin {
         let value = request_json(&input)?;
         let host = WasmHost { ctx };
         let output =
-            block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
+            poll_once(api::dispatch(&host, service, method, value))?.map_err(plugin_error)?;
         Payload::json(&output)
     }
 
@@ -85,7 +87,7 @@ impl NachoPlugin for ProjectsPlugin {
             return Ok(InterceptOutcome::Pass(data));
         };
         let host = WasmHost { ctx };
-        let Ok(updated) = block_on(api::intercept_system_prompt(&host, value)) else {
+        let Ok(updated) = poll_once(api::intercept_system_prompt(&host, value))? else {
             return Ok(InterceptOutcome::Pass(data));
         };
         Ok(InterceptOutcome::Pass(Payload::json(&updated)?))

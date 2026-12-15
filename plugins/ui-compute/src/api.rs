@@ -21,9 +21,6 @@ use crate::state;
 use crate::ui;
 
 const ACP_UI_SERVICE: &str = "service.ui.acp_remote";
-const AUTH_STALE_MS: u64 = 600_000;
-const VERSION_STALE_MS: u64 = 3_600_000;
-const AUTO_SYNC_COOLDOWN_MS: u64 = 60_000;
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     let _ = call_void(
@@ -68,6 +65,7 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     });
     let _ = call_void(host, UI_SHELL_SERVICE, "register_slot_provider", &step).await;
     state::clear_stale_on_mount(host).await;
+    let _ = emit_updated(host).await;
     Ok(())
 }
 
@@ -103,9 +101,8 @@ pub(crate) async fn dispatch<H: Host>(
 }
 
 async fn render_page_surface<H: Host>(host: &H) -> Result<Value, HostError> {
-    let mut ui_state = state::load(host).await;
+    let ui_state = state::load(host).await;
     let view = model::load_cached(host, ui_state.host_check.as_ref()).await;
-    maybe_trigger_stale_acp_sync(host, &view, &mut ui_state).await;
     let surface = UiSurface {
         id: "nacho.ui-compute.settings".to_owned(),
         plugin_id: ID.to_owned(),
@@ -114,67 +111,6 @@ async fn render_page_surface<H: Host>(host: &H) -> Result<Value, HostError> {
         root: ui::page::render_page(&view, &ui_state),
     };
     encode(&surface)
-}
-
-async fn maybe_trigger_stale_acp_sync<H: Host>(
-    host: &H,
-    view: &model::ComputeView,
-    ui_state: &mut state::ComputeUiState,
-) {
-    let Some(acp) = &view.acp else {
-        return;
-    };
-    if !view.active_host_ready() {
-        return;
-    }
-    let now = state::now_epoch_ms();
-    if !has_stale_acp_status(view, acp, now) {
-        return;
-    }
-    if ui_state
-        .last_acp_sync_ms
-        .is_some_and(|last| last > 0 && now.saturating_sub(last) < AUTO_SYNC_COOLDOWN_MS)
-    {
-        return;
-    }
-    ui_state.last_acp_sync_ms = Some(now);
-    let _ = state::save(host, ui_state).await;
-    let _ = host
-        .call(
-            services::ACP_REMOTE,
-            "sync_stale_status",
-            json!({ "defer": true }),
-        )
-        .await;
-}
-
-fn has_stale_acp_status(
-    view: &model::ComputeView,
-    acp: &nacho_contracts::acp_remote::ListAcpRemoteRes,
-    now_ms: u64,
-) -> bool {
-    acp.harnesses.iter().filter(|h| h.enabled).any(|h| {
-        let auth_stale = h.auth.is_some()
-            && is_ts_stale(
-                view.auth_for(&h.id).and_then(|st| st.checked_at_ms),
-                now_ms,
-                AUTH_STALE_MS,
-            );
-        let ver_stale = h.update.is_some()
-            && is_ts_stale(
-                view.version_for(&h.id).and_then(|st| st.checked_at_ms),
-                now_ms,
-                VERSION_STALE_MS,
-            );
-        auth_stale || ver_stale
-    })
-}
-
-fn is_ts_stale(checked_at_ms: Option<u64>, now_ms: u64, ttl_ms: u64) -> bool {
-    let Some(checked) = checked_at_ms else {
-        return true;
-    };
-    now_ms.saturating_sub(checked) >= ttl_ms
 }
 
 async fn render_overlay_surface<H: Host>(host: &H) -> Result<Value, HostError> {

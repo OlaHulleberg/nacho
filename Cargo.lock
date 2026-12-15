@@ -1931,7 +1931,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "llm"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2059,7 +2059,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "nacho-accounts"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2163,17 +2163,6 @@ dependencies = [
 
 [[package]]
 name = "nacho-catalog-models-dev"
-version = "0.1.4"
-dependencies = [
- "nacho-contracts",
- "nacho-kernel",
- "nacho-sdk",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "nacho-codemode"
 version = "0.1.5"
 dependencies = [
  "nacho-contracts",
@@ -2184,8 +2173,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacho-codemode"
+version = "0.1.6"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nacho-commands"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2204,7 +2204,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-durable-loop"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "js-sys",
  "nacho-contracts",
@@ -2230,7 +2230,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-github"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64 0.22.1",
  "nacho-contracts",
@@ -2330,7 +2330,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-orchestration"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2342,7 +2342,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-plugin-devtools"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2353,7 +2353,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-plugin-repos"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2368,7 +2368,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-plugin-usage"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "base64 0.22.1",
  "js-sys",
@@ -2381,7 +2381,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-projects"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2392,7 +2392,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-provider-alibaba-token-plan"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2403,7 +2403,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-provider-anthropic"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2414,7 +2414,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-provider-deepseek"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2425,7 +2425,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-provider-gemini"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2436,7 +2436,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-provider-ollama"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2447,7 +2447,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-provider-openai"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2458,7 +2458,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-provider-opencode-go"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "js-sys",
  "nacho-contracts",
@@ -2470,7 +2470,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-provider-openrouter"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2481,7 +2481,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-providers"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2510,7 +2510,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-local"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2521,7 +2521,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-registry"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2532,7 +2532,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-boat"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "nacho-boat-client",
  "nacho-contracts",
@@ -2544,7 +2544,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-cloudflare"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2555,7 +2555,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-registry"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2575,7 +2575,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-swarm"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2587,7 +2587,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-thread-titles"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2600,7 +2600,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-tools-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "base64 0.22.1",
  "nacho-contracts",
@@ -2630,7 +2630,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-compute"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2641,7 +2641,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "getrandom 0.3.4",
  "nacho-contracts",
@@ -2653,7 +2653,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-onboarding"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2664,7 +2664,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-registry"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2675,7 +2675,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-shell"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2686,7 +2686,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-sidebar"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2697,7 +2697,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-theme-obsidian"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2708,7 +2708,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-workbench"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -3683,7 +3683,7 @@ dependencies = [
 
 [[package]]
 name = "session-log"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

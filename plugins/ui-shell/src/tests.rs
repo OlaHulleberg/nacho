@@ -30,6 +30,9 @@ impl FakeHost {
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
             (services::STORAGE, "kv_list") => self.kv_list(input),
             (services::KERNEL_CONTROL, "status") => self.kernel_status(),
+            (services::KERNEL_CONTROL, "call_parallel") => {
+                Err(HostError::new("unknown_method", method))
+            }
             (services::UI, "register_provider") => Ok(Value::Null),
             (services::UI, "register_keybindings") => Ok(Value::Null),
             (services::UI, "set_layout_patch") => Ok(Value::Null),
@@ -903,4 +906,44 @@ fn startup_supersedes_workspace_without_changing_navigation() {
     host.set_active(BTreeMap::from([("base".into(), json!("Active"))]));
     invalidate(topics::PLUGIN_DEACTIVATED, b"{}");
     check(false);
+}
+
+#[test]
+fn single_provider_uses_parallel_deadline_and_clears_last_good_on_successful_null() {
+    use crate::{cache::SlotCache, extensions, render};
+    let host = ParallelCapableHost {
+        inner: FakeHost::default(),
+        parallel_batches: Mutex::new(Vec::new()),
+    };
+    call_shell(
+        &host.inner,
+        "register_slot_provider",
+        json!({"id":"one", "plugin_id":"p", "service":"svc", "slot":"single"}),
+    );
+    let meta = block_on(extensions::load_slot_meta(&host)).unwrap();
+    let cache = Mutex::new(SlotCache::new());
+    let render = || {
+        let version = cache.lock().unwrap().version();
+        block_on(render::single_slot(&host, &meta, &cache, version, "single"))
+    };
+    assert!(render().is_empty());
+    host.inner.mock_render(
+        "svc",
+        &UiSurface {
+            id: "one".into(),
+            plugin_id: "p".into(),
+            service: "svc".into(),
+            priority: 1,
+            root: text_node("ready"),
+        },
+    );
+    assert_eq!(render(), vec![text_node("ready")]);
+    host.inner.renders.lock().unwrap().clear();
+    cache.lock().unwrap().mark_all_slots_dirty();
+    assert_eq!(render(), vec![text_node("ready")]);
+    host.inner.renders.lock().unwrap().insert("svc".into(), Value::Null);
+    assert!(render().is_empty());
+    host.inner.renders.lock().unwrap().clear();
+    assert!(render().is_empty());
+    assert_eq!(*host.parallel_batches.lock().unwrap(), [1, 1, 1, 1, 1]);
 }

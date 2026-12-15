@@ -2,13 +2,13 @@ use std::sync::Mutex;
 
 use crate::generation::{bump_action_gen, load_action_gen, title_updated};
 use nacho_contracts::topics;
-use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
+use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once};
 use serde_json::Value;
 
 use crate::api;
 use crate::cache::{ConversationCache, StreamFastKey};
 use crate::chat;
-use crate::host::{Host, HostError, HostFuture, block_on};
+use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 use crate::pending;
 use crate::render;
@@ -37,16 +37,16 @@ impl ConversationPlugin {
     }
 
     fn render_cached(&self, host: &WasmHost) -> Result<Payload, PluginError> {
-        let studio = block_on(state::load(host)).map_err(plugin_error)?;
+        let studio = poll_once(state::load(host))?.map_err(plugin_error)?;
         if studio.active_view == state::CHAT {
             let sid = studio.selected_session_id.as_deref();
-            let action_gen = block_on(load_action_gen(host));
-            if let Some(surface) = self.try_fast_stream_render(host, &studio, sid, action_gen) {
+            let action_gen = poll_once(load_action_gen(host))?;
+            if let Some(surface) = self.try_fast_stream_render(host, &studio, sid, action_gen)? {
                 return Payload::json(&surface);
             }
             let version = self.lock_cache().version();
             let (node, frame, info) =
-                block_on(chat::stage_with_frame_info(host)).map_err(plugin_error)?;
+                poll_once(chat::stage_with_frame_info(host))?.map_err(plugin_error)?;
             let fast_key = info.running.then(|| StreamFastKey {
                 studio_fp: chat::studio_fingerprint(&studio),
                 events_fp: info.events_fp,
@@ -58,7 +58,7 @@ impl ConversationPlugin {
             return Payload::json(&render::wrap_surface(node));
         }
         self.lock_cache().invalidate_full();
-        let surface = block_on(render::surface(host)).map_err(plugin_error)?;
+        let surface = poll_once(render::surface(host))?.map_err(plugin_error)?;
         Payload::json(&surface)
     }
 
@@ -68,25 +68,29 @@ impl ConversationPlugin {
         studio: &state::StudioState,
         sid: Option<&str>,
         action_gen: u64,
-    ) -> Option<nacho_contracts::ui::UiSurface> {
+    ) -> Result<Option<nacho_contracts::ui::UiSurface>, PluginError> {
         if !self.lock_cache().has_fast_frame(sid) {
-            return None;
+            return Ok(None);
         }
-        let has_pending = block_on(pending::load(host, sid)).is_some();
-        let events_fp = block_on(chat::events_fingerprint(host, sid));
+        let has_pending = poll_once(pending::load(host, sid))?.is_some();
+        let events_fp = poll_once(chat::events_fingerprint(host, sid))?;
         let key = StreamFastKey {
             studio_fp: chat::studio_fingerprint(studio),
             events_fp,
             action_gen,
             has_pending,
         };
-        let (version, mut frame) = self.lock_cache().matching_fast_frame(sid, key)?;
-        let live = block_on(chat::reload_live_drafts_if_running(host, sid))?;
+        let Some((version, mut frame)) = self.lock_cache().matching_fast_frame(sid, key) else {
+            return Ok(None);
+        };
+        let Some(live) = poll_once(chat::reload_live_drafts_if_running(host, sid))? else {
+            return Ok(None);
+        };
         frame.live = live;
         let root = chat::assemble_stage_from_frame(&frame);
         self.lock_cache()
             .store_fast_frame(version, Some(frame), Some(key));
-        Some(render::wrap_surface(root))
+        Ok(Some(render::wrap_surface(root)))
     }
 }
 
@@ -149,7 +153,7 @@ impl NachoPlugin for ConversationPlugin {
         ctx.subscribe(topics::UI_UPDATED)?;
         self.lock_cache().invalidate_full();
         let host = WasmHost { ctx };
-        block_on(api::mount(&host, false)).map_err(plugin_error)
+        poll_once(api::mount(&host, false))?.map_err(plugin_error)
     }
 
     fn unmount(&self, _ctx: PluginCtx) -> Result<(), PluginError> {
@@ -158,7 +162,7 @@ impl NachoPlugin for ConversationPlugin {
     }
 
     fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
-        if topic == topics::UI_UPDATED && block_on(title_updated(&WasmHost { ctx }, &data.body)) {
+        if topic == topics::UI_UPDATED && poll_once(title_updated(&WasmHost { ctx }, &data.body))? {
             self.lock_cache().invalidate_full();
         }
         Ok(())
@@ -177,9 +181,9 @@ impl NachoPlugin for ConversationPlugin {
         }
         let value = request_json(&input)?;
         let output =
-            block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
+            poll_once(api::dispatch(&host, service, method, value))?.map_err(plugin_error)?;
         self.lock_cache().invalidate_full();
-        block_on(bump_action_gen(&host));
+        poll_once(bump_action_gen(&host))?;
         Payload::json(&output)
     }
 }

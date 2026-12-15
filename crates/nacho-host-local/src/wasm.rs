@@ -10,10 +10,11 @@ use nacho_kernel::{
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
 use wasmtime::component::{Component, Linker, ResourceTable};
-use wasmtime::{Cache, CacheConfig, Config, Engine, Store};
+use wasmtime::{Cache, CacheConfig, Config, Engine, Store, UpdateDeadline};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 const EPOCH_TICK_INTERVAL: Duration = Duration::from_millis(10);
+const MAX_ACTIVE_TICKS: u32 = 500;
 const MAX_STORES: usize = 8;
 
 mod bindings {
@@ -33,6 +34,21 @@ struct HostState {
     table: ResourceTable,
     ctx: Option<Context>,
     current_caller: Option<Caller>,
+    active_ticks: u32,
+}
+
+impl HostState {
+    async fn host_call<F: Future>(&mut self, call: F) -> F::Output {
+        let mut call = std::pin::pin!(call);
+        std::future::poll_fn(|cx| {
+            let result = call.as_mut().poll(cx);
+            if result.is_pending() {
+                self.active_ticks = 0;
+            }
+            result
+        })
+        .await
+    }
 }
 
 impl WasiView for HostState {
@@ -85,7 +101,7 @@ impl Host for HostState {
             code: "no_context".into(),
             message: "plugin context is not active".into(),
         })?;
-        ctx.call_service(&service, &method, wit_to_payload(input))
+        self.host_call(ctx.call_service(&service, &method, wit_to_payload(input)))
             .await
             .map(payload_to_wit)
             .map_err(kernel_err_to_wit)
@@ -118,7 +134,7 @@ impl Host for HostState {
             code: "no_context".into(),
             message: "plugin context is not active".into(),
         })?;
-        ctx.emit(&topic, wit_to_payload(data))
+        self.host_call(ctx.emit(&topic, wit_to_payload(data)))
             .await
             .map(payload_to_wit)
             .map_err(kernel_err_to_wit)
@@ -236,6 +252,8 @@ impl StorePool {
             None => create_runtime(&self.engine, &self.pre).await?,
         };
         rt.store.data_mut().ctx = Some(ctx);
+        rt.store.data_mut().active_ticks = 0;
+        rt.store.set_epoch_deadline(1);
         Ok(rt)
     }
 
@@ -568,10 +586,18 @@ async fn create_runtime(
             table: ResourceTable::new(),
             ctx: None,
             current_caller: None,
+            active_ticks: 0,
         },
     );
     store.set_epoch_deadline(1);
-    store.epoch_deadline_async_yield_and_update(1);
+    store.epoch_deadline_callback(|mut store| {
+        let ticks = &mut store.data_mut().active_ticks;
+        *ticks += 1;
+        if *ticks >= MAX_ACTIVE_TICKS {
+            return Ok(UpdateDeadline::Interrupt);
+        }
+        Ok(UpdateDeadline::Yield(1))
+    });
 
     let instance = pre
         .instantiate_async(&mut store)
@@ -681,7 +707,13 @@ fn wit_to_kernel_err(e: wit::PluginError) -> KernelError {
     }
 }
 
-fn trap_to_kernel_err(e: impl std::fmt::Display) -> KernelError {
+fn trap_to_kernel_err(e: wasmtime::Error) -> KernelError {
+    if matches!(
+        e.downcast_ref::<wasmtime::Trap>(),
+        Some(wasmtime::Trap::Interrupt)
+    ) {
+        return KernelError::plugin("wasm_cpu_limit", "continuous guest CPU limit exceeded");
+    }
     KernelError::Plugin {
         code: "wasm_trap".into(),
         message: e.to_string(),

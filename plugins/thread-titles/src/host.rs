@@ -62,15 +62,3 @@ where
     let response = host.call(service, method, encode(request)?).await?;
     decode(response)
 }
-
-#[cfg(not(feature = "native"))]
-pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
-    use std::task::{Context, Poll, Waker};
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut future = std::pin::pin!(future);
-    loop {
-        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-            return output;
-        }
-    }
-}

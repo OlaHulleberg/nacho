@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nacho_contracts::ui::{
-    UiNode, UiPatchEvent, UiRenderReq, UiSlotUpdatedEvent, apply_patch_ops,
+    UiNode, UiPatchEvent, UiRenderReq, UiSlotUpdatedEvent, UiSurface, apply_patch_ops,
 };
 use serde_json::Value;
 
-use crate::extensions::{CachedSlotMeta, ListExtensionsRes};
+use crate::extensions::{CachedSlotMeta, ListExtensionsRes, SlotProvider};
 use crate::sync::SyncOp;
 
 pub(crate) const CACHE_TTL_MS: u64 = 60_000;
@@ -51,6 +51,7 @@ pub(crate) struct SlotCache {
     version: u64,
     meta_version: u64,
     slots: BTreeMap<String, Vec<UiNode>>,
+    last_good: BTreeMap<String, (SlotProvider, UiSurface)>,
     meta: Option<CachedMetaEntry>,
     extensions: Option<CachedExtensionsEntry>,
     dirty: ShellDirty,
@@ -62,6 +63,7 @@ impl SlotCache {
             version: 1,
             meta_version: 1,
             slots: BTreeMap::new(),
+            last_good: BTreeMap::new(),
             meta: None,
             extensions: None,
             dirty: ShellDirty::Full,
@@ -79,6 +81,7 @@ impl SlotCache {
     pub(crate) fn mark_all_dirty(&mut self) {
         self.version += 1;
         self.meta_version += 1;
+        self.last_good.clear();
         self.slots.clear();
         self.meta = None;
         self.extensions = None;
@@ -424,6 +427,30 @@ impl SlotCache {
                 .surfaces
                 .iter()
                 .any(|s| s.slot == slot && plugins.contains(&s.plugin_id))
+    }
+
+    pub(crate) fn resolve_provider(
+        &mut self,
+        version: u64,
+        provider: &SlotProvider,
+        rendered: Result<Option<UiSurface>, ()>,
+    ) -> Option<UiSurface> {
+        match rendered {
+            Ok(surface) => {
+                if self.version == version {
+                    if let Some(value) = &surface {
+                        self.last_good.insert(provider.id.clone(), (provider.clone(), value.clone()));
+                    } else {
+                        self.last_good.remove(&provider.id);
+                    }
+                }
+                surface
+            }
+            Err(()) => self.last_good
+                .get(&provider.id)
+                .filter(|(source, _)| source == provider)
+                .map(|(_, surface)| surface.clone()),
+        }
     }
 
     pub(crate) fn store_slot(&mut self, version: u64, slot: &str, nodes: Vec<UiNode>) {

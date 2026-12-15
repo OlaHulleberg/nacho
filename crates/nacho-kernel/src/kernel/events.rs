@@ -44,6 +44,22 @@ struct State {
 #[derive(Default)]
 pub(crate) struct Mailbox(Mutex<State>);
 
+struct WorkerGuard<'a> {
+    mailbox: &'a Arc<Mailbox>,
+    instance: &'a Arc<dyn PluginInstance>,
+}
+
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.worker = None;
+        if !state.closed && !state.queue.is_empty() {
+            let task = tokio::spawn(self.mailbox.clone().run(self.instance.clone()));
+            state.worker = Some(task.abort_handle());
+        }
+    }
+}
+
 impl Mailbox {
     pub(super) fn close(&self) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -92,15 +108,18 @@ impl Mailbox {
     }
 
     fn next(&self) -> Option<Event> {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let event = state.queue.pop_front();
-        if event.is_none() {
-            state.worker = None;
-        }
-        event
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queue
+            .pop_front()
     }
 
     async fn run(self: Arc<Self>, instance: Arc<dyn PluginInstance>) {
+        let _guard = WorkerGuard {
+            mailbox: &self,
+            instance: &instance,
+        };
         let id = instance.describe().id;
         while let Some(mut event) = self.next() {
             let topic = &event.topic;

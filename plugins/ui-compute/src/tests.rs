@@ -39,6 +39,8 @@ struct MockHost {
     compute_calls: Mutex<Vec<(String, String, Value)>>,
     list_calls: Mutex<Vec<(String, Value)>>,
     state_reads: Mutex<usize>,
+    writes: Mutex<usize>,
+    studio: Value,
     connect_probe: Option<SandboxConnectProbeRes>,
     provider_action_res: Option<UiActionRes>,
 }
@@ -57,6 +59,8 @@ impl MockHost {
             compute_calls: Mutex::new(Vec::new()),
             list_calls: Mutex::new(Vec::new()),
             state_reads: Mutex::new(0),
+            writes: Mutex::new(0),
+            studio: Value::Null,
             connect_probe: None,
             provider_action_res: None,
         }
@@ -82,11 +86,13 @@ impl MockHost {
                 Ok(json!({ "value": val }))
             }
             (services::STORAGE, "kv_put") => {
+                *self.writes.lock().unwrap() += 1;
                 let ns = input["namespace"].as_str().unwrap_or_default().to_owned();
                 let key = input["key"].as_str().unwrap_or_default().to_owned();
                 self.kv.lock().unwrap().insert((ns, key), input["value"].clone());
                 Ok(Value::Null)
             }
+            ("service.ui.shell", "get_state") => Ok(self.studio.clone()),
             ("service.ui.shell", _) => {
                 self.shell_calls.lock().unwrap().push((meth.to_owned(), input));
                 Ok(Value::Null)
@@ -814,10 +820,20 @@ fn stale_in_flight_flags_heal_on_mount_and_on_ttl_expiry() {
 }
 
 #[test]
-fn render_ui_triggers_deduplicated_stale_sync_and_skips_when_fresh() {
-    let host = MockHost::full();
-    let _ = block_on(api::dispatch(&host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
-    let _ = block_on(api::dispatch(&host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
+fn agents_navigation_defers_stale_sync_once_and_skips_fresh_data() {
+    let refresh = |host: &MockHost| {
+        block_on(crate::refresh::on_event(
+            host,
+            nacho_contracts::topics::UI_UPDATED,
+            &json!({"kind": "state"}),
+        ));
+    };
+    let mut host = MockHost::full();
+    refresh(&host);
+    assert!(host.list_calls.lock().unwrap().is_empty());
+    host.studio = json!({"active_view":"settings", "settings_tab":"agents"});
+    refresh(&host);
+    refresh(&host);
     let sync_calls: Vec<_> = host
         .compute_calls
         .lock()
@@ -833,7 +849,8 @@ fn render_ui_triggers_deduplicated_stale_sync_and_skips_when_fresh() {
     fresh_acp.auth_statuses[0].checked_at_ms = Some(crate::state::now_epoch_ms());
     let mut fresh_host = MockHost::new(Some(sample_sandboxes()), Some(fresh_acp));
     fresh_host.engine = Some(sample_engine());
-    let _ = block_on(api::dispatch(&fresh_host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
+    fresh_host.studio = host.studio.clone();
+    refresh(&fresh_host);
     let fresh_calls = fresh_host
         .compute_calls
         .lock()
@@ -933,21 +950,20 @@ fn assert_list_calls_flag(host: &MockHost, flag: &str) {
 }
 
 #[test]
-fn render_ui_uses_cached_only_lists_defers_stale_sync_and_reads_state_once() {
+fn render_ui_is_read_only_even_when_in_flight_flags_have_expired() {
     let host = MockHost::full();
-    let _ = block_on(api::dispatch(&host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
+    let stale = crate::state::ComputeUiState {
+        installing_harness: Some("stale".to_owned()),
+        installing_started_ms: Some(1),
+        ..Default::default()
+    };
+    block_on(crate::state::save(&host, &stale)).unwrap();
+    *host.writes.lock().unwrap() = 0;
+    block_on(api::dispatch(&host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
     assert_eq!(*host.state_reads.lock().unwrap(), 1);
     assert_list_calls_flag(&host, "cached_only");
-    let sync_calls: Vec<_> = host
-        .compute_calls
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(s, m, _)| s == services::ACP_REMOTE && m == "sync_stale_status")
-        .cloned()
-        .collect();
-    assert_eq!(sync_calls.len(), 1);
-    assert_eq!(sync_calls[0].2["defer"], true);
+    assert_eq!(*host.writes.lock().unwrap(), 0);
+    assert!(host.compute_calls.lock().unwrap().is_empty());
 
     let mut ui_state = block_on(crate::state::load(&host));
     ui_state.active_sheet = Some(crate::state::ActiveSheet::Provider {
@@ -958,10 +974,13 @@ fn render_ui_uses_cached_only_lists_defers_stale_sync_and_reads_state_once() {
     block_on(crate::state::save(&host, &ui_state)).unwrap();
     host.list_calls.lock().unwrap().clear();
     *host.state_reads.lock().unwrap() = 0;
+    *host.writes.lock().unwrap() = 0;
 
     let _ = block_on(api::dispatch(&host, OVERLAY_SERVICE, "render_ui", Value::Null)).unwrap();
     assert_eq!(*host.state_reads.lock().unwrap(), 1);
     assert_list_calls_flag(&host, "cached_only");
+    assert_eq!(*host.writes.lock().unwrap(), 0);
+    assert!(host.compute_calls.lock().unwrap().is_empty());
 }
 
 #[test]

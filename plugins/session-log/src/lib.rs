@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use nacho_contracts::services;
 use nacho_contracts::session::{GetEventsReq, GetEventsRes};
-use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
+use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once};
 
 use crate::store::Store as _;
 
@@ -11,7 +11,8 @@ pub mod api;
 pub mod codec;
 pub mod fault;
 mod remote;
-pub mod rt;
+#[cfg(test)]
+mod rt;
 pub mod store;
 
 #[cfg(feature = "native")]
@@ -81,7 +82,7 @@ impl SessionLogPlugin {
                 });
             }
         }
-        let entries = rt::block_on(store.log_read(&stream, req.after_seq, req.limit))?;
+        let entries = poll_once(store.log_read(&stream, req.after_seq, req.limit))??;
         let last_seq = entries.last().map_or(0, |entry| entry.seq);
         let events = entries
             .iter()
@@ -166,7 +167,7 @@ impl NachoPlugin for SessionLogPlugin {
         if method == "get_events" {
             return self.cached_get_events(&store, &input.body);
         }
-        let output = rt::block_on(api::handle(&store, method, &input.body))?;
+        let output = poll_once(api::handle(&store, method, &input.body))??;
         self.invalidate_from_input(method, &input.body);
         Payload::json(&output)
     }

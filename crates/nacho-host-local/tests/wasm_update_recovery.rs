@@ -30,6 +30,7 @@ struct Probe {
     ctx: OnceLock<Context>,
     acknowledged: Notify,
     waiting: Notify,
+    release: Notify,
     wait_calls: AtomicUsize,
     checked: Notify,
 }
@@ -83,7 +84,8 @@ impl PluginInstance for Probe {
                 (HOST, "wait") => {
                     self.wait_calls.fetch_add(1, Ordering::SeqCst);
                     self.waiting.notify_one();
-                    std::future::pending().await
+                    self.release.notified().await;
+                    Payload::json(&"resumed")
                 }
                 (HOST, "bounce") => self.context()?.emit("fixture.ack", Payload::empty()).await,
                 (HOST, "ping") => {
@@ -118,7 +120,9 @@ fn fixture() -> TestResult<Vec<u8>> {
 }
 
 async fn setup() -> TestResult<(Kernel, Arc<Probe>, WasmtimeLoader)> {
-    let policy = default_host_dispatch_policy().with_method_timeout(HOST, "wait", None);
+    let policy = default_host_dispatch_policy()
+        .with_method_timeout(HOST, "wait", None)
+        .with_method_class(RUNTIME, "spin", nacho_kernel::CallClass::LongRunning);
     let loader = WasmtimeLoader::new(tokio::runtime::Handle::current())?;
     let kernel = Kernel::with_policy(policy);
     let probe = Arc::new(Probe::default());
@@ -474,4 +478,32 @@ async fn trap_and_cancellation_discard_only_the_checked_out_store() -> TestResul
         task.abort();
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn cpu_limit_traps_a_long_running_spin_but_excludes_suspended_imports() -> TestResult {
+    let (kernel, probe, loader) = setup().await?;
+    kernel
+        .register_plugin(loader.load_async(&fixture()?).await?, Payload::empty())
+        .await?;
+    let io = kernel.clone();
+    let waiting =
+        tokio::spawn(async move { io.call_service(RUNTIME, "run_turn", Payload::empty()).await });
+    timeout(SHORT, probe.waiting.notified()).await?;
+    let cpu = kernel.clone();
+    let spinning =
+        tokio::spawn(async move { cpu.call_service(RUNTIME, "spin", Payload::empty()).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!spinning.is_finished());
+    timeout(SHORT, kernel.call_service(HOST, "ping", Payload::empty())).await??;
+    let result = timeout(Duration::from_secs(15), spinning).await??;
+    assert!(
+        matches!(&result, Err(KernelError::Plugin { code, .. }) if code == "wasm_cpu_limit"),
+        "{result:?}"
+    );
+    assert!(!waiting.is_finished());
+    probe.release.notify_one();
+    let response = timeout(SHORT, waiting).await???;
+    assert_eq!(response.parse_json::<String>()?, "resumed");
+    responsive(&kernel).await
 }

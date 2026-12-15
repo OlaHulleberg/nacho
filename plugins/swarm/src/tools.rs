@@ -22,6 +22,7 @@ pub(crate) async fn register_tools<H: Host>(host: &H) {
     }
 }
 
+#[cfg(feature = "native")]
 pub(crate) async fn unregister_tools<H: Host>(host: &H) {
     let _ = host
         .call(

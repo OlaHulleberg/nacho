@@ -1,8 +1,8 @@
-use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
+use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once};
 use serde_json::Value;
 
 use crate::api;
-use crate::host::{Host, HostError, HostFuture, block_on};
+use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 
 #[derive(Clone, Copy)]
@@ -54,16 +54,16 @@ impl NachoPlugin for SandboxBoatPlugin {
         let _ = ctx.subscribe(api::PROBE_REFRESH_TOPIC)?;
         let _ = ctx.provide_service(SERVICE)?;
         let host = WasmHost { ctx };
-        block_on(api::mount(&host)).map_err(plugin_error)
+        poll_once(api::mount(&host))?.map_err(plugin_error)
     }
 
     fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
         let host = WasmHost { ctx };
-        block_on(api::handle_event(
+        poll_once(api::handle_event(
             &host,
             topic,
             request_json(&data).unwrap_or_default(),
-        ))
+        ))?
         .map_err(plugin_error)
     }
 
@@ -77,7 +77,7 @@ impl NachoPlugin for SandboxBoatPlugin {
         let value = request_json(&input)?;
         let host = WasmHost { ctx };
         let output =
-            block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
+            poll_once(api::dispatch(&host, service, method, value))?.map_err(plugin_error)?;
         Payload::json(&output)
     }
 }
