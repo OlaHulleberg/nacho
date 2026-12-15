@@ -425,6 +425,10 @@ export function boxStyle(input, options) {
     if (style.animation.repeat) css["animation-iteration-count"] = "infinite";
   }
   if (style.key) attrs["data-layout-key"] = style.key;
+  if (style.key && style.exit) {
+    attrs["data-exit-key"] = style.key;
+    attrs["data-exit-spec"] = JSON.stringify(style.exit);
+  }
   if (style.key && style.layout_transition) {
     attrs["data-layout-duration"] = String(style.layout_transition.duration_ms);
     if (style.layout_transition.on_action) attrs["data-layout-action"] = style.layout_transition.on_action;
@@ -887,6 +891,9 @@ function renderScroll(node, ctx) {
       state.pinned = true;
       for (const animation of el.getAnimations?.({ subtree: true }) ?? []) {
         if (animation.effect?.getTiming().iterations === 1) animation.finish();
+      }
+      if (previousKey && previousKey !== style.key && !window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) {
+        el.animate?.([{ opacity: 0 }, { opacity: 1 }], { duration: 140, easing: "cubic-bezier(0.33, 1, 0.68, 1)" });
       }
     }
     if (style.key) el.setAttribute("data-list-key", style.key);

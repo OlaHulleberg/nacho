@@ -1,4 +1,5 @@
 mod drafts;
+pub(crate) mod exits;
 pub(crate) mod focus;
 mod preview;
 mod refresh_gate;
@@ -10,6 +11,7 @@ pub use state::DropdownOpenOpts;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::time::Instant;
 
 use gpui::{
     AppContext as _, Context, Entity, FocusHandle, FontWeight, Image, ImageFormat,
@@ -178,7 +180,10 @@ pub struct NachoApp {
     applied_gen: u64,
     synced_version: Arc<AtomicU64>,
     pub pending_actions: HashSet<String>,
+    pub pending_since: HashMap<String, Instant>,
     pub live_pending_actions: HashSet<String>,
+    pub pending_toggles: HashMap<String, bool>,
+    pub exits: exits::Exits,
     pub toasts: Vec<ToastItem>,
     pub(super) next_toast_id: u64,
 }
@@ -218,60 +223,33 @@ impl NachoApp {
             setup_mode_transport(&runtime, launch_mode, notify_tx, window, cx);
         let (focus_handle, palette) = init_focus_and_palette(window, cx);
         Self {
-            runtime,
-            launch_mode: launch_mode.clone(),
-            transport,
-            connection: ConnectionStatus::Connecting,
-            ui: UiSnapshot::default(),
-            ui_root: None,
-            preview: None,
-            frame_action: None,
-            palette,
+            runtime, launch_mode: launch_mode.clone(), transport,
+            connection: ConnectionStatus::Connecting, ui: UiSnapshot::default(), ui_root: None,
+            preview: None, frame_action: None, palette,
             markdown_style: build_markdown_style(palette),
-            text_view_states: HashMap::new(),
-            text_view_tick: 0,
-            virtual_scrolls: HashMap::new(),
-            split_ratios: HashMap::new(),
-            logo_image,
-            spinner_image,
-            spinner_frames,
-            text_inputs: HashMap::new(),
-            masked_text_inputs: HashSet::new(),
-            activity: Default::default(),
-            text_playback: Default::default(),
-            layers: Default::default(),
-            drafts: Default::default(),
-            composers: HashMap::new(),
-            composer_attachments: HashMap::new(),
-            composer_files: HashMap::new(),
-            composer_supports_attachments: HashMap::new(),
-            composer_scopes: HashMap::new(),
-            composer_submits: HashSet::new(),
-            composer_suggest: HashMap::new(),
-            suggest_popup: None,
+            text_view_states: HashMap::new(), text_view_tick: 0,
+            virtual_scrolls: HashMap::new(), split_ratios: HashMap::new(),
+            logo_image, spinner_image, spinner_frames,
+            text_inputs: HashMap::new(), masked_text_inputs: HashSet::new(),
+            activity: Default::default(), text_playback: Default::default(),
+            layers: Default::default(), drafts: Default::default(),
+            composers: HashMap::new(), composer_attachments: HashMap::new(),
+            composer_files: HashMap::new(), composer_supports_attachments: HashMap::new(),
+            composer_scopes: HashMap::new(), composer_submits: HashSet::new(),
+            composer_suggest: HashMap::new(), suggest_popup: None,
             image_cache: HashMap::new(),
             remote_images: crate::remote_image::RemoteImageCache::new(),
-            lightbox: None,
-            next_attachment_id: 1,
-            disclosures: HashMap::new(),
-            disclosure_epochs: HashMap::new(),
-            collapsing_disclosures: HashMap::new(),
-            dropdown: DropdownState::default(),
-            dropdown_group: HashMap::new(),
-            open_context_menu: None,
-            last_system_titlebar: None,
-            window_drag: DragState::Idle,
-            focus_handle,
-            fallback_endpoint_input,
-            ws_target_tx,
-            notify_tx: notify_tx.clone(),
-            snapshot_gen: Arc::new(AtomicU64::new(0)),
-            applied_gen: 0,
-            synced_version: Arc::new(AtomicU64::new(0)),
-            pending_actions: HashSet::new(),
-            live_pending_actions: HashSet::new(),
-            toasts: Vec::new(),
-            next_toast_id: 1,
+            lightbox: None, next_attachment_id: 1,
+            disclosures: HashMap::new(), disclosure_epochs: HashMap::new(),
+            collapsing_disclosures: HashMap::new(), dropdown: DropdownState::default(),
+            dropdown_group: HashMap::new(), open_context_menu: None,
+            last_system_titlebar: None, window_drag: DragState::Idle,
+            focus_handle, fallback_endpoint_input, ws_target_tx,
+            notify_tx: notify_tx.clone(), snapshot_gen: Arc::new(AtomicU64::new(0)),
+            applied_gen: 0, synced_version: Arc::new(AtomicU64::new(0)),
+            pending_actions: HashSet::new(), pending_since: HashMap::new(),
+            live_pending_actions: HashSet::new(), pending_toggles: HashMap::new(),
+            exits: exits::Exits::default(), toasts: Vec::new(), next_toast_id: 1,
         }
     }
 }
@@ -350,7 +328,10 @@ impl Render for NachoApp {
             });
         }
         let palette = self.palette;
-        self.text_playback.begin_frame(std::time::Instant::now());
+        let now = Instant::now();
+        self.exits
+            .prune(self.ui_root.as_deref(), now, cx.reduce_motion());
+        self.text_playback.begin_frame(now);
         self.drafts.active.clear();
         self.dropdown.mounted = false;
         let (content, overlays) = if let Some(root) = self.ui_root.clone() {

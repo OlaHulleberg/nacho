@@ -109,12 +109,26 @@ fn box_children(
     }
 }
 
+fn box_exit_frame(
+    rctx: &RenderCtx<'_, '_>,
+    style: &NodeStyle,
+) -> Option<crate::app::exits::ExitFrame> {
+    let key = style.key.as_deref()?;
+    rctx.app
+        .exits
+        .frame(key, std::time::Instant::now(), rctx.cx.reduce_motion())
+}
+
 fn render_box(
     rctx: &mut RenderCtx<'_, '_>,
     style: &NodeStyle,
     children: &[UiNode],
     path: &str,
 ) -> AnyElement {
+    let exit_frame = box_exit_frame(rctx, style);
+    if exit_frame.is_some_and(|f| f.phase == crate::app::exits::ExitPhase::Hidden) {
+        return div().into_any_element();
+    }
     let rendered = box_children(rctx, style, children, path);
     let mut el = apply_node_style(div().flex().min_w_0(), style, rctx.palette);
     el = apply_custom_hover(el, style.colors.as_ref());
@@ -162,10 +176,14 @@ fn render_box(
             rctx.virtual_row.is_some(),
         )
     };
-    wrap_z_index(
+    let out = wrap_z_index(
         crate::render_anim::transition(out, style, children, rctx),
         style.z_index,
-    )
+    );
+    if let (Some(key), Some(frame)) = (style.key.as_deref(), exit_frame) {
+        return crate::render_anim::wrap_exit(out, key, frame, rctx.window);
+    }
+    out
 }
 
 fn wrap_z_index(el: AnyElement, z_index: Option<u16>) -> AnyElement {
@@ -298,7 +316,11 @@ fn maybe_animate_box<E: gpui::Styled + IntoElement + 'static>(
     let Some(anim) = style.animation.as_ref().filter(|a| !suppress_animations || a.repeat) else {
         return el.into_any_element();
     };
-    let anim_key = style.hover_group.as_deref().unwrap_or(path);
+    let anim_key = style
+        .key
+        .as_deref()
+        .or(style.hover_group.as_deref())
+        .unwrap_or(path);
     apply_animation(
         el,
         SharedString::from(format!("anim-box-{anim_key}")),

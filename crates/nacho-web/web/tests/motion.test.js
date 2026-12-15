@@ -170,3 +170,119 @@ test("initial, unsupported and reduced text transitions stay static", async () =
   assert.equal(animations.length, 1);
   app.destroy();
 });
+
+test("dismiss button disables immediately without spinner and declarative exit reverses on failure", async () => {
+  const { win, doc } = installFakeDom();
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const animations = [];
+  const create = doc.createElement.bind(doc);
+  doc.createElement = (tag) => {
+    const el = create(tag);
+    el.getBoundingClientRect = () => ({ left: 0, top: 0, width: 200, height: 48 });
+    el.animate = (frames, options) => {
+      const animation = { el, frames, options, cancelled: false, cancel() { this.cancelled = true; } };
+      animations.push(animation);
+      return animation;
+    };
+    return el;
+  };
+  const snapshot = {
+    root: {
+      type: "column",
+      children: [
+        {
+          type: "box",
+          style: {
+            key: "banner-1",
+            exit: {
+              kind: "slide_up",
+              duration_ms: 180,
+              collapse: true,
+              on: [{ service: "svc.banner", action_id: "dismiss_banner" }],
+            },
+          },
+          children: [
+            {
+              type: "action_button",
+              id: "dismiss-btn",
+              label: "",
+              icon: "x",
+              service: "svc.banner",
+              action_id: "dismiss_banner",
+            },
+          ],
+        },
+        {
+          type: "action_button",
+          id: "explicit-loading",
+          label: "Working",
+          loading: true,
+          service: "svc.banner",
+          action_id: "other",
+        },
+      ],
+    },
+  };
+  const transport = fakeTransport(snapshot);
+  const { promise, resolve } = Promise.withResolvers();
+  transport.dispatchAction = () => promise;
+  const app = boot(transport, { root, window: win });
+  await tick();
+  win.flushFrames();
+
+  const explicitBtn = root.querySelector('[data-surface-id="explicit-loading"]');
+  assert.ok(explicitBtn.classList.contains("is-spinning"));
+
+  const dismissBtn = root.querySelector('[data-surface-id="dismiss-btn"]');
+  const pending = app.dispatch({
+    surface_id: "dismiss-btn",
+    plugin_id: "",
+    service: "svc.banner",
+    action_id: "dismiss_banner",
+    payload: null,
+  });
+  win.flushFrames();
+
+  assert.ok(dismissBtn.classList.contains("is-pending"));
+  assert.ok(!dismissBtn.classList.contains("is-spinning"));
+  assert.equal(animations.length, 1);
+  assert.equal(animations[0].frames[0].height, "48px");
+  assert.equal(animations[0].frames[1].height, "0px");
+  assert.equal(animations[0].options.duration, 180);
+
+  resolve({ ok: false, message: "failed" });
+  await pending;
+  win.flushFrames();
+  assert.equal(animations[0].cancelled, true);
+  assert.ok(!dismissBtn.classList.contains("is-pending"));
+  app.destroy();
+});
+
+test("collapsible renders single rotating chevron and animated grid body wrapper", async () => {
+  const { win, doc } = installFakeDom();
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const snapshot = {
+    root: {
+      type: "collapsible",
+      id: "acc-1",
+      title: "Details",
+      default_open: false,
+      children: [{ type: "text", value: "Inside" }],
+    },
+  };
+  const app = boot(fakeTransport(snapshot), { root, window: win });
+  await tick();
+  win.flushFrames();
+  const coll = root.querySelector(".n-coll");
+  assert.ok(coll);
+  assert.ok(!coll.classList.contains("is-open"));
+  assert.ok(coll.querySelector(".n-coll-chevron"));
+  assert.equal(coll.querySelector(".n-coll-body-wrap"), null);
+  coll.querySelector(".n-coll-head").click();
+  win.flushFrames();
+  assert.ok(coll.classList.contains("is-open"));
+  assert.ok(coll.querySelector(".n-coll-body-wrap"));
+  app.destroy();
+});

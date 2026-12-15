@@ -124,6 +124,7 @@ Every `UiNode` uses `#[serde(tag = "type", rename_all = "snake_case")]`:
 - `justify`: `"start"`, `"center"`, `"end"`, `"between"`
 - `tone`: `"default"`, `"accent"`, `"muted"`, `"success"`, `"warning"`, `"danger"`
 - `animation`: `{ "kind": "fade_in"|"slide_up"|"slide_down"|"slide_left"|"slide_right"|"scale_in"|"spin"|"pulse", "duration_ms": 180, "easing": "ease_out"|"ease_in_out"|"linear", "repeat": false }`
+- `exit`: `{ "kind": "fade"|"slide_up"|"slide_down"|"slide_left"|"slide_right", "duration_ms": 180, "collapse": true, "on": [{ "service": "...", "action_id": "..." }] }` — declarative optimistic exit motion paired with a stable `key`; clients animate out immediately on matching action dispatch and smoothly reverse if the action fails or the server keeps the keyed node.
 - Dimensions: `gap`, `width`, `max_width`, `height`, `padding_x`, `padding_y`, `radius` (px u16), `flex_grow` (u8), `center_x` (bool), `full_height` (bool).
 - Per-node colors (`colors`): `{ "bg": "#15202b", "border": "#38444d", "hover_bg": "#1c2732", "hover_border": "#1d9bf0", "text": "#ffffff", "hover_text": "#1d9bf0" }` — optional `#RGB`/`#RRGGBB`/`#RRGGBBAA` overrides on any `box` or `clickable`.
 - Positioning & layering:
@@ -269,7 +270,7 @@ Align title baselines, use tabular figures for numeric comparisons and preserve 
 
 Use `AnimationSpec` with ease-out and compare painted progress at 25%, 50% and 75% across clients. Check the actual transform and opacity. Use a stable `NodeStyle.key` and `LayoutTransition` for moving siblings, `SubmitPreview` for local acknowledgement. Retarget from current painted positions. Maintain one keyed message through acknowledgement and stream updates, preserve scroll anchors and render received text immediately. Keyboard focus and activation never wait for motion.
 
-Reduced motion reaches final geometry on the first applicable paint, including when enabled mid-transition. Cancel repeating, entering and exiting motion. Render decoration as a still from first paint. No global timer, event-bus frames, text-based identity or layout changes per frame.
+Reduced motion reaches final geometry on the first applicable paint, including when enabled mid-transition. Cancel repeating, entering and exiting motion. Render decoration as a still from first paint. No global timer, event-bus frames, text-based identity or continuous per-frame layout reflows (one bounded ≤180 ms height reveal/collapse per user-initiated disclosure or `NodeStyle.exit` dismissal is allowed).
 
 ### Optional image patches
 

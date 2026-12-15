@@ -1,7 +1,8 @@
 use nacho_contracts::runtime::RuntimeReadiness;
 use nacho_contracts::sandbox::{ListSandboxesRes, LoadBalanceStrategy};
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
+    ActionMatch, Align, Axis, BorderSide, ButtonVariant, ExitKind, ExitMotion, Justify, NodeStyle,
+    SurfaceBg, TextSize, UiNode, UiTone,
 };
 use serde_json::json;
 
@@ -98,6 +99,7 @@ fn banner_bar(message: &str) -> UiNode {
         .build();
     boxed(
         NodeStyle {
+            key: Some("compute-status-banner".to_owned()),
             axis: Axis::Horizontal,
             align: Some(Align::Center),
             justify: Some(Justify::Between),
@@ -107,6 +109,15 @@ fn banner_bar(message: &str) -> UiNode {
             bg: Some(SurfaceBg::Card),
             border: Some(BorderSide::All),
             radius: Some(8),
+            exit: Some(Box::new(ExitMotion {
+                kind: ExitKind::SlideUp,
+                duration_ms: 180,
+                collapse: true,
+                on: vec![ActionMatch {
+                    service: UI_SERVICE.to_owned(),
+                    action_id: "dismiss_banner".to_owned(),
+                }],
+            })),
             ..NodeStyle::default()
         },
         vec![text(message, TextSize::Xs, UiTone::Muted), dismiss],

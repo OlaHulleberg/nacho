@@ -4,7 +4,8 @@ use nacho_contracts::acp_remote::{
     AcpHarnessProfile, AcpHarnessVersionStatus, AcpUpdatePhase, ListAcpRemoteRes,
 };
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
+    ActionMatch, Align, Axis, BorderSide, ButtonVariant, ExitKind, ExitMotion, Justify, NodeStyle,
+    SurfaceBg, TextSize, UiNode, UiTone,
 };
 use serde_json::{Value, json};
 
@@ -40,9 +41,19 @@ pub(crate) fn render_sidebar_strip(
     };
     Some(boxed(
         NodeStyle {
+            key: Some("acp-remote-update-strip".to_owned()),
             axis: Axis::Vertical,
             padding_x: Some(8),
             padding_y: Some(6),
+            exit: Some(Box::new(ExitMotion {
+                kind: ExitKind::SlideUp,
+                duration_ms: 180,
+                collapse: true,
+                on: vec![ActionMatch {
+                    service: UI_SERVICE.to_owned(),
+                    action_id: "dismiss_update".to_owned(),
+                }],
+            })),
             ..NodeStyle::default()
         },
         vec![card],

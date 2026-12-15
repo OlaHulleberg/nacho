@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 
 use nacho_contracts::ui::{
-    Axis, LayoutTransition, NodeStyle, ScrollMode, SurfaceBg, UiNode, WindowRegion,
+    AnimationEasing, AnimationKind, AnimationSpec, Axis, LayoutTransition, NodeStyle, ScrollMode,
+    SurfaceBg, UiNode, WindowRegion,
 };
 
 pub(crate) fn root(children: Vec<UiNode>) -> UiNode {
@@ -75,6 +76,13 @@ pub(crate) fn stage(view: &str, mut main: Vec<UiNode>, mut bar: Vec<UiNode>) -> 
             flex_grow: Some(1),
             full_height: true,
             bg: Some(SurfaceBg::Canvas),
+            animation: Some(AnimationSpec {
+                kind: AnimationKind::FadeIn,
+                duration_ms: 140,
+                easing: AnimationEasing::EaseOut,
+                repeat: false,
+                live: false,
+            }),
             ..NodeStyle::default()
         },
         children: main,

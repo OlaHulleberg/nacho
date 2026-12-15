@@ -75,6 +75,10 @@ function renderActionButton(node, ctx) {
     Boolean(node.loading) ||
     ctx.state.pendingActions.has(node.id) ||
     (variant === "circle_send" && fieldIds.some((id) => ctx.state.pendingActions.has(id)));
+  const spinning =
+    Boolean(node.loading) ||
+    ctx.state.pendingSpinners.has(node.id) ||
+    (variant === "circle_send" && fieldIds.some((id) => ctx.state.pendingSpinners.has(id)));
   const disabled = Boolean(node.disabled) || (!circle && pending);
   const inDrawer = ctx.inDrawer;
   const empty = () => variant === "circle_send" && fieldIds.length > 0 &&
@@ -107,13 +111,14 @@ function renderActionButton(node, ctx) {
     }
   };
   const baseIcon = circle ? node.icon ?? (variant === "circle_stop" ? "square" : "arrow-up") : node.icon;
-  const iconName = pending ? (baseIcon === "refresh-cw" ? "refresh-cw" : "loader-circle") : baseIcon;
+  const iconName = spinning ? (baseIcon === "refresh-cw" ? "refresh-cw" : "loader-circle") : baseIcon;
   const iconSize = circle ? (variant === "circle_stop" ? 12 : 15) : variant === "compact_icon" ? 12 : 14;
   return h(
     "button",
     {
       type: "button",
-      class: cx("n-btn", close && "n-modal-close", `n-btn-${variant.replace("_", "-")}`, empty() && "is-empty", !circle && label === null && "is-icon-only", pending && "is-pending"),
+      class: cx("n-btn", close && "n-modal-close", `n-btn-${variant.replace("_", "-")}`, empty() && "is-empty", !circle && label === null && "is-icon-only", pending && "is-pending", spinning && "is-spinning"),
+      "data-surface-id": node.id,
       title: tooltip,
       "aria-label": tooltip ?? label ?? (node.icon === "x" ? "Close" : node.icon) ?? undefined,
       "aria-busy": pending ? "true" : undefined,
@@ -240,7 +245,7 @@ function renderCollapsible(node, ctx) {
       },
       [
         h("span", { class: "n-coll-left" }, [
-          icon(open ? "chevron-down" : "chevron-right", 14, { class: "n-coll-chevron" }),
+          icon("chevron-right", 14, { class: "n-coll-chevron" }),
           node.icon ? icon(node.icon, 14, { class: cx("n-coll-icon", tone !== "default" && "is-toned"), color: tone === "default" ? undefined : toneFg(tone) }) : null,
           h("span", { class: "n-coll-title", style: { color: toneFg(tone) } }, node.title),
           subtitle ? h("span", { class: "n-coll-sub" }, subtitle) : null,
@@ -248,7 +253,11 @@ function renderCollapsible(node, ctx) {
         trailing(node.trailing),
       ],
     ),
-    (open || closing) && children.length > 0 ? h("div", { key: "body", inert: closing, class: cx("n-coll-body", closing && "is-closing") }, renderChildren(children, ctx)) : null,
+    (open || closing) && children.length > 0
+      ? h("div", { key: "body", inert: closing, class: cx("n-coll-body-wrap", closing && "is-closing") }, [
+          h("div", { class: "n-coll-body" }, renderChildren(children, ctx)),
+        ])
+      : null,
   ]);
 }
 

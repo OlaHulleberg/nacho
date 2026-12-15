@@ -100,10 +100,35 @@ pub fn render_children(
             rctx.keys.push(key.clone());
         }
     }
-    let mut rendered = Vec::with_capacity(children.len());
+    let mut live_keys = std::collections::HashSet::new();
+    for child in children {
+        if let Some(key) = crate::app::exits::node_key(child) {
+            live_keys.insert(key.to_owned());
+        }
+    }
+    let retained = rctx.app.exits.retained_for_parent(
+        path,
+        &live_keys,
+        std::time::Instant::now(),
+        rctx.cx.reduce_motion(),
+    );
+    let mut rendered = Vec::with_capacity(children.len() + retained.len());
+    let mut ret_iter = retained.into_iter().peekable();
     for (idx, child) in children.iter().enumerate() {
-        let child_path = format!("{path}-{tag}{idx}");
+        while let Some((ret_idx, _, _)) = ret_iter.peek()
+            && *ret_idx <= idx
+        {
+            if let Some((_, ret_key, ret_node)) = ret_iter.next() {
+                let ret_path = format!("{path}-{tag}k:{ret_key}");
+                rendered.push(render_node(rctx, &ret_node, &ret_path));
+            }
+        }
+        let child_path = crate::app::exits::child_segment(child, path, tag, idx);
         rendered.push(render_node(rctx, child, &child_path));
+    }
+    for (_, ret_key, ret_node) in ret_iter {
+        let ret_path = format!("{path}-{tag}k:{ret_key}");
+        rendered.push(render_node(rctx, &ret_node, &ret_path));
     }
     rctx.keys.truncate(depth);
     rendered

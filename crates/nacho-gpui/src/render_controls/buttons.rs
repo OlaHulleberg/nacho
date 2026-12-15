@@ -142,8 +142,9 @@ pub(super) fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, 
     )
     .group(hover_group.clone());
     let pending = *loading || rctx.app.pending_actions.contains(id.as_str());
+    let spinning = *loading || rctx.app.shows_pending_spinner(id.as_str(), std::time::Instant::now());
     let px_size = if *variant == ButtonVariant::CompactIcon { 12. } else { 14. };
-    if pending {
+    if spinning {
         let key = SharedString::from(format!("act-spin-{id}-{path}"));
         el = el.child(crate::render_anim::mount_spinner_leaf(rctx, key, px(px_size), None, style.icon_fg));
     } else if let Some(icon_name) = icon {
@@ -153,11 +154,13 @@ pub(super) fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, 
         el = el.child(div().truncate().child(text.clone()));
     }
     el = apply_action_tooltip(el, tooltip.as_deref());
-    if pending {
-        return el.opacity(0.72).into_any_element();
-    }
-    if *disabled {
-        return el.opacity(0.45).into_any_element();
+    if spinning || pending || *disabled {
+        return match (spinning, *disabled) {
+            (true, _) => el.opacity(0.72),
+            (false, true) if !pending => el.opacity(0.45),
+            _ => el,
+        }
+        .into_any_element();
     }
     let el = crate::render_anim::hover_fill(el, style.bg, style.hover_bg, path.to_owned(), rctx);
     bind_action_click(rctx, el, style, base_req, field_ids.clone())
@@ -370,12 +373,7 @@ fn render_circle_action(
         return div().into_any_element();
     };
     let is_stop = variant == ButtonVariant::CircleStop;
-    let pending = *loading
-        || rctx.app.pending_actions.contains(id.as_str())
-        || (!is_stop
-            && field_ids
-                .iter()
-                .any(|f| rctx.app.pending_actions.contains(f.as_str())));
+    let (pending, spinning) = circle_pending_state(rctx, id, field_ids, *loading, is_stop);
     let disabled = *disabled || pending || (!is_stop && rctx.app.send_disabled(field_ids, rctx.cx));
     let icon_name = icon
         .as_deref()
@@ -385,8 +383,8 @@ fn render_circle_action(
         rctx,
         SharedString::from(format!("send-spin-{id}-{path}")),
         icon_name,
-        if is_stop && !pending { 12. } else { 15. },
-        (!pending).then_some(icon_color),
+        if is_stop && !spinning { 12. } else { 15. },
+        (!spinning).then_some(icon_color),
     );
     let mut el = div()
         .id(SharedString::from(format!("send-{id}-{path}")))
@@ -416,6 +414,29 @@ fn render_circle_action(
             }));
     }
     el.into_any_element()
+}
+
+fn circle_pending_state(
+    rctx: &RenderCtx<'_, '_>,
+    id: &str,
+    field_ids: &[String],
+    loading: bool,
+    is_stop: bool,
+) -> (bool, bool) {
+    let now = std::time::Instant::now();
+    let pending = loading
+        || rctx.app.pending_actions.contains(id)
+        || (!is_stop
+            && field_ids
+                .iter()
+                .any(|f| rctx.app.pending_actions.contains(f.as_str())));
+    let spinning = loading
+        || rctx.app.shows_pending_spinner(id, now)
+        || (!is_stop
+            && field_ids
+                .iter()
+                .any(|f| rctx.app.shows_pending_spinner(f.as_str(), now)));
+    (pending, spinning)
 }
 
 fn dispatch_circle_action(

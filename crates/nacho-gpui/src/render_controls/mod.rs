@@ -15,12 +15,12 @@ use gpui_component::{Icon, Sizable as _, Size, h_flex, v_flex};
 use nacho_contracts::ui::{UiActionReq, UiNode, UiTone};
 use serde_json::{Value, json};
 
-use crate::render_anim::{Surface, reveal};
+use crate::render_anim::Surface;
 use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, render_children, tone_badge_colors, tone_fg};
 
 pub(crate) use self::buttons::render_ui_icon;
-use self::buttons::{hover_icon, hover_icon_path, render_action_button};
+use self::buttons::{hover_icon, render_action_button};
 use self::dropdown::render_dropdown;
 pub(crate) use self::dropdown::{dropdown_menu_shell, render_dropdown_anchor};
 pub(crate) use self::dropdown_detail::DropdownCursor;
@@ -288,8 +288,15 @@ fn render_toggle_switch(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str)
         payload: payload.clone(),
     };
     let app_entity = rctx.cx.entity().clone();
+    let toggle_id = id.clone();
+    let displayed = rctx
+        .app
+        .pending_toggles
+        .get(id.as_str())
+        .copied()
+        .unwrap_or(*checked);
     let mut switch = Switch::new(SharedString::from(format!("switch-{id}-{path}")))
-        .checked(*checked)
+        .checked(displayed)
         .with_size(Size::Small);
     if let Some(text) = label {
         switch = switch.label(text.clone());
@@ -307,7 +314,10 @@ fn render_toggle_switch(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str)
                 }
                 _ => json!({ "checked": *next }),
             };
+            let tid = toggle_id.clone();
+            let val = *next;
             app_entity.update(cx, |this, cx| {
+                this.pending_toggles.insert(tid, val);
                 this.dispatch_ui_action(next_req, cx);
             });
         })
@@ -327,10 +337,15 @@ fn render_collapsible(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -
     let palette = rctx.palette;
     let open = rctx.app.is_disclosure_open(id, *default_open);
     let collapsing = !open && !rctx.cx.reduce_motion() && rctx.app.is_disclosure_collapsing(id);
-
-    let header = render_collapsible_header(rctx, node, path, open);
+    let progress = crate::render_anim::reveal_progress(
+        format!("disclosure-{id}-{path}"),
+        Surface::Disclosure,
+        open,
+        rctx,
+    );
+    let header = render_collapsible_header(rctx, node, path, progress);
     let mut container = v_flex().w_full().gap_1().child(header);
-    if (open || collapsing) && !children.is_empty() {
+    if (open || collapsing || progress > 0.0) && !children.is_empty() {
         let rendered = render_children(rctx, children, path, "d");
         let body = v_flex()
             .gap_1p5()
@@ -339,13 +354,15 @@ fn render_collapsible(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -
             .border_l_1()
             .border_color(palette.hairline_soft)
             .children(rendered);
-        let animated = reveal(
-            body,
-            format!("disclosure-{id}-{path}"),
-            Surface::Disclosure,
-            open,
-            rctx,
-        );
+        let animated = if rctx.virtual_row.is_some() {
+            body.opacity(progress).into_any_element()
+        } else {
+            crate::render_anim::reveal_height(
+                body.opacity(progress).into_any_element(),
+                SharedString::from(format!("disclosure-h-{id}-{path}")),
+                progress,
+            )
+        };
         container = container.child(animated);
     }
     container.into_any_element()
@@ -355,7 +372,7 @@ fn render_collapsible_header(
     rctx: &mut RenderCtx<'_, '_>,
     node: &UiNode,
     path: &str,
-    open: bool,
+    progress: f32,
 ) -> AnyElement {
     let UiNode::Collapsible {
         id,
@@ -368,7 +385,7 @@ fn render_collapsible_header(
     };
     let palette = rctx.palette;
     let group_id = SharedString::from(format!("coll-grp-{id}-{path}"));
-    let left = render_collapsible_left(node, open, palette, group_id.clone());
+    let left = render_collapsible_left(node, progress, palette, group_id.clone());
     let toggle_id = id.clone();
     let default_val = *default_open;
     let mut header = h_flex()
@@ -455,7 +472,7 @@ fn parse_diff_trailing(meta: &str) -> Option<(&str, &str)> {
 
 fn render_collapsible_left(
     node: &UiNode,
-    open: bool,
+    progress: f32,
     palette: NachoPalette,
     group_id: SharedString,
 ) -> AnyElement {
@@ -469,18 +486,15 @@ fn render_collapsible_left(
     else {
         return div().into_any_element();
     };
-    let chevron = if open {
-        "chevron-down"
-    } else {
-        "chevron-right"
-    };
-    let mut left = h_flex().items_center().gap_2().min_w_0().child(hover_icon_path(
-        format!("icons/{chevron}.svg"),
-        14.,
-        palette.muted,
-        palette.text,
-        group_id.clone(),
-    ));
+    let angle = gpui::radians(progress * std::f32::consts::FRAC_PI_2);
+    let chevron = gpui::svg()
+        .path("icons/chevron-right.svg")
+        .size(px(14.))
+        .text_color(palette.muted)
+        .group_hover(group_id.clone(), move |s| s.text_color(palette.text))
+        .with_transformation(gpui::Transformation::rotate(angle))
+        .flex_shrink_0();
+    let mut left = h_flex().items_center().gap_2().min_w_0().child(chevron);
     if let Some(icon_name) = icon {
         let base_color = if *tone == UiTone::Default {
             palette.muted

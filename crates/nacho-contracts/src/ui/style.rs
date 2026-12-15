@@ -131,6 +131,34 @@ pub enum TextMotionKind {
     TintRise,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitKind {
+    #[default]
+    Fade,
+    SlideUp,
+    SlideDown,
+    SlideLeft,
+    SlideRight,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionMatch {
+    pub service: String,
+    pub action_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitMotion {
+    #[serde(default)]
+    pub kind: ExitKind,
+    pub duration_ms: u32,
+    #[serde(default)]
+    pub collapse: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on: Vec<ActionMatch>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnimationSpec {
     pub kind: AnimationKind,
@@ -438,6 +466,8 @@ pub struct NodeStyle {
     #[serde(default)]
     pub animation: Option<AnimationSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<Box<ExitMotion>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_motion: Option<Box<TextMotion>>,
     #[serde(default)]
     pub center_x: bool,
@@ -629,3 +659,37 @@ pub struct DropdownSidePanel {
 #[cfg(test)]
 #[path = "image_patch_tests.rs"]
 mod image_patch_tests;
+
+#[cfg(test)]
+mod exit_motion_tests {
+    use super::{ActionMatch, ExitKind, ExitMotion, NodeStyle};
+
+    #[test]
+    fn exit_motion_round_trips_and_omits_when_none() {
+        let plain = NodeStyle::default();
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_json.contains("exit"));
+        let decoded_plain: NodeStyle = serde_json::from_str(&plain_json).unwrap();
+        assert_eq!(decoded_plain.exit, None);
+
+        let styled = NodeStyle {
+            key: Some("banner-1".to_owned()),
+            exit: Some(Box::new(ExitMotion {
+                kind: ExitKind::SlideUp,
+                duration_ms: 180,
+                collapse: true,
+                on: vec![ActionMatch {
+                    service: "service.ui.shell".to_owned(),
+                    action_id: "dismiss_banner".to_owned(),
+                }],
+            })),
+            ..NodeStyle::default()
+        };
+        let encoded = serde_json::to_value(&styled).unwrap();
+        assert_eq!(encoded["exit"]["kind"], "slide_up");
+        assert_eq!(encoded["exit"]["duration_ms"], 180);
+        assert_eq!(encoded["exit"]["collapse"], true);
+        let decoded: NodeStyle = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, styled);
+    }
+}
