@@ -872,6 +872,7 @@ fn host_row_truncates_label_and_update_button_centers_without_broken_icon() {
     let mut host = MockHost::full();
     if let Some(acp) = host.acp.as_mut() {
         acp.harnesses[0].update = Some(AcpHarnessUpdateSpec {
+            min_major_version: None,
             version_args: vec!["--version".to_owned()],
             latest_source: None,
             update_command: Some("upgrade-cli".to_owned()),

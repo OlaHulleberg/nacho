@@ -12,6 +12,7 @@ use crate::auth::{binary_exists_with, extended_path_with, resolve_binary_with};
 use crate::auth_parse::strip_ansi;
 use crate::probe_cache::VersionCacheKey;
 use crate::probe_pool::binary_fingerprint;
+use crate::readiness;
 use crate::state::ProxyState;
 
 const VERSION_PROBE_TIMEOUT_SECS: u64 = 5;
@@ -48,9 +49,21 @@ pub(crate) async fn check_versions(
     let futures = req
         .harnesses
         .iter()
-        .map(|harness| probe_harness_version(state, harness));
+        .map(|harness| check_version(state, harness));
     let versions = join_all(futures).await;
     AcpProxyVersionsCheckRes { versions }
+}
+
+async fn check_version(
+    state: &ProxyState,
+    harness: &AcpHarnessProfile,
+) -> AcpProxyInstalledVersion {
+    let guard = readiness::ready_command(state, harness).await;
+    let mut probe = probe_harness_version(state, harness).await;
+    if let Err(detail) = guard {
+        probe.detail = Some(detail);
+    }
+    probe
 }
 
 pub(crate) async fn probe_harness_version(
@@ -93,7 +106,7 @@ pub(crate) async fn probe_harness_version(
     {
         Ok(Ok(out)) => {
             let result = interpret_version_output(&harness.id, &out);
-            if out.status.success() || result.version.is_some() {
+            if result.version.is_some() || (out.status.success() && readiness::minimum(harness).is_none()) {
                 state
                     .probe_cache
                     .put_version(cache_key, result.clone())
@@ -160,6 +173,14 @@ pub(crate) async fn run_install_or_update(
         .command_lock(&harness.command)
         .try_write_owned()
         .map_err(|_| UpdateError::Busy)?;
+    Ok(run_locked(state, harness, command).await?)
+}
+
+pub(crate) async fn run_locked(
+    state: &ProxyState,
+    harness: &AcpHarnessProfile,
+    command: &str,
+) -> Result<AcpProxyUpdateRes, String> {
     state
         .evict_all_for_upgrade(&harness.id, &harness.command)
         .await;
@@ -169,6 +190,9 @@ pub(crate) async fn run_install_or_update(
         .await;
     let tail = output?;
     let probed = probe_harness_version(state, harness).await;
+    if let Some(min) = readiness::minimum(harness) {
+        readiness::verify(probed.version.as_deref(), min)?;
+    }
     Ok(AcpProxyUpdateRes {
         harness_id: harness.id.clone(),
         installed: probed.installed,

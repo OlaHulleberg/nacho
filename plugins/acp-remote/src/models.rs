@@ -13,7 +13,7 @@ use crate::api::{
     load_config, resolve_active_endpoint, resolve_active_endpoint_opt, sync_provider_preset,
 };
 use crate::auth::{
-    PROXY_JSON_TIMEOUT_MS, ProxyCall, is_retryable_http_status, post_proxy_json_with_retry,
+    ProxyCall, proxy_timeout, is_retryable_http_status, post_proxy_json_with_retry,
 };
 use crate::host::{Host, HostError, call_json, encode, join_all};
 use crate::manifest::{NAMESPACE, STATIC_HOST_ID};
@@ -233,7 +233,7 @@ async fn post_models_batch<H: Host>(
         url: append_url_path(&endpoint.endpoint_url, "/v1/models/batch"),
         headers,
         body: Some(serialized),
-        timeout_ms: Some(PROXY_JSON_TIMEOUT_MS),
+        timeout_ms: targets.iter().map(|(h, _)| proxy_timeout(h)).max(),
     };
     let resp: HttpResponse = match call_json(host, services::HTTP, "request", &http_req).await {
         Ok(resp) => resp,
@@ -336,7 +336,7 @@ async fn fetch_and_cache_with_retry<H: Host>(
     let (endpoint, catalog): (AcpHostEndpoint, AcpDiscoveredCatalog) = post_proxy_json_with_retry(
         host,
         cfg,
-        ProxyCall::new("/v1/models", &body),
+        ProxyCall::new("/v1/models", &body).with_timeout(proxy_timeout(&body.harness)),
     )
     .await?;
     if !catalog.models.is_empty() {
@@ -413,7 +413,7 @@ async fn fetch_models_on_endpoint<H: Host>(
         url: append_url_path(&endpoint.endpoint_url, "/v1/models"),
         headers,
         body: Some(serialized),
-        timeout_ms: Some(PROXY_JSON_TIMEOUT_MS),
+        timeout_ms: Some(proxy_timeout(harness)),
     };
     let resp: HttpResponse = call_json(host, services::HTTP, "request", &http_req).await?;
     if resp.status >= 400 {

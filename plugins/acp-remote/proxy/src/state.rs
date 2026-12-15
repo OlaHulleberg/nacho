@@ -6,12 +6,13 @@ use std::time::{Duration, Instant, SystemTime};
 use nacho_contracts::acp_remote::{AcpMcpBinding, AcpProxyTurnReq};
 use tokio::io::{BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock, Semaphore, oneshot};
+use tokio::sync::{Mutex, RwLock, Semaphore, oneshot};
 
 use crate::auth::AuthAttemptRecord;
 use crate::integrations::WarmIntegrationDaemon;
 use crate::probe_cache::ProbeCache;
 use crate::probe_pool::ProbePool;
+use crate::readiness::CommandAccess;
 use crate::standby_pool::StandbyPool;
 
 const COLD_SPAWN_CONCURRENCY: usize = 2;
@@ -217,6 +218,7 @@ pub(crate) struct ProxyState {
     pub integration_daemons: Arc<Mutex<HashMap<String, WarmIntegrationDaemon>>>,
     pub probe_pool: ProbePool,
     pub probe_cache: ProbeCache,
+    pub upgrade_failures: Arc<crate::readiness::UpgradeFailures>,
     pub standby_procs: StandbyPool,
     pub cold_spawn_sem: Arc<Semaphore>,
     command_locks: Arc<StdMutex<HashMap<String, Arc<RwLock<()>>>>>,
@@ -262,6 +264,7 @@ impl ProxyState {
             integration_daemons: Arc::new(Mutex::new(HashMap::new())),
             probe_pool: ProbePool::new(Arc::clone(&cold_spawn_sem)),
             probe_cache: ProbeCache::default(),
+            upgrade_failures: Arc::default(),
             standby_procs: StandbyPool::new(Arc::clone(&command_locks)),
             cold_spawn_sem,
             command_locks,
@@ -410,8 +413,8 @@ impl ProxyState {
         &self,
         req: &AcpProxyTurnReq,
         cancel_tx: oneshot::Sender<()>,
-    ) -> OwnedRwLockReadGuard<()> {
-        let reader = self.command_lock(&req.harness.command).read_owned().await;
+    ) -> CommandAccess {
+        let access = CommandAccess::acquire(self, &req.harness, false).await;
         let mut guard = self.sessions.lock().await;
         let session_idle = Duration::from_secs(req.idle_timeout_secs.max(60)).min(self.idle_timeout);
         let entry = guard
@@ -429,7 +432,7 @@ impl ProxyState {
         entry.active_turn = Some(ActiveTurn {
             cancel_tx: Some(cancel_tx),
         });
-        reader
+        access
     }
 
     pub(crate) async fn evict_warm_for_harness(&self, harness_id: &str) {

@@ -19,7 +19,7 @@ fake_command "$HOME/.npm-global/bin/opencode" 'echo v0.9.1'
 fake_command "$HOME/system/bin/opencode" 'echo "opencode v2.4.0"'
 fake_command "$HOME/bin/npm" 'case "$*" in
     "ls -g --depth=0 opencode-ai") test ! -f "$HOME/npm-removed" ;;
-    "uninstall -g opencode-ai") touch "$HOME/npm-removed" ;;
+    "uninstall -g opencode-ai") test -z "${READ_ONLY_NPM:-}" && touch "$HOME/npm-removed" ;;
     *) exit 1 ;;
 esac'
 fake_command "$HOME/bin/bun" 'case "$*" in
@@ -45,6 +45,9 @@ test -e "$HOME/.local/bin/opencode"
 test ! -e "$HOME/npm-removed"
 test ! -e "$HOME/bun-removed"
 
+READ_ONLY_NPM=1 sh -c "$INSTALL"
+test ! -e "$HOME/npm-removed"
+test "$("$HOME/.opencode/bin/opencode" --version)" = "opencode v2.5.1"
 sh -c "$INSTALL"
 test ! -e "$HOME/.local/bin/opencode"
 test ! -e "$HOME/.npm-global/bin/opencode"

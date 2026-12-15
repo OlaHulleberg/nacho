@@ -513,7 +513,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-harness-claude"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-harness-codex"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -531,7 +531,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-harness-opencode"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-harness-vibe"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -564,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.33"
+version = "0.1.34"
 dependencies = [
  "getrandom",
  "js-sys",
@@ -935,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-compute"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

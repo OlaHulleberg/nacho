@@ -138,6 +138,7 @@ fn auth_spec() -> AcpHarnessAuthSpec {
 
 fn update_spec() -> AcpHarnessUpdateSpec {
     AcpHarnessUpdateSpec {
+        min_major_version: None,
         version_args: vec!["--version".to_owned()],
         latest_source: Some(AcpLatestVersionSource::PlainTextHttp {
             url: "https://downloads.claude.ai/claude-code-releases/latest".to_owned(),

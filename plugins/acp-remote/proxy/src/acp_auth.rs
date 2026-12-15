@@ -12,7 +12,7 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, oneshot};
 
 use crate::auth::{
-    AuthAttemptRecord, apply_saved_env, binary_exists_with, ensure_cli_installed_with,
+    AuthAttemptRecord, apply_saved_env, binary_exists_with,
     extended_path_with, resolve_binary_with,
 };
 use crate::state::{ProxyState, random_hex_secret};
@@ -113,9 +113,7 @@ pub(crate) async fn start_auth(
     spec: &AcpHarnessAuthSpec,
     method_id: &str,
 ) -> Result<AcpAuthAttempt, String> {
-    let command_guard = state.command_lock(&req.harness.command).read_owned().await;
-    ensure_cli_installed_with(&req.harness.command, &req.harness.launch.extra_path_dirs, spec)
-        .await?;
+    let command_guard = crate::readiness::ensure_cli_installed_with(state, &req.harness).await?;
     let mut proc = spawn_acp_proc(&req.harness)?;
     send_initialize(&mut proc, method_id).await?;
     let start_params = json!({

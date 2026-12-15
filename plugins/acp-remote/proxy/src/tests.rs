@@ -1170,6 +1170,7 @@ fn make_temp_update_harness(tmp: &std::path::Path) -> AcpHarnessProfile {
         launch: AcpHarnessLaunchSpec::default(),
         auth: None,
         update: Some(AcpHarnessUpdateSpec {
+            min_major_version: None,
             version_args: vec!["--version".to_owned()],
             latest_source: None,
             update_command: Some(format!(
@@ -1649,6 +1650,8 @@ async fn integration_oauth_uses_form_answer_and_pasted_callback() {
 
 mod batch;
 mod complete;
+#[cfg(unix)]
+mod minimum;
 mod probe_cache;
 mod probe_pool;
 pub(crate) mod safety;

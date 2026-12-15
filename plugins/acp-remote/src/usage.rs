@@ -170,7 +170,7 @@ async fn post_limits_batch<H: Host>(
         url: append_url_path(&endpoint.endpoint_url, "/v1/usage/limits/batch"),
         headers,
         body: Some(body),
-        timeout_ms: Some(PROBE_TIMEOUT_MS),
+        timeout_ms: Some(crate::auth::probe_timeout(targets, PROBE_TIMEOUT_MS)),
     };
     let resp: HttpResponse = match call_json(host, services::HTTP, "request", &http_req).await {
         Ok(resp) => resp,

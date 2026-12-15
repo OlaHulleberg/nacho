@@ -100,6 +100,7 @@ fn vibe_permission_modes() -> BTreeMap<PermissionMode, AcpPermissionBinding> {
 
 fn update_spec() -> AcpHarnessUpdateSpec {
     AcpHarnessUpdateSpec {
+        min_major_version: None,
         version_args: vec!["--version".to_owned()],
         latest_source: Some(AcpLatestVersionSource::JsonHttp {
             url: "https://pypi.org/pypi/mistral-vibe/json".to_owned(),

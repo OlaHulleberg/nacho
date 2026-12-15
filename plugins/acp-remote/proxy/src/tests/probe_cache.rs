@@ -180,6 +180,7 @@ async fn installed_version_cache_hits_and_invalidates_on_binary_change() {
     let mut harness = python_harness("ver-cache-h", AcpHarnessLaunchSpec::default());
     harness.command = bin.to_string_lossy().into_owned();
     harness.update = Some(AcpHarnessUpdateSpec {
+        min_major_version: None,
         version_args: vec!["--version".to_owned()],
         latest_source: None,
         update_command: None,
