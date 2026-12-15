@@ -269,13 +269,7 @@ async fn run_scenario_4() -> Result<(), String> {
 
     dev_a.complete_cloud_onboarding().await?;
     ensure_cloud_acp_ready(&dev_a).await?;
-    let pair = dev_a
-        .call("service.runtime.cloudflare", "create_pair_code", json!({}))
-        .await?;
-    let code = pair["pair_code"]
-        .as_str()
-        .ok_or_else(|| format!("missing pair_code: {pair}"))?;
-    let _ = dev_b.enroll_with_pair_code(code).await?;
+    dev_b.complete_cloud_onboarding().await?;
 
     send_and_wait_for_generated_title(&dev_a).await?;
     let _ = dev_a

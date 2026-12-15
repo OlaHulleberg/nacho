@@ -14,7 +14,7 @@ delete config.manifest.type;
 for (const [name, module] of Object.entries(config.manifest.modules)) {
   module.contents = readFileSync(resolve(dir, "bundle", name));
 }
-const mf = new Miniflare({
+const options = {
   cf: false,
   workers: [{
     config,
@@ -22,10 +22,11 @@ const mf = new Miniflare({
       outboundService: { type: "fetcher", handler: () => new Response(null, { status: 403 }) },
     },
   }],
-});
+};
+const mf = new Miniflare(options);
 
 try {
-  const token = await exerciseAccount(mf, bootstrap, Boolean(config.env.NACHO_STORAGE));
+  const token = await exerciseAccount(mf, options);
   const headers = { authorization: `Bearer ${token}` };
   const health = "http://localhost/health";
   assert.equal((await mf.dispatchFetch(health)).status, 401);

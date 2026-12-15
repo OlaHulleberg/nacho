@@ -9,17 +9,17 @@ use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum Page {
-    #[default]
-    Welcome,
     Existing,
     New,
     Error,
-    Pair,
     Restore,
     Cloud,
     Compute,
     Agents,
     Finish,
+    #[default]
+    #[serde(other)]
+    Welcome,
 }
 
 #[derive(Default, Serialize, Deserialize)]

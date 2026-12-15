@@ -70,7 +70,6 @@ impl Fixture {
             "/sync/push" => self
                 .db
                 .push(serde_json::from_value(body).map_err(|_| INVALID)?, id),
-            "/sync/pair-code" => self.db.pair_code(2),
             "/sync/devices" => self.db.devices(id),
             "/sync/devices/revoke" => self
                 .db

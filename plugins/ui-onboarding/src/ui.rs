@@ -24,7 +24,6 @@ pub(crate) async fn render(host: &impl Host, s: &State, c: &Contributors) -> UiN
             Page::Existing => account::existing(s, c),
             Page::New => account::new(s, c),
             Page::Error => account::error(s, c),
-            Page::Pair => account::pair(s),
             Page::Restore => vec![
                 heading("Restore your workspace", "This device is enrolled."),
                 footer(

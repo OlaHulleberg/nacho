@@ -32,14 +32,13 @@ and must contain 1 to 128 UTF-8 bytes.
 ```json
 {"device_name":"Laptop","challenge_id":"aBcDef1234567890","nonce":"random nonce"}
 {"device_name":"Laptop","bootstrap_token":"one-time secret"}
-{"device_name":"Laptop","pair_code":"ABCD-2345"}
 ```
 
 For R2, put `{"nonce_sha256":"<lowercase SHA-256 hex>","expires_at_ms":1800000000000}`
 at `nacho/enroll/{challenge_id}` in the private `NACHO_STORAGE` bucket.
 Use a random ID matching `[A-Za-z0-9_-]{16,128}`. The Worker deletes the object
 before checking the proof. Without R2, a configured `NACHO_BOOTSTRAP_TOKEN`
-can enroll one device. Either deployment accepts a pairing code.
+can enroll one device. Set a fresh token for each additional device.
 
 The HTTP 200 response has this shape. Save the token at enrollment. The device list
 omits it. The summary counts non-deleted threads, reports Boat provider readiness,
@@ -118,17 +117,15 @@ A push skips sockets belonging to the sender. Send text `ping` for a `pong`
 response. Revoking the device closes its sockets with code 4001 and reason
 `device_revoked`. A session expires after 90 seconds without a heartbeat.
 
-### Pairing, devices and search
+### Devices and search
 
 | Request | JSON body | HTTP 200 JSON response |
 | --- | --- | --- |
-| `POST /sync/pair-code` | `{}` | `{"pair_code":"ABCD-2345","expires_at_ms":1700000300000}` |
 | `GET /sync/devices` | None | `{"devices":[{"device_id":"dev_0123456789abcdef","name":"Laptop","hydrated":true,"created_at_ms":1700000000000,"last_seen_ms":1700000000100,"revoked_at_ms":null,"current":true}]}` |
 | `POST /sync/devices/revoke` | `{"device_id":"dev_0123456789abcdef"}` | `{"ok":true}` |
 | `GET /sync/search?q=app` | None | `{"items":[{"session_id":"thread_123","title":"App","snippet":"App","updated_at_ms":1700000000001,"archived":false,"project_id":"app"}]}` |
 
-Pair codes expire after five minutes, work once, and ignore ASCII case,
-hyphens and ASCII whitespace. Revoked devices remain listed with a numeric
+Revoked devices remain listed with a numeric
 `revoked_at_ms`. The account object
 checks revocation on every sync request. Revocation clears the handling
 isolate's cache immediately. Other isolates can cache successful verification

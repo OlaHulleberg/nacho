@@ -130,7 +130,6 @@ fn build_router(ctx: AppCtx) -> Router {
         .route("/sync/enroll", post(sync_enroll))
         .route("/sync/changes", get(sync_changes))
         .route("/sync/push", post(sync_push))
-        .route("/sync/pair-code", post(sync_pair_code))
         .route("/sync/devices", get(sync_devices))
         .route("/sync/devices/revoke", post(sync_revoke_device))
         .route("/sync/search", get(sync_search))
@@ -256,19 +255,6 @@ async fn sync_push(
             (status, Json(json!({ "error": msg }))).into_response()
         }
     }
-}
-
-async fn sync_pair_code(State(ctx): State<AppCtx>, headers: HeaderMap) -> Response {
-    if let Err(resp) = verify(&ctx.state, &headers, "/sync/pair-code") {
-        return resp.into_response();
-    }
-    let val = ctx
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .account
-        .create_pair_code();
-    (StatusCode::OK, Json(val)).into_response()
 }
 
 async fn sync_devices(State(ctx): State<AppCtx>, headers: HeaderMap) -> Response {
