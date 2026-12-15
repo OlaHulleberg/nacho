@@ -797,6 +797,8 @@ async fn finalize_external_turn<H: Host>(
             updates::maybe_schedule_piggyback(host, ctx.endpoint, Some(ctx.harness_id)).await;
             encode(&ExternalTurnRes {
                 answer: outcome.answer,
+                prompt_tokens: outcome.prompt_tokens,
+                context_window: outcome.context_window,
             })
         }
         Err(err) => {

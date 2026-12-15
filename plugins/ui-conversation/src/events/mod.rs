@@ -129,7 +129,10 @@ fn render_events(
         last_model: None,
     };
     for (idx, event) in events.iter().enumerate() {
-        if event.kind == "delegated_task_updated" {
+        if matches!(
+            event.kind.as_str(),
+            "delegated_task_updated" | "context_updated"
+        ) {
             continue;
         }
         if event.kind == "tool_call" {
@@ -544,6 +547,21 @@ fn collect_tools(events: &[SessionEvent]) -> ToolIndex {
         }
     }
     index
+}
+
+pub(crate) fn latest_context_snapshot(events: &[SessionEvent]) -> Option<(u64, Option<u64>)> {
+    events.iter().rev().find_map(|event| {
+        if event.kind != "context_updated" {
+            return None;
+        }
+        let tokens = event.payload.get("prompt_tokens").and_then(Value::as_u64)?;
+        let window = event
+            .payload
+            .get("context_window")
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0);
+        Some((tokens, window))
+    })
 }
 
 pub(crate) fn is_internal_wakeup(event: &SessionEvent) -> bool {

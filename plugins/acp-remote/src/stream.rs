@@ -59,6 +59,15 @@ pub(crate) struct SseContext<'a> {
 pub(crate) struct SseTurnOutcome {
     pub answer: String,
     pub external_session_id: Option<String>,
+    pub prompt_tokens: Option<u32>,
+    pub context_window: Option<u32>,
+}
+
+#[derive(Default)]
+struct SseAccum {
+    text: String,
+    prompt_tokens: Option<u32>,
+    context_window: Option<u32>,
 }
 
 pub(crate) async fn parse_and_emit_sse<H: Host>(
@@ -66,7 +75,7 @@ pub(crate) async fn parse_and_emit_sse<H: Host>(
     ctx: &SseContext<'_>,
     body: &str,
 ) -> Result<SseTurnOutcome, HostError> {
-    let mut accumulated = String::new();
+    let mut acc = SseAccum::default();
     let mut final_answer: Option<String> = None;
     let mut external_session_id: Option<String> = None;
     let mut saw_done = false;
@@ -77,9 +86,7 @@ pub(crate) async fn parse_and_emit_sse<H: Host>(
         let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
             continue;
         };
-        if let Some((answer, ext_id)) =
-            handle_sse_value(host, ctx, &value, &mut accumulated).await?
-        {
+        if let Some((answer, ext_id)) = handle_sse_value(host, ctx, &value, &mut acc).await? {
             saw_done = true;
             final_answer = answer;
             if ext_id.is_some() {
@@ -94,8 +101,10 @@ pub(crate) async fn parse_and_emit_sse<H: Host>(
         ));
     }
     Ok(SseTurnOutcome {
-        answer: final_answer.unwrap_or(accumulated),
+        answer: final_answer.unwrap_or(acc.text),
         external_session_id,
+        prompt_tokens: acc.prompt_tokens,
+        context_window: acc.context_window,
     })
 }
 
@@ -103,12 +112,12 @@ async fn handle_sse_value<H: Host>(
     host: &H,
     ctx: &SseContext<'_>,
     value: &Value,
-    accumulated: &mut String,
+    acc: &mut SseAccum,
 ) -> Result<Option<(Option<String>, Option<String>)>, HostError> {
     match value.get("type").and_then(Value::as_str) {
         Some("delta") => {
             if let Some(delta) = value.get("text").and_then(Value::as_str) {
-                accumulated.push_str(delta);
+                acc.text.push_str(delta);
             }
             Ok(None)
         }
@@ -117,6 +126,7 @@ async fn handle_sse_value<H: Host>(
             Ok(None)
         }
         Some("usage") => {
+            record_context_usage(value, acc);
             emit_usage_record(host, ctx, value).await;
             Ok(None)
         }
@@ -180,6 +190,42 @@ async fn emit_activity_event<H: Host>(host: &H, session_id: &str, turn_id: u64, 
             .await;
         }
         _ => {}
+    }
+}
+
+fn record_context_usage(value: &Value, acc: &mut SseAccum) {
+    let input = value.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let cached = value
+        .get("cached_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_write = value
+        .get("cache_write_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let prompt = value
+        .get("context_used")
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0)
+        .or_else(|| {
+            let total = if input >= cached.saturating_add(cache_write) {
+                input
+            } else {
+                input.saturating_add(cached).saturating_add(cache_write)
+            };
+            (total > 0).then_some(total)
+        })
+        .and_then(|v| u32::try_from(v).ok());
+    if prompt.is_some() {
+        acc.prompt_tokens = prompt;
+    }
+    let window = value
+        .get("context_window")
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0)
+        .and_then(|v| u32::try_from(v).ok());
+    if window.is_some() {
+        acc.context_window = window;
     }
 }
 
@@ -261,4 +307,39 @@ pub(crate) fn random_bytes_32() -> Option<[u8; 32]> {
     let mut buf = [0_u8; 32];
     arr.copy_to(&mut buf);
     Some(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_usage_prefers_explicit_values_and_handles_split_and_total_inputs() {
+        let mut explicit = SseAccum::default();
+        record_context_usage(
+            &json!({
+                "input_tokens": 2_203,
+                "cached_input_tokens": 38_464,
+                "context_used": 41_000,
+                "context_window": 131_072
+            }),
+            &mut explicit,
+        );
+        assert_eq!(explicit.prompt_tokens, Some(41_000));
+        assert_eq!(explicit.context_window, Some(131_072));
+
+        let mut split = SseAccum::default();
+        record_context_usage(
+            &json!({ "input_tokens": 2_203, "cached_input_tokens": 38_464, "cache_write_tokens": 0 }),
+            &mut split,
+        );
+        assert_eq!(split.prompt_tokens, Some(40_667));
+
+        let mut total = SseAccum::default();
+        record_context_usage(
+            &json!({ "input_tokens": 87_030, "cached_input_tokens": 75_776, "cache_write_tokens": 0 }),
+            &mut total,
+        );
+        assert_eq!(total.prompt_tokens, Some(87_030));
+    }
 }

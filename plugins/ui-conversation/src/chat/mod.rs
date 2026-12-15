@@ -44,6 +44,7 @@ struct CachedEventUi {
     providers_fp: u64,
     subagents_fp: u64,
     has_events: bool,
+    latest_context: Option<(u64, Option<u64>)>,
     files: BTreeMap<String, usize>,
     nodes: Vec<UiNode>,
     raw: Vec<u8>,
@@ -63,6 +64,7 @@ struct CacheChunk {
     fingerprint: (usize, u64),
     tail_fp: Option<(usize, u64)>,
     has_events: bool,
+    latest_context: Option<(u64, Option<u64>)>,
     raw: Vec<u8>,
 }
 
@@ -89,6 +91,7 @@ fn build_and_store(
         providers_fp,
         subagents_fp: input.subagents_fp,
         has_events: chunk.has_events,
+        latest_context: chunk.latest_context,
         files: input.files.clone(),
         nodes: built.clone(),
         raw: chunk.raw,
@@ -105,6 +108,7 @@ enum LoadedEvents {
         providers_fp: u64,
         subagents_fp: u64,
         has_events: bool,
+        latest_context: Option<(u64, Option<u64>)>,
         files: BTreeMap<String, usize>,
         nodes: Vec<UiNode>,
         raw: Vec<u8>,
@@ -138,6 +142,14 @@ impl LoadedEvents {
         }
     }
 
+    fn latest_context(&self) -> Option<(u64, Option<u64>)> {
+        match self {
+            Self::Empty => None,
+            Self::Cached { latest_context, .. } => *latest_context,
+            Self::Fresh { events, .. } => events::latest_context_snapshot(events),
+        }
+    }
+
     #[cfg_attr(not(all(target_arch = "wasm32", target_os = "wasi")), allow(dead_code))]
     fn fingerprint(&self) -> (usize, u64) {
         match self {
@@ -166,6 +178,7 @@ impl LoadedEvents {
                 providers_fp,
                 subagents_fp,
                 has_events,
+                latest_context,
                 files: cached_files,
                 nodes,
                 raw,
@@ -183,6 +196,7 @@ impl LoadedEvents {
                         fingerprint,
                         tail_fp,
                         has_events,
+                        latest_context,
                         raw,
                     },
                     input,
@@ -198,12 +212,14 @@ impl LoadedEvents {
                 events,
             } => {
                 let has_events = !events.is_empty();
+                let latest_context = events::latest_context_snapshot(&events);
                 build_and_store(
                     CacheChunk {
                         session_id,
                         fingerprint,
                         tail_fp,
                         has_events,
+                        latest_context,
                         raw,
                     },
                     input,
@@ -283,6 +299,29 @@ fn is_drawer_open(drawer: &str) -> bool {
     !drawer.is_empty() && drawer != "closed"
 }
 
+fn format_context_usage(tokens: u64, window: Option<u64>) -> String {
+    if tokens == 0 {
+        return "0% context".into();
+    }
+    match window.filter(|&v| v > 0) {
+        Some(limit) => {
+            let pct = tokens.saturating_mul(100) / limit;
+            if pct == 0 {
+                "<1% context".into()
+            } else {
+                format!("{pct}% context")
+            }
+        }
+        None => format!("{tokens} context tokens"),
+    }
+}
+
+fn resolve_context_label(loaded: &LoadedEvents, fallback: String) -> String {
+    loaded
+        .latest_context()
+        .map_or(fallback, |(tokens, window)| format_context_usage(tokens, window))
+}
+
 async fn context_label<H: Host>(host: &H, sid: Option<&str>) -> String {
     let Some(id) = sid else { return "0% context".into() };
     let Ok(data) = host
@@ -295,10 +334,7 @@ async fn context_label<H: Host>(host: &H, sid: Option<&str>) -> String {
     let Some(tokens) = checkpoint["prompt_usage"]["prompt_tokens"].as_u64() else {
         return "Enter to send".into();
     };
-    match checkpoint["context_window"].as_u64().filter(|v| *v > 0) {
-        Some(limit) => format!("{}% context", tokens.saturating_mul(100) / limit),
-        None => format!("{tokens} context tokens"),
-    }
+    format_context_usage(tokens, checkpoint["context_window"].as_u64())
 }
 
 struct StageInputs {
@@ -398,6 +434,7 @@ async fn load_stage_inputs<H: Host>(
         TurnStatus::default()
     };
     let loaded_events = loaded_events?;
+    let context = resolve_context_label(&loaded_events, context);
     let (task_views, expanded_groups) = match preloaded {
         Some(pair) => pair,
         None => {
@@ -932,6 +969,7 @@ fn cached_events_by_tail(session_id: &str, tail_fp: Option<(usize, u64)>) -> Opt
         providers_fp: cached.providers_fp,
         subagents_fp: cached.subagents_fp,
         has_events: cached.has_events,
+        latest_context: cached.latest_context,
         files: cached.files.clone(),
         nodes: cached.nodes.clone(),
         raw: cached.raw.clone(),
@@ -956,6 +994,7 @@ fn cached_events_by_raw(
         providers_fp: cached.providers_fp,
         subagents_fp: cached.subagents_fp,
         has_events: cached.has_events,
+        latest_context: cached.latest_context,
         files: cached.files.clone(),
         nodes: cached.nodes.clone(),
         raw: raw.to_vec(),

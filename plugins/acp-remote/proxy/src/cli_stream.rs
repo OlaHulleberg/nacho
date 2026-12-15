@@ -411,6 +411,7 @@ pub(crate) struct StreamCollector {
     pub lifecycle: TurnLifecycle,
     pub streamed_partial: bool,
     pub saw_tool_since_text: bool,
+    pub last_context_used: Option<u64>,
 }
 
 impl StreamCollector {
@@ -578,6 +579,9 @@ fn extract_assistant_stream(
     match val.get("type").and_then(Value::as_str) {
         Some("stream_event") => extract_claude_stream_event(val, tx, collector),
         Some("assistant") => {
+            if let Some(message) = val.get("message") {
+                record_message_context_usage(message, collector);
+            }
             let Some(items) = val
                 .get("message")
                 .and_then(|m| m.get("content"))
@@ -599,7 +603,7 @@ fn extract_assistant_stream(
         }
         Some("result") => {
             collector.lifecycle = TurnLifecycle::Completed;
-            emit_cli_result_usage(val, tx);
+            emit_cli_result_usage(val, tx, collector.last_context_used);
             let is_error = val.get("is_error").and_then(Value::as_bool).unwrap_or(false);
             if let Some(text) = val.get("result").and_then(Value::as_str)
                 && !text.trim().is_empty()
@@ -622,7 +626,30 @@ fn extract_assistant_stream(
     }
 }
 
-fn emit_cli_result_usage(val: &Value, tx: &mpsc::UnboundedSender<Value>) {
+fn record_message_context_usage(message: &Value, collector: &mut StreamCollector) {
+    let Some(usage) = message.get("usage") else {
+        return;
+    };
+    let input = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let cached = usage
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_write = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total = input.saturating_add(cached).saturating_add(cache_write);
+    if total > 0 {
+        collector.last_context_used = Some(total);
+    }
+}
+
+fn emit_cli_result_usage(
+    val: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    last_context_used: Option<u64>,
+) {
     let usage = val.get("usage");
     let model_usage = val.get("modelUsage").and_then(Value::as_object);
     let model = model_usage
@@ -631,12 +658,8 @@ fn emit_cli_result_usage(val: &Value, tx: &mpsc::UnboundedSender<Value>) {
     let (mut input, mut cached, mut cache_write, mut output) = match usage {
         Some(u) => (
             u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
-            u.get("cache_read_input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            u.get("cache_creation_input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
+            u.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0),
+            u.get("cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0),
             u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
         ),
         None => (0, 0, 0, 0),
@@ -670,16 +693,33 @@ fn emit_cli_result_usage(val: &Value, tx: &mpsc::UnboundedSender<Value>) {
     if input == 0 && cached == 0 && cache_write == 0 && output == 0 && cost.is_none() {
         return;
     }
+    let context_window = model_usage.and_then(extract_model_context_window);
+    let total_input = input.saturating_add(cached).saturating_add(cache_write);
+    let context_used = last_context_used.or_else(|| (total_input > 0).then_some(total_input));
     let _ = tx.send(json!({
         "type": "usage",
         "model": model,
-        "input_tokens": input.saturating_add(cached).saturating_add(cache_write),
+        "input_tokens": total_input,
         "cached_input_tokens": cached,
         "cache_write_tokens": cache_write,
         "output_tokens": output,
         "reasoning_tokens": 0,
         "reported_cost_usd": cost,
+        "context_used": context_used,
+        "context_window": context_window,
     }));
+}
+
+fn extract_model_context_window(map: &serde_json::Map<String, Value>) -> Option<u64> {
+    map.values()
+        .filter_map(|entry| {
+            entry
+                .get("contextWindow")
+                .or_else(|| entry.get("context_window"))
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
+        })
+        .max()
 }
 
 fn extract_claude_stream_event(
@@ -691,6 +731,11 @@ fn extract_claude_stream_event(
         return;
     };
     match event.get("type").and_then(Value::as_str) {
+        Some("message_start") => {
+            if let Some(message) = event.get("message") {
+                record_message_context_usage(message, collector);
+            }
+        }
         Some("content_block_start") => {
             let Some(block) = event.get("content_block") else {
                 return;
@@ -1021,5 +1066,62 @@ mod tests {
         assert_eq!(usage["cache_write_tokens"], 360);
         assert_eq!(usage["output_tokens"], 70);
         assert!((usage["reported_cost_usd"].as_f64().unwrap() - 0.015).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cli_multi_step_turn_uses_latest_message_usage_for_context_used() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut collector = StreamCollector::default();
+        extract_assistant_stream(
+            &json!({
+                "type": "assistant",
+                "message": {
+                    "usage": {
+                        "input_tokens": 200,
+                        "cache_read_input_tokens": 10_000,
+                        "cache_creation_input_tokens": 500
+                    },
+                    "content": []
+                }
+            }),
+            &tx,
+            &mut collector,
+        );
+        extract_assistant_stream(
+            &json!({
+                "type": "assistant",
+                "message": {
+                    "usage": {
+                        "input_tokens": 300,
+                        "cache_read_input_tokens": 12_000,
+                        "cache_creation_input_tokens": 0
+                    },
+                    "content": []
+                }
+            }),
+            &tx,
+            &mut collector,
+        );
+        extract_assistant_stream(
+            &json!({
+                "type": "result",
+                "result": "ok",
+                "usage": {
+                    "input_tokens": 500,
+                    "cache_read_input_tokens": 22_000,
+                    "cache_creation_input_tokens": 500,
+                    "output_tokens": 120
+                },
+                "modelUsage": {
+                    "claude-sonnet-4-6": { "contextWindow": 200_000 }
+                }
+            }),
+            &tx,
+            &mut collector,
+        );
+        let usage = rx.try_recv().unwrap();
+        assert_eq!(usage["input_tokens"], 23_000);
+        assert_eq!(usage["context_used"], 12_300);
+        assert_eq!(usage["context_window"], 200_000);
     }
 }

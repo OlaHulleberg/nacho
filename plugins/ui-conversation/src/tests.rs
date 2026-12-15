@@ -1565,6 +1565,89 @@ fn subagent_grouping_degrades_when_orchestration_is_unavailable() {
     assert!(tree.contains("Delegate: Investigate"));
 }
 
+fn subagent_composer_providers() -> Value {
+    json!({
+        "providers": [
+            {
+                "id": "acp_opencode",
+                "label": "OpenCode",
+                "protocol": "acp:opencode",
+                "service": "service.acp_remote",
+                "default_base_url": "",
+                "requires_key": false,
+                "key_source": "not_required",
+                "models": ["alibaba-token-plan/deepseek-v4.1-flash-1214"],
+                "model_labels": {
+                    "alibaba-token-plan/deepseek-v4.1-flash-1214": "Alibaba Token Plan / DeepSeek"
+                },
+                "supported_permission_modes": ["full_access"]
+            },
+            {
+                "id": "acp_vibe",
+                "label": "Mistral Vibe",
+                "protocol": "acp:vibe",
+                "service": "service.acp_remote",
+                "default_base_url": "",
+                "requires_key": false,
+                "key_source": "not_required",
+                "models": ["mistral-large-4-0"],
+                "model_labels": { "mistral-large-4-0": "Mistral Large 4" },
+                "model_reasoning_levels": { "mistral-large-4-0": ["low", "high"] },
+                "supported_permission_modes": ["full_access"]
+            }
+        ],
+        "active_provider_id": "acp_opencode",
+        "active_model": "alibaba-token-plan/deepseek-v4.1-flash-1214",
+        "active_permission_mode": "full_access",
+        "active_permission_modes": ["full_access"],
+        "ready": true
+    })
+}
+
+#[test]
+fn subagent_composer_displays_task_view_model_and_do_context_readout() {
+    let host = FakeHost {
+        providers: Mutex::new(subagent_composer_providers()),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({ "selected_session_id": "sub-vibe-1" }));
+    host.task_views
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(json!({
+            "task_id": "task-vibe-1",
+            "parent_session_id": "root-1",
+            "child_session_id": "sub-vibe-1",
+            "title": "ASCII Cat",
+            "work_state": "result_available",
+            "provider_id": "acp_vibe",
+            "model": "mistral-large-4-0",
+            "reasoning_effort": "low",
+            "revision": 3
+        }));
+    host.events
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            "sub-vibe-1".to_owned(),
+            vec![
+                tool_event(1, "user_message", json!({ "content": "draw cat" })),
+                tool_event(2, "assistant_message", json!({ "content": "meow" })),
+                tool_event(
+                    3,
+                    "context_updated",
+                    json!({ "prompt_tokens": 87_030, "context_window": 262_144 }),
+                ),
+            ],
+        );
+    let tree = render(&host);
+    assert!(tree.contains("Mistral Large 4 Low"));
+    assert!(tree.contains("33% context"));
+    assert!(!tree.contains("context_updated"));
+}
+
 fn seeded_conversation_cache() -> crate::cache::ConversationCache {
     use crate::cache::{CachedChatFrame, ConversationCache, LiveDraftState, LivePhase};
     use nacho_contracts::ui::{UiNode, UiTone};

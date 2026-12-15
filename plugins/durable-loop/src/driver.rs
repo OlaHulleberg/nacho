@@ -350,14 +350,28 @@ async fn model_step<H: Host>(
     store::clear_stream(host, &checkpoint.session_id).await;
     match result {
         Ok(response) => {
-            emit_model_usage(host, checkpoint, &response).await;
-            let usage = prompt_usage(&request, &response);
-            let advance = machine::accept_model(checkpoint, response);
-            checkpoint.prompt_usage = usage.or(checkpoint.prompt_usage);
-            persist_model(host, checkpoint, advance, last_pre_model_step).await
+            finish_model_response(host, checkpoint, &request, response, last_pre_model_step).await
         }
         Err(error) => recover_model_error(host, checkpoint, error).await,
     }
+}
+
+async fn finish_model_response<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+    request: &CompleteReq,
+    response: CompleteRes,
+    last_pre_model_step: &mut Option<u32>,
+) -> Result<(), HostError> {
+    emit_model_usage(host, checkpoint, &response).await;
+    let usage = prompt_usage(request, &response);
+    let advance = machine::accept_model(checkpoint, response);
+    checkpoint.prompt_usage = usage.or(checkpoint.prompt_usage);
+    persist_model(host, checkpoint, advance, last_pre_model_step).await?;
+    if usage.is_some() {
+        store::append_context(host, checkpoint).await;
+    }
+    Ok(())
 }
 
 fn stream_session(checkpoint: &LoopCheckpoint) -> Option<String> {

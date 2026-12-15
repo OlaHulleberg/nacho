@@ -54,6 +54,13 @@ pub(crate) fn new_turn(previous: Option<LoopCheckpoint>, request: &RunTurnReq) -
     let prompt_usage = previous
         .as_ref()
         .and_then(|checkpoint| checkpoint.prompt_usage);
+    let prev_context_window = previous
+        .as_ref()
+        .filter(|checkpoint| {
+            checkpoint.model_config.provider == request.model_config.provider
+                && checkpoint.model_config.model == request.model_config.model
+        })
+        .and_then(|checkpoint| checkpoint.context_window);
     let (mut messages, drop_on_compaction_indices) = previous
         .map(|checkpoint| (checkpoint.messages, checkpoint.drop_on_compaction_indices))
         .unwrap_or_default();
@@ -68,7 +75,7 @@ pub(crate) fn new_turn(previous: Option<LoopCheckpoint>, request: &RunTurnReq) -
         drop_on_compaction_indices,
         model_config: request.model_config.clone(),
         supports_vision: request.supports_vision,
-        context_window: request.context_window,
+        context_window: request.context_window.or(prev_context_window),
         prompt_usage,
     };
     checkpoint.messages.push(ChatMessage {

@@ -1133,6 +1133,8 @@ struct AcpStreamAcc {
     saw_tool_since_text: bool,
     cost_usd: Option<f64>,
     meta_usage: Option<Value>,
+    context_used: Option<u64>,
+    context_window: Option<u64>,
 }
 
 async fn read_prompt_stream(io: &mut TurnIo<'_>, target_id: u64) -> Result<String, AttemptErr> {
@@ -1184,7 +1186,14 @@ fn emit_acp_prompt_usage(
     let cached = read(&["cachedReadTokens", "cached_read_tokens", "cachedInputTokens"]);
     let cache_write = read(&["cachedWriteTokens", "cached_write_tokens", "cacheWriteTokens"]);
     let reasoning = read(&["thoughtTokens", "thought_tokens", "reasoningTokens"]);
-    if input == 0 && output == 0 && cached == 0 && cache_write == 0 && reasoning == 0 && acc.cost_usd.is_none() {
+    if input == 0
+        && output == 0
+        && cached == 0
+        && cache_write == 0
+        && reasoning == 0
+        && acc.cost_usd.is_none()
+        && acc.context_used.is_none()
+    {
         return;
     }
     let _ = tx.send(json!({
@@ -1195,6 +1204,8 @@ fn emit_acp_prompt_usage(
         "output_tokens": output,
         "reasoning_tokens": reasoning,
         "reported_cost_usd": acc.cost_usd,
+        "context_used": acc.context_used,
+        "context_window": acc.context_window,
     }));
 }
 
@@ -1376,6 +1387,12 @@ fn forward_notification(val: &Value, tx: &mpsc::UnboundedSender<Value>, acc: &mu
 }
 
 fn record_acp_usage_update(update: &Value, acc: &mut AcpStreamAcc) {
+    if let Some(used) = update.get("used").and_then(Value::as_u64).filter(|&v| v > 0) {
+        acc.context_used = Some(used);
+    }
+    if let Some(size) = update.get("size").and_then(Value::as_u64).filter(|&v| v > 0) {
+        acc.context_window = Some(size);
+    }
     if let Some(amount) = update.pointer("/cost/amount").and_then(Value::as_f64) {
         let currency = update
             .pointer("/cost/currency")

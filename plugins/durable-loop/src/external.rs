@@ -1,5 +1,5 @@
 use nacho_contracts::agent::{
-    ExternalTurnReq, ExternalTurnRes, LoopCheckpoint, RunTurnReq, TurnRes,
+    ExternalTurnReq, ExternalTurnRes, LoopCheckpoint, PromptUsage, RunTurnReq, TurnRes,
 };
 use nacho_contracts::llm::ChatMessage;
 use nacho_contracts::topics;
@@ -96,7 +96,7 @@ async fn finish<H: Host>(
     let previous = checkpoint.clone();
     checkpoint.step += steps;
     match result {
-        Ok(res) => complete(host, checkpoint, &previous, service, res.answer).await?,
+        Ok(res) => complete(host, checkpoint, &previous, service, res).await?,
         Err(error) => {
             machine::set_failed(checkpoint, &error.message);
             store::commit_external(host, &previous, checkpoint).await?;
@@ -111,8 +111,9 @@ async fn complete<H: Host>(
     checkpoint: &mut LoopCheckpoint,
     previous: &LoopCheckpoint,
     service: &str,
-    answer: String,
+    res: ExternalTurnRes,
 ) -> Result<(), HostError> {
+    let answer = res.answer;
     let has_answer = !answer.trim().is_empty();
     if has_answer {
         checkpoint.messages.push(ChatMessage {
@@ -122,6 +123,15 @@ async fn complete<H: Host>(
             tool_calls: Vec::new(),
             tool_call_id: None,
         });
+    }
+    if let Some(prompt_tokens) = res.prompt_tokens.filter(|&tokens| tokens > 0) {
+        checkpoint.prompt_usage = Some(PromptUsage {
+            prompt_tokens,
+            message_count: crate::compact::count(&checkpoint.messages),
+        });
+    }
+    if let Some(window) = res.context_window.filter(|&window| window > 0) {
+        checkpoint.context_window = Some(window);
     }
     machine::set_completed(checkpoint, &answer);
     store::commit_external(host, previous, checkpoint).await?;
@@ -137,6 +147,9 @@ async fn complete<H: Host>(
     if has_answer {
         let event = json!({ "role": "assistant", "content": &answer });
         store::append(host, &checkpoint.session_id, "assistant_message", event).await?;
+    }
+    if res.prompt_tokens.is_some() || res.context_window.is_some() {
+        store::append_context(host, checkpoint).await;
     }
     let payload = json!({
         "session_id": &checkpoint.session_id,

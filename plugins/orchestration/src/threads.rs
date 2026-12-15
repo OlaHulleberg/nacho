@@ -121,9 +121,16 @@ pub(crate) async fn execute_thread_turn<H: Host>(
     host: &H,
     request: ExecuteThreadTurnReq,
 ) -> Result<Option<String>, HostError> {
-    let config = resolve_thread_model(host, &request).await?;
+    let resolved = resolve_thread_model(host, &request).await?;
     tasks::sync_task_on_turn_start(host, &request.thread_id).await;
-    let turn = runtime::run_session_turn(host, &request.thread_id, request.message, config).await?;
+    let turn = runtime::run_session_turn(
+        host,
+        &request.thread_id,
+        request.message,
+        resolved.config,
+        resolved.context_window,
+    )
+    .await?;
     tasks::sync_task_on_turn_done(host, &request.thread_id, &turn).await;
     let _ = host
         .emit(topics::UI_UPDATED, json!({ "session_id": &request.thread_id }))
@@ -315,7 +322,7 @@ async fn dispatch_thread_message<H: Host>(
 async fn resolve_thread_model<H: Host>(
     host: &H,
     turn: &ExecuteThreadTurnReq,
-) -> Result<nacho_contracts::llm::ModelConfig, HostError> {
+) -> Result<runtime::ResolvedTarget, HostError> {
     let spec = TargetSpec {
         provider_id: turn.provider_id.as_deref(),
         model: turn.model.as_deref(),
@@ -323,9 +330,7 @@ async fn resolve_thread_model<H: Host>(
         permission_mode: turn.permission_mode,
     };
     if let Ok(resolved) = runtime::resolve_target_for_session(host, &turn.thread_id, spec).await {
-        return Ok(resolved.config);
+        return Ok(resolved);
     }
-    runtime::resolve_target(host, turn.caller_session_id.as_deref(), spec)
-        .await
-        .map(|resolved| resolved.config)
+    runtime::resolve_target(host, turn.caller_session_id.as_deref(), spec).await
 }

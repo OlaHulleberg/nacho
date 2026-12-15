@@ -585,6 +585,18 @@ fn deferred_refresh_schedules_timer_without_blocking_on_http() {
             .and_then(|c| c.context_window),
         Some(262_144)
     );
+    assert_eq!(
+        lookup_caps(&host, "acp_opencode", "alibaba-token-plan/qwen3.7-max")
+            .capabilities
+            .and_then(|c| c.context_window),
+        Some(262_144)
+    );
+    assert_eq!(
+        lookup_caps(&host, "acp_vibe", "qwen3.7-max")
+            .capabilities
+            .and_then(|c| c.context_window),
+        Some(262_144)
+    );
 }
 
 #[test]

@@ -91,7 +91,10 @@ impl Channel {
         } else {
             self.has_child_events = true;
         }
-        if event["kind"] != "usage_recorded" {
+        if !matches!(
+            event["kind"].as_str(),
+            Some("usage_recorded" | "context_updated")
+        ) {
             self.drafts.remove(sid);
             self.exec_drafts.remove(sid);
         }

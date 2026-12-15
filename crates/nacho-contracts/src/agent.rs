@@ -233,4 +233,8 @@ pub struct ExternalTurnReq {
 pub struct ExternalTurnRes {
     #[serde(default)]
     pub answer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
 }
