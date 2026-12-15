@@ -24,7 +24,8 @@ use crate::inventory;
 use crate::manifest::{
     CLEAR_UPDATE_NOTICE_TOPIC, CONFIG_KEY, ID, INVENTORY_KEY, LOCAL, NAMESPACE, PENDING_CONFIG_KEY,
     RUNTIME_ID, SERVICE, SIDEBAR_FOOTER_COMPACT_SLOT, SIDEBAR_FOOTER_SLOT,
-    SIDEBAR_UPDATES_COMPACT_ID, SIDEBAR_UPDATES_ID, UI_SHELL_SERVICE, UPDATE_UI_KEY,
+    SIDEBAR_UPDATES_COMPACT_ID, SIDEBAR_UPDATES_ID, UI_COMPUTE_SERVICE, UI_SHELL_SERVICE,
+    UPDATE_UI_KEY,
 };
 use crate::profile_sync;
 use crate::provision;
@@ -117,7 +118,7 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
             .await
         }
         None => {
-            register_account(host, AccountStatus::SignedOut, None, None, "preview_deploy").await;
+            register_account(host, AccountStatus::SignedOut, None, None, "sign_in").await;
             register_target(host, RuntimeReadiness::NeedsAuth, None).await
         }
     }
@@ -197,7 +198,7 @@ pub(crate) async fn register_ready_inventory<H: Host>(
         AccountStatus::SignedIn,
         display_account_identity(&config.account),
         None,
-        "preview_deploy",
+        "sign_in",
     )
     .await;
     let detail = if inv.update_available {
@@ -240,6 +241,7 @@ async fn dispatch_lifecycle<H: Host>(
     method: &str,
 ) -> Result<Option<UiActionRes>, HostError> {
     let res = match method {
+        "sign_in" => sign_in(host).await?,
         "preview_deploy" => preview_deploy(host).await?,
         "confirm_deploy" => confirm_deploy(host).await?,
         "cancel_deploy" => cancel_deploy(host).await?,
@@ -331,6 +333,32 @@ async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError>
     Ok(Value::Null)
 }
 
+async fn sign_in<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let res = preview_deploy(host).await?;
+    let open_sheet = UiActionReq {
+        surface_id: ID.to_owned(),
+        plugin_id: ID.to_owned(),
+        service: UI_COMPUTE_SERVICE.to_owned(),
+        action_id: "open_provider".to_owned(),
+        payload: json!({ "key": RUNTIME_ID }),
+    };
+    let opened =
+        call_json::<_, _, UiActionRes>(host, UI_COMPUTE_SERVICE, "ui_action", &open_sheet)
+            .await
+            .is_ok_and(|action| action.ok);
+    if !opened {
+        let open_settings = UiActionReq {
+            surface_id: ID.to_owned(),
+            plugin_id: ID.to_owned(),
+            service: UI_SHELL_SERVICE.to_owned(),
+            action_id: "set_view".to_owned(),
+            payload: json!({ "view": "settings", "tab": "runtimes" }),
+        };
+        let _ = call_void(host, UI_SHELL_SERVICE, "ui_action", &open_settings).await;
+    }
+    Ok(res)
+}
+
 async fn preview_deploy<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     register_target_full(
         host,
@@ -411,6 +439,14 @@ async fn sleep_all<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
 }
 
 pub(crate) async fn set_setup_phase<H: Host>(host: &H, detail: &str) -> Result<(), HostError> {
+    register_account(
+        host,
+        AccountStatus::SigningIn,
+        None,
+        Some(detail.to_owned()),
+        "sign_in",
+    )
+    .await;
     register_target(host, RuntimeReadiness::SettingUp, Some(detail.to_owned())).await?;
     emit_updated(host).await
 }
@@ -466,7 +502,7 @@ async fn sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     }
     profile_sync::cancel(host).await;
     crate::pool::clear_cached_revision(host).await;
-    register_account(host, AccountStatus::SignedOut, None, None, "preview_deploy").await;
+    register_account(host, AccountStatus::SignedOut, None, None, "sign_in").await;
     register_target(host, RuntimeReadiness::NeedsAuth, None).await?;
     set_default(host, LOCAL).await?;
     emit_sidebar_slots_updated(host).await;
@@ -523,7 +559,7 @@ pub(crate) async fn fail<H: Host>(host: &H, message: String) -> Result<UiActionR
         AccountStatus::Error,
         None,
         Some(message.clone()),
-        "preview_deploy",
+        "sign_in",
     )
     .await;
     register_target(host, RuntimeReadiness::Error, Some(message.clone())).await?;

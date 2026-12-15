@@ -43,6 +43,9 @@ struct FakeHost {
     http_requests: Mutex<Vec<Value>>,
     appended_events: Mutex<Vec<Value>>,
     enable_parallel: Mutex<bool>,
+    accounts: Mutex<Vec<Value>>,
+    ui_actions: Mutex<Vec<(String, Value)>>,
+    compute_ui_ok: Mutex<bool>,
 }
 
 impl FakeHost {
@@ -73,13 +76,20 @@ impl FakeHost {
             (services::RUNTIMES, "register") => self.register(input),
             (services::RUNTIMES, "set_default") => self.set_default(input),
             (services::RUNTIMES, "list") => Ok(self.runtimes_list()),
-            (services::ACCOUNTS, "register" | "unregister") => Ok(Value::Null),
+            (services::ACCOUNTS, "register") => {
+                self.accounts.lock().unwrap().push(input);
+                Ok(Value::Null)
+            }
+            (services::ACCOUNTS, "unregister") => Ok(Value::Null),
             (services::TIMER, "schedule") => {
                 self.timers.lock().unwrap().push(input);
                 Ok(Value::Null)
             }
             (services::TIMER, "cancel_owner" | "sleep") => Ok(Value::Null),
             ("service.ui.shell", "register_slot_provider" | "unregister_plugin") => Ok(Value::Null),
+            ("service.ui.shell" | "service.ui.compute", "ui_action") => {
+                self.handle_ui_action(service, input)
+            }
             (services::ENV, "read_env_key") => self.read_env_key(input),
             (services::SHELL_LOCAL, "run") => self.shell_run(input),
             (services::HTTP, "watch" | "unwatch" | "stream_state") => self.watch(method, input),
@@ -91,6 +101,17 @@ impl FakeHost {
             (services::HTTP, "request_stream") => self.http_request(input),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
+    }
+
+    fn handle_ui_action(&self, service: &str, input: Value) -> Result<Value, HostError> {
+        self.ui_actions
+            .lock()
+            .unwrap()
+            .push((service.to_owned(), input));
+        if service == "service.ui.compute" && !*self.compute_ui_ok.lock().unwrap() {
+            return Err(HostError::new("unavailable", "ui-compute disabled"));
+        }
+        Ok(json!({ "ok": true, "message": null, "data": null }))
     }
 
     fn handle_parallel(&self, input: Value) -> Result<Value, HostError> {
@@ -1058,6 +1079,64 @@ fn bound_portable_project_skips_upload_and_ignores_active_checkout() {
     );
 }
 
+
+#[test]
+fn sign_in_opens_compute_sheet_or_falls_back_to_settings_runtimes() {
+    let host = FakeHost::default();
+    *host.compute_ui_ok.lock().unwrap() = true;
+    block_on(api::mount(&host)).expect("mount");
+    let registered = host.accounts.lock().unwrap().last().cloned().expect("account");
+    assert_eq!(registered["provider"]["scope"], "workspace");
+    assert_eq!(registered["provider"]["priority"], 100);
+    assert_eq!(registered["provider"]["sign_in_action"], "sign_in");
+
+    let res = ui_action(&host, "sign_in");
+    assert!(res.ok);
+    assert!(host.last_registered().target.deploy_plan.is_some());
+    assert_eq!(
+        *host.ui_actions.lock().unwrap(),
+        [(
+            "service.ui.compute".to_owned(),
+            json!({
+                "surface_id": ID,
+                "plugin_id": ID,
+                "service": "service.ui.compute",
+                "action_id": "open_provider",
+                "payload": { "key": "cloudflare" }
+            })
+        )]
+    );
+
+    let fallback = FakeHost::default();
+    let res = ui_action(&fallback, "sign_in");
+    assert!(res.ok);
+    assert!(fallback.last_registered().target.deploy_plan.is_some());
+    assert_eq!(
+        *fallback.ui_actions.lock().unwrap(),
+        [
+            (
+                "service.ui.compute".to_owned(),
+                json!({
+                    "surface_id": ID,
+                    "plugin_id": ID,
+                    "service": "service.ui.compute",
+                    "action_id": "open_provider",
+                    "payload": { "key": "cloudflare" }
+                })
+            ),
+            (
+                "service.ui.shell".to_owned(),
+                json!({
+                    "surface_id": ID,
+                    "plugin_id": ID,
+                    "service": "service.ui.shell",
+                    "action_id": "set_view",
+                    "payload": { "view": "settings", "tab": "runtimes" }
+                })
+            ),
+        ]
+    );
+}
 
 #[path="tests_account.rs"]
 mod account;
