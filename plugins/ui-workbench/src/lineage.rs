@@ -123,6 +123,7 @@ fn view_from_delegated(task: &DelegatedTask) -> TaskView {
         work_state: task.work_state,
         provider_id: task.provider_id.clone(),
         model: task.model.clone(),
+        reasoning_effort: task.reasoning_effort,
         summary: task.summary.clone(),
         error: task.error.clone(),
         started_at_ms: task.started_at_ms,

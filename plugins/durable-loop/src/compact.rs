@@ -131,8 +131,11 @@ async fn compact_checkpoint<H: Host>(
         .collect();
     checkpoint.messages = assemble(head, &summary, tail);
     checkpoint.drop_on_compaction_indices.clear();
-    checkpoint.prompt_usage = None;
+    let had_usage = checkpoint.prompt_usage.take().is_some();
     store::save(host, checkpoint).await?;
+    if had_usage {
+        store::append_context(host, checkpoint).await;
+    }
     result.compacted = true;
     result.messages_after = count(&checkpoint.messages);
     announce(

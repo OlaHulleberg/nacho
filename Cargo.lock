@@ -2121,7 +2121,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.37"
+version = "0.1.38"
 dependencies = [
  "getrandom 0.3.4",
  "js-sys",
@@ -2163,7 +2163,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-catalog-models-dev"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2204,7 +2204,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-durable-loop"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "js-sys",
  "nacho-contracts",
@@ -2330,7 +2330,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-orchestration"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2641,7 +2641,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.42"
+version = "0.1.43"
 dependencies = [
  "getrandom 0.3.4",
  "nacho-contracts",
@@ -2708,7 +2708,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-workbench"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

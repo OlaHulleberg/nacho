@@ -33,6 +33,7 @@ pub(crate) struct TargetSpec<'a> {
 pub(crate) struct ResolvedTarget {
     pub provider_id: String,
     pub config: ModelConfig,
+    pub context_window: Option<u32>,
 }
 
 pub(crate) async fn resolve_target<H: Host>(
@@ -45,6 +46,7 @@ pub(crate) async fn resolve_target<H: Host>(
         return Ok(ResolvedTarget {
             provider_id: "mock".to_owned(),
             config: cfg,
+            context_window: None,
         });
     }
     let parent_cfg = match parent_session_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -83,6 +85,7 @@ pub(crate) async fn resolve_target_for_session<H: Host>(
         return Ok(ResolvedTarget {
             provider_id: existing.provider.clone(),
             config: existing,
+            context_window: None,
         });
     }
     resolve_target(host, Some(session_id), spec).await
@@ -152,6 +155,7 @@ async fn resolve_with_state<H: Host>(
     Ok(ResolvedTarget {
         provider_id: preset.id.clone(),
         config: res.config,
+        context_window: res.context_window,
     })
 }
 
@@ -263,6 +267,7 @@ async fn resolve_without_state<H: Host>(
             Ok(ResolvedTarget {
                 provider_id: pid,
                 config: res.config,
+                context_window: res.context_window,
             })
         }
         Ok(_) => fallback_checkpoint_or_err(parent_cfg, spec, parent_perm, false),
@@ -314,6 +319,7 @@ fn fallback_checkpoint_or_err(
         return Ok(ResolvedTarget {
             provider_id: cfg.provider.clone(),
             config: cfg,
+            context_window: None,
         });
     }
     Err(HostError::new(
@@ -338,6 +344,7 @@ fn inherit_raw_checkpoint(
     ResolvedTarget {
         provider_id: cfg.provider.clone(),
         config: cfg,
+        context_window: None,
     }
 }
 
@@ -946,6 +953,7 @@ pub(crate) async fn run_session_turn<H: Host>(
     session_id: &str,
     prompt: String,
     model_config: ModelConfig,
+    context_window: Option<u32>,
 ) -> Result<TurnRes, HostError> {
     let request = RunTurnReq {
         session_id: session_id.to_owned(),
@@ -956,7 +964,7 @@ pub(crate) async fn run_session_turn<H: Host>(
         max_steps: DEFAULT_MAX_STEPS,
         step_budget: None,
         supports_vision: None,
-        context_window: None,
+        context_window,
     };
     match call_json::<_, _, TurnRes>(host, services::RUNTIMES, "run_turn", &request).await {
         Ok(turn) => Ok(turn),

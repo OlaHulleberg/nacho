@@ -27,8 +27,11 @@ pub(crate) async fn clear<H: Host>(host: &H, request: ClearReq) -> Result<ClearR
     checkpoint.step = 0;
     checkpoint.messages.clear();
     checkpoint.drop_on_compaction_indices.clear();
-    checkpoint.prompt_usage = None;
+    let had_usage = checkpoint.prompt_usage.take().is_some();
     store::save(host, &checkpoint).await?;
+    if cleared && had_usage {
+        store::append_context(host, &checkpoint).await;
+    }
     store::clear_stream(host, &session_id).await;
     store::clear_cancel(host, &session_id).await;
     Ok(ClearRes {

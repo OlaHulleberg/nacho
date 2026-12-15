@@ -127,7 +127,11 @@ impl PluginInstance for FakeExternalLoop {
                 .unwrap_or_else(|err| err.into_inner())
                 .clone();
             match reply {
-                Ok(answer) => Payload::json(&ExternalTurnRes { answer }),
+                Ok(answer) => Payload::json(&ExternalTurnRes {
+                    answer,
+                    prompt_tokens: None,
+                    context_window: None,
+                }),
                 Err((code, message)) => Err(KernelError::plugin(code, message)),
             }
         })

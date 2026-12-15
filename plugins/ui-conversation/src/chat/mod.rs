@@ -138,6 +138,14 @@ impl LoadedEvents {
         }
     }
 
+    fn latest_context(&self) -> Option<(u64, Option<u64>)> {
+        match self {
+            Self::Empty => None,
+            Self::Cached { raw, .. } => events::latest_context_snapshot(&parse_events_bytes(raw)),
+            Self::Fresh { events, .. } => events::latest_context_snapshot(events),
+        }
+    }
+
     #[cfg_attr(not(all(target_arch = "wasm32", target_os = "wasi")), allow(dead_code))]
     fn fingerprint(&self) -> (usize, u64) {
         match self {
@@ -283,6 +291,29 @@ fn is_drawer_open(drawer: &str) -> bool {
     !drawer.is_empty() && drawer != "closed"
 }
 
+fn format_context_usage(tokens: u64, window: Option<u64>) -> String {
+    if tokens == 0 {
+        return "0% context".into();
+    }
+    match window.filter(|&v| v > 0) {
+        Some(limit) => {
+            let pct = tokens.saturating_mul(100) / limit;
+            if pct == 0 {
+                "<1% context".into()
+            } else {
+                format!("{pct}% context")
+            }
+        }
+        None => format!("{tokens} context tokens"),
+    }
+}
+
+fn resolve_context_label(loaded: &LoadedEvents, fallback: String) -> String {
+    loaded
+        .latest_context()
+        .map_or(fallback, |(tokens, window)| format_context_usage(tokens, window))
+}
+
 async fn context_label<H: Host>(host: &H, sid: Option<&str>) -> String {
     let Some(id) = sid else { return "0% context".into() };
     let Ok(data) = host
@@ -295,10 +326,7 @@ async fn context_label<H: Host>(host: &H, sid: Option<&str>) -> String {
     let Some(tokens) = checkpoint["prompt_usage"]["prompt_tokens"].as_u64() else {
         return "Enter to send".into();
     };
-    match checkpoint["context_window"].as_u64().filter(|v| *v > 0) {
-        Some(limit) => format!("{}% context", tokens.saturating_mul(100) / limit),
-        None => format!("{tokens} context tokens"),
-    }
+    format_context_usage(tokens, checkpoint["context_window"].as_u64())
 }
 
 struct StageInputs {
@@ -398,6 +426,7 @@ async fn load_stage_inputs<H: Host>(
         TurnStatus::default()
     };
     let loaded_events = loaded_events?;
+    let context = resolve_context_label(&loaded_events, context);
     let (task_views, expanded_groups) = match preloaded {
         Some(pair) => pair,
         None => {

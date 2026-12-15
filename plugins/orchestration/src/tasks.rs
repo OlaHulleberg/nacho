@@ -242,7 +242,7 @@ pub(crate) async fn execute_task<H: Host>(
     if !store::claim_task_execution(host, task_id).await? {
         return Ok(task);
     }
-    let config = match runtime::resolve_target(
+    let resolved = match runtime::resolve_target(
         host,
         Some(&task.parent_session_id),
         TargetSpec {
@@ -254,13 +254,20 @@ pub(crate) async fn execute_task<H: Host>(
     )
     .await
     {
-        Ok(resolved) => resolved.config,
+        Ok(resolved) => resolved,
         Err(error) => {
             return fail_task(host, &mut task, error.message, spawned_async).await;
         }
     };
     let prompt = format_subagent_prompt(task.role, &task.task, task.worktree_path.as_deref());
-    let outcome = runtime::run_session_turn(host, &task.child_session_id, prompt, config).await;
+    let outcome = runtime::run_session_turn(
+        host,
+        &task.child_session_id,
+        prompt,
+        resolved.config,
+        resolved.context_window,
+    )
+    .await;
     let latest = store::load_task(host, task_id).await?.unwrap_or(task);
     if latest.work_state == WorkState::Cancelled {
         return Ok(latest);
@@ -998,6 +1005,7 @@ pub(crate) fn task_view(task: &DelegatedTask) -> TaskView {
         work_state: task.work_state,
         provider_id: task.provider_id.clone(),
         model: task.model.clone(),
+        reasoning_effort: task.reasoning_effort,
         summary: sanitize_excerpt(task.summary.as_deref()),
         error: sanitize_excerpt(task.error.as_deref()),
         started_at_ms: task.started_at_ms,

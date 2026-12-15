@@ -11,7 +11,7 @@ use nacho_contracts::session::{
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
 use nacho_contracts::tools::TurnStatusRes;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void};
 
@@ -114,6 +114,15 @@ pub(crate) async fn append<H: Host>(
         delete_key(host, "loop_pending_user", session_id).await;
     }
     Ok(())
+}
+
+pub(crate) async fn append_context<H: Host>(host: &H, checkpoint: &LoopCheckpoint) {
+    let prompt_tokens = checkpoint.prompt_usage.map_or(0, |usage| usage.prompt_tokens);
+    let event = json!({
+        "prompt_tokens": prompt_tokens,
+        "context_window": checkpoint.context_window,
+    });
+    let _ = append(host, &checkpoint.session_id, "context_updated", event).await;
 }
 
 #[cfg(all(test, feature = "native"))]

@@ -232,6 +232,9 @@ fn decode_fallback_task(output: &str) -> Option<TaskView> {
         work_state,
         provider_id: raw.get("provider_id").and_then(Value::as_str).map(str::to_owned),
         model: raw.get("model").and_then(Value::as_str).map(str::to_owned),
+        reasoning_effort: raw
+            .get("reasoning_effort")
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
         summary: raw.get("summary").and_then(Value::as_str).map(str::to_owned),
         error: raw.get("error").and_then(Value::as_str).map(str::to_owned),
         started_at_ms: raw.get("started_at_ms").and_then(Value::as_u64),
@@ -910,6 +913,7 @@ mod tests {
             work_state: state,
             provider_id: None,
             model: None,
+            reasoning_effort: None,
             summary: Some("Summary".to_owned()),
             error: None,
             started_at_ms: Some(started),

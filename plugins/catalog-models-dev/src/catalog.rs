@@ -151,7 +151,25 @@ pub(crate) fn lookup(
     provider_id: &str,
     model: &str,
 ) -> Option<ModelCapabilities> {
-    let models = catalog.providers.get(provider_id)?;
+    if let Some(models) = catalog.providers.get(provider_id) {
+        return lookup_in(models, model);
+    }
+    if let Some((prefix, _)) = model.split_once('/')
+        && let Some(models) = catalog.providers.get(prefix)
+        && let Some(caps) = lookup_in(models, model)
+    {
+        return Some(caps);
+    }
+    catalog
+        .providers
+        .values()
+        .find_map(|models| lookup_in(models, model))
+}
+
+fn lookup_in(
+    models: &BTreeMap<String, ModelCapabilities>,
+    model: &str,
+) -> Option<ModelCapabilities> {
     if let Some(caps) = models.get(model) {
         return Some(caps.clone());
     }

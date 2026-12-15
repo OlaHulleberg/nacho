@@ -844,6 +844,13 @@ fn emit_rpc_token_usage(params: &Value, tx: &mpsc::UnboundedSender<Value>) {
     let cached = first_u64(bucket, &["cachedInputTokens", "cached_input_tokens"]);
     let output = first_u64(bucket, &["outputTokens", "output_tokens"]);
     let reasoning = first_u64(bucket, &["reasoningOutputTokens", "reasoning_tokens"]);
+    let context_window = params
+        .pointer("/tokenUsage/modelContextWindow")
+        .or_else(|| params.get("modelContextWindow"))
+        .or_else(|| params.get("contextWindow"))
+        .or_else(|| params.get("context_window"))
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0);
     if input == 0 && cached == 0 && output == 0 && reasoning == 0 {
         return;
     }
@@ -855,6 +862,8 @@ fn emit_rpc_token_usage(params: &Value, tx: &mpsc::UnboundedSender<Value>) {
         "output_tokens": output,
         "reasoning_tokens": reasoning,
         "reported_cost_usd": Value::Null,
+        "context_used": (input > 0).then_some(input),
+        "context_window": context_window,
     }));
 }
 

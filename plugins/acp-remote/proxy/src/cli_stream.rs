@@ -631,12 +631,8 @@ fn emit_cli_result_usage(val: &Value, tx: &mpsc::UnboundedSender<Value>) {
     let (mut input, mut cached, mut cache_write, mut output) = match usage {
         Some(u) => (
             u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
-            u.get("cache_read_input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            u.get("cache_creation_input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
+            u.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0),
+            u.get("cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0),
             u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
         ),
         None => (0, 0, 0, 0),
@@ -670,16 +666,32 @@ fn emit_cli_result_usage(val: &Value, tx: &mpsc::UnboundedSender<Value>) {
     if input == 0 && cached == 0 && cache_write == 0 && output == 0 && cost.is_none() {
         return;
     }
+    let context_window = model_usage.and_then(extract_model_context_window);
+    let total_input = input.saturating_add(cached).saturating_add(cache_write);
     let _ = tx.send(json!({
         "type": "usage",
         "model": model,
-        "input_tokens": input.saturating_add(cached).saturating_add(cache_write),
+        "input_tokens": total_input,
         "cached_input_tokens": cached,
         "cache_write_tokens": cache_write,
         "output_tokens": output,
         "reasoning_tokens": 0,
         "reported_cost_usd": cost,
+        "context_used": (total_input > 0).then_some(total_input),
+        "context_window": context_window,
     }));
+}
+
+fn extract_model_context_window(map: &serde_json::Map<String, Value>) -> Option<u64> {
+    map.values()
+        .filter_map(|entry| {
+            entry
+                .get("contextWindow")
+                .or_else(|| entry.get("context_window"))
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
+        })
+        .max()
 }
 
 fn extract_claude_stream_event(

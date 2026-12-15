@@ -174,6 +174,8 @@ pub struct TaskView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -395,6 +397,7 @@ mod tests {
             work_state: WorkState::Failed,
             provider_id: Some("acp_claude".to_owned()),
             model: Some("claude-sonnet".to_owned()),
+            reasoning_effort: Some(super::ReasoningEffort::Low),
             summary: None,
             error: Some("boom".to_owned()),
             started_at_ms: Some(10),
