@@ -69,6 +69,7 @@ pub(crate) struct WarmProbeProcess {
     pub last_used: Instant,
     pub init_payload: Option<Value>,
     pub init_observed_at: Option<Instant>,
+    pub acp_session_id: Option<String>,
 }
 
 impl WarmProbeProcess {
@@ -227,7 +228,7 @@ impl ProbePool {
     where
         F: for<'a> Fn(&'a mut WarmProbeProcess, bool) -> ProbeFuture<'a, T>,
     {
-        let _permit = self
+        let permit = self
             .cold_spawn_sem
             .acquire()
             .await
@@ -235,6 +236,7 @@ impl ProbePool {
         let mut proc = spawn_and_init(spec)
             .await
             .map_err(ProbeError::into_message)?;
+        drop(permit);
         match op(&mut proc, false).await {
             Ok(value) => {
                 store_if_alive(guard, proc);
@@ -455,6 +457,7 @@ fn spawn_probe_child(
         last_used: Instant::now(),
         init_payload: None,
         init_observed_at: None,
+        acp_session_id: None,
     })
 }
 

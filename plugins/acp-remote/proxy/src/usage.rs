@@ -17,7 +17,7 @@ use crate::usage_parse::{
     parse_jsonrpc_rate_limits,
 };
 
-const USAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
+const USAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(crate) async fn probe_usage_limits(
     state: &ProxyState,
@@ -230,7 +230,17 @@ async fn probe_acp_ext_method(
             let h = harness.clone();
             let m = method.to_owned();
             Box::pin(async move {
+                if let Some(cached_sid) = proc.acp_session_id.clone() {
+                    match call_acp_ext_usage(proc, &m, Some(&cached_sid)).await {
+                        Ok(res) => return Ok(res),
+                        Err(ProbeError::Application(_)) => {
+                            proc.acp_session_id = None;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
                 let sid = open_acp_probe_session(&st, &h, models_epoch, proc).await?;
+                proc.acp_session_id = sid.clone();
                 call_acp_ext_usage(proc, &m, sid.as_deref()).await
             })
         })
@@ -304,9 +314,6 @@ async fn call_acp_ext_usage(
             v.get("id").and_then(Value::as_u64) == Some(read_id)
         })
         .await?;
-    if let Some(id) = sid {
-        proc.fire_and_forget_acp_cleanup(id).await;
-    }
     if let Some(err) = resp.get("error") {
         let msg = err
             .get("message")

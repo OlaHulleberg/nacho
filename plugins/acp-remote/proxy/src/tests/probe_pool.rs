@@ -285,3 +285,45 @@ async fn control_stream_warm_reuse_and_reap_idle_evicts_after_timeout() {
     state.probe_pool.reap_idle(Duration::ZERO).await;
     assert_eq!(state.probe_pool.warm_pid(&harness.id).await, None);
 }
+
+#[tokio::test]
+async fn acp_ext_usage_reuses_probe_session_and_recovers_on_stale_session() {
+    let script = concat!(
+        "import json, sys\n",
+        "sessions = 0\n",
+        "reads = 0\n",
+        "for line in sys.stdin:\n",
+        "    msg = json.loads(line)\n",
+        "    m, i = msg.get('method'), msg.get('id')\n",
+        "    if m == 'initialize':\n",
+        "        print(json.dumps({'jsonrpc':'2.0','id':i,'result':{}}), flush=True)\n",
+        "    elif m == 'session/new':\n",
+        "        sessions += 1\n",
+        "        print(json.dumps({'jsonrpc':'2.0','id':i,'result':{'sessionId':f'sid-{sessions}'}}), flush=True)\n",
+        "    elif m == '_account/read':\n",
+        "        reads += 1\n",
+        "        sid = msg.get('params', {}).get('sessionId')\n",
+        "        if reads == 3 and sid == 'sid-1':\n",
+        "            print(json.dumps({'jsonrpc':'2.0','id':i,'error':{'code':-32000,'message':'session expired'}}), flush=True)\n",
+        "        else:\n",
+        "            print(json.dumps({'jsonrpc':'2.0','id':i,'result':{'status':'ready','plan':{'title':f'{sid}-s{sessions}'}}}), flush=True)\n",
+    );
+    let harness = python_harness(
+        "acp-reuse-h",
+        AcpHarnessLaunchSpec {
+            base_args: vec!["-u".to_owned(), "-c".to_owned(), script.to_owned()],
+            usage_limits_probe: AcpUsageLimitsProbe::AcpExtMethod {
+                method: "_account/read".to_owned(),
+            },
+            ..AcpHarnessLaunchSpec::default()
+        },
+    );
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let u1 = crate::usage::probe_usage_limits(&state, &harness, true).await.unwrap();
+    assert_eq!(u1.plan.as_deref(), Some("sid-1-s1"));
+    let u2 = crate::usage::probe_usage_limits(&state, &harness, true).await.unwrap();
+    assert_eq!(u2.plan.as_deref(), Some("sid-1-s1"));
+    let u3 = crate::usage::probe_usage_limits(&state, &harness, true).await.unwrap();
+    assert_eq!(u3.plan.as_deref(), Some("sid-2-s2"));
+    state.evict_warm_for_harness(&harness.id).await;
+}

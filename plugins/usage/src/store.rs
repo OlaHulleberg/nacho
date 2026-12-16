@@ -87,6 +87,8 @@ pub(crate) enum Breakdown {
     Time,
 }
 
+pub(crate) const REFRESH_INFLIGHT_TIMEOUT_MS: u64 = 45_000;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct UsageViewState {
@@ -99,6 +101,14 @@ pub(crate) struct UsageViewState {
     pub status_is_error: bool,
     pub refreshed_at_ms: Option<u64>,
     pub auto_refreshed_at_ms: Option<u64>,
+    pub refreshing_since_ms: Option<u64>,
+}
+
+impl UsageViewState {
+    pub(crate) fn is_refreshing(&self, now_ms: u64) -> bool {
+        self.refreshing_since_ms
+            .is_some_and(|started| now_ms.saturating_sub(started) < REFRESH_INFLIGHT_TIMEOUT_MS)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
