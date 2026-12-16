@@ -42,6 +42,8 @@ fn normalize_key(token: &str) -> String {
         "arrowright" => "right".to_owned(),
         "arrowup" => "up".to_owned(),
         "arrowdown" => "down".to_owned(),
+        "browserback" | "mouseback" => "mouse_back".to_owned(),
+        "browserforward" | "mouseforward" => "mouse_forward".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -120,6 +122,31 @@ mod tests {
         assert_eq!(
             match_keybinding(&bindings, "escape", plain, true).map(|b| b.id.as_str()),
             Some("dismiss")
+        );
+    }
+
+    #[test]
+    fn matches_mouse_navigation_and_browser_aliases() {
+        let bindings = vec![
+            binding("back", "mouse_back", KeybindingScope::Global),
+            binding("forward", "mouse_forward", KeybindingScope::Global),
+        ];
+        let plain = Modifiers::default();
+        assert_eq!(
+            match_keybinding(&bindings, "mouse_back", plain, true).map(|b| b.id.as_str()),
+            Some("back")
+        );
+        assert_eq!(
+            match_keybinding(&bindings, "BrowserBack", plain, true).map(|b| b.id.as_str()),
+            Some("back")
+        );
+        assert_eq!(
+            match_keybinding(&bindings, "mouse_forward", plain, true).map(|b| b.id.as_str()),
+            Some("forward")
+        );
+        assert_eq!(
+            match_keybinding(&bindings, "BrowserForward", plain, false).map(|b| b.id.as_str()),
+            Some("forward")
         );
     }
 }

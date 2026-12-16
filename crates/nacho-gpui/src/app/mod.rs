@@ -354,6 +354,7 @@ impl Render for NachoApp {
             .size_full()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_root_key_down))
+            .capture_any_mouse_down(cx.listener(Self::on_root_mouse_down))
             .child(content)
             .children(overlays);
         if let Some(menu) = self.open_context_menu.clone() {

@@ -170,3 +170,55 @@ fn back_does_not_revive_focus_and_sidebar_shortcut_reveals_the_rail() {
     assert!(host.studio()["focus"].is_null());
     assert_eq!(host.studio()["drawer"], "changes");
 }
+
+#[test]
+fn navigate_back_and_forward_round_trip_subagents_views_and_tabs() {
+    let host = FakeHost::default();
+    action(&host, "select_session", json!({"session_id": "parent-1"}));
+    action(&host, "select_session", json!({"session_id": "subagent-1"}));
+
+    assert_eq!(host.studio()["selected_session_id"], "subagent-1");
+    assert_eq!(action(&host, "navigate_back", Value::Null).data["navigated"], true);
+    assert_eq!(host.studio()["selected_session_id"], "parent-1");
+
+    assert_eq!(action(&host, "navigate_forward", Value::Null).data["navigated"], true);
+    assert_eq!(host.studio()["selected_session_id"], "subagent-1");
+
+    assert_eq!(action(&host, "navigate_back", Value::Null).data["navigated"], true);
+    assert_eq!(host.studio()["selected_session_id"], "parent-1");
+
+    action(&host, "set_view", json!({"view": "settings", "tab": "agents"}));
+    action(&host, "set_view", json!({"view": "settings", "tab": "appearance"}));
+    assert_eq!(action(&host, "navigate_forward", Value::Null).data["navigated"], false);
+
+    assert_eq!(action(&host, "navigate_back", Value::Null).data["navigated"], true);
+    assert_eq!(host.studio()["active_view"], "settings");
+    assert_eq!(host.studio()["settings_tab"], "agents");
+
+    assert_eq!(action(&host, "navigate_back", Value::Null).data["navigated"], true);
+    assert_eq!(host.studio()["active_view"], "chat");
+    assert_eq!(host.studio()["selected_session_id"], "parent-1");
+}
+
+#[test]
+fn navigate_history_skips_unregistered_views_and_captures_external_mutations() {
+    let host = FakeHost::default();
+    register_rooms_view(&host);
+    action(&host, "select_session", json!({"session_id": "thread-a"}));
+    action(&host, "set_view", json!({"view": "rooms"}));
+    action(&host, "set_view", json!({"view": "settings", "tab": "agents"}));
+
+    let mut studio = block_on(crate::state::load(&host)).unwrap();
+    studio.settings_tab = "updates".to_owned();
+    block_on(crate::state::save(&host, &studio)).unwrap();
+
+    call_shell(&host, "unregister_plugin", json!({"plugin_id": "ext-a"}));
+
+    assert_eq!(action(&host, "navigate_back", Value::Null).data["navigated"], true);
+    assert_eq!(host.studio()["active_view"], "settings");
+    assert_eq!(host.studio()["settings_tab"], "agents");
+
+    assert_eq!(action(&host, "navigate_back", Value::Null).data["navigated"], true);
+    assert_eq!(host.studio()["active_view"], "chat");
+    assert_eq!(host.studio()["selected_session_id"], "thread-a");
+}

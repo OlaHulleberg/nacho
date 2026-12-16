@@ -246,6 +246,38 @@ test("styled input delivers change and submit separately and keeps masked fields
   app.destroy();
 });
 
+test("mouse back and forward buttons dispatch registered bindings and prevent default", async () => {
+  const { win, doc } = installFakeDom({ width: 1280 });
+  const transport = fakeTransport({
+    root: { type: "box", children: [{ type: "text", value: "Stage" }] },
+    keybindings: [
+      { id: "nav-back", plugin_id: "nacho.ui.shell", chord: "mouse_back", scope: "global", service: "service.ui.shell", action_id: "navigate_back", payload: {} },
+      { id: "nav-fwd", plugin_id: "nacho.ui.shell", chord: "mouse_forward", scope: "global", service: "service.ui.shell", action_id: "navigate_forward", payload: {} },
+    ],
+  });
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const app = boot(transport, { root, window: win });
+  await tick();
+  win.flushFrames();
+
+  const backDown = new FakeEvent("mousedown", { button: 3, bubbles: true });
+  win.dispatchEvent(backDown);
+  assert.equal(backDown.defaultPrevented, true);
+
+  const backUp = new FakeEvent("mouseup", { button: 3, bubbles: true });
+  win.dispatchEvent(backUp);
+  assert.equal(backUp.defaultPrevented, true);
+
+  const fwdDown = new FakeEvent("mousedown", { button: 4, bubbles: true });
+  win.dispatchEvent(fwdDown);
+  assert.equal(fwdDown.defaultPrevented, true);
+
+  await tick();
+  assert.deepEqual(transport.actions.map((a) => a.action_id), ["navigate_back", "navigate_forward"]);
+  app.destroy();
+});
+
 test("dropdown header_action keeps menu open while spinning and rail_actions pin to rail", async () => {
   const { win, doc } = installFakeDom({ width: 1280 });
   /** @type {(() => void) | null} */

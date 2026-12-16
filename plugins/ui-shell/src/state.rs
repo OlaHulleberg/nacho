@@ -144,5 +144,6 @@ pub(crate) async fn forget_views<H: Host>(
     {
         save_previous_view(host, None).await?;
     }
+    let _ = crate::history::prune_views(host, removed).await;
     Ok(studio)
 }

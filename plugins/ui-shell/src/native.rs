@@ -11,7 +11,7 @@ use crate::extensions::{self, CachedSlotMeta, RenderSlotReq, RenderSlotRes};
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 use crate::render;
-use crate::sync::{SUBSCRIBED_TOPICS, classify_event};
+use crate::sync::{SUBSCRIBED_TOPICS, classify_event, should_sync_nav_history};
 
 pub struct ShellNativePlugin {
     ctx: Mutex<Option<Context>>,
@@ -231,6 +231,7 @@ impl PluginInstance for ShellNativePlugin {
         topic: &'a str,
         payload: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
+        let sync_history = should_sync_nav_history(topic, &payload.body);
         let legacy_slots = match classify_event(topic, &payload.body) {
             Some(op) => self
                 .cache
@@ -240,6 +241,10 @@ impl PluginInstance for ShellNativePlugin {
             None => Vec::new(),
         };
         Box::pin(async move {
+            if sync_history && let Ok(ctx) = self.context() {
+                let host = ContextHost { ctx };
+                let _ = crate::history::sync_from_storage(&host).await;
+            }
             self.notify_legacy_slots(legacy_slots).await;
             Ok(())
         })

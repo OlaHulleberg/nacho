@@ -616,7 +616,69 @@ export function boot(transport, options = {}) {
     });
   };
 
+  /** @param {MouseEvent} event */
+  const matchMouseNav = (event) => {
+    const key = event.button === 3 ? "mouse_back" : event.button === 4 ? "mouse_forward" : null;
+    if (!key || state.lightbox) return null;
+    if (ctx.overlays.length) {
+      if (key === "mouse_back") {
+        const dismiss = ctx.overlays.at(-1);
+        return dismiss ? { kind: /** @type {const} */ ("dismiss"), req: dismiss } : null;
+      }
+      return null;
+    }
+    if (mode !== "ready") return null;
+    const binding = matchKeybinding(
+      snapshot?.keybindings ?? [],
+      {
+        key,
+        ctrlKey: Boolean(event.ctrlKey),
+        altKey: Boolean(event.altKey),
+        shiftKey: Boolean(event.shiftKey),
+        metaKey: Boolean(event.metaKey),
+      },
+      isTextEntry(doc.activeElement),
+      ctx.viewport.mac,
+    );
+    if (!binding) return null;
+    return {
+      kind: /** @type {const} */ ("binding"),
+      req: {
+        surface_id: binding.id,
+        plugin_id: binding.plugin_id ?? "",
+        service: binding.service,
+        action_id: binding.action_id,
+        payload: binding.payload ?? null,
+      },
+    };
+  };
+
+  /** @param {MouseEvent} event */
+  const onMouseDown = (event) => {
+    const hit = matchMouseNav(event);
+    if (!hit) return;
+    if (state.contextMenu) {
+      state.contextMenu = null;
+      schedule(true);
+    }
+    if (state.dropdown) {
+      state.dropdown = null;
+      schedule(true);
+    }
+    event.preventDefault();
+    void dispatch(hit.req);
+  };
+
+  /** @param {MouseEvent} event */
+  const preventMouseNavDefault = (event) => {
+    if (event.button !== 3 && event.button !== 4) return;
+    if (matchMouseNav(event)) event.preventDefault();
+  };
+
   win.addEventListener("keydown", onKeyDown);
+  win.addEventListener("mousedown", onMouseDown);
+  win.addEventListener("mouseup", preventMouseNavDefault);
+  win.addEventListener("auxclick", preventMouseNavDefault);
   const stopViewport = trackViewport(win, (viewport) => {
     ctx.viewport = viewport;
     doc.documentElement.dataset.pointer = viewport.coarse ? "coarse" : "fine";
@@ -653,6 +715,9 @@ export function boot(transport, options = {}) {
       unsubscribe();
       stopViewport();
       win.removeEventListener("keydown", onKeyDown);
+      win.removeEventListener("mousedown", onMouseDown);
+      win.removeEventListener("mouseup", preventMouseNavDefault);
+      win.removeEventListener("auxclick", preventMouseNavDefault);
       hoverStyle.remove();
     },
   };
