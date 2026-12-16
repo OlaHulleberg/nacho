@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use nacho_contracts::github::{GithubAuthMode, GithubConfigureReq};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::projects::{
-    GitRefShaReq, ProjectInfo, SessionProjectRes, ShellRunReq, ShellRunRes,
+    GitIsAncestorReq, GitRefShaReq, ProjectInfo, SessionProjectRes, ShellRunReq, ShellRunRes,
 };
 use nacho_contracts::services;
 use nacho_contracts::storage::{
@@ -26,6 +26,7 @@ const OTHER_SHA: &str = "3333333333333333333333333333333333333333";
 #[derive(Debug, Clone)]
 struct HttpCall {
     method: String,
+    url: String,
 }
 
 struct ApprovalHost {
@@ -34,8 +35,9 @@ struct ApprovalHost {
     permissions: Mutex<Value>,
     file_sha: Mutex<Option<String>>,
     pr_head: Mutex<String>,
-    compare_status: Mutex<String>,
+    ancestor: Mutex<bool>,
     remote_refs: Mutex<BTreeMap<String, String>>,
+    write_failure: Mutex<Option<(u16, Value)>>,
     project: Mutex<Option<ProjectInfo>>,
     selected: Mutex<Option<String>>,
     shell_runs: Mutex<Vec<ShellRunReq>>,
@@ -51,8 +53,9 @@ impl Default for ApprovalHost {
             permissions: Mutex::new(json!({"push": true, "triage": true})),
             file_sha: Mutex::new(None),
             pr_head: Mutex::new(HEAD_SHA.to_owned()),
-            compare_status: Mutex::new("ahead".to_owned()),
+            ancestor: Mutex::new(true),
             remote_refs: Mutex::new(BTreeMap::new()),
+            write_failure: Mutex::new(None),
             project: Mutex::new(None),
             selected: Mutex::new(Some("s1".to_owned())),
             shell_runs: Mutex::new(Vec::new()),
@@ -222,6 +225,7 @@ impl ApprovalHost {
             .map(|raw| serde_json::from_str::<Value>(raw).unwrap());
         self.http.lock().unwrap().push(HttpCall {
             method: req.method.clone(),
+            url: req.url.clone(),
         });
         let (status, body) = self.http_response(&req, parsed);
         Ok(serde_json::to_value(HttpResponse {
@@ -254,12 +258,6 @@ impl ApprovalHost {
             let branch = path.split("/git/ref/heads/").nth(1).unwrap_or_default();
             return Some(self.remote_ref(branch));
         }
-        if path.contains("/compare/") {
-            return Some((
-                200,
-                json!({"status": self.compare_status.lock().unwrap().clone()}),
-            ));
-        }
         if path.contains("/contents/") {
             return Some(match self.file_sha.lock().unwrap().clone() {
                 Some(sha) => (200, json!({"path": "README.md", "sha": sha})),
@@ -284,6 +282,9 @@ impl ApprovalHost {
     }
 
     fn http_write(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        if let Some(failure) = self.write_failure.lock().unwrap().clone() {
+            return failure;
+        }
         match (method, path) {
             ("POST", p) if p.ends_with("/user/repos") => (
                 201,
@@ -400,6 +401,10 @@ impl ApprovalHost {
                     None
                 };
                 Ok(serde_json::to_value(sha).unwrap())
+            }
+            "is_ancestor" => {
+                let _req: GitIsAncestorReq = serde_json::from_value(input).unwrap();
+                Ok(Value::Bool(*self.ancestor.lock().unwrap()))
             }
             "origin_url" => Ok(Value::String("https://github.com/octocat/demo".to_owned())),
             _ => Err(HostError::new("unknown_method", method)),
@@ -718,7 +723,7 @@ fn push_rejects_non_fast_forward_before_prompt() {
         .lock()
         .unwrap()
         .insert("feature".to_owned(), OTHER_SHA.to_owned());
-    *host.compare_status.lock().unwrap() = "diverged".to_owned();
+    *host.ancestor.lock().unwrap() = false;
     let err = run(api::dispatch(
         &host,
         services::GITHUB,
@@ -733,6 +738,7 @@ fn push_rejects_non_fast_forward_before_prompt() {
     .unwrap_err();
     assert_eq!(err.code, "non_fast_forward");
     assert!(host.mutations().is_empty());
+    assert!(!host.calls().iter().any(|call| call.url.contains("/compare")));
 }
 
 #[test]
@@ -783,4 +789,114 @@ fn full_access_credential_warning_blocks_write_without_prompt() {
     assert!(host.mutations().is_empty());
     let state = host.write_state();
     assert!(state["credential_issue"].is_object(), "{state}");
+}
+
+#[test]
+fn push_existing_branch_uses_local_ancestry_not_compare_api() {
+    let host = ApprovalHost::configured_ask();
+    *host.project.lock().unwrap() = Some(ProjectInfo {
+        id: "p1".to_owned(),
+        name: "demo".to_owned(),
+        root_path: "/tmp/nacho-demo".to_owned(),
+        remote_url: Some("https://github.com/octocat/demo".to_owned()),
+        git_branch: Some("feature".to_owned()),
+        changed_count: 0,
+    });
+    host.remote_refs
+        .lock()
+        .unwrap()
+        .insert("feature".to_owned(), MAIN_SHA.to_owned());
+    let pending = host.invoke("s1", "github_push", json!({}));
+    assert!(pending.pending.is_some(), "{pending:?}");
+    let state = host.write_state();
+    let request = &state["pending"][0];
+    assert_eq!(request["op"]["source_sha"], HEAD_SHA);
+    assert_eq!(request["op"]["expected_remote_sha"], MAIN_SHA);
+    assert!(!host.calls().iter().any(|call| call.url.contains("/compare")));
+}
+
+#[test]
+fn permission_failure_records_credential_issue_for_tool_and_direct_writes() {
+    let host = ApprovalHost::configured();
+    *host.write_failure.lock().unwrap() = Some((
+        403,
+        json!({"message": "Resource not accessible by integration"}),
+    ));
+    let failed = host.invoke(
+        "s1",
+        "github_create_issue",
+        json!({"owner": "octocat", "repo": "demo", "title": "Forbidden"}),
+    );
+    assert!(!failed.ok);
+    assert!(failed.pending.is_none());
+    let state = host.write_state();
+    assert!(state["credential_issue"].is_object(), "{state}");
+
+    let direct_host = ApprovalHost::configured();
+    *direct_host.write_failure.lock().unwrap() = Some((
+        403,
+        json!({"message": "Resource not accessible by integration"}),
+    ));
+    let err = run(api::dispatch(
+        &direct_host,
+        services::GITHUB,
+        "create_issue",
+        json!({"owner": "octocat", "repo": "demo", "title": "Direct forbidden"}),
+    ))
+    .unwrap_err();
+    assert_eq!(err.code, "github_http_error");
+    let state = direct_host.write_state();
+    assert!(state["credential_issue"].is_object(), "{state}");
+}
+
+#[test]
+fn public_issues_comments_and_cross_fork_prs_skip_push_precheck() {
+    let host = ApprovalHost::configured();
+    *host.permissions.lock().unwrap() = json!({"push": false, "triage": false});
+    host.remote_refs
+        .lock()
+        .unwrap()
+        .insert("feat/x".to_owned(), HEAD_SHA.to_owned());
+    let issue = host.invoke(
+        "s1",
+        "github_create_issue",
+        json!({"owner": "octocat", "repo": "demo", "title": "Public issue"}),
+    );
+    assert!(issue.ok, "{issue:?}");
+    let comment = host.invoke(
+        "s1",
+        "github_comment_issue",
+        json!({"owner": "octocat", "repo": "demo", "number": 5, "body": "hello"}),
+    );
+    assert!(comment.ok, "{comment:?}");
+    let pr = host.invoke(
+        "s1",
+        "github_create_pr",
+        json!({
+            "owner": "octocat",
+            "repo": "demo",
+            "title": "Fork PR",
+            "head": "fork:feat/x",
+            "base": "main"
+        }),
+    );
+    assert!(pr.ok, "{pr:?}");
+    assert_eq!(host.mutations().len(), 3);
+    let labeled = host.invoke(
+        "s1",
+        "github_create_issue",
+        json!({
+            "owner": "octocat",
+            "repo": "demo",
+            "title": "Labeled issue",
+            "labels": ["bug"]
+        }),
+    );
+    assert!(!labeled.ok);
+    assert!(
+        labeled.summary.contains("cannot write to octocat/demo"),
+        "{}",
+        labeled.summary
+    );
+    assert_eq!(host.mutations().len(), 3);
 }

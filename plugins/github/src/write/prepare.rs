@@ -13,7 +13,7 @@ use crate::url;
 
 enum RepoNeed {
     Push,
-    Issues,
+    Triage,
 }
 
 pub(crate) async fn prepare<H: Host>(
@@ -155,7 +155,15 @@ async fn prepare_create_pr<H: Host>(
     args: CreatePrArgs,
 ) -> Result<PreparedWrite, HostError> {
     ops::validate_pr_args(&args)?;
-    let warning = check_repo(host, cfg, &args.owner, &args.repo, RepoNeed::Push).await?;
+    let cross_fork = args
+        .head
+        .split_once(':')
+        .is_some_and(|(head_owner, _)| !head_owner.is_empty() && head_owner != args.owner);
+    let warning = if cross_fork {
+        None
+    } else {
+        check_repo(host, cfg, &args.owner, &args.repo, RepoNeed::Push).await?
+    };
     let (head_sha, base_sha) = ops::resolve_pr_refs(host, cfg, &args).await?;
     let summary = format!("Open pull request in {}/{}", args.owner, args.repo);
     let detail = format!(
@@ -214,7 +222,11 @@ async fn prepare_create_issue<H: Host>(
     if args.title.trim().is_empty() {
         return Err(HostError::new("invalid_argument", "title is required"));
     }
-    let warning = check_repo(host, cfg, &args.owner, &args.repo, RepoNeed::Issues).await?;
+    let warning = if args.labels.is_empty() {
+        None
+    } else {
+        check_repo(host, cfg, &args.owner, &args.repo, RepoNeed::Triage).await?
+    };
     let summary = format!("Create issue in {}/{}", args.owner, args.repo);
     let detail = format!(
         "{} · labels {} · Account {}",
@@ -235,7 +247,7 @@ async fn prepare_create_issue<H: Host>(
 }
 
 async fn prepare_comment_issue<H: Host>(
-    host: &H,
+    _host: &H,
     cfg: &GithubConfig,
     args: CommentIssueArgs,
 ) -> Result<PreparedWrite, HostError> {
@@ -247,7 +259,7 @@ async fn prepare_comment_issue<H: Host>(
             "comment body is required",
         ));
     }
-    let warning = check_repo(host, cfg, &args.owner, &args.repo, RepoNeed::Issues).await?;
+    let warning = None;
     let summary = format!(
         "Comment on #{} in {}/{}",
         args.number, args.owner, args.repo
@@ -343,7 +355,7 @@ async fn check_repo<H: Host>(
     let permissions = client::repo_permissions(host, cfg, owner, repo).await?;
     let allowed = match need {
         RepoNeed::Push => permissions.can_push(),
-        RepoNeed::Issues => permissions.can_triage_issues(),
+        RepoNeed::Triage => permissions.can_triage_issues(),
     };
     Ok(match allowed {
         Some(false) => Some(permission_warning(cfg, owner, repo)),

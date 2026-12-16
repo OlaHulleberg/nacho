@@ -56,6 +56,20 @@ pub(crate) async fn dispatch<H: Host>(
 }
 
 pub(crate) const ENGINE_ICON_SVG: &str = include_str!("../icon.svg");
+pub(crate) const APPROVAL_RESUME_TOPIC: &str = "loop.approval.resume";
+
+pub(crate) async fn handle_event<H: Host>(
+    host: &H,
+    topic: &str,
+    payload: Value,
+) -> Result<(), HostError> {
+    if topic != APPROVAL_RESUME_TOPIC {
+        return Ok(());
+    }
+    let request: ResumeReq = decode(payload)?;
+    let _ = driver::resume(host, request).await?;
+    Ok(())
+}
 
 fn describe() -> Result<Value, HostError> {
     encode(&AgentEngineDescriptor {

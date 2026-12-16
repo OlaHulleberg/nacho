@@ -1,5 +1,7 @@
 use nacho_contracts::github::GithubConfig;
-use nacho_contracts::projects::{GitRefShaReq, ProjectInfo, ShellRunReq, ShellRunRes};
+use nacho_contracts::projects::{
+    GitIsAncestorReq, GitRefShaReq, ProjectInfo, ShellRunReq, ShellRunRes,
+};
 use nacho_contracts::services;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -57,7 +59,7 @@ pub(crate) async fn prepare<H: Host>(
     let expected_remote_sha = remote_branch_sha(host, cfg, target, &branch).await?;
     if let Some(expected) = expected_remote_sha.as_deref() {
         validate_sha(expected, "remote commit")?;
-        ensure_fast_forward(host, cfg, target, expected, &source_sha).await?;
+        ensure_fast_forward(host, &project.root_path, expected, &source_sha).await?;
     }
     let warning = push_capability_warning(host, cfg, target).await?;
     let summary = format!("Push branch {branch} to {owner}/{repo}");
@@ -258,21 +260,17 @@ async fn remote_branch_sha<H: Host>(
 
 async fn ensure_fast_forward<H: Host>(
     host: &H,
-    cfg: &GithubConfig,
-    target: RepoRef<'_>,
+    root: &str,
     base: &str,
     head: &str,
 ) -> Result<(), HostError> {
-    let path = format!(
-        "/repos/{}/{}/compare/{}...{}",
-        url::percent_encode_segment(target.owner),
-        url::percent_encode_segment(target.repo),
-        url::percent_encode_segment(base),
-        url::percent_encode_segment(head)
-    );
-    let res = client::request_json(host, cfg, "GET", &path, None).await?;
-    let status = res["status"].as_str().unwrap_or_default();
-    if matches!(status, "ahead" | "identical") {
+    let req = GitIsAncestorReq {
+        root: root.to_owned(),
+        ancestor: base.to_owned(),
+        descendant: head.to_owned(),
+    };
+    let ancestor: bool = call_json(host, services::GIT_LOCAL, "is_ancestor", &req).await?;
+    if ancestor {
         return Ok(());
     }
     Err(HostError::new(
@@ -323,7 +321,7 @@ pub(crate) async fn execute<H: Host>(
         ));
     }
     if let Some(expected) = spec.expected_remote_sha.as_deref() {
-        ensure_fast_forward(host, cfg, target, expected, &spec.source_sha).await?;
+        ensure_fast_forward(host, &spec.root, expected, &spec.source_sha).await?;
     }
     run_trusted_push(host, cfg, spec).await?;
     let confirmed = remote_branch_sha(host, cfg, target, &spec.branch).await?;

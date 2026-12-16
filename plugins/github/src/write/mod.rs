@@ -254,7 +254,13 @@ pub(crate) async fn direct<H: Host>(
             "This GitHub write requires human approval because GitHub write access is set to Ask before writing. Use the Nacho GitHub tool or switch Settings -> GitHub to Full access.",
         ));
     }
-    execute::execute_direct(host, &cfg, method, input).await
+    match execute::execute_direct(host, &cfg, method, input).await {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            let _ = record_credential_failure(host, &cfg, &error.message).await;
+            Err(error)
+        }
+    }
 }
 
 pub(crate) async fn decide<H: Host>(
@@ -290,11 +296,11 @@ pub(crate) async fn decide<H: Host>(
         ));
     }
     let cfg = require_matching_config(host, &request).await?;
+    request.state = WriteState::Dispatching;
+    claim(host, &request, expected).await?;
     if decision == Decision::Always {
         set_policy(host, WritePolicy::FullAccess).await?;
     }
-    request.state = WriteState::Dispatching;
-    claim(host, &request, expected).await?;
     emit_pending_ui(host).await;
     let outcome = execute::execute(host, &cfg, &request.op).await;
     let result = finish_request(host, &cfg, &mut request, outcome).await;
@@ -327,7 +333,7 @@ async fn finish_request<H: Host>(
     request.result_output = Some(result.output.clone());
     let _ = save_request(host, request).await;
     if request.state == WriteState::Failed {
-        let _ = record_credential_failure(host, cfg, &result.output).await;
+        let _ = record_credential_failure(host, cfg, &result.summary).await;
     }
     emit_pending_ui(host).await;
     result

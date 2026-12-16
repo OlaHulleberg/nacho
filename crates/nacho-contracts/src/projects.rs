@@ -209,6 +209,41 @@ pub struct GitRefShaReq {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitIsAncestorReq {
+    pub root: String,
+    pub ancestor: String,
+    pub descendant: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentShellPolicy {
+    pub plugin_id: String,
+    #[serde(default)]
+    pub env_remove: Vec<String>,
+    #[serde(default)]
+    pub isolated_env_dirs: Vec<String>,
+    #[serde(default)]
+    pub blocked_programs: Vec<BlockedShellProgram>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedShellProgram {
+    pub program: String,
+    #[serde(default)]
+    pub allow_first_args: Vec<String>,
+    #[serde(default)]
+    pub blocked_subcommands: Vec<String>,
+    #[serde(default)]
+    pub target_hosts: Vec<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearAgentShellPolicyReq {
+    pub plugin_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitChangedFile {
     pub path: String,
     pub status: String,

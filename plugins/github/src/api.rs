@@ -7,6 +7,7 @@ use serde_json::Value;
 use crate::client;
 use crate::host::{Host, HostError, decode, encode};
 use crate::ops;
+use crate::shell_guard;
 use crate::tools;
 use crate::ui;
 use crate::write::{self, Decision, WritePolicy};
@@ -16,6 +17,7 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     ui::register(host).await;
     let _ = client::sync_stored_account(host).await;
     write::recover_interrupted(host).await;
+    shell_guard::sync(host).await;
     Ok(())
 }
 
@@ -33,6 +35,7 @@ pub(crate) async fn on_event<H: Host>(
 }
 
 pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
+    shell_guard::clear(host).await;
     tools::unregister_tools(host).await;
     ui::unregister(host).await;
     Ok(())
@@ -100,18 +103,21 @@ async fn dispatch_read<H: Host>(
 async fn configure<H: Host>(host: &H, req: GithubConfigureReq) -> Result<Value, HostError> {
     let status = client::configure(host, req).await?;
     write::clear_credential_state(host).await?;
+    shell_guard::sync(host).await;
     encode(&status)
 }
 
 async fn sign_in<H: Host>(host: &H) -> Result<Value, HostError> {
     let status = client::sign_in_gh_cli(host).await?;
     write::clear_credential_state(host).await?;
+    shell_guard::sync(host).await;
     encode(&status)
 }
 
 async fn sign_out<H: Host>(host: &H) -> Result<Value, HostError> {
     let status = client::sign_out(host).await?;
     write::clear_credential_state(host).await?;
+    shell_guard::sync(host).await;
     encode(&status)
 }
 

@@ -3,6 +3,7 @@ use nacho_contracts::agent::{
 };
 use nacho_contracts::exec::{CodeModeRunReq, CodeModeRunRes};
 use nacho_contracts::llm::{CompleteReq, CompleteRes, ImageAttachment, ToolDef};
+use nacho_contracts::timer::ScheduleTimerReq;
 use nacho_contracts::tools::{
     InvokeToolReq, InvokeToolRes, ListToolsRes, ResolvePendingToolReq, ToolInvocation,
 };
@@ -14,7 +15,7 @@ use crate::attachments;
 use crate::compact;
 use crate::external;
 use crate::hooks::{self, TurnAdmission};
-use crate::host::{Host, HostError, call_json};
+use crate::host::{Host, HostError, call_json, call_void};
 use crate::machine::{self, Advance, ExecCall};
 use crate::store;
 
@@ -643,9 +644,31 @@ pub(crate) async fn resolve_pending_tool<H: Host>(
     }
     store::resume_turn(host, &checkpoint.session_id, checkpoint.step).await;
     emit_ui(host, &checkpoint).await;
+    if schedule_approval_resume(host, &checkpoint.session_id).await {
+        return Ok(machine::turn_response(&checkpoint, 0));
+    }
     let result = drive(host, checkpoint, None).await;
     finish_owned(host, &request.session_id, &result).await;
     result
+}
+
+async fn schedule_approval_resume<H: Host>(host: &H, session_id: &str) -> bool {
+    let Ok(payload) = serde_json::to_value(ResumeReq {
+        session_id: session_id.to_owned(),
+        step_budget: None,
+    }) else {
+        return false;
+    };
+    let request = ScheduleTimerReq {
+        timer_id: Some(format!("approval-resume:{session_id}")),
+        delay_ms: 50,
+        topic: crate::api::APPROVAL_RESUME_TOPIC.to_owned(),
+        payload,
+        owner_plugin_id: crate::manifest::ID.to_owned(),
+    };
+    call_void(host, services::TIMER, "schedule", &request)
+        .await
+        .is_ok()
 }
 
 async fn record_tool_result<H: Host>(

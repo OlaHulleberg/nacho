@@ -2,10 +2,11 @@
 
 use std::error::Error;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -25,6 +26,7 @@ use serde_json::{Value, json};
 struct GithubState {
     mutations: Mutex<Vec<String>>,
     issue_number: Mutex<u64>,
+    remote_branch: Mutex<Option<(String, String)>>,
 }
 
 async fn spawn_github() -> Result<(SocketAddr, Arc<GithubState>), Box<dyn Error>> {
@@ -32,6 +34,7 @@ async fn spawn_github() -> Result<(SocketAddr, Arc<GithubState>), Box<dyn Error>
     let app = Router::new()
         .route("/user", get(user))
         .route("/repos/octocat/demo", get(repo))
+        .route("/repos/octocat/demo/git/ref/heads/{branch}", get(branch_ref))
         .route("/repos/octocat/demo/issues", post(create_issue))
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -48,6 +51,22 @@ async fn user() -> Json<Value> {
 
 async fn repo() -> Json<Value> {
     Json(json!({"permissions": {"push": true, "triage": true}}))
+}
+
+async fn branch_ref(
+    State(state): State<Arc<GithubState>>,
+    Path(branch): Path<String>,
+) -> (StatusCode, Json<Value>) {
+    let remote = state.remote_branch.lock().unwrap().clone();
+    match remote {
+        Some((name, sha)) if name == branch => {
+            (StatusCode::OK, Json(json!({"object": {"sha": sha}})))
+        }
+        _ => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"message": "Not Found"})),
+        ),
+    }
 }
 
 async fn create_issue(State(state): State<Arc<GithubState>>) -> (StatusCode, Json<Value>) {
@@ -526,31 +545,38 @@ fn pending_loop_checkpoint(request_id: String) -> LoopCheckpoint {
 }
 
 async fn assert_loop_resumed(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
-    let events: GetEventsRes = call_json(
-        kernel,
-        services::SESSION,
-        "get_events",
-        &serde_json::to_value(GetEventsReq {
-            session_id: "s1".to_owned(),
-            after_seq: 0,
-            limit: None,
-        })?,
-    )
-    .await?;
-    assert!(
-        events
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let events: GetEventsRes = call_json(
+            kernel,
+            services::SESSION,
+            "get_events",
+            &serde_json::to_value(GetEventsReq {
+                session_id: "s1".to_owned(),
+                after_seq: 0,
+                limit: None,
+            })?,
+        )
+        .await?;
+        let has_result = events
             .events
             .iter()
-            .any(|event| event.kind == "tool_result")
-    );
-    assert!(events.events.iter().any(|event| {
-        event.kind == "assistant_message"
-            && event.payload["content"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("Done. Tool output:")
-    }));
-    Ok(())
+            .any(|event| event.kind == "tool_result");
+        let has_answer = events.events.iter().any(|event| {
+            event.kind == "assistant_message"
+                && event.payload["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("Done. Tool output:")
+        });
+        if has_result && has_answer {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("loop did not resume after approval".into());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -600,10 +626,7 @@ fn run_git(dir: &std::path::Path, args: &[&str]) -> Result<String, Box<dyn Error
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn push_prepares_exact_real_local_commit_for_approval() -> Result<(), Box<dyn Error>> {
-    let (github_addr, _github) = spawn_github().await?;
-    let (kernel, _rpc) = setup_kernel(github_addr).await?;
+async fn prepare_push_repo() -> Result<(PathBuf, String, String, String), Box<dyn Error>> {
     let temp = std::env::temp_dir().join(format!("nacho-push-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temp);
     std::fs::create_dir_all(&temp)?;
@@ -618,7 +641,20 @@ async fn push_prepares_exact_real_local_commit_for_approval() -> Result<(), Box<
         &["remote", "add", "origin", "https://github.com/octocat/demo"],
     )?;
     let branch = run_git(&temp, &["branch", "--show-current"])?;
+    let remote_head = run_git(&temp, &["rev-parse", "HEAD"])?;
+    std::fs::write(temp.join("file.txt"), "hello again\n")?;
+    run_git(&temp, &["add", "file.txt"])?;
+    run_git(&temp, &["commit", "-qm", "second"])?;
     let head = run_git(&temp, &["rev-parse", "HEAD"])?;
+    Ok((temp, branch, remote_head, head))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn push_prepares_exact_real_local_commit_for_approval() -> Result<(), Box<dyn Error>> {
+    let (github_addr, github) = spawn_github().await?;
+    let (kernel, _rpc) = setup_kernel(github_addr).await?;
+    let (temp, branch, remote_head, head) = prepare_push_repo().await?;
+    *github.remote_branch.lock().unwrap() = Some((branch.clone(), remote_head.clone()));
     let project: Value = call_json(
         &kernel,
         services::PROJECTS,
@@ -653,6 +689,7 @@ async fn push_prepares_exact_real_local_commit_for_approval() -> Result<(), Box<
     let state: Value = call_json(&kernel, services::GITHUB, "write_state", &Value::Null).await?;
     let request = &state["pending"][0];
     assert_eq!(request["op"]["source_sha"], head);
+    assert_eq!(request["op"]["expected_remote_sha"], remote_head);
     assert_eq!(request["op"]["branch"], branch);
     assert_eq!(
         request["summary"],

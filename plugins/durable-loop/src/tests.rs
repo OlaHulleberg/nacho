@@ -14,6 +14,7 @@ use nacho_contracts::llm::{
     CompleteReq, CompleteRes, ImageAttachment, ModelConfig, ToolCall, ToolDef,
 };
 use nacho_contracts::services;
+use nacho_contracts::timer::ScheduleTimerReq;
 use nacho_contracts::session::{
     AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq,
 };
@@ -354,6 +355,7 @@ struct FakeHost {
     pre_turn_override: Mutex<Option<(ModelConfig, Option<String>)>>,
     done_events: Mutex<Vec<Value>>,
     command_calls: Mutex<Vec<(String, Value)>>,
+    timers: Mutex<Vec<ScheduleTimerReq>>,
     commands_fail: bool,
     cancel_in_complete: Mutex<bool>,
     steer_in_complete: Mutex<Option<nacho_contracts::agent::SteerReq>>,
@@ -409,6 +411,19 @@ impl FakeHost {
             (services::STORAGE, "kv_put") => self.kv_put(input),
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
             (services::COMMANDS, _) => self.record_command(method, input),
+            (services::TIMER, "schedule") => {
+                let request: ScheduleTimerReq = decode(input)?;
+                let timer_id = request
+                    .timer_id
+                    .clone()
+                    .unwrap_or_else(|| "timer-1".to_owned());
+                let delay_ms = request.delay_ms;
+                self.timers
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(request);
+                Ok(json!({"timer_id": timer_id, "delay_ms": delay_ms}))
+            }
             (services::FILE_STORE, "resolve_for_session") => self.file_resolve(input),
             (services::FILE_STORE, "read_bytes") => self.file_read_bytes(input),
             _ => Err(HostError::new("unknown", "unknown method")),
@@ -1504,11 +1519,31 @@ fn pending_tool_approval_suspends_and_resumes_with_actual_result() {
     ))
     .unwrap();
     let turn: TurnRes = decode(resolved).unwrap();
-    assert!(matches!(turn.phase, LoopPhase::Completed { ref answer } if answer == "approved done"));
+    assert!(matches!(turn.phase, LoopPhase::PendingModel));
     let events = host.events.lock().unwrap().clone();
     assert!(events.iter().any(|(kind, payload)| {
         kind == "tool_result"
             && payload["call_id"] == "call-1"
             && payload["result"]["summary"] == "Created issue #5"
     }));
+    assert!(!events.iter().any(|(kind, _)| kind == "assistant_message"));
+    let timer = host
+        .timers
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .pop()
+        .expect("approval resume timer");
+    assert_eq!(timer.topic, api::APPROVAL_RESUME_TOPIC);
+    assert_eq!(timer.owner_plugin_id, crate::manifest::ID);
+    block_on(api::handle_event(&host, &timer.topic, timer.payload.clone())).unwrap();
+    let checkpoint = host
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+        .expect("checkpoint");
+    assert!(matches!(
+        checkpoint.phase,
+        LoopPhase::Completed { ref answer } if answer == "approved done"
+    ));
 }
