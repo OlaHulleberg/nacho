@@ -5,8 +5,7 @@ use nacho_contracts::usage::{UsageLimitSnapshot, UsageLimitWindow};
 use serde_json::json;
 
 use super::primitives::{
-    badge, bold, boxed, card, heading, hero_num, hrow, icon, icon_btn, mono, section_header, text,
-    vcol,
+    badge, bold, boxed, card, heading, hero_num, hrow, icon, mono, section_header, text, vcol,
 };
 use super::{UsageRenderData, filters, provider_color};
 use crate::manifest::ID;
@@ -32,8 +31,11 @@ pub(crate) fn render_limits_tab(data: &UsageRenderData<'_>) -> UiNode {
 }
 
 fn limits_heading(data: &UsageRenderData<'_>) -> UiNode {
+    let refreshing = data.state.is_refreshing(data.now_ms);
     let mut right = vec![filters(data)];
-    if let Some(at) = data
+    if refreshing {
+        right.push(text("Refreshing…", TextSize::Xs, UiTone::Muted));
+    } else if let Some(at) = data
         .state
         .refreshed_at_ms
         .filter(|_| data.state.status_message.is_none())
@@ -47,13 +49,20 @@ fn limits_heading(data: &UsageRenderData<'_>) -> UiNode {
         right.push(text(label, TextSize::Xs, UiTone::Muted));
     }
     if !data.snapshots.is_empty() {
-        right.push(icon_btn(
-            "usage-refresh",
-            "refresh-cw",
-            "Refresh limits",
-            "refresh",
-            json!({ "force": true }),
-        ));
+        right.push(UiNode::ActionButton {
+            id: "usage-refresh".to_owned(),
+            label: None,
+            icon: Some("refresh-cw".to_owned()),
+            tooltip: Some("Refresh limits".to_owned()),
+            variant: ButtonVariant::Icon,
+            service: nacho_contracts::services::USAGE.to_owned(),
+            plugin_id: ID.to_owned(),
+            action_id: "refresh".to_owned(),
+            payload: json!({ "force": true }),
+            field_ids: Vec::new(),
+            disabled: false,
+            loading: refreshing,
+        });
     }
     let mut sections = vec![section_header(
         heading("Rate limits", 28),
@@ -89,6 +98,7 @@ fn key(mark: &str, label: &str) -> UiNode {
 }
 
 fn empty_limits_state(data: &UsageRenderData<'_>) -> UiNode {
+    let refreshing = data.state.is_refreshing(data.now_ms);
     let filtered = data.state.provider_filter.is_some() || data.state.env_filter.is_some();
     let (title, message) = if data.state.status_is_error {
         (
@@ -101,6 +111,11 @@ fn empty_limits_state(data: &UsageRenderData<'_>) -> UiNode {
         (
             "No limits reported",
             "Sign in to a supported provider or harness, then refresh to check again.",
+        )
+    } else if refreshing {
+        (
+            "Check your available quota",
+            "Refreshing limits in the background…",
         )
     } else {
         (
@@ -126,7 +141,7 @@ fn empty_limits_state(data: &UsageRenderData<'_>) -> UiNode {
                 payload: json!({ "force": true }),
                 field_ids: Vec::new(),
                 disabled: false,
-                loading: false,
+                loading: refreshing,
             }],
         ),
     ])

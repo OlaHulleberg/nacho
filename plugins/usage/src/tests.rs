@@ -907,9 +907,7 @@ fn load_pricing_map_falls_back_to_lookup_on_unknown_method() {
     assert!((cost - 7.0).abs() < 1e-6);
 }
 
-#[test]
-fn auto_tab_open_refresh_uses_swr_force_false_and_explicit_refresh_uses_force_true() {
-    let host = FakeHost::default();
+fn seed_alpha_limit(host: &FakeHost) {
     *host.limits_res.lock().unwrap() = Some(UsageLimitsRes {
         snapshots: vec![UsageLimitSnapshot {
             source_id: "acp_alpha".to_owned(),
@@ -919,17 +917,38 @@ fn auto_tab_open_refresh_uses_swr_force_false_and_explicit_refresh_uses_force_tr
             ..UsageLimitSnapshot::default()
         }],
     });
+}
 
-    usage_action(&host, "set_tab", json!({ "tab": "limits" }));
+fn rewind_limits_checked_at(host: &FakeHost, checked_at_ms: u64) {
+    let mut cached = block_on(crate::store::load_limits(host));
+    cached.checked_at_ms = checked_at_ms;
+    block_on(crate::store::save_limits(host, &cached)).unwrap();
+    let mut state = block_on(crate::store::load_state(host));
+    state.auto_refreshed_at_ms = Some(checked_at_ms);
+    state.refreshed_at_ms = Some(checked_at_ms);
+    block_on(crate::store::save_state(host, &state)).unwrap();
+}
+
+#[test]
+fn open_usage_refreshes_limits_in_background_on_any_tab() {
+    let host = FakeHost::default();
+    seed_alpha_limit(&host);
+
+    usage_action(&host, "set_tab", json!({ "tab": "cost" }));
     let _ = usage_call(&host, "render_ui", Value::Null);
     assert!(host.limit_requests.lock().unwrap().is_empty());
 
     let timers = host.scheduled_timers.lock().unwrap().clone();
     assert_eq!(timers.len(), 1);
     assert_eq!(timers[0].timer_id.as_deref(), Some(REFRESH_LIMITS_TOPIC));
-    assert_eq!(timers[0].delay_ms, 10);
+    assert_eq!(timers[0].delay_ms, 0);
     assert_eq!(timers[0].owner_plugin_id, ID);
-    assert_eq!(timers[0].payload["force"], json!(false));
+    assert_eq!(timers[0].payload["force"], json!(true));
+
+    usage_action(&host, "set_tab", json!({ "tab": "limits" }));
+    let loading_view = usage_call(&host, "render_ui", Value::Null).to_string();
+    assert!(loading_view.contains("Refreshing limits in the background"));
+    assert_eq!(host.scheduled_timers.lock().unwrap().len(), 1);
 
     block_on(api::on_event(
         &host,
@@ -937,29 +956,38 @@ fn auto_tab_open_refresh_uses_swr_force_false_and_explicit_refresh_uses_force_tr
         timers[0].payload.clone(),
     ))
     .unwrap();
-    {
-        let reqs = host.limit_requests.lock().unwrap();
-        assert_eq!(reqs.len(), 1);
-        assert!(!reqs[0].force);
-    }
+    let reqs = host.limit_requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].force);
 
-    let _ = usage_call(&host, "render_ui", Value::Null);
-    assert_eq!(host.scheduled_timers.lock().unwrap().len(), 1);
-
-    let _ = usage_call(&host, "refresh_limits", Value::Null);
-    {
-        let reqs = host.limit_requests.lock().unwrap();
-        assert_eq!(reqs.len(), 2);
-        assert!(!reqs[1].force);
-    }
-
-    usage_action(&host, "refresh", json!({ "force": true }));
-    {
-        let reqs = host.limit_requests.lock().unwrap();
-        assert_eq!(reqs.len(), 3);
-        assert!(reqs[2].force);
-    }
+    let fresh_view = usage_call(&host, "render_ui", Value::Null).to_string();
+    assert!(fresh_view.contains("Checked just now"));
+    assert!(!fresh_view.contains("Refreshing…"));
 
     block_on(api::unmount(&host)).unwrap();
     assert_eq!(*host.cancelled_owners.lock().unwrap(), vec![ID]);
+}
+
+#[test]
+fn open_usage_skips_auto_refresh_within_five_minutes_and_refreshes_after() {
+    let host = FakeHost::default();
+    seed_alpha_limit(&host);
+
+    let _ = usage_call(&host, "refresh_limits", Value::Null);
+    assert!(!host.limit_requests.lock().unwrap()[0].force);
+
+    let now = crate::host::now_ms();
+    rewind_limits_checked_at(&host, now.saturating_sub(4 * 60 * 1_000));
+    let _ = usage_call(&host, "render_ui", Value::Null);
+    assert!(host.scheduled_timers.lock().unwrap().is_empty());
+
+    rewind_limits_checked_at(&host, now.saturating_sub(5 * 60 * 1_000 + 1_000));
+    let refreshing_view = usage_call(&host, "render_ui", Value::Null).to_string();
+    assert!(refreshing_view.contains("Refreshing…"));
+    assert_eq!(host.scheduled_timers.lock().unwrap().len(), 1);
+
+    usage_action(&host, "refresh", json!({ "force": true }));
+    let reqs = host.limit_requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[1].force);
 }

@@ -66,8 +66,47 @@ pub(crate) struct SseTurnOutcome {
 #[derive(Default)]
 struct SseAccum {
     text: String,
+    flushed: Vec<String>,
     prompt_tokens: Option<u32>,
     context_window: Option<u32>,
+}
+
+impl SseAccum {
+    fn flush_segment(&mut self, explicit: Option<&str>) {
+        let buffered = std::mem::take(&mut self.text);
+        let segment = explicit
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or(buffered);
+        if !segment.trim().is_empty() {
+            self.flushed.push(segment);
+        }
+    }
+
+    fn resolve_answer(self, final_answer: Option<String>) -> String {
+        if self.flushed.is_empty() {
+            return final_answer.unwrap_or(self.text);
+        }
+        if !self.text.trim().is_empty() {
+            return match final_answer {
+                Some(ans) if !starts_with_flushed(&ans, &self.flushed) => ans,
+                _ => self.text,
+            };
+        }
+        match final_answer {
+            Some(ans) if !ans.trim().is_empty() && !starts_with_flushed(&ans, &self.flushed) => ans,
+            _ => String::new(),
+        }
+    }
+}
+
+fn starts_with_flushed(answer: &str, flushed: &[String]) -> bool {
+    let trimmed = answer.trim();
+    flushed
+        .first()
+        .map(|seg| seg.trim())
+        .filter(|seg| !seg.is_empty())
+        .is_some_and(|first| trimmed.starts_with(first))
 }
 
 pub(crate) async fn parse_and_emit_sse<H: Host>(
@@ -100,11 +139,13 @@ pub(crate) async fn parse_and_emit_sse<H: Host>(
             "ACP proxy stream closed before completion",
         ));
     }
+    let prompt_tokens = acc.prompt_tokens;
+    let context_window = acc.context_window;
     Ok(SseTurnOutcome {
-        answer: final_answer.unwrap_or(acc.text),
+        answer: acc.resolve_answer(final_answer),
         external_session_id,
-        prompt_tokens: acc.prompt_tokens,
-        context_window: acc.context_window,
+        prompt_tokens,
+        context_window,
     })
 }
 
@@ -121,7 +162,14 @@ async fn handle_sse_value<H: Host>(
             }
             Ok(None)
         }
+        Some("assistant_segment") => {
+            acc.flush_segment(value.get("text").and_then(Value::as_str));
+            Ok(None)
+        }
         Some("thinking" | "tool_call" | "tool_result") => {
+            if value.get("type").and_then(Value::as_str) == Some("tool_call") {
+                acc.flush_segment(None);
+            }
             emit_activity_event(host, ctx.session_id, ctx.turn_id, value).await;
             Ok(None)
         }
@@ -341,5 +389,33 @@ mod tests {
             &mut total,
         );
         assert_eq!(total.prompt_tokens, Some(87_030));
+    }
+
+    #[test]
+    fn resolve_answer_returns_only_final_segment_for_new_and_legacy_proxies() {
+        let mut modern = SseAccum::default();
+        modern.flushed.push("Inspecting workspace.".to_owned());
+        modern.text.push_str("Saved ocean ASCII art.");
+        assert_eq!(
+            modern.resolve_answer(Some("Saved ocean ASCII art.".to_owned())),
+            "Saved ocean ASCII art."
+        );
+
+        let mut legacy = SseAccum::default();
+        legacy.flushed.push("Inspecting workspace.".to_owned());
+        legacy.text.push_str("Saved ocean ASCII art.");
+        assert_eq!(
+            legacy.resolve_answer(Some(
+                "Inspecting workspace.\n\nSaved ocean ASCII art.".to_owned()
+            )),
+            "Saved ocean ASCII art."
+        );
+
+        let mut no_trailing = SseAccum::default();
+        no_trailing.flushed.push("Inspecting workspace.".to_owned());
+        assert_eq!(
+            no_trailing.resolve_answer(Some("Inspecting workspace.".to_owned())),
+            ""
+        );
     }
 }

@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -72,6 +73,54 @@ where
 {
     let _ = host.call(service, method, encode(request)?).await?;
     Ok(())
+}
+
+pub(crate) fn join_all<F: Future>(futures: Vec<F>) -> JoinAll<F> {
+    JoinAll {
+        items: futures
+            .into_iter()
+            .map(|future| JoinItem::Pending(Box::pin(future)))
+            .collect(),
+    }
+}
+
+enum JoinItem<F: Future> {
+    Pending(Pin<Box<F>>),
+    Done(F::Output),
+    Taken,
+}
+
+pub(crate) struct JoinAll<F: Future> {
+    items: Vec<JoinItem<F>>,
+}
+
+impl<F: Future> Unpin for JoinAll<F> {}
+
+impl<F: Future> Future for JoinAll<F> {
+    type Output = Vec<F::Output>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let mut all_done = true;
+        for item in &mut this.items {
+            if let JoinItem::Pending(fut) = item {
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(out) => *item = JoinItem::Done(out),
+                    Poll::Pending => all_done = false,
+                }
+            }
+        }
+        if !all_done {
+            return Poll::Pending;
+        }
+        let mut results = Vec::with_capacity(this.items.len());
+        for item in &mut this.items {
+            if let JoinItem::Done(out) = std::mem::replace(item, JoinItem::Taken) {
+                results.push(out);
+            }
+        }
+        Poll::Ready(results)
+    }
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

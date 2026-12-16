@@ -134,29 +134,6 @@ pub(crate) fn badge(label: impl Into<String>, tone: UiTone) -> UiNode {
     }
 }
 
-pub(crate) fn icon_btn(
-    id: &str,
-    icon: &str,
-    tooltip: &str,
-    action_id: &str,
-    payload: Value,
-) -> UiNode {
-    UiNode::ActionButton {
-        id: id.to_owned(),
-        label: None,
-        icon: Some(icon.to_owned()),
-        tooltip: Some(tooltip.to_owned()),
-        variant: ButtonVariant::Icon,
-        service: services::USAGE.to_owned(),
-        plugin_id: ID.to_owned(),
-        action_id: action_id.to_owned(),
-        payload,
-        field_ids: Vec::new(),
-        disabled: false,
-        loading: false,
-    }
-}
-
 pub(crate) struct SegItem {
     pub id: String,
     pub label: String,
