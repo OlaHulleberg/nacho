@@ -22,6 +22,7 @@ function nodeId(node) {
     case "toggle_switch":
     case "collapsible":
     case "image_gallery":
+    case "canvas":
       return node.id;
     case "text_input":
     case "composer":

@@ -7,6 +7,7 @@ mod lightbox;
 mod media;
 mod remote_image;
 mod render_anim;
+mod render_canvas;
 mod render_chat_list;
 mod render_composer;
 mod render_content;

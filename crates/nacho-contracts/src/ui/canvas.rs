@@ -98,6 +98,7 @@ impl CanvasShape {
 pub fn canvas_outline(shapes: &[CanvasShape]) -> Vec<String> {
     shapes
         .iter()
+        .take(CANVAS_MAX_SHAPES)
         .filter_map(|s| match (s.id(), s.label()) {
             (Some(id), Some(label)) => Some(format!("{} {id}: {label}", s.kind())),
             (Some(id), None) => Some(format!("{} {id}", s.kind())),
@@ -115,7 +116,8 @@ mod tests {
     #[test]
     fn canvas_round_trips_as_tagged_json() {
         let raw = serde_json::json!({
-            "type": "canvas", "id": "floor", "width": 400, "height": 240, "action_id": "pick",
+            "type": "canvas", "id": "floor", "width": 400, "height": 240,
+            "on_click": {"service": "service.demo", "action_id": "pick", "payload": {"floor": 1}},
             "shapes": [
                 {"kind": "rect", "id": "room-a", "x": 10, "y": 10, "w": 80, "h": 40, "label": "Room A", "fill": "#2E7D32"},
                 {"kind": "line", "x1": 0, "y1": 0, "x2": 50, "y2": 50, "arrow": true, "stroke": "#FFFFFF"},
@@ -123,8 +125,9 @@ mod tests {
             ]
         });
         let node: UiNode = serde_json::from_value(raw.clone()).unwrap();
-        let UiNode::Canvas { shapes, width, .. } = &node else { panic!("not a canvas") };
+        let UiNode::Canvas { shapes, width, on_click, .. } = &node else { panic!("not a canvas") };
         assert_eq!(*width, 400);
+        assert_eq!(on_click.as_ref().map(|t| t.action_id.as_str()), Some("pick"));
         assert_eq!(shapes.len(), 3);
         assert_eq!(shapes[0].id(), Some("room-a"));
         let back = serde_json::to_value(&node).unwrap();

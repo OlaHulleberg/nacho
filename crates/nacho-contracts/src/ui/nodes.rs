@@ -406,12 +406,8 @@ pub enum UiNode {
         background: Option<String>,
         #[serde(default)]
         shapes: Vec<CanvasShape>,
-        #[serde(default)]
-        service: String,
-        #[serde(default)]
-        plugin_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        action_id: Option<String>,
+        on_click: Option<UiActionTarget>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         alt: Option<String>,
     },
