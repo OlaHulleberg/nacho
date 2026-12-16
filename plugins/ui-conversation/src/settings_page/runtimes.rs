@@ -134,7 +134,6 @@ fn runtime_inventory_panel(
                 padding_y: Some(10),
                 radius: Some(8),
                 bg: Some(SurfaceBg::Card),
-                border: Some(BorderSide::All),
                 ..NodeStyle::default()
             },
             rows,

@@ -1,7 +1,4 @@
-use gpui::{
-    AnyElement, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _,
-    Styled as _, div, px,
-};
+use gpui::{AnyElement, Focusable as _, IntoElement, ParentElement as _, Styled as _, div, px};
 use gpui_component::input::Input;
 use gpui_component::{FocusableExt as _, Icon, Sizable as _, Size, h_flex};
 use nacho_contracts::ui::UiNode;
@@ -11,12 +8,7 @@ use crate::theme::NachoPalette;
 use crate::ui_renderer::RenderCtx;
 
 fn text_input_shell(focused: bool, palette: NachoPalette) -> gpui::Div {
-    let hover_border = if focused {
-        palette.accent
-    } else {
-        palette.border_strong
-    };
-    h_flex()
+    let el = h_flex()
         .w_full()
         .min_w_0()
         .overflow_hidden()
@@ -25,10 +17,12 @@ fn text_input_shell(focused: bool, palette: NachoPalette) -> gpui::Div {
         .px_3()
         .py_1p5()
         .rounded(px(8.))
-        .bg(palette.code_bg)
-        .border_2()
-        .border_color(if focused { palette.accent } else { palette.border })
-        .hover(move |s| s.border_color(hover_border))
+        .bg(palette.code_bg);
+    if focused {
+        el.shadow(vec![palette.ring()])
+    } else {
+        el
+    }
 }
 
 pub(crate) fn render_text_input(
@@ -94,8 +88,6 @@ fn render_shortcut_badge(hint: &str, palette: NachoPalette) -> AnyElement {
         .py_0p5()
         .rounded(px(4.))
         .bg(palette.panel)
-        .border_1()
-        .border_color(palette.border)
         .font_family(crate::theme::ui_mono())
         .text_xs()
         .text_color(palette.muted)

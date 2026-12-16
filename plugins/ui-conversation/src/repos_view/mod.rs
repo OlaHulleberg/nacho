@@ -8,7 +8,7 @@ pub(crate) use navigation::{breadcrumb, search, tab_bar};
 
 use nacho_contracts::services;
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, FontWeightSpec, Justify, NodeColors, NodeStyle,
+    Align, Axis, ButtonVariant, FontWeightSpec, Justify, NodeColors, NodeStyle,
     SurfaceBg, TextSize, UiNode, UiTone,
 };
 use serde::Deserialize;
@@ -175,19 +175,18 @@ pub(crate) fn repos_section(repos: &ReposState) -> Vec<UiNode> {
     rows
 }
 
-pub(super) fn colored_icon_tile(icon: &str, bg: &str, border: &str, fg: &str, size: u16) -> UiNode {
+pub(super) fn colored_icon_tile(icon: &str, bg: &str, _border: &str, fg: &str, size: u16) -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
             width: Some(size),
             height: Some(size),
             radius: Some(size * 27 / 100),
-            border: Some(BorderSide::All),
             align: Some(Align::Center),
             justify: Some(Justify::Center),
             colors: Some(NodeColors {
                 bg: Some(bg.to_owned()),
-                border: Some(border.to_owned()),
+                border: None,
                 hover_bg: None,
                 hover_border: None,
                 text: None,
@@ -272,7 +271,6 @@ pub(super) fn group_style() -> NodeStyle {
         axis: Axis::Vertical,
         radius: Some(12),
         bg: Some(SurfaceBg::Card),
-        border: Some(BorderSide::All),
         ..NodeStyle::default()
     }
 }

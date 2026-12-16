@@ -152,24 +152,10 @@ fn composer_shell(
     cx: &mut Context<'_, NachoApp>,
 ) -> gpui::Div {
     let drop_fid = field_id.to_owned();
-    v_flex()
+    let el = v_flex()
         .w_full()
-        .rounded(px(16.))
+        .rounded(px(18.))
         .bg(palette.card)
-        .border_2()
-        .border_color(if focused {
-            palette.accent
-        } else {
-            palette.border
-        })
-        .hover(move |s| {
-            if focused {
-                s.border_color(palette.accent)
-            } else {
-                s.border_color(palette.border_strong)
-            }
-        })
-        .shadow_md()
         .px_4()
         .pt_3p5()
         .pb_2p5()
@@ -180,7 +166,12 @@ fn composer_shell(
             } else {
                 this.attach_image_paths(&drop_fid, &paths.0, window, cx);
             }
-        }))
+        }));
+    if focused {
+        el.shadow(vec![palette.ring()])
+    } else {
+        el
+    }
 }
 
 fn render_composer_textarea(
@@ -330,8 +321,6 @@ fn render_vision_warning(hint: Option<&str>, palette: NachoPalette) -> AnyElemen
         .py_1()
         .rounded(px(7.))
         .bg(palette.pending_bg)
-        .border_1()
-        .border_color(palette.pending_fg)
         .child(
             Icon::empty()
                 .path(resolve_icon_path("triangle-alert"))

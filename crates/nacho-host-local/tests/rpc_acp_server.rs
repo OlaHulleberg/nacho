@@ -267,7 +267,7 @@ async fn ui_snapshot_tracks_surfaces_and_theme_lifecycle() -> Result<(), Box<dyn
         .ok_or("missing surfaces")?;
     assert!(surfaces.iter().any(|s| s["id"] == "nacho.ui.shell.window-root"));
     assert!(!surfaces.iter().any(|s| s["id"] == "test.ui.surface"));
-    assert_eq!(after["result"]["theme"]["accent"], "#EF9869");
+    assert_eq!(after["result"]["theme"]["accent"], "#F0A77C");
 
     server.abort();
     Ok(())

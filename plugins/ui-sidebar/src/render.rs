@@ -248,7 +248,6 @@ fn compact_rail(footer_ext: Vec<UiNode>, dock: UiNode) -> UiNode {
             height: Some(46),
             align: Some(Align::Center),
             justify: Some(Justify::Center),
-            border: Some(BorderSide::Bottom),
             window_region: WindowRegion::Drag,
             ..NodeStyle::default()
         },
@@ -347,7 +346,6 @@ fn top_bar() -> UiNode {
         .build();
     let mut style = nodes::bar_style(46);
     style.padding_x = Some(12);
-    style.border = Some(BorderSide::Bottom);
     style.window_region = WindowRegion::Drag;
     nodes::boxed(style, vec![brand, toggle])
 }
@@ -522,7 +520,6 @@ fn archived_dock(input: &ThreadListInput<'_>) -> Option<UiNode> {
             axis: Axis::Horizontal,
             height: Some(44),
             align: Some(Align::Center),
-            border: Some(BorderSide::Top),
             padding_x: Some(8),
             gap: Some(8),
             ..Default::default()
@@ -679,7 +676,7 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
                 padding_x: Some(10),
                 padding_y: Some(6),
                 gap: Some(2),
-                bg: selected.then_some(SurfaceBg::AccentSoft),
+                bg: selected.then_some(SurfaceBg::Card),
                 radius: Some(9),
                 ..NodeStyle::default()
             },
@@ -731,21 +728,11 @@ fn thread_card_top(
     selected: bool,
     activity: Option<&TitleActivity>,
 ) -> UiNode {
-    let tint = if selected {
-        UiTone::Default
-    } else {
-        UiTone::Accent
-    };
-    let (label, text_motion) = title_presentation(session, activity, tint);
-    let max_chars = if selected { 25 } else { 26 };
+    let (label, text_motion) = title_presentation(session, activity, UiTone::Accent);
     let title = nodes::truncated_label(
-        truncate_label(label, max_chars),
+        truncate_label(label, 26),
         TextSize::Sm,
-        if selected {
-            UiTone::Accent
-        } else {
-            UiTone::Default
-        },
+        UiTone::Default,
         selected,
     );
     nodes::boxed(
@@ -757,7 +744,7 @@ fn thread_card_top(
             ..NodeStyle::default()
         },
         vec![
-            navigation::thread_heading(&session.id, title, selected, text_motion),
+            navigation::thread_heading(&session.id, title, text_motion),
             archive_trigger(session, group_id),
         ],
     )

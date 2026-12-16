@@ -15,7 +15,7 @@ use nacho_contracts::session::{
 use nacho_contracts::storage::{KvGetReq, KvGetRes, LogTailReq};
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, Justify, LayoutTransition, NodeStyle, SuggestGroup,
+    Align, Axis, ButtonVariant, Justify, LayoutTransition, NodeStyle, SuggestGroup,
     SurfaceBg, TextMotion, TextMotionKind, TextSize, UiActionReq, UiNode, UiTone, WindowRegion,
 };
 use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
@@ -1213,7 +1213,6 @@ pub(crate) fn banner(message: &str) -> UiNode {
         padding_y: Some(10),
         radius: Some(10),
         bg: Some(bg),
-        border: Some(BorderSide::All),
         animation: Some(nodes::menu_slide_down()),
         ..NodeStyle::default()
     };
@@ -1308,7 +1307,6 @@ fn header_style() -> NodeStyle {
         axis: Axis::Horizontal,
         height: Some(46),
         padding_x: Some(18),
-        border: Some(BorderSide::Bottom),
         align: Some(Align::Center),
         justify: Some(Justify::Between),
         window_region: WindowRegion::Drag,

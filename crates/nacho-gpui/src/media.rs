@@ -285,8 +285,6 @@ pub fn render_inline_token_chip(
                 .size(px(15.))
                 .rounded(px(3.))
                 .object_fit(ObjectFit::Cover)
-                .border_1()
-                .border_color(palette.border)
                 .flex_shrink_0(),
         );
     }
@@ -359,13 +357,11 @@ fn render_composer_thumb(
         .size(px(20.))
         .rounded(px(6.))
         .bg(rgba(0x000000BC))
-        .border_1()
-        .border_color(rgba(0xFFFFFF38))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .hover(|s| s.bg(rgba(0x000000E8)).border_color(rgba(0xFFFFFF70)))
+        .hover(|s| s.bg(rgba(0x000000E8)))
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             window.prevent_default();
             cx.stop_propagation();
@@ -386,11 +382,8 @@ fn render_composer_thumb(
         .size(px(58.))
         .rounded(px(10.))
         .overflow_hidden()
-        .border_1()
-        .border_color(palette.border)
         .bg(palette.panel)
         .cursor_pointer()
-        .hover(move |s| s.border_color(palette.border_strong))
         .on_click(rctx.cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
             this.open_lightbox(all_entries.clone(), index, cx);
@@ -465,8 +458,6 @@ fn render_file_thumb(
         .size(px(58.))
         .rounded(px(10.))
         .overflow_hidden()
-        .border_1()
-        .border_color(palette.border)
         .bg(palette.panel)
         .child(
             img(preview.clone())
@@ -479,7 +470,6 @@ fn render_file_thumb(
     } else {
         card = card
             .cursor_pointer()
-            .hover(move |s| s.border_color(palette.border_strong))
             .on_click(rctx.cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.open_lightbox(all_entries.clone(), index, cx);
@@ -503,13 +493,11 @@ fn file_thumb_remove_btn(
         .size(px(20.))
         .rounded(px(6.))
         .bg(rgba(0x000000BC))
-        .border_1()
-        .border_color(rgba(0xFFFFFF38))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .hover(|s| s.bg(rgba(0x000000E8)).border_color(rgba(0xFFFFFF70)))
+        .hover(|s| s.bg(rgba(0x000000E8)))
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             window.prevent_default();
             cx.stop_propagation();
@@ -572,8 +560,6 @@ fn render_file_chip(
         .px_2()
         .py_1p5()
         .rounded(px(10.))
-        .border_1()
-        .border_color(palette.border)
         .bg(palette.panel)
         .child(badge)
         .child(meta)
@@ -648,11 +634,8 @@ pub fn render_image_gallery(
                 .size(px(size_px))
                 .rounded(px(10.))
                 .overflow_hidden()
-                .border_1()
-                .border_color(palette.border)
                 .bg(palette.panel)
                 .cursor_pointer()
-                .hover(move |s| s.border_color(palette.border_strong))
                 .on_click(rctx.cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.open_lightbox(all.clone(), idx, cx);

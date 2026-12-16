@@ -270,7 +270,6 @@ pub(crate) fn icon_tile(icon: &str, size: u16) -> UiNode {
             height: Some(size),
             radius: Some(size * 27 / 100),
             bg: Some(SurfaceBg::Hover),
-            border: Some(BorderSide::All),
             align: Some(Align::Center),
             justify: Some(Justify::Center),
             ..NodeStyle::default()
@@ -427,10 +426,7 @@ pub(crate) fn updates(state: &ReposState) -> Vec<UiNode> {
         );
         let updating = state.updating_plugins.iter().any(|id| id == &item.id);
         rows.push(nodes::boxed(
-            NodeStyle {
-                border: Some(BorderSide::Bottom),
-                ..row_style(12, 14)
-            },
+            row_style(12, 14),
             vec![tile(item), copy, catalog_action(item, updating)],
         ));
     }

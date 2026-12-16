@@ -1,6 +1,6 @@
 use nacho_contracts::accounts::{AccountProvider, AccountScope, AccountStatus, ListAccountsRes};
 use nacho_contracts::ui::{
-    Align, AnimationEasing, AnimationKind, AnimationSpec, BorderSide, ButtonVariant, DropdownItem,
+    Align, AnimationEasing, AnimationKind, AnimationSpec, ButtonVariant, DropdownItem,
     DropdownTriggerStyle, MenuDivider, MenuPlacement, NodeStyle, UiNode, UiTone,
 };
 use serde_json::{Value, json};
@@ -62,7 +62,6 @@ pub(super) fn dock(
             padding_x: expanded.then_some(8),
             padding_y: Some(8),
             align: (!expanded).then_some(Align::Center),
-            border: Some(BorderSide::Top),
             ..NodeStyle::default()
         },
         vec![trigger],

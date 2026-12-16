@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 
 import { parseMarkdown, parseInline } from "../markdown.js";
 import { chordMatches, matchKeybinding, parseChord } from "../keybindings.js";
-import { DARK, LIGHT, applyThemePatch, parseHexColor, paletteToCssVars, shiftLightness, withAlpha } from "../theme.js";
+import { DARK, LIGHT, applyThemePatch, mixHex, parseHexColor, paletteToCssVars, shiftLightness, withAlpha } from "../theme.js";
 import { ICON_NAMES, hasIcon, icon, sanitizeSvg } from "../icons.js";
 import { swipeHandlers } from "../mobile.js";
 import { boxStyle, clampSplitRatio, effectiveGridColumns, initialSplitRatio, planLayout, sidePanelWidth } from "../render/layout.js";
@@ -102,16 +102,22 @@ test("theme: patches derive dependent colors like the desktop renderer", () => {
   const light = applyThemePatch({ mode: "light", border: "#DDDDDD", hover: "#EEEEEE", accent: "#112233", danger: "#FF0000", radius: 6 });
   assert.equal(light.mode, "light");
   assert.equal(light.canvas, LIGHT.canvas);
-  assert.equal(light.borderStrong, shiftLightness("#DDDDDD", -0.08));
-  assert.equal(light.pressed, shiftLightness("#EEEEEE", -0.04));
-  assert.equal(light.accentHover, shiftLightness("#112233", 0.05));
-  assert.equal(light.accentSoft, "rgba(17, 34, 51, 0.14)");
+  assert.equal(light.borderStrong, mixHex("#DDDDDD", LIGHT.text, 0.08));
+  assert.equal(light.pressed, mixHex("#EEEEEE", LIGHT.text, 0.045));
+  assert.equal(light.control, mixHex(LIGHT.card, LIGHT.text, 0.045));
+  assert.equal(light.accentHover, mixHex("#112233", LIGHT.text, 0.08));
+  assert.equal(light.accentPressed, mixHex("#112233", LIGHT.text, 0.14));
+  assert.equal(light.accentSoft, "rgba(17, 34, 51, 0.1)");
+  assert.equal(light.hairline, withAlpha(LIGHT.text, 0.07));
+  assert.equal(light.hairlineSoft, withAlpha(LIGHT.text, 0.06));
+  assert.equal(light.floatingEdge, withAlpha(LIGHT.text, 0.08));
   assert.equal(light.dangerBg, "rgba(255, 0, 0, 0.14)");
   assert.equal(light.radius, 6);
   assert.deepEqual(applyThemePatch(null), DARK);
   assert.equal(applyThemePatch({ canvas: "not-a-color" }).canvas, DARK.canvas);
   const vars = paletteToCssVars(DARK);
   assert.equal(vars["--nacho-accent"], DARK.accent);
+  assert.equal(vars["--nacho-hairline"], DARK.hairline);
   assert.equal(vars["--nacho-radius"], "10px");
 });
 

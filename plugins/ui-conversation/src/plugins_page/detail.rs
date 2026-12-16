@@ -47,7 +47,7 @@ pub(super) fn render(
                 padding_y: Some(16),
                 bg: Some(SurfaceBg::Panel),
                 radius: Some(14),
-                border: Some(BorderSide::All),
+                border: Some(nacho_contracts::ui::BorderSide::All),
                 ..Default::default()
             },
             vec![nodes::row(8, vec![back]), body],

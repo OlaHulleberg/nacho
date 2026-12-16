@@ -108,9 +108,9 @@ fn mount_applies_obsidian_dark_by_default() {
     block_on(api::mount(&host)).expect("mount");
     let theme = host.last_theme().expect("theme");
     assert_eq!(theme.patch.mode.as_deref(), Some("dark"));
-    assert_eq!(theme.patch.canvas.as_deref(), Some("#121317"));
-    assert_eq!(theme.patch.panel.as_deref(), Some("#0F1014"));
-    assert_eq!(theme.patch.accent.as_deref(), Some("#EF9869"));
+    assert_eq!(theme.patch.canvas.as_deref(), Some("#19191B"));
+    assert_eq!(theme.patch.panel.as_deref(), Some("#141416"));
+    assert_eq!(theme.patch.accent.as_deref(), Some("#F0A77C"));
     assert_eq!(theme.patch.radius, Some(10));
 }
 
@@ -122,8 +122,8 @@ fn toggle_mode_switches_to_editorial_light() {
     assert_eq!(response.data["theme_mode"], "light");
     let theme = host.last_theme().expect("theme");
     assert_eq!(theme.patch.mode.as_deref(), Some("light"));
-    assert_eq!(theme.patch.canvas.as_deref(), Some("#FDFCF9"));
-    assert_eq!(theme.patch.accent.as_deref(), Some("#9E3A09"));
+    assert_eq!(theme.patch.canvas.as_deref(), Some("#F9F9F8"));
+    assert_eq!(theme.patch.accent.as_deref(), Some("#943D16"));
 }
 
 #[test]
@@ -182,8 +182,8 @@ fn switching_and_remounting_publish_one_base_patch_and_preserve_other_preference
         assert_eq!(request.plugin_id, crate::manifest::ID);
         assert_eq!(request.priority, 0);
     }
-    assert_eq!(themes[0].patch.canvas.as_deref(), Some("#FDFCF9"));
-    assert_eq!(themes[1].patch.canvas.as_deref(), Some("#121317"));
+    assert_eq!(themes[0].patch.canvas.as_deref(), Some("#F9F9F8"));
+    assert_eq!(themes[1].patch.canvas.as_deref(), Some("#19191B"));
     assert_eq!(themes[1].patch, themes[2].patch);
     assert_eq!(host.store.lock().unwrap()[&key]["overlay"], overlay);
 }

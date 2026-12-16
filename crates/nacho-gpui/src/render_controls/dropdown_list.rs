@@ -223,7 +223,7 @@ pub(super) fn render_dropdown_group_rail(
         .gap_2()
         .bg(palette.code_bg)
         .border_r_1()
-        .border_color(palette.border)
+        .border_color(palette.hairline_soft)
         .child(v_flex().w_full().items_center().gap_1().children(buttons));
     if !data.rail_actions.is_empty() {
         rail = rail.child(render_dropdown_rail_actions(
@@ -262,7 +262,7 @@ fn render_dropdown_rail_actions(
         .pt_1p5()
         .gap_1()
         .border_t_1()
-        .border_color(rctx.palette.border)
+        .border_color(rctx.palette.hairline_soft)
         .children(actions)
         .into_any_element()
 }
@@ -474,7 +474,7 @@ fn render_dropdown_footer(
         .w_full()
         .p_1p5()
         .border_t_1()
-        .border_color(rctx.palette.border)
+        .border_color(rctx.palette.hairline_soft)
         .children(rows)
         .into_any_element()
 }
@@ -494,7 +494,7 @@ fn render_dropdown_search(
         .gap_2()
         .px_2p5()
         .border_b_1()
-        .border_color(palette.border)
+        .border_color(palette.hairline_soft)
         .bg(palette.panel)
         .child(
             Icon::empty()
@@ -651,7 +651,7 @@ fn dropdown_divider(palette: NachoPalette) -> AnyElement {
         .w_full()
         .my_1()
         .h(px(1.))
-        .bg(palette.border)
+        .bg(palette.hairline_soft)
         .into_any_element()
 }
 

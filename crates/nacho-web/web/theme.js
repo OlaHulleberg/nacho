@@ -4,67 +4,78 @@
  *
  * @typedef {{
  *   mode: "dark" | "light",
- *   canvas: string, panel: string, card: string, hover: string, pressed: string,
+ *   canvas: string, panel: string, card: string, control: string, hover: string, pressed: string,
  *   codeBg: string, userBubble: string, border: string, borderStrong: string,
+ *   hairline: string, hairlineSoft: string, floatingEdge: string,
  *   text: string, muted: string, accent: string, accentSoft: string, accentHover: string,
- *   accentInk: string, successFg: string, successBg: string, warningFg: string,
+ *   accentPressed: string, accentInk: string, successFg: string, successBg: string, warningFg: string,
  *   warningBg: string, dangerFg: string, dangerBg: string, radius: number,
  * }} Palette
  */
 
 /** @type {Palette} */
-export const DARK = {
+export const DARK = derivePalette({
   mode: "dark",
   canvas: "#09090B",
   panel: "#0E0F12",
   card: "#141519",
+  control: "#141519",
   hover: "#1C1E24",
   pressed: "#24272F",
   codeBg: "#0C0D10",
   userBubble: "#1B1D23",
   border: "#22242B",
   borderStrong: "#343742",
+  hairline: "rgba(244, 245, 247, 0.07)",
+  hairlineSoft: "rgba(244, 245, 247, 0.06)",
+  floatingEdge: "rgba(244, 245, 247, 0.08)",
   text: "#F4F5F7",
   muted: "#9498A4",
   accent: "#5B76FF",
-  accentSoft: "rgba(91, 118, 255, 0.141)",
+  accentSoft: "rgba(91, 118, 255, 0.1)",
   accentHover: "#6F88FF",
+  accentPressed: "#7D94FF",
   accentInk: "#FFFFFF",
   successFg: "#34D399",
-  successBg: "rgba(16, 185, 129, 0.118)",
+  successBg: "rgba(52, 211, 153, 0.14)",
   warningFg: "#FBBF24",
-  warningBg: "rgba(245, 158, 11, 0.118)",
+  warningBg: "rgba(251, 191, 36, 0.14)",
   dangerFg: "#F87171",
-  dangerBg: "rgba(239, 68, 68, 0.133)",
+  dangerBg: "rgba(248, 113, 113, 0.14)",
   radius: 10,
-};
+});
 
 /** @type {Palette} */
-export const LIGHT = {
+export const LIGHT = derivePalette({
   mode: "light",
   canvas: "#FAFAFB",
   panel: "#F4F4F6",
   card: "#FFFFFF",
+  control: "#FFFFFF",
   hover: "#ECECEF",
   pressed: "#E2E2E8",
   codeBg: "#F2F2F5",
   userBubble: "#EBEBF0",
   border: "#E4E4E8",
   borderStrong: "#CFCFD8",
+  hairline: "rgba(24, 24, 27, 0.07)",
+  hairlineSoft: "rgba(24, 24, 27, 0.06)",
+  floatingEdge: "rgba(24, 24, 27, 0.08)",
   text: "#18181B",
   muted: "#6E6E78",
   accent: "#3B5BDB",
-  accentSoft: "rgba(59, 91, 219, 0.102)",
+  accentSoft: "rgba(59, 91, 219, 0.1)",
   accentHover: "#4C6EF5",
+  accentPressed: "#364FC7",
   accentInk: "#FFFFFF",
   successFg: "#059669",
-  successBg: "rgba(16, 185, 129, 0.094)",
+  successBg: "rgba(5, 150, 105, 0.14)",
   warningFg: "#D97706",
-  warningBg: "rgba(245, 158, 11, 0.094)",
+  warningBg: "rgba(217, 119, 6, 0.14)",
   dangerFg: "#DC2626",
-  dangerBg: "rgba(239, 68, 68, 0.102)",
+  dangerBg: "rgba(220, 38, 38, 0.14)",
   radius: 10,
-};
+});
 
 /**
  * @param {string | null | undefined} raw
@@ -134,6 +145,74 @@ export function shiftLightness(hex, delta) {
 }
 
 /**
+ * @param {string} baseHex
+ * @param {string} targetHex
+ * @param {number} weight
+ * @returns {string}
+ */
+export function mixHex(baseHex, targetHex, weight) {
+  const [r0, g0, b0] = hexToRgb(baseHex);
+  const [r1, g1, b1] = hexToRgb(targetHex);
+  const mix = (/** @type {number} */ a, /** @type {number} */ b) =>
+    Math.max(0, Math.min(255, Math.round(a + (b - a) * weight)))
+      .toString(16)
+      .padStart(2, "0");
+  return `#${mix(r0, r1)}${mix(g0, g1)}${mix(b0, b1)}`.toUpperCase();
+}
+
+/**
+ * @param {string} hex
+ * @returns {number}
+ */
+function relativeLuminance(hex) {
+  const channels = hexToRgb(hex).map((byte) => {
+    const c = byte / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+}
+
+/**
+ * @param {string} a
+ * @param {string} b
+ * @returns {number}
+ */
+function contrastRatio(a, b) {
+  const la = relativeLuminance(a);
+  const lb = relativeLuminance(b);
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+
+/**
+ * @param {string} bgHex
+ * @returns {string}
+ */
+function bestContrastInk(bgHex) {
+  return contrastRatio("#171619", bgHex) >= contrastRatio("#FFFFFF", bgHex) ? "#171619" : "#FFFFFF";
+}
+
+/**
+ * @param {Palette} out
+ * @returns {Palette}
+ */
+function derivePalette(out) {
+  out.hairline = withAlpha(out.text, 0.07);
+  out.hairlineSoft = withAlpha(out.text, 0.06);
+  out.floatingEdge = withAlpha(out.text, 0.08);
+  out.borderStrong = mixHex(out.border, out.text, 0.08);
+  out.pressed = mixHex(out.hover, out.text, 0.045);
+  out.control = mixHex(out.card, out.text, 0.045);
+  out.accentSoft = withAlpha(out.accent, 0.1);
+  out.accentHover = mixHex(out.accent, out.text, 0.08);
+  out.accentPressed = mixHex(out.accent, out.text, 0.14);
+  out.accentInk = bestContrastInk(out.accent);
+  out.successBg = withAlpha(out.successFg, 0.14);
+  out.warningBg = withAlpha(out.warningFg, 0.14);
+  out.dangerBg = withAlpha(out.dangerFg, 0.14);
+  return out;
+}
+
+/**
  * @param {string | null | undefined} mode
  * @returns {"dark" | "light" | null}
  */
@@ -151,43 +230,20 @@ export function applyThemePatch(patch, base = DARK) {
   const p = patch ?? {};
   const mode = parseMode(p.mode);
   const out = { ...(mode === "light" ? LIGHT : mode === "dark" ? DARK : base) };
-  const isLight = mode === "light";
   out.canvas = parseHexColor(p.canvas) ?? out.canvas;
   out.card = parseHexColor(p.surface) ?? out.card;
   out.panel = parseHexColor(p.panel) ?? out.panel;
-  const hover = parseHexColor(p.hover);
-  if (hover) {
-    out.hover = hover;
-    out.pressed = shiftLightness(hover, isLight ? -0.04 : 0.04);
-  }
+  out.hover = parseHexColor(p.hover) ?? out.hover;
   out.codeBg = parseHexColor(p.code_bg) ?? out.codeBg;
   out.userBubble = parseHexColor(p.user_bubble) ?? out.userBubble;
-  const border = parseHexColor(p.border);
-  if (border) {
-    out.border = border;
-    out.borderStrong = shiftLightness(border, isLight ? -0.08 : 0.08);
-  }
+  out.border = parseHexColor(p.border) ?? out.border;
   out.text = parseHexColor(p.text) ?? out.text;
   out.muted = parseHexColor(p.muted) ?? out.muted;
-  const accent = parseHexColor(p.accent);
-  if (accent) {
-    out.accent = accent;
-    out.accentSoft = withAlpha(accent, 0.14);
-    out.accentHover = shiftLightness(accent, 0.05);
-    const channels = hexToRgb(accent);
-    out.accentInk = Math.min(...channels) + Math.max(...channels) > 316 ? "#171619" : "#FFFFFF";
-  }
-  for (const [key, fg, bg] of /** @type {const} */ ([
-    ["success", "successFg", "successBg"],
-    ["warning", "warningFg", "warningBg"],
-    ["danger", "dangerFg", "dangerBg"],
-  ])) {
-    const color = parseHexColor(p[key]);
-    if (color) {
-      out[fg] = color;
-      out[bg] = withAlpha(color, 0.14);
-    }
-  }
+  out.accent = parseHexColor(p.accent) ?? out.accent;
+  out.successFg = parseHexColor(p.success) ?? out.successFg;
+  out.warningFg = parseHexColor(p.warning) ?? out.warningFg;
+  out.dangerFg = parseHexColor(p.danger) ?? out.dangerFg;
+  derivePalette(out);
   if (typeof p.radius === "number" && Number.isFinite(p.radius)) out.radius = p.radius;
   return out;
 }
@@ -201,17 +257,22 @@ export function paletteToCssVars(palette) {
     "--nacho-canvas": palette.canvas,
     "--nacho-panel": palette.panel,
     "--nacho-card": palette.card,
+    "--nacho-control": palette.control,
     "--nacho-hover": palette.hover,
     "--nacho-pressed": palette.pressed,
     "--nacho-code-bg": palette.codeBg,
     "--nacho-user-bubble": palette.userBubble,
     "--nacho-border": palette.border,
     "--nacho-border-strong": palette.borderStrong,
+    "--nacho-hairline": palette.hairline,
+    "--nacho-hairline-soft": palette.hairlineSoft,
+    "--nacho-floating-edge": palette.floatingEdge,
     "--nacho-text": palette.text,
     "--nacho-muted": palette.muted,
     "--nacho-accent": palette.accent,
     "--nacho-accent-soft": palette.accentSoft,
     "--nacho-accent-hover": palette.accentHover,
+    "--nacho-accent-pressed": palette.accentPressed,
     "--nacho-accent-ink": palette.accentInk,
     "--nacho-success": palette.successFg,
     "--nacho-success-bg": palette.successBg,
@@ -300,16 +361,16 @@ export function toneBadge(tone) {
 export function toneCard(tone) {
   switch (tone) {
     case "accent":
-      return { bg: "var(--nacho-accent-soft)", border: "var(--nacho-accent)", title: "var(--nacho-accent)" };
+      return { bg: "var(--nacho-accent-soft)", border: "transparent", title: "var(--nacho-accent)" };
     case "muted":
-      return { bg: "var(--nacho-card)", border: "var(--nacho-border)", title: "var(--nacho-muted)" };
+      return { bg: "var(--nacho-card)", border: "transparent", title: "var(--nacho-muted)" };
     case "success":
-      return { bg: "var(--nacho-success-bg)", border: "var(--nacho-success)", title: "var(--nacho-success)" };
+      return { bg: "var(--nacho-success-bg)", border: "transparent", title: "var(--nacho-success)" };
     case "warning":
-      return { bg: "var(--nacho-warning-bg)", border: "var(--nacho-warning)", title: "var(--nacho-warning)" };
+      return { bg: "var(--nacho-warning-bg)", border: "transparent", title: "var(--nacho-warning)" };
     case "danger":
-      return { bg: "var(--nacho-danger-bg)", border: "var(--nacho-danger)", title: "var(--nacho-danger)" };
+      return { bg: "var(--nacho-danger-bg)", border: "transparent", title: "var(--nacho-danger)" };
     default:
-      return { bg: "var(--nacho-panel)", border: "var(--nacho-border)", title: "var(--nacho-text)" };
+      return { bg: "var(--nacho-card)", border: "transparent", title: "var(--nacho-text)" };
   }
 }

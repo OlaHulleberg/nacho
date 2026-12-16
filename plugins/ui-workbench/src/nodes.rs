@@ -1,6 +1,6 @@
 use nacho_contracts::ui::{
-    Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide, ButtonVariant, Justify,
-    LayoutTransition, NodeStyle, ShadowSize, SurfaceBg, TextSize, UiNode, UiTone,
+    Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, ButtonVariant, Justify,
+    LayoutTransition, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
 };
 
 use crate::manifest::ID;
@@ -13,9 +13,7 @@ pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
             axis: Axis::Vertical,
             max_height_pct: Some(100),
             bg: Some(SurfaceBg::Card),
-            border: Some(BorderSide::All),
             radius: Some(14),
-            shadow: Some(ShadowSize::Sm),
             animation: Some(AnimationSpec {
                 kind: AnimationKind::SlideLeft,
                 duration_ms: DRAWER_MS,

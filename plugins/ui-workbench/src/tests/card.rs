@@ -14,8 +14,8 @@ fn only_the_outer_drawer_fills_height_and_the_header_cannot_shrink() {
     assert_eq!(card["style"]["full_height"], false);
     assert_eq!(card["style"]["max_height_pct"], 100);
     assert_eq!(card["style"]["bg"], "card");
-    assert_eq!(card["style"]["border"], "all");
-    assert_eq!(card["style"]["shadow"], "sm");
+    assert_eq!(card["style"]["border"], Value::Null);
+    assert_eq!(card["style"]["shadow"], Value::Null);
     check_header_and_scroll(card);
 }
 

@@ -356,24 +356,17 @@ fn apply_clickable_states(
     el: Stateful<Div>,
     active: bool,
     has_bg: bool,
-    has_border: bool,
+    _has_border: bool,
     palette: NachoPalette,
 ) -> Stateful<Div> {
     let base = if active && !has_bg {
-        el.bg(palette.hover).border_1().border_color(palette.border_strong)
-    } else if !has_border {
-        el.border_1().border_color(gpui::transparent_black())
+        el.bg(palette.card)
     } else {
         el
     };
-    let hover_border = if active {
-        palette.border_strong
-    } else {
-        palette.border
-    };
     base.cursor_pointer()
-        .hover(move |s| s.bg(palette.hover).border_color(hover_border))
-        .active(move |s| s.bg(palette.pressed).border_color(palette.border_strong))
+        .hover(move |s| s.bg(palette.hover))
+        .active(move |s| s.bg(palette.pressed))
 }
 
 fn style_has_bg(style: &NodeStyle) -> bool {
@@ -490,7 +483,7 @@ pub fn render_context_menu_overlay(
                     .w_full()
                     .h(px(1.))
                     .my(px(3.))
-                    .bg(palette.border),
+                    .bg(palette.hairline_soft),
             );
         }
         rows = rows.child(render_context_menu_item(&menu.id, item, palette, cx));
@@ -506,7 +499,7 @@ pub fn render_context_menu_overlay(
         .rounded(px(10.))
         .bg(palette.card)
         .border_1()
-        .border_color(palette.border_strong)
+        .border_color(palette.floating_edge)
         .shadow_lg()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -691,7 +684,7 @@ fn render_card(
     children: &[UiNode],
     path: &str,
 ) -> AnyElement {
-    let (bg, border, title_fg) = tone_card_colors(tone, rctx.palette);
+    let (bg, _border, title_fg) = tone_card_colors(tone, rctx.palette);
     let rendered = render_children(rctx, children, path, "k");
     let mut card = v_flex()
         .w_full()
@@ -700,9 +693,7 @@ fn render_card(
         .gap_2()
         .p_3p5()
         .rounded(px(rctx.palette.radius))
-        .bg(bg)
-        .border_1()
-        .border_color(border);
+        .bg(bg);
     if let Some(text) = title.filter(|t| !t.trim().is_empty()) {
         card = card.child(
             div()
@@ -814,15 +805,10 @@ fn apply_flex_and_box_style<E: gpui::Styled>(
         el = el.bg(bg);
     }
     if let Some(border) = style.border {
-        let color = if style.bg == Some(SurfaceBg::AccentSoft) {
-            Hsla {
-                a: 0.30,
-                ..palette.accent
-            }
-        } else if border == BorderSide::All {
-            palette.border
+        let color = if border == BorderSide::All {
+            palette.floating_edge
         } else {
-            palette.separator()
+            palette.hairline
         };
         el = apply_border_side(el, border, color);
     }

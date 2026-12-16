@@ -229,7 +229,6 @@ fn top_bar(label: &str, sidebar_open: bool) -> UiNode {
             axis: Axis::Horizontal,
             height: Some(46),
             padding_x: Some(18),
-            border: Some(BorderSide::Bottom),
             align: Some(Align::Center),
             justify: Some(Justify::Between),
             window_region: WindowRegion::Drag,
@@ -359,7 +358,6 @@ pub(super) fn settings_group_style() -> NodeStyle {
         axis: Axis::Vertical,
         radius: Some(10),
         bg: Some(SurfaceBg::Card),
-        border: Some(BorderSide::All),
         ..NodeStyle::default()
     }
 }

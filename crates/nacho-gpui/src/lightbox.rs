@@ -125,8 +125,6 @@ impl LightboxState {
             .w(px(size.x + 2.))
             .h(px(size.y + 2.))
             .bg(palette.panel)
-            .border_1()
-            .border_color(palette.border)
             .rounded(radius)
             .child(
                 img(image)

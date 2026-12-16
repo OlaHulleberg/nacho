@@ -1,5 +1,5 @@
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
+    Align, Axis, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
 };
 use serde_json::json;
 
@@ -285,7 +285,6 @@ fn pending_device_box(repo_id: &str, user_code: &str, open_url: &str) -> UiNode 
             padding_y: Some(10),
             radius: Some(8),
             bg: Some(SurfaceBg::Hover),
-            border: Some(BorderSide::All),
             ..NodeStyle::default()
         },
         vec![

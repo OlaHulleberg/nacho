@@ -1,7 +1,7 @@
 use nacho_contracts::services;
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, DropdownItem, DropdownTriggerStyle, FontFamily,
-    FontWeightSpec, Justify, MenuPlacement, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
+    Align, Axis, ButtonVariant, DropdownItem, DropdownTriggerStyle, FontFamily, FontWeightSpec,
+    Justify, MenuPlacement, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
 };
 use serde_json::Value;
 
@@ -195,7 +195,6 @@ pub(crate) fn segmented(items: Vec<SegItem>) -> UiNode {
             padding_x: Some(3),
             padding_y: Some(3),
             bg: Some(SurfaceBg::Panel),
-            border: Some(BorderSide::All),
             radius: Some(9),
             ..NodeStyle::default()
         },
@@ -268,7 +267,6 @@ pub(crate) fn card(children: Vec<UiNode>) -> UiNode {
             padding_x: Some(16),
             padding_y: Some(16),
             bg: Some(SurfaceBg::Card),
-            border: Some(BorderSide::All),
             radius: Some(12),
             ..NodeStyle::default()
         },

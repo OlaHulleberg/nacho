@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::services;
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode,
+    Align, Axis, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode,
     UiTone, WindowRegion,
 };
 use serde::Deserialize;
@@ -253,7 +253,6 @@ fn top_bar(view: &PluginsViewState, sidebar_open: bool) -> UiNode {
             height: Some(52),
             padding_x: Some(20),
             gap: Some(12),
-            border: Some(BorderSide::Bottom),
             align: Some(Align::Center),
             justify: Some(Justify::Between),
             window_region: WindowRegion::Drag,
@@ -313,7 +312,6 @@ fn load_wasm_card() -> UiNode {
             padding_y: Some(12),
             radius: Some(12),
             bg: Some(SurfaceBg::Card),
-            border: Some(BorderSide::All),
             ..NodeStyle::default()
         },
         vec![
@@ -557,7 +555,6 @@ fn group_style() -> NodeStyle {
         axis: Axis::Vertical,
         radius: Some(12),
         bg: Some(SurfaceBg::Card),
-        border: Some(BorderSide::All),
         ..NodeStyle::default()
     }
 }

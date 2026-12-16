@@ -37,7 +37,6 @@ pub(crate) fn tab_bar(
             axis: Axis::Horizontal,
             padding_x: Some(12),
             padding_y: Some(8),
-            border: Some(BorderSide::Bottom),
             align: Some(Align::Center),
             ..Default::default()
         },
