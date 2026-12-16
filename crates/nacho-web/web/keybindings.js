@@ -14,6 +14,10 @@ const KEY_ALIASES = {
   arrowright: "right",
   arrowup: "up",
   arrowdown: "down",
+  browserback: "mouse_back",
+  mouseback: "mouse_back",
+  browserforward: "mouse_forward",
+  mouseforward: "mouse_forward",
 };
 
 /**

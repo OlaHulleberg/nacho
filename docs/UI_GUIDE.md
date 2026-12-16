@@ -168,6 +168,7 @@ Plugins register shortcuts dynamically without touching `nacho-gpui`:
 ```
 - `scope`: `"global"` fires even when a `TextInput`/`Composer` is focused; `"outside_inputs"` only fires when no text field is focused.
 - `cmd` normalizes to `Command` on macOS and `Ctrl` on Linux/Windows. Higher `priority` wins; disabling or unloading a plugin automatically removes its bindings.
+- `mouse_back` and `mouse_forward` bind hardware mouse Back/Forward buttons (plus `BrowserBack`/`BrowserForward` keys) across GPUI and Web.
 
 ---
 

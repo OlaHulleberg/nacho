@@ -84,6 +84,19 @@ pub(crate) fn classify_event(topic: &str, body: &[u8]) -> Option<SyncOp> {
     }
 }
 
+pub(crate) fn should_sync_nav_history(topic: &str, body: &[u8]) -> bool {
+    if topic != topics::UI_UPDATED {
+        return false;
+    }
+    let kind = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|value| value.get("kind").and_then(Value::as_str).map(str::to_owned));
+    !matches!(
+        kind.as_deref(),
+        Some("stream" | "exec_stream" | "stream_event" | "extensions")
+    )
+}
+
 #[cfg_attr(not(all(target_arch = "wasm32", target_os = "wasi")), allow(dead_code))]
 pub(crate) fn is_stream_op(op: &SyncOp) -> bool {
     match op {

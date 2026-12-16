@@ -84,6 +84,12 @@ test("keybindings: outside_inputs bindings are skipped while typing", () => {
   assert.equal(matchKeybinding(bindings, KEY("/"), false, false)?.id, "a");
   assert.equal(matchKeybinding(bindings, KEY("/"), true, false), undefined);
   assert.equal(matchKeybinding(bindings, KEY("k", { ctrlKey: true }), true, false)?.id, "b");
+  const nav = [
+    { id: "back", chord: "mouse_back", scope: /** @type {const} */ ("global"), service: "s", action_id: "navigate_back" },
+    { id: "fwd", chord: "mouse_forward", scope: /** @type {const} */ ("global"), service: "s", action_id: "navigate_forward" },
+  ];
+  assert.equal(matchKeybinding(nav, KEY("BrowserBack"), true, false)?.id, "back");
+  assert.equal(matchKeybinding(nav, KEY("BrowserForward"), true, false)?.id, "fwd");
 });
 
 test("theme: hex parsing, alpha and lightness shifts", () => {

@@ -13,7 +13,7 @@ use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 use crate::render;
 use crate::sync::{
     SUBSCRIBED_TOPICS, SyncCursor, SyncJournal, SyncOp, classify_event, is_stream_op, load_journal,
-    save_journal,
+    save_journal, should_sync_nav_history,
 };
 
 #[derive(Clone, Copy)]
@@ -242,10 +242,14 @@ impl NachoPlugin for ShellPlugin {
     }
 
     fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
+        let sync_history = should_sync_nav_history(topic, &data.body);
         let Some(op) = classify_event(topic, &data.body) else {
             return Ok(());
         };
         let host = WasmHost { ctx };
+        if sync_history {
+            let _ = poll_once(crate::history::sync_from_storage(&host));
+        }
         let legacy_slots = self.record_op(&host, op)?;
         self.notify_legacy_slots(ctx, legacy_slots);
         Ok(())

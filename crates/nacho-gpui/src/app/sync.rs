@@ -5,7 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, Entity, Focusable as _, KeyDownEvent, Window};
+use gpui::{
+    Context, Entity, Focusable as _, KeyDownEvent, MouseButton, MouseDownEvent,
+    NavigationDirection, Window,
+};
 use gpui_component::input::{InputEvent, InputState};
 use nacho_contracts::ui::{
     UiActionReq, UiActionRes, UiPatchOp, UiSnapshot, UiUpdateRes, apply_patch_op,
@@ -708,6 +711,54 @@ impl NachoApp {
         if let Some(binding) =
             crate::keybindings::match_keybinding(&self.ui.keybindings, key, mods, input_focused)
         {
+            let req = UiActionReq {
+                surface_id: binding.id.clone(),
+                plugin_id: binding.plugin_id.clone(),
+                service: binding.service.clone(),
+                action_id: binding.action_id.clone(),
+                payload: binding.payload.clone(),
+            };
+            self.dispatch_ui_action(req, cx);
+        }
+    }
+
+    pub(super) fn on_root_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = match event.button {
+            MouseButton::Navigate(NavigationDirection::Back) => "mouse_back",
+            MouseButton::Navigate(NavigationDirection::Forward) => "mouse_forward",
+            _ => return,
+        };
+        if self.lightbox.is_some() {
+            return;
+        }
+        if self.open_context_menu.is_some() {
+            self.close_context_menu(cx);
+        }
+        if self.dropdown.id.is_some() {
+            self.close_dropdown(cx);
+        }
+        if let Some(req) = self.layers.dismissal() {
+            if key == "mouse_back" && !self.pending_actions.contains(&req.surface_id) {
+                window.prevent_default();
+                cx.stop_propagation();
+                self.dispatch_ui_action(req, cx);
+            }
+            return;
+        }
+        let input_focused = self.any_text_input_focused(window, cx);
+        if let Some(binding) = crate::keybindings::match_keybinding(
+            &self.ui.keybindings,
+            key,
+            event.modifiers,
+            input_focused,
+        ) {
+            window.prevent_default();
+            cx.stop_propagation();
             let req = UiActionReq {
                 surface_id: binding.id.clone(),
                 plugin_id: binding.plugin_id.clone(),

@@ -10,6 +10,7 @@ use crate::extensions::{
     NS_VIEWS, RenderSlotReq, RenderSlotRes, SettingsSectionExtension, SlotProvider, SlotSurface,
     ViewExtension,
 };
+use crate::history;
 use crate::host::{Host, HostError, call_void, decode, encode};
 use crate::manifest::{ID, SERVICE};
 use crate::render;
@@ -29,34 +30,7 @@ pub(crate) async fn mount<H: Host>(host: &H, scoped_invalidation: bool) -> Resul
     call_void(host, services::UI, "register_provider", &request).await?;
     let keybindings = RegisterKeybindingsReq {
         plugin_id: ID.to_owned(),
-        bindings: vec![
-            shortcut("cmd+shift+f", "toggle_focus", json!({})),
-            shortcut(
-                "cmd+,",
-                "set_view",
-                json!({"view":"settings", "tab":"appearance"}),
-            ),
-            UiKeybinding {
-                id: "nacho.ui.shell.toggle-sidebar".to_owned(),
-                plugin_id: ID.to_owned(),
-                chord: "cmd+b".to_owned(),
-                scope: KeybindingScope::Global,
-                service: SERVICE.to_owned(),
-                action_id: "toggle_sidebar".to_owned(),
-                payload: json!({}),
-                priority: 0,
-            },
-            UiKeybinding {
-                id: "nacho.ui.shell.close-drawer".to_owned(),
-                plugin_id: ID.to_owned(),
-                chord: "escape".to_owned(),
-                scope: KeybindingScope::Global,
-                service: SERVICE.to_owned(),
-                action_id: "close_drawer".to_owned(),
-                payload: json!({}),
-                priority: 0,
-            },
-        ],
+        bindings: default_keybindings(),
     };
     let _ = call_void(host, services::UI, "register_keybindings", &keybindings).await;
     if let Ok(studio) = state::load(host).await {
@@ -65,12 +39,69 @@ pub(crate) async fn mount<H: Host>(host: &H, scoped_invalidation: bool) -> Resul
     Ok(())
 }
 
+fn default_keybindings() -> Vec<UiKeybinding> {
+    vec![
+        shortcut("cmd+shift+f", "toggle_focus", json!({})),
+        shortcut(
+            "cmd+,",
+            "set_view",
+            json!({"view":"settings", "tab":"appearance"}),
+        ),
+        scoped_shortcut(
+            "nacho.ui.shell.toggle-sidebar",
+            "cmd+b",
+            KeybindingScope::Global,
+            "toggle_sidebar",
+            json!({}),
+        ),
+        scoped_shortcut(
+            "nacho.ui.shell.close-drawer",
+            "escape",
+            KeybindingScope::Global,
+            "close_drawer",
+            json!({}),
+        ),
+        shortcut("mouse_back", "navigate_back", json!({})),
+        shortcut("mouse_forward", "navigate_forward", json!({})),
+        scoped_shortcut(
+            "nacho.ui.shell.navigate_back_key",
+            "alt+left",
+            KeybindingScope::OutsideInputs,
+            "navigate_back",
+            json!({}),
+        ),
+        scoped_shortcut(
+            "nacho.ui.shell.navigate_forward_key",
+            "alt+right",
+            KeybindingScope::OutsideInputs,
+            "navigate_forward",
+            json!({}),
+        ),
+    ]
+}
+
 fn shortcut(chord: &str, action: &str, payload: Value) -> UiKeybinding {
+    scoped_shortcut(
+        &format!("{ID}.{action}"),
+        chord,
+        KeybindingScope::Global,
+        action,
+        payload,
+    )
+}
+
+fn scoped_shortcut(
+    id: &str,
+    chord: &str,
+    scope: KeybindingScope,
+    action: &str,
+    payload: Value,
+) -> UiKeybinding {
     UiKeybinding {
-        id: format!("{ID}.{action}"),
+        id: id.to_owned(),
         plugin_id: ID.to_owned(),
         chord: chord.to_owned(),
-        scope: KeybindingScope::Global,
+        scope,
         service: SERVICE.to_owned(),
         action_id: action.to_owned(),
         payload,
@@ -128,6 +159,8 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         "toggle_sidebar" => toggle_sidebar(host).await?,
         "set_view" => set_view(host, &request.payload).await?,
         "back" => back(host).await?,
+        "navigate_back" => navigate_history(host, false).await?,
+        "navigate_forward" => navigate_history(host, true).await?,
         "select_session" => select_session(host, &request.payload).await?,
         "toggle_panel" => toggle_panel(host).await?,
         "close_drawer" => close_drawer(host).await?,
@@ -169,6 +202,7 @@ async fn set_view<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, Hos
         return Ok(failed(format!("unknown view {view}")));
     }
     let mut studio = state::load(host).await?;
+    let before = studio.clone();
     if studio.active_view != view {
         state::save_previous_view(host, Some(&studio.active_view)).await?;
     }
@@ -180,12 +214,14 @@ async fn set_view<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, Hos
         studio.status_banner = None;
     }
     studio.navigate(&view);
+    history::record_transition(host, &before, &studio).await?;
     persist(host, &studio).await?;
     Ok(done(json!({ "active_view": view })))
 }
 
 async fn back<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     let mut studio = state::load(host).await?;
+    let before = studio.clone();
     let target = match state::load_previous_view(host).await? {
         Some(view) if view != studio.active_view && is_valid_view(host, &view).await => view,
         _ => CHAT.to_owned(),
@@ -193,8 +229,22 @@ async fn back<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     studio.navigate(&target);
     studio.clear_view_state();
     state::save_previous_view(host, None).await?;
+    history::record_transition(host, &before, &studio).await?;
     persist(host, &studio).await?;
     Ok(done(json!({ "active_view": target })))
+}
+
+async fn navigate_history<H: Host>(host: &H, forward: bool) -> Result<UiActionRes, HostError> {
+    let mut studio = state::load(host).await?;
+    let Some(entry) = history::step(host, &mut studio, forward).await? else {
+        return Ok(done(json!({ "navigated": false })));
+    };
+    persist(host, &studio).await?;
+    Ok(done(json!({
+        "navigated": true,
+        "active_view": entry.active_view,
+        "session_id": entry.selected_session_id,
+    })))
 }
 
 async fn select_session<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
@@ -202,12 +252,14 @@ async fn select_session<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
         return Ok(failed("missing session_id".to_owned()));
     };
     let mut studio = state::load(host).await?;
+    let before = studio.clone();
     if studio.selected_session_id.as_ref() != Some(&id) {
         studio.selected_session_id = Some(id.clone());
         studio.clear_view_state();
     }
     studio.navigate(CHAT);
     state::save_previous_view(host, None).await?;
+    history::record_transition(host, &before, &studio).await?;
     persist(host, &studio).await?;
     Ok(done(json!({ "session_id": id })))
 }
