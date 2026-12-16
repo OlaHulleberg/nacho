@@ -502,7 +502,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "nacho-accounts"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -564,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.38"
+version = "0.1.39"
 dependencies = [
  "getrandom",
  "js-sys",
@@ -648,7 +648,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-github"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "base64",
  "nacho-contracts",
@@ -660,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-host-cf"
-version = "0.1.27"
+version = "0.1.28"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -742,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-plugin-usage"
-version = "0.1.5"
+version = "0.1.7"
 dependencies = [
  "base64",
  "js-sys",
@@ -946,7 +946,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.43"
+version = "0.1.45"
 dependencies = [
  "getrandom",
  "nacho-contracts",
@@ -980,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-sidebar"
-version = "0.1.22"
+version = "0.1.24"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-theme-obsidian"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -1002,7 +1002,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-workbench"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

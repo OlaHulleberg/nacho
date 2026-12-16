@@ -363,6 +363,7 @@ struct StreamTracker {
     terminal: Option<(&'static str, Option<String>)>,
     caught_up: bool,
     pending_status: Option<KvPutReq>,
+    pending_segments: Vec<(String, String)>,
     last_proxy_status: String,
     last_flush: Instant,
     last_cancel_check: Instant,
@@ -383,6 +384,7 @@ impl StreamTracker {
             terminal: None,
             caught_up: false,
             pending_status: None,
+            pending_segments: Vec::new(),
             last_proxy_status: String::new(),
             last_flush: now.checked_sub(FLUSH_INTERVAL).unwrap_or(now),
             last_cancel_check: now,
@@ -424,21 +426,53 @@ impl StreamTracker {
             self.push_delta(spec.session_id.to_owned(), &delta);
             return;
         }
-        if spec.protocol == "acp-proxy"
-            && let Some(detail) = extract_proxy_status_detail(line)
-            && self.last_proxy_status != detail
-        {
-            self.last_proxy_status = detail.clone();
-            self.pending_status = Some(KvPutReq {
-                namespace: "loop_status".to_owned(),
-                key: spec.session_id.to_owned(),
-                value: json!({
-                    "running": true,
-                    "external": true,
-                    "step": 0,
-                    "detail": detail,
-                }),
-            });
+        if spec.protocol == "acp-proxy" {
+            self.capture_proxy_segment(line, spec.session_id);
+            if let Some(detail) = extract_proxy_status_detail(line)
+                && self.last_proxy_status != detail
+            {
+                self.last_proxy_status = detail.clone();
+                self.pending_status = Some(KvPutReq {
+                    namespace: "loop_status".to_owned(),
+                    key: spec.session_id.to_owned(),
+                    value: json!({
+                        "running": true,
+                        "external": true,
+                        "step": 0,
+                        "detail": detail,
+                    }),
+                });
+            }
+        }
+    }
+
+    fn capture_proxy_segment(&mut self, line: &str, sid: &str) {
+        let Some(data) = line.trim().strip_prefix("data:") else {
+            return;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(data.trim()) else {
+            return;
+        };
+        let kind = val.get("type").and_then(Value::as_str);
+        let segment = match kind {
+            Some("assistant_segment") => {
+                let buffered = self.drafts.remove(sid).unwrap_or_default();
+                self.pending_deltas.remove(sid);
+                val.get("text")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or(buffered)
+            }
+            Some("tool_call") => {
+                let buffered = self.drafts.remove(sid).unwrap_or_default();
+                self.pending_deltas.remove(sid);
+                buffered
+            }
+            _ => return,
+        };
+        if !segment.trim().is_empty() {
+            self.pending_segments.push((sid.to_owned(), segment));
         }
     }
 
@@ -700,6 +734,9 @@ async fn tick_stream(
     if let Some(replay) = &spec.replay {
         flush_frames(ctx, tracker, replay, !spec.passive).await?;
     }
+    if !tracker.pending_segments.is_empty() {
+        flush_segments(ctx, tracker).await?;
+    }
     if let Some(status) = tracker.pending_status.take() {
         ctx.call_service(services::STORAGE, "kv_put", Payload::json(&status)?)
             .await?;
@@ -721,6 +758,24 @@ async fn tick_stream(
         return Ok(is_cancelled(ctx, spec.session_id).await);
     }
     Ok(false)
+}
+
+async fn flush_segments(
+    ctx: &Context,
+    tracker: &mut StreamTracker,
+) -> Result<(), KernelError> {
+    for (sid, text) in std::mem::take(&mut tracker.pending_segments) {
+        let req = nacho_contracts::session::AppendEventReq {
+            session_id: sid.clone(),
+            kind: "assistant_message".to_owned(),
+            payload: json!({ "role": "assistant", "content": text }),
+        };
+        let _ = ctx
+            .call_service(services::SESSION, "append_event", Payload::json(&req)?)
+            .await;
+        clear_draft(ctx, tracker, &sid, false).await?;
+    }
+    Ok(())
 }
 
 async fn flush_pending(ctx: &Context, tracker: &mut StreamTracker) {

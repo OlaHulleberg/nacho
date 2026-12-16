@@ -772,12 +772,12 @@ async fn read_turn_stream(io: &mut RpcTurnIo<'_>, turn_req_id: u64) -> Result<St
             break;
         }
     }
-    if let Some(err) = collector.last_error
-        && collector.accumulated.is_empty()
+    if let Some(err) = collector.last_error.as_ref()
+        && !collector.has_output()
     {
-        return Err(err);
+        return Err(err.clone());
     }
-    Ok(collector.accumulated)
+    Ok(collector.final_answer())
 }
 
 fn handle_rpc_notification(
@@ -893,7 +893,7 @@ fn handle_item_started(
             let _ = tx.send(json!({ "type": "status", "detail": "Thinking..." }));
         }
         Some("mcpToolCall") => {
-            collector.saw_tool_since_text = true;
+            collector.flush_segment(tx);
             let _ = tx.send(json!({
                 "type": "tool_call",
                 "tool": item.get("tool").cloned().unwrap_or(Value::Null),
@@ -901,7 +901,7 @@ fn handle_item_started(
             }));
         }
         Some("commandExecution") => {
-            collector.saw_tool_since_text = true;
+            collector.flush_segment(tx);
             let _ = tx.send(json!({
                 "type": "tool_call",
                 "tool": "run_command",
@@ -922,7 +922,7 @@ fn handle_item_completed(
     };
     match item.get("type").and_then(Value::as_str) {
         Some("mcpToolCall") => {
-            collector.saw_tool_since_text = true;
+            collector.flush_segment(tx);
             let tool = item.get("tool").cloned().unwrap_or(Value::Null);
             if let Some(res) = item.get("result") {
                 let _ = tx.send(json!({ "type": "tool_result", "tool": tool, "output": res }));

@@ -259,6 +259,7 @@ async fn read_sse_stream(
     let mut raw_body = String::new();
     let mut line_buf = String::new();
     let mut last_status = String::new();
+    let mut pending_text = String::new();
     loop {
         let Some(next) = deadline::within(idle_ms, stream.next()).await else {
             return Err(KernelError::plugin(
@@ -277,7 +278,7 @@ async fn read_sse_stream(
             let line = line_buf[..pos].trim_end_matches('\r').to_owned();
             line_buf.drain(..=pos);
             if let Some(ref ctx) = ctx {
-                process_sse_line(ctx, spec, &line, &mut last_status).await;
+                process_sse_line(ctx, spec, &line, &mut last_status, &mut pending_text).await;
             }
         }
     }
@@ -289,8 +290,12 @@ async fn process_sse_line(
     spec: &SseLineSpec<'_>,
     line: &str,
     last_status: &mut String,
+    pending_text: &mut String,
 ) {
     if let Some(delta) = spec.extractor.and_then(|ext| ext.extract_line(line)) {
+        if spec.protocol == "acp-proxy" {
+            pending_text.push_str(&delta);
+        }
         let event = json!({ "session_id": spec.session_id, "delta": delta });
         if let Ok(payload) = Payload::json(&event) {
             let _ = ctx.emit(topics::AGENT_DELTA, payload).await;
@@ -299,6 +304,9 @@ async fn process_sse_line(
     }
     if spec.protocol != "acp-proxy" {
         return;
+    }
+    if let Some(segment) = take_proxy_segment(line, pending_text) {
+        append_assistant_segment(ctx, spec.session_id, segment).await;
     }
     let Some(detail) = extract_proxy_status_detail(line) else {
         return;
@@ -319,6 +327,41 @@ async fn process_sse_line(
     };
     if let Ok(payload) = Payload::json(&req) {
         let _ = ctx.call_service(services::STORAGE, "kv_put", payload).await;
+    }
+}
+
+fn take_proxy_segment(line: &str, pending_text: &mut String) -> Option<String> {
+    let data = line.trim().strip_prefix("data:")?.trim();
+    let val: Value = serde_json::from_str(data).ok()?;
+    match val.get("type").and_then(Value::as_str)? {
+        "assistant_segment" => {
+            let buffered = std::mem::take(pending_text);
+            let text = val
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or(buffered);
+            (!text.trim().is_empty()).then_some(text)
+        }
+        "tool_call" => {
+            let buffered = std::mem::take(pending_text);
+            (!buffered.trim().is_empty()).then_some(buffered)
+        }
+        _ => None,
+    }
+}
+
+async fn append_assistant_segment(ctx: &Context, session_id: &str, text: String) {
+    let req = nacho_contracts::session::AppendEventReq {
+        session_id: session_id.to_owned(),
+        kind: "assistant_message".to_owned(),
+        payload: json!({ "role": "assistant", "content": text }),
+    };
+    if let Ok(payload) = Payload::json(&req) {
+        let _ = ctx
+            .call_service(services::SESSION, "append_event", payload)
+            .await;
     }
 }
 

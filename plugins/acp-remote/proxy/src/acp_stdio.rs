@@ -1130,11 +1130,19 @@ async fn read_until_id(
 #[derive(Default)]
 struct AcpStreamAcc {
     text: String,
-    saw_tool_since_text: bool,
     cost_usd: Option<f64>,
     meta_usage: Option<Value>,
     context_used: Option<u64>,
     context_window: Option<u64>,
+}
+
+impl AcpStreamAcc {
+    fn flush_segment(&mut self, tx: &mpsc::UnboundedSender<Value>) {
+        let segment = std::mem::take(&mut self.text);
+        if !segment.trim().is_empty() {
+            let _ = tx.send(json!({ "type": "assistant_segment", "text": segment }));
+        }
+    }
 }
 
 async fn read_prompt_stream(io: &mut TurnIo<'_>, target_id: u64) -> Result<String, AttemptErr> {
@@ -1343,15 +1351,6 @@ fn forward_notification(val: &Value, tx: &mpsc::UnboundedSender<Value>, acc: &mu
                 .and_then(Value::as_str)
                 && !text.is_empty()
             {
-                if acc.saw_tool_since_text
-                    && !acc.text.is_empty()
-                    && !acc.text.ends_with('\n')
-                    && !text.starts_with('\n')
-                {
-                    acc.text.push_str("\n\n");
-                    let _ = tx.send(json!({ "type": "delta", "text": "\n\n" }));
-                }
-                acc.saw_tool_since_text = false;
                 acc.text.push_str(text);
                 let _ = tx.send(json!({ "type": "delta", "text": text }));
             }
@@ -1366,7 +1365,7 @@ fn forward_notification(val: &Value, tx: &mpsc::UnboundedSender<Value>, acc: &mu
             }
         }
         "tool_call" => {
-            acc.saw_tool_since_text = true;
+            acc.flush_segment(tx);
             let _ = tx.send(json!({
                 "type": "tool_call",
                 "tool": update.get("title").cloned().unwrap_or(Value::Null),
@@ -1374,7 +1373,7 @@ fn forward_notification(val: &Value, tx: &mpsc::UnboundedSender<Value>, acc: &mu
             }));
         }
         "tool_call_update" => {
-            acc.saw_tool_since_text = true;
+            acc.flush_segment(tx);
             let _ = tx.send(json!({
                 "type": "tool_result",
                 "tool": update.get("title").cloned().unwrap_or(Value::Null),
@@ -1404,5 +1403,53 @@ fn record_acp_usage_update(update: &Value, acc: &mut AcpStreamAcc) {
     }
     if let Some(meta) = update.get("_meta").filter(|v| v.is_object()) {
         acc.meta_usage = Some(meta.clone());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod stream_segment_tests {
+    use super::*;
+
+    #[test]
+    fn acp_stdio_emits_intermediate_segments_and_keeps_only_final_message() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut acc = AcpStreamAcc::default();
+        forward_notification(
+            &json!({ "params": { "update": { "sessionUpdate": "agent_message_chunk", "content": { "text": "Inspecting workspace." } } } }),
+            &tx,
+            &mut acc,
+        );
+        forward_notification(
+            &json!({ "params": { "update": { "sessionUpdate": "tool_call", "title": "list_files", "rawInput": {} } } }),
+            &tx,
+            &mut acc,
+        );
+        forward_notification(
+            &json!({ "params": { "update": { "sessionUpdate": "agent_message_chunk", "content": { "text": "Writing ocean art." } } } }),
+            &tx,
+            &mut acc,
+        );
+        forward_notification(
+            &json!({ "params": { "update": { "sessionUpdate": "tool_call", "title": "write_file", "rawInput": {} } } }),
+            &tx,
+            &mut acc,
+        );
+        forward_notification(
+            &json!({ "params": { "update": { "sessionUpdate": "agent_message_chunk", "content": { "text": "Saved ocean ASCII art." } } } }),
+            &tx,
+            &mut acc,
+        );
+        assert_eq!(acc.text, "Saved ocean ASCII art.");
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        let segments: Vec<&str> = events
+            .iter()
+            .filter(|e| e["type"] == "assistant_segment")
+            .filter_map(|e| e["text"].as_str())
+            .collect();
+        assert_eq!(segments, vec!["Inspecting workspace.", "Writing ocean art."]);
     }
 }

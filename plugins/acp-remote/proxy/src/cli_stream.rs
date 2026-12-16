@@ -410,7 +410,7 @@ pub(crate) struct StreamCollector {
     pub last_error: Option<String>,
     pub lifecycle: TurnLifecycle,
     pub streamed_partial: bool,
-    pub saw_tool_since_text: bool,
+    pub emitted_segment: bool,
     pub last_context_used: Option<u64>,
 }
 
@@ -419,17 +419,24 @@ impl StreamCollector {
         if text.is_empty() {
             return;
         }
-        if self.saw_tool_since_text
-            && !self.accumulated.is_empty()
-            && !self.accumulated.ends_with('\n')
-            && !text.starts_with('\n')
-        {
-            self.accumulated.push_str("\n\n");
-            let _ = tx.send(json!({ "type": "delta", "text": "\n\n" }));
-        }
-        self.saw_tool_since_text = false;
         self.accumulated.push_str(text);
         let _ = tx.send(json!({ "type": "delta", "text": text }));
+    }
+
+    pub(crate) fn flush_segment(&mut self, tx: &mpsc::UnboundedSender<Value>) {
+        let segment = std::mem::take(&mut self.accumulated);
+        if !segment.trim().is_empty() {
+            self.emitted_segment = true;
+            let _ = tx.send(json!({ "type": "assistant_segment", "text": segment }));
+        }
+    }
+
+    pub(crate) fn has_output(&self) -> bool {
+        !self.accumulated.is_empty() || self.final_result.is_some() || self.emitted_segment
+    }
+
+    pub(crate) fn final_answer(self) -> String {
+        self.final_result.unwrap_or(self.accumulated)
     }
 }
 
@@ -511,18 +518,17 @@ async fn finish_cli_child(
         .wait()
         .await
         .map_err(|e| format!("failed waiting for `{program}`: {e}"))?;
-    if !status.success() && collector.accumulated.is_empty() && collector.final_result.is_none() {
+    if !status.success() && !collector.has_output() {
         return Err(collector
             .last_error
             .unwrap_or_else(|| format!("`{program}` exited with status {status}")));
     }
-    if let Some(err) = collector.last_error
-        && collector.accumulated.is_empty()
-        && collector.final_result.is_none()
+    if let Some(err) = collector.last_error.as_ref()
+        && !collector.has_output()
     {
-        return Err(err);
+        return Err(err.clone());
     }
-    Ok(collector.final_result.unwrap_or(collector.accumulated))
+    Ok(collector.final_answer())
 }
 
 pub(crate) async fn process_stream_line(
@@ -742,7 +748,7 @@ fn extract_claude_stream_event(
             };
             match block.get("type").and_then(Value::as_str) {
                 Some("tool_use") => {
-                    collector.saw_tool_since_text = true;
+                    collector.flush_segment(tx);
                     let name = block.get("name").cloned().unwrap_or(Value::Null);
                     let _ = tx.send(json!({
                         "type": "tool_call",
@@ -792,7 +798,7 @@ fn emit_content_block(
             }
         }
         Some("tool_use") => {
-            collector.saw_tool_since_text = true;
+            collector.flush_segment(tx);
             let _ = tx.send(json!({
                 "type": "tool_call",
                 "tool": item.get("name").cloned().unwrap_or(Value::Null),
@@ -827,7 +833,7 @@ fn extract_thread_item(
                     let _ = tx.send(json!({ "type": "status", "detail": "Thinking..." }));
                 }
                 Some("mcp_tool_call") => {
-                    collector.saw_tool_since_text = true;
+                    collector.flush_segment(tx);
                     let _ = tx.send(json!({
                         "type": "tool_call",
                         "tool": item.get("tool").cloned().unwrap_or(Value::Null),
@@ -835,7 +841,7 @@ fn extract_thread_item(
                     }));
                 }
                 Some("command_execution") => {
-                    collector.saw_tool_since_text = true;
+                    collector.flush_segment(tx);
                     let _ = tx.send(json!({
                         "type": "tool_call",
                         "tool": "run_command",
@@ -887,7 +893,7 @@ fn extract_completed_thread_item(
             }
         }
         Some("mcp_tool_call") => {
-            collector.saw_tool_since_text = true;
+            collector.flush_segment(tx);
             let tool = item.get("tool").cloned().unwrap_or(Value::Null);
             let _ = tx.send(json!({
                 "type": "tool_call",
@@ -956,12 +962,18 @@ mod tests {
             &tx,
             &mut collector,
         );
-        assert_eq!(collector.accumulated, "Checking.\n\nDone.");
+        assert_eq!(collector.accumulated, "Done.");
+        assert!(collector.emitted_segment);
         let mut events = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             events.push(ev);
         }
-        assert!(events.iter().any(|e| e["type"] == "tool_call"));
+        let seg_pos = events
+            .iter()
+            .position(|e| e["type"] == "assistant_segment" && e["text"] == "Checking.");
+        let tool_pos = events.iter().position(|e| e["type"] == "tool_call");
+        assert!(seg_pos.is_some());
+        assert!(seg_pos < tool_pos);
     }
 
     #[test]
@@ -984,13 +996,20 @@ mod tests {
             &tx,
             &mut collector,
         );
-        assert_eq!(collector.accumulated, "Looking.\n\nFound it.");
+        assert_eq!(collector.accumulated, "Found it.");
         let mut events = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             events.push(ev);
         }
         assert!(events.iter().any(|e| e["type"] == "status" && e["detail"] == "Thinking..."));
-        assert!(events.iter().any(|e| e["type"] == "tool_call" && e["tool"] == "read_file"));
+        let seg_pos = events
+            .iter()
+            .position(|e| e["type"] == "assistant_segment" && e["text"] == "Looking.");
+        let tool_pos = events
+            .iter()
+            .position(|e| e["type"] == "tool_call" && e["tool"] == "read_file");
+        assert!(seg_pos.is_some());
+        assert!(seg_pos < tool_pos);
     }
 
     #[test]
