@@ -574,7 +574,6 @@ fn dispatch_rejects_invalid_mode_and_runs_github_commit_files_tool() {
     assert!(run(api::dispatch(&host, services::GITHUB, "commit_files", bad_mode)).is_err());
     assert!(host.recorded().is_empty());
 
-    run(crate::write::grant_all_writes_for_test(&host)).unwrap();
     enqueue_existing_branch_commit(&host, 1);
     let call = InvokeToolReq {
         session_id: "s1".to_owned(),

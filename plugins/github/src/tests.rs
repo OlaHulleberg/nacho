@@ -304,7 +304,6 @@ fn configure_and_invoke_repo_and_pr_tools() {
         run(api::dispatch(&host, services::GITHUB, "configure", json!(cfg))).unwrap(),
     )
     .unwrap();
-    run(crate::write::grant_all_writes_for_test(&host)).unwrap();
     assert!(status.connected);
     assert_eq!(status.account.as_deref(), Some("octocat"));
     assert_eq!(status.auth_mode, Some(GithubAuthMode::AppInstallation));

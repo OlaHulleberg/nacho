@@ -1,7 +1,8 @@
 use nacho_contracts::github::GithubConfig;
 use nacho_contracts::services;
 use nacho_contracts::ui::{
-    Axis, BorderSide, ButtonVariant, NodeStyle, SurfaceBg, TextSize, UiNode, UiSurface, UiTone,
+    Axis, BorderSide, ButtonVariant, DropdownItem, DropdownTriggerStyle, MenuDivider,
+    MenuPlacement, NodeStyle, SurfaceBg, TextSize, UiNode, UiSurface, UiTone,
 };
 use serde_json::{Value, json};
 
@@ -9,7 +10,7 @@ use crate::client;
 use crate::host::{Host, HostError, call_json, call_void, encode};
 use crate::manifest::ID;
 use crate::store;
-use crate::write::{self, WriteRequest};
+use crate::write::{self, WritePolicy, WriteRequest};
 
 const UI_SHELL: &str = "service.ui.shell";
 const UI_CONVERSATION: &str = "service.ui.conversation";
@@ -246,20 +247,25 @@ fn buttons_row(request: &WriteRequest, blocked: bool) -> UiNode {
 }
 
 fn button(id: &str, label: &str, variant: ButtonVariant, action: &str, request_id: &str) -> UiNode {
-    let (service, plugin, action_id, payload) = if action == "open_settings" {
-        (
+    let (service, plugin, action_id, payload) = match action {
+        "open_settings" => (
             UI_CONVERSATION,
             "nacho.ui.conversation",
             "set_settings_tab",
             json!({ "tab": SETTINGS_ID }),
-        )
-    } else {
-        (
+        ),
+        "set_write_policy" => (
+            services::GITHUB,
+            ID,
+            "set_write_policy",
+            json!({ "policy": "full_access" }),
+        ),
+        _ => (
             services::GITHUB,
             ID,
             action,
             json!({ "request_id": request_id }),
-        )
+        ),
     };
     UiNode::ActionButton {
         id: id.to_owned(),
@@ -280,11 +286,7 @@ fn button(id: &str, label: &str, variant: ButtonVariant, action: &str, request_i
 async fn settings_page<H: Host>(host: &H) -> Result<UiNode, HostError> {
     let cfg = store::load_config(host).await?;
     let status = client::status_from_config(cfg.as_ref());
-    let grant = write::load_grant(host).await?;
-    let active_grant = cfg
-        .as_ref()
-        .filter(|cfg| write::grant_matches(cfg, grant.as_ref()))
-        .and_then(|_| grant.map(|grant| grant.account));
+    let policy = write::load_policy(host).await?;
     let issue = write::load_credential_issue(host).await?.filter(|issue| {
         cfg.as_ref()
             .is_some_and(|cfg| client::config_marker(cfg) == issue.config_marker)
@@ -295,14 +297,14 @@ async fn settings_page<H: Host>(host: &H) -> Result<UiNode, HostError> {
         vec![
             bold("GitHub", TextSize::Lg, UiTone::Default),
             text(
-                "Connect a GitHub account, choose write approval policy, and manage credentials. Writes are read-only by default.",
+                "Connect a GitHub account, choose write access, and manage credentials. Full access is the default.",
                 TextSize::Xs,
                 UiTone::Muted,
             ),
         ],
     );
     let mut sections = vec![heading, connection_group(&status, cfg.as_ref())];
-    sections.push(write_policy_group(active_grant, pending));
+    sections.push(write_policy_group(policy, pending));
     if let Some(issue) = issue {
         sections.push(warning_card(&issue.message));
     }
@@ -405,39 +407,94 @@ fn token_entry_row() -> UiNode {
     row(8, vec![grow(token_input), save])
 }
 
-fn write_policy_group(active_grant: Option<String>, pending: usize) -> UiNode {
-    let mut rows = Vec::new();
-    let has_grant = active_grant.is_some();
-    match active_grant {
-        Some(account) => rows.push(text(
-            &format!("Always allow GitHub writes for {account} across all threads."),
-            TextSize::Sm,
-            UiTone::Warning,
-        )),
-        None => rows.push(text(
-            "Ask before writing (default read-only).",
-            TextSize::Sm,
-            UiTone::Default,
-        )),
-    }
-    rows.push(text(
-        &format!("{pending} pending write approval(s)"),
-        TextSize::Xs,
-        UiTone::Muted,
-    ));
-    if pending > 0 || has_grant {
+fn write_policy_group(policy: WritePolicy, pending: usize) -> UiNode {
+    let (_, description, _) = write_policy_meta(policy);
+    let mut rows = vec![
+        text(description, TextSize::Sm, UiTone::Default),
+        write_policy_dropdown(policy),
+        text(
+            &format!("{pending} pending write approval(s)"),
+            TextSize::Xs,
+            UiTone::Muted,
+        ),
+    ];
+    if policy == WritePolicy::Ask {
         rows.push(row(
             8,
             vec![button(
-                "github-reset-grants",
-                "Reset to ask before writing",
-                ButtonVariant::Danger,
-                "reset_write_grants",
+                "github-full-access",
+                "Allow all GitHub writes",
+                ButtonVariant::Primary,
+                "set_write_policy",
                 "",
             )],
         ));
     }
     section("Write access", rows)
+}
+
+fn write_policy_meta(policy: WritePolicy) -> (&'static str, &'static str, &'static str) {
+    match policy {
+        WritePolicy::FullAccess => (
+            "Full access",
+            "Full access — all GitHub writes run without prompts.",
+            "shield-off",
+        ),
+        WritePolicy::Ask => (
+            "Ask before writing",
+            "Ask before writing — writes wait for your approval.",
+            "shield",
+        ),
+    }
+}
+
+fn write_policy_dropdown(active: WritePolicy) -> UiNode {
+    let (active_label, _, active_icon) = write_policy_meta(active);
+    let items = [WritePolicy::FullAccess, WritePolicy::Ask]
+        .into_iter()
+        .map(|policy| {
+            let (label, description, icon) = write_policy_meta(policy);
+            DropdownItem {
+                id: format!("github-write-policy-{}", policy.as_str()),
+                label: label.to_owned(),
+                subtitle: Some(description.to_owned()),
+                icon: Some(icon.to_owned()),
+                badge: None,
+                group: None,
+                group_icon: None,
+                subgroup: None,
+                subgroup_icon: None,
+                detail: None,
+                divider: MenuDivider::None,
+                active: active == policy,
+                disabled: false,
+                tone: UiTone::Default,
+                service: services::GITHUB.to_owned(),
+                plugin_id: ID.to_owned(),
+                action_id: "set_write_policy".to_owned(),
+                payload: json!({ "policy": policy.as_str() }),
+                pin: None,
+            }
+        })
+        .collect();
+    UiNode::Dropdown {
+        id: "github-write-policy".to_owned(),
+        search_placeholder: None,
+        label: active_label.to_owned(),
+        subtitle: None,
+        icon: Some(active_icon.to_owned()),
+        avatar: None,
+        status_tone: None,
+        variant: ButtonVariant::Secondary,
+        trigger_style: DropdownTriggerStyle::Default,
+        placement: MenuPlacement::Bottom,
+        menu_animation: None,
+        items,
+        side_panel: None,
+        header_action: None,
+        rail_actions: Vec::new(),
+        on_open_action: None,
+    }
 }
 
 fn auth_label(mode: Option<nacho_contracts::github::GithubAuthMode>) -> &'static str {

@@ -83,6 +83,13 @@ impl ApprovalHost {
         host
     }
 
+    fn configured_ask() -> Self {
+        let host = Self::configured();
+        let res = host.ui_action("set_write_policy", json!({"policy": "ask"}));
+        assert_eq!(res["ok"], true, "{res}");
+        host
+    }
+
     fn calls(&self) -> Vec<HttpCall> {
         self.http.lock().unwrap().clone()
     }
@@ -469,7 +476,7 @@ fn put_file_args() -> Value {
 
 #[test]
 fn reads_are_prompt_free_and_approval_is_required_before_mutation() {
-    let host = ApprovalHost::configured();
+    let host = ApprovalHost::configured_ask();
     *host.file_sha.lock().unwrap() = Some("oldsha".to_owned());
     let read = host.invoke(
         "s1",
@@ -503,7 +510,7 @@ fn reads_are_prompt_free_and_approval_is_required_before_mutation() {
 
 #[test]
 fn always_accept_applies_to_future_threads_until_reset() {
-    let host = ApprovalHost::configured();
+    let host = ApprovalHost::configured_ask();
     let first = host.invoke(
         "s1",
         "github_create_branch",
@@ -512,7 +519,7 @@ fn always_accept_applies_to_future_threads_until_reset() {
     let request_id = pending_request_id(&first);
     let always = host.ui_action("always_accept_write", json!({"request_id": request_id}));
     assert_eq!(always["ok"], true);
-    assert!(host.write_state()["always_allow"].is_object());
+    assert_eq!(host.write_state()["write_policy"], "full_access");
 
     let other_thread = host.invoke(
         "s2",
@@ -524,7 +531,7 @@ fn always_accept_applies_to_future_threads_until_reset() {
 
     let reset = host.ui_action("reset_write_grants", Value::Null);
     assert_eq!(reset["ok"], true);
-    assert!(host.write_state()["always_allow"].is_null());
+    assert_eq!(host.write_state()["write_policy"], "ask");
     let prompted = host.invoke(
         "s2",
         "github_create_branch",
@@ -535,7 +542,7 @@ fn always_accept_applies_to_future_threads_until_reset() {
 
 #[test]
 fn read_only_credential_blocks_accept_and_account_switch_invalidates_request() {
-    let host = ApprovalHost::configured();
+    let host = ApprovalHost::configured_ask();
     *host.permissions.lock().unwrap() = json!({"push": false, "triage": false});
     let pending = host.invoke("s1", "github_put_file", put_file_args());
     let request_id = pending_request_id(&pending);
@@ -574,7 +581,7 @@ fn read_only_credential_blocks_accept_and_account_switch_invalidates_request() {
 
 #[test]
 fn changed_file_and_merge_head_are_rejected_after_approval() {
-    let host = ApprovalHost::configured();
+    let host = ApprovalHost::configured_ask();
     *host.file_sha.lock().unwrap() = Some("olds".to_owned());
     let pending = host.invoke("s1", "github_put_file", put_file_args());
     let request_id = pending_request_id(&pending);
@@ -596,7 +603,7 @@ fn changed_file_and_merge_head_are_rejected_after_approval() {
 
 #[test]
 fn concurrent_decisions_execute_at_most_once() {
-    let host = ApprovalHost::configured();
+    let host = ApprovalHost::configured_ask();
     let pending = host.invoke("s1", "github_put_file", put_file_args());
     let request_id = pending_request_id(&pending);
     let first = host.ui_action("approve_write", json!({"request_id": request_id}));
@@ -608,7 +615,7 @@ fn concurrent_decisions_execute_at_most_once() {
 
 #[test]
 fn direct_service_writes_fail_without_grant() {
-    let host = ApprovalHost::configured();
+    let host = ApprovalHost::configured_ask();
     let blocked = run(api::dispatch(
         &host,
         services::GITHUB,
@@ -637,7 +644,7 @@ fn direct_service_writes_fail_without_grant() {
 
 #[test]
 fn cards_sidebar_and_settings_render_pending_approval() {
-    let host = ApprovalHost::configured();
+    let host = ApprovalHost::configured_ask();
     let pending = host.invoke("s1", "github_put_file", put_file_args());
     let request_id = pending_request_id(&pending);
     let card = host.render("composer_top");
@@ -659,7 +666,7 @@ fn cards_sidebar_and_settings_render_pending_approval() {
 
 #[test]
 fn push_prepares_exact_commit_and_executes_without_second_prompt_with_grant() {
-    let host = ApprovalHost::configured();
+    let host = ApprovalHost::configured_ask();
     *host.project.lock().unwrap() = Some(ProjectInfo {
         id: "p1".to_owned(),
         name: "demo".to_owned(),
@@ -698,7 +705,7 @@ fn push_prepares_exact_commit_and_executes_without_second_prompt_with_grant() {
 
 #[test]
 fn push_rejects_non_fast_forward_before_prompt() {
-    let host = ApprovalHost::configured();
+    let host = ApprovalHost::configured_ask();
     *host.project.lock().unwrap() = Some(ProjectInfo {
         id: "p1".to_owned(),
         name: "demo".to_owned(),
@@ -729,27 +736,51 @@ fn push_rejects_non_fast_forward_before_prompt() {
 }
 
 #[test]
-fn configuring_new_token_clears_always_accept_grant() {
+fn full_access_is_default_and_ask_policy_persists_across_credential_change() {
     let host = ApprovalHost::configured();
-    let first = host.invoke(
+    assert_eq!(host.write_state()["write_policy"], "full_access");
+    let auto = host.invoke(
+        "s1",
+        "github_create_issue",
+        json!({"owner": "octocat", "repo": "demo", "title": "Default"}),
+    );
+    assert!(auto.ok && auto.pending.is_none(), "{auto:?}");
+    assert_eq!(host.mutations().len(), 1);
+    let ask = host.ui_action("set_write_policy", json!({"policy": "ask"}));
+    assert_eq!(ask["ok"], true, "{ask}");
+    let pending = host.invoke(
         "s1",
         "github_create_branch",
         json!({"owner": "octocat", "repo": "demo", "branch": "feat/x", "from_branch": "main"}),
     );
-    let request_id = pending_request_id(&first);
-    let always = host.ui_action("always_accept_write", json!({"request_id": request_id}));
-    assert_eq!(always["ok"], true);
-    assert!(host.write_state()["always_allow"].is_object());
+    assert!(pending.pending.is_some());
     let updated = host.ui_action(
         "configure_token",
         json!({"fields": {"github-token": "ghp_rotated"}}),
     );
     assert_eq!(updated["ok"], true, "{updated}");
-    assert!(host.write_state()["always_allow"].is_null());
+    assert_eq!(host.write_state()["write_policy"], "ask");
     let prompted = host.invoke(
         "s1",
         "github_create_branch",
         json!({"owner": "octocat", "repo": "demo", "branch": "feat/y", "from_branch": "main"}),
     );
     assert!(prompted.pending.is_some());
+}
+
+#[test]
+fn full_access_credential_warning_blocks_write_without_prompt() {
+    let host = ApprovalHost::configured();
+    *host.permissions.lock().unwrap() = json!({"push": false, "triage": false});
+    let blocked = host.invoke("s1", "github_put_file", put_file_args());
+    assert!(!blocked.ok);
+    assert!(blocked.pending.is_none());
+    assert!(
+        blocked.summary.contains("Connect a write-capable account"),
+        "{}",
+        blocked.summary
+    );
+    assert!(host.mutations().is_empty());
+    let state = host.write_state();
+    assert!(state["credential_issue"].is_object(), "{state}");
 }

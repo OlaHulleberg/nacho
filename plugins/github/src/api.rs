@@ -9,7 +9,7 @@ use crate::host::{Host, HostError, decode, encode};
 use crate::ops;
 use crate::tools;
 use crate::ui;
-use crate::write::{self, Decision};
+use crate::write::{self, Decision, WritePolicy};
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     tools::register_tools(host).await;
@@ -99,19 +99,19 @@ async fn dispatch_read<H: Host>(
 
 async fn configure<H: Host>(host: &H, req: GithubConfigureReq) -> Result<Value, HostError> {
     let status = client::configure(host, req).await?;
-    write::reset_grants(host).await?;
+    write::clear_credential_state(host).await?;
     encode(&status)
 }
 
 async fn sign_in<H: Host>(host: &H) -> Result<Value, HostError> {
     let status = client::sign_in_gh_cli(host).await?;
-    write::reset_grants(host).await?;
+    write::clear_credential_state(host).await?;
     encode(&status)
 }
 
 async fn sign_out<H: Host>(host: &H) -> Result<Value, HostError> {
     let status = client::sign_out(host).await?;
-    write::reset_grants(host).await?;
+    write::clear_credential_state(host).await?;
     encode(&status)
 }
 
@@ -141,6 +141,7 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<UiActionRe
         "approve_write" => decide(host, &request.payload, Decision::Accept).await,
         "always_accept_write" => decide(host, &request.payload, Decision::Always).await,
         "reject_write" => decide(host, &request.payload, Decision::Reject).await,
+        "set_write_policy" => set_write_policy(host, &request.payload).await,
         "reset_write_grants" => {
             write::reset_grants(host).await?;
             Ok(UiActionRes {
@@ -155,6 +156,26 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<UiActionRe
             data: Value::Null,
         }),
     }
+}
+
+async fn set_write_policy<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(policy) = payload
+        .get("policy")
+        .and_then(Value::as_str)
+        .and_then(WritePolicy::parse)
+    else {
+        return Ok(failed("Invalid GitHub write policy"));
+    };
+    write::set_policy(host, policy).await?;
+    let message = match policy {
+        WritePolicy::FullAccess => "GitHub full access enabled: writes run without approval",
+        WritePolicy::Ask => "GitHub writes now ask for approval",
+    };
+    Ok(UiActionRes {
+        ok: true,
+        message: Some(message.to_owned()),
+        data: encode(&policy)?,
+    })
 }
 
 async fn configure_token<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {

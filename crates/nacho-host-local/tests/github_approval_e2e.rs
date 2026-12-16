@@ -209,6 +209,16 @@ async fn setup_kernel(
     .await?;
     assert!(select.ok);
     configure_kernel(&kernel, github_addr).await?;
+    let ask = ui_dispatch(
+        &kernel,
+        action(
+            services::GITHUB,
+            "set_write_policy",
+            json!({"policy": "ask"}),
+        ),
+    )
+    .await?;
+    assert!(ask.ok, "{ask:?}");
     Ok((kernel, rpc))
 }
 
@@ -295,6 +305,27 @@ async fn verify_reject_and_always(
     Ok(())
 }
 
+async fn switch_write_policy(
+    kernel: &Kernel,
+    policy: &str,
+    expected: &str,
+) -> Result<(), Box<dyn Error>> {
+    let switched = ui_dispatch(
+        kernel,
+        action(
+            services::GITHUB,
+            "set_write_policy",
+            json!({"policy": policy}),
+        ),
+    )
+    .await?;
+    assert!(switched.ok, "{switched:?}");
+    kernel.drain_events().await;
+    let rendered = snapshot_text(kernel).await?;
+    assert!(rendered.contains(expected), "{rendered}");
+    Ok(())
+}
+
 async fn verify_settings_section(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
     let _ = ui_dispatch(
         kernel,
@@ -309,7 +340,22 @@ async fn verify_settings_section(kernel: &Kernel) -> Result<(), Box<dyn Error>> 
     let rendered = snapshot_text(kernel).await?;
     assert!(rendered.contains("Import gh CLI login"), "{rendered}");
     assert!(rendered.contains("Connected as octocat"), "{rendered}");
-    assert!(rendered.contains("Ask before writing"), "{rendered}");
+    assert!(
+        rendered.contains("Ask before writing — writes wait for your approval."),
+        "{rendered}"
+    );
+    switch_write_policy(
+        kernel,
+        "full_access",
+        "Full access — all GitHub writes run without prompts.",
+    )
+    .await?;
+    switch_write_policy(
+        kernel,
+        "ask",
+        "Ask before writing — writes wait for your approval.",
+    )
+    .await?;
     let _ = ui_dispatch(
         kernel,
         action(
@@ -404,7 +450,7 @@ async fn verify_reset_and_pending_state(kernel: &Kernel) -> Result<(), Box<dyn E
     let pending_after_reset = invoke_issue(kernel, "s1", "call-5", "After reset").await?;
     assert!(pending_after_reset.pending.is_some());
     let state: Value = call_json(kernel, services::GITHUB, "write_state", &Value::Null).await?;
-    assert!(state["always_allow"].is_null());
+    assert_eq!(state["write_policy"], "ask");
     let pending_items = state["pending"].as_array().cloned().unwrap_or_default();
     assert_eq!(pending_items.len(), 2, "{state}");
     assert!(pending_items.iter().any(|item| item["session_id"] == "s1"));
@@ -415,11 +461,11 @@ async fn verify_reset_and_pending_state(kernel: &Kernel) -> Result<(), Box<dyn E
         "kv_get",
         &serde_json::to_value(KvGetReq {
             namespace: "github".to_owned(),
-            key: "write_grant".to_owned(),
+            key: "write_policy".to_owned(),
         })?,
     )
     .await?;
-    assert!(stored.value.is_none());
+    assert_eq!(stored.value, Some(json!("ask")));
     Ok(())
 }
 
@@ -617,7 +663,7 @@ async fn push_prepares_exact_real_local_commit_for_approval() -> Result<(), Box<
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn always_accept_and_connection_persist_across_restart() -> Result<(), Box<dyn Error>> {
+async fn full_access_default_and_policy_persist_across_restart() -> Result<(), Box<dyn Error>> {
     let (github_addr, github) = spawn_github().await?;
     let dir = std::env::temp_dir().join(format!("nacho-github-persist-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -626,7 +672,28 @@ async fn always_accept_and_connection_persist_across_restart() -> Result<(), Box
     let (kernel, _rpc) = boot_full_kernel_with_options(Some(&db), false).await?;
     create_session(&kernel, "s1").await?;
     configure_kernel(&kernel, github_addr).await?;
-    let pending = invoke_issue(&kernel, "s1", "persist-1", "Persist issue").await?;
+    let state: Value = call_json(&kernel, services::GITHUB, "write_state", &Value::Null).await?;
+    assert_eq!(state["write_policy"], "full_access");
+    let first = invoke_issue(&kernel, "s1", "persist-1", "Default issue").await?;
+    assert!(first.ok && first.pending.is_none(), "{first:?}");
+    assert_eq!(github.mutations.lock().unwrap().len(), 1);
+    let ask = ui_dispatch(
+        &kernel,
+        action(
+            services::GITHUB,
+            "set_write_policy",
+            json!({"policy": "ask"}),
+        ),
+    )
+    .await?;
+    assert!(ask.ok, "{ask:?}");
+    drop(kernel);
+
+    let (restarted, _rpc) = boot_full_kernel_with_options(Some(&db), false).await?;
+    let state: Value =
+        call_json(&restarted, services::GITHUB, "write_state", &Value::Null).await?;
+    assert_eq!(state["write_policy"], "ask");
+    let pending = invoke_issue(&restarted, "s1", "persist-2", "Ask issue").await?;
     let request_id = pending
         .pending
         .as_ref()
@@ -634,7 +701,7 @@ async fn always_accept_and_connection_persist_across_restart() -> Result<(), Box
         .request_id
         .clone();
     let always = ui_dispatch(
-        &kernel,
+        &restarted,
         action(
             services::GITHUB,
             "always_accept_write",
@@ -643,12 +710,16 @@ async fn always_accept_and_connection_persist_across_restart() -> Result<(), Box
     )
     .await?;
     assert!(always.ok, "{always:?}");
-    drop(kernel);
-
-    let (restarted, _rpc) = boot_full_kernel_with_options(Some(&db), false).await?;
-    let next = invoke_issue(&restarted, "s1", "persist-2", "After restart").await?;
-    assert!(next.ok && next.pending.is_none(), "{next:?}");
     assert_eq!(github.mutations.lock().unwrap().len(), 2);
+    drop(restarted);
+
+    let (final_kernel, _rpc) = boot_full_kernel_with_options(Some(&db), false).await?;
+    let state: Value =
+        call_json(&final_kernel, services::GITHUB, "write_state", &Value::Null).await?;
+    assert_eq!(state["write_policy"], "full_access");
+    let next = invoke_issue(&final_kernel, "s1", "persist-3", "After restart").await?;
+    assert!(next.ok && next.pending.is_none(), "{next:?}");
+    assert_eq!(github.mutations.lock().unwrap().len(), 3);
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

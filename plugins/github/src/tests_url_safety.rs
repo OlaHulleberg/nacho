@@ -151,7 +151,6 @@ fn configured_host() -> UrlFakeHost {
         api_base: None,
     };
     run(api::dispatch(&host, services::GITHUB, "configure", json!(cfg))).unwrap();
-    run(crate::write::grant_all_writes_for_test(&host)).unwrap();
     host
 }
 

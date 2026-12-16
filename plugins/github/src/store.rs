@@ -9,6 +9,7 @@ use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 
 const NAMESPACE: &str = "github";
 const CONFIG_KEY: &str = "config";
+pub(crate) const WRITE_POLICY_KEY: &str = "write_policy";
 pub(crate) const GRANT_KEY: &str = "write_grant";
 pub(crate) const CREDENTIAL_ISSUE_KEY: &str = "credential_issue";
 pub(crate) const REQUEST_PREFIX: &str = "write_request:";

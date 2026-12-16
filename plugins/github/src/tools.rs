@@ -128,7 +128,7 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
 fn repo_defs() -> Vec<ToolDef> {
     vec![
         def("github_whoami", "Check the authenticated GitHub user or GitHub App status.", json!({"type": "object", "properties": {}})),
-        def("github_create_repo", "Create a new GitHub repository (private by default). Requires user approval.", json!({
+        def("github_create_repo", "Create a new GitHub repository (private by default). Follows GitHub write policy.", json!({
             "type": "object",
             "properties": {
                 "name": {"type": "string"},
@@ -138,7 +138,7 @@ fn repo_defs() -> Vec<ToolDef> {
             },
             "required": ["name"]
         })),
-        def("github_create_branch", "Create a new git branch on GitHub from a base branch. Requires user approval.", json!({
+        def("github_create_branch", "Create a new git branch on GitHub from a base branch. Follows GitHub write policy.", json!({
             "type": "object",
             "properties": {
                 "owner": {"type": "string"},
@@ -158,7 +158,7 @@ fn repo_defs() -> Vec<ToolDef> {
             },
             "required": ["owner", "repo", "path"]
         })),
-        def("github_put_file", "Create or update a file on a GitHub repository branch. Requires user approval.", json!({
+        def("github_put_file", "Create or update a file on a GitHub repository branch. Follows GitHub write policy.", json!({
             "type": "object",
             "properties": {
                 "owner": {"type": "string"},
@@ -177,7 +177,7 @@ fn repo_defs() -> Vec<ToolDef> {
 fn commit_files_def() -> ToolDef {
     def(
         "github_commit_files",
-        "Commit file additions, updates, or deletions atomically on top of parent_sha via the Git Data API. Requires user approval. When create_branch is false (default), verifies the branch tip matches parent_sha upfront and updates with force: false. Omitting mode writes 100644 even over an executable or symlink; pass the desired mode explicitly. Caps apply to decoded content (10 MiB per file, 16 MiB batch, 200 entries).",
+        "Commit file additions, updates, or deletions atomically on top of parent_sha via the Git Data API. Follows GitHub write policy. When create_branch is false (default), verifies the branch tip matches parent_sha upfront and updates with force: false. Omitting mode writes 100644 even over an executable or symlink; pass the desired mode explicitly. Caps apply to decoded content (10 MiB per file, 16 MiB batch, 200 entries).",
         json!({
             "type": "object",
             "properties": {
@@ -210,7 +210,7 @@ fn commit_files_def() -> ToolDef {
 fn push_def() -> ToolDef {
     def(
         "github_push",
-        "Push local commits from the current project branch to its GitHub remote. Use this instead of shell git push; it requires user approval and pushes the exact approved commit.",
+        "Push local commits from the current project branch to its GitHub remote. Use this instead of shell git push; it follows GitHub write policy and pushes the exact commit.",
         json!({
             "type": "object",
             "properties": {
@@ -222,7 +222,7 @@ fn push_def() -> ToolDef {
 
 fn pr_defs() -> Vec<ToolDef> {
     vec![
-        def("github_create_pr", "Open a GitHub Pull Request. Requires user approval.", json!({
+        def("github_create_pr", "Open a GitHub Pull Request. Follows GitHub write policy.", json!({
             "type": "object",
             "properties": {
                 "owner": {"type": "string"},
@@ -255,7 +255,7 @@ fn pr_defs() -> Vec<ToolDef> {
             },
             "required": ["owner", "repo", "number"]
         })),
-        def("github_merge_pr", "Merge a GitHub Pull Request (squash, merge, or rebase). Requires user approval and pins the approved head commit.", json!({
+        def("github_merge_pr", "Merge a GitHub Pull Request (squash, merge, or rebase). Follows GitHub write policy and pins the head commit.", json!({
             "type": "object",
             "properties": {
                 "owner": {"type": "string"},
@@ -270,7 +270,7 @@ fn pr_defs() -> Vec<ToolDef> {
 
 fn issue_defs() -> Vec<ToolDef> {
     vec![
-        def("github_create_issue", "Create a new GitHub issue. Requires user approval.", json!({
+        def("github_create_issue", "Create a new GitHub issue. Follows GitHub write policy.", json!({
             "type": "object",
             "properties": {
                 "owner": {"type": "string"},
@@ -301,7 +301,7 @@ fn issue_defs() -> Vec<ToolDef> {
             },
             "required": ["owner", "repo", "number"]
         })),
-        def("github_comment_issue", "Post a comment on a GitHub issue or pull request. Requires user approval.", json!({
+        def("github_comment_issue", "Post a comment on a GitHub issue or pull request. Follows GitHub write policy.", json!({
             "type": "object",
             "properties": {
                 "owner": {"type": "string"},

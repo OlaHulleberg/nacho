@@ -36,12 +36,32 @@ pub(crate) enum WriteState {
     Expired,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct WriteGrant {
-    pub account: String,
-    pub api_base: String,
-    pub config_marker: String,
-    pub created_at_ms: u64,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WritePolicy {
+    #[default]
+    FullAccess,
+    Ask,
+}
+
+impl WritePolicy {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::FullAccess => "full_access",
+            Self::Ask => "ask",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "full_access" | "full-access" | "allow_all" | "allow-all" | "auto" => {
+                Some(Self::FullAccess)
+            }
+            "ask" | "ask_before_writing" | "ask-before-writing" | "read_only" | "read-only"
+            | "supervised" => Some(Self::Ask),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,9 +156,8 @@ pub(crate) async fn submit_tool<H: Host>(
     let cfg = client::require_config(host).await?;
     let invocation = invocation.unwrap_or_default();
     let prepared = prepare::prepare(host, &cfg, session_id, tool_name, arguments).await?;
-    if grant_matches(&cfg, load_grant(host).await?.as_ref()) {
+    if load_policy(host).await? == WritePolicy::FullAccess {
         if let Some(warning) = prepared.warning {
-            store::delete_key(host, store::GRANT_KEY).await?;
             record_credential_failure(host, &cfg, &warning).await?;
             return Ok(tool_result(false, warning, &Value::Null));
         }
@@ -229,10 +248,10 @@ pub(crate) async fn direct<H: Host>(
 ) -> Result<Value, HostError> {
     prepare::validate_direct(method, &input)?;
     let cfg = client::require_config(host).await?;
-    if !grant_matches(&cfg, load_grant(host).await?.as_ref()) {
+    if load_policy(host).await? == WritePolicy::Ask {
         return Err(HostError::new(
             "approval_required",
-            "This GitHub write requires human approval. Use the Nacho GitHub tool or approve it in Settings -> GitHub.",
+            "This GitHub write requires human approval because GitHub write access is set to Ask before writing. Use the Nacho GitHub tool or switch Settings -> GitHub to Full access.",
         ));
     }
     execute::execute_direct(host, &cfg, method, input).await
@@ -272,7 +291,7 @@ pub(crate) async fn decide<H: Host>(
     }
     let cfg = require_matching_config(host, &request).await?;
     if decision == Decision::Always {
-        save_grant(host, &cfg).await?;
+        set_policy(host, WritePolicy::FullAccess).await?;
     }
     request.state = WriteState::Dispatching;
     claim(host, &request, expected).await?;
@@ -328,7 +347,6 @@ async fn record_credential_failure<H: Host>(
         at_ms: now_ms(),
     };
     store::put_value(host, store::CREDENTIAL_ISSUE_KEY, encode(&issue)?).await?;
-    store::delete_key(host, store::GRANT_KEY).await?;
     client::emit_updated(host, &client::status_from_config(Some(cfg))).await;
     emit_state_ui(host).await;
     let _ = output;
@@ -458,11 +476,24 @@ pub(crate) async fn save_request<H: Host>(
     store::put_value(host, &request_key(&request.id), encode(request)?).await
 }
 
-pub(crate) async fn load_grant<H: Host>(host: &H) -> Result<Option<WriteGrant>, HostError> {
-    let Some(value) = store::get_value(host, store::GRANT_KEY).await? else {
-        return Ok(None);
+pub(crate) async fn load_policy<H: Host>(host: &H) -> Result<WritePolicy, HostError> {
+    let Some(value) = store::get_value(host, store::WRITE_POLICY_KEY).await? else {
+        return Ok(WritePolicy::default());
     };
-    decode(value).map(Some)
+    Ok(decode(value).unwrap_or_default())
+}
+
+pub(crate) async fn set_policy<H: Host>(host: &H, policy: WritePolicy) -> Result<(), HostError> {
+    store::put_value(host, store::WRITE_POLICY_KEY, encode(&policy)?).await?;
+    emit_state_ui(host).await;
+    Ok(())
+}
+
+pub(crate) async fn clear_credential_state<H: Host>(host: &H) -> Result<(), HostError> {
+    store::delete_key(host, store::GRANT_KEY).await?;
+    store::delete_key(host, store::CREDENTIAL_ISSUE_KEY).await?;
+    emit_state_ui(host).await;
+    Ok(())
 }
 
 pub(crate) async fn load_credential_issue<H: Host>(
@@ -474,27 +505,8 @@ pub(crate) async fn load_credential_issue<H: Host>(
     decode(value).map(Some)
 }
 
-pub(crate) fn grant_matches(cfg: &GithubConfig, grant: Option<&WriteGrant>) -> bool {
-    grant.is_some_and(|grant| {
-        grant.config_marker == client::config_marker(cfg)
-            && grant.account == client::account_label(cfg)
-            && grant.api_base == client::api_base(cfg)
-    })
-}
-
-async fn save_grant<H: Host>(host: &H, cfg: &GithubConfig) -> Result<(), HostError> {
-    let grant = WriteGrant {
-        account: client::account_label(cfg),
-        api_base: client::api_base(cfg).to_owned(),
-        config_marker: client::config_marker(cfg),
-        created_at_ms: now_ms(),
-    };
-    store::put_value(host, store::GRANT_KEY, encode(&grant)?).await?;
-    emit_state_ui(host).await;
-    Ok(())
-}
-
 pub(crate) async fn reset_grants<H: Host>(host: &H) -> Result<(), HostError> {
+    store::put_value(host, store::WRITE_POLICY_KEY, encode(&WritePolicy::Ask)?).await?;
     store::delete_key(host, store::GRANT_KEY).await?;
     store::delete_key(host, store::CREDENTIAL_ISSUE_KEY).await?;
     emit_state_ui(host).await;
@@ -525,17 +537,14 @@ pub(crate) async fn cancel_session<H: Host>(host: &H, session_id: &str) -> Resul
 
 pub(crate) async fn write_state<H: Host>(host: &H) -> Result<Value, HostError> {
     let cfg = client::require_config(host).await.ok();
-    let grant = match (&cfg, load_grant(host).await?) {
-        (Some(cfg), Some(grant)) if grant_matches(cfg, Some(&grant)) => Some(grant),
-        _ => None,
-    };
+    let policy = load_policy(host).await?;
     let issue = load_credential_issue(host).await?.filter(|issue| {
         cfg.as_ref()
             .is_some_and(|cfg| client::config_marker(cfg) == issue.config_marker)
     });
     let pending = pending_requests(host).await?;
     Ok(json!({
-        "always_allow": grant,
+        "write_policy": policy,
         "credential_issue": issue,
         "pending": pending
     }))
@@ -766,10 +775,4 @@ pub(crate) fn validate_sha(sha: &str, label: &str) -> Result<(), HostError> {
 pub(crate) fn validate_repo(owner: &str, repo: &str) -> Result<(), HostError> {
     url::repo_prefix(owner, repo)?;
     Ok(())
-}
-
-#[cfg(test)]
-pub(crate) async fn grant_all_writes_for_test<H: Host>(host: &H) -> Result<(), HostError> {
-    let cfg = client::require_config(host).await?;
-    save_grant(host, &cfg).await
 }
