@@ -2233,6 +2233,8 @@ name = "nacho-github"
 version = "0.1.8"
 dependencies = [
  "base64 0.22.1",
+ "getrandom 0.3.4",
+ "js-sys",
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",

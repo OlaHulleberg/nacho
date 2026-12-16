@@ -9,7 +9,7 @@ use nacho_contracts::llm::ToolDef;
 use nacho_contracts::services;
 use nacho_contracts::session::AppendEventReq;
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
-use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes};
+use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes, ToolInvocation};
 use nacho_kernel::{Kernel, Payload};
 use serde_json::{Value, json};
 
@@ -152,7 +152,7 @@ async fn call_tool(
     let outcome = if name == CODE_EXEC {
         invoke_codemode(kernel, session_id, arguments).await
     } else {
-        invoke_standard_tool(kernel, session_id, name, arguments).await
+        invoke_standard_tool(kernel, session_id, name, &call_id, arguments).await
     };
     let (mcp_reply, ok, result_val) = match outcome {
         Ok(done) => done,
@@ -184,12 +184,18 @@ async fn invoke_standard_tool(
     kernel: &Kernel,
     session_id: &str,
     name: &str,
+    call_id: &str,
     arguments: Value,
 ) -> Result<(Value, bool, Value), (i32, String)> {
     let req = InvokeToolReq {
         session_id: session_id.to_owned(),
         tool_name: name.to_owned(),
         arguments,
+        invocation: Some(ToolInvocation {
+            turn_id: None,
+            call_id: Some(call_id.to_owned()),
+            external: true,
+        }),
     };
     let payload = Payload::json(&req).map_err(|e| (-32603, e.to_string()))?;
     let out = match kernel.call_service(services::TOOLS, "invoke", payload).await {
@@ -201,12 +207,8 @@ async fn invoke_standard_tool(
         }
     };
     let res: InvokeToolRes = out.parse_json().map_err(|e| (-32603, e.to_string()))?;
-    let text = if res.output.is_empty() {
-        res.summary.clone()
-    } else {
-        res.output.clone()
-    };
-    let ok = res.ok;
+    let text = tool_reply_text(&res);
+    let ok = res.ok && res.pending.is_none();
     let result_val = serde_json::to_value(&res).unwrap_or_else(|_| json!({ "ok": ok }));
     let reply = json!({
         "content": [{ "type": "text", "text": text }],
@@ -250,6 +252,20 @@ async fn invoke_codemode(
         "isError": !ok,
     });
     Ok((reply, ok, result_val))
+}
+
+fn tool_reply_text(res: &InvokeToolRes) -> String {
+    if let Some(pending) = &res.pending {
+        return format!(
+            "Approval required: {}\nRequest: {}\nStop and wait for the user to accept or reject this request in Nacho. Do not retry automatically.",
+            pending.summary, pending.request_id
+        );
+    }
+    if res.output.is_empty() {
+        res.summary.clone()
+    } else {
+        res.output.clone()
+    }
 }
 
 fn next_call_id() -> String {

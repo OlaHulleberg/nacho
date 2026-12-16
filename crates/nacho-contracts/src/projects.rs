@@ -203,6 +203,12 @@ pub struct GitStatusReq {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitRefShaReq {
+    pub root: String,
+    pub reference: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitChangedFile {
     pub path: String,
     pub status: String,

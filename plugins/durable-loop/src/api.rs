@@ -2,7 +2,9 @@ use nacho_contracts::agent::{
     AgentEngineDescriptor, CompactReq, ResumeReq, RunTurnReq, SteerReq, SteerRes,
 };
 use nacho_contracts::services;
-use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
+use nacho_contracts::tools::{
+    CancelTurnReq, TurnStatusReq, TurnStatusRes,
+};
 use nacho_contracts::topics;
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde_json::{Value, json};
@@ -41,6 +43,10 @@ pub(crate) async fn dispatch<H: Host>(
         "compact" => compact_session(host, decode(input)?).await,
         "clear" => encode(&clear::clear(host, decode(input)?).await?),
         "run_command" => encode(&commands::run_command(host, decode(input)?).await?),
+        "resolve_tool_approval" => {
+            let response = driver::resolve_pending_tool(host, decode(input)?).await?;
+            encode(&response)
+        }
         "cancel_turn" => cancel_turn(host, decode(input)?).await,
         "turn_status" => turn_status(host, decode(input)?).await,
         "ui_action" => stop_action(host, decode(input)?).await,

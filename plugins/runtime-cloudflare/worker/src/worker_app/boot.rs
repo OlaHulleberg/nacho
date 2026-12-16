@@ -152,7 +152,6 @@ impl NachoSessionDo {
             Arc::new(DurableLoopNativePlugin::new()),
             Arc::new(OrchestrationNativePlugin::with_executor(executor)),
             Arc::new(SwarmNativePlugin::new()),
-            Arc::new(GithubNativePlugin::new()),
             Arc::new(ProvidersNativePlugin::new()),
         ]
     }
@@ -195,8 +194,14 @@ impl NachoSessionDo {
                 plugins.push(Arc::new(AcpHostBoatNativePlugin::new()));
                 mount_timer(&mut plugins, self.alarms.clone(), restoring);
             }
-            Role::Session => mount_timer(&mut plugins, self.alarms.clone(), restoring),
-            Role::Ui => plugins.extend(ui_plugins()),
+            Role::Session => {
+                plugins.push(Arc::new(GithubNativePlugin::new()));
+                mount_timer(&mut plugins, self.alarms.clone(), restoring);
+            }
+            Role::Ui => {
+                plugins.extend(ui_plugins());
+                plugins.push(Arc::new(GithubNativePlugin::new()));
+            }
             Role::Account => {}
         }
         if self.role != Role::Pool {

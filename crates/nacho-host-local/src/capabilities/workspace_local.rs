@@ -7,10 +7,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nacho_contracts::projects::{
-    GitChangedFile, GitDiffReq, GitDiffRes, GitStatusReq, GitStatusRes, GitWorktreeAddReq,
-    GitWorktreeAddRes, GitWorktreeRemoveReq, LocalFileEntry, LocalFsEditReq, LocalFsListReq,
-    LocalFsListRes, LocalFsReadReq, LocalFsReadRes, LocalFsSearchReq, LocalFsSearchRes,
-    LocalFsWriteReq, SearchHit, ShellCancelReq, ShellRunReq, ShellRunRes, ShellRunWithLimitsReq,
+    GitChangedFile, GitDiffReq, GitDiffRes, GitRefShaReq, GitStatusReq, GitStatusRes,
+    GitWorktreeAddReq, GitWorktreeAddRes, GitWorktreeRemoveReq, LocalFileEntry, LocalFsEditReq,
+    LocalFsListReq, LocalFsListRes, LocalFsReadReq, LocalFsReadRes, LocalFsSearchReq,
+    LocalFsSearchRes, LocalFsWriteReq, SearchHit, ShellCancelReq, ShellRunReq, ShellRunRes,
+    ShellRunWithLimitsReq,
 };
 use nacho_contracts::tools::CancelTurnReq;
 use nacho_contracts::ui::{DiffLine, DiffLineKind};
@@ -45,6 +46,7 @@ pub struct LocalWorkspacePlugin {
     active_shells: Mutex<HashMap<String, Vec<ShellHandle>>>,
     next_shell_id: AtomicU64,
     ctx: Mutex<Option<Context>>,
+    shim_dir: Option<PathBuf>,
 }
 
 impl LocalWorkspacePlugin {
@@ -55,6 +57,7 @@ impl LocalWorkspacePlugin {
             active_shells: Mutex::new(HashMap::new()),
             next_shell_id: AtomicU64::new(1),
             ctx: Mutex::new(None),
+            shim_dir: create_shell_shims().ok(),
         }
     }
 
@@ -190,6 +193,14 @@ impl Default for LocalWorkspacePlugin {
     }
 }
 
+impl Drop for LocalWorkspacePlugin {
+    fn drop(&mut self) {
+        if let Some(dir) = self.shim_dir.as_ref() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
 impl PluginInstance for LocalWorkspacePlugin {
     fn icon(&self) -> Option<&'static str> {
         Some(include_str!("icons/workspace_local.svg"))
@@ -299,7 +310,7 @@ impl LocalWorkspacePlugin {
                 let read_only = is_read_only_shell(&req.command);
                 let session = req.session_id.clone();
                 let (shell_id, rx) = self.register_shell(session.as_deref());
-                let res = shell_run(req, rx, max_stdout_bytes).await;
+                let res = shell_run(req, rx, max_stdout_bytes, self.shim_dir.as_deref()).await;
                 self.unregister_shell(session.as_deref(), shell_id);
                 if !read_only {
                     self.invalidate_git_cache(&cwd);
@@ -326,6 +337,17 @@ impl LocalWorkspacePlugin {
                 Payload::json(&url.as_deref().map(str::trim))
             }
             "status" => self.git_status(input.parse_json()?).await,
+            "ref_sha" => {
+                let req: GitRefShaReq = input.parse_json()?;
+                let sha = run_git(
+                    &req.root,
+                    &["rev-parse", "--verify", &req.reference],
+                )
+                .await
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty());
+                Payload::json(&sha)
+            }
             "diff" => git_diff(input.parse_json()?).await,
             "worktree_add" => git_worktree_add(input.parse_json()?).await,
             "worktree_remove" => git_worktree_remove(input.parse_json()?).await,
@@ -563,7 +585,83 @@ fn collect_file_hits(
     }
 }
 
-fn spawn_shell_child(req: &ShellRunReq) -> Result<tokio::process::Child, KernelError> {
+fn create_shell_shims() -> std::io::Result<PathBuf> {
+    use std::sync::atomic::AtomicU64;
+    static NEXT_SHIM_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_SHIM_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("nacho-shell-{}-{id}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(dir.join("gh-config"))?;
+    let git_shim = r#"#!/usr/bin/env bash
+for arg in "$@"; do
+  if [ "$arg" = "push" ]; then
+    echo "Direct git push is disabled in agent shells. Use the github_push tool so the user can approve the exact commit." >&2
+    exit 1
+  fi
+done
+export PATH="${PATH#*:}"
+exec git "$@"
+"#;
+    let gh_shim = r#"#!/usr/bin/env bash
+case "${1:-}" in
+  --version|-v|--help|-h)
+    export PATH="${PATH#*:}"
+    exec gh "$@"
+    ;;
+esac
+echo "Direct gh commands are disabled in agent shells. Use Nacho GitHub tools (github_create_pr, github_create_issue, github_comment_issue, github_merge_pr, github_push) so writes require approval." >&2
+exit 1
+"#;
+    write_shim(&dir.join("git"), git_shim)?;
+    write_shim(&dir.join("gh"), gh_shim)?;
+    Ok(dir)
+}
+
+fn write_shim(path: &Path, content: &str) -> std::io::Result<()> {
+    fs::write(path, content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(path)?.permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
+fn configure_shell_env(cmd: &mut Command, shim_dir: Option<&Path>) {
+    for key in [
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "SSH_AUTH_SOCK",
+        "SSH_AGENT_PID",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_CONFIG_COUNT", "1");
+    cmd.env("GIT_CONFIG_KEY_0", "credential.helper");
+    cmd.env("GIT_CONFIG_VALUE_0", "");
+    if let Some(dir) = shim_dir {
+        if let Some(existing) = std::env::var_os("PATH") {
+            let mut paths = vec![dir.as_os_str().to_os_string()];
+            paths.extend(std::env::split_paths(&existing).map(|path| path.into_os_string()));
+            if let Ok(joined) = std::env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
+        }
+        cmd.env("GH_CONFIG_DIR", dir.join("gh-config"));
+    }
+}
+
+fn spawn_shell_child(
+    req: &ShellRunReq,
+    shim_dir: Option<&Path>,
+) -> Result<tokio::process::Child, KernelError> {
     let mut cmd = Command::new("bash");
     cmd.arg("-lc")
         .arg(&req.command)
@@ -574,6 +672,7 @@ fn spawn_shell_child(req: &ShellRunReq) -> Result<tokio::process::Child, KernelE
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    configure_shell_env(&mut cmd, shim_dir);
     #[cfg(unix)]
     cmd.process_group(0);
     if !req.cwd.trim().is_empty() && Path::new(&req.cwd).is_dir() {
@@ -596,12 +695,13 @@ async fn shell_run(
     req: ShellRunReq,
     mut cancel_rx: watch::Receiver<bool>,
     max_stdout_bytes: Option<usize>,
+    shim_dir: Option<&Path>,
 ) -> Result<Payload, KernelError> {
     let timeout_ms = req
         .timeout_ms
         .unwrap_or(DEFAULT_TIMEOUT_MS)
         .clamp(500, MAX_TIMEOUT_MS);
-    let mut child = spawn_shell_child(&req)?;
+    let mut child = spawn_shell_child(&req, shim_dir)?;
     let pid = child.id();
     let stdout_limit = max_stdout_bytes
         .unwrap_or(MAX_OUTPUT_BYTES)

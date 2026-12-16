@@ -1,7 +1,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use nacho_contracts::github::GithubStatusRes;
-use serde::Deserialize;
+use nacho_contracts::github::{GithubConfig, GithubStatusRes};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::client;
@@ -11,7 +11,7 @@ use crate::url::{
     validate_positive_number, validate_ref_name, validate_state,
 };
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CreateRepoArgs {
     pub name: String,
     #[serde(default)]
@@ -22,7 +22,7 @@ pub(crate) struct CreateRepoArgs {
     pub auto_init: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CreateBranchArgs {
     pub owner: String,
     pub repo: String,
@@ -31,7 +31,7 @@ pub(crate) struct CreateBranchArgs {
     pub from_branch: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct GetFileArgs {
     pub owner: String,
     pub repo: String,
@@ -40,7 +40,7 @@ pub(crate) struct GetFileArgs {
     pub ref_name: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PutFileArgs {
     pub owner: String,
     pub repo: String,
@@ -51,7 +51,7 @@ pub(crate) struct PutFileArgs {
     pub branch: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CreatePrArgs {
     pub owner: String,
     pub repo: String,
@@ -65,7 +65,7 @@ pub(crate) struct CreatePrArgs {
     pub draft: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ListPrsArgs {
     pub owner: String,
     pub repo: String,
@@ -77,14 +77,14 @@ pub(crate) struct ListPrsArgs {
     pub per_page: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ReadPrArgs {
     pub owner: String,
     pub repo: String,
     pub number: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct MergePrArgs {
     pub owner: String,
     pub repo: String,
@@ -93,7 +93,7 @@ pub(crate) struct MergePrArgs {
     pub method: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CreateIssueArgs {
     pub owner: String,
     pub repo: String,
@@ -104,7 +104,7 @@ pub(crate) struct CreateIssueArgs {
     pub labels: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ListIssuesArgs {
     pub owner: String,
     pub repo: String,
@@ -116,14 +116,14 @@ pub(crate) struct ListIssuesArgs {
     pub per_page: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ReadIssueArgs {
     pub owner: String,
     pub repo: String,
     pub number: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CommentIssueArgs {
     pub owner: String,
     pub repo: String,
@@ -175,16 +175,16 @@ pub(crate) async fn whoami<H: Host>(host: &H) -> Result<GithubStatusRes, HostErr
 
 pub(crate) async fn create_repo<H: Host>(
     host: &H,
+    cfg: &GithubConfig,
     args: CreateRepoArgs,
 ) -> Result<Value, HostError> {
-    let cfg = client::require_config(host).await?;
     let body = json!({
         "name": args.name.trim(),
         "description": args.description.unwrap_or_default(),
         "private": args.private,
         "auto_init": args.auto_init,
     });
-    let res = client::request_json(host, &cfg, "POST", "/user/repos", Some(&body)).await?;
+    let res = client::request_json(host, cfg, "POST", "/user/repos", Some(&body)).await?;
     Ok(json!({
         "full_name": res["full_name"],
         "html_url": res["html_url"],
@@ -194,35 +194,73 @@ pub(crate) async fn create_repo<H: Host>(
     }))
 }
 
-pub(crate) async fn create_branch<H: Host>(
-    host: &H,
-    args: CreateBranchArgs,
-) -> Result<Value, HostError> {
-    let prefix = repo_prefix(&args.owner, &args.repo)?;
+pub(crate) fn validate_branch_args(args: &CreateBranchArgs) -> Result<(), HostError> {
+    repo_prefix(&args.owner, &args.repo)?;
     validate_ref_name("from_branch", &args.from_branch)?;
-    if args.branch.trim().is_empty() {
-        return Err(HostError::new("invalid_argument", "branch is required"));
-    }
-    let cfg = client::require_config(host).await?;
+    validate_ref_name("branch", &args.branch)
+}
+
+pub(crate) async fn resolve_ref_sha<H: Host>(
+    host: &H,
+    cfg: &GithubConfig,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+) -> Result<String, HostError> {
+    let prefix = repo_prefix(owner, repo)?;
+    validate_ref_name("branch", branch)?;
     let ref_path = format!(
         "{prefix}/git/ref/heads/{}",
-        encode_path_segments(&args.from_branch),
+        encode_path_segments(branch),
     );
-    let base_ref = client::request_json(host, &cfg, "GET", &ref_path, None).await?;
-    let sha = base_ref["object"]["sha"]
+    let base_ref = client::request_json(host, cfg, "GET", &ref_path, None).await?;
+    base_ref["object"]["sha"]
         .as_str()
-        .ok_or_else(|| HostError::new("missing_sha", "could not resolve base branch SHA"))?;
+        .filter(|sha| !sha.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| HostError::new("missing_sha", "could not resolve branch SHA"))
+}
+
+pub(crate) async fn create_branch_at<H: Host>(
+    host: &H,
+    cfg: &GithubConfig,
+    args: &CreateBranchArgs,
+    base_sha: &str,
+) -> Result<Value, HostError> {
+    let prefix = repo_prefix(&args.owner, &args.repo)?;
     let create_path = format!("{prefix}/git/refs");
     let body = json!({
         "ref": format!("refs/heads/{}", args.branch),
-        "sha": sha,
+        "sha": base_sha,
     });
-    let created = client::request_json(host, &cfg, "POST", &create_path, Some(&body)).await?;
+    let created = client::request_json(host, cfg, "POST", &create_path, Some(&body)).await?;
     Ok(json!({
         "branch": args.branch,
         "sha": created["object"]["sha"],
         "ref": created["ref"],
     }))
+}
+
+pub(crate) async fn create_branch<H: Host>(
+    host: &H,
+    cfg: &GithubConfig,
+    args: CreateBranchArgs,
+    expected_base_sha: Option<&str>,
+) -> Result<Value, HostError> {
+    validate_branch_args(&args)?;
+    let current = resolve_ref_sha(host, cfg, &args.owner, &args.repo, &args.from_branch).await?;
+    if let Some(expected) = expected_base_sha
+        && expected != current
+    {
+        return Err(HostError::new(
+            "branch_head_mismatch",
+            format!(
+                "source branch `{}` moved from {expected} to {current}",
+                args.from_branch
+            ),
+        ));
+    }
+    create_branch_at(host, cfg, &args, &current).await
 }
 
 pub(crate) async fn get_file<H: Host>(host: &H, args: GetFileArgs) -> Result<Value, HostError> {
@@ -257,27 +295,57 @@ pub(crate) async fn get_file<H: Host>(host: &H, args: GetFileArgs) -> Result<Val
     }))
 }
 
-pub(crate) async fn put_file<H: Host>(host: &H, args: PutFileArgs) -> Result<Value, HostError> {
+fn put_paths(args: &PutFileArgs) -> Result<(String, String), HostError> {
     let prefix = repo_prefix(&args.owner, &args.repo)?;
     let encoded_path = validate_and_encode_file_path(&args.path)?;
-    let branch = args.branch.filter(|v| !v.is_empty());
-    let encoded_branch = match branch.as_deref() {
+    let branch = args.branch.as_deref().filter(|v| !v.is_empty());
+    let put_path = match branch {
         Some(name) => {
             validate_ref_name("branch", name)?;
-            Some(percent_encode_segment(name))
+            format!("{prefix}/contents/{encoded_path}")
         }
-        None => None,
+        None => format!("{prefix}/contents/{encoded_path}"),
     };
-    let cfg = client::require_config(host).await?;
-    let put_path = format!("{prefix}/contents/{encoded_path}");
-    let get_path = match encoded_branch {
-        Some(ref_val) => format!("{put_path}?ref={ref_val}"),
+    let get_path = match branch {
+        Some(name) => format!("{put_path}?ref={}", percent_encode_segment(name)),
         None => put_path.clone(),
     };
-    let existing_sha = client::request_json(host, &cfg, "GET", &get_path, None)
-        .await
-        .ok()
-        .and_then(|val| val.get("sha").and_then(Value::as_str).map(str::to_owned));
+    Ok((put_path, get_path))
+}
+
+pub(crate) fn validate_put_args(args: &PutFileArgs) -> Result<(), HostError> {
+    put_paths(args)?;
+    if args.message.trim().is_empty() {
+        return Err(HostError::new("invalid_message", "commit message must not be empty"));
+    }
+    Ok(())
+}
+
+pub(crate) async fn resolve_file_sha<H: Host>(
+    host: &H,
+    cfg: &GithubConfig,
+    args: &PutFileArgs,
+) -> Result<Option<String>, HostError> {
+    let (_, get_path) = put_paths(args)?;
+    let existing = client::request_json_optional(host, cfg, "GET", &get_path).await?;
+    Ok(existing.and_then(|val| {
+        val.get("sha")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }))
+}
+
+pub(crate) async fn put_file_at<H: Host>(
+    host: &H,
+    cfg: &GithubConfig,
+    args: &PutFileArgs,
+    existing_sha: Option<&str>,
+) -> Result<Value, HostError> {
+    let (put_path, _) = put_paths(args)?;
+    let branch = args
+        .branch
+        .clone()
+        .filter(|value| !value.is_empty());
     let mut body = json!({
         "message": args.message,
         "content": STANDARD.encode(args.content.as_bytes()),
@@ -288,7 +356,7 @@ pub(crate) async fn put_file<H: Host>(host: &H, args: PutFileArgs) -> Result<Val
     if let Some(sha) = existing_sha {
         body["sha"] = json!(sha);
     }
-    let res = client::request_json(host, &cfg, "PUT", &put_path, Some(&body)).await?;
+    let res = client::request_json(host, cfg, "PUT", &put_path, Some(&body)).await?;
     Ok(json!({
         "path": res["content"]["path"],
         "sha": res["content"]["sha"],
@@ -296,18 +364,84 @@ pub(crate) async fn put_file<H: Host>(host: &H, args: PutFileArgs) -> Result<Val
     }))
 }
 
-pub(crate) async fn create_pr<H: Host>(host: &H, args: CreatePrArgs) -> Result<Value, HostError> {
+pub(crate) async fn put_file<H: Host>(
+    host: &H,
+    cfg: &GithubConfig,
+    args: PutFileArgs,
+    expected_sha: Option<Option<&str>>,
+) -> Result<Value, HostError> {
+    let current = resolve_file_sha(host, cfg, &args).await?;
+    if let Some(expected) = expected_sha
+        && expected != current.as_deref()
+    {
+        return Err(HostError::new(
+            "file_changed",
+            format!(
+                "`{}` changed since approval (expected {}, found {})",
+                args.path,
+                expected.unwrap_or("absent"),
+                current.as_deref().unwrap_or("absent")
+            ),
+        ));
+    }
+    put_file_at(host, cfg, &args, current.as_deref()).await
+}
+
+pub(crate) fn validate_pr_args(args: &CreatePrArgs) -> Result<(), HostError> {
+    repo_prefix(&args.owner, &args.repo)?;
+    if args.title.trim().is_empty() {
+        return Err(HostError::new("invalid_argument", "title is required"));
+    }
+    validate_ref_name("head", args.head.split(':').next_back().unwrap_or_default())?;
+    validate_ref_name("base", &args.base)
+}
+
+pub(crate) fn split_pr_head<'a>(owner: &'a str, head: &'a str) -> (&'a str, &'a str) {
+    match head.split_once(':') {
+        Some((head_owner, branch)) => (head_owner, branch),
+        None => (owner, head),
+    }
+}
+
+pub(crate) async fn resolve_pr_refs<H: Host>(
+    host: &H,
+    cfg: &GithubConfig,
+    args: &CreatePrArgs,
+) -> Result<(String, String), HostError> {
+    validate_pr_args(args)?;
+    let (head_owner, head_branch) = split_pr_head(&args.owner, &args.head);
+    let head_sha =
+        resolve_ref_sha(host, cfg, head_owner, &args.repo, head_branch).await?;
+    let base_sha = resolve_ref_sha(host, cfg, &args.owner, &args.repo, &args.base).await?;
+    Ok((head_sha, base_sha))
+}
+
+pub(crate) async fn create_pr<H: Host>(
+    host: &H,
+    cfg: &GithubConfig,
+    args: CreatePrArgs,
+    expected_refs: Option<(&str, &str)>,
+) -> Result<Value, HostError> {
+    validate_pr_args(&args)?;
+    if let Some((head_sha, base_sha)) = expected_refs {
+        let (current_head, current_base) = resolve_pr_refs(host, cfg, &args).await?;
+        if current_head != head_sha || current_base != base_sha {
+            return Err(HostError::new(
+                "pr_refs_changed",
+                "Pull request head or base branch changed since approval.",
+            ));
+        }
+    }
     let prefix = repo_prefix(&args.owner, &args.repo)?;
-    let cfg = client::require_config(host).await?;
     let path = format!("{prefix}/pulls");
     let body = json!({
         "title": args.title,
         "head": args.head,
         "base": args.base,
-        "body": args.body.unwrap_or_default(),
+        "body": args.body.clone().unwrap_or_default(),
         "draft": args.draft,
     });
-    let res = client::request_json(host, &cfg, "POST", &path, Some(&body)).await?;
+    let res = client::request_json(host, cfg, "POST", &path, Some(&body)).await?;
     Ok(pr_summary(&res))
 }
 
@@ -362,15 +496,49 @@ pub(crate) async fn read_pr<H: Host>(host: &H, args: ReadPrArgs) -> Result<Value
     Ok(summary)
 }
 
-pub(crate) async fn merge_pr<H: Host>(host: &H, args: MergePrArgs) -> Result<Value, HostError> {
+pub(crate) async fn pr_head_sha<H: Host>(
+    host: &H,
+    cfg: &GithubConfig,
+    owner: &str,
+    repo: &str,
+    number: u64,
+) -> Result<String, HostError> {
+    let prefix = repo_prefix(owner, repo)?;
+    validate_positive_number(number)?;
+    let path = format!("{prefix}/pulls/{number}");
+    let pr = client::request_json(host, cfg, "GET", &path, None).await?;
+    pr["head"]["sha"]
+        .as_str()
+        .filter(|sha| !sha.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| HostError::new("missing_sha", "Pull request head SHA unavailable"))
+}
+
+pub(crate) async fn merge_pr_at<H: Host>(
+    host: &H,
+    cfg: &GithubConfig,
+    args: &MergePrArgs,
+    expected_head_sha: &str,
+) -> Result<Value, HostError> {
     let prefix = repo_prefix(&args.owner, &args.repo)?;
     validate_positive_number(args.number)?;
-    let cfg = client::require_config(host).await?;
     let path = format!("{prefix}/pulls/{}/merge", args.number);
-    let body = json!({ "merge_method": args.method });
-    let res = client::request_json(host, &cfg, "PUT", &path, Some(&body)).await?;
+    let body = json!({
+        "merge_method": args.method,
+        "sha": expected_head_sha,
+    });
+    let res = client::request_json(host, cfg, "PUT", &path, Some(&body)).await?;
+    if res["merged"] != Value::Bool(true) {
+        let detail = res["message"]
+            .as_str()
+            .unwrap_or("GitHub did not confirm the merge");
+        return Err(HostError::new(
+            "merge_not_confirmed",
+            format!("Pull request was not merged: {detail}"),
+        ));
+    }
     Ok(json!({
-        "merged": res["merged"],
+        "merged": true,
         "sha": res["sha"],
         "message": res["message"],
     }))
@@ -378,17 +546,20 @@ pub(crate) async fn merge_pr<H: Host>(host: &H, args: MergePrArgs) -> Result<Val
 
 pub(crate) async fn create_issue<H: Host>(
     host: &H,
+    cfg: &GithubConfig,
     args: CreateIssueArgs,
 ) -> Result<Value, HostError> {
     let prefix = repo_prefix(&args.owner, &args.repo)?;
-    let cfg = client::require_config(host).await?;
+    if args.title.trim().is_empty() {
+        return Err(HostError::new("invalid_argument", "title is required"));
+    }
     let path = format!("{prefix}/issues");
     let body = json!({
         "title": args.title,
         "body": args.body.unwrap_or_default(),
         "labels": args.labels,
     });
-    let res = client::request_json(host, &cfg, "POST", &path, Some(&body)).await?;
+    let res = client::request_json(host, cfg, "POST", &path, Some(&body)).await?;
     Ok(issue_summary(&res))
 }
 
@@ -445,14 +616,14 @@ pub(crate) async fn read_issue<H: Host>(host: &H, args: ReadIssueArgs) -> Result
 
 pub(crate) async fn comment_issue<H: Host>(
     host: &H,
+    cfg: &GithubConfig,
     args: CommentIssueArgs,
 ) -> Result<Value, HostError> {
     let prefix = repo_prefix(&args.owner, &args.repo)?;
     validate_positive_number(args.number)?;
-    let cfg = client::require_config(host).await?;
     let path = format!("{prefix}/issues/{}/comments", args.number);
     let body = json!({ "body": args.body });
-    let res = client::request_json(host, &cfg, "POST", &path, Some(&body)).await?;
+    let res = client::request_json(host, cfg, "POST", &path, Some(&body)).await?;
     Ok(json!({
         "id": res["id"],
         "html_url": res["html_url"],

@@ -651,6 +651,8 @@ name = "nacho-github"
 version = "0.1.8"
 dependencies = [
  "base64",
+ "getrandom",
+ "js-sys",
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",
@@ -662,7 +664,6 @@ dependencies = [
 name = "nacho-host-cf"
 version = "0.1.30"
 dependencies = [
- "nacho-boat-client",
  "futures-channel",
  "futures-util",
  "getrandom",
@@ -675,6 +676,7 @@ dependencies = [
  "nacho-acp-harness-vibe",
  "nacho-acp-host-boat",
  "nacho-acp-remote",
+ "nacho-boat-client",
  "nacho-catalog-models-dev",
  "nacho-codemode",
  "nacho-commands",
@@ -743,7 +745,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-plugin-usage"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "base64",
  "js-sys",
@@ -756,7 +758,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-projects"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -936,7 +938,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-compute"
-version = "0.1.18"
+version = "0.1.20"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -947,7 +949,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.45"
+version = "0.1.47"
 dependencies = [
  "getrandom",
  "nacho-contracts",
@@ -970,7 +972,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-shell"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -981,7 +983,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-sidebar"
-version = "0.1.24"
+version = "0.1.26"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -1003,7 +1005,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-workbench"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

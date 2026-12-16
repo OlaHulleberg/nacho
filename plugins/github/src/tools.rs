@@ -3,10 +3,10 @@ use nacho_contracts::services;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, RegisterToolReq};
 use serde_json::{Value, json};
 
-use crate::commit;
 use crate::host::{Host, HostError, call_void, decode};
 use crate::manifest::ID;
 use crate::ops;
+use crate::write;
 
 pub(crate) async fn register_tools<H: Host>(host: &H) {
     for def in tool_defs() {
@@ -39,18 +39,27 @@ pub(crate) async fn invoke_tool<H: Host>(
             let who = status.account.as_deref().unwrap_or("connected");
             Ok(ok_json(format!("GitHub authenticated as {who}"), &status))
         }
+        "github_get_file" | "github_list_prs" | "github_read_pr" | "github_list_issues"
+        | "github_read_issue" => invoke_read_tool(host, request).await,
         "github_create_repo"
         | "github_create_branch"
-        | "github_get_file"
         | "github_put_file"
-        | "github_commit_files" => {
-            invoke_repo_tool(host, &request.tool_name, request.arguments).await
-        }
-        "github_create_pr" | "github_list_prs" | "github_read_pr" | "github_merge_pr" => {
-            invoke_pr_tool(host, &request.tool_name, request.arguments).await
-        }
-        "github_create_issue" | "github_list_issues" | "github_read_issue" | "github_comment_issue" => {
-            invoke_issue_tool(host, &request.tool_name, request.arguments).await
+        | "github_commit_files"
+        | "github_create_pr"
+        | "github_merge_pr"
+        | "github_create_issue"
+        | "github_comment_issue"
+        | "github_push" => {
+            let session_id = request.session_id;
+            let tool_name = request.tool_name;
+            write::submit_tool(
+                host,
+                &session_id,
+                &tool_name,
+                request.invocation,
+                request.arguments,
+            )
+            .await
         }
         other => Err(HostError::new(
             "unknown_tool",
@@ -59,97 +68,35 @@ pub(crate) async fn invoke_tool<H: Host>(
     }
 }
 
-async fn invoke_repo_tool<H: Host>(
+async fn invoke_read_tool<H: Host>(
     host: &H,
-    name: &str,
-    args: Value,
+    request: InvokeToolReq,
 ) -> Result<InvokeToolRes, HostError> {
-    match name {
-        "github_create_repo" => {
-            let res = ops::create_repo(host, decode(args)?).await?;
-            let full = res["full_name"].as_str().unwrap_or("repo");
-            Ok(ok_json(format!("Created GitHub repo {full}"), &res))
-        }
-        "github_create_branch" => {
-            let res = ops::create_branch(host, decode(args)?).await?;
-            let branch = res["branch"].as_str().unwrap_or("branch");
-            Ok(ok_json(format!("Created branch {branch}"), &res))
-        }
+    match request.tool_name.as_str() {
         "github_get_file" => {
-            let res = ops::get_file(host, decode(args)?).await?;
+            let res = ops::get_file(host, decode(request.arguments)?).await?;
             let path = res["path"].as_str().unwrap_or("file");
             Ok(ok_json(format!("Read {path} from GitHub"), &res))
         }
-        "github_commit_files" => {
-            let res = commit::commit_files(host, decode(args)?).await?;
-            let branch = res["branch"].as_str().unwrap_or("branch");
-            let committed = res["files_committed"].as_u64().unwrap_or(0);
-            let deleted = res["files_deleted"].as_u64().unwrap_or(0);
-            Ok(ok_json(
-                format!("Committed {committed} file(s), deleted {deleted} file(s) on {branch}"),
-                &res,
-            ))
-        }
-        _ => {
-            let res = ops::put_file(host, decode(args)?).await?;
-            let path = res["path"].as_str().unwrap_or("file");
-            Ok(ok_json(format!("Committed {path} to GitHub"), &res))
-        }
-    }
-}
-
-async fn invoke_pr_tool<H: Host>(
-    host: &H,
-    name: &str,
-    args: Value,
-) -> Result<InvokeToolRes, HostError> {
-    match name {
-        "github_create_pr" => {
-            let res = ops::create_pr(host, decode(args)?).await?;
-            let num = res["number"].as_u64().unwrap_or(0);
-            Ok(ok_json(format!("Opened PR #{num}"), &res))
-        }
         "github_list_prs" => {
-            let res = ops::list_prs(host, decode(args)?).await?;
+            let res = ops::list_prs(host, decode(request.arguments)?).await?;
             let count = res["pull_requests"].as_array().map_or(0, Vec::len);
             Ok(ok_json(format!("Listed {count} pull requests"), &res))
         }
         "github_read_pr" => {
-            let res = ops::read_pr(host, decode(args)?).await?;
+            let res = ops::read_pr(host, decode(request.arguments)?).await?;
             let num = res["number"].as_u64().unwrap_or(0);
             Ok(ok_json(format!("Read PR #{num}"), &res))
         }
-        _ => {
-            let res = ops::merge_pr(host, decode(args)?).await?;
-            Ok(ok_json("Merged pull request".to_owned(), &res))
-        }
-    }
-}
-
-async fn invoke_issue_tool<H: Host>(
-    host: &H,
-    name: &str,
-    args: Value,
-) -> Result<InvokeToolRes, HostError> {
-    match name {
-        "github_create_issue" => {
-            let res = ops::create_issue(host, decode(args)?).await?;
-            let num = res["number"].as_u64().unwrap_or(0);
-            Ok(ok_json(format!("Created issue #{num}"), &res))
-        }
         "github_list_issues" => {
-            let res = ops::list_issues(host, decode(args)?).await?;
+            let res = ops::list_issues(host, decode(request.arguments)?).await?;
             let count = res["issues"].as_array().map_or(0, Vec::len);
             Ok(ok_json(format!("Listed {count} issues"), &res))
         }
-        "github_read_issue" => {
-            let res = ops::read_issue(host, decode(args)?).await?;
+        _ => {
+            let res = ops::read_issue(host, decode(request.arguments)?).await?;
             let num = res["number"].as_u64().unwrap_or(0);
             Ok(ok_json(format!("Read issue #{num}"), &res))
-        }
-        _ => {
-            let res = ops::comment_issue(host, decode(args)?).await?;
-            Ok(ok_json("Posted GitHub comment".to_owned(), &res))
         }
     }
 }
@@ -166,6 +113,7 @@ fn ok_json<T: serde::Serialize>(summary: String, value: &T) -> InvokeToolRes {
         backend_used: None,
         exit_code: None,
         images: Vec::new(),
+        pending: None,
     }
 }
 
@@ -173,13 +121,14 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
     let mut defs = repo_defs();
     defs.extend(pr_defs());
     defs.extend(issue_defs());
+    defs.push(push_def());
     defs
 }
 
 fn repo_defs() -> Vec<ToolDef> {
     vec![
         def("github_whoami", "Check the authenticated GitHub user or GitHub App status.", json!({"type": "object", "properties": {}})),
-        def("github_create_repo", "Create a new GitHub repository (private by default).", json!({
+        def("github_create_repo", "Create a new GitHub repository (private by default). Requires user approval.", json!({
             "type": "object",
             "properties": {
                 "name": {"type": "string"},
@@ -189,7 +138,7 @@ fn repo_defs() -> Vec<ToolDef> {
             },
             "required": ["name"]
         })),
-        def("github_create_branch", "Create a new git branch on GitHub from a base branch.", json!({
+        def("github_create_branch", "Create a new git branch on GitHub from a base branch. Requires user approval.", json!({
             "type": "object",
             "properties": {
                 "owner": {"type": "string"},
@@ -209,7 +158,7 @@ fn repo_defs() -> Vec<ToolDef> {
             },
             "required": ["owner", "repo", "path"]
         })),
-        def("github_put_file", "Create or update a file on a GitHub repository branch.", json!({
+        def("github_put_file", "Create or update a file on a GitHub repository branch. Requires user approval.", json!({
             "type": "object",
             "properties": {
                 "owner": {"type": "string"},
@@ -228,7 +177,7 @@ fn repo_defs() -> Vec<ToolDef> {
 fn commit_files_def() -> ToolDef {
     def(
         "github_commit_files",
-        "Commit file additions, updates, or deletions atomically on top of parent_sha via the Git Data API. When create_branch is false (default), verifies the branch tip matches parent_sha upfront and updates with force: false. Omitting mode writes 100644 even over an executable or symlink; pass the desired mode explicitly. Caps apply to decoded content (10 MiB per file, 16 MiB batch, 200 entries).",
+        "Commit file additions, updates, or deletions atomically on top of parent_sha via the Git Data API. Requires user approval. When create_branch is false (default), verifies the branch tip matches parent_sha upfront and updates with force: false. Omitting mode writes 100644 even over an executable or symlink; pass the desired mode explicitly. Caps apply to decoded content (10 MiB per file, 16 MiB batch, 200 entries).",
         json!({
             "type": "object",
             "properties": {
@@ -258,9 +207,22 @@ fn commit_files_def() -> ToolDef {
     )
 }
 
+fn push_def() -> ToolDef {
+    def(
+        "github_push",
+        "Push local commits from the current project branch to its GitHub remote. Use this instead of shell git push; it requires user approval and pushes the exact approved commit.",
+        json!({
+            "type": "object",
+            "properties": {
+                "branch": {"type": "string"}
+            }
+        }),
+    )
+}
+
 fn pr_defs() -> Vec<ToolDef> {
     vec![
-        def("github_create_pr", "Open a GitHub Pull Request.", json!({
+        def("github_create_pr", "Open a GitHub Pull Request. Requires user approval.", json!({
             "type": "object",
             "properties": {
                 "owner": {"type": "string"},
@@ -293,7 +255,7 @@ fn pr_defs() -> Vec<ToolDef> {
             },
             "required": ["owner", "repo", "number"]
         })),
-        def("github_merge_pr", "Merge a GitHub Pull Request (squash, merge, or rebase).", json!({
+        def("github_merge_pr", "Merge a GitHub Pull Request (squash, merge, or rebase). Requires user approval and pins the approved head commit.", json!({
             "type": "object",
             "properties": {
                 "owner": {"type": "string"},
@@ -308,7 +270,7 @@ fn pr_defs() -> Vec<ToolDef> {
 
 fn issue_defs() -> Vec<ToolDef> {
     vec![
-        def("github_create_issue", "Create a new GitHub issue.", json!({
+        def("github_create_issue", "Create a new GitHub issue. Requires user approval.", json!({
             "type": "object",
             "properties": {
                 "owner": {"type": "string"},
@@ -339,7 +301,7 @@ fn issue_defs() -> Vec<ToolDef> {
             },
             "required": ["owner", "repo", "number"]
         })),
-        def("github_comment_issue", "Post a comment on a GitHub issue or pull request.", json!({
+        def("github_comment_issue", "Post a comment on a GitHub issue or pull request. Requires user approval.", json!({
             "type": "object",
             "properties": {
                 "owner": {"type": "string"},

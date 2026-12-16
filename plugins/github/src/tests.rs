@@ -6,7 +6,9 @@ use std::sync::Mutex;
 use nacho_contracts::github::{GithubAuthMode, GithubConfigureReq, GithubStatusRes};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::services;
-use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::storage::{
+    KvComparePutReq, KvDeleteReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
+};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
 use serde_json::{Value, json};
 
@@ -43,6 +45,35 @@ impl FakeHost {
                 self.kv.lock().unwrap().remove(&(req.namespace, req.key));
                 Ok(Value::Null)
             }
+            "kv_list" => {
+                let req: KvListReq = serde_json::from_value(input).unwrap();
+                let entries = self
+                    .kv
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|((ns, key), _)| {
+                        ns == &req.namespace && key.starts_with(&req.prefix)
+                    })
+                    .map(|((_, key), value)| nacho_contracts::storage::KvEntry {
+                        key: key.clone(),
+                        value: value.clone(),
+                    })
+                    .collect();
+                Ok(serde_json::to_value(KvListRes { entries }).unwrap())
+            }
+            "kv_compare_put" => {
+                let req: KvComparePutReq = serde_json::from_value(input).unwrap();
+                let mut guard = self.kv.lock().unwrap();
+                let current = guard
+                    .get(&(req.write.namespace.clone(), req.write.key.clone()))
+                    .cloned();
+                if current != req.expected {
+                    return Ok(Value::Bool(false));
+                }
+                guard.insert((req.write.namespace, req.write.key), req.write.value);
+                Ok(Value::Bool(true))
+            }
             _ => Err(HostError::new("unknown_method", method)),
         }
     }
@@ -70,7 +101,11 @@ fn mock_response(req: &HttpRequest) -> (u16, String) {
     if let Some(found) = mock_issue_response(&req.url) {
         return found;
     }
-    if req.url.ends_with("/user") {
+    if req.method == "GET" && req.url.ends_with("/repos/octocat/demo") {
+        (200, json!({}).to_string())
+    } else if req.method == "GET" && req.url.contains("/git/ref/heads/") {
+        (200, json!({"object": {"sha": "abc123"}}).to_string())
+    } else if req.url.ends_with("/user") {
         (200, json!({"login": "octocat"}).to_string())
     } else if req.url.ends_with("/user/repos") {
         (
@@ -241,14 +276,15 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
 }
 
 #[test]
-fn mount_registers_fourteen_github_tools_and_unmounts_cleanly() {
+fn mount_registers_fifteen_github_tools_and_unmounts_cleanly() {
     let host = FakeHost::default();
     run(api::mount(&host)).unwrap();
     let tools = host.tools.lock().unwrap().clone();
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 15);
     assert!(tools.contains(&"github_create_repo".to_owned()));
     assert!(tools.contains(&"github_commit_files".to_owned()));
     assert!(tools.contains(&"github_merge_pr".to_owned()));
+    assert!(tools.contains(&"github_push".to_owned()));
     assert!(tools.contains(&"github_read_issue".to_owned()));
     run(api::unmount(&host)).unwrap();
     assert!(host.tools.lock().unwrap().is_empty());
@@ -268,6 +304,7 @@ fn configure_and_invoke_repo_and_pr_tools() {
         run(api::dispatch(&host, services::GITHUB, "configure", json!(cfg))).unwrap(),
     )
     .unwrap();
+    run(crate::write::grant_all_writes_for_test(&host)).unwrap();
     assert!(status.connected);
     assert_eq!(status.account.as_deref(), Some("octocat"));
     assert_eq!(status.auth_mode, Some(GithubAuthMode::AppInstallation));
@@ -275,6 +312,8 @@ fn configure_and_invoke_repo_and_pr_tools() {
         session_id: "s1".to_owned(),
         tool_name: "github_create_repo".to_owned(),
         arguments: json!({"name": "demo", "private": true}),
+
+        invocation: None,
     };
     let repo_res: InvokeToolRes = serde_json::from_value(
         run(api::dispatch(&host, services::GITHUB, "invoke_tool", json!(repo_call))).unwrap(),
@@ -286,6 +325,8 @@ fn configure_and_invoke_repo_and_pr_tools() {
         session_id: "s1".to_owned(),
         tool_name: "github_create_pr".to_owned(),
         arguments: json!({"owner": "octocat", "repo": "demo", "title": "Add feature", "head": "feat/x"}),
+
+        invocation: None,
     };
     let pr_res: InvokeToolRes = serde_json::from_value(
         run(api::dispatch(&host, services::GITHUB, "invoke_tool", json!(pr_call))).unwrap(),
@@ -436,6 +477,8 @@ fn read_issue_via_tool_and_null_body() {
         session_id: "s1".to_owned(),
         tool_name: "github_read_issue".to_owned(),
         arguments: json!({"owner": "octocat", "repo": "demo", "number": 5}),
+
+        invocation: None,
     };
     let via_tool: InvokeToolRes = serde_json::from_value(
         run(api::dispatch(&host, services::GITHUB, "invoke_tool", json!(tool_call))).unwrap(),
@@ -454,7 +497,7 @@ fn read_issue_via_tool_and_null_body() {
 }
 
 #[test]
-fn auto_discovers_gh_cli_token_on_mount() {
+fn mount_does_not_implicitly_discover_cli_token_but_explicit_sign_in_works() {
     let host = FakeHost::default();
     *host.gh_token.lock().unwrap() = Some("gho_cli_token".to_owned());
     run(api::mount(&host)).unwrap();
@@ -462,18 +505,31 @@ fn auto_discovers_gh_cli_token_on_mount() {
         run(api::dispatch(&host, services::GITHUB, "status", Value::Null)).unwrap(),
     )
     .unwrap();
-    assert!(status.connected);
-    assert_eq!(status.account.as_deref(), Some("octocat"));
-    assert_eq!(status.auth_mode, Some(GithubAuthMode::GhCli));
+    assert!(!status.connected);
+    let signed: GithubStatusRes = serde_json::from_value(
+        run(api::dispatch(&host, services::GITHUB, "sign_in", Value::Null)).unwrap(),
+    )
+    .unwrap();
+    assert!(signed.connected);
+    assert_eq!(signed.account.as_deref(), Some("octocat"));
+    assert_eq!(signed.auth_mode, Some(GithubAuthMode::GhCli));
 }
 
 #[test]
 fn get_credential_enforces_strict_host_allowlist() {
     let host = FakeHost::default();
-    *host.gh_token.lock().unwrap() = Some("gho_secret_123".to_owned());
+    let cfg = GithubConfigureReq {
+        token: "gho_secret_123".to_owned(),
+        auth_mode: GithubAuthMode::Token,
+        app_id: None,
+        installation_id: None,
+        api_base: None,
+    };
+    run(api::dispatch(&host, services::GITHUB, "configure", json!(cfg))).unwrap();
     let ok: nacho_contracts::accounts::AccountCredentialRes = serde_json::from_value(
-        run(api::dispatch(
+        run(api::dispatch_with_caller(
             &host,
+            Some("nacho.plugin-repos"),
             services::GITHUB,
             "get_credential",
             json!({ "host": "api.github.com", "scopes": ["repo"] }),
@@ -485,11 +541,19 @@ fn get_credential_enforces_strict_host_allowlist() {
     assert_eq!(ok.token, "gho_secret_123");
     assert_eq!(ok.identity.as_deref(), Some("octocat"));
 
-    let blocked = run(api::dispatch(
+    let blocked = run(api::dispatch_with_caller(
         &host,
+        Some("nacho.plugin-repos"),
         services::GITHUB,
         "get_credential",
         json!({ "host": "evil.example.com", "scopes": ["repo"] }),
     ));
     assert!(blocked.is_err());
+    let host_denied = run(api::dispatch(
+        &host,
+        services::GITHUB,
+        "get_credential",
+        json!({ "host": "api.github.com", "scopes": ["repo"] }),
+    ));
+    assert_eq!(host_denied.unwrap_err().code, "forbidden_caller");
 }

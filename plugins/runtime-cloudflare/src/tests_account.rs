@@ -407,7 +407,7 @@ fn hydration_recovery_preserves_local_roots_and_does_not_echo_tombstones() {
     let projects = host.stored("projects", "list").unwrap();
     assert_eq!(projects[0]["root_path"], "/local");
     assert_eq!(projects[0]["name"], "Remote");
-    assert!(host.stored("github", "config").is_none());
+    assert!(host.stored("github", "config").is_some());
     assert!(
         host.http_requests()[2]["url"]
             .as_str()
@@ -596,7 +596,7 @@ fn replay_is_eager_for_five_then_lazy_and_keeps_cursors_on_domain_change() {
 #[test]
 fn push_advances_last_pull_rev_only_when_contiguous_and_complete() {
     let host = enrolled();
-    put(&host, "github", "config", json!({"token":"t1"}));
+    put(&host, "thread_titles", "settings", json!({"mode":"off"}));
     *host.http_responses.lock().unwrap() = [
         changes(10, json!([])),
         reply(json!({"rev":11,"applied_config":1,"applied_threads":0})),
@@ -613,7 +613,7 @@ fn push_advances_last_pull_rev_only_when_contiguous_and_complete() {
             .ends_with("after_rev=11")
     );
 
-    put(&host, "github", "config", json!({"token":"t2"}));
+    put(&host, "thread_titles", "settings", json!({"mode":"auto"}));
     *host.http_responses.lock().unwrap() = [
         changes(11, json!([])),
         reply(json!({"rev":15,"applied_config":1,"applied_threads":0})),

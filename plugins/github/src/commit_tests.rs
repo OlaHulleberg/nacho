@@ -8,7 +8,9 @@ use base64::engine::general_purpose::STANDARD;
 use nacho_contracts::github::{GithubAuthMode, GithubConfigureReq};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::services;
-use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::storage::{
+    KvComparePutReq, KvDeleteReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
+};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
 use serde_json::{Value, json};
 
@@ -82,6 +84,35 @@ impl FakeHost {
                 self.kv.lock().unwrap().remove(&(req.namespace, req.key));
                 Ok(Value::Null)
             }
+            "kv_list" => {
+                let req: KvListReq = serde_json::from_value(input).unwrap();
+                let entries = self
+                    .kv
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|((ns, key), _)| {
+                        ns == &req.namespace && key.starts_with(&req.prefix)
+                    })
+                    .map(|((_, key), value)| nacho_contracts::storage::KvEntry {
+                        key: key.clone(),
+                        value: value.clone(),
+                    })
+                    .collect();
+                Ok(serde_json::to_value(KvListRes { entries }).unwrap())
+            }
+            "kv_compare_put" => {
+                let req: KvComparePutReq = serde_json::from_value(input).unwrap();
+                let mut guard = self.kv.lock().unwrap();
+                let current = guard
+                    .get(&(req.write.namespace.clone(), req.write.key.clone()))
+                    .cloned();
+                if current != req.expected {
+                    return Ok(Value::Bool(false));
+                }
+                guard.insert((req.write.namespace, req.write.key), req.write.value);
+                Ok(Value::Bool(true))
+            }
             _ => Err(HostError::new("unknown_method", method)),
         }
     }
@@ -90,6 +121,9 @@ impl FakeHost {
         let req: HttpRequest = serde_json::from_value(input).unwrap();
         if req.url.ends_with("/user") {
             return Ok(http_ok(200, json!({"login": "octocat"})));
+        }
+        if req.method == "GET" && req.url.ends_with("/repos/octocat/demo") {
+            return Ok(http_ok(200, json!({})));
         }
         let parsed = req
             .body
@@ -540,6 +574,7 @@ fn dispatch_rejects_invalid_mode_and_runs_github_commit_files_tool() {
     assert!(run(api::dispatch(&host, services::GITHUB, "commit_files", bad_mode)).is_err());
     assert!(host.recorded().is_empty());
 
+    run(crate::write::grant_all_writes_for_test(&host)).unwrap();
     enqueue_existing_branch_commit(&host, 1);
     let call = InvokeToolReq {
         session_id: "s1".to_owned(),
@@ -552,6 +587,8 @@ fn dispatch_rejects_invalid_mode_and_runs_github_commit_files_tool() {
             "message": "Tool commit",
             "files": [{"path": "README.md", "content": "hi"}]
         }),
+
+        invocation: None,
     };
     let res: InvokeToolRes = serde_json::from_value(
         run(api::dispatch(&host, services::GITHUB, "invoke_tool", json!(call))).unwrap(),

@@ -445,6 +445,7 @@ fn invoke(host: &FakeHost, name: &str, arguments: Value) -> InvokeToolRes {
         session_id: "s1".to_owned(),
         tool_name: name.to_owned(),
         arguments,
+        invocation: None,
     };
     decode(call(host, "invoke", encode(&request).unwrap()).unwrap()).unwrap()
 }

@@ -3,7 +3,9 @@ use nacho_contracts::agent::{
 };
 use nacho_contracts::exec::{CodeModeRunReq, CodeModeRunRes};
 use nacho_contracts::llm::{CompleteReq, CompleteRes, ImageAttachment, ToolDef};
-use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes};
+use nacho_contracts::tools::{
+    InvokeToolReq, InvokeToolRes, ListToolsRes, ResolvePendingToolReq, ToolInvocation,
+};
 use nacho_contracts::usage::UsageRecord;
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
@@ -558,7 +560,92 @@ async fn exec_step<H: Host>(
     if store::is_cancelled(host, &checkpoint.session_id).await {
         return cancelled(host, checkpoint).await;
     }
+    if let Some(pending) = result.get("pending").filter(|value| value.is_object()) {
+        return suspend_for_approval(host, checkpoint, &call, pending).await;
+    }
     record_tool_result(host, checkpoint, &call.call_id, result, ok).await
+}
+
+async fn suspend_for_approval<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+    call: &ExecCall,
+    pending: &Value,
+) -> Result<(), HostError> {
+    let request_id = pending
+        .get("request_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let summary = pending
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("Approval required")
+        .to_owned();
+    checkpoint.phase = LoopPhase::PendingApproval {
+        call_id: call.call_id.clone(),
+        request_id: request_id.clone(),
+    };
+    store::save(host, checkpoint).await?;
+    let payload = json!({
+        "call_id": &call.call_id,
+        "name": &call.name,
+        "request_id": request_id,
+        "summary": summary
+    });
+    store::append(host, &checkpoint.session_id, "tool_pending", payload).await?;
+    emit_ui(host, checkpoint).await;
+    Ok(())
+}
+
+pub(crate) async fn resolve_pending_tool<H: Host>(
+    host: &H,
+    request: ResolvePendingToolReq,
+) -> Result<TurnRes, HostError> {
+    store::require_local(host, &request.session_id).await?;
+    let mut checkpoint = store::load(host, &request.session_id)
+        .await?
+        .ok_or_else(|| {
+            HostError::new(
+                "no_checkpoint",
+                format!("no checkpoint for session {}", request.session_id),
+            )
+        })?;
+    let LoopPhase::PendingApproval { call_id, .. } = checkpoint.phase.clone() else {
+        return Err(HostError::new(
+            "no_pending_approval",
+            "session is not waiting for tool approval",
+        ));
+    };
+    if call_id != request.call_id {
+        return Err(HostError::new(
+            "pending_call_mismatch",
+            "approval does not match the pending tool call",
+        ));
+    }
+    let serialized = serde_json::to_string(&request.result)
+        .map_err(|error| HostError::new("tool_encode", error.to_string()))?;
+    let images = request.result.images.clone();
+    let ok = request.result.ok;
+    let next_phase = machine::accept_tool_result(&mut checkpoint, &call_id, &serialized, images);
+    store::save(host, &checkpoint).await?;
+    let payload = json!({
+        "call_id": call_id,
+        "ok": ok,
+        "result": request.result
+    });
+    store::append(host, &checkpoint.session_id, "tool_result", payload.clone()).await?;
+    let _ = host.emit(topics::AGENT_TOOL_RESULT, payload).await;
+    if let LoopPhase::Failed { error } = next_phase {
+        on_failure(host, &checkpoint, &error, None).await?;
+        store::finish_turn(host, &checkpoint.session_id).await;
+        return Ok(machine::turn_response(&checkpoint, 0));
+    }
+    store::resume_turn(host, &checkpoint.session_id, checkpoint.step).await;
+    emit_ui(host, &checkpoint).await;
+    let result = drive(host, checkpoint, None).await;
+    finish_owned(host, &request.session_id, &result).await;
+    result
 }
 
 async fn record_tool_result<H: Host>(
@@ -636,6 +723,11 @@ async fn invoke_tool<H: Host>(
         session_id: checkpoint.session_id.clone(),
         tool_name: call.name.clone(),
         arguments: call.arguments.clone(),
+        invocation: Some(ToolInvocation {
+            turn_id: Some(checkpoint.turn_id),
+            call_id: Some(call.call_id.clone()),
+            external: false,
+        }),
     };
     let response: InvokeToolRes = call_json(host, services::TOOLS, "invoke", &request).await?;
     serde_json::to_value(&response)

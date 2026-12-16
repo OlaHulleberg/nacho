@@ -7,65 +7,47 @@ use nacho_contracts::accounts::{
 use nacho_contracts::github::{GithubAuthMode, GithubConfig, GithubConfigureReq, GithubStatusRes};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::projects::{ShellRunReq, ShellRunRes};
-use nacho_contracts::timer::{CancelOwnerTimersReq, ScheduleTimerReq};
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void};
-use crate::manifest::{DEFAULT_API_BASE, DISCOVER_CLI_TOPIC, ID};
+use crate::manifest::{DEFAULT_API_BASE, ID};
 use crate::store;
+use crate::url::repo_prefix;
 
 const USER_AGENT: &str = "nacho-github-plugin/0.1";
 const ACCEPT_HEADER: &str = "application/vnd.github+json";
 const API_VERSION: &str = "2022-11-28";
-const DISCOVER_CLI_DELAY_MS: u64 = 10;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RepoPermissions {
+    pub push: Option<bool>,
+    pub triage: Option<bool>,
+}
+
+impl RepoPermissions {
+    pub(crate) fn can_push(self) -> Option<bool> {
+        self.push
+    }
+
+    pub(crate) fn can_triage_issues(self) -> Option<bool> {
+        match (self.push, self.triage) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        }
+    }
+}
 
 pub(crate) async fn sync_stored_account<H: Host>(host: &H) -> Result<GithubStatusRes, HostError> {
     let config = store::load_config(host).await?;
     let status = status_from_config(config.as_ref());
     register_account(host, &status).await;
-    if config.is_none() {
-        schedule_cli_discovery(host).await;
-    }
     Ok(status)
 }
 
-pub(crate) async fn discover_cli_background<H: Host>(host: &H) -> Result<(), HostError> {
-    if store::load_config(host).await?.is_some() {
-        return Ok(());
-    }
-    let Some(cfg) = try_gh_cli_discover(host).await else {
-        return Ok(());
-    };
-    let status = status_from_config(Some(&cfg));
-    register_account(host, &status).await;
-    emit_updated(host, &status).await;
-    Ok(())
-}
-
-pub(crate) async fn cancel_timers<H: Host>(host: &H) {
-    let req = CancelOwnerTimersReq {
-        owner_plugin_id: ID.to_owned(),
-    };
-    let _ = call_void(host, services::TIMER, "cancel_owner", &req).await;
-}
-
-async fn schedule_cli_discovery<H: Host>(host: &H) {
-    let req = ScheduleTimerReq {
-        timer_id: Some(DISCOVER_CLI_TOPIC.to_owned()),
-        delay_ms: DISCOVER_CLI_DELAY_MS,
-        topic: DISCOVER_CLI_TOPIC.to_owned(),
-        payload: Value::Null,
-        owner_plugin_id: ID.to_owned(),
-    };
-    let _ = call_void(host, services::TIMER, "schedule", &req).await;
-}
-
 pub(crate) async fn sync_account<H: Host>(host: &H) -> Result<GithubStatusRes, HostError> {
-    let config = match store::load_config(host).await? {
-        Some(cfg) => Some(cfg),
-        None => try_gh_cli_discover(host).await,
-    };
+    let config = store::load_config(host).await?;
     let status = status_from_config(config.as_ref());
     register_account(host, &status).await;
     Ok(status)
@@ -91,7 +73,7 @@ pub(crate) async fn configure<H: Host>(
         installation_id: req.installation_id,
         api_base,
     };
-    cfg.account = fetch_identity(host, &cfg).await;
+    cfg.account = Some(fetch_identity_required(host, &cfg).await?);
     store::save_config(host, &cfg).await?;
     let status = status_from_config(Some(&cfg));
     register_account(host, &status).await;
@@ -100,12 +82,14 @@ pub(crate) async fn configure<H: Host>(
 }
 
 pub(crate) async fn sign_in_gh_cli<H: Host>(host: &H) -> Result<GithubStatusRes, HostError> {
-    let Some(cfg) = try_gh_cli_discover(host).await else {
+    let Some(mut cfg) = discover_cli_config(host).await else {
         return Err(HostError::new(
             "github_auth_unavailable",
-            "Could not obtain a token from `gh auth token`. Configure a GitHub token or GitHub App installation token instead.",
+            "Could not obtain a verified token from `gh auth token`. Configure a write-capable GitHub token or GitHub App installation token instead.",
         ));
     };
+    cfg.account = Some(fetch_identity_required(host, &cfg).await?);
+    store::save_config(host, &cfg).await?;
     let status = status_from_config(Some(&cfg));
     register_account(host, &status).await;
     emit_updated(host, &status).await;
@@ -152,7 +136,7 @@ fn allowed_hosts_for(cfg: &GithubConfig) -> Vec<String> {
     hosts
 }
 
-fn extract_url_host(url: &str) -> Option<String> {
+pub(crate) fn extract_url_host(url: &str) -> Option<String> {
     let without_scheme = url
         .trim()
         .strip_prefix("https://")
@@ -163,16 +147,41 @@ fn extract_url_host(url: &str) -> Option<String> {
 }
 
 pub(crate) async fn require_config<H: Host>(host: &H) -> Result<GithubConfig, HostError> {
-    if let Some(cfg) = store::load_config(host).await? {
-        return Ok(cfg);
+    store::load_config(host).await?.ok_or_else(|| {
+        HostError::new(
+            "github_unconfigured",
+            "GitHub is not connected. Connect a GitHub account in Settings -> GitHub.",
+        )
+    })
+}
+
+pub(crate) fn api_base(cfg: &GithubConfig) -> &str {
+    cfg.api_base
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_API_BASE)
+        .trim_end_matches('/')
+}
+
+pub(crate) fn config_marker(cfg: &GithubConfig) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in cfg.token.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    if let Some(cfg) = try_gh_cli_discover(host).await {
-        return Ok(cfg);
-    }
-    Err(HostError::new(
-        "github_unconfigured",
-        "GitHub is not connected. Sign in with gh CLI or configure a GitHub App / token.",
-    ))
+    let mode = match cfg.auth_mode {
+        GithubAuthMode::Token => "token",
+        GithubAuthMode::AppInstallation => "app_installation",
+        GithubAuthMode::GhCli => "gh_cli",
+    };
+    format!("{hash:016x}:{mode}:{}", api_base(cfg))
+}
+
+pub(crate) fn account_label(cfg: &GithubConfig) -> String {
+    cfg.account
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "github".to_owned())
 }
 
 pub(crate) async fn request_json<H: Host>(
@@ -182,17 +191,40 @@ pub(crate) async fn request_json<H: Host>(
     path: &str,
     body: Option<&Value>,
 ) -> Result<Value, HostError> {
-    let base = cfg
-        .api_base
-        .as_deref()
-        .filter(|value| !value.is_empty())
-        .unwrap_or(DEFAULT_API_BASE)
-        .trim_end_matches('/');
-    let url = if path.starts_with("http://") || path.starts_with("https://") {
+    let url = request_url(cfg, path);
+    let resp = send_request(host, cfg, method, &url, body).await?;
+    parse_github_response(&url, &resp)
+}
+
+pub(crate) async fn request_json_optional<H: Host>(
+    host: &H,
+    cfg: &GithubConfig,
+    method: &str,
+    path: &str,
+) -> Result<Option<Value>, HostError> {
+    let url = request_url(cfg, path);
+    let resp = send_request(host, cfg, method, &url, None).await?;
+    if resp.status == 404 {
+        return Ok(None);
+    }
+    parse_github_response(&url, &resp).map(Some)
+}
+
+fn request_url(cfg: &GithubConfig, path: &str) -> String {
+    if path.starts_with("http://") || path.starts_with("https://") {
         path.to_owned()
     } else {
-        format!("{base}/{}", path.trim_start_matches('/'))
-    };
+        format!("{}/{}", api_base(cfg), path.trim_start_matches('/'))
+    }
+}
+
+async fn send_request<H: Host>(
+    host: &H,
+    cfg: &GithubConfig,
+    method: &str,
+    url: &str,
+    body: Option<&Value>,
+) -> Result<HttpResponse, HostError> {
     let mut headers = BTreeMap::new();
     headers.insert("authorization".to_owned(), format!("Bearer {}", cfg.token));
     headers.insert("accept".to_owned(), ACCEPT_HEADER.to_owned());
@@ -210,13 +242,12 @@ pub(crate) async fn request_json<H: Host>(
     };
     let req = HttpRequest {
         method: method.to_owned(),
-        url: url.clone(),
+        url: url.to_owned(),
         headers,
         body: serialized,
         timeout_ms: None,
     };
-    let resp: HttpResponse = call_json(host, services::HTTP, "request", &req).await?;
-    parse_github_response(&url, &resp)
+    call_json(host, services::HTTP, "request", &req).await
 }
 
 fn parse_github_response(url: &str, resp: &HttpResponse) -> Result<Value, HostError> {
@@ -241,7 +272,7 @@ fn parse_github_response(url: &str, resp: &HttpResponse) -> Result<Value, HostEr
         .map_err(|error| HostError::new("github_decode", error.to_string()))
 }
 
-async fn try_gh_cli_discover<H: Host>(host: &H) -> Option<GithubConfig> {
+async fn discover_cli_config<H: Host>(host: &H) -> Option<GithubConfig> {
     let req = ShellRunReq {
         cwd: ".".to_owned(),
         command: "gh auth token".to_owned(),
@@ -259,28 +290,84 @@ async fn try_gh_cli_discover<H: Host>(host: &H) -> Option<GithubConfig> {
     if token.is_empty() {
         return None;
     }
-    let mut cfg = GithubConfig {
+    Some(GithubConfig {
         token,
         auth_mode: GithubAuthMode::GhCli,
         account: None,
         app_id: None,
         installation_id: None,
         api_base: None,
-    };
-    cfg.account = fetch_identity(host, &cfg).await;
-    let _ = store::save_config(host, &cfg).await;
-    Some(cfg)
+    })
+}
+
+async fn fetch_identity_required<H: Host>(
+    host: &H,
+    cfg: &GithubConfig,
+) -> Result<String, HostError> {
+    fetch_identity(host, cfg).await.ok_or_else(|| {
+        HostError::new(
+            "github_auth_invalid",
+            "GitHub rejected the credential or it has no accessible repositories. Connect a write-capable account.",
+        )
+    })
 }
 
 async fn fetch_identity<H: Host>(host: &H, cfg: &GithubConfig) -> Option<String> {
     if let Ok(user) = request_json(host, cfg, "GET", "/user", None).await
         && let Some(login) = user.get("login").and_then(Value::as_str)
+        && !login.trim().is_empty()
     {
         return Some(login.to_owned());
     }
-    cfg.app_id
-        .as_deref()
-        .map(|id| format!("github-app:{id}"))
+    installation_owner(host, cfg).await
+}
+
+async fn installation_owner<H: Host>(host: &H, cfg: &GithubConfig) -> Option<String> {
+    if cfg.auth_mode != GithubAuthMode::AppInstallation && cfg.installation_id.is_none() {
+        return None;
+    }
+    let repos = request_json(
+        host,
+        cfg,
+        "GET",
+        "/installation/repositories?per_page=1",
+        None,
+    )
+    .await
+    .ok()?;
+    repos
+        .get("repositories")
+        .and_then(Value::as_array)?
+        .iter()
+        .find_map(|repo| {
+            repo.get("owner")
+                .and_then(|owner| owner.get("login"))
+                .and_then(Value::as_str)
+                .filter(|login| !login.trim().is_empty())
+                .map(str::to_owned)
+        })
+}
+
+pub(crate) async fn repo_permissions<H: Host>(
+    host: &H,
+    cfg: &GithubConfig,
+    owner: &str,
+    repo: &str,
+) -> Result<RepoPermissions, HostError> {
+    let prefix = repo_prefix(owner, repo)?;
+    let Some(res) = request_json_optional(host, cfg, "GET", &prefix).await? else {
+        return Err(HostError::new(
+            "github_repo_not_found",
+            format!("Repository {owner}/{repo} was not found or is not accessible."),
+        ));
+    };
+    let Some(permissions) = res.get("permissions").and_then(Value::as_object) else {
+        return Ok(RepoPermissions::default());
+    };
+    Ok(RepoPermissions {
+        push: permissions.get("push").and_then(Value::as_bool),
+        triage: permissions.get("triage").and_then(Value::as_bool),
+    })
 }
 
 pub(crate) fn status_from_config(cfg: Option<&GithubConfig>) -> GithubStatusRes {
@@ -337,7 +424,7 @@ async fn register_account<H: Host>(host: &H, status: &GithubStatusRes) {
     let _ = call_void(host, services::ACCOUNTS, "register", &req).await;
 }
 
-async fn emit_updated<H: Host>(host: &H, status: &GithubStatusRes) {
+pub(crate) async fn emit_updated<H: Host>(host: &H, status: &GithubStatusRes) {
     let payload = json!({
         "connected": status.connected,
         "account": &status.account,

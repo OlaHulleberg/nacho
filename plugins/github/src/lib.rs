@@ -5,6 +5,8 @@ mod client;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod commit;
 #[cfg(all(test, feature = "native"))]
+mod approval_tests;
+#[cfg(all(test, feature = "native"))]
 mod commit_tests;
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 mod guest;
@@ -24,6 +26,10 @@ mod tests;
 mod tests_url_safety;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod tools;
+#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
+mod ui;
+#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
+mod write;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod url;
 

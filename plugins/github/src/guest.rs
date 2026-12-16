@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture};
-use crate::manifest::{DISCOVER_CLI_TOPIC, ID, PROVIDES, REQUIRES, VERSION};
+use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 
 #[derive(Clone, Copy)]
 struct WasmHost {
@@ -52,7 +52,7 @@ impl NachoPlugin for GithubPlugin {
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(services::GITHUB)?;
-        let _ = ctx.subscribe(DISCOVER_CLI_TOPIC)?;
+        let _ = ctx.subscribe(nacho_contracts::topics::AGENT_CANCEL_REQUESTED)?;
         let host = WasmHost { ctx };
         poll_once(api::mount(&host))?.map_err(plugin_error)?;
         Ok(())
@@ -63,9 +63,10 @@ impl NachoPlugin for GithubPlugin {
         poll_once(api::unmount(&host))?.map_err(plugin_error)
     }
 
-    fn on_event(&self, ctx: PluginCtx, topic: &str, _data: Payload) -> Result<(), PluginError> {
+    fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
+        let value = request_json(&data)?;
         let host = WasmHost { ctx };
-        poll_once(api::on_event(&host, topic))?.map_err(plugin_error)
+        poll_once(api::on_event(&host, topic, value))?.map_err(plugin_error)
     }
 
     fn invoke_service(
@@ -76,9 +77,18 @@ impl NachoPlugin for GithubPlugin {
         input: Payload,
     ) -> Result<Payload, PluginError> {
         let value = request_json(&input)?;
+        let caller = ctx
+            .current_caller()
+            .and_then(|caller| caller.plugin_id().map(str::to_owned));
         let host = WasmHost { ctx };
-        let output =
-            poll_once(api::dispatch(&host, service, method, value))?.map_err(plugin_error)?;
+        let output = poll_once(api::dispatch_with_caller(
+            &host,
+            caller.as_deref(),
+            service,
+            method,
+            value,
+        ))?
+        .map_err(plugin_error)?;
         Payload::json(&output)
     }
 }

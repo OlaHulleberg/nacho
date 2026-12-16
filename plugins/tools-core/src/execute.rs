@@ -127,6 +127,7 @@ fn read_result(path: &str, response: LocalFsReadRes) -> InvokeToolRes {
         backend_used: None,
         exit_code: None,
         images: Vec::new(),
+        pending: None,
     }
 }
 
@@ -198,6 +199,7 @@ fn write_result(path: &str, bytes: usize, additions: u32, deletions: u32) -> Inv
         backend_used: None,
         exit_code: None,
         images: Vec::new(),
+        pending: None,
     }
 }
 
@@ -258,6 +260,7 @@ fn edit_result(path: &str, additions: u32, deletions: u32) -> InvokeToolRes {
         backend_used: None,
         exit_code: None,
         images: Vec::new(),
+        pending: None,
     }
 }
 
@@ -320,6 +323,7 @@ async fn list_files_tool<H: Host>(
         backend_used: None,
         exit_code: None,
         images: Vec::new(),
+        pending: None,
     })
 }
 
@@ -342,6 +346,7 @@ fn list_result(path: &str, entries: &[LocalFileEntry]) -> InvokeToolRes {
         backend_used: None,
         exit_code: None,
         images: Vec::new(),
+        pending: None,
     }
 }
 
@@ -413,6 +418,7 @@ fn search_result(query: &str, hits: &[SearchHit]) -> InvokeToolRes {
         backend_used: None,
         exit_code: None,
         images: Vec::new(),
+        pending: None,
     }
 }
 
@@ -474,6 +480,7 @@ fn command_result(response: &ShellRunRes, description: Option<&str>) -> InvokeTo
         backend_used: Some("local".to_owned()),
         exit_code: Some(response.exit_code),
         images: Vec::new(),
+    pending: None,
     }
 }
 
@@ -512,6 +519,7 @@ fn code_result(response: &CodeModeRunRes, description: Option<&str>) -> InvokeTo
         backend_used: (!response.backend_used.is_empty()).then(|| response.backend_used.clone()),
         exit_code: Some(response.exit_code),
         images: Vec::new(),
+    pending: None,
     }
 }
 
@@ -540,7 +548,8 @@ async fn external_tool<H: Host>(
     let input = json!({
         "session_id": request.session_id,
         "tool_name": request.tool_name,
-        "arguments": request.arguments
+        "arguments": request.arguments,
+        "invocation": request.invocation
     });
     let value = host.call(&tool.service, "invoke_tool", input).await?;
     match serde_json::from_value::<InvokeToolRes>(value.clone()) {
@@ -565,6 +574,7 @@ async fn external_tool<H: Host>(
                 backend_used: None,
                 exit_code: None,
                 images: Vec::new(),
+                pending: None,
             })
         }
     }
@@ -581,6 +591,7 @@ pub(crate) fn failure(message: impl Into<String>) -> InvokeToolRes {
         backend_used: None,
         exit_code: None,
         images: Vec::new(),
+    pending: None,
     }
 }
 

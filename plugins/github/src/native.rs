@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture};
-use crate::manifest::{DISCOVER_CLI_TOPIC, ID, PROVIDES, REQUIRES, VERSION};
+use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 
 pub struct GithubNativePlugin {
     ctx: Mutex<Option<Context>>,
@@ -87,7 +87,7 @@ impl PluginInstance for GithubNativePlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let _ = ctx.provide_service(services::GITHUB)?;
-            let _ = ctx.subscribe(DISCOVER_CLI_TOPIC)?;
+            let _ = ctx.subscribe(nacho_contracts::topics::AGENT_CANCEL_REQUESTED)?;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx.clone());
             let host = ContextHost { ctx };
             api::mount(&host).await.map_err(kernel_error)?;
@@ -98,14 +98,17 @@ impl PluginInstance for GithubNativePlugin {
     fn on_event<'a>(
         &'a self,
         topic: &'a str,
-        _data: Payload,
+        data: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let Ok(ctx) = self.context() else {
                 return Ok(());
             };
+            let value = response_json(&data).map_err(kernel_error)?;
             let host = ContextHost { ctx };
-            api::on_event(&host, topic).await.map_err(kernel_error)
+            api::on_event(&host, topic, value)
+                .await
+                .map_err(kernel_error)
         })
     }
 
@@ -126,13 +129,29 @@ impl PluginInstance for GithubNativePlugin {
         method: &'a str,
         input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        self.invoke_service_with_caller(
+            &nacho_kernel::Caller::Host,
+            service,
+            method,
+            input,
+        )
+    }
+
+    fn invoke_service_with_caller<'a>(
+        &'a self,
+        caller: &'a nacho_kernel::Caller,
+        service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             let ctx = self.context()?;
             let host = ContextHost { ctx };
             let value = request_json(&input)?;
-            let output = api::dispatch(&host, service, method, value)
-                .await
-                .map_err(kernel_error)?;
+            let output =
+                api::dispatch_with_caller(&host, caller.plugin_id(), service, method, value)
+                    .await
+                    .map_err(kernel_error)?;
             Payload::json(&output)
         })
     }

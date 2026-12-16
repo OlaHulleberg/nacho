@@ -20,7 +20,10 @@ use nacho_contracts::session::{
 use nacho_contracts::storage::{
     KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
 };
-use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes, TurnStatusRes};
+use nacho_contracts::tools::{
+    InvokeToolReq, InvokeToolRes, ListToolsRes, PendingToolCall, ResolvePendingToolReq,
+    TurnStatusRes,
+};
 use nacho_contracts::topics;
 use serde_json::{Value, json};
 
@@ -586,6 +589,24 @@ impl FakeHost {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(request.tool_name.clone());
+        if request.tool_name == "approval_tool" {
+            return encode(&InvokeToolRes {
+                ok: false,
+                summary: "Awaiting approval".to_owned(),
+                output: "approval required".to_owned(),
+                file_path: None,
+                additions: 0,
+                deletions: 0,
+                backend_used: None,
+                exit_code: None,
+                images: Vec::new(),
+                pending: Some(PendingToolCall {
+                    request_id: "req-1".to_owned(),
+                    summary: "Create issue".to_owned(),
+                    detail: "octocat/demo".to_owned(),
+                }),
+            });
+        }
         let ok = request.tool_name != "run_command";
         let images = if request.tool_name == "screenshot" {
             vec![ImageAttachment {
@@ -613,7 +634,9 @@ impl FakeHost {
             backend_used: None,
             exit_code: None,
             images,
-        })
+
+        pending: None,
+    })
     }
 
     fn kv_get(&self, input: Value) -> Result<Value, HostError> {
@@ -1411,4 +1434,81 @@ fn non_vision_model_strips_historical_images_in_request_copy() {
     let first_user = &reqs[0].messages[0];
     assert!(first_user.images.is_empty());
     assert!(first_user.content.contains("[image omitted]"));
+}
+
+fn pending_approval_host() -> FakeHost {
+    let mut host = FakeHost::default();
+    host.completions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(response(
+            "",
+            vec![ToolCall {
+                id: "call-1".to_owned(),
+                name: "approval_tool".to_owned(),
+                arguments: "{}".to_owned(),
+            }],
+        ));
+    host.completions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(response("approved done", Vec::new()));
+    host.tools = true;
+    host.extra_tools = vec!["approval_tool".to_owned()];
+    host
+}
+
+fn approved_issue_result() -> InvokeToolRes {
+    InvokeToolRes {
+        ok: true,
+        summary: "Created issue #5".to_owned(),
+        output: "{\"number\":5}".to_owned(),
+        file_path: None,
+        additions: 0,
+        deletions: 0,
+        backend_used: None,
+        exit_code: None,
+        images: Vec::new(),
+        pending: None,
+    }
+}
+
+#[test]
+fn pending_tool_approval_suspends_and_resumes_with_actual_result() {
+    let host = pending_approval_host();
+    let outcome = block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "run_turn",
+        json!(request(4, None)),
+    ))
+    .unwrap();
+    let turn: TurnRes = decode(outcome).unwrap();
+    assert!(matches!(
+        turn.phase,
+        LoopPhase::PendingApproval { ref call_id, ref request_id }
+            if call_id == "call-1" && request_id == "req-1"
+    ));
+    assert!(!event_kinds(&host).contains(&"tool_result".to_owned()));
+
+    let resolved = block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "resolve_tool_approval",
+        encode(&ResolvePendingToolReq {
+            session_id: "session".to_owned(),
+            call_id: "call-1".to_owned(),
+            result: approved_issue_result(),
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    let turn: TurnRes = decode(resolved).unwrap();
+    assert!(matches!(turn.phase, LoopPhase::Completed { ref answer } if answer == "approved done"));
+    let events = host.events.lock().unwrap().clone();
+    assert!(events.iter().any(|(kind, payload)| {
+        kind == "tool_result"
+            && payload["call_id"] == "call-1"
+            && payload["result"]["summary"] == "Created issue #5"
+    }));
 }
