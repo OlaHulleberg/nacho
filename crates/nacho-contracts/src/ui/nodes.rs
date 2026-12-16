@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use super::canvas::CanvasShape;
 use super::style::*;
 use super::suggest::SuggestGroup;
 
@@ -396,6 +397,23 @@ pub enum UiNode {
         marker: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<String>,
+    },
+    Canvas {
+        id: String,
+        width: u16,
+        height: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background: Option<String>,
+        #[serde(default)]
+        shapes: Vec<CanvasShape>,
+        #[serde(default)]
+        service: String,
+        #[serde(default)]
+        plugin_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alt: Option<String>,
     },
     WindowControls,
     Divider,

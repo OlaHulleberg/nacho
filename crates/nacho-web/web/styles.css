@@ -3812,3 +3812,18 @@ button:enabled:active,
   animation: none !important;
   pointer-events: none !important;
 }
+
+.n-canvas {
+  color: var(--nacho-text);
+  user-select: none;
+}
+
+.n-canvas .n-canvas-hit {
+  cursor: pointer;
+}
+
+.n-canvas .n-canvas-hit:hover > :not(title),
+.n-canvas .n-canvas-hit:focus-visible > :not(title) {
+  filter: brightness(1.25);
+  outline: none;
+}

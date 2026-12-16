@@ -53,6 +53,7 @@ pub fn render_content_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &s
             lines,
         } => render_diff_view(path, *additions, *deletions, lines, palette),
         UiNode::KeyValue { key, value } => render_key_value(key, value, palette),
+        UiNode::Canvas { alt, shapes, .. } => render_canvas_outline(alt.as_deref(), shapes, palette),
         UiNode::Progress { .. } => render_progress(node, palette),
         UiNode::Spinner { label, size } => {
             render_spinner(rctx, path, label.as_deref(), *size, palette)
@@ -526,6 +527,17 @@ fn render_diff_line(line: &DiffLine, palette: NachoPalette) -> AnyElement {
                 .child(line.text.clone()),
         )
         .into_any_element()
+}
+
+fn render_canvas_outline(alt: Option<&str>, shapes: &[nacho_contracts::ui::CanvasShape], palette: NachoPalette) -> AnyElement {
+    let lines = nacho_contracts::ui::canvas_outline(shapes);
+    let mut el = v_flex().gap_1().w_full().child(
+        div().text_xs().text_color(palette.muted).child(alt.unwrap_or("canvas").to_owned()),
+    );
+    for line in lines {
+        el = el.child(div().text_xs().font_family("monospace").text_color(palette.text).child(line));
+    }
+    el.into_any_element()
 }
 
 fn render_key_value(key: &str, value: &str, palette: NachoPalette) -> AnyElement {

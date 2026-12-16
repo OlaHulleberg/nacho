@@ -23,7 +23,7 @@ macro_rules! embed {
     };
 }
 
-const FILES: [(&str, &str, &[u8]); 25] = [
+const FILES: [(&str, &str, &[u8]); 26] = [
     embed!("index.html", HTML),
     embed!("styles.css", CSS),
     embed!("app.js", JS),
@@ -47,6 +47,7 @@ const FILES: [(&str, &str, &[u8]); 25] = [
     embed!("render/composer.js", JS),
     embed!("render/suggest.js", JS),
     embed!("render/overlays.js", JS),
+    embed!("render/canvas.js", JS),
     (
         "assets/nacho-logo.png",
         PNG,
@@ -115,6 +116,34 @@ mod tests {
             asset("assets/nacho-spinner.webp").unwrap().content_type,
             WEBP
         );
+    }
+
+    fn resolve_import(from: &str, spec: &str) -> String {
+        let mut parts: Vec<&str> = from.split('/').collect();
+        parts.pop();
+        for seg in spec.split('/') {
+            match seg {
+                "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                other => parts.push(other),
+            }
+        }
+        parts.join("/")
+    }
+
+    #[test]
+    fn every_relative_module_import_is_embedded() {
+        for file in assets().iter().filter(|a| a.content_type == JS) {
+            let text = std::str::from_utf8(file.bytes).unwrap();
+            for spec in text.split(" from \"").skip(1).filter_map(|rest| rest.split('"').next()) {
+                if spec.starts_with('.') {
+                    let target = resolve_import(file.path, spec);
+                    assert!(asset(&target).is_some(), "{} imports {target}, which is not embedded", file.path);
+                }
+            }
+        }
     }
 
     #[test]

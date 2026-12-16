@@ -1,8 +1,10 @@
+mod canvas;
 mod nodes;
 mod patch;
 mod style;
 mod suggest;
 
+pub use canvas::*;
 pub use nodes::*;
 pub use patch::*;
 pub use style::*;
