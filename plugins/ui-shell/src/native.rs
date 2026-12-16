@@ -172,7 +172,7 @@ impl Host for ContextHost {
                 body: input,
             };
             let response = if method == "render_ui" {
-                let limit = Some(std::time::Duration::from_secs(2));
+                let limit = Some(std::time::Duration::from_secs(5));
                 ctx.call_service_with_timeout(service, method, payload, limit).await
             } else {
                 ctx.call_service(service, method, payload).await

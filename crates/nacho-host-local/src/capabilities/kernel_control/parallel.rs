@@ -6,7 +6,7 @@ use serde_json::value::RawValue;
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
-const RENDER_TIMEOUT: Duration = Duration::from_secs(2);
+const RENDER_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl KernelControlPlugin {
     pub(super) async fn call_parallel(

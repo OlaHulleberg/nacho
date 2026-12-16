@@ -62,6 +62,53 @@ impl Default for AccountStore {
     }
 }
 
+fn title_rank(row: &Value) -> u8 {
+    match row["title_source"].as_str() {
+        Some("manual") => 2,
+        Some("auto") => 1,
+        _ => 0,
+    }
+}
+
+fn thread_time(row: &Value) -> i64 {
+    row["updated_at_ms"].as_i64().unwrap_or(0)
+}
+
+fn thread_seq(row: &Value) -> u64 {
+    row["last_seq"].as_u64().unwrap_or(0)
+}
+
+fn preserve_context(newer: &mut Value, older: &Value) {
+    for key in ["created_at_ms", "model_json", "project_id"] {
+        if newer[key].is_null() && !older[key].is_null() {
+            newer[key] = older[key].clone();
+        }
+    }
+}
+
+fn merge_thread_rows(existing: &Value, incoming: Value) -> Option<Value> {
+    let incoming_newer = thread_time(&incoming) >= thread_time(existing);
+    if !incoming_newer
+        && thread_seq(&incoming) <= thread_seq(existing)
+        && title_rank(&incoming) <= title_rank(existing)
+    {
+        return None;
+    }
+    let (mut newer, older) = if incoming_newer {
+        (incoming, existing.clone())
+    } else {
+        (existing.clone(), incoming)
+    };
+    if title_rank(&older) > title_rank(&newer) {
+        newer["title"] = older["title"].clone();
+        newer["title_source"] = older["title_source"].clone();
+    }
+    let seq = thread_seq(&newer).max(thread_seq(&older));
+    newer["last_seq"] = json!(seq);
+    preserve_context(&mut newer, &older);
+    Some(newer)
+}
+
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -272,17 +319,24 @@ impl AccountStore {
             let Some(sid) = thread["session_id"].as_str() else {
                 continue;
             };
-            self.rev += 1;
-            count += 1;
             let mut row = thread.clone();
-            row["rev"] = json!(self.rev);
             if row["archived"].is_null() {
                 row["archived"] = json!(false);
             }
             if row["deleted"].is_null() {
                 row["deleted"] = json!(false);
             }
-            self.threads.insert(sid.to_owned(), row);
+            let merged = match self.threads.get(sid) {
+                Some(existing) => merge_thread_rows(existing, row),
+                None => Some(row),
+            };
+            let Some(mut merged) = merged else {
+                continue;
+            };
+            self.rev += 1;
+            count += 1;
+            merged["rev"] = json!(self.rev);
+            self.threads.insert(sid.to_owned(), merged);
         }
         count
     }
@@ -302,7 +356,7 @@ impl AccountStore {
                 json!({
                     "session_id": session_id,
                     "title": title,
-                    "title_source": "auto",
+                    "title_source": "seed",
                     "kind": "thread",
                     "runtime_id": "cloudflare",
                     "archived": false,
@@ -313,8 +367,9 @@ impl AccountStore {
                     "rev": self.rev,
                 })
             });
+        let previous_seq = entry["last_seq"].as_u64().unwrap_or(0);
         entry["updated_at_ms"] = json!(now);
-        entry["last_seq"] = json!(last_seq);
+        entry["last_seq"] = json!(previous_seq.max(last_seq));
         entry["rev"] = json!(self.rev);
         self.rev
     }
