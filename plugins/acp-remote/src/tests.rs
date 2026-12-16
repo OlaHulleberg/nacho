@@ -139,10 +139,21 @@ impl FakeHost {
     }
 
     fn warm_grant(&self, input: Value) -> Result<Value, HostError> {
-        assert_eq!(input["ephemeral"], true);
+        self.remote_calls.lock().unwrap().push("acp_grant".into());
+        if input["ephemeral"] != true {
+            assert_eq!(input["harness_id"], "demo-cli");
+            assert_eq!(input["session_id"], "sess-42");
+            return Ok(serde_json::json!({
+                "deployment_id":"pool-fixture",
+                "endpoint":{"host_id":"custom","endpoint_url":"https://acp.example.com",
+                    "headers":{"authorization":"Bearer proxy-secret"},"ephemeral":true},
+                "ticket":"grant-ticket", "revision":1, "idle_timeout_secs":60,
+                "mcp_public_base_url":"https://worker.example.com",
+                "expires_at_ms":crate::updates::now_epoch_ms()+30_000, "harness":sample_harness()
+            }));
+        }
         assert_eq!(input["harness_id"], "demo-cli");
         assert!(input.get("session_id").is_none());
-        self.remote_calls.lock().unwrap().push("acp_grant".into());
         Ok(serde_json::json!({
             "endpoint":{"host_id":"remote","endpoint_url":sample_http_config().static_http.endpoint_url},
             "ticket":"temporary", "revision":1, "idle_timeout_secs":60,

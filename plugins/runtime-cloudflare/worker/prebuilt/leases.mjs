@@ -48,6 +48,10 @@ export class NachoSessionDo {
       for (const [ns,key,value] of await req.json()) sql.exec("INSERT INTO kv VALUES (?,?,?)",ns,key,JSON.stringify(value));
       return Response.json(true);
     }
+    if (new URL(req.url).pathname === "/vm-state") {
+      const row = this.ctx.storage.sql.exec("SELECT value FROM kv WHERE namespace = 'acp_host_boat' AND key = 'vm_state'").one();
+      return Response.json(JSON.parse(row.value));
+    }
     if (new URL(req.url).pathname !== "/clock") return this.owner.fetch(req);
     const tick = await req.json();
     now = tick.now;
@@ -141,6 +145,7 @@ export async function exerciseLeases(config, token) {
     const seed = async (id, rows) => ns.get(ns.idFromName(id)).fetch("https://test/fixture", {
       method:"POST", body: JSON.stringify(rows),
     });
+    const vmState = async () => (await pool.fetch("https://test/vm-state")).json();
     await seed("sandbox-pool", [
       ["acp_host_boat", "config", {api_key:token,api_base:"https://boat.test",proxy_token:token,deployment_id:deployment}],
       ["acp_host_boat", "vm_state", {sandbox_id:"shared",endpoint_url:"https://proxy.test",identity}],
@@ -165,6 +170,7 @@ export async function exerciseLeases(config, token) {
       assert.equal(renewals.length, i + 1);
       assert.deepEqual(state.timers, {});
       assert.equal(state.leases.shared.renew_at, now + minute);
+      assert.equal((await vmState()).archive_after_ms, now + 5 * minute);
       assert.equal(stops.length, 0);
       assert.equal(Object.keys(state.leases.shared.holders).length, i <= 6 ? 2 : 1);
       if (i === 6) await post("a", "service/service.acp_remote/cancel_session", { session_id: "a" });
@@ -179,6 +185,7 @@ export async function exerciseLeases(config, token) {
     await clock(true);
     assert.deepEqual((await clock(true)).leases, {});
     assert.deepEqual(stops, [now]);
+    assert.equal((await vmState()).archive_after_ms, null);
     assert.deepEqual(renewals, Array.from({ length: 13 }, (_, i) => start + minute * i));
     const session = ns.get(ns.idFromName("workspace"));
     await seed("workspace", [["sandbox_boat","config",{api_base:"https://workspace.test",org:"workspace-org"}]]);
@@ -217,7 +224,8 @@ function workspaceFixture(time) {
     if (req.method === "PATCH") patches++;
     else assert.equal(req.method, "GET");
     const archiveAfter = new Date(time() + (patches === 1 ? 40_000 : 300_000)).toISOString();
-    return Response.json({ sandbox: { ...work, archiveAfter } });
+    const state = patches === 1 ? "starting" : work.state;
+    return Response.json({ sandbox: { ...work, state, archiveAfter } });
   }
   async function exercise(post, tick) {
     const put = (namespace, key, value) =>

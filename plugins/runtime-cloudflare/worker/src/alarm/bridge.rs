@@ -4,7 +4,7 @@ use nacho_kernel::{Caller, KernelError};
 use serde_json::json;
 
 use super::boat::{self, Connection};
-use super::schedule::{MAX_OPERATION, MINUTE};
+use super::schedule::{MAX_OPERATION, MINUTE, Ticket};
 use super::{Command, Owner, Reply, failure, now};
 
 pub(crate) struct Plan {
@@ -113,18 +113,28 @@ impl Owner {
         } else {
             work.await
         };
-        if let Ok(response) = &result {
-            let (pending, completed) = auth_result(&action, response);
-            let finish = Command::Finish {
-                ticket,
-                pending,
-                completed,
-            };
-            if self.apply(finish).await.is_err() {
-                worker::console_warn!("Lease release unconfirmed, awaiting deadline");
-            }
-        }
+        self.release_ticket(ticket, &action, &result).await;
         result
+    }
+
+    async fn release_ticket(
+        &self,
+        ticket: Ticket,
+        action: &Action,
+        result: &Result<HttpResponse, KernelError>,
+    ) {
+        let (pending, completed) = result
+            .as_ref()
+            .map(|response| auth_result(action, response))
+            .unwrap_or((None, None));
+        let finish = Command::Finish {
+            ticket,
+            pending,
+            completed,
+        };
+        if self.apply(finish).await.is_err() {
+            worker::console_warn!("Lease release unconfirmed, awaiting deadline");
+        }
     }
 }
 

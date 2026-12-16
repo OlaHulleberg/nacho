@@ -327,6 +327,30 @@ impl Owner {
         Ok(())
     }
 
+    fn record_vm_expiry(&self, vm: &str, expires: Option<u64>) {
+        if !self.pool {
+            return;
+        }
+        let Ok(mut state) = boat::read(&self.storage, "acp_host_boat", "vm_state") else {
+            worker::console_warn!("VM state expired read failed");
+            return;
+        };
+        if state["sandbox_id"].as_str() != Some(vm) {
+            return;
+        }
+        state["archive_after_ms"] = expires
+            .map_or(serde_json::Value::Null, serde_json::Value::from);
+        if expires.is_none() {
+            state["verified_at_ms"] = serde_json::Value::from(0);
+        }
+        if let Err(error) = crate::storage_do::write_rows(
+            &self.storage.sql(),
+            &[("acp_host_boat", "vm_state", state)],
+        ) {
+            worker::console_warn!("VM state expiry sync failed: {}", error);
+        }
+    }
+
     fn connection(&self, vm: &str, scope: &str) -> Result<Connection, KernelError> {
         if vm.is_empty()
             || !vm
@@ -435,6 +459,7 @@ impl Owner {
         self.save(schedule).await?;
         let response = cfg.stop(vm).await?;
         if (200..300).contains(&response.status) {
+            self.record_vm_expiry(vm, None);
             schedule.stopping.remove(vm);
             self.save(schedule).await?;
         }
@@ -468,6 +493,7 @@ impl Owner {
         if deadline <= now() {
             return Err(failure("Operation expired before admission"));
         }
+        self.record_vm_expiry(&vm, Some(grant.expires));
         let ticket = schedule.acquire(vm, scope, deadline, grant.clone());
         Ok(Reply::Acquired(ticket, grant))
     }
@@ -568,6 +594,7 @@ impl Owner {
             }
         }
         let cfg = self.connection(vm, &scope);
+        let mut renewed_expiry = None;
         if lease.renew_at <= now {
             lease.renew_at = now + 10_000;
             self.save(&mut schedule).await?;
@@ -575,12 +602,16 @@ impl Owner {
                 && let Ok(grant) = cfg.renew(vm).await
                 && let Some(lease) = schedule.leases.get_mut(vm)
             {
+                renewed_expiry = Some(grant.expires);
                 lease.renewed(grant, now);
             } else {
                 worker::console_warn!("VM renewal failed, retry scheduled");
             }
         }
         self.save(&mut schedule).await?;
+        if let Some(expires) = renewed_expiry {
+            self.record_vm_expiry(vm, Some(expires));
+        }
         Ok(LeaseCheck {
             ok: true,
             idle_maintenance,

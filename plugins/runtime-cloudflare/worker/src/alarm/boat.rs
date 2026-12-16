@@ -1,3 +1,4 @@
+use nacho_boat_client::lease::{is_active_state, is_waking_state};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_kernel::KernelError;
 use serde::Deserialize;
@@ -93,10 +94,9 @@ impl Connection {
         let value: Value =
             serde_json::from_str(&response.body).map_err(|_| failure("Invalid VM grant"))?;
         let record = value.get("sandbox").unwrap_or(&value);
+        let state = record["state"].as_str().unwrap_or_default();
         if record["id"].as_str().is_some_and(|id| id != vm)
-            || record["state"]
-                .as_str()
-                .is_some_and(|state| !matches!(state, "ready" | "running" | "idle" | "provisioned"))
+            || (!state.is_empty() && !is_active_state(state) && !is_waking_state(state))
         {
             return Err(failure("VM identity or state changed"));
         }
