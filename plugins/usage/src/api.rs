@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nacho_contracts::model_catalog::{
     CatalogLookupBatchReq, CatalogLookupBatchRes, CatalogLookupReq, CatalogLookupRes, ModelPricing,
 };
+use nacho_contracts::protocol::ParallelCall;
 use nacho_contracts::providers::ProviderStateRes;
 use nacho_contracts::services;
 use nacho_contracts::timer::{CancelOwnerTimersReq, ScheduleTimerReq};
@@ -21,8 +22,8 @@ use crate::math;
 use crate::render::{self, UsageRenderData};
 use crate::store::{self, CachedLimits, UsagePeriod, UsageTab, UsageViewState};
 
-const LIMITS_SWR_TTL_MS: u64 = 60_000;
-const DEFER_REFRESH_DELAY_MS: u64 = 10;
+const LIMITS_AUTO_REFRESH_TTL_MS: u64 = 5 * 60 * 1_000;
+const DEFER_REFRESH_DELAY_MS: u64 = 0;
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     let view = json!({
@@ -137,25 +138,30 @@ pub(crate) async fn dispatch<H: Host>(
 async fn render_ui<H: Host>(host: &H) -> Result<Value, HostError> {
     let mut state = store::load_state(host).await;
     let cached_limits = store::load_limits(host).await;
-    let records = store::load_records(host).await;
     let now = now_ms();
-    maybe_schedule_swr_limits_refresh(host, &mut state, &cached_limits, now).await;
-    let provider_labels = load_provider_labels(host, &records, &cached_limits.snapshots).await;
-    let env_options = collect_env_options(&records, &cached_limits.snapshots);
-    let filtered_snapshots = filter_snapshots(&cached_limits.snapshots, &state);
-    let summary = if state.tab == UsageTab::Limits {
-        math::UsageSummary::default()
+    maybe_schedule_open_limits_refresh(host, &mut state, &cached_limits, now).await;
+    let (provider_labels, env_options, summary) = if state.tab == UsageTab::Limits {
+        (
+            snapshot_provider_labels(&cached_limits.snapshots),
+            collect_env_options(&[], &cached_limits.snapshots),
+            math::UsageSummary::default(),
+        )
     } else {
+        let records = store::load_records(host).await;
+        let labels = load_provider_labels(host, &records, &cached_limits.snapshots).await;
+        let envs = collect_env_options(&records, &cached_limits.snapshots);
         let filtered_records = filter_records(&records, &state);
         let pricing_map = load_pricing_map(host, &filtered_records).await;
-        math::aggregate_records(
+        let summary = math::aggregate_records(
             &filtered_records,
             state.period,
             now,
             &pricing_map,
-            &provider_labels,
-        )
+            &labels,
+        );
+        (labels, envs, summary)
     };
+    let filtered_snapshots = filter_snapshots(&cached_limits.snapshots, &state);
     let root = render::render_page(&UsageRenderData {
         state: &state,
         snapshots: &filtered_snapshots,
@@ -251,7 +257,7 @@ async fn action_set_tab<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
     store::save_state(host, &state).await?;
     if tab == UsageTab::Limits {
         let cached_limits = store::load_limits(host).await;
-        maybe_schedule_swr_limits_refresh(host, &mut state, &cached_limits, now_ms()).await;
+        maybe_schedule_open_limits_refresh(host, &mut state, &cached_limits, now_ms()).await;
     }
     emit_slot_updated(host).await;
     Ok(ok_res(json!({ "tab": tab })))
@@ -304,16 +310,17 @@ async fn action_set_provider<H: Host>(
 }
 
 fn is_limits_stale(cached: &CachedLimits, now: u64) -> bool {
-    cached.checked_at_ms == 0 || now.saturating_sub(cached.checked_at_ms) >= LIMITS_SWR_TTL_MS
+    cached.checked_at_ms == 0
+        || now.saturating_sub(cached.checked_at_ms) >= LIMITS_AUTO_REFRESH_TTL_MS
 }
 
 fn auto_refresh_due(state: &UsageViewState, cached: &CachedLimits, now: u64) -> bool {
-    if !is_limits_stale(cached, now) {
+    if !is_limits_stale(cached, now) || state.is_refreshing(now) {
         return false;
     }
     state
         .auto_refreshed_at_ms
-        .is_none_or(|last| now.saturating_sub(last) >= LIMITS_SWR_TTL_MS)
+        .is_none_or(|last| now.saturating_sub(last) >= LIMITS_AUTO_REFRESH_TTL_MS)
 }
 
 async fn schedule_limits_refresh_timer<H: Host>(
@@ -338,17 +345,18 @@ async fn schedule_limits_refresh_timer<H: Host>(
         .is_ok()
 }
 
-async fn maybe_schedule_swr_limits_refresh<H: Host>(
+async fn maybe_schedule_open_limits_refresh<H: Host>(
     host: &H,
     state: &mut UsageViewState,
     cached: &CachedLimits,
     now: u64,
 ) {
-    if state.tab != UsageTab::Limits || !auto_refresh_due(state, cached, now) {
+    if !auto_refresh_due(state, cached, now) {
         return;
     }
-    if schedule_limits_refresh_timer(host, None, false, true).await {
+    if schedule_limits_refresh_timer(host, None, true, true).await {
         state.auto_refreshed_at_ms = Some(now);
+        state.refreshing_since_ms = Some(now);
         let _ = store::save_state(host, state).await;
     }
 }
@@ -417,6 +425,7 @@ async fn perform_refresh_limits<H: Host>(
             let mut state = store::load_state(host).await;
             state.refreshed_at_ms = Some(checked);
             state.auto_refreshed_at_ms = Some(checked);
+            state.refreshing_since_ms = None;
             state.status_message = None;
             state.status_is_error = false;
             store::save_state(host, &state).await?;
@@ -425,25 +434,33 @@ async fn perform_refresh_limits<H: Host>(
                 snapshots: incoming,
             })
         }
-        Err(()) => {
-            let cached = store::load_limits(host).await;
-            if !silent_on_error {
-                let mut state = store::load_state(host).await;
-                let message = if cached.snapshots.is_empty() {
-                    "Could not refresh limits. No cached limits are available."
-                } else {
-                    "Could not refresh limits. Showing the last available data."
-                };
-                state.status_message = Some(message.to_owned());
-                state.status_is_error = true;
-                store::save_state(host, &state).await?;
-                emit_slot_updated(host).await;
-            }
-            Ok(UsageLimitsRes {
-                snapshots: cached.snapshots,
-            })
-        }
+        Err(()) => finish_refresh_error(host, silent_on_error).await,
     }
+}
+
+async fn finish_refresh_error<H: Host>(
+    host: &H,
+    silent_on_error: bool,
+) -> Result<UsageLimitsRes, HostError> {
+    let cached = store::load_limits(host).await;
+    let mut state = store::load_state(host).await;
+    let was_refreshing = state.refreshing_since_ms.take().is_some();
+    if !silent_on_error {
+        let message = if cached.snapshots.is_empty() {
+            "Could not refresh limits. No cached limits are available."
+        } else {
+            "Could not refresh limits. Showing the last available data."
+        };
+        state.status_message = Some(message.to_owned());
+        state.status_is_error = true;
+    }
+    if was_refreshing || !silent_on_error {
+        store::save_state(host, &state).await?;
+        emit_slot_updated(host).await;
+    }
+    Ok(UsageLimitsRes {
+        snapshots: cached.snapshots,
+    })
 }
 
 async fn discover_limit_providers<H: Host>(host: &H) -> Vec<String> {
@@ -483,17 +500,72 @@ async fn fetch_limit_snapshots<H: Host>(
     if providers.is_empty() {
         return Ok(Vec::new());
     }
+    let outcomes = if providers.len() > 1 {
+        match fetch_limit_providers_parallel(host, &providers, req).await {
+            Some(results) => results,
+            None => fetch_limit_providers_joined(host, &providers, req).await,
+        }
+    } else {
+        fetch_limit_providers_joined(host, &providers, req).await
+    };
+    collect_limit_outcomes(outcomes)
+}
+
+async fn fetch_limit_providers_parallel<H: Host>(
+    host: &H,
+    providers: &[String],
+    req: &ReadUsageLimitsReq,
+) -> Option<Vec<Result<UsageLimitsRes, ()>>> {
+    let input = encode(req).ok()?;
+    let calls: Vec<ParallelCall> = providers
+        .iter()
+        .map(|service| ParallelCall {
+            service: service.clone(),
+            method: READ_USAGE_LIMITS_METHOD.to_owned(),
+            input: input.clone(),
+        })
+        .collect();
+    let results: Vec<Result<Value, String>> =
+        call_json(host, services::KERNEL_CONTROL, "call_parallel", &calls)
+            .await
+            .ok()?;
+    Some(
+        results
+            .into_iter()
+            .map(|entry| entry.ok().and_then(|v| decode::<UsageLimitsRes>(v).ok()).ok_or(()))
+            .collect(),
+    )
+}
+
+async fn fetch_limit_providers_joined<H: Host>(
+    host: &H,
+    providers: &[String],
+    req: &ReadUsageLimitsReq,
+) -> Vec<Result<UsageLimitsRes, ()>> {
+    let calls = providers
+        .iter()
+        .map(|service| call_json::<_, _, UsageLimitsRes>(host, service, READ_USAGE_LIMITS_METHOD, req))
+        .collect();
+    crate::host::join_all(calls)
+        .await
+        .into_iter()
+        .map(|res| res.map_err(|_| ()))
+        .collect()
+}
+
+fn collect_limit_outcomes(
+    outcomes: Vec<Result<UsageLimitsRes, ()>>,
+) -> Result<Vec<UsageLimitSnapshot>, ()> {
     let mut snapshots = Vec::new();
     let mut succeeded = 0usize;
     let mut failed = 0usize;
-    for service in providers {
-        match call_json::<_, _, UsageLimitsRes>(host, &service, READ_USAGE_LIMITS_METHOD, req).await
-        {
+    for outcome in outcomes {
+        match outcome {
             Ok(res) => {
                 succeeded += 1;
                 append_unique_snapshots(&mut snapshots, res.snapshots);
             }
-            Err(_) => {
+            Err(()) => {
                 failed += 1;
             }
         }
@@ -554,6 +626,16 @@ fn merge_refreshed_snapshots(
         }
     }
     merged
+}
+
+fn snapshot_provider_labels(snapshots: &[UsageLimitSnapshot]) -> BTreeMap<String, String> {
+    let mut labels = BTreeMap::new();
+    for snap in snapshots {
+        labels
+            .entry(snap.source_id.clone())
+            .or_insert_with(|| snap.source_label.clone());
+    }
+    labels
 }
 
 async fn load_provider_labels<H: Host>(
