@@ -1,6 +1,6 @@
 [package]
 name = "nacho-host-cf"
-version = "0.1.28"
+version = "0.1.30"
 edition = "2024"
 license = "MIT"
 description = "100% Rust Cloudflare Workers Durable Object host for Nacho."
@@ -40,6 +40,7 @@ nacho-ui-conversation = { path = "../../ui-conversation", features = ["native"] 
 nacho-thread-titles = { path = "../../thread-titles", features = ["native"] }
 nacho-ui-workbench = { path = "../../ui-workbench", features = ["native"] }
 nacho-plugin-usage = { path = "../../usage", features = ["native"] }
+nacho-boat-client = { path = "../../boat-client" }
 nacho-sandbox-registry = { path = "../../sandbox-registry", features = ["native"] }
 nacho-sandbox-boat = { path = "../../sandbox-boat", features = ["native"] }
 nacho-sandbox-cloudflare = { path = "../../sandbox-cloudflare", features = ["native"] }

@@ -562,6 +562,46 @@ fn turn_prep_runs_detail_ext_session_and_mcp_binding_concurrently() {
 }
 
 #[test]
+fn cloud_pre_first_byte_refresh_releases_old_grant_before_reacquiring() {
+    let host = setup_configured_host();
+    block_on(crate::store::put(&host, "runtimes", "default", &"pool")).unwrap();
+    *host.stream_queue.lock().unwrap() = vec![
+        Ok(HttpResponse {
+            status: 503,
+            headers: BTreeMap::new(),
+            body: "archived".to_owned(),
+        }),
+        Ok(HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: "data: {\"type\":\"done\",\"answer\":\"recovered\"}\n\n".to_owned(),
+        }),
+    ];
+    let res: ExternalTurnRes = serde_json::from_value(
+        block_on(api::dispatch(
+            &host,
+            services::ACP_REMOTE,
+            "run_external_turn",
+            encode(&sample_turn()).unwrap(),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(res.answer, "recovered");
+    assert_eq!(
+        *host.remote_calls.lock().unwrap(),
+        [
+            "acp_grant",
+            "request_stream",
+            "acp_release",
+            "acp_grant",
+            "request_stream",
+            "acp_release"
+        ]
+    );
+}
+
+#[test]
 fn pre_first_byte_stale_turn_recovers_with_force_refresh_once() {
     let ok_sse = HttpResponse {
         status: 200,

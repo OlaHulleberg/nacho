@@ -970,11 +970,12 @@ async fn invoke_proxy_turn_with_refresh<H: Host>(
             recover_on_stream_err(host, &grant.endpoint, proxy_req, receipt, parsed).await
         }
         Err(ProxyStreamError::PreFirstByte(_)) if grant.endpoint.ephemeral => {
+            let old_ticket = grant.ticket.take();
+            crate::grant::release(host, old_ticket).await;
             let refreshed =
                 crate::grant::acquire_refreshed(host, &proxy_req.session_id, Some(harness_key))
                     .await?;
-            let old_ticket = std::mem::replace(&mut grant.ticket, refreshed.ticket);
-            crate::grant::release(host, old_ticket).await;
+            grant.ticket = refreshed.ticket;
             grant.endpoint = refreshed.endpoint;
             invoke_proxy_turn_once(host, &grant.endpoint, proxy_req, receipt, body).await
         }

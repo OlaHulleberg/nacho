@@ -609,9 +609,14 @@ async fn try_direct_resume<H: Host>(
             };
             resumed
         }
+        Err(err) if is_vm_in_use_error(&err) => return Ok(None),
         Err(err) => return Err(err),
     };
     finish_direct_resume(host, cfg, ctx, (rec, url, expected)).await
+}
+
+fn is_vm_in_use_error(err: &HostError) -> bool {
+    err.code == "lease" && err.message == "VM is in use"
 }
 
 async fn wait_and_resume_bound<H: Host>(
