@@ -121,6 +121,19 @@ pub enum Surface {
     Disclosure,
 }
 
+fn initial_reveal(kind: Surface, open: bool, now: Instant) -> Reveal {
+    let start = match kind {
+        Surface::Disclosure => f32::from(open),
+        Surface::Menu | Surface::Sheet => 0.,
+    };
+    Reveal {
+        from: start,
+        painted: start,
+        open,
+        since: now,
+    }
+}
+
 pub fn reveal_progress(
     key: String,
     kind: Surface,
@@ -136,12 +149,7 @@ pub fn reveal_progress(
     let state = rctx
         .window
         .use_keyed_state(SharedString::from(key), rctx.cx, |_, _| {
-            std::cell::Cell::new(Reveal {
-                from: f32::from(open),
-                painted: f32::from(open),
-                open,
-                since: now,
-            })
+            std::cell::Cell::new(initial_reveal(kind, open, now))
         });
     let cell = state.read(rctx.cx);
     let mut reveal = cell.get();
@@ -311,5 +319,18 @@ mod reveal_tests {
         assert!(returning < mid);
         assert_eq!(reveal.advance(true, at(155), (160, 120)), returning);
         assert_eq!(reveal.advance(true, at(315), (160, 120)), 1.);
+    }
+
+    #[test]
+    fn menu_and_sheet_start_from_zero_while_disclosure_starts_settled() {
+        let now = Instant::now();
+        let menu = initial_reveal(Surface::Menu, true, now);
+        let sheet = initial_reveal(Surface::Sheet, true, now);
+        let open_disc = initial_reveal(Surface::Disclosure, true, now);
+        let closed_disc = initial_reveal(Surface::Disclosure, false, now);
+        assert_eq!(menu.from, 0.);
+        assert_eq!(sheet.from, 0.);
+        assert_eq!(open_disc.from, 1.);
+        assert_eq!(closed_disc.from, 0.);
     }
 }

@@ -286,3 +286,77 @@ test("collapsible renders single rotating chevron and animated grid body wrapper
   assert.ok(coll.querySelector(".n-coll-body-wrap"));
   app.destroy();
 });
+
+test("mounted button outside exiting banner does not trigger unrelated sibling exit", async () => {
+  const { win, doc } = installFakeDom();
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const animations = [];
+  const create = doc.createElement.bind(doc);
+  doc.createElement = (tag) => {
+    const el = create(tag);
+    el.getBoundingClientRect = () => ({ left: 0, top: 0, width: 200, height: 48 });
+    el.animate = (frames, options) => {
+      const animation = { el, frames, options, cancelled: false, cancel() { this.cancelled = true; } };
+      animations.push(animation);
+      return animation;
+    };
+    return el;
+  };
+  const snapshot = {
+    root: {
+      type: "column",
+      children: [
+        {
+          type: "box",
+          style: {
+            key: "banner-1",
+            exit: {
+              kind: "slide_up",
+              duration_ms: 180,
+              collapse: true,
+              on: [{ service: "svc.banner", action_id: "dismiss_banner" }],
+            },
+          },
+          children: [
+            {
+              type: "action_button",
+              id: "dismiss-inside",
+              label: "",
+              icon: "x",
+              service: "svc.banner",
+              action_id: "dismiss_banner",
+            },
+          ],
+        },
+        {
+          type: "action_button",
+          id: "outside-btn",
+          label: "Outside",
+          service: "svc.banner",
+          action_id: "dismiss_banner",
+        },
+      ],
+    },
+  };
+  const transport = fakeTransport(snapshot);
+  const { promise, resolve } = Promise.withResolvers();
+  transport.dispatchAction = () => promise;
+  const app = boot(transport, { root, window: win });
+  await tick();
+  win.flushFrames();
+
+  const pending = app.dispatch({
+    surface_id: "outside-btn",
+    plugin_id: "",
+    service: "svc.banner",
+    action_id: "dismiss_banner",
+    payload: null,
+  });
+  win.flushFrames();
+  assert.equal(animations.length, 0);
+
+  resolve({ ok: true });
+  await pending;
+  app.destroy();
+});

@@ -155,12 +155,8 @@ pub(super) fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, 
     }
     el = apply_action_tooltip(el, tooltip.as_deref());
     if spinning || pending || *disabled {
-        return match (spinning, *disabled) {
-            (true, _) => el.opacity(0.72),
-            (false, true) if !pending => el.opacity(0.45),
-            _ => el,
-        }
-        .into_any_element();
+        let opacity = if spinning { 0.72 } else if *disabled { 0.45 } else { 1.0 };
+        return el.opacity(opacity).into_any_element();
     }
     let el = crate::render_anim::hover_fill(el, style.bg, style.hover_bg, path.to_owned(), rctx);
     bind_action_click(rctx, el, style, base_req, field_ids.clone())

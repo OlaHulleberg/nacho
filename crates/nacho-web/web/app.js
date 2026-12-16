@@ -224,11 +224,14 @@ export function boot(transport, options = {}) {
     if (surfaceId) {
       const esc = typeof globalThis.CSS?.escape === "function" ? globalThis.CSS.escape(surfaceId) : surfaceId.replace(/"/g, '\\"');
       const target = mount.querySelector(`[data-surface-id="${esc}"]`);
-      let cur = target?.parentElement ?? null;
-      while (cur && cur !== mount) {
-        const hit = matchExitEl(/** @type {HTMLElement} */ (cur), service, actionId);
-        if (hit) return hit;
-        cur = cur.parentElement;
+      if (target) {
+        let cur = target.parentElement;
+        while (cur && cur !== mount) {
+          const hit = matchExitEl(/** @type {HTMLElement} */ (cur), service, actionId);
+          if (hit) return hit;
+          cur = cur.parentElement;
+        }
+        return null;
       }
     }
     if (typeof mount.querySelectorAll !== "function") return null;

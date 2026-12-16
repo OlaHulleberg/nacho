@@ -189,7 +189,7 @@ fn exit_progress(entry: &ExitEntry, now: Instant, reduced: bool) -> f32 {
     if reduced {
         return 1.0;
     }
-    let dur = f32::from(entry.spec.duration_ms.max(16) as u16);
+    let dur = entry.spec.duration_ms.max(16) as f32;
     let t = now.duration_since(entry.started).as_secs_f32() * 1000.0 / dur;
     ease_out(t)
 }
@@ -228,8 +228,8 @@ fn find_in_children(node: &UiNode, path: &str, req: &UiActionReq) -> Option<Foun
         UiNode::Card { children, .. } => ("k", children),
         UiNode::Collapsible { children, .. } => ("d", children),
         UiNode::SplitPane { first, second, .. } => {
-            return find_in_children(first, &format!("{path}-a"), req)
-                .or_else(|| find_in_children(second, &format!("{path}-b"), req));
+            return find_in_children(first, &format!("{path}-sp0"), req)
+                .or_else(|| find_in_children(second, &format!("{path}-sp1"), req));
         }
         UiNode::Composer {
             bottom_left,
@@ -237,12 +237,12 @@ fn find_in_children(node: &UiNode, path: &str, req: &UiActionReq) -> Option<Foun
             ..
         } => {
             for (idx, child) in bottom_left.iter().enumerate() {
-                if let Some(found) = check_child(child, path, "bl", idx, req) {
+                if let Some(found) = check_child(child, path, "cl", idx, req) {
                     return Some(found);
                 }
             }
             for (idx, child) in bottom_right.iter().enumerate() {
-                if let Some(found) = check_child(child, path, "br", idx, req) {
+                if let Some(found) = check_child(child, path, "cr", idx, req) {
                     return Some(found);
                 }
             }
@@ -489,5 +489,45 @@ mod tests {
         exits.finish_action("btn-1", true, Some(&empty), now + Duration::from_millis(10));
         exits.prune(Some(&empty), now + Duration::from_millis(10), true);
         assert!(exits.frame("row-1", now + Duration::from_millis(10), true).is_none());
+    }
+
+    #[test]
+    fn split_pane_exits_match_renderer_parent_path_and_long_durations_stay_finite() {
+        let mut row = dismiss_row("row-sp", "btn-sp");
+        if let UiNode::Box { style, .. } = &mut row
+            && let Some(spec) = style.exit.as_deref_mut()
+        {
+            spec.duration_ms = 65_536;
+        }
+        let root = UiNode::SplitPane {
+            id: "split".to_owned(),
+            axis: nacho_contracts::ui::Axis::Horizontal,
+            initial_ratio_pct: 50,
+            min_first_px: 100,
+            min_second_px: 100,
+            first: Box::new(UiNode::Column {
+                gap: 4,
+                children: Vec::new(),
+            }),
+            second: Box::new(UiNode::Column {
+                gap: 4,
+                children: vec![row],
+            }),
+        };
+        let now = Instant::now();
+        let mut exits = Exits::default();
+        assert!(exits.begin_for_action(Some(&root), &dismiss_req("btn-sp"), now));
+        let frame = exits
+            .frame("row-sp", now + Duration::from_millis(100), false)
+            .unwrap();
+        assert!(frame.opacity.is_finite() && frame.opacity > 0.9);
+        let retained = exits.retained_for_parent(
+            "root-sp1",
+            &HashSet::new(),
+            now + Duration::from_millis(100),
+            false,
+        );
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].1, "row-sp");
     }
 }
