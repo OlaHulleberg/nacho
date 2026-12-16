@@ -191,7 +191,7 @@ async fn read_turn_until_result(
                 }
             }
             Ok(None) => {
-                if collector.accumulated.is_empty() && collector.final_result.is_none() {
+                if !collector.has_output() {
                     return Err(collector.last_error.unwrap_or_else(|| {
                         format!("`{}` exited before finishing turn", req.harness.command)
                     }));
@@ -201,11 +201,10 @@ async fn read_turn_until_result(
             Err(e) => return Err(format!("read error: {e}")),
         }
     }
-    if let Some(err) = collector.last_error
-        && collector.accumulated.is_empty()
-        && collector.final_result.is_none()
+    if let Some(err) = collector.last_error.as_ref()
+        && !collector.has_output()
     {
-        return Err(err);
+        return Err(err.clone());
     }
-    Ok(collector.final_result.unwrap_or(collector.accumulated))
+    Ok(collector.final_answer())
 }

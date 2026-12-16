@@ -1008,4 +1008,63 @@ mod tests {
         assert!(retry_source(&history, 2).is_none());
         assert!(retry_source(&history, 4).is_none());
     }
+
+    #[test]
+    fn intermediate_assistant_text_splits_file_rw_tool_groups_chronologically() {
+        let history = vec![
+            event(1, "user_message", json!({ "content": "update files" })),
+            event(
+                2,
+                "tool_call",
+                json!({ "call_id": "c1", "name": "write_file", "arguments": { "path": "a.rs", "content": "x\n" } }),
+            ),
+            event(
+                3,
+                "tool_result",
+                json!({ "call_id": "c1", "ok": true, "result": { "path": "a.rs", "additions": 1, "deletions": 0 } }),
+            ),
+            event(
+                4,
+                "tool_call",
+                json!({ "call_id": "c2", "name": "read_file", "arguments": { "path": "b.rs" } }),
+            ),
+            event(
+                5,
+                "tool_result",
+                json!({ "call_id": "c2", "ok": true, "result": { "path": "b.rs" } }),
+            ),
+            event(
+                6,
+                "assistant_message",
+                json!({ "content": "Wrote a.rs and checked b.rs, now updating c.rs." }),
+            ),
+            event(
+                7,
+                "tool_call",
+                json!({ "call_id": "c3", "name": "write_file", "arguments": { "path": "c.rs", "content": "y\n" } }),
+            ),
+            event(
+                8,
+                "tool_result",
+                json!({ "call_id": "c3", "ok": true, "result": { "path": "c.rs", "additions": 1, "deletions": 0 } }),
+            ),
+            event(9, "assistant_message", json!({ "content": "All done." })),
+        ];
+        let providers = ProvidersView {
+            state: crate::providers::fallback(),
+            session_id: None,
+            pinned: Vec::new(),
+            engine: None,
+        };
+        let rendered = serde_json::to_string(&build(&history, &BTreeMap::new(), &providers)).unwrap();
+        let first_group = rendered.find("1 write, 1 read");
+        let mid_text = rendered.find("Wrote a.rs and checked b.rs, now updating c.rs.");
+        let second_write = rendered.find("Write c.rs");
+        let final_text = rendered.find("All done.");
+        assert!(rendered.find("2 writes").is_none());
+        assert!(first_group.is_some());
+        assert!(first_group < mid_text);
+        assert!(mid_text < second_write);
+        assert!(second_write < final_text);
+    }
 }
