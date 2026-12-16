@@ -7,7 +7,7 @@ use nacho_contracts::projects::{
     LocalFsReadRes, ProjectInfo, ProjectSessionReq, SelectProjectReq, SessionProjectRes,
     SetSessionRootReq,
 };
-use nacho_contracts::providers::DetectEnvRes;
+use nacho_contracts::providers::{DetectEnvRes, ReadEnvKeyReq, ReadEnvKeyRes};
 use nacho_contracts::services;
 use nacho_contracts::topics;
 use serde::Deserialize;
@@ -20,6 +20,7 @@ use crate::store::{self, StoredProject};
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     let _ = prune_ephemeral_projects(host).await;
+    let _ = clear_home_active(host).await;
     let _ = ensure_initial(host).await;
     Ok(())
 }
@@ -420,6 +421,21 @@ async fn prune_ephemeral_projects<H: Host>(host: &H) -> Result<(), HostError> {
     Ok(())
 }
 
+async fn clear_home_active<H: Host>(host: &H) -> Result<(), HostError> {
+    let Some(active) = store::active_id(host).await? else {
+        return Ok(());
+    };
+    let projects = store::load_projects(host).await?;
+    let Some(project) = find_project(&projects, &active) else {
+        return Ok(());
+    };
+    let home = detect_home(host).await;
+    if paths::is_home_or_root_path(&project.root_path, home.as_deref()) {
+        store::set_active(host, None).await?;
+    }
+    Ok(())
+}
+
 async fn ensure_initial<H: Host>(host: &H) -> Result<(), HostError> {
     let projects = store::load_projects(host).await?;
     if !projects.is_empty() {
@@ -429,7 +445,11 @@ async fn ensure_initial<H: Host>(host: &H) -> Result<(), HostError> {
         return Ok(());
     };
     let root = paths::normalize_path(&cwd);
-    if root.is_empty() || paths::is_ephemeral_mount_path(&root) {
+    let home = detect_home(host).await;
+    if root.is_empty()
+        || paths::is_ephemeral_mount_path(&root)
+        || paths::is_home_or_root_path(&root, home.as_deref())
+    {
         return Ok(());
     }
     let project = StoredProject {
@@ -439,7 +459,6 @@ async fn ensure_initial<H: Host>(host: &H) -> Result<(), HostError> {
         root_path: root,
     };
     store::save_projects(host, std::slice::from_ref(&project)).await?;
-    store::set_active(host, Some(&project.id)).await?;
     emit_ui(host, "initial_project", Some(&project.id)).await;
     Ok(())
 }
@@ -449,6 +468,21 @@ async fn detect_cwd<H: Host>(host: &H) -> Option<String> {
         .await
         .ok()?;
     response.cwd.filter(|value| !value.trim().is_empty())
+}
+
+async fn detect_home<H: Host>(host: &H) -> Option<String> {
+    for env_var in ["HOME", "USERPROFILE"] {
+        let req = ReadEnvKeyReq {
+            env_var: env_var.to_owned(),
+        };
+        if let Ok(ReadEnvKeyRes { value: Some(home) }) =
+            call_json(host, services::ENV, "read_env_key", &req).await
+            && !home.trim().is_empty()
+        {
+            return Some(home);
+        }
+    }
+    None
 }
 
 async fn enrich<H: Host>(host: &H, project: &StoredProject) -> ProjectInfo {

@@ -73,6 +73,43 @@ pub(crate) fn is_ephemeral_mount_path(root: &str) -> bool {
     })
 }
 
+pub(crate) fn is_home_or_root_path(root: &str, home: Option<&str>) -> bool {
+    let normalized = normalize_path(root);
+    if normalized.is_empty() {
+        return false;
+    }
+    if is_filesystem_root(&normalized) {
+        return true;
+    }
+    let Some(home) = home.filter(|value| !value.trim().is_empty()) else {
+        return false;
+    };
+    let normalized_home = normalize_path(home);
+    if normalized_home.is_empty() {
+        return false;
+    }
+    if is_windows_drive_path(&normalized) {
+        normalized.eq_ignore_ascii_case(&normalized_home)
+    } else {
+        normalized == normalized_home
+    }
+}
+
+fn is_filesystem_root(normalized: &str) -> bool {
+    if normalized == "/" {
+        return true;
+    }
+    let bytes = normalized.as_bytes();
+    (bytes.len() == 2 || (bytes.len() == 3 && matches!(bytes[2], b'/' | b'\\')))
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+}
+
+fn is_windows_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 pub(crate) fn project_name(root: &str) -> String {
     Path::new(root)
         .file_name()
