@@ -139,16 +139,7 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
         let compact_footer = footer::load(host, &extensions, "sidebar_footer_compact").await;
         compact_rail(compact_footer, dock)
     };
-    if (sidebar_ui.search_open || sidebar_ui.rename.is_some())
-        && let UiNode::Box { children, .. } = &mut root
-    {
-        children.push(navigation::modal(
-            &studio,
-            &sidebar_ui,
-            &sessions,
-            &projects,
-        ));
-    }
+    attach_modal(&mut root, &studio, &sidebar_ui, &sessions, &projects);
     Ok(UiSurface {
         id: SURFACE_ID.to_owned(),
         plugin_id: ID.to_owned(),
@@ -156,6 +147,23 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
         priority: PRIORITY,
         root,
     })
+}
+
+fn attach_modal(
+    root: &mut UiNode,
+    studio: &StudioState,
+    sidebar_ui: &SidebarUiState,
+    sessions: &[SessionMeta],
+    projects: &ProjectView,
+) {
+    let UiNode::Box { children, .. } = root else {
+        return;
+    };
+    if let Some(pending) = sidebar_ui.sign_out_confirm.as_ref() {
+        children.push(navigation::sign_out_modal(pending));
+    } else if sidebar_ui.search_open || sidebar_ui.rename.is_some() {
+        children.push(navigation::modal(studio, sidebar_ui, sessions, projects));
+    }
 }
 
 async fn expanded_rail<H: Host>(

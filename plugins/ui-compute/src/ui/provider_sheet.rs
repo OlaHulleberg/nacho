@@ -17,19 +17,24 @@ use crate::ui::primitives::{
 use crate::ui::runtime_sheet;
 use crate::ui::sheets::sheet_header;
 
+pub(crate) struct ProviderSheetState<'a> {
+    pub probe: Option<&'a SandboxConnectProbeRes>,
+    pub feedback: Option<&'a SheetFeedback>,
+    pub saved: Option<&'a str>,
+    pub confirming_disconnect: bool,
+}
+
 pub(crate) fn render(
     row: &ComputeRow,
     view: &ComputeView,
-    probe: Option<&SandboxConnectProbeRes>,
-    feedback: Option<&SheetFeedback>,
-    saved: Option<&str>,
+    state: ProviderSheetState<'_>,
 ) -> Vec<UiNode> {
     let subtitle = provider_subtitle(row);
     let mut children = vec![
         sheet_header(&row.icon, &row.label, &subtitle, row.connected),
         UiNode::Divider,
     ];
-    if let Some(fb) = feedback {
+    if let Some(fb) = state.feedback {
         children.push(feedback_box(&fb.message, fb.is_error));
     }
     if let Some(rt) = &row.runtime {
@@ -39,12 +44,12 @@ pub(crate) fn render(
         if row.connected {
             children.extend(connected_sandbox_body(sb));
         } else {
-            children.extend(disconnected_sandbox_body(sb, probe, saved));
+            children.extend(disconnected_sandbox_body(sb, state.probe, state.saved));
         }
     } else if let Some(host) = &row.acp_host {
-        children.extend(standalone_host_fields(host, saved));
+        children.extend(standalone_host_fields(host, state.saved));
     }
-    let advanced = provider_advanced_nodes(row, view, saved);
+    let advanced = provider_advanced_nodes(row, view, state.saved, state.confirming_disconnect);
     if !advanced.is_empty() {
         children.push(UiNode::Collapsible {
             id: format!("compute-adv-{}", row.key),
@@ -53,7 +58,7 @@ pub(crate) fn render(
             trailing: None,
             icon: None,
             tone: UiTone::Muted,
-            default_open: false,
+            default_open: state.confirming_disconnect,
             live: false,
             children: advanced,
         });
@@ -405,6 +410,7 @@ fn provider_advanced_nodes(
     row: &ComputeRow,
     view: &ComputeView,
     saved: Option<&str>,
+    confirming_disconnect: bool,
 ) -> Vec<UiNode> {
     let mut nodes = Vec::new();
     if let Some(sb) = &row.sandbox {
@@ -429,7 +435,7 @@ fn provider_advanced_nodes(
         }
     }
     if let Some(rt) = &row.runtime
-        && let Some(btn) = runtime_sheet::disconnect_button(rt)
+        && let Some(btn) = runtime_sheet::disconnect_button(rt, confirming_disconnect)
     {
         nodes.push(btn);
     }

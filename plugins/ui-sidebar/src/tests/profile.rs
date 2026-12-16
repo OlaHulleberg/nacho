@@ -154,3 +154,32 @@ fn integration_accounts_stay_out_of_sidebar_profile_dock() {
     let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
     assert_eq!(labels, ["Settings"]);
 }
+
+#[test]
+fn sign_out_requires_confirmation_dialog_before_forwarding_to_provider() {
+    let host = FakeHost::default();
+    host.seed_accounts(account_fixture("signed_in"));
+    let items = profile_items(&host).expect("profile drop-up");
+    let sign_out = items
+        .iter()
+        .find(|item| item.id == "account-signout-directory")
+        .expect("sign out item");
+    assert_eq!(sign_out.service, super::SERVICE);
+    assert_eq!(sign_out.action_id, "request_sign_out");
+
+    let requested = super::action(&host, "request_sign_out", sign_out.payload.clone());
+    assert!(requested.ok);
+    let dialog = super::render(&host);
+    assert!(dialog.contains("account-signout-dialog"));
+    assert!(dialog.contains("Sign out of Directory?"));
+    assert!(dialog.contains("confirm_sign_out"));
+    assert!(dialog.contains("cancel_sign_out"));
+
+    let cancelled = super::action(&host, "cancel_sign_out", Value::Null);
+    assert!(cancelled.ok);
+    assert!(!super::render(&host).contains("account-signout-dialog"));
+
+    assert!(super::action(&host, "request_sign_out", sign_out.payload.clone()).ok);
+    let _ = super::action(&host, "confirm_sign_out", Value::Null);
+    assert!(!super::render(&host).contains("account-signout-dialog"));
+}

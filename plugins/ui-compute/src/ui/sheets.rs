@@ -39,6 +39,15 @@ pub(crate) fn render_overlay(view: &ComputeView, ui_state: &ComputeUiState) -> U
     }
 }
 
+fn render_provider_sheet(
+    view: &ComputeView,
+    key: &str,
+    state: provider_sheet::ProviderSheetState<'_>,
+) -> Option<Vec<UiNode>> {
+    view.find_row(key)
+        .map(|row| provider_sheet::render(row, view, state))
+}
+
 fn render_sheet_content(
     view: &ComputeView,
     sheet: &ActiveSheet,
@@ -49,9 +58,17 @@ fn render_sheet_content(
             key,
             connect_probe,
             feedback,
-        } => view.find_row(key).map(|row| {
-            provider_sheet::render(row, view, connect_probe.as_ref(), feedback.as_ref(), saved)
-        }),
+            confirming_disconnect,
+        } => render_provider_sheet(
+            view,
+            key,
+            provider_sheet::ProviderSheetState {
+                probe: connect_probe.as_ref(),
+                feedback: feedback.as_ref(),
+                saved,
+                confirming_disconnect: *confirming_disconnect,
+            },
+        ),
         ActiveSheet::HarnessAuth {
             harness_id,
             attempt,
@@ -70,40 +87,46 @@ fn render_sheet_content(
                 error.as_deref(),
             ))
         }
-        ActiveSheet::IntegrationConnect {
-            harness_id,
-            integration_id,
-            starting,
-            attempt,
-            error,
-        } => {
-            if *starting
-                || error
-                    .as_deref()
-                    .is_some_and(crate::auth_actions::transport_error)
-            {
-                return Some(integration_progress(view, error.as_deref()));
-            }
-            let harness = view
-                .acp
-                .as_ref()?
-                .harnesses
-                .iter()
-                .find(|h| h.id == *harness_id)?;
-            let integration = view
-                .integrations_for(harness_id)?
-                .integrations
-                .iter()
-                .find(|i| i.id == *integration_id)?;
-            Some(integration_sheet::render(
-                view,
-                harness,
-                integration,
-                attempt.as_ref(),
-                error.as_deref(),
-            ))
-        }
+        ActiveSheet::IntegrationConnect { .. } => render_integration_sheet(view, sheet),
     }
+}
+
+fn render_integration_sheet(view: &ComputeView, sheet: &ActiveSheet) -> Option<Vec<UiNode>> {
+    let ActiveSheet::IntegrationConnect {
+        harness_id,
+        integration_id,
+        starting,
+        attempt,
+        error,
+    } = sheet
+    else {
+        return None;
+    };
+    if *starting
+        || error
+            .as_deref()
+            .is_some_and(crate::auth_actions::transport_error)
+    {
+        return Some(integration_progress(view, error.as_deref()));
+    }
+    let harness = view
+        .acp
+        .as_ref()?
+        .harnesses
+        .iter()
+        .find(|h| h.id == *harness_id)?;
+    let integration = view
+        .integrations_for(harness_id)?
+        .integrations
+        .iter()
+        .find(|i| i.id == *integration_id)?;
+    Some(integration_sheet::render(
+        view,
+        harness,
+        integration,
+        attempt.as_ref(),
+        error.as_deref(),
+    ))
 }
 
 fn integration_progress(view: &ComputeView, error: Option<&str>) -> Vec<UiNode> {

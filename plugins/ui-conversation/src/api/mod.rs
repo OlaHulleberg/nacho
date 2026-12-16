@@ -59,7 +59,12 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         | "set_permission_mode" | "toggle_pin_model" => provider_action(host, &request).await?,
         "set_runtime" | "set_default_runtime" => runtime_action(host, &request).await?,
         "set_project" => set_project(host, &request.payload).await?,
-        "submit_workspace_folder" | "toggle_scope" | "reset_overrides" => {
+        "submit_workspace_folder"
+        | "toggle_scope"
+        | "reset_overrides"
+        | "request_account_sign_out"
+        | "cancel_account_sign_out"
+        | "confirm_account_sign_out" => {
             settings_page::action(host, request).await?
         }
         "set_artwork" => {

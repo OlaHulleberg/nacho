@@ -21,6 +21,18 @@ pub(crate) struct SidebarUiState {
     pub archive_revision: u64,
     pub search_cursor: usize,
     pub search_epoch: u64,
+    pub sign_out_confirm: Option<PendingSignOut>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingSignOut {
+    pub provider_id: String,
+    pub label: String,
+    #[serde(default)]
+    pub identity: Option<String>,
+    pub service: String,
+    pub plugin_id: String,
+    pub action_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

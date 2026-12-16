@@ -80,8 +80,8 @@ struct SandboxInstanceRow {
 
 pub(crate) fn deploy_plan() -> RuntimeDeployPlan {
     RuntimeDeployPlan {
-        title: "Deploy Nacho to your Cloudflare account".to_owned(),
-        summary: "Deploys a private isolate Worker in your Cloudflare account and enrolls this device.".to_owned(),
+        title: "Connect Nacho to your Cloudflare account".to_owned(),
+        summary: "Checks for an existing Nacho deployment to reconnect, or deploys a private isolate Worker if none exists.".to_owned(),
         resources: vec![
             RuntimeDeployResource {
                 kind: "Worker".to_owned(),
@@ -109,12 +109,34 @@ pub(crate) fn deploy_plan() -> RuntimeDeployPlan {
             },
         ],
         cost_notes: vec![
+            "If Nacho is already deployed in your Cloudflare account, signing in reconnects this device without redeploying.".to_owned(),
             "Routine file & shell commands stay in Tier 1 isolates at $0 container cost; Linux containers only wake for native builds/tests (cargo, npm, pytest, git).".to_owned(),
-            "Desktop deployment requires cf 1.1.0 and GitHub CLI with attestation support.".to_owned(),
             "You can inspect all Nacho-deployed resources and put active sandboxes to sleep anytime here.".to_owned(),
         ],
-        confirm_label: "Sign in & deploy to my Cloudflare".to_owned(),
+        confirm_label: "Sign in to Cloudflare".to_owned(),
         confirm_action: "confirm_deploy".to_owned(),
+        cancel_action: Some("cancel_deploy".to_owned()),
+    }
+}
+
+pub(crate) fn reconnect_plan(config: &CloudflareConfig) -> RuntimeDeployPlan {
+    RuntimeDeployPlan {
+        title: "Reconnect to your Cloudflare account".to_owned(),
+        summary: format!(
+            "Reuses your existing Nacho Worker ({}) and enrolls this device without deploying or modifying resources.",
+            config.account
+        ),
+        resources: vec![RuntimeDeployResource {
+            kind: "Worker".to_owned(),
+            name: NACHO_PREFIX.to_owned(),
+            spec: config.worker_url.clone(),
+            cost_estimate: "Already deployed · $0 to reconnect".to_owned(),
+        }],
+        cost_notes: vec![
+            "Your existing threads, agents, and settings will sync to this device automatically.".to_owned(),
+        ],
+        confirm_label: "Reconnect & sync this device".to_owned(),
+        confirm_action: "reconnect_existing".to_owned(),
         cancel_action: Some("cancel_deploy".to_owned()),
     }
 }

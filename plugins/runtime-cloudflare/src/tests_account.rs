@@ -114,6 +114,41 @@ fn reconnect_uses_anonymous_discovery_then_the_new_device_token() {
 }
 
 #[test]
+fn preview_deploy_offers_reconnect_and_confirm_deploy_reuses_existing_after_sign_out() {
+    let preview_host = with_shell(vec![identity_response(), worker(true)]);
+    preview_host.http_responses.lock().unwrap().push_back(probe());
+    assert!(ui_action(&preview_host, "preview_deploy").ok);
+    let plan = preview_host
+        .last_registered()
+        .target
+        .deploy_plan
+        .expect("reconnect plan");
+    assert_eq!(plan.confirm_action, "reconnect_existing");
+    assert_eq!(plan.confirm_label, "Reconnect & sync this device");
+    assert!(plan.summary.contains("Reuses your existing Nacho Worker"));
+
+    let reconnect_host = with_config();
+    assert!(ui_action(&reconnect_host, "sign_out").ok);
+    assert!(reconnect_host.config().is_none());
+    *reconnect_host.shell_responses.lock().unwrap() =
+        vec![identity_response(), worker(true), shell_ok("")].into();
+    *reconnect_host.http_responses.lock().unwrap() =
+        [probe(), device(), live(), changes(4, json!([]))].into();
+    assert!(ui_action(&reconnect_host, "confirm_deploy").ok);
+    assert!(reconnect_host.config().unwrap().enrolled());
+    assert_eq!(
+        reconnect_host.last_registered().target.readiness,
+        RuntimeReadiness::Ready
+    );
+    assert!(
+        reconnect_host
+            .shell_requests()
+            .iter()
+            .all(|req| !req.command.contains("cf deploy"))
+    );
+}
+
+#[test]
 fn discovery_requires_the_session_binding_and_an_enrollment_endpoint() {
     let foreign =
         shell_ok(&json!({"name":"nacho-host-cf","url":worker_url(),"bindings":[]}).to_string());

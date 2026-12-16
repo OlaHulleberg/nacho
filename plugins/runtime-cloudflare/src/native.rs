@@ -153,6 +153,7 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
                     | "deploy_new_account"
                     | "enroll_existing_account"
                     | "confirm_deploy"
+                    | "reconnect_existing"
                     | "sign_out"
             ) {
                 Some(self.sync_lock.lock().await)

@@ -244,6 +244,7 @@ async fn dispatch_lifecycle<H: Host>(
         "sign_in" => sign_in(host).await?,
         "preview_deploy" => preview_deploy(host).await?,
         "confirm_deploy" => confirm_deploy(host).await?,
+        "reconnect_existing" => reconnect_existing(host).await?,
         "cancel_deploy" => cancel_deploy(host).await?,
         "refresh_deployments" => refresh_deployments(host).await?,
         "check_worker" => update::check_worker(host).await?,
@@ -360,11 +361,21 @@ async fn sign_in<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
 }
 
 async fn preview_deploy<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let (detail, plan) = match crate::account::probe_existing(host).await {
+        Some(existing) => (
+            "Existing Nacho deployment found — ready to reconnect".to_owned(),
+            inventory::reconnect_plan(&existing),
+        ),
+        None => (
+            "Review resources and estimated costs before deploying".to_owned(),
+            inventory::deploy_plan(),
+        ),
+    };
     register_target_full(
         host,
         RuntimeReadiness::NeedsAuth,
-        Some("Review resources and estimated costs before deploying".to_owned()),
-        Some(inventory::deploy_plan()),
+        Some(detail),
+        Some(plan),
         None,
     )
     .await?;
@@ -460,11 +471,15 @@ async fn confirm_deploy<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
             Err(error) => fail(host, error.message).await,
         };
     }
-    let new = saved.is_none()
-        && store::get::<CloudflareConfig, _>(host, NAMESPACE, PENDING_CONFIG_KEY)
-            .await?
-            .is_none();
-    match crate::account::connect(host, &Value::Null, new).await {
+    match crate::account::connect_auto(host, &Value::Null).await {
+        Ok(value) => Ok(done(value)),
+        Err(error) => fail(host, error.message).await,
+    }
+}
+
+async fn reconnect_existing<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    set_setup_phase(host, "Reconnecting to Cloudflare...").await?;
+    match crate::account::connect(host, &Value::Null, false).await {
         Ok(value) => Ok(done(value)),
         Err(error) => fail(host, error.message).await,
     }
