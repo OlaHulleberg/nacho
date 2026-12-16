@@ -277,13 +277,16 @@ async fn run_scenario_4() -> Result<(), String> {
         .await?;
 
     let synced_sid = wait_for_synced_thread(&dev_b).await?;
-    let _ = dev_b
+    let select = dev_b
         .act(
-            "service.ui.sidebar",
+            "service.ui.shell",
             "select_session",
             json!({ "session_id": synced_sid }),
         )
         .await?;
+    if select["ok"] != true {
+        return Err(format!("Device B select_session failed: {select}"));
+    }
     let _ = dev_b
         .call("service.runtime.cloudflare", "sync_now", json!({}))
         .await?;

@@ -18,6 +18,7 @@ use nacho_contracts::runtime::ListRuntimesRes;
 use nacho_contracts::services;
 use nacho_contracts::session::{CreateSessionReq, GetEventsReq, GetEventsRes};
 use nacho_contracts::storage::{KvGetReq, KvGetRes};
+use nacho_contracts::timer::CancelOwnerTimersReq;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
 use nacho_contracts::ui::{UiActionReq, UiActionRes, UiNode, UiSnapshot};
 use nacho_host_local::boot_full_kernel;
@@ -149,40 +150,56 @@ async fn verify_dropdowns(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn verify_plugins_uniform_toggle(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
-    let _ = ui_action(kernel, "service.ui.shell", "set_view", json!({ "view": "plugins" })).await?;
+async fn installed_plugins_snapshot(kernel: &Kernel) -> Result<String, Box<dyn Error>> {
+    let view = ui_action(kernel, "service.ui.shell", "set_view", json!({ "view": "plugins" })).await?;
+    assert!(view.ok, "set plugins view failed: {view:?}");
+    let tab = ui_action(
+        kernel,
+        "service.ui.conversation",
+        "set_plugin_tab",
+        json!({ "tab": "installed" }),
+    )
+    .await?;
+    assert!(tab.ok, "set installed tab failed: {tab:?}");
+    kernel.drain_events().await;
     let snap: UiSnapshot = call_json(kernel, services::UI, "get_snapshot", &Value::Null).await?;
-    let tree = serde_json::to_string(&snap)?;
-    assert!(tree.contains("plugin-toggle-nacho.provider.deepseek"));
-    assert!(tree.contains("plugin-toggle-nacho.runtime.cloudflare"));
-    assert!(tree.contains("plugin-toggle-nacho.ui.workbench"));
-    assert!(!tree.contains("Protected core runtime"));
+    Ok(serde_json::to_string(&snap)?)
+}
 
-    let disable_rt = PluginToggleReq {
+async fn verify_runtime_plugin_toggle(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
+    let toggle = PluginToggleReq {
         plugin_id: "nacho.runtime.cloudflare".to_owned(),
     };
     let _: Value = call_json(
         kernel,
         services::KERNEL_CONTROL,
         "disable_plugin",
-        &serde_json::to_value(&disable_rt)?,
+        &serde_json::to_value(&toggle)?,
     )
     .await?;
     let runtimes: ListRuntimesRes =
         call_json(kernel, services::RUNTIMES, "list", &Value::Null).await?;
     assert!(!runtimes.runtimes.iter().any(|r| r.id == "cloudflare"));
-
     let _: Value = call_json(
         kernel,
         services::KERNEL_CONTROL,
         "enable_plugin",
-        &serde_json::to_value(&disable_rt)?,
+        &serde_json::to_value(&toggle)?,
     )
     .await?;
     let restored: ListRuntimesRes =
         call_json(kernel, services::RUNTIMES, "list", &Value::Null).await?;
     assert!(restored.runtimes.iter().any(|r| r.id == "cloudflare"));
     Ok(())
+}
+
+async fn verify_plugins_uniform_toggle(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
+    let tree = installed_plugins_snapshot(kernel).await?;
+    assert!(tree.contains("plugin-toggle-nacho.provider.deepseek"));
+    assert!(tree.contains("plugin-toggle-nacho.runtime.cloudflare"));
+    assert!(tree.contains("plugin-toggle-nacho.ui.workbench"));
+    assert!(!tree.contains("Protected core runtime"));
+    verify_runtime_plugin_toggle(kernel).await
 }
 
 async fn invoke_tool(
@@ -296,9 +313,21 @@ async fn verify_real_workspace_tools_and_git(kernel: &Kernel) -> Result<(), Box<
     Ok(())
 }
 
+async fn cancel_background_timers(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
+    for owner in ["nacho.app-updater", "nacho.acp-remote", "nacho.github"] {
+        let request = serde_json::to_value(CancelOwnerTimersReq {
+            owner_plugin_id: owner.to_owned(),
+        })?;
+        let _: Value = call_json(kernel, services::TIMER, "cancel_owner", &request).await?;
+    }
+    kernel.drain_events().await;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn full_harness_providers_plugins_dropdowns_and_real_tools() -> Result<(), Box<dyn Error>> {
     let (kernel, _rpc) = boot_full_kernel(None).await?;
+    cancel_background_timers(&kernel).await?;
     verify_providers_are_pluggable(&kernel).await?;
     verify_dropdowns(&kernel).await?;
     verify_plugins_uniform_toggle(&kernel).await?;

@@ -12,6 +12,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use nacho_contracts::protocol::PluginLoadReq;
 use nacho_contracts::services;
+use nacho_contracts::timer::CancelOwnerTimersReq;
 use nacho_contracts::ui::{RegisterUiProviderReq, UiNode, UiSnapshot, UiSurface, UiTone};
 use nacho_host_local::{
     KernelControlPlugin, SqliteStoragePlugin, WasmtimeLoader, boot_full_kernel_with_policy,
@@ -727,10 +728,24 @@ impl PluginInstance for SlotProbe {
     }
 }
 
+async fn cancel_background_timers(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
+    for owner in ["nacho.app-updater", "nacho.acp-remote", "nacho.github"] {
+        let request = Payload::json(&CancelOwnerTimersReq {
+            owner_plugin_id: owner.to_owned(),
+        })?;
+        let _ = kernel
+            .call_service(services::TIMER, "cancel_owner", request)
+            .await;
+    }
+    kernel.drain_events().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn stalled_slot_preserves_only_its_own_last_good_surface() -> Result<(), Box<dyn Error>> {
     let (kernel, _rpc) =
         boot_full_kernel_with_policy(None, true, default_host_dispatch_policy()).await?;
+    cancel_background_timers(&kernel).await?;
     for id in ["test.slow", "test.fast"] {
         let probe = SlotProbe {
             id,
@@ -751,13 +766,18 @@ async fn stalled_slot_preserves_only_its_own_last_good_surface() -> Result<(), B
         let start = Instant::now();
         let req = Payload::json(&json!({"slot":"test"}))?;
         let call = kernel.call_service("service.ui.shell", "render_slot", req);
-        let response = tokio::time::timeout(Duration::from_secs(3), call).await??;
+        let response = tokio::time::timeout(Duration::from_secs(12), call).await??;
         if fast == 1 {
-            assert!(start.elapsed() >= Duration::from_millis(1500));
+            assert!(start.elapsed() >= Duration::from_secs(4));
         }
         let rendered = response.parse_json::<serde_json::Value>()?;
         let nodes = rendered["nodes"].as_array().ok_or("missing nodes")?;
-        assert_eq!(nodes.len(), 2);
+        assert_eq!(
+            nodes.len(),
+            2,
+            "fast={fast} slow={slow} elapsed={:?} nodes={nodes:?}",
+            start.elapsed()
+        );
         assert_eq!(nodes[0]["value"], format!("test.fast-{fast}"));
         assert_eq!(nodes[1]["value"], format!("test.slow-{slow}"));
     }
@@ -786,7 +806,7 @@ async fn parallel_render_deadline_does_not_shorten_non_render_calls() -> Result<
         {"service":"service.gate","method":"other","input":null}
     ]))?;
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        tokio::time::sleep(Duration::from_secs(6)).await;
         gate.notify_one();
     });
     let response = kernel

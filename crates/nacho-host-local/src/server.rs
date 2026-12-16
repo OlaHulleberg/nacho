@@ -32,9 +32,11 @@ const INTERNAL_ERROR: i32 = -32603;
 const DOWNSTREAM_ERROR: i32 = -32000;
 const OUTBOX_CAPACITY: usize = 512;
 const UI_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(15);
+const INTERACTIVE_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn default_host_dispatch_policy() -> DispatchPolicy {
     let mut policy = DispatchPolicy::default()
+        .with_class_timeout(CallClass::Interactive, Some(INTERACTIVE_CALL_TIMEOUT))
         .with_default_method_class("render_ui", CallClass::Interactive)
         .with_default_method_class("list_extensions", CallClass::Interactive)
         .with_default_method_class("ui_action", CallClass::LongRunning)
