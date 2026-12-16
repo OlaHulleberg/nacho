@@ -205,7 +205,7 @@ export function boot(transport, options = {}) {
     const raw = el.getAttribute("data-exit-spec");
     if (!raw) return null;
     try {
-      const spec = JSON.parse(raw);
+      const spec = /** @type {import("./types.js").ExitMotion} */ (JSON.parse(raw));
       if (Array.isArray(spec.on) && spec.on.some((m) => m.service === service && m.action_id === actionId)) {
         return { el, spec };
       }
