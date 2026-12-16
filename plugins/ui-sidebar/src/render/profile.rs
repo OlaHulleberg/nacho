@@ -149,10 +149,17 @@ fn account_menu_item(provider: &AccountProvider) -> Option<DropdownItem> {
                 active: false,
                 disabled: false,
                 tone: UiTone::Danger,
-                service: provider.service.clone(),
-                plugin_id: provider.plugin_id.clone(),
-                action_id: action.to_owned(),
-                payload: Value::Null,
+                service: crate::manifest::SERVICE.to_owned(),
+                plugin_id: ID.to_owned(),
+                action_id: "request_sign_out".to_owned(),
+                payload: json!({
+                    "provider_id": provider.id,
+                    "label": provider.label,
+                    "identity": provider.identity,
+                    "service": provider.service,
+                    "plugin_id": provider.plugin_id,
+                    "action_id": action,
+                }),
                 pin: None,
             })
         }

@@ -218,6 +218,80 @@ pub(super) fn modal(
     }
 }
 
+pub(super) fn sign_out_modal(pending: &state::PendingSignOut) -> UiNode {
+    let title = format!("Sign out of {}?", pending.label);
+    let body = sign_out_body(pending);
+    let close = Action::new("close-signout-confirm", SERVICE, "cancel_sign_out")
+        .icon("x")
+        .tooltip("Close")
+        .variant(ButtonVariant::Icon)
+        .build();
+    let actions = nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            justify: Some(Justify::End),
+            gap: Some(8),
+            ..Default::default()
+        },
+        vec![
+            Action::new("cancel-signout-confirm", SERVICE, "cancel_sign_out")
+                .label("Cancel")
+                .variant(ButtonVariant::Ghost)
+                .build(),
+            Action::new("confirm-signout-btn", SERVICE, "confirm_sign_out")
+                .label("Sign out")
+                .icon("log-out")
+                .variant(ButtonVariant::Danger)
+                .build(),
+        ],
+    );
+    let dismiss = UiActionTarget {
+        service: SERVICE.into(),
+        plugin_id: ID.into(),
+        action_id: "cancel_sign_out".into(),
+        payload: Value::Null,
+    };
+    UiNode::Overlay {
+        id: "account-signout-dialog".into(),
+        dim_backdrop: true,
+        dismiss: Some(dismiss),
+        children: vec![nodes::boxed(
+            NodeStyle {
+                width: Some(420),
+                gap: Some(14),
+                padding_x: Some(18),
+                padding_y: Some(18),
+                radius: Some(14),
+                bg: Some(SurfaceBg::Card),
+                border: Some(BorderSide::All),
+                ..Default::default()
+            },
+            vec![
+                nodes::boxed(
+                    nodes::bar_style(28),
+                    vec![nodes::label(&title, TextSize::Base, UiTone::Default, true), close],
+                ),
+                nodes::label(&body, TextSize::Sm, UiTone::Muted, false),
+                actions,
+            ],
+        )],
+    }
+}
+
+fn sign_out_body(pending: &state::PendingSignOut) -> String {
+    let subject = pending
+        .identity
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .map_or_else(
+            || format!("your {} account", pending.label),
+            |id| format!("{} ({id})", pending.label),
+        );
+    format!(
+        "This disconnects {subject} from this device. Your cloud data and resources stay intact, and you can sign back in anytime."
+    )
+}
+
 fn rename(sessions: &[SessionMeta], id: &str, ui: &SidebarUiState) -> Vec<UiNode> {
     let title = sessions
         .iter()

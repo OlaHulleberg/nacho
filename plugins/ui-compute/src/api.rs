@@ -140,6 +140,12 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostErr
             provider_actions::toggle_compute_enabled(host, &req.payload).await?
         }
         "recheck_provider_connect" => provider_actions::recheck_provider_connect(host).await?,
+        "request_runtime_disconnect" => {
+            provider_actions::set_runtime_disconnect_confirm(host, true).await?
+        }
+        "cancel_runtime_disconnect" => {
+            provider_actions::set_runtime_disconnect_confirm(host, false).await?
+        }
         "run_provider_action" => provider_actions::run_provider_action(host, &req.payload).await?,
         "submit_provider_field" => {
             provider_actions::submit_provider_field(host, &req.payload).await?

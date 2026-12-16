@@ -156,6 +156,9 @@ pub(crate) async fn action<H: Host>(
     match request.action_id.as_str() {
         "submit_workspace_folder" => workspaces::add(host, &request.payload).await,
         "toggle_scope" | "reset_overrides" => permissions::apply(host, request).await,
+        "request_account_sign_out" | "cancel_account_sign_out" | "confirm_account_sign_out" => {
+            accounts::apply(host, request).await
+        }
         _ => Ok(crate::api::failed("Unknown settings action".into())),
     }
 }

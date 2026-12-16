@@ -9,7 +9,7 @@ use nacho_contracts::ui::{
 };
 use serde_json::{Value, json};
 
-use crate::host::{Host, HostError, call_void, decode, encode};
+use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::manifest::{ID, SERVICE};
 use crate::render;
 use crate::state;
@@ -91,6 +91,9 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
             search::navigate(host, &request).await?
         }
         "set_search" | "clear_search" => search::update(host, &request).await?,
+        "request_sign_out" => request_sign_out(host, &request.payload).await?,
+        "cancel_sign_out" => cancel_sign_out(host).await?,
+        "confirm_sign_out" => confirm_sign_out(host).await?,
         other => failed(format!("unsupported action {other}")),
     };
     encode(&response)
@@ -106,12 +109,14 @@ async fn navigation<H: Host>(host: &H, req: &UiActionReq) -> Result<UiActionRes,
             ui.search_cursor = 0;
             ui.search_open = true;
             ui.rename = None;
+            ui.sign_out_confirm = None;
             studio.preferences.remove("focus");
             studio.active_view = state::CHAT.into();
         }
         "rename_thread" => {
             ui.rename = id;
             ui.search_open = false;
+            ui.sign_out_confirm = None;
         }
         "save_title" => {
             let Some(id) = ui.rename.take() else {
@@ -129,6 +134,7 @@ async fn navigation<H: Host>(host: &H, req: &UiActionReq) -> Result<UiActionRes,
             }
             ui.search_open = false;
             ui.rename = None;
+            ui.sign_out_confirm = None;
             if was_open || req.action_id == "pick_thread" {
                 studio.search_query.clear();
             }
@@ -209,6 +215,50 @@ async fn delete_session<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
     }
     state::emit_updated(host).await?;
     Ok(done(json!({ "deleted": id })))
+}
+
+async fn request_sign_out<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let pending: state::PendingSignOut = decode(payload.clone())?;
+    let mut ui = state::load_sidebar_ui(host).await;
+    let was_search = ui.search_open;
+    ui.search_open = false;
+    ui.rename = None;
+    ui.sign_out_confirm = Some(pending);
+    state::save_sidebar_ui(host, &ui).await?;
+    if was_search {
+        bindings(host, false).await;
+    }
+    state::emit_updated(host).await?;
+    Ok(done(json!({ "confirming_sign_out": true })))
+}
+
+async fn cancel_sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let mut ui = state::load_sidebar_ui(host).await;
+    ui.sign_out_confirm = None;
+    state::save_sidebar_ui(host, &ui).await?;
+    state::emit_updated(host).await?;
+    Ok(done(json!({ "cancelled": true })))
+}
+
+async fn confirm_sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let mut ui = state::load_sidebar_ui(host).await;
+    let Some(pending) = ui.sign_out_confirm.take() else {
+        return Ok(done(Value::Null));
+    };
+    state::save_sidebar_ui(host, &ui).await?;
+    let req = UiActionReq {
+        surface_id: ID.to_owned(),
+        plugin_id: pending.plugin_id,
+        service: pending.service.clone(),
+        action_id: pending.action_id,
+        payload: Value::Null,
+    };
+    let result = call_json::<_, _, UiActionRes>(host, &pending.service, "ui_action", &req).await;
+    state::emit_updated(host).await?;
+    match result {
+        Ok(res) => Ok(res),
+        Err(error) => Ok(failed(error.message)),
+    }
 }
 
 fn done(data: Value) -> UiActionRes {

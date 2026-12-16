@@ -22,6 +22,8 @@ pub(crate) enum ActiveSheet {
         connect_probe: Option<SandboxConnectProbeRes>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         feedback: Option<SheetFeedback>,
+        #[serde(default)]
+        confirming_disconnect: bool,
     },
     HarnessAuth {
         harness_id: String,

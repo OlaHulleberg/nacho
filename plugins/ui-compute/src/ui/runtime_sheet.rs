@@ -62,20 +62,58 @@ pub(crate) fn render_runtime_body(target: &RuntimeTarget) -> Vec<UiNode> {
     Vec::new()
 }
 
-pub(crate) fn disconnect_button(target: &RuntimeTarget) -> Option<UiNode> {
+pub(crate) fn disconnect_button(
+    target: &RuntimeTarget,
+    confirming: bool,
+) -> Option<UiNode> {
     if target.readiness != RuntimeReadiness::Ready {
         return None;
     }
     let action = target.disconnect_action.as_deref()?;
-    Some(runtime_proxy_btn(
+    if !confirming {
+        return Some(
+            Btn::ui(
+                format!("compute-rt-disconnect-{}", target.id),
+                "request_runtime_disconnect",
+            )
+            .label("Disconnect")
+            .icon("log-out")
+            .variant(ButtonVariant::Danger)
+            .build(),
+        );
+    }
+    let confirm = runtime_proxy_btn(
         target,
         RtBtn {
-            id: format!("compute-rt-disconnect-{}", target.id),
-            label: "Disconnect",
+            id: format!("compute-rt-confirm-disconnect-{}", target.id),
+            label: "Sign out",
             icon: Some("log-out"),
             variant: ButtonVariant::Danger,
             action_id: action,
         },
+    );
+    let cancel = Btn::ui(
+        format!("compute-rt-cancel-disconnect-{}", target.id),
+        "cancel_runtime_disconnect",
+    )
+    .label("Cancel")
+    .variant(ButtonVariant::Ghost)
+    .build();
+    Some(boxed(
+        card_style(),
+        vec![
+            bold(
+                format!("Sign out of {}?", target.label),
+                TextSize::Xs,
+                UiTone::Default,
+            ),
+            text(
+                "Disconnects this device only. Your cloud data and resources stay intact, and you can sign back in anytime.",
+                TextSize::Xs,
+                UiTone::Muted,
+            ),
+            hrow(8, Justify::Start, vec![cancel, confirm]),
+        ],
     ))
 }
 

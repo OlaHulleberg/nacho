@@ -1,6 +1,6 @@
 mod discovery;
 mod enrollment;
-pub(crate) use enrollment::connect;
+pub(crate) use enrollment::{connect, connect_auto};
 
 use crate::api::{self, CloudflareConfig};
 use crate::cli::{self, Command};
@@ -8,6 +8,14 @@ use crate::host::{Host, HostError, call_json};
 use crate::manifest::RUNTIME_ID;
 use crate::{profile_sync, provision};
 pub(crate) use discovery::require_absent;
+
+pub(crate) async fn probe_existing(host: &impl Host) -> Option<CloudflareConfig> {
+    discovery::discover(host, &Value::Null, false)
+        .await
+        .ok()
+        .map(|found| found.config)
+        .filter(|config| config.worker_api > 0)
+}
 use nacho_contracts::{
     http::{HttpRequest, HttpResponse},
     services,

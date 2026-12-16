@@ -74,6 +74,19 @@ pub(crate) async fn connect(
     Ok(result)
 }
 
+pub(crate) async fn connect_auto(host: &impl Host, input: &Value) -> Result<Value, HostError> {
+    let discovered = discovery::discover(host, input, true).await?.config;
+    let mut config = if discovered.worker_api == 0 {
+        provision::deploy_new(host, discovered).await?
+    } else {
+        discovered
+    };
+    let mut result = finish(host, &mut config, input).await?;
+    api::set_default(host, RUNTIME_ID).await?;
+    result["ok"] = json!(true);
+    Ok(result)
+}
+
 async fn finish(
     host: &impl Host,
     c: &mut CloudflareConfig,

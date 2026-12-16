@@ -970,6 +970,7 @@ fn render_ui_is_read_only_even_when_in_flight_flags_have_expired() {
         key: "shared-vm".to_owned(),
         connect_probe: None,
         feedback: None,
+        confirming_disconnect: false,
     });
     block_on(crate::state::save(&host, &ui_state)).unwrap();
     host.list_calls.lock().unwrap().clear();

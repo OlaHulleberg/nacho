@@ -86,6 +86,7 @@ pub(crate) async fn open_provider<H: Host>(
         key: key.to_owned(),
         connect_probe: probe,
         feedback: None,
+        confirming_disconnect: false,
     }));
     state::save(host, &ui_state).await?;
     emit_updated(host).await?;
@@ -106,10 +107,28 @@ pub(crate) async fn recheck_provider_connect<H: Host>(
         key,
         connect_probe: probe,
         feedback: feedback.clone(),
+        confirming_disconnect: false,
     });
     state::save(host, &ui_state).await?;
     emit_updated(host).await?;
     Ok(ok_res(feedback.map(|f| f.message)))
+}
+
+pub(crate) async fn set_runtime_disconnect_confirm<H: Host>(
+    host: &H,
+    confirming: bool,
+) -> Result<UiActionRes, HostError> {
+    let mut ui_state = state::load(host).await;
+    if let Some(ActiveSheet::Provider {
+        confirming_disconnect,
+        ..
+    }) = &mut ui_state.active_sheet
+    {
+        *confirming_disconnect = confirming;
+        state::save(host, &ui_state).await?;
+        emit_updated(host).await?;
+    }
+    Ok(ok_res(None))
 }
 
 pub(crate) async fn run_provider_action<H: Host>(
@@ -220,8 +239,10 @@ async fn update_sheet_after_action<H: Host>(
         key,
         connect_probe,
         feedback,
+        confirming_disconnect,
     }) = &mut ui_state.active_sheet
     {
+        *confirming_disconnect = false;
         let row = view.find_row(key);
         let now_connected = row.is_some_and(|r| r.connected);
         if now_connected {
