@@ -26,13 +26,13 @@ const VARIANTS = [
   "box", "clickable", "scroll", "overlay", "split_pane", "spacer", "column", "row", "grid", "spinner",
   "dropdown", "card", "text", "selectable_text", "rich_text", "markdown", "icon", "image", "avatar",
   "status_dot", "code", "diff_view", "badge", "action_button", "list_item", "toggle_switch",
-  "collapsible", "text_input", "composer", "image_gallery", "key_value", "progress", "window_controls", "divider",
+  "collapsible", "text_input", "composer", "image_gallery", "key_value", "progress", "canvas", "window_controls", "divider",
 ];
 
 test("fixture covers every UiNode variant", () => {
   const types = collectTypes(fixture.root, new Set());
   for (const variant of VARIANTS) assert.ok(types.has(variant), `fixture is missing ${variant}`);
-  assert.equal(VARIANTS.length, 34);
+  assert.equal(VARIANTS.length, 35);
 });
 
 test("keyed patching keeps element identity across reorders and text updates", () => {

@@ -182,6 +182,9 @@ pub fn measure_height(node: &UiNode, width: u16, state: &TuiState) -> u16 {
             u16::try_from(value.lines().count().max(1) + 2).unwrap_or(u16::MAX)
         }
         UiNode::DiffView { lines, .. } => u16::try_from(lines.len().max(1) + 2).unwrap_or(u16::MAX),
+        UiNode::Canvas { shapes, .. } => {
+            u16::try_from(nacho_contracts::ui::canvas_outline(shapes).len() + 1).unwrap_or(u16::MAX)
+        }
         UiNode::ListItem { subtitle, .. } => {
             if subtitle.as_deref().is_some_and(|s| !s.is_empty()) {
                 2

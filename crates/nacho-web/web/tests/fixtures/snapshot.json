@@ -236,7 +236,8 @@
                     "tone": "success",
                     "children": [
                       { "type": "key_value", "key": "Branch", "value": "main" },
-                      { "type": "progress", "value": 3, "max": 4, "label": "Tasks" }
+                      { "type": "progress", "value": 3, "max": 4, "label": "Tasks" },
+                      { "type": "canvas", "id": "map", "width": 120, "height": 60, "alt": "Map", "on_click": { "service": "fixture.ui", "action_id": "pick" }, "shapes": [{ "kind": "rect", "id": "a", "x": 4, "y": 4, "w": 40, "h": 20, "label": "A", "fill": "#1565C0" }, { "kind": "line", "x1": 44, "y1": 14, "x2": 80, "y2": 14, "arrow": true }] }
                     ]
                   },
                   {

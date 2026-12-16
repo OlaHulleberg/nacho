@@ -53,6 +53,7 @@ pub fn render_content_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &s
             lines,
         } => render_diff_view(path, *additions, *deletions, lines, palette),
         UiNode::KeyValue { key, value } => render_key_value(key, value, palette),
+        UiNode::Canvas { .. } => crate::render_canvas::render_canvas(rctx, node, path),
         UiNode::Progress { .. } => render_progress(node, palette),
         UiNode::Spinner { label, size } => {
             render_spinner(rctx, path, label.as_deref(), *size, palette)

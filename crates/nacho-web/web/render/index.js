@@ -310,6 +310,7 @@ export function nodeKey(node) {
     case "toggle_switch":
     case "collapsible":
     case "image_gallery":
+    case "canvas":
       return `${node.type}:${node.id}`;
     default:
       return undefined;
@@ -378,6 +379,7 @@ function renderVariant(node, ctx) {
     case "progress":
     case "spinner":
     case "image_gallery":
+    case "canvas":
       return renderContentNode(node, ctx);
     case "dropdown":
       return renderDropdown(node, ctx);

@@ -3,6 +3,7 @@ import { deepEqual } from "./index.js";
 import { icon } from "../icons.js";
 import { codeBlock, renderMarkdown } from "../markdown.js";
 import { parseHexColor, toneBadge, toneDot, toneFg } from "../theme.js";
+import { renderCanvas } from "./canvas.js";
 
 /**
  * @typedef {import("./h.js").VNode} VNode
@@ -219,6 +220,8 @@ export function renderContentNode(node, ctx) {
       return icon(node.name, node.size ?? 16, { color: parseHexColor(node.color) ?? toneFg(node.tone) });
     case "image":
       return renderImage(node, ctx);
+    case "canvas":
+      return renderCanvas(node, ctx);
     case "avatar": {
       const size = node.size ?? 24;
       return h("img", {

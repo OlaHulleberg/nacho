@@ -115,6 +115,16 @@ fn render_media_or_dot(ctx: &RenderCtx<'_>, node: &UiNode, area: Rect, buf: &mut
                 .style(Style::default().fg(ctx.palette.muted).bg(ctx.parent_bg))
                 .render(area, buf);
         }
+        UiNode::Canvas { alt, shapes, .. } => {
+            let mut text = format!("[canvas: {}]", alt.as_deref().unwrap_or("drawing"));
+            for line in nacho_contracts::ui::canvas_outline(shapes) {
+                text.push('\n');
+                text.push_str(&line);
+            }
+            Paragraph::new(text)
+                .style(Style::default().fg(ctx.palette.muted).bg(ctx.parent_bg))
+                .render(area, buf);
+        }
         UiNode::ImageGallery { images, .. } => {
             let names: Vec<&str> = images.iter().map(|img| img.name.as_str()).collect();
             let text = if names.is_empty() {

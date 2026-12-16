@@ -102,10 +102,12 @@
  * @typedef {{ type: "image_gallery", id: string, images?: ImageAttachment[], thumb_size?: number | null }} ImageGalleryNode
  * @typedef {{ type: "key_value", key: string, value: string }} KeyValueNode
  * @typedef {{ type: "progress", value: number, max: number, label?: string | null, tone?: UiTone, compact?: boolean, marker?: number | null, color?: string | null }} ProgressNode
+ * @typedef {{ kind: "rect" | "circle" | "line" | "text", id?: string, label?: string, fill?: string, stroke?: string, stroke_width?: number, tone?: UiTone, [k: string]: unknown }} CanvasShape
+ * @typedef {{ type: "canvas", id: string, width: number, height: number, background?: string, shapes?: CanvasShape[], on_click?: UiActionTarget, alt?: string }} CanvasNode
  * @typedef {{ type: "window_controls" }} WindowControlsNode
  * @typedef {{ type: "divider" }} DividerNode
  *
- * @typedef {BoxNode | ClickableNode | ScrollNode | OverlayNode | SplitPaneNode | SpacerNode | ColumnNode | RowNode | GridNode | SpinnerNode | DropdownNode | CardNode | TextNode | SelectableTextNode | RichTextNode | MarkdownNode | IconNode | ImageNode | AvatarNode | StatusDotNode | CodeNode | DiffViewNode | BadgeNode | ActionButtonNode | ListItemNode | ToggleSwitchNode | CollapsibleNode | TextInputNode | ComposerNode | ImageGalleryNode | KeyValueNode | ProgressNode | WindowControlsNode | DividerNode} UiNode
+ * @typedef {BoxNode | ClickableNode | ScrollNode | OverlayNode | SplitPaneNode | SpacerNode | ColumnNode | RowNode | GridNode | SpinnerNode | DropdownNode | CardNode | TextNode | SelectableTextNode | RichTextNode | MarkdownNode | IconNode | ImageNode | AvatarNode | StatusDotNode | CodeNode | DiffViewNode | BadgeNode | ActionButtonNode | ListItemNode | ToggleSwitchNode | CollapsibleNode | TextInputNode | ComposerNode | ImageGalleryNode | KeyValueNode | ProgressNode | CanvasNode | WindowControlsNode | DividerNode} UiNode
  *
  * @typedef {{
  *   mode?: string | null, canvas?: string | null, surface?: string | null, panel?: string | null,
