@@ -11,6 +11,7 @@ nacho-host-local = { path = "../nacho-host-local" }
 nacho-kernel = { path = "../nacho-kernel" }
 gpui = { version = "=0.3.14", package = "gpui-pre" }
 gpui_platform = { version = "=0.3.14", package = "gpui-pre-platform" }
+gpui-base = "=0.11.0"
 gpui-component = "0.11.0"
 gpui-kit-assets = "0.11.0"
 serde = { version = "1.0", features = ["derive"] }

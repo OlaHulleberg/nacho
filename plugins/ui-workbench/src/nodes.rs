@@ -1,6 +1,7 @@
 use nacho_contracts::ui::{
-    Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, ButtonVariant, Justify,
-    LayoutTransition, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
+    ActionMatch, Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, ButtonVariant,
+    ExitKind, ExitMotion, Justify, LayoutTransition, NodeStyle, SurfaceBg, TextSize, UiNode,
+    UiTone,
 };
 
 use crate::manifest::ID;
@@ -32,6 +33,15 @@ pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
             layout_transition: Some(Box::new(LayoutTransition {
                 duration_ms: DRAWER_MS,
                 on_action: None,
+            })),
+            exit: Some(Box::new(ExitMotion {
+                kind: ExitKind::SlideRight,
+                duration_ms: 160,
+                collapse: false,
+                on: vec![ActionMatch {
+                    service: "service.ui.shell".to_owned(),
+                    action_id: "close_drawer".to_owned(),
+                }],
             })),
             width: Some(354),
             full_height: true,

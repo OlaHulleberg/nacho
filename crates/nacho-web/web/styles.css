@@ -29,7 +29,7 @@
   --nacho-radius: 10px;
   --n-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Ubuntu, Cantarell, "Noto Sans", Arial, sans-serif;
   --n-mono: ui-monospace, "SF Mono", SFMono-Regular, "JetBrains Mono", "Cascadia Code", Menlo, Consolas, "Liberation Mono", monospace;
-  --n-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --n-ease: cubic-bezier(0.33, 1, 0.68, 1);
   --n-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.32);
   --n-shadow-md: 0 4px 14px -4px rgba(0, 0, 0, 0.5), 0 1px 3px rgba(0, 0, 0, 0.3);
   --n-shadow-lg: 0 18px 40px -12px rgba(0, 0, 0, 0.65), 0 4px 10px -2px rgba(0, 0, 0, 0.35);
@@ -1519,11 +1519,15 @@ button {
 }
 
 .n-btn.is-pending {
+  cursor: default;
+}
+
+.n-btn.is-spinning {
   opacity: 0.72;
   cursor: progress;
 }
 
-.n-btn.is-pending .n-btn-glyph {
+.n-btn.is-spinning .n-btn-glyph {
   animation: n-spin 0.8s linear infinite;
 }
 
@@ -1807,27 +1811,43 @@ button {
   color: var(--nacho-muted);
 }
 
+.n-coll-chevron {
+  transition: transform 160ms var(--n-ease);
+}
+
+.n-coll.is-open > .n-coll-head .n-coll-chevron {
+  transform: rotate(90deg);
+}
+
+.n-coll-body-wrap {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition: grid-template-rows 160ms var(--n-ease), opacity 160ms var(--n-ease);
+}
+
+@starting-style {
+  .n-coll-body-wrap {
+    grid-template-rows: 0fr;
+    opacity: 0;
+  }
+}
+
+.n-coll-body-wrap.is-closing {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition-duration: 120ms;
+}
+
 .n-coll-body {
   display: flex;
   flex-direction: column;
   gap: 6px;
   min-width: 0;
+  min-height: 0;
+  overflow: hidden;
   padding: 4px 0 0 16px;
   border-left: 1px solid var(--n-rule);
-  transition: opacity 160ms var(--n-ease), translate 160ms var(--n-ease);
-}
-
-@starting-style {
-  .n-coll-body {
-    opacity: 0;
-    translate: 0 -4px;
-  }
-}
-
-.n-coll-body.is-closing {
-  opacity: 0;
-  translate: 0 -4px;
-  transition-duration: 120ms;
 }
 
 .n-input {

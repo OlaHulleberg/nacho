@@ -216,7 +216,7 @@ fn appends_animate_but_history_paging_edits_and_scope_changes_do_not_replay() {
         VirtualSyncOutcome::Reset
     );
     let entry = &entries["list"];
-    assert!(entry.arrivals.is_empty() && entry.mounted.is_none());
+    assert!(entry.arrivals.is_empty() && entry.mounted.is_some());
 }
 
 #[test]

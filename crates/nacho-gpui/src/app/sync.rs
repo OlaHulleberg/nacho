@@ -239,8 +239,7 @@ impl NachoApp {
             return;
         };
         let surface_id = req.surface_id.clone();
-        self.begin_preview(&req);
-        self.mark_action_pending(&surface_id, cx);
+        self.begin_dispatched_action(&req, cx);
         let runtime = Arc::clone(&self.runtime);
         let snapshot_gen = Arc::clone(&self.snapshot_gen);
         let synced_version = Arc::clone(&self.synced_version);
@@ -295,9 +294,18 @@ impl NachoApp {
         .detach();
     }
 
+    fn begin_dispatched_action(&mut self, req: &UiActionReq, cx: &mut Context<Self>) {
+        self.begin_preview(req);
+        self.exits
+            .begin_for_action(self.ui_root.as_deref(), req, Instant::now());
+        self.mark_action_pending(&req.surface_id, cx);
+    }
+
     fn finish_dispatched_action(&mut self, done: ActionCompletion, cx: &mut Context<Self>) {
         self.pending_actions.remove(&done.surface_id);
+        self.pending_since.remove(&done.surface_id);
         self.live_pending_actions.remove(&done.surface_id);
+        self.pending_toggles.remove(&done.surface_id);
         if let Some((msg, is_danger)) = done.toast {
             self.push_toast(msg, is_danger, cx);
         }
@@ -305,6 +313,12 @@ impl NachoApp {
             self.finish_preview(&done.surface_id);
         }
         let _ = self.apply_update_if_newer(done.seq, done.result, cx);
+        self.exits.finish_action(
+            &done.surface_id,
+            done.accepted,
+            self.ui_root.as_deref(),
+            Instant::now(),
+        );
         self.finish_submissions(done.drafts, done.accepted);
         self.finish_preview(&done.surface_id);
         cx.notify();
@@ -377,12 +391,32 @@ impl NachoApp {
         .detach();
     }
 
+    pub(crate) fn shows_pending_spinner(&self, surface_id: &str, now: Instant) -> bool {
+        self.pending_actions.contains(surface_id)
+            && pending_spinner_elapsed(self.pending_since.get(surface_id).copied(), now)
+    }
+
     fn mark_action_pending(&mut self, surface_id: &str, cx: &mut Context<Self>) {
         if surface_id.is_empty() {
             return;
         }
         self.pending_actions.insert(surface_id.to_owned());
+        self.pending_since
+            .entry(surface_id.to_owned())
+            .or_insert_with(Instant::now);
         self.live_pending_actions.insert(surface_id.to_owned());
+        let key = surface_id.to_owned();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.pending_actions.contains(&key) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -496,6 +530,7 @@ impl NachoApp {
     fn clear_live_pending_actions(&mut self) {
         for id in self.live_pending_actions.drain() {
             self.pending_actions.remove(&id);
+            self.pending_since.remove(&id);
         }
     }
 
@@ -826,6 +861,10 @@ async fn run_on_tokio<T: Send + 'static>(
         .unwrap_or_else(|_| Err(ClientError::Network("background task dropped".to_owned())))
 }
 
+fn pending_spinner_elapsed(since: Option<Instant>, now: Instant) -> bool {
+    since.is_some_and(|started| now.duration_since(started) >= Duration::from_millis(400))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -996,5 +1035,20 @@ mod tests {
             *plugin.methods.lock().unwrap(),
             vec!["get_snapshot", "get_snapshot", "get_update"]
         );
+    }
+
+    #[test]
+    fn delayed_pending_spinner_waits_for_400ms_threshold() {
+        let start = Instant::now();
+        assert!(!pending_spinner_elapsed(None, start));
+        assert!(!pending_spinner_elapsed(Some(start), start));
+        assert!(!pending_spinner_elapsed(
+            Some(start),
+            start + Duration::from_millis(399)
+        ));
+        assert!(pending_spinner_elapsed(
+            Some(start),
+            start + Duration::from_millis(400)
+        ));
     }
 }

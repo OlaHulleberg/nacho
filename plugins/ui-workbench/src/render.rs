@@ -6,7 +6,10 @@ use nacho_contracts::projects::{GitStatusRes, ProjectInfo};
 use nacho_contracts::protocol::ParallelCall;
 use nacho_contracts::runtime::ComputeStatus;
 use nacho_contracts::storage::KvGetRes;
-use nacho_contracts::ui::{Axis, NodeStyle, TextSize, UiNode, UiSurface, UiTone};
+use nacho_contracts::ui::{
+    AnimationEasing, AnimationKind, AnimationSpec, Axis, NodeStyle, TextSize, UiNode, UiSurface,
+    UiTone,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -357,10 +360,18 @@ async fn body<H: Host>(
     UiNode::Scroll {
         id: format!("drawer-scroll-{}", studio.drawer),
         style: NodeStyle {
+            key: Some(format!("drawer-scroll-{}", studio.drawer)),
             axis: Axis::Vertical,
             padding_x: Some(12),
             padding_y: Some(8),
             gap: Some(8),
+            animation: Some(AnimationSpec {
+                kind: AnimationKind::FadeIn,
+                duration_ms: 140,
+                easing: AnimationEasing::EaseOut,
+                repeat: false,
+                live: false,
+            }),
             ..NodeStyle::default()
         },
         mode: nacho_contracts::ui::ScrollMode::Standard,

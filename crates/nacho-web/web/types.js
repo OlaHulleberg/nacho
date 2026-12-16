@@ -30,6 +30,10 @@
  * @typedef {"context" | "add" | "remove"} DiffLineKind
  * @typedef {{ kind?: DiffLineKind, line_no?: number | null, text: string }} DiffLine
  *
+ * @typedef {"fade" | "slide_up" | "slide_down" | "slide_left" | "slide_right"} ExitKind
+ * @typedef {{ service: string, action_id: string }} ActionMatch
+ * @typedef {{ kind?: ExitKind, duration_ms: number, collapse?: boolean, on?: ActionMatch[] }} ExitMotion
+ *
  * @typedef {{
  *   image_patch_atlas?: ImagePatchAtlas,
  *   key?: string, layout_transition?: {duration_ms: number, on_action?: string}, submit_preview?: SubmitPreview,
@@ -37,7 +41,7 @@
  *   height?: number | null, max_height_pct?: number | null, padding_x?: number | null,
  *   padding_y?: number | null, flex_grow?: number | null, bg?: SurfaceBg | null,
  *   border?: BorderSide | null, radius?: number | null, align?: Align | null,
- *   justify?: Justify | null, animation?: AnimationSpec | null, text_motion?: TextMotion | null, center_x?: boolean,
+ *   justify?: Justify | null, animation?: AnimationSpec | null, exit?: ExitMotion | null, text_motion?: TextMotion | null, center_x?: boolean,
  *   full_height?: boolean, hover_group?: string | null, reveal_on_hover_group?: string | null,
  *   window_region?: "none" | "drag", colors?: NodeColors, position?: PositionSpec,
  *   overflow?: OverflowMode, z_index?: number, opacity?: number, shadow?: ShadowSize,

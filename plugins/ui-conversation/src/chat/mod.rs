@@ -1205,6 +1205,7 @@ pub(crate) fn banner(message: &str) -> UiNode {
         ],
     );
     let style = NodeStyle {
+        key: Some("conv-status-banner".to_owned()),
         axis: Axis::Horizontal,
         align: Some(Align::Center),
         justify: Some(Justify::Between),
@@ -1214,6 +1215,15 @@ pub(crate) fn banner(message: &str) -> UiNode {
         radius: Some(10),
         bg: Some(bg),
         animation: Some(nodes::menu_slide_down()),
+        exit: Some(Box::new(nacho_contracts::ui::ExitMotion {
+            kind: nacho_contracts::ui::ExitKind::SlideUp,
+            duration_ms: 180,
+            collapse: true,
+            on: vec![nacho_contracts::ui::ActionMatch {
+                service: "service.ui.shell".to_owned(),
+                action_id: "dismiss_banner".to_owned(),
+            }],
+        })),
         ..NodeStyle::default()
     };
     let mut children = vec![left];
@@ -1382,7 +1392,7 @@ fn stream(
             padding_x: Some(24),
             padding_y: Some(24),
             animation: Some(nacho_contracts::ui::AnimationSpec {
-                duration_ms: 48,
+                duration_ms: 140,
                 ..nodes::fade_in()
             }),
             ..NodeStyle::default()

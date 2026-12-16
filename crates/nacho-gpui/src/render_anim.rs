@@ -10,8 +10,8 @@ pub use offset::{column_transition, transition};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, IntoElement, SharedString, Styled, Window,
-    ease_in_out, linear, point, px,
+    Animation, AnimationExt as _, AnyElement, IntoElement, ParentElement as _, SharedString,
+    Styled, Window, ease_in_out, linear, point, px,
 };
 use nacho_contracts::ui::{AnimationEasing, AnimationKind, AnimationSpec};
 
@@ -121,28 +121,35 @@ pub enum Surface {
     Disclosure,
 }
 
-pub fn reveal<E: Styled + IntoElement>(
-    el: E,
+fn initial_reveal(kind: Surface, open: bool, now: Instant) -> Reveal {
+    let start = match kind {
+        Surface::Disclosure => f32::from(open),
+        Surface::Menu | Surface::Sheet => 0.,
+    };
+    Reveal {
+        from: start,
+        painted: start,
+        open,
+        since: now,
+    }
+}
+
+pub fn reveal_progress(
     key: String,
     kind: Surface,
     open: bool,
     rctx: &mut crate::ui_renderer::RenderCtx<'_, '_>,
-) -> AnyElement {
-    let (times, travel) = match kind {
-        Surface::Menu => ((140, 100), 4.),
-        Surface::Sheet => ((180, 140), 8.),
-        Surface::Disclosure => ((160, 120), -4.),
+) -> f32 {
+    let times = match kind {
+        Surface::Menu => (140, 100),
+        Surface::Sheet => (180, 140),
+        Surface::Disclosure => (160, 120),
     };
     let now = Instant::now();
     let state = rctx
         .window
         .use_keyed_state(SharedString::from(key), rctx.cx, |_, _| {
-            std::cell::Cell::new(Reveal {
-                from: 0.,
-                painted: 0.,
-                open,
-                since: now,
-            })
+            std::cell::Cell::new(initial_reveal(kind, open, now))
         });
     let cell = state.read(rctx.cx);
     let mut reveal = cell.get();
@@ -158,17 +165,59 @@ pub fn reveal<E: Styled + IntoElement>(
     if delta != f32::from(open) {
         rctx.window.request_animation_frame();
     }
+    delta
+}
+
+pub fn reveal_height(child: AnyElement, id: SharedString, progress: f32) -> AnyElement {
+    if progress >= 1.0 {
+        return child;
+    }
+    gpui_base::MotionReveal::new(id, progress, child).into_any_element()
+}
+
+pub fn wrap_exit(
+    el: AnyElement,
+    key: &str,
+    frame: crate::app::exits::ExitFrame,
+    window: &mut Window,
+) -> AnyElement {
+    if frame.phase == crate::app::exits::ExitPhase::Hidden {
+        return gpui::div().into_any_element();
+    }
+    if frame.phase == crate::app::exits::ExitPhase::Animating {
+        window.request_animation_frame();
+    }
+    let shifted = Frame(
+        gpui::div().w_full().min_w_0().opacity(frame.opacity).child(el),
+        point(px(frame.dx), px(frame.dy)),
+    )
+    .into_element();
+    if frame.collapse {
+        gpui_base::MotionReveal::new(SharedString::from(format!("exit-h-{key}")), frame.reveal, shifted)
+            .into_any_element()
+    } else {
+        shifted
+    }
+}
+
+pub fn reveal<E: Styled + IntoElement>(
+    el: E,
+    key: String,
+    kind: Surface,
+    open: bool,
+    rctx: &mut crate::ui_renderer::RenderCtx<'_, '_>,
+) -> AnyElement {
+    let travel = match kind {
+        Surface::Menu => 4.,
+        Surface::Sheet => 8.,
+        Surface::Disclosure => -4.,
+    };
+    let delta = reveal_progress(key, kind, open, rctx);
     Frame(el.opacity(delta), point(px(0.), px(travel * (1. - delta)))).into_element()
 }
 
 fn build_gpui_animation(spec: &AnimationSpec) -> Animation {
-    let millis = match spec.kind {
-        AnimationKind::SlideLeft | AnimationKind::SlideRight if !spec.repeat => {
-            spec.duration_ms.max(200)
-        }
-        _ => spec.duration_ms.max(16),
-    };
-    let duration = Duration::from_millis(u64::from(millis));
+    let duration = Duration::from_millis(u64::from(spec.duration_ms.max(16)));
     let mut anim = Animation::new(duration);
     if spec.repeat {
         anim = anim.repeat().with_max_fps(REPEAT_MAX_FPS);
@@ -270,5 +319,18 @@ mod reveal_tests {
         assert!(returning < mid);
         assert_eq!(reveal.advance(true, at(155), (160, 120)), returning);
         assert_eq!(reveal.advance(true, at(315), (160, 120)), 1.);
+    }
+
+    #[test]
+    fn menu_and_sheet_start_from_zero_while_disclosure_starts_settled() {
+        let now = Instant::now();
+        let menu = initial_reveal(Surface::Menu, true, now);
+        let sheet = initial_reveal(Surface::Sheet, true, now);
+        let open_disc = initial_reveal(Surface::Disclosure, true, now);
+        let closed_disc = initial_reveal(Surface::Disclosure, false, now);
+        assert_eq!(menu.from, 0.);
+        assert_eq!(sheet.from, 0.);
+        assert_eq!(open_disc.from, 1.);
+        assert_eq!(closed_disc.from, 0.);
     }
 }

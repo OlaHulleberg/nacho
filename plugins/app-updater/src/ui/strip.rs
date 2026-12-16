@@ -1,7 +1,8 @@
 use nacho_contracts::app_update::AvailableUpdate;
 
 use nacho_contracts::ui::{
-    Align, Axis, ButtonVariant, Justify, NodeStyle, TextSize, UiNode, UiTone,
+    ActionMatch, Align, Axis, ButtonVariant, ExitKind, ExitMotion, Justify, NodeStyle, TextSize,
+    UiNode, UiTone,
 };
 use serde_json::json;
 
@@ -9,14 +10,36 @@ use super::{boxed, rich_text};
 use crate::manifest::{ID, SETTINGS_SECTION_ID, UI_SERVICE, UI_SHELL_SERVICE};
 
 pub(crate) fn dock(compact: bool, children: Vec<UiNode>) -> UiNode {
+    dock_with_exit(compact, None, None, children)
+}
+
+fn dock_with_exit(
+    compact: bool,
+    key: Option<&str>,
+    dismiss_action: Option<&str>,
+    children: Vec<UiNode>,
+) -> UiNode {
+    let exit = dismiss_action.map(|action_id| {
+        Box::new(ExitMotion {
+            kind: ExitKind::SlideUp,
+            duration_ms: 180,
+            collapse: true,
+            on: vec![ActionMatch {
+                service: UI_SERVICE.into(),
+                action_id: action_id.into(),
+            }],
+        })
+    });
     boxed(
         NodeStyle {
+            key: key.map(str::to_owned),
             axis: Axis::Horizontal,
             height: Some(44),
             padding_x: (!compact).then_some(10),
             gap: Some(4),
             align: Some(Align::Center),
             justify: Some(Justify::Center),
+            exit,
             ..Default::default()
         },
         children,
@@ -69,8 +92,10 @@ pub(crate) fn app(update: &AvailableUpdate, compact: bool) -> UiNode {
         disabled: false,
         loading: false,
     };
-    dock(
+    dock_with_exit(
         false,
+        Some("app-updater-strip"),
+        Some("dismiss_banner"),
         vec![
             install(update, "app-updater-sidebar-install", false),
             dismiss,
@@ -119,9 +144,23 @@ pub(crate) fn summary(count: usize, compact: bool) -> UiNode {
         loading: false,
     };
     if compact {
-        return dock(true, vec![dismiss]);
+        return dock_with_exit(
+            true,
+            Some("app-updater-summary-strip"),
+            Some("dismiss_update_notice"),
+            vec![dismiss],
+        );
     }
-    let link = UiNode::Clickable {
+    dock_with_exit(
+        false,
+        Some("app-updater-summary-strip"),
+        Some("dismiss_update_notice"),
+        vec![summary_link(&message), dismiss],
+    )
+}
+
+fn summary_link(message: &str) -> UiNode {
+    UiNode::Clickable {
         id: "background-update-history".into(),
         active: false,
         style: NodeStyle {
@@ -147,10 +186,9 @@ pub(crate) fn summary(count: usize, compact: bool) -> UiNode {
                     flex_grow: Some(1),
                     ..Default::default()
                 },
-                vec![rich_text(&message, TextSize::Xs, UiTone::Muted, false)],
+                vec![rich_text(message, TextSize::Xs, UiTone::Muted, false)],
             ),
         ],
         context_menu: vec![],
-    };
-    dock(false, vec![link, dismiss])
+    }
 }

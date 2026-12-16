@@ -178,8 +178,114 @@ export function boot(transport, options = {}) {
     "install_plugin",
     "update_plugin",
   ]);
+  const PENDING_SPINNER_DELAY_MS = 400;
   /** @type {Set<string>} */
   const livePendingActions = new Set();
+  /** @type {Map<string, ReturnType<typeof setTimeout>>} */
+  const spinnerTimers = new Map();
+  /** @type {Map<HTMLElement, () => void>} */
+  const settledExits = new Map();
+
+  /** @param {string} id */
+  const clearSpinnerTimer = (id) => {
+    const timer = spinnerTimers.get(id);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      spinnerTimers.delete(id);
+    }
+  };
+
+  /**
+   * @param {HTMLElement} el
+   * @param {string} service
+   * @param {string} actionId
+   * @returns {{ el: HTMLElement, spec: { kind?: string, duration_ms?: number, collapse?: boolean } } | null}
+   */
+  const matchExitEl = (el, service, actionId) => {
+    const raw = el.getAttribute("data-exit-spec");
+    if (!raw) return null;
+    try {
+      const spec = /** @type {import("./types.js").ExitMotion} */ (JSON.parse(raw));
+      if (Array.isArray(spec.on) && spec.on.some((m) => m.service === service && m.action_id === actionId)) {
+        return { el, spec };
+      }
+    } catch {}
+    return null;
+  };
+
+  /**
+   * @param {string} surfaceId
+   * @param {string} service
+   * @param {string} actionId
+   * @returns {{ el: HTMLElement, spec: { kind?: string, duration_ms?: number, collapse?: boolean } } | null}
+   */
+  const findOptimisticExit = (surfaceId, service, actionId) => {
+    if (typeof mount.querySelector !== "function") return null;
+    if (surfaceId) {
+      const esc = typeof globalThis.CSS?.escape === "function" ? globalThis.CSS.escape(surfaceId) : surfaceId.replace(/"/g, '\\"');
+      const target = mount.querySelector(`[data-surface-id="${esc}"]`);
+      if (target) {
+        let cur = target.parentElement;
+        while (cur && cur !== mount) {
+          const hit = matchExitEl(/** @type {HTMLElement} */ (cur), service, actionId);
+          if (hit) return hit;
+          cur = cur.parentElement;
+        }
+        return null;
+      }
+    }
+    if (typeof mount.querySelectorAll !== "function") return null;
+    for (const candidate of mount.querySelectorAll("[data-exit-spec]")) {
+      const hit = matchExitEl(/** @type {HTMLElement} */ (candidate), service, actionId);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  /**
+   * @param {HTMLElement} el
+   * @param {{ kind?: string, duration_ms?: number, collapse?: boolean }} spec
+   * @returns {() => void}
+   */
+  const startOptimisticExit = (el, spec) => {
+    const prevDisplay = el.style.display;
+    const prevOverflow = el.style.overflow;
+    const prevPointer = el.style.pointerEvents;
+    el.style.pointerEvents = "none";
+    if (reduced.matches || typeof el.animate !== "function") {
+      el.style.display = "none";
+      return () => {
+        el.style.display = prevDisplay;
+        el.style.pointerEvents = prevPointer;
+      };
+    }
+    const h = el.getBoundingClientRect().height;
+    const travel = {
+      fade: "translate(0px, 0px)",
+      slide_up: "translate(0px, -8px)",
+      slide_down: "translate(0px, 8px)",
+      slide_left: "translate(-8px, 0px)",
+      slide_right: "translate(8px, 0px)",
+    }[spec.kind ?? "fade"] ?? "translate(0px, 0px)";
+    const from = /** @type {Keyframe} */ ({ opacity: 1, transform: "translate(0px, 0px)" });
+    const to = /** @type {Keyframe} */ ({ opacity: 0, transform: travel });
+    if (spec.collapse && h > 0) {
+      el.style.overflow = "hidden";
+      from.height = `${h}px`;
+      to.height = "0px";
+    }
+    const anim = el.animate([from, to], {
+      duration: Math.max(16, spec.duration_ms ?? 180),
+      easing: "cubic-bezier(0.33, 1, 0.68, 1)",
+      fill: "forwards",
+    });
+    return () => {
+      anim.cancel();
+      el.style.display = prevDisplay;
+      el.style.overflow = prevOverflow;
+      el.style.pointerEvents = prevPointer;
+    };
+  };
 
   /** @param {UiSnapshot} next */
   const applySnapshot = (next) => {
@@ -193,7 +299,9 @@ export function boot(transport, options = {}) {
     mode = "ready";
     authEl.hidden = true;
     for (const id of livePendingActions) {
+      clearSpinnerTimer(id);
       state.pendingActions.delete(id);
+      state.pendingSpinners.delete(id);
     }
     livePendingActions.clear();
     schedule(false);
@@ -314,9 +422,26 @@ export function boot(transport, options = {}) {
     const isLiveAction = LIVE_PROGRESS_ACTIONS.has(req.action_id);
     const skipsGate = background || isLiveAction;
     const actionKey = typeof req.surface_id === "string" && req.surface_id.length > 0 ? req.surface_id : null;
+    const exitMatch = !background && actionKey ? findOptimisticExit(actionKey, req.service, req.action_id) : null;
+    const restoreExit = exitMatch ? startOptimisticExit(exitMatch.el, exitMatch.spec) : null;
     if (actionKey) {
       state.pendingActions.add(actionKey);
-      if (isLiveAction) livePendingActions.add(actionKey);
+      if (isLiveAction) {
+        livePendingActions.add(actionKey);
+        state.pendingSpinners.add(actionKey);
+      } else {
+        clearSpinnerTimer(actionKey);
+        spinnerTimers.set(
+          actionKey,
+          setTimeout(() => {
+            spinnerTimers.delete(actionKey);
+            if (state.pendingActions.has(actionKey)) {
+              state.pendingSpinners.add(actionKey);
+              if (!background) schedule(true);
+            }
+          }, PENDING_SPINNER_DELAY_MS),
+        );
+      }
       if (!background) schedule(true);
     }
     if (!skipsGate) gate.beginAction();
@@ -341,11 +466,21 @@ export function boot(transport, options = {}) {
       if (sent && !unchanged) await fetchAndApply(true);
       const msg = outcome.res && typeof outcome.res.message === "string" ? outcome.res.message.trim() : "";
       if (msg) toast(msg, outcome.res?.ok === false ? "danger" : "default");
-      return sent && outcome.res?.ok === true;
+      const accepted = sent && outcome.res?.ok === true;
+      if (restoreExit && exitMatch) {
+        if (!accepted) {
+          restoreExit();
+        } else {
+          settledExits.set(exitMatch.el, restoreExit);
+        }
+      }
+      return accepted;
     } finally {
       if (ctx.submission === req) ctx.submission = null;
       if (actionKey) {
+        clearSpinnerTimer(actionKey);
         state.pendingActions.delete(actionKey);
+        state.pendingSpinners.delete(actionKey);
         livePendingActions.delete(actionKey);
         if (!background) schedule(true);
       }
@@ -415,6 +550,12 @@ export function boot(transport, options = {}) {
     patchChildren(overlayEl, renderOverlayLayer(ctx, mode === "ready" ? status : null));
     textPlayback.settle(mount);
     settleExits(mount);
+    if (settledExits.size > 0) {
+      for (const [el, restore] of settledExits) {
+        if (el.isConnected) restore();
+      }
+      settledExits.clear();
+    }
     updateFocus();
     const css = Array.from(collectHoverGroups(root), (name) => {
       const id = CSS.escape(name);
@@ -497,6 +638,9 @@ export function boot(transport, options = {}) {
     refresh,
     render,
     destroy: () => {
+      for (const timer of spinnerTimers.values()) clearTimeout(timer);
+      spinnerTimers.clear();
+      settledExits.clear();
       for (const toast of state.toasts) toast.pause();
       for (const images of state.attachments.values()) {
         for (const item of images) URL.revokeObjectURL(item.url);

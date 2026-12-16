@@ -299,7 +299,7 @@ pub fn sync_virtual_scrolls(
             let item_outcome = sync_single_list_state(&entry.data, &next_data, &entry.state);
             if item_outcome == VirtualSyncOutcome::Reset {
                 apply_follow_mode(&entry.state, next_data.metrics.mode);
-                entry.mounted = None;
+                entry.mounted = Some(Instant::now());
                 entry.arrivals = Arc::default();
             } else if item_outcome == VirtualSyncOutcome::Updated {
                 entry.arrivals = Arc::new(arrivals(&entry.data.rows, &next_data.rows, &entry.arrivals));
