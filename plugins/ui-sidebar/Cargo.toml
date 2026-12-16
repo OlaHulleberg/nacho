@@ -1,6 +1,6 @@
 [package]
 name = "nacho-ui-sidebar"
-version = "0.1.24"
+version = "0.1.25"
 edition = "2024"
 license = "MIT"
 description = "Workspace navigation and thread sidebar for Nacho Studio."

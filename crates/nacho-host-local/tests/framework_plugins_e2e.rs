@@ -7,6 +7,7 @@ use nacho_contracts::agent::{
     SteerRes, SystemPromptPayload, SystemPromptSection, TurnRes,
 };
 use nacho_contracts::llm::ModelConfig;
+use nacho_contracts::projects::{AddProjectReq, ListProjectsRes, ProjectInfo};
 use nacho_contracts::protocol::PluginToggleReq;
 use nacho_contracts::session::{CreateSessionReq, GetEventsReq, GetEventsRes};
 use nacho_contracts::ui::{UiActionReq, UiSnapshot};
@@ -339,6 +340,7 @@ async fn durable_loop_hooks_and_steer_work_end_to_end() -> Result<(), Box<dyn Er
         })?,
     )
     .await?;
+    bind_test_project(&kernel, "sess-hooks").await?;
 
     let steer: SteerRes = call_json(
         &kernel,
@@ -383,6 +385,36 @@ async fn durable_loop_hooks_and_steer_work_end_to_end() -> Result<(), Box<dyn Er
             e.kind == "context_message" && e.payload["content"] == "Updated reminder."
         })
     );
+    Ok(())
+}
+
+async fn bind_test_project(kernel: &Kernel, session_id: &str) -> Result<(), Box<dyn Error>> {
+    let projects: ListProjectsRes =
+        call_json(kernel, services::PROJECTS, "list", &Value::Null).await?;
+    let project_id = match projects.projects.first() {
+        Some(project) => project.id.clone(),
+        None => {
+            let added: ProjectInfo = call_json(
+                kernel,
+                services::PROJECTS,
+                "add",
+                &serde_json::to_value(AddProjectReq {
+                    path: std::env::temp_dir().to_string_lossy().into_owned(),
+                    name: Some("hooks-workspace".to_owned()),
+                    remote_url: None,
+                })?,
+            )
+            .await?;
+            added.id
+        }
+    };
+    let _: Value = call_json(
+        kernel,
+        services::PROJECTS,
+        "bind_session",
+        &json!({ "session_id": session_id, "project_id": project_id }),
+    )
+    .await?;
     Ok(())
 }
 

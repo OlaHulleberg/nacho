@@ -27,6 +27,9 @@ pub(super) async fn change<H: Host>(
         if reopen {
             studio.selected_session_id = None;
             state::save(host, &studio).await?;
+            let _ = host
+                .call(services::PROJECTS, "select", json!({"project_id": ""}))
+                .await;
         }
         ui.archive_revision = ui.archive_revision.wrapping_add(1);
         ui.undo = Some(state::ArchiveUndo {

@@ -9,7 +9,7 @@ use nacho_contracts::projects::{
     ListSessionProjectsRes, LocalFsListRes, LocalFsReadRes, ProjectSessionReq, SelectProjectReq,
     SessionProjectRes,
 };
-use nacho_contracts::providers::DetectEnvRes;
+use nacho_contracts::providers::{DetectEnvRes, ReadEnvKeyReq, ReadEnvKeyRes};
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
 use nacho_contracts::topics;
@@ -26,6 +26,7 @@ struct FakeHost {
     storage: Mutex<BTreeMap<(String, String), Value>>,
     emitted: Mutex<Vec<String>>,
     cwd: Option<String>,
+    home: Option<String>,
     git: bool,
     missing_fs: bool,
 }
@@ -36,6 +37,7 @@ impl FakeHost {
             storage: Mutex::new(BTreeMap::new()),
             emitted: Mutex::new(Vec::new()),
             cwd: Some("/work/nacho".to_owned()),
+            home: Some("/home/tester".to_owned()),
             git: true,
             missing_fs: false,
         }
@@ -52,6 +54,7 @@ impl FakeHost {
             (services::STORAGE, "kv_delete") => self.delete(input),
             (services::STORAGE, "kv_list") => self.list(input),
             (services::ENV, "detect_providers") => self.detect(),
+            (services::ENV, "read_env_key") => self.read_env(input),
             (services::GIT_LOCAL, "status") => self.status(),
             (services::FS_LOCAL, "list") if self.missing_fs => Err(HostError::new(
                 "fs",
@@ -118,6 +121,15 @@ impl FakeHost {
             detected: Vec::new(),
             cwd: self.cwd.clone(),
         })
+    }
+
+    fn read_env(&self, input: Value) -> Result<Value, HostError> {
+        let request: ReadEnvKeyReq = decode(input)?;
+        let value = match request.env_var.as_str() {
+            "HOME" | "USERPROFILE" => self.home.clone(),
+            _ => None,
+        };
+        encode(&ReadEnvKeyRes { value })
     }
 
     fn status(&self) -> Result<Value, HostError> {
@@ -222,7 +234,7 @@ fn manifest_is_stable() {
 }
 
 #[test]
-fn mount_autoregisters_cwd() {
+fn mount_autoregisters_cwd_without_selecting_it() {
     let host = FakeHost::new();
     block_on(api::mount(&host)).unwrap();
     let projects = list(&host);
@@ -231,15 +243,47 @@ fn mount_autoregisters_cwd() {
     assert_eq!(project.name, "nacho");
     assert_eq!(project.root_path, "/work/nacho");
     assert_eq!(project.remote_url.as_deref(), Some("https://host/org/Repo"));
-    assert_eq!(
-        projects.active_project_id.as_deref(),
-        Some(project.id.as_str())
-    );
+    assert_eq!(projects.active_project_id, None);
     assert!(
         host.emitted()
             .iter()
             .any(|topic| topic == topics::UI_UPDATED)
     );
+}
+
+#[test]
+fn mount_skips_home_and_root_cwd_and_clears_stale_home_active() {
+    let mut home_host = FakeHost::new();
+    home_host.cwd = Some("/home/tester".to_owned());
+    home_host.home = Some("/home/tester".to_owned());
+    block_on(api::mount(&home_host)).unwrap();
+    let listed = list(&home_host);
+    assert!(listed.projects.is_empty());
+    assert_eq!(listed.active_project_id, None);
+
+    let mut root_host = FakeHost::new();
+    root_host.cwd = Some("/".to_owned());
+    block_on(api::mount(&root_host)).unwrap();
+    let listed_root = list(&root_host);
+    assert!(listed_root.projects.is_empty());
+    assert_eq!(listed_root.active_project_id, None);
+
+    let stale_host = FakeHost::new();
+    stale_host.storage.lock().unwrap().insert(
+        ("projects".to_owned(), "list".to_owned()),
+        json!([
+            {"id":"p-home","name":"tester","root_path":"/home/tester","remote_url":null},
+            {"id":"p-repo","name":"nacho","root_path":"/work/nacho","remote_url":null}
+        ]),
+    );
+    stale_host.storage.lock().unwrap().insert(
+        ("projects".to_owned(), "active".to_owned()),
+        json!("p-home"),
+    );
+    block_on(api::mount(&stale_host)).unwrap();
+    let migrated = list(&stale_host);
+    assert_eq!(migrated.projects.len(), 2);
+    assert_eq!(migrated.active_project_id, None);
 }
 
 #[test]
@@ -343,7 +387,7 @@ fn intercept_system_prompt_injects_stable_project_without_git_state() {
 #[test]
 fn get_session_project_falls_back_to_active() {
     let host = FakeHost::new();
-    block_on(api::mount(&host)).unwrap();
+    add(&host, "/work/nacho", None);
     let response: SessionProjectRes = decode(
         call(
             &host,
@@ -382,7 +426,7 @@ fn absent_git_service_is_best_effort() {
 #[test]
 fn read_and_list_forward_to_local_fs() {
     let host = FakeHost::new();
-    block_on(api::mount(&host)).unwrap();
+    add(&host, "/work/nacho", None);
     let response: LocalFsReadRes =
         decode(call(&host, "read_file", json!({"path": "src/lib.rs"})).unwrap()).unwrap();
     assert_eq!(response.content, "contents");

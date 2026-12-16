@@ -80,6 +80,7 @@ impl FakeHost {
             }
             (services::LOOP, "turn_status") => self.turn_status(input),
             (services::PROJECTS, "list") => self.list_projects(),
+            (services::PROJECTS, "select") => self.select_project(input),
             (services::PROJECTS, "list_session_projects") => self.list_session_projects(),
             (services::PROJECTS, "bind_session") => self.bind_session(input),
             (services::RUNTIMES, "list") => self.runtime_list(),
@@ -256,6 +257,19 @@ impl FakeHost {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .insert(session_id.to_owned(), project_id.to_owned());
+    }
+
+    fn select_project(&self, input: Value) -> Result<Value, HostError> {
+        let project_id = input["project_id"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or_default();
+        let mut projects = self
+            .projects
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        projects.active_project_id = (!project_id.is_empty()).then(|| project_id.to_owned());
+        Ok(Value::Null)
     }
 
     fn bind_session(&self, input: Value) -> Result<Value, HostError> {
@@ -737,7 +751,7 @@ fn search_filters_threads_and_clear_resets_inline_input() {
 }
 
 #[test]
-fn new_thread_clears_selection_without_creating_empty_session() {
+fn new_thread_clears_selection_and_defaults_to_no_workspace() {
     let host = FakeHost::default();
     host.seed_project("main");
     host.seed_runtimes(runtime_list(RuntimeReadiness::Ready, "local"));
@@ -747,6 +761,13 @@ fn new_thread_clears_selection_without_creating_empty_session() {
     let studio = host.studio();
     assert!(studio["selected_session_id"].is_null());
     assert_eq!(studio["active_view"], "chat");
+    assert_eq!(
+        host.projects
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .active_project_id,
+        None
+    );
     let sessions = host
         .sessions
         .lock()
@@ -754,6 +775,17 @@ fn new_thread_clears_selection_without_creating_empty_session() {
         .clone();
     assert!(sessions.is_empty());
     assert_eq!(host.emitted().last(), Some(&topics::UI_UPDATED.to_owned()));
+
+    let with_project = action(&host, "new_thread", json!({ "project_id": "nacho" }));
+    assert!(with_project.ok);
+    assert_eq!(
+        host.projects
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .active_project_id
+            .as_deref(),
+        Some("nacho")
+    );
 }
 
 #[test]
