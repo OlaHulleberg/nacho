@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+use nacho_contracts::decision::DecisionHandlerReq;
 use nacho_contracts::github::{GithubAuthMode, GithubConfigureReq};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::projects::{
@@ -43,6 +44,7 @@ struct ApprovalHost {
     shell_runs: Mutex<Vec<ShellRunReq>>,
     loop_resolutions: Mutex<Vec<Value>>,
     sent_threads: Mutex<Vec<String>>,
+    decisions: Mutex<Vec<Value>>,
 }
 
 impl Default for ApprovalHost {
@@ -61,6 +63,7 @@ impl Default for ApprovalHost {
             shell_runs: Mutex::new(Vec::new()),
             loop_resolutions: Mutex::new(Vec::new()),
             sent_threads: Mutex::new(Vec::new()),
+            decisions: Mutex::new(Vec::new()),
         }
     }
 }
@@ -137,6 +140,21 @@ impl ApprovalHost {
                 action_id: action.to_owned(),
                 payload,
             }),
+        ))
+        .unwrap()
+    }
+
+    fn resolve(&self, request_id: &str, action_id: &str) -> Value {
+        let request = DecisionHandlerReq {
+            request_id: request_id.to_owned(),
+            action_id: Some(action_id.to_owned()),
+            answers: Vec::new(),
+        };
+        run(api::dispatch(
+            self,
+            services::GITHUB,
+            "resolve_decision",
+            json!(request),
         ))
         .unwrap()
     }
@@ -382,6 +400,19 @@ impl ApprovalHost {
                 self.loop_resolutions.lock().unwrap().push(input);
                 Ok(json!({}))
             }
+            services::DECISIONS if method == "create" => {
+                let id = input["id"].as_str().unwrap_or("dec").to_owned();
+                let request = input["request"].clone();
+                self.decisions.lock().unwrap().push(request.clone());
+                Ok(json!({
+                    "id": id,
+                    "request": request,
+                    "status": "pending",
+                    "step": 0,
+                    "answers": [],
+                    "created_at_ms": 1
+                }))
+            }
             _ => Err(HostError::new("service_not_found", service)),
         }
     }
@@ -496,15 +527,15 @@ fn reads_are_prompt_free_and_approval_is_required_before_mutation() {
     let request_id = pending_request_id(&pending);
     assert!(host.mutations().is_empty());
 
-    let rejected = host.ui_action("reject_write", json!({"request_id": request_id}));
-    assert_eq!(rejected["ok"], true);
+    let rejected = host.resolve(&request_id, "reject");
+    assert_eq!(rejected["status"], "rejected");
     assert!(host.mutations().is_empty());
     assert_eq!(host.write_state()["pending"], json!([]));
 
     let second = host.invoke("s1", "github_put_file", put_file_args());
     let second_id = pending_request_id(&second);
     assert_ne!(second_id, request_id);
-    let accepted = host.ui_action("approve_write", json!({"request_id": second_id}));
+    let accepted = host.resolve(&second_id, "accept");
     assert_eq!(accepted["ok"], true, "{accepted}");
     assert_eq!(host.mutations().len(), 1);
     assert_eq!(host.mutations()[0].method, "PUT");
@@ -522,7 +553,7 @@ fn always_accept_applies_to_future_threads_until_reset() {
         json!({"owner": "octocat", "repo": "demo", "branch": "feat/x", "from_branch": "main"}),
     );
     let request_id = pending_request_id(&first);
-    let always = host.ui_action("always_accept_write", json!({"request_id": request_id}));
+    let always = host.resolve(&request_id, "always_accept");
     assert_eq!(always["ok"], true);
     assert_eq!(host.write_state()["write_policy"], "full_access");
 
@@ -558,7 +589,7 @@ fn read_only_credential_blocks_accept_and_account_switch_invalidates_request() {
             .unwrap()
             .contains("Connect a write-capable account")
     );
-    let blocked = host.ui_action("approve_write", json!({"request_id": request_id}));
+    let blocked = host.resolve(&request_id, "accept");
     assert_eq!(blocked["ok"], false);
     assert!(host.mutations().is_empty());
 
@@ -579,7 +610,7 @@ fn read_only_credential_blocks_accept_and_account_switch_invalidates_request() {
         json!(cfg),
     ))
     .unwrap();
-    let switched = host.ui_action("approve_write", json!({"request_id": request_id}));
+    let switched = host.resolve(&request_id, "accept");
     assert_eq!(switched["ok"], false);
     assert!(host.mutations().is_empty());
 }
@@ -591,7 +622,7 @@ fn changed_file_and_merge_head_are_rejected_after_approval() {
     let pending = host.invoke("s1", "github_put_file", put_file_args());
     let request_id = pending_request_id(&pending);
     *host.file_sha.lock().unwrap() = Some("moved".to_owned());
-    let accepted = host.ui_action("approve_write", json!({"request_id": request_id}));
+    let accepted = host.resolve(&request_id, "accept");
     assert_eq!(accepted["ok"], false);
     assert!(host.mutations().is_empty());
 
@@ -602,7 +633,7 @@ fn changed_file_and_merge_head_are_rejected_after_approval() {
     );
     let merge_id = pending_request_id(&merge);
     *host.pr_head.lock().unwrap() = OTHER_SHA.to_owned();
-    let attempted = host.ui_action("approve_write", json!({"request_id": merge_id}));
+    let attempted = host.resolve(&merge_id, "accept");
     assert_eq!(attempted["ok"], false);
 }
 
@@ -611,8 +642,8 @@ fn concurrent_decisions_execute_at_most_once() {
     let host = ApprovalHost::configured_ask();
     let pending = host.invoke("s1", "github_put_file", put_file_args());
     let request_id = pending_request_id(&pending);
-    let first = host.ui_action("approve_write", json!({"request_id": request_id}));
-    let second = host.ui_action("reject_write", json!({"request_id": request_id}));
+    let first = host.resolve(&request_id, "accept");
+    let second = host.resolve(&request_id, "reject");
     assert_eq!(first["ok"], true, "{first}");
     assert_eq!(second["ok"], false);
     assert_eq!(host.mutations().len(), 1);
@@ -635,7 +666,7 @@ fn direct_service_writes_fail_without_grant() {
         json!({"owner": "octocat", "repo": "demo", "title": "Issue"}),
     );
     let request_id = pending_request_id(&pending);
-    let always = host.ui_action("always_accept_write", json!({"request_id": request_id}));
+    let always = host.resolve(&request_id, "always_accept");
     assert_eq!(always["ok"], true);
     let executed = run(api::dispatch(
         &host,
@@ -648,25 +679,46 @@ fn direct_service_writes_fail_without_grant() {
 }
 
 #[test]
-fn cards_sidebar_and_settings_render_pending_approval() {
+fn settings_render_and_publish_decision_actions() {
     let host = ApprovalHost::configured_ask();
     let pending = host.invoke("s1", "github_put_file", put_file_args());
     let request_id = pending_request_id(&pending);
-    let card = host.render("composer_top");
-    let card_text = card.to_string();
-    assert!(card_text.contains("GitHub write approval required"));
-    assert!(card_text.contains("Update README"));
-    assert!(card_text.contains("always_accept_write"));
-    assert!(card_text.contains("reject_write"));
-    assert!(card_text.contains(&request_id));
-
-    let sidebar = host.render("sidebar_top");
-    assert!(sidebar.to_string().contains("1 GitHub write approval"));
+    let decisions = host.decisions.lock().unwrap().clone();
+    let decision = decisions.last().expect("decision request");
+    assert_eq!(decision["title"], "GitHub write approval required");
+    assert!(
+        decision["summary"]
+            .as_str()
+            .unwrap()
+            .contains("README.md in octocat/demo")
+    );
+    let actions = decision["kind"]["actions"].as_array().expect("actions");
+    let ids: Vec<&str> = actions.iter().filter_map(|a| a["id"].as_str()).collect();
+    assert_eq!(ids, vec!["reject", "accept", "always_accept"]);
+    assert_eq!(decision["handler"]["service"], services::GITHUB);
+    assert_eq!(decision["handler"]["method"], "resolve_decision");
 
     let settings = host.render("settings:github");
     let settings_text = settings.to_string();
     assert!(settings_text.contains("Ask before writing"));
     assert!(settings_text.contains("Connected as octocat"));
+    assert!(settings_text.contains("1 pending write approval"));
+    assert!(settings_text.contains(&request_id) || settings_text.contains("pending"));
+}
+
+#[test]
+fn blocked_credential_decision_offers_settings_instead_of_accept() {
+    let host = ApprovalHost::configured_ask();
+    *host.permissions.lock().unwrap() = json!({"push": false, "triage": false});
+    let pending = host.invoke("s1", "github_put_file", put_file_args());
+    let decisions = host.decisions.lock().unwrap().clone();
+    let decision = decisions.last().expect("decision request");
+    let actions = decision["kind"]["actions"].as_array().expect("actions");
+    let ids: Vec<&str> = actions.iter().filter_map(|a| a["id"].as_str()).collect();
+    assert_eq!(ids, vec!["reject", "open_settings"]);
+    assert_eq!(actions[1]["ui_action"]["action_id"], "set_settings_tab");
+    assert_eq!(actions[1]["ui_action"]["payload"]["tab"], "github");
+    assert!(pending.pending.is_some());
 }
 
 #[test]
@@ -688,7 +740,7 @@ fn push_prepares_exact_commit_and_executes_without_second_prompt_with_grant() {
     assert_eq!(request["op"]["source_sha"], HEAD_SHA);
     assert!(host.shell_runs.lock().unwrap().is_empty());
 
-    let accepted = host.ui_action("approve_write", json!({"request_id": request_id}));
+    let accepted = host.resolve(&request_id, "accept");
     assert_eq!(accepted["ok"], true, "{accepted}");
     let runs = host.shell_runs.lock().unwrap();
     assert_eq!(runs.len(), 1);

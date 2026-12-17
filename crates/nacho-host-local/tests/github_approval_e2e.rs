@@ -126,6 +126,22 @@ fn action(service: &str, action_id: &str, payload: Value) -> UiActionReq {
     }
 }
 
+async fn resolve_decision(
+    kernel: &Kernel,
+    request_id: &str,
+    action_id: &str,
+) -> Result<UiActionRes, Box<dyn Error>> {
+    ui_dispatch(
+        kernel,
+        action(
+            services::DECISIONS,
+            "resolve",
+            json!({"request_id": request_id, "action_id": action_id}),
+        ),
+    )
+    .await
+}
+
 async fn invoke_issue(
     kernel: &Kernel,
     session_id: &str,
@@ -263,16 +279,8 @@ async fn verify_pending_card_and_approve(
         rendered.contains("Always accept for all threads"),
         "{rendered}"
     );
-    assert!(rendered.contains("1 GitHub write approval"), "{rendered}");
-    let approved = ui_dispatch(
-        kernel,
-        action(
-            services::GITHUB,
-            "approve_write",
-            json!({"request_id": request_id}),
-        ),
-    )
-    .await?;
+    assert!(rendered.contains("For you — 1 waiting"), "{rendered}");
+    let approved = resolve_decision(kernel, &request_id, "accept").await?;
     assert!(approved.ok, "{approved:?}");
     assert_eq!(github.mutations.lock().unwrap().as_slice(), ["POST issue"]);
     Ok(request_id)
@@ -289,15 +297,7 @@ async fn verify_reject_and_always(
         .ok_or("expected pending approval")?
         .request_id
         .clone();
-    let rejected = ui_dispatch(
-        kernel,
-        action(
-            services::GITHUB,
-            "reject_write",
-            json!({"request_id": rejected_id}),
-        ),
-    )
-    .await?;
+    let rejected = resolve_decision(kernel, &rejected_id, "reject").await?;
     assert!(rejected.ok, "{rejected:?}");
     assert_eq!(github.mutations.lock().unwrap().len(), 1);
 
@@ -308,15 +308,7 @@ async fn verify_reject_and_always(
         .ok_or("expected pending approval")?
         .request_id
         .clone();
-    let always = ui_dispatch(
-        kernel,
-        action(
-            services::GITHUB,
-            "always_accept_write",
-            json!({"request_id": always_id}),
-        ),
-    )
-    .await?;
+    let always = resolve_decision(kernel, &always_id, "always_accept").await?;
     assert!(always.ok, "{always:?}");
     let auto = invoke_issue(kernel, "s1", "call-4", "Automatic issue").await?;
     assert!(auto.ok && auto.pending.is_none(), "{auto:?}");
@@ -601,15 +593,7 @@ async fn approved_native_loop_tool_resumes_and_completes() -> Result<(), Box<dyn
         })?,
     )
     .await?;
-    let approved = ui_dispatch(
-        &kernel,
-        action(
-            services::GITHUB,
-            "approve_write",
-            json!({"request_id": request_id}),
-        ),
-    )
-    .await?;
+    let approved = resolve_decision(&kernel, &request_id, "accept").await?;
     assert!(approved.ok, "{approved:?}");
     assert_eq!(github.mutations.lock().unwrap().len(), 1);
     assert_loop_resumed(&kernel).await
@@ -737,15 +721,7 @@ async fn full_access_default_and_policy_persist_across_restart() -> Result<(), B
         .ok_or("expected pending approval")?
         .request_id
         .clone();
-    let always = ui_dispatch(
-        &restarted,
-        action(
-            services::GITHUB,
-            "always_accept_write",
-            json!({"request_id": request_id}),
-        ),
-    )
-    .await?;
+    let always = resolve_decision(&restarted, &request_id, "always_accept").await?;
     assert!(always.ok, "{always:?}");
     assert_eq!(github.mutations.lock().unwrap().len(), 2);
     drop(restarted);

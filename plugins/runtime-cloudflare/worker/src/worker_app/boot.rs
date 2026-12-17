@@ -9,6 +9,7 @@ use nacho_catalog_models_dev::CatalogModelsDevNativePlugin;
 use nacho_codemode::CodeModeNativePlugin;
 use nacho_commands::CommandsNativePlugin;
 use nacho_durable_loop::DurableLoopNativePlugin;
+use nacho_decisions::DecisionsNativePlugin;
 use nacho_github::GithubNativePlugin;
 use nacho_kernel::{BoxFuture, PluginInstance};
 use nacho_orchestration::{BackgroundExecutor, OrchestrationNativePlugin};
@@ -195,11 +196,13 @@ impl NachoSessionDo {
                 mount_timer(&mut plugins, self.alarms.clone(), restoring);
             }
             Role::Session => {
+                plugins.push(Arc::new(DecisionsNativePlugin::new()));
                 plugins.push(Arc::new(GithubNativePlugin::new()));
                 mount_timer(&mut plugins, self.alarms.clone(), restoring);
             }
             Role::Ui => {
                 plugins.extend(ui_plugins());
+                plugins.push(Arc::new(DecisionsNativePlugin::new()));
                 plugins.push(Arc::new(GithubNativePlugin::new()));
             }
             Role::Account => {}

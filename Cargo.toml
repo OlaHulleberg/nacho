@@ -60,6 +60,7 @@ exclude = [
     "plugins/orchestration",
     "plugins/swarm",
     "plugins/github",
+    "plugins/decisions",
     "plugins/plugin-devtools",
     "plugins/plugin-repos",
     "plugins/plugin-repos/publisher",

@@ -1,3 +1,4 @@
+use nacho_contracts::decision::DecisionHandlerReq;
 use nacho_contracts::github::GithubConfigureReq;
 use nacho_contracts::services;
 use nacho_contracts::tools::{CancelTurnReq, InvokeToolReq};
@@ -10,7 +11,7 @@ use crate::ops;
 use crate::shell_guard;
 use crate::tools;
 use crate::ui;
-use crate::write::{self, Decision, WritePolicy};
+use crate::write::{self, WritePolicy};
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     tools::register_tools(host).await;
@@ -71,6 +72,7 @@ pub(crate) async fn dispatch_with_caller<H: Host>(
         "invoke_tool" => encode(&tools::invoke_tool(host, decode::<InvokeToolReq>(input)?).await?),
         "render_ui" => ui::render(host, input).await,
         "write_state" => write::write_state(host).await,
+        "resolve_decision" => resolve_decision(host, decode::<DecisionHandlerReq>(input)?).await,
         "ui_action" => encode(&ui_action(host, decode::<UiActionReq>(input)?).await?),
         "create_repo"
         | "create_branch"
@@ -144,9 +146,6 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<UiActionRe
             ui_result(configure(host, req).await)
         }
         "configure_token" => configure_token(host, &request.payload).await,
-        "approve_write" => decide(host, &request.payload, Decision::Accept).await,
-        "always_accept_write" => decide(host, &request.payload, Decision::Always).await,
-        "reject_write" => decide(host, &request.payload, Decision::Reject).await,
         "set_write_policy" => set_write_policy(host, &request.payload).await,
         "reset_write_grants" => {
             write::reset_grants(host).await?;
@@ -184,6 +183,23 @@ async fn set_write_policy<H: Host>(host: &H, payload: &Value) -> Result<UiAction
     })
 }
 
+async fn resolve_decision<H: Host>(
+    host: &H,
+    request: DecisionHandlerReq,
+) -> Result<Value, HostError> {
+    let action = write::decision::parse_action(request.action_id.as_deref())?;
+    match write::decide(host, &request.request_id, action).await {
+        Ok(result) => encode(&write::decision::handler_response(action, result)),
+        Err(error) => encode(&nacho_contracts::decision::DecisionHandlerRes {
+            status: Some(nacho_contracts::decision::DecisionStatus::Failed),
+            ok: false,
+            summary: error.message.clone(),
+            output: error.message,
+            data: Value::Null,
+        }),
+    }
+}
+
 async fn configure_token<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
     let token = payload
         .get("fields")
@@ -204,31 +220,6 @@ async fn configure_token<H: Host>(host: &H, payload: &Value) -> Result<UiActionR
         api_base: existing.and_then(|cfg| cfg.api_base),
     };
     ui_result(configure(host, req).await)
-}
-
-async fn decide<H: Host>(
-    host: &H,
-    payload: &Value,
-    decision: Decision,
-) -> Result<UiActionRes, HostError> {
-    let Some(request_id) = payload
-        .get("request_id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.trim().is_empty())
-    else {
-        return Ok(failed("Missing GitHub approval request"));
-    };
-    match write::decide(host, request_id, decision).await {
-        Ok(result) => {
-            let summary = result.summary.clone();
-            Ok(UiActionRes {
-                ok: result.ok || decision == Decision::Reject,
-                message: Some(summary),
-                data: encode(&result)?,
-            })
-        }
-        Err(error) => Ok(failed(&error.message)),
-    }
 }
 
 fn ui_result(result: Result<Value, HostError>) -> Result<UiActionRes, HostError> {

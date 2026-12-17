@@ -26,6 +26,7 @@ pub mod services {
     pub const ORCHESTRATION: &str = "service.orchestration";
     pub const SWARM: &str = "service.swarm";
     pub const GITHUB: &str = "service.github";
+    pub const DECISIONS: &str = "service.decisions";
     pub const FS_LOCAL: &str = "service.fs_local";
     pub const SHELL_LOCAL: &str = "service.shell_local";
     pub const GIT_LOCAL: &str = "service.git_local";
@@ -64,6 +65,7 @@ pub mod topics {
     pub const ORCHESTRATION_UPDATED: &str = "orchestration.updated";
     pub const SWARM_UPDATED: &str = "swarm.updated";
     pub const GITHUB_UPDATED: &str = "github.updated";
+    pub const DECISIONS_UPDATED: &str = "decisions.updated";
     pub const USAGE_RECORDED: &str = "usage.recorded";
     pub const USAGE_UPDATED: &str = "usage.updated";
     pub const PLUGIN_DEACTIVATED: &str = "kernel.plugin.deactivated";
@@ -91,6 +93,7 @@ pub mod tools;
 pub mod commands;
 pub mod orchestration;
 pub mod swarm;
+pub mod decision;
 pub mod github;
 pub mod file_store;
 pub mod app_update;

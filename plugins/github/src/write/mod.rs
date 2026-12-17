@@ -1,3 +1,4 @@
+pub(crate) mod decision;
 mod execute;
 mod prepare;
 mod push;
@@ -196,6 +197,10 @@ pub(crate) async fn submit_tool<H: Host>(
         result_output: None,
     };
     save_request(host, &request).await?;
+    if let Err(error) = decision::publish(host, &request).await {
+        let _ = store::delete_key(host, &request_key(&request.id)).await;
+        return Err(error);
+    }
     emit_pending_ui(host).await;
     Ok(pending_result(&request))
 }
@@ -747,12 +752,7 @@ pub(crate) fn truncate_text(text: &str, max_chars: usize) -> String {
 }
 
 async fn emit_pending_ui<H: Host>(host: &H) {
-    let _ = host
-        .emit(
-            nacho_contracts::topics::UI_UPDATED,
-            json!({"kind": "state", "plugin_id": crate::manifest::ID, "slot": "composer_top"}),
-        )
-        .await;
+    emit_state_ui(host).await;
 }
 
 async fn emit_state_ui<H: Host>(host: &H) {
