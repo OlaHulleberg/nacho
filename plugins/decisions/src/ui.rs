@@ -1,11 +1,12 @@
-use nacho_contracts::decision::{
-    DecisionAction, DecisionActionStyle, DecisionInput, DecisionKind, DecisionRecord,
-    DecisionStatus, DecisionStep, DecisionStepAnswer, ListDecisionsReq,
-};
+mod approval;
+mod inbox;
+mod question;
+
+use nacho_contracts::decision::{DecisionKind, DecisionRecord, DecisionRequest, ListDecisionsReq};
 use nacho_contracts::services;
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, NodeStyle, SurfaceBg, TextSize, UiNode, UiSurface,
-    UiTone,
+    Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide, FontWeightSpec,
+    NodeStyle, ScrollMode, SurfaceBg, TextSize, UiNode, UiSurface, UiTone,
 };
 use serde_json::{Value, json};
 
@@ -21,8 +22,8 @@ const SIDEBAR_SURFACE: &str = "nacho.decisions.inbox";
 
 pub(crate) async fn register<H: Host>(host: &H) {
     for (id, slot) in [
-        ("nacho.decisions.card", COMPOSER_SLOT),
-        ("nacho.decisions.inbox", SIDEBAR_SLOT),
+        (COMPOSER_SURFACE, COMPOSER_SLOT),
+        (SIDEBAR_SURFACE, SIDEBAR_SLOT),
     ] {
         let provider = json!({
             "id": id,
@@ -69,25 +70,25 @@ fn surface(id: &str, root: UiNode) -> UiSurface {
 }
 
 async fn composer_surface<H: Host>(host: &H) -> Result<Value, HostError> {
-    let selected = selected_session(host).await;
-    let listed = resolve::list_records(host, ListDecisionsReq::default()).await?;
-    let matching: Vec<DecisionRecord> = listed
-        .decisions
-        .into_iter()
-        .filter(|record| {
-            selected.as_deref().is_some_and(|session| {
-                record.request.session_id == session || record.request.root_session_id == session
-            })
-        })
-        .collect();
-    if matching.is_empty() {
+    let Some(session) = shell_state(host).await.and_then(|state| {
+        state["selected_session_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+    }) else {
         return Ok(Value::Null);
-    }
-    let cards: Vec<UiNode> = matching.iter().filter_map(decision_card).collect();
+    };
+    let req = ListDecisionsReq {
+        session_id: Some(session.clone()),
+        include_resolved: false,
+    };
+    let listed = resolve::list_records(host, req).await?;
+    let cards: Vec<_> = listed.decisions.iter().filter_map(card).collect();
     if cards.is_empty() {
         return Ok(Value::Null);
     }
-    encode(&surface(COMPOSER_SURFACE, column(10, cards)))
+    let root = bounded_list(format!("decision-stack-{session}"), 360, 8, cards);
+    encode(&surface(COMPOSER_SURFACE, root))
 }
 
 async fn sidebar_surface<H: Host>(host: &H) -> Result<Value, HostError> {
@@ -95,378 +96,133 @@ async fn sidebar_surface<H: Host>(host: &H) -> Result<Value, HostError> {
     if listed.decisions.is_empty() {
         return Ok(Value::Null);
     }
-    let count = listed.decisions.len();
-    let mut children = vec![row(
-        6,
-        vec![text(
-            &format!("For you — {count} waiting"),
-            TextSize::Xs,
-            UiTone::Warning,
-        )],
-    )];
-    for record in listed.decisions.into_iter().take(3) {
-        children.push(inbox_item(&record));
-    }
-    let root = boxed(
-        NodeStyle {
-            gap: Some(6),
-            padding_x: Some(8),
-            padding_y: Some(8),
-            radius: Some(10),
-            bg: Some(SurfaceBg::WarningSoft),
-            border: Some(BorderSide::All),
-            ..NodeStyle::default()
-        },
-        children,
-    );
+    let state = shell_state(host).await.unwrap_or_default();
+    let selected = state["selected_session_id"]
+        .as_str()
+        .filter(|_| state["active_view"] == "chat");
+    let root = inbox::list(&listed.decisions, selected);
     encode(&surface(SIDEBAR_SURFACE, root))
 }
 
-fn inbox_item(record: &DecisionRecord) -> UiNode {
-    let request = &record.request;
-    let title = if request.summary.trim().is_empty() {
-        request.title.clone()
-    } else {
-        request.summary.clone()
+async fn shell_state<H: Host>(host: &H) -> Option<Value> {
+    call_json(host, UI_SHELL, "get_state", &Value::Null)
+        .await
+        .ok()
+}
+
+fn bounded_list(id: String, height: u16, gap: u16, items: Vec<UiNode>) -> UiNode {
+    UiNode::Scroll {
+        id,
+        style: NodeStyle {
+            max_height: Some(height),
+            padding_y: Some(0),
+            ..Default::default()
+        },
+        mode: ScrollMode::Standard,
+        on_near_start: None,
+        on_near_end: None,
+        children: vec![column(gap, items)],
+    }
+}
+
+fn card(record: &DecisionRecord) -> Option<UiNode> {
+    let (body, footer) = match &record.request.kind {
+        DecisionKind::Approval { actions } => approval::content(record, actions),
+        DecisionKind::Questionnaire {
+            steps,
+            submit_label,
+        } => question::content(record, steps, submit_label.as_deref())?,
     };
-    let subtitle = request
-        .thread_title
-        .clone()
-        .or_else(|| (!request.root_session_id.trim().is_empty()).then(|| request.root_session_id.clone()))
-        .unwrap_or_else(|| record.request.session_id.clone());
-    UiNode::ListItem {
-        id: format!("decision-pending-{}", record.id),
-        icon: Some(fallback_icon(request.icon.as_deref())),
-        title,
-        subtitle: Some(subtitle),
-        trailing: Some("Review".to_owned()),
-        badge: None,
-        active: false,
-        service: UI_SHELL.to_owned(),
-        plugin_id: "nacho.ui.shell".to_owned(),
-        action_id: "select_session".to_owned(),
-        payload: json!({ "session_id": request.root_session_id }),
-    }
-}
-
-fn fallback_icon(icon: Option<&str>) -> String {
-    icon.filter(|value| !value.trim().is_empty())
-        .unwrap_or("message-circle")
-        .to_owned()
-}
-
-fn decision_card(record: &DecisionRecord) -> Option<UiNode> {
-    match &record.request.kind {
-        DecisionKind::Approval { .. } => approval_card(record),
-        DecisionKind::Questionnaire { steps, .. } => questionnaire_card(record, steps),
-    }
-}
-
-fn card_shell(record: &DecisionRecord, header_icon: &str, title: &str, children: Vec<UiNode>) -> UiNode {
-    let mut all = vec![
-        row(
-            8,
-            vec![
-                icon(header_icon, 14, UiTone::Warning),
-                bold(title, TextSize::Base, UiTone::Default),
-            ],
-        ),
-    ];
-    if !record.request.summary.trim().is_empty() {
-        all.push(bold(&record.request.summary, TextSize::Sm, UiTone::Default));
-    }
-    if !record.request.detail.trim().is_empty()
-        && !matches!(record.request.kind, DecisionKind::Approval { .. })
-    {
-        all.push(text(&record.request.detail, TextSize::Xs, UiTone::Muted));
-    }
-    if let Some(warning) = record.request.warning.as_deref() {
-        all.push(text(warning, TextSize::Xs, UiTone::Danger));
-    }
-    if let Some(thread) = record
-        .request
-        .thread_title
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-    {
-        all.push(text(&format!("Thread {thread}"), TextSize::Xs, UiTone::Muted));
-    }
-    all.extend(children);
-    boxed(
+    let body = boxed(
         NodeStyle {
-            axis: Axis::Vertical,
+            gap: Some(12),
+            padding_x: Some(16),
+            padding_y: Some(14),
+            ..Default::default()
+        },
+        body,
+    );
+    let footer = boxed(
+        NodeStyle {
+            border: Some(BorderSide::Top),
+            padding_x: Some(12),
+            padding_y: Some(10),
+            ..Default::default()
+        },
+        vec![footer],
+    );
+    Some(boxed(
+        NodeStyle {
+            key: Some(format!("decision-card-{}", record.id)),
+            bg: Some(SurfaceBg::Card),
+            radius: Some(16),
+            border: Some(BorderSide::All),
+            animation: Some(enter(AnimationKind::FadeIn, 160)),
+            ..Default::default()
+        },
+        vec![body, footer],
+    ))
+}
+
+fn header(request: &DecisionRequest, trailing: Option<UiNode>) -> UiNode {
+    let mut items = vec![
+        icon(request_icon(request), 16, UiTone::Accent),
+        grow(vec![label(
+            &request.title,
+            TextSize::Sm,
+            UiTone::Muted,
+            FontWeightSpec::Medium,
+        )]),
+    ];
+    items.extend(trailing);
+    line(8, items)
+}
+
+fn request_icon(request: &DecisionRequest) -> &str {
+    request
+        .icon
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("message-circle")
+}
+
+fn warning(request: &DecisionRequest) -> Option<UiNode> {
+    let value = request
+        .warning
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())?;
+    Some(boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
             gap: Some(8),
             padding_x: Some(12),
             padding_y: Some(10),
-            radius: Some(12),
-            bg: Some(SurfaceBg::Card),
-            border: Some(BorderSide::All),
-            ..NodeStyle::default()
+            radius: Some(10),
+            bg: Some(SurfaceBg::WarningSoft),
+            ..Default::default()
         },
-        all,
-    )
-}
-
-fn approval_card(record: &DecisionRecord) -> Option<UiNode> {
-    let DecisionKind::Approval { actions } = &record.request.kind else {
-        return None;
-    };
-    let mut children = Vec::new();
-    if !record.request.detail.trim().is_empty() {
-        children.push(UiNode::Collapsible {
-            id: format!("decision-details-{}", record.id),
-            title: "Review details".to_owned(),
-            subtitle: None,
-            trailing: None,
-            icon: Some("info".to_owned()),
-            tone: UiTone::Default,
-            default_open: false,
-            live: false,
-            children: vec![text(&record.request.detail, TextSize::Xs, UiTone::Muted)],
-        });
-    }
-    children.push(approval_actions(record, actions));
-    Some(card_shell(
-        record,
-        &fallback_icon(record.request.icon.as_deref()),
-        &record.request.title,
-        children,
-    ))
-}
-
-fn approval_actions(record: &DecisionRecord, actions: &[DecisionAction]) -> UiNode {
-    let buttons: Vec<UiNode> = actions
-        .iter()
-        .map(|action| approval_button(record, action))
-        .collect();
-    row(8, buttons)
-}
-
-fn approval_button(record: &DecisionRecord, action: &DecisionAction) -> UiNode {
-    let dispatching = record.status == DecisionStatus::Dispatching;
-    let (service, plugin, action_id, payload) = match &action.ui_action {
-        Some(target) => (
-            target.service.clone(),
-            target.plugin_id.clone(),
-            target.action_id.clone(),
-            target.payload.clone(),
-        ),
-        None => (
-            services::DECISIONS.to_owned(),
-            ID.to_owned(),
-            "resolve".to_owned(),
-            json!({ "request_id": record.id, "action_id": action.id }),
-        ),
-    };
-    UiNode::ActionButton {
-        id: format!("decision-{}-{}", record.id, action.id),
-        label: Some(action.label.clone()),
-        icon: action.icon.clone(),
-        tooltip: None,
-        variant: action_variant(action.style),
-        service,
-        plugin_id: plugin,
-        action_id,
-        payload,
-        field_ids: Vec::new(),
-        disabled: dispatching,
-        loading: dispatching,
-    }
-}
-
-fn action_variant(style: DecisionActionStyle) -> ButtonVariant {
-    match style {
-        DecisionActionStyle::Primary => ButtonVariant::Primary,
-        DecisionActionStyle::Secondary => ButtonVariant::Secondary,
-        DecisionActionStyle::Ghost => ButtonVariant::Ghost,
-        DecisionActionStyle::Danger => ButtonVariant::Danger,
-    }
-}
-
-fn questionnaire_card(record: &DecisionRecord, steps: &[DecisionStep]) -> Option<UiNode> {
-    let step = steps.get(record.step as usize)?;
-    let last = record.step as usize + 1 >= steps.len();
-    let mut children = Vec::new();
-    if steps.len() > 1 {
-        children.push(text(
-            &format!("Step {} of {}", record.step + 1, steps.len()),
-            TextSize::Xs,
-            UiTone::Muted,
-        ));
-    }
-    children.push(bold(&step.title, TextSize::Sm, UiTone::Default));
-    if !step.description.trim().is_empty() {
-        children.push(text(&step.description, TextSize::Xs, UiTone::Muted));
-    }
-    children.extend(step_input_nodes(record, step));
-    children.push(next_button_row(record, step, last));
-    Some(card_shell(
-        record,
-        &fallback_icon(record.request.icon.as_deref()),
-        &record.request.title,
-        children,
-    ))
-}
-
-fn step_input_nodes(record: &DecisionRecord, step: &DecisionStep) -> Vec<UiNode> {
-    match &step.input {
-        DecisionInput::SingleChoice { options } | DecisionInput::MultiChoice { options, .. } => {
-            options
-                .iter()
-                .map(|option| option_row(record, step, option))
-                .collect()
-        }
-        DecisionInput::Text {
-            placeholder,
-            default_value,
-            ..
-        } => vec![text_input_node(record, step, placeholder.as_deref(), default_value.as_deref())],
-    }
-}
-
-fn option_row(
-    record: &DecisionRecord,
-    step: &DecisionStep,
-    option: &nacho_contracts::decision::DecisionOption,
-) -> UiNode {
-    let selected = draft_answer(record, &step.id)
-        .is_some_and(|answer| answer.selected.iter().any(|id| id == &option.id));
-    let mut label_children = vec![bold(&option.label, TextSize::Sm, UiTone::Default)];
-    if !option.description.trim().is_empty() {
-        label_children.push(text(&option.description, TextSize::Xs, UiTone::Muted));
-    }
-    UiNode::Clickable {
-        id: format!("decision-option-{}-{}-{}", record.id, step.id, option.id),
-        style: NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
-            gap: Some(10),
-            padding_x: Some(10),
-            padding_y: Some(8),
-            radius: Some(8),
-            border: Some(BorderSide::All),
-            bg: Some(if selected { SurfaceBg::AccentSoft } else { SurfaceBg::Transparent }),
-            ..NodeStyle::default()
-        },
-        active: selected,
-        service: services::DECISIONS.to_owned(),
-        plugin_id: ID.to_owned(),
-        action_id: "select_option".to_owned(),
-        payload: json!({
-            "request_id": record.id,
-            "step_id": step.id,
-            "option_id": option.id
-        }),
-        children: vec![
-            icon(if selected { "circle-check" } else { "circle" }, 14, if selected { UiTone::Default } else { UiTone::Muted }),
-            column(2, label_children),
+        vec![
+            icon("triangle-alert", 16, UiTone::Warning),
+            grow(vec![text(value, TextSize::Sm, UiTone::Default)]),
         ],
-        context_menu: Vec::new(),
-    }
+    ))
 }
 
-fn text_input_node(
-    record: &DecisionRecord,
-    step: &DecisionStep,
-    placeholder: Option<&str>,
-    default_value: Option<&str>,
-) -> UiNode {
-    UiNode::TextInput {
-        field_id: resolve::step_field_id(&record.id, &step.id),
-        placeholder: placeholder.unwrap_or("Type your answer").to_owned(),
-        value: default_value.unwrap_or_default().to_owned(),
-        icon: Some("message-square".to_owned()),
-        shortcut_hint: None,
-        masked: false,
-        service: services::DECISIONS.to_owned(),
-        plugin_id: ID.to_owned(),
-        submit_action: None,
-    }
-}
-
-fn next_button_row(record: &DecisionRecord, step: &DecisionStep, last: bool) -> UiNode {
-    let label = if last {
-        steps_submit_label(&record.request.kind)
-    } else {
-        "Continue".to_owned()
-    };
-    let field_ids = match &step.input {
-        DecisionInput::Text { .. } => vec![resolve::step_field_id(&record.id, &step.id)],
-        _ => Vec::new(),
-    };
-    let disabled = record.status == DecisionStatus::Dispatching || !step_ready(record, step);
-    let button = UiNode::ActionButton {
-        id: format!("decision-next-{}", record.id),
-        label: Some(label),
-        icon: None,
-        tooltip: None,
-        variant: ButtonVariant::Primary,
-        service: services::DECISIONS.to_owned(),
-        plugin_id: ID.to_owned(),
-        action_id: "next_step".to_owned(),
-        payload: json!({ "request_id": record.id, "step_id": step.id }),
-        field_ids,
-        disabled,
-        loading: record.status == DecisionStatus::Dispatching,
-    };
-    row(8, vec![button])
-}
-
-fn steps_submit_label(kind: &DecisionKind) -> String {
-    let DecisionKind::Questionnaire { submit_label, .. } = kind else {
-        return "Submit".to_owned();
-    };
-    submit_label
+fn thread(request: &DecisionRequest) -> Option<&str> {
+    request
+        .thread_title
         .as_deref()
-        .map(str::trim)
-        .filter(|label| !label.is_empty())
-        .unwrap_or("Submit")
-        .to_owned()
+        .filter(|s| !s.trim().is_empty())
 }
 
-fn step_ready(record: &DecisionRecord, step: &DecisionStep) -> bool {
-    let selected = draft_answer(record, &step.id)
-        .map(|answer| answer.selected.len())
-        .unwrap_or_default();
-    match &step.input {
-        DecisionInput::SingleChoice { .. } => selected == 1,
-        DecisionInput::MultiChoice {
-            required,
-            min,
-            max,
-            ..
-        } => {
-            if *required && selected == 0 {
-                return false;
-            }
-            if let Some(min) = *min
-                && selected < min as usize
-            {
-                return false;
-            }
-            if let Some(max) = *max
-                && selected > max as usize
-            {
-                return false;
-            }
-            true
-        }
-        DecisionInput::Text { .. } => true,
+fn enter(kind: AnimationKind, duration_ms: u32) -> AnimationSpec {
+    AnimationSpec {
+        kind,
+        duration_ms,
+        easing: AnimationEasing::EaseOut,
+        repeat: false,
+        live: false,
     }
-}
-
-fn draft_answer<'a>(record: &'a DecisionRecord, step_id: &str) -> Option<&'a DecisionStepAnswer> {
-    record.answers.iter().find(|answer| answer.step_id == step_id)
-}
-
-async fn selected_session<H: Host>(host: &H) -> Option<String> {
-    let value = call_json::<_, _, Value>(host, UI_SHELL, "get_state", &Value::Null)
-        .await
-        .ok()?;
-    value
-        .get("selected_session_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
 }
 
 fn boxed(style: NodeStyle, children: Vec<UiNode>) -> UiNode {
@@ -477,11 +233,48 @@ fn column(gap: u16, children: Vec<UiNode>) -> UiNode {
     UiNode::Column { gap, children }
 }
 
-fn row(gap: u16, children: Vec<UiNode>) -> UiNode {
-    UiNode::Row { gap, children }
+fn line(gap: u16, children: Vec<UiNode>) -> UiNode {
+    boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            gap: Some(gap),
+            ..Default::default()
+        },
+        children,
+    )
+}
+
+fn grow(children: Vec<UiNode>) -> UiNode {
+    boxed(
+        NodeStyle {
+            flex_grow: Some(1),
+            gap: Some(2),
+            ..Default::default()
+        },
+        children,
+    )
+}
+
+fn heading(value: &str) -> UiNode {
+    UiNode::RichText {
+        value: value.to_owned(),
+        size: TextSize::Base,
+        tone: UiTone::Default,
+        bold: true,
+        mono: false,
+        truncate: false,
+        color: None,
+        size_px: Some(16),
+        weight: Some(FontWeightSpec::Semibold),
+    }
 }
 
 fn text(value: &str, size: TextSize, tone: UiTone) -> UiNode {
+    label(value, size, tone, FontWeightSpec::Normal)
+}
+
+fn label(value: &str, size: TextSize, tone: UiTone, weight: FontWeightSpec) -> UiNode {
     UiNode::RichText {
         value: value.to_owned(),
         size,
@@ -491,21 +284,7 @@ fn text(value: &str, size: TextSize, tone: UiTone) -> UiNode {
         truncate: false,
         color: None,
         size_px: None,
-        weight: None,
-    }
-}
-
-fn bold(value: &str, size: TextSize, tone: UiTone) -> UiNode {
-    UiNode::RichText {
-        value: value.to_owned(),
-        size,
-        tone,
-        bold: true,
-        mono: false,
-        truncate: false,
-        color: None,
-        size_px: None,
-        weight: None,
+        weight: Some(weight),
     }
 }
 

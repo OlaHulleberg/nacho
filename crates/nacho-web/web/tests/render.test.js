@@ -764,3 +764,31 @@ test("dropdown details follow pointer, keyboard and filtered results without dis
   assert.equal(root.querySelector(".n-menu-detail"), null);
   app.destroy();
 });
+
+test("field rejection preserves the draft, announces the problem and clears on edit", async () => {
+  const { win, doc } = installFakeDom();
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const transport = fakeTransport({
+    root: { type: "text_input", field_id: "note", service: "ui", submit_action: "save" },
+  });
+  transport.dispatchAction = async () => ({ ok: false, message: "Too long", data: { invalid_field: "note" } });
+  const app = boot(transport, { root, window: win });
+  await tick();
+  win.flushFrames();
+  const field = root.querySelector(".n-input-field");
+  field.value = "draft";
+  field.dispatchEvent(new FakeEvent("input"));
+  field.dispatchEvent(new FakeEvent("keydown", { key: "Enter" }));
+  await tick();
+  win.flushFrames();
+  assert.equal(field.value, "draft");
+  assert.equal(field.getAttribute("aria-invalid"), "true");
+  assert.equal(root.querySelector(".n-input-error").textContent, "Too long");
+  field.value = "new";
+  field.dispatchEvent(new FakeEvent("input"));
+  win.flushFrames();
+  assert.equal(root.querySelector(".n-input-error"), null);
+  assert.equal(root.querySelector(".n-input-field"), field);
+  app.destroy();
+});

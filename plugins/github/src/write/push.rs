@@ -289,7 +289,7 @@ async fn push_capability_warning<H: Host>(
         return Ok(None);
     }
     Ok(Some(format!(
-        "GitHub account {} cannot push to {}/{}. Connect a write-capable account in Settings -> GitHub, then retry.",
+        "GitHub account {} cannot push to {}/{}. Connect a write-capable account in Settings → GitHub, then retry.",
         client::account_label(cfg),
         target.owner,
         target.repo

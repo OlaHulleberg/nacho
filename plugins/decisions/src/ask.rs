@@ -78,6 +78,8 @@ pub(crate) async fn invoke_tool<H: Host>(
         title: args.title,
         summary: args.summary,
         detail: args.detail,
+        review: Vec::new(),
+        inbox_label: None,
         warning: None,
         kind: DecisionKind::Questionnaire {
             steps: args.steps,

@@ -354,7 +354,7 @@ async fn record_credential_failure<H: Host>(
     }
     let issue = CredentialIssue {
         config_marker: client::config_marker(cfg),
-        message: "GitHub rejected the write with the connected account. Connect a write-capable account in Settings -> GitHub.".to_owned(),
+        message: "GitHub rejected the last write. Connect a write-capable account to try again.".to_owned(),
         at_ms: now_ms(),
     };
     store::put_value(host, store::CREDENTIAL_ISSUE_KEY, encode(&issue)?).await?;

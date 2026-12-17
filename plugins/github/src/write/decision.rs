@@ -1,3 +1,5 @@
+mod review;
+
 use nacho_contracts::decision::{
     CreateDecisionReq, DecisionAction, DecisionActionStyle, DecisionHandler, DecisionHandlerRes,
     DecisionKind, DecisionRequest, DecisionStatus, DecisionUiAction,
@@ -10,10 +12,7 @@ use super::{Decision, PENDING_TTL_MS, WriteRequest};
 use crate::host::{Host, HostError, call_json};
 use crate::manifest::ID;
 
-pub(crate) async fn publish<H: Host>(
-    host: &H,
-    request: &WriteRequest,
-) -> Result<(), HostError> {
+pub(crate) async fn publish<H: Host>(host: &H, request: &WriteRequest) -> Result<(), HostError> {
     let payload = CreateDecisionReq {
         id: Some(request.id.clone()),
         request: decision_request(request),
@@ -28,10 +27,17 @@ fn decision_request(request: &WriteRequest) -> DecisionRequest {
         root_session_id: request.root_session_id.clone(),
         thread_title: request.thread_title.clone(),
         plugin_id: Some(ID.to_owned()),
-        icon: Some("git-branch".to_owned()),
-        title: "GitHub write approval required".to_owned(),
+        icon: Some(review::icon(&request.op).to_owned()),
+        title: if request.warning.is_some() {
+            "GitHub write access needed"
+        } else {
+            "GitHub write approval required"
+        }
+        .to_owned(),
         summary: request.summary.clone(),
         detail: request.detail.clone(),
+        review: review::facts(request),
+        inbox_label: Some(review::inbox_label(&request.op)),
         warning: request.warning.clone(),
         kind: DecisionKind::Approval {
             actions: approval_actions(request.warning.is_some()),
@@ -60,8 +66,8 @@ fn approval_actions(blocked: bool) -> Vec<DecisionAction> {
             DecisionAction {
                 id: "open_settings".to_owned(),
                 label: "Open GitHub settings".to_owned(),
-                icon: None,
-                style: DecisionActionStyle::Secondary,
+                icon: Some("settings".to_owned()),
+                style: DecisionActionStyle::Primary,
                 accepted: true,
                 ui_action: Some(DecisionUiAction {
                     service: "service.ui.conversation".to_owned(),
@@ -74,7 +80,7 @@ fn approval_actions(blocked: bool) -> Vec<DecisionAction> {
     }
     vec![
         reject,
-        action("accept", "Accept", DecisionActionStyle::Primary),
+        action("accept", "Accept once", DecisionActionStyle::Primary),
         action(
             "always_accept",
             "Always accept for all threads",
@@ -87,7 +93,14 @@ fn action(id: &str, label: &str, style: DecisionActionStyle) -> DecisionAction {
     DecisionAction {
         id: id.to_owned(),
         label: label.to_owned(),
-        icon: None,
+        icon: Some(
+            if style == DecisionActionStyle::Primary {
+                "check"
+            } else {
+                "shield-off"
+            }
+            .to_owned(),
+        ),
         style,
         accepted: true,
         ui_action: None,

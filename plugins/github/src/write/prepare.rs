@@ -365,7 +365,7 @@ async fn check_repo<H: Host>(
 
 fn permission_warning(cfg: &GithubConfig, owner: &str, repo: &str) -> String {
     format!(
-        "GitHub account {} cannot write to {owner}/{repo}. Connect a write-capable account in Settings -> GitHub, then retry.",
+        "GitHub account {} cannot write to {owner}/{repo}. Connect a write-capable account in Settings → GitHub, then retry.",
         client::account_label(cfg)
     )
 }

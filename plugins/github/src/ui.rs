@@ -1,8 +1,10 @@
-use nacho_contracts::github::GithubConfig;
+mod policy;
+
+use nacho_contracts::github::{GithubConfig, GithubStatusRes};
 use nacho_contracts::services;
 use nacho_contracts::ui::{
-    Axis, BorderSide, ButtonVariant, DropdownItem, DropdownTriggerStyle, MenuDivider,
-    MenuPlacement, NodeStyle, SurfaceBg, TextSize, UiNode, UiSurface, UiTone,
+    Align, Axis, ButtonVariant, FontFamily, FontWeightSpec, NodeStyle, SurfaceBg, TextSize, UiNode,
+    UiSurface, UiTone,
 };
 use serde_json::{Value, json};
 
@@ -69,28 +71,6 @@ fn surface(id: &str, root: UiNode) -> UiSurface {
     }
 }
 
-fn button(id: &str, label: &str, variant: ButtonVariant, action: &str, _request_id: &str) -> UiNode {
-    let payload = if action == "set_write_policy" {
-        json!({ "policy": "full_access" })
-    } else {
-        json!({})
-    };
-    UiNode::ActionButton {
-        id: id.to_owned(),
-        label: Some(label.to_owned()),
-        icon: None,
-        tooltip: None,
-        variant,
-        service: services::GITHUB.to_owned(),
-        plugin_id: ID.to_owned(),
-        action_id: action.to_owned(),
-        payload,
-        field_ids: Vec::new(),
-        disabled: false,
-        loading: false,
-    }
-}
-
 async fn settings_page<H: Host>(host: &H) -> Result<UiNode, HostError> {
     let cfg = store::load_config(host).await?;
     let status = client::status_from_config(cfg.as_ref());
@@ -100,65 +80,54 @@ async fn settings_page<H: Host>(host: &H) -> Result<UiNode, HostError> {
             .is_some_and(|cfg| client::config_marker(cfg) == issue.config_marker)
     });
     let pending = write::pending_requests(host).await?.len();
-    let heading = column(
-        4,
-        vec![
-            bold("GitHub", TextSize::Lg, UiTone::Default),
-            text(
-                "Connect a GitHub account, choose write access, and manage credentials. Full access is the default.",
-                TextSize::Xs,
-                UiTone::Muted,
-            ),
-        ],
+    let connection = connection(
+        &status,
+        cfg.as_ref(),
+        issue.as_ref().map(|i| i.message.as_str()),
     );
-    let mut sections = vec![heading, connection_group(&status, cfg.as_ref())];
-    sections.push(write_policy_group(policy, pending));
-    if let Some(issue) = issue {
-        sections.push(warning_card(&issue.message));
-    }
-    sections.push(text(
-        "Credentials stay on this device and are never included in profile sync.",
-        TextSize::Xs,
-        UiTone::Muted,
-    ));
-    Ok(column(16, sections))
-}
-
-fn connection_group(
-    status: &nacho_contracts::github::GithubStatusRes,
-    cfg: Option<&GithubConfig>,
-) -> UiNode {
-    let mut rows = vec![connection_summary(status)];
-    rows.push(connection_controls(status));
-    rows.push(token_entry_row());
-    if let Some(cfg) = cfg {
-        rows.push(text(
-            &format!(
-                "Write-capable account required for mutations. Token fingerprint {}.",
-                &client::config_marker(cfg)[..8]
-            ),
+    let privacy = line(vec![
+        icon("lock", UiTone::Muted),
+        text(
+            "Credentials stay on this device and are excluded from profile sync.",
             TextSize::Xs,
             UiTone::Muted,
-        ));
-    }
-    section("Connection", rows)
+        ),
+    ]);
+    Ok(column(
+        16,
+        vec![
+            heading(),
+            connection,
+            policy::group(policy, pending),
+            privacy,
+        ],
+    ))
 }
 
-fn connection_summary(status: &nacho_contracts::github::GithubStatusRes) -> UiNode {
-    if !status.connected {
-        return text("Not connected", TextSize::Sm, UiTone::Muted);
-    }
-    let label = format!(
-        "Connected as {} ({})",
-        status.account.as_deref().unwrap_or("GitHub"),
-        auth_label(status.auth_mode)
+fn heading() -> UiNode {
+    let title = boxed(
+        NodeStyle {
+            font_family: Some(FontFamily::Serif),
+            ..Default::default()
+        },
+        vec![UiNode::RichText {
+            value: "GitHub".to_owned(),
+            size: TextSize::Xl,
+            tone: UiTone::Default,
+            bold: false,
+            mono: false,
+            truncate: false,
+            color: None,
+            size_px: Some(28),
+            weight: Some(FontWeightSpec::Normal),
+        }],
     );
     column(
-        2,
+        4,
         vec![
-            text(&label, TextSize::Sm, UiTone::Success),
+            title,
             text(
-                &format!("API {}", status.api_base),
+                "Manage the account agents use and when they need approval to write.",
                 TextSize::Xs,
                 UiTone::Muted,
             ),
@@ -166,30 +135,76 @@ fn connection_summary(status: &nacho_contracts::github::GithubStatusRes) -> UiNo
     )
 }
 
-fn connection_controls(status: &nacho_contracts::github::GithubStatusRes) -> UiNode {
-    let mut controls = vec![button(
+fn connection(status: &GithubStatusRes, cfg: Option<&GithubConfig>, issue: Option<&str>) -> UiNode {
+    let mut rows = Vec::new();
+    if let Some(cfg) = cfg {
+        let label = format!(
+            "Connected as {}",
+            status.account.as_deref().unwrap_or("GitHub")
+        );
+        let detail = format!(
+            "{} · {} · Fingerprint {}",
+            auth_label(status.auth_mode),
+            status.api_base,
+            &client::config_marker(cfg)[..8]
+        );
+        let sign_out = button("github-sign-out", "Sign out", "sign_out", None);
+        rows.push(identity("github", &label, &detail, sign_out));
+        rows.push(UiNode::Divider);
+    }
+    let mut form = Vec::new();
+    if let Some(message) = issue {
+        form.push(line(vec![
+            icon("triangle-alert", UiTone::Warning),
+            grow(vec![text(message, TextSize::Sm, UiTone::Default)]),
+        ]));
+    }
+    let title = if status.connected {
+        "Switch account"
+    } else {
+        "Connect an account"
+    };
+    let cli = button(
         "github-sign-in",
         "Import gh CLI login",
-        ButtonVariant::Secondary,
         "sign_in",
-        "",
-    )];
-    if status.connected {
-        controls.push(button(
-            "github-sign-out",
-            "Sign out",
-            ButtonVariant::Ghost,
-            "sign_out",
-            "",
-        ));
-    }
-    row(8, controls)
+        Some("terminal"),
+    );
+    form.push(line(vec![grow(vec![bold(title)]), cli]));
+    form.push(token_entry_row(status.connected));
+    rows.push(inset(form));
+    section(rows)
 }
 
-fn token_entry_row() -> UiNode {
+fn identity(symbol: &str, title: &str, detail: &str, control: UiNode) -> UiNode {
+    inset(vec![line(vec![
+        icon(symbol, UiTone::Muted),
+        grow(vec![bold(title), text(detail, TextSize::Xs, UiTone::Muted)]),
+        control,
+    ])])
+}
+
+fn button(id: &str, label: &str, action: &str, icon: Option<&str>) -> UiNode {
+    UiNode::ActionButton {
+        id: id.to_owned(),
+        label: Some(label.to_owned()),
+        icon: icon.map(str::to_owned),
+        tooltip: None,
+        variant: ButtonVariant::Secondary,
+        service: services::GITHUB.to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: action.to_owned(),
+        payload: json!({}),
+        field_ids: Vec::new(),
+        disabled: false,
+        loading: false,
+    }
+}
+
+fn token_entry_row(connected: bool) -> UiNode {
     let token_input = UiNode::TextInput {
         field_id: "github-token".to_owned(),
-        placeholder: "Personal access token or installation token".to_owned(),
+        placeholder: "Access or installation token".to_owned(),
         value: String::new(),
         icon: Some("key-round".to_owned()),
         shortcut_hint: None,
@@ -203,7 +218,11 @@ fn token_entry_row() -> UiNode {
         label: Some("Connect".to_owned()),
         icon: None,
         tooltip: None,
-        variant: ButtonVariant::Primary,
+        variant: if connected {
+            ButtonVariant::Secondary
+        } else {
+            ButtonVariant::Primary
+        },
         service: services::GITHUB.to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "configure_token".to_owned(),
@@ -212,97 +231,7 @@ fn token_entry_row() -> UiNode {
         disabled: false,
         loading: false,
     };
-    row(8, vec![grow(token_input), save])
-}
-
-fn write_policy_group(policy: WritePolicy, pending: usize) -> UiNode {
-    let (_, description, _) = write_policy_meta(policy);
-    let mut rows = vec![
-        text(description, TextSize::Sm, UiTone::Default),
-        write_policy_dropdown(policy),
-        text(
-            &format!("{pending} pending write approval(s)"),
-            TextSize::Xs,
-            UiTone::Muted,
-        ),
-    ];
-    if policy == WritePolicy::Ask {
-        rows.push(row(
-            8,
-            vec![button(
-                "github-full-access",
-                "Allow all GitHub writes",
-                ButtonVariant::Primary,
-                "set_write_policy",
-                "",
-            )],
-        ));
-    }
-    section("Write access", rows)
-}
-
-fn write_policy_meta(policy: WritePolicy) -> (&'static str, &'static str, &'static str) {
-    match policy {
-        WritePolicy::FullAccess => (
-            "Full access",
-            "Allow all GitHub writes without prompts.",
-            "shield-off",
-        ),
-        WritePolicy::Ask => (
-            "Ask before writing",
-            "Require approval before GitHub writes.",
-            "shield",
-        ),
-    }
-}
-
-fn write_policy_dropdown(active: WritePolicy) -> UiNode {
-    let (active_label, _, active_icon) = write_policy_meta(active);
-    let items = [WritePolicy::FullAccess, WritePolicy::Ask]
-        .into_iter()
-        .map(|policy| {
-            let (label, description, icon) = write_policy_meta(policy);
-            DropdownItem {
-                id: format!("github-write-policy-{}", policy.as_str()),
-                label: label.to_owned(),
-                subtitle: Some(description.to_owned()),
-                icon: Some(icon.to_owned()),
-                badge: None,
-                group: None,
-                group_icon: None,
-                subgroup: None,
-                subgroup_icon: None,
-                detail: None,
-                divider: MenuDivider::None,
-                active: active == policy,
-                disabled: false,
-                tone: UiTone::Default,
-                service: services::GITHUB.to_owned(),
-                plugin_id: ID.to_owned(),
-                action_id: "set_write_policy".to_owned(),
-                payload: json!({ "policy": policy.as_str() }),
-                pin: None,
-            }
-        })
-        .collect();
-    UiNode::Dropdown {
-        id: "github-write-policy".to_owned(),
-        search_placeholder: None,
-        label: active_label.to_owned(),
-        subtitle: None,
-        icon: Some(active_icon.to_owned()),
-        avatar: None,
-        status_tone: None,
-        variant: ButtonVariant::Secondary,
-        trigger_style: DropdownTriggerStyle::Default,
-        placement: MenuPlacement::Bottom,
-        menu_animation: None,
-        items,
-        side_panel: None,
-        header_action: None,
-        rail_actions: Vec::new(),
-        on_open_action: None,
-    }
+    line(vec![grow(vec![token_input]), save])
 }
 
 fn auth_label(mode: Option<nacho_contracts::github::GithubAuthMode>) -> &'static str {
@@ -314,44 +243,59 @@ fn auth_label(mode: Option<nacho_contracts::github::GithubAuthMode>) -> &'static
     }
 }
 
-fn warning_card(message: &str) -> UiNode {
+fn section(children: Vec<UiNode>) -> UiNode {
     boxed(
         NodeStyle {
-            gap: Some(6),
-            padding_x: Some(10),
-            padding_y: Some(10),
             radius: Some(10),
-            bg: Some(SurfaceBg::DangerSoft),
-            border: Some(BorderSide::All),
-            ..NodeStyle::default()
+            bg: Some(SurfaceBg::Card),
+            ..Default::default()
         },
-        vec![
-            bold(
-                "Connect a write-capable account",
-                TextSize::Sm,
-                UiTone::Danger,
-            ),
-            text(message, TextSize::Xs, UiTone::Danger),
-        ],
+        children,
     )
 }
 
-fn section(title: &str, children: Vec<UiNode>) -> UiNode {
-    let mut items = vec![bold(title, TextSize::Base, UiTone::Default)];
-    items.extend(children);
+fn inset(children: Vec<UiNode>) -> UiNode {
     boxed(
         NodeStyle {
-            axis: Axis::Vertical,
-            gap: Some(10),
-            padding_x: Some(12),
+            padding_x: Some(16),
             padding_y: Some(12),
-            radius: Some(12),
-            bg: Some(SurfaceBg::Card),
-            border: Some(BorderSide::All),
-            ..NodeStyle::default()
+            gap: Some(8),
+            ..Default::default()
         },
-        items,
+        children,
     )
+}
+
+fn line(children: Vec<UiNode>) -> UiNode {
+    boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            gap: Some(12),
+            ..Default::default()
+        },
+        children,
+    )
+}
+
+fn grow(children: Vec<UiNode>) -> UiNode {
+    boxed(
+        NodeStyle {
+            flex_grow: Some(1),
+            gap: Some(4),
+            ..Default::default()
+        },
+        children,
+    )
+}
+
+fn icon(name: &str, tone: UiTone) -> UiNode {
+    UiNode::Icon {
+        name: name.to_owned(),
+        tone,
+        size: Some(16),
+        color: None,
+    }
 }
 
 fn boxed(style: NodeStyle, children: Vec<UiNode>) -> UiNode {
@@ -360,20 +304,6 @@ fn boxed(style: NodeStyle, children: Vec<UiNode>) -> UiNode {
 
 fn column(gap: u16, children: Vec<UiNode>) -> UiNode {
     UiNode::Column { gap, children }
-}
-
-fn row(gap: u16, children: Vec<UiNode>) -> UiNode {
-    UiNode::Row { gap, children }
-}
-
-fn grow(child: UiNode) -> UiNode {
-    UiNode::Box {
-        style: NodeStyle {
-            flex_grow: Some(1),
-            ..NodeStyle::default()
-        },
-        children: vec![child],
-    }
 }
 
 fn text(value: &str, size: TextSize, tone: UiTone) -> UiNode {
@@ -390,11 +320,11 @@ fn text(value: &str, size: TextSize, tone: UiTone) -> UiNode {
     }
 }
 
-fn bold(value: &str, size: TextSize, tone: UiTone) -> UiNode {
+fn bold(value: &str) -> UiNode {
     UiNode::RichText {
         value: value.to_owned(),
-        size,
-        tone,
+        size: TextSize::Sm,
+        tone: UiTone::Default,
         bold: true,
         mono: false,
         truncate: false,

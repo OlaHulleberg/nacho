@@ -135,6 +135,12 @@ pub struct DecisionToolBinding {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionFact {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecisionRequest {
     pub session_id: String,
     #[serde(default)]
@@ -150,6 +156,10 @@ pub struct DecisionRequest {
     pub summary: String,
     #[serde(default)]
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review: Vec<DecisionFact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_label: Option<String>,
     #[serde(default)]
     pub warning: Option<String>,
     pub kind: DecisionKind,

@@ -310,6 +310,8 @@ fn approval_request(
             title: "Ship it?".to_owned(),
             summary: "Open a pull request".to_owned(),
             detail: "Pinned revisions".to_owned(),
+            review: Vec::new(),
+            inbox_label: None,
             warning: warning.map(str::to_owned),
             kind: DecisionKind::Approval { actions },
             handler,
@@ -337,7 +339,9 @@ fn ask_user_questionnaire_renders_first_step_and_advances() {
     assert!(!pending.ok);
     let request_id = pending.pending.expect("pending question").request_id;
     let sidebar = render(&host, "sidebar_top").to_string();
-    assert!(sidebar.contains("For you — 1 waiting"));
+    assert!(sidebar.contains("For you"));
+    assert!(sidebar.contains(r#""label":"1""#));
+    assert!(sidebar.contains(&format!("decision-pending-{request_id}")));
     let card = render(&host, "composer_top").to_string();
     assert!(card.contains("Release checklist"));
     assert!(card.contains("Which platform should ship first?"));
@@ -575,4 +579,93 @@ fn select_option_step_mismatch_is_rejected() {
             .unwrap()
             .contains("different step")
     );
+}
+
+#[test]
+fn inbox_keeps_all_pending_requests_and_legacy_review_text() {
+    let host = DecisionHost::default();
+    for i in 0..5 {
+        let create = approval_request(
+            &format!("row-{i}"),
+            None,
+            DecisionHandler::default(),
+            None,
+            vec![action(
+                "reject",
+                "Reject",
+                DecisionActionStyle::Ghost,
+                false,
+            )],
+        );
+        assert!(create["request"].get("review").is_none());
+        assert!(create["request"].get("inbox_label").is_none());
+        run(api::dispatch(&host, services::DECISIONS, "create", create)).unwrap();
+    }
+    let sidebar = render(&host, "sidebar_top").to_string();
+    assert!(sidebar.contains(r#""label":"5""#));
+    for i in 0..5 {
+        assert!(sidebar.contains(&format!("decision-pending-row-{i}")));
+    }
+    assert!(
+        render(&host, "composer_top")
+            .to_string()
+            .contains("Pinned revisions")
+    );
+    *host.selected.lock().unwrap() = None;
+    assert_eq!(render(&host, "composer_top"), Value::Null);
+}
+
+#[test]
+fn revisiting_a_question_keeps_drafts_and_rejects_stale_navigation() {
+    let host = DecisionHost::default();
+    let pending = invoke(&host, "s1", "ask_user", ask_args());
+    let id = pending.pending.unwrap().request_id;
+    let back = |step| {
+        ui_action(
+            &host,
+            "previous_step",
+            json!({"request_id": id, "step_id": step}),
+        )
+    };
+    assert_eq!(back("scope")["ok"], false);
+    select(&host, &id, "scope", "mac");
+    next(&host, &id, "scope", json!({}));
+    select(&host, &id, "targets", "dmg");
+    select(&host, &id, "targets", "appimage");
+    assert_eq!(back("targets")["ok"], true);
+    assert_eq!(back("targets")["ok"], false);
+    assert!(
+        render(&host, "composer_top")
+            .to_string()
+            .contains("circle-dot")
+    );
+    next(&host, &id, "scope", json!({}));
+    let card = render(&host, "composer_top").to_string();
+    assert!(card.contains("2 selected"));
+    assert!(card.contains("square-check"));
+    assert!(!card.contains(&format!("decision-option-{id}-targets-deb")));
+    assert!(host.loop_resolutions.lock().unwrap().is_empty());
+}
+
+#[test]
+fn text_submit_validates_field_and_step_before_resuming_once() {
+    let host = DecisionHost::default();
+    let pending = invoke(&host, "s1", "ask_user", ask_args());
+    let id = pending.pending.unwrap().request_id;
+    let action = format!("submit_text:{id}");
+    let field = format!("decision-{id}-notes");
+    let answer = json!({"field_id": field, "text": "Friendly"});
+    assert_eq!(ui_action(&host, &action, answer.clone())["ok"], false);
+    select(&host, &id, "scope", "linux");
+    next(&host, &id, "scope", json!({}));
+    select(&host, &id, "targets", "deb");
+    next(&host, &id, "targets", json!({}));
+    let invalid = ui_action(&host, &action, json!({"fields": { &field: " " }}));
+    assert_eq!(invalid["ok"], false);
+    assert_eq!(invalid["data"]["invalid_field"], field);
+    let wrong = json!({"field_id": "another-field", "text": "Friendly"});
+    assert_eq!(ui_action(&host, &action, wrong)["ok"], false);
+    assert_eq!(ui_action(&host, &action, answer.clone())["ok"], true);
+    assert_eq!(ui_action(&host, &action, answer)["ok"], false);
+    assert_eq!(host.loop_resolutions.lock().unwrap().len(), 1);
 }

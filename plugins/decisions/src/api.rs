@@ -74,7 +74,19 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<UiActionRe
     match request.action_id.as_str() {
         "resolve" => resolve_action(host, &request.payload).await,
         "select_option" => select_action(host, &request.payload).await,
-        "next_step" => next_action(host, &request.payload).await,
+        "previous_step" | "next_step" => {
+            let step = match decode(request.payload) {
+                Ok(step) => step,
+                Err(error) => return Ok(failed(&error.message)),
+            };
+            step_action(host, step, request.action_id == "previous_step").await
+        }
+        id if let Some(request_id) = id.strip_prefix("submit_text:") => {
+            let Some(step) = text_submission(request_id, &request.payload) else {
+                return Ok(failed("This answer no longer matches the question."));
+            };
+            step_action(host, step, false).await
+        }
         other => Ok(failed(&format!("unsupported decision action {other}"))),
     }
 }
@@ -103,19 +115,56 @@ async fn select_action<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes
     }
 }
 
-async fn next_action<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    let request: DecisionNextReq = match decode(payload.clone()) {
-        Ok(request) => request,
-        Err(error) => return Ok(failed(&error.message)),
+fn text_submission(id: &str, payload: &Value) -> Option<DecisionNextReq> {
+    let fields = payload.get("fields").and_then(Value::as_object);
+    let field = payload
+        .get("field_id")
+        .and_then(Value::as_str)
+        .or_else(|| fields?.keys().next().map(String::as_str))?;
+    let step = field.strip_prefix(&resolve::step_field_id(id, ""))?;
+    let text = payload
+        .get("text")
+        .or_else(|| fields?.get(field))?
+        .as_str()?;
+    Some(DecisionNextReq {
+        request_id: id.to_owned(),
+        step_id: Some(step.to_owned()),
+        text: Some(text.to_owned()),
+        fields: Value::Null,
+    })
+}
+
+async fn step_action<H: Host>(
+    host: &H,
+    request: DecisionNextReq,
+    back: bool,
+) -> Result<UiActionRes, HostError> {
+    let field = request
+        .step_id
+        .as_ref()
+        .map(|step| resolve::step_field_id(&request.request_id, step))
+        .filter(|id| request.text.is_some() || request.fields.get(id).is_some());
+    let result = if back {
+        resolve::previous_step(host, request).await
+    } else {
+        resolve::next_step(host, request).await
     };
-    match resolve::next_step(host, request).await {
+    match result {
         Ok(record) => {
             let message = (record.status == DecisionStatus::Resolved)
                 .then(|| record.result.as_ref().map(|result| result.summary.clone()))
                 .flatten();
             Ok(ok_result(record, message))
         }
-        Err(error) => Ok(failed(&error.message)),
+        Err(error) => {
+            let mut response = failed(&error.message);
+            if error.code == "invalid_argument"
+                && let Some(field) = field
+            {
+                response.data = serde_json::json!({ "invalid_field": field });
+            }
+            Ok(response)
+        }
     }
 }
 

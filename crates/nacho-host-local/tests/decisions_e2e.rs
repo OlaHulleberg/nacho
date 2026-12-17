@@ -209,7 +209,8 @@ async fn verify_question_card(kernel: &Kernel, request_id: &str) -> Result<(), B
         rendered.contains("Which platform should ship first?"),
         "{rendered}"
     );
-    assert!(rendered.contains("For you — 1 waiting"), "{rendered}");
+    assert!(rendered.contains("For you"), "{rendered}");
+    assert!(rendered.contains(&format!("decision-pending-{request_id}")), "{rendered}");
     assert!(rendered.contains("Step 1 of 3"), "{rendered}");
     let moved = ui_dispatch(
         kernel,
@@ -284,7 +285,7 @@ async fn answer_notes(kernel: &Kernel, request_id: &str) -> Result<(), Box<dyn E
     assert!(done.ok, "{done:?}");
     kernel.drain_events().await;
     let rendered = snapshot_text(kernel).await?;
-    assert!(!rendered.contains("For you —"), "{rendered}");
+    assert!(!rendered.contains("decision-inbox"), "{rendered}");
     assert!(!rendered.contains("Which platform should ship first?"), "{rendered}");
     assert!(!rendered.contains("Release notes tone"), "{rendered}");
     Ok(())

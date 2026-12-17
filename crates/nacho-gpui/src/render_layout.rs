@@ -791,7 +791,9 @@ fn apply_size_style<E: gpui::Styled>(mut el: E, style: &NodeStyle, palette: Nach
             el = el.flex_shrink_0();
         }
     }
-    if let Some(max_pct) = style.max_height_pct {
+    if let Some(max_height) = style.max_height {
+        el = el.max_h(px(f32::from(max_height))).min_h_0();
+    } else if let Some(max_pct) = style.max_height_pct {
         el = if max_pct >= 100 {
             el.max_h_full().min_h_0()
         } else {

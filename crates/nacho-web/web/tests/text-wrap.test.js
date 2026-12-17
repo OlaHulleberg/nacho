@@ -114,3 +114,10 @@ test("text-wrap: rich_text with truncate adds n-truncate class for single-line e
   assert.ok(wrapped.cls.split(" ").includes("n-rich"));
   assert.ok(!wrapped.cls.split(" ").includes("n-truncate"));
 });
+
+test("a pixel height cap bounds auto-sized content and overrides percentage sizing", () => {
+  const box = renderBoxNode({ max_height: 180, max_height_pct: 50 });
+  assert.equal(box.style["max-height"], "180px");
+  assert.equal(box.style.height, undefined);
+  assert.equal(renderBoxNode({ max_height_pct: 50 }).style["max-height"], "50%");
+});

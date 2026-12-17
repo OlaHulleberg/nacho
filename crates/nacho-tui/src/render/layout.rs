@@ -39,15 +39,7 @@ pub fn render<'a>(ctx: &mut RenderCtx<'a>, node: &'a UiNode, area: Rect, buf: &m
                 buf,
             );
         }
-        UiNode::Row { gap, children } => {
-            render_horizontal_children(
-                ctx,
-                children,
-                area,
-                (gap_cells(*gap, Axis::Horizontal), None),
-                buf,
-            );
-        }
+        UiNode::Row { gap, children } => render_row(ctx, children, *gap, area, buf),
         UiNode::Grid {
             columns,
             gap,
@@ -59,6 +51,27 @@ pub fn render<'a>(ctx: &mut RenderCtx<'a>, node: &'a UiNode, area: Rect, buf: &m
             children,
         } => render_card(ctx, (title.as_deref(), *tone), children, area, buf),
         _ => {}
+    }
+}
+
+fn render_row<'a>(
+    ctx: &mut RenderCtx<'a>,
+    children: &'a [UiNode],
+    gap: u16,
+    area: Rect,
+    buf: &mut Buffer,
+) {
+    let layout = (gap_cells(gap, Axis::Horizontal), None);
+    if area.height >= 2
+        && let Some(index) = measure::action_row_break(children, gap, area.width, ctx.state)
+    {
+        let (start, end) = children.split_at(index);
+        let first = Rect::new(area.x, area.y, area.width, 1);
+        let second = Rect::new(area.x, area.y + 1, area.width, 1);
+        render_horizontal_children(ctx, start, first, layout, buf);
+        render_horizontal_children(ctx, end, second, layout, buf);
+    } else {
+        render_horizontal_children(ctx, children, area, layout, buf);
     }
 }
 
@@ -154,16 +167,31 @@ fn render_box<'a>(
             },
             buf,
         ),
-        Axis::Horizontal => render_horizontal_children(
-            ctx,
-            children,
-            inner,
-            (gap_cells(style.gap.unwrap_or(0), Axis::Horizontal), style.justify),
-            buf,
-        ),
+        Axis::Horizontal => render_horizontal_box(ctx, children, inner, style, buf),
     }
     ctx.italic = prev_italic;
     ctx.parent_bg = prev_bg;
+}
+
+fn render_horizontal_box<'a>(
+    ctx: &mut RenderCtx<'a>,
+    children: &'a [UiNode],
+    area: Rect,
+    style: &NodeStyle,
+    buf: &mut Buffer,
+) {
+    let layout = (gap_cells(style.gap.unwrap_or(0), Axis::Horizontal), style.justify);
+    if area.height > 1
+        && style.height.is_none()
+        && let Some((label, control)) = measure::stacked_control(children, area.width, ctx.state)
+    {
+        let first = Rect::new(area.x, area.y, area.width, area.height - 1);
+        let last = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+        render_horizontal_children(ctx, label, first, layout, buf);
+        render_node(ctx, control, last, buf);
+    } else {
+        render_horizontal_children(ctx, children, area, layout, buf);
+    }
 }
 
 fn apply_max_width(area: Rect, style: &NodeStyle) -> Rect {

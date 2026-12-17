@@ -2,7 +2,7 @@
  * @typedef {import("./types.js").DropdownItem} DropdownItem
  * @typedef {import("./types.js").ImageAttachment} ImageAttachment
  *
- * @typedef {{ value: string, dirty: boolean, revision?: number, selection?: [number, number, "forward" | "backward" | "none"] }} FieldState
+ * @typedef {{ value: string, dirty: boolean, error?: string, revision?: number, selection?: [number, number, "forward" | "backward" | "none"] }} FieldState
  * @typedef {{ pinned: boolean, tail: boolean, count: number, nearStartFired: boolean, nearEndFired: boolean }} ScrollState
  * @typedef {{ attachment: ImageAttachment, url: string }} PendingImage
  * @typedef {{ src: string, name: string, sizeBytes?: number }} LightboxEntry
@@ -171,4 +171,20 @@ export function clearMaskedFields(state, fieldIds) {
     const entry = state.fields.get(id);
     if (entry && state.masked.has(id)) entry.value = "";
   }
+}
+
+/**
+ * @param {ClientState} state
+ * @param {import("./types.js").UiActionReq} request
+ * @param {unknown} data
+ * @param {string} message
+ */
+export function markInvalidField(state, request, data, message) {
+  const id = /** @type {{invalid_field?: unknown} | null} */ (data)?.invalid_field;
+  const fields = /** @type {{fields?: Record<string, unknown>} | null} */ (request.payload)?.fields;
+  if (typeof id !== "string" || !fields || !Object.hasOwn(fields, id) || state.masked.has(id)) return false;
+  const entry = state.fields.get(id);
+  if (!entry || entry.value !== fields[id]) return false;
+  entry.error = message;
+  return true;
 }

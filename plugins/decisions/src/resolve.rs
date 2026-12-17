@@ -315,6 +315,25 @@ fn upsert_answer(
     }
 }
 
+pub(crate) async fn previous_step<H: Host>(
+    host: &H,
+    request: DecisionNextReq,
+) -> Result<DecisionRecord, HostError> {
+    let mut record = require_record(host, &request.request_id).await?;
+    ensure_pending(host, &mut record).await?;
+    if record.step == 0 || request.step_id.as_deref() != Some(&current_step(&record)?.id) {
+        return Err(HostError::new(
+            "stale_step",
+            "This question is no longer on that step.",
+        ));
+    }
+    let old = record.clone();
+    record.step -= 1;
+    save_update(host, &old, &record).await?;
+    emit_updated(host).await;
+    Ok(record)
+}
+
 pub(crate) async fn next_step<H: Host>(
     host: &H,
     request: DecisionNextReq,

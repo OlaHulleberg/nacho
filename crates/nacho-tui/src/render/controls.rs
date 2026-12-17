@@ -583,7 +583,7 @@ fn render_dropdown_trigger(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, b
         .map(|name| format!("{} ", icons::glyph(name)))
         .unwrap_or_default();
     let arrow = if is_open { "▴" } else { "▾" };
-    let text = markdown::truncate(&format!(" {icon_s}{label} {arrow} "), usize::from(area.width));
+    let text = dropdown_caption(&icon_s, label, arrow, area.width);
     Paragraph::new(text)
         .style(Style::default().fg(fg).bg(bg))
         .render(area, buf);
@@ -593,6 +593,20 @@ fn render_dropdown_trigger(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, b
         action: HitAction::OpenDropdown(Box::new(spec)),
         focusable: true,
     });
+}
+
+fn dropdown_caption(icon: &str, label: &str, arrow: &str, width: u16) -> String {
+    let full = format!(" {icon}{label} {arrow} ");
+    if crate::measure::str_cols(&full) <= width {
+        return full;
+    }
+    if crate::measure::str_cols(label) <= width {
+        if crate::measure::str_cols(label).saturating_add(2) <= width {
+            return format!("{label} {arrow}");
+        }
+        return label.to_owned();
+    }
+    markdown::truncate(label, usize::from(width))
 }
 
 fn order_pinned_items(items: &[DropdownItem]) -> Vec<DropdownItem> {

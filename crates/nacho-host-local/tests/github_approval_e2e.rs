@@ -279,7 +279,8 @@ async fn verify_pending_card_and_approve(
         rendered.contains("Always accept for all threads"),
         "{rendered}"
     );
-    assert!(rendered.contains("For you — 1 waiting"), "{rendered}");
+    assert!(rendered.contains("For you"), "{rendered}");
+    assert!(rendered.contains(&format!("decision-pending-{request_id}")), "{rendered}");
     let approved = resolve_decision(kernel, &request_id, "accept").await?;
     assert!(approved.ok, "{approved:?}");
     assert_eq!(github.mutations.lock().unwrap().as_slice(), ["POST issue"]);

@@ -686,6 +686,17 @@ fn settings_render_and_publish_decision_actions() {
     let decisions = host.decisions.lock().unwrap().clone();
     let decision = decisions.last().expect("decision request");
     assert_eq!(decision["title"], "GitHub write approval required");
+    assert_eq!(decision["icon"], "file-pen");
+    assert!(
+        decision["inbox_label"]
+            .as_str()
+            .unwrap()
+            .ends_with("README.md")
+    );
+    let fields = decision["review"].as_array().unwrap();
+    assert!(fields.contains(&json!({"label": "Account", "value": "octocat"})));
+    assert!(fields.contains(&json!({"label": "Branch", "value": "feature"})));
+    assert!(!decision.to_string().contains("hello"));
     assert!(
         decision["summary"]
             .as_str()
