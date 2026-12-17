@@ -360,19 +360,19 @@ async fn verify_settings_section(kernel: &Kernel) -> Result<(), Box<dyn Error>> 
     assert!(rendered.contains("Import gh CLI login"), "{rendered}");
     assert!(rendered.contains("Connected as octocat"), "{rendered}");
     assert!(
-        rendered.contains("Ask before writing — writes wait for your approval."),
+        rendered.contains("Require approval before GitHub writes."),
         "{rendered}"
     );
     switch_write_policy(
         kernel,
         "full_access",
-        "Full access — all GitHub writes run without prompts.",
+        "Allow all GitHub writes without prompts.",
     )
     .await?;
     switch_write_policy(
         kernel,
         "ask",
-        "Ask before writing — writes wait for your approval.",
+        "Require approval before GitHub writes.",
     )
     .await?;
     let _ = ui_dispatch(

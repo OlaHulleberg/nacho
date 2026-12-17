@@ -163,11 +163,7 @@ fn approval_card(request: &WriteRequest) -> UiNode {
             ],
         ),
         bold(&request.summary, TextSize::Sm, UiTone::Default),
-        text(
-            &format!("{} · Account {}", request.detail, request.account),
-            TextSize::Xs,
-            UiTone::Muted,
-        ),
+        text(&request.detail, TextSize::Xs, UiTone::Muted),
         text(
             &format!(
                 "Thread {}",
@@ -437,12 +433,12 @@ fn write_policy_meta(policy: WritePolicy) -> (&'static str, &'static str, &'stat
     match policy {
         WritePolicy::FullAccess => (
             "Full access",
-            "Full access — all GitHub writes run without prompts.",
+            "Allow all GitHub writes without prompts.",
             "shield-off",
         ),
         WritePolicy::Ask => (
             "Ask before writing",
-            "Ask before writing — writes wait for your approval.",
+            "Require approval before GitHub writes.",
             "shield",
         ),
     }
