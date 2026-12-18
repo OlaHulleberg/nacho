@@ -2121,7 +2121,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "getrandom 0.3.4",
  "js-sys",
@@ -2174,7 +2174,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-codemode"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2217,7 +2217,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-durable-loop"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "js-sys",
  "nacho-contracts",
@@ -2549,7 +2549,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-boat"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "nacho-boat-client",
  "nacho-contracts",
@@ -2617,7 +2617,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-tools-core"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64 0.22.1",
  "nacho-contracts",

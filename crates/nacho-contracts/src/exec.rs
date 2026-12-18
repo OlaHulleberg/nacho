@@ -46,6 +46,8 @@ pub struct ExecRequest {
     pub language: String,
     #[serde(default)]
     pub workspace_files: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_deferred: bool,
     #[serde(default)]
     pub backend: ExecBackendHint,
     #[serde(default, skip_serializing_if = "Option::is_none")]

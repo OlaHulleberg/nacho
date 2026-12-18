@@ -6,10 +6,11 @@ use nacho_contracts::llm::ToolDef;
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::workspace::{
-    DeleteFileReq, ListFilesReq, ListFilesRes, ReadFileReq, ReadFileRes, SnapshotReq, SnapshotRes,
-    WriteFileReq,
+    DeleteFileReq, FileFingerprintsRes, FileSizesRes, ListFilesReq, ListFilesRes, ReadFileReq,
+    ReadFileRes, ReadFilesReq, ReadFilesRes, SnapshotReq, SnapshotRes, WriteFileReq,
 };
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
@@ -58,17 +59,31 @@ pub(crate) async fn dispatch<H: Host>(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
+    dispatch_with(host, service, method, input, false).await
+}
+
+pub(crate) async fn dispatch_with<H: Host>(
+    host: &H,
+    service: &str,
+    method: &str,
+    input: Value,
+    defer_workspace: bool,
+) -> Result<Value, HostError> {
     match (service, method) {
         (services::WORKSPACE, "read_file") => read_file(host, input).await,
+        (services::WORKSPACE, "read_files") => read_files(host, input).await,
         (services::WORKSPACE, "write_file") => write_file(host, input).await,
         (services::WORKSPACE, "delete_file") => delete_file(host, input).await,
         (services::WORKSPACE, "list_files") => list_files(host, input).await,
+        (services::WORKSPACE, "fingerprints") => fingerprints(host, input).await,
         (services::WORKSPACE, "snapshot") => snapshot(host, input).await,
-        (services::WORKSPACE, "file_sizes") => file_sizes(host, input).await,
+        (services::WORKSPACE, "file_sizes" | "file_sizes_uncached") => {
+            file_sizes(host, input).await
+        }
         (services::WORKSPACE, "set_hydration") => set_hydration(host, input).await,
         (services::WORKSPACE, "get_hydration") => get_hydration(host, input).await,
         (services::CODEMODE, "tool_def") => tool_def(),
-        (services::CODEMODE, "run") => run(host, input).await,
+        (services::CODEMODE, "run") => run(host, input, defer_workspace).await,
         _ => Err(unknown(service, method)),
     }
 }
@@ -131,6 +146,13 @@ async fn read_file<H: Host>(host: &H, input: Value) -> Result<Value, HostError> 
     encode(&ReadFileRes { content })
 }
 
+async fn read_files<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
+    let request: ReadFilesReq = decode(input)?;
+    let session = resolve_workspace_session_id(host, &request.session_id).await;
+    let files = vfs::read_many(host, &session, &request.paths).await?;
+    encode(&ReadFilesRes { files })
+}
+
 async fn write_file<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: WriteFileReq = decode(input)?;
     let session = resolve_workspace_session_id(host, &request.session_id).await;
@@ -152,6 +174,13 @@ async fn list_files<H: Host>(host: &H, input: Value) -> Result<Value, HostError>
     encode(&ListFilesRes { files })
 }
 
+async fn fingerprints<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
+    let request: SnapshotReq = decode(input)?;
+    let session = resolve_workspace_session_id(host, &request.session_id).await;
+    let files = vfs::fingerprints(host, &session).await?;
+    encode(&FileFingerprintsRes { files })
+}
+
 async fn snapshot<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: SnapshotReq = decode(input)?;
     let session = resolve_workspace_session_id(host, &request.session_id).await;
@@ -163,7 +192,7 @@ async fn file_sizes<H: Host>(host: &H, input: Value) -> Result<Value, HostError>
     let request: SnapshotReq = decode(input)?;
     let session = resolve_workspace_session_id(host, &request.session_id).await;
     let files = vfs::file_sizes(host, &session).await?;
-    Ok(json!({ "files": files }))
+    encode(&FileSizesRes { files })
 }
 
 fn tool_def() -> Result<Value, HostError> {
@@ -191,14 +220,22 @@ fn tool_def() -> Result<Value, HostError> {
     })
 }
 
-async fn run<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
+async fn run<H: Host>(
+    host: &H,
+    input: Value,
+    defer_workspace: bool,
+) -> Result<Value, HostError> {
     let request: CodeModeRunReq = decode(input)?;
     let logical_session_id = request
         .logical_session_id
         .clone()
         .unwrap_or_else(|| request.session_id.clone());
     let session = resolve_workspace_session_id(host, &request.session_id).await;
-    let workspace_files = vfs::snapshot(host, &session).await?;
+    let workspace_files = if defer_workspace {
+        BTreeMap::new()
+    } else {
+        vfs::snapshot(host, &session).await?
+    };
     let hydration = load_hydration(host, &session).await;
     let timeout_ms = effective_timeout_ms(request.backend, request.compute_tier, request.timeout_ms);
     let exec_request = ExecRequest {
@@ -206,6 +243,7 @@ async fn run<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
         code: request.code,
         language: request.language,
         workspace_files,
+        workspace_deferred: defer_workspace,
         backend: request.backend,
         compute_tier: request.compute_tier,
         timeout_ms,

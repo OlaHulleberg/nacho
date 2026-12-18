@@ -756,6 +756,7 @@ fn build_long_exec_req(session_id: &str) -> SandboxExecReq {
             code: "LONG_WORK".to_owned(),
             language: "shell".to_owned(),
             workspace_files: BTreeMap::from([("hello.txt".to_owned(), "world".to_owned())]),
+            workspace_deferred: false,
             backend: ExecBackendHint::Container,
             compute_tier: None,
             timeout_ms: 30_000,

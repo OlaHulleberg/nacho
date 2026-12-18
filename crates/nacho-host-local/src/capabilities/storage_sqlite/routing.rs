@@ -62,6 +62,16 @@ impl SqliteStoragePlugin {
             KvList => read()
                 .cold
                 .contains_key(&input.parse_json::<KvListReq>()?.namespace),
+            KvListKeys => false,
+            KvListPage => read()
+                .cold
+                .contains_key(&input.parse_json::<nacho_contracts::storage::KvListPageReq>()?.namespace),
+            KvListSizes => read()
+                .cold
+                .contains_key(&input.parse_json::<nacho_contracts::storage::KvListSizesReq>()?.namespace),
+            KvListHashes => read()
+                .cold
+                .contains_key(&input.parse_json::<nacho_contracts::storage::KvListHashesReq>()?.namespace),
             KvPut if staged => false,
             KvPut | KvComparePut => !input.parse_json::<WriteOptions>()?.ephemeral,
             KvDelete => !staged,

@@ -113,7 +113,7 @@ pub fn parse_stage(
     env: &BTreeMap<String, String>,
     last_code: i32,
     cwd: &str,
-    files: &BTreeMap<String, String>,
+    known: &BTreeSet<String>,
 ) -> ParsedStage {
     let raw_tokens = tokenize(stage, env, last_code);
     let mut assignments = Vec::new();
@@ -132,7 +132,7 @@ pub fn parse_stage(
             continue;
         }
         if !quoted && has_glob(&tok) {
-            let matches = expand_glob(&tok, cwd, files);
+            let matches = expand_glob(&tok, cwd, known);
             if matches.is_empty() {
                 argv.push(tok);
             } else {
@@ -314,7 +314,7 @@ pub fn has_glob(token: &str) -> bool {
     token.contains('*') || token.contains('?')
 }
 
-pub fn expand_glob(pattern: &str, cwd: &str, files: &BTreeMap<String, String>) -> Vec<String> {
+pub fn expand_glob(pattern: &str, cwd: &str, known: &BTreeSet<String>) -> Vec<String> {
     let dir_only = pattern.ends_with('/');
     let trimmed = pattern.trim_end_matches('/');
     let full_pat = resolve_path(cwd, trimmed);
@@ -325,7 +325,7 @@ pub fn expand_glob(pattern: &str, cwd: &str, files: &BTreeMap<String, String>) -
     };
     let mut hits = BTreeSet::new();
     if dir_only {
-        for dir in collect_virtual_dirs(files) {
+        for dir in collect_virtual_dirs(known) {
             if glob_match(&full_pat, &dir) {
                 let display = strip_cwd_prefix(&dir, &prefix, pattern);
                 hits.insert(format!("{display}/"));
@@ -333,7 +333,7 @@ pub fn expand_glob(pattern: &str, cwd: &str, files: &BTreeMap<String, String>) -
         }
         return hits.into_iter().collect();
     }
-    for path in files.keys() {
+    for path in known {
         if glob_match(&full_pat, path) {
             hits.insert(strip_cwd_prefix(path, &prefix, pattern));
         }
@@ -349,9 +349,9 @@ fn strip_cwd_prefix(path: &str, prefix: &str, pattern: &str) -> String {
     }
 }
 
-fn collect_virtual_dirs(files: &BTreeMap<String, String>) -> BTreeSet<String> {
+fn collect_virtual_dirs(known: &BTreeSet<String>) -> BTreeSet<String> {
     let mut dirs = BTreeSet::new();
-    for path in files.keys() {
+    for path in known {
         let mut cur = String::new();
         let parts: Vec<&str> = path.split('/').collect();
         for seg in parts.iter().take(parts.len().saturating_sub(1)) {

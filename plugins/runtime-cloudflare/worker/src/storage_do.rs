@@ -1,10 +1,15 @@
 use futures_util::lock::Mutex as AsyncMutex;
-use nacho_contracts::storage::{KvComparePutReq, KvListReq, KvListRes};
+use nacho_contracts::storage::{
+    KvComparePutReq, KvEntry, KvEntryHash, KvEntrySize, KvListHashesReq, KvListHashesRes,
+    KvListKeysReq, KvListKeysRes, KvListPageReq, KvListPageRes, KvListReq, KvListRes,
+    KvListSizesReq, KvListSizesRes,
+};
 use nacho_contracts::{services, storage};
 use nacho_kernel::{BoxFuture, Caller, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use worker::{SqlStorage, SqlStorageValue};
 
 use crate::storage_overlay::{ProviderOverlay, is_overlay_namespace, PROVIDERS_NAMESPACE};
@@ -15,6 +20,12 @@ const PLUGIN_ID: &str = "nacho.cf.storage-do";
 const VERSION: &str = "0.1.0";
 const DEFAULT_LOG_LIMIT: usize = 512;
 const MAX_LOG_LIMIT: usize = 4096;
+const DEFAULT_LIST_LIMIT: usize = 1024;
+const MAX_LIST_LIMIT: usize = 10_000;
+const DEFAULT_PAGE_LIMIT: usize = 32;
+const MAX_PAGE_LIMIT: usize = 512;
+const DEFAULT_HASH_LIMIT: usize = 64;
+const MAX_HASH_LIMIT: usize = 256;
 const CREATE_KV: &str = "CREATE TABLE IF NOT EXISTS kv (namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (namespace, key))";
 const CREATE_LOGS: &str = "CREATE TABLE IF NOT EXISTS logs (stream TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (stream, seq))";
 
@@ -36,6 +47,17 @@ struct ValueRow {
 struct KvRow {
     key: String,
     value: String,
+}
+
+#[derive(Deserialize)]
+struct KeyRow {
+    key: String,
+}
+
+#[derive(Deserialize)]
+struct KeySizeRow {
+    key: String,
+    size_bytes: i64,
 }
 
 #[derive(Deserialize)]
@@ -67,6 +89,19 @@ fn encode<T: serde::Serialize>(value: &T) -> Result<String, KernelError> {
 
 fn char_count(text: &str) -> i64 {
     text.chars().count() as i64
+}
+
+fn value_fingerprint(value_json: &str) -> (String, usize) {
+    if let Ok(text) = serde_json::from_str::<String>(value_json) {
+        return (
+            format!("{:x}", Sha256::digest(text.as_bytes())),
+            text.len(),
+        );
+    }
+    (
+        format!("{:x}", Sha256::digest(value_json.as_bytes())),
+        value_json.len(),
+    )
 }
 
 fn now_ms() -> u64 {
@@ -266,6 +301,139 @@ impl DoSqliteStoragePlugin {
         })
     }
 
+    async fn provider_list_keys(
+        &self,
+        caller: &Caller,
+        req: KvListKeysReq,
+    ) -> Result<KvListKeysRes, KernelError> {
+        if !provider_caller(caller) {
+            return Ok(KvListKeysRes { keys: Vec::new(), next: None });
+        }
+        self.refresh_provider_overlay(false).await;
+        let overlay = self.overlay.lock().await;
+        let after = req.after.as_deref();
+        let limit = req.limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
+        let mut keys: Vec<String> = overlay
+            .list(&req.prefix)
+            .into_iter()
+            .map(|entry| entry.key)
+            .filter(|key| after.is_none_or(|cursor| key.as_str() > cursor))
+            .collect();
+        let next = (keys.len() > limit).then(|| keys[limit - 1].clone());
+        keys.truncate(limit);
+        Ok(KvListKeysRes { keys, next })
+    }
+
+    async fn provider_list_page(
+        &self,
+        caller: &Caller,
+        req: KvListPageReq,
+    ) -> Result<KvListPageRes, KernelError> {
+        if !provider_caller(caller) {
+            return Ok(KvListPageRes {
+                entries: Vec::new(),
+                next: None,
+            });
+        }
+        self.refresh_provider_overlay(false).await;
+        let overlay = self.overlay.lock().await;
+        let after = req.after.as_deref();
+        let limit = req.limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, MAX_PAGE_LIMIT);
+        let mut entries: Vec<KvEntry> = overlay
+            .list(&req.prefix)
+            .into_iter()
+            .filter(|entry| after.is_none_or(|cursor| entry.key.as_str() > cursor))
+            .collect();
+        let next = (entries.len() > limit).then(|| entries[limit - 1].key.clone());
+        entries.truncate(limit);
+        Ok(KvListPageRes { entries, next })
+    }
+
+    async fn provider_list_sizes(
+        &self,
+        caller: &Caller,
+        req: KvListSizesReq,
+    ) -> Result<KvListSizesRes, KernelError> {
+        if !provider_caller(caller) {
+            return Ok(KvListSizesRes {
+                entries: Vec::new(),
+                next: None,
+            });
+        }
+        self.refresh_provider_overlay(false).await;
+        let overlay = self.overlay.lock().await;
+        let after = req.after.as_deref();
+        let limit = req.limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
+        let mut rows: Vec<KvEntry> = overlay
+            .list(&req.prefix)
+            .into_iter()
+            .filter(|entry| after.is_none_or(|cursor| entry.key.as_str() > cursor))
+            .collect();
+        let next = (rows.len() > limit).then(|| rows[limit - 1].key.clone());
+        rows.truncate(limit);
+        let entries = rows
+            .into_iter()
+            .filter_map(|entry| {
+                entry.value.as_str().map(|content| KvEntrySize {
+                    key: entry.key,
+                    size_bytes: content.len(),
+                })
+            })
+            .collect();
+        Ok(KvListSizesRes { entries, next })
+    }
+
+    async fn provider_list_hashes(
+        &self,
+        caller: &Caller,
+        req: KvListHashesReq,
+    ) -> Result<KvListHashesRes, KernelError> {
+        if !provider_caller(caller) {
+            return Ok(KvListHashesRes {
+                entries: Vec::new(),
+                next: None,
+            });
+        }
+        self.refresh_provider_overlay(false).await;
+        let overlay = self.overlay.lock().await;
+        let after = req.after.as_deref();
+        let limit = req
+            .limit
+            .unwrap_or(DEFAULT_HASH_LIMIT)
+            .clamp(1, MAX_HASH_LIMIT);
+        let mut rows: Vec<KvEntry> = overlay
+            .list(&req.prefix)
+            .into_iter()
+            .filter(|entry| after.is_none_or(|cursor| entry.key.as_str() > cursor))
+            .collect();
+        let next = (rows.len() > limit).then(|| rows[limit - 1].key.clone());
+        rows.truncate(limit);
+        let entries = rows
+            .into_iter()
+            .map(|entry| {
+                let (sha256, size_bytes) = match entry.value.as_str() {
+                    Some(text) => (
+                        format!("{:x}", Sha256::digest(text.as_bytes())),
+                        text.len(),
+                    ),
+                    None => {
+                        let raw = serde_json::to_string(&entry.value).unwrap_or_default();
+                        (
+                            format!("{:x}", Sha256::digest(raw.as_bytes())),
+                            raw.len(),
+                        )
+                    }
+                };
+                KvEntryHash {
+                    key: entry.key,
+                    sha256,
+                    size_bytes,
+                }
+            })
+            .collect();
+        Ok(KvListHashesRes { entries, next })
+    }
+
     async fn provider_list(&self, caller: &Caller, req: KvListReq) -> Result<KvListRes, KernelError> {
         if !provider_caller(caller) {
             return Ok(KvListRes { entries: Vec::new() });
@@ -386,6 +554,101 @@ impl DoSqliteStoragePlugin {
         Ok(serde_json::json!({ "ok": true }))
     }
 
+    fn kv_list_keys_sync(&self, req: storage::KvListKeysReq) -> Result<KvListKeysRes, KernelError> {
+        let limit = req.limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
+        let rows: Vec<KeyRow> = self.rows(
+            "SELECT key FROM kv WHERE namespace = ? AND substr(key, 1, ?) = ? AND key > ? ORDER BY key LIMIT ?",
+            vec![
+                req.namespace.into(),
+                char_count(&req.prefix).into(),
+                req.prefix.into(),
+                req.after.unwrap_or_default().into(),
+                ((limit + 1) as i64).into(),
+            ],
+        )?;
+        let mut keys: Vec<String> = rows.into_iter().map(|row| row.key).collect();
+        let next = (keys.len() > limit).then(|| keys[limit - 1].clone());
+        keys.truncate(limit);
+        Ok(KvListKeysRes { keys, next })
+    }
+
+    fn kv_list_page_sync(&self, req: storage::KvListPageReq) -> Result<KvListPageRes, KernelError> {
+        let limit = req.limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, MAX_PAGE_LIMIT);
+        let rows: Vec<KvRow> = self.rows(
+            "SELECT key, value FROM kv WHERE namespace = ? AND substr(key, 1, ?) = ? AND key > ? ORDER BY key LIMIT ?",
+            vec![
+                req.namespace.into(),
+                char_count(&req.prefix).into(),
+                req.prefix.into(),
+                req.after.unwrap_or_default().into(),
+                ((limit + 1) as i64).into(),
+            ],
+        )?;
+        let has_more = rows.len() > limit;
+        let mut entries = Vec::with_capacity(rows.len().min(limit));
+        for row in rows.into_iter().take(limit) {
+            entries.push(KvEntry {
+                key: row.key,
+                value: decode(&row.value)?,
+            });
+        }
+        let next = has_more.then(|| entries.last().map(|entry| entry.key.clone())).flatten();
+        Ok(KvListPageRes { entries, next })
+    }
+
+    fn kv_list_sizes_sync(&self, req: KvListSizesReq) -> Result<KvListSizesRes, KernelError> {
+        let limit = req.limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
+        let rows: Vec<KeySizeRow> = self.rows(
+            "SELECT key, CASE WHEN json_type(value) = 'text' THEN length(CAST(json_extract(value, '$') AS BLOB)) ELSE 0 END AS size_bytes FROM kv WHERE namespace = ? AND substr(key, 1, ?) = ? AND key > ? ORDER BY key LIMIT ?",
+            vec![
+                req.namespace.into(),
+                char_count(&req.prefix).into(),
+                req.prefix.into(),
+                req.after.unwrap_or_default().into(),
+                ((limit + 1) as i64).into(),
+            ],
+        )?;
+        let mut entries = rows
+            .into_iter()
+            .map(|row| KvEntrySize {
+                key: row.key,
+                size_bytes: row.size_bytes.max(0) as usize,
+            })
+            .collect::<Vec<_>>();
+        let next = (entries.len() > limit).then(|| entries[limit - 1].key.clone());
+        entries.truncate(limit);
+        Ok(KvListSizesRes { entries, next })
+    }
+
+    fn kv_list_hashes_sync(&self, req: KvListHashesReq) -> Result<KvListHashesRes, KernelError> {
+        let limit = req
+            .limit
+            .unwrap_or(DEFAULT_HASH_LIMIT)
+            .clamp(1, MAX_HASH_LIMIT);
+        let rows: Vec<KvRow> = self.rows(
+            "SELECT key, value FROM kv WHERE namespace = ? AND substr(key, 1, ?) = ? AND key > ? ORDER BY key LIMIT ?",
+            vec![
+                req.namespace.into(),
+                char_count(&req.prefix).into(),
+                req.prefix.into(),
+                req.after.unwrap_or_default().into(),
+                ((limit + 1) as i64).into(),
+            ],
+        )?;
+        let has_more = rows.len() > limit;
+        let mut entries = Vec::with_capacity(rows.len().min(limit));
+        for row in rows.into_iter().take(limit) {
+            let (sha256, size_bytes) = value_fingerprint(&row.value);
+            entries.push(KvEntryHash {
+                key: row.key,
+                sha256,
+                size_bytes,
+            });
+        }
+        let next = has_more.then(|| entries.last().map(|entry| entry.key.clone())).flatten();
+        Ok(KvListHashesRes { entries, next })
+    }
+
     fn kv_list_sync(&self, req: storage::KvListReq) -> Result<storage::KvListRes, KernelError> {
         let rows: Vec<KvRow> = if req.prefix.is_empty() {
             self.rows(
@@ -462,6 +725,54 @@ impl DoSqliteStoragePlugin {
         self.kv_list_sync(req)
     }
 
+    async fn kv_list_keys(
+        &self,
+        caller: &Caller,
+        req: KvListKeysReq,
+    ) -> Result<KvListKeysRes, KernelError> {
+        check_namespace(caller, &req.namespace)?;
+        if self.session && is_overlay_namespace(&req.namespace) {
+            return self.provider_list_keys(caller, req).await;
+        }
+        self.kv_list_keys_sync(req)
+    }
+
+    async fn kv_list_page(
+        &self,
+        caller: &Caller,
+        req: KvListPageReq,
+    ) -> Result<KvListPageRes, KernelError> {
+        check_namespace(caller, &req.namespace)?;
+        if self.session && is_overlay_namespace(&req.namespace) {
+            return self.provider_list_page(caller, req).await;
+        }
+        self.kv_list_page_sync(req)
+    }
+
+    async fn kv_list_sizes(
+        &self,
+        caller: &Caller,
+        req: KvListSizesReq,
+    ) -> Result<KvListSizesRes, KernelError> {
+        check_namespace(caller, &req.namespace)?;
+        if self.session && is_overlay_namespace(&req.namespace) {
+            return self.provider_list_sizes(caller, req).await;
+        }
+        self.kv_list_sizes_sync(req)
+    }
+
+    async fn kv_list_hashes(
+        &self,
+        caller: &Caller,
+        req: KvListHashesReq,
+    ) -> Result<KvListHashesRes, KernelError> {
+        check_namespace(caller, &req.namespace)?;
+        if self.session && is_overlay_namespace(&req.namespace) {
+            return self.provider_list_hashes(caller, req).await;
+        }
+        self.kv_list_hashes_sync(req)
+    }
+
     async fn kv_compare_put(
         &self,
         caller: &Caller,
@@ -528,6 +839,10 @@ async fn dispatch(
         "kv_put" => Payload::json(&plugin.kv_put(caller, input.parse_json()?).await?),
         "kv_delete" => Payload::json(&plugin.kv_delete(caller, input.parse_json()?).await?),
         "kv_list" => Payload::json(&plugin.kv_list(caller, input.parse_json()?).await?),
+        "kv_list_keys" => Payload::json(&plugin.kv_list_keys(caller, input.parse_json()?).await?),
+        "kv_list_page" => Payload::json(&plugin.kv_list_page(caller, input.parse_json()?).await?),
+        "kv_list_sizes" => Payload::json(&plugin.kv_list_sizes(caller, input.parse_json()?).await?),
+        "kv_list_hashes" => Payload::json(&plugin.kv_list_hashes(caller, input.parse_json()?).await?),
         "providers_overlay_refresh" => {
             let request = if input.body.is_empty() {
                 Value::Null

@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::pin;
+use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 
 use nacho_contracts::exec::{ExecBackendHint, ExecRequest};
 
-use super::{command_needs_container, run_stateful};
+use super::{
+    FileLoader, LazyWorkspace, LoadFuture, command_needs_container, run_lazy, run_stateful,
+};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
     let mut fut = pin!(fut);
@@ -25,6 +28,7 @@ fn req(code: &str, files: Vec<(&str, &str)>) -> ExecRequest {
             .into_iter()
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect(),
+        workspace_deferred: false,
         backend: ExecBackendHint::Auto,
         compute_tier: None,
         timeout_ms: 15_000,
@@ -126,6 +130,53 @@ fn supports_sed_awk_jq_sort_uniq_cut_tr_diff_xargs_and_test() {
 }
 
 #[test]
+fn supports_ls_find_grep_rg_and_rg_files() {
+    let files = vec![
+        ("README.md", "hello world\nalpha"),
+        ("src/lib.rs", "pub fn alpha() {}\nlet beta = 1;"),
+        ("src/main.rs", "fn main() { let beta = 2; }"),
+    ];
+    let listing = block_on(run_stateful(
+        &req("rg --files", files.clone()),
+        String::new(),
+        BTreeMap::new(),
+        true,
+    ));
+    assert_eq!(listing.result.exit_code, 0);
+    assert_eq!(listing.result.stdout, "README.md\nsrc/lib.rs\nsrc/main.rs");
+
+    let filtered = block_on(run_stateful(
+        &req("rg --files -g '*.rs'", files.clone()),
+        String::new(),
+        BTreeMap::new(),
+        true,
+    ));
+    assert_eq!(filtered.result.exit_code, 0);
+    assert_eq!(filtered.result.stdout, "src/lib.rs\nsrc/main.rs");
+
+    let grep = block_on(run_stateful(
+        &req("grep -rn alpha src README.md", files.clone()),
+        String::new(),
+        BTreeMap::new(),
+        true,
+    ));
+    assert_eq!(grep.result.exit_code, 0);
+    assert!(grep.result.stdout.contains("README.md:2:alpha"));
+    assert!(grep.result.stdout.contains("src/lib.rs:1:pub fn alpha"));
+
+    let rg = block_on(run_stateful(
+        &req("rg -n -i BETA src", files),
+        String::new(),
+        BTreeMap::new(),
+        true,
+    ));
+    assert_eq!(rg.result.exit_code, 0);
+    assert_eq!(rg.result.stdout.matches("beta").count(), 2);
+    assert_eq!(command_needs_container("rg --files -g '*.rs'"), None);
+    assert_eq!(command_needs_container("grep -rn alpha src"), None);
+}
+
+#[test]
 fn detects_container_escalation_for_cargo_bash_and_host_paths() {
     assert_eq!(
         command_needs_container("cd crates && cargo test --workspace"),
@@ -220,4 +271,132 @@ fn parses_curl_flags_and_dns_targets() {
         super::net::extract_dns_target("nslookup", &["google.com".to_owned()]),
         Some(("google.com".to_owned(), "A".to_owned()))
     );
+}
+
+
+struct TestLoader {
+    files: BTreeMap<String, String>,
+    requests: Mutex<Vec<Vec<String>>>,
+}
+
+impl FileLoader for TestLoader {
+    fn load<'a>(&'a self, paths: Vec<String>) -> LoadFuture<'a> {
+        self.requests
+            .lock()
+            .unwrap()
+            .push(paths.clone());
+        let files = self
+            .files
+            .iter()
+            .filter(|(path, _)| paths.contains(path))
+            .map(|(path, content)| (path.clone(), content.clone()))
+            .collect();
+        Box::pin(async move { Ok(files) })
+    }
+}
+
+fn lazy_req(code: &str) -> ExecRequest {
+    let mut request = req(code, vec![]);
+    request.workspace_deferred = true;
+    request
+}
+
+#[test]
+fn lazy_shell_lists_keys_and_sizes_without_loading_contents() {
+    let files = BTreeMap::from([
+        ("README.md".to_owned(), "hello world".to_owned()),
+        ("src/main.rs".to_owned(), "fn main() {}\n".to_owned()),
+    ]);
+    let sizes = files
+        .iter()
+        .map(|(path, content)| (path.clone(), content.len()))
+        .collect();
+    let loader = TestLoader {
+        files: files.clone(),
+        requests: Mutex::new(Vec::new()),
+    };
+    let outcome = block_on(run_lazy(
+        &lazy_req("ls -l README.md && find src -name '*.rs'"),
+        LazyWorkspace {
+            keys: files.keys().cloned().collect(),
+            sizes,
+            loader: &loader,
+        },
+        String::new(),
+        BTreeMap::new(),
+        true,
+    ));
+    assert_eq!(outcome.result.exit_code, 0);
+    assert!(outcome.result.stdout.contains("README.md"));
+    assert!(outcome.result.stdout.contains("src/main.rs"));
+    assert!(loader.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn lazy_shell_loads_only_files_needed_by_commands() {
+    let files = BTreeMap::from([
+        ("README.md".to_owned(), "hello world".to_owned()),
+        ("notes.txt".to_owned(), "needle\n".to_owned()),
+        ("src/main.rs".to_owned(), "fn main() {}\n".to_owned()),
+    ]);
+    let sizes = files
+        .iter()
+        .map(|(path, content)| (path.clone(), content.len()))
+        .collect();
+    let loader = TestLoader {
+        files: files.clone(),
+        requests: Mutex::new(Vec::new()),
+    };
+    let outcome = block_on(run_lazy(
+        &lazy_req("grep needle notes.txt | head -1"),
+        LazyWorkspace {
+            keys: files.keys().cloned().collect(),
+            sizes,
+            loader: &loader,
+        },
+        String::new(),
+        BTreeMap::new(),
+        true,
+    ));
+    assert_eq!(outcome.result.exit_code, 0);
+    assert_eq!(outcome.result.stdout, "notes.txt:1:needle");
+    let requested = loader.requests.lock().unwrap().clone();
+    assert_eq!(requested, vec![vec!["notes.txt".to_owned()]]);
+}
+
+#[test]
+fn lazy_shell_tracks_edits_to_unloaded_files() {
+    let files = BTreeMap::from([
+        ("README.md".to_owned(), "hello".to_owned()),
+        ("old.txt".to_owned(), "bye".to_owned()),
+    ]);
+    let sizes = files
+        .iter()
+        .map(|(path, content)| (path.clone(), content.len()))
+        .collect();
+    let loader = TestLoader {
+        files: files.clone(),
+        requests: Mutex::new(Vec::new()),
+    };
+    let outcome = block_on(run_lazy(
+        &lazy_req("cp README.md copy.md && rm old.txt && ls"),
+        LazyWorkspace {
+            keys: files.keys().cloned().collect(),
+            sizes,
+            loader: &loader,
+        },
+        String::new(),
+        BTreeMap::new(),
+        true,
+    ));
+    assert_eq!(outcome.result.exit_code, 0);
+    assert_eq!(
+        outcome.result.file_changes.get("copy.md").map(String::as_str),
+        Some("hello")
+    );
+    assert_eq!(outcome.result.deleted_files, vec!["old.txt".to_owned()]);
+    assert!(outcome.result.stdout.contains("README.md"));
+    assert!(!outcome.result.stdout.contains("old.txt"));
+    let requested = loader.requests.lock().unwrap().clone();
+    assert_eq!(requested, vec![vec!["README.md".to_owned()]]);
 }

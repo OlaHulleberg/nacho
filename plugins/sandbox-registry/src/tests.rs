@@ -372,6 +372,7 @@ fn exec_fails_over_on_quota_exhausted_and_records_usage() {
             code: "cargo test".to_owned(),
             language: "shell".to_owned(),
             workspace_files: BTreeMap::new(),
+            workspace_deferred: false,
             backend: ExecBackendHint::Container,
             compute_tier: None,
             timeout_ms: 30_000,

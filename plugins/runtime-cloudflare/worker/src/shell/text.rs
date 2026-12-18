@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use super::ShellState;
 use super::fs_cmds::read_input;
-use super::parser::resolve_path;
+use super::parser::{glob_match, resolve_path};
 
 pub fn cmd_echo(args: &[String]) -> (String, String, i32) {
     let mut no_newline = false;
@@ -112,6 +112,62 @@ struct GrepOpts {
     ignore_case: bool,
     invert: bool,
     mode: GrepMode,
+}
+
+pub fn cmd_rg_files(state: &ShellState, args: &[String]) -> (String, String, i32) {
+    let mut globs = Vec::new();
+    let mut paths = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if (arg == "-g" || arg == "--glob") && index + 1 < args.len() {
+            globs.push(args[index + 1].clone());
+            index += 2;
+            continue;
+        }
+        if let Some(pattern) = arg.strip_prefix("--glob=") {
+            globs.push(pattern.to_owned());
+            index += 1;
+            continue;
+        }
+        if !arg.starts_with('-') {
+            paths.push(resolve_path(&state.cwd, arg));
+        }
+        index += 1;
+    }
+    if paths.is_empty() {
+        paths.push(state.cwd.clone());
+    }
+    let mut matches = Vec::new();
+    for path in &state.known {
+        let under = paths.iter().any(|target| {
+            target.is_empty()
+                || path == target
+                || path.starts_with(&format!("{target}/"))
+        });
+        if !under {
+            continue;
+        }
+        if !globs.is_empty()
+            && !globs
+                .iter()
+                .any(|pattern| glob_match(pattern, path) || glob_match(pattern, path.rsplit('/').next().unwrap_or(path)))
+        {
+            continue;
+        }
+        let display = if state.cwd.is_empty() {
+            path.clone()
+        } else {
+            path.strip_prefix(&format!("{}/", state.cwd))
+                .unwrap_or(path)
+                .to_owned()
+        };
+        matches.push(display);
+    }
+    matches.sort();
+    matches.dedup();
+    let code = if matches.is_empty() { 1 } else { 0 };
+    (matches.join("\n"), String::new(), code)
 }
 
 pub fn cmd_grep(state: &ShellState, args: &[String], stdin: &str) -> (String, String, i32) {

@@ -6,9 +6,8 @@ use std::sync::Mutex;
 
 use nacho_contracts::llm::ToolDef;
 use nacho_contracts::projects::{
-    GetSessionProjectReq, LocalFileEntry, LocalFsEditReq, LocalFsListReq, LocalFsListRes,
-    LocalFsReadReq, LocalFsReadRes, LocalFsSearchReq, LocalFsSearchRes, LocalFsWriteReq,
-    ProjectInfo, SearchHit, SessionProjectRes, ShellRunReq, ShellRunRes,
+    GetSessionProjectReq, LocalFsEditReq, LocalFsReadReq, LocalFsReadRes, LocalFsWriteReq,
+    ProjectInfo, SessionProjectRes, ShellRunReq, ShellRunRes,
 };
 use nacho_contracts::services;
 use nacho_contracts::storage::{
@@ -16,9 +15,7 @@ use nacho_contracts::storage::{
 };
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes, RegisterToolReq};
 use nacho_contracts::topics;
-use nacho_contracts::workspace::{
-    ListFilesReq, ListFilesRes, ReadFileReq, ReadFileRes, SnapshotRes, WriteFileReq,
-};
+use nacho_contracts::workspace::{ReadFileReq, ReadFileRes, SnapshotRes, WriteFileReq};
 use nacho_kernel::PluginInstance;
 use serde_json::{Value, json};
 
@@ -82,12 +79,9 @@ impl FakeHost {
             (services::FS_LOCAL, "read") => self.fs_read(input),
             (services::FS_LOCAL, "write") => self.fs_write(input),
             (services::FS_LOCAL, "edit") => self.fs_edit(input),
-            (services::FS_LOCAL, "list") => self.fs_list(input),
-            (services::FS_LOCAL, "search") => self.fs_search(input),
             (services::SHELL_LOCAL, "run") => self.shell_run(input),
             (services::WORKSPACE, "read_file") => self.vfs_read(input),
             (services::WORKSPACE, "write_file") => self.vfs_write(input),
-            (services::WORKSPACE, "list_files") => self.vfs_list(input),
             (services::WORKSPACE, "snapshot") => self.vfs_snapshot(input),
             (services::CODEMODE, "run") => {
                 *self
@@ -200,51 +194,6 @@ impl FakeHost {
         Ok(Value::Null)
     }
 
-    fn fs_list(&self, input: Value) -> Result<Value, HostError> {
-        self.fs_ready()?;
-        let request: LocalFsListReq = decode(input)?;
-        let entries = self
-            .files
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .iter()
-            .filter(|(path, _)| path.starts_with(&request.path))
-            .map(|(path, content)| LocalFileEntry {
-                path: path.clone(),
-                size_bytes: content.len() as u64,
-                is_dir: false,
-            })
-            .collect();
-        encode(&LocalFsListRes { entries })
-    }
-
-    fn fs_search(&self, input: Value) -> Result<Value, HostError> {
-        self.fs_ready()?;
-        let request: LocalFsSearchReq = decode(input)?;
-        let needle = request.query.to_lowercase();
-        let mut hits = Vec::new();
-        for (path, content) in self
-            .files
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .iter()
-        {
-            if !request.path.is_empty() && !path.starts_with(&request.path) {
-                continue;
-            }
-            for (index, line) in content.lines().enumerate() {
-                if line.to_lowercase().contains(&needle) {
-                    hits.push(SearchHit {
-                        path: path.clone(),
-                        line_no: index as u32 + 1,
-                        line: line.to_owned(),
-                    });
-                }
-            }
-        }
-        encode(&LocalFsSearchRes { hits })
-    }
-
     fn shell_run(&self, input: Value) -> Result<Value, HostError> {
         if !self.shell {
             return Err(HostError::new(
@@ -279,19 +228,6 @@ impl FakeHost {
             .unwrap_or_else(|error| error.into_inner())
             .insert(request.path, request.content);
         Ok(Value::Null)
-    }
-
-    fn vfs_list(&self, input: Value) -> Result<Value, HostError> {
-        let request: ListFilesReq = decode(input)?;
-        let files = self
-            .files
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .keys()
-            .filter(|path| path.starts_with(&request.prefix))
-            .cloned()
-            .collect();
-        encode(&ListFilesRes { files })
     }
 
     fn vfs_snapshot(&self, _input: Value) -> Result<Value, HostError> {
@@ -490,13 +426,13 @@ fn list_defs_exposes_builtin_coding_tools() {
         "read_file",
         "write_file",
         "edit_file",
-        "list_files",
-        "search_files",
         "run_command",
         "code_exec",
     ] {
         assert!(names.contains(&expected), "missing {expected}");
     }
+    assert!(!names.contains(&"list_files"));
+    assert!(!names.contains(&"search_files"));
 }
 
 #[test]
@@ -582,29 +518,6 @@ fn edit_file_reports_missing_snippet() {
     );
     assert!(!response.ok);
     assert!(response.output.contains("not found"));
-}
-
-#[test]
-fn list_and_search_use_local_project() {
-    let host = FakeHost::new();
-    let listing = invoke(&host, "list_files", json!({"path": "src"}));
-    assert!(listing.ok);
-    assert!(listing.output.contains("src/lib.rs"));
-    let search = invoke(&host, "search_files", json!({"query": "BETA"}));
-    assert!(search.ok);
-    assert!(search.output.contains("docs/readme.md:1"));
-}
-
-#[test]
-fn search_scans_workspace_snapshot() {
-    let host = FakeHost::without_project();
-    let response = invoke(
-        &host,
-        "search_files",
-        json!({"query": "alpha", "path": "src"}),
-    );
-    assert!(response.ok);
-    assert!(response.output.contains("src/lib.rs:1"));
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use nacho_contracts::storage::LogEntry;
@@ -93,6 +93,21 @@ impl MemoryCache {
             ));
         }
         Ok(())
+    }
+
+    pub(super) fn keys(&self, ns: &str, prefix: &str) -> Vec<String> {
+        let mut keys = BTreeSet::new();
+        if let Some(cold) = self.cold.get(ns) {
+            keys.extend(cold.iter().filter(|key| key.starts_with(prefix)).cloned());
+        }
+        for map in [self.kv.get(ns), self.overlay.get(ns)].into_iter().flatten() {
+            keys.extend(
+                map.keys()
+                    .filter(|key| key.starts_with(prefix))
+                    .cloned(),
+            );
+        }
+        keys.into_iter().collect()
     }
 
     pub(super) fn entries(&self, ns: &str, prefix: &str) -> Vec<super::KvEntry> {

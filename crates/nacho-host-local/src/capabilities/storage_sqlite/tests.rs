@@ -1,6 +1,10 @@
 use std::sync::Arc;
 
 use super::*;
+use nacho_contracts::storage::{
+    KvListHashesReq, KvListHashesRes, KvListKeysReq, KvListKeysRes, KvListPageReq, KvListPageRes,
+    KvListSizesReq, KvListSizesRes,
+};
 use serde::Serialize;
 use serde_json::json;
 
@@ -124,6 +128,134 @@ fn kv_survives_put_get_delete_and_prefix_listing() {
 
     delete(&plugin, "sessions", "a");
     assert_eq!(get(&plugin, "sessions", "a"), None);
+}
+
+fn keys_page(
+    plugin: &SqliteStoragePlugin,
+    after: Option<&str>,
+    limit: usize,
+) -> KvListKeysRes {
+    let req = KvListKeysReq {
+        namespace: "ns".into(),
+        prefix: "a".into(),
+        after: after.map(str::to_owned),
+        limit: Some(limit),
+    };
+    plugin
+        .kv_list_keys(&Caller::Host, Payload::json(&req).unwrap())
+        .unwrap()
+        .parse_json()
+        .unwrap()
+}
+
+fn page(plugin: &SqliteStoragePlugin, after: Option<&str>, limit: usize) -> KvListPageRes {
+    let req = KvListPageReq {
+        namespace: "ns".into(),
+        prefix: String::new(),
+        after: after.map(str::to_owned),
+        limit: Some(limit),
+    };
+    plugin
+        .kv_list_page(&Caller::Host, Payload::json(&req).unwrap())
+        .unwrap()
+        .parse_json()
+        .unwrap()
+}
+
+fn sizes_page(
+    plugin: &SqliteStoragePlugin,
+    after: Option<&str>,
+    limit: usize,
+) -> KvListSizesRes {
+    let req = KvListSizesReq {
+        namespace: "ns".into(),
+        prefix: String::new(),
+        after: after.map(str::to_owned),
+        limit: Some(limit),
+    };
+    plugin
+        .kv_list_sizes(&Caller::Host, Payload::json(&req).unwrap())
+        .unwrap()
+        .parse_json()
+        .unwrap()
+}
+
+fn open_paged_fixture() -> (SqliteStoragePlugin, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("nacho-storage-page-{}", std::process::id()));
+    let path = dir.join("store.sqlite");
+    std::fs::create_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_file(&path);
+    {
+        let plugin = SqliteStoragePlugin::open(&path).unwrap();
+        put(&plugin, "ns", "a", json!("alpha"));
+        put(&plugin, "ns", "ab", json!("bravo"));
+        put(&plugin, "ns", "b", json!("charlie"));
+        put(&plugin, "other", "a", json!("ignored"));
+    }
+    (SqliteStoragePlugin::open(&path).unwrap(), dir)
+}
+
+#[test]
+fn key_only_list_paginates_from_cold_namespace() {
+    let (plugin, dir) = open_paged_fixture();
+    let first = keys_page(&plugin, None, 1);
+    assert_eq!(first.keys, vec!["a"]);
+    assert_eq!(first.next.as_deref(), Some("a"));
+    let second = keys_page(&plugin, first.next.as_deref(), 1);
+    assert_eq!(second.keys, vec!["ab"]);
+    assert_eq!(second.next, None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn value_and_size_lists_page_with_cursor() {
+    let (plugin, dir) = open_paged_fixture();
+    let first = page(&plugin, None, 2);
+    let keys: Vec<&str> = first.entries.iter().map(|e| e.key.as_str()).collect();
+    assert_eq!(keys, vec!["a", "ab"]);
+    assert_eq!(first.next.as_deref(), Some("ab"));
+    let second = page(&plugin, first.next.as_deref(), 2);
+    assert_eq!(second.entries.len(), 1);
+    assert_eq!(second.entries[0].key, "b");
+    assert_eq!(second.entries[0].value, json!("charlie"));
+    assert_eq!(second.next, None);
+    let first_sizes = sizes_page(&plugin, None, 2);
+    assert_eq!(first_sizes.entries[0].size_bytes, 5);
+    assert_eq!(first_sizes.entries[1].size_bytes, 5);
+    assert_eq!(first_sizes.next.as_deref(), Some("ab"));
+    let second_sizes = sizes_page(&plugin, first_sizes.next.as_deref(), 2);
+    assert_eq!(second_sizes.entries.len(), 1);
+    assert_eq!(second_sizes.entries[0].key, "b");
+    assert_eq!(second_sizes.entries[0].size_bytes, 7);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn hash_list_pages_with_content_sha256() {
+    let (plugin, dir) = open_paged_fixture();
+    let hashes = hashes_page(&plugin);
+    assert_eq!(hashes.entries.len(), 3);
+    assert_eq!(hashes.entries[0].key, "a");
+    assert_eq!(hashes.entries[0].size_bytes, 5);
+    assert_eq!(
+        hashes.entries[0].sha256,
+        "8ed3f6ad685b959ead7022518e1af76cd816f8e8ec7ccdda1ed4018e8f2223f8"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn hashes_page(plugin: &SqliteStoragePlugin) -> KvListHashesRes {
+    let req = KvListHashesReq {
+        namespace: "ns".into(),
+        prefix: String::new(),
+        after: None,
+        limit: Some(10),
+    };
+    plugin
+        .kv_list_hashes(&Caller::Host, Payload::json(&req).unwrap())
+        .unwrap()
+        .parse_json()
+        .unwrap()
 }
 
 #[test]

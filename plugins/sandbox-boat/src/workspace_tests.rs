@@ -264,3 +264,28 @@ fn workspace_script_rejects_conflicts_and_symlinks_and_handles_changed_origin() 
         assert!(run_workspace(&root, &symlink_update, &[]).is_err());
     }
 }
+
+
+#[test]
+fn workspace_script_applies_chunked_updates() {
+    if !python_available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    let chunk = PathBuf::from(format!("/tmp/nacho-chunk-test-{}.json", std::process::id()));
+    std::fs::write(&chunk, r#"{"a.txt":"one","b.txt":"two"}"#).unwrap();
+    let payload = json!({
+        "initial": true,
+        "previous": null,
+        "hydration": null,
+        "files": {},
+        "chunks": [chunk.to_string_lossy()],
+        "deleted": []
+    });
+    let result = run_workspace(&root, &payload, &[]);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one");
+    assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "two");
+    assert!(!chunk.exists());
+}

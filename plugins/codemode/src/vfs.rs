@@ -1,10 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use nacho_contracts::workspace::FileFingerprint;
 use nacho_contracts::services;
-use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
+use nacho_contracts::storage::{
+    KvDeleteReq, KvGetReq, KvGetRes, KvListHashesReq, KvListHashesRes, KvListKeysReq,
+    KvListKeysRes, KvListPageReq, KvListPageRes, KvListSizesReq, KvListSizesRes, KvPutReq,
+};
 use serde_json::Value;
 
 use crate::host::{Host, HostError, call_json, call_void};
+
+const KEY_PAGE: usize = 1024;
+const VALUE_PAGE: usize = 32;
+const HASH_PAGE: usize = 64;
 
 pub(crate) struct CommitReport {
     pub modified: Vec<String>,
@@ -43,6 +51,20 @@ pub(crate) async fn read<H: Host>(
     Ok(response.value.and_then(string_value))
 }
 
+pub(crate) async fn read_many<H: Host>(
+    host: &H,
+    session_id: &str,
+    paths: &[String],
+) -> Result<BTreeMap<String, String>, HostError> {
+    let mut files = BTreeMap::new();
+    for path in paths {
+        if let Some(content) = read(host, session_id, path).await? {
+            files.insert(path.clone(), content);
+        }
+    }
+    Ok(files)
+}
+
 pub(crate) async fn write<H: Host>(
     host: &H,
     session_id: &str,
@@ -76,16 +98,23 @@ pub(crate) async fn list<H: Host>(
     session_id: &str,
     prefix: &str,
 ) -> Result<Vec<String>, HostError> {
-    let request = KvListReq {
-        namespace: namespace(session_id),
-        prefix: prefix.to_owned(),
-    };
-    let response: KvListRes = call_json(host, services::STORAGE, "kv_list", &request).await?;
-    let paths = response
-        .entries
-        .into_iter()
-        .map(|entry| entry.key)
-        .collect::<BTreeSet<_>>();
+    let mut paths = BTreeSet::new();
+    let mut after = None;
+    loop {
+        let request = KvListKeysReq {
+            namespace: namespace(session_id),
+            prefix: prefix.to_owned(),
+            after,
+            limit: Some(KEY_PAGE),
+        };
+        let response: KvListKeysRes =
+            call_json(host, services::STORAGE, "kv_list_keys", &request).await?;
+        paths.extend(response.keys);
+        match response.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
     Ok(paths.into_iter().collect())
 }
 
@@ -93,32 +122,99 @@ pub(crate) async fn snapshot<H: Host>(
     host: &H,
     session_id: &str,
 ) -> Result<BTreeMap<String, String>, HostError> {
-    let request = KvListReq {
-        namespace: namespace(session_id),
-        prefix: String::new(),
-    };
-    let response: KvListRes = call_json(host, services::STORAGE, "kv_list", &request).await?;
-    Ok(response
-        .entries
-        .into_iter()
-        .filter_map(|entry| string_value(entry.value).map(|content| (entry.key, content)))
-        .collect())
+    let mut files = BTreeMap::new();
+    let mut after = None;
+    loop {
+        let response = list_page(host, session_id, "", after, VALUE_PAGE).await?;
+        files.extend(
+            response
+                .entries
+                .into_iter()
+                .filter_map(|entry| string_value(entry.value).map(|content| (entry.key, content))),
+        );
+        match response.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    Ok(files)
 }
 
 pub(crate) async fn file_sizes<H: Host>(
     host: &H,
     session_id: &str,
 ) -> Result<BTreeMap<String, usize>, HostError> {
-    let request = KvListReq {
+    let mut sizes = BTreeMap::new();
+    let mut after = None;
+    loop {
+        let request = KvListSizesReq {
+            namespace: namespace(session_id),
+            prefix: String::new(),
+            after,
+            limit: Some(KEY_PAGE),
+        };
+        let response: KvListSizesRes =
+            call_json(host, services::STORAGE, "kv_list_sizes", &request).await?;
+        sizes.extend(
+            response
+                .entries
+                .into_iter()
+                .map(|entry| (entry.key, entry.size_bytes)),
+        );
+        match response.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    Ok(sizes)
+}
+
+pub(crate) async fn fingerprints<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<BTreeMap<String, FileFingerprint>, HostError> {
+    let mut files = BTreeMap::new();
+    let mut after = None;
+    loop {
+        let request = KvListHashesReq {
+            namespace: namespace(session_id),
+            prefix: String::new(),
+            after,
+            limit: Some(HASH_PAGE),
+        };
+        let response: KvListHashesRes =
+            call_json(host, services::STORAGE, "kv_list_hashes", &request).await?;
+        files.extend(response.entries.into_iter().map(|entry| {
+            (
+                entry.key,
+                FileFingerprint {
+                    sha256: entry.sha256,
+                    size: entry.size_bytes,
+                },
+            )
+        }));
+        match response.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    Ok(files)
+}
+
+async fn list_page<H: Host>(
+    host: &H,
+    session_id: &str,
+    prefix: &str,
+    after: Option<String>,
+    limit: usize,
+) -> Result<KvListPageRes, HostError> {
+    let request = KvListPageReq {
         namespace: namespace(session_id),
-        prefix: String::new(),
+        prefix: prefix.to_owned(),
+        after,
+        limit: Some(limit),
     };
-    let response: KvListRes = call_json(host, services::STORAGE, "kv_list", &request).await?;
-    Ok(response
-        .entries
-        .into_iter()
-        .filter_map(|entry| entry.value.as_str().map(|s| (entry.key, s.len())))
-        .collect())
+    call_json(host, services::STORAGE, "kv_list_page", &request).await
 }
 
 pub(crate) async fn commit<H: Host>(
