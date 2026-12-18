@@ -132,7 +132,7 @@ fn connect_panel(
         children: vec![token_form(view, false)],
     });
     form.push(text(
-        "Credentials are stored securely in Nacho.",
+        "Stored only in your own Nacho deployment, never on central Nacho infrastructure. Only you can access it.",
         TextSize::Xs,
         UiTone::Muted,
     ));
@@ -201,7 +201,7 @@ fn device_pending_panel(
             stream_smooth: false,
         },
         text(
-            "Waiting for you to authorize Nacho on GitHub.",
+            "Waiting for you to authorize Nacho on GitHub. Your GitHub authorization is stored only in your own Nacho deployment.",
             TextSize::Xs,
             UiTone::Muted,
         ),
@@ -288,6 +288,11 @@ fn token_management(view: &GithubCloudAccountView, allow_gh_cli: bool) -> UiNode
             gh_cli_button(view),
         ]));
     }
+    form.push(text(
+        "Your token stays in your own Nacho deployment. Central Nacho never receives or stores it.",
+        TextSize::Xs,
+        UiTone::Muted,
+    ));
     inset(form)
 }
 

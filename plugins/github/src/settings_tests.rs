@@ -275,6 +275,9 @@ async fn device_flow_is_primary_and_detected_gh_cli_is_secondary() {
     assert!(text.contains("Use your GitHub account"));
     assert!(text.contains("Or use your local GitHub CLI login."));
     assert!(text.contains("Use a personal access token"));
+    assert!(text.contains("Stored only in your own Nacho deployment"));
+    assert!(text.contains("never on central Nacho infrastructure"));
+    assert!(text.contains("Only you can access it."));
 
     let missing = SettingsHost {
         shell_fail: true,
@@ -298,6 +301,7 @@ async fn device_flow_shows_code_and_connects_the_cloud_account() {
     let text = page.to_string();
     assert!(text.contains("ABCD-1234"));
     assert!(text.contains("https://github.com/login/device"));
+    assert!(text.contains("stored only in your own Nacho deployment"));
     assert_eq!(control(&page, "github-device-check")["action_id"], "cloud_device_poll");
     assert_eq!(control(&page, "github-device-copy")["service"], "client.clipboard");
     assert_eq!(control(&page, "github-device-open")["action_id"], "cloud_device_open");
