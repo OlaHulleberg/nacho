@@ -1090,37 +1090,6 @@ export async function exerciseCloudGit(config) {
       updatedTopicOid,
     );
 
-    await exec("printf 'managed topic\\n' > managed-topic.txt && git add managed-topic.txt && git commit -m 'managed topic update'", "call-managed-topic-commit");
-    const managedTopicOid = runGit(["-C", join(base, "sessions", sessionId, "workspace"), "rev-parse", "smoke-topic"], { env: record.env }).trim();
-    const managedTopic = await call(`/sessions/${sessionId}/service/service.tools/invoke`, token, {
-      session_id: sessionId,
-      tool_name: "github_push",
-      arguments: { branch: "smoke-topic" },
-      invocation: { turn_id: 1, call_id: "call-managed-topic", external: false },
-    });
-    assert.equal(managedTopic.ok, true, JSON.stringify(managedTopic));
-    assert.equal(
-      runGit(["--git-dir", record.bare, "rev-parse", "refs/heads/smoke-topic"], { env: record.env }).trim(),
-      managedTopicOid,
-    );
-
-    await exec("git checkout -b managed-full && printf 'managed full\\n' > managed.txt && git add managed.txt && git commit -m 'managed full'", "call-managed-full-commit");
-    const managedFullOid = runGit(["-C", join(base, "sessions", sessionId, "workspace"), "rev-parse", "managed-full"], { env: record.env }).trim();
-    const managedFull = await call(`/sessions/${sessionId}/service/service.tools/invoke`, token, {
-      session_id: sessionId,
-      tool_name: "github_push",
-      arguments: { branch: "managed-full" },
-      invocation: { turn_id: 1, call_id: "call-managed-full", external: false },
-    });
-    assert.equal(managedFull.ok, true, JSON.stringify(managedFull));
-    assert.equal(
-      runGit(["--git-dir", record.bare, "rev-parse", "refs/heads/managed-full"], { env: record.env }).trim(),
-      managedFullOid,
-    );
-
-    await setPolicy("ask");
-    await exec("git checkout -b managed-ask && printf 'managed ask\\n' > managed-ask.txt && git add managed-ask.txt && git commit -m 'managed ask'", "call-managed-ask-commit");
-    const managedAskOid = runGit(["-C", join(base, "sessions", sessionId, "workspace"), "rev-parse", "managed-ask"], { env: record.env }).trim();
     const uiAction = (auth, actionId, payload) => call(`/sessions/${sessionId}/ui/action`, auth, {
       surface_id: "",
       plugin_id: "nacho.decisions",
@@ -1133,56 +1102,28 @@ export async function exerciseCloudGit(config) {
       token,
       { session_id: sessionId, checkpoint: approvalCheckpoint(sessionId, callId, name, requestId) },
     );
-    const managedAsk = await call(`/sessions/${sessionId}/service/service.tools/invoke`, token, {
+    const removedTool = await call(`/sessions/${sessionId}/service/service.tools/invoke`, token, {
       session_id: sessionId,
       tool_name: "github_push",
-      arguments: { branch: "managed-ask" },
-      invocation: { turn_id: 1, call_id: "call-managed-ask", external: false },
+      arguments: { branch: "smoke-topic" },
+      invocation: { turn_id: 1, call_id: "call-removed-tool", external: false },
     });
-    assert.ok(managedAsk.pending?.request_id, JSON.stringify(managedAsk));
-    assert.throws(() => runGit(["--git-dir", record.bare, "rev-parse", "refs/heads/managed-ask"], { env: record.env }), /failed/);
-    await saveCheckpoint("call-managed-ask", "github_push", managedAsk.pending.request_id);
-    const rejected = await uiAction(other, "resolve", {
-      request_id: managedAsk.pending.request_id,
-      action_id: "reject",
-    });
-    assert.equal(rejected.ok, true, JSON.stringify(rejected));
-    assert.throws(() => runGit(["--git-dir", record.bare, "rev-parse", "refs/heads/managed-ask"], { env: record.env }), /failed/);
-    const managedAsk2 = await call(`/sessions/${sessionId}/service/service.tools/invoke`, token, {
-      session_id: sessionId,
-      tool_name: "github_push",
-      arguments: { branch: "managed-ask" },
-      invocation: { turn_id: 1, call_id: "call-managed-ask-2", external: false },
-    });
-    assert.ok(managedAsk2.pending?.request_id, JSON.stringify(managedAsk2));
-    await saveCheckpoint("call-managed-ask-2", "github_push", managedAsk2.pending.request_id);
-    const managedBefore = fixture.state.receiveNonProbe;
-    const [accepted, duplicate] = await Promise.all([
-      uiAction(other, "resolve", {
-        request_id: managedAsk2.pending.request_id,
-        action_id: "accept",
-      }),
-      uiAction(token, "resolve", {
-        request_id: managedAsk2.pending.request_id,
-        action_id: "accept",
-      }),
-    ]);
-    assert.equal([accepted, duplicate].filter(item => item.ok).length, 1, JSON.stringify([accepted, duplicate]));
+    assert.equal(removedTool.ok, false, JSON.stringify(removedTool));
+    await exec("git checkout -b full-topic && printf 'full topic\\n' > full-topic.txt && git add full-topic.txt && git commit -m 'full topic'", "call-full-topic-commit");
+    const fullTopicOid = runGit(["-C", join(base, "sessions", sessionId, "workspace"), "rev-parse", "full-topic"], { env: record.env }).trim();
+    const fullPush = await exec("git push origin full-topic", "call-full-topic-push");
+    assert.equal(fullPush.exit_code, 0, JSON.stringify(fullPush));
     assert.equal(
-      runGit(["--git-dir", record.bare, "rev-parse", "refs/heads/managed-ask"], { env: record.env }).trim(),
-      managedAskOid,
+      runGit(["--git-dir", record.bare, "rev-parse", "refs/heads/full-topic"], { env: record.env }).trim(),
+      fullTopicOid,
     );
-    assert.equal(fixture.state.receiveNonProbe, managedBefore + 1);
 
-    await exec("git checkout -b stale-ask && printf 'stale ask\n' > stale-ask.txt && git add stale-ask.txt && git commit -m 'stale ask'", "call-stale-ask-commit");
-    const staleAsk = await call(`/sessions/${sessionId}/service/service.tools/invoke`, token, {
-      session_id: sessionId,
-      tool_name: "github_push",
-      arguments: { branch: "stale-ask" },
-      invocation: { turn_id: 1, call_id: "call-stale-ask", external: false },
-    });
+    await setPolicy("ask");
+    await exec("git checkout -b stale-ask && printf 'stale ask\\n' > stale-ask.txt && git add stale-ask.txt && git commit -m 'stale ask'", "call-stale-ask-commit");
+    const staleAsk = await exec("git push origin stale-ask", "call-stale-ask");
+    assert.notEqual(staleAsk.exit_code, 0, JSON.stringify(staleAsk));
     assert.ok(staleAsk.pending?.request_id, JSON.stringify(staleAsk));
-    await saveCheckpoint("call-stale-ask", "github_push", staleAsk.pending.request_id);
+    await saveCheckpoint("call-stale-ask", "run_command", staleAsk.pending.request_id);
     await setPolicy("full_access");
     const staleAccepted = await uiAction(other, "resolve", {
       request_id: staleAsk.pending.request_id,
@@ -1209,15 +1150,23 @@ export async function exerciseCloudGit(config) {
     assert.notEqual(ordinaryAsk2.exit_code, 0, JSON.stringify(ordinaryAsk2));
     assert.ok(ordinaryAsk2.pending?.request_id, JSON.stringify(ordinaryAsk2));
     await saveCheckpoint("call-ordinary-ask-2", "run_command", ordinaryAsk2.pending.request_id);
-    const ordinaryAccepted = await uiAction(other, "resolve", {
-      request_id: ordinaryAsk2.pending.request_id,
-      action_id: "accept",
-    });
-    assert.equal(ordinaryAccepted.ok, true, JSON.stringify(ordinaryAccepted));
+    const ordinaryBefore = fixture.state.receiveNonProbe;
+    const [ordinaryAccepted, ordinaryDuplicate] = await Promise.all([
+      uiAction(other, "resolve", {
+        request_id: ordinaryAsk2.pending.request_id,
+        action_id: "accept",
+      }),
+      uiAction(token, "resolve", {
+        request_id: ordinaryAsk2.pending.request_id,
+        action_id: "accept",
+      }),
+    ]);
+    assert.equal([ordinaryAccepted, ordinaryDuplicate].filter(item => item.ok).length, 1, JSON.stringify([ordinaryAccepted, ordinaryDuplicate]));
     assert.equal(
       runGit(["--git-dir", record.bare, "rev-parse", "refs/heads/ordinary-ask"], { env: record.env }).trim(),
       ordinaryAskOid,
     );
+    assert.equal(fixture.state.receiveNonProbe, ordinaryBefore + 1);
 
     await setPolicy("full_access");
     fixture.state.failRefAfterPush = true;
@@ -1257,7 +1206,7 @@ export async function exerciseCloudGit(config) {
     );
     assert.ok(unknownRequest, "missing unknown outcome write request");
     assert.ok(JSON.parse(unknownRequest.value).result_summary.toLowerCase().includes("outcome unknown"));
-    console.log("Cloud Git smoke passed over trusted HTTPS with managed and ordinary pushes");
+    console.log("Cloud Git smoke passed over trusted HTTPS with ordinary git pushes");
   } finally {
     if (server) await new Promise(resolveClose => server.close(resolveClose));
     if (mf) await mf.dispose();
