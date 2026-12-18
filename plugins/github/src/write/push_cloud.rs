@@ -1,7 +1,6 @@
 use nacho_contracts::github::{
     CloudGitFinishReq, CloudGitFinishRes, CloudGitPermitReport, CloudGitPermitUpdate,
-    CloudPushIntentReq, CloudPushIntentRes, GithubCloudWritePolicy, GithubConfig,
-    effective_cloud_policy, github_branch_push_allowed,
+    CloudPushIntentReq, CloudPushIntentRes, GithubConfig,
 };
 use nacho_contracts::services;
 use nacho_contracts::tools::{PendingToolCall, ToolInvocation};
@@ -74,7 +73,7 @@ async fn resolve_cloud_facts<H: Host>(
     validate_repo(&owner, &repo)?;
     let branch = resolve_branch(&info, args)?;
     validate_branch(&branch)?;
-    super::validate_cloud_branch(host, &owner, &repo, &branch).await?;
+    super::policy::validate_branch_policy(host, &owner, &repo, &branch).await?;
     let metadata = repo_metadata(host, cfg, &owner, &repo, info.repo_id).await?;
     let warning = if metadata["permissions"]["push"].as_bool() == Some(false) {
         Some(permission_warning(cfg, &owner, &repo))
@@ -556,7 +555,7 @@ fn valid_live_binding(req: &CloudPushIntentReq) -> bool {
 
 struct IntentAuthorization {
     cfg: GithubConfig,
-    ask: bool,
+    authorization: Option<WorkspaceGitAuthorizationBasis>,
 }
 
 fn validate_intent_fields(req: &CloudPushIntentReq) -> Result<(), HostError> {
@@ -564,27 +563,6 @@ fn validate_intent_fields(req: &CloudPushIntentReq) -> Result<(), HostError> {
     validate_branch(&req.branch)?;
     validate_sha(&req.old_oid, "remote commit")?;
     validate_sha(&req.new_oid, "source commit")
-}
-
-fn verify_intent_policy(
-    view: &nacho_contracts::github::GithubCloudAccountView,
-    req: &CloudPushIntentReq,
-) -> Result<bool, HostError> {
-    let effective = effective_cloud_policy(view.policy, &view.repo_policies, &req.owner, &req.repo);
-    if effective.access == GithubCloudWritePolicy::ReadOnly {
-        return Err(HostError::new(
-            "github_read_only",
-            "Cloud GitHub write access is read-only for this repository.",
-        ));
-    }
-    github_branch_push_allowed(&effective, &req.branch).map_err(|code| {
-        let message = match code {
-            "protected_branch" => format!("Branch `{}` is protected by Cloud GitHub policy.", req.branch),
-            _ => format!("Branch `{}` is not allowed by Cloud GitHub policy branch prefixes.", req.branch),
-        };
-        HostError::new(code, message)
-    })?;
-    Ok(effective.access == GithubCloudWritePolicy::Ask)
 }
 
 async fn verify_intent_remote<H: Host>(
@@ -652,29 +630,36 @@ async fn authorize_intent<H: Host>(
         ));
     }
     validate_intent_fields(req)?;
-    let ask = verify_intent_policy(&view, req)?;
-    if ask && !valid_live_binding(req) {
+    let cfg = crate::cloud::config_from_view(&view)?;
+    let access = super::policy::access(&view, Some((&req.owner, &req.repo)), Some(&req.branch))?;
+    let (_, root) = intent_session_ids(req);
+    let authorization = access.authorization(host, &cfg, &root).await?;
+    if authorization.is_none() && !valid_live_binding(req) {
         return Err(HostError::new(
             "push_requires_tool",
             "Ordinary Cloud Git push needs a live turn/tool binding for approval. Use github_push instead.",
         ));
     }
-    let cfg = crate::cloud::config_from_view(&view)?;
     verify_intent_remote(host, &cfg, req).await?;
     verify_intent_proof(req)?;
-    Ok(IntentAuthorization { cfg, ask })
+    Ok(IntentAuthorization { cfg, authorization })
 }
 
 pub(crate) async fn cloud_push_intent<H: Host>(
     host: &H,
-    req: CloudPushIntentReq,
+    mut req: CloudPushIntentReq,
 ) -> Result<CloudPushIntentRes, HostError> {
+    if req.root_session_id.trim().is_empty() && !req.logical_session_id.trim().is_empty() {
+        req.root_session_id = super::session_display(host, &req.logical_session_id)
+            .await
+            .0;
+    }
     let auth = authorize_intent(host, &req).await?;
     let spec = cloud_spec_from_intent(&req);
-    if auth.ask {
-        ask_intent(host, &req, &auth.cfg, spec).await
+    if let Some(basis) = auth.authorization {
+        full_intent(host, &req, &auth.cfg, spec, basis).await
     } else {
-        full_intent(host, &req, &auth.cfg, spec).await
+        ask_intent(host, &req, &auth.cfg, spec).await
     }
 }
 
@@ -995,6 +980,7 @@ async fn full_intent<H: Host>(
     req: &CloudPushIntentReq,
     cfg: &GithubConfig,
     spec: PushSpec,
+    basis: WorkspaceGitAuthorizationBasis,
 ) -> Result<CloudPushIntentRes, HostError> {
     let invocation = intent_invocation(req);
     let (session_id, root_session_id) = intent_session_ids(req);
@@ -1007,14 +993,7 @@ async fn full_intent<H: Host>(
     };
     let mut request = create_cloud_request(host, cfg, seed, spec).await?;
     super::save_request(host, &request).await?;
-    match arm_permit(
-        host,
-        req,
-        &request.id,
-        WorkspaceGitAuthorizationBasis::CurrentFullAccess,
-    )
-    .await
-    {
+    match arm_permit(host, req, &request.id, basis).await {
         Ok(permit_id) => Ok(CloudPushIntentRes {
             ok: true,
             status: "armed".to_owned(),

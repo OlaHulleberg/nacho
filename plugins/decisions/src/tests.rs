@@ -361,6 +361,8 @@ fn action(id: &str, label: &str, style: DecisionActionStyle, accepted: bool) -> 
         icon: None,
         style,
         accepted,
+        description: None,
+        menu_for: None,
         ui_action: None,
     }
 }
@@ -933,4 +935,47 @@ fn projected_decisions_reject_mismatched_request_ids() {
     .unwrap();
     assert_eq!(direct["ok"], true);
     assert_eq!(host.decision_actions.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn projected_split_approval_routes_both_segments_to_the_same_cloud_decision() {
+    let host = DecisionHost::default();
+    insert_projection(&host, "cloud-dec-1", "s1");
+    let key = (
+        "decision_projections".into(),
+        "deploy/s1/cloud-dec-1".into(),
+    );
+    host.kv.lock().unwrap().get_mut(&key).unwrap()["decision"]["request"]["kind"] = json!({
+        "kind":"approval",
+        "actions":[
+            {"id":"reject","label":"Reject","accepted":false,"style":"ghost"},
+            {"id":"accept","label":"Accept once","style":"secondary"},
+            {"id":"always_accept_thread","label":"Always accept","description":"This thread only","style":"primary"},
+            {"id":"always_accept","label":"All threads","description":"Change default","menu_for":"always_accept_thread"}
+        ]
+    });
+    let card = render(&host, "composer_top");
+    let serialized = card.to_string();
+    assert!(serialized.contains("split_primary"), "{serialized}");
+    assert!(serialized.contains("split_menu"));
+    assert!(serialized.contains("This thread only"));
+    assert!(serialized.contains("Change default"));
+    for (i, id) in ["always_accept_thread", "always_accept"]
+        .into_iter()
+        .enumerate()
+    {
+        let payload = json!({"request_id":"cloud-dec-1","action_id":id});
+        let result = ui_action(&host, "resolve", payload.clone());
+        assert_eq!(result["ok"], true);
+        assert_forwarded_action(&host, "resolve", i);
+        assert_eq!(host.decision_actions.lock().unwrap()[i]["payload"], payload);
+    }
+    let direct = ui_action(
+        &host,
+        "always_accept_thread",
+        json!({"request_id":"cloud-dec-1"}),
+    );
+    assert_eq!(direct["ok"], true);
+    assert_forwarded_action(&host, "always_accept_thread", 2);
+    assert_no_local_decision_store(&host);
 }

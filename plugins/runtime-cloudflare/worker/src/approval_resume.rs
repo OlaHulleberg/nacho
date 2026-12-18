@@ -189,7 +189,7 @@ mod recovery_tests {
         let marked = watchdog_payload(&sanitized);
         assert!(is_recovery(&marked));
         assert_eq!(sanitized["nacho_recovery"], json!(null));
-        assert_eq!(is_resume_timer(TOPIC), true);
-        assert_eq!(is_resume_timer("other"), false);
+        assert!(is_resume_timer(TOPIC));
+        assert!(!is_resume_timer("other"));
     }
 }

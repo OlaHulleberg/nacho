@@ -180,22 +180,40 @@ fn render_standard_trigger(
     let palette = rctx.palette;
     let is_secondary = matches!(variant, ButtonVariant::Secondary);
     let group_id = SharedString::from(format!("dd-trig-grp-{id}-{path}"));
-    let trigger = style_dropdown_trigger(
-        h_flex()
-            .id(SharedString::from(format!("dd-trigger-{id}-{path}")))
-            .group(group_id.clone()),
-        is_secondary,
-        is_open,
-        palette,
-    );
-    let left = render_dropdown_trigger_left(label, icon, is_secondary, palette, group_id.clone());
-    let chevron = hover_icon_path(
-        "icons/chevron-down.svg",
-        12.,
-        palette.muted,
-        palette.text,
-        group_id,
-    );
+    let shell = h_flex()
+        .id(SharedString::from(format!("dd-trigger-{id}-{path}")))
+        .group(group_id.clone());
+    let trigger = if variant == ButtonVariant::SplitMenu {
+        shell
+            .size(px(30.))
+            .flex_shrink_0()
+            .justify_center()
+            .rounded_r(px(8.))
+            .border_l_1()
+            .border_color(palette.accent_ink.opacity(0.24))
+            .bg(if is_open {
+                palette.accent_pressed
+            } else {
+                palette.accent
+            })
+            .cursor_pointer()
+            .hover(move |s| s.bg(palette.accent_hover))
+            .active(move |s| s.bg(palette.accent_pressed))
+            .child(render_ui_icon("chevron-down", 14., palette.accent_ink))
+    } else {
+        let left =
+            render_dropdown_trigger_left(label, icon, is_secondary, palette, group_id.clone());
+        let chevron = hover_icon_path(
+            "icons/chevron-down.svg",
+            12.,
+            palette.muted,
+            palette.text,
+            group_id,
+        );
+        style_dropdown_trigger(shell, is_secondary, is_open, palette)
+            .child(left)
+            .child(chevron)
+    };
     let dropdown_id = id.to_owned();
     let full = label.to_owned();
     trigger
@@ -206,8 +224,6 @@ fn render_standard_trigger(
         .tooltip(move |window, cx| {
             gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx)
         })
-        .child(left)
-        .child(chevron)
         .on_mouse_down(MouseButton::Left, |_, window, _| {
             window.prevent_default();
         })

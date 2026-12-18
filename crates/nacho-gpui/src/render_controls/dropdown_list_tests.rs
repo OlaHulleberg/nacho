@@ -252,3 +252,11 @@ fn detail_cursor_tracks_identity_across_filtering_and_reordering() {
     assert_eq!(cursor.resolve(&[]), None);
     assert!(cursor.id.is_none());
 }
+
+#[test]
+fn split_menu_sizes_to_its_content_independently_of_the_chevron() {
+    assert_eq!(
+        dropdown_menu_width(ButtonVariant::SplitMenu, false, false, false, 30.),
+        None
+    );
+}

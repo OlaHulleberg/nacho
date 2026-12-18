@@ -425,7 +425,7 @@ impl ApprovalHost {
             "service.ui.shell" if method == "get_state" => {
                 Ok(json!({"selected_session_id": self.selected.lock().unwrap().clone()}))
             }
-            services::SESSION if method == "get_session" => Ok(json!({"session": null})),
+            services::SESSION if method == "get_session" => Ok(test_session(input)),
             services::PROJECTS
                 if method == "get_session_project" || method == "get_bound_session_project" =>
             {
@@ -537,6 +537,16 @@ impl Host for ApprovalHost {
 
     fn emit<'a>(&'a self, _topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
         Box::pin(async { Ok(()) })
+    }
+}
+
+fn test_session(input: Value) -> Value {
+    match input["id"].as_str() {
+        Some("child" | "fork") => json!({"session":{
+            "id":input["id"],"title":"Child","parent_session_id":"s1",
+            "kind":if input["id"]=="child" {"subagent"} else {"fork"}
+        }}),
+        _ => json!({"session": null}),
     }
 }
 
@@ -767,9 +777,22 @@ fn assert_put_file_decision(decision: &Value) {
             .unwrap()
             .contains("README.md in octocat/demo")
     );
+    assert_split_actions(decision);
+}
+
+fn assert_split_actions(decision: &Value) {
     let actions = decision["kind"]["actions"].as_array().expect("actions");
     let ids: Vec<&str> = actions.iter().filter_map(|a| a["id"].as_str()).collect();
-    assert_eq!(ids, vec!["reject", "accept", "always_accept"]);
+    assert_eq!(
+        ids,
+        vec!["reject", "accept", "always_accept_thread", "always_accept"]
+    );
+    assert_eq!(actions[1]["label"], "Accept once");
+    assert_eq!(actions[1]["style"], "secondary");
+    assert_eq!(actions[2]["label"], "Always accept");
+    assert_eq!(actions[2]["style"], "primary");
+    assert_eq!(actions[3]["label"], "Auto Accept for All Threads");
+    assert_eq!(actions[3]["menu_for"], actions[2]["id"]);
     assert_eq!(decision["handler"]["service"], services::GITHUB);
     assert_eq!(decision["handler"]["method"], "resolve_decision");
 }
@@ -1293,3 +1316,6 @@ fn pending_write_requests_dedup_by_call_id_and_new_call_creates_new_request() {
     .unwrap();
     assert_ne!(pending_request_id(&other), first_id);
 }
+
+#[path = "repository_tests.rs"]
+mod repository_tests;

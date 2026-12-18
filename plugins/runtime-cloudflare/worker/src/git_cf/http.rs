@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use nacho_contracts::github::{
     CloudPushIntentReq, CloudPushIntentRes, GithubAuthorityApiReq, GithubCloudEffectivePolicy,
-    GithubCloudWritePolicy, github_branch_push_allowed,
+    github_branch_push_allowed,
 };
 use nacho_contracts::services;
 use nacho_contracts::workspace_git::{WorkspaceGitProofCommit, WorkspaceGitProofRes};
@@ -702,19 +702,7 @@ async fn authorize_claim(
         now: server.now,
     })?;
     let policy = fetch_effective_policy(server, &ctx.binding.owner, &ctx.binding.repo).await?;
-    if permit.authorization == "current_full_access"
-        && policy.access != GithubCloudWritePolicy::FullAccess
-    {
-        return Err(GitError::denied(
-            "Cloud GitHub push is not permitted by current policy.",
-        ));
-    }
-    if !matches!(
-        permit.authorization.as_str(),
-        "current_full_access" | "approved_once"
-    ) {
-        return Err(GitError::denied("Cloud Git permit authorization is invalid."));
-    }
+    super::permits::check_authorization(&permit.authorization, policy.access)?;
     push_policy_allows(&policy, branch)?;
     let binding = verify_repo_identity(server, &ctx.binding).await?;
     verify_remote_ref(server, ctx, branch, &req.old_oid).await?;

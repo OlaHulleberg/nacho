@@ -110,7 +110,7 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<UiActionRe
             };
             step_action(host, step, false).await
         }
-        "accept" | "reject" | "always" | "always_accept" => {
+        "accept" | "reject" | "always" | "always_accept" | "always_accept_thread" => {
             let request_id = request
                 .payload
                 .get("request_id")
@@ -163,11 +163,13 @@ fn valid_action(action_id: &str, request_id: &str, payload: &Value) -> bool {
     if let Some(target) = id.strip_prefix("submit_text:") {
         return target == request_id;
     }
-    matches!(id, "accept" | "reject" | "always" | "always_accept")
-        && payload
-            .get("request_id")
-            .and_then(Value::as_str)
-            .is_none_or(|value| value == request_id)
+    matches!(
+        id,
+        "accept" | "reject" | "always" | "always_accept" | "always_accept_thread"
+    ) && payload
+        .get("request_id")
+        .and_then(Value::as_str)
+        .is_none_or(|value| value == request_id)
 }
 
 async fn projected_response<H: Host>(

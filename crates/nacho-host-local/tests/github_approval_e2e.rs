@@ -356,7 +356,8 @@ async fn verify_pending_card_and_approve(
         "{rendered}"
     );
     assert!(
-        rendered.contains("Always accept for all threads"),
+        rendered.contains("Auto Accept for All Threads")
+            && rendered.contains("always_accept_thread"),
         "{rendered}"
     );
     assert!(rendered.contains("For you"), "{rendered}");
@@ -431,21 +432,24 @@ async fn verify_settings_section(kernel: &Kernel) -> Result<(), Box<dyn Error>> 
     kernel.drain_events().await;
     let rendered = snapshot_text(kernel).await?;
     assert!(rendered.contains("Import gh CLI login"), "{rendered}");
+    assert!(rendered.contains("Local repository rules"), "{rendered}");
+    assert!(rendered.contains("Add repository"), "{rendered}");
     assert!(rendered.contains("Connected as octocat"), "{rendered}");
     assert!(
-        rendered.contains("Require approval before GitHub writes."),
+        rendered
+            .contains("Ask before writing unless a repository rule or thread approval allows it."),
         "{rendered}"
     );
     switch_write_policy(
         kernel,
         "full_access",
-        "Allow all GitHub writes without prompts.",
+        "Allow writes by default. Repository rules can restrict access.",
     )
     .await?;
     switch_write_policy(
         kernel,
         "ask",
-        "Require approval before GitHub writes.",
+        "Ask before writing unless a repository rule or thread approval allows it.",
     )
     .await?;
     let _ = ui_dispatch(
@@ -961,5 +965,48 @@ async fn full_access_default_and_policy_persist_across_restart() -> Result<(), B
     assert!(next.ok && next.pending.is_none(), "{next:?}");
     assert_eq!(github.mutations.lock().unwrap().len(), 3);
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn thread_approval_is_isolated_and_can_be_cleared() -> Result<(), Box<dyn Error>> {
+    let (addr, github) = spawn_github().await?;
+    let (kernel, _rpc) = setup_kernel(addr).await?;
+    let pending = invoke_issue(&kernel, "s1", "first", "First").await?;
+    let request_id = pending.pending.ok_or("expected approval")?.request_id;
+    kernel.drain_events().await;
+    let card = snapshot_text(&kernel).await?;
+    for label in [
+        "split_primary",
+        "split_menu",
+        "Accept once",
+        "Always accept",
+        "this thread only",
+    ] {
+        assert!(card.contains(label), "missing {label}");
+    }
+    let accepted = resolve_decision(&kernel, &request_id, "always_accept_thread").await?;
+    assert!(accepted.ok, "{accepted:?}");
+    let second = invoke_issue(&kernel, "s1", "second", "Second").await?;
+    assert!(second.ok && second.pending.is_none());
+    assert!(
+        invoke_issue(&kernel, "s2", "other", "Other")
+            .await?
+            .pending
+            .is_some()
+    );
+    let clear = ui_dispatch(
+        &kernel,
+        action(services::GITHUB, "clear_thread_grants", json!({})),
+    )
+    .await?;
+    assert!(clear.ok);
+    assert!(
+        invoke_issue(&kernel, "s1", "cleared", "Cleared")
+            .await?
+            .pending
+            .is_some()
+    );
+    assert_eq!(github.mutations.lock().unwrap().len(), 2);
     Ok(())
 }

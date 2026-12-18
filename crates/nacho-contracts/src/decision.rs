@@ -46,6 +46,10 @@ pub struct DecisionAction {
     pub accepted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_action: Option<DecisionUiAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu_for: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

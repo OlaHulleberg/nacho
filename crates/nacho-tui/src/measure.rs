@@ -103,7 +103,13 @@ pub fn measure_width(node: &UiNode, state: &TuiState) -> u16 {
         UiNode::Spinner { label, .. } => label
             .as_deref()
             .map_or(2, |text| str_cols(text).saturating_add(2)),
-        UiNode::ActionButton { label, icon, .. } => measure_action_btn_w(label.as_deref(), icon.as_deref()),
+        UiNode::ActionButton { label, icon, .. } => {
+            measure_action_btn_w(label.as_deref(), icon.as_deref())
+        }
+        UiNode::Dropdown {
+            variant: nacho_contracts::ui::ButtonVariant::SplitMenu,
+            ..
+        } => 3,
         UiNode::Dropdown { label, icon, .. } => measure_dropdown_w(label, icon.as_deref()),
         UiNode::ToggleSwitch { label, .. } => label
             .as_deref()

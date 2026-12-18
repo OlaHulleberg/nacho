@@ -44,7 +44,6 @@ fn render_action_button(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, buf:
     };
     let inactive = *disabled || *loading;
     let focused = ctx.is_focused(id);
-    let (fg, bg) = button_colors(ctx, *variant, inactive, focused);
     let mut parts = Vec::new();
     if *loading {
         parts.push(icons::spinner_glyph(ctx.state.spinner_frame).to_owned());
@@ -56,13 +55,7 @@ fn render_action_button(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, buf:
     }
     let body = format!(" {} ", parts.join(" "));
     let text = markdown::truncate(&body, usize::from(area.width));
-    let mut style = Style::default().fg(fg).bg(bg);
-    if focused || matches!(variant, ButtonVariant::Primary | ButtonVariant::CircleSend) {
-        style = style.add_modifier(Modifier::BOLD);
-    }
-    if focused {
-        style = style.add_modifier(Modifier::UNDERLINED);
-    }
+    let style = button_style(ctx, *variant, inactive, focused);
     Paragraph::new(text).style(style).render(area, buf);
     if !inactive {
         ctx.record_hit(HitRegion {
@@ -81,6 +74,31 @@ fn render_action_button(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, buf:
     }
 }
 
+fn button_style(
+    ctx: &RenderCtx<'_>,
+    variant: ButtonVariant,
+    inactive: bool,
+    focused: bool,
+) -> Style {
+    let (fg, bg) = button_colors(ctx, variant, inactive, focused);
+    let mut style = Style::default().fg(fg).bg(bg);
+    if focused
+        || matches!(
+            variant,
+            ButtonVariant::Primary
+                | ButtonVariant::SplitPrimary
+                | ButtonVariant::SplitMenu
+                | ButtonVariant::CircleSend
+        )
+    {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    if focused {
+        style = style.add_modifier(Modifier::UNDERLINED);
+    }
+    style
+}
+
 fn button_colors(
     ctx: &RenderCtx<'_>,
     variant: ButtonVariant,
@@ -91,9 +109,10 @@ fn button_colors(
         return (ctx.palette.muted, ctx.parent_bg);
     }
     match variant {
-        ButtonVariant::Primary | ButtonVariant::CircleSend => {
-            (ctx.palette.contrast_on_accent(), ctx.palette.accent)
-        }
+        ButtonVariant::Primary
+        | ButtonVariant::SplitPrimary
+        | ButtonVariant::SplitMenu
+        | ButtonVariant::CircleSend => (ctx.palette.contrast_on_accent(), ctx.palette.accent),
         ButtonVariant::CircleStop | ButtonVariant::Danger => {
             (ctx.palette.danger, ctx.palette.danger_soft)
         }
@@ -535,11 +554,46 @@ fn render_composer_toolbar<'a>(
     }
 }
 
+fn dropdown_label(
+    ctx: &RenderCtx<'_>,
+    label: &str,
+    icon: Option<&str>,
+    area: Rect,
+    (focused, is_open, split): (bool, bool, bool),
+) -> Paragraph<'static> {
+    let arrow = if is_open { "▴" } else { "▾" };
+    if split {
+        let mut style = Style::default()
+            .fg(ctx.palette.contrast_on_accent())
+            .bg(ctx.palette.accent);
+        if focused || is_open {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        return Paragraph::new(format!("│{arrow} ")).style(style);
+    }
+    let bg = if focused || is_open {
+        ctx.palette.hover
+    } else {
+        ctx.parent_bg
+    };
+    let fg = if focused || is_open {
+        ctx.palette.accent
+    } else {
+        ctx.palette.text
+    };
+    let icon_s = icon
+        .map(|name| format!("{} ", icons::glyph(name)))
+        .unwrap_or_default();
+    Paragraph::new(dropdown_caption(&icon_s, label, arrow, area.width))
+        .style(Style::default().fg(fg).bg(bg))
+}
+
 fn render_dropdown_trigger(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, buf: &mut Buffer) {
     let UiNode::Dropdown {
         id,
         label,
         icon,
+        variant,
         placement,
         items,
         side_panel,
@@ -568,25 +622,8 @@ fn render_dropdown_trigger(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, b
         .open_dropdown
         .as_ref()
         .is_some_and(|dd| dd.spec.id == *id);
-    let bg = if focused || is_open {
-        ctx.palette.hover
-    } else {
-        ctx.parent_bg
-    };
-    let fg = if focused || is_open {
-        ctx.palette.accent
-    } else {
-        ctx.palette.text
-    };
-    let icon_s = icon
-        .as_deref()
-        .map(|name| format!("{} ", icons::glyph(name)))
-        .unwrap_or_default();
-    let arrow = if is_open { "▴" } else { "▾" };
-    let text = dropdown_caption(&icon_s, label, arrow, area.width);
-    Paragraph::new(text)
-        .style(Style::default().fg(fg).bg(bg))
-        .render(area, buf);
+    let split = *variant == ButtonVariant::SplitMenu;
+    dropdown_label(ctx, label, icon.as_deref(), area, (focused, is_open, split)).render(area, buf);
     ctx.record_hit(HitRegion {
         id: id.clone(),
         rect: area,

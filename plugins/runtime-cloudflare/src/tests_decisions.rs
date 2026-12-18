@@ -298,3 +298,25 @@ fn cloud_decision_action_rejects_mismatched_route_without_posting() {
                 .ends_with("/ui/action"))
     );
 }
+
+#[test]
+fn thread_approval_action_is_forwarded_to_the_selected_root() {
+    let host = capable_host();
+    seed_projection(&host, "root", "cloud-dec-1");
+    host.http_responses.lock().unwrap().extend([
+        http(200, json!({"ok":true})),
+        http(200, json!({"decisions":[]})),
+    ]);
+    let req = action_request(
+        "root",
+        "cloud-dec-1",
+        "always_accept_thread",
+        json!({"request_id":"cloud-dec-1"}),
+    );
+    let result = dispatch(&host, "decision_action", req).unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    let request = host.http_requests().remove(0);
+    let body: Value = serde_json::from_str(request["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["action_id"], "always_accept_thread");
+    assert_eq!(body["payload"]["request_id"], "cloud-dec-1");
+}

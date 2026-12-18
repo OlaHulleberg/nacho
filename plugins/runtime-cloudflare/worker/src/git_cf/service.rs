@@ -562,6 +562,7 @@ impl WorkspaceGitPlugin {
         let authorization = match req.authorization {
             WorkspaceGitAuthorizationBasis::ApprovedOnce => "approved_once",
             WorkspaceGitAuthorizationBasis::CurrentFullAccess => "current_full_access",
+            WorkspaceGitAuthorizationBasis::ThreadGrant => "thread_grant",
         };
         let permit = db.issue_permit(NewPermit {
             invocation_id,
@@ -767,6 +768,7 @@ impl WorkspaceGitPlugin {
         let authorization = match req.authorization {
             WorkspaceGitAuthorizationBasis::ApprovedOnce => "approved_once",
             WorkspaceGitAuthorizationBasis::CurrentFullAccess => "current_full_access",
+            WorkspaceGitAuthorizationBasis::ThreadGrant => "thread_grant",
         };
         if let Err(error) = db.issue_permit(NewPermit {
             invocation_id: &row.invocation_id,

@@ -27,6 +27,8 @@ pub enum TextSize {
 #[serde(rename_all = "snake_case")]
 pub enum ButtonVariant {
     Primary,
+    SplitPrimary,
+    SplitMenu,
     #[default]
     Secondary,
     Ghost,

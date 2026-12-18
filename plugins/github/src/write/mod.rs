@@ -1,15 +1,13 @@
 pub(crate) mod decision;
 mod execute;
+pub(crate) mod policy;
 mod prepare;
 pub mod proof;
 mod push;
 mod push_cloud;
 pub(crate) use push_cloud::{cloud_git_finish, cloud_push_intent};
 
-use nacho_contracts::github::{
-    GithubCloudEffectivePolicy, GithubCloudWritePolicy, GithubConfig, effective_cloud_policy,
-    github_branch_push_allowed,
-};
+use nacho_contracts::github::{GithubCloudWritePolicy, GithubConfig};
 use nacho_contracts::projects::GetSessionProjectReq;
 use nacho_contracts::services;
 use nacho_contracts::session::{GetSessionReq, GetSessionRes};
@@ -148,6 +146,7 @@ pub(crate) struct WriteRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Decision {
     Accept,
+    Thread,
     Always,
     Reject,
 }
@@ -167,24 +166,20 @@ pub(crate) async fn submit_tool<H: Host>(
     let cfg = client::require_config(host).await?;
     let invocation = invocation.unwrap_or_default();
     let prepared = prepare::prepare(host, &cfg, session_id, tool_name, arguments).await?;
-    let access = resolve_write_access(host, &prepared.op).await?;
-    if access == WritePolicy::FullAccess {
-        if let Some(warning) = prepared.warning {
-            record_credential_failure(host, &cfg, &warning).await?;
-            return Ok(tool_result(false, warning, &Value::Null));
-        }
-        let call = GrantedTool {
-            session_id,
-            tool_name,
-            invocation,
-        };
-        return execute_granted_tool(host, &cfg, call, prepared).await;
+    let access = policy::for_op(host, &cfg, &prepared.op).await?;
+    let (root_session_id, thread_title) = session_display(host, session_id).await;
+    let authorization = access.authorization(host, &cfg, &root_session_id).await?;
+    if authorization.is_some()
+        && let Some(warning) = prepared.warning
+    {
+        record_credential_failure(host, &cfg, &warning).await?;
+        return Ok(tool_result(false, warning, &Value::Null));
     }
-    let existing = find_pending(host, session_id, &invocation, &prepared.op).await?;
-    if let Some(request) = existing {
+    if authorization.is_none()
+        && let Some(request) = find_pending(host, session_id, &invocation, &prepared.op).await?
+    {
         return Ok(pending_result(&request));
     }
-    let (root_session_id, thread_title) = session_display(host, session_id).await;
     let now = now_ms();
     let request = WriteRequest {
         id: new_request_id()?,
@@ -208,6 +203,9 @@ pub(crate) async fn submit_tool<H: Host>(
         result_output: None,
         finish_marker: None,
     };
+    if let Some(authorization) = authorization {
+        return execute_granted_tool(host, &cfg, request, authorization).await;
+    }
     save_request(host, &request).await?;
     if let Err(error) = decision::publish(host, &request).await {
         let _ = store::delete_key(host, &request_key(&request.id)).await;
@@ -217,47 +215,18 @@ pub(crate) async fn submit_tool<H: Host>(
     Ok(pending_result(&request))
 }
 
-struct GrantedTool<'a> {
-    session_id: &'a str,
-    tool_name: &'a str,
-    invocation: ToolInvocation,
-}
-
 async fn execute_granted_tool<H: Host>(
     host: &H,
     cfg: &GithubConfig,
-    call: GrantedTool<'_>,
-    prepared: PreparedWrite,
+    mut request: WriteRequest,
+    authorization: nacho_contracts::workspace_git::WorkspaceGitAuthorizationBasis,
 ) -> Result<InvokeToolRes, HostError> {
-    let (root_session_id, thread_title) = session_display(host, call.session_id).await;
-    let now = now_ms();
-    let mut request = WriteRequest {
-        id: new_request_id()?,
-        state: WriteState::Dispatching,
-        session_id: call.session_id.to_owned(),
-        root_session_id,
-        thread_title,
-        tool_name: call.tool_name.to_owned(),
-        invocation: call.invocation,
-        account: client::account_label(cfg),
-        api_base: client::api_base(cfg).to_owned(),
-        config_marker: client::config_marker(cfg),
-        op: prepared.op,
-        summary: prepared.summary,
-        detail: prepared.detail,
-        warning: prepared.warning,
-        created_at_ms: now,
-        expires_at_ms: u64::MAX,
-        result_ok: None,
-        result_summary: None,
-        result_output: None,
-        finish_marker: None,
-    };
+    request.state = WriteState::Dispatching;
     save_request(host, &request).await?;
     let context = ExecutionContext {
         request_id: request.id.clone(),
         decision_id: None,
-        authorization: nacho_contracts::workspace_git::WorkspaceGitAuthorizationBasis::CurrentFullAccess,
+        authorization,
     };
     let outcome = execute::execute(host, cfg, &request.op, &context).await;
     let result = finish_request(host, cfg, &mut request, outcome).await;
@@ -271,7 +240,7 @@ pub(crate) async fn direct<H: Host>(
 ) -> Result<Value, HostError> {
     prepare::validate_direct(method, &input)?;
     let cfg = client::require_config(host).await?;
-    let access = resolve_direct_access(host, method, &input).await?;
+    let access = policy::direct(host, &cfg, method, &input).await?;
     if access == WritePolicy::Ask {
         return Err(HostError::new(
             "approval_required",
@@ -295,7 +264,13 @@ async fn apply_always<H: Host>(
     if !host.cloud() {
         return set_policy(host, WritePolicy::FullAccess).await;
     }
-    let view = crate::cloud::update_policy(host, GithubCloudWritePolicy::FullAccess, &json!({})).await?;
+    let view = crate::cloud::set_policy(
+        host,
+        GithubCloudWritePolicy::FullAccess,
+        cfg.policy_revision.unwrap_or_default(),
+        cfg.credential_generation,
+    )
+    .await?;
     let updated = crate::cloud::config_from_view(&view)?;
     *cfg = updated;
     if let WriteOp::PushBranch(spec) = &mut request.op
@@ -346,7 +321,7 @@ async fn prepare_dispatch_config<H: Host>(
     host: &H,
     request: WriteRequest,
     expected: Option<Value>,
-) -> Result<Result<(WriteRequest, GithubConfig), InvokeToolRes>, HostError> {
+) -> Result<Result<(WriteRequest, GithubConfig, policy::Access), InvokeToolRes>, HostError> {
     let cfg = match require_matching_config(host, &request).await {
         Ok(cfg) => cfg,
         Err(error) => {
@@ -354,13 +329,16 @@ async fn prepare_dispatch_config<H: Host>(
             return Ok(Err(result));
         }
     };
-    if host.cloud()
-        && let Err(error) = resolve_write_access(host, &request.op).await
-    {
-        let result = fail_pending_request(host, request, expected, &error.message).await?;
-        return Ok(Err(result));
+    match policy::for_op(host, &cfg, &request.op).await {
+        Ok(access) => Ok(Ok((request, cfg, access))),
+        Err(error) => Ok(Err(fail_pending_request(
+            host,
+            request,
+            expected,
+            &error.message,
+        )
+        .await?)),
     }
-    Ok(Ok((request, cfg)))
 }
 
 pub(crate) async fn decide<H: Host>(
@@ -379,16 +357,19 @@ pub(crate) async fn decide<H: Host>(
     if let Some(warning) = request.warning.clone() {
         return fail_pending_request(host, request, expected, &warning).await;
     }
-    let (mut request, mut cfg) =
+    let (mut request, mut cfg, access) =
         match prepare_dispatch_config(host, request, expected.clone()).await? {
         Ok(prepared) => prepared,
         Err(result) => return Ok(result),
     };
     request.state = WriteState::Dispatching;
     claim(host, &request, expected).await?;
-    if decision == Decision::Always
-        && let Err(error) = apply_always(host, &mut request, &mut cfg).await
-    {
+    let grant = match decision {
+        Decision::Always => apply_always(host, &mut request, &mut cfg).await,
+        Decision::Thread => access.remember(host, &cfg, &request.root_session_id).await,
+        _ => Ok(()),
+    };
+    if let Err(error) = grant {
         return Ok(fail_dispatching(host, &mut request, &error.message).await);
     }
     emit_pending_ui(host).await;
@@ -606,18 +587,19 @@ pub(crate) async fn set_policy<H: Host>(host: &H, policy: WritePolicy) -> Result
             WritePolicy::FullAccess => GithubCloudWritePolicy::FullAccess,
             WritePolicy::Ask => GithubCloudWritePolicy::Ask,
         };
-        let view = crate::cloud::update_policy(host, cloud_policy, &json!({})).await?;
-        let _ = view;
+        crate::cloud::update_policy(host, cloud_policy, &json!({})).await?;
         crate::cloud::emit_invalidation(host).await;
         emit_state_ui(host).await;
         return Ok(());
     }
+    policy::invalidate_local_grants(host).await?;
     store::put_value(host, store::WRITE_POLICY_KEY, encode(&policy)?).await?;
     emit_state_ui(host).await;
     Ok(())
 }
 
 pub(crate) async fn clear_credential_state<H: Host>(host: &H) -> Result<(), HostError> {
+    policy::invalidate_local_grants(host).await?;
     store::delete_key(host, store::GRANT_KEY).await?;
     store::delete_key(host, store::CREDENTIAL_ISSUE_KEY).await?;
     emit_state_ui(host).await;
@@ -634,15 +616,7 @@ pub(crate) async fn load_credential_issue<H: Host>(
 }
 
 pub(crate) async fn reset_grants<H: Host>(host: &H) -> Result<(), HostError> {
-    if host.cloud() {
-        let view = crate::cloud::update_policy(host, GithubCloudWritePolicy::Ask, &json!({}))
-            .await?;
-        let _ = view;
-        crate::cloud::emit_invalidation(host).await;
-        emit_state_ui(host).await;
-        return Ok(());
-    }
-    store::put_value(host, store::WRITE_POLICY_KEY, encode(&WritePolicy::Ask)?).await?;
+    set_policy(host, WritePolicy::Ask).await?;
     store::delete_key(host, store::GRANT_KEY).await?;
     store::delete_key(host, store::CREDENTIAL_ISSUE_KEY).await?;
     emit_state_ui(host).await;
@@ -700,97 +674,6 @@ fn op_scope(op: &WriteOp) -> (Option<(&str, &str)>, Option<&str>) {
             Some(spec.branch.as_str()),
         ),
     }
-}
-
-fn access_from_policy(
-    view: &nacho_contracts::github::GithubCloudAccountView,
-    owner: Option<(&str, &str)>,
-    branch: Option<&str>,
-) -> Result<WritePolicy, HostError> {
-    let effective: GithubCloudEffectivePolicy = match owner {
-        Some((owner, repo)) => {
-            effective_cloud_policy(view.policy, &view.repo_policies, owner, repo)
-        }
-        None => GithubCloudEffectivePolicy {
-            access: view.policy,
-            ..Default::default()
-        },
-    };
-    if let Some(branch) = branch {
-        github_branch_push_allowed(&effective, branch).map_err(|code| {
-            let message = match code {
-                "protected_branch" => format!("Branch `{branch}` is protected by Cloud GitHub policy."),
-                _ => format!("Branch `{branch}` is not allowed by Cloud GitHub policy branch prefixes."),
-            };
-            HostError::new(code, message)
-        })?;
-    }
-    match effective.access {
-        GithubCloudWritePolicy::FullAccess => Ok(WritePolicy::FullAccess),
-        GithubCloudWritePolicy::Ask => Ok(WritePolicy::Ask),
-        GithubCloudWritePolicy::ReadOnly => Err(HostError::new(
-            "github_read_only",
-            "Cloud GitHub write access is read-only for this repository.",
-        )),
-    }
-}
-
-async fn resolve_write_access<H: Host>(host: &H, op: &WriteOp) -> Result<WritePolicy, HostError> {
-    if !host.cloud() {
-        return load_policy(host).await;
-    }
-    let view = crate::cloud::account(host).await?;
-    let (owner, branch) = op_scope(op);
-    access_from_policy(&view, owner, branch)
-}
-
-async fn resolve_direct_access<H: Host>(
-    host: &H,
-    method: &str,
-    input: &Value,
-) -> Result<WritePolicy, HostError> {
-    if !host.cloud() {
-        return load_policy(host).await;
-    }
-    let view = crate::cloud::account(host).await?;
-    let owner = input.get("owner").and_then(Value::as_str);
-    let repo = input.get("repo").and_then(Value::as_str);
-    let branch = match method {
-        "create_branch" => input.get("branch").and_then(Value::as_str),
-        "put_file" => input.get("branch").and_then(Value::as_str),
-        "commit_files" => input.get("branch").and_then(Value::as_str),
-        _ => None,
-    };
-    access_from_policy(
-        &view,
-        owner.zip(repo),
-        branch,
-    )
-}
-
-pub(crate) async fn validate_cloud_branch<H: Host>(
-    host: &H,
-    owner: &str,
-    repo: &str,
-    branch: &str,
-) -> Result<(), HostError> {
-    if !host.cloud() {
-        return Ok(());
-    }
-    let view = crate::cloud::account(host).await?;
-    let effective = effective_cloud_policy(
-        view.policy,
-        &view.repo_policies,
-        owner,
-        repo,
-    );
-    github_branch_push_allowed(&effective, branch).map_err(|code| {
-        let message = match code {
-            "protected_branch" => format!("Branch `{branch}` is protected by Cloud GitHub policy."),
-            _ => format!("Branch `{branch}` is not allowed by Cloud GitHub policy branch prefixes."),
-        };
-        HostError::new(code, message)
-    })
 }
 
 pub(crate) async fn cancel_session<H: Host>(host: &H, session_id: &str) -> Result<(), HostError> {
@@ -1022,7 +905,7 @@ pub(super) async fn emit_pending_ui<H: Host>(host: &H) {
     emit_state_ui(host).await;
 }
 
-async fn emit_state_ui<H: Host>(host: &H) {
+pub(crate) async fn emit_state_ui<H: Host>(host: &H) {
     let _ = host
         .emit(
             nacho_contracts::topics::UI_UPDATED,

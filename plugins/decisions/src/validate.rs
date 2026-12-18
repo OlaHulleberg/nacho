@@ -47,6 +47,19 @@ fn validate_actions(actions: &[DecisionAction]) -> Result<(), HostError> {
     for action in actions {
         require_text("action.id", &action.id)?;
         require_text("action.label", &action.label)?;
+        if let Some(parent) = &action.menu_for
+            && (action.ui_action.is_some()
+                || !actions.iter().any(|a| {
+                    a.id == *parent
+                        && a.menu_for.is_none()
+                        && a.style == nacho_contracts::decision::DecisionActionStyle::Primary
+                }))
+        {
+            return Err(HostError::new(
+                "invalid_argument",
+                "Menu actions must resolve a decision and reference a primary button.",
+            ));
+        }
         if !ids.insert(action.id.as_str()) {
             return Err(HostError::new(
                 "invalid_argument",

@@ -93,11 +93,11 @@ impl Db {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Db {
-    pub(crate) fn memory() -> Self {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        Self {
+    pub(crate) fn memory() -> Result<Self> {
+        let conn = rusqlite::Connection::open_in_memory().map_err(|_| storage_failure())?;
+        Ok(Self {
             conn: Arc::new(std::sync::Mutex::new(conn)),
-        }
+        })
     }
 
     pub(crate) fn initialize(&self) -> Result<()> {

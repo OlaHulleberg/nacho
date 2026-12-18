@@ -312,6 +312,10 @@ mod tests {
             &json!({"namespace":"providers_reg","key":"openai"}),
             false
         ));
+    }
+
+    #[test]
+    fn public_routes_block_internal_git_and_decision_state() {
         for (service, method, input) in [
             (services::GITHUB_AUTHORITY, "account_status", Value::Null),
             (services::WORKSPACE_GIT, "begin_git", Value::Null),

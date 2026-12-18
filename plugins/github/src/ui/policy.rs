@@ -6,7 +6,7 @@ pub(super) fn group(policy: WritePolicy, pending: usize) -> UiNode {
     let (_, description, _) = write_policy_meta(policy);
     let policy_row = identity(
         "shield",
-        "Write access",
+        "Local write access",
         description,
         boxed(
             NodeStyle {
@@ -16,36 +16,54 @@ pub(super) fn group(policy: WritePolicy, pending: usize) -> UiNode {
             vec![write_policy_dropdown(policy)],
         ),
     );
-    let mut rows = vec![policy_row];
+    let mut rows = vec![
+        policy_row,
+        UiNode::Divider,
+        identity(
+            "message-square",
+            "Thread approvals",
+            "Clear “Always accept” choices on this device. Keep the default and repository rules.",
+            button(
+                "github-clear-threads",
+                "Clear approvals",
+                "clear_thread_grants",
+                None,
+            ),
+        ),
+    ];
     if pending > 0 {
-        let plural = if pending == 1 { "" } else { "s" };
-        let label = format!("{pending} pending write approval{plural}");
         rows.push(UiNode::Divider);
-        rows.push(inset(vec![line(vec![
-            icon("clock", UiTone::Muted),
-            grow(vec![
-                text(&label, TextSize::Sm, UiTone::Default),
-                text(
-                    "Open a request in For you to review it in its thread.",
-                    TextSize::Xs,
-                    UiTone::Muted,
-                ),
-            ]),
-        ])]));
+        rows.push(pending_row(pending));
     }
     section(rows)
+}
+
+pub(super) fn pending_row(pending: usize) -> UiNode {
+    let plural = if pending == 1 { "" } else { "s" };
+    let label = format!("{pending} pending write approval{plural}");
+    inset(vec![line(vec![
+        icon("clock", UiTone::Muted),
+        grow(vec![
+            text(&label, TextSize::Sm, UiTone::Default),
+            text(
+                "Open a request in For you to review it in its thread.",
+                TextSize::Xs,
+                UiTone::Muted,
+            ),
+        ]),
+    ])])
 }
 
 fn write_policy_meta(policy: WritePolicy) -> (&'static str, &'static str, &'static str) {
     match policy {
         WritePolicy::FullAccess => (
             "Full access",
-            "Allow all GitHub writes without prompts. Local pushes use your local Git credentials.",
+            "Allow writes by default. Repository rules can restrict access.",
             "shield-off",
         ),
         WritePolicy::Ask => (
             "Ask before writing",
-            "Require approval before GitHub writes. Local pushes use your local Git credentials.",
+            "Ask before writing unless a repository rule or thread approval allows it.",
             "shield",
         ),
     }
@@ -105,19 +123,20 @@ pub(super) fn cloud_account(
     errors: &[String],
     allow_mutations: bool,
 ) -> UiNode {
-    let mut rows = vec![line(vec![
+    let mut rows = vec![inset(vec![line(vec![
         icon("cloud", UiTone::Muted),
         grow(vec![
             bold("Cloud account"),
             text(
-                "Used by Cloud sessions and the Cloud Git proxy. Credentials stay encrypted at rest in the Cloud deployment's UI Durable Object and never sync to this device.",
+                "Cloud sessions and Git pushes use this account. Credentials stay encrypted in the Cloud.",
                 TextSize::Xs,
                 UiTone::Muted,
             ),
         ]),
-    ])];
+    ])])];
     match view {
         Some(view) => rows.extend(cloud_connected_rows(view, allow_mutations)),
+        None if !errors.is_empty() => {}
         None => rows.push(inset(vec![text(
             "Cloud GitHub settings are unavailable. Reconnect a ready Cloud runtime to manage the Cloud account.",
             TextSize::Xs,
@@ -125,10 +144,10 @@ pub(super) fn cloud_account(
         )])),
     }
     for message in errors {
-        rows.push(line(vec![
+        rows.push(inset(vec![line(vec![
             icon("triangle-alert", UiTone::Warning),
             grow(vec![text(message, TextSize::Xs, UiTone::Default)]),
-        ]));
+        ])]));
     }
     section(rows)
 }
@@ -136,32 +155,27 @@ pub(super) fn cloud_account(
 fn cloud_connected_rows(view: &GithubCloudAccountView, allow_mutations: bool) -> Vec<UiNode> {
     let mut rows = Vec::new();
     if view.connected {
-        let identity = view.account.as_deref().unwrap_or("GitHub");
-        let mode = match view.auth_mode {
-            Some(nacho_contracts::github::GithubAuthMode::AppInstallation) => "GitHub App",
-            Some(nacho_contracts::github::GithubAuthMode::GhCli) => "GitHub CLI",
-            Some(nacho_contracts::github::GithubAuthMode::Token) => "Token",
-            None => "unknown",
-        };
+        let account_name = view.account.as_deref().unwrap_or("GitHub");
+        let mode = auth_label(view.auth_mode);
         let detail = format!(
-            "{mode} · Credential {} · Policy {} · Revision {}",
-            view.credential_generation,
-            cloud_policy_label(view.policy),
-            view.policy_revision
+            "{mode} · Default access · {}",
+            cloud_policy_label(view.policy)
         );
         let controls = if allow_mutations {
             cloud_controls(view)
         } else {
-            line(vec![grow(vec![text(&detail, TextSize::Xs, UiTone::Muted)])])
+            line(vec![cloud_policy_dropdown(view)])
         };
         rows.push(inset(vec![line(vec![
             icon("github", UiTone::Muted),
             grow(vec![
-                bold(&format!("Connected as {identity}")),
+                bold(&format!("Connected as {account_name}")),
                 text(&detail, TextSize::Xs, UiTone::Muted),
                 controls,
             ]),
         ])]));
+        rows.push(UiNode::Divider);
+        rows.push(cloud_thread_approvals(view));
     } else {
         rows.push(inset(vec![text(
             "Not connected. Connect a GitHub token in Cloud settings to let Cloud sessions read and write GitHub.",
@@ -178,46 +192,35 @@ fn cloud_connected_rows(view: &GithubCloudAccountView, allow_mutations: bool) ->
             grow(vec![text(warning, TextSize::Xs, UiTone::Default)]),
         ]));
     }
-    for repo in &view.repo_policies {
-        rows.push(text(
-            &cloud_repo_summary(repo),
-            TextSize::Xs,
-            UiTone::Muted,
-        ));
-    }
     rows
 }
 
-fn cloud_policy_label(policy: GithubCloudWritePolicy) -> &'static str {
+fn cloud_thread_approvals(view: &GithubCloudAccountView) -> UiNode {
+    let payload = json!({
+        "policy": view.policy,
+        "expected_generation": view.credential_generation,
+        "expected_policy_revision": view.policy_revision,
+    });
+    let clear = cloud_action_button(
+        "github-cloud-clear-threads",
+        "Clear approvals",
+        "cloud_clear_thread_grants",
+        payload,
+    );
+    identity(
+        "message-square",
+        "Thread approvals",
+        "Clear “Always accept” choices across Cloud threads. Keep the default and repository rules.",
+        clear,
+    )
+}
+
+pub(super) fn cloud_policy_label(policy: GithubCloudWritePolicy) -> &'static str {
     match policy {
         GithubCloudWritePolicy::ReadOnly => "Read only",
         GithubCloudWritePolicy::Ask => "Ask before writing",
         GithubCloudWritePolicy::FullAccess => "Full access",
     }
-}
-
-fn cloud_repo_summary(repo: &nacho_contracts::github::GithubCloudRepoPolicy) -> String {
-    let access = repo
-        .access
-        .map(cloud_policy_label)
-        .unwrap_or("Default");
-    let mut parts = vec![format!("{}/{}: {access}", repo.owner, repo.repo)];
-    if !repo.protected_branches.is_empty() {
-        parts.push(format!("protected: {}", repo.protected_branches.join(", ")));
-    }
-    if !repo.allowed_branch_prefixes.is_empty() {
-        parts.push(format!(
-            "prefixes: {}",
-            repo.allowed_branch_prefixes.join(", ")
-        ));
-    }
-    if repo.allow_tags {
-        parts.push("tags allowed".to_owned());
-    }
-    if repo.allow_delete {
-        parts.push("deletes allowed".to_owned());
-    }
-    parts.join(" · ")
 }
 
 fn cloud_controls(view: &GithubCloudAccountView) -> UiNode {

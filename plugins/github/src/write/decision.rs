@@ -63,6 +63,8 @@ fn approval_actions(blocked: bool) -> Vec<DecisionAction> {
         icon: None,
         style: DecisionActionStyle::Ghost,
         accepted: false,
+        description: None,
+        menu_for: None,
         ui_action: None,
     };
     if blocked {
@@ -74,6 +76,8 @@ fn approval_actions(blocked: bool) -> Vec<DecisionAction> {
                 icon: Some("settings".to_owned()),
                 style: DecisionActionStyle::Primary,
                 accepted: true,
+                description: None,
+                menu_for: None,
                 ui_action: Some(DecisionUiAction {
                     service: "service.ui.conversation".to_owned(),
                     plugin_id: "nacho.ui.conversation".to_owned(),
@@ -85,12 +89,29 @@ fn approval_actions(blocked: bool) -> Vec<DecisionAction> {
     }
     vec![
         reject,
-        action("accept", "Accept once", DecisionActionStyle::Primary),
-        action(
-            "always_accept",
-            "Always accept for all threads",
-            DecisionActionStyle::Secondary,
-        ),
+        action("accept", "Accept once", DecisionActionStyle::Secondary),
+        DecisionAction {
+            description: Some(
+                "“Always accept” approves this and future GitHub writes in this thread only."
+                    .to_owned(),
+            ),
+            icon: Some("check".to_owned()),
+            ..action(
+                "always_accept_thread",
+                "Always accept",
+                DecisionActionStyle::Primary,
+            )
+        },
+        DecisionAction {
+            description: Some("Accept now and set Full access.".to_owned()),
+            menu_for: Some("always_accept_thread".to_owned()),
+            icon: Some("shield-off".to_owned()),
+            ..action(
+                "always_accept",
+                "Auto Accept for All Threads",
+                DecisionActionStyle::Secondary,
+            )
+        },
     ]
 }
 
@@ -98,16 +119,11 @@ fn action(id: &str, label: &str, style: DecisionActionStyle) -> DecisionAction {
     DecisionAction {
         id: id.to_owned(),
         label: label.to_owned(),
-        icon: Some(
-            if style == DecisionActionStyle::Primary {
-                "check"
-            } else {
-                "shield-off"
-            }
-            .to_owned(),
-        ),
+        icon: None,
         style,
         accepted: true,
+        description: None,
+        menu_for: None,
         ui_action: None,
     }
 }
@@ -115,6 +131,7 @@ fn action(id: &str, label: &str, style: DecisionActionStyle) -> DecisionAction {
 pub(crate) fn parse_action(action_id: Option<&str>) -> Result<Decision, HostError> {
     match action_id {
         Some("accept") => Ok(Decision::Accept),
+        Some("always_accept_thread") => Ok(Decision::Thread),
         Some("always_accept") => Ok(Decision::Always),
         Some("reject") => Ok(Decision::Reject),
         _ => Err(HostError::new(
@@ -137,8 +154,10 @@ pub(crate) fn failed_response(message: &str) -> DecisionHandlerRes {
 pub(crate) fn handler_response(action: Decision, result: InvokeToolRes) -> DecisionHandlerRes {
     let status = match action {
         Decision::Reject => DecisionStatus::Rejected,
-        Decision::Accept | Decision::Always if result.ok => DecisionStatus::Resolved,
-        Decision::Accept | Decision::Always => DecisionStatus::Failed,
+        Decision::Accept | Decision::Thread | Decision::Always if result.ok => {
+            DecisionStatus::Resolved
+        }
+        Decision::Accept | Decision::Thread | Decision::Always => DecisionStatus::Failed,
     };
     DecisionHandlerRes {
         status: Some(status),

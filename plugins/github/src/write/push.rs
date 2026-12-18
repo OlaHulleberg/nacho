@@ -91,7 +91,7 @@ pub(crate) async fn prepare<H: Host>(
     let (project, branch, remote_url) = resolve_project(host, session_id, args).await?;
     let (host_name, owner, repo) = parse_remote(&remote_url, cfg)?;
     validate_repo(&owner, &repo)?;
-    super::validate_cloud_branch(host, &owner, &repo, &branch).await?;
+    super::policy::validate_branch_policy(host, &owner, &repo, &branch).await?;
     let source_sha = git_ref_sha(host, &project.root_path, &format!("refs/heads/{branch}"))
         .await?
         .ok_or_else(|| {

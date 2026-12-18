@@ -435,18 +435,17 @@ fn cloud_repo_override_blocks_writes_and_isolated_policy_cas_forwards() {
     )
     .unwrap_err();
     assert_eq!(read_only.code, "github_read_only");
-    let branch = block_on(crate::write::validate_cloud_branch(&host, "octocat", "demo", "main"))
-        .unwrap_err();
+    let branch = block_on(crate::write::policy::validate_branch_policy(
+        &host, "octocat", "demo", "main",
+    ))
+    .unwrap_err();
     assert_eq!(branch.code, "protected_branch");
-    let prefix = block_on(crate::write::validate_cloud_branch(
-        &host,
-        "octocat",
-        "demo",
-        "other",
+    let prefix = block_on(crate::write::policy::validate_branch_policy(
+        &host, "octocat", "demo", "other",
     ))
     .unwrap_err();
     assert_eq!(prefix.code, "branch_prefix_not_allowed");
-    block_on(crate::write::validate_cloud_branch(
+    block_on(crate::write::policy::validate_branch_policy(
         &host,
         "octocat",
         "demo",
@@ -713,14 +712,8 @@ impl ApiPathExt for GithubAuthorityApiReq {
     }
 }
 
-#[test]
-#[allow(clippy::too_many_lines)]
-fn ordinary_intent_full_arms_permit_and_ask_publishes_pending_decision() {
-    let host = CloudHost::new();
-    let new_sha = configure_push_fixture(&host, false);
-    host.enqueue_api(200, repo_response());
-    host.enqueue_api(404, json!({"message": "Not Found"}));
-    let request = CloudPushIntentReq {
+fn push_intent(new_sha: &str) -> CloudPushIntentReq {
+    CloudPushIntentReq {
         invocation_id: "giti_1".into(),
         kind: "user".into(),
         logical_session_id: "logical".into(),
@@ -735,7 +728,7 @@ fn ordinary_intent_full_arms_permit_and_ask_publishes_pending_decision() {
         repo_id: Some(42),
         branch: "main".into(),
         old_oid: ZERO_SHA.into(),
-        new_oid: new_sha.clone(),
+        new_oid: new_sha.to_owned(),
         commits: {
             let (_, proof) = commit_proof();
             serde_json::from_value::<Vec<WorkspaceGitProofCommit>>(proof["commits"].clone()).unwrap()
@@ -748,7 +741,17 @@ fn ordinary_intent_full_arms_permit_and_ask_publishes_pending_decision() {
         instance_id: "instance-1".into(),
         instance_generation: 1,
         boot_id: Some("boot-1".into()),
-    };
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ordinary_intent_full_arms_permit_and_ask_publishes_pending_decision() {
+    let host = CloudHost::new();
+    let new_sha = configure_push_fixture(&host, false);
+    host.enqueue_api(200, repo_response());
+    host.enqueue_api(404, json!({"message": "Not Found"}));
+    let request = push_intent(&new_sha);
     let armed = dispatch(
         &host,
         services::GITHUB,
@@ -842,32 +845,8 @@ fn ordinary_intent_ask_reject_issues_no_permit_and_requires_live_binding() {
     host.enqueue_api(404, json!({"message": "Not Found"}));
     let request = CloudPushIntentReq {
         invocation_id: "giti_reject".into(),
-        kind: "user".into(),
-        logical_session_id: "logical".into(),
-        root_session_id: "root".into(),
-        workspace_session_id: "root".into(),
-        turn_id: Some(1),
         call_id: Some("call-reject".into()),
-        external: false,
-        binding_generation: 1,
-        owner: "octocat".into(),
-        repo: "demo".into(),
-        repo_id: Some(42),
-        branch: "main".into(),
-        old_oid: ZERO_SHA.into(),
-        new_oid: new_sha.clone(),
-        commits: {
-            let (_, proof) = commit_proof();
-            serde_json::from_value::<Vec<WorkspaceGitProofCommit>>(proof["commits"].clone()).unwrap()
-        },
-        shallow: false,
-        credential_generation: 3,
-        policy_revision: 7,
-        provider_id: "cloudflare".into(),
-        provider_service: "service.sandbox.cloudflare".into(),
-        instance_id: "instance-1".into(),
-        instance_generation: 1,
-        boot_id: Some("boot-1".into()),
+        ..push_intent(&new_sha)
     };
     let pending = dispatch(
         &host,
@@ -1113,4 +1092,131 @@ fn managed_cloud_push_ask_waits_for_approval_and_executes_once_on_accept() {
         .unwrap()
         .clone();
     assert_eq!(stored["state"], "succeeded");
+}
+
+fn grant_cloud_thread(host: &CloudHost) {
+    let args = json!({"owner":"octocat","repo":"demo","title":"Start"});
+    let pending = cloud_invoke(host, "github_create_issue", args).unwrap();
+    let id = pending["pending"]["request_id"].as_str().unwrap();
+    host.enqueue_api(201, json!({"number":1}));
+    let result = dispatch(
+        host,
+        services::GITHUB,
+        "resolve_decision",
+        json!({
+            "request_id":id,"action_id":"always_accept_thread"
+        }),
+    )
+    .unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(
+        host.view.lock().unwrap().policy,
+        GithubCloudWritePolicy::Ask
+    );
+}
+
+#[test]
+fn cloud_thread_grant_applies_to_tools_managed_push_and_ordinary_push_only_in_root() {
+    let host = CloudHost::new();
+    let sha = configure_push_fixture(&host, true);
+    grant_cloud_thread(&host);
+    host.enqueue_api(201, json!({"number":2}));
+    let args = json!({"owner":"octocat","repo":"demo","title":"Follow up"});
+    assert_eq!(
+        cloud_invoke(&host, "github_create_issue", args).unwrap()["ok"],
+        true
+    );
+    enqueue_managed_full(&host, &sha);
+    let result = cloud_invoke(&host, "github_push", json!({})).unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    let mut req = push_intent(&sha);
+    req.root_session_id = "logical".into();
+    req.logical_session_id = "child".into();
+    req.call_id = None;
+    req.turn_id = None;
+    host.enqueue_api(200, repo_response());
+    host.enqueue_api(404, json!({}));
+    let armed = dispatch(&host, services::GITHUB, "cloud_push_intent", json!(req)).unwrap();
+    assert_eq!(armed["status"], "armed");
+    for name in ["push_exact", "arm_write"] {
+        let calls = host.workspace_git_calls.lock().unwrap();
+        let (_, input) = calls.iter().find(|(m, _)| m == name).unwrap();
+        assert_eq!(input["authorization"], "thread_grant");
+    }
+    req.root_session_id = "other".into();
+    let err = dispatch(&host, services::GITHUB, "cloud_push_intent", json!(req)).unwrap_err();
+    assert_eq!(err.code, "push_requires_tool");
+    req.root_session_id = "logical".into();
+    req.policy_revision += 1;
+    host.configure_view(|v| v.policy_revision += 1);
+    let err = dispatch(&host, services::GITHUB, "cloud_push_intent", json!(req)).unwrap_err();
+    assert_eq!(err.code, "push_requires_tool");
+}
+
+#[test]
+fn cloud_repo_full_access_and_read_only_override_ask_and_thread_approval() {
+    let host = CloudHost::new();
+    let sha = configure_push_fixture(&host, true);
+    host.configure_view(|v| {
+        v.repo_policies.push(GithubCloudRepoPolicy {
+            owner: "OCTOCAT".into(),
+            repo: "demo".into(),
+            access: Some(GithubCloudWritePolicy::FullAccess),
+            ..Default::default()
+        })
+    });
+    enqueue_managed_full(&host, &sha);
+    let pushed = cloud_invoke(&host, "github_push", json!({})).unwrap();
+    assert_eq!(pushed["ok"], true, "{pushed}");
+    assert_eq!(
+        host.view.lock().unwrap().policy,
+        GithubCloudWritePolicy::Ask
+    );
+    host.configure_view(|v| v.repo_policies[0].access = Some(GithubCloudWritePolicy::Ask));
+    grant_cloud_thread(&host);
+    let mut req = push_intent(&sha);
+    req.root_session_id = "logical".into();
+    host.configure_view(|v| v.repo_policies[0].protected_branches.push("main".into()));
+    let err = dispatch(&host, services::GITHUB, "cloud_push_intent", json!(req)).unwrap_err();
+    assert_eq!(err.code, "protected_branch");
+    host.configure_view(|v| v.repo_policies[0].access = Some(GithubCloudWritePolicy::ReadOnly));
+    let err = dispatch(&host, services::GITHUB, "cloud_push_intent", json!(req)).unwrap_err();
+    assert_eq!(err.code, "github_read_only");
+}
+
+#[test]
+fn cloud_clear_uses_revision_and_keeps_repository_rules() {
+    let host = CloudHost::new();
+    host.configure_view(|view| {
+        view.policy = GithubCloudWritePolicy::Ask;
+        view.repo_policies.push(GithubCloudRepoPolicy {
+            owner: "octocat".into(),
+            repo: "demo".into(),
+            access: Some(GithubCloudWritePolicy::Ask),
+            ..Default::default()
+        });
+    });
+    grant_cloud_thread(&host);
+    let clear = json!(UiActionReq {
+        action_id: "cloud_clear_thread_grants".into(),
+        service: services::GITHUB.into(),
+        plugin_id: "nacho.github".into(),
+        surface_id: "github-cloud-clear-threads".into(),
+        payload: json!({"expected_policy_revision":7,"expected_generation":3,"policy":"ask"})
+    });
+    assert_eq!(
+        dispatch(&host, services::GITHUB, "ui_action", clear.clone()).unwrap()["ok"],
+        true
+    );
+    assert_eq!(
+        dispatch(&host, services::GITHUB, "ui_action", clear).unwrap()["ok"],
+        false
+    );
+    let view = host.view.lock().unwrap().clone();
+    assert_eq!(view.policy_revision, 8);
+    assert_eq!(view.policy, GithubCloudWritePolicy::Ask);
+    assert_eq!(view.repo_policies.len(), 1);
+    let args = json!({"owner":"octocat","repo":"demo","title":"Fresh approval"});
+    let pending = cloud_invoke(&host, "github_create_issue", args).unwrap();
+    assert!(pending["pending"]["request_id"].is_string());
 }

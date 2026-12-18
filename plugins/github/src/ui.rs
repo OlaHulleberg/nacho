@@ -1,10 +1,8 @@
 mod policy;
+mod repositories;
 
 use nacho_contracts::github::{
     GithubCloudAccountView, GithubCloudWritePolicy, GithubConfig, GithubStatusRes,
-};
-use nacho_contracts::runtime::{
-    IntegrationSettingsReq, IntegrationSettingsRes, ListRuntimesRes, RuntimeReadiness,
 };
 use nacho_contracts::services;
 use nacho_contracts::ui::{
@@ -15,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::client;
 use crate::cloud;
-use crate::host::{Host, HostError, call_json, call_void, encode};
+use crate::host::{Host, HostError, call_void, encode};
 use crate::manifest::ID;
 use crate::store;
 use crate::write::{self, WritePolicy};
@@ -78,17 +76,38 @@ fn surface(id: &str, root: UiNode) -> UiSurface {
 }
 
 async fn settings_page<H: Host>(host: &H) -> Result<UiNode, HostError> {
-    if host.cloud() {
-        return cloud_settings_page(host).await;
+    let mut sections = vec![heading()];
+    let pending = write::pending_requests(host).await?.len();
+    if !host.cloud() {
+        sections.extend(local_sections(host, pending).await?);
     }
+    let view = crate::api::cloud_settings_view(host).await;
+    let errors = match &view {
+        Err(error) if error.code != "cloud_settings_unavailable" => vec![error.message.clone()],
+        _ => Vec::new(),
+    };
+    sections.push(policy::cloud_account(
+        view.as_ref().ok(),
+        &errors,
+        !host.cloud(),
+    ));
+    if let Ok(view) = view {
+        sections.push(repositories::group(&view, true));
+    }
+    if host.cloud() && pending > 0 {
+        sections.push(section(vec![policy::pending_row(pending)]));
+    }
+    Ok(column(16, sections))
+}
+
+async fn local_sections<H: Host>(host: &H, pending: usize) -> Result<Vec<UiNode>, HostError> {
     let cfg = store::load_config(host).await?;
     let status = client::status_from_config(cfg.as_ref());
-    let policy = write::load_policy(host).await?;
+    let local = write::policy::local_view(host).await?;
     let issue = write::load_credential_issue(host).await?.filter(|issue| {
         cfg.as_ref()
             .is_some_and(|cfg| client::config_marker(cfg) == issue.config_marker)
     });
-    let pending = write::pending_requests(host).await?.len();
     let connection = connection(
         &status,
         cfg.as_ref(),
@@ -102,72 +121,12 @@ async fn settings_page<H: Host>(host: &H) -> Result<UiNode, HostError> {
             UiTone::Muted,
         ),
     ]);
-    let cloud_account = match cloud_status_from_runtime(host).await {
-        Some(view) => policy::cloud_account(Some(&view), &[], true),
-        None => policy::cloud_account(None, &[], true),
-    };
-    Ok(column(
-        16,
-        vec![
-            heading(),
-            connection,
-            policy::group(policy, pending),
-            cloud_account,
-            privacy,
-        ],
-    ))
-}
-
-async fn cloud_settings_page<H: Host>(host: &H) -> Result<UiNode, HostError> {
-    let view = cloud::account(host).await.ok();
-    let policy = match &view {
-        Some(view) => cloud::write_policy(view),
-        None => WritePolicy::Ask,
-    };
-    let pending = write::pending_requests(host).await?.len();
-    let cloud_account = policy::cloud_account(view.as_ref(), &[], false);
-    let privacy = line(vec![
-        icon("lock", UiTone::Muted),
-        text(
-            "Cloud credentials are stored encrypted at rest by the Cloud deployment and never sync to this device. Cloud Git operations use short-lived scoped capabilities.",
-            TextSize::Xs,
-            UiTone::Muted,
-        ),
-    ]);
-    Ok(column(
-        16,
-        vec![
-            heading(),
-            cloud_account,
-            policy::group(policy, pending),
-            privacy,
-        ],
-    ))
-}
-
-async fn cloud_status_from_runtime<H: Host>(host: &H) -> Option<GithubCloudAccountView> {
-    let runtimes: ListRuntimesRes =
-        call_json(host, services::RUNTIMES, "list", &Value::Null).await.ok()?;
-    let target = runtimes.runtimes.into_iter().find(|target| {
-        target.enabled
-            && target.readiness == RuntimeReadiness::Ready
-            && target
-                .capabilities
-                .iter()
-                .any(|cap| cap == "integration_settings_v1")
-    })?;
-    let req = IntegrationSettingsReq {
-        integration: "github".to_owned(),
-        action: "status".to_owned(),
-        payload: json!({}),
-    };
-    let input = encode(&req).ok()?;
-    let value = host.call(&target.service, "integration_settings", input).await.ok()?;
-    let res: IntegrationSettingsRes = serde_json::from_value(value).ok()?;
-    if !res.ok {
-        return None;
-    }
-    serde_json::from_value(res.data?).ok()
+    Ok(vec![
+        connection,
+        policy::group(cloud::write_policy(&local), pending),
+        repositories::group(&local, false),
+        privacy,
+    ])
 }
 
 fn heading() -> UiNode {

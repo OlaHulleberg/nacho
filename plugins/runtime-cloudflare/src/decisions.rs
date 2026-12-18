@@ -681,6 +681,7 @@ fn valid_action_id(action_id: &str, decision_id: &str) -> bool {
             | "reject"
             | "always"
             | "always_accept"
+            | "always_accept_thread"
     ) {
         return true;
     }

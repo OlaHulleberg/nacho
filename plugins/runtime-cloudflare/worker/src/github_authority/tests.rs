@@ -238,7 +238,6 @@ fn installation_connect_requires_repo_listing_and_numeric_ids() {
 
 #[test]
 fn repo_policy_overrides_are_cas_validated_and_exposed() {
-    let _host = FakeHost::new();
     let db = db();
     let set = GithubAuthoritySetPolicyReq {
         policy: GithubCloudWritePolicy::FullAccess,
@@ -292,6 +291,11 @@ fn repo_policy_overrides_are_cas_validated_and_exposed() {
     )
     .unwrap();
     assert_eq!(removed.repo_policies.len(), 1);
+}
+
+#[test]
+fn invalid_repository_is_rejected_before_saving() {
+    let db = db();
     let invalid = service::set_repo_policy(
         &db,
         GithubAuthoritySetRepoPolicyReq {
@@ -300,7 +304,7 @@ fn repo_policy_overrides_are_cas_validated_and_exposed() {
                 repo: "demo".to_owned(),
                 ..Default::default()
             },
-            expected_policy_revision: 3,
+            expected_policy_revision: 0,
             expected_generation: Some(0),
         },
     );
@@ -359,6 +363,14 @@ fn api_request_enforces_paths_body_limits_and_generation_cas() {
             .status,
         409
     );
+}
+
+#[test]
+fn api_request_rejects_large_bodies() {
+    let host = FakeHost::new();
+    let db = db();
+    host.enqueue(200, json!({"login": "octocat"}));
+    block_on(service::settings_post(&host, &db, connect_payload(0, 0))).unwrap();
     let large = GithubAuthorityApiReq {
         method: "POST".to_owned(),
         relative_path: "/repos/a/b/issues".to_owned(),
@@ -410,4 +422,59 @@ fn settings_errors_are_sanitized_and_unknown_actions_rejected() {
         assert!(!error.message.contains("ghp_"));
         assert!(error.status >= 400);
     }
+}
+
+#[test]
+fn repository_settings_keep_ask_default_and_require_fresh_revision_and_generation() {
+    let host = FakeHost::new();
+    let db = db();
+    let post = |action: &str, payload: Value| {
+        block_on(service::settings_post(
+            &host,
+            &db,
+            json!({"integration":"github","action":action,"payload":payload}),
+        ))
+    };
+    post(
+        "set-policy",
+        json!({"policy":"ask","expected_generation":0,"expected_policy_revision":0}),
+    )
+    .unwrap();
+    let mut req = json!({
+        "repo_policy":{"owner":"Octocat","repo":"demo","access":"full_access"},
+        "expected_generation":0,"expected_policy_revision":1
+    });
+    let access = |repo: &str| {
+        service::effective_policy(&db, "octocat", repo)
+            .unwrap()
+            .access
+    };
+    let view = post("set-repo-policy", req.clone()).unwrap();
+    assert_eq!(view.policy, GithubCloudWritePolicy::Ask);
+    assert_eq!(access("DEMO"), GithubCloudWritePolicy::FullAccess);
+    assert_eq!(access("other"), GithubCloudWritePolicy::Ask);
+    assert_eq!(
+        post("set-repo-policy", req.clone()).unwrap_err().status,
+        409
+    );
+    req["expected_policy_revision"] = json!(2);
+    req["expected_generation"] = json!(1);
+    assert_eq!(
+        post("set-repo-policy", req.clone()).unwrap_err().status,
+        409
+    );
+    req["expected_generation"] = json!(0);
+    req["repo_policy"]["access"] = json!("read_only");
+    let view = post("set-repo-policy", req).unwrap();
+    assert_eq!(view.repo_policies.len(), 1);
+    assert_eq!(access("demo"), GithubCloudWritePolicy::ReadOnly);
+    let deleted = post(
+        "delete-repo-policy",
+        json!({
+            "owner":"octocat","repo":"demo","expected_generation":0,"expected_policy_revision":3
+        }),
+    )
+    .unwrap();
+    assert!(deleted.repo_policies.is_empty());
+    assert_eq!(deleted.policy, GithubCloudWritePolicy::Ask);
 }

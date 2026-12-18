@@ -1426,9 +1426,26 @@ button {
 }
 
 .n-btn-primary,
+.n-btn-split-primary,
+.n-btn-split-menu,
 .n-btn-circle-send {
   background: var(--nacho-accent);
   color: var(--nacho-accent-ink);
+}
+
+.n-btn-split-primary {
+  border-radius: 8px 0 0 8px;
+}
+
+.n-btn-split-menu {
+  width: 30px;
+  padding: 0;
+  border-radius: 0 8px 8px 0;
+  border-left: 1px solid color-mix(in srgb, var(--nacho-accent-ink) 24%, transparent);
+}
+
+.n-btn-split-menu[aria-expanded="true"] {
+  background: var(--nacho-accent-pressed);
 }
 
 .n-btn-secondary {
@@ -1458,6 +1475,8 @@ button {
 
 @media (any-hover: hover), not all and (pointer: coarse) {
   .n-btn-primary:hover,
+  .n-btn-split-primary:hover,
+  .n-btn-split-menu:hover,
   .n-btn-circle-send:hover {
     background: var(--nacho-accent-hover);
   }
@@ -1492,6 +1511,8 @@ button {
 }
 
 .n-btn-primary:active,
+.n-btn-split-primary:active,
+.n-btn-split-menu:active,
 .n-btn-circle-send:active {
   background: var(--nacho-accent-pressed);
 }

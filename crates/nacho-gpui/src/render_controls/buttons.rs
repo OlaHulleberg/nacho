@@ -25,7 +25,10 @@ struct ButtonStyle {
 
 fn button_style(variant: ButtonVariant, palette: NachoPalette) -> ButtonStyle {
     match variant {
-        ButtonVariant::Primary | ButtonVariant::CircleSend => ButtonStyle {
+        ButtonVariant::Primary
+        | ButtonVariant::SplitPrimary
+        | ButtonVariant::SplitMenu
+        | ButtonVariant::CircleSend => ButtonStyle {
             bg: palette.accent,
             hover_bg: palette.accent_hover,
             pressed_bg: palette.accent_pressed,
@@ -303,6 +306,8 @@ fn styled_action_shell(
         .text_color(style.fg);
     el = if variant == ButtonVariant::CompactIcon {
         el.size(px(22.)).rounded(px(6.))
+    } else if variant == ButtonVariant::SplitPrimary {
+        el.h(px(30.)).px_2p5().rounded_l(px(8.))
     } else if icon_only {
         el.size(px(28.)).rounded(px(7.))
     } else if matches!(variant, ButtonVariant::Ghost | ButtonVariant::Icon) {

@@ -3,6 +3,21 @@ use serde_json::{Value, json};
 use super::db::{Db, GitError, Result};
 use super::grants::canonical_hex32;
 
+pub(crate) fn check_authorization(
+    authorization: &str,
+    access: nacho_contracts::github::GithubCloudWritePolicy,
+) -> Result<()> {
+    use nacho_contracts::github::GithubCloudWritePolicy::{Ask, FullAccess};
+
+    match (authorization, access) {
+        ("current_full_access", FullAccess)
+        | ("thread_grant" | "approved_once", Ask | FullAccess) => Ok(()),
+        _ => Err(GitError::denied(
+            "Cloud GitHub push is not permitted by current policy.",
+        )),
+    }
+}
+
 pub(crate) const PERMIT_CLAIM_WINDOW_MS: u64 = 120_000;
 
 #[derive(Debug, Clone)]

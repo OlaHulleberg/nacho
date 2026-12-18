@@ -781,3 +781,43 @@ fn tiny_form_keeps_both_the_label_and_the_selected_value_visible() {
     assert!(lines[0].contains("Choose"));
     assert!(lines[1].contains("Long selection"));
 }
+
+#[test]
+fn split_button_has_adjacent_independent_hit_targets() {
+    let mut snapshot = sample_dropdown_snapshot();
+    let mut menu = snapshot.root.take().unwrap();
+    if let UiNode::Dropdown { variant, .. } = &mut menu {
+        *variant = ButtonVariant::SplitMenu;
+    }
+    let mut state = TuiState::default();
+    assert_eq!(crate::measure::measure_width(&menu, &state), 3);
+    let primary = UiNode::ActionButton {
+        id: "apply".into(),
+        label: Some("Apply".into()),
+        icon: None,
+        tooltip: None,
+        variant: ButtonVariant::SplitPrimary,
+        service: "svc.m".into(),
+        plugin_id: "p.m".into(),
+        action_id: "apply_one".into(),
+        payload: json!({}),
+        field_ids: Vec::new(),
+        disabled: false,
+        loading: false,
+    };
+    snapshot.root = Some(UiNode::Box {
+        style: NodeStyle {
+            axis: Axis::Horizontal,
+            gap: Some(0),
+            ..Default::default()
+        },
+        children: vec![primary, menu],
+    });
+    let screen = render_to_string(&snapshot, &mut state, 40, 10);
+    assert!(screen.contains("Apply │▾"), "{screen}");
+    let main = handle_mouse(click(2, 0), &mut state);
+    assert!(matches!(main, EventOutcome::Dispatch(req) if req.action_id == "apply_one"));
+    let more = handle_mouse(click(8, 0), &mut state);
+    assert!(matches!(more, EventOutcome::Redraw));
+    assert!(state.open_dropdown.is_some());
+}

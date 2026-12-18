@@ -792,3 +792,41 @@ test("field rejection preserves the draft, announces the problem and clears on e
   assert.equal(root.querySelector(".n-input-field"), field);
   app.destroy();
 });
+
+test("split primary action and attached menu dispatch independently", async () => {
+  const { win, doc } = installFakeDom({ width: 1280 });
+  const transport = fakeTransport({
+    root: {
+      type: "box", style: { axis: "horizontal", gap: 0 },
+      children: [
+        { type: "action_button", variant: "split_primary", label: "Apply", tooltip: "This item", id: "apply", action_id: "apply_one" },
+        { type: "dropdown", variant: "split_menu", label: "More options", id: "apply-menu", placement: "top",
+          items: [{ id: "all", label: "Apply to all", subtitle: "Every item", action_id: "apply_all" }] },
+      ],
+    },
+  });
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const app = boot(/** @type {any} */ (transport), { root, window: /** @type {any} */ (win) });
+  await tick();
+  win.flushFrames();
+  const primary = root.querySelector(".n-btn-split-primary");
+  assert.equal(primary.textContent, "Apply");
+  primary.click();
+  await tick();
+  win.flushFrames();
+  assert.equal(transport.actions.at(-1)?.action_id, "apply_one");
+  const menu = root.querySelector(".n-btn-split-menu");
+  assert.equal(menu.getAttribute("aria-label"), "More options");
+  menu.click();
+  win.flushFrames();
+  assert.equal(transport.actions.length, 1);
+  const item = root.querySelector(".n-menu-item");
+  assert.ok(item.textContent.includes("Every item"));
+  item.click();
+  await tick();
+  win.flushFrames();
+  assert.equal(transport.actions.at(-1)?.action_id, "apply_all");
+  assert.equal(app.state.dropdown, null);
+  app.destroy();
+});

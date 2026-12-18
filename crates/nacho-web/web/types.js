@@ -1,7 +1,7 @@
 /**
  * @typedef {"default" | "accent" | "muted" | "success" | "warning" | "danger"} UiTone
  * @typedef {"xs" | "sm" | "base" | "lg" | "xl"} TextSize
- * @typedef {"primary" | "secondary" | "ghost" | "icon" | "compact_icon" | "circle_send" | "circle_stop" | "danger"} ButtonVariant
+ * @typedef {"primary" | "split_primary" | "split_menu" | "secondary" | "ghost" | "icon" | "compact_icon" | "circle_send" | "circle_stop" | "danger"} ButtonVariant
  * @typedef {"transparent" | "canvas" | "panel" | "card" | "hover" | "code" | "accent" | "accent_soft" | "success_soft" | "warning_soft" | "danger_soft" | "user_bubble"} SurfaceBg
  * @typedef {"all" | "top" | "bottom" | "left" | "right"} BorderSide
  * @typedef {"start" | "center" | "end" | "stretch"} Align

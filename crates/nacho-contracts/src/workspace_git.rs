@@ -136,6 +136,7 @@ pub enum WorkspaceGitAuthorizationBasis {
     #[default]
     ApprovedOnce,
     CurrentFullAccess,
+    ThreadGrant,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

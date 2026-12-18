@@ -1,3 +1,5 @@
+mod repositories;
+
 use nacho_contracts::decision::DecisionHandlerReq;
 use nacho_contracts::github::{
     CloudGitFinishReq, CloudPushIntentReq, GithubConfigureReq,
@@ -183,13 +185,41 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<UiActionRe
         "cloud_disconnect" => cloud_disconnect(host, &request.payload).await,
         "cloud_reset" => cloud_reset(host, &request.payload).await,
         "cloud_set_policy" => cloud_set_policy(host, &request.payload).await,
+        _ => policy_action(host, request).await,
+    }
+}
+
+async fn policy_action<H: Host>(host: &H, request: UiActionReq) -> Result<UiActionRes, HostError> {
+    match request.action_id.as_str() {
+        "set_repo_policy"
+        | "delete_repo_policy"
+        | "cloud_set_repo_policy"
+        | "cloud_delete_repo_policy" => {
+            repositories::action(host, &request.action_id, request.payload).await
+        }
+        "cloud_clear_thread_grants" => {
+            let mut result = cloud_set_policy(host, &request.payload).await?;
+            if result.ok {
+                result.message = Some("Cloud thread approvals cleared".to_owned());
+            }
+            Ok(result)
+        }
+        "clear_thread_grants" if !host.cloud() => {
+            write::policy::invalidate_local_grants(host).await?;
+            write::emit_state_ui(host).await;
+            Ok(UiActionRes {
+                ok: true,
+                message: Some("Local thread approvals cleared".to_owned()),
+                data: Value::Null,
+            })
+        }
         "set_write_policy" => set_write_policy(host, &request.payload).await,
         "reset_write_grants" => {
             write::reset_grants(host).await?;
             let message = if host.cloud() {
-                "Cloud GitHub writes now ask for approval"
+                "Cloud GitHub now asks before writing by default"
             } else {
-                "GitHub writes now ask for approval again"
+                "GitHub now asks before writing by default"
             };
             Ok(UiActionRes {
                 ok: true,
@@ -215,14 +245,24 @@ async fn set_write_policy<H: Host>(host: &H, payload: &Value) -> Result<UiAction
     };
     write::set_policy(host, policy).await?;
     let message = match policy {
-        WritePolicy::FullAccess => "GitHub full access enabled: writes run without approval",
-        WritePolicy::Ask => "GitHub writes now ask for approval",
+        WritePolicy::FullAccess => "GitHub now allows writes by default",
+        WritePolicy::Ask => "GitHub now asks before writing by default",
     };
     Ok(UiActionRes {
         ok: true,
         message: Some(message.to_owned()),
         data: encode(&policy)?,
     })
+}
+
+pub(crate) async fn cloud_settings_view<H: Host>(
+    host: &H,
+) -> Result<nacho_contracts::github::GithubCloudAccountView, HostError> {
+    if host.cloud() {
+        crate::cloud::account(host).await
+    } else {
+        decode(cloud_settings(host, "status", json!({})).await?)
+    }
 }
 
 async fn cloud_runtime_target<H: Host>(host: &H) -> Result<Option<String>, HostError> {
@@ -323,9 +363,31 @@ async fn cloud_set_policy<H: Host>(host: &H, payload: &Value) -> Result<UiAction
     else {
         return Ok(failed("Invalid GitHub Cloud write policy"));
     };
-    let mut body = payload.clone();
-    body["policy"] = json!(policy.as_str());
-    ui_result(cloud_settings(host, "set-policy", body).await)
+    let Some(revision) = payload["expected_policy_revision"].as_u64() else {
+        return Ok(failed(
+            "Refresh GitHub settings before changing Cloud access.",
+        ));
+    };
+    let Some(generation) = payload["expected_generation"].as_u64() else {
+        return Ok(failed(
+            "Refresh GitHub settings before changing Cloud access.",
+        ));
+    };
+    let result = if host.cloud() {
+        crate::cloud::set_policy(host, policy, revision, Some(generation))
+            .await
+            .and_then(|v| encode(&v))
+    } else {
+        let body = json!({
+            "policy": policy,
+            "expected_generation": generation,
+            "expected_policy_revision": revision,
+        });
+        cloud_settings(host, "set-policy", body).await
+    };
+    crate::cloud::emit_invalidation(host).await;
+    write::emit_state_ui(host).await;
+    ui_result(result)
 }
 
 async fn resolve_decision<H: Host>(
