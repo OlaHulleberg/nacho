@@ -66,7 +66,13 @@ pub(super) fn account(view: &GithubCloudAccountView, pending: usize) -> UiNode {
                 "shield",
                 "Default access",
                 description(view.policy),
-                cloud_policy_dropdown(view),
+                boxed(
+                    NodeStyle {
+                        width: Some(176),
+                        ..Default::default()
+                    },
+                    vec![cloud_policy_dropdown(view)],
+                ),
             ),
             UiNode::Divider,
             manage(view),
