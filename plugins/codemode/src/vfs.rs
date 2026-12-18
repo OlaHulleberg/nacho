@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use nacho_contracts::projects::SearchHit;
 use nacho_contracts::workspace::FileFingerprint;
 use nacho_contracts::services;
 use nacho_contracts::storage::{
@@ -13,10 +12,7 @@ use crate::host::{Host, HostError, call_json, call_void};
 
 const KEY_PAGE: usize = 1024;
 const VALUE_PAGE: usize = 32;
-const SEARCH_PAGE: usize = 16;
 const HASH_PAGE: usize = 64;
-const DEFAULT_SEARCH_LIMIT: usize = 200;
-const MAX_SEARCH_LIMIT: usize = 1000;
 
 pub(crate) struct CommitReport {
     pub modified: Vec<String>,
@@ -203,46 +199,6 @@ pub(crate) async fn fingerprints<H: Host>(
         }
     }
     Ok(files)
-}
-
-pub(crate) async fn search<H: Host>(
-    host: &H,
-    session_id: &str,
-    prefix: &str,
-    query: &str,
-    limit: Option<usize>,
-) -> Result<Vec<SearchHit>, HostError> {
-    let limit = limit
-        .unwrap_or(DEFAULT_SEARCH_LIMIT)
-        .clamp(1, MAX_SEARCH_LIMIT);
-    let needle = query.to_lowercase();
-    let mut hits = Vec::new();
-    let mut after = None;
-    loop {
-        let response = list_page(host, session_id, prefix, after, SEARCH_PAGE).await?;
-        for entry in response.entries {
-            let Some(content) = string_value(entry.value) else {
-                continue;
-            };
-            for (index, line) in content.lines().enumerate() {
-                if line.to_lowercase().contains(&needle) {
-                    hits.push(SearchHit {
-                        path: entry.key.clone(),
-                        line_no: index as u32 + 1,
-                        line: line.to_owned(),
-                    });
-                    if hits.len() >= limit {
-                        return Ok(hits);
-                    }
-                }
-            }
-        }
-        match response.next {
-            Some(next) => after = Some(next),
-            None => break,
-        }
-    }
-    Ok(hits)
 }
 
 async fn list_page<H: Host>(

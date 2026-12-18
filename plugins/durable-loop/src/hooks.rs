@@ -11,8 +11,8 @@ use crate::host::{Host, HostError, decode, encode};
 use crate::store;
 
 const BASE_SYSTEM_PROMPT: &str = "You are Nacho, an autonomous coding agent. Inspect the project \
-before changing it, prefer edit_file for surgical changes, and use available tools to verify your \
-work.";
+with shell commands such as ls, find, grep, and rg before changing it, prefer edit_file for surgical \
+changes, and use available tools to verify your work.";
 
 pub(crate) async fn build_system_prompt<H: Host>(
     host: &H,

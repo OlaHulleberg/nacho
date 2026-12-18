@@ -7,8 +7,7 @@ use nacho_contracts::services;
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::workspace::{
     DeleteFileReq, FileFingerprintsRes, FileSizesRes, ListFilesReq, ListFilesRes, ReadFileReq,
-    ReadFileRes, ReadFilesReq, ReadFilesRes, SearchFilesReq, SearchFilesRes, SnapshotReq,
-    SnapshotRes, WriteFileReq,
+    ReadFileRes, ReadFilesReq, ReadFilesRes, SnapshotReq, SnapshotRes, WriteFileReq,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -76,7 +75,6 @@ pub(crate) async fn dispatch_with<H: Host>(
         (services::WORKSPACE, "write_file") => write_file(host, input).await,
         (services::WORKSPACE, "delete_file") => delete_file(host, input).await,
         (services::WORKSPACE, "list_files") => list_files(host, input).await,
-        (services::WORKSPACE, "search") => search_files(host, input).await,
         (services::WORKSPACE, "fingerprints") => fingerprints(host, input).await,
         (services::WORKSPACE, "snapshot") => snapshot(host, input).await,
         (services::WORKSPACE, "file_sizes" | "file_sizes_uncached") => {
@@ -174,20 +172,6 @@ async fn list_files<H: Host>(host: &H, input: Value) -> Result<Value, HostError>
     let session = resolve_workspace_session_id(host, &request.session_id).await;
     let files = vfs::list(host, &session, &request.prefix).await?;
     encode(&ListFilesRes { files })
-}
-
-async fn search_files<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
-    let request: SearchFilesReq = decode(input)?;
-    let session = resolve_workspace_session_id(host, &request.session_id).await;
-    let hits = vfs::search(
-        host,
-        &session,
-        &request.prefix,
-        &request.query,
-        request.limit,
-    )
-    .await?;
-    encode(&SearchFilesRes { hits })
 }
 
 async fn fingerprints<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {

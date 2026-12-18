@@ -431,35 +431,6 @@ fn child_session_with_workspace_binding_uses_root_workspace() {
 
 
 #[test]
-fn search_paginates_without_full_value_list() {
-    let host = FakeHost::default();
-    for index in 0..40 {
-        let write = json!({
-            "session_id": "s",
-            "path": format!("src/file-{index:02}.rs"),
-            "content": format!("line one\nneedle {index}\n")
-        });
-        assert!(call(&host, services::WORKSPACE, "write_file", write).is_ok());
-    }
-    let search = json!({"session_id": "s", "query": "needle", "prefix": "src", "limit": 5});
-    let output = call(&host, services::WORKSPACE, "search", search).ok();
-    let Some(value) = output else {
-        return;
-    };
-    let hits = value["hits"].as_array().cloned().unwrap_or_default();
-    assert_eq!(hits.len(), 5);
-    assert_eq!(hits[0]["path"], "src/file-00.rs");
-    assert_eq!(hits[0]["line_no"], 2);
-    assert_eq!(
-        *host
-            .full_lists
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()),
-        0
-    );
-}
-
-#[test]
 fn list_and_file_sizes_avoid_full_value_list() {
     let host = FakeHost::default();
     for index in 0..70 {

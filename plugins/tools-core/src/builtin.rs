@@ -6,8 +6,6 @@ use serde_json::json;
 pub(crate) const READ_FILE: &str = "read_file";
 pub(crate) const WRITE_FILE: &str = "write_file";
 pub(crate) const EDIT_FILE: &str = "edit_file";
-pub(crate) const LIST_FILES: &str = "list_files";
-pub(crate) const SEARCH_FILES: &str = "search_files";
 pub(crate) const RUN_COMMAND: &str = "run_command";
 pub(crate) const CODE_EXEC: &str = "code_exec";
 
@@ -31,19 +29,6 @@ pub(crate) struct EditArgs {
     pub path: String,
     pub old_text: String,
     pub new_text: String,
-}
-
-#[derive(Debug, Deserialize, Default)]
-pub(crate) struct ListArgs {
-    #[serde(default)]
-    pub path: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct SearchArgs {
-    pub query: String,
-    #[serde(default)]
-    pub path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,8 +65,6 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         read_definition(),
         write_definition(),
         edit_definition(),
-        list_definition(),
-        search_definition(),
         run_definition(),
         code_definition(),
     ]
@@ -135,38 +118,10 @@ fn edit_definition() -> ToolDef {
     }
 }
 
-fn list_definition() -> ToolDef {
-    ToolDef {
-        name: LIST_FILES.to_owned(),
-        description: "List files and directories under the active project or workspace.".to_owned(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "path": { "type": "string", "description": "Optional subdirectory" }
-            }
-        }),
-    }
-}
-
-fn search_definition() -> ToolDef {
-    ToolDef {
-        name: SEARCH_FILES.to_owned(),
-        description: "Search file contents for a text query.".to_owned(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "query": { "type": "string" },
-                "path": { "type": "string", "description": "Optional subdirectory" }
-            },
-            "required": ["query"]
-        }),
-    }
-}
-
 fn run_definition() -> ToolDef {
     ToolDef {
         name: RUN_COMMAND.to_owned(),
-        description: "Run a shell command in the project or cloud workspace and return its output. On cloud runtimes, fast POSIX commands run instantly in the lightweight isolate while heavy builds/compilers (cargo, npm, pytest, git, etc.) escalate automatically or when backend is set to \"container\". Always provide a concise human-readable description.".to_owned(),
+        description: "Run a shell command in the project or cloud workspace and return its output. Use this for file inspection (ls, find, grep, rg, cat, wc, sed, awk, jq) as well as builds and tests. On cloud runtimes, fast POSIX commands run instantly in the lightweight isolate while heavy builds/compilers (cargo, npm, pytest, git, etc.) escalate automatically or when backend is set to \"container\". Always provide a concise human-readable description.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {

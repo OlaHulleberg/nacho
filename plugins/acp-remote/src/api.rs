@@ -871,7 +871,7 @@ fn enrich_system_prompt(
     let mut hints = Vec::new();
     if disable_default_tools {
         hints.push(format!(
-            "Workspace files and commands live in the `{}` MCP server (tools like read_file, list_files, edit_file, write_file, search_files, run_command). Always call those `{}` MCP tools directly instead of built-in local shell or filesystem tools.",
+            "Workspace files and commands live in the `{}` MCP server (tools like read_file, edit_file, write_file, run_command). Use `run_command` with ls, find, grep, rg, cat, and other shell commands to inspect the workspace. Always call those `{}` MCP tools directly instead of built-in local shell or filesystem tools.",
             binding.server_name, binding.server_name
         ));
     }

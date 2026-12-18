@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
-use crate::projects::SearchHit;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadFileReq {
@@ -49,21 +48,6 @@ pub struct SnapshotRes {
     pub files: BTreeMap<String, String>,
 }
 
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SearchFilesReq {
-    pub session_id: String,
-    pub query: String,
-    #[serde(default)]
-    pub prefix: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limit: Option<usize>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SearchFilesRes {
-    pub hits: Vec<SearchHit>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadFilesReq {

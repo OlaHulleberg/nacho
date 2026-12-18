@@ -130,6 +130,53 @@ fn supports_sed_awk_jq_sort_uniq_cut_tr_diff_xargs_and_test() {
 }
 
 #[test]
+fn supports_ls_find_grep_rg_and_rg_files() {
+    let files = vec![
+        ("README.md", "hello world\nalpha"),
+        ("src/lib.rs", "pub fn alpha() {}\nlet beta = 1;"),
+        ("src/main.rs", "fn main() { let beta = 2; }"),
+    ];
+    let listing = block_on(run_stateful(
+        &req("rg --files", files.clone()),
+        String::new(),
+        BTreeMap::new(),
+        true,
+    ));
+    assert_eq!(listing.result.exit_code, 0);
+    assert_eq!(listing.result.stdout, "README.md\nsrc/lib.rs\nsrc/main.rs");
+
+    let filtered = block_on(run_stateful(
+        &req("rg --files -g '*.rs'", files.clone()),
+        String::new(),
+        BTreeMap::new(),
+        true,
+    ));
+    assert_eq!(filtered.result.exit_code, 0);
+    assert_eq!(filtered.result.stdout, "src/lib.rs\nsrc/main.rs");
+
+    let grep = block_on(run_stateful(
+        &req("grep -rn alpha src README.md", files.clone()),
+        String::new(),
+        BTreeMap::new(),
+        true,
+    ));
+    assert_eq!(grep.result.exit_code, 0);
+    assert!(grep.result.stdout.contains("README.md:2:alpha"));
+    assert!(grep.result.stdout.contains("src/lib.rs:1:pub fn alpha"));
+
+    let rg = block_on(run_stateful(
+        &req("rg -n -i BETA src", files),
+        String::new(),
+        BTreeMap::new(),
+        true,
+    ));
+    assert_eq!(rg.result.exit_code, 0);
+    assert_eq!(rg.result.stdout.matches("beta").count(), 2);
+    assert_eq!(command_needs_container("rg --files -g '*.rs'"), None);
+    assert_eq!(command_needs_container("grep -rn alpha src"), None);
+}
+
+#[test]
 fn detects_container_escalation_for_cargo_bash_and_host_paths() {
     assert_eq!(
         command_needs_container("cd crates && cargo test --workspace"),

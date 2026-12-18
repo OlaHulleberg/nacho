@@ -1,23 +1,18 @@
 use nacho_contracts::exec::CodeModeRunReq;
 use nacho_contracts::exec::CodeModeRunRes;
 use nacho_contracts::projects::{
-    GetSessionProjectReq, LocalFileEntry, LocalFsEditReq, LocalFsListReq, LocalFsListRes,
-    LocalFsReadReq, LocalFsReadRes, LocalFsSearchReq, LocalFsSearchRes, LocalFsWriteReq,
-    ProjectInfo, SearchHit, SessionProjectRes, ShellRunReq, ShellRunRes,
+    GetSessionProjectReq, LocalFsEditReq, LocalFsReadReq, LocalFsReadRes, LocalFsWriteReq,
+    ProjectInfo, SessionProjectRes, ShellRunReq, ShellRunRes,
 };
 use nacho_contracts::services;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
-use nacho_contracts::workspace::{
-    ListFilesReq, ListFilesRes, ReadFileReq, ReadFileRes, SearchFilesReq, SearchFilesRes,
-    WriteFileReq,
-};
+use nacho_contracts::workspace::{ReadFileReq, ReadFileRes, WriteFileReq};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::builtin::{
-    CODE_EXEC, CodeArgs, EDIT_FILE, EditArgs, LIST_FILES, ListArgs, READ_FILE, RUN_COMMAND,
-    ReadArgs, RunArgs, SEARCH_FILES, SearchArgs, WRITE_FILE, WriteArgs, diff_counts, parse_backend,
-    parse_compute_tier, slice_lines,
+    CODE_EXEC, CodeArgs, EDIT_FILE, EditArgs, READ_FILE, RUN_COMMAND, ReadArgs, RunArgs,
+    WRITE_FILE, WriteArgs, diff_counts, parse_backend, parse_compute_tier, slice_lines,
 };
 use crate::host::{Host, HostError, call_json, call_void, decode};
 use crate::images::validate_tool_images;
@@ -41,8 +36,6 @@ pub(crate) async fn dispatch_tool<H: Host>(
         READ_FILE => read_file_tool(host, request).await,
         WRITE_FILE => write_file_tool(host, request).await,
         EDIT_FILE => edit_file_tool(host, request).await,
-        LIST_FILES => list_files_tool(host, request).await,
-        SEARCH_FILES => search_files_tool(host, request).await,
         RUN_COMMAND => run_command_tool(host, request).await,
         CODE_EXEC => code_exec_tool(host, request).await,
         _ => external_tool(host, request).await,
@@ -274,131 +267,6 @@ async fn read_workspace<H: Host>(
     };
     let response: ReadFileRes = call_json(host, services::WORKSPACE, "read_file", &request).await?;
     response.content.ok_or_else(|| not_found(path))
-}
-
-fn normalize_prefix(raw: &str) -> String {
-    let trimmed = raw.trim().trim_start_matches("./").trim_start_matches('/');
-    if trimmed == "." {
-        String::new()
-    } else {
-        trimmed.trim_end_matches('/').to_owned()
-    }
-}
-
-async fn list_files_tool<H: Host>(
-    host: &H,
-    request: &InvokeToolReq,
-) -> Result<InvokeToolRes, HostError> {
-    let args: ListArgs = decode_args(&request.arguments)?;
-    let path = args.path.unwrap_or_default();
-    if let Some(project) = project_info(host, &request.session_id).await {
-        let local = LocalFsListReq {
-            root: project.root_path,
-            path: path.clone(),
-            limit: None,
-        };
-        match call_json::<_, _, LocalFsListRes>(host, services::FS_LOCAL, "list", &local).await {
-            Ok(response) => return Ok(list_result(&path, &response.entries)),
-            Err(error) if service_unavailable(&error, services::FS_LOCAL) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    let prefix = normalize_prefix(&path);
-    let workspace = ListFilesReq {
-        session_id: request.session_id.clone(),
-        prefix: prefix.clone(),
-    };
-    let response: ListFilesRes =
-        call_json(host, services::WORKSPACE, "list_files", &workspace).await?;
-    let output = response.files.join("\n");
-    let label = if prefix.is_empty() { "." } else { &prefix };
-    Ok(InvokeToolRes {
-        ok: true,
-        summary: format!("Listed {} files under {label}", response.files.len()),
-        output,
-        file_path: None,
-        additions: 0,
-        deletions: 0,
-        backend_used: None,
-        exit_code: None,
-        images: Vec::new(),
-        pending: None,
-    })
-}
-
-fn list_result(path: &str, entries: &[LocalFileEntry]) -> InvokeToolRes {
-    let output = entries
-        .iter()
-        .map(|entry| {
-            let kind = if entry.is_dir { "dir" } else { "file" };
-            format!("{kind} {} ({} bytes)", entry.path, entry.size_bytes)
-        })
-        .collect::<Vec<String>>()
-        .join("\n");
-    InvokeToolRes {
-        ok: true,
-        summary: format!("Listed {} entries under {path}", entries.len()),
-        output,
-        file_path: None,
-        additions: 0,
-        deletions: 0,
-        backend_used: None,
-        exit_code: None,
-        images: Vec::new(),
-        pending: None,
-    }
-}
-
-async fn search_files_tool<H: Host>(
-    host: &H,
-    request: &InvokeToolReq,
-) -> Result<InvokeToolRes, HostError> {
-    let args: SearchArgs = decode_args(&request.arguments)?;
-    let path = args.path.unwrap_or_default();
-    if let Some(project) = project_info(host, &request.session_id).await {
-        let local = LocalFsSearchReq {
-            root: project.root_path,
-            query: args.query.clone(),
-            path: path.clone(),
-            limit: Some(200),
-        };
-        match call_json::<_, _, LocalFsSearchRes>(host, services::FS_LOCAL, "search", &local).await
-        {
-            Ok(response) => return Ok(search_result(&args.query, &response.hits)),
-            Err(error) if service_unavailable(&error, services::FS_LOCAL) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    let prefix = normalize_prefix(&path);
-    let search = SearchFilesReq {
-        session_id: request.session_id.clone(),
-        query: args.query.clone(),
-        prefix,
-        limit: Some(200),
-    };
-    let response: SearchFilesRes =
-        call_json(host, services::WORKSPACE, "search", &search).await?;
-    Ok(search_result(&args.query, &response.hits))
-}
-
-fn search_result(query: &str, hits: &[SearchHit]) -> InvokeToolRes {
-    let output = hits
-        .iter()
-        .map(|hit| format!("{}:{}: {}", hit.path, hit.line_no, hit.line))
-        .collect::<Vec<String>>()
-        .join("\n");
-    InvokeToolRes {
-        ok: true,
-        summary: format!("Found {} matches for {query}", hits.len()),
-        output,
-        file_path: None,
-        additions: 0,
-        deletions: 0,
-        backend_used: None,
-        exit_code: None,
-        images: Vec::new(),
-        pending: None,
-    }
 }
 
 async fn run_command_tool<H: Host>(

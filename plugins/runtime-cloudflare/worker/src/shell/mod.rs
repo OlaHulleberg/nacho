@@ -566,6 +566,7 @@ async fn prefetch_command(
 fn command_file_candidates(state: &ShellState, cmd: &str, args: &[String]) -> Vec<String> {
     let mut keys = BTreeSet::new();
     match cmd {
+        "rg" if args.iter().any(|arg| arg == "--files") => {}
         "grep" | "egrep" | "fgrep" | "rg" => {
             let positional = args
                 .iter()
@@ -656,7 +657,9 @@ fn execute_text_cmd(
         "echo" => text::cmd_echo(args),
         "printf" => text::cmd_printf(args),
         "wc" => text::cmd_wc(state, args, stdin),
-        "grep" | "egrep" | "fgrep" | "rg" => text::cmd_grep(state, args, stdin),
+        "grep" | "egrep" | "fgrep" => text::cmd_grep(state, args, stdin),
+        "rg" if args.iter().any(|arg| arg == "--files") => text::cmd_rg_files(state, args),
+        "rg" => text::cmd_grep(state, args, stdin),
         "sed" => text::cmd_sed(state, args, stdin),
         "awk" => text::cmd_awk(state, args, stdin),
         "jq" => {
