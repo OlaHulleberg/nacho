@@ -14,13 +14,23 @@ use crate::vfs;
 pub struct CodeModeNativePlugin {
     ctx: Mutex<Option<Context>>,
     sizes_cache: RwLock<HashMap<String, Arc<[u8]>>>,
+    defer_workspace: bool,
 }
 
 impl CodeModeNativePlugin {
     pub fn new() -> Self {
+        Self::with_deferred_workspace(false)
+    }
+
+    pub fn new_deferred() -> Self {
+        Self::with_deferred_workspace(true)
+    }
+
+    fn with_deferred_workspace(defer_workspace: bool) -> Self {
         Self {
             ctx: Mutex::new(None),
             sizes_cache: RwLock::new(HashMap::new()),
+            defer_workspace,
         }
     }
 
@@ -171,9 +181,12 @@ impl PluginInstance for CodeModeNativePlugin {
                 return self.cached_file_sizes(&host, &input).await;
             }
             let value = request_json(&input)?;
-            let output = api::dispatch(&host, service, method, value.clone())
-                .await
-                .map_err(kernel_error)?;
+            let output = if self.defer_workspace {
+                api::dispatch_with(&host, service, method, value.clone(), true).await
+            } else {
+                api::dispatch(&host, service, method, value.clone()).await
+            }
+            .map_err(kernel_error)?;
             self.invalidate_sizes(&host, service, method, &value).await;
             Payload::json(&output)
         })

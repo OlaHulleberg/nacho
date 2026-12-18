@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Mutex;
 
 use js_sys::{Array, Object, Reflect};
@@ -7,9 +9,13 @@ use nacho_contracts::sandbox::SandboxExecReq;
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvGetReq, KvGetRes};
 use nacho_contracts::tools::PendingToolCall;
+use nacho_contracts::workspace::{
+    FileSizesRes, ListFilesReq, ListFilesRes, ReadFilesReq, ReadFilesRes, SnapshotReq, SnapshotRes,
+};
 use nacho_contracts::workspace_git::WorkspaceGitAccessRes;
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::json;
 use wasm_bindgen::JsValue;
 use worker::{Env, Headers, Method, Request, RequestInit};
@@ -30,6 +36,7 @@ const COMPATIBILITY_DATE: &str = "2026-11-01";
 const MAIN_MODULE: &str = "nacho-exec.js";
 const USER_MODULE: &str = "user-code.js";
 const EXEC_URL: &str = "https://nacho.internal/exec";
+const READ_FILES_CHUNK: usize = 16;
 
 const ISOLATE_MAIN_JS: &str = r#"import runUser from "./user-code.js";
 export default {
@@ -76,6 +83,46 @@ export default {
   },
 };
 "#;
+
+struct WorkspaceLoader {
+    ctx: Context,
+    session_id: String,
+}
+
+impl shell::FileLoader for WorkspaceLoader {
+    fn load<'a>(
+        &'a self,
+        paths: Vec<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<BTreeMap<String, String>, String>> + 'a>> {
+        Box::pin(async move {
+            let mut files = BTreeMap::new();
+            for chunk in paths.chunks(READ_FILES_CHUNK) {
+                let request = ReadFilesReq {
+                    session_id: self.session_id.clone(),
+                    paths: chunk.to_vec(),
+                };
+                let response: ReadFilesRes =
+                    workspace_call(&self.ctx, "read_files", &request)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                files.extend(response.files);
+            }
+            Ok(files)
+        })
+    }
+}
+
+async fn workspace_call<Req: Serialize, Res: DeserializeOwned>(
+    ctx: &Context,
+    method: &str,
+    request: &Req,
+) -> Result<Res, KernelError> {
+    let payload = Payload::json(request)?;
+    let output = ctx
+        .call_service(services::WORKSPACE, method, payload)
+        .await?;
+    output.parse_json()
+}
 
 #[derive(Default)]
 struct ContainerState {
@@ -252,6 +299,7 @@ impl CfExecRouterPlugin {
         session_id: &str,
         workspace_files: &BTreeMap<String, String>,
         res: &ExecResult,
+        deferred: bool,
     ) {
         let mut guard = self
             .sessions
@@ -259,10 +307,12 @@ impl CfExecRouterPlugin {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let entry = guard.entry(session_id.to_owned()).or_default();
         entry.pending_deletes.clear();
-        entry.synced_hashes = workspace_files
-            .iter()
-            .map(|(k, v)| (k.clone(), container_cf::content_hash(v)))
-            .collect();
+        if !deferred {
+            entry.synced_hashes = workspace_files
+                .iter()
+                .map(|(k, v)| (k.clone(), container_cf::content_hash(v)))
+                .collect();
+        }
         for (path, content) in &res.file_changes {
             entry
                 .synced_hashes
@@ -273,7 +323,74 @@ impl CfExecRouterPlugin {
         }
     }
 
-    async fn run_isolate(&self, req: ExecRequest) -> Result<ExecResult, KernelError> {
+    async fn workspace_files(
+        &self,
+        session_id: &str,
+    ) -> Result<BTreeMap<String, String>, KernelError> {
+        let ctx = self.mounted_ctx().ok_or_else(|| {
+            plugin_err(
+                "workspace_unavailable",
+                "Workspace service is not available on this runtime.",
+            )
+        })?;
+        let request = SnapshotReq {
+            session_id: session_id.to_owned(),
+        };
+        let response: SnapshotRes = workspace_call(&ctx, "snapshot", &request).await?;
+        Ok(response.files)
+    }
+
+    async fn materialize_workspace(&self, req: &mut ExecRequest) -> Result<(), KernelError> {
+        if req.workspace_deferred {
+            req.workspace_files = self.workspace_files(&req.session_id).await?;
+            req.workspace_deferred = false;
+        }
+        Ok(())
+    }
+
+    async fn run_lazy_shell(
+        &self,
+        req: &ExecRequest,
+        cwd: String,
+        env_vars: BTreeMap<String, String>,
+        abort_on_missing: bool,
+    ) -> Result<shell::ShellRunOutcome, KernelError> {
+        let ctx = self.mounted_ctx().ok_or_else(|| {
+            plugin_err(
+                "workspace_unavailable",
+                "Workspace service is not available on this runtime.",
+            )
+        })?;
+        let list_request = ListFilesReq {
+            session_id: req.session_id.clone(),
+            prefix: String::new(),
+        };
+        let listed: ListFilesRes = workspace_call(&ctx, "list_files", &list_request).await?;
+        let size_request = SnapshotReq {
+            session_id: req.session_id.clone(),
+        };
+        let sizes: FileSizesRes =
+            workspace_call(&ctx, "file_sizes_uncached", &size_request).await?;
+        let loader = WorkspaceLoader {
+            ctx,
+            session_id: req.session_id.clone(),
+        };
+        Ok(shell::run_lazy(
+            req,
+            shell::LazyWorkspace {
+                keys: listed.files,
+                sizes: sizes.files,
+                loader: &loader,
+            },
+            cwd,
+            env_vars,
+            abort_on_missing,
+        )
+        .await)
+    }
+
+    async fn run_isolate(&self, mut req: ExecRequest) -> Result<ExecResult, KernelError> {
+        self.materialize_workspace(&mut req).await?;
         let user = format!(
             "export default async function(fs, files, console) {{\n{}\n}}\n",
             req.code
@@ -356,7 +473,7 @@ impl CfExecRouterPlugin {
 
     async fn run_container(
         &self,
-        req: &ExecRequest,
+        mut req: ExecRequest,
         event_session_id: &str,
     ) -> Result<ExecResult, KernelError> {
         let (cwd, env_vars, pending_deletes, synced_hashes) = self.session_ctx(&req.session_id);
@@ -368,7 +485,7 @@ impl CfExecRouterPlugin {
         };
         let mounted = self.mounted_ctx();
         if let Some(ctx) = mounted.as_ref() {
-            match self.try_pool(ctx, req, &state).await {
+            match self.try_pool(ctx, &req, &state).await {
                 Ok(Some(result)) => return Ok(result),
                 Ok(None) => {}
                 Err(error) => return Ok(error),
@@ -380,6 +497,7 @@ impl CfExecRouterPlugin {
                 CONTAINER_BACKEND,
             ));
         }
+        self.materialize_workspace(&mut req).await?;
         let git = mounted.as_ref().map(|ctx| GitExecContext {
             ctx,
             session_id: &req.session_id,
@@ -397,14 +515,19 @@ impl CfExecRouterPlugin {
         match container_cf::exec_streaming(
             &self.env,
             &self.hub,
-            req,
+            &req,
             &exec_ctx,
             event_session_id,
         )
         .await
         {
             Ok(res) => {
-                self.record_container_sync(&req.session_id, &req.workspace_files, &res);
+                self.record_container_sync(
+                    &req.session_id,
+                    &req.workspace_files,
+                    &res,
+                    req.workspace_deferred,
+                );
                 Ok(res)
             }
             Err(err) => Ok(error_exec_result(err, CONTAINER_BACKEND)),
@@ -428,7 +551,12 @@ impl CfExecRouterPlugin {
         };
         match sandbox_cf::exec_via_pool(ctx, &self.env, &sandbox_req).await {
             Ok(res) => {
-                self.record_container_sync(&req.session_id, &req.workspace_files, &res.result);
+                self.record_container_sync(
+                    &req.session_id,
+                    &req.workspace_files,
+                    &res.result,
+                    req.workspace_deferred,
+                );
                 Ok(Some(res.result))
             }
             Err(KernelError::ServiceNotFound(_)) => Ok(None),
@@ -496,19 +624,19 @@ impl CfExecRouterPlugin {
         event_session_id: &str,
     ) -> Result<ExecResult, KernelError> {
         if req.backend == ExecBackendHint::Container {
-            return self.run_container(&req, event_session_id).await;
+            return self.run_container(req, event_session_id).await;
         }
         if req.backend == ExecBackendHint::Auto
             && wants_elevated_tier(req.compute_tier)
             && self.has_tier2_sandbox(&req.session_id).await
         {
-            return self.run_container(&req, event_session_id).await;
+            return self.run_container(req, event_session_id).await;
         }
         if req.backend == ExecBackendHint::Auto
             && let Some(missing) = shell::command_needs_container(&req.code)
         {
             if self.has_tier2_sandbox(&req.session_id).await {
-                return self.run_container(&req, event_session_id).await;
+                return self.run_container(req, event_session_id).await;
             }
             return Ok(ExecResult {
                 stdout: String::new(),
@@ -524,12 +652,17 @@ impl CfExecRouterPlugin {
         }
         let (cwd, env_vars, _, _) = self.session_ctx(&req.session_id);
         let abort_on_missing = req.backend == ExecBackendHint::Auto;
-        let outcome = shell::run_stateful(&req, cwd, env_vars, abort_on_missing).await;
+        let outcome = if req.workspace_deferred {
+            self.run_lazy_shell(&req, cwd, env_vars, abort_on_missing)
+                .await?
+        } else {
+            shell::run_stateful(&req, cwd, env_vars, abort_on_missing).await
+        };
         if outcome.missing_command.is_some()
             && req.backend == ExecBackendHint::Auto
             && self.has_tier2_sandbox(&req.session_id).await
         {
-            return self.run_container(&req, event_session_id).await;
+            return self.run_container(req, event_session_id).await;
         }
         self.save_session_ctx(&req.session_id, &outcome);
         Ok(outcome.result)
@@ -598,7 +731,7 @@ async fn run_exec_backend(
     logical_id: &str,
 ) -> Result<ExecResult, KernelError> {
     if req.backend == ExecBackendHint::Container {
-        plugin.run_container(&req, logical_id).await
+        plugin.run_container(req, logical_id).await
     } else if is_shell(&req.language) {
         plugin.run_shell_tiered(req, logical_id).await
     } else if is_javascript(&req.language) {

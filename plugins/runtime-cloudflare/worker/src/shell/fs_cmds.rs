@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use super::ShellState;
 use super::parser::{glob_match, resolve_path};
@@ -6,7 +6,7 @@ use super::parser::{glob_match, resolve_path};
 pub fn cmd_cd(state: &mut ShellState, args: &[String]) -> (String, String, i32) {
     let target = args.first().map_or("", String::as_str);
     let resolved = resolve_path(&state.cwd, target);
-    if !resolved.is_empty() && !dir_exists(&state.files, &resolved) {
+    if !resolved.is_empty() && !state.dir_exists(&resolved) {
         return (
             String::new(),
             format!("cd: {target}: No such file or directory"),
@@ -24,11 +24,6 @@ pub fn cmd_pwd(state: &ShellState) -> (String, String, i32) {
         format!("/workspace/{}", state.cwd)
     };
     (out, String::new(), 0)
-}
-
-pub fn dir_exists(files: &BTreeMap<String, String>, dir: &str) -> bool {
-    let prefix = format!("{dir}/");
-    files.keys().any(|k| k.starts_with(&prefix))
 }
 
 pub fn cmd_ls(state: &ShellState, args: &[String]) -> (String, String, i32) {
@@ -73,13 +68,15 @@ fn ls_single(
     recursive: bool,
     dir_only: bool,
 ) -> (String, String, i32) {
-    if !target.is_empty()
-        && let Some(body) = state.files.get(target)
-    {
-        return (format_ls_entry(target, false, body.len(), long), String::new(), 0);
+    if !target.is_empty() && state.has_file(target) {
+        return (
+            format_ls_entry(target, false, state.file_size(target), long),
+            String::new(),
+            0,
+        );
     }
     if dir_only {
-        if target.is_empty() || dir_exists(&state.files, target) {
+        if target.is_empty() || state.dir_exists(target) {
             let label = if target.is_empty() { "." } else { target };
             return (format_ls_entry(label, true, 0, long), String::new(), 0);
         }
@@ -94,7 +91,7 @@ fn ls_single(
     } else {
         format!("{target}/")
     };
-    let entries = collect_ls_entries(&state.files, &prefix, recursive);
+    let entries = collect_ls_entries(state, &prefix, recursive);
     if entries.is_empty() && !target.is_empty() {
         return (
             String::new(),
@@ -122,25 +119,25 @@ fn format_ls_entry(name: &str, is_dir: bool, bytes: usize, long: bool) -> String
 }
 
 fn collect_ls_entries(
-    files: &BTreeMap<String, String>,
+    state: &ShellState,
     prefix: &str,
     recursive: bool,
 ) -> Vec<(String, bool, usize)> {
     let mut dirs = BTreeSet::new();
     let mut out = Vec::new();
-    for (path, body) in files {
+    for path in &state.known {
         let Some(rest) = path.strip_prefix(prefix) else {
             continue;
         };
         if recursive {
-            out.push((rest.to_owned(), false, body.len()));
+            out.push((rest.to_owned(), false, state.file_size(path)));
             continue;
         }
         match rest.split_once('/') {
             Some((dir, _)) => {
                 dirs.insert(dir.to_owned());
             }
-            None => out.push((rest.to_owned(), false, body.len())),
+            None => out.push((rest.to_owned(), false, state.file_size(path))),
         }
     }
     let mut combined: Vec<(String, bool, usize)> =
@@ -158,7 +155,7 @@ pub fn cmd_find(state: &ShellState, args: &[String]) -> (String, String, i32) {
         format!("{}/", opts.root)
     };
     let mut matches = BTreeSet::new();
-    for path in state.files.keys() {
+    for path in &state.known {
         if !prefix.is_empty() && path != &opts.root && !path.starts_with(&prefix) {
             continue;
         }
@@ -355,7 +352,7 @@ fn parse_line_count(args: &[String], default: usize) -> (usize, Option<String>) 
 pub fn cmd_touch(state: &mut ShellState, args: &[String]) -> (String, String, i32) {
     for path in args.iter().filter(|a| !a.starts_with('-')) {
         let key = resolve_path(&state.cwd, path);
-        if !state.files.contains_key(&key) {
+        if !state.has_file(&key) {
             state.write_file(&key, String::new());
         }
     }
@@ -372,8 +369,8 @@ pub fn cmd_rm(state: &mut ShellState, args: &[String]) -> (String, String, i32) 
         let removed = if recursive {
             let prefix = format!("{key}/");
             let victims: Vec<String> = state
-                .files
-                .keys()
+                .known
+                .iter()
                 .filter(|k| *k == &key || k.starts_with(&prefix))
                 .cloned()
                 .collect();
@@ -508,7 +505,7 @@ pub fn cmd_stat(state: &ShellState, args: &[String]) -> (String, String, i32) {
             0,
         );
     }
-    if dir_exists(&state.files, &key) {
+    if state.dir_exists(&key) {
         return (format!("File: {key}\nType: directory"), String::new(), 0);
     }
     (String::new(), format!("stat: cannot stat '{raw}': No such file"), 1)
@@ -540,12 +537,11 @@ fn eval_test(state: &ShellState, args: &[String]) -> bool {
 fn eval_unary_test(state: &ShellState, op: &str, val: &str) -> bool {
     let resolved = resolve_path(&state.cwd, val);
     match op {
-        "-f" | "-s" => state
-            .files
-            .get(&resolved)
-            .is_some_and(|b| op == "-f" || !b.is_empty()),
-        "-d" => resolved.is_empty() || dir_exists(&state.files, &resolved),
-        "-e" => state.files.contains_key(&resolved) || dir_exists(&state.files, &resolved),
+        "-f" | "-s" => {
+            state.has_file(&resolved) && (op == "-f" || state.file_size(&resolved) > 0)
+        }
+        "-d" => resolved.is_empty() || state.dir_exists(&resolved),
+        "-e" => state.has_file(&resolved) || state.dir_exists(&resolved),
         "-z" => val.is_empty(),
         "-n" => !val.is_empty(),
         _ => false,
@@ -590,10 +586,10 @@ pub fn cmd_du(state: &ShellState, args: &[String]) -> (String, String, i32) {
             format!("{key}/")
         };
         let bytes: usize = state
-            .files
+            .known
             .iter()
-            .filter(|(k, _)| key.is_empty() || *k == &key || k.starts_with(&prefix))
-            .map(|(_, v)| v.len())
+            .filter(|path| key.is_empty() || *path == &key || path.starts_with(&prefix))
+            .map(|path| state.file_size(path))
             .sum();
         let size = if human {
             format_human_bytes(bytes)

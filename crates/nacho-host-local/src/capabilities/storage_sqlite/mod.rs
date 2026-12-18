@@ -12,14 +12,17 @@ use std::sync::{Mutex, MutexGuard, RwLock};
 
 use nacho_contracts::services;
 use nacho_contracts::storage::{
-    KvCallLease, KvComparePutReq, KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes,
-    KvMutation, KvPutReq, LogAppendReq, LogAppendRes, LogEntry, LogReadReq, LogReadRes,
+    KvCallLease, KvComparePutReq, KvDeleteReq, KvEntry, KvEntryHash, KvEntrySize, KvGetReq,
+    KvGetRes, KvListHashesReq, KvListHashesRes, KvListKeysReq, KvListKeysRes, KvListPageReq,
+    KvListPageRes, KvListReq, KvListRes, KvListSizesReq, KvListSizesRes, KvMutation, KvPutReq,
+    LogAppendReq, LogAppendRes, LogEntry, LogReadReq, LogReadRes,
     NamespaceScopeReq, NamespaceUnscopeReq,
 };
 use nacho_kernel::{
     BoxFuture, Caller, CallerPolicy, Context, KernelError, Manifest, Payload, PluginInstance,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
 
 use cache::MemoryCache;
 
@@ -36,6 +39,10 @@ enum StorageMethod {
     KvComparePut,
     KvDelete,
     KvList,
+    KvListKeys,
+    KvListPage,
+    KvListSizes,
+    KvListHashes,
     LogAppend,
     LogCompareAppend,
     LogCompareAppendBatch,
@@ -471,6 +478,105 @@ impl SqliteStoragePlugin {
         Ok(payload)
     }
 
+    fn kv_list_keys(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
+        let req: KvListKeysReq = input.parse_json()?;
+        self.authorize_namespace(caller, &req.namespace)?;
+        let after = req.after.as_deref();
+        let limit = req.limit.unwrap_or(1024).clamp(1, 10_000);
+        let (keys, next) = {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            let matching = guard.keys(&req.namespace, &req.prefix);
+            let mut keys = matching
+                .into_iter()
+                .filter(|key| after.is_none_or(|cursor| key.as_str() > cursor))
+                .collect::<Vec<_>>();
+            let next = (keys.len() > limit).then(|| keys[limit - 1].clone());
+            keys.truncate(limit);
+            (keys, next)
+        };
+        Payload::json(&KvListKeysRes { keys, next })
+    }
+
+    fn kv_list_page(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
+        let req: KvListPageReq = input.parse_json()?;
+        self.authorize_namespace(caller, &req.namespace)?;
+        self.ensure_namespace(&req.namespace)?;
+        let after = req.after.as_deref();
+        let limit = req.limit.unwrap_or(32).clamp(1, 512);
+        let (entries, next) = {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            let mut entries = guard
+                .entries(&req.namespace, &req.prefix)
+                .into_iter()
+                .filter(|entry| after.is_none_or(|cursor| entry.key.as_str() > cursor))
+                .collect::<Vec<_>>();
+            let next = (entries.len() > limit).then(|| entries[limit - 1].key.clone());
+            entries.truncate(limit);
+            (entries, next)
+        };
+        Payload::json(&KvListPageRes { entries, next })
+    }
+
+    fn kv_list_sizes(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
+        let req: KvListSizesReq = input.parse_json()?;
+        self.authorize_namespace(caller, &req.namespace)?;
+        self.ensure_namespace(&req.namespace)?;
+        let after = req.after.as_deref();
+        let limit = req.limit.unwrap_or(1024).clamp(1, 10_000);
+        let (entries, next) = {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            let mut rows = guard
+                .entries(&req.namespace, &req.prefix)
+                .into_iter()
+                .filter(|entry| after.is_none_or(|cursor| entry.key.as_str() > cursor))
+                .collect::<Vec<_>>();
+            let next = (rows.len() > limit).then(|| rows[limit - 1].key.clone());
+            rows.truncate(limit);
+            let entries = rows
+                .into_iter()
+                .filter_map(|entry| {
+                    entry.value.as_str().map(|content| KvEntrySize {
+                        key: entry.key,
+                        size_bytes: content.len(),
+                    })
+                })
+                .collect();
+            (entries, next)
+        };
+        Payload::json(&KvListSizesRes { entries, next })
+    }
+
+    fn kv_list_hashes(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
+        let req: KvListHashesReq = input.parse_json()?;
+        self.authorize_namespace(caller, &req.namespace)?;
+        self.ensure_namespace(&req.namespace)?;
+        let after = req.after.as_deref();
+        let limit = req.limit.unwrap_or(64).clamp(1, 512);
+        let (entries, next) = {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            let mut rows = guard
+                .entries(&req.namespace, &req.prefix)
+                .into_iter()
+                .filter(|entry| after.is_none_or(|cursor| entry.key.as_str() > cursor))
+                .collect::<Vec<_>>();
+            let next = (rows.len() > limit).then(|| rows[limit - 1].key.clone());
+            rows.truncate(limit);
+            let entries = rows
+                .into_iter()
+                .map(|entry| {
+                    let (sha256, size_bytes) = value_fingerprint(&entry.value);
+                    KvEntryHash {
+                        key: entry.key,
+                        sha256,
+                        size_bytes,
+                    }
+                })
+                .collect();
+            (entries, next)
+        };
+        Payload::json(&KvListHashesRes { entries, next })
+    }
+
     fn log_append(&self, input: Payload) -> Result<Payload, KernelError> {
         let req: LogAppendReq = input.parse_json()?;
         let data_text = serde_json::to_string(&req.data).map_err(json_err)?;
@@ -616,6 +722,10 @@ impl SqliteStoragePlugin {
             StorageMethod::LogTail => self.log_tail(input),
             StorageMethod::KvDelete => self.kv_delete(caller, input),
             StorageMethod::KvList => self.kv_list(caller, input),
+            StorageMethod::KvListKeys => self.kv_list_keys(caller, input),
+            StorageMethod::KvListPage => self.kv_list_page(caller, input),
+            StorageMethod::KvListSizes => self.kv_list_sizes(caller, input),
+            StorageMethod::KvListHashes => self.kv_list_hashes(caller, input),
             StorageMethod::ScopeNamespace => self.scope_namespace(caller, input),
             StorageMethod::UnscopeNamespace => self.unscope_namespace(caller, input),
             StorageMethod::LogAppend => self.log_append(input),
@@ -778,4 +888,15 @@ fn storage_err(error: rusqlite::Error) -> KernelError {
 
 fn json_err(error: serde_json::Error) -> KernelError {
     KernelError::Serialization(error.to_string())
+}
+
+fn value_fingerprint(value: &serde_json::Value) -> (String, usize) {
+    if let Some(text) = value.as_str() {
+        return (
+            format!("{:x}", Sha256::digest(text.as_bytes())),
+            text.len(),
+        );
+    }
+    let raw = serde_json::to_vec(value).unwrap_or_default();
+    (format!("{:x}", Sha256::digest(&raw)), raw.len())
 }

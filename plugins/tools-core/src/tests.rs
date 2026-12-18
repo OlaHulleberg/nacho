@@ -17,7 +17,8 @@ use nacho_contracts::storage::{
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes, RegisterToolReq};
 use nacho_contracts::topics;
 use nacho_contracts::workspace::{
-    ListFilesReq, ListFilesRes, ReadFileReq, ReadFileRes, SnapshotRes, WriteFileReq,
+    ListFilesReq, ListFilesRes, ReadFileReq, ReadFileRes, SearchFilesReq, SearchFilesRes,
+    SnapshotRes, WriteFileReq,
 };
 use nacho_kernel::PluginInstance;
 use serde_json::{Value, json};
@@ -89,6 +90,7 @@ impl FakeHost {
             (services::WORKSPACE, "write_file") => self.vfs_write(input),
             (services::WORKSPACE, "list_files") => self.vfs_list(input),
             (services::WORKSPACE, "snapshot") => self.vfs_snapshot(input),
+            (services::WORKSPACE, "search") => self.vfs_search(input),
             (services::CODEMODE, "run") => {
                 *self
                     .last_codemode
@@ -292,6 +294,36 @@ impl FakeHost {
             .cloned()
             .collect();
         encode(&ListFilesRes { files })
+    }
+
+    fn vfs_search(&self, input: Value) -> Result<Value, HostError> {
+        let request: SearchFilesReq = decode(input)?;
+        let needle = request.query.to_lowercase();
+        let limit = request.limit.unwrap_or(200);
+        let mut hits = Vec::new();
+        for (path, content) in self
+            .files
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+        {
+            if !request.prefix.is_empty() && !path.starts_with(&request.prefix) {
+                continue;
+            }
+            for (index, line) in content.lines().enumerate() {
+                if line.to_lowercase().contains(&needle) {
+                    hits.push(SearchHit {
+                        path: path.clone(),
+                        line_no: index as u32 + 1,
+                        line: line.to_owned(),
+                    });
+                    if hits.len() >= limit {
+                        return encode(&SearchFilesRes { hits });
+                    }
+                }
+            }
+        }
+        encode(&SearchFilesRes { hits })
     }
 
     fn vfs_snapshot(&self, _input: Value) -> Result<Value, HostError> {

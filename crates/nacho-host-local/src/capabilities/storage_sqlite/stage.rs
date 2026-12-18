@@ -148,6 +148,10 @@ impl KvStage {
             StorageMethod::KvDelete => self.stage_delete(storage, caller, input),
             StorageMethod::KvGet => self.stage_get(storage, caller, input),
             StorageMethod::KvList => self.pending().list(storage, caller, input),
+            StorageMethod::KvListKeys => self.pending().list_keys(storage, caller, input),
+            StorageMethod::KvListPage => self.pending().list_page(storage, caller, input),
+            StorageMethod::KvListSizes => self.pending().list_sizes(storage, caller, input),
+            StorageMethod::KvListHashes => self.pending().list_hashes(storage, caller, input),
             StorageMethod::KvComparePut => {
                 let mutation: KvMutation<KvComparePutReq> = input.parse_json()?;
                 if mutation.lease.is_some() {
@@ -393,6 +397,167 @@ impl Pending {
             .map(|(key, value)| KvEntry { key, value })
             .collect();
         Payload::json(&KvListRes { entries })
+    }
+
+    fn list_keys(
+        &self,
+        storage: &SqliteStoragePlugin,
+        caller: &Caller,
+        input: Payload,
+    ) -> Result<Payload, KernelError> {
+        let req: nacho_contracts::storage::KvListKeysReq = input.parse_json()?;
+        storage.authorize_namespace(caller, &req.namespace)?;
+        let has_overlay = self
+            .writes
+            .keys()
+            .chain(self.overlay.keys())
+            .any(|(ns, key)| *ns == req.namespace && key.starts_with(&req.prefix));
+        if !has_overlay {
+            return storage.kv_list_keys(caller, input);
+        }
+        let list_req = KvListReq {
+            namespace: req.namespace.clone(),
+            prefix: req.prefix.clone(),
+        };
+        let res: KvListRes = self
+            .list(storage, caller, Payload::json(&list_req)?)?
+            .parse_json()?;
+        let after = req.after.as_deref();
+        let limit = req.limit.unwrap_or(1024).clamp(1, 10_000);
+        let mut keys = res
+            .entries
+            .into_iter()
+            .map(|entry| entry.key)
+            .filter(|key| after.is_none_or(|cursor| key.as_str() > cursor))
+            .collect::<Vec<_>>();
+        let next = (keys.len() > limit).then(|| keys[limit - 1].clone());
+        keys.truncate(limit);
+        Payload::json(&nacho_contracts::storage::KvListKeysRes { keys, next })
+    }
+
+    fn list_page(
+        &self,
+        storage: &SqliteStoragePlugin,
+        caller: &Caller,
+        input: Payload,
+    ) -> Result<Payload, KernelError> {
+        let req: nacho_contracts::storage::KvListPageReq = input.parse_json()?;
+        storage.authorize_namespace(caller, &req.namespace)?;
+        let has_overlay = self
+            .writes
+            .keys()
+            .chain(self.overlay.keys())
+            .any(|(ns, key)| *ns == req.namespace && key.starts_with(&req.prefix));
+        if !has_overlay {
+            return storage.kv_list_page(caller, input);
+        }
+        let list_req = KvListReq {
+            namespace: req.namespace.clone(),
+            prefix: req.prefix.clone(),
+        };
+        let res: KvListRes = self
+            .list(storage, caller, Payload::json(&list_req)?)?
+            .parse_json()?;
+        let after = req.after.as_deref();
+        let limit = req.limit.unwrap_or(32).clamp(1, 512);
+        let mut entries = res
+            .entries
+            .into_iter()
+            .filter(|entry| after.is_none_or(|cursor| entry.key.as_str() > cursor))
+            .collect::<Vec<_>>();
+        let next = (entries.len() > limit).then(|| entries[limit - 1].key.clone());
+        entries.truncate(limit);
+        Payload::json(&nacho_contracts::storage::KvListPageRes { entries, next })
+    }
+
+    fn list_sizes(
+        &self,
+        storage: &SqliteStoragePlugin,
+        caller: &Caller,
+        input: Payload,
+    ) -> Result<Payload, KernelError> {
+        let req: nacho_contracts::storage::KvListSizesReq = input.parse_json()?;
+        storage.authorize_namespace(caller, &req.namespace)?;
+        let has_overlay = self
+            .writes
+            .keys()
+            .chain(self.overlay.keys())
+            .any(|(ns, key)| *ns == req.namespace && key.starts_with(&req.prefix));
+        if !has_overlay {
+            return storage.kv_list_sizes(caller, input);
+        }
+        let list_req = KvListReq {
+            namespace: req.namespace.clone(),
+            prefix: req.prefix.clone(),
+        };
+        let res: KvListRes = self
+            .list(storage, caller, Payload::json(&list_req)?)?
+            .parse_json()?;
+        let after = req.after.as_deref();
+        let limit = req.limit.unwrap_or(1024).clamp(1, 10_000);
+        let mut rows = res
+            .entries
+            .into_iter()
+            .filter(|entry| after.is_none_or(|cursor| entry.key.as_str() > cursor))
+            .collect::<Vec<_>>();
+        let next = (rows.len() > limit).then(|| rows[limit - 1].key.clone());
+        rows.truncate(limit);
+        let entries = rows
+            .into_iter()
+            .filter_map(|entry| {
+                entry.value.as_str().map(|content| KvEntrySize {
+                    key: entry.key,
+                    size_bytes: content.len(),
+                })
+            })
+            .collect();
+        Payload::json(&nacho_contracts::storage::KvListSizesRes { entries, next })
+    }
+
+    fn list_hashes(
+        &self,
+        storage: &SqliteStoragePlugin,
+        caller: &Caller,
+        input: Payload,
+    ) -> Result<Payload, KernelError> {
+        let req: nacho_contracts::storage::KvListHashesReq = input.parse_json()?;
+        storage.authorize_namespace(caller, &req.namespace)?;
+        let has_overlay = self
+            .writes
+            .keys()
+            .chain(self.overlay.keys())
+            .any(|(ns, key)| *ns == req.namespace && key.starts_with(&req.prefix));
+        if !has_overlay {
+            return storage.kv_list_hashes(caller, input);
+        }
+        let list_req = KvListReq {
+            namespace: req.namespace.clone(),
+            prefix: req.prefix.clone(),
+        };
+        let res: KvListRes = self
+            .list(storage, caller, Payload::json(&list_req)?)?
+            .parse_json()?;
+        let after = req.after.as_deref();
+        let limit = req.limit.unwrap_or(64).clamp(1, 512);
+        let mut rows = res
+            .entries
+            .into_iter()
+            .filter(|entry| after.is_none_or(|cursor| entry.key.as_str() > cursor))
+            .collect::<Vec<_>>();
+        let next = (rows.len() > limit).then(|| rows[limit - 1].key.clone());
+        rows.truncate(limit);
+        let entries = rows
+            .into_iter()
+            .map(|entry| {
+                let (sha256, size_bytes) = super::value_fingerprint(&entry.value);
+                KvEntryHash {
+                    key: entry.key,
+                    sha256,
+                    size_bytes,
+                }
+            })
+            .collect();
+        Payload::json(&nacho_contracts::storage::KvListHashesRes { entries, next })
     }
 
     fn append(

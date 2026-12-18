@@ -5,7 +5,9 @@ use std::sync::Mutex;
 use nacho_contracts::exec::{ComputeTier, ExecRequest, ExecResult};
 use nacho_contracts::services;
 use nacho_contracts::storage::{
-    KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
+    KvDeleteReq, KvEntry, KvEntryHash, KvEntrySize, KvGetReq, KvGetRes, KvListHashesReq,
+    KvListHashesRes, KvListKeysReq, KvListKeysRes, KvListPageReq, KvListPageRes, KvListReq,
+    KvListRes, KvListSizesReq, KvListSizesRes, KvPutReq,
 };
 use serde_json::{Value, json};
 
@@ -19,6 +21,7 @@ struct FakeHost {
     exec: Mutex<Option<ExecResult>>,
     workspace: Mutex<BTreeMap<String, String>>,
     last_exec_req: Mutex<Option<ExecRequest>>,
+    full_lists: Mutex<usize>,
 }
 
 impl FakeHost {
@@ -28,6 +31,10 @@ impl FakeHost {
             (services::STORAGE, "kv_put") => self.put(input),
             (services::STORAGE, "kv_delete") => self.delete(input),
             (services::STORAGE, "kv_list") => self.list(input),
+            (services::STORAGE, "kv_list_keys") => self.list_keys(input),
+            (services::STORAGE, "kv_list_page") => self.list_page(input),
+            (services::STORAGE, "kv_list_sizes") => self.list_sizes(input),
+            (services::STORAGE, "kv_list_hashes") => self.list_hashes(input),
             (services::EXEC, "exec") => self.exec(input),
             _ => Err(HostError::new("unknown", "unknown method")),
         }
@@ -65,6 +72,10 @@ impl FakeHost {
 
     fn list(&self, input: Value) -> Result<Value, HostError> {
         let request: KvListReq = decode(input)?;
+        *self
+            .full_lists
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) += 1;
         let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         let entries = store
             .iter()
@@ -78,6 +89,91 @@ impl FakeHost {
             .collect();
         drop(store);
         encode(&KvListRes { entries })
+    }
+
+    fn matching(&self, namespace: &str, prefix: &str, after: Option<&str>) -> Vec<(String, Value)> {
+        let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        store
+            .iter()
+            .filter(|((ns, key), _)| {
+                ns == namespace
+                    && key.starts_with(prefix)
+                    && after.is_none_or(|cursor| key.as_str() > cursor)
+            })
+            .map(|((_, key), value)| (key.clone(), value.clone()))
+            .collect()
+    }
+
+    fn list_keys(&self, input: Value) -> Result<Value, HostError> {
+        let request: KvListKeysReq = decode(input)?;
+        let limit = request.limit.unwrap_or(1024).clamp(1, 10_000);
+        let mut keys: Vec<String> = self
+            .matching(&request.namespace, &request.prefix, request.after.as_deref())
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        let next = (keys.len() > limit).then(|| keys[limit - 1].clone());
+        keys.truncate(limit);
+        encode(&KvListKeysRes { keys, next })
+    }
+
+    fn list_sizes(&self, input: Value) -> Result<Value, HostError> {
+        let request: KvListSizesReq = decode(input)?;
+        let limit = request.limit.unwrap_or(1024).clamp(1, 10_000);
+        let mut rows: Vec<(String, Value)> = self.matching(
+            &request.namespace,
+            &request.prefix,
+            request.after.as_deref(),
+        );
+        let next = (rows.len() > limit).then(|| rows[limit - 1].0.clone());
+        rows.truncate(limit);
+        let entries = rows
+            .into_iter()
+            .filter_map(|(key, value)| {
+                value.as_str().map(|content| KvEntrySize {
+                    key,
+                    size_bytes: content.len(),
+                })
+            })
+            .collect();
+        encode(&KvListSizesRes { entries, next })
+    }
+
+    fn list_hashes(&self, input: Value) -> Result<Value, HostError> {
+        let request: KvListHashesReq = decode(input)?;
+        let limit = request.limit.unwrap_or(64).clamp(1, 512);
+        let mut rows = self.matching(
+            &request.namespace,
+            &request.prefix,
+            request.after.as_deref(),
+        );
+        let next = (rows.len() > limit).then(|| rows[limit - 1].0.clone());
+        rows.truncate(limit);
+        let entries = rows
+            .into_iter()
+            .map(|(key, value)| {
+                let content = value.as_str().unwrap_or_default().to_owned();
+                KvEntryHash {
+                    key,
+                    sha256: format!("len-{}", content.len()),
+                    size_bytes: content.len(),
+                }
+            })
+            .collect();
+        encode(&KvListHashesRes { entries, next })
+    }
+
+    fn list_page(&self, input: Value) -> Result<Value, HostError> {
+        let request: KvListPageReq = decode(input)?;
+        let limit = request.limit.unwrap_or(32).clamp(1, 512);
+        let mut entries: Vec<KvEntry> = self
+            .matching(&request.namespace, &request.prefix, request.after.as_deref())
+            .into_iter()
+            .map(|(key, value)| KvEntry { key, value })
+            .collect();
+        let next = (entries.len() > limit).then(|| entries[limit - 1].key.clone());
+        entries.truncate(limit);
+        encode(&KvListPageRes { entries, next })
     }
 
     fn exec(&self, input: Value) -> Result<Value, HostError> {
@@ -331,4 +427,134 @@ fn child_session_with_workspace_binding_uses_root_workspace() {
     assert!(store.contains_key(&("vfs:root-1".to_owned(), "shared.txt".to_owned())));
     assert!(store.contains_key(&("vfs:root-1".to_owned(), "notes.txt".to_owned())));
     assert!(!store.contains_key(&("vfs:child-1".to_owned(), "shared.txt".to_owned())));
+}
+
+
+#[test]
+fn search_paginates_without_full_value_list() {
+    let host = FakeHost::default();
+    for index in 0..40 {
+        let write = json!({
+            "session_id": "s",
+            "path": format!("src/file-{index:02}.rs"),
+            "content": format!("line one\nneedle {index}\n")
+        });
+        assert!(call(&host, services::WORKSPACE, "write_file", write).is_ok());
+    }
+    let search = json!({"session_id": "s", "query": "needle", "prefix": "src", "limit": 5});
+    let output = call(&host, services::WORKSPACE, "search", search).ok();
+    let Some(value) = output else {
+        return;
+    };
+    let hits = value["hits"].as_array().cloned().unwrap_or_default();
+    assert_eq!(hits.len(), 5);
+    assert_eq!(hits[0]["path"], "src/file-00.rs");
+    assert_eq!(hits[0]["line_no"], 2);
+    assert_eq!(
+        *host
+            .full_lists
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()),
+        0
+    );
+}
+
+#[test]
+fn list_and_file_sizes_avoid_full_value_list() {
+    let host = FakeHost::default();
+    for index in 0..70 {
+        let write = json!({
+            "session_id": "s",
+            "path": format!("dir/file-{index:02}.txt"),
+            "content": "abc"
+        });
+        assert!(call(&host, services::WORKSPACE, "write_file", write).is_ok());
+    }
+    let list = call(&host, services::WORKSPACE, "list_files", json!({"session_id": "s"}));
+    assert_eq!(
+        list.ok()
+            .and_then(|value| value["files"].as_array().map(Vec::len)),
+        Some(70)
+    );
+    let sizes = call(
+        &host,
+        services::WORKSPACE,
+        "file_sizes",
+        json!({"session_id": "s"}),
+    );
+    assert_eq!(
+        sizes
+            .ok()
+            .and_then(|value| value["files"]["dir/file-69.txt"].as_u64()),
+        Some(3)
+    );
+    assert_eq!(
+        *host
+            .full_lists
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()),
+        0
+    );
+}
+
+#[test]
+fn deferred_run_omits_workspace_files() {
+    let host = host_with_exec(BTreeMap::new(), Vec::new());
+    let write = json!({"session_id": "s", "path": "seed.txt", "content": "seed"});
+    assert!(call(&host, services::WORKSPACE, "write_file", write).is_ok());
+    let run = json!({"session_id": "s", "code": "echo hi", "language": "shell"});
+    assert!(
+        block_on(crate::api::dispatch_with(
+            &host,
+            services::CODEMODE,
+            "run",
+            run,
+            true
+        ))
+        .is_ok()
+    );
+    let captured = host
+        .last_exec_req
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    let Some(req) = captured else {
+        return;
+    };
+    assert!(req.workspace_deferred);
+    assert!(req.workspace_files.is_empty());
+    assert_eq!(
+        *host
+            .full_lists
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()),
+        0
+    );
+}
+
+
+#[test]
+fn fingerprints_include_content_size_and_hash_pages() {
+    let host = FakeHost::default();
+    for index in 0..70 {
+        let write = json!({
+            "session_id": "s",
+            "path": format!("files/{index:02}.txt"),
+            "content": "abc"
+        });
+        assert!(call(&host, services::WORKSPACE, "write_file", write).is_ok());
+    }
+    let output = call(
+        &host,
+        services::WORKSPACE,
+        "fingerprints",
+        json!({"session_id": "s"}),
+    );
+    let Some(value) = output.ok() else {
+        return;
+    };
+    let files = value["files"].as_object().cloned().unwrap_or_default();
+    assert_eq!(files.len(), 70);
+    assert_eq!(files["files/00.txt"]["size"], 3);
+    assert_eq!(files["files/00.txt"]["sha256"], "len-3");
 }

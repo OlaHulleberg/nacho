@@ -146,7 +146,7 @@ impl NachoSessionDo {
             Arc::new(CfStreamBridgePlugin::new(kernel.clone(), self.hub.clone())),
             Arc::new(SessionLogNativePlugin::new()),
             Arc::new(LlmNativePlugin::new()),
-            Arc::new(CodeModeNativePlugin::new()),
+            Arc::new(CodeModeNativePlugin::new_deferred()),
             Arc::new(ProjectsNativePlugin::new()),
             Arc::new(ToolsCoreNativePlugin::new()),
             Arc::new(CommandsNativePlugin::new()),

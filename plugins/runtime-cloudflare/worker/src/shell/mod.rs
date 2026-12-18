@@ -7,12 +7,35 @@ mod text;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::pin::Pin;
 
 use nacho_contracts::exec::{ExecRequest, ExecResult};
 
 use self::parser::{ChainOp, parse_assignment, parse_stage, resolve_path, split_chains, split_pipes};
 
 const SHELL_BACKEND: &str = "cf-shell";
+
+pub type LoadFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<BTreeMap<String, String>, String>> + 'a>>;
+
+pub trait FileLoader {
+    fn load<'a>(&'a self, paths: Vec<String>) -> LoadFuture<'a>;
+}
+
+pub struct LazyWorkspace<'a> {
+    pub keys: Vec<String>,
+    pub sizes: BTreeMap<String, usize>,
+    pub loader: &'a dyn FileLoader,
+}
+
+struct EmptyLoader;
+
+impl FileLoader for EmptyLoader {
+    fn load<'a>(&'a self, _paths: Vec<String>) -> LoadFuture<'a> {
+        Box::pin(async { Ok(BTreeMap::new()) })
+    }
+}
 
 pub struct ShellRunOutcome {
     pub result: ExecResult,
@@ -24,7 +47,9 @@ pub struct ShellRunOutcome {
 pub struct ShellState {
     pub cwd: String,
     pub env: BTreeMap<String, String>,
+    pub known: BTreeSet<String>,
     pub files: BTreeMap<String, String>,
+    pub sizes: BTreeMap<String, usize>,
     pub changed: BTreeMap<String, String>,
     pub deleted: BTreeSet<String>,
     pub stdout: Vec<String>,
@@ -36,6 +61,32 @@ pub struct ShellState {
 impl ShellState {
     fn new(
         files: &BTreeMap<String, String>,
+        sizes: BTreeMap<String, usize>,
+        cwd: String,
+        env: BTreeMap<String, String>,
+    ) -> Self {
+        Self::with_known(
+            files.keys().cloned().collect(),
+            files.clone(),
+            sizes,
+            cwd,
+            env,
+        )
+    }
+
+    fn lazy(
+        keys: Vec<String>,
+        sizes: BTreeMap<String, usize>,
+        cwd: String,
+        env: BTreeMap<String, String>,
+    ) -> Self {
+        Self::with_known(keys.into_iter().collect(), BTreeMap::new(), sizes, cwd, env)
+    }
+
+    fn with_known(
+        known: BTreeSet<String>,
+        files: BTreeMap<String, String>,
+        sizes: BTreeMap<String, usize>,
         cwd: String,
         mut env: BTreeMap<String, String>,
     ) -> Self {
@@ -46,7 +97,9 @@ impl ShellState {
         Self {
             cwd,
             env,
-            files: files.clone(),
+            known,
+            files,
+            sizes,
             changed: BTreeMap::new(),
             deleted: BTreeSet::new(),
             stdout: Vec::new(),
@@ -56,19 +109,39 @@ impl ShellState {
         }
     }
 
+    pub fn has_file(&self, path: &str) -> bool {
+        self.known.contains(path)
+    }
+
+    pub fn file_size(&self, path: &str) -> usize {
+        self.files
+            .get(path)
+            .map_or_else(|| self.sizes.get(path).copied().unwrap_or(0), String::len)
+    }
+
+    pub fn dir_exists(&self, dir: &str) -> bool {
+        let prefix = format!("{dir}/");
+        self.known.iter().any(|key| key.starts_with(&prefix))
+    }
+
     pub fn write_file(&mut self, path: &str, content: String) {
         let key = resolve_path("", path);
         if key.is_empty() {
             return;
         }
         self.deleted.remove(&key);
+        self.known.insert(key.clone());
+        self.sizes.insert(key.clone(), content.len());
         self.files.insert(key.clone(), content.clone());
         self.changed.insert(key, content);
     }
 
     pub fn remove_file(&mut self, path: &str) -> bool {
         let key = resolve_path("", path);
-        if self.files.remove(&key).is_some() {
+        let existed = self.known.remove(&key);
+        let loaded = self.files.remove(&key).is_some();
+        self.sizes.remove(&key);
+        if existed || loaded {
             self.changed.remove(&key);
             self.deleted.insert(key);
             true
@@ -100,10 +173,10 @@ pub fn command_needs_container(script: &str) -> Option<String> {
         return Some(reason.to_owned());
     }
     let env = BTreeMap::new();
-    let files = BTreeMap::new();
+    let known = BTreeSet::new();
     for (_, chain) in split_chains(script) {
         for stage in split_pipes(&chain) {
-            let parsed = parse_stage(&stage, &env, 0, "", &files);
+            let parsed = parse_stage(&stage, &env, 0, "", &known);
             let Some(cmd) = parsed.argv.first() else {
                 continue;
             };
@@ -224,40 +297,78 @@ pub async fn run_stateful(
     env: BTreeMap<String, String>,
     abort_on_missing: bool,
 ) -> ShellRunOutcome {
-    let mut state = ShellState::new(&req.workspace_files, cwd, env);
-    for (op, segment) in split_chains(&req.code) {
+    let sizes = req
+        .workspace_files
+        .iter()
+        .map(|(path, content)| (path.clone(), content.len()))
+        .collect();
+    let mut state = ShellState::new(&req.workspace_files, sizes, cwd, env);
+    let loader = EmptyLoader;
+    run_chains(&mut state, &req.code, abort_on_missing, &loader).await;
+    state.finish()
+}
+
+pub async fn run_lazy(
+    req: &ExecRequest,
+    workspace: LazyWorkspace<'_>,
+    cwd: String,
+    env: BTreeMap<String, String>,
+    abort_on_missing: bool,
+) -> ShellRunOutcome {
+    let mut state = ShellState::lazy(workspace.keys, workspace.sizes, cwd, env);
+    run_chains(&mut state, &req.code, abort_on_missing, workspace.loader).await;
+    state.finish()
+}
+
+async fn run_chains(
+    state: &mut ShellState,
+    code: &str,
+    abort_on_missing: bool,
+    loader: &dyn FileLoader,
+) {
+    for (op, segment) in split_chains(code) {
         let should_run = match op {
             ChainOp::Always => true,
             ChainOp::And => state.exit_code == 0,
             ChainOp::Or => state.exit_code != 0,
         };
         if should_run {
-            run_pipeline(&mut state, &segment, abort_on_missing).await;
+            run_pipeline(state, &segment, abort_on_missing, loader).await;
             if abort_on_missing && state.missing_command.is_some() {
                 break;
             }
         }
     }
-    state.finish()
 }
 
-async fn run_pipeline(state: &mut ShellState, pipeline: &str, abort_on_missing: bool) {
+async fn run_pipeline(
+    state: &mut ShellState,
+    pipeline: &str,
+    abort_on_missing: bool,
+    loader: &dyn FileLoader,
+) {
     let stages = split_pipes(pipeline);
     let mut stdin = String::new();
     for (idx, stage) in stages.iter().enumerate() {
-        let parsed = parse_stage(stage, &state.env, state.exit_code, &state.cwd, &state.files);
+        let parsed = parse_stage(stage, &state.env, state.exit_code, &state.cwd, &state.known);
         if parsed.argv.is_empty() {
             for (k, v) in parsed.assignments {
                 state.env.insert(k, v);
             }
             continue;
         }
+        let redirect_keys = redirect_prefetch_keys(state, &parsed.redirects);
+        if let Err(message) = prefetch_paths(state, &redirect_keys, loader).await {
+            state.stderr.push(message);
+            state.exit_code = 1;
+            return;
+        }
         let stage_in = resolve_stage_stdin(state, parsed.redirects.stdin_path.as_deref(), &stdin);
         let saved_env = apply_temp_env(&mut state.env, &parsed.assignments);
         let (mut out, mut err, code) = if parsed.argv[0] == "xargs" {
-            run_xargs(state, &parsed.argv[1..], &stage_in).await
+            run_xargs(state, &parsed.argv[1..], &stage_in, loader).await
         } else {
-            execute_command(state, &parsed.argv[0], &parsed.argv[1..], &stage_in).await
+            execute_command(state, &parsed.argv[0], &parsed.argv[1..], &stage_in, loader).await
         };
         restore_temp_env(&mut state.env, saved_env);
         state.exit_code = code;
@@ -346,7 +457,12 @@ fn write_redirect(state: &mut ShellState, target: &str, append: bool, out: Strin
     state.write_file(&key, next);
 }
 
-async fn run_xargs(state: &mut ShellState, args: &[String], stdin: &str) -> (String, String, i32) {
+async fn run_xargs(
+    state: &mut ShellState,
+    args: &[String],
+    stdin: &str,
+    loader: &dyn FileLoader,
+) -> (String, String, i32) {
     let (replace_str, cmd_start) = parse_xargs_opts(args);
     let template = if cmd_start < args.len() {
         &args[cmd_start..]
@@ -359,7 +475,7 @@ async fn run_xargs(state: &mut ShellState, args: &[String], stdin: &str) -> (Str
     if let Some(marker) = replace_str {
         for line in stdin.lines().map(str::trim).filter(|l| !l.is_empty()) {
             let argv: Vec<String> = template.iter().map(|t| t.replace(&marker, line)).collect();
-            let (out, err, code) = execute_command(state, &argv[0], &argv[1..], "").await;
+            let (out, err, code) = execute_command(state, &argv[0], &argv[1..], "", loader).await;
             if !out.is_empty() {
                 outputs.push(out);
             }
@@ -371,7 +487,7 @@ async fn run_xargs(state: &mut ShellState, args: &[String], stdin: &str) -> (Str
     } else {
         let mut argv = template.to_vec();
         argv.extend(stdin.split_whitespace().map(str::to_owned));
-        let (out, err, code) = execute_command(state, &argv[0], &argv[1..], "").await;
+        let (out, err, code) = execute_command(state, &argv[0], &argv[1..], "", loader).await;
         if !out.is_empty() {
             outputs.push(out);
         }
@@ -410,7 +526,11 @@ async fn execute_command(
     cmd: &str,
     args: &[String],
     stdin: &str,
+    loader: &dyn FileLoader,
 ) -> (String, String, i32) {
+    if let Err(message) = prefetch_command(state, cmd, args, loader).await {
+        return (String::new(), message, 1);
+    }
     match cmd {
         "curl" => return net::cmd_curl(state, args).await,
         "nslookup" | "dig" | "host" | "getent" => return net::cmd_dns(cmd, args).await,
@@ -420,6 +540,109 @@ async fn execute_command(
         return res;
     }
     execute_fs_or_meta_cmd(state, cmd, args, stdin)
+}
+
+fn redirect_prefetch_keys(state: &ShellState, redirects: &parser::Redirects) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(path) = redirects.stdin_path.as_deref() {
+        keys.push(resolve_path(&state.cwd, path));
+    }
+    if let Some((path, true)) = redirects.stdout_path.as_ref() {
+        keys.push(resolve_path(&state.cwd, path));
+    }
+    keys
+}
+
+async fn prefetch_command(
+    state: &mut ShellState,
+    cmd: &str,
+    args: &[String],
+    loader: &dyn FileLoader,
+) -> Result<(), String> {
+    let keys = command_file_candidates(state, cmd, args);
+    prefetch_paths(state, &keys, loader).await
+}
+
+fn command_file_candidates(state: &ShellState, cmd: &str, args: &[String]) -> Vec<String> {
+    let mut keys = BTreeSet::new();
+    match cmd {
+        "grep" | "egrep" | "fgrep" | "rg" => {
+            let positional = args
+                .iter()
+                .filter(|arg| !arg.starts_with('-'))
+                .collect::<Vec<_>>();
+            if positional.len() > 1 {
+                for raw in &positional[1..] {
+                    add_path_or_tree(state, &resolve_path(&state.cwd, raw), &mut keys);
+                }
+            } else if !positional.is_empty() {
+                add_path_or_tree(state, &state.cwd, &mut keys);
+            }
+        }
+        "cat" | "head" | "tail" | "wc" | "sort" | "uniq" | "cut" | "awk" | "jq" | "sed"
+        | "nl" | "tac" | "rev" | "diff" | "stat" | "cp" | "mv" => {
+            for raw in args.iter().filter(|arg| !arg.starts_with('-')) {
+                add_path_or_tree(state, &resolve_path(&state.cwd, raw), &mut keys);
+            }
+        }
+        "tee" if args.iter().any(|arg| arg == "-a") => {
+            for raw in args.iter().filter(|arg| !arg.starts_with('-')) {
+                let key = resolve_path(&state.cwd, raw);
+                if state.has_file(&key) {
+                    keys.insert(key);
+                }
+            }
+        }
+        _ => {}
+    }
+    keys.into_iter().collect()
+}
+
+fn add_path_or_tree(state: &ShellState, key: &str, keys: &mut BTreeSet<String>) {
+    if state.has_file(key) {
+        keys.insert(key.to_owned());
+        return;
+    }
+    if key.is_empty() {
+        keys.extend(state.known.iter().cloned());
+        return;
+    }
+    let prefix = format!("{key}/");
+    keys.extend(
+        state
+            .known
+            .iter()
+            .filter(|path| path.starts_with(&prefix))
+            .cloned(),
+    );
+}
+
+async fn prefetch_paths(
+    state: &mut ShellState,
+    keys: &[String],
+    loader: &dyn FileLoader,
+) -> Result<(), String> {
+    let mut missing = Vec::new();
+    let mut seen = BTreeSet::new();
+    for key in keys {
+        if !state.known.contains(key)
+            || state.files.contains_key(key)
+            || !seen.insert(key.clone())
+        {
+            continue;
+        }
+        missing.push(key.clone());
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut loaded = loader.load(missing.clone()).await?;
+    for key in missing {
+        if let Some(content) = loaded.remove(&key) {
+            state.files.insert(key, content);
+        }
+    }
+    Ok(())
 }
 
 fn execute_text_cmd(

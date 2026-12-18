@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use nacho_contracts::exec::CodeModeRunReq;
 use nacho_contracts::exec::CodeModeRunRes;
 use nacho_contracts::projects::{
@@ -10,7 +8,8 @@ use nacho_contracts::projects::{
 use nacho_contracts::services;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
 use nacho_contracts::workspace::{
-    ListFilesReq, ListFilesRes, ReadFileReq, ReadFileRes, SnapshotReq, SnapshotRes, WriteFileReq,
+    ListFilesReq, ListFilesRes, ReadFileReq, ReadFileRes, SearchFilesReq, SearchFilesRes,
+    WriteFileReq,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -370,36 +369,16 @@ async fn search_files_tool<H: Host>(
             Err(error) => return Err(error),
         }
     }
-    let snapshot = SnapshotReq {
-        session_id: request.session_id.clone(),
-    };
-    let response: SnapshotRes = call_json(host, services::WORKSPACE, "snapshot", &snapshot).await?;
     let prefix = normalize_prefix(&path);
-    let hits = scan_snapshot(&response.files, &args.query, &prefix);
-    Ok(search_result(&args.query, &hits))
-}
-
-fn scan_snapshot(files: &BTreeMap<String, String>, query: &str, prefix: &str) -> Vec<SearchHit> {
-    let needle = query.to_lowercase();
-    let mut hits = Vec::new();
-    for (path, content) in files {
-        if !prefix.is_empty() && !path.starts_with(prefix) {
-            continue;
-        }
-        for (index, line) in content.lines().enumerate() {
-            if line.to_lowercase().contains(&needle) {
-                hits.push(SearchHit {
-                    path: path.clone(),
-                    line_no: index as u32 + 1,
-                    line: line.to_owned(),
-                });
-            }
-            if hits.len() >= 200 {
-                return hits;
-            }
-        }
-    }
-    hits
+    let search = SearchFilesReq {
+        session_id: request.session_id.clone(),
+        query: args.query.clone(),
+        prefix,
+        limit: Some(200),
+    };
+    let response: SearchFilesRes =
+        call_json(host, services::WORKSPACE, "search", &search).await?;
+    Ok(search_result(&args.query, &response.hits))
 }
 
 fn search_result(query: &str, hits: &[SearchHit]) -> InvokeToolRes {

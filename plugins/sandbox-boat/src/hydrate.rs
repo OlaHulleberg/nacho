@@ -2,12 +2,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nacho_boat_client::ownership::digest;
 use nacho_contracts::exec::ExecRequest;
+use nacho_contracts::services;
+use nacho_contracts::workspace::{FileFingerprint, FileFingerprintsRes, ReadFilesReq, ReadFilesRes, SnapshotReq};
 use nacho_contracts::workspace_git::WorkspaceGitAccessRes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::client::{self, BoatCommandRes, BoatConfig};
-use crate::host::{Host, HostError};
+use crate::host::{Host, HostError, call_json};
 use crate::manifest::WORKSPACE_ROOT;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -45,6 +47,25 @@ fn hydration_digest(hydration: &nacho_contracts::exec::RepoHydration) -> String 
     digest(metadata.to_string().as_bytes())
 }
 
+const SYNC_CHUNK_BYTES: usize = 256 * 1024;
+const SYNC_CHUNK_FILES: usize = 32;
+
+struct DeferredPlan {
+    current: BTreeMap<String, FileFingerprint>,
+    changed: Vec<String>,
+    deleted: Vec<String>,
+    hydration_signature: Option<String>,
+    rehydrate: bool,
+}
+
+struct DeferredSyncIo<'a, H: Host> {
+    host: &'a H,
+    cfg: &'a BoatConfig,
+    session_id: &'a str,
+    sandbox_id: &'a str,
+    prefix: &'a str,
+}
+
 pub(crate) async fn ensure_workspace_synced<H: Host>(
     host: &H,
     cfg: &BoatConfig,
@@ -52,6 +73,9 @@ pub(crate) async fn ensure_workspace_synced<H: Host>(
     req: &ExecRequest,
     sync: &WorkspaceSync<'_>,
 ) -> Result<(), HostError> {
+    if req.workspace_deferred {
+        return ensure_deferred_synced(host, cfg, session, req, sync).await;
+    }
     let mut deleted: BTreeSet<_> = sync.pending_deletes.iter().collect();
     deleted.extend(
         session
@@ -95,6 +119,170 @@ pub(crate) async fn ensure_workspace_synced<H: Host>(
     session.revision = Some(revision);
     session.inputs = inputs;
     session.hydration_signature = hydration_signature;
+    Ok(())
+}
+
+async fn deferred_plan<H: Host>(
+    host: &H,
+    req: &ExecRequest,
+    session: &BoatSessionState,
+    pending_deletes: &[String],
+) -> Result<Option<DeferredPlan>, HostError> {
+    let request = SnapshotReq {
+        session_id: req.session_id.clone(),
+    };
+    let fingerprints: FileFingerprintsRes =
+        call_json(host, services::WORKSPACE, "fingerprints", &request).await?;
+    let current = fingerprints.files;
+    let mut deleted: BTreeSet<String> = pending_deletes
+        .iter()
+        .filter(|path| !current.contains_key(*path))
+        .cloned()
+        .collect();
+    for path in session.inputs.keys() {
+        if !current.contains_key(path) {
+            deleted.insert(path.clone());
+        }
+    }
+    let hydration_signature = req.hydration.as_ref().map(hydration_digest);
+    let rehydrate = session.hydrated
+        && req.hydration.is_some()
+        && session.hydration_signature != hydration_signature;
+    let changed: Vec<String> = current
+        .iter()
+        .filter(|(path, fingerprint)| {
+            session.inputs.get(*path) != Some(&fingerprint.sha256)
+        })
+        .map(|(path, _)| path.clone())
+        .collect();
+    if session.hydrated && changed.is_empty() && deleted.is_empty() && !rehydrate {
+        return Ok(None);
+    }
+    Ok(Some(DeferredPlan {
+        current,
+        changed,
+        deleted: deleted.into_iter().collect(),
+        hydration_signature,
+        rehydrate,
+    }))
+}
+
+fn deferred_sync_prefix(session_id: &str, session: &BoatSessionState, plan: &DeferredPlan) -> String {
+    let files: BTreeMap<&str, (&str, usize)> = plan
+        .current
+        .iter()
+        .map(|(path, fingerprint)| {
+            (
+                path.as_str(),
+                (fingerprint.sha256.as_str(), fingerprint.size),
+            )
+        })
+        .collect();
+    digest(
+        json!({
+            "session": session_id,
+            "previous": session.revision,
+            "hydrated": session.hydrated,
+            "hydration": &plan.hydration_signature,
+            "rehydrate": plan.rehydrate,
+            "files": files,
+            "deleted": &plan.deleted,
+        })
+        .to_string(),
+    )
+}
+
+fn next_chunk_batch(
+    changed: &[String],
+    fingerprints: &BTreeMap<String, FileFingerprint>,
+    start: usize,
+) -> (Vec<String>, usize) {
+    let mut paths = Vec::new();
+    let mut bytes = 0usize;
+    let mut index = start;
+    while index < changed.len() {
+        let path = &changed[index];
+        let size = fingerprints.get(path).map_or(0, |item| item.size);
+        if !paths.is_empty()
+            && (paths.len() >= SYNC_CHUNK_FILES
+                || bytes.saturating_add(size) > SYNC_CHUNK_BYTES)
+        {
+            break;
+        }
+        paths.push(path.clone());
+        bytes = bytes.saturating_add(size);
+        index += 1;
+    }
+    (paths, index)
+}
+
+async fn upload_deferred_chunks<H: Host>(
+    io: &DeferredSyncIo<'_, H>,
+    plan: &DeferredPlan,
+) -> Result<Vec<String>, HostError> {
+    let mut chunks = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < plan.changed.len() {
+        let (batch, next) = next_chunk_batch(&plan.changed, &plan.current, cursor);
+        cursor = next;
+        let request = ReadFilesReq {
+            session_id: io.session_id.to_owned(),
+            paths: batch,
+        };
+        let response: ReadFilesRes =
+            call_json(io.host, services::WORKSPACE, "read_files", &request).await?;
+        let text = serde_json::to_string(&response.files)
+            .map_err(|error| HostError::new("serialize", error.to_string()))?;
+        let path = format!("/tmp/nacho-{}-{}.json", io.prefix, chunks.len());
+        client::write_file(io.host, io.cfg, io.sandbox_id, &path, &text).await?;
+        chunks.push(path);
+    }
+    Ok(chunks)
+}
+
+async fn ensure_deferred_synced<H: Host>(
+    host: &H,
+    cfg: &BoatConfig,
+    session: &mut BoatSessionState,
+    req: &ExecRequest,
+    sync: &WorkspaceSync<'_>,
+) -> Result<(), HostError> {
+    let Some(plan) = deferred_plan(host, req, session, sync.pending_deletes).await? else {
+        return Ok(());
+    };
+    let sandbox_id = session.sandbox_id.clone();
+    let prefix = deferred_sync_prefix(&req.session_id, session, &plan);
+    let io = DeferredSyncIo {
+        host,
+        cfg,
+        session_id: &req.session_id,
+        sandbox_id: &sandbox_id,
+        prefix: &prefix,
+    };
+    let chunks = upload_deferred_chunks(&io, &plan).await?;
+    let request = json!({
+        "initial": !session.hydrated,
+        "previous": &session.revision,
+        "hydration": &req.hydration,
+        "rehydrate": plan.rehydrate,
+        "files": {},
+        "chunks": chunks,
+        "deleted": &plan.deleted,
+    });
+    let text = serde_json::to_string(&request)
+        .map_err(|error| HostError::new("serialize", error.to_string()))?;
+    let operation = digest(text.as_bytes());
+    let staged = format!("/tmp/nacho-{operation}.json");
+    client::write_file(host, cfg, &sandbox_id, &staged, &text).await?;
+    workspace_command(host, cfg, &sandbox_id, &operation, sync.env).await?;
+    session.hydrated = true;
+    session.revision = Some(operation);
+    session.inputs = plan
+        .current
+        .into_iter()
+        .map(|(path, fingerprint)| (path, fingerprint.sha256))
+        .collect();
+    session.hydration_signature = plan.hydration_signature;
     Ok(())
 }
 
@@ -232,6 +420,40 @@ pub(crate) async fn collect_changes<H: Host>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunk_batches_respect_byte_and_file_limits() {
+        let paths = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let fingerprints = BTreeMap::from([
+            (
+                "a".to_owned(),
+                FileFingerprint {
+                    sha256: "a".to_owned(),
+                    size: SYNC_CHUNK_BYTES,
+                },
+            ),
+            (
+                "b".to_owned(),
+                FileFingerprint {
+                    sha256: "b".to_owned(),
+                    size: 1,
+                },
+            ),
+            (
+                "c".to_owned(),
+                FileFingerprint {
+                    sha256: "c".to_owned(),
+                    size: 1,
+                },
+            ),
+        ]);
+        let (first, next) = next_chunk_batch(&paths, &fingerprints, 0);
+        assert_eq!(first, vec!["a"]);
+        assert_eq!(next, 1);
+        let (second, next) = next_chunk_batch(&paths, &fingerprints, next);
+        assert_eq!(second, vec!["b", "c"]);
+        assert_eq!(next, 3);
+    }
 
     #[test]
     fn requires_explicit_success() {

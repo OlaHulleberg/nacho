@@ -9,7 +9,6 @@ use nacho_contracts::exec::RepoHydration;
 use nacho_contracts::sandbox::SandboxExecReq;
 use nacho_contracts::services;
 use nacho_contracts::tools::ToolInvocation;
-use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
 use nacho_contracts::workspace_git::{
     SandboxTarget, WorkspaceGitAccessReq, WorkspaceGitAccessRes, WorkspaceGitAuthorizationBasis,
     WorkspaceGitInfoReq, WorkspaceGitInfoRes, WorkspaceGitPermitReq, WorkspaceGitProofReq,
@@ -596,21 +595,7 @@ impl WorkspaceGitPlugin {
                 .or_else(|_| read_kv(&sql, "repo_hydration", &binding.session_id))
                 .ok()
                 .flatten();
-        let mut files = BTreeMap::new();
-        if let Ok(ctx) = self.context() {
-            let request = SnapshotReq {
-                session_id: binding.workspace_session_id.clone(),
-            };
-            if let Ok(payload) = Payload::json(&request)
-                && let Ok(output) = ctx
-                    .call_service(services::WORKSPACE, "snapshot", payload)
-                    .await
-                && let Ok(snapshot) = output.parse_json::<SnapshotRes>()
-            {
-                files = snapshot.files;
-            }
-        }
-        ExecState { files, hydration }
+        ExecState { hydration }
     }
 
     fn dispatch_request(spec: DispatchSpec<'_>, state: &ExecState) -> SandboxExecReq {
@@ -618,7 +603,8 @@ impl WorkspaceGitPlugin {
             session_id: spec.binding.workspace_session_id.clone(),
             code: spec.code,
             language: "shell".to_owned(),
-            workspace_files: state.files.clone(),
+            workspace_files: BTreeMap::new(),
+            workspace_deferred: true,
             backend: nacho_contracts::exec::ExecBackendHint::Container,
             compute_tier: None,
             timeout_ms: spec.timeout_ms,
@@ -838,7 +824,6 @@ impl WorkspaceGitPlugin {
 }
 
 struct ExecState {
-    files: BTreeMap<String, String>,
     hydration: Option<RepoHydration>,
 }
 

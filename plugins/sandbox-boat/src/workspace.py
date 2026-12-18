@@ -166,12 +166,25 @@ def apply(directory, updates):
             path.write_bytes(text.encode())
 
 
+def staged_chunks(request):
+    updates = {}
+    for path in request.get("chunks", []):
+        chunk = Path(path)
+        data = json.loads(chunk.read_text())
+        updates.update(data)
+        chunk.unlink(missing_ok=True)
+    return updates
+
+
 def sync(request, state, temp):
     if state and state["revision"] == operation:
+        for path in request.get("chunks", []):
+            Path(path).unlink(missing_ok=True)
         return
     repo = request["hydration"] or {}
-    updates = {**repo.get("untracked_files", {}), **request["files"]}
-    updates.update(dict.fromkeys(request["deleted"]))
+    updates = {**repo.get("untracked_files", {}), **request.get("files", {})}
+    updates.update(staged_chunks(request))
+    updates.update(dict.fromkeys(request.get("deleted", [])))
     if request["initial"]:
         if state or (root.exists() and any(root.iterdir())):
             raise ValueError("Workspace already exists without a matching baseline")
