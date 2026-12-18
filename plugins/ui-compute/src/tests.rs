@@ -260,6 +260,7 @@ fn sample_runtimes() -> ListRuntimesRes {
                 disconnect_action: None,
                 deploy_plan: None,
                 inventory: None,
+                capabilities: Vec::new(),
             },
             RuntimeTarget {
                 id: "cloud-rt".to_owned(),
@@ -286,6 +287,7 @@ fn sample_runtimes() -> ListRuntimesRes {
                     cancel_action: Some("cancel_deploy".to_owned()),
                 }),
                 inventory: None,
+                capabilities: Vec::new(),
             },
         ],
     }

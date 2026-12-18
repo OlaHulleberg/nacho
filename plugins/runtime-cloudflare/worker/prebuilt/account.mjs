@@ -37,6 +37,190 @@ async function exerciseIndex(call, token) {
   await search(items => !items.length);
 }
 
+function approvalCheckpoint(id, callId, name, requestId) {
+  return {
+    session_id: id,
+    turn_id: 1,
+    step: 0,
+    max_steps: 1,
+    phase: { phase: "pending_approval", call_id: callId, request_id: requestId },
+    messages: [{
+      role: "assistant",
+      content: "",
+      images: [],
+      tool_calls: [{ id: callId, name, arguments: "{}" }],
+      tool_call_id: null,
+    }],
+    drop_on_compaction_indices: [],
+    model_config: { provider: "mock", model: "mock-v1" },
+  };
+}
+
+async function exerciseCloudSessionUi(call, token, other) {
+  const id = "cloud-approvals";
+  const session = (method, input) =>
+    call("/sessions/" + id + "/service/service.session/" + method, token, input);
+  const uiAction = (plugin, service, action_id, payload, auth = token) =>
+    call("/sessions/" + id + "/ui/action", auth, {
+      surface_id: "",
+      plugin_id: plugin,
+      service,
+      action_id,
+      payload,
+    });
+  const decisionRoot = async () => {
+    const page = await call("/sync/decision-roots?limit=50", other);
+    return page.roots.find(root => root.root_session_id === id);
+  };
+  await session("create_session", { id, title: "Cloud approvals" });
+  const select = await uiAction("", "service.ui.shell", "select_session", { session_id: id });
+  assert.equal(select.ok, true, JSON.stringify(select));
+  await call("/sessions/" + id + "/service/service.github/configure", token, {
+    token: "ghp_cloud_token",
+    auth_mode: "token",
+    api_base: null,
+  }, 403);
+  const initial = await call("/ui/integrations/github", token);
+  assert.equal(initial.connected, false);
+  assert.equal(initial.credential_generation, 0);
+  assert.equal(initial.policy_revision, 0);
+  assert.ok(!JSON.stringify(initial).includes("ghp_cloud_token"));
+  const configured = await call("/ui/integrations/github", token, {
+    action: "connect",
+    payload: {
+      token: "ghp_cloud_token",
+      auth_mode: "token",
+      expected_generation: initial.credential_generation,
+      expected_policy_revision: initial.policy_revision,
+    },
+  });
+  assert.equal(configured.connected, true, JSON.stringify(configured));
+  assert.equal(configured.account, "cloudcat");
+  assert.equal(configured.credential_generation, 1);
+  assert.ok(!JSON.stringify(configured).includes("ghp_cloud_token"));
+  const staleConnect = await call("/ui/integrations/github", token, {
+    action: "connect",
+    payload: {
+      token: "ghp_cloud_token",
+      auth_mode: "token",
+      expected_generation: 0,
+      expected_policy_revision: 0,
+    },
+  }, 409);
+  assert.equal(staleConnect.error, "conflict");
+  const blockedWrite = await call("/sessions/" + id + "/service/service.storage/kv_get", token, {
+    namespace: "github",
+    key: "config",
+  }, 403);
+  assert.equal(blockedWrite.error, "use_pool_management");
+  const policy = await uiAction("nacho.github", "service.github", "set_write_policy", {
+    policy: "ask",
+  });
+  assert.equal(policy.ok, true, JSON.stringify(policy));
+  const state = await call("/sessions/" + id + "/service/service.github/write_state", token, {});
+  assert.equal(state.write_policy, "ask");
+  const settings = await call("/sessions/" + id + "/service/service.github/render_ui", token, {
+    slot: "settings:github",
+  });
+  const settingsText = JSON.stringify(settings);
+  assert.ok(settingsText.includes("Connected as cloudcat"), settingsText);
+  assert.ok(settingsText.includes("Ask before writing"), settingsText);
+  const githubAsk = await call("/sessions/" + id + "/service/service.tools/invoke", token, {
+    session_id: id,
+    tool_name: "github_create_issue",
+    arguments: { owner: "cloudcat", repo: "demo", title: "Cloud approval issue" },
+    invocation: { turn_id: 1, call_id: "call-cloud-gh", external: false },
+  });
+  assert.ok(githubAsk.pending && githubAsk.pending.request_id, JSON.stringify(githubAsk));
+  const githubRequest = githubAsk.pending.request_id;
+  const githubPending = await call("/sessions/" + id + "/service/service.decisions/list", token, {
+    session_id: id,
+    include_resolved: false,
+  });
+  assert.equal(githubPending.decisions.length, 1);
+  const pendingRoot = await decisionRoot();
+  assert.ok(pendingRoot, "missing decision root index");
+  assert.equal(pendingRoot.has_pending, true);
+  assert.ok(pendingRoot.revision > 0);
+  const githubSnapshot = JSON.stringify(await call("/sessions/" + id + "/ui", token));
+  assert.ok(githubSnapshot.includes("GitHub write approval required"), githubSnapshot);
+  assert.ok(githubSnapshot.includes("Cloud approval issue"), githubSnapshot);
+  await session("save_checkpoint", {
+    session_id: id,
+    checkpoint: approvalCheckpoint(id, "call-cloud-gh", "github_create_issue", githubRequest),
+  });
+  const githubResolved = await uiAction("nacho.decisions", "service.decisions", "resolve", {
+    request_id: githubRequest,
+    action_id: "accept",
+  });
+  assert.equal(githubResolved.ok, true, JSON.stringify(githubResolved));
+  assert.equal(githubResolved.data.status, "resolved");
+  assert.ok(JSON.stringify(githubResolved.data.result).includes("Created issue #5"));
+  const cleared = await call("/sessions/" + id + "/service/service.github/write_state", token, {});
+  assert.equal(cleared.pending.length, 0);
+  const afterGithubRoot = await decisionRoot();
+  assert.equal(afterGithubRoot.has_pending, false);
+  const ask = await call("/sessions/" + id + "/service/service.tools/invoke", token, {
+    session_id: id,
+    tool_name: "ask_user",
+    arguments: {
+      title: "Cloud release",
+      summary: "Pick a target",
+      steps: [{
+        id: "scope",
+        title: "Which platform?",
+        input: {
+          type: "single_choice",
+          options: [{ id: "linux", label: "Linux" }, { id: "mac", label: "macOS" }],
+        },
+      }],
+    },
+    invocation: { turn_id: 1, call_id: "call-cloud-ask", external: false },
+  });
+  assert.ok(ask.pending && ask.pending.request_id, JSON.stringify(ask));
+  const request_id = ask.pending.request_id;
+  const listed = await call("/sessions/" + id + "/service/service.decisions/list", token, {
+    session_id: id,
+    include_resolved: false,
+  });
+  assert.equal(listed.decisions.length, 1);
+  const snapshot = await call("/sessions/" + id + "/ui", token);
+  const snapshotText = JSON.stringify(snapshot);
+  assert.ok(snapshotText.includes("Cloud release"), snapshotText);
+  assert.ok(snapshotText.includes("decision-pending-" + request_id), snapshotText);
+  await session("save_checkpoint", {
+    session_id: id,
+    checkpoint: approvalCheckpoint(id, "call-cloud-ask", "ask_user", request_id),
+  });
+  const secondDeviceList = await call("/sessions/" + id + "/service/service.decisions/list", other, {
+    session_id: id,
+    include_resolved: false,
+  });
+  assert.equal(secondDeviceList.decisions.length, 1);
+  assert.equal(secondDeviceList.decisions[0].id, request_id);
+  assert.equal(secondDeviceList.decisions[0].request.handler.service, undefined);
+  const resolved = await uiAction("nacho.decisions", "service.decisions", "resolve", {
+    request_id,
+    answers: [{ step_id: "scope", selected: ["linux"], text: null }],
+  }, other);
+  assert.equal(resolved.ok, true, JSON.stringify(resolved));
+  assert.equal(resolved.data.status, "resolved");
+  const after = await call("/sessions/" + id + "/service/service.decisions/list", token, {
+    session_id: id,
+    include_resolved: true,
+  });
+  const askRecord = after.decisions.find(record => record.id === request_id);
+  assert.equal(askRecord.status, "resolved");
+  const stale = await uiAction("nacho.decisions", "service.decisions", "resolve", {
+    request_id,
+    answers: [{ step_id: "scope", selected: ["mac"], text: null }],
+  });
+  assert.equal(stale.ok, false, JSON.stringify(stale));
+  const finalRoot = await decisionRoot();
+  assert.equal(finalRoot.has_pending, false);
+  assert.ok(finalRoot.revision >= pendingRoot.revision);
+}
+
 export async function enrollDevice(mf, config) {
   const response = await mf.dispatchFetch("http://localhost/sync/enroll", {
     method: "POST",
@@ -81,7 +265,7 @@ export async function exerciseAccount(mf, options) {
   await call("/sessions/account-v1/status", token, undefined, 404);
   await call("/sync/enroll", null, proof, 401);
   const { capabilities } = await call("/health", token);
-  for (const name of ["account_watch_v1", "turn_watch_v1"]) assert.ok(capabilities.includes(name));
+  for (const name of ["account_watch_v1", "turn_watch_v1", "git_smart_http_v1", "cloud_decisions_v1", "integration_settings_v1"]) assert.ok(capabilities.includes(name));
   const batch = {
     config_items: [{ collection: "test", item_key: "a", value_json: "true", updated_at_ms: 1 }],
     threads: [{
@@ -138,8 +322,10 @@ export async function exerciseAccount(mf, options) {
       }
     }
     await exerciseIndex(call, token);
+    await exerciseCloudSessionUi(call, token, other.device_token);
     for (const peer of [sender, receiver]) {
-      const update = await peer.next();
+      let update = await peer.next();
+      while (update.type === "decisions_changed") update = await peer.next();
       assert.equal(update.type, "changed");
       assert.equal(update.session_id, "indexed");
       assert.ok(update.rev > rev);

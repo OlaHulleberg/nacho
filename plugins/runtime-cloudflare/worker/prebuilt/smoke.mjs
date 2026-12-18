@@ -4,6 +4,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { Miniflare } from "miniflare";
 import { exerciseAccount } from "./account.mjs";
+import { exerciseCloudGit } from "./git_fixture.mjs";
 
 const dir = resolve(".cloudflare/output/v1/workers/default");
 const config = JSON.parse(readFileSync(resolve(dir, "worker.config.json")));
@@ -19,10 +20,36 @@ const options = {
   workers: [{
     config,
     dev: {
-      outboundService: { type: "fetcher", handler: () => new Response(null, { status: 403 }) },
+      outboundService: { type: "fetcher", handler: githubOrBlocked },
     },
   }],
 };
+function githubJson(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function githubOrBlocked(request) {
+  const url = new URL(request.url);
+  if (url.hostname !== "api.github.com") {
+    return new Response(null, { status: 403 });
+  }
+  if (request.method === "GET" && url.pathname === "/user") {
+    return githubJson({ login: "cloudcat" });
+  }
+  if (request.method === "POST" && /^\/repos\/[^/]+\/[^/]+\/issues$/.test(url.pathname)) {
+    return githubJson({
+      number: 5,
+      title: "Cloud approval issue",
+      state: "open",
+      html_url: "https://github.com/cloudcat/demo/issues/5",
+    }, 201);
+  }
+  return githubJson({ message: `unexpected GitHub fixture request ${request.method} ${url.pathname}` }, 404);
+}
+
 const mf = new Miniflare(options);
 
 try {
@@ -46,6 +73,7 @@ try {
   assert.equal(session.status, 200);
   assert.deepEqual((await session.json()).events, []);
   await exerciseWorkspace(headers);
+  await exerciseCloudGit(config);
 } finally {
   await mf.dispose();
 }

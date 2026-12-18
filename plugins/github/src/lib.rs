@@ -3,9 +3,13 @@ mod api;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod client;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
+mod cloud;
+#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod commit;
 #[cfg(all(test, feature = "native"))]
 mod approval_tests;
+#[cfg(all(test, feature = "native"))]
+mod cloud_tests;
 #[cfg(all(test, feature = "native"))]
 mod commit_tests;
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
@@ -18,8 +22,6 @@ mod manifest;
 mod native;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod ops;
-#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
-mod shell_guard;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod store;
 #[cfg(all(test, feature = "native"))]
@@ -37,3 +39,5 @@ mod url;
 
 #[cfg(feature = "native")]
 pub use native::GithubNativePlugin;
+#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
+pub use write::proof::{ProofError, VerifiedAncestry, verify_ancestry};

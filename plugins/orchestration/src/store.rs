@@ -162,6 +162,40 @@ pub(crate) async fn descendants_of<H: Host>(
     Ok(descendants)
 }
 
+pub(crate) async fn set_task_executing<H: Host>(
+    host: &H,
+    task_id: &str,
+    executing: bool,
+) -> Result<(), HostError> {
+    let key = format!("executing:{task_id}");
+    if executing {
+        let put = KvPutReq {
+            namespace: NAMESPACE_META.to_owned(),
+            key,
+            value: json!(true),
+        };
+        call_void(host, services::STORAGE, "kv_put", &put).await
+    } else {
+        let delete = KvDeleteReq {
+            namespace: NAMESPACE_META.to_owned(),
+            key,
+        };
+        call_void(host, services::STORAGE, "kv_delete", &delete).await
+    }
+}
+
+pub(crate) async fn is_task_executing<H: Host>(
+    host: &H,
+    task_id: &str,
+) -> Result<bool, HostError> {
+    let req = KvGetReq {
+        namespace: NAMESPACE_META.to_owned(),
+        key: format!("executing:{task_id}"),
+    };
+    let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await?;
+    Ok(res.value.is_some())
+}
+
 pub(crate) async fn claim_task_execution<H: Host>(
     host: &H,
     task_id: &str,

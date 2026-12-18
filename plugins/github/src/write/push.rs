@@ -1,37 +1,82 @@
 use nacho_contracts::github::GithubConfig;
 use nacho_contracts::projects::{
-    GitIsAncestorReq, GitRefShaReq, ProjectInfo, ShellRunReq, ShellRunRes,
+    GitIsAncestorReq, GitPushExactReq, GitPushExactRes, GitRefShaReq, ProjectInfo,
 };
 use nacho_contracts::services;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{ExecutedWrite, PreparedWrite, WriteOp, truncate_text, validate_repo, validate_sha};
+use super::{ExecutionContext, ExecutedWrite, PreparedWrite, WriteOp, truncate_text, validate_repo, validate_sha};
 use crate::client;
 use crate::host::{Host, HostError, call_json};
 use crate::url;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PushArgs {
     #[serde(default)]
     pub branch: Option<String>,
 }
 
+pub(crate) fn parse_args(arguments: serde_json::Value) -> Result<PushArgs, HostError> {
+    let args: PushArgs = serde_json::from_value(arguments)
+        .map_err(|error| HostError::new("invalid_argument", error.to_string()))?;
+    if let Some(branch) = args.branch.as_deref()
+        && branch.trim().is_empty()
+    {
+        return Err(HostError::new(
+            "invalid_argument",
+            "branch must not be empty",
+        ));
+    }
+    Ok(args)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CloudPushSpec {
+    pub root_session_id: String,
+    pub workspace_session_id: String,
+    pub logical_session_id: String,
+    pub binding_generation: u64,
+    pub repo_id: Option<u64>,
+    pub credential_generation: u64,
+    pub policy_revision: u64,
+    pub provider_id: String,
+    pub provider_service: String,
+    pub instance_id: String,
+    pub instance_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum PushTarget {
+    Local {
+        root: String,
+        remote_url: String,
+    },
+    Cloud(CloudPushSpec),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PushSpec {
-    pub root: String,
     pub owner: String,
     pub repo: String,
     pub branch: String,
     pub source_sha: String,
     pub expected_remote_sha: Option<String>,
-    pub remote_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
+    pub target: PushTarget,
 }
 
 #[derive(Clone, Copy)]
-struct RepoRef<'a> {
-    owner: &'a str,
-    repo: &'a str,
+pub(crate) struct RepoRef<'a> {
+    pub owner: &'a str,
+    pub repo: &'a str,
 }
 
 pub(crate) async fn prepare<H: Host>(
@@ -40,9 +85,13 @@ pub(crate) async fn prepare<H: Host>(
     session_id: &str,
     args: PushArgs,
 ) -> Result<PreparedWrite, HostError> {
+    if host.cloud() {
+        return super::push_cloud::prepare(host, cfg, session_id, args).await;
+    }
     let (project, branch, remote_url) = resolve_project(host, session_id, args).await?;
     let (host_name, owner, repo) = parse_remote(&remote_url, cfg)?;
     validate_repo(&owner, &repo)?;
+    super::validate_cloud_branch(host, &owner, &repo, &branch).await?;
     let source_sha = git_ref_sha(host, &project.root_path, &format!("refs/heads/{branch}"))
         .await?
         .ok_or_else(|| {
@@ -72,13 +121,17 @@ pub(crate) async fn prepare<H: Host>(
     let remote_url = format!("https://{host_name}/{owner}/{repo}.git");
     Ok(PreparedWrite {
         op: WriteOp::PushBranch(PushSpec {
-            root: project.root_path,
             owner,
             repo,
             branch,
             source_sha,
             expected_remote_sha,
-            remote_url,
+            root: Some(project.root_path.clone()),
+            remote_url: Some(remote_url.clone()),
+            target: PushTarget::Local {
+                root: project.root_path,
+                remote_url,
+            },
         }),
         summary,
         detail,
@@ -98,25 +151,30 @@ async fn resolve_project<H: Host>(
     session_id: &str,
     args: PushArgs,
 ) -> Result<(ProjectInfo, String, String), HostError> {
-    let project = super::current_session_project(host, session_id)
+    let project = super::bound_session_project(host, session_id)
         .await
         .map_err(push_unavailable)?
         .ok_or_else(|| {
             HostError::new(
                 "push_requires_project",
-                "Open a workspace project before using github_push.",
+                "Bind this thread to a workspace project before using github_push.",
             )
         })?;
-    let branch = args
-        .branch
-        .or_else(|| project.git_branch.clone())
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| {
-            HostError::new(
-                "push_requires_branch",
-                "The project has no checked-out branch to push.",
-            )
-        })?;
+    let branch = match args.branch {
+        Some(branch) => branch.trim().to_owned(),
+        None => project
+            .git_branch
+            .clone()
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+    };
+    if branch.is_empty() {
+        return Err(HostError::new(
+            "push_requires_branch",
+            "The project has no checked-out branch to push.",
+        ));
+    }
     validate_branch(&branch)?;
     let remote_url =
         resolve_remote(host, &project.root_path, project.remote_url.as_deref()).await?;
@@ -155,42 +213,84 @@ async fn resolve_remote<H: Host>(
     })
 }
 
-fn parse_remote(raw: &str, cfg: &GithubConfig) -> Result<(String, String, String), HostError> {
-    let trimmed = raw.trim();
-    let (host, path) = if let Some(rest) = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-    {
-        let (authority, path) = rest.split_once('/').ok_or_else(invalid_remote)?;
-        let host = authority
-            .split('@')
-            .next_back()
-            .unwrap_or_default()
-            .split(':')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        (host, path)
-    } else if let Some((left, right)) = trimmed.split_once(':') {
-        let host = left
-            .rsplit('@')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        (host, right)
-    } else {
-        return Err(invalid_remote());
-    };
-    let expected_api_host = client::extract_url_host(client::api_base(cfg)).unwrap_or_default();
-    if host != "github.com" && host != expected_api_host {
+fn expected_push_host(cfg: &GithubConfig) -> Result<String, HostError> {
+    let host = client::extract_url_host(client::api_base(cfg)).unwrap_or_default();
+    if host.is_empty() {
         return Err(invalid_remote());
     }
+    Ok(if host == "api.github.com" {
+        "github.com".to_owned()
+    } else {
+        host
+    })
+}
+
+fn parse_remote(raw: &str, cfg: &GithubConfig) -> Result<(String, String, String), HostError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(invalid_remote());
+    }
+    let (host, path) = parse_remote_parts(trimmed)?;
+    if host != expected_push_host(cfg)? {
+        return Err(invalid_remote());
+    }
+    validate_remote_path(host, &path)
+}
+
+fn parse_remote_parts(raw: &str) -> Result<(String, String), HostError> {
+    if let Some((scheme, rest)) = raw.split_once("://") {
+        if !matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "https" | "http" | "ssh" | "git+ssh"
+        ) {
+            return Err(invalid_remote());
+        }
+        let (authority, path) = rest.split_once('/').ok_or_else(invalid_remote)?;
+        let host = remote_host(authority)?;
+        return Ok((host, path.to_owned()));
+    }
+    let (left, path) = raw.split_once(':').ok_or_else(invalid_remote)?;
+    if left.contains('/') || left.is_empty() {
+        return Err(invalid_remote());
+    }
+    let host = remote_host(left)?;
+    Ok((host, path.to_owned()))
+}
+
+fn remote_host(authority: &str) -> Result<String, HostError> {
+    let without_user = authority.rsplit('@').next().unwrap_or_default();
+    let mut parts = without_user.split(':');
+    let host = parts.next().unwrap_or_default().to_ascii_lowercase();
+    let port = parts.next();
+    if parts.next().is_some() {
+        return Err(invalid_remote());
+    }
+    if port.is_some_and(|value| !value.bytes().all(|byte| byte.is_ascii_digit())) {
+        return Err(invalid_remote());
+    }
+    let valid = !host.is_empty()
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
+    if valid {
+        Ok(host)
+    } else {
+        Err(invalid_remote())
+    }
+}
+
+fn validate_remote_path(host: String, path: &str) -> Result<(String, String, String), HostError> {
     let path = path.trim_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     let (owner, repo) = path.split_once('/').ok_or_else(invalid_remote)?;
     if repo.contains('/') {
         return Err(invalid_remote());
     }
+    validate_repo(owner, repo)?;
     Ok((host, owner.to_owned(), repo.to_owned()))
 }
 
@@ -201,7 +301,7 @@ fn invalid_remote() -> HostError {
     )
 }
 
-fn validate_branch(branch: &str) -> Result<(), HostError> {
+pub(crate) fn validate_branch(branch: &str) -> Result<(), HostError> {
     url::validate_ref_name("branch", branch)?;
     let bad = branch == "@"
         || branch.contains("..")
@@ -235,7 +335,7 @@ async fn git_ref_sha<H: Host>(
     Ok(sha.filter(|value| !value.trim().is_empty()))
 }
 
-async fn remote_branch_sha<H: Host>(
+pub(crate) async fn remote_branch_sha<H: Host>(
     host: &H,
     cfg: &GithubConfig,
     target: RepoRef<'_>,
@@ -300,14 +400,40 @@ pub(crate) async fn execute<H: Host>(
     host: &H,
     cfg: &GithubConfig,
     spec: &PushSpec,
+    context: &ExecutionContext,
+) -> Result<ExecutedWrite, HostError> {
+    match &spec.target {
+        PushTarget::Cloud(cloud) => {
+            super::push_cloud::execute(host, cfg, spec, cloud, context).await
+        }
+        PushTarget::Local { root, remote_url } => {
+            execute_local(host, cfg, spec, root, remote_url).await
+        }
+    }
+}
+
+async fn execute_local<H: Host>(
+    host: &H,
+    cfg: &GithubConfig,
+    spec: &PushSpec,
+    root: &str,
+    remote_url: &str,
 ) -> Result<ExecutedWrite, HostError> {
     let existing =
-        git_ref_sha(host, &spec.root, &format!("{}^{{commit}}", spec.source_sha)).await?;
+        git_ref_sha(host, root, &format!("{}^{{commit}}", spec.source_sha)).await?;
     if existing.as_deref() != Some(spec.source_sha.as_str()) {
         return Err(HostError::new(
             "commit_missing",
             "The approved local commit is no longer available in the repository.",
         ));
+    }
+    let expected_host = expected_push_host(cfg)?;
+    if !remote_url.starts_with(&format!("https://{expected_host}/")) {
+        return Err(invalid_remote());
+    }
+    let (_, reviewed_owner, reviewed_repo) = parse_remote(remote_url, cfg)?;
+    if reviewed_owner != spec.owner || reviewed_repo != spec.repo {
+        return Err(invalid_remote());
     }
     let target = RepoRef {
         owner: &spec.owner,
@@ -321,9 +447,9 @@ pub(crate) async fn execute<H: Host>(
         ));
     }
     if let Some(expected) = spec.expected_remote_sha.as_deref() {
-        ensure_fast_forward(host, &spec.root, expected, &spec.source_sha).await?;
+        ensure_fast_forward(host, root, expected, &spec.source_sha).await?;
     }
-    run_trusted_push(host, cfg, spec).await?;
+    run_local_push(host, spec, root, remote_url).await?;
     let confirmed = remote_branch_sha(host, cfg, target, &spec.branch).await?;
     if confirmed.as_deref() != Some(spec.source_sha.as_str()) {
         return Err(HostError::new(
@@ -344,26 +470,22 @@ pub(crate) async fn execute<H: Host>(
     })
 }
 
-async fn run_trusted_push<H: Host>(
+async fn run_local_push<H: Host>(
     host: &H,
-    cfg: &GithubConfig,
     spec: &PushSpec,
+    root: &str,
+    remote_url: &str,
 ) -> Result<(), HostError> {
-    let expected = spec.expected_remote_sha.as_deref().unwrap_or_default();
-    let lease = format!("refs/heads/{}:{expected}", spec.branch);
-    let refspec = format!("{}:refs/heads/{}", spec.source_sha, spec.branch);
-    let script = PUSH_SCRIPT
-        .replace("@URL@", &shell_quote(&spec.remote_url))
-        .replace("@REFSPEC@", &shell_quote(&refspec))
-        .replace("@LEASE@", &shell_quote(&lease));
-    let req = ShellRunReq {
-        cwd: spec.root.clone(),
-        command: script,
+    let req = GitPushExactReq {
+        root: root.to_owned(),
+        remote: "origin".to_owned(),
+        remote_url: remote_url.to_owned(),
+        source_oid: spec.source_sha.clone(),
+        refspec: format!("{}:refs/heads/{}", spec.source_sha, spec.branch),
+        expected_old_oid: spec.expected_remote_sha.clone(),
         timeout_ms: Some(120_000),
-        session_id: None,
-        stdin: Some(format!("{}\n", cfg.token)),
     };
-    let res: ShellRunRes = call_json(host, services::SHELL_LOCAL, "run", &req)
+    let res: GitPushExactRes = call_json(host, services::GIT_LOCAL, "push_exact", &req)
         .await
         .map_err(push_unavailable)?;
     if res.exit_code == 0 {
@@ -383,33 +505,3 @@ async fn run_trusted_push<H: Host>(
         ),
     ))
 }
-
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-const PUSH_SCRIPT: &str = r#"set -euo pipefail
-IFS= read -r NACHO_TOKEN
-DIR=$(mktemp -d)
-cleanup() { rm -rf "$DIR"; }
-trap cleanup EXIT
-umask 077
-printf '%s\n' "$NACHO_TOKEN" > "$DIR/token"
-cat > "$DIR/helper.sh" <<'NACHO_HELPER'
-#!/bin/sh
-if [ "$1" = "get" ]; then
-  cat >/dev/null
-  printf 'username=x-access-token\n'
-  printf 'password=%s\n' "$(cat "$NACHO_TOKEN_FILE")"
-fi
-NACHO_HELPER
-chmod 700 "$DIR/helper.sh"
-export NACHO_TOKEN_FILE="$DIR/token"
-export GIT_TERMINAL_PROMPT=0
-export GIT_CONFIG_GLOBAL=/dev/null
-export GIT_CONFIG_SYSTEM=/dev/null
-unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
-case "${PATH%%:*}" in */nacho-shell-*) PATH="${PATH#*:}";; esac
-export PATH
-git -c core.hooksPath=/dev/null -c credential.helper= -c credential.helper="$DIR/helper.sh" push --porcelain @URL@ @REFSPEC@ --force-with-lease=@LEASE@
-"#;

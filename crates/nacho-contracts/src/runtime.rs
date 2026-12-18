@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -101,6 +102,42 @@ pub struct RuntimeTarget {
     pub deploy_plan: Option<RuntimeDeployPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inventory: Option<RuntimeDeploymentInventory>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct IntegrationSettingsReq {
+    pub integration: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct IntegrationSettingsRes {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeDecisionActionReq {
+    #[serde(default)]
+    pub runtime_id: String,
+    #[serde(default)]
+    pub root_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub decision_id: String,
+    pub action_id: String,
+    #[serde(default)]
+    pub payload: Value,
 }
 
 fn default_true() -> bool {

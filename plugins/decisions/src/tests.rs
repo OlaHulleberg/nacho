@@ -25,6 +25,9 @@ struct DecisionHost {
     loop_resolutions: Mutex<Vec<Value>>,
     sent_threads: Mutex<Vec<String>>,
     handler_calls: Mutex<Vec<DecisionHandlerReq>>,
+    fail_delivery: Mutex<bool>,
+    decision_actions: Mutex<Vec<Value>>,
+    fail_decision_action: Mutex<bool>,
 }
 
 impl Default for DecisionHost {
@@ -35,6 +38,9 @@ impl Default for DecisionHost {
             loop_resolutions: Mutex::new(Vec::new()),
             sent_threads: Mutex::new(Vec::new()),
             handler_calls: Mutex::new(Vec::new()),
+            fail_delivery: Mutex::new(false),
+            decision_actions: Mutex::new(Vec::new()),
+            fail_decision_action: Mutex::new(false),
         }
     }
 }
@@ -103,6 +109,17 @@ impl DecisionHost {
                 "selected_session_id": self.selected.lock().unwrap().clone()
             })),
             services::TOOLS | "service.ui.shell" => Ok(Value::Null),
+            services::RUNTIMES if method == "decision_action" => {
+                if *self.fail_decision_action.lock().unwrap() {
+                    return Err(HostError::new("runtime_unavailable", "cloud runtime offline"));
+                }
+                self.decision_actions.lock().unwrap().push(input);
+                Ok(json!({
+                    "ok": true,
+                    "message": "Answered in Cloud",
+                    "data": {"status": "resolved"}
+                }))
+            }
             services::SESSION if method == "get_session" => Ok(json!({
                 "session": {
                     "id": "s1",
@@ -115,10 +132,16 @@ impl DecisionHost {
                 }
             })),
             services::LOOP if method == "resolve_tool_approval" => {
+                if *self.fail_delivery.lock().unwrap() {
+                    return Err(HostError::new("delivery_failed", "loop unavailable"));
+                }
                 self.loop_resolutions.lock().unwrap().push(input);
                 Ok(json!({}))
             }
             services::ORCHESTRATION if method == "send_to_thread" => {
+                if *self.fail_delivery.lock().unwrap() {
+                    return Err(HostError::new("delivery_failed", "thread unavailable"));
+                }
                 self.sent_threads
                     .lock()
                     .unwrap()
@@ -170,13 +193,23 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
 }
 
 fn invoke(host: &DecisionHost, session: &str, tool_name: &str, arguments: Value) -> InvokeToolRes {
+    invoke_with_call_id(host, session, tool_name, arguments, "call-ask")
+}
+
+fn invoke_with_call_id(
+    host: &DecisionHost,
+    session: &str,
+    tool_name: &str,
+    arguments: Value,
+    call_id: &str,
+) -> InvokeToolRes {
     let request = InvokeToolReq {
         session_id: session.to_owned(),
         tool_name: tool_name.to_owned(),
         arguments,
         invocation: Some(ToolInvocation {
             turn_id: Some(7),
-            call_id: Some("call-ask".to_owned()),
+            call_id: Some(call_id.to_owned()),
             external: false,
         }),
     };
@@ -668,4 +701,236 @@ fn text_submit_validates_field_and_step_before_resuming_once() {
     assert_eq!(ui_action(&host, &action, answer.clone())["ok"], true);
     assert_eq!(ui_action(&host, &action, answer)["ok"], false);
     assert_eq!(host.loop_resolutions.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn delivery_failure_marks_failed_and_preserves_answers() {
+    let host = DecisionHost::default();
+    let pending = invoke(&host, "s1", "ask_user", ask_args());
+    let request_id = pending.pending.expect("pending question").request_id;
+    *host.fail_delivery.lock().unwrap() = true;
+    let answer = |step: &str, selected: Vec<&str>, text: Option<&str>| {
+        nacho_contracts::decision::DecisionStepAnswer {
+            step_id: step.to_owned(),
+            selected: selected.into_iter().map(str::to_owned).collect(),
+            text: text.map(str::to_owned),
+        }
+    };
+    let resolved = run(api::dispatch(
+        &host,
+        services::DECISIONS,
+        "resolve",
+        json!(ResolveDecisionReq {
+            request_id: request_id.clone(),
+            action_id: None,
+            answers: vec![
+                answer("scope", vec!["linux"], None),
+                answer("targets", vec!["deb"], None),
+                answer("notes", vec![], Some("Short")),
+            ],
+        }),
+    ))
+    .unwrap();
+    assert_eq!(resolved["status"], "failed");
+    assert_eq!(resolved["result"]["ok"], false);
+    assert!(
+        resolved["result"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("deliver")
+    );
+    let answers = resolved["result"]["answers"].as_array().unwrap();
+    assert_eq!(answers.len(), 3);
+    assert_eq!(answers[0]["selected"][0], "linux");
+    let output = resolved["result"]["output"].as_str().unwrap();
+    assert!(output.contains("Short"));
+    assert!(output.contains("Delivery failed"));
+    assert_eq!(render(&host, "composer_top"), Value::Null);
+    assert_eq!(render(&host, "sidebar_top"), Value::Null);
+}
+
+#[test]
+fn cancelling_session_cancels_open_decisions_and_rejects_stale_answers() {
+    let host = DecisionHost::default();
+    let pending = invoke(&host, "s1", "ask_user", ask_args());
+    let request_id = pending.pending.expect("pending question").request_id;
+    run(crate::api::on_event(
+        &host,
+        nacho_contracts::topics::AGENT_CANCEL_REQUESTED,
+        json!({"session_id": "s1"}),
+    ))
+    .unwrap();
+    let listed = list_decisions(&host, Some("s1"), true);
+    let record = &listed["decisions"][0];
+    assert_eq!(record["status"], "cancelled");
+    assert_eq!(record["result"]["ok"], false);
+    assert_eq!(record["result"]["summary"], "Cancelled");
+    let stale = select(&host, &request_id, "scope", "mac");
+    assert_eq!(stale["ok"], false);
+    assert_eq!(render(&host, "composer_top"), Value::Null);
+    assert!(host.loop_resolutions.lock().unwrap().is_empty());
+}
+
+#[test]
+fn ask_user_dedups_pending_call_id_but_not_new_boot_call_id() {
+    let host = DecisionHost::default();
+    let first = invoke_with_call_id(&host, "s1", "ask_user", ask_args(), "mcp-aaaa-1");
+    let second = invoke_with_call_id(&host, "s1", "ask_user", ask_args(), "mcp-aaaa-1");
+    assert_eq!(
+        first.pending.as_ref().unwrap().request_id,
+        second.pending.as_ref().unwrap().request_id
+    );
+    let third = invoke_with_call_id(&host, "s1", "ask_user", ask_args(), "mcp-bbbb-1");
+    assert_ne!(
+        first.pending.as_ref().unwrap().request_id,
+        third.pending.as_ref().unwrap().request_id
+    );
+    assert_eq!(
+        list_decisions(&host, Some("s1"), false)["decisions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+fn insert_projection(host: &DecisionHost, decision_id: &str, root: &str) {
+    let record = json!({
+        "id": decision_id,
+        "request": {
+            "session_id": root,
+            "root_session_id": root,
+            "title": "Cloud release",
+            "summary": "Pick a target",
+            "kind": {
+                "kind": "questionnaire",
+                "steps": [{
+                    "id": "scope",
+                    "title": "Which platform?",
+                    "input": {
+                        "type": "single_choice",
+                        "options": [
+                            {"id": "linux", "label": "Linux"},
+                            {"id": "mac", "label": "macOS"}
+                        ]
+                    }
+                }]
+            },
+            "handler": {"service": "service.github", "method": "resolve_decision"},
+            "plugin_id": "nacho.decisions"
+        },
+        "status": "pending",
+        "step": 0,
+        "answers": [],
+        "created_at_ms": 10
+    });
+    host.kv.lock().unwrap().insert(
+        (
+            "decision_projections".to_owned(),
+            format!("deploy/{root}/{decision_id}"),
+        ),
+        json!({
+            "deployment": "deploy",
+            "root_session_id": root,
+            "runtime_id": "cloudflare",
+            "decision": record,
+            "fetched_at_ms": 20
+        }),
+    );
+}
+
+fn assert_projection_redacted_and_rendered(host: &DecisionHost) {
+    let listed = list_decisions(host, Some("s1"), false);
+    assert_eq!(listed["decisions"][0]["id"], "cloud-dec-1");
+    assert_eq!(listed["decisions"][0]["request"]["handler"], json!({}));
+    let rendered = render(host, "composer_top");
+    let text = rendered.to_string();
+    assert!(text.contains("Cloud release"), "{text}");
+}
+
+fn assert_no_local_decision_store(host: &DecisionHost) {
+    assert!(
+        !host
+            .kv
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|(ns, _)| ns == "decisions")
+    );
+}
+
+fn assert_forwarded_action(host: &DecisionHost, action_id: &str, index: usize) {
+    let forwarded = host.decision_actions.lock().unwrap().clone();
+    assert_eq!(forwarded.len(), index + 1);
+    assert_eq!(forwarded[index]["runtime_id"], "cloudflare");
+    assert_eq!(forwarded[index]["root_session_id"], "s1");
+    assert_eq!(forwarded[index]["decision_id"], "cloud-dec-1");
+    assert_eq!(forwarded[index]["action_id"], action_id);
+}
+
+#[test]
+fn projected_decisions_merge_render_and_forward_actions_without_local_fallback() {
+    let host = DecisionHost::default();
+    insert_projection(&host, "cloud-dec-1", "s1");
+    assert_projection_redacted_and_rendered(&host);
+    let selected = ui_action(
+        &host,
+        "select_option",
+        json!({"request_id": "cloud-dec-1", "step_id": "scope", "option_id": "linux"}),
+    );
+    assert_eq!(selected["ok"], true, "{selected}");
+    assert_forwarded_action(&host, "select_option", 0);
+    assert_eq!(
+        host.decision_actions.lock().unwrap()[0]["payload"]["option_id"],
+        "linux"
+    );
+    assert_no_local_decision_store(&host);
+    let text = ui_action(
+        &host,
+        "submit_text:cloud-dec-1",
+        json!({"field_id": "decision-cloud-dec-1-scope", "text": "linux"}),
+    );
+    assert_eq!(text["ok"], true, "{text}");
+    assert_forwarded_action(&host, "submit_text:cloud-dec-1", 1);
+    let resolve = ui_action(
+        &host,
+        "resolve",
+        json!({"request_id": "cloud-dec-1", "action_id": "accept"}),
+    );
+    assert_eq!(resolve["ok"], true, "{resolve}");
+    assert_forwarded_action(&host, "resolve", 2);
+    *host.fail_decision_action.lock().unwrap() = true;
+    let offline = ui_action(
+        &host,
+        "resolve",
+        json!({"request_id": "cloud-dec-1", "action_id": "accept"}),
+    );
+    assert_eq!(offline["ok"], false, "{offline}");
+    assert!(
+        offline["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("offline"))
+    );
+    assert_no_local_decision_store(&host);
+}
+#[test]
+fn projected_decisions_reject_mismatched_request_ids() {
+    let host = DecisionHost::default();
+    insert_projection(&host, "cloud-dec-2", "s1");
+    let bad = ui_action(
+        &host,
+        "select_option",
+        json!({"request_id": "other", "step_id": "scope", "option_id": "linux"}),
+    );
+    assert_eq!(bad["ok"], false);
+    assert!(host.decision_actions.lock().unwrap().is_empty());
+    let direct = run(api::dispatch(
+        &host,
+        services::DECISIONS,
+        "resolve",
+        json!({"request_id": "cloud-dec-2", "action_id": "accept"}),
+    ))
+    .unwrap();
+    assert_eq!(direct["ok"], true);
+    assert_eq!(host.decision_actions.lock().unwrap().len(), 1);
 }

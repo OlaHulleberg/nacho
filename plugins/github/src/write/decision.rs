@@ -2,13 +2,13 @@ mod review;
 
 use nacho_contracts::decision::{
     CreateDecisionReq, DecisionAction, DecisionActionStyle, DecisionHandler, DecisionHandlerRes,
-    DecisionKind, DecisionRequest, DecisionStatus, DecisionUiAction,
+    DecisionKind, DecisionRequest, DecisionStatus, DecisionToolBinding, DecisionUiAction,
 };
 use nacho_contracts::services;
 use nacho_contracts::tools::InvokeToolRes;
 use serde_json::json;
 
-use super::{Decision, PENDING_TTL_MS, WriteRequest};
+use super::{Decision, WriteRequest};
 use crate::host::{Host, HostError, call_json};
 use crate::manifest::ID;
 
@@ -46,8 +46,13 @@ fn decision_request(request: &WriteRequest) -> DecisionRequest {
             service: Some(services::GITHUB.to_owned()),
             method: "resolve_decision".to_owned(),
         },
-        tool: None,
-        ttl_ms: Some(PENDING_TTL_MS),
+        tool: Some(DecisionToolBinding {
+            session_id: request.session_id.clone(),
+            call_id: request.invocation.call_id.clone().unwrap_or_default(),
+            turn_id: request.invocation.turn_id,
+            external: request.invocation.external,
+        }),
+        ttl_ms: None,
     }
 }
 
@@ -116,6 +121,16 @@ pub(crate) fn parse_action(action_id: Option<&str>) -> Result<Decision, HostErro
             "invalid_argument",
             "Unknown GitHub decision action.",
         )),
+    }
+}
+
+pub(crate) fn failed_response(message: &str) -> DecisionHandlerRes {
+    DecisionHandlerRes {
+        status: Some(DecisionStatus::Failed),
+        ok: false,
+        summary: message.to_owned(),
+        output: message.to_owned(),
+        data: json!({ "ok": false }),
     }
 }
 

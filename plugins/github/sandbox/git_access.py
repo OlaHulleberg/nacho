@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""Nacho Cloud Git helper. Answers credential requests and mediates Git writes."""
+
+import base64
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+VERSION = "1"
+ZERO_OID = "0" * 40
+MAX_PROOF_COMMITS = 128
+MAX_PROOF_BYTES = 512 * 1024
+
+
+def capability():
+    value = os.environ.get("NACHO_GIT_CAPABILITY", "")
+    if not value.startswith("ngit1_") or len(value) != 6 + 64:
+        raise SystemExit("missing Cloud Git capability")
+    return value
+
+
+def sanitize(text):
+    token = os.environ.get("NACHO_GIT_CAPABILITY", "")
+    value = str(text)
+    if token:
+        value = value.replace(token, "[redacted]")
+    return value
+
+
+def remote_url():
+    value = os.environ.get("NACHO_GIT_REMOTE_URL", "").strip()
+    if not value or "/git/v1/" not in value:
+        raise SystemExit("missing Cloud Git remote")
+    parsed = urllib.parse.urlsplit(value)
+    if parsed.scheme not in ("https", "http") or not parsed.netloc:
+        raise SystemExit("invalid Cloud Git remote")
+    if parsed.password or parsed.username or parsed.query or parsed.fragment:
+        raise SystemExit("invalid Cloud Git remote")
+    return value.rstrip("/")
+
+
+def credential(operation=""):
+    lines = sys.stdin.read().strip().splitlines()
+    if not lines:
+        return 0
+    fields = dict(line.split("=", 1) for line in lines if "=" in line)
+    action = operation.strip() or fields.get("action", "")
+    if not action:
+        first = lines[0].split()[0] if lines[0].split() else ""
+        action = first if first in ("get", "store", "erase") else ""
+    if action in ("store", "erase"):
+        return 0
+    if action != "get":
+        return 0
+    remote = remote_url()
+    parsed = urllib.parse.urlsplit(remote)
+    protocol = fields.get("protocol", "")
+    host = fields.get("host", "")
+    path = fields.get("path", "").lstrip("/")
+    expected_path = parsed.path.lstrip("/")
+    if protocol != parsed.scheme or host != parsed.netloc or path != expected_path:
+        return 0
+    sys.stdout.write("username=nacho\npassword=" + capability() + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+def run_git(args, input_data=None, extra_env=None, check=True):
+    env = dict(os.environ)
+    if extra_env:
+        env.update(extra_env)
+    completed = subprocess.run(
+        ["git", "--no-replace-objects", *args],
+        input=input_data,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        check=False,
+    )
+    if check and completed.returncode != 0:
+        message = completed.stderr.decode(errors="replace").strip()
+        raise SystemExit(sanitize(message or "git command failed"))
+    return completed
+
+
+def inspect_repo():
+    def capture(args):
+        done = run_git(args, check=False)
+        if done.returncode != 0:
+            return None
+        return done.stdout.decode(errors="replace").strip()
+
+    root = capture(["rev-parse", "--show-toplevel"])
+    head = capture(["rev-parse", "HEAD"])
+    branch = capture(["rev-parse", "--abbrev-ref", "HEAD"])
+    if branch == "HEAD":
+        branch = None
+    status = capture(["status", "--porcelain"]) or ""
+    remote = capture(["config", "--get", "remote.origin.url"])
+    return {
+        "version": VERSION,
+        "root": root,
+        "branch": branch,
+        "ref_name": ("refs/heads/" + branch) if branch else None,
+        "head_sha": head,
+        "dirty": bool(status.strip()),
+        "remote_url": remote,
+    }
+
+
+def prove(old, new):
+    if len(new) != 40 or any(ch not in "0123456789abcdef" for ch in new) or new == ZERO_OID:
+        raise SystemExit("invalid new commit")
+    old = (old or ZERO_OID).strip()
+    if len(old) != 40 or any(ch not in "0123456789abcdef" for ch in old):
+        raise SystemExit("invalid old commit")
+    if old == new:
+        raise SystemExit("old and new commits are identical")
+    if old == ZERO_OID:
+        oids = [new]
+        shallow = False
+    else:
+        raw = run_git(["rev-list", "--ancestry-path", "--parents", old + ".." + new]).stdout
+        lines = [line.split() for line in raw.decode().splitlines() if line.strip()]
+        if not lines or len(lines) > MAX_PROOF_COMMITS:
+            raise SystemExit("ancestry proof is too large or incomplete; deepen the clone")
+        by_oid = {line[0]: line[1:] for line in lines}
+        chain = [new]
+        current = new
+        seen = {new}
+        while current != old:
+            if current not in by_oid:
+                raise SystemExit("ancestry proof does not reach the remote commit; deepen the clone")
+            parents = by_oid[current]
+            if old in parents:
+                next_oid = old
+            else:
+                next_oid = next((parent for parent in parents if parent in by_oid), "")
+            if not next_oid or next_oid in seen:
+                raise SystemExit("ancestry proof is not linear; deepen the clone or push a smaller update")
+            seen.add(next_oid)
+            chain.append(next_oid)
+            current = next_oid
+        if len(chain) > MAX_PROOF_COMMITS:
+            raise SystemExit("ancestry proof is too large or incomplete; deepen the clone")
+        oids = chain
+        shallow = (
+            run_git(["rev-parse", "--is-shallow-repository"]).stdout.decode().strip() == "true"
+        )
+    commits = []
+    total = 0
+    for oid in oids:
+        raw = run_git(["cat-file", "commit", oid]).stdout
+        total += len(raw)
+        if total > MAX_PROOF_BYTES:
+            raise SystemExit("ancestry proof exceeds the decoded limit")
+        commits.append({"oid": oid, "raw_commit_base64": base64.b64encode(raw).decode()})
+    return {"new_oid": new, "old_oid": old, "commits": commits, "shallow": shallow}
+
+
+def decode_payload(raw):
+    if not raw:
+        raise SystemExit("missing payload")
+    if raw.lstrip().startswith("{"):
+        return json.loads(raw)
+    return json.loads(base64.b64decode(raw.encode(), validate=True).decode())
+
+
+def pre_push(args):
+    if os.environ.get("NACHO_GIT_SKIP_INTENT") == "1":
+        return 0
+    lines = [line.split() for line in sys.stdin.read().splitlines() if line.strip()]
+    if len(lines) != 1 or len(lines[0]) != 4:
+        raise SystemExit("Cloud Git supports exactly one branch update per push")
+    _local_ref, local_oid, remote_ref, remote_oid = lines[0]
+    if not remote_ref.startswith("refs/heads/"):
+        raise SystemExit("Cloud Git only supports pushing branches")
+    branch = remote_ref[len("refs/heads/"):]
+    if not branch or len(branch) > 255 or any(ch.isspace() or ord(ch) < 32 for ch in branch):
+        raise SystemExit("invalid push branch")
+    new_oid = local_oid.strip().lower()
+    old_oid = remote_oid.strip().lower()
+    if new_oid == ZERO_OID:
+        raise SystemExit("Cloud Git does not support deleting branches")
+    proof = prove(old_oid, new_oid)
+    payload = {
+        "branch": branch,
+        "old_oid": old_oid,
+        "new_oid": new_oid,
+        "commits": proof["commits"],
+        "shallow": proof["shallow"],
+    }
+    remote = remote_url()
+    encoded = base64.b64encode(("nacho:" + capability()).encode()).decode()
+    request = urllib.request.Request(
+        remote + "/nacho-intent",
+        data=json.dumps(payload).encode(),
+        method="POST",
+        headers={
+            "Authorization": "Basic " + encoded,
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            status = response.status
+            body = response.read().decode()
+    except urllib.error.HTTPError as error:
+        try:
+            body = error.read().decode()
+        except Exception:
+            body = ""
+        try:
+            value = json.loads(body or "{}")
+        except Exception:
+            value = {}
+        message = value.get("message") or value.get("error") or ("push intent failed (" + str(error.code) + ")")
+        raise SystemExit(sanitize(message))
+    except Exception as error:
+        raise SystemExit(sanitize("push intent failed: " + str(error)))
+    try:
+        value = json.loads(body or "{}")
+    except Exception:
+        value = {}
+    if status == 202 or value.get("status") == "pending":
+        message = value.get("message") or "Cloud GitHub push approval is required. Approve it in Nacho, then run the push again."
+        raise SystemExit(sanitize(message))
+    if status != 200 or not value.get("ok"):
+        message = value.get("message") or "Cloud Git push was not authorized"
+        raise SystemExit(sanitize(message))
+    return 0
+
+
+def push_payload(payload):
+    branch = str(payload.get("branch", ""))
+    source = str(payload.get("source_sha", "")).lower()
+    expected = payload.get("expected_remote_sha")
+    expected = "" if not expected or expected == ZERO_OID else str(expected).lower()
+    if (
+        not branch
+        or len(branch) > 255
+        or any(ch.isspace() or ord(ch) < 32 or ch in "~^:?*[\\" for ch in branch)
+        or branch.startswith("-")
+        or ".." in branch
+        or "@{" in branch
+    ):
+        raise SystemExit("invalid push branch")
+    if len(source) != 40 or any(ch not in "0123456789abcdef" for ch in source):
+        raise SystemExit("invalid source commit")
+    if expected and (len(expected) != 40 or any(ch not in "0123456789abcdef" for ch in expected)):
+        raise SystemExit("invalid expected remote commit")
+    remote = remote_url()
+    ref = "refs/heads/" + branch
+    refspec = source + ":" + ref
+    lease = "--force-with-lease=" + ref + ":" + expected
+    done = run_git(
+        ["push", "--porcelain", lease, remote, refspec],
+        extra_env={"NACHO_GIT_SKIP_INTENT": "1"},
+        check=False,
+    )
+    stdout = sanitize(done.stdout.decode(errors="replace"))
+    stderr = sanitize(done.stderr.decode(errors="replace"))
+    if stdout:
+        sys.stdout.write(stdout)
+    if stderr:
+        sys.stderr.write(stderr)
+    return done.returncode
+
+
+def main():
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    if mode == "credential":
+        return credential(sys.argv[2] if len(sys.argv) > 2 else "")
+    if mode == "pre-push":
+        return pre_push(sys.argv[2:])
+    if mode == "inspect":
+        print(json.dumps(inspect_repo()))
+        return 0
+    if mode == "prove":
+        data = decode_payload(sys.argv[2] if len(sys.argv) > 2 else "")
+        print(json.dumps(prove(data.get("old_oid", ""), data.get("new_oid", ""))))
+        return 0
+    if mode == "push":
+        data = decode_payload(sys.argv[2] if len(sys.argv) > 2 else sys.stdin.read())
+        return push_payload(data)
+    raise SystemExit("unknown mode: " + mode)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

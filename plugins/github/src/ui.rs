@@ -1,6 +1,11 @@
 mod policy;
 
-use nacho_contracts::github::{GithubConfig, GithubStatusRes};
+use nacho_contracts::github::{
+    GithubCloudAccountView, GithubCloudWritePolicy, GithubConfig, GithubStatusRes,
+};
+use nacho_contracts::runtime::{
+    IntegrationSettingsReq, IntegrationSettingsRes, ListRuntimesRes, RuntimeReadiness,
+};
 use nacho_contracts::services;
 use nacho_contracts::ui::{
     Align, Axis, ButtonVariant, FontFamily, FontWeightSpec, NodeStyle, SurfaceBg, TextSize, UiNode,
@@ -9,7 +14,8 @@ use nacho_contracts::ui::{
 use serde_json::{Value, json};
 
 use crate::client;
-use crate::host::{Host, HostError, call_void, encode};
+use crate::cloud;
+use crate::host::{Host, HostError, call_json, call_void, encode};
 use crate::manifest::ID;
 use crate::store;
 use crate::write::{self, WritePolicy};
@@ -72,6 +78,9 @@ fn surface(id: &str, root: UiNode) -> UiSurface {
 }
 
 async fn settings_page<H: Host>(host: &H) -> Result<UiNode, HostError> {
+    if host.cloud() {
+        return cloud_settings_page(host).await;
+    }
     let cfg = store::load_config(host).await?;
     let status = client::status_from_config(cfg.as_ref());
     let policy = write::load_policy(host).await?;
@@ -88,7 +97,39 @@ async fn settings_page<H: Host>(host: &H) -> Result<UiNode, HostError> {
     let privacy = line(vec![
         icon("lock", UiTone::Muted),
         text(
-            "Credentials stay on this device and are excluded from profile sync.",
+            "Credentials stay on this device and are excluded from profile sync. Local pushes use your local Git credentials and helpers.",
+            TextSize::Xs,
+            UiTone::Muted,
+        ),
+    ]);
+    let cloud_account = match cloud_status_from_runtime(host).await {
+        Some(view) => policy::cloud_account(Some(&view), &[], true),
+        None => policy::cloud_account(None, &[], true),
+    };
+    Ok(column(
+        16,
+        vec![
+            heading(),
+            connection,
+            policy::group(policy, pending),
+            cloud_account,
+            privacy,
+        ],
+    ))
+}
+
+async fn cloud_settings_page<H: Host>(host: &H) -> Result<UiNode, HostError> {
+    let view = cloud::account(host).await.ok();
+    let policy = match &view {
+        Some(view) => cloud::write_policy(view),
+        None => WritePolicy::Ask,
+    };
+    let pending = write::pending_requests(host).await?.len();
+    let cloud_account = policy::cloud_account(view.as_ref(), &[], false);
+    let privacy = line(vec![
+        icon("lock", UiTone::Muted),
+        text(
+            "Cloud credentials are stored encrypted at rest by the Cloud deployment and never sync to this device. Cloud Git operations use short-lived scoped capabilities.",
             TextSize::Xs,
             UiTone::Muted,
         ),
@@ -97,11 +138,36 @@ async fn settings_page<H: Host>(host: &H) -> Result<UiNode, HostError> {
         16,
         vec![
             heading(),
-            connection,
+            cloud_account,
             policy::group(policy, pending),
             privacy,
         ],
     ))
+}
+
+async fn cloud_status_from_runtime<H: Host>(host: &H) -> Option<GithubCloudAccountView> {
+    let runtimes: ListRuntimesRes =
+        call_json(host, services::RUNTIMES, "list", &Value::Null).await.ok()?;
+    let target = runtimes.runtimes.into_iter().find(|target| {
+        target.enabled
+            && target.readiness == RuntimeReadiness::Ready
+            && target
+                .capabilities
+                .iter()
+                .any(|cap| cap == "integration_settings_v1")
+    })?;
+    let req = IntegrationSettingsReq {
+        integration: "github".to_owned(),
+        action: "status".to_owned(),
+        payload: json!({}),
+    };
+    let input = encode(&req).ok()?;
+    let value = host.call(&target.service, "integration_settings", input).await.ok()?;
+    let res: IntegrationSettingsRes = serde_json::from_value(value).ok()?;
+    if !res.ok {
+        return None;
+    }
+    serde_json::from_value(res.data?).ok()
 }
 
 fn heading() -> UiNode {

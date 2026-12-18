@@ -2,13 +2,15 @@ use nacho_contracts::decision::{
     CreateDecisionReq, DecisionNextReq, DecisionRecord, DecisionSelectReq, DecisionStatus,
     GetDecisionReq, ListDecisionsReq, ResolveDecisionReq,
 };
+use nacho_contracts::runtime::RuntimeDecisionActionReq;
 use nacho_contracts::services;
 use nacho_contracts::tools::{CancelTurnReq, InvokeToolReq};
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde_json::Value;
 
 use crate::ask;
-use crate::host::{Host, HostError, decode, encode};
+use crate::host::{Host, HostError, call_json, decode, encode};
+use crate::projection;
 use crate::resolve;
 use crate::ui;
 
@@ -53,6 +55,16 @@ pub(crate) async fn dispatch<H: Host>(
         "get" => encode(&resolve::get_record(host, decode::<GetDecisionReq>(input)?).await?),
         "resolve" => {
             let request = decode::<ResolveDecisionReq>(input)?;
+            if let Some(response) = projected_response(
+                host,
+                &request.request_id,
+                "resolve",
+                encode(&request)?,
+            )
+            .await?
+            {
+                return encode(&response);
+            }
             encode(
                 &resolve::resolve_decision(
                     host,
@@ -71,6 +83,17 @@ pub(crate) async fn dispatch<H: Host>(
 }
 
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<UiActionRes, HostError> {
+    if let Some(request_id) = action_request_id(&request.action_id, &request.payload)
+        && let Some(response) = projected_response(
+            host,
+            &request_id,
+            &request.action_id,
+            request.payload.clone(),
+        )
+        .await?
+    {
+        return Ok(response);
+    }
     match request.action_id.as_str() {
         "resolve" => resolve_action(host, &request.payload).await,
         "select_option" => select_action(host, &request.payload).await,
@@ -87,7 +110,94 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<UiActionRe
             };
             step_action(host, step, false).await
         }
+        "accept" | "reject" | "always" | "always_accept" => {
+            let request_id = request
+                .payload
+                .get("request_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let answers = request
+                .payload
+                .get("answers")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([]));
+            resolve_action(
+                host,
+                &serde_json::json!({
+                    "request_id": request_id,
+                    "action_id": request.action_id,
+                    "answers": answers
+                }),
+            )
+            .await
+        }
         other => Ok(failed(&format!("unsupported decision action {other}"))),
+    }
+}
+
+
+fn action_request_id(action_id: &str, payload: &Value) -> Option<String> {
+    if let Some(id) = payload
+        .get("request_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return Some(id.to_owned());
+    }
+    action_id
+        .strip_prefix("submit_text:")
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+fn valid_action(action_id: &str, request_id: &str, payload: &Value) -> bool {
+    let id = action_id.trim();
+    if id == "resolve" || id == "select_option" || id == "previous_step" || id == "next_step" {
+        return payload
+            .get("request_id")
+            .and_then(Value::as_str)
+            .is_none_or(|value| value == request_id);
+    }
+    if let Some(target) = id.strip_prefix("submit_text:") {
+        return target == request_id;
+    }
+    matches!(id, "accept" | "reject" | "always" | "always_accept")
+        && payload
+            .get("request_id")
+            .and_then(Value::as_str)
+            .is_none_or(|value| value == request_id)
+}
+
+async fn projected_response<H: Host>(
+    host: &H,
+    request_id: &str,
+    action_id: &str,
+    payload: Value,
+) -> Result<Option<UiActionRes>, HostError> {
+    if resolve::load_record(host, request_id).await?.is_some() {
+        return Ok(None);
+    }
+    let Some(projected) = projection::find(host, request_id).await? else {
+        return Ok(None);
+    };
+    if projected.decision.id != request_id || !valid_action(action_id, request_id, &payload) {
+        return Ok(Some(failed("This decision action is not valid for the selected item.")));
+    }
+    let request = RuntimeDecisionActionReq {
+        runtime_id: projected.runtime_id,
+        root_session_id: projected.root_session_id,
+        session_id: Some(projected.decision.request.session_id.clone()),
+        decision_id: projected.decision.id,
+        action_id: action_id.to_owned(),
+        payload,
+    };
+    match call_json::<_, _, UiActionRes>(host, services::RUNTIMES, "decision_action", &request)
+        .await
+    {
+        Ok(response) => Ok(Some(response)),
+        Err(error) => Ok(Some(failed(&error.message))),
     }
 }
 

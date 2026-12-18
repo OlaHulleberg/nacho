@@ -98,7 +98,7 @@ export async function exercisePool(config) {
         assert.equal(ids.includes("nacho.providers"), role !== "pool");
         assert.equal(ids.includes("nacho.durable-loop"), role !== "pool");
         assert.equal(ids.includes("nacho.cf.exec"), role !== "pool");
-        assert.equal(ids.includes("nacho.ui-registry"), role === "ui");
+        assert.equal(ids.includes("nacho.ui-registry"), role !== "pool");
       }
     }
     for (const name of ["acp_proxy", "harnesses"]) {

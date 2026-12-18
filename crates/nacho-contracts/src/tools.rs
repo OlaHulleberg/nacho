@@ -13,7 +13,7 @@ pub struct ListToolsRes {
     pub tools: Vec<ToolDef>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolInvocation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<u64>,
@@ -23,7 +23,7 @@ pub struct ToolInvocation {
     pub external: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingToolCall {
     pub request_id: String,
     pub summary: String,

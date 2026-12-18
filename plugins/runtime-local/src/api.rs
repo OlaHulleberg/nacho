@@ -61,6 +61,7 @@ fn target() -> RuntimeTarget {
         disconnect_action: None,
         deploy_plan: None,
         inventory: None,
+        capabilities: Vec::new(),
     }
 }
 

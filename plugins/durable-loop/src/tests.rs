@@ -122,6 +122,7 @@ fn exec_result() -> CodeModeRunRes {
         files_modified: vec!["out.txt".to_owned()],
         files_deleted: Vec::new(),
         backend_used: "isolate".to_owned(),
+        pending: None,
     }
 }
 
@@ -1546,4 +1547,67 @@ fn pending_tool_approval_suspends_and_resumes_with_actual_result() {
         checkpoint.phase,
         LoopPhase::Completed { ref answer } if answer == "approved done"
     ));
+}
+
+#[test]
+fn new_turn_cancels_superseded_pending_approval_and_turn_cancel_settles_checkpoint() {
+    let host = pending_approval_host();
+    let outcome = block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "run_turn",
+        json!(request(4, None)),
+    ))
+    .unwrap();
+    let turn: TurnRes = decode(outcome).unwrap();
+    assert!(matches!(turn.phase, LoopPhase::PendingApproval { .. }));
+    let canceled = block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "cancel_turn",
+        json!({"session_id": "session"}),
+    ))
+    .unwrap();
+    assert!(canceled.is_null());
+    let checkpoint = host
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+        .expect("checkpoint");
+    assert_eq!(
+        checkpoint.phase,
+        LoopPhase::Completed {
+            answer: "Stopped.".to_owned()
+        }
+    );
+    assert!(event_kinds(&host).iter().any(|kind| kind == "cancelled"));
+    assert!(emitted_topics(&host)
+        .iter()
+        .any(|topic| topic == topics::AGENT_CANCEL_REQUESTED));
+
+    let host = pending_approval_host();
+    let _ = block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "run_turn",
+        json!(request(4, None)),
+    ))
+    .unwrap();
+    host.emitted.lock().unwrap().clear();
+    let next = block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "run_turn",
+        json!(request(4, None)),
+    ))
+    .unwrap();
+    let turn: TurnRes = decode(next).unwrap();
+    assert!(matches!(
+        turn.phase,
+        LoopPhase::Completed { ref answer } if answer == "approved done"
+    ));
+    assert!(emitted_topics(&host)
+        .iter()
+        .any(|topic| topic == topics::AGENT_CANCEL_REQUESTED));
 }

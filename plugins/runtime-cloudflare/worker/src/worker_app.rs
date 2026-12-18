@@ -1,13 +1,17 @@
 use std::collections::BTreeMap;
 #[cfg(target_arch = "wasm32")]
+use std::cell::RefCell;
+#[cfg(target_arch = "wasm32")]
+use std::collections::BTreeSet;
+#[cfg(target_arch = "wasm32")]
 use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
 use std::sync::Arc;
 
 #[cfg(target_arch = "wasm32")]
 use crate::{
-    account, alarm, container_cf, exec_cf, http_cf, mcp_cf, pool, sandbox_cf, storage_do,
-    stream_cf, workspace_commit,
+    account, alarm, approval_resume, container_cf, exec_cf, http_cf, mcp_cf, pool, sandbox_cf,
+    storage_do, stream_cf, workspace_commit,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -25,6 +29,8 @@ use nacho_contracts::services;
 use nacho_contracts::session::{GetEventsReq, GetSessionReq, GetSessionRes, ListSessionsRes};
 #[cfg(target_arch = "wasm32")]
 use nacho_contracts::storage::KvPutReq;
+#[cfg(target_arch = "wasm32")]
+use nacho_contracts::timer::ScheduleTimerReq;
 #[cfg(target_arch = "wasm32")]
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
@@ -68,6 +74,8 @@ const UI_OBJECT: &str = "ui";
 const WORKER_API_VERSION: u32 = 6;
 #[cfg(target_arch = "wasm32")]
 const SSE_KEEPALIVE_SECS: u64 = 15;
+#[cfg(target_arch = "wasm32")]
+const PUBLIC_ORIGIN_HEADER: &str = "x-nacho-public-origin";
 
 pub(crate) struct EventPoll {
     pub session_id: String,
@@ -425,8 +433,44 @@ fn split_service_path(path: &str) -> Option<(&str, &str)> {
 }
 
 #[cfg(target_arch = "wasm32")]
+fn sanitize_public_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let host = rest.split('/').next()?;
+    if host.is_empty()
+        || host.contains('@')
+        || host.contains('?')
+        || host.contains('#')
+        || host.eq_ignore_ascii_case("nacho.internal")
+        || host.to_ascii_lowercase().ends_with(".internal")
+    {
+        return None;
+    }
+    let secure = scheme.eq_ignore_ascii_case("https");
+    let local = scheme.eq_ignore_ascii_case("http")
+        && (host.eq_ignore_ascii_case("localhost") || host.starts_with("127.0.0.1"));
+    (secure || local).then(|| format!("{scheme}://{host}"))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn attach_public_origin(req: &mut Request, path: &str) -> worker::Result<()> {
+    let authorized_device = req
+        .headers()
+        .get("x-nacho-device-id")?
+        .is_some();
+    if !authorized_device || !path.starts_with("/sessions/") || path.ends_with("/mcp") {
+        return Ok(());
+    }
+    let url = req.url()?;
+    if let Some(origin) = sanitize_public_origin(&url.origin().ascii_serialization()) {
+        req.headers_mut()?.set(PUBLIC_ORIGIN_HEADER, &origin)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
 fn is_ui_path(path: &str) -> bool {
-    matches!(path, "/ui" | "/ui/action")
+    matches!(path, "/ui" | "/ui/action" | "/ui/integrations/github")
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -496,16 +540,22 @@ async fn read_json<T: DeserializeOwned>(req: &mut Request) -> Result<T, KernelEr
 async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Response> {
     let path = req.path();
     let mut req = req.clone_mut()?;
+    if path.starts_with("/internal/") {
+        return not_found_response();
+    }
+    req.headers_mut()?.delete(PUBLIC_ORIGIN_HEADER)?;
     if let Some(denied) = account::edge::authorize(&mut req, &env, &path).await? {
         return Ok(denied);
     }
+    attach_public_origin(&mut req, &path)?;
     if req.method().as_ref() == "GET" && path == "/health" {
         return Response::from_json(&json!({
             "ok": true,
             "capabilities": [
                 "pool_revisions_v1", "boat_inventory_v1", "pool_busy_v1",
                 "account_sync_v1", "account_watch_v1", "turn_watch_v1",
-                "cloud_updates_v1"
+                "cloud_updates_v1", "git_smart_http_v1", "cloud_decisions_v1",
+                "integration_settings_v1"
             ],
             "worker_api": WORKER_API_VERSION,
             "release": release(),
@@ -538,11 +588,63 @@ pub struct NachoSessionDo {
     kernel: std::cell::OnceCell<Kernel>,
     boot: LeaseLock,
     alarms: Arc<alarm::Owner>,
+    resume_inflight: Rc<RefCell<BTreeSet<String>>>,
     updates: Rc<pool::updates::Coordinator>,
     hub: StreamHub,
     turns: turns::TurnHost,
     state: Arc<State>,
     env: Env,
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn bind_repo_id(
+    env: &Env,
+    body: &crate::workspace::Commit,
+) -> Result<Option<u64>, KernelError> {
+    let Some(origin) = body.origin.as_deref() else {
+        return Ok(None);
+    };
+    let parsed = crate::git_cf::binding::parse_origin(origin)
+        .map_err(|error| KernelError::plugin(error.code, error.message))?;
+    if parsed.canonical != origin {
+        return Err(KernelError::plugin(
+            "invalid_origin",
+            "Workspace origin must be canonical HTTPS.",
+        ));
+    }
+    let response = crate::github_authority::internal::ui_call(
+        env,
+        "/internal/github/repo-identity",
+        json!({"owner": parsed.owner, "repo": parsed.repo}),
+    )
+    .await
+    .map_err(|error| KernelError::plugin(error.code, error.message))?;
+    if response.status >= 400 {
+        return Err(KernelError::plugin(
+            "github_repo_identity_unavailable",
+            response.value["message"]
+                .as_str()
+                .unwrap_or("Cloud GitHub repository identity check failed."),
+        ));
+    }
+    let value = response.value;
+    if value.is_null() {
+        return Ok(None);
+    }
+    let id = value["id"]
+        .as_u64()
+        .ok_or_else(|| KernelError::plugin("github_repo_identity_invalid", "Invalid repository identity."))?;
+    let full_name = value["full_name"]
+        .as_str()
+        .ok_or_else(|| KernelError::plugin("github_repo_identity_invalid", "Invalid repository identity."))?;
+    let expected = format!("{}/{}", parsed.owner, parsed.repo);
+    if !full_name.eq_ignore_ascii_case(&expected) {
+        return Err(KernelError::plugin(
+            "github_repo_identity_mismatch",
+            "Repository origin does not match the configured GitHub repository.",
+        ));
+    }
+    Ok(Some(id))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -597,15 +699,24 @@ impl NachoSessionDo {
 
     fn index_thread(&self, id: &str, deleted: bool) {
         if self.role == Role::Session {
-            self.state.wait_until(account::publish(
-                self.env.clone(),
-                self.state.storage().sql(),
-                id.to_owned(),
-                account::Publication {
-                    deleted,
-                    ..Default::default()
-                },
-            ));
+            let env = self.env.clone();
+            let sql = self.state.storage().sql();
+            let id = id.to_owned();
+            self.state.wait_until(async move {
+                account::publish(
+                    env.clone(),
+                    sql,
+                    id.clone(),
+                    account::Publication {
+                        deleted,
+                        ..Default::default()
+                    },
+                )
+                .await;
+                if deleted {
+                    crate::decisions_bridge::delete_root(&env, &id).await;
+                }
+            });
         }
     }
 
@@ -710,7 +821,11 @@ impl NachoSessionDo {
     ) -> Result<Response, KernelError> {
         let sql = self.state.storage().sql();
         self.ensure_fast_tables(&sql)?;
-        let body = read_json(req).await?;
+        let body: crate::workspace::Commit = read_json(req).await?;
+        let repo_id = match bind_repo_id(&self.env, &body).await {
+            Ok(id) => id,
+            Err(err) => return json_response(&json!({"error": err.to_string()}), 409),
+        };
         let tracker_ready = self.ensure_vfs_tracker(&sql);
         let previous_rev = workspace_commit::receipt(&sql, session_id)?
             .map(|r| r.revision)
@@ -720,7 +835,7 @@ impl NachoSessionDo {
                 Some(rev) => clean_vfs_revision(&sql, session_id).as_deref() == Some(rev),
                 None => vfs_is_empty(&sql, session_id),
             };
-        match workspace_commit::commit(self.state.as_ref(), session_id, body) {
+        match workspace_commit::commit(self.state.as_ref(), session_id, body, repo_id) {
             Ok(ack) => {
                 if clean_before
                     && let Some(rev) =
@@ -899,6 +1014,31 @@ impl NachoSessionDo {
         payload_response(output)
     }
 
+    async fn session_ui_snapshot(&self, kernel: &Kernel) -> Result<Response, KernelError> {
+        let input = Payload::json(&json!({ "include_surfaces": false }))?;
+        let output = kernel
+            .call_service(services::UI, "get_snapshot", input)
+            .await?;
+        payload_response(output)
+    }
+
+    async fn session_ui_update(
+        &self,
+        kernel: &Kernel,
+        req: &Request,
+    ) -> Result<Response, KernelError> {
+        let url = req.url().map_err(worker_failure)?;
+        let since = query_u64(&url, "since");
+        let input = Payload::json(&json!({
+            "since_version": (since > 0).then_some(since),
+            "include_surfaces": false,
+        }))?;
+        let output = kernel
+            .call_service(services::UI, "get_update", input)
+            .await?;
+        payload_response(output)
+    }
+
     async fn ui_action(
         &self,
         kernel: &Kernel,
@@ -912,10 +1052,22 @@ impl NachoSessionDo {
     }
 
     async fn dispatch_ui(&self, path: &str, req: &mut Request) -> Result<Response, KernelError> {
+        if self.role != Role::Ui {
+            return json_response(&json!({ "error": NOT_FOUND }), 404);
+        }
         let kernel = self.kernel().await?;
         match (req.method().as_ref(), path) {
             ("GET", "/ui") => self.ui_snapshot(&kernel).await,
             ("POST", "/ui/action") => self.ui_action(&kernel, req).await,
+            ("GET" | "POST", "/ui/integrations/github") => {
+                crate::github_authority::http::dispatch_settings(
+                    &self.state,
+                    &self.env,
+                    &kernel,
+                    req,
+                )
+                .await
+            }
             _ => json_response(&json!({ "error": NOT_FOUND }), 404),
         }
     }
@@ -977,6 +1129,39 @@ impl NachoSessionDo {
 
     async fn dispatch(&self, req: &mut Request) -> Result<Response, KernelError> {
         let path = req.path();
+        if path.starts_with("/internal/git/") {
+            if self.role != Role::Session {
+                return not_found_response().map_err(worker_failure);
+            }
+            let kernel = if path == "/internal/git/intent" {
+                Some(self.kernel().await?)
+            } else {
+                None
+            };
+            return crate::git_cf::http::dispatch_internal(
+                &self.state,
+                &self.env,
+                kernel.as_ref(),
+                &path,
+                req,
+            )
+            .await
+            .map_err(worker_failure);
+        }
+        if path.starts_with("/internal/github/") {
+            if self.role != Role::Ui {
+                return not_found_response().map_err(worker_failure);
+            }
+            let kernel = self.kernel().await?;
+            return crate::github_authority::http::dispatch_internal(
+                &self.state,
+                &self.env,
+                &kernel,
+                &path,
+                req,
+            )
+            .await;
+        }
         if let Some(response) = self.dispatch_pool_internal(&path, req).await? {
             return Ok(response);
         }
@@ -1010,11 +1195,13 @@ impl NachoSessionDo {
         if self.role != Role::Session {
             return;
         }
-        let Ok(url) = req.url() else {
+        let Ok(Some(raw)) = req.headers().get(PUBLIC_ORIGIN_HEADER) else {
             return;
         };
-        let origin = url.origin().ascii_serialization();
-        if origin.is_empty() || self.origin.set(origin.clone()).is_err() {
+        let Some(origin) = sanitize_public_origin(&raw) else {
+            return;
+        };
+        if self.origin.set(origin.clone()).is_err() {
             return;
         }
         let sql = self.state.storage().sql();
@@ -1029,7 +1216,7 @@ impl NachoSessionDo {
         let sql = self.state.storage().sql();
         let _ = storage_do::ensure_tables(&sql);
         if let Ok(Some(origin)) = storage_do::read_kv::<String>(&sql, "session_meta", "origin")
-            && !origin.trim().is_empty()
+            && let Some(origin) = sanitize_public_origin(&origin)
         {
             let _ = self.origin.set(origin);
         }
@@ -1091,6 +1278,8 @@ impl NachoSessionDo {
             "workspace" => self.get_workspace(kernel, session_id).await,
             "compute/status" => self.compute_status(kernel, session_id).await,
             "changes" => self.remote_changes(kernel, session_id, req).await,
+            "ui" => self.session_ui_snapshot(kernel).await,
+            "ui/update" => self.session_ui_update(kernel, req).await,
             _ => json_response(&json!({ "error": NOT_FOUND }), 404),
         }
     }
@@ -1108,6 +1297,7 @@ impl NachoSessionDo {
             }
             "compute/sleep" => self.compute_sleep(kernel, session_id).await,
             "mcp" => self.handle_mcp(kernel, session_id, req).await,
+            "ui/action" => self.ui_action(kernel, req).await,
             service_path if service_path.starts_with("service/") => {
                 self.call_service(kernel, service_path, req).await
             }
@@ -1138,6 +1328,7 @@ impl DurableObject for NachoSessionDo {
             kernel: std::cell::OnceCell::new(),
             boot: LeaseLock::default(),
             alarms: Arc::new(alarm::Owner::new(state.as_ref(), &env, role == Role::Pool)),
+            resume_inflight: Rc::new(RefCell::new(BTreeSet::new())),
             updates: Rc::new(pool::updates::Coordinator::default()),
             hub,
             turns,
@@ -1192,37 +1383,37 @@ impl DurableObject for NachoSessionDo {
             })
             .await
             .map_err(|e| worker::Error::RustError(e.to_string()))?;
-        let timers = outcome.timers;
-        let recovering = self.role == Role::Session;
-        if !timers.is_empty() || recovering {
+        let (resume_timers, timers) = if role == Role::Session {
+            outcome
+                .timers
+                .into_iter()
+                .partition(|timer| approval_resume::is_resume_timer(&timer.topic))
+        } else {
+            (Vec::new(), outcome.timers)
+        };
+        let recovering = role == Role::Session;
+        let intents = if recovering {
+            record_resume_timers(&sql, &resume_timers, now)
+        } else {
+            Vec::new()
+        };
+        if !timers.is_empty() || !intents.is_empty() || recovering {
             let kernel = self
                 .load_kernel(true)
                 .await
                 .map_err(|e| worker::Error::RustError(e.to_string()))?;
-            self.state
-                .wait_until(run_alarm_timers(kernel, timers, recovering));
+            self.spawn_resume_tasks(kernel.clone(), sql.clone(), intents)
+                .await;
+            if !timers.is_empty() || recovering {
+                self.state
+                    .wait_until(run_alarm_timers(kernel, timers, recovering));
+            }
         }
-        if self.role == Role::Pool && outcome.idle_maintenance {
-            self.updates.mark_idle_started(&sql, now);
-            let kernel = self
-                .load_kernel(true)
-                .await
-                .map_err(|e| worker::Error::RustError(e.to_string()))?;
-            let ctx = pool::updates::MaintenanceContext {
-                kernel,
-                env: self.env.clone(),
-                sql: sql.clone(),
-                alarms: self.alarms.clone(),
-                last_turn: self.last_turn.clone(),
-            };
-            let updates = self.updates.clone();
-            self.state.wait_until(async move {
-                updates.run_idle_maintenance(ctx).await;
-            });
+        if role == Role::Pool && outcome.idle_maintenance {
+            self.spawn_pool_maintenance(sql, now).await?;
         }
         Response::empty()
     }
-
     async fn fetch(&self, mut req: Request) -> worker::Result<Response> {
         if self.role == Role::Account {
             return account::dispatch(self.state.as_ref(), &self.env, &mut req, &self.account_ready).await;
@@ -1232,6 +1423,153 @@ impl DurableObject for NachoSessionDo {
             Err(error) => error_response(&error, (self.role == Role::Pool).then_some(&self.env)),
         }
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn record_resume_timers(
+    sql: &worker::SqlStorage,
+    timers: &[ScheduleTimerReq],
+    now: u64,
+) -> Vec<(String, Value)> {
+    let _ = approval_resume::ensure_table(sql);
+    for timer in timers {
+        if approval_resume::is_recovery(&timer.payload) {
+            continue;
+        }
+        if let (Some(session_id), Some(payload)) = (
+            approval_resume::session_id(&timer.payload),
+            approval_resume::intent_payload(&timer.payload),
+        ) {
+            let _ = approval_resume::save_intent(sql, &session_id, &payload, now as i64);
+        }
+    }
+    approval_resume::load_intents(sql).unwrap_or_default()
+}
+
+#[cfg(target_arch = "wasm32")]
+struct ResumeTask {
+    kernel: Kernel,
+    turns: turns::TurnHost,
+    sql: worker::SqlStorage,
+    session_id: String,
+    payload: Value,
+    alarms: Arc<alarm::Owner>,
+    inflight: Rc<RefCell<BTreeSet<String>>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl NachoSessionDo {
+    async fn spawn_resume_tasks(
+        &self,
+        kernel: Kernel,
+        sql: worker::SqlStorage,
+        intents: Vec<(String, Value)>,
+    ) {
+        let durable_loop_active = kernel.status().plugins.iter().any(|plugin| {
+            plugin.id == approval_resume::OWNER
+                && plugin.state == nacho_kernel::PluginState::Active
+        });
+        for (session_id, payload) in intents {
+            if !durable_loop_active {
+                approval_resume::remove_intent(&sql, &session_id);
+                continue;
+            }
+            if self.resume_inflight.borrow().contains(&session_id) {
+                continue;
+            }
+            self.resume_inflight.borrow_mut().insert(session_id.clone());
+            let watchdog = ScheduleTimerReq {
+                timer_id: Some(approval_resume::watchdog_timer_id(&session_id)),
+                delay_ms: approval_resume::watchdog_delay_ms(),
+                topic: approval_resume::TOPIC.to_owned(),
+                payload: approval_resume::watchdog_payload(&payload),
+                owner_plugin_id: approval_resume::OWNER.to_owned(),
+            };
+            let _ = self.alarms.schedule_detached(watchdog).await;
+            let task = ResumeTask {
+                kernel: kernel.clone(),
+                turns: self.turns.clone(),
+                sql: sql.clone(),
+                session_id,
+                payload,
+                alarms: self.alarms.clone(),
+                inflight: self.resume_inflight.clone(),
+            };
+            self.state.wait_until(async move {
+                process_approval_resume(task).await;
+            });
+        }
+    }
+
+    async fn spawn_pool_maintenance(
+        &self,
+        sql: worker::SqlStorage,
+        now: u64,
+    ) -> worker::Result<()> {
+        self.updates.mark_idle_started(&sql, now);
+        let kernel = self
+            .load_kernel(true)
+            .await
+            .map_err(|e| worker::Error::RustError(e.to_string()))?;
+        let ctx = pool::updates::MaintenanceContext {
+            kernel,
+            env: self.env.clone(),
+            sql,
+            alarms: self.alarms.clone(),
+            last_turn: self.last_turn.clone(),
+        };
+        let updates = self.updates.clone();
+        self.state.wait_until(async move {
+            updates.run_idle_maintenance(ctx).await;
+        });
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn process_approval_resume(task: ResumeTask) {
+    let ResumeTask {
+        kernel,
+        turns,
+        sql,
+        session_id,
+        payload,
+        alarms,
+        inflight,
+    } = task;
+    let claim_sql = sql.clone();
+    let claim_id = session_id.clone();
+    let result = match Payload::json(&payload) {
+        Ok(turn_payload) => {
+            turns
+                .run_claimed(
+                    &kernel,
+                    turns::ScheduledTurn {
+                        session_id: session_id.clone(),
+                        method: "resume",
+                        payload: turn_payload,
+                    },
+                    move || approval_resume::remove_intent(&claim_sql, &claim_id),
+                )
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(_) => {}
+        Err(error) if approval_resume::is_busy_error(&error) => {
+            let retry = ScheduleTimerReq {
+                timer_id: Some(approval_resume::retry_timer_id(&session_id)),
+                delay_ms: approval_resume::busy_retry_delay_ms(),
+                topic: approval_resume::TOPIC.to_owned(),
+                payload,
+                owner_plugin_id: approval_resume::OWNER.to_owned(),
+            };
+            let _ = alarms.schedule_detached(retry).await;
+        }
+        Err(_) => approval_resume::remove_intent(&sql, &session_id),
+    }
+    inflight.borrow_mut().remove(&session_id);
 }
 
 #[cfg(target_arch = "wasm32")]

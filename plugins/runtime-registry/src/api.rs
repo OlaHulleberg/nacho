@@ -5,9 +5,9 @@ use nacho_contracts::agent::{ResumeReq, RunTurnReq, SteerReq};
 use nacho_contracts::projects::{GitDiffRes, GitStatusRes};
 use nacho_contracts::runtime::{
     ComputeSessionReq, ComputeStatus, GetThreadRuntimeReq, ListRuntimesRes, ListThreadRuntimesRes,
-    PullChangesRes, RegisterRuntimeReq, RemoteGitDiffReq, RuntimeReadiness, RuntimeTarget,
-    SetDefaultRuntimeReq, SetRuntimeEnabledReq, SetThreadRuntimeReq, ThreadRuntimeRes,
-    UnregisterRuntimeReq,
+    PullChangesRes, RegisterRuntimeReq, RemoteGitDiffReq, RuntimeDecisionActionReq,
+    RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq, SetRuntimeEnabledReq,
+    SetThreadRuntimeReq, ThreadRuntimeRes, UnregisterRuntimeReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq};
@@ -61,6 +61,7 @@ async fn dispatch_compute<H: Host>(
         "pull_changes" => pull_changes(host, decode(input)?).await,
         "remote_git_status" => remote_git_status(host, decode(input)?).await,
         "remote_git_diff" => remote_git_diff(host, decode(input)?).await,
+        "decision_action" => decision_action(host, decode(input)?).await,
         _ => Err(unknown(services::RUNTIMES, method)),
     }
 }
@@ -274,6 +275,42 @@ async fn remote_git_status<H: Host>(
         Ok(value) => Ok(value),
         Err(_) => encode(&GitStatusRes::default()),
     }
+}
+
+async fn decision_action<H: Host>(
+    host: &H,
+    request: RuntimeDecisionActionReq,
+) -> Result<Value, HostError> {
+    let target = if request.runtime_id.trim().is_empty() {
+        let root = if request.root_session_id.trim().is_empty() {
+            request.session_id.as_deref().unwrap_or_default()
+        } else {
+            request.root_session_id.as_str()
+        };
+        if root.trim().is_empty() {
+            return Err(HostError::new(
+                "invalid_request",
+                "Cloud decision action is missing its thread.",
+            ));
+        }
+        target_for_thread(host, root).await?
+    } else {
+        let (runtimes, _) = snapshot(host).await?;
+        runtimes
+            .into_iter()
+            .find(|target| {
+                target.id == request.runtime_id
+                    && target.enabled
+                    && target.readiness == RuntimeReadiness::Ready
+            })
+            .ok_or_else(|| {
+                unavailable(
+                    &request.runtime_id,
+                    "The runtime that owns this decision is not ready.",
+                )
+            })?
+    };
+    forward(host, &target.service, "decision_action", &request).await
 }
 
 async fn remote_git_diff<H: Host>(

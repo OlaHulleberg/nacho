@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::exec::ExecResult;
+use nacho_contracts::tools::PendingToolCall;
 use nacho_contracts::runtime::{ComputeState, ComputeStatus};
 use nacho_contracts::sandbox::{
     RegisterSandboxReq, SandboxActionButton, SandboxBudgetPolicy, SandboxConfigField,
@@ -16,6 +17,7 @@ mod cloud;
 
 use crate::cli;
 use crate::client::{self, BoatCommandRes, BoatConfig, BoatLimitsRes};
+use crate::git_access;
 use crate::host::{Host, HostError, call_void, decode, encode};
 use crate::hydrate::{self, BoatSessionState};
 use crate::lease::{self, EnsureLeaseReq, LeasePolicy, LeaseRunCtx};
@@ -260,22 +262,61 @@ async fn execute<H: Host>(
         policy: &policy,
         op_ttl_secs,
     };
+    let (cmd_res, pending) = lease::run_with_lease_renewal(host, &cfg, &mut lease_ctx, async {
+        execute_in_lease(host, &cfg, &mut session, &req, &sandbox_id).await
+    })
+    .await?;
+    build_exec_response(&req.exec.session_id, &cfg, &session, cmd_res, pending)
+}
+
+async fn execute_in_lease<H: Host>(
+    host: &H,
+    cfg: &BoatConfig,
+    session: &mut BoatSessionState,
+    req: &SandboxExecReq,
+    sandbox_id: &str,
+) -> Result<(BoatCommandRes, Option<PendingToolCall>), HostError> {
+    let git = git_access::begin(host, req, sandbox_id, session.generation).await?;
+    let access = git.as_ref().map(|item| &item.res);
+    let inner = run_workspace_command(host, cfg, session, req, access).await;
+    let finish = match &git {
+        Some(access) => git_access::finish(host, access).await,
+        None => Ok(None),
+    };
+    match (inner, finish) {
+        (Ok(cmd), Ok(pending)) => Ok((cmd, pending)),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+    }
+}
+
+async fn run_workspace_command<H: Host>(
+    host: &H,
+    cfg: &BoatConfig,
+    session: &mut BoatSessionState,
+    req: &SandboxExecReq,
+    access: Option<&nacho_contracts::workspace_git::WorkspaceGitAccessRes>,
+) -> Result<BoatCommandRes, HostError> {
+    let sandbox_id = session.sandbox_id.clone();
+    if let Some(access) = access {
+        hydrate::install_helper(host, cfg, &sandbox_id, access, session).await?;
+    }
+    let env = hydrate::merged_env(&req.env_vars, access);
+    let sync = hydrate::WorkspaceSync {
+        pending_deletes: &req.pending_deletes,
+        env: &env,
+    };
+    hydrate::ensure_workspace_synced(host, cfg, session, &req.exec, &sync).await?;
+    store::put(host, SESSIONS_NAMESPACE, &req.exec.session_id, session).await?;
     let cwd = resolve_cwd(&req.cwd);
     let timeout_secs = (req.exec.timeout_ms / 1000).clamp(1, 600);
     let cmd_body = json!({
         "command": req.exec.code,
         "cwd": cwd,
-        "env": req.env_vars,
+        "env": env,
         "timeoutSeconds": timeout_secs,
     });
-    let cmd_res = lease::run_with_lease_renewal(host, &cfg, &mut lease_ctx, async {
-        hydrate::ensure_workspace_synced(host, &cfg, &mut session, &req.exec, &req.pending_deletes)
-            .await?;
-        store::put(host, SESSIONS_NAMESPACE, &req.exec.session_id, &session).await?;
-        client::run_command(host, &cfg, &sandbox_id, cmd_body).await
-    })
-    .await?;
-    build_exec_response(&req.exec.session_id, &cfg, &session, cmd_res)
+    client::run_command(host, cfg, &sandbox_id, cmd_body).await
 }
 
 fn build_exec_response(
@@ -283,6 +324,7 @@ fn build_exec_response(
     cfg: &BoatConfig,
     session: &BoatSessionState,
     cmd_res: BoatCommandRes,
+    pending: Option<PendingToolCall>,
 ) -> Result<Value, HostError> {
     let machine = sizing::active_machine_type(session, cfg);
     let usage = usage_delta(machine, &cmd_res);
@@ -299,6 +341,7 @@ fn build_exec_response(
         file_changes: BTreeMap::new(),
         deleted_files: Vec::new(),
         backend_used: format!("boat-{machine}"),
+        pending,
     };
     let status = Some(awake_status(session_id, cfg, &session.sandbox_id, machine));
     encode(&SandboxExecRes {

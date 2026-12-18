@@ -17,6 +17,7 @@ pub struct AppState {
     pub cargo_home: PathBuf,
     pub persist_dir: PathBuf,
     pub started_at: Instant,
+    pub boot_id: String,
     pub inner: Arc<RwLock<SandboxMeta>>,
 }
 
@@ -26,6 +27,23 @@ pub struct SandboxMeta {
     pub baseline_hashes: BTreeMap<String, u64>,
 }
 
+fn new_boot_id() -> String {
+    let mut bytes = [0_u8; 16];
+    if getrandom::fill(&mut bytes).is_err() {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|dur| dur.as_nanos())
+            .unwrap_or_default();
+        bytes[..].copy_from_slice(&seed.to_le_bytes());
+    }
+    let mut out = String::with_capacity(32);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 impl AppState {
     pub fn new(workspace_dir: PathBuf, cargo_home: PathBuf, persist_dir: PathBuf) -> Self {
         Self {
@@ -33,6 +51,7 @@ impl AppState {
             cargo_home,
             persist_dir,
             started_at: Instant::now(),
+            boot_id: new_boot_id(),
             inner: Arc::new(RwLock::new(SandboxMeta::default())),
         }
     }

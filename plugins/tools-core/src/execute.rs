@@ -448,6 +448,8 @@ async fn run_command_tool<H: Host>(
         backend: parse_backend(args.backend.as_deref()),
         compute_tier: parse_compute_tier(args.compute_tier.as_deref()),
         timeout_ms: args.timeout_ms,
+        logical_session_id: Some(request.session_id.clone()),
+        invocation: request.invocation.clone(),
     };
     let response: CodeModeRunRes = match call_json(host, services::CODEMODE, "run", &code).await {
         Ok(response) => response,
@@ -496,6 +498,8 @@ async fn code_exec_tool<H: Host>(
         backend: parse_backend(args.backend.as_deref()),
         compute_tier: parse_compute_tier(args.compute_tier.as_deref()),
         timeout_ms: args.timeout_ms,
+        logical_session_id: Some(request.session_id.clone()),
+        invocation: request.invocation.clone(),
     };
     let response: CodeModeRunRes = call_json(host, services::CODEMODE, "run", &code).await?;
     Ok(code_result(&response, args.description.as_deref()))
@@ -510,7 +514,7 @@ fn code_result(response: &CodeModeRunRes, description: Option<&str>) -> InvokeTo
             str::to_owned,
         );
     InvokeToolRes {
-        ok: response.exit_code == 0,
+        ok: response.exit_code == 0 && response.pending.is_none(),
         summary,
         output: combine_output(&response.stdout, &response.stderr),
         file_path: None,
@@ -519,7 +523,7 @@ fn code_result(response: &CodeModeRunRes, description: Option<&str>) -> InvokeTo
         backend_used: (!response.backend_used.is_empty()).then(|| response.backend_used.clone()),
         exit_code: Some(response.exit_code),
         images: Vec::new(),
-    pending: None,
+        pending: response.pending.clone(),
     }
 }
 

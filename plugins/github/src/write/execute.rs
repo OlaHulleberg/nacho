@@ -1,7 +1,7 @@
 use nacho_contracts::github::GithubConfig;
 use serde_json::Value;
 
-use super::{ExecutedWrite, WriteOp, push};
+use super::{ExecutionContext, ExecutedWrite, WriteOp, push};
 use crate::commit;
 use crate::host::{Host, HostError, decode};
 use crate::ops::{
@@ -13,6 +13,7 @@ pub(crate) async fn execute<H: Host>(
     host: &H,
     cfg: &GithubConfig,
     op: &WriteOp,
+    context: &ExecutionContext,
 ) -> Result<ExecutedWrite, HostError> {
     match op {
         WriteOp::CreateRepo(args) => create_repo(host, cfg, args.clone()).await,
@@ -31,7 +32,7 @@ pub(crate) async fn execute<H: Host>(
         WriteOp::MergePr { args, head_sha } => merge_pr(host, cfg, args, head_sha).await,
         WriteOp::CreateIssue(args) => create_issue(host, cfg, args.clone()).await,
         WriteOp::CommentIssue(args) => comment_issue(host, cfg, args.clone()).await,
-        WriteOp::PushBranch(spec) => push::execute(host, cfg, spec).await,
+        WriteOp::PushBranch(spec) => push::execute(host, cfg, spec, context).await,
     }
 }
 

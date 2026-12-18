@@ -51,25 +51,48 @@ async fn resolve_session_project_raw<H: Host>(
     session_id: &str,
 ) -> Result<Option<StoredProject>, HostError> {
     let mut project = resolve_project(host, None, Some(session_id)).await?;
+    apply_session_root(host, session_id, &mut project).await?;
+    Ok(project)
+}
+
+async fn resolve_bound_session_project_raw<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<Option<StoredProject>, HostError> {
+    let projects = store::load_projects(host).await?;
+    let mut project = match store::session_binding(host, session_id).await? {
+        Some(bound) if !is_no_project(&bound) => find_project(&projects, &bound),
+        _ => None,
+    };
+    apply_session_root(host, session_id, &mut project).await?;
+    Ok(project)
+}
+
+async fn apply_session_root<H: Host>(
+    host: &H,
+    session_id: &str,
+    project: &mut Option<StoredProject>,
+) -> Result<(), HostError> {
     if project
         .as_ref()
         .is_some_and(|item| item.root_path.trim().is_empty())
     {
-        return Ok(project);
+        return Ok(());
     }
-    if let Some(root_override) = store::session_root(host, session_id).await? {
-        if let Some(ref mut item) = project {
-            item.root_path = root_override;
-        } else {
-            project = Some(StoredProject {
-                id: format!("wt-{session_id}"),
-                name: paths::project_name(&root_override),
-                root_path: root_override,
-                remote_url: None,
-            });
-        }
+    let Some(root_override) = store::session_root(host, session_id).await? else {
+        return Ok(());
+    };
+    if let Some(item) = project.as_mut() {
+        item.root_path = root_override;
+    } else {
+        *project = Some(StoredProject {
+            id: format!("wt-{session_id}"),
+            name: paths::project_name(&root_override),
+            root_path: root_override,
+            remote_url: None,
+        });
     }
-    Ok(project)
+    Ok(())
 }
 
 pub(crate) async fn dispatch<H: Host>(
@@ -89,6 +112,9 @@ pub(crate) async fn dispatch<H: Host>(
         "bind_session" => bind_session(host, decode(input)?).await,
         "set_session_root" => set_session_root(host, decode(input)?).await,
         "get_session_project" => get_session_project(host, decode(input)?).await,
+        "get_bound_session_project" => {
+            get_bound_session_project(host, decode(input)?).await
+        }
         "list_session_projects" => list_session_projects(host).await,
         "git_status" => git_status(host, decode(input)?).await,
         "git_diff" => git_diff(host, decode(input)?).await,
@@ -280,12 +306,28 @@ async fn get_session_project<H: Host>(
     request: GetSessionProjectReq,
 ) -> Result<Value, HostError> {
     let project = resolve_session_project_raw(host, &request.session_id).await?;
+    encode_session_project(host, request.session_id, project).await
+}
+
+async fn get_bound_session_project<H: Host>(
+    host: &H,
+    request: GetSessionProjectReq,
+) -> Result<Value, HostError> {
+    let project = resolve_bound_session_project_raw(host, &request.session_id).await?;
+    encode_session_project(host, request.session_id, project).await
+}
+
+async fn encode_session_project<H: Host>(
+    host: &H,
+    session_id: String,
+    project: Option<StoredProject>,
+) -> Result<Value, HostError> {
     let info = match project {
         Some(value) => Some(enrich(host, &value).await),
         None => None,
     };
     encode(&SessionProjectRes {
-        session_id: request.session_id,
+        session_id,
         project: info,
     })
 }

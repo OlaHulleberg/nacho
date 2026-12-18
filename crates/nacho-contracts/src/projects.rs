@@ -215,32 +215,30 @@ pub struct GitIsAncestorReq {
     pub descendant: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentShellPolicy {
-    pub plugin_id: String,
-    #[serde(default)]
-    pub env_remove: Vec<String>,
-    #[serde(default)]
-    pub isolated_env_dirs: Vec<String>,
-    #[serde(default)]
-    pub blocked_programs: Vec<BlockedShellProgram>,
+fn default_git_remote() -> String {
+    "origin".to_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlockedShellProgram {
-    pub program: String,
-    #[serde(default)]
-    pub allow_first_args: Vec<String>,
-    #[serde(default)]
-    pub blocked_subcommands: Vec<String>,
-    #[serde(default)]
-    pub target_hosts: Vec<String>,
-    pub message: String,
+pub struct GitPushExactReq {
+    pub root: String,
+    #[serde(default = "default_git_remote")]
+    pub remote: String,
+    pub remote_url: String,
+    pub source_oid: String,
+    pub refspec: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_old_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClearAgentShellPolicyReq {
-    pub plugin_id: String,
+pub struct GitPushExactRes {
+    pub remote_url: String,
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -120,6 +120,7 @@ fn empty_exec() -> ExecResult {
         file_changes: BTreeMap::new(),
         deleted_files: Vec::new(),
         backend_used: "isolate".to_owned(),
+        pending: None,
     }
 }
 

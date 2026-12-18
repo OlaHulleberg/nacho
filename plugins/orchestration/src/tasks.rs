@@ -260,6 +260,7 @@ pub(crate) async fn execute_task<H: Host>(
         }
     };
     let prompt = format_subagent_prompt(task.role, &task.task, task.worktree_path.as_deref());
+    let _ = store::set_task_executing(host, task_id, true).await;
     let outcome = runtime::run_session_turn(
         host,
         &task.child_session_id,
@@ -268,8 +269,15 @@ pub(crate) async fn execute_task<H: Host>(
         resolved.context_window,
     )
     .await;
+    let _ = store::set_task_executing(host, task_id, false).await;
     let latest = store::load_task(host, task_id).await?.unwrap_or(task);
     if latest.work_state == WorkState::Cancelled {
+        return Ok(latest);
+    }
+    if matches!(
+        latest.work_state,
+        WorkState::ResultAvailable | WorkState::Failed
+    ) {
         return Ok(latest);
     }
     finish_task(host, latest, outcome, spawned_async).await
@@ -297,7 +305,11 @@ async fn finish_task<H: Host>(
         .await
         .unwrap_or(0);
     match outcome {
-        Ok(turn) => apply_turn_outcome(&mut task, &turn, active_children),
+        Ok(turn) => {
+            if !apply_turn_outcome(&mut task, &turn, active_children) {
+                return Ok(task);
+            }
+        }
         Err(error) => {
             task.work_state = WorkState::Failed;
             task.error = Some(error.message);
@@ -390,6 +402,9 @@ async fn try_wake_parent_attempt<H: Host>(
         return false;
     };
     if runtime::is_session_running(host, parent_session_id).await {
+        return false;
+    }
+    if runtime::session_waiting_approval(host, parent_session_id).await {
         return false;
     }
     let Ok(entries) = store::load_pending_wakeups(host, parent_session_id).await else {
@@ -558,11 +573,16 @@ fn apply_turn_outcome(
     task: &mut DelegatedTask,
     turn: &nacho_contracts::agent::TurnRes,
     active_children: usize,
-) {
-    match &turn.phase {
+) -> bool {
+    apply_phase(task, &turn.phase, active_children)
+}
+
+fn apply_phase(task: &mut DelegatedTask, phase: &LoopPhase, active_children: usize) -> bool {
+    match phase {
         LoopPhase::Failed { error } => {
             task.work_state = WorkState::Failed;
             task.error = Some(error.clone());
+            true
         }
         LoopPhase::Completed { answer } => {
             task.summary = (!answer.trim().is_empty()).then(|| answer.clone());
@@ -571,14 +591,9 @@ fn apply_turn_outcome(
             } else {
                 WorkState::ResultAvailable
             };
+            true
         }
-        _ => {
-            task.work_state = if active_children > 0 {
-                WorkState::WaitingForChildren
-            } else {
-                WorkState::ResultAvailable
-            };
-        }
+        _ => false,
     }
 }
 
@@ -962,7 +977,9 @@ pub(crate) async fn sync_task_on_turn_done<H: Host>(
     let active_children = store::active_children_of(host, session_id)
         .await
         .unwrap_or(0);
-    apply_turn_outcome(&mut task, turn, active_children);
+    if !apply_turn_outcome(&mut task, turn, active_children) {
+        return;
+    }
     if task.summary.is_none() && task.work_state == WorkState::ResultAvailable {
         task.summary = runtime::latest_summary(host, session_id).await;
     }
@@ -971,6 +988,68 @@ pub(crate) async fn sync_task_on_turn_done<H: Host>(
     let _ = store::save_task(host, &task).await;
     emit_updated(host, &task).await;
     notify_parent_of_settled(host, &task, false).await;
+}
+
+pub(crate) async fn sync_task_on_session_done<H: Host>(
+    host: &H,
+    session_id: &str,
+    payload: &Value,
+) {
+    let Ok(Some(mut task)) = store::find_by_child_session(host, session_id).await else {
+        return;
+    };
+    if matches!(
+        task.work_state,
+        WorkState::Cancelled | WorkState::ResultAvailable | WorkState::Failed
+    ) {
+        return;
+    }
+    if store::is_task_executing(host, &task.task_id)
+        .await
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let Some(phase) = session_done_phase(host, session_id, payload).await else {
+        return;
+    };
+    let active_children = store::active_children_of(host, session_id)
+        .await
+        .unwrap_or(0);
+    if !apply_phase(&mut task, &phase, active_children) {
+        return;
+    }
+    if task.summary.is_none() && task.work_state == WorkState::ResultAvailable {
+        task.summary = runtime::latest_summary(host, session_id).await;
+    }
+    mark_finished(host, &mut task);
+    task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
+    if store::save_task(host, &task).await.is_err() {
+        return;
+    }
+    emit_updated(host, &task).await;
+    notify_parent_of_settled(host, &task, true).await;
+}
+
+async fn session_done_phase<H: Host>(
+    host: &H,
+    session_id: &str,
+    payload: &Value,
+) -> Option<LoopPhase> {
+    if let Some(checkpoint) = runtime::session_checkpoint(host, session_id).await {
+        return Some(checkpoint.phase);
+    }
+    if let Some(error) = payload.get("error").and_then(Value::as_str) {
+        return Some(LoopPhase::Failed {
+            error: error.to_owned(),
+        });
+    }
+    let answer = payload
+        .get("answer")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    Some(LoopPhase::Completed { answer })
 }
 
 pub(crate) fn role_label(role: TaskRole) -> &'static str {

@@ -121,6 +121,7 @@ async fn remove(host: &impl Host, id: &str) -> Result<(), HostError> {
     for ns in ["runtime_threads", "thread_model", "project_sessions"] {
         write(host, ns, id, &Value::Null).await?;
     }
+    crate::decisions::on_session_deleted(host, id).await;
     Ok(())
 }
 

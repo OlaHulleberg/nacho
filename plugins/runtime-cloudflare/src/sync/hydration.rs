@@ -1,4 +1,5 @@
 use super::{Host, ProjectInfo, run_git};
+use crate::workspace::normalize_github_origin;
 use nacho_contracts::exec::RepoHydration;
 const MAX_BUNDLE_B64_BYTES: usize = 6 * 1024 * 1024;
 const MAX_PATCH_BYTES: usize = 512 * 1024;
@@ -17,9 +18,7 @@ pub(super) async fn collect_git_hydration<H: Host>(
          git diff --binary HEAD 2>/dev/null"
     );
     let raw = run_git(host, root, &probe_cmd).await.ok()?;
-    if raw.ends_with("... (truncated)") {
-        return None;
-    }
+    let truncated = raw.ends_with("... (truncated)");
     let sep = format!("\n{GIT_PROBE_DELIM}\n");
     let mut parts = raw.splitn(5, &sep);
     let commit = parts.next()?.trim().to_owned();
@@ -31,27 +30,28 @@ pub(super) async fn collect_git_hydration<H: Host>(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let project_origin = project
+        .remote_url
+        .as_deref()
+        .and_then(normalize_github_origin);
     let remote_url = parts
         .next()
         .map(str::trim)
-        .filter(|s| shareable_origin(s))
-        .map(str::to_owned);
+        .and_then(normalize_github_origin)
+        .or(project_origin);
     let ahead = parts
         .next()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(1);
     let patch_raw = parts.next().unwrap_or_default();
-    let needs_bundle = remote_url.is_none() || ahead > 0;
+    let needs_bundle = remote_url.is_none() || ahead > 0 || truncated;
     let bundle_base64 = if needs_bundle {
         create_git_bundle(host, root).await
     } else {
         None
     };
-    let patch =
-        (!patch_raw.is_empty() && patch_raw.len() <= MAX_PATCH_BYTES).then(|| patch_raw.to_owned());
-    if needs_bundle && bundle_base64.is_none() {
-        return None;
-    }
+    let patch = (!truncated && !patch_raw.is_empty() && patch_raw.len() <= MAX_PATCH_BYTES)
+        .then(|| patch_raw.to_owned());
     Some(RepoHydration {
         remote_url,
         branch,
@@ -60,10 +60,6 @@ pub(super) async fn collect_git_hydration<H: Host>(
         patch,
         ..RepoHydration::default()
     })
-}
-
-fn shareable_origin(url: &str) -> bool {
-    (url.starts_with("https://") || url.starts_with("http://")) && !url.contains(['@', '?', '#'])
 }
 
 async fn create_git_bundle<H: Host>(host: &H, root: &str) -> Option<String> {
@@ -82,11 +78,20 @@ async fn create_git_bundle<H: Host>(host: &H, root: &str) -> Option<String> {
 
 #[test]
 fn hydration_does_not_forward_origin_credentials() {
-    assert!(shareable_origin("https://example.test/org/repo.git"));
-    assert!(!shareable_origin(
-        "https://user:secret@example.test/org/repo.git"
-    ));
-    assert!(!shareable_origin(
-        "https://example.test/org/repo?token=secret"
-    ));
+    assert_eq!(
+        normalize_github_origin("https://github.com/org/repo.git").as_deref(),
+        Some("https://github.com/org/repo.git")
+    );
+    assert_eq!(
+        normalize_github_origin("git@github.com:org/repo.git").as_deref(),
+        Some("https://github.com/org/repo.git")
+    );
+    assert_eq!(
+        normalize_github_origin("ssh://git@github.com/org/repo").as_deref(),
+        Some("https://github.com/org/repo.git")
+    );
+    assert!(normalize_github_origin("https://user:secret@github.com/org/repo.git").is_none());
+    assert!(normalize_github_origin("https://github.com/org/repo?token=secret").is_none());
+    assert!(normalize_github_origin("https://github.com.evil/org/repo").is_none());
+    assert!(normalize_github_origin("http://github.com/org/repo").is_none());
 }

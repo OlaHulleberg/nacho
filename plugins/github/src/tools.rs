@@ -210,7 +210,7 @@ fn commit_files_def() -> ToolDef {
 fn push_def() -> ToolDef {
     def(
         "github_push",
-        "Push local commits from the current project branch to its GitHub remote. Use this instead of shell git push; it follows GitHub write policy and pushes the exact commit.",
+        "Push the current project branch from local commits to its GitHub remote using your local Git credentials and helpers. Follows GitHub write policy, pins the exact commit with an explicit lease, and confirms the pushed commit.",
         json!({
             "type": "object",
             "properties": {

@@ -283,6 +283,45 @@ impl Owner {
         }
     }
 
+    pub(crate) async fn schedule_detached(
+        &self,
+        request: ScheduleTimerReq,
+    ) -> Result<(), KernelError> {
+        if request.topic.trim().is_empty() || request.owner_plugin_id.trim().is_empty() {
+            return Err(failure("Invalid timer request"));
+        }
+        let timer_id = request
+            .timer_id
+            .clone()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| failure("Missing timer id"))?;
+        let delay_ms = request.delay_ms.clamp(50, 86_400_000);
+        self.transition
+            .run(TRANSITION_LEASE_MS, async {
+                let mut schedule = self.load().await?;
+                let key = format!("{}/{timer_id}", request.owner_plugin_id);
+                if !schedule.timers.contains_key(&key)
+                    && schedule
+                        .timers
+                        .values()
+                        .filter(|timer| timer.request.owner_plugin_id == request.owner_plugin_id)
+                        .count()
+                        >= 64
+                {
+                    return Err(failure("Timer limit reached"));
+                }
+                schedule.timers.insert(
+                    key,
+                    schedule::Timer {
+                        at: now() + delay_ms,
+                        request,
+                    },
+                );
+                self.save(&mut schedule).await
+            })
+            .await
+    }
+
     async fn load(&self) -> Result<Schedule, KernelError> {
         let saved = self
             .storage

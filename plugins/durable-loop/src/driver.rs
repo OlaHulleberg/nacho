@@ -66,6 +66,13 @@ async fn start_admitted_turn(
         None => false,
     };
     let is_external = external_service.is_some();
+    if previous
+        .as_ref()
+        .is_some_and(|checkpoint| matches!(checkpoint.phase, LoopPhase::PendingApproval { .. }))
+    {
+        let payload = json!({ "session_id": &request.session_id });
+        let _ = host.emit(topics::AGENT_CANCEL_REQUESTED, payload).await;
+    }
     let mut checkpoint = machine::new_turn(previous, &request);
     if let Some(service) = external_service {
         checkpoint.phase = LoopPhase::PendingExternal { service };
@@ -220,6 +227,21 @@ pub(crate) async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Turn
     let result = drive(host, checkpoint, request.step_budget).await;
     store::finish_turn(host, &request.session_id).await;
     result
+}
+
+pub(crate) async fn cancel_suspended<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<(), HostError> {
+    let Some(mut checkpoint) = store::load(host, session_id).await? else {
+        return Ok(());
+    };
+    if !matches!(checkpoint.phase, LoopPhase::PendingApproval { .. }) {
+        return Ok(());
+    }
+    cancelled(host, &mut checkpoint).await?;
+    store::finish_turn(host, session_id).await;
+    Ok(())
 }
 
 async fn finish_owned<H: Host>(host: &H, session: &str, result: &Result<TurnRes, HostError>) {
@@ -769,6 +791,12 @@ async fn run_code<H: Host>(
         backend: call.backend,
         compute_tier: call.compute_tier,
         timeout_ms: None,
+        logical_session_id: Some(checkpoint.session_id.clone()),
+        invocation: Some(ToolInvocation {
+            turn_id: Some(checkpoint.turn_id),
+            call_id: Some(call.call_id.clone()),
+            external: false,
+        }),
     };
     let response: CodeModeRunRes = call_json(host, services::CODEMODE, "run", &request).await?;
     let ok = response.exit_code == 0;

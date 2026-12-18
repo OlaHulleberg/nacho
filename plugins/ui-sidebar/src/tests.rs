@@ -946,6 +946,7 @@ fn target(id: &str, label: &str, icon: &str, readiness: RuntimeReadiness) -> Run
         disconnect_action: None,
         deploy_plan: None,
         inventory: None,
+        capabilities: Vec::new(),
     }
 }
 

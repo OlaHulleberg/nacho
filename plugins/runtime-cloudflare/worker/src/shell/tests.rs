@@ -29,6 +29,9 @@ fn req(code: &str, files: Vec<(&str, &str)>) -> ExecRequest {
         compute_tier: None,
         timeout_ms: 15_000,
         hydration: None,
+        logical_session_id: None,
+        invocation: None,
+        git_handle: None,
     }
 }
 

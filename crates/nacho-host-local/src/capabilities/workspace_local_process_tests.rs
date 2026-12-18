@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use nacho_contracts::projects::{
-    AgentShellPolicy, BlockedShellProgram, ShellRunReq, ShellRunRes, ShellRunWithLimitsReq,
+    GitPushExactReq, GitPushExactRes, ShellRunReq, ShellRunRes, ShellRunWithLimitsReq,
 };
-use nacho_kernel::Payload;
+use nacho_kernel::{KernelError, Payload};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::time::timeout;
@@ -27,30 +27,12 @@ fn temp_dir(label: &str) -> PathBuf {
     ))
 }
 
-async fn run_shell(
-    plugin: &LocalWorkspacePlugin,
-    session: Option<&str>,
-    cwd: &Path,
-    command: &str,
-) -> Result<ShellRunRes, Box<dyn Error>> {
-    let request = ShellRunWithLimitsReq {
-        run: ShellRunReq {
-            cwd: cwd.display().to_string(),
-            command: command.to_owned(),
-            timeout_ms: Some(5_000),
-            session_id: session.map(str::to_owned),
-            stdin: None,
-        },
-        max_stdout_bytes: Some(8 * 1024),
-    };
-    let payload = plugin
-        .dispatch_shell("run", Payload::json(&request)?)
-        .await?;
-    Ok(payload.parse_json()?)
-}
-
 async fn run_git(dir: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
-    let output = Command::new("git").args(args).current_dir(dir).output().await?;
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .await?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
     }
@@ -125,57 +107,51 @@ async fn termination_escalates_when_the_process_group_ignores_term() -> Result<(
 }
 
 #[tokio::test]
-async fn shell_policy_applies_only_to_agent_sessions_and_isolates_env()
--> Result<(), Box<dyn Error>> {
+async fn shell_preserves_stdin_environment_and_output_limits() -> Result<(), Box<dyn Error>> {
     let plugin = LocalWorkspacePlugin::new();
-    let dir = temp_dir("policy");
+    let dir = temp_dir("shell");
     fs::create_dir_all(&dir)?;
-    let policy = AgentShellPolicy {
-        plugin_id: "test.policy".to_owned(),
-        env_remove: vec!["NACHO_SHELL_POLICY_TEST".to_owned()],
-        isolated_env_dirs: vec!["NACHO_SHELL_POLICY_DIR".to_owned()],
-        blocked_programs: vec![BlockedShellProgram {
-            program: "sh".to_owned(),
-            allow_first_args: vec!["-c".to_owned()],
-            blocked_subcommands: Vec::new(),
-            target_hosts: Vec::new(),
-            message: "blocked by test policy".to_owned(),
-        }],
+    let request = ShellRunWithLimitsReq {
+        run: ShellRunReq {
+            cwd: dir.display().to_string(),
+            command: "IFS= read -r line; printf '%s:%s' \"$line\" \"${HOME:-unset}\"".to_owned(),
+            timeout_ms: Some(5_000),
+            session_id: Some("s1".to_owned()),
+            stdin: Some("hello\n".to_owned()),
+        },
+        max_stdout_bytes: Some(1024),
     };
-    plugin.set_shell_policy(policy)?;
-    let blocked = run_shell(&plugin, Some("s1"), &dir, "sh /nonexistent").await?;
-    assert_eq!(blocked.exit_code, 1);
-    assert!(blocked.stderr.contains("blocked by test policy"));
-    let trusted = run_shell(&plugin, None, &dir, "sh /nonexistent").await?;
-    assert!(!trusted.stderr.contains("blocked by test policy"));
-    let isolated = run_shell(
-        &plugin,
-        Some("s1"),
-        &dir,
-        "sh -c 'printf %s \"$NACHO_SHELL_POLICY_DIR\"'",
-    )
-    .await?;
-    assert_eq!(isolated.exit_code, 0, "{isolated:?}");
-    assert!(
-        Path::new(isolated.stdout.trim()).is_dir(),
-        "isolated env dir should exist: {isolated:?}"
-    );
-    let trusted_env = run_shell(
-        &plugin,
-        None,
-        &dir,
-        "sh -c 'printf %s \"${NACHO_SHELL_POLICY_DIR:-unset}\"'",
-    )
-    .await?;
-    assert_eq!(trusted_env.stdout, "unset");
-    assert!(plugin.clear_shell_policy("test.policy"));
-    let cleared = run_shell(&plugin, Some("s1"), &dir, "sh /nonexistent").await?;
-    assert!(!cleared.stderr.contains("blocked by test policy"));
+    let payload = plugin
+        .dispatch_shell("run", Payload::json(&request)?)
+        .await?;
+    let res: ShellRunRes = payload.parse_json()?;
+    assert_eq!(res.exit_code, 0, "{res:?}");
+    assert!(res.stdout.starts_with("hello:"), "{res:?}");
+    assert!(!res.stdout.ends_with("unset"), "{res:?}");
+
+    let limited = ShellRunWithLimitsReq {
+        run: ShellRunReq {
+            cwd: dir.display().to_string(),
+            command: "printf 'abcdefghij'".to_owned(),
+            timeout_ms: Some(5_000),
+            session_id: None,
+            stdin: None,
+        },
+        max_stdout_bytes: Some(4),
+    };
+    let payload = plugin
+        .dispatch_shell("run", Payload::json(&limited)?)
+        .await?;
+    let res: ShellRunRes = payload.parse_json()?;
+    assert!(res.stdout.starts_with("abcd"), "{res:?}");
+    assert!(res.stdout.contains("truncated"), "{res:?}");
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
 
-async fn prepare_policy_repo(base: &Path) -> Result<(PathBuf, String), Box<dyn Error>> {
+async fn prepare_push_repo(
+    base: &Path,
+) -> Result<(PathBuf, PathBuf, String, String), Box<dyn Error>> {
     let local = base.join("repo");
     let remote = base.join("remote.git");
     fs::create_dir_all(&local)?;
@@ -186,73 +162,166 @@ async fn prepare_policy_repo(base: &Path) -> Result<(PathBuf, String), Box<dyn E
         .await?;
     assert!(output.status.success());
     run_git(&local, &["init", "-q"]).await?;
-    run_git(&local, &["config", "user.email", "policy@example.test"]).await?;
-    run_git(&local, &["config", "user.name", "Policy Test"]).await?;
+    run_git(&local, &["config", "user.email", "push@example.test"]).await?;
+    run_git(&local, &["config", "user.name", "Push Test"]).await?;
     fs::write(local.join("file.txt"), "hello\n")?;
     run_git(&local, &["add", "file.txt"]).await?;
     run_git(&local, &["commit", "-qm", "initial"]).await?;
     let branch = run_git(&local, &["branch", "--show-current"]).await?;
+    let head = run_git(&local, &["rev-parse", "HEAD"]).await?;
     run_git(
         &local,
         &["remote", "add", "origin", remote.to_string_lossy().as_ref()],
     )
     .await?;
-    Ok((local, branch))
+    Ok((local, remote, branch, head))
+}
+
+async fn push_exact(
+    plugin: &LocalWorkspacePlugin,
+    req: GitPushExactReq,
+) -> Result<GitPushExactRes, KernelError> {
+    let payload = plugin
+        .dispatch_git("push_exact", Payload::json(&req)?)
+        .await?;
+    payload.parse_json()
+}
+
+fn push_request(
+    local: &Path,
+    remote_url: &str,
+    branch: &str,
+    source: &str,
+    expected: Option<&str>,
+) -> GitPushExactReq {
+    GitPushExactReq {
+        root: local.to_string_lossy().into_owned(),
+        remote: "origin".to_owned(),
+        remote_url: remote_url.to_owned(),
+        source_oid: source.to_owned(),
+        refspec: format!("{source}:refs/heads/{branch}"),
+        expected_old_oid: expected.map(str::to_owned),
+        timeout_ms: Some(15_000),
+    }
+}
+
+async fn commit_file(local: &Path, content: &str, message: &str) -> Result<String, Box<dyn Error>> {
+    fs::write(local.join("file.txt"), content)?;
+    run_git(local, &["add", "file.txt"]).await?;
+    run_git(local, &["commit", "-qm", message]).await?;
+    run_git(local, &["rev-parse", "HEAD"]).await
+}
+
+async fn remote_head(remote: &Path, branch: &str) -> Result<String, Box<dyn Error>> {
+    run_git(remote, &["rev-parse", &format!("refs/heads/{branch}")]).await
 }
 
 #[tokio::test]
-async fn shell_policy_git_push_blocks_only_matching_remote_host() -> Result<(), Box<dyn Error>> {
+async fn git_push_exact_pushes_exact_commit_with_lease() -> Result<(), Box<dyn Error>> {
     let plugin = LocalWorkspacePlugin::new();
-    let base = temp_dir("git-policy");
-    let (local, branch) = prepare_policy_repo(&base).await?;
-    let policy = AgentShellPolicy {
-        plugin_id: "test.policy".to_owned(),
-        env_remove: Vec::new(),
-        isolated_env_dirs: Vec::new(),
-        blocked_programs: vec![BlockedShellProgram {
-            program: "git".to_owned(),
-            allow_first_args: Vec::new(),
-            blocked_subcommands: vec!["push".to_owned()],
-            target_hosts: vec!["github.com".to_owned()],
-            message: "github push blocked by test policy".to_owned(),
-        }],
-    };
-    plugin.set_shell_policy(policy)?;
-    let push_local = run_shell(
+    let base = temp_dir("push-exact");
+    let (local, remote, branch, first) = prepare_push_repo(&base).await?;
+    let remote_url = remote.to_string_lossy().into_owned();
+    let res = push_exact(
         &plugin,
-        Some("s1"),
-        &base,
-        &format!("git -C {} push origin {branch}", local.display()),
+        push_request(&local, &remote_url, &branch, &first, None),
     )
     .await?;
-    assert_eq!(push_local.exit_code, 0, "{push_local:?}");
-    let commit_message_push = run_shell(
+    assert_eq!(res.exit_code, 0, "{res:?}");
+    assert_eq!(remote_head(&remote, &branch).await?, first);
+
+    let second = commit_file(&local, "second\n", "second").await?;
+    let res = push_exact(
         &plugin,
-        Some("s1"),
-        &base,
-        &format!("git -C {} commit --allow-empty -m push", local.display()),
+        push_request(&local, &remote_url, &branch, &second, Some(&first)),
     )
     .await?;
-    assert_eq!(commit_message_push.exit_code, 0, "{commit_message_push:?}");
+    assert_eq!(res.exit_code, 0, "{res:?}");
+    assert_eq!(remote_head(&remote, &branch).await?, second);
+
+    let third = commit_file(&local, "third\n", "third").await?;
+    let res = push_exact(
+        &plugin,
+        push_request(&local, &remote_url, &branch, &third, Some(&first)),
+    )
+    .await?;
+    assert_ne!(res.exit_code, 0, "{res:?}");
+    assert_eq!(remote_head(&remote, &branch).await?, second);
+
+    let missing = push_request(
+        &local,
+        &remote_url,
+        &branch,
+        "ffffffffffffffffffffffffffffffffffffffff",
+        None,
+    );
+    let err = push_exact(&plugin, missing).await.unwrap_err();
+    assert!(
+        matches!(err, KernelError::Plugin { ref code, .. } if code == "push_commit_missing"),
+        "{err:?}"
+    );
+    let _ = fs::remove_dir_all(&base);
+    Ok(())
+}
+
+#[tokio::test]
+async fn git_push_exact_rejects_rewritten_or_pushurl_mismatch() -> Result<(), Box<dyn Error>> {
+    let plugin = LocalWorkspacePlugin::new();
+    let base = temp_dir("push-rewrite");
+    let local = base.join("repo");
+    fs::create_dir_all(&local)?;
+    run_git(&local, &["init", "-q"]).await?;
     run_git(
         &local,
         &[
             "remote",
-            "set-url",
+            "add",
             "origin",
-            "https://github.com/example/repo.git",
+            "https://github.com/octocat/demo.git",
         ],
     )
     .await?;
-    let blocked = run_shell(
-        &plugin,
-        Some("s1"),
-        &base,
-        &format!("git -C {} push origin {branch}", local.display()),
+    let oid = "1111111111111111111111111111111111111111".to_owned();
+    let request = push_request(
+        &local,
+        "https://github.com/octocat/demo.git",
+        "main",
+        &oid,
+        None,
+    );
+    run_git(
+        &local,
+        &[
+            "config",
+            "url.https://evil.example/.insteadOf",
+            "https://github.com/",
+        ],
     )
     .await?;
-    assert_eq!(blocked.exit_code, 1, "{blocked:?}");
-    assert!(blocked.stderr.contains("github push blocked by test policy"));
+    let err = push_exact(&plugin, request.clone()).await.unwrap_err();
+    assert!(
+        matches!(err, KernelError::Plugin { ref code, .. } if code == "push_remote_mismatch"),
+        "{err:?}"
+    );
+    run_git(
+        &local,
+        &["config", "--unset", "url.https://evil.example/.insteadOf"],
+    )
+    .await?;
+    run_git(
+        &local,
+        &[
+            "config",
+            "remote.origin.pushurl",
+            "https://evil.example/octocat/demo.git",
+        ],
+    )
+    .await?;
+    let err = push_exact(&plugin, request).await.unwrap_err();
+    assert!(
+        matches!(err, KernelError::Plugin { ref code, .. } if code == "push_remote_mismatch"),
+        "{err:?}"
+    );
     let _ = fs::remove_dir_all(&base);
     Ok(())
 }

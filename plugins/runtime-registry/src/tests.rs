@@ -55,6 +55,11 @@ impl FakeHost {
                 "running": service == "service.runtime.remote",
                 "step": 0
             })),
+            ("service.runtime.remote", "decision_action") => Ok(json!({
+                "ok": true,
+                "message": "forwarded",
+                "data": { "runtime": service, "input": input }
+            })),
             ("service.runtime.bare", "steer" | "cancel_turn" | "turn_status") => {
                 Err(HostError::new("unknown_method", "unsupported call"))
             }
@@ -239,6 +244,7 @@ fn target(
         disconnect_action: None,
         deploy_plan: None,
         inventory: None,
+        capabilities: Vec::new(),
     }
 }
 
@@ -685,5 +691,67 @@ fn explicit_pool_target_respects_availability_without_switching_default() {
     assert_eq!(
         call(&host, "pool_operation", request).unwrap_err().code,
         "pool_unavailable"
+    );
+}
+
+#[test]
+fn decision_action_routes_only_to_owning_runtime_and_never_falls_back() {
+    let host = FakeHost::default();
+    register(
+        &host,
+        target(
+            "local",
+            "nacho.runtime.local",
+            "service.runtime.local",
+            50,
+            RuntimeReadiness::Ready,
+        ),
+    );
+    register(
+        &host,
+        target(
+            "remote",
+            "nacho.runtime.remote",
+            "service.runtime.remote",
+            100,
+            RuntimeReadiness::Ready,
+        ),
+    );
+    let forwarded = ok(
+        &host,
+        "decision_action",
+        json!({
+            "runtime_id": "remote",
+            "root_session_id": "s1",
+            "decision_id": "dec-1",
+            "action_id": "resolve",
+            "payload": {"request_id": "dec-1", "action_id": "accept"}
+        }),
+    );
+    assert_eq!(forwarded["ok"], true);
+    assert_eq!(forwarded["data"]["runtime"], "service.runtime.remote");
+    assert!(
+        host.calls()
+            .contains(&"service.runtime.remote.decision_action".to_owned())
+    );
+    let missing = call(
+        &host,
+        "decision_action",
+        json!({
+            "runtime_id": "missing",
+            "root_session_id": "s1",
+            "decision_id": "dec-1",
+            "action_id": "resolve",
+            "payload": {}
+        }),
+    )
+    .expect_err("unavailable runtime");
+    assert_eq!(missing.code, "runtime_unavailable");
+    assert!(
+        host.calls()
+            .iter()
+            .filter(|call| call.ends_with(".decision_action"))
+            .count()
+            == 1
     );
 }

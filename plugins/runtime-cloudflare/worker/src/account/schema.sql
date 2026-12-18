@@ -27,3 +27,8 @@ CREATE TABLE IF NOT EXISTS sync_meta (id INTEGER PRIMARY KEY CHECK(id=1), rev IN
 INSERT OR IGNORE INTO sync_meta VALUES(1,0);
 CREATE TABLE IF NOT EXISTS active_runs (session_id TEXT PRIMARY KEY, expires_at_ms INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS active_expiry ON active_runs(expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS decision_roots (
+    root_session_id TEXT PRIMARY KEY, revision INTEGER NOT NULL,
+    has_pending INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
+);

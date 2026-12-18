@@ -3,15 +3,23 @@ mod account;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod alarm;
 #[cfg(any(test, target_arch = "wasm32"))]
+mod approval_resume;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod busy;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod container_cf;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod deadline;
 #[cfg(target_arch = "wasm32")]
+mod decisions_bridge;
+#[cfg(target_arch = "wasm32")]
 mod exec_cf;
 #[cfg(target_arch = "wasm32")]
 mod http_cf;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod git_cf;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod github_authority;
 #[cfg(target_arch = "wasm32")]
 mod kernel_control_cf;
 #[cfg(target_arch = "wasm32")]

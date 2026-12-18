@@ -120,6 +120,7 @@ fn run_wasm(code: &str) -> Result<ExecResult, KernelError> {
         file_changes: BTreeMap::new(),
         deleted_files: Vec::new(),
         backend_used: BACKEND.to_owned(),
+        pending: None,
     })
 }
 
@@ -173,6 +174,7 @@ fn run_script(request: &ExecRequest) -> ExecResult {
         file_changes,
         deleted_files,
         backend_used: BACKEND.to_owned(),
+        pending: None,
     }
 }
 
@@ -296,6 +298,9 @@ mod tests {
             compute_tier: None,
             timeout_ms: 1_000,
             hydration: None,
+            logical_session_id: None,
+            invocation: None,
+            git_handle: None,
         }
     }
 

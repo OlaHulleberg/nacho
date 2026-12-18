@@ -1,4 +1,4 @@
-use nacho_contracts::agent::{LoopCheckpoint, RunTurnReq, TurnRes};
+use nacho_contracts::agent::{LoopCheckpoint, LoopPhase, RunTurnReq, TurnRes};
 use nacho_contracts::llm::{ModelConfig, PermissionMode, ReasoningEffort};
 use nacho_contracts::orchestration::WorkspaceIsolation;
 use nacho_contracts::projects::{
@@ -688,6 +688,25 @@ fn ready_provider_summary(providers: &[ProviderPreset]) -> String {
     } else {
         ids.join(", ")
     }
+}
+
+pub(crate) async fn session_checkpoint<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Option<LoopCheckpoint> {
+    let req = CheckpointGetReq {
+        session_id: session_id.to_owned(),
+    };
+    let res: CheckpointGetRes = call_json(host, services::SESSION, "get_checkpoint", &req)
+        .await
+        .ok()?;
+    serde_json::from_value::<LoopCheckpoint>(res.checkpoint?).ok()
+}
+
+pub(crate) async fn session_waiting_approval<H: Host>(host: &H, session_id: &str) -> bool {
+    session_checkpoint(host, session_id)
+        .await
+        .is_some_and(|checkpoint| matches!(checkpoint.phase, LoopPhase::PendingApproval { .. }))
 }
 
 pub(crate) async fn session_model_config<H: Host>(host: &H, session_id: &str) -> Option<ModelConfig> {

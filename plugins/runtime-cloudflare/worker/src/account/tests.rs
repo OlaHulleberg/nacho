@@ -453,3 +453,33 @@ fn provider_config_returns_only_live_provider_rows() {
     assert!(!entries.contains_key("cfg:gone"));
     assert!(!entries.contains_key("other"));
 }
+
+#[test]
+fn decision_roots_track_revisions_page_and_delete() {
+    let db = Db::memory();
+    assert!(db.publish_decision_root("root-a", 5, true, 10).unwrap());
+    assert!(!db.publish_decision_root("root-a", 4, false, 11).unwrap());
+    assert!(!db.publish_decision_root("root-a", 5, true, 12).unwrap());
+    assert!(db.publish_decision_root("root-a", 6, false, 13).unwrap());
+    assert!(db.publish_decision_root("root-b", 1, true, 14).unwrap());
+    for bad in ["", "../x", "a/b", "x\0"] {
+        assert!(db.publish_decision_root(bad, 1, true, 15).is_err());
+    }
+    assert_decision_root_pages(&db);
+    assert!(db.delete_decision_root("root-a").unwrap());
+    assert!(!db.delete_decision_root("root-a").unwrap());
+    let after = db.decision_roots_page("", None).unwrap();
+    assert_eq!(after["roots"].as_array().unwrap().len(), 1);
+}
+
+fn assert_decision_root_pages(db: &Db) {
+    let page = db.decision_roots_page("", Some(1)).unwrap();
+    assert_eq!(page["roots"].as_array().unwrap().len(), 1);
+    assert_eq!(page["roots"][0]["root_session_id"], "root-a");
+    assert_eq!(page["roots"][0]["has_pending"], false);
+    assert_eq!(page["next"], "root-a");
+    let second = db.decision_roots_page("root-a", Some(1)).unwrap();
+    assert_eq!(second["roots"][0]["root_session_id"], "root-b");
+    assert_eq!(second["roots"][0]["has_pending"], true);
+    assert!(second["next"].is_null());
+}

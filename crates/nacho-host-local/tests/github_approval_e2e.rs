@@ -10,7 +10,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use nacho_contracts::agent::{LoopCheckpoint, LoopPhase};
+use nacho_contracts::agent::{LoopCheckpoint, LoopPhase, RunTurnReq};
 use nacho_contracts::github::{GithubAuthMode, GithubConfigureReq};
 use nacho_contracts::llm::{ChatMessage, ModelConfig, ToolCall};
 use nacho_contracts::services;
@@ -142,6 +142,75 @@ async fn resolve_decision(
     .await
 }
 
+fn issue_checkpoint(
+    session_id: &str,
+    call_id: &str,
+    title: &str,
+    request_id: String,
+) -> LoopCheckpoint {
+    LoopCheckpoint {
+        session_id: session_id.to_owned(),
+        turn_id: 1,
+        step: 0,
+        max_steps: 1,
+        phase: LoopPhase::PendingApproval {
+            call_id: call_id.to_owned(),
+            request_id,
+        },
+        messages: vec![ChatMessage {
+            role: "assistant".to_owned(),
+            content: String::new(),
+            images: Vec::new(),
+            tool_calls: vec![ToolCall {
+                id: call_id.to_owned(),
+                name: "github_create_issue".to_owned(),
+                arguments: json!({
+                    "owner": "octocat",
+                    "repo": "demo",
+                    "title": title
+                })
+                .to_string(),
+            }],
+            tool_call_id: None,
+        }],
+        drop_on_compaction_indices: Vec::new(),
+        model_config: ModelConfig {
+            provider: "mock".to_owned(),
+            model: "mock-v1".to_owned(),
+            base_url: None,
+            api_key: None,
+            max_tokens: None,
+            reasoning_effort: None,
+            account_id: None,
+            permission_mode: None,
+        },
+        supports_vision: None,
+        context_window: None,
+        prompt_usage: None,
+    }
+}
+
+async fn save_issue_checkpoint(
+    kernel: &Kernel,
+    session_id: &str,
+    call_id: &str,
+    title: &str,
+    request_id: String,
+) -> Result<(), Box<dyn Error>> {
+    let checkpoint = issue_checkpoint(session_id, call_id, title, request_id);
+    let _: Value = call_json(
+        kernel,
+        services::SESSION,
+        "save_checkpoint",
+        &serde_json::to_value(CheckpointSaveReq {
+            session_id: session_id.to_owned(),
+            checkpoint: serde_json::to_value(&checkpoint)?,
+        })?,
+    )
+    .await?;
+    Ok(())
+}
+
 async fn invoke_issue(
     kernel: &Kernel,
     session_id: &str,
@@ -162,13 +231,24 @@ async fn invoke_issue(
             external: false,
         }),
     };
-    call_json(
+    let res: InvokeToolRes = call_json(
         kernel,
         services::TOOLS,
         "invoke",
         &serde_json::to_value(req)?,
     )
-    .await
+    .await?;
+    if let Some(pending) = &res.pending {
+        save_issue_checkpoint(
+            kernel,
+            session_id,
+            call_id,
+            title,
+            pending.request_id.clone(),
+        )
+        .await?;
+    }
+    Ok(res)
 }
 
 async fn snapshot_text(kernel: &Kernel) -> Result<String, Box<dyn Error>> {
@@ -440,15 +520,20 @@ async fn verify_mcp_returns_approval_required(
     Ok(())
 }
 
-async fn verify_shell_shims(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
-    let pushed = shell(kernel, "s1", "git push").await?;
-    assert_ne!(pushed.exit_code, 0);
-    assert!(pushed.stderr.contains("github_push tool"), "{pushed:?}");
-    let gh = shell(kernel, "s1", "gh pr create").await?;
-    assert_ne!(gh.exit_code, 0);
-    assert!(gh.stderr.contains("disabled in agent shells"), "{gh:?}");
+async fn verify_local_shell_unblocked(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
     let version = shell(kernel, "s1", "git --version").await?;
     assert_eq!(version.exit_code, 0, "{version:?}");
+    let path = shell(kernel, "s1", "printf '%s' \"$PATH\"").await?;
+    assert_eq!(path.exit_code, 0, "{path:?}");
+    assert!(!path.stdout.contains("nacho-shell-"), "{path:?}");
+    let policy = kernel
+        .call_service(
+            services::SHELL_LOCAL,
+            "set_shell_policy",
+            Payload::json(&json!({ "plugin_id": "test" }))?,
+        )
+        .await;
+    assert!(policy.is_err(), "shell policy RPC should be removed");
     Ok(())
 }
 
@@ -489,7 +574,7 @@ async fn github_step_up_approval_ui_mcp_shell_and_persistence() -> Result<(), Bo
     verify_settings_section(&kernel).await?;
     verify_reject_and_always(&kernel, &github).await?;
     verify_mcp_returns_approval_required(&kernel, rpc, &github).await?;
-    verify_shell_shims(&kernel).await?;
+    verify_local_shell_unblocked(&kernel).await?;
     verify_reset_and_pending_state(&kernel).await?;
     Ok(())
 }
@@ -600,6 +685,149 @@ async fn approved_native_loop_tool_resumes_and_completes() -> Result<(), Box<dyn
     assert_loop_resumed(&kernel).await
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn new_turn_supersedes_pending_approval_and_cancels_it() -> Result<(), Box<dyn Error>> {
+    let (github_addr, github) = spawn_github().await?;
+    let (kernel, _rpc) = setup_kernel(github_addr).await?;
+    let pending = invoke_issue(&kernel, "s1", "call-supersede", "Superseded issue").await?;
+    let request_id = pending
+        .pending
+        .as_ref()
+        .ok_or("expected pending approval")?
+        .request_id
+        .clone();
+    let new_turn = RunTurnReq {
+        session_id: "s1".to_owned(),
+        prompt: "Start over".to_owned(),
+        images: Vec::new(),
+        attachments: Vec::new(),
+        model_config: ModelConfig {
+            provider: "mock".to_owned(),
+            model: "mock-v1".to_owned(),
+            base_url: None,
+            api_key: None,
+            max_tokens: None,
+            reasoning_effort: None,
+            account_id: None,
+            permission_mode: None,
+        },
+        max_steps: 4,
+        step_budget: Some(0),
+        supports_vision: None,
+        context_window: None,
+    };
+    let _: Value = call_json(
+        &kernel,
+        services::LOOP,
+        "run_turn",
+        &serde_json::to_value(new_turn)?,
+    )
+    .await?;
+    let state: Value = call_json(&kernel, services::GITHUB, "write_state", &Value::Null).await?;
+    assert_eq!(state["pending"], json!([]), "{state}");
+    let listed: Value = call_json(
+        &kernel,
+        services::DECISIONS,
+        "list",
+        &serde_json::to_value(nacho_contracts::decision::ListDecisionsReq {
+            session_id: Some("s1".to_owned()),
+            include_resolved: true,
+        })?,
+    )
+    .await?;
+    let record = listed["decisions"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["id"] == request_id))
+        .ok_or("missing cancelled decision")?;
+    assert_eq!(record["status"], "cancelled", "{record}");
+    let stale = resolve_decision(&kernel, &request_id, "accept").await?;
+    assert!(!stale.ok, "{stale:?}");
+    assert!(github.mutations.lock().unwrap().is_empty());
+    Ok(())
+}
+
+async fn assert_precondition_failure(
+    kernel: &Kernel,
+    github: &Arc<GithubState>,
+    request_id: &str,
+    resolved: &UiActionRes,
+) -> Result<(), Box<dyn Error>> {
+    assert!(!resolved.ok, "{resolved:?}");
+    let message = resolved.message.as_deref().unwrap_or_default();
+    assert!(message.contains("account changed"), "{resolved:?}");
+    assert!(github.mutations.lock().unwrap().is_empty());
+    let state: Value = call_json(kernel, services::GITHUB, "write_state", &Value::Null).await?;
+    assert_eq!(state["pending"], json!([]), "{state}");
+    let listed: Value = call_json(
+        kernel,
+        services::DECISIONS,
+        "list",
+        &serde_json::to_value(nacho_contracts::decision::ListDecisionsReq {
+            session_id: Some("s1".to_owned()),
+            include_resolved: true,
+        })?,
+    )
+    .await?;
+    let record = listed["decisions"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["id"] == request_id))
+        .ok_or("missing decision record")?;
+    assert_eq!(record["status"], "failed", "{record}");
+    assert_eq!(record["result"]["ok"], false, "{record}");
+    assert!(
+        record["result"]["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("account changed"),
+        "{record}"
+    );
+    let events: GetEventsRes = call_json(
+        kernel,
+        services::SESSION,
+        "get_events",
+        &serde_json::to_value(GetEventsReq {
+            session_id: "s1".to_owned(),
+            after_seq: 0,
+            limit: None,
+        })?,
+    )
+    .await?;
+    assert!(events.events.iter().any(|event| {
+        event.kind == "tool_result"
+            && event.payload["result"]["summary"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("account changed")
+    }));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_accept_precondition_settles_both_records_and_delivers_error()
+-> Result<(), Box<dyn Error>> {
+    let (github_addr, github) = spawn_github().await?;
+    let (kernel, _rpc) = setup_kernel(github_addr).await?;
+    let pending = invoke_issue(&kernel, "s1", "call-precondition", "Precondition issue").await?;
+    let request_id = pending
+        .pending
+        .as_ref()
+        .ok_or("expected pending approval")?
+        .request_id
+        .clone();
+    let cfg = GithubConfigureReq {
+        token: "ghp_other".to_owned(),
+        auth_mode: GithubAuthMode::Token,
+        app_id: None,
+        installation_id: None,
+        api_base: Some(format!("http://{github_addr}")),
+    };
+    let _: Value =
+        call_json(&kernel, services::GITHUB, "configure", &serde_json::to_value(cfg)?).await?;
+    kernel.drain_events().await;
+    let resolved = resolve_decision(&kernel, &request_id, "accept").await?;
+    assert_precondition_failure(&kernel, &github, &request_id, &resolved).await
+}
+
 fn run_git(dir: &std::path::Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
     let output = std::process::Command::new("git")
         .args(args)
@@ -611,7 +839,7 @@ fn run_git(dir: &std::path::Path, args: &[&str]) -> Result<String, Box<dyn Error
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-async fn prepare_push_repo() -> Result<(PathBuf, String, String, String), Box<dyn Error>> {
+async fn prepare_push_repo(remote_url: &str) -> Result<(PathBuf, String, String, String), Box<dyn Error>> {
     let temp = std::env::temp_dir().join(format!("nacho-push-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temp);
     std::fs::create_dir_all(&temp)?;
@@ -621,10 +849,7 @@ async fn prepare_push_repo() -> Result<(PathBuf, String, String, String), Box<dy
     std::fs::write(temp.join("file.txt"), "hello\n")?;
     run_git(&temp, &["add", "file.txt"])?;
     run_git(&temp, &["commit", "-qm", "initial"])?;
-    run_git(
-        &temp,
-        &["remote", "add", "origin", "https://github.com/octocat/demo"],
-    )?;
+    run_git(&temp, &["remote", "add", "origin", remote_url])?;
     let branch = run_git(&temp, &["branch", "--show-current"])?;
     let remote_head = run_git(&temp, &["rev-parse", "HEAD"])?;
     std::fs::write(temp.join("file.txt"), "hello again\n")?;
@@ -638,7 +863,8 @@ async fn prepare_push_repo() -> Result<(PathBuf, String, String, String), Box<dy
 async fn push_prepares_exact_real_local_commit_for_approval() -> Result<(), Box<dyn Error>> {
     let (github_addr, github) = spawn_github().await?;
     let (kernel, _rpc) = setup_kernel(github_addr).await?;
-    let (temp, branch, remote_head, head) = prepare_push_repo().await?;
+    let (temp, branch, remote_head, head) =
+        prepare_push_repo(&format!("http://{github_addr}/octocat/demo")).await?;
     *github.remote_branch.lock().unwrap() = Some((branch.clone(), remote_head.clone()));
     let project: Value = call_json(
         &kernel,

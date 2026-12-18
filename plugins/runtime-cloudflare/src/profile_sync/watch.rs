@@ -190,6 +190,7 @@ async fn open_watch(
     watch.save(host, key).await?;
     if key == ACCOUNT {
         timers::schedule_pull(host, c).await;
+        crate::decisions::on_account_open(host, c).await;
         if reconnected {
             refresh_pool_state(host, c).await?;
         }
@@ -211,6 +212,9 @@ async fn refresh_pool_state(
 }
 
 async fn message(host: &impl Host, c: &CloudflareConfig, frame: &Value) -> Result<(), HostError> {
+    if frame["type"] == "decisions_changed" {
+        return crate::decisions::handle_changed(host, c, frame).await;
+    }
     if frame["type"] == "pool_changed" {
         return refresh_pool_state(host, c).await;
     }

@@ -104,6 +104,9 @@ impl CfHttpPlugin {
         let mut init = RequestInit::new();
         init.with_method(parse_method(req.method)?);
         init.with_headers(build_headers(req.headers)?);
+        if req.manual_redirect {
+            init.redirect = worker::RequestRedirect::Manual;
+        }
         if let Some(body) = req.body {
             init.with_body(Some(body.into()));
         }
@@ -115,6 +118,19 @@ impl CfHttpPlugin {
     }
 
     pub(crate) async fn request(req: http::HttpRequest) -> Result<http::HttpResponse, KernelError> {
+        Self::request_with_redirect(req, false).await
+    }
+
+    pub(crate) async fn request_no_redirect(
+        req: http::HttpRequest,
+    ) -> Result<http::HttpResponse, KernelError> {
+        Self::request_with_redirect(req, true).await
+    }
+
+    async fn request_with_redirect(
+        req: http::HttpRequest,
+        manual_redirect: bool,
+    ) -> Result<http::HttpResponse, KernelError> {
         let timeout_ms = deadline::request_ms(req.timeout_ms);
         let controller = AbortController::default();
         let signal = controller.signal();
@@ -123,6 +139,7 @@ impl CfHttpPlugin {
             url: &req.url,
             headers: &req.headers,
             body: req.body.as_deref(),
+            manual_redirect,
         };
         let work = async {
             let mut response = Self::fetch_raw(&spec, &signal).await?;
@@ -155,6 +172,7 @@ impl CfHttpPlugin {
             url: &req.url,
             headers: &req.headers,
             body: req.body.as_deref(),
+            manual_redirect: false,
         };
         let Some(response) = deadline::within(header_ms, Self::fetch_raw(&spec, &signal)).await
         else {
@@ -200,6 +218,7 @@ struct RawFetchSpec<'a> {
     url: &'a str,
     headers: &'a BTreeMap<String, String>,
     body: Option<&'a str>,
+    manual_redirect: bool,
 }
 
 fn stream_header_timeout_ms(protocol: &str) -> u64 {
@@ -447,6 +466,16 @@ async fn dispatch(
                 Some(deadline::request_ms(req.timeout_ms)),
             )?;
             Payload::json(&plugin.owner.run(plan, CfHttpPlugin::request(req)).await?)
+        }
+        "request_no_redirect" => {
+            let req: http::HttpRequest = input.parse_json()?;
+            let plan = plugin.owner.plan(
+                caller,
+                &req.method,
+                &req.url,
+                Some(deadline::request_ms(req.timeout_ms)),
+            )?;
+            Payload::json(&plugin.owner.run(plan, CfHttpPlugin::request_no_redirect(req)).await?)
         }
         "request_stream" => {
             let req: http::HttpStreamReq = input.parse_json()?;

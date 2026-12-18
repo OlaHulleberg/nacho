@@ -86,6 +86,7 @@ impl ShellState {
                 file_changes: self.changed,
                 deleted_files: self.deleted.into_iter().collect(),
                 backend_used: SHELL_BACKEND.to_owned(),
+                pending: None,
             },
             cwd: self.cwd,
             env: self.env,

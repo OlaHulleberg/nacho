@@ -1,4 +1,5 @@
 mod db;
+mod decisions;
 mod devices;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod edge;

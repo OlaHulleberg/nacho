@@ -73,6 +73,52 @@ fn now_ms() -> u64 {
     js_sys::Date::now() as u64
 }
 
+
+fn namespace_allowed(caller: &Caller, namespace: &str) -> bool {
+    if !crate::pool::access::protected_namespace(namespace) {
+        return true;
+    }
+    if caller.is_host() {
+        return true;
+    }
+    let lower = namespace.to_ascii_lowercase();
+    if lower.starts_with("loop_") {
+        return matches!(
+            caller.plugin_id(),
+            Some(
+                "nacho.durable-loop"
+                    | "nacho.cf.http"
+                    | "nacho.ui-conversation"
+                    | "nacho.ui-sidebar"
+                    | "nacho.ui-workbench"
+                    | "nacho.orchestration"
+                    | "nacho.swarm"
+                    | "nacho.acp-remote"
+                    | "nacho.acp-host.boat"
+            )
+        );
+    }
+    match caller.plugin_id() {
+        Some("nacho.github") => lower == "github",
+        Some("nacho.decisions") => lower == "decisions" || lower == "decision_projections",
+        Some("nacho.cf.github-authority") => {
+            lower == "github_authority" || lower == "github_cloud_account"
+        }
+        _ => false,
+    }
+}
+
+fn check_namespace(caller: &Caller, namespace: &str) -> Result<(), KernelError> {
+    if namespace_allowed(caller, namespace) {
+        Ok(())
+    } else {
+        Err(KernelError::plugin(
+            "forbidden_namespace",
+            "This storage namespace is private to its owning plugin.",
+        ))
+    }
+}
+
 fn provider_caller(caller: &Caller) -> bool {
     matches!(
         caller.plugin_id(),
@@ -373,6 +419,7 @@ impl DoSqliteStoragePlugin {
         caller: &Caller,
         req: storage::KvGetReq,
     ) -> Result<storage::KvGetRes, KernelError> {
+        check_namespace(caller, &req.namespace)?;
         if self.session && is_overlay_namespace(&req.namespace) {
             return self.provider_get(caller, req).await;
         }
@@ -384,6 +431,7 @@ impl DoSqliteStoragePlugin {
         caller: &Caller,
         req: storage::KvPutReq,
     ) -> Result<serde_json::Value, KernelError> {
+        check_namespace(caller, &req.namespace)?;
         if self.session && is_overlay_namespace(&req.namespace) {
             return self.provider_write(caller, req).await;
         }
@@ -395,6 +443,7 @@ impl DoSqliteStoragePlugin {
         caller: &Caller,
         req: storage::KvDeleteReq,
     ) -> Result<serde_json::Value, KernelError> {
+        check_namespace(caller, &req.namespace)?;
         if self.session && is_overlay_namespace(&req.namespace) {
             return self.provider_delete(caller, req).await;
         }
@@ -406,6 +455,7 @@ impl DoSqliteStoragePlugin {
         caller: &Caller,
         req: storage::KvListReq,
     ) -> Result<storage::KvListRes, KernelError> {
+        check_namespace(caller, &req.namespace)?;
         if self.session && is_overlay_namespace(&req.namespace) {
             return self.provider_list(caller, req).await;
         }
@@ -417,6 +467,7 @@ impl DoSqliteStoragePlugin {
         caller: &Caller,
         req: KvComparePutReq,
     ) -> Result<bool, KernelError> {
+        check_namespace(caller, &req.write.namespace)?;
         if self.session && is_overlay_namespace(&req.write.namespace) {
             return self.provider_compare_put(caller, req).await;
         }

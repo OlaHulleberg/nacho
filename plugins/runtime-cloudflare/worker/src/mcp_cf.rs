@@ -148,7 +148,7 @@ async fn call_tool(
     )
     .await;
     let outcome = if name == CODE_EXEC {
-        invoke_codemode(kernel, session_id, arguments).await
+        invoke_codemode(kernel, session_id, &call_id, arguments).await
     } else {
         invoke_standard_tool(kernel, session_id, name, &call_id, arguments).await
     };
@@ -218,14 +218,24 @@ async fn invoke_standard_tool(
 async fn invoke_codemode(
     kernel: &Kernel,
     session_id: &str,
+    call_id: &str,
     arguments: Value,
 ) -> Result<(Value, bool, Value), (i32, String)> {
     let mut args = arguments;
     if let Some(obj) = args.as_object_mut() {
         obj.insert("session_id".to_owned(), Value::String(session_id.to_owned()));
+        obj.remove("logical_session_id");
+        obj.remove("invocation");
+        obj.remove("pending");
     }
-    let req: CodeModeRunReq =
+    let mut req: CodeModeRunReq =
         serde_json::from_value(args).map_err(|e| (-32602, e.to_string()))?;
+    req.logical_session_id = Some(session_id.to_owned());
+    req.invocation = Some(ToolInvocation {
+        turn_id: None,
+        call_id: Some(call_id.to_owned()),
+        external: true,
+    });
     let payload = Payload::json(&req).map_err(|e| (-32603, e.to_string()))?;
     let out = match kernel.call_service(services::CODEMODE, "run", payload).await {
         Ok(out) => out,
@@ -236,14 +246,22 @@ async fn invoke_codemode(
         }
     };
     let res: CodeModeRunRes = out.parse_json().map_err(|e| (-32603, e.to_string()))?;
-    let ok = res.exit_code == 0;
-    let text = serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.stdout.clone());
+    let ok = res.exit_code == 0 && res.pending.is_none();
+    let text = if let Some(pending) = &res.pending {
+        format!(
+            "Approval required: {}\nRequest: {}\nStop and wait for the user to accept or reject this request in Nacho. Do not retry automatically.",
+            pending.summary, pending.request_id
+        )
+    } else {
+        serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.stdout.clone())
+    };
     let result_val = json!({
         "ok": ok,
-        "summary": if ok { "Executed code" } else { "Code execution failed" },
+        "summary": if ok { "Executed code" } else if res.pending.is_some() { "Awaiting approval" } else { "Code execution failed" },
         "output": if res.stderr.is_empty() { res.stdout } else { format!("{}\n{}", res.stdout, res.stderr) },
         "exit_code": res.exit_code,
         "backend_used": res.backend_used,
+        "pending": res.pending,
     });
     let reply = json!({
         "content": [{ "type": "text", "text": text }],

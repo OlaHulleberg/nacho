@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nacho_contracts::projects::{
-    AgentShellPolicy, BlockedShellProgram, ClearAgentShellPolicyReq, GitChangedFile, GitDiffReq,
-    GitDiffRes, GitIsAncestorReq, GitRefShaReq, GitStatusReq, GitStatusRes, GitWorktreeAddReq,
-    GitWorktreeAddRes, GitWorktreeRemoveReq, LocalFileEntry, LocalFsEditReq, LocalFsListReq,
-    LocalFsListRes, LocalFsReadReq, LocalFsReadRes, LocalFsSearchReq, LocalFsSearchRes,
-    LocalFsWriteReq, SearchHit, ShellCancelReq, ShellRunReq, ShellRunRes, ShellRunWithLimitsReq,
+    GitChangedFile, GitDiffReq, GitDiffRes, GitIsAncestorReq, GitPushExactReq, GitPushExactRes,
+    GitRefShaReq, GitStatusReq, GitStatusRes, GitWorktreeAddReq, GitWorktreeAddRes,
+    GitWorktreeRemoveReq, LocalFileEntry, LocalFsEditReq, LocalFsListReq, LocalFsListRes,
+    LocalFsReadReq, LocalFsReadRes, LocalFsSearchReq, LocalFsSearchRes, LocalFsWriteReq, SearchHit,
+    ShellCancelReq, ShellRunReq, ShellRunRes, ShellRunWithLimitsReq,
 };
 use nacho_contracts::tools::CancelTurnReq;
 use nacho_contracts::ui::{DiffLine, DiffLineKind};
@@ -40,24 +40,12 @@ struct GitCacheEntry {
 type GitCacheMap = Arc<Mutex<HashMap<String, GitCacheEntry>>>;
 type InFlightGitMap = Mutex<HashMap<String, Arc<Notify>>>;
 
-struct AgentShellGuard {
-    policy: AgentShellPolicy,
-    shim_dir: PathBuf,
-}
-
-#[derive(Clone)]
-struct ShellGuardSnapshot {
-    policy: AgentShellPolicy,
-    shim_dir: PathBuf,
-}
-
 pub struct LocalWorkspacePlugin {
     git_cache: GitCacheMap,
     git_inflight: InFlightGitMap,
     active_shells: Mutex<HashMap<String, Vec<ShellHandle>>>,
     next_shell_id: AtomicU64,
     ctx: Mutex<Option<Context>>,
-    shell_policy: Mutex<Option<AgentShellGuard>>,
 }
 
 impl LocalWorkspacePlugin {
@@ -68,46 +56,7 @@ impl LocalWorkspacePlugin {
             active_shells: Mutex::new(HashMap::new()),
             next_shell_id: AtomicU64::new(1),
             ctx: Mutex::new(None),
-            shell_policy: Mutex::new(None),
         }
-    }
-
-    fn set_shell_policy(&self, policy: AgentShellPolicy) -> Result<(), KernelError> {
-        let shim_dir = create_agent_shims(&policy).map_err(io_err)?;
-        let previous = self
-            .shell_policy
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .replace(AgentShellGuard { policy, shim_dir });
-        if let Some(previous) = previous {
-            let _ = fs::remove_dir_all(previous.shim_dir);
-        }
-        Ok(())
-    }
-
-    fn clear_shell_policy(&self, plugin_id: &str) -> bool {
-        let mut guard = self
-            .shell_policy
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        let matches = guard
-            .as_ref()
-            .is_some_and(|entry| entry.policy.plugin_id == plugin_id);
-        if matches && let Some(previous) = guard.take() {
-            let _ = fs::remove_dir_all(previous.shim_dir);
-        }
-        matches
-    }
-
-    fn shell_guard_snapshot(&self) -> Option<ShellGuardSnapshot> {
-        self.shell_policy
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .as_ref()
-            .map(|entry| ShellGuardSnapshot {
-                policy: entry.policy.clone(),
-                shim_dir: entry.shim_dir.clone(),
-            })
     }
 
     fn context(&self) -> Option<Context> {
@@ -242,19 +191,6 @@ impl Default for LocalWorkspacePlugin {
     }
 }
 
-impl Drop for LocalWorkspacePlugin {
-    fn drop(&mut self) {
-        if let Some(guard) = self
-            .shell_policy
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .take()
-        {
-            let _ = fs::remove_dir_all(guard.shim_dir);
-        }
-    }
-}
-
 impl PluginInstance for LocalWorkspacePlugin {
     fn icon(&self) -> Option<&'static str> {
         Some(include_str!("icons/workspace_local.svg"))
@@ -363,27 +299,13 @@ impl LocalWorkspacePlugin {
                 let cwd = req.cwd.clone();
                 let read_only = is_read_only_shell(&req.command);
                 let session = req.session_id.clone();
-                let guard = session
-                    .as_deref()
-                    .filter(|id| !id.trim().is_empty())
-                    .and_then(|_| self.shell_guard_snapshot());
                 let (shell_id, rx) = self.register_shell(session.as_deref());
-                let res = shell_run(req, rx, max_stdout_bytes, guard.as_ref()).await;
+                let res = shell_run(req, rx, max_stdout_bytes).await;
                 self.unregister_shell(session.as_deref(), shell_id);
                 if !read_only {
                     self.invalidate_git_cache(&cwd);
                 }
                 res
-            }
-            "set_shell_policy" => {
-                let policy: AgentShellPolicy = input.parse_json()?;
-                self.set_shell_policy(policy)?;
-                Payload::json(&serde_json::json!({ "ok": true }))
-            }
-            "clear_shell_policy" => {
-                let req: ClearAgentShellPolicyReq = input.parse_json()?;
-                let cleared = self.clear_shell_policy(&req.plugin_id);
-                Payload::json(&serde_json::json!({ "cleared": cleared }))
             }
             "cancel_session" => {
                 let req: ShellCancelReq = input.parse_json()?;
@@ -426,6 +348,7 @@ impl LocalWorkspacePlugin {
                 .is_some();
                 Payload::json(&ancestor)
             }
+            "push_exact" => git_push_exact(input.parse_json()?).await,
             "diff" => git_diff(input.parse_json()?).await,
             "worktree_add" => git_worktree_add(input.parse_json()?).await,
             "worktree_remove" => git_worktree_remove(input.parse_json()?).await,
@@ -663,239 +586,10 @@ fn collect_file_hits(
     }
 }
 
-fn create_agent_shims(policy: &AgentShellPolicy) -> std::io::Result<PathBuf> {
-    use std::sync::atomic::AtomicU64;
-    static NEXT_SHIM_ID: AtomicU64 = AtomicU64::new(1);
-    for key in &policy.isolated_env_dirs {
-        validate_env_name(key)?;
-    }
-    for rule in &policy.blocked_programs {
-        validate_program_name(&rule.program)?;
-    }
-    let id = NEXT_SHIM_ID.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("nacho-shell-{}-{id}", std::process::id()));
-    fs::create_dir_all(&dir)?;
-    for index in 0..policy.isolated_env_dirs.len() {
-        fs::create_dir_all(dir.join(format!("env-{index}")))?;
-    }
-    for rule in &policy.blocked_programs {
-        let script = agent_shim_script(rule, &dir);
-        write_executable(&dir.join(&rule.program), &script)?;
-    }
-    Ok(dir)
-}
-
-fn validate_program_name(name: &str) -> std::io::Result<()> {
-    let valid = !name.is_empty()
-        && !name.starts_with('.')
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
-    if valid {
-        Ok(())
-    } else {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("invalid shell policy program name `{name}`"),
-        ))
-    }
-}
-
-fn validate_env_name(name: &str) -> std::io::Result<()> {
-    let valid = !name.is_empty()
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-    if valid {
-        Ok(())
-    } else {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("invalid shell policy environment name `{name}`"),
-        ))
-    }
-}
-
-const AGENT_SHIM_PRELUDE: &str = r#"#!/usr/bin/env bash
-NACHO_PROGRAM={program}
-NACHO_SHIM_DIR={dir}
-NACHO_MESSAGE={message}
-NACHO_ALLOW_FIRST_ARGS=({allow})
-NACHO_BLOCKED_SUBCOMMANDS=({subcommands})
-NACHO_TARGET_HOSTS=({hosts})
-IFS=':' read -ra _nacho_paths <<< "$PATH"
-_nacho_path=""
-for _nacho_entry in "${_nacho_paths[@]}"; do
-  if [ "$_nacho_entry" = "$NACHO_SHIM_DIR" ]; then
-    continue
-  fi
-  _nacho_path="${_nacho_path:+$_nacho_path:}$_nacho_entry"
-done
-PATH="$_nacho_path"
-export PATH
-if [ "${#NACHO_ALLOW_FIRST_ARGS[@]}" -gt 0 ]; then
-  _nacho_allowed=0
-  if [ $# -gt 0 ]; then
-    for _nacho_candidate in "${NACHO_ALLOW_FIRST_ARGS[@]}"; do
-      if [ "$1" = "$_nacho_candidate" ]; then
-        _nacho_allowed=1
-        break
-      fi
-    done
-  fi
-  if [ "$_nacho_allowed" = 1 ]; then
-    exec "$NACHO_PROGRAM" "$@"
-  fi
-  printf '%s\n' "$NACHO_MESSAGE" >&2
-  exit 1
-fi
-"#;
-
-const AGENT_SHIM_SUBCOMMANDS: &str = r#"if [ "${#NACHO_BLOCKED_SUBCOMMANDS[@]}" -gt 0 ]; then
-  _nacho_args=("$@")
-  _nacho_idx=0
-  while [ "$_nacho_idx" -lt "${#_nacho_args[@]}" ]; do
-    _nacho_arg="${_nacho_args[$_nacho_idx]}"
-    case "$_nacho_arg" in
-      -C|-c|--git-dir|--work-tree|--namespace|--config-env) _nacho_idx=$((_nacho_idx+2));;
-      -C*|-c*|--git-dir=*|--work-tree=*|--namespace=*|--config-env=*) _nacho_idx=$((_nacho_idx+1));;
-      -*) _nacho_idx=$((_nacho_idx+1));;
-      *) break;;
-    esac
-  done
-  _nacho_prefix=("${_nacho_args[@]:0:_nacho_idx}")
-  _nacho_sub="${_nacho_args[$_nacho_idx]:-}"
-  _nacho_matched=0
-  for _nacho_blocked in "${NACHO_BLOCKED_SUBCOMMANDS[@]}"; do
-    if [ "$_nacho_sub" = "$_nacho_blocked" ]; then
-      _nacho_matched=1
-      break
-    fi
-  done
-  if [ "$_nacho_matched" = 1 ]; then
-    _nacho_block=1
-    if [ "${#NACHO_TARGET_HOSTS[@]}" -gt 0 ]; then
-      _nacho_block=0
-      _nacho_candidate=""
-      _nacho_arg_idx=$((_nacho_idx + 1))
-      while [ "$_nacho_arg_idx" -lt "${#_nacho_args[@]}" ]; do
-        _nacho_arg="${_nacho_args[$_nacho_arg_idx]}"
-        case "$_nacho_arg" in
-          --repo=*) _nacho_candidate="${_nacho_arg#--repo=}"; break;;
-          --*) ;;
-          -*) ;;
-          *) _nacho_candidate="$_nacho_arg"; break;;
-        esac
-        _nacho_arg_idx=$((_nacho_arg_idx + 1))
-      done
-      _nacho_url=""
-      case "$_nacho_candidate" in
-        *://*|*@*:*) _nacho_url="$_nacho_candidate";;
-        "") _nacho_url="$("$NACHO_PROGRAM" "${_nacho_prefix[@]}" remote get-url --push origin 2>/dev/null || "$NACHO_PROGRAM" "${_nacho_prefix[@]}" remote get-url origin 2>/dev/null || true)";;
-        *) _nacho_url="$("$NACHO_PROGRAM" "${_nacho_prefix[@]}" remote get-url --push "$_nacho_candidate" 2>/dev/null || "$NACHO_PROGRAM" "${_nacho_prefix[@]}" remote get-url "$_nacho_candidate" 2>/dev/null || true)";;
-      esac
-      _nacho_host=""
-      case "$_nacho_url" in
-        *://*)
-          _nacho_host="${_nacho_url#*://}"
-          _nacho_host="${_nacho_host%%/*}"
-          _nacho_host="${_nacho_host##*@}"
-          _nacho_host="${_nacho_host%%:*}"
-          ;;
-        *@*:*)
-          _nacho_host="${_nacho_url##*@}"
-          _nacho_host="${_nacho_host%%:*}"
-          ;;
-      esac
-      _nacho_host="$(printf '%s' "$_nacho_host" | tr '[:upper:]' '[:lower:]')"
-      if [ -n "$_nacho_host" ]; then
-        for _nacho_target in "${NACHO_TARGET_HOSTS[@]}"; do
-          if [ "$_nacho_host" = "$_nacho_target" ]; then
-            _nacho_block=1
-            break
-          fi
-        done
-      fi
-    fi
-    if [ "$_nacho_block" = 1 ]; then
-      printf '%s\n' "$NACHO_MESSAGE" >&2
-      exit 1
-    fi
-  fi
-fi
-"#;
-
-const AGENT_SHIM_EXEC: &str = "exec \"$NACHO_PROGRAM\" \"$@\"\n";
-
-fn agent_shim_script(rule: &BlockedShellProgram, shim_dir: &Path) -> String {
-    let prelude = AGENT_SHIM_PRELUDE
-        .replace("{program}", &shell_single_quote(&rule.program))
-        .replace("{dir}", &shell_single_quote(&shim_dir.to_string_lossy()))
-        .replace("{message}", &shell_single_quote(&rule.message))
-        .replace("{allow}", &shell_array(&rule.allow_first_args))
-        .replace("{subcommands}", &shell_array(&rule.blocked_subcommands))
-        .replace("{hosts}", &shell_array(&rule.target_hosts));
-    format!("{prelude}\n{AGENT_SHIM_SUBCOMMANDS}{AGENT_SHIM_EXEC}")
-}
-
-fn shell_array(values: &[String]) -> String {
-    values
-        .iter()
-        .map(|value| shell_single_quote(value))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn shell_single_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-fn write_executable(path: &Path, content: &str) -> std::io::Result<()> {
-    fs::write(path, content)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = fs::metadata(path)?.permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(path, permissions)?;
-    }
-    Ok(())
-}
-
-fn configure_shell_env(cmd: &mut Command, guard: Option<&ShellGuardSnapshot>) {
-    let Some(guard) = guard else {
-        return;
-    };
-    for key in &guard.policy.env_remove {
-        cmd.env_remove(key);
-    }
-    for (index, key) in guard.policy.isolated_env_dirs.iter().enumerate() {
-        cmd.env(key, guard.shim_dir.join(format!("env-{index}")));
-    }
-    if let Some(existing) = std::env::var_os("PATH") {
-        let mut paths = vec![guard.shim_dir.as_os_str().to_os_string()];
-        paths.extend(std::env::split_paths(&existing).map(|path| path.into_os_string()));
-        if let Ok(joined) = std::env::join_paths(paths) {
-            cmd.env("PATH", joined);
-        }
-    }
-}
-
-fn spawn_shell_child(
-    req: &ShellRunReq,
-    guard: Option<&ShellGuardSnapshot>,
-) -> Result<tokio::process::Child, KernelError> {
-    let command = match guard {
-        Some(guard) => format!(
-            "export PATH={}:$PATH\n{}",
-            shell_single_quote(&guard.shim_dir.to_string_lossy()),
-            req.command
-        ),
-        None => req.command.clone(),
-    };
+fn spawn_shell_child(req: &ShellRunReq) -> Result<tokio::process::Child, KernelError> {
     let mut cmd = Command::new("bash");
     cmd.arg("-lc")
-        .arg(&command)
+        .arg(&req.command)
         .stdin(if req.stdin.is_some() {
             Stdio::piped()
         } else {
@@ -903,7 +597,6 @@ fn spawn_shell_child(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    configure_shell_env(&mut cmd, guard);
     #[cfg(unix)]
     cmd.process_group(0);
     if !req.cwd.trim().is_empty() && Path::new(&req.cwd).is_dir() {
@@ -926,13 +619,12 @@ async fn shell_run(
     req: ShellRunReq,
     mut cancel_rx: watch::Receiver<bool>,
     max_stdout_bytes: Option<usize>,
-    guard: Option<&ShellGuardSnapshot>,
 ) -> Result<Payload, KernelError> {
     let timeout_ms = req
         .timeout_ms
         .unwrap_or(DEFAULT_TIMEOUT_MS)
         .clamp(500, MAX_TIMEOUT_MS);
-    let mut child = spawn_shell_child(&req, guard)?;
+    let mut child = spawn_shell_child(&req)?;
     let pid = child.id();
     let stdout_limit = max_stdout_bytes
         .unwrap_or(MAX_OUTPUT_BYTES)
@@ -1119,6 +811,313 @@ fn parse_branch_header(header: &str) -> Option<String> {
         .unwrap_or(trimmed);
     let name = clean.split("...").next().unwrap_or(clean).trim();
     (!name.is_empty()).then(|| name.to_owned())
+}
+
+const PUSH_TIMEOUT_MS: u64 = 120_000;
+
+async fn git_push_exact(req: GitPushExactReq) -> Result<Payload, KernelError> {
+    validate_push_request(&req)?;
+    let root = req.root.trim();
+    if !Path::new(root).is_dir() {
+        return Err(KernelError::plugin(
+            "git",
+            format!("repo root not found: {root}"),
+        ));
+    }
+    let remote = req.remote.trim();
+    let push_urls = resolve_push_urls(root, remote).await?;
+    if push_urls
+        .iter()
+        .any(|url| !same_repo_url(url, &req.remote_url))
+    {
+        return Err(KernelError::plugin(
+            "push_remote_mismatch",
+            "The repository's effective push URL does not match the reviewed GitHub repository.",
+        ));
+    }
+    check_push_commit(root, &req.source_oid).await?;
+    let output = run_git_push(root, remote, &req).await?;
+    let effective_url = push_urls.first().cloned().unwrap_or_default();
+    Payload::json(&GitPushExactRes {
+        remote_url: effective_url,
+        stdout: truncate_text(&String::from_utf8_lossy(&output.stdout), MAX_OUTPUT_BYTES),
+        stderr: truncate_text(&String::from_utf8_lossy(&output.stderr), MAX_OUTPUT_BYTES),
+        exit_code: output.status.code().unwrap_or(1),
+    })
+}
+
+async fn run_git_push(
+    root: &str,
+    remote: &str,
+    req: &GitPushExactReq,
+) -> Result<std::process::Output, KernelError> {
+    let dest = req
+        .refspec
+        .split_once(':')
+        .map(|(_, dest)| dest)
+        .unwrap_or_default();
+    let expected_old = req
+        .expected_old_oid
+        .as_deref()
+        .filter(|sha| !sha.bytes().all(|byte| byte == b'0'))
+        .unwrap_or_default();
+    let lease = format!("--force-with-lease={dest}:{expected_old}");
+    let timeout_ms = req
+        .timeout_ms
+        .unwrap_or(PUSH_TIMEOUT_MS)
+        .clamp(1_000, MAX_TIMEOUT_MS);
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(root)
+        .args(["push", "--porcelain"])
+        .arg(remote)
+        .arg(&req.refspec)
+        .arg(&lease)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    tokio::time::timeout(Duration::from_millis(timeout_ms), cmd.output())
+        .await
+        .map_err(|_| {
+            KernelError::plugin(
+                "git_push_timeout",
+                format!("git push timed out after {timeout_ms}ms"),
+            )
+        })?
+        .map_err(io_err)
+}
+
+fn validate_push_request(req: &GitPushExactReq) -> Result<(), KernelError> {
+    if req.root.trim().is_empty() {
+        return Err(push_invalid("root must not be empty"));
+    }
+    let remote = req.remote.trim();
+    if remote.is_empty()
+        || remote.starts_with('-')
+        || remote
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return Err(push_invalid("invalid git remote name"));
+    }
+    validate_push_oid(&req.source_oid, "source OID")?;
+    if let Some(expected) = req.expected_old_oid.as_deref() {
+        validate_push_oid(expected, "expected old OID")?;
+    }
+    let (source, dest) = req
+        .refspec
+        .split_once(':')
+        .ok_or_else(|| push_invalid("refspec must be <source>:<destination>"))?;
+    if dest.contains(':') || source != req.source_oid {
+        return Err(push_invalid("refspec must push the exact source OID"));
+    }
+    validate_push_branch(dest)?;
+    if normalize_repo_url(&req.remote_url).is_none() {
+        return Err(push_invalid("invalid reviewed repository URL"));
+    }
+    Ok(())
+}
+
+fn validate_push_oid(raw: &str, label: &str) -> Result<(), KernelError> {
+    let valid = raw.len() == 40
+        && raw
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    if valid {
+        Ok(())
+    } else {
+        Err(push_invalid(&format!(
+            "{label} must be a 40-character lowercase hex SHA"
+        )))
+    }
+}
+
+fn validate_push_branch(reference: &str) -> Result<(), KernelError> {
+    let Some(branch) = reference.strip_prefix("refs/heads/") else {
+        return Err(push_invalid("destination must be a branch ref"));
+    };
+    let invalid = branch.is_empty()
+        || branch.starts_with('/')
+        || branch.ends_with('/')
+        || branch == "@"
+        || branch.contains("..")
+        || branch.contains("//")
+        || branch.contains("@{")
+        || branch.ends_with('.')
+        || branch.chars().any(|character| {
+            character.is_control()
+                || character.is_whitespace()
+                || matches!(character, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        })
+        || branch
+            .split('/')
+            .any(|segment| segment.starts_with('.') || segment.ends_with(".lock"));
+    if invalid {
+        Err(push_invalid(&format!("invalid branch ref `{reference}`")))
+    } else {
+        Ok(())
+    }
+}
+
+fn push_invalid(message: &str) -> KernelError {
+    KernelError::plugin("invalid_argument", message)
+}
+
+async fn resolve_push_urls(root: &str, remote: &str) -> Result<Vec<String>, KernelError> {
+    let output = Command::new("git")
+        .args(["-C", root, "remote", "get-url", "--push", "--all", remote])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(io_err)?;
+    if !output.status.success() {
+        return Err(KernelError::plugin(
+            "push_remote_not_found",
+            format!("could not resolve the push URL for remote `{remote}`"),
+        ));
+    }
+    let urls: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if urls.is_empty() {
+        return Err(KernelError::plugin(
+            "push_remote_not_found",
+            format!("remote `{remote}` has no push URL"),
+        ));
+    }
+    Ok(urls)
+}
+
+async fn check_push_commit(root: &str, source_oid: &str) -> Result<(), KernelError> {
+    let output = Command::new("git")
+        .args([
+            "-C",
+            root,
+            "rev-parse",
+            "--verify",
+            &format!("{source_oid}^{{commit}}"),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(io_err)?;
+    let resolved = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if output.status.success() && resolved == source_oid {
+        Ok(())
+    } else {
+        Err(KernelError::plugin(
+            "push_commit_missing",
+            format!("commit {source_oid} is not available in the repository"),
+        ))
+    }
+}
+
+fn same_repo_url(left: &str, right: &str) -> bool {
+    normalize_repo_url(left)
+        .zip(normalize_repo_url(right))
+        .is_some_and(|(left, right)| left == right)
+}
+
+fn normalize_repo_url(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        return Some(("file".to_owned(), normalize_local_repo_path(rest)?));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with("./") || trimmed.starts_with("../") {
+        return Some(("local".to_owned(), normalize_local_repo_path(trimmed)?));
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let scheme = scheme.to_ascii_lowercase();
+        if !matches!(
+            scheme.as_str(),
+            "https" | "http" | "ssh" | "git+ssh" | "git"
+        ) {
+            return None;
+        }
+        let (authority, path) = rest.split_once('/')?;
+        let host = normalize_url_host(authority, &scheme)?;
+        let path = normalize_hosted_repo_path(path)?;
+        return Some((host, path));
+    }
+    let (left, path) = trimmed.split_once(':')?;
+    if left.contains('/') || left.is_empty() {
+        return None;
+    }
+    let host = left
+        .rsplit('@')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !valid_host_name(&host) {
+        return None;
+    }
+    let path = normalize_hosted_repo_path(path)?;
+    Some((host, path))
+}
+
+fn normalize_url_host(authority: &str, scheme: &str) -> Option<String> {
+    let hostport = authority.rsplit('@').next().unwrap_or_default();
+    let (host, port) = hostport
+        .rsplit_once(':')
+        .map_or((hostport, None), |(host, port)| (host, Some(port)));
+    let host = host.to_ascii_lowercase();
+    if !valid_host_name(&host) {
+        return None;
+    }
+    let default_port = match scheme {
+        "https" => Some("443"),
+        "http" => Some("80"),
+        "ssh" | "git+ssh" | "git" => Some("22"),
+        _ => None,
+    };
+    match port {
+        Some(port) if Some(port) != default_port => Some(format!("{host}:{port}")),
+        _ => Some(host),
+    }
+}
+
+fn valid_host_name(host: &str) -> bool {
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+}
+
+fn normalize_hosted_repo_path(path: &str) -> Option<String> {
+    if path.contains('?') || path.contains('#') || path.contains('\\') {
+        return None;
+    }
+    let clean = path.trim_matches('/');
+    let clean = clean.strip_suffix(".git").unwrap_or(clean);
+    if clean.is_empty()
+        || clean
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return None;
+    }
+    Some(clean.to_ascii_lowercase())
+}
+
+fn normalize_local_repo_path(path: &str) -> Option<String> {
+    let clean = path.trim_end_matches('/');
+    let clean = clean.strip_suffix(".git").unwrap_or(clean);
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_owned())
+    }
 }
 
 async fn git_diff(req: GitDiffReq) -> Result<Payload, KernelError> {

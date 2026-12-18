@@ -17,6 +17,12 @@ struct Turn {
     fallback_title: Option<String>,
 }
 
+pub(crate) struct ScheduledTurn {
+    pub session_id: String,
+    pub method: &'static str,
+    pub payload: Payload,
+}
+
 #[derive(Clone)]
 pub(crate) struct TurnHost {
     state: SendWrapper<Arc<State>>,
@@ -183,20 +189,47 @@ impl TurnHost {
         method: &'static str,
         payload: Payload,
     ) -> Result<Payload, KernelError> {
+        self.run_claimed(
+            kernel,
+            ScheduledTurn {
+                session_id: session_id.to_owned(),
+                method,
+                payload,
+            },
+            || {},
+        )
+        .await
+    }
+
+    pub(crate) async fn run_claimed<F>(
+        &self,
+        kernel: &Kernel,
+        scheduled: ScheduledTurn,
+        on_claimed: F,
+    ) -> Result<Payload, KernelError>
+    where
+        F: FnOnce(),
+    {
+        let ScheduledTurn {
+            session_id,
+            method,
+            payload,
+        } = scheduled;
         let sql = self.sql();
-        let root_id = session_root(&sql, session_id);
-        let seq = account::root_seq(sql.clone(), session_id)?;
+        let root_id = session_root(&sql, &session_id);
+        let seq = account::root_seq(sql.clone(), &session_id)?;
         let guard = self
             .hub
-            .try_begin_logical_turn(session_id, &root_id, seq)
+            .try_begin_logical_turn(&session_id, &root_id, seq)
             .ok_or_else(|| {
                 KernelError::plugin(
                     "turn_busy",
                     "Another turn is already running on this thread.",
                 )
             })?;
+        on_claimed();
         let turn = Turn {
-            session_id: session_id.to_owned(),
+            session_id,
             root_id,
             method,
             payload,

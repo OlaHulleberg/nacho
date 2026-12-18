@@ -187,3 +187,243 @@ async fn storage_export_and_import_roundtrips_persist_scope() {
         .unwrap_or_default();
     assert_eq!(restored, "survives-sleep-via-r2");
 }
+
+fn git_available() -> bool {
+    std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
+fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.test")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.test")
+        .output()
+        .unwrap_or_else(|_| unreachable!());
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn fixture_repo(dir: &std::path::Path) -> (String, String) {
+    let repo = dir.join("source");
+    std::fs::create_dir_all(&repo).unwrap_or_else(|_| unreachable!());
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("file.txt"), "main\n").unwrap_or_else(|_| unreachable!());
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-q", "-m", "main"]);
+    let main = run_git(&repo, &["rev-parse", "HEAD"]);
+    run_git(&repo, &["checkout", "-q", "-b", "feature"]);
+    std::fs::write(repo.join("file.txt"), "feature\n").unwrap_or_else(|_| unreachable!());
+    run_git(&repo, &["commit", "-q", "-am", "feature"]);
+    let feature = run_git(&repo, &["rev-parse", "HEAD"]);
+    run_git(&repo, &["checkout", "-q", "main"]);
+    run_git(&repo, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    (main, feature)
+}
+
+#[tokio::test]
+async fn boot_id_is_stable_per_process_and_reported_in_health_hydrate_exec() {
+    let (dir, app) = new_test_app();
+    let state = AppState::new(
+        dir.path().join("workspace"),
+        dir.path().join("cargo"),
+        dir.path().join("persist"),
+    );
+    assert_eq!(state.boot_id.len(), 32);
+    let other = AppState::new(
+        dir.path().join("workspace2"),
+        dir.path().join("cargo2"),
+        dir.path().join("persist2"),
+    );
+    assert_ne!(state.boot_id, other.boot_id);
+    let (status, health) = call_json(&app, Method::GET, "/health", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let boot = health["boot_id"].as_str().unwrap_or_default().to_owned();
+    assert_eq!(boot.len(), 32);
+    let (_, hydrated) = call_json(
+        &app,
+        Method::POST,
+        "/hydrate",
+        Some(json!({"files": {"a.txt": "a"}})),
+    )
+    .await;
+    assert_eq!(hydrated["boot_id"], json!(boot));
+    let (_, exec) = call_json(&app, Method::GET, "/health", None).await;
+    assert_eq!(exec["boot_id"], json!(boot));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn hydrate_rejects_failed_required_git_source_with_overlay_and_installs_mediator() {
+    let (_dir, app) = new_test_app();
+    let (status, failed) = call_json(
+        &app,
+        Method::POST,
+        "/hydrate",
+        Some(json!({
+            "remote_url": "file:///definitely-does-not-exist-repo",
+            "files": {"a.txt": "overlay"},
+            "deleted_files": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(failed["ok"], json!(false));
+    assert_eq!(failed["hydrated"], json!(false));
+    let (_, health) = call_json(&app, Method::GET, "/health", None).await;
+    assert_eq!(health["hydrated"], json!(false));
+
+    let version = "sandboxd-test-helper";
+    let capability = format!("ngit1_{}", "a".repeat(64));
+    let (status, hydrated) = call_json(
+        &app,
+        Method::POST,
+        "/hydrate",
+        Some(json!({
+            "files": {"b.txt": "b"},
+            "env": {"NACHO_GIT_CAPABILITY": capability, "GIT_ASKPASS": "bad"},
+            "helper": {"version": version, "source": "print('ok')\n"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hydrated["hydrated"], json!(true));
+    assert!(std::path::Path::new("/tmp/nacho-git")
+        .join(version)
+        .join("git_access.py")
+        .exists());
+    assert!(std::path::Path::new("/tmp/nacho-git")
+        .join(version)
+        .join("hooks")
+        .join("pre-push")
+        .exists());
+    let (_, exec) = call_json(
+        &app,
+        Method::POST,
+        "/exec",
+        Some(json!({
+            "command": "printf '%s|%s' \"$NACHO_GIT_CAPABILITY\" \"$GIT_ASKPASS\"",
+            "env": {"NACHO_GIT_CAPABILITY": capability, "GIT_ASKPASS": "bad"},
+            "helper": {"version": version, "source": "print('ok')\n"}
+        })),
+    )
+    .await;
+    assert_eq!(exec["exit_code"], json!(0));
+    assert_eq!(exec["stdout"], json!(format!("{}|", capability)));
+    let (status, _) = call_json(
+        &app,
+        Method::POST,
+        "/exec",
+        Some(json!({"command": "true", "env": {"bad-key": "x"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn hydrate_clone_restores_branch_fetches_pinned_commit_and_rejects_bad_checkout() {
+    if !git_available() {
+        return;
+    }
+    let (dir, app) = new_test_app();
+    let (main, _feature) = fixture_repo(dir.path());
+    let source = dir.path().join("source");
+    let source_url = source.to_string_lossy().into_owned();
+    let (status, res) = call_json(
+        &app,
+        Method::POST,
+        "/hydrate",
+        Some(json!({
+            "remote_url": source_url,
+            "branch": "main",
+            "commit": main,
+            "files": {},
+            "deleted_files": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["hydrated"], json!(true));
+    let workspace = dir.path().join("workspace");
+    let head = run_git(&workspace, &["rev-parse", "HEAD"]);
+    assert_eq!(head, main);
+    let branch = run_git(&workspace, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    assert_eq!(branch, "main");
+
+    let (dir2, app2) = new_test_app();
+    let (main2, feature2) = fixture_repo(dir2.path());
+    assert_eq!(main2.len(), 40);
+    let source2 = dir2.path().join("source").to_string_lossy().into_owned();
+    let (status, res) = call_json(
+        &app2,
+        Method::POST,
+        "/hydrate",
+        Some(json!({
+            "remote_url": source2,
+            "branch": "main",
+            "commit": feature2,
+            "files": {},
+            "deleted_files": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let workspace2 = dir2.path().join("workspace");
+    assert_eq!(run_git(&workspace2, &["rev-parse", "HEAD"]), feature2);
+    assert_eq!(
+        run_git(&workspace2, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "main"
+    );
+    assert_eq!(
+        run_git(&workspace2, &["config", "--get", "remote.origin.url"]),
+        source2
+    );
+
+    let (dir3, app3) = new_test_app();
+    let (_main3, _feature3) = fixture_repo(dir3.path());
+    let source3 = dir3.path().join("source").to_string_lossy().into_owned();
+    let (status, res) = call_json(
+        &app3,
+        Method::POST,
+        "/hydrate",
+        Some(json!({
+            "remote_url": source3,
+            "branch": "missing-branch",
+            "files": {},
+            "deleted_files": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert_eq!(res["hydrated"], json!(false));
+
+    let (dir4, app4) = new_test_app();
+    let (_main4, _feature4) = fixture_repo(dir4.path());
+    let source4 = dir4.path().join("source").to_string_lossy().into_owned();
+    let (status, res) = call_json(
+        &app4,
+        Method::POST,
+        "/hydrate",
+        Some(json!({
+            "remote_url": source4,
+            "commit": "ffffffffffffffffffffffffffffffffffffffff",
+            "files": {"overlay.txt": "kept-out"},
+            "deleted_files": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert_eq!(res["ok"], json!(false));
+}

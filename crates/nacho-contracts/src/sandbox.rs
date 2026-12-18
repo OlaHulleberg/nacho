@@ -414,6 +414,8 @@ pub struct SandboxExecReq {
     pub synced_hashes: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub now_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_handle: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

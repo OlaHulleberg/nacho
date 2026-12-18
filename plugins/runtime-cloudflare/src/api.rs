@@ -6,9 +6,9 @@ use nacho_contracts::accounts::{
 use nacho_contracts::agent::{LoopPhase, ResumeReq, RunTurnReq, SteerReq, TurnRes};
 use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
 use nacho_contracts::runtime::{
-    ComputeSessionReq, RegisterRuntimeReq, RemoteGitDiffReq, RuntimeDeployPlan,
-    RuntimeDeploymentInventory, RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq,
-    UnregisterRuntimeReq,
+    ComputeSessionReq, IntegrationSettingsReq, IntegrationSettingsRes, RegisterRuntimeReq,
+    RemoteGitDiffReq, RuntimeDeployPlan, RuntimeDeploymentInventory, RuntimeReadiness,
+    RuntimeTarget, SetDefaultRuntimeReq, UnregisterRuntimeReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::session::AppendEventReq;
@@ -101,12 +101,15 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
                 "enroll_existing_account",
             )
             .await;
-            let mut target = target(TargetState {
-                readiness: RuntimeReadiness::NeedsAuth,
-                status_detail: Some(ENROLLMENT_REQUIRED.to_owned()),
-                deploy_plan: None,
-                inventory: None,
-            });
+            let mut target = target(
+                TargetState {
+                    readiness: RuntimeReadiness::NeedsAuth,
+                    status_detail: Some(ENROLLMENT_REQUIRED.to_owned()),
+                    deploy_plan: None,
+                    inventory: None,
+                },
+                Vec::new(),
+            );
             target.connect_action = Some("enroll_existing_account".into());
             target.connect_label = Some("Reconnect & enroll".into());
             call_void(
@@ -125,6 +128,7 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
 }
 
 pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
+    crate::decisions::clear_all(host).await;
     profile_sync::cancel(host).await;
     let _ = call_void(
         host,
@@ -161,6 +165,9 @@ pub(crate) async fn handle_event<H: Host>(
     profile_sync::event(host, topic, &data).await;
     if topic == CLEAR_UPDATE_NOTICE_TOPIC {
         update::handle_clear_notice(host).await?;
+    }
+    if topic == topics::UI_UPDATED && data["kind"] == "runtimes" {
+        crate::decisions::reconcile_assignments(host).await;
     }
     Ok(())
 }
@@ -227,6 +234,9 @@ pub(crate) async fn dispatch<H: Host>(
     if method == "ui_action" {
         return ui_action(host, decode(input)?).await;
     }
+    if method == "integration_settings" {
+        return integration_settings(host, decode(input)?).await;
+    }
     if let Some(res) = dispatch_lifecycle(host, method).await? {
         return encode(&res);
     }
@@ -274,6 +284,7 @@ async fn dispatch_runtime<H: Host>(
         "pull_changes" => pull_changes(host, decode(input)?).await,
         "remote_git_status" => remote_git_status(host, decode(input)?).await,
         "remote_git_diff" => remote_git_diff(host, decode(input)?).await,
+        "decision_action" => encode(&crate::decisions::decision_action(host, decode(input)?).await?),
         _ => Err(unknown(SERVICE, method)),
     }
 }
@@ -506,6 +517,7 @@ pub(crate) async fn finish_sign_in<H: Host>(
 }
 
 async fn sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    crate::decisions::clear_all(host).await;
     for key in [
         CONFIG_KEY,
         PENDING_CONFIG_KEY,
@@ -1134,9 +1146,96 @@ pub(crate) async fn register_target_full<H: Host>(
 }
 
 async fn register_target_state<H: Host>(host: &H, state: TargetState) -> Result<(), HostError> {
-    let target = target(state);
+    let capabilities = stored_config(host)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|config| config.observed)
+        .map(|observed| observed.capabilities)
+        .unwrap_or_default();
+    let target = target(state, capabilities);
     let request = RegisterRuntimeReq { target };
     call_void(host, services::RUNTIMES, "register", &request).await
+}
+
+async fn integration_settings_request<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    req: &IntegrationSettingsReq,
+    url: &str,
+) -> Result<HttpResponse, HostError> {
+    let status_action = matches!(
+        req.action.trim().to_ascii_lowercase().as_str(),
+        "" | "status" | "get"
+    );
+    let mut headers = auth_headers(config);
+    let (method, body) = if status_action {
+        ("GET", None)
+    } else {
+        headers.insert("content-type".to_owned(), "application/json".to_owned());
+        (
+            "POST",
+            Some(
+                serde_json::to_string(&json!({
+                    "integration": "github",
+                    "action": req.action,
+                    "payload": req.payload,
+                }))
+                .map_err(|error| HostError::new("serialize", error.to_string()))?,
+            ),
+        )
+    };
+    let request = HttpRequest {
+        method: method.to_owned(),
+        url: url.to_owned(),
+        headers,
+        body,
+        timeout_ms: Some(15_000),
+    };
+    call_json(host, services::HTTP, "request", &request).await
+}
+
+async fn integration_settings<H: Host>(
+    host: &H,
+    req: IntegrationSettingsReq,
+) -> Result<Value, HostError> {
+    if req.integration.trim() != "github" {
+        return Err(HostError::new(
+            "unsupported_integration",
+            "This runtime only supports GitHub integration settings.",
+        ));
+    }
+    let config = load_config(host).await?;
+    let url = format!(
+        "{}/ui/integrations/github",
+        config.worker_url.trim_end_matches('/')
+    );
+    let status_action = matches!(
+        req.action.trim().to_ascii_lowercase().as_str(),
+        "" | "status" | "get"
+    );
+    let response = integration_settings_request(host, &config, &req, &url).await?;
+    let parsed = serde_json::from_str::<Value>(&response.body).unwrap_or(Value::Null);
+    if !(200..300).contains(&response.status) {
+        let message = parsed["message"]
+            .as_str()
+            .or_else(|| parsed["error"].as_str())
+            .unwrap_or("Cloud GitHub settings request failed.")
+            .to_owned();
+        return encode(&IntegrationSettingsRes {
+            ok: false,
+            message: Some(message),
+            data: Some(parsed),
+        });
+    }
+    if !status_action {
+        let _ = emit_updated(host).await;
+    }
+    encode(&IntegrationSettingsRes {
+        ok: true,
+        message: None,
+        data: Some(parsed),
+    })
 }
 
 pub(crate) async fn set_default<H: Host>(host: &H, runtime_id: &str) -> Result<(), HostError> {
@@ -1167,7 +1266,7 @@ pub(crate) async fn emit_sidebar_slots_updated<H: Host>(host: &H) {
     }
 }
 
-fn target(state: TargetState) -> RuntimeTarget {
+fn target(state: TargetState, capabilities: Vec<String>) -> RuntimeTarget {
     RuntimeTarget {
         id: RUNTIME_ID.to_owned(),
         plugin_id: ID.to_owned(),
@@ -1185,6 +1284,7 @@ fn target(state: TargetState) -> RuntimeTarget {
         disconnect_action: Some("sign_out".to_owned()),
         deploy_plan: state.deploy_plan,
         inventory: state.inventory,
+        capabilities,
     }
 }
 

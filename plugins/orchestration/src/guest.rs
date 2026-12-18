@@ -95,6 +95,7 @@ impl NachoPlugin for OrchestrationPlugin {
             if topic == topics::SESSION_EVENT {
                 tasks::ingest_session_event(&host, &value).await;
             } else if let Some(session_id) = value.get("session_id").and_then(Value::as_str) {
+                tasks::sync_task_on_session_done(&host, session_id, &value).await;
                 tasks::on_session_done(&host, session_id).await;
             }
         })?;

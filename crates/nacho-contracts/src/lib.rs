@@ -26,6 +26,8 @@ pub mod services {
     pub const ORCHESTRATION: &str = "service.orchestration";
     pub const SWARM: &str = "service.swarm";
     pub const GITHUB: &str = "service.github";
+    pub const GITHUB_AUTHORITY: &str = "service.github_authority";
+    pub const WORKSPACE_GIT: &str = "service.workspace_git";
     pub const DECISIONS: &str = "service.decisions";
     pub const FS_LOCAL: &str = "service.fs_local";
     pub const SHELL_LOCAL: &str = "service.shell_local";
@@ -77,6 +79,7 @@ pub mod http;
 pub mod session;
 pub mod llm;
 pub mod workspace;
+pub mod workspace_git;
 pub mod exec;
 pub mod agent;
 pub mod protocol;

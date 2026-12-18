@@ -6,14 +6,17 @@ use nacho_contracts::exec::{ComputeTier, ExecBackendHint, ExecRequest, ExecResul
 use nacho_contracts::sandbox::SandboxExecReq;
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvGetReq, KvGetRes};
+use nacho_contracts::tools::PendingToolCall;
+use nacho_contracts::workspace_git::WorkspaceGitAccessRes;
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde::Serialize;
+use serde_json::json;
 use wasm_bindgen::JsValue;
 use worker::{Env, Headers, Method, Request, RequestInit};
 
 use crate::container_cf::{
-    self, CONTAINER_BACKEND, ExecContext, await_js, call_js, is_available, js_message,
-    lookup_binding,
+    self, CONTAINER_BACKEND, ExecContext, GitExecContext, await_js, call_js, is_available,
+    js_message, lookup_binding,
 };
 use crate::sandbox_cf;
 use crate::shell;
@@ -73,6 +76,14 @@ export default {
   },
 };
 "#;
+
+#[derive(Default)]
+struct ContainerState {
+    cwd: String,
+    env_vars: BTreeMap<String, String>,
+    pending_deletes: Vec<String>,
+    synced_hashes: BTreeMap<String, u64>,
+}
 
 #[derive(Default)]
 struct SessionShellCtx {
@@ -173,6 +184,7 @@ fn error_exec_result(stderr: String, backend: &str) -> ExecResult {
         file_changes: BTreeMap::new(),
         deleted_files: Vec::new(),
         backend_used: backend.to_owned(),
+        pending: None,
     }
 }
 
@@ -348,27 +360,18 @@ impl CfExecRouterPlugin {
         event_session_id: &str,
     ) -> Result<ExecResult, KernelError> {
         let (cwd, env_vars, pending_deletes, synced_hashes) = self.session_ctx(&req.session_id);
-        if let Some(ctx) = self.mounted_ctx() {
-            let sandbox_req = SandboxExecReq {
-                exec: req.clone(),
-                cwd: cwd.clone(),
-                env_vars: env_vars.clone(),
-                pending_deletes: pending_deletes.clone(),
-                synced_hashes: synced_hashes.clone(),
-                now_ms: Some(js_sys::Date::now() as u64),
-            };
-            match sandbox_cf::exec_via_pool(&ctx, &self.env, &sandbox_req).await {
-                Ok(res) => {
-                    self.record_container_sync(&req.session_id, &req.workspace_files, &res.result);
-                    return Ok(res.result);
-                }
-                Err(KernelError::ServiceNotFound(_)) => {}
-                Err(KernelError::Plugin { code, message })
-                    if code != "no_sandboxes" && code != "service_not_found" =>
-                {
-                    return Ok(error_exec_result(message, "sandbox-pool"));
-                }
-                Err(_) => {}
+        let state = ContainerState {
+            cwd,
+            env_vars,
+            pending_deletes,
+            synced_hashes,
+        };
+        let mounted = self.mounted_ctx();
+        if let Some(ctx) = mounted.as_ref() {
+            match self.try_pool(ctx, req, &state).await {
+                Ok(Some(result)) => return Ok(result),
+                Ok(None) => {}
+                Err(error) => return Ok(error),
             }
         }
         if !is_available(&self.env, &req.session_id).await {
@@ -377,11 +380,19 @@ impl CfExecRouterPlugin {
                 CONTAINER_BACKEND,
             ));
         }
+        let git = mounted.as_ref().map(|ctx| GitExecContext {
+            ctx,
+            session_id: &req.session_id,
+            logical_session_id: req.logical_session_id.as_deref(),
+            invocation: req.invocation.as_ref(),
+            handle: req.git_handle.as_deref(),
+        });
         let exec_ctx = ExecContext {
-            cwd: &cwd,
-            env_vars: &env_vars,
-            pending_deletes: &pending_deletes,
-            synced_hashes: &synced_hashes,
+            cwd: &state.cwd,
+            env_vars: &state.env_vars,
+            pending_deletes: &state.pending_deletes,
+            synced_hashes: &state.synced_hashes,
+            git,
         };
         match container_cf::exec_streaming(
             &self.env,
@@ -398,6 +409,85 @@ impl CfExecRouterPlugin {
             }
             Err(err) => Ok(error_exec_result(err, CONTAINER_BACKEND)),
         }
+    }
+
+    async fn try_pool(
+        &self,
+        ctx: &Context,
+        req: &ExecRequest,
+        state: &ContainerState,
+    ) -> Result<Option<ExecResult>, ExecResult> {
+        let sandbox_req = SandboxExecReq {
+            exec: req.clone(),
+            cwd: state.cwd.clone(),
+            env_vars: state.env_vars.clone(),
+            pending_deletes: state.pending_deletes.clone(),
+            synced_hashes: state.synced_hashes.clone(),
+            now_ms: Some(js_sys::Date::now() as u64),
+            git_handle: req.git_handle.clone(),
+        };
+        match sandbox_cf::exec_via_pool(ctx, &self.env, &sandbox_req).await {
+            Ok(res) => {
+                self.record_container_sync(&req.session_id, &req.workspace_files, &res.result);
+                Ok(Some(res.result))
+            }
+            Err(KernelError::ServiceNotFound(_)) => Ok(None),
+            Err(KernelError::Plugin { code, message })
+                if code != "no_sandboxes" && code != "service_not_found" =>
+            {
+                Err(error_exec_result(message, "sandbox-pool"))
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
+    async fn mint_git_handle(
+        &self,
+        req: &ExecRequest,
+        logical_session_id: &str,
+        workspace_session_id: &str,
+    ) -> Option<String> {
+        let ctx = self.mounted_ctx()?;
+        let invocation = req.invocation.as_ref();
+        let deadline = req
+            .timeout_ms
+            .saturating_add(30_000)
+            .clamp(1_000, 15 * 60 * 1000);
+        let payload = json!({
+            "session_id": workspace_session_id,
+            "workspace_session_id": workspace_session_id,
+            "root_session_id": "",
+            "logical_session_id": logical_session_id,
+            "kind": "user",
+            "turn_id": invocation.and_then(|value| value.turn_id),
+            "call_id": invocation.and_then(|value| value.call_id.clone()),
+            "external": invocation.is_some_and(|value| value.external),
+            "scope_read": true,
+            "scope_intent": true,
+            "deadline_ms": deadline,
+        });
+        let request = Payload::json(&payload).ok()?;
+        let output = ctx
+            .call_service(services::WORKSPACE_GIT, "mint_handle", request)
+            .await
+            .ok()?;
+        let value: serde_json::Value = output.parse_json().ok()?;
+        value["handle"]
+            .as_str()
+            .map(str::trim)
+            .filter(|handle| !handle.is_empty())
+            .map(str::to_owned)
+    }
+
+    async fn finish_git_handle(&self, handle: &str) -> Option<PendingToolCall> {
+        let ctx = self.mounted_ctx()?;
+        let request = Payload::json(&json!({ "handle": handle })).ok()?;
+        let output = ctx
+            .call_service(services::WORKSPACE_GIT, "finish_git", request)
+            .await
+            .ok()?;
+        let res: WorkspaceGitAccessRes = output.parse_json().ok()?;
+        res.pending
     }
 
     async fn run_shell_tiered(
@@ -429,6 +519,7 @@ impl CfExecRouterPlugin {
                 file_changes: BTreeMap::new(),
                 deleted_files: Vec::new(),
                 backend_used: "cf-shell".to_owned(),
+                pending: None,
             });
         }
         let (cwd, env_vars, _, _) = self.session_ctx(&req.session_id);
@@ -452,40 +543,79 @@ async fn dispatch(
 ) -> Result<Payload, KernelError> {
     match method {
         "exec" => {
-            let req: ExecRequest = input.parse_json()?;
-            let logical_id = req.session_id.clone();
-            let workspace_id = plugin.workspace_session_id(&logical_id).await;
-            let req = if workspace_id != logical_id {
-                ExecRequest {
-                    session_id: workspace_id,
-                    ..req
-                }
-            } else {
-                req
-            };
-            let result = if req.backend == ExecBackendHint::Container {
-                plugin.run_container(&req, &logical_id).await?
-            } else if is_shell(&req.language) {
-                plugin.run_shell_tiered(req, &logical_id).await?
-            } else if is_javascript(&req.language) {
-                crate::deadline::within(
-                    crate::deadline::exec_ms(req.timeout_ms),
-                    plugin.run_isolate(req),
-                )
-                .await
-                .ok_or_else(|| plugin_err("http_timeout", "Isolate execution timed out"))??
-            } else {
-                let lang = req.language;
-                error_exec_result(
-                    format!(
-                        "Cloudflare sandbox runs JavaScript (language: \"js\") via code_exec or POSIX shell commands via run_command. Unsupported language: {lang}"
-                    ),
-                    ISOLATE_BACKEND,
-                )
-            };
+            let result = handle_exec(plugin, input).await?;
             Payload::json(&result)
         }
         other => Err(KernelError::plugin("unknown_method", other)),
+    }
+}
+
+async fn handle_exec(
+    plugin: &CfExecRouterPlugin,
+    input: Payload,
+) -> Result<ExecResult, KernelError> {
+    let mut req: ExecRequest = input.parse_json()?;
+    let logical_id = req
+        .logical_session_id
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| req.session_id.clone());
+    let workspace_id = plugin.workspace_session_id(&req.session_id).await;
+    if workspace_id != req.session_id {
+        req.session_id = workspace_id.clone();
+    }
+    if req.logical_session_id.is_none() {
+        req.logical_session_id = Some(logical_id.clone());
+    }
+    let handle = plugin
+        .mint_git_handle(&req, &logical_id, &workspace_id)
+        .await;
+    if let Some(handle) = handle.as_deref() {
+        req.git_handle = Some(handle.to_owned());
+    }
+    let outcome = run_exec_backend(plugin, req, &logical_id).await;
+    let mut result = match outcome {
+        Ok(result) => result,
+        Err(error) => {
+            if let Some(handle) = handle.as_deref() {
+                let _ = plugin.finish_git_handle(handle).await;
+            }
+            return Err(error);
+        }
+    };
+    result.pending = None;
+    if let Some(handle) = handle.as_deref()
+        && let Some(pending) = plugin.finish_git_handle(handle).await
+    {
+        result.pending = Some(pending);
+    }
+    Ok(result)
+}
+
+async fn run_exec_backend(
+    plugin: &CfExecRouterPlugin,
+    req: ExecRequest,
+    logical_id: &str,
+) -> Result<ExecResult, KernelError> {
+    if req.backend == ExecBackendHint::Container {
+        plugin.run_container(&req, logical_id).await
+    } else if is_shell(&req.language) {
+        plugin.run_shell_tiered(req, logical_id).await
+    } else if is_javascript(&req.language) {
+        crate::deadline::within(
+            crate::deadline::exec_ms(req.timeout_ms),
+            plugin.run_isolate(req),
+        )
+        .await
+        .ok_or_else(|| plugin_err("http_timeout", "Isolate execution timed out"))?
+    } else {
+        let lang = req.language;
+        Ok(error_exec_result(
+            format!(
+                "Cloudflare sandbox runs JavaScript (language: \"js\") via code_exec or POSIX shell commands via run_command. Unsupported language: {lang}"
+            ),
+            ISOLATE_BACKEND,
+        ))
     }
 }
 

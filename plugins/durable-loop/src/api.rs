@@ -122,6 +122,7 @@ async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError>
 async fn cancel_turn<H: Host>(host: &H, request: CancelTurnReq) -> Result<Value, HostError> {
     store::require_local(host, &request.session_id).await?;
     store::cancel(host, &request.session_id).await?;
+    driver::cancel_suspended(host, &request.session_id).await?;
     let payload = encode(&request)?;
     let _ = host.emit(topics::AGENT_CANCEL_REQUESTED, payload).await;
     let payload = json!({

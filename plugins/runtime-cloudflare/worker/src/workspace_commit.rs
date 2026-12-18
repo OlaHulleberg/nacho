@@ -1,3 +1,5 @@
+use crate::git_cf::binding::{UpsertBinding, parse_origin};
+use crate::git_cf::db::Db as GitDb;
 use crate::storage_do::{read_kv, write_rows};
 use crate::workspace::{Ack, Batch, Commit, Files, Receipt, Stamp, valid_path};
 use crate::workspace_cache_cf::write_batch;
@@ -21,6 +23,14 @@ pub fn head(sql: &SqlStorage, session: &str) -> Result<Value, KernelError> {
     let mut head = json!({"committed":receipt(sql,session)?});
     if let Some(pending) = read_kv::<Ack>(sql, PENDING, session)? {
         head["pending"] = json!(pending);
+    }
+    if let Some(hydration) = read_kv::<Value>(sql, "repo_hydration", session)? {
+        head["hydration"] = hydration;
+    }
+    if let Ok(Some(binding)) = GitDb::from_sql(sql.clone()).load_binding(session) {
+        head["origin"] = json!(binding.origin);
+        head["binding_generation"] = json!(binding.binding_generation);
+        head["repo_id"] = json!(binding.repo_id);
     }
     Ok(head)
 }
@@ -124,7 +134,51 @@ fn verify(
     Ok(writes)
 }
 
-fn publish(sql: &SqlStorage, session: &str, commit: Commit) -> Result<(), KernelError> {
+fn validate_binding(
+    sql: &SqlStorage,
+    session: &str,
+    commit: &Commit,
+    old: &Receipt,
+) -> Result<(Option<String>, GitDb), KernelError> {
+    let next = &commit.manifest;
+    let canonical_origin = match commit.origin.as_deref() {
+        Some(raw) => {
+            let parsed = parse_origin(raw).map_err(|error| conflict(error.message))?;
+            if parsed.canonical != raw {
+                return Err(conflict("Workspace origin is not canonical"));
+            }
+            Some(raw.to_owned())
+        }
+        None => None,
+    };
+    let db = GitDb::from_sql(sql.clone());
+    let existing = db
+        .load_binding(session)
+        .map_err(|error| conflict(error.message))?;
+    if let Some(origin) = canonical_origin.as_deref() {
+        let parsed = parse_origin(origin).map_err(|error| conflict(error.message))?;
+        let target_changed = existing.as_ref().is_some_and(|row| {
+            row.owner != parsed.owner
+                || row.repo != parsed.repo
+                || row.project_id != next.project
+                || row.workspace_session_id != session
+        });
+        let dirty = old.files != next.files || old.deleted_files != next.deleted_files;
+        if target_changed && dirty {
+            return Err(conflict(
+                "Rebinding requires a clean workspace or an explicit workspace reset",
+            ));
+        }
+    }
+    Ok((canonical_origin, db))
+}
+
+fn publish(
+    sql: &SqlStorage,
+    session: &str,
+    commit: Commit,
+    repo_id: Option<u64>,
+) -> Result<(), KernelError> {
     let next = &commit.manifest;
     let old = receipt(sql, session)?.unwrap_or_default();
     if commit
@@ -134,6 +188,7 @@ fn publish(sql: &SqlStorage, session: &str, commit: Commit) -> Result<(), Kernel
     {
         return Err(conflict("Invalid workspace revision"));
     }
+    let (canonical_origin, db) = validate_binding(sql, session, &commit, &old)?;
     if old == *next {
         return Ok(());
     }
@@ -154,14 +209,46 @@ fn publish(sql: &SqlStorage, session: &str, commit: Commit) -> Result<(), Kernel
             (RECEIPTS, session, json!(next)),
         ],
     )?;
+    upsert_binding(&db, session, next, canonical_origin, repo_id)?;
     discard(sql, session)
 }
 
-pub fn commit(state: &State, session: &str, body: Commit) -> Result<Value, KernelError> {
+fn upsert_binding(
+    db: &GitDb,
+    session: &str,
+    next: &Receipt,
+    canonical_origin: Option<String>,
+    repo_id: Option<u64>,
+) -> Result<(), KernelError> {
+    let Some(origin) = canonical_origin else {
+        return Ok(());
+    };
+    let existing = db
+        .load_binding(session)
+        .map_err(|error| conflict(error.message))?;
+    let now = js_sys::Date::now().max(0.0) as i64;
+    db.upsert_binding(UpsertBinding {
+        session_id: session,
+        workspace_session_id: session,
+        project_id: &next.project,
+        origin: &origin,
+        repo_id: repo_id.or(existing.and_then(|row| row.repo_id)),
+        now,
+    })
+    .map_err(|error| conflict(error.message))?;
+    Ok(())
+}
+
+pub fn commit(
+    state: &State,
+    session: &str,
+    body: Commit,
+    repo_id: Option<u64>,
+) -> Result<Value, KernelError> {
     let sql = state.storage().sql();
     let id = session.to_owned();
     let transaction = Closure::once(move || -> Result<(), JsValue> {
-        publish(&sql, &id, body).map_err(|err| JsValue::from_str(&err.to_string()))
+        publish(&sql, &id, body, repo_id).map_err(|err| JsValue::from_str(&err.to_string()))
     });
     let failure = |err: JsValue| conflict(err.as_string().unwrap_or_else(|| format!("{err:?}")));
     let storage = state.as_raw().storage().map_err(failure)?;

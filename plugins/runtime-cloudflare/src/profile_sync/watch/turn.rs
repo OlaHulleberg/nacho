@@ -214,6 +214,7 @@ async fn finish_terminal(
         store::delete(host, NAMESPACE, "watch:turn").await;
         emit_pull(host).await?;
     }
+    let _ = crate::decisions::reconcile_root(host, c, id).await;
     Ok(())
 }
 

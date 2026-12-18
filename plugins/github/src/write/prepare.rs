@@ -33,7 +33,8 @@ pub(crate) async fn prepare<H: Host>(
         "github_create_issue" => prepare_create_issue(host, cfg, decode(arguments)?).await,
         "github_comment_issue" => prepare_comment_issue(host, cfg, decode(arguments)?).await,
         "github_push" => {
-            push::prepare(host, cfg, session_id, decode(arguments).unwrap_or_default()).await
+            let args = push::parse_args(arguments)?;
+            push::prepare(host, cfg, session_id, args).await
         }
         other => Err(HostError::new(
             "unknown_tool",

@@ -10,12 +10,28 @@ use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 
 pub struct GithubNativePlugin {
     ctx: Mutex<Option<Context>>,
+    cloud: bool,
 }
 
 impl GithubNativePlugin {
     pub fn new() -> Self {
         Self {
             ctx: Mutex::new(None),
+            cloud: false,
+        }
+    }
+
+    pub fn cloud() -> Self {
+        Self {
+            ctx: Mutex::new(None),
+            cloud: true,
+        }
+    }
+
+    pub fn with_cloud(cloud: bool) -> Self {
+        Self {
+            ctx: Mutex::new(None),
+            cloud,
         }
     }
 
@@ -36,6 +52,7 @@ impl Default for GithubNativePlugin {
 
 struct ContextHost {
     ctx: Context,
+    cloud: bool,
 }
 
 impl Host for ContextHost {
@@ -64,6 +81,10 @@ impl Host for ContextHost {
             Ok(())
         })
     }
+
+    fn cloud(&self) -> bool {
+        self.cloud
+    }
 }
 
 impl PluginInstance for GithubNativePlugin {
@@ -89,7 +110,10 @@ impl PluginInstance for GithubNativePlugin {
             let _ = ctx.provide_service(services::GITHUB)?;
             let _ = ctx.subscribe(nacho_contracts::topics::AGENT_CANCEL_REQUESTED)?;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx.clone());
-            let host = ContextHost { ctx };
+            let host = ContextHost {
+                ctx,
+                cloud: self.cloud,
+            };
             api::mount(&host).await.map_err(kernel_error)?;
             Ok(())
         })
@@ -105,7 +129,10 @@ impl PluginInstance for GithubNativePlugin {
                 return Ok(());
             };
             let value = response_json(&data).map_err(kernel_error)?;
-            let host = ContextHost { ctx };
+            let host = ContextHost {
+                ctx,
+                cloud: self.cloud,
+            };
             api::on_event(&host, topic, value)
                 .await
                 .map_err(kernel_error)
@@ -115,7 +142,10 @@ impl PluginInstance for GithubNativePlugin {
     fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             if let Ok(ctx) = self.context() {
-                let host = ContextHost { ctx };
+                let host = ContextHost {
+                    ctx,
+                    cloud: self.cloud,
+                };
                 let _ = api::unmount(&host).await;
             }
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = None;
@@ -146,7 +176,10 @@ impl PluginInstance for GithubNativePlugin {
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             let ctx = self.context()?;
-            let host = ContextHost { ctx };
+            let host = ContextHost {
+                ctx,
+                cloud: self.cloud,
+            };
             let value = request_json(&input)?;
             let output =
                 api::dispatch_with_caller(&host, caller.plugin_id(), service, method, value)
@@ -172,7 +205,10 @@ fn response_json(payload: &Payload) -> Result<Value, HostError> {
 }
 
 fn host_error(error: KernelError) -> HostError {
-    HostError::new("kernel", error.to_string())
+    match error {
+        KernelError::Plugin { code, message } => HostError::new(code, message),
+        other => HostError::new("kernel", other.to_string()),
+    }
 }
 
 fn kernel_error(error: HostError) -> KernelError {

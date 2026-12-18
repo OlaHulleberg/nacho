@@ -13,6 +13,7 @@ use nacho_contracts::topics;
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
+use crate::projection;
 use crate::store;
 use crate::validate::validate_request;
 
@@ -41,7 +42,16 @@ fn new_id() -> Result<String, HostError> {
     Ok(id)
 }
 
-pub(crate) async fn emit_updated<H: Host>(host: &H) {
+pub(crate) fn record_root(record: &DecisionRecord) -> String {
+    let root = record.request.root_session_id.trim();
+    if root.is_empty() {
+        record.request.session_id.clone()
+    } else {
+        root.to_owned()
+    }
+}
+
+pub(crate) async fn emit_updated<H: Host>(host: &H, root_session_id: &str) {
     let _ = host
         .emit(
             topics::UI_UPDATED,
@@ -51,9 +61,16 @@ pub(crate) async fn emit_updated<H: Host>(host: &H) {
     let _ = host
         .emit(
             topics::DECISIONS_UPDATED,
-            json!({"plugin_id": crate::manifest::ID}),
+            json!({
+                "plugin_id": crate::manifest::ID,
+                "root_session_id": root_session_id
+            }),
         )
         .await;
+}
+
+pub(crate) async fn emit_record_updated<H: Host>(host: &H, record: &DecisionRecord) {
+    emit_updated(host, &record_root(record)).await;
 }
 
 pub(crate) async fn create_record<H: Host>(
@@ -98,7 +115,7 @@ pub(crate) async fn create_record<H: Host>(
             "A decision with this id already exists.",
         ));
     }
-    emit_updated(host).await;
+    emit_record_updated(host, &record).await;
     Ok(record)
 }
 
@@ -120,6 +137,19 @@ pub(crate) async fn list_records<H: Host>(
                 ) && !is_expired(record, now))
         })
         .collect();
+    let local_ids: BTreeSet<String> = decisions.iter().map(|record| record.id.clone()).collect();
+    if let Ok(projected) = projection::list(host).await {
+        for item in projected {
+            let record = item.decision;
+            if local_ids.contains(&record.id)
+                || !matches_session(&record, request.session_id.as_deref())
+                || !(request.include_resolved || projection::pending(&record, now))
+            {
+                continue;
+            }
+            decisions.push(record);
+        }
+    }
     decisions.sort_by_key(|record| record.created_at_ms);
     Ok(ListDecisionsRes { decisions })
 }
@@ -175,8 +205,8 @@ async fn ensure_pending<H: Host>(host: &H, record: &mut DecisionRecord) -> Resul
             resolved_at_ms: now_ms(),
         });
         save_update(host, &old, record).await?;
-        emit_updated(host).await;
-        finish_tool_binding(host, record).await;
+        emit_record_updated(host, record).await;
+        let _ = finish_tool_binding(host, record.clone()).await;
         return Err(HostError::new(
             "request_expired",
             "This decision request expired. Ask the agent to retry.",
@@ -235,7 +265,7 @@ pub(crate) async fn select_option<H: Host>(
     let selected = updated_selection(&step.input, &record, &request.option_id)?;
     upsert_answer(&mut record.answers, &step.id, selected, None);
     save_update(host, &old, &record).await?;
-    emit_updated(host).await;
+    emit_record_updated(host, &record).await;
     Ok(record)
 }
 
@@ -330,7 +360,7 @@ pub(crate) async fn previous_step<H: Host>(
     let old = record.clone();
     record.step -= 1;
     save_update(host, &old, &record).await?;
-    emit_updated(host).await;
+    emit_record_updated(host, &record).await;
     Ok(record)
 }
 
@@ -367,13 +397,12 @@ pub(crate) async fn next_step<H: Host>(
     if index + 1 >= steps.len() {
         finalize_questionnaire(&mut record, &steps);
         save_update(host, &old, &record).await?;
-        emit_updated(host).await;
-        finish_tool_binding(host, &record).await;
-        return Ok(record);
+        emit_record_updated(host, &record).await;
+        return Ok(finish_tool_binding(host, record).await);
     }
     record.step += 1;
     save_update(host, &old, &record).await?;
-    emit_updated(host).await;
+    emit_record_updated(host, &record).await;
     Ok(record)
 }
 
@@ -418,9 +447,8 @@ async fn resolve_questionnaire<H: Host>(
     record.answers = normalized;
     finalize_questionnaire(&mut record, &steps);
     save_update(host, &old, &record).await?;
-    emit_updated(host).await;
-    finish_tool_binding(host, &record).await;
-    Ok(record)
+    emit_record_updated(host, &record).await;
+    Ok(finish_tool_binding(host, record).await)
 }
 
 fn normalize_answers(
@@ -547,9 +575,8 @@ async fn finish_direct_approval<H: Host>(
         resolved_at_ms: now_ms(),
     });
     save_update(host, &old, &record).await?;
-    emit_updated(host).await;
-    finish_tool_binding(host, &record).await;
-    Ok(record)
+    emit_record_updated(host, &record).await;
+    Ok(finish_tool_binding(host, record).await)
 }
 
 async fn resolve_with_handler<H: Host>(
@@ -564,7 +591,7 @@ async fn resolve_with_handler<H: Host>(
         ..context.record.clone()
     };
     save_update(host, &context.old, &dispatching).await?;
-    emit_updated(host).await;
+    emit_record_updated(host, &dispatching).await;
     let handler_req = DecisionHandlerReq {
         request_id: dispatching.id.clone(),
         action_id: Some(action.id.clone()),
@@ -616,9 +643,8 @@ async fn finish_handler_result<H: Host>(
         resolved_at_ms: now_ms(),
     });
     save_update(host, &dispatching, &record).await?;
-    emit_updated(host).await;
-    finish_tool_binding(host, &record).await;
-    Ok(record)
+    emit_record_updated(host, &record).await;
+    Ok(finish_tool_binding(host, record).await)
 }
 
 async fn finish_handler_error<H: Host>(
@@ -643,9 +669,8 @@ async fn finish_handler_error<H: Host>(
         resolved_at_ms: now_ms(),
     });
     save_update(host, &dispatching, &record).await?;
-    emit_updated(host).await;
-    finish_tool_binding(host, &record).await;
-    Ok(record)
+    emit_record_updated(host, &record).await;
+    Ok(finish_tool_binding(host, record).await)
 }
 
 fn build_step_answer(
@@ -837,10 +862,53 @@ fn questionnaire_steps(record: &DecisionRecord) -> Result<&[DecisionStep], HostE
     }
 }
 
-async fn finish_tool_binding<H: Host>(host: &H, record: &DecisionRecord) {
+async fn finish_tool_binding<H: Host>(host: &H, record: DecisionRecord) -> DecisionRecord {
     let binding = record.request.tool.clone();
-    let result = record_to_tool_result(record);
-    resolve_tool_binding(host, binding.as_ref(), result).await;
+    let result = record_to_tool_result(&record);
+    match resolve_tool_binding(host, binding.as_ref(), result).await {
+        Ok(()) => record,
+        Err(error) => fail_delivery(host, record, &error).await,
+    }
+}
+
+async fn fail_delivery<H: Host>(
+    host: &H,
+    mut record: DecisionRecord,
+    error: &HostError,
+) -> DecisionRecord {
+    let old = record.clone();
+    let previous = record.result.clone();
+    let answers = previous
+        .as_ref()
+        .map(|result| result.answers.clone())
+        .filter(|answers| !answers.is_empty())
+        .unwrap_or_else(|| record.answers.clone());
+    let output = previous
+        .as_ref()
+        .map(|result| result.output.clone())
+        .unwrap_or_default();
+    let output = if output.trim().is_empty() {
+        format!("Delivery failed: {}", error.message)
+    } else {
+        format!("{output}\n\nDelivery failed: {}", error.message)
+    };
+    record.status = DecisionStatus::Failed;
+    record.result = Some(DecisionResult {
+        action_id: previous.as_ref().and_then(|result| result.action_id.clone()),
+        answers,
+        ok: false,
+        summary: format!("Could not deliver decision result: {}", error.message),
+        output,
+        data: previous
+            .as_ref()
+            .map(|result| result.data.clone())
+            .unwrap_or(Value::Null),
+        resolved_at_ms: now_ms(),
+    });
+    if save_update(host, &old, &record).await.is_ok() {
+        emit_record_updated(host, &record).await;
+    }
+    record
 }
 
 fn record_to_tool_result(record: &DecisionRecord) -> InvokeToolRes {
@@ -867,9 +935,9 @@ pub(crate) async fn resolve_tool_binding<H: Host>(
     host: &H,
     binding: Option<&DecisionToolBinding>,
     result: InvokeToolRes,
-) {
+) -> Result<(), HostError> {
     let Some(binding) = binding else {
-        return;
+        return Ok(());
     };
     if !binding.external && binding.turn_id.is_some() && !binding.call_id.is_empty() {
         let request = ResolvePendingToolReq {
@@ -877,8 +945,7 @@ pub(crate) async fn resolve_tool_binding<H: Host>(
             call_id: binding.call_id.clone(),
             result,
         };
-        let _ = call_void(host, services::LOOP, "resolve_tool_approval", &request).await;
-        return;
+        return call_void(host, services::LOOP, "resolve_tool_approval", &request).await;
     }
     let body = format!(
         "[User decision]\n{}\n{}\nContinue.",
@@ -890,13 +957,14 @@ pub(crate) async fn resolve_tool_binding<H: Host>(
         mode: ThreadSendMode::Auto,
         wait: false,
     };
-    let _ = call_json::<_, _, Value>(host, services::ORCHESTRATION, "send_to_thread", &request)
-        .await;
+    call_json::<_, _, Value>(host, services::ORCHESTRATION, "send_to_thread", &request)
+        .await
+        .map(|_| ())
 }
 
 pub(crate) async fn cancel_session<H: Host>(host: &H, session_id: &str) -> Result<(), HostError> {
     let items: Vec<(String, DecisionRecord)> = store::list_prefix(host, "request:").await?;
-    let mut changed = false;
+    let mut changed_roots = BTreeSet::new();
     for (_, mut record) in items {
         let matches = record.request.session_id == session_id
             || record.request.root_session_id == session_id;
@@ -913,12 +981,12 @@ pub(crate) async fn cancel_session<H: Host>(host: &H, session_id: &str) -> Resul
                 resolved_at_ms: now_ms(),
             });
             if save_update(host, &old, &record).await.is_ok() {
-                changed = true;
+                changed_roots.insert(record_root(&record));
             }
         }
     }
-    if changed {
-        emit_updated(host).await;
+    for root in changed_roots {
+        emit_updated(host, &root).await;
     }
     Ok(())
 }
@@ -927,7 +995,7 @@ pub(crate) async fn recover_interrupted<H: Host>(host: &H) {
     let Ok(items) = store::list_prefix::<DecisionRecord, H>(host, "request:").await else {
         return;
     };
-    let mut changed = false;
+    let mut changed_roots = BTreeSet::new();
     for (_, mut record) in items {
         if record.status != DecisionStatus::Dispatching {
             continue;
@@ -944,11 +1012,11 @@ pub(crate) async fn recover_interrupted<H: Host>(host: &H) {
             resolved_at_ms: now_ms(),
         });
         if save_update(host, &old, &record).await.is_ok() {
-            changed = true;
-            finish_tool_binding(host, &record).await;
+            changed_roots.insert(record_root(&record));
+            let _ = finish_tool_binding(host, record).await;
         }
     }
-    if changed {
-        emit_updated(host).await;
+    for root in changed_roots {
+        emit_updated(host, &root).await;
     }
 }

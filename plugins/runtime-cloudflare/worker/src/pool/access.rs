@@ -14,8 +14,38 @@ fn sandbox_session_method(method: &str) -> bool {
     )
 }
 
+pub(crate) fn protected_namespace(namespace: &str) -> bool {
+    let lower = namespace.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "github"
+            | "decisions"
+            | "decision_projections"
+            | "git_binding"
+            | "git_invocation"
+            | "git_permit"
+            | "github_authority"
+            | "github_cloud_account"
+    ) || lower == "workspace"
+        || lower.starts_with("workspace_")
+        || lower == "loop"
+        || lower.starts_with("loop_")
+}
+
 pub(crate) fn blocked(service: &str, method: &str, input: &Value, pool: bool) -> bool {
     match service {
+        services::GITHUB_AUTHORITY | services::WORKSPACE_GIT => true,
+        services::GITHUB => matches!(
+            method,
+            "configure"
+                | "sign_in"
+                | "sign_out"
+                | "get_credential"
+                | "resolve_decision"
+                | "cloud_push_intent"
+                | "cloud_git_finish"
+                | "cloud_git_account"
+        ),
         services::STORAGE => {
             method == "providers_overlay_refresh"
                 || matches!(
@@ -33,6 +63,9 @@ pub(crate) fn blocked(service: &str, method: &str, input: &Value, pool: bool) ->
                             | "providers_reg"
                     )
                 )
+                || input["namespace"]
+                    .as_str()
+                    .is_some_and(protected_namespace)
         }
         services::PROVIDERS => true,
         HOST | ACP_UI | SANDBOX_UI | services::RUNTIMES | PROXY_UPDATES | HARNESS_UPDATES => true,
@@ -277,6 +310,47 @@ mod tests {
             services::STORAGE,
             "kv_get",
             &json!({"namespace":"providers_reg","key":"openai"}),
+            false
+        ));
+        for (service, method, input) in [
+            (services::GITHUB_AUTHORITY, "account_status", Value::Null),
+            (services::WORKSPACE_GIT, "begin_git", Value::Null),
+            (services::GITHUB, "configure", Value::Null),
+            (services::GITHUB, "sign_in", Value::Null),
+            (services::GITHUB, "get_credential", Value::Null),
+            (services::GITHUB, "resolve_decision", Value::Null),
+            (
+                services::STORAGE,
+                "kv_get",
+                json!({"namespace":"github","key":"config"}),
+            ),
+            (
+                services::STORAGE,
+                "kv_put",
+                json!({"namespace":"decisions","key":"x","value":{}}),
+            ),
+            (
+                services::STORAGE,
+                "kv_get",
+                json!({"namespace":"decision_projections","key":"x"}),
+            ),
+            (
+                services::STORAGE,
+                "kv_get",
+                json!({"namespace":"workspace_pending","key":"x"}),
+            ),
+            (
+                services::STORAGE,
+                "kv_get",
+                json!({"namespace":"loop_status","key":"x"}),
+            ),
+        ] {
+            assert!(blocked(service, method, &input, false), "{service}.{method}");
+        }
+        assert!(!blocked(
+            services::STORAGE,
+            "kv_get",
+            &json!({"namespace":"vfs:session","key":"a"}),
             false
         ));
     }

@@ -158,11 +158,25 @@ impl NachoSessionDo {
     }
 
     fn plugins(&self, kernel: &Kernel, restoring: bool) -> Plugins {
-        let storage = DoSqliteStoragePlugin::new(
-            self.state.storage().sql(),
-            self.hub.clone(),
-            self.env.clone(),
-        );
+        let sql = self.state.storage().sql();
+        let mut plugins = self.base_plugins(kernel, sql.clone());
+        match self.role {
+            Role::Pool => {
+                plugins.push(Arc::new(AcpHostBoatNativePlugin::new()));
+                mount_timer(&mut plugins, self.alarms.clone(), restoring);
+            }
+            Role::Session => self.session_role_plugins(&mut plugins, sql, restoring),
+            Role::Ui => self.ui_role_plugins(&mut plugins, sql),
+            Role::Account => {}
+        }
+        if self.role != Role::Pool {
+            plugins.push(Arc::new(nacho_thread_titles::ThreadTitlesNativePlugin::new()));
+        }
+        plugins
+    }
+
+    fn base_plugins(&self, kernel: &Kernel, sql: worker::SqlStorage) -> Plugins {
+        let storage = DoSqliteStoragePlugin::new(sql, self.hub.clone(), self.env.clone());
         let storage = match self.role {
             Role::Pool => storage.for_pool(),
             Role::Session => storage.for_session(),
@@ -190,27 +204,47 @@ impl NachoSessionDo {
             plugins.extend(provider_plugins());
         }
         plugins.extend(compute_plugins());
-        match self.role {
-            Role::Pool => {
-                plugins.push(Arc::new(AcpHostBoatNativePlugin::new()));
-                mount_timer(&mut plugins, self.alarms.clone(), restoring);
-            }
-            Role::Session => {
-                plugins.push(Arc::new(DecisionsNativePlugin::new()));
-                plugins.push(Arc::new(GithubNativePlugin::new()));
-                mount_timer(&mut plugins, self.alarms.clone(), restoring);
-            }
-            Role::Ui => {
-                plugins.extend(ui_plugins());
-                plugins.push(Arc::new(DecisionsNativePlugin::new()));
-                plugins.push(Arc::new(GithubNativePlugin::new()));
-            }
-            Role::Account => {}
-        }
-        if self.role != Role::Pool {
-            plugins.push(Arc::new(nacho_thread_titles::ThreadTitlesNativePlugin::new()));
-        }
         plugins
+    }
+
+    fn session_role_plugins(
+        &self,
+        plugins: &mut Plugins,
+        sql: worker::SqlStorage,
+        restoring: bool,
+    ) {
+        plugins.extend(ui_plugins());
+        plugins.push(Arc::new(DecisionsNativePlugin::new()));
+        plugins.push(Arc::new(crate::decisions_bridge::DecisionsBridgePlugin::new(
+            self.env.clone(),
+        )));
+        plugins.push(Arc::new(
+            crate::github_authority::plugin::GithubAuthorityPlugin::session(
+                sql,
+                self.env.clone(),
+            ),
+        ));
+        plugins.push(Arc::new(
+            crate::git_cf::service::WorkspaceGitPlugin::new(
+                self.state.clone(),
+                self.env.clone(),
+                self.state.id().to_string(),
+            ),
+        ));
+        plugins.push(Arc::new(GithubNativePlugin::cloud()));
+        mount_timer(plugins, self.alarms.clone(), restoring);
+    }
+
+    fn ui_role_plugins(&self, plugins: &mut Plugins, sql: worker::SqlStorage) {
+        plugins.extend(ui_plugins());
+        plugins.push(Arc::new(DecisionsNativePlugin::new()));
+        plugins.push(Arc::new(
+            crate::github_authority::plugin::GithubAuthorityPlugin::ui(
+                sql,
+                self.env.clone(),
+            ),
+        ));
+        plugins.push(Arc::new(GithubNativePlugin::cloud()));
     }
 
     async fn boot_kernel(&self, restoring: bool) -> Result<Kernel, KernelError> {
