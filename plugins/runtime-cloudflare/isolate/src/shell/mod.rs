@@ -1,40 +1,38 @@
 mod fs_cmds;
 mod jq;
-mod net;
+pub mod net;
 mod parser;
-mod text;
 #[cfg(test)]
 mod tests;
+mod text;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
-use std::pin::Pin;
 
-use nacho_contracts::exec::{ExecRequest, ExecResult};
+use nacho_contracts::exec::ExecResult;
 
-use self::parser::{ChainOp, parse_assignment, parse_stage, resolve_path, split_chains, split_pipes};
+use self::net::{NetRequest, NetResponse};
+use self::parser::{
+    ChainOp, parse_assignment, parse_stage, resolve_path, split_chains, split_pipes,
+};
 
 const SHELL_BACKEND: &str = "cf-shell";
 
-pub type LoadFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<BTreeMap<String, String>, String>> + 'a>>;
-
-pub trait FileLoader {
-    fn load<'a>(&'a self, paths: Vec<String>) -> LoadFuture<'a>;
-}
-
-pub struct LazyWorkspace<'a> {
+pub struct ShellRequest {
+    pub command: String,
+    pub cwd: String,
+    pub env: BTreeMap<String, String>,
     pub keys: Vec<String>,
     pub sizes: BTreeMap<String, usize>,
-    pub loader: &'a dyn FileLoader,
+    pub files: BTreeMap<String, String>,
+    pub abort_on_missing: bool,
+    pub network_cache: Vec<NetResponse>,
 }
 
-struct EmptyLoader;
-
-impl FileLoader for EmptyLoader {
-    fn load<'a>(&'a self, _paths: Vec<String>) -> LoadFuture<'a> {
-        Box::pin(async { Ok(BTreeMap::new()) })
-    }
+pub struct ShellRunConclusion {
+    pub outcome: Option<ShellRunOutcome>,
+    pub missing_files: Vec<String>,
+    pub pending_network: Option<NetRequest>,
+    pub network_cache: Vec<NetResponse>,
 }
 
 pub struct ShellRunOutcome {
@@ -56,57 +54,50 @@ pub struct ShellState {
     pub stderr: Vec<String>,
     pub exit_code: i32,
     pub missing_command: Option<String>,
+    pub missing_files: BTreeSet<String>,
+    pub network_cache: Vec<NetResponse>,
+    pub network_cursor: usize,
+    pub pending_network: Option<NetRequest>,
 }
 
 impl ShellState {
-    fn new(
-        files: &BTreeMap<String, String>,
-        sizes: BTreeMap<String, usize>,
-        cwd: String,
-        env: BTreeMap<String, String>,
-    ) -> Self {
-        Self::with_known(
-            files.keys().cloned().collect(),
-            files.clone(),
-            sizes,
-            cwd,
-            env,
-        )
-    }
-
-    fn lazy(
-        keys: Vec<String>,
-        sizes: BTreeMap<String, usize>,
-        cwd: String,
-        env: BTreeMap<String, String>,
-    ) -> Self {
-        Self::with_known(keys.into_iter().collect(), BTreeMap::new(), sizes, cwd, env)
-    }
-
-    fn with_known(
-        known: BTreeSet<String>,
-        files: BTreeMap<String, String>,
-        sizes: BTreeMap<String, usize>,
-        cwd: String,
-        mut env: BTreeMap<String, String>,
-    ) -> Self {
+    fn from_request(request: ShellRequest) -> Self {
+        let mut env = request.env;
         env.entry("HOME".to_owned())
             .or_insert_with(|| "/workspace".to_owned());
         env.entry("SHELL".to_owned())
             .or_insert_with(|| "/bin/sh".to_owned());
         Self {
-            cwd,
+            cwd: request.cwd,
             env,
-            known,
-            files,
-            sizes,
+            known: request.keys.into_iter().collect(),
+            files: request.files,
+            sizes: request.sizes,
             changed: BTreeMap::new(),
             deleted: BTreeSet::new(),
             stdout: Vec::new(),
             stderr: Vec::new(),
             exit_code: 0,
             missing_command: None,
+            missing_files: BTreeSet::new(),
+            network_cache: request.network_cache,
+            network_cursor: 0,
+            pending_network: None,
         }
+    }
+
+    pub fn take_network(&mut self, request: NetRequest) -> Option<NetResponse> {
+        let index = self.network_cursor;
+        self.network_cursor += 1;
+        if let Some(response) = self.network_cache.get(index) {
+            return Some(response.clone());
+        }
+        self.pending_network = Some(request);
+        None
+    }
+
+    pub fn interrupted(&self) -> bool {
+        !self.missing_files.is_empty() || self.pending_network.is_some()
     }
 
     pub fn has_file(&self, path: &str) -> bool {
@@ -291,49 +282,42 @@ pub fn is_builtin(cmd: &str) -> bool {
     )
 }
 
-pub async fn run_stateful(
-    req: &ExecRequest,
-    cwd: String,
-    env: BTreeMap<String, String>,
-    abort_on_missing: bool,
-) -> ShellRunOutcome {
-    let sizes = req
-        .workspace_files
-        .iter()
-        .map(|(path, content)| (path.clone(), content.len()))
-        .collect();
-    let mut state = ShellState::new(&req.workspace_files, sizes, cwd, env);
-    let loader = EmptyLoader;
-    run_chains(&mut state, &req.code, abort_on_missing, &loader).await;
-    state.finish()
+pub fn execute(request: ShellRequest) -> ShellRunConclusion {
+    let command = request.command.clone();
+    let abort_on_missing = request.abort_on_missing;
+    let mut state = ShellState::from_request(request);
+    run_chains(&mut state, &command, abort_on_missing);
+    let missing_files = state.missing_files.iter().cloned().collect::<Vec<_>>();
+    let pending_network = state.pending_network.take();
+    let network_cache = std::mem::take(&mut state.network_cache);
+    if !missing_files.is_empty() || pending_network.is_some() {
+        return ShellRunConclusion {
+            outcome: None,
+            missing_files,
+            pending_network,
+            network_cache,
+        };
+    }
+    ShellRunConclusion {
+        outcome: Some(state.finish()),
+        missing_files: Vec::new(),
+        pending_network: None,
+        network_cache,
+    }
 }
 
-pub async fn run_lazy(
-    req: &ExecRequest,
-    workspace: LazyWorkspace<'_>,
-    cwd: String,
-    env: BTreeMap<String, String>,
-    abort_on_missing: bool,
-) -> ShellRunOutcome {
-    let mut state = ShellState::lazy(workspace.keys, workspace.sizes, cwd, env);
-    run_chains(&mut state, &req.code, abort_on_missing, workspace.loader).await;
-    state.finish()
-}
-
-async fn run_chains(
-    state: &mut ShellState,
-    code: &str,
-    abort_on_missing: bool,
-    loader: &dyn FileLoader,
-) {
+fn run_chains(state: &mut ShellState, code: &str, abort_on_missing: bool) {
     for (op, segment) in split_chains(code) {
+        if state.interrupted() {
+            break;
+        }
         let should_run = match op {
             ChainOp::Always => true,
             ChainOp::And => state.exit_code == 0,
             ChainOp::Or => state.exit_code != 0,
         };
         if should_run {
-            run_pipeline(state, &segment, abort_on_missing, loader).await;
+            run_pipeline(state, &segment, abort_on_missing);
             if abort_on_missing && state.missing_command.is_some() {
                 break;
             }
@@ -341,15 +325,13 @@ async fn run_chains(
     }
 }
 
-async fn run_pipeline(
-    state: &mut ShellState,
-    pipeline: &str,
-    abort_on_missing: bool,
-    loader: &dyn FileLoader,
-) {
+fn run_pipeline(state: &mut ShellState, pipeline: &str, abort_on_missing: bool) {
     let stages = split_pipes(pipeline);
     let mut stdin = String::new();
     for (idx, stage) in stages.iter().enumerate() {
+        if state.interrupted() {
+            return;
+        }
         let parsed = parse_stage(stage, &state.env, state.exit_code, &state.cwd, &state.known);
         if parsed.argv.is_empty() {
             for (k, v) in parsed.assignments {
@@ -358,19 +340,21 @@ async fn run_pipeline(
             continue;
         }
         let redirect_keys = redirect_prefetch_keys(state, &parsed.redirects);
-        if let Err(message) = prefetch_paths(state, &redirect_keys, loader).await {
-            state.stderr.push(message);
-            state.exit_code = 1;
+        prefetch_paths(state, &redirect_keys);
+        if state.interrupted() {
             return;
         }
         let stage_in = resolve_stage_stdin(state, parsed.redirects.stdin_path.as_deref(), &stdin);
         let saved_env = apply_temp_env(&mut state.env, &parsed.assignments);
         let (mut out, mut err, code) = if parsed.argv[0] == "xargs" {
-            run_xargs(state, &parsed.argv[1..], &stage_in, loader).await
+            run_xargs(state, &parsed.argv[1..], &stage_in)
         } else {
-            execute_command(state, &parsed.argv[0], &parsed.argv[1..], &stage_in, loader).await
+            execute_command(state, &parsed.argv[0], &parsed.argv[1..], &stage_in)
         };
         restore_temp_env(&mut state.env, saved_env);
+        if state.interrupted() {
+            return;
+        }
         state.exit_code = code;
         if parsed.redirects.stderr_null {
             err.clear();
@@ -457,25 +441,27 @@ fn write_redirect(state: &mut ShellState, target: &str, append: bool, out: Strin
     state.write_file(&key, next);
 }
 
-async fn run_xargs(
-    state: &mut ShellState,
-    args: &[String],
-    stdin: &str,
-    loader: &dyn FileLoader,
-) -> (String, String, i32) {
+fn run_xargs(state: &mut ShellState, args: &[String], stdin: &str) -> (String, String, i32) {
     let (replace_str, cmd_start) = parse_xargs_opts(args);
     let template = if cmd_start < args.len() {
         &args[cmd_start..]
     } else {
-        return (stdin.split_whitespace().collect::<Vec<_>>().join(" "), String::new(), 0);
+        return (
+            stdin.split_whitespace().collect::<Vec<_>>().join(" "),
+            String::new(),
+            0,
+        );
     };
     let mut outputs = Vec::new();
     let mut errors = Vec::new();
     let mut last_code = 0;
     if let Some(marker) = replace_str {
         for line in stdin.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if state.interrupted() {
+                break;
+            }
             let argv: Vec<String> = template.iter().map(|t| t.replace(&marker, line)).collect();
-            let (out, err, code) = execute_command(state, &argv[0], &argv[1..], "", loader).await;
+            let (out, err, code) = execute_command(state, &argv[0], &argv[1..], "");
             if !out.is_empty() {
                 outputs.push(out);
             }
@@ -487,7 +473,7 @@ async fn run_xargs(
     } else {
         let mut argv = template.to_vec();
         argv.extend(stdin.split_whitespace().map(str::to_owned));
-        let (out, err, code) = execute_command(state, &argv[0], &argv[1..], "", loader).await;
+        let (out, err, code) = execute_command(state, &argv[0], &argv[1..], "");
         if !out.is_empty() {
             outputs.push(out);
         }
@@ -521,19 +507,19 @@ fn parse_xargs_opts(args: &[String]) -> (Option<String>, usize) {
     (replace, idx)
 }
 
-async fn execute_command(
+fn execute_command(
     state: &mut ShellState,
     cmd: &str,
     args: &[String],
     stdin: &str,
-    loader: &dyn FileLoader,
 ) -> (String, String, i32) {
-    if let Err(message) = prefetch_command(state, cmd, args, loader).await {
-        return (String::new(), message, 1);
+    prefetch_command(state, cmd, args);
+    if state.interrupted() {
+        return (String::new(), String::new(), 0);
     }
     match cmd {
-        "curl" => return net::cmd_curl(state, args).await,
-        "nslookup" | "dig" | "host" | "getent" => return net::cmd_dns(cmd, args).await,
+        "curl" => return net::cmd_curl(state, args),
+        "nslookup" | "dig" | "host" | "getent" => return net::cmd_dns(state, cmd, args),
         _ => {}
     }
     if let Some(res) = execute_text_cmd(state, cmd, args, stdin) {
@@ -553,14 +539,9 @@ fn redirect_prefetch_keys(state: &ShellState, redirects: &parser::Redirects) -> 
     keys
 }
 
-async fn prefetch_command(
-    state: &mut ShellState,
-    cmd: &str,
-    args: &[String],
-    loader: &dyn FileLoader,
-) -> Result<(), String> {
+fn prefetch_command(state: &mut ShellState, cmd: &str, args: &[String]) {
     let keys = command_file_candidates(state, cmd, args);
-    prefetch_paths(state, &keys, loader).await
+    prefetch_paths(state, &keys);
 }
 
 fn command_file_candidates(state: &ShellState, cmd: &str, args: &[String]) -> Vec<String> {
@@ -580,8 +561,8 @@ fn command_file_candidates(state: &ShellState, cmd: &str, args: &[String]) -> Ve
                 add_path_or_tree(state, &state.cwd, &mut keys);
             }
         }
-        "cat" | "head" | "tail" | "wc" | "sort" | "uniq" | "cut" | "awk" | "jq" | "sed"
-        | "nl" | "tac" | "rev" | "diff" | "stat" | "cp" | "mv" => {
+        "cat" | "head" | "tail" | "wc" | "sort" | "uniq" | "cut" | "awk" | "jq" | "sed" | "nl"
+        | "tac" | "rev" | "diff" | "stat" | "cp" | "mv" => {
             for raw in args.iter().filter(|arg| !arg.starts_with('-')) {
                 add_path_or_tree(state, &resolve_path(&state.cwd, raw), &mut keys);
             }
@@ -618,32 +599,12 @@ fn add_path_or_tree(state: &ShellState, key: &str, keys: &mut BTreeSet<String>) 
     );
 }
 
-async fn prefetch_paths(
-    state: &mut ShellState,
-    keys: &[String],
-    loader: &dyn FileLoader,
-) -> Result<(), String> {
-    let mut missing = Vec::new();
-    let mut seen = BTreeSet::new();
+fn prefetch_paths(state: &mut ShellState, keys: &[String]) {
     for key in keys {
-        if !state.known.contains(key)
-            || state.files.contains_key(key)
-            || !seen.insert(key.clone())
-        {
-            continue;
-        }
-        missing.push(key.clone());
-    }
-    if missing.is_empty() {
-        return Ok(());
-    }
-    let mut loaded = loader.load(missing.clone()).await?;
-    for key in missing {
-        if let Some(content) = loaded.remove(&key) {
-            state.files.insert(key, content);
+        if state.known.contains(key) && !state.files.contains_key(key) {
+            state.missing_files.insert(key.clone());
         }
     }
-    Ok(())
 }
 
 fn execute_text_cmd(

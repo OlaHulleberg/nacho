@@ -32,7 +32,6 @@ mod mcp_route;
 mod pool;
 #[cfg(target_arch = "wasm32")]
 mod sandbox_cf;
-pub mod shell;
 #[cfg(target_arch = "wasm32")]
 mod storage_do;
 #[cfg(any(test, target_arch = "wasm32"))]

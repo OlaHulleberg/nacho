@@ -1,6 +1,10 @@
 use serde_json::Value;
 
-pub fn cmd_jq(args: &[String], stdin: &str, files: impl Fn(&str) -> Option<String>) -> (String, String, i32) {
+pub fn cmd_jq(
+    args: &[String],
+    stdin: &str,
+    files: impl Fn(&str) -> Option<String>,
+) -> (String, String, i32) {
     let raw = args.iter().any(|a| a == "-r" || a == "--raw-output");
     let compact = args.iter().any(|a| a == "-c" || a == "--compact-output");
     let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
@@ -27,7 +31,10 @@ pub fn cmd_jq(args: &[String], stdin: &str, files: impl Fn(&str) -> Option<Strin
         }
         current = next;
     }
-    let lines: Vec<String> = current.iter().map(|v| format_value(v, raw, compact)).collect();
+    let lines: Vec<String> = current
+        .iter()
+        .map(|v| format_value(v, raw, compact))
+        .collect();
     (lines.join("\n"), String::new(), 0)
 }
 

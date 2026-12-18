@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - "plugins/runtime-cloudflare/worker/**"
+      - "plugins/runtime-cloudflare/isolate/**"
       - "plugins/runtime-cloudflare/sandboxd/**"
       - "crates/nacho-contracts/**"
       - "crates/nacho-kernel/**"

@@ -29,7 +29,10 @@ pub fn split_chains(input: &str) -> Vec<(ChainOp, String)> {
     let mut quote: Option<char> = None;
     while let Some(ch) = chars.next() {
         if let Some(q) = quote {
-            if ch == '\\' && q == '"' && let Some(escaped) = chars.next() {
+            if ch == '\\'
+                && q == '"'
+                && let Some(escaped) = chars.next()
+            {
                 current.push(ch);
                 current.push(escaped);
                 continue;
@@ -40,7 +43,9 @@ pub fn split_chains(input: &str) -> Vec<(ChainOp, String)> {
             current.push(ch);
             continue;
         }
-        if ch == '\\' && let Some(escaped) = chars.next() {
+        if ch == '\\'
+            && let Some(escaped) = chars.next()
+        {
             current.push(ch);
             current.push(escaped);
         } else if matches!(ch, '\'' | '"') {
@@ -80,7 +85,10 @@ pub fn split_pipes(input: &str) -> Vec<String> {
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
         if let Some(q) = quote {
-            if ch == '\\' && q == '"' && let Some(escaped) = chars.next() {
+            if ch == '\\'
+                && q == '"'
+                && let Some(escaped) = chars.next()
+            {
                 current.push(ch);
                 current.push(escaped);
                 continue;
@@ -89,7 +97,9 @@ pub fn split_pipes(input: &str) -> Vec<String> {
                 quote = None;
             }
             current.push(ch);
-        } else if ch == '\\' && let Some(escaped) = chars.next() {
+        } else if ch == '\\'
+            && let Some(escaped) = chars.next()
+        {
             current.push(ch);
             current.push(escaped);
         } else if matches!(ch, '\'' | '"') {
@@ -190,10 +200,10 @@ fn handle_redirect(
 pub fn parse_assignment(token: &str) -> Option<(String, String)> {
     let (key, val) = token.split_once('=')?;
     let valid = !key.is_empty()
-        && key
-            .chars()
-            .enumerate()
-            .all(|(i, c)| (i == 0 && (c.is_ascii_alphabetic() || c == '_')) || (i > 0 && (c.is_ascii_alphanumeric() || c == '_')));
+        && key.chars().enumerate().all(|(i, c)| {
+            (i == 0 && (c.is_ascii_alphabetic() || c == '_'))
+                || (i > 0 && (c.is_ascii_alphanumeric() || c == '_'))
+        });
     valid.then(|| (key.to_owned(), val.to_owned()))
 }
 

@@ -140,8 +140,7 @@ fn collect_ls_entries(
             None => out.push((rest.to_owned(), false, state.file_size(path))),
         }
     }
-    let mut combined: Vec<(String, bool, usize)> =
-        dirs.into_iter().map(|d| (d, true, 0)).collect();
+    let mut combined: Vec<(String, bool, usize)> = dirs.into_iter().map(|d| (d, true, 0)).collect();
     combined.extend(out);
     combined.sort_by(|a, b| a.0.cmp(&b.0));
     combined
@@ -241,16 +240,15 @@ fn matches_find_name(path: &str, pat: Option<&str>, ignore_case: bool) -> bool {
     }
 }
 
-fn collect_parent_dirs(
-    path: &str,
-    prefix: &str,
-    opts: &FindOpts,
-    out: &mut BTreeSet<String>,
-) {
+fn collect_parent_dirs(path: &str, prefix: &str, opts: &FindOpts, out: &mut BTreeSet<String>) {
     let rel = path.strip_prefix(prefix).unwrap_or(path);
     let mut cur = prefix.trim_end_matches('/').to_owned();
     let segments: Vec<&str> = rel.split('/').collect();
-    for (idx, seg) in segments.iter().take(segments.len().saturating_sub(1)).enumerate() {
+    for (idx, seg) in segments
+        .iter()
+        .take(segments.len().saturating_sub(1))
+        .enumerate()
+    {
         if opts.maxdepth.is_some_and(|max| idx + 1 > max) {
             break;
         }
@@ -408,7 +406,10 @@ pub fn cmd_cp(state: &mut ShellState, args: &[String]) -> (String, String, i32) 
     let copies: Vec<(String, String)> = state
         .files
         .iter()
-        .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|r| (format!("{dst}/{r}"), v.clone())))
+        .filter_map(|(k, v)| {
+            k.strip_prefix(&prefix)
+                .map(|r| (format!("{dst}/{r}"), v.clone()))
+        })
         .collect();
     if copies.is_empty() {
         return (String::new(), format!("cp: {}: No such file", pos[0]), 1);
@@ -508,7 +509,11 @@ pub fn cmd_stat(state: &ShellState, args: &[String]) -> (String, String, i32) {
     if state.dir_exists(&key) {
         return (format!("File: {key}\nType: directory"), String::new(), 0);
     }
-    (String::new(), format!("stat: cannot stat '{raw}': No such file"), 1)
+    (
+        String::new(),
+        format!("stat: cannot stat '{raw}': No such file"),
+        1,
+    )
 }
 
 pub fn cmd_test(state: &ShellState, args: &[String], bracket: bool) -> (String, String, i32) {
@@ -537,9 +542,7 @@ fn eval_test(state: &ShellState, args: &[String]) -> bool {
 fn eval_unary_test(state: &ShellState, op: &str, val: &str) -> bool {
     let resolved = resolve_path(&state.cwd, val);
     match op {
-        "-f" | "-s" => {
-            state.has_file(&resolved) && (op == "-f" || state.file_size(&resolved) > 0)
-        }
+        "-f" | "-s" => state.has_file(&resolved) && (op == "-f" || state.file_size(&resolved) > 0),
         "-d" => resolved.is_empty() || state.dir_exists(&resolved),
         "-e" => state.has_file(&resolved) || state.dir_exists(&resolved),
         "-z" => val.is_empty(),
@@ -576,7 +579,11 @@ pub fn cmd_du(state: &ShellState, args: &[String]) -> (String, String, i32) {
         .filter(|a| !a.starts_with('-'))
         .map(String::as_str)
         .collect();
-    let list = if targets.is_empty() { vec!["."] } else { targets };
+    let list = if targets.is_empty() {
+        vec!["."]
+    } else {
+        targets
+    };
     let mut lines = Vec::new();
     for raw in list {
         let key = resolve_path(&state.cwd, raw);

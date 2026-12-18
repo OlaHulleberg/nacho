@@ -36,7 +36,9 @@ pub fn cmd_printf(args: &[String]) -> (String, String, i32) {
     while let Some(ch) = chars.next() {
         if ch == '\\' {
             push_escape(&mut chars, &mut out);
-        } else if ch == '%' && let Some(spec) = chars.next() {
+        } else if ch == '%'
+            && let Some(spec) = chars.next()
+        {
             if spec == '%' {
                 out.push('%');
             } else {
@@ -82,7 +84,10 @@ pub fn cmd_wc(state: &ShellState, args: &[String], stdin: &str) -> (String, Stri
     let lines_only = args.iter().any(|a| a == "-l");
     let words_only = args.iter().any(|a| a == "-w");
     let bytes_only = args.iter().any(|a| a == "-c");
-    let path = args.iter().find(|a| !a.starts_with('-')).map(String::as_str);
+    let path = args
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map(String::as_str);
     let Ok(text) = read_input(state, path, stdin) else {
         return (String::new(), "wc: file not found".to_owned(), 1);
     };
@@ -141,17 +146,16 @@ pub fn cmd_rg_files(state: &ShellState, args: &[String]) -> (String, String, i32
     let mut matches = Vec::new();
     for path in &state.known {
         let under = paths.iter().any(|target| {
-            target.is_empty()
-                || path == target
-                || path.starts_with(&format!("{target}/"))
+            target.is_empty() || path == target || path.starts_with(&format!("{target}/"))
         });
         if !under {
             continue;
         }
         if !globs.is_empty()
-            && !globs
-                .iter()
-                .any(|pattern| glob_match(pattern, path) || glob_match(pattern, path.rsplit('/').next().unwrap_or(path)))
+            && !globs.iter().any(|pattern| {
+                glob_match(pattern, path)
+                    || glob_match(pattern, path.rsplit('/').next().unwrap_or(path))
+            })
         {
             continue;
         }
@@ -221,9 +225,9 @@ pub fn cmd_grep(state: &ShellState, args: &[String], stdin: &str) -> (String, St
 }
 
 fn matches_any_target(path: &str, targets: &[String]) -> bool {
-    targets.iter().any(|t| {
-        t.is_empty() || path == t || path.starts_with(&format!("{t}/"))
-    })
+    targets
+        .iter()
+        .any(|t| t.is_empty() || path == t || path.starts_with(&format!("{t}/")))
 }
 
 fn scan_text(
@@ -274,7 +278,10 @@ pub fn cmd_sort(state: &ShellState, args: &[String], stdin: &str) -> (String, St
     let reverse = args.iter().any(|a| a.starts_with('-') && a.contains('r'));
     let numeric = args.iter().any(|a| a.starts_with('-') && a.contains('n'));
     let unique = args.iter().any(|a| a.starts_with('-') && a.contains('u'));
-    let path = args.iter().find(|a| !a.starts_with('-')).map(String::as_str);
+    let path = args
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map(String::as_str);
     let Ok(text) = read_input(state, path, stdin) else {
         return (String::new(), "sort: file not found".to_owned(), 1);
     };
@@ -300,7 +307,10 @@ pub fn cmd_sort(state: &ShellState, args: &[String], stdin: &str) -> (String, St
 pub fn cmd_uniq(state: &ShellState, args: &[String], stdin: &str) -> (String, String, i32) {
     let count = args.iter().any(|a| a.starts_with('-') && a.contains('c'));
     let dup_only = args.iter().any(|a| a.starts_with('-') && a.contains('d'));
-    let path = args.iter().find(|a| !a.starts_with('-')).map(String::as_str);
+    let path = args
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map(String::as_str);
     let Ok(text) = read_input(state, path, stdin) else {
         return (String::new(), "uniq: file not found".to_owned(), 1);
     };
@@ -380,12 +390,18 @@ fn apply_cut(line: &str, delim: char, fields: Option<&str>, chars_spec: Option<&
     if let Some(spec) = chars_spec {
         let chars: Vec<char> = line.chars().collect();
         let idxs = parse_indices(spec, chars.len());
-        return idxs.into_iter().filter_map(|i| chars.get(i).copied()).collect();
+        return idxs
+            .into_iter()
+            .filter_map(|i| chars.get(i).copied())
+            .collect();
     }
     if let Some(spec) = fields {
         let parts: Vec<&str> = line.split(delim).collect();
         let idxs = parse_indices(spec, parts.len());
-        let picked: Vec<&str> = idxs.into_iter().filter_map(|i| parts.get(i).copied()).collect();
+        let picked: Vec<&str> = idxs
+            .into_iter()
+            .filter_map(|i| parts.get(i).copied())
+            .collect();
         return picked.join(&delim.to_string());
     }
     line.to_owned()
@@ -691,7 +707,10 @@ pub fn cmd_env(state: &ShellState, args: &[String]) -> (String, String, i32) {
 }
 
 pub fn cmd_nl(state: &ShellState, args: &[String], stdin: &str) -> (String, String, i32) {
-    let path = args.iter().find(|a| !a.starts_with('-')).map(String::as_str);
+    let path = args
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map(String::as_str);
     let Ok(text) = read_input(state, path, stdin) else {
         return (String::new(), "nl: file not found".to_owned(), 1);
     };
@@ -704,7 +723,10 @@ pub fn cmd_nl(state: &ShellState, args: &[String], stdin: &str) -> (String, Stri
 }
 
 pub fn cmd_tac(state: &ShellState, args: &[String], stdin: &str) -> (String, String, i32) {
-    let path = args.iter().find(|a| !a.starts_with('-')).map(String::as_str);
+    let path = args
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map(String::as_str);
     let Ok(text) = read_input(state, path, stdin) else {
         return (String::new(), "tac: file not found".to_owned(), 1);
     };
@@ -713,7 +735,10 @@ pub fn cmd_tac(state: &ShellState, args: &[String], stdin: &str) -> (String, Str
 }
 
 pub fn cmd_rev(state: &ShellState, args: &[String], stdin: &str) -> (String, String, i32) {
-    let path = args.iter().find(|a| !a.starts_with('-')).map(String::as_str);
+    let path = args
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map(String::as_str);
     let Ok(text) = read_input(state, path, stdin) else {
         return (String::new(), "rev: file not found".to_owned(), 1);
     };
