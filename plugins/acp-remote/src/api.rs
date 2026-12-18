@@ -1746,22 +1746,10 @@ fn resolve_harness_models(
         return (ids, labels, levels);
     }
     if !harness.models.is_empty() {
-        let levels = harness
-            .models
-            .iter()
-            .map(|model| {
-                let model_levels = harness
-                    .model_reasoning_levels
-                    .get(model)
-                    .cloned()
-                    .unwrap_or_default();
-                (model.clone(), model_levels)
-            })
-            .collect();
         return (
             harness.models.clone(),
             harness.model_labels.clone(),
-            levels,
+            harness.model_reasoning_levels.clone(),
         );
     }
     (
