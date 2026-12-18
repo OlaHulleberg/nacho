@@ -698,26 +698,28 @@ fn reconnect_open_refreshes_lease_and_invalidates_update_cache() {
 #[test]
 fn passive_root_watch_attaches_for_active_descendant_and_preserves_statuses() {
     let host = enrolled();
-    put(&host, "sessions", "root", session_meta_value("root", "thread", None));
+    let root = "passive-root";
+    let child = "passive-child";
+    put(&host, "sessions", root, session_meta_value(root, "thread", None));
     put(
         &host,
         "sessions",
-        "child",
-        session_meta_value("child", "subagent", Some("root")),
+        child,
+        session_meta_value(child, "subagent", Some(root)),
     );
-    put(&host, "runtime_threads", "root", json!(RUNTIME_ID));
-    put(&host, "runtime_threads", "child", json!(RUNTIME_ID));
-    select(&host, "root", "chat");
+    put(&host, "runtime_threads", root, json!(RUNTIME_ID));
+    put(&host, "runtime_threads", child, json!(RUNTIME_ID));
+    select(&host, root, "chat");
     block_on(api::mount(&host)).unwrap();
     watch_event(&host, "account", 1, json!({"kind":"open","status":101}));
     frame(
         &host,
         1,
-        json!({"type":"hello","rev":8,"active_sessions":["child"]}),
+        json!({"type":"hello","rev":8,"active_sessions":[child]}),
     );
-    assert_eq!(host.stored("loop_status", "child").unwrap()["running"], true);
-    assert_eq!(host.stored("loop_status", "child").unwrap()["owner"], "remote");
-    assert!(host.stored("loop_status", "root").is_none());
+    assert_eq!(host.stored("loop_status", child).unwrap()["running"], true);
+    assert_eq!(host.stored("loop_status", child).unwrap()["owner"], "remote");
+    assert!(host.stored("loop_status", root).is_none());
     let watch = host
         .watches
         .lock()
@@ -726,17 +728,17 @@ fn passive_root_watch_attaches_for_active_descendant_and_preserves_statuses() {
         .find(|watch| watch["key"] == "turn")
         .cloned()
         .unwrap();
-    assert_eq!(watch["session_id"], "root");
+    assert_eq!(watch["session_id"], root);
     assert_eq!(
         watch["url"],
-        format!("{}/sessions/root/turn/stream", worker_url())
+        format!("{}/sessions/{root}/turn/stream", worker_url())
     );
     frame(
         &host,
         1,
         json!({"type":"hello","rev":9,"active_sessions":[]}),
     );
-    assert_eq!(host.stored("loop_status", "child").unwrap()["running"], false);
+    assert_eq!(host.stored("loop_status", child).unwrap()["running"], false);
 }
 
 #[test]
