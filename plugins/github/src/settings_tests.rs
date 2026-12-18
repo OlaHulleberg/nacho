@@ -17,6 +17,11 @@ impl SettingsHost {
         match (service, method) {
             (services::DECISIONS, "list") => Ok(json!({"decisions":self.decisions})),
             (services::RUNTIMES, "list") if !self.cloud => Ok(runtimes()),
+            (services::SHELL_LOCAL, "run") => Ok(json!({
+                "stdout": "ghp_cli_secret\n",
+                "stderr": "",
+                "exit_code": 0
+            })),
             ("test.runtime", "integration_settings") if !self.cloud => {
                 self.runtime.call(input, |_| unreachable!())
             }
@@ -103,13 +108,17 @@ async fn single_account_lifecycle_on_both_hosts() {
         for absent in [
             "Local ",
             "Cloud ",
-            "gh CLI",
             "Fingerprint",
             "api.github.com",
             "GitHub App",
             "Review in For you.",
         ] {
             assert!(!text.contains(absent), "{absent}");
+        }
+        if cloud {
+            assert!(!text.contains("Use gh CLI"));
+        } else {
+            assert!(text.contains("Use gh CLI"));
         }
         assert_eq!(text.matches("Connected as octocat").count(), 1);
         assert!(text.contains("All repositories use your default access."));
@@ -215,4 +224,33 @@ async fn counted_decisions_include_only_pending_github_requests() {
             .to_string()
             .contains("Review in For you.")
     );
+}
+
+#[tokio::test]
+async fn gh_cli_button_imports_the_local_login_into_the_cloud_account() {
+    let host = SettingsHost::default();
+    host.runtime.0.lock().unwrap()["connected"] = json!(false);
+    let page = host.render().await;
+    let button = control(&page, "github-cloud-gh-cli");
+    assert_eq!(button["action_id"], "cloud_connect_gh_cli");
+    assert_eq!(button["icon"], "terminal");
+    let result = host.submit(button).await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert!(!result.to_string().contains("ghp_cli_secret"));
+    assert_eq!(host.runtime.0.lock().unwrap()["connected"], true);
+
+    let cloud = SettingsHost {
+        cloud: true,
+        ..Default::default()
+    };
+    cloud.runtime.0.lock().unwrap()["connected"] = json!(false);
+    let page = cloud.render().await;
+    assert!(find(&page, "github-cloud-gh-cli").is_none());
+    let result = cloud
+        .submit(&json!({
+            "action_id": "cloud_connect_gh_cli",
+            "payload": {"expected_generation": 3, "expected_policy_revision": 7}
+        }))
+        .await;
+    assert_eq!(result["ok"], false);
 }

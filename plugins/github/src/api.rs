@@ -133,6 +133,7 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<UiActionRe
         "cloud_connect" | "cloud_disconnect" | "cloud_reset" => {
             account_action(host, &request.action_id, &request.payload).await
         }
+        "cloud_connect_gh_cli" => connect_gh_cli(host, &request.payload).await,
         "cloud_set_policy" => cloud_set_policy(host, &request.payload).await,
         _ => policy_action(host, request).await,
     }
@@ -244,6 +245,24 @@ async fn account_action<H: Host>(
     crate::cloud::emit_invalidation(host).await;
     write::emit_state_ui(host).await;
     ui_result(result.and_then(|view| encode(&view)))
+}
+
+async fn connect_gh_cli<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    if host.cloud() {
+        return Ok(failed(
+            "GitHub CLI import is only available in the desktop app.",
+        ));
+    }
+    let token = match client::discover_gh_cli_token(host).await {
+        Ok(token) => token,
+        Err(error) => return Ok(failed(&error.message)),
+    };
+    let mut request = payload.clone();
+    if let Some(object) = request.as_object_mut() {
+        object.insert("token".to_owned(), json!(token));
+        object.insert("auth_mode".to_owned(), json!("token"));
+    }
+    account_action(host, "cloud_connect", &request).await
 }
 
 async fn cloud_set_policy<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {

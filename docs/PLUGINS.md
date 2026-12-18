@@ -175,7 +175,7 @@ A native plugin that only displays the official catalog can call `nacho_plugin_r
 
 ### GitHub write approvals
 
-**Settings → GitHub** manages a single account for desktop and cloud threads. Connect with a GitHub access token. Desktop tools use a ready runtime with `integration_settings_v1` to fetch the account and forward GitHub API requests. The Worker checks the credential generation and policy revision before making a request. If the account is unavailable, structured GitHub tools stop. Local shell `git` and `gh` continue to use their own credentials.
+**Settings → GitHub** manages a single account for desktop and cloud threads. Connect with a GitHub access token, or on desktop use **Use gh CLI** to read `gh auth token` and connect that login. Desktop tools use a ready runtime with `integration_settings_v1` to fetch the account and forward GitHub API requests. The Worker checks the credential generation and policy revision before making a request. If the account is unavailable, structured GitHub tools stop. Local shell `git` and `gh` continue to use their own credentials.
 
 To allow automatic writes to one repository, set **Default access** to **Ask before writing**, then expand **Add repository** under **Repository rules**. Enter `owner/repository` and choose **Full access** in the **Save as** row. Each access button saves immediately. Expand an existing rule to change its access or branches, or choose **Remove** to restore the default.
 

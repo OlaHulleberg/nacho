@@ -84,7 +84,7 @@ async fn settings_page<H: Host>(host: &H) -> UiNode {
             {
                 view.warning = Some(issue.message);
             }
-            sections.push(policy::account(&view, pending_count(host).await));
+            sections.push(policy::account(&view, pending_count(host).await, !host.cloud()));
             if view.connected || !view.repo_policies.is_empty() {
                 sections.push(repositories::group(&view));
             }

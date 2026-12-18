@@ -1,10 +1,11 @@
 use nacho_contracts::accounts::{AccountProvider, AccountScope, AccountStatus, RegisterAccountReq};
 use nacho_contracts::github::{GithubConfig, GithubStatusRes};
 use nacho_contracts::http::HttpResponse;
+use nacho_contracts::projects::{ShellRunReq, ShellRunRes};
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
 
-use crate::host::{Host, HostError, call_void};
+use crate::host::{Host, HostError, call_json, call_void};
 use crate::manifest::{DEFAULT_API_BASE, ID};
 use crate::url::repo_prefix;
 
@@ -53,6 +54,48 @@ pub(crate) fn extract_url_host(url: &str) -> Option<String> {
 
 pub(crate) async fn require_config<H: Host>(host: &H) -> Result<GithubConfig, HostError> {
     crate::cloud::config(host).await
+}
+
+pub(crate) async fn discover_gh_cli_token<H: Host>(host: &H) -> Result<String, HostError> {
+    let req = ShellRunReq {
+        cwd: ".".to_owned(),
+        command: "gh auth token".to_owned(),
+        timeout_ms: Some(4_000),
+        session_id: None,
+        stdin: None,
+    };
+    let res: ShellRunRes = call_json(host, services::SHELL_LOCAL, "run", &req)
+        .await
+        .map_err(|error| {
+            if matches!(
+                error.code.as_str(),
+                "service_not_found" | "unknown_service" | "unknown_method"
+            ) {
+                HostError::new(
+                    "github_cli_unavailable",
+                    "GitHub CLI import is only available in the desktop app.",
+                )
+            } else {
+                HostError::new(
+                    "github_cli_unavailable",
+                    "Could not read the GitHub CLI login. Run `gh auth login` and try again.",
+                )
+            }
+        })?;
+    let token = res.stdout.trim().to_owned();
+    if res.exit_code != 0 || token.is_empty() {
+        return Err(HostError::new(
+            "github_cli_unavailable",
+            "No GitHub CLI login found. Run `gh auth login` and try again.",
+        ));
+    }
+    if token.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err(HostError::new(
+            "github_cli_invalid",
+            "GitHub CLI returned an invalid token. Run `gh auth login` and try again.",
+        ));
+    }
+    Ok(token)
 }
 
 pub(crate) fn api_base(cfg: &GithubConfig) -> &str {
