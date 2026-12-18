@@ -146,6 +146,66 @@ for line in sys.stdin:
 }
 
 #[tokio::test]
+async fn acp_model_discovery_probes_thought_levels_per_model() {
+    let script = r#"
+import json, sys
+def options(model, levels):
+    return [
+        {"id":"model","category":"model","currentValue":model,"options":[
+            {"value":"m1","name":"Model One"},{"value":"m2","name":"Model Two"}
+        ]},
+        {"id":"thinking","category":"thought_level","currentValue":levels[0],"options":[
+            {"value":level,"name":level} for level in levels
+        ]},
+    ]
+for line in sys.stdin:
+    msg = json.loads(line)
+    m, i = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":i,"result":{}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":i,"result":{
+            "sessionId":"s-per-model",
+            "configOptions": options("m1", ["low", "high"]),
+        }}), flush=True)
+    elif m == "session/set_config_option":
+        value = msg.get("params", {}).get("value")
+        levels = ["none", "low", "high", "max"] if value == "m2" else ["low", "high"]
+        print(json.dumps({"jsonrpc":"2.0","id":i,"result":{
+            "configOptions": options(value, levels),
+        }}), flush=True)
+"#;
+    let harness = python_harness(
+        "acp-per-model",
+        AcpHarnessLaunchSpec {
+            base_args: vec!["-u".to_owned(), "-c".to_owned(), script.to_owned()],
+            model_discovery: AcpModelDiscovery::AcpSession,
+            ..AcpHarnessLaunchSpec::default()
+        },
+    );
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let catalog = crate::models::discover_models(&state, &harness, true)
+        .await
+        .unwrap();
+    use nacho_contracts::llm::ReasoningEffort;
+    assert_eq!(catalog.models.len(), 2);
+    assert_eq!(
+        catalog.models[0].reasoning_levels,
+        vec![ReasoningEffort::Low, ReasoningEffort::High]
+    );
+    assert_eq!(
+        catalog.models[1].reasoning_levels,
+        vec![
+            ReasoningEffort::Off,
+            ReasoningEffort::Low,
+            ReasoningEffort::High,
+            ReasoningEffort::Extra,
+        ]
+    );
+    state.evict_warm_for_harness(&harness.id).await;
+}
+
+#[tokio::test]
 async fn acp_probe_cleanup_does_not_block_on_slow_session_delete() {
     let delete_marker = std::env::temp_dir().join(format!(
         "nacho-slow-del-{}.txt",
