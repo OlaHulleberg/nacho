@@ -201,6 +201,10 @@ pub(crate) async fn dispatch_internal(
             if matches!(
                 path,
                 "/internal/github/connect"
+                    | "/internal/github/device-start"
+                    | "/internal/github/device-poll"
+                    | "/internal/github/device-cancel"
+                    | "/internal/github/check-installation"
                     | "/internal/github/disconnect"
                     | "/internal/github/reset"
                     | "/internal/github/set-policy"
@@ -215,20 +219,32 @@ pub(crate) async fn dispatch_internal(
     }
 }
 
+fn internal_settings_action(path: &str) -> Option<&'static str> {
+    match path {
+        "/internal/github/connect" => Some("connect"),
+        "/internal/github/device-start" => Some("device-start"),
+        "/internal/github/device-poll" => Some("device-poll"),
+        "/internal/github/device-cancel" => Some("device-cancel"),
+        "/internal/github/check-installation" => Some("check-installation"),
+        "/internal/github/disconnect" => Some("disconnect"),
+        "/internal/github/reset" => Some("reset"),
+        _ => None,
+    }
+}
+
 async fn dispatch_internal_action(
     host: &KernelHost,
     db: &Db,
     path: &str,
     input: Value,
 ) -> Result<Value, AuthorityError> {
+    if let Some(action) = internal_settings_action(path) {
+        let request = json!({"action":action,"payload":input});
+        return encode(service::settings_post(host, db, request).await?);
+    }
     match path {
         "/internal/github/account-status" => Ok(serde_json::to_value(service::account_status(db)?)
             .map_err(|_| AuthorityError::new(500, "encode", "Encode failed."))?),
-        "/internal/github/connect" | "/internal/github/disconnect" | "/internal/github/reset" => {
-            let action = path.trim_start_matches("/internal/github/");
-            let request = json!({"action":action,"payload":input});
-            encode(service::settings_post(host, db, request).await?)
-        }
         "/internal/github/set-policy" => {
             let req: GithubAuthoritySetPolicyReq = decode(input)?;
             let view = service::set_policy_req(db, req)?;
@@ -262,6 +278,7 @@ async fn dispatch_internal_action(
         "/internal/github/upstream" => {
             let body: UpstreamBody = decode(input)?;
             let auth = service::upstream_auth(
+                host,
                 db,
                 body.expected_generation,
                 body.expected_policy_revision,

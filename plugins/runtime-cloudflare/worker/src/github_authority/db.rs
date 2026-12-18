@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::github::{
-    GithubAuthMode, GithubCloudAccountView, GithubCloudRepoPolicy, GithubCloudWritePolicy,
+    GithubAuthMode, GithubCloudAccountView, GithubCloudDeviceFlowView, GithubCloudRepoPolicy,
+    GithubCloudWritePolicy,
 };
 use serde_json::Value;
 
@@ -31,13 +32,53 @@ pub(crate) const CAPABILITY_VERSION: u32 = 1;
 
 pub(crate) struct ConnectRecord<'a> {
     pub token: &'a str,
+    pub refresh_token: Option<&'a str>,
+    pub token_expires_at_ms: Option<u64>,
+    pub refresh_token_expires_at_ms: Option<u64>,
     pub auth_mode: &'a str,
     pub identity: &'a str,
     pub app_id: Option<&'a str>,
     pub installation_id: Option<&'a str>,
+    pub warning: Option<&'a str>,
     pub expected_generation: u64,
     pub expected_policy_revision: u64,
     pub now: i64,
+}
+
+pub(crate) struct DeviceFlowRecord<'a> {
+    pub device_code: &'a str,
+    pub user_code: &'a str,
+    pub verification_uri: &'a str,
+    pub expires_at_ms: u64,
+    pub interval_secs: u64,
+    pub last_poll_ms: u64,
+    pub now: i64,
+}
+
+pub(crate) struct RefreshRecord<'a> {
+    pub old_token: &'a str,
+    pub new_token: &'a str,
+    pub refresh_token: Option<&'a str>,
+    pub token_expires_at_ms: Option<u64>,
+    pub refresh_token_expires_at_ms: Option<u64>,
+    pub now: i64,
+}
+
+pub(crate) struct DeviceFlowRow {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_at_ms: u64,
+}
+
+impl DeviceFlowRow {
+    pub(crate) fn view(&self) -> GithubCloudDeviceFlowView {
+        GithubCloudDeviceFlowView {
+            user_code: self.user_code.clone(),
+            verification_uri: self.verification_uri.clone(),
+            expires_at_ms: self.expires_at_ms,
+        }
+    }
 }
 
 pub(crate) struct PolicyUpdate<'a> {
@@ -65,6 +106,9 @@ pub(crate) struct Db(pub std::sync::Mutex<rusqlite::Connection>);
 pub(crate) struct AccountRow {
     pub connected: bool,
     pub token: Option<String>,
+    pub refresh_token: Option<String>,
+    pub token_expires_at_ms: Option<u64>,
+    pub refresh_token_expires_at_ms: Option<u64>,
     pub auth_mode: Option<String>,
     pub identity: Option<String>,
     pub app_id: Option<String>,
@@ -75,6 +119,7 @@ pub(crate) struct AccountRow {
     pub repo_policies: Vec<GithubCloudRepoPolicy>,
     pub warning: Option<String>,
     pub updated_at_ms: u64,
+    pub device_flow: Option<GithubCloudDeviceFlowView>,
 }
 
 impl Default for AccountRow {
@@ -82,6 +127,9 @@ impl Default for AccountRow {
         Self {
             connected: false,
             token: None,
+            refresh_token: None,
+            token_expires_at_ms: None,
+            refresh_token_expires_at_ms: None,
             auth_mode: None,
             identity: None,
             app_id: None,
@@ -92,6 +140,7 @@ impl Default for AccountRow {
             repo_policies: Vec::new(),
             warning: None,
             updated_at_ms: 0,
+            device_flow: None,
         }
     }
 }
@@ -111,6 +160,7 @@ impl AccountRow {
             capability_version: CAPABILITY_VERSION,
             updated_at_ms: (self.updated_at_ms > 0).then_some(self.updated_at_ms),
             repo_policies: self.repo_policies.clone(),
+            device_flow: self.device_flow.clone(),
         }
     }
 }
@@ -119,6 +169,7 @@ fn parse_auth_mode(raw: Option<&str>) -> Option<GithubAuthMode> {
     match raw {
         Some("token") => Some(GithubAuthMode::Token),
         Some("app_installation") => Some(GithubAuthMode::AppInstallation),
+        Some("app_user") => Some(GithubAuthMode::AppUser),
         _ => None,
     }
 }
@@ -142,7 +193,7 @@ impl Db {
         self.0
             .exec(include_str!("schema.sql"), Vec::new())
             .map_err(|_| storage_failure())?;
-        Ok(())
+        self.migrate()
     }
 
     fn rows(&self, sql: &str, params: Vec<Param>) -> Result<Vec<Value>> {
@@ -164,7 +215,8 @@ impl Db {
         let conn = self.0.lock().map_err(|_| storage_failure())?;
         conn.execute_batch(include_str!("schema.sql"))
             .map_err(|_| storage_failure())?;
-        Ok(())
+        drop(conn);
+        self.migrate()
     }
 
     pub(crate) fn rows(&self, sql: &str, params: Vec<Value>) -> Result<Vec<Value>> {
@@ -216,6 +268,33 @@ impl Db {
 }
 
 impl Db {
+    fn migrate(&self) -> Result<()> {
+        let columns = self.rows("PRAGMA table_info(github_cloud_account)", Vec::new())?;
+        let names: Vec<&str> = columns
+            .iter()
+            .filter_map(|row| row["name"].as_str())
+            .collect();
+        for (name, ddl) in [
+            (
+                "refresh_token",
+                "ALTER TABLE github_cloud_account ADD COLUMN refresh_token TEXT",
+            ),
+            (
+                "token_expires_at_ms",
+                "ALTER TABLE github_cloud_account ADD COLUMN token_expires_at_ms INTEGER",
+            ),
+            (
+                "refresh_token_expires_at_ms",
+                "ALTER TABLE github_cloud_account ADD COLUMN refresh_token_expires_at_ms INTEGER",
+            ),
+        ] {
+            if !names.contains(&name) {
+                self.exec(ddl, Vec::new())?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn ensure_row(&self, now: i64) -> Result<()> {
         self.exec(
             "INSERT OR IGNORE INTO github_cloud_account(id,connected,credential_generation,policy,policy_revision,repo_policies_json,created_at_ms,updated_at_ms) VALUES(1,0,0,'full_access',0,'[]',?,?)",
@@ -226,16 +305,22 @@ impl Db {
     pub(crate) fn load(&self) -> Result<AccountRow> {
         let row = self
             .rows(
-                "SELECT connected,token,auth_mode,identity,app_id,installation_id,credential_generation,policy,policy_revision,repo_policies_json,warning,updated_at_ms FROM github_cloud_account WHERE id=1 LIMIT 1",
+                "SELECT connected,token,refresh_token,token_expires_at_ms,refresh_token_expires_at_ms,auth_mode,identity,app_id,installation_id,credential_generation,policy,policy_revision,repo_policies_json,warning,updated_at_ms FROM github_cloud_account WHERE id=1 LIMIT 1",
                 vec![],
             )?
             .pop();
         let Some(row) = row else {
-            return Ok(AccountRow::default());
+            return Ok(AccountRow {
+                device_flow: self.load_device_flow()?.map(|flow| flow.view()),
+                ..AccountRow::default()
+            });
         };
         Ok(AccountRow {
             connected: row["connected"] == 1,
             token: row["token"].as_str().map(str::to_owned),
+            refresh_token: row["refresh_token"].as_str().map(str::to_owned),
+            token_expires_at_ms: row["token_expires_at_ms"].as_u64(),
+            refresh_token_expires_at_ms: row["refresh_token_expires_at_ms"].as_u64(),
             auth_mode: row["auth_mode"].as_str().map(str::to_owned),
             identity: row["identity"].as_str().map(str::to_owned),
             app_id: row["app_id"].as_str().map(str::to_owned),
@@ -252,6 +337,7 @@ impl Db {
                 .unwrap_or_default(),
             warning: row["warning"].as_str().map(str::to_owned),
             updated_at_ms: row["updated_at_ms"].as_u64().unwrap_or_default(),
+            device_flow: self.load_device_flow()?.map(|flow| flow.view()),
         })
     }
 
@@ -259,16 +345,60 @@ impl Db {
         Ok(self.load()?.view())
     }
 
+    pub(crate) fn save_device_flow(&self, record: DeviceFlowRecord<'_>) -> Result<()> {
+        self.exec(
+            "INSERT INTO github_cloud_device_flow(id,device_code,user_code,verification_uri,expires_at_ms,interval_secs,last_poll_ms,created_at_ms) VALUES(1,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET device_code=excluded.device_code,user_code=excluded.user_code,verification_uri=excluded.verification_uri,expires_at_ms=excluded.expires_at_ms,interval_secs=excluded.interval_secs,last_poll_ms=excluded.last_poll_ms,created_at_ms=excluded.created_at_ms",
+            vec![
+                record.device_code.into(),
+                record.user_code.into(),
+                record.verification_uri.into(),
+                (record.expires_at_ms as i64).into(),
+                (record.interval_secs as i64).into(),
+                (record.last_poll_ms as i64).into(),
+                record.now.into(),
+            ],
+        )
+    }
+
+    pub(crate) fn load_device_flow(&self) -> Result<Option<DeviceFlowRow>> {
+        let row = self
+            .rows(
+                "SELECT device_code,user_code,verification_uri,expires_at_ms FROM github_cloud_device_flow WHERE id=1 LIMIT 1",
+                vec![],
+            )?
+            .pop();
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(DeviceFlowRow {
+            device_code: row["device_code"].as_str().unwrap_or_default().to_owned(),
+            user_code: row["user_code"].as_str().unwrap_or_default().to_owned(),
+            verification_uri: row["verification_uri"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            expires_at_ms: row["expires_at_ms"].as_u64().unwrap_or_default(),
+        }))
+    }
+
+    pub(crate) fn clear_device_flow(&self) -> Result<()> {
+        self.exec("DELETE FROM github_cloud_device_flow WHERE id=1", vec![])
+    }
+
     pub(crate) fn save_connected(&self, record: ConnectRecord<'_>) -> Result<AccountRow> {
         self.ensure_row(record.now)?;
         let changed = self.rows(
-            "UPDATE github_cloud_account SET connected=1,token=?,auth_mode=?,identity=?,app_id=?,installation_id=?,credential_generation=credential_generation+1,warning=NULL,updated_at_ms=?,disconnected_at_ms=NULL WHERE id=1 AND credential_generation=? AND policy_revision=? RETURNING id",
+            "UPDATE github_cloud_account SET connected=1,token=?,refresh_token=?,token_expires_at_ms=?,refresh_token_expires_at_ms=?,auth_mode=?,identity=?,app_id=?,installation_id=?,credential_generation=credential_generation+1,warning=?,updated_at_ms=?,disconnected_at_ms=NULL WHERE id=1 AND credential_generation=? AND policy_revision=? RETURNING id",
             vec![
                 record.token.into(),
+                record.refresh_token.into(),
+                record.token_expires_at_ms.map(|value| value as i64).into(),
+                record.refresh_token_expires_at_ms.map(|value| value as i64).into(),
                 record.auth_mode.into(),
                 record.identity.into(),
                 record.app_id.into(),
                 record.installation_id.into(),
+                record.warning.into(),
                 record.now.into(),
                 (record.expected_generation as i64).into(),
                 (record.expected_policy_revision as i64).into(),
@@ -281,6 +411,7 @@ impl Db {
                 "Cloud GitHub account changed. Refresh settings and retry.",
             ));
         }
+        self.clear_device_flow()?;
         self.load()
     }
 
@@ -293,7 +424,7 @@ impl Db {
     ) -> Result<AccountRow> {
         self.ensure_row(now)?;
         let changed = self.rows(
-            "UPDATE github_cloud_account SET connected=0,token=NULL,auth_mode=NULL,identity=NULL,app_id=NULL,installation_id=NULL,credential_generation=credential_generation+1,warning=?,updated_at_ms=?,disconnected_at_ms=? WHERE id=1 AND credential_generation=? AND policy_revision=? RETURNING id",
+            "UPDATE github_cloud_account SET connected=0,token=NULL,refresh_token=NULL,token_expires_at_ms=NULL,refresh_token_expires_at_ms=NULL,auth_mode=NULL,identity=NULL,app_id=NULL,installation_id=NULL,credential_generation=credential_generation+1,warning=?,updated_at_ms=?,disconnected_at_ms=? WHERE id=1 AND credential_generation=? AND policy_revision=? RETURNING id",
             vec![
                 warning.into(),
                 now.into(),
@@ -309,6 +440,7 @@ impl Db {
                 "Cloud GitHub account changed. Refresh settings and retry.",
             ));
         }
+        self.clear_device_flow()?;
         self.load()
     }
 
@@ -320,7 +452,7 @@ impl Db {
     ) -> Result<AccountRow> {
         self.ensure_row(now)?;
         let changed = self.rows(
-            "UPDATE github_cloud_account SET connected=0,token=NULL,auth_mode=NULL,identity=NULL,app_id=NULL,installation_id=NULL,credential_generation=credential_generation+1,policy='full_access',policy_revision=policy_revision+1,repo_policies_json='[]',warning=?,updated_at_ms=?,disconnected_at_ms=? WHERE id=1 AND credential_generation=? AND policy_revision=? RETURNING id",
+            "UPDATE github_cloud_account SET connected=0,token=NULL,refresh_token=NULL,token_expires_at_ms=NULL,refresh_token_expires_at_ms=NULL,auth_mode=NULL,identity=NULL,app_id=NULL,installation_id=NULL,credential_generation=credential_generation+1,policy='full_access',policy_revision=policy_revision+1,repo_policies_json='[]',warning=?,updated_at_ms=?,disconnected_at_ms=? WHERE id=1 AND credential_generation=? AND policy_revision=? RETURNING id",
             vec![
                 "Cloud GitHub was reset. Connect an account in Cloud settings.".into(),
                 now.into(),
@@ -336,6 +468,34 @@ impl Db {
                 "Cloud GitHub account changed. Refresh settings and retry.",
             ));
         }
+        self.clear_device_flow()?;
+        self.load()
+    }
+
+    pub(crate) fn update_refreshed_token(&self, record: RefreshRecord<'_>) -> Result<AccountRow> {
+        let _ = self.rows(
+            "UPDATE github_cloud_account SET token=?,refresh_token=?,token_expires_at_ms=?,refresh_token_expires_at_ms=?,updated_at_ms=? WHERE id=1 AND token=? RETURNING id",
+            vec![
+                record.new_token.into(),
+                record.refresh_token.into(),
+                record.token_expires_at_ms.map(|value| value as i64).into(),
+                record
+                    .refresh_token_expires_at_ms
+                    .map(|value| value as i64)
+                    .into(),
+                record.now.into(),
+                record.old_token.into(),
+            ],
+        )?;
+        self.load()
+    }
+
+    pub(crate) fn update_warning(&self, warning: Option<&str>, now: i64) -> Result<AccountRow> {
+        self.ensure_row(now)?;
+        let _ = self.rows(
+            "UPDATE github_cloud_account SET warning=?,updated_at_ms=? WHERE id=1 RETURNING id",
+            vec![warning.into(), now.into()],
+        )?;
         self.load()
     }
 

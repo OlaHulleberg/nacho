@@ -113,6 +113,10 @@ fn ensure_caller(caller: &Caller) -> Result<(), KernelError> {
 async fn forward_session(env: &worker::Env, method: &str, input: Value) -> Result<Value, AuthorityError> {
     let path = match method {
         "connect" => "/internal/github/connect",
+        "device_start" => "/internal/github/device-start",
+        "device_poll" => "/internal/github/device-poll",
+        "device_cancel" => "/internal/github/device-cancel",
+        "check_installation" => "/internal/github/check-installation",
         "disconnect" => "/internal/github/disconnect",
         "reset" => "/internal/github/reset",
         "account_status" => "/internal/github/account-status",
@@ -142,8 +146,15 @@ async fn dispatch_ui<H: AuthorityHost>(
     input: Value,
 ) -> Result<Value, AuthorityError> {
     match method {
-        "connect" | "disconnect" | "reset" => {
-            let request = serde_json::json!({"action":method,"payload":input});
+        "connect"
+        | "device_start"
+        | "device_poll"
+        | "device_cancel"
+        | "check_installation"
+        | "disconnect"
+        | "reset" => {
+            let action = method.replace('_', "-");
+            let request = serde_json::json!({"action":action,"payload":input});
             json_value(&service::settings_post(host, db, request).await?)
         }
         "account_status" => json_value(&service::account_status(db)?),

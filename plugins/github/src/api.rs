@@ -10,7 +10,7 @@ use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde_json::{Value, json};
 
 use crate::client;
-use crate::host::{Host, HostError, decode, encode};
+use crate::host::{Host, HostError, call_json, decode, encode};
 use crate::ops;
 use crate::tools;
 use crate::ui;
@@ -134,6 +134,13 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<UiActionRe
             account_action(host, &request.action_id, &request.payload).await
         }
         "cloud_connect_gh_cli" => connect_gh_cli(host, &request.payload).await,
+        "cloud_device_start"
+        | "cloud_device_poll"
+        | "cloud_device_cancel"
+        | "cloud_check_installation" => {
+            device_action(host, &request.action_id, &request.payload).await
+        }
+        "cloud_device_open" => open_url(host, &request.payload).await,
         "cloud_set_policy" => cloud_set_policy(host, &request.payload).await,
         _ => policy_action(host, request).await,
     }
@@ -245,6 +252,55 @@ async fn account_action<H: Host>(
     crate::cloud::emit_invalidation(host).await;
     write::emit_state_ui(host).await;
     ui_result(result.and_then(|view| encode(&view)))
+}
+
+async fn device_action<H: Host>(
+    host: &H,
+    action: &str,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let (Some(generation), Some(revision)) = (
+        payload["expected_generation"].as_u64(),
+        payload["expected_policy_revision"].as_u64(),
+    ) else {
+        return Ok(failed("Refresh GitHub settings and try again."));
+    };
+    let method = action.trim_start_matches("cloud_");
+    let body = json!({
+        "expected_generation": generation,
+        "expected_policy_revision": revision
+    });
+    let result = crate::cloud::call(host, method, body)
+        .await
+        .and_then(crate::cloud::decode_view);
+    if let Ok(view) = &result {
+        client::register_account(host, &crate::cloud::status_from_view(view)).await;
+    }
+    crate::cloud::emit_invalidation(host).await;
+    write::emit_state_ui(host).await;
+    ui_result(result.and_then(|view| encode(&view)))
+}
+
+async fn open_url<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(url) = payload
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|value| value.starts_with("https://github.com/"))
+    else {
+        return Ok(failed("Invalid GitHub sign-in URL"));
+    };
+    let req = nacho_contracts::browser_auth::OpenUrlReq {
+        url: url.to_owned(),
+    };
+    let result = call_json::<_, _, nacho_contracts::browser_auth::OpenUrlRes>(
+        host,
+        services::BROWSER_AUTH,
+        "open_url",
+        &req,
+    )
+    .await
+    .map(|_| Value::Null);
+    ui_result(result)
 }
 
 async fn connect_gh_cli<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {

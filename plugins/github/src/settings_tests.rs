@@ -145,7 +145,7 @@ async fn single_account_lifecycle_on_both_hosts() {
         assert!(find(&page, "github-manage").is_none());
         assert_eq!(control(&page, "github-cloud-token")["masked"], true);
         let connect = control(&page, "github-cloud-connect");
-        assert_eq!(connect["label"], "Connect GitHub");
+        assert_eq!(connect["label"], "Connect with token");
         assert_eq!(host.submit(connect).await["ok"], true);
         let page = host.render().await;
         let reset = control(&page, "github-cloud-reset");
@@ -236,8 +236,8 @@ async fn gh_cli_button_imports_the_local_login_into_the_cloud_account() {
     assert_eq!(button["action_id"], "cloud_connect_gh_cli");
     assert_eq!(button["icon"], "terminal");
     assert_eq!(button["label"], "Continue with gh CLI");
-    assert_eq!(button["variant"], "primary");
-    assert_eq!(control(&page, "github-cloud-connect")["variant"], "secondary");
+    assert_eq!(button["variant"], "secondary");
+    assert_eq!(control(&page, "github-device-start")["variant"], "primary");
     let result = host.submit(button).await;
     assert_eq!(result["ok"], true, "{result}");
     assert!(!result.to_string().contains("ghp_cli_secret"));
@@ -260,17 +260,21 @@ async fn gh_cli_button_imports_the_local_login_into_the_cloud_account() {
 }
 
 #[tokio::test]
-async fn detected_gh_cli_becomes_the_primary_connect_action() {
+async fn device_flow_is_primary_and_detected_gh_cli_is_secondary() {
     let host = SettingsHost::default();
     host.runtime.0.lock().unwrap()["connected"] = json!(false);
     let page = host.render().await;
-    let button = control(&page, "github-cloud-gh-cli");
-    assert_eq!(button["label"], "Continue with gh CLI");
-    assert_eq!(button["variant"], "primary");
-    assert_eq!(control(&page, "github-cloud-connect")["variant"], "secondary");
+    let start = control(&page, "github-device-start");
+    assert_eq!(start["label"], "Connect with GitHub");
+    assert_eq!(start["variant"], "primary");
+    assert_eq!(start["action_id"], "cloud_device_start");
+    let gh = control(&page, "github-cloud-gh-cli");
+    assert_eq!(gh["label"], "Continue with gh CLI");
+    assert_eq!(gh["variant"], "secondary");
     let text = page.to_string();
-    assert!(text.contains("Use your GitHub CLI login"));
-    assert!(text.contains("Or use a personal access token."));
+    assert!(text.contains("Use your GitHub account"));
+    assert!(text.contains("Or use your local GitHub CLI login."));
+    assert!(text.contains("Use a personal access token"));
 
     let missing = SettingsHost {
         shell_fail: true,
@@ -278,7 +282,52 @@ async fn detected_gh_cli_becomes_the_primary_connect_action() {
     };
     missing.runtime.0.lock().unwrap()["connected"] = json!(false);
     let page = missing.render().await;
-    assert_eq!(control(&page, "github-cloud-gh-cli")["label"], "Use gh CLI");
-    assert_eq!(control(&page, "github-cloud-gh-cli")["variant"], "secondary");
-    assert_eq!(control(&page, "github-cloud-connect")["variant"], "primary");
+    assert!(find(&page, "github-cloud-gh-cli").is_none());
+    assert_eq!(control(&page, "github-device-start")["variant"], "primary");
+    assert_eq!(control(&page, "github-cloud-connect")["variant"], "secondary");
+}
+
+#[tokio::test]
+async fn device_flow_shows_code_and_connects_the_cloud_account() {
+    let host = SettingsHost::default();
+    host.runtime.0.lock().unwrap()["connected"] = json!(false);
+    let page = host.render().await;
+    let start = host.submit(control(&page, "github-device-start")).await;
+    assert_eq!(start["ok"], true, "{start}");
+    let page = host.render().await;
+    let text = page.to_string();
+    assert!(text.contains("ABCD-1234"));
+    assert!(text.contains("https://github.com/login/device"));
+    assert_eq!(control(&page, "github-device-check")["action_id"], "cloud_device_poll");
+    assert_eq!(control(&page, "github-device-copy")["service"], "client.clipboard");
+    assert_eq!(control(&page, "github-device-open")["action_id"], "cloud_device_open");
+
+    let cancelled = host.submit(control(&page, "github-device-cancel")).await;
+    assert_eq!(cancelled["ok"], true, "{cancelled}");
+    let page = host.render().await;
+    assert!(!page.to_string().contains("ABCD-1234"));
+    assert!(find(&page, "github-device-start").is_some());
+
+    let started = host.submit(control(&page, "github-device-start")).await;
+    assert_eq!(started["ok"], true, "{started}");
+    let page = host.render().await;
+    let connected = host.submit(control(&page, "github-device-check")).await;
+    assert_eq!(connected["ok"], true, "{connected}");
+    let page = host.render().await;
+    let text = page.to_string();
+    assert!(text.contains("Connected as octocat"));
+    assert!(text.contains("https://github.com/apps/nacho-harness-cloud/installations/new"));
+    assert!(find(&page, "github-cloud-check-installation").is_some());
+
+    let cloud = SettingsHost {
+        cloud: true,
+        ..Default::default()
+    };
+    cloud.runtime.0.lock().unwrap()["connected"] = json!(false);
+    let page = cloud.render().await;
+    let started = cloud.submit(control(&page, "github-device-start")).await;
+    assert_eq!(started["ok"], true, "{started}");
+    let page = cloud.render().await;
+    assert!(find(&page, "github-device-open").is_none());
+    assert!(page.to_string().contains("https://github.com/login/device"));
 }

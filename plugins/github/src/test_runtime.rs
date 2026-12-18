@@ -51,6 +51,9 @@ impl Runtime {
             }))?;
             return Ok(json!({"ok":true,"data":response}));
         }
+        if let Some(result) = device_action(action, payload, &mut view) {
+            return result;
+        }
         match action {
             "connect" | "disconnect" | "reset" => {
                 view["connected"] = json!(action == "connect");
@@ -72,5 +75,45 @@ impl Runtime {
         }
         view["policy_revision"] = json!(view["policy_revision"].as_u64().unwrap() + 1);
         Ok(json!({"ok":true,"data":*view}))
+    }
+}
+
+fn device_action(action: &str, _payload: &Value, view: &mut Value) -> Option<Result<Value, HostError>> {
+    match action {
+        "device-start" => {
+            view["connected"] = json!(false);
+            view["device_flow"] = json!({
+                "user_code": "ABCD-1234",
+                "verification_uri": "https://github.com/login/device",
+                "expires_at_ms": 4_102_444_800_000u64
+            });
+            Some(Ok(json!({"ok":true,"data":*view})))
+        }
+        "device-poll" => {
+            if view["device_flow"].is_null() {
+                return Some(Ok(json!({
+                    "ok":false,
+                    "message":"No GitHub sign-in is in progress.",
+                    "data":{"error":"invalid_request"}
+                })));
+            }
+            let generation = view["credential_generation"].as_u64().unwrap_or_default() + 1;
+            view["device_flow"] = Value::Null;
+            view["connected"] = json!(true);
+            view["auth_mode"] = json!("app_user");
+            view["account"] = json!("octocat");
+            view["warning"] = Value::Null;
+            view["credential_generation"] = json!(generation);
+            Some(Ok(json!({"ok":true,"data":*view})))
+        }
+        "device-cancel" => {
+            view["device_flow"] = Value::Null;
+            Some(Ok(json!({"ok":true,"data":*view})))
+        }
+        "check-installation" => {
+            view["warning"] = Value::Null;
+            Some(Ok(json!({"ok":true,"data":*view})))
+        }
+        _ => None,
     }
 }

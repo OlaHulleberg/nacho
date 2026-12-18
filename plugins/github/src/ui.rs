@@ -1,7 +1,9 @@
 mod policy;
 mod repositories;
 
-use nacho_contracts::github::{GithubCloudAccountView, GithubCloudWritePolicy};
+use nacho_contracts::github::{
+    GithubAuthMode, GithubCloudAccountView, GithubCloudDeviceFlowView, GithubCloudWritePolicy,
+};
 use nacho_contracts::services;
 use nacho_contracts::ui::{
     Align, Axis, ButtonVariant, FontFamily, FontWeightSpec, NodeStyle, SurfaceBg, TextSize, UiNode,
@@ -84,7 +86,10 @@ async fn settings_page<H: Host>(host: &H) -> UiNode {
             {
                 view.warning = Some(issue.message);
             }
-            let gh_cli_ready = !host.cloud() && !view.connected && client::gh_cli_ready(host).await;
+            let gh_cli_ready = !host.cloud()
+                && !view.connected
+                && view.device_flow.is_none()
+                && client::gh_cli_ready(host).await;
             sections.push(policy::account(
                 &view,
                 pending_count(host).await,
