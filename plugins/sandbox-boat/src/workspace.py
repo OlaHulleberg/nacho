@@ -154,6 +154,33 @@ def hydrate(directory, repo):
         checkout_repo(directory, repo)
     if repo.get("patch"):
         git_run(directory, ["apply", "--whitespace=nowarn", "-"], data=repo["patch"].encode())
+    ensure_git_defaults(directory)
+
+
+def set_git_default(directory, key, value):
+    if not git_ok(directory, ["config", "--get", key]):
+        git_run(directory, ["config", key, value])
+
+
+def ensure_git_defaults(directory):
+    if not (directory / ".git").exists():
+        return
+    for key, value in (
+        ("user.name", "Nacho"),
+        ("user.email", "nacho@local"),
+        ("push.autoSetupRemote", "true"),
+    ):
+        set_git_default(directory, key, value)
+    if not git_ok(directory, ["config", "--get", "remote.origin.url"]):
+        return
+    branch_run = git_run(directory, ["symbolic-ref", "--short", "HEAD"], check=False)
+    if branch_run.returncode != 0:
+        return
+    branch = branch_run.stdout.decode(errors="replace").strip()
+    if not branch:
+        return
+    set_git_default(directory, f"branch.{branch}.remote", "origin")
+    set_git_default(directory, f"branch.{branch}.merge", f"refs/heads/{branch}")
 
 
 def apply(directory, updates):
@@ -215,6 +242,7 @@ def sync(request, state, temp):
             if remote:
                 set_origin(root, remote)
             checkout_repo(root, repo)
+    ensure_git_defaults(root)
     saved = temp / "baseline.json"
     saved.write_text(json.dumps({"revision": operation, "files": files}))
     saved.replace(baseline)

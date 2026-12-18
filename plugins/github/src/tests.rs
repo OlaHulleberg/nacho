@@ -280,16 +280,10 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
 }
 
 #[test]
-fn mount_registers_fifteen_github_tools_and_unmounts_cleanly() {
+fn mount_registers_no_custom_github_agent_tools_and_unmounts_cleanly() {
     let host = FakeHost::default();
     run(api::mount(&host)).unwrap();
-    let tools = host.tools.lock().unwrap().clone();
-    assert_eq!(tools.len(), 15);
-    assert!(tools.contains(&"github_create_repo".to_owned()));
-    assert!(tools.contains(&"github_commit_files".to_owned()));
-    assert!(tools.contains(&"github_merge_pr".to_owned()));
-    assert!(tools.contains(&"github_push".to_owned()));
-    assert!(tools.contains(&"github_read_issue".to_owned()));
+    assert!(host.tools.lock().unwrap().is_empty());
     run(api::unmount(&host)).unwrap();
     assert!(host.tools.lock().unwrap().is_empty());
 }

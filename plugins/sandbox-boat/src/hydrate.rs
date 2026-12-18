@@ -365,9 +365,12 @@ pub(crate) async fn install_helper<H: Host>(
     let base = format!("/tmp/nacho-git/{version}");
     let helper = format!("{base}/git_access.py");
     let hook = format!("{base}/hooks/pre-push");
+    let config = format!("{base}/gitconfig");
     client::write_file(host, cfg, sandbox_id, &helper, &access.helper_source).await?;
     let hook_body = "#!/bin/sh\nexec python3 \"$NACHO_GIT_HELPER_PATH\" pre-push \"$@\"\n";
     client::write_file(host, cfg, sandbox_id, &hook, hook_body).await?;
+    let config_body = "[user]\n\tname = Nacho\n\temail = nacho@local\n[push]\n\tautoSetupRemote = true\n";
+    client::write_file(host, cfg, sandbox_id, &config, config_body).await?;
     let command = format!("chmod 700 '{helper}' '{hook}'");
     let output = client::run_command(
         host,

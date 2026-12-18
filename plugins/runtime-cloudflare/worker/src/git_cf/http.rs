@@ -126,12 +126,28 @@ struct CapabilityContext {
     upstream: UpstreamAuthInfo,
 }
 
+#[derive(Clone, Copy)]
+enum ScopeKind {
+    Read,
+    Intent,
+    Claim,
+}
+
+impl ScopeKind {
+    fn flags(self) -> (bool, bool, bool) {
+        match self {
+            Self::Read => (true, false, true),
+            Self::Intent => (true, true, false),
+            Self::Claim => (true, false, false),
+        }
+    }
+}
+
 struct ScopeCheck<'a> {
     capability: &'a str,
     owner: &'a str,
     repo: &'a str,
-    require_read: bool,
-    require_intent: bool,
+    kind: ScopeKind,
 }
 
 struct ServerContext<'a> {
@@ -258,17 +274,19 @@ async fn refresh_capability(
     check: &ScopeCheck<'_>,
 ) -> Result<CapabilityContext, GitError> {
     let (inv, binding) = server.db.verify_capability(check.capability, server.now)?;
-    if (check.require_read && !inv.scope.read)
-        || (check.require_intent && !inv.scope.intent)
-    {
+    let (require_read, require_intent, allow_other_repo) = check.kind.flags();
+    if (require_read && !inv.scope.read) || (require_intent && !inv.scope.intent) {
         return Err(GitError::denied("Cloud Git capability lacks the required scope."));
     }
-    if inv.owner != check.owner
-        || inv.repo != check.repo
-        || binding.owner != check.owner
-        || binding.repo != check.repo
+    if !allow_other_repo
+        && (inv.owner != check.owner
+            || inv.repo != check.repo
+            || binding.owner != check.owner
+            || binding.repo != check.repo)
     {
-        return Err(GitError::denied("Cloud Git capability does not match this repository."));
+        return Err(GitError::denied(
+            "Cloud Git capability does not match this repository.",
+        ));
     }
     let upstream = fetch_upstream(server.env).await?;
     let (updated, bumped) = server.db.ensure_binding_account_generation(
@@ -333,12 +351,14 @@ async fn handle_authorize(
 ) -> Result<HandlerOutput, GitError> {
     let req: AuthorizeReq = decode(input)?;
     let (endpoint, service) = authorize_endpoint(&req)?;
+    if !super::binding::valid_repo_parts(&req.owner, &req.repo) {
+        return Err(GitError::bad_request("Invalid GitHub repository."));
+    }
     let check = ScopeCheck {
         capability: &req.capability,
         owner: &req.owner,
         repo: &req.repo,
-        require_read: true,
-        require_intent: false,
+        kind: ScopeKind::Read,
     };
     let ctx = refresh_capability(server, &check).await?;
     let suffix = match service {
@@ -347,13 +367,13 @@ async fn handle_authorize(
     };
     let upstream_path = format!(
         "/{}/{}.git/{suffix}",
-        percent_segment(&ctx.binding.owner),
-        percent_segment(&ctx.binding.repo)
+        percent_segment(&req.owner),
+        percent_segment(&req.repo)
     );
     Ok(HandlerOutput::ok(json!({
         "ok": true,
-        "owner": ctx.binding.owner,
-        "repo": ctx.binding.repo,
+        "owner": req.owner,
+        "repo": req.repo,
         "upstream_path": upstream_path,
         "authorization": ctx.upstream.authorization,
         "anonymous": ctx.upstream.anonymous,
@@ -641,8 +661,7 @@ async fn handle_intent(
         capability: &req.capability,
         owner: &req.owner,
         repo: &req.repo,
-        require_read: true,
-        require_intent: true,
+        kind: ScopeKind::Intent,
     };
     let ctx = refresh_capability(server, &check).await?;
     if ctx.upstream.anonymous {
@@ -720,8 +739,7 @@ async fn handle_claim(
         capability: &req.capability,
         owner: &req.owner,
         repo: &req.repo,
-        require_read: true,
-        require_intent: false,
+        kind: ScopeKind::Claim,
     };
     let ctx = refresh_capability(server, &check).await?;
     if ctx.upstream.anonymous {

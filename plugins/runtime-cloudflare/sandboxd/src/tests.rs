@@ -308,6 +308,13 @@ async fn hydrate_rejects_failed_required_git_source_with_overlay_and_installs_me
         .join("hooks")
         .join("pre-push")
         .exists());
+    let gitconfig = std::fs::read_to_string(
+        std::path::Path::new("/tmp/nacho-git")
+            .join(version)
+            .join("gitconfig"),
+    )
+    .unwrap_or_default();
+    assert!(gitconfig.contains("autoSetupRemote = true"), "{gitconfig}");
     let (_, exec) = call_json(
         &app,
         Method::POST,

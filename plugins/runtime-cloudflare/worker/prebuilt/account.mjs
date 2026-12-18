@@ -139,41 +139,12 @@ async function exerciseCloudSessionUi(call, token, other) {
   const settingsText = JSON.stringify(settings);
   assert.ok(settingsText.includes("Connected as cloudcat"), settingsText);
   assert.ok(settingsText.includes("Ask before writing"), settingsText);
-  const githubAsk = await call("/sessions/" + id + "/service/service.tools/invoke", token, {
-    session_id: id,
-    tool_name: "github_create_issue",
-    arguments: { owner: "cloudcat", repo: "demo", title: "Cloud approval issue" },
-    invocation: { turn_id: 1, call_id: "call-cloud-gh", external: false },
-  });
-  assert.ok(githubAsk.pending && githubAsk.pending.request_id, JSON.stringify(githubAsk));
-  const githubRequest = githubAsk.pending.request_id;
-  const githubPending = await call("/sessions/" + id + "/service/service.decisions/list", token, {
-    session_id: id,
-    include_resolved: false,
-  });
-  assert.equal(githubPending.decisions.length, 1);
-  const pendingRoot = await decisionRoot();
-  assert.ok(pendingRoot, "missing decision root index");
-  assert.equal(pendingRoot.has_pending, true);
-  assert.ok(pendingRoot.revision > 0);
-  const githubSnapshot = JSON.stringify(await call("/sessions/" + id + "/ui", token));
-  assert.ok(githubSnapshot.includes("GitHub write approval required"), githubSnapshot);
-  assert.ok(githubSnapshot.includes("Cloud approval issue"), githubSnapshot);
-  await session("save_checkpoint", {
-    session_id: id,
-    checkpoint: approvalCheckpoint(id, "call-cloud-gh", "github_create_issue", githubRequest),
-  });
-  const githubResolved = await uiAction("nacho.decisions", "service.decisions", "resolve", {
-    request_id: githubRequest,
-    action_id: "accept",
-  });
-  assert.equal(githubResolved.ok, true, JSON.stringify(githubResolved));
-  assert.equal(githubResolved.data.status, "resolved");
-  assert.ok(JSON.stringify(githubResolved.data.result).includes("Created issue #5"));
-  const cleared = await call("/sessions/" + id + "/service/service.github/write_state", token, {});
-  assert.equal(cleared.pending.length, 0);
-  const afterGithubRoot = await decisionRoot();
-  assert.equal(afterGithubRoot.has_pending, false);
+  const toolDefs = await call("/sessions/" + id + "/service/service.tools/list_defs", token, {});
+  assert.ok(Array.isArray(toolDefs.tools), JSON.stringify(toolDefs));
+  assert.ok(
+    toolDefs.tools.every(tool => !String(tool.name).startsWith("github_")),
+    JSON.stringify(toolDefs.tools.map(tool => tool.name)),
+  );
   const ask = await call("/sessions/" + id + "/service/service.tools/invoke", token, {
     session_id: id,
     tool_name: "ask_user",
@@ -198,6 +169,10 @@ async function exerciseCloudSessionUi(call, token, other) {
     include_resolved: false,
   });
   assert.equal(listed.decisions.length, 1);
+  const pendingRoot = await decisionRoot();
+  assert.ok(pendingRoot, "missing decision root index");
+  assert.equal(pendingRoot.has_pending, true);
+  assert.ok(pendingRoot.revision > 0);
   const snapshot = await call("/sessions/" + id + "/ui", token);
   const snapshotText = JSON.stringify(snapshot);
   assert.ok(snapshotText.includes("Cloud release"), snapshotText);

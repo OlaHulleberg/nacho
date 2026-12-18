@@ -500,10 +500,18 @@ fn pinned_dispatch_invocation_rejects_replaced_instance_and_finishes_once() {
 }
 
 #[test]
-fn helper_env_rewrites_only_the_bound_github_repository() {
+fn helper_env_defaults_all_github_urls_to_the_session_git_proxy() {
     let remote = "https://worker.example/git/v1/do/octocat/demo.git";
     let env = super::helper_env::helper_env(remote, "octocat", "demo", "ngit1_test".to_owned());
     assert_eq!(env["NACHO_GIT_REMOTE_URL"], remote);
+    assert_eq!(
+        env["NACHO_GIT_PROXY_BASE"],
+        "https://worker.example/git/v1/do"
+    );
+    assert_eq!(
+        env["GIT_CONFIG_SYSTEM"],
+        "/tmp/nacho-git/3/gitconfig"
+    );
     let count: usize = env["GIT_CONFIG_COUNT"].parse().unwrap();
     let entries: Vec<(String, String)> = (0..count)
         .map(|index| {
@@ -513,31 +521,28 @@ fn helper_env_rewrites_only_the_bound_github_repository() {
             )
         })
         .collect();
-    let key = "url.https://worker.example/git/v1/do/octocat/demo.git.insteadOf";
+    let key = "url.https://worker.example/git/v1/do/.insteadOf";
     let rewrites: Vec<&str> = entries
         .iter()
         .filter(|(entry_key, _)| entry_key == key)
         .map(|(_, value)| value.as_str())
         .collect();
-    assert_eq!(rewrites.len(), 6);
-    assert!(rewrites.contains(&"https://github.com/octocat/demo.git"));
-    assert!(rewrites.contains(&"https://github.com/octocat/demo"));
-    assert!(rewrites.contains(&"git@github.com:octocat/demo.git"));
-    assert!(rewrites.contains(&"git@github.com:octocat/demo"));
-    assert!(rewrites.contains(&"ssh://git@github.com/octocat/demo.git"));
-    assert!(rewrites.contains(&"ssh://git@github.com/octocat/demo"));
-    assert!(!rewrites.contains(&"https://github.com/"));
+    assert_eq!(rewrites.len(), 4);
+    assert!(rewrites.contains(&"https://github.com/"));
+    assert!(rewrites.contains(&"https://www.github.com/"));
+    assert!(rewrites.contains(&"git@github.com:"));
+    assert!(rewrites.contains(&"ssh://git@github.com/"));
     assert!(entries.iter().all(|(entry_key, _)| entry_key != "credential.helper"));
     assert!(entries.iter().any(|(entry_key, value)| {
-        entry_key == "credential.https://worker.example/git/v1/do/octocat/demo.git.useHttpPath"
+        entry_key == "credential.https://worker.example/git/v1/do/.useHttpPath"
             && value == "true"
     }));
     assert!(entries.iter().any(|(entry_key, value)| {
-        entry_key == "credential.https://worker.example/git/v1/do/octocat/demo.git.helper"
+        entry_key == "credential.https://worker.example/git/v1/do/.helper"
             && value.contains("git_access.py credential")
     }));
     assert!(entries.iter().any(|(entry_key, value)| {
-        entry_key == "http.https://worker.example/git/v1/do/octocat/demo.git.followRedirects"
+        entry_key == "http.https://worker.example/git/v1/do/.followRedirects"
             && value == "false"
     }));
 }

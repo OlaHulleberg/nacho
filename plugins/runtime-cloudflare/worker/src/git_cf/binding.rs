@@ -60,6 +60,11 @@ fn segment_valid(segment: &str) -> bool {
         && !segment.ends_with(".git")
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn valid_repo_parts(owner: &str, repo: &str) -> bool {
+    segment_valid(owner) && segment_valid(repo)
+}
+
 fn normalize_repo_path(path: &str) -> Result<(String, String)> {
     if path.starts_with('/') || path.ends_with('/') {
         return Err(GitError::bad_request("Invalid GitHub repository origin."));

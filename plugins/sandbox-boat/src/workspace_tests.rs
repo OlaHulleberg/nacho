@@ -88,6 +88,8 @@ fn run_workspace(
         .arg(&operation)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .envs(env.iter().copied())
         .output()
         .unwrap();
@@ -139,6 +141,20 @@ fn workspace_script_bundle_resets_origin_and_keeps_canary_out_of_state() {
     assert_eq!(
         git(&root, &["config", "--get", "remote.origin.url"]),
         remote
+    );
+    assert_eq!(git(&root, &["config", "--get", "user.name"]), "Nacho");
+    assert_eq!(git(&root, &["config", "--get", "user.email"]), "nacho@local");
+    assert_eq!(
+        git(&root, &["config", "--get", "push.autoSetupRemote"]),
+        "true"
+    );
+    assert_eq!(
+        git(&root, &["config", "--get", "branch.main.remote"]),
+        "origin"
+    );
+    assert_eq!(
+        git(&root, &["config", "--get", "branch.main.merge"]),
+        "refs/heads/main"
     );
     let pushurl = Command::new("git")
         .args(["config", "--get", "remote.origin.pushurl"])
