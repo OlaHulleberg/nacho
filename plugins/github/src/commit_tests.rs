@@ -5,7 +5,6 @@ use std::sync::Mutex;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use nacho_contracts::github::{GithubAuthMode, GithubConfigureReq};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::services;
 use nacho_contracts::storage::{
@@ -36,6 +35,7 @@ struct RecordedCall {
 
 #[derive(Default)]
 struct FakeHost {
+    runtime: crate::test_runtime::Runtime,
     kv: Mutex<BTreeMap<(String, String), Value>>,
     calls: Mutex<Vec<RecordedCall>>,
     responses: Mutex<VecDeque<(u16, Value)>>,
@@ -43,17 +43,7 @@ struct FakeHost {
 
 impl FakeHost {
     fn configured() -> Self {
-        let host = Self::default();
-        let cfg = GithubConfigureReq {
-            token: "ghs_test_token".to_owned(),
-            auth_mode: GithubAuthMode::Token,
-            app_id: None,
-            installation_id: None,
-            api_base: None,
-        };
-        run(api::dispatch(&host, services::GITHUB, "configure", json!(cfg))).unwrap();
-        host.calls.lock().unwrap().clear();
-        host
+        Self::default()
     }
 
     fn enqueue(&self, status: u16, body: Value) {
@@ -162,7 +152,10 @@ impl Host for FakeHost {
     ) -> HostFuture<'a, Result<Value, HostError>> {
         let out = match service {
             services::STORAGE => self.handle_storage(method, input),
-            services::HTTP if method == "request" => self.handle_http(input),
+            services::RUNTIMES if method == "list" => Ok(crate::test_runtime::runtimes()),
+            "test.runtime" if method == "integration_settings" => self
+                .runtime
+                .call(input, |request| self.handle_http(request)),
             services::ACCOUNTS if method == "register" => Ok(Value::Null),
             _ => Err(HostError::new("service_not_found", service)),
         };

@@ -75,6 +75,11 @@ impl NachoPlugin for RuntimeCloudflarePlugin {
         input: Payload,
     ) -> Result<Payload, PluginError> {
         let value = request_json(&input)?;
+        if method == "integration_settings" {
+            let caller = ctx.current_caller();
+            api::authorize_proxy(caller.as_ref().and_then(|c| c.plugin_id()), method, &value)
+                .map_err(plugin_error)?;
+        }
         let host = WasmHost { ctx };
         let output =
             poll_once(api::dispatch(&host, service, method, value))?.map_err(plugin_error)?;

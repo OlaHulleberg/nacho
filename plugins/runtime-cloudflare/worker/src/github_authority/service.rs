@@ -144,7 +144,7 @@ fn check_expected(row: &AccountRow, generation: Option<u64>, revision: Option<u6
         return Err(AuthorityError::new(
             409,
             "conflict",
-            "Cloud GitHub account changed. Refresh settings and retry.",
+            "GitHub settings changed. Refresh and try again.",
         ));
     }
     Ok(())
@@ -573,6 +573,7 @@ pub(crate) async fn api_request<H: AuthorityHost>(
     db: &Db,
     req: GithubAuthorityApiReq,
 ) -> Result<GithubAuthorityApiRes> {
+    required_expected(req.expected_generation, req.expected_policy_revision)?;
     let method = validate_method(&req.method)?;
     validate_relative_path(&req.relative_path)?;
     validate_body(req.body.as_ref())?;
@@ -710,12 +711,8 @@ fn parse_settings_payload(input: Value) -> Result<(String, Value)> {
 }
 
 fn parse_json<T: for<'de> Deserialize<'de>>(payload: Value) -> Result<T> {
-    serde_json::from_value(payload).map_err(|error| {
-        AuthorityError::new(
-            400,
-            "invalid_request",
-            format!("Invalid settings payload: {error}"),
-        )
+    serde_json::from_value(payload).map_err(|_| {
+        AuthorityError::new(400, "invalid_request", "Invalid GitHub settings payload.")
     })
 }
 
@@ -735,7 +732,16 @@ pub(crate) async fn settings_post<H: AuthorityHost>(
     input: Value,
 ) -> Result<GithubCloudAccountView> {
     let (action, payload) = parse_settings_payload(input)?;
-    let view = match action.as_str() {
+    settings_action(host, db, &action, payload).await
+}
+
+async fn settings_action<H: AuthorityHost>(
+    host: &H,
+    db: &Db,
+    action: &str,
+    payload: Value,
+) -> Result<GithubCloudAccountView> {
+    let view = match action {
         "status" | "get" => db.view()?,
         "connect" => connect(host, db, parse_json(payload)?).await?,
         "disconnect" => disconnect(db, parse_json(payload)?).await?,
@@ -749,4 +755,19 @@ pub(crate) async fn settings_post<H: AuthorityHost>(
         emit_invalidation(host).await;
     }
     Ok(view)
+}
+
+pub(crate) async fn settings_request<H: AuthorityHost>(
+    host: &H,
+    db: &Db,
+    input: Value,
+) -> Result<(Value, bool)> {
+    let (action, payload) = parse_settings_payload(input)?;
+    if action == "api-request" {
+        let req: GithubAuthorityApiReq = parse_json(payload)?;
+        let response = api_request(host, db, req).await?;
+        return Ok((json!(response), false));
+    }
+    let view = settings_action(host, db, &action, payload).await?;
+    Ok((json!(view), !matches!(action.as_str(), "status" | "get")))
 }

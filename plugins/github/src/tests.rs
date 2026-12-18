@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use nacho_contracts::github::{GithubAuthMode, GithubConfigureReq, GithubStatusRes};
+use nacho_contracts::github::{GithubAuthMode, GithubStatusRes};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::services;
 use nacho_contracts::storage::{
@@ -17,11 +17,12 @@ use crate::host::{Host, HostError, HostFuture};
 
 #[derive(Default)]
 struct FakeHost {
+    runtime: crate::test_runtime::Runtime,
     kv: Mutex<BTreeMap<(String, String), Value>>,
     tools: Mutex<Vec<String>>,
     accounts: Mutex<Vec<Value>>,
     http_calls: Mutex<Vec<(String, String)>>,
-    gh_token: Mutex<Option<String>>,
+    offline: bool,
 }
 
 impl FakeHost {
@@ -238,7 +239,11 @@ impl Host for FakeHost {
     ) -> HostFuture<'a, Result<Value, HostError>> {
         let out = match service {
             services::STORAGE => self.handle_storage(method, input),
-            services::HTTP if method == "request" => self.handle_http(input),
+            services::RUNTIMES if self.offline => Ok(json!({"runtimes":[]})),
+            services::RUNTIMES if method == "list" => Ok(crate::test_runtime::runtimes()),
+            "test.runtime" if method == "integration_settings" => self
+                .runtime
+                .call(input, |request| self.handle_http(request)),
             services::TOOLS if method == "register_tool" => {
                 if let Some(name) = input["def"]["name"].as_str() {
                     self.tools.lock().unwrap().push(name.to_owned());
@@ -253,10 +258,9 @@ impl Host for FakeHost {
                 self.accounts.lock().unwrap().push(input);
                 Ok(Value::Null)
             }
-            services::SHELL_LOCAL if method == "run" => match self.gh_token.lock().unwrap().clone() {
-                Some(tok) => Ok(json!({"exit_code": 0, "stdout": tok, "stderr": ""})),
-                None => Ok(json!({"exit_code": 1, "stdout": "", "stderr": "not logged in"})),
-            },
+            services::SHELL_LOCAL | services::HTTP => {
+                unreachable!("unexpected direct credential access")
+            }
             _ => Err(HostError::new("service_not_found", service)),
         };
         Box::pin(async move { out })
@@ -291,17 +295,16 @@ fn mount_registers_fifteen_github_tools_and_unmounts_cleanly() {
 }
 
 #[test]
-fn configure_and_invoke_repo_and_pr_tools() {
+fn cloud_status_and_invoke_repo_and_pr_tools() {
     let host = FakeHost::default();
-    let cfg = GithubConfigureReq {
-        token: "ghs_test_token".to_owned(),
-        auth_mode: GithubAuthMode::AppInstallation,
-        app_id: Some("12345".to_owned()),
-        installation_id: Some("999".to_owned()),
-        api_base: None,
-    };
     let status: GithubStatusRes = serde_json::from_value(
-        run(api::dispatch(&host, services::GITHUB, "configure", json!(cfg))).unwrap(),
+        run(api::dispatch(
+            &host,
+            services::GITHUB,
+            "status",
+            Value::Null,
+        ))
+        .unwrap(),
     )
     .unwrap();
     assert!(status.connected);
@@ -338,14 +341,6 @@ fn configure_and_invoke_repo_and_pr_tools() {
 #[test]
 fn list_prs_and_issues_page_and_report_has_more() {
     let host = FakeHost::default();
-    let cfg = GithubConfigureReq {
-        token: "ghs_test_token".to_owned(),
-        auth_mode: GithubAuthMode::AppInstallation,
-        app_id: Some("12345".to_owned()),
-        installation_id: Some("999".to_owned()),
-        api_base: None,
-    };
-    run(api::dispatch(&host, services::GITHUB, "configure", json!(cfg))).unwrap();
     take_urls(&host);
     let prs: Value = run(api::dispatch(
         &host,
@@ -392,14 +387,6 @@ fn list_prs_and_issues_page_and_report_has_more() {
 #[test]
 fn list_pagination_out_of_range_rejected_without_http_calls() {
     let host = FakeHost::default();
-    let cfg = GithubConfigureReq {
-        token: "ghs_test_token".to_owned(),
-        auth_mode: GithubAuthMode::AppInstallation,
-        app_id: Some("12345".to_owned()),
-        installation_id: Some("999".to_owned()),
-        api_base: None,
-    };
-    run(api::dispatch(&host, services::GITHUB, "configure", json!(cfg))).unwrap();
     take_urls(&host);
     for (method, payload) in [
         (
@@ -433,14 +420,6 @@ fn take_urls(host: &FakeHost) -> Vec<String> {
 #[test]
 fn read_issue_returns_summary_and_body_and_rejects_pull_requests() {
     let host = FakeHost::default();
-    let cfg = GithubConfigureReq {
-        token: "ghs_test_token".to_owned(),
-        auth_mode: GithubAuthMode::AppInstallation,
-        app_id: Some("12345".to_owned()),
-        installation_id: Some("999".to_owned()),
-        api_base: None,
-    };
-    run(api::dispatch(&host, services::GITHUB, "configure", json!(cfg))).unwrap();
     let res: Value = run(api::dispatch(
         &host,
         services::GITHUB,
@@ -464,14 +443,6 @@ fn read_issue_returns_summary_and_body_and_rejects_pull_requests() {
 #[test]
 fn read_issue_via_tool_and_null_body() {
     let host = FakeHost::default();
-    let cfg = GithubConfigureReq {
-        token: "ghs_test_token".to_owned(),
-        auth_mode: GithubAuthMode::AppInstallation,
-        app_id: Some("12345".to_owned()),
-        installation_id: Some("999".to_owned()),
-        api_base: None,
-    };
-    run(api::dispatch(&host, services::GITHUB, "configure", json!(cfg))).unwrap();
     let tool_call = InvokeToolReq {
         session_id: "s1".to_owned(),
         tool_name: "github_read_issue".to_owned(),
@@ -496,50 +467,39 @@ fn read_issue_via_tool_and_null_body() {
 }
 
 #[test]
-fn mount_does_not_implicitly_discover_cli_token_but_explicit_sign_in_works() {
+fn legacy_tokens_are_never_read_registered_or_returned() {
     let host = FakeHost::default();
-    *host.gh_token.lock().unwrap() = Some("gho_cli_token".to_owned());
+    host.kv.lock().unwrap().insert(
+        ("github".into(), "config".into()),
+        json!({"token":"ghp_legacy","account":"legacy"}),
+    );
     run(api::mount(&host)).unwrap();
-    let status: GithubStatusRes = serde_json::from_value(
-        run(api::dispatch(&host, services::GITHUB, "status", Value::Null)).unwrap(),
-    )
-    .unwrap();
-    assert!(!status.connected);
-    let signed: GithubStatusRes = serde_json::from_value(
-        run(api::dispatch(&host, services::GITHUB, "sign_in", Value::Null)).unwrap(),
-    )
-    .unwrap();
-    assert!(signed.connected);
-    assert_eq!(signed.account.as_deref(), Some("octocat"));
-    assert_eq!(signed.auth_mode, Some(GithubAuthMode::GhCli));
-}
-
-#[test]
-fn get_credential_enforces_strict_host_allowlist() {
-    let host = FakeHost::default();
-    let cfg = GithubConfigureReq {
-        token: "gho_secret_123".to_owned(),
-        auth_mode: GithubAuthMode::Token,
-        app_id: None,
-        installation_id: None,
-        api_base: None,
-    };
-    run(api::dispatch(&host, services::GITHUB, "configure", json!(cfg))).unwrap();
-    let ok: nacho_contracts::accounts::AccountCredentialRes = serde_json::from_value(
-        run(api::dispatch_with_caller(
-            &host,
-            Some("nacho.plugin-repos"),
-            services::GITHUB,
-            "get_credential",
-            json!({ "host": "api.github.com", "scopes": ["repo"] }),
-        ))
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(ok.scheme, "Bearer");
-    assert_eq!(ok.token, "gho_secret_123");
-    assert_eq!(ok.identity.as_deref(), Some("octocat"));
-
+    let accounts = host.accounts.lock().unwrap().clone();
+    assert_eq!(accounts[0]["provider"]["identity"], "octocat");
+    assert!(accounts[0]["provider"]["sign_in_action"].is_null());
+    assert!(accounts[0]["provider"]["sign_out_action"].is_null());
+    for method in ["sign_in", "configure", "sign_out"] {
+        assert!(
+            run(api::dispatch(
+                &host,
+                services::GITHUB,
+                method,
+                json!({"token":"ghp_new"})
+            ))
+            .is_err()
+        );
+    }
+    let denied = run(api::dispatch_with_caller(
+        &host,
+        Some("nacho.plugin-repos"),
+        services::GITHUB,
+        "get_credential",
+        json!({"host":"api.github.com"}),
+    ))
+    .unwrap_err();
+    assert_eq!(denied.code, "forbidden_caller");
+    assert!(!denied.message.contains("ghp_legacy"));
+    assert!(host.http_calls.lock().unwrap().is_empty());
     let blocked = run(api::dispatch_with_caller(
         &host,
         Some("nacho.plugin-repos"),
@@ -555,4 +515,45 @@ fn get_credential_enforces_strict_host_allowlist() {
         json!({ "host": "api.github.com", "scopes": ["repo"] }),
     ));
     assert_eq!(host_denied.unwrap_err().code, "forbidden_caller");
+}
+
+#[test]
+fn missing_runtime_never_falls_back_to_the_legacy_account() {
+    let host = FakeHost {
+        offline: true,
+        ..Default::default()
+    };
+    host.kv.lock().unwrap().insert(
+        ("github".into(), "config".into()),
+        json!({"token":"ghp_legacy","account":"legacy"}),
+    );
+    run(api::mount(&host)).unwrap();
+    let page = run(api::dispatch(
+        &host,
+        services::GITHUB,
+        "render_ui",
+        json!({}),
+    ))
+    .unwrap()
+    .to_string();
+    assert!(page.contains("GitHub settings are unavailable"));
+    assert!(page.contains("Check your connection and try again."));
+    assert!(page.contains("Retry"));
+    for hidden in [
+        "legacy",
+        "cloud_connect",
+        "cloud_set_policy",
+        "Repository rules",
+    ] {
+        assert!(!page.contains(hidden));
+    }
+    let err = run(api::dispatch(
+        &host,
+        services::GITHUB,
+        "whoami",
+        Value::Null,
+    ))
+    .unwrap_err();
+    assert_eq!(err.code, "cloud_settings_unavailable");
+    assert!(host.accounts.lock().unwrap().is_empty());
 }

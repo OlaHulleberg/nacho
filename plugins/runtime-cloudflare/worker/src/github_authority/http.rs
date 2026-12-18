@@ -129,13 +129,15 @@ pub(crate) async fn dispatch_settings(
         kernel: kernel.clone(),
     };
     let result = if req.method().as_ref() == "GET" {
-        service::settings_get(&db).await
+        service::settings_get(&db)
+            .await
+            .map(|view| (json!(view), false))
     } else if req.method().as_ref() == "POST" {
         let input = match read_bounded_json(req, MAX_SETTINGS_BODY).await {
             Ok(value) => value,
             Err(error) => return json_error(error),
         };
-        service::settings_post(&host, &db, input).await
+        service::settings_request(&host, &db, input).await
     } else {
         Err(AuthorityError::new(
             405,
@@ -144,11 +146,11 @@ pub(crate) async fn dispatch_settings(
         ))
     };
     match result {
-        Ok(view) => {
-            if req.method().as_ref() == "POST" {
+        Ok((value, changed)) => {
+            if changed {
                 crate::github_authority::internal::notify_account_settings(env).await;
             }
-            json_ok(&view)
+            json_ok(&value)
         }
         Err(error) => json_error(error),
     }
@@ -174,7 +176,7 @@ struct UpstreamBody {
 
 pub(crate) async fn dispatch_internal(
     state: &State,
-    _env: &Env,
+    env: &Env,
     kernel: &Kernel,
     path: &str,
     req: &mut Request,
@@ -195,7 +197,20 @@ pub(crate) async fn dispatch_internal(
     };
     let result = dispatch_internal_action(&host, &db, path, input).await;
     match result {
-        Ok(value) => json_ok(&value),
+        Ok(value) => {
+            if matches!(
+                path,
+                "/internal/github/connect"
+                    | "/internal/github/disconnect"
+                    | "/internal/github/reset"
+                    | "/internal/github/set-policy"
+                    | "/internal/github/set-repo-policy"
+                    | "/internal/github/delete-repo-policy"
+            ) {
+                super::internal::notify_account_settings(env).await;
+            }
+            json_ok(&value)
+        }
         Err(error) => json_error(error),
     }
 }
@@ -209,6 +224,11 @@ async fn dispatch_internal_action(
     match path {
         "/internal/github/account-status" => Ok(serde_json::to_value(service::account_status(db)?)
             .map_err(|_| AuthorityError::new(500, "encode", "Encode failed."))?),
+        "/internal/github/connect" | "/internal/github/disconnect" | "/internal/github/reset" => {
+            let action = path.trim_start_matches("/internal/github/");
+            let request = json!({"action":action,"payload":input});
+            encode(service::settings_post(host, db, request).await?)
+        }
         "/internal/github/set-policy" => {
             let req: GithubAuthoritySetPolicyReq = decode(input)?;
             let view = service::set_policy_req(db, req)?;

@@ -1,9 +1,7 @@
 mod policy;
 mod repositories;
 
-use nacho_contracts::github::{
-    GithubCloudAccountView, GithubCloudWritePolicy, GithubConfig, GithubStatusRes,
-};
+use nacho_contracts::github::{GithubCloudAccountView, GithubCloudWritePolicy};
 use nacho_contracts::services;
 use nacho_contracts::ui::{
     Align, Axis, ButtonVariant, FontFamily, FontWeightSpec, NodeStyle, SurfaceBg, TextSize, UiNode,
@@ -13,10 +11,9 @@ use serde_json::{Value, json};
 
 use crate::client;
 use crate::cloud;
-use crate::host::{Host, HostError, call_void, encode};
+use crate::host::{Host, HostError, call_json, call_void, encode};
 use crate::manifest::ID;
-use crate::store;
-use crate::write::{self, WritePolicy};
+use crate::write;
 
 const UI_SHELL: &str = "service.ui.shell";
 const SETTINGS_ID: &str = "github";
@@ -60,7 +57,7 @@ pub(crate) async fn render<H: Host>(host: &H, input: Value) -> Result<Value, Hos
         .and_then(Value::as_str)
         .unwrap_or(SETTINGS_SLOT);
     match slot {
-        SETTINGS_SLOT => encode(&surface(SETTINGS_SURFACE, settings_page(host).await?)),
+        SETTINGS_SLOT => encode(&surface(SETTINGS_SURFACE, settings_page(host).await)),
         _ => Ok(Value::Null),
     }
 }
@@ -75,62 +72,54 @@ fn surface(id: &str, root: UiNode) -> UiSurface {
     }
 }
 
-async fn settings_page<H: Host>(host: &H) -> Result<UiNode, HostError> {
+async fn settings_page<H: Host>(host: &H) -> UiNode {
     let mut sections = vec![heading()];
-    let pending = write::pending_requests(host).await?.len();
-    if !host.cloud() {
-        sections.extend(local_sections(host, pending).await?);
+    match crate::api::cloud_settings_view(host).await {
+        Ok(mut view) => {
+            if view.connected
+                && view.warning.is_none()
+                && let Ok(cfg) = cloud::config_from_view(&view)
+                && let Ok(Some(issue)) = write::load_credential_issue(host).await
+                && issue.config_marker == client::config_marker(&cfg)
+            {
+                view.warning = Some(issue.message);
+            }
+            sections.push(policy::account(&view, pending_count(host).await));
+            if view.connected || !view.repo_policies.is_empty() {
+                sections.push(repositories::group(&view));
+            }
+        }
+        Err(_) => sections.push(policy::unavailable()),
     }
-    let view = crate::api::cloud_settings_view(host).await;
-    let errors = match &view {
-        Err(error) if error.code != "cloud_settings_unavailable" => vec![error.message.clone()],
-        _ => Vec::new(),
-    };
-    sections.push(policy::cloud_account(
-        view.as_ref().ok(),
-        &errors,
-        !host.cloud(),
-    ));
-    if let Ok(view) = view {
-        sections.push(repositories::group(&view, true));
-    }
-    if host.cloud() && pending > 0 {
-        sections.push(section(vec![policy::pending_row(pending)]));
-    }
-    Ok(column(16, sections))
+    column(16, sections)
 }
 
-async fn local_sections<H: Host>(host: &H, pending: usize) -> Result<Vec<UiNode>, HostError> {
-    let cfg = store::load_config(host).await?;
-    let status = client::status_from_config(cfg.as_ref());
-    let local = write::policy::local_view(host).await?;
-    let issue = write::load_credential_issue(host).await?.filter(|issue| {
-        cfg.as_ref()
-            .is_some_and(|cfg| client::config_marker(cfg) == issue.config_marker)
-    });
-    let connection = connection(
-        &status,
-        cfg.as_ref(),
-        issue.as_ref().map(|i| i.message.as_str()),
-    );
-    let privacy = line(vec![
-        icon("lock", UiTone::Muted),
-        text(
-            "Credentials stay on this device and are excluded from profile sync. Local pushes use your local Git credentials and helpers.",
-            TextSize::Xs,
-            UiTone::Muted,
-        ),
-    ]);
-    Ok(vec![
-        connection,
-        policy::group(cloud::write_policy(&local), pending),
-        repositories::group(&local, false),
-        privacy,
-    ])
+async fn pending_count<H: Host>(host: &H) -> usize {
+    use nacho_contracts::decision::{DecisionStatus, ListDecisionsReq, ListDecisionsRes};
+    let result: Result<ListDecisionsRes, _> = call_json(
+        host,
+        services::DECISIONS,
+        "list",
+        &ListDecisionsReq::default(),
+    )
+    .await;
+    match result {
+        Ok(list) => list
+            .decisions
+            .iter()
+            .filter(|item| {
+                item.request.plugin_id.as_deref() == Some(ID)
+                    && item.status == DecisionStatus::Pending
+            })
+            .count(),
+        Err(_) => write::pending_requests(host)
+            .await
+            .map_or(0, |items| items.len()),
+    }
 }
 
 fn heading() -> UiNode {
-    let title = boxed(
+    boxed(
         NodeStyle {
             font_family: Some(FontFamily::Serif),
             ..Default::default()
@@ -146,59 +135,7 @@ fn heading() -> UiNode {
             size_px: Some(28),
             weight: Some(FontWeightSpec::Normal),
         }],
-    );
-    column(
-        4,
-        vec![
-            title,
-            text(
-                "Manage the account agents use and when they need approval to write.",
-                TextSize::Xs,
-                UiTone::Muted,
-            ),
-        ],
     )
-}
-
-fn connection(status: &GithubStatusRes, cfg: Option<&GithubConfig>, issue: Option<&str>) -> UiNode {
-    let mut rows = Vec::new();
-    if let Some(cfg) = cfg {
-        let label = format!(
-            "Connected as {}",
-            status.account.as_deref().unwrap_or("GitHub")
-        );
-        let detail = format!(
-            "{} · {} · Fingerprint {}",
-            auth_label(status.auth_mode),
-            status.api_base,
-            &client::config_marker(cfg)[..8]
-        );
-        let sign_out = button("github-sign-out", "Sign out", "sign_out", None);
-        rows.push(identity("github", &label, &detail, sign_out));
-        rows.push(UiNode::Divider);
-    }
-    let mut form = Vec::new();
-    if let Some(message) = issue {
-        form.push(line(vec![
-            icon("triangle-alert", UiTone::Warning),
-            grow(vec![text(message, TextSize::Sm, UiTone::Default)]),
-        ]));
-    }
-    let title = if status.connected {
-        "Switch account"
-    } else {
-        "Connect an account"
-    };
-    let cli = button(
-        "github-sign-in",
-        "Import gh CLI login",
-        "sign_in",
-        Some("terminal"),
-    );
-    form.push(line(vec![grow(vec![bold(title)]), cli]));
-    form.push(token_entry_row(status.connected));
-    rows.push(inset(form));
-    section(rows)
 }
 
 fn identity(symbol: &str, title: &str, detail: &str, control: UiNode) -> UiNode {
@@ -207,65 +144,6 @@ fn identity(symbol: &str, title: &str, detail: &str, control: UiNode) -> UiNode 
         grow(vec![bold(title), text(detail, TextSize::Xs, UiTone::Muted)]),
         control,
     ])])
-}
-
-fn button(id: &str, label: &str, action: &str, icon: Option<&str>) -> UiNode {
-    UiNode::ActionButton {
-        id: id.to_owned(),
-        label: Some(label.to_owned()),
-        icon: icon.map(str::to_owned),
-        tooltip: None,
-        variant: ButtonVariant::Secondary,
-        service: services::GITHUB.to_owned(),
-        plugin_id: ID.to_owned(),
-        action_id: action.to_owned(),
-        payload: json!({}),
-        field_ids: Vec::new(),
-        disabled: false,
-        loading: false,
-    }
-}
-
-fn token_entry_row(connected: bool) -> UiNode {
-    let token_input = UiNode::TextInput {
-        field_id: "github-token".to_owned(),
-        placeholder: "Access or installation token".to_owned(),
-        value: String::new(),
-        icon: Some("key-round".to_owned()),
-        shortcut_hint: None,
-        masked: true,
-        service: services::GITHUB.to_owned(),
-        plugin_id: ID.to_owned(),
-        submit_action: Some("configure_token".to_owned()),
-    };
-    let save = UiNode::ActionButton {
-        id: "github-save-token".to_owned(),
-        label: Some("Connect".to_owned()),
-        icon: None,
-        tooltip: None,
-        variant: if connected {
-            ButtonVariant::Secondary
-        } else {
-            ButtonVariant::Primary
-        },
-        service: services::GITHUB.to_owned(),
-        plugin_id: ID.to_owned(),
-        action_id: "configure_token".to_owned(),
-        payload: json!({}),
-        field_ids: vec!["github-token".to_owned()],
-        disabled: false,
-        loading: false,
-    };
-    line(vec![grow(vec![token_input]), save])
-}
-
-fn auth_label(mode: Option<nacho_contracts::github::GithubAuthMode>) -> &'static str {
-    match mode {
-        Some(nacho_contracts::github::GithubAuthMode::AppInstallation) => "GitHub App",
-        Some(nacho_contracts::github::GithubAuthMode::GhCli) => "GitHub CLI",
-        Some(nacho_contracts::github::GithubAuthMode::Token) => "Token",
-        None => "unknown",
-    }
 }
 
 fn section(children: Vec<UiNode>) -> UiNode {

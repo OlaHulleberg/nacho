@@ -133,8 +133,9 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
         })
     }
 
-    fn invoke_service<'a>(
+    fn invoke_service_with_caller<'a>(
         &'a self,
+        caller: &'a nacho_kernel::Caller,
         service: &'a str,
         method: &'a str,
         input: Payload,
@@ -142,6 +143,7 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
         Box::pin(async move {
             let ctx = self.context()?;
             let value = request_json(&input)?;
+            api::authorize_proxy(caller.plugin_id(), method, &value).map_err(kernel_error)?;
             let action = if method == "ui_action" {
                 value["action_id"].as_str().unwrap_or_default()
             } else {

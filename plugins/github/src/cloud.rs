@@ -1,14 +1,12 @@
-use std::collections::BTreeMap;
-
 use nacho_contracts::github::{
-    GithubAuthorityApiReq, GithubAuthorityApiRes, GithubAuthoritySetPolicyReq, GithubConfig,
-    GithubCloudAccountView, GithubCloudWritePolicy,
+    GithubAuthorityApiReq, GithubAuthorityApiRes, GithubAuthoritySetPolicyReq,
+    GithubCloudAccountView, GithubCloudWritePolicy, GithubConfig,
 };
 use nacho_contracts::http::HttpResponse;
 use nacho_contracts::services;
 use serde_json::{Value, json};
 
-use crate::host::{Host, HostError};
+use crate::host::{Host, HostError, decode, encode};
 use crate::manifest::DEFAULT_API_BASE;
 
 fn unavailable(error: HostError) -> HostError {
@@ -19,31 +17,113 @@ fn unavailable(error: HostError) -> HostError {
     {
         HostError::new(
             "github_authority_unavailable",
-            "Cloud GitHub authority is unavailable. Cloud GitHub features are disabled.",
+            "GitHub settings are unavailable. Check your connection and try again.",
         )
     } else {
         error
     }
 }
 
-pub(crate) async fn account<H: Host>(host: &H) -> Result<GithubCloudAccountView, HostError> {
-    let value = host
-        .call(services::GITHUB_AUTHORITY, "account_status", Value::Null)
+async fn cloud_runtime_target<H: Host>(host: &H) -> Result<Option<String>, HostError> {
+    let Ok(value) = host
+        .call(nacho_contracts::services::RUNTIMES, "list", Value::Null)
         .await
-        .map_err(unavailable)?;
-    serde_json::from_value(value).map_err(|_| {
-        HostError::new(
+    else {
+        return Ok(None);
+    };
+    let Ok(list) = decode::<nacho_contracts::runtime::ListRuntimesRes>(value) else {
+        return Ok(None);
+    };
+    Ok(list
+        .runtimes
+        .into_iter()
+        .find(|target| {
+            target.enabled
+                && target.readiness == nacho_contracts::runtime::RuntimeReadiness::Ready
+                && target
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == "integration_settings_v1")
+        })
+        .map(|target| target.service))
+}
+
+async fn cloud_settings<H: Host>(
+    host: &H,
+    action: &str,
+    payload: Value,
+) -> Result<Value, HostError> {
+    let Some(service) = cloud_runtime_target(host).await? else {
+        return Err(HostError::new(
+            "cloud_settings_unavailable",
+            "GitHub settings are unavailable. Check your connection and try again.",
+        ));
+    };
+    let req = nacho_contracts::runtime::IntegrationSettingsReq {
+        integration: "github".to_owned(),
+        action: action.to_owned(),
+        payload,
+    };
+    let input = encode(&req)?;
+    let value = host.call(&service, "integration_settings", input).await?;
+    let res: nacho_contracts::runtime::IntegrationSettingsRes = decode(value)?;
+    if !res.ok {
+        return Err(HostError::new(
+            res.data
+                .as_ref()
+                .and_then(|data| data["error"].as_str())
+                .unwrap_or("cloud_settings_failed"),
+            res.message
+                .unwrap_or_else(|| "GitHub settings request failed.".to_owned()),
+        ));
+    }
+    Ok(res.data.unwrap_or(Value::Null))
+}
+
+pub(crate) async fn call<H: Host>(
+    host: &H,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    if host.cloud() {
+        host.call(services::GITHUB_AUTHORITY, method, input)
+            .await
+            .map_err(unavailable)
+    } else {
+        let action = if method == "account_status" {
+            "status".to_owned()
+        } else {
+            method.replace('_', "-")
+        };
+        cloud_settings(host, &action, input)
+            .await
+            .map_err(unavailable)
+    }
+}
+
+pub(crate) fn decode_view(value: Value) -> Result<GithubCloudAccountView, HostError> {
+    if !value["connected"].is_boolean()
+        || !value["credential_generation"].is_u64()
+        || !value["policy_revision"].is_u64()
+        || !value["policy"].is_string()
+    {
+        return Err(HostError::new(
             "github_authority_unavailable",
-            "Cloud GitHub authority returned an invalid account response.",
-        )
-    })
+            "GitHub settings are unavailable. Check your connection and try again.",
+        ));
+    }
+    decode(value).map_err(unavailable)
+}
+
+pub(crate) async fn account<H: Host>(host: &H) -> Result<GithubCloudAccountView, HostError> {
+    decode_view(call(host, "account_status", json!({})).await?)
 }
 
 pub(crate) fn config_from_view(view: &GithubCloudAccountView) -> Result<GithubConfig, HostError> {
     if !view.connected {
         return Err(HostError::new(
             "github_unconfigured",
-            "GitHub is not connected in Cloud settings.",
+            "Connect GitHub in Settings → GitHub.",
         ));
     }
     Ok(GithubConfig {
@@ -77,25 +157,23 @@ pub(crate) async fn api_request<H: Host>(
         expected_generation: cfg.credential_generation,
         expected_policy_revision: cfg.policy_revision,
     };
-    let input = serde_json::to_value(&req)
-        .map_err(|error| HostError::new("serialize", error.to_string()))?;
-    let value = host
-        .call(services::GITHUB_AUTHORITY, "api_request", input)
-        .await
-        .map_err(unavailable)?;
-    let response: GithubAuthorityApiRes =
-        serde_json::from_value(value).map_err(|_| {
-            HostError::new(
-                "github_authority_unavailable",
-                "Cloud GitHub authority returned an invalid API response.",
-            )
-        })?;
+    let input = encode(&req)?;
+    let value = call(host, "api_request", input).await?;
+    if !matches!(value["status"].as_u64(), Some(100..=599)) {
+        return Err(HostError::new(
+            "github_authority_unavailable",
+            "Invalid GitHub API response.",
+        ));
+    }
+    let response: GithubAuthorityApiRes = serde_json::from_value(value).map_err(|_| {
+        HostError::new(
+            "github_authority_unavailable",
+            "Invalid GitHub API response.",
+        )
+    })?;
     Ok(HttpResponse {
         status: response.status,
-        headers: response
-            .headers
-            .into_iter()
-            .collect::<BTreeMap<String, String>>(),
+        headers: response.headers,
         body: response.body.unwrap_or_default(),
     })
 }
@@ -112,18 +190,8 @@ pub(crate) async fn set_policy<H: Host>(
         expected_generation,
         repo_policies: None,
     };
-    let input = serde_json::to_value(&req)
-        .map_err(|error| HostError::new("serialize", error.to_string()))?;
-    let value = host
-        .call(services::GITHUB_AUTHORITY, "set_policy", input)
-        .await
-        .map_err(unavailable)?;
-    serde_json::from_value(value).map_err(|_| {
-        HostError::new(
-            "github_authority_unavailable",
-            "Cloud GitHub authority returned an invalid policy response.",
-        )
-    })
+    let input = encode(&req)?;
+    decode_view(call(host, "set_policy", input).await?)
 }
 
 pub(crate) async fn update_policy<H: Host>(
@@ -143,13 +211,9 @@ pub(crate) async fn update_policy<H: Host>(
     set_policy(host, policy, expected_revision, expected_generation).await
 }
 
-pub(crate) fn cloud_marker(cfg: &GithubConfig) -> Option<String> {
-    let generation = cfg.credential_generation?;
-    let revision = cfg.policy_revision?;
-    Some(format!("cloud:{generation}:{revision}"))
-}
-
-pub(crate) fn status_from_view(view: &GithubCloudAccountView) -> nacho_contracts::github::GithubStatusRes {
+pub(crate) fn status_from_view(
+    view: &GithubCloudAccountView,
+) -> nacho_contracts::github::GithubStatusRes {
     nacho_contracts::github::GithubStatusRes {
         connected: view.connected,
         account: view.account.clone(),
@@ -160,23 +224,19 @@ pub(crate) fn status_from_view(view: &GithubCloudAccountView) -> nacho_contracts
     }
 }
 
-pub(crate) fn write_policy(view: &GithubCloudAccountView) -> crate::write::WritePolicy {
-    match view.policy {
-        GithubCloudWritePolicy::FullAccess => crate::write::WritePolicy::FullAccess,
-        GithubCloudWritePolicy::Ask | GithubCloudWritePolicy::ReadOnly => crate::write::WritePolicy::Ask,
-    }
-}
-
 pub(crate) async fn emit_invalidation<H: Host>(host: &H) {
     let payload = json!({ "kind": "github_cloud_account" });
-    let _ = host.emit(nacho_contracts::topics::GITHUB_UPDATED, payload.clone()).await;
-    let _ = host.emit(nacho_contracts::topics::UI_UPDATED, payload).await;
+    let _ = host
+        .emit(nacho_contracts::topics::GITHUB_UPDATED, payload.clone())
+        .await;
+    let _ = host
+        .emit(nacho_contracts::topics::UI_UPDATED, payload)
+        .await;
 }
 
-#[allow(dead_code)]
 pub(crate) fn cloud_settings_error() -> HostError {
     HostError::new(
         "cloud_settings_required",
-        "Manage your GitHub account in Cloud settings (Settings -> GitHub -> Cloud account).",
+        "Manage your account in Settings → GitHub.",
     )
 }

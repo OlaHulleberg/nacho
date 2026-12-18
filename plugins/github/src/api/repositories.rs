@@ -2,7 +2,6 @@ use nacho_contracts::github::{
     GithubAuthorityDeleteRepoPolicyReq, GithubAuthoritySetRepoPolicyReq, GithubCloudAccountView,
     GithubCloudRepoPolicy, GithubCloudWritePolicy,
 };
-use nacho_contracts::services;
 use nacho_contracts::ui::UiActionRes;
 use serde::Deserialize;
 use serde_json::Value;
@@ -129,21 +128,12 @@ impl Form {
 async fn cloud_update<H: Host>(host: &H, form: &Form, delete: bool) -> Result<(), HostError> {
     let view = super::cloud_settings_view(host).await?;
     let body = form.cloud_body(form.policy(&view, delete)?, delete)?;
-    if host.cloud() {
-        let method = if delete {
-            "delete_repo_policy"
-        } else {
-            "set_repo_policy"
-        };
-        host.call(services::GITHUB_AUTHORITY, method, body).await?;
+    let method = if delete {
+        "delete_repo_policy"
     } else {
-        let action = if delete {
-            "delete-repo-policy"
-        } else {
-            "set-repo-policy"
-        };
-        super::cloud_settings(host, action, body).await?;
-    }
+        "set_repo_policy"
+    };
+    cloud::call(host, method, body).await?;
     Ok(())
 }
 
@@ -151,15 +141,7 @@ async fn submit<H: Host>(host: &H, action: &str, input: Value) -> Result<(), Hos
     let form: Form = decode(input)
         .map_err(|_| invalid("The repository form is out of date. Reopen GitHub settings."))?;
     let delete = action.ends_with("delete_repo_policy");
-    if action.starts_with("cloud_") {
-        cloud_update(host, &form, delete).await
-    } else if host.cloud() {
-        Err(invalid("Device rules can only be edited on the device."))
-    } else {
-        let view = write::policy::local_view(host).await?;
-        let rule = form.policy(&view, delete)?;
-        write::policy::update_local_repo(host, view.policy_revision, rule, delete).await
-    }
+    cloud_update(host, &form, delete).await
 }
 
 pub(super) async fn action<H: Host>(
@@ -168,9 +150,7 @@ pub(super) async fn action<H: Host>(
     payload: Value,
 ) -> Result<UiActionRes, HostError> {
     let result = submit(host, action, payload).await;
-    if action.starts_with("cloud_") {
-        cloud::emit_invalidation(host).await;
-    }
+    cloud::emit_invalidation(host).await;
     write::emit_state_ui(host).await;
     let message = if action.ends_with("delete_repo_policy") {
         "Repository rule removed. The default now applies."

@@ -479,3 +479,46 @@ fn repository_settings_keep_ask_default_and_require_fresh_revision_and_generatio
     assert!(deleted.repo_policies.is_empty());
     assert_eq!(deleted.policy, GithubCloudWritePolicy::Ask);
 }
+
+#[test]
+fn desktop_api_requests_require_both_versions_and_do_not_change_settings() {
+    let host = FakeHost::new();
+    let db = db();
+    host.enqueue(200, json!({"login": "octocat"}));
+    let view = block_on(service::settings_post(&host, &db, connect_payload(0, 0))).unwrap();
+    let mut input = json!({
+        "integration":"github","action":"api-request","payload":{
+            "method":"POST","relative_path":"/repos/octocat/demo/issues",
+            "body":{"title":"test"},"expected_generation":view.credential_generation,
+            "expected_policy_revision":view.policy_revision
+        }
+    });
+    for key in ["expected_generation", "expected_policy_revision"] {
+        let mut bad = input.clone();
+        bad["payload"][key] = Value::Null;
+        let err = block_on(service::settings_request(&host, &db, bad.clone())).unwrap_err();
+        assert_eq!(err.status, 400);
+        bad["payload"][key] = json!(999);
+        let err = block_on(service::settings_request(&host, &db, bad)).unwrap_err();
+        assert_eq!(err.status, 409);
+    }
+    host.enqueue(201, json!({"number":1}));
+    let (response, changed) =
+        block_on(service::settings_request(&host, &db, input.clone())).unwrap();
+    assert!(!changed);
+    assert_eq!(response["status"], 201);
+    assert!(!response.to_string().contains("ghp_test_secret"));
+    assert_eq!(host.emitted.lock().unwrap().len(), 2);
+    input["payload"]["relative_path"] = json!("https://example.com/");
+    assert!(block_on(service::settings_request(&host, &db, input)).is_err());
+    let calls = host.requests.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[1]["headers"]["authorization"],
+        "Bearer ghp_test_secret"
+    );
+    assert_eq!(
+        calls[1]["url"],
+        "https://api.github.com/repos/octocat/demo/issues"
+    );
+}

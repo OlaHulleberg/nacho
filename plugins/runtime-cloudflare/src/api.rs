@@ -1158,6 +1158,28 @@ async fn register_target_state<H: Host>(host: &H, state: TargetState) -> Result<
     call_void(host, services::RUNTIMES, "register", &request).await
 }
 
+pub(crate) fn authorize_proxy(
+    caller: Option<&str>,
+    method: &str,
+    input: &Value,
+) -> Result<(), HostError> {
+    if method == "integration_settings"
+        && input["action"].as_str().is_some_and(|action| {
+            action
+                .trim()
+                .replace('_', "-")
+                .eq_ignore_ascii_case("api-request")
+        })
+        && caller != Some("nacho.github")
+    {
+        return Err(HostError::new(
+            "forbidden_caller",
+            "Only the GitHub plugin can forward GitHub API requests.",
+        ));
+    }
+    Ok(())
+}
+
 async fn integration_settings_request<H: Host>(
     host: &H,
     config: &CloudflareConfig,
@@ -1228,7 +1250,7 @@ async fn integration_settings<H: Host>(
             data: Some(parsed),
         });
     }
-    if !status_action {
+    if !status_action && req.action != "api-request" {
         let _ = emit_updated(host).await;
     }
     encode(&IntegrationSettingsRes {

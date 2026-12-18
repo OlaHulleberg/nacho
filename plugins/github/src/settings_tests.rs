@@ -1,0 +1,218 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+use crate::api;
+use crate::host::{Host, HostError, HostFuture};
+use crate::test_runtime::{Runtime, runtimes};
+use nacho_contracts::services;
+use serde_json::{Value, json};
+
+#[derive(Default)]
+struct SettingsHost {
+    runtime: Runtime,
+    cloud: bool,
+    decisions: Vec<Value>,
+}
+
+impl SettingsHost {
+    fn handle(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
+        match (service, method) {
+            (services::DECISIONS, "list") => Ok(json!({"decisions":self.decisions})),
+            (services::RUNTIMES, "list") if !self.cloud => Ok(runtimes()),
+            ("test.runtime", "integration_settings") if !self.cloud => {
+                self.runtime.call(input, |_| unreachable!())
+            }
+            (services::GITHUB_AUTHORITY, _) if self.cloud => {
+                let action = match method {
+                    "account_status" => "status".to_owned(),
+                    other => other.replace('_', "-"),
+                };
+                let req = json!({"integration":"github","action":action,"payload":input});
+                let res = self.runtime.call(req, |_| unreachable!())?;
+                if res["ok"] == false {
+                    return Err(HostError::new("conflict", "GitHub settings changed."));
+                }
+                Ok(res["data"].clone())
+            }
+            _ => Err(HostError::new("service_not_found", service)),
+        }
+    }
+
+    async fn render(&self) -> Value {
+        api::dispatch(self, services::GITHUB, "render_ui", json!({}))
+            .await
+            .unwrap()["root"]
+            .clone()
+    }
+
+    async fn submit(&self, control: &Value) -> Value {
+        let mut payload = control["payload"].clone();
+        if control["action_id"] == "cloud_connect" {
+            assert_eq!(control["field_ids"], json!(["github-cloud-token"]));
+            payload["fields"][control["field_ids"][0].as_str().unwrap()] = json!("ghp_test_secret");
+        }
+        let req = json!({"surface_id":"github","plugin_id":"nacho.github","service":services::GITHUB,
+            "action_id":control["action_id"],"payload":payload});
+        let result = api::dispatch(self, services::GITHUB, "ui_action", req)
+            .await
+            .unwrap();
+        assert!(!result.to_string().contains("ghp_test_secret"));
+        result
+    }
+}
+
+impl Host for SettingsHost {
+    fn cloud(&self) -> bool {
+        self.cloud
+    }
+    fn call<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Value,
+    ) -> HostFuture<'a, Result<Value, HostError>> {
+        Box::pin(std::future::ready(self.handle(service, method, input)))
+    }
+    fn emit<'a>(&'a self, _: &'a str, _: Value) -> HostFuture<'a, Result<(), HostError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+fn find<'a>(root: &'a Value, id: &str) -> Option<&'a Value> {
+    if root["id"] == id || root["field_id"] == id {
+        return Some(root);
+    }
+    ["children", "items"]
+        .into_iter()
+        .filter_map(|key| root[key].as_array())
+        .flatten()
+        .find_map(|node| find(node, id))
+}
+
+fn control<'a>(root: &'a Value, id: &str) -> &'a Value {
+    find(root, id).unwrap_or_else(|| unreachable!("missing {id}"))
+}
+
+#[tokio::test]
+async fn single_account_lifecycle_on_both_hosts() {
+    for cloud in [false, true] {
+        let host = SettingsHost {
+            cloud,
+            ..Default::default()
+        };
+        let page = host.render().await;
+        let text = page.to_string();
+        for absent in [
+            "Local ",
+            "Cloud ",
+            "gh CLI",
+            "Fingerprint",
+            "api.github.com",
+            "GitHub App",
+            "Review in For you.",
+        ] {
+            assert!(!text.contains(absent), "{absent}");
+        }
+        assert_eq!(text.matches("Connected as octocat").count(), 1);
+        assert!(text.contains("All repositories use your default access."));
+        let manage = control(&page, "github-manage");
+        assert_eq!(manage["default_open"], false);
+        assert_eq!(control(manage, "github-cloud-token")["masked"], true);
+        let replace = control(manage, "github-cloud-connect");
+        assert_eq!(replace["label"], "Save token");
+        assert_eq!(host.submit(replace).await["ok"], true);
+        let stale = host
+            .submit(control(manage, "github-cloud-disconnect"))
+            .await;
+        assert_eq!(stale["ok"], false);
+        assert!(stale["message"].as_str().unwrap().contains("changed"));
+        let page = host.render().await;
+        assert_eq!(
+            host.submit(control(&page, "github-cloud-disconnect")).await["ok"],
+            true
+        );
+        host.runtime.0.lock().unwrap()["warning"] = json!("Disconnected warning");
+        let page = host.render().await;
+        assert!(!page.to_string().contains("Disconnected warning"));
+        assert!(find(&page, "github-manage").is_none());
+        assert_eq!(control(&page, "github-cloud-token")["masked"], true);
+        let connect = control(&page, "github-cloud-connect");
+        assert_eq!(connect["label"], "Connect GitHub");
+        assert_eq!(host.submit(connect).await["ok"], true);
+        let page = host.render().await;
+        let reset = control(&page, "github-cloud-reset");
+        assert_eq!(reset["variant"], "danger");
+        assert_eq!(host.submit(reset).await["ok"], true);
+        assert!(host.render().await.to_string().contains("Connect GitHub"));
+    }
+}
+
+#[tokio::test]
+async fn policy_copy_and_clear_match_the_saved_default() {
+    for cloud in [false, true] {
+        let host = SettingsHost {
+            cloud,
+            ..Default::default()
+        };
+        for (policy, description) in [
+            (
+                "read_only",
+                "Nacho can read repositories without making changes.",
+            ),
+            (
+                "ask",
+                "Nacho asks before writing unless a rule or approval allows it.",
+            ),
+            (
+                "full_access",
+                "Nacho can write without asking by default. Rules can still restrict access or branches.",
+            ),
+        ] {
+            let page = host.render().await;
+            let item = control(&page, &format!("github-cloud-policy-{policy}"));
+            assert_eq!(host.submit(item).await["ok"], true);
+            assert_eq!(host.submit(item).await["ok"], false);
+            let page = host.render().await;
+            assert!(page.to_string().contains(description));
+            let clear = control(&page, "github-cloud-clear-threads");
+            assert_eq!(clear["payload"]["policy"], policy);
+            assert_eq!(host.submit(clear).await["ok"], true);
+            assert_eq!(host.submit(clear).await["ok"], false);
+            assert!(host.render().await.to_string().contains(description));
+        }
+    }
+}
+
+#[tokio::test]
+async fn counted_decisions_include_only_pending_github_requests() {
+    let mut host = SettingsHost::default();
+    for (id, plugin, status) in [
+        ("local", "nacho.github", "pending"),
+        ("projected", "nacho.github", "pending"),
+        ("resolved", "nacho.github", "resolved"),
+        ("other", "other", "pending"),
+    ] {
+        host.decisions.push(json!({"id":id,"status":status,"request":{
+            "session_id":id,"plugin_id":plugin,"title":"Approval","kind":{"kind":"approval","actions":[]}
+        }}));
+    }
+    assert!(
+        host.render()
+            .await
+            .to_string()
+            .contains("2 requests need your approval")
+    );
+    host.decisions.remove(0);
+    assert!(
+        host.render()
+            .await
+            .to_string()
+            .contains("1 request needs your approval")
+    );
+    host.decisions.remove(0);
+    assert!(
+        !host
+            .render()
+            .await
+            .to_string()
+            .contains("Review in For you.")
+    );
+}

@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use nacho_contracts::decision::DecisionHandlerReq;
-use nacho_contracts::github::{GithubAuthMode, GithubConfigureReq};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::projects::{
     GitIsAncestorReq, GitPushExactReq, GitPushExactRes, GitRefShaReq, ProjectInfo,
@@ -32,6 +31,7 @@ struct HttpCall {
 }
 
 struct ApprovalHost {
+    runtime: crate::test_runtime::Runtime,
     kv: Mutex<BTreeMap<(String, String), Value>>,
     http: Mutex<Vec<HttpCall>>,
     permissions: Mutex<Value>,
@@ -47,12 +47,12 @@ struct ApprovalHost {
     loop_resolutions: Mutex<Vec<Value>>,
     sent_threads: Mutex<Vec<String>>,
     decisions: Mutex<Vec<Value>>,
-    fail_policy_read: Mutex<bool>,
 }
 
 impl Default for ApprovalHost {
     fn default() -> Self {
         Self {
+            runtime: Default::default(),
             kv: Mutex::new(BTreeMap::new()),
             http: Mutex::new(Vec::new()),
             permissions: Mutex::new(json!({"push": true, "triage": true})),
@@ -68,30 +68,13 @@ impl Default for ApprovalHost {
             loop_resolutions: Mutex::new(Vec::new()),
             sent_threads: Mutex::new(Vec::new()),
             decisions: Mutex::new(Vec::new()),
-            fail_policy_read: Mutex::new(false),
         }
     }
 }
 
 impl ApprovalHost {
     fn configured() -> Self {
-        let host = Self::default();
-        let cfg = GithubConfigureReq {
-            token: "ghp_write".to_owned(),
-            auth_mode: GithubAuthMode::Token,
-            app_id: None,
-            installation_id: None,
-            api_base: None,
-        };
-        run(api::dispatch(
-            &host,
-            services::GITHUB,
-            "configure",
-            json!(cfg),
-        ))
-        .unwrap();
-        host.http.lock().unwrap().clear();
-        host
+        Self::default()
     }
 
     fn configured_ask() -> Self {
@@ -153,21 +136,17 @@ impl ApprovalHost {
         .unwrap_err()
     }
 
-    fn configure_with(&self, token: &str, api_base: Option<&str>) {
-        let cfg = GithubConfigureReq {
-            token: token.to_owned(),
-            auth_mode: GithubAuthMode::Token,
-            app_id: None,
-            installation_id: None,
-            api_base: api_base.map(str::to_owned),
-        };
-        run(api::dispatch(
-            self,
-            services::GITHUB,
-            "configure",
-            json!(cfg),
-        ))
-        .unwrap();
+    fn replace_token(&self, token: &str) {
+        let mut payload = self.versions();
+        payload["fields"] = json!({"github-cloud-token":token});
+        let result = self.ui_action("cloud_connect", payload);
+        assert_eq!(result["ok"], true, "{result}");
+        assert!(!result.to_string().contains(token));
+    }
+
+    fn versions(&self) -> Value {
+        let view = self.runtime.0.lock().unwrap();
+        json!({"expected_generation":view["credential_generation"],"expected_policy_revision":view["policy_revision"]})
     }
 
     fn ui_action(&self, action: &str, payload: Value) -> Value {
@@ -225,12 +204,6 @@ impl ApprovalHost {
         match method {
             "kv_get" => {
                 let req: KvGetReq = serde_json::from_value(input).unwrap();
-                if req.namespace == "github"
-                    && req.key == "write_policy"
-                    && *self.fail_policy_read.lock().unwrap()
-                {
-                    return Err(HostError::new("storage", "unreadable"));
-                }
                 let value = self
                     .kv
                     .lock()
@@ -420,7 +393,10 @@ impl ApprovalHost {
     fn handle_call(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
         match service {
             services::STORAGE => self.handle_storage(method, input),
-            services::HTTP if method == "request" => self.handle_http(input),
+            services::RUNTIMES if method == "list" => Ok(crate::test_runtime::runtimes()),
+            "test.runtime" if method == "integration_settings" => self
+                .runtime
+                .call(input, |request| self.handle_http(request)),
             services::ACCOUNTS => Ok(Value::Null),
             "service.ui.shell" if method == "get_state" => {
                 Ok(json!({"selected_session_id": self.selected.lock().unwrap().clone()}))
@@ -674,20 +650,7 @@ fn read_only_credential_blocks_accept_and_account_switch_invalidates_request() {
     *host.permissions.lock().unwrap() = json!({"push": true, "triage": true});
     let pending = host.invoke("s1", "github_put_file", put_file_args());
     let request_id = pending_request_id(&pending);
-    let cfg = GithubConfigureReq {
-        token: "ghp_new_account".to_owned(),
-        auth_mode: GithubAuthMode::Token,
-        app_id: None,
-        installation_id: None,
-        api_base: None,
-    };
-    run(api::dispatch(
-        &host,
-        services::GITHUB,
-        "configure",
-        json!(cfg),
-    ))
-    .unwrap();
+    host.replace_token("ghp_new_account");
     let switched = host.resolve(&request_id, "accept");
     assert_eq!(switched["ok"], false);
     assert!(host.mutations().is_empty());
@@ -809,8 +772,9 @@ fn settings_render_and_publish_decision_actions() {
     let settings_text = settings.to_string();
     assert!(settings_text.contains("Ask before writing"));
     assert!(settings_text.contains("Connected as octocat"));
-    assert!(settings_text.contains("1 pending write approval"));
-    assert!(settings_text.contains(&request_id) || settings_text.contains("pending"));
+    assert!(settings_text.contains("1 request needs your approval"));
+    assert!(settings_text.contains("Review in For you."));
+    assert!(!settings_text.contains(&request_id));
 }
 
 #[test]
@@ -919,11 +883,7 @@ fn full_access_is_default_and_ask_policy_persists_across_credential_change() {
         json!({"owner": "octocat", "repo": "demo", "branch": "feat/x", "from_branch": "main"}),
     );
     assert!(pending.pending.is_some());
-    let updated = host.ui_action(
-        "configure_token",
-        json!({"fields": {"github-token": "ghp_rotated"}}),
-    );
-    assert_eq!(updated["ok"], true, "{updated}");
+    host.replace_token("ghp_rotated");
     assert_eq!(host.write_state()["write_policy"], "ask");
     let prompted = host.invoke(
         "s1",
@@ -1066,34 +1026,32 @@ fn public_issues_comments_and_cross_fork_prs_skip_push_precheck() {
 }
 
 #[test]
-fn corrupt_write_policy_fails_closed_but_missing_defaults_to_full_access() {
+fn missing_or_corrupt_account_fails_closed_despite_legacy_settings() {
     let host = ApprovalHost::configured();
-    assert_eq!(host.write_state()["write_policy"], "full_access");
     host.kv.lock().unwrap().insert(
-        ("github".to_owned(), "write_policy".to_owned()),
-        json!({"unexpected": true}),
+        ("github".into(), "config".into()),
+        json!({"token":"ghp_old","account":"legacy"}),
     );
-    assert_eq!(host.write_state()["write_policy"], "ask");
-    let pending = host.invoke(
-        "s1",
-        "github_create_issue",
-        json!({"owner": "octocat", "repo": "demo", "title": "Corrupt policy"}),
+    host.kv.lock().unwrap().insert(
+        ("github".into(), "write_policy".into()),
+        json!("full_access"),
     );
-    assert!(pending.pending.is_some());
-    assert!(host.mutations().is_empty());
-    host.kv
-        .lock()
-        .unwrap()
-        .remove(&("github".to_owned(), "write_policy".to_owned()));
-    *host.fail_policy_read.lock().unwrap() = true;
-    assert_eq!(host.write_state()["write_policy"], "ask");
-    let blocked = host.invoke(
-        "s1",
-        "github_create_issue",
-        json!({"owner": "octocat", "repo": "demo", "title": "Unreadable policy"}),
-    );
-    assert!(blocked.pending.is_some());
-    assert!(host.mutations().is_empty());
+    for view in [
+        json!({}),
+        json!({"connected":true,"policy":"broken","credential_generation":1,"policy_revision":1}),
+    ] {
+        *host.runtime.0.lock().unwrap() = view;
+        let error = host.invoke_err(
+            "s1",
+            "github_create_issue",
+            json!({"owner":"octocat","repo":"demo","title":"invalid"}),
+        );
+        assert_eq!(error.code, "github_authority_unavailable");
+        let page = host.render("settings:github").to_string();
+        assert!(page.contains("GitHub settings are unavailable"));
+        assert!(!page.contains("cloud_connect") && !page.contains("Default access"));
+    }
+    assert!(host.calls().is_empty());
 }
 
 #[test]
@@ -1181,7 +1139,7 @@ fn approval_facts_show_pr_comment_commit_and_push_context() {
 }
 
 #[test]
-fn push_requires_bound_project_and_accepts_ssh_and_enterprise_hosts() {
+fn push_requires_bound_project_and_accepts_ssh_and_rejects_unrelated_hosts() {
     let host = ApprovalHost::configured_ask();
     *host.project.lock().unwrap() = Some(ProjectInfo {
         id: "p1".to_owned(),
@@ -1204,34 +1162,10 @@ fn push_requires_bound_project_and_accepts_ssh_and_enterprise_hosts() {
         "https://github.com/octocat/demo.git"
     );
 
-    let enterprise = ApprovalHost::default();
-    enterprise.configure_with("ghp_enterprise", Some("https://git.enterprise.test/api/v3"));
-    let ask = enterprise.ui_action("set_write_policy", json!({"policy": "ask"}));
-    assert_eq!(ask["ok"], true);
-    *enterprise.project.lock().unwrap() = Some(ProjectInfo {
-        id: "p2".to_owned(),
-        name: "demo".to_owned(),
-        root_path: "/tmp/nacho-demo".to_owned(),
-        remote_url: Some("https://github.com/octocat/demo".to_owned()),
-        git_branch: Some("feature".to_owned()),
-        changed_count: 0,
-    });
-    let rejected = enterprise.invoke_err("s1", "github_push", json!({}));
+    host.project.lock().unwrap().as_mut().unwrap().remote_url =
+        Some("git@git.enterprise.test:octocat/demo.git".into());
+    let rejected = host.invoke_err("s1", "github_push", json!({}));
     assert_eq!(rejected.code, "push_requires_github_remote");
-    enterprise
-        .project
-        .lock()
-        .unwrap()
-        .as_mut()
-        .unwrap()
-        .remote_url = Some("git@git.enterprise.test:octocat/demo.git".to_owned());
-    let pending = enterprise.invoke("s1", "github_push", json!({}));
-    assert!(pending.pending.is_some(), "{pending:?}");
-    let state = enterprise.write_state();
-    assert_eq!(
-        state["pending"][0]["op"]["remote_url"],
-        "https://git.enterprise.test/octocat/demo.git"
-    );
 }
 
 #[test]

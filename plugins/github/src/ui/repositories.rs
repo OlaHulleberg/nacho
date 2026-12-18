@@ -5,21 +5,32 @@ struct Editor<'a> {
     view: &'a GithubCloudAccountView,
     repo: Option<&'a GithubCloudRepoPolicy>,
     id: String,
-    cloud: bool,
 }
 
-pub(super) fn group(view: &GithubCloudAccountView, cloud: bool) -> UiNode {
-    let scope = if cloud { "Cloud" } else { "Local" };
+pub(super) fn group(view: &GithubCloudAccountView) -> UiNode {
+    let count = view.repo_policies.len();
+    let title = if count == 0 {
+        "Repository rules".to_owned()
+    } else {
+        format!("Repository rules ({count})")
+    };
     let mut rows = vec![inset(vec![
-        bold(&format!("{scope} repository rules")),
+        bold(&title),
         text(
-            "Override the default for a single repository. Full access runs writes without asking. Saving a rule clears remembered thread approvals.",
+            "Override access for specific repositories.",
             TextSize::Xs,
             UiTone::Muted,
         ),
     ])];
+    if count == 0 {
+        rows.push(inset(vec![text(
+            "All repositories use your default access.",
+            TextSize::Sm,
+            UiTone::Muted,
+        )]));
+    }
     let prefix = format!(
-        "github-{scope}-{}-{}",
+        "github-rule-{}-{}",
         view.credential_generation, view.policy_revision
     );
     for (index, repo) in view
@@ -34,7 +45,6 @@ pub(super) fn group(view: &GithubCloudAccountView, cloud: bool) -> UiNode {
             view,
             repo,
             id: format!("{prefix}-{index}"),
-            cloud,
         };
         rows.push(inset(vec![editor.render()]));
     }
@@ -75,7 +85,7 @@ impl Editor<'_> {
             if r.allow_delete {
                 parts.push("Deletes allowed".to_owned());
             }
-            parts.join("   ·   ")
+            parts.join(" · ")
         });
         UiNode::Collapsible {
             id: self.id.clone(),
@@ -134,7 +144,7 @@ impl Editor<'_> {
                     ]),
                 ]),
                 text(
-                    "Optional, comma-separated. Protected branches are blocked even with Full access.",
+                    "Separate names with commas. Saving a rule clears remembered approvals.",
                     TextSize::Xs,
                     UiTone::Muted,
                 ),
@@ -159,7 +169,6 @@ impl Editor<'_> {
     }
 
     fn button(&self, access: Option<GithubCloudWritePolicy>) -> UiNode {
-        let prefix = if self.cloud { "cloud_" } else { "" };
         let (action, label) = match access {
             Some(level) => ("set_repo_policy", policy::cloud_policy_label(level)),
             None => ("delete_repo_policy", "Remove"),
@@ -203,7 +212,7 @@ impl Editor<'_> {
             variant,
             service: services::GITHUB.to_owned(),
             plugin_id: ID.to_owned(),
-            action_id: format!("{prefix}{action}"),
+            action_id: format!("cloud_{action}"),
             payload: json!({
                 "form_id": self.id, "repository": self.name(), "access": access,
                 "expected_generation": self.view.credential_generation,

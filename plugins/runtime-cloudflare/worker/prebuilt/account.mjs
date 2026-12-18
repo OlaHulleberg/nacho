@@ -98,6 +98,19 @@ async function exerciseCloudSessionUi(call, token, other) {
   assert.equal(configured.account, "cloudcat");
   assert.equal(configured.credential_generation, 1);
   assert.ok(!JSON.stringify(configured).includes("ghp_cloud_token"));
+  const proxy = {
+    integration: "github", action: "api-request",
+    payload: {
+      method: "GET", relative_path: "/user",
+      expected_generation: configured.credential_generation,
+      expected_policy_revision: configured.policy_revision,
+    },
+  };
+  await call("/ui/integrations/github", null, proxy, 401);
+  const response = await call("/ui/integrations/github", token, proxy);
+  assert.equal(response.status, 200);
+  assert.equal(JSON.parse(response.body).login, "cloudcat");
+  assert.ok(!JSON.stringify(response).includes("ghp_cloud_token"));
   const staleConnect = await call("/ui/integrations/github", token, {
     action: "connect",
     payload: {
@@ -117,6 +130,7 @@ async function exerciseCloudSessionUi(call, token, other) {
     policy: "ask",
   });
   assert.equal(policy.ok, true, JSON.stringify(policy));
+  await call("/ui/integrations/github", token, proxy, 409);
   const state = await call("/sessions/" + id + "/service/service.github/write_state", token, {});
   assert.equal(state.write_policy, "ask");
   const settings = await call("/sessions/" + id + "/service/service.github/render_ui", token, {
