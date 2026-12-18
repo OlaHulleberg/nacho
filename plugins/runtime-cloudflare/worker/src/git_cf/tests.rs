@@ -527,8 +527,18 @@ fn helper_env_rewrites_only_the_bound_github_repository() {
     assert!(rewrites.contains(&"ssh://git@github.com/octocat/demo.git"));
     assert!(rewrites.contains(&"ssh://git@github.com/octocat/demo"));
     assert!(!rewrites.contains(&"https://github.com/"));
+    assert!(entries.iter().all(|(entry_key, _)| entry_key != "credential.helper"));
     assert!(entries.iter().any(|(entry_key, value)| {
-        entry_key == "credential.useHttpPath" && value == "true"
+        entry_key == "credential.https://worker.example/git/v1/do/octocat/demo.git.useHttpPath"
+            && value == "true"
+    }));
+    assert!(entries.iter().any(|(entry_key, value)| {
+        entry_key == "credential.https://worker.example/git/v1/do/octocat/demo.git.helper"
+            && value.contains("git_access.py credential")
+    }));
+    assert!(entries.iter().any(|(entry_key, value)| {
+        entry_key == "http.https://worker.example/git/v1/do/octocat/demo.git.followRedirects"
+            && value == "false"
     }));
 }
 

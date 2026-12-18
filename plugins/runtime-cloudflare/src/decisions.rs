@@ -263,13 +263,7 @@ async fn delete_projection<H: Host>(host: &H, key: &str) -> Result<(), HostError
 }
 
 async fn put_projection<H: Host>(host: &H, key: &str, entry: &ProjectionEntry) -> Result<(), HostError> {
-    let request = json!({
-        "namespace": PROJECTION_NAMESPACE,
-        "key": key,
-        "value": entry
-    });
-    let _ = call_json::<_, _, Value>(host, services::STORAGE, "kv_put", &request).await?;
-    Ok(())
+    crate::store::put_ephemeral(host, PROJECTION_NAMESPACE, key, entry).await
 }
 
 async fn emit_decisions_updated<H: Host>(host: &H) {

@@ -422,23 +422,6 @@ async function parseShallowLine(payload) {
   return /^shallow [0-9a-f]{40}$/.test(trimmed);
 }
 
-function concatChunks(prefix, rest) {
-  return new ReadableStream({
-    start(controller) {
-      if (prefix.length > 0) controller.enqueue(prefix);
-    },
-    async pull(controller) {
-      try {
-        const result = await rest.getReader().read();
-        if (result.done) controller.close();
-        else controller.enqueue(result.value);
-      } catch (error) {
-        controller.error(error);
-      }
-    },
-  });
-}
-
 function streamWithPrefix(prefix, reader) {
   const remaining = reader.remainingStream();
   const upstreamReader = remaining.getReader();
@@ -756,11 +739,9 @@ async function handleAuthorize(env, session, capability, method, endpoint, servi
 }
 
 async function handleIntent(request, env, parsed, capability, owner, repo) {
-  if (!validateContentType(request.headers, "nacho-intent")) {
-    const raw = (request.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
-    if (raw !== "application/json") {
-      return errorResponse(415, "unsupported_media_type", "Expected JSON proof payload.");
-    }
+  const raw = (request.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+  if (raw !== "application/json") {
+    return errorResponse(415, "unsupported_media_type", "Expected JSON proof payload.");
   }
   const body = await readBoundedJson(request, MAX_INTENT_BODY);
   if (body.error) return errorResponse(body.error.status, body.error.code, body.error.message);

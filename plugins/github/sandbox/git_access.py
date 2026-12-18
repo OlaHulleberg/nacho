@@ -170,8 +170,43 @@ def decode_payload(raw):
     return json.loads(base64.b64decode(raw.encode(), validate=True).decode())
 
 
+def destination_matches(args, remote):
+    parsed = urllib.parse.urlsplit(remote)
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) < 2:
+        return False
+    owner = parts[-2]
+    repo = parts[-1][:-4] if parts[-1].endswith(".git") else parts[-1]
+    if not owner or not repo:
+        return False
+    candidates = {
+        remote.rstrip("/"),
+        f"https://github.com/{owner}/{repo}.git",
+        f"https://github.com/{owner}/{repo}",
+        f"git@github.com:{owner}/{repo}.git",
+        f"git@github.com:{owner}/{repo}",
+        f"ssh://git@github.com/{owner}/{repo}.git",
+        f"ssh://git@github.com/{owner}/{repo}",
+    }
+    if len(args) >= 2 and args[1].strip().rstrip("/") in candidates:
+        return True
+    if args and args[0]:
+        completed = run_git(
+            ["remote", "get-url", "--push", "--all", args[0]],
+            check=False,
+        )
+        if completed.returncode == 0:
+            urls = completed.stdout.decode(errors="replace").splitlines()
+            if any(url.strip().rstrip("/") in candidates for url in urls):
+                return True
+    return len(args) >= 2 and args[1].strip().rstrip("/") == remote.rstrip("/")
+
+
 def pre_push(args):
     if os.environ.get("NACHO_GIT_SKIP_INTENT") == "1":
+        return 0
+    expected = os.environ.get("NACHO_GIT_REMOTE_URL", "").strip()
+    if not expected or not destination_matches(args, expected):
         return 0
     lines = [line.split() for line in sys.stdin.read().splitlines() if line.strip()]
     if len(lines) != 1 or len(lines[0]) != 4:
@@ -227,7 +262,7 @@ def pre_push(args):
     except Exception:
         value = {}
     if status == 202 or value.get("status") == "pending":
-        message = value.get("message") or "Cloud GitHub push approval is required. Approve it in Nacho, then run the push again."
+        message = value.get("message") or "Cloud GitHub push approval is required. Approve it in Nacho to run the push."
         raise SystemExit(sanitize(message))
     if status != 200 or not value.get("ok"):
         message = value.get("message") or "Cloud Git push was not authorized"

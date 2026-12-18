@@ -196,20 +196,15 @@ impl TurnHost {
                 method,
                 payload,
             },
-            || {},
         )
         .await
     }
 
-    pub(crate) async fn run_claimed<F>(
+    pub(crate) async fn run_claimed(
         &self,
         kernel: &Kernel,
         scheduled: ScheduledTurn,
-        on_claimed: F,
-    ) -> Result<Payload, KernelError>
-    where
-        F: FnOnce(),
-    {
+    ) -> Result<Payload, KernelError> {
         let ScheduledTurn {
             session_id,
             method,
@@ -227,7 +222,6 @@ impl TurnHost {
                     "Another turn is already running on this thread.",
                 )
             })?;
-        on_claimed();
         let turn = Turn {
             session_id,
             root_id,

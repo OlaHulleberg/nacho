@@ -1394,6 +1394,7 @@ impl DurableObject for NachoSessionDo {
         let recovering = role == Role::Session;
         let intents = if recovering {
             record_resume_timers(&sql, &resume_timers, now)
+                .map_err(|error| worker::Error::RustError(error.to_string()))?
         } else {
             Vec::new()
         };
@@ -1430,8 +1431,8 @@ fn record_resume_timers(
     sql: &worker::SqlStorage,
     timers: &[ScheduleTimerReq],
     now: u64,
-) -> Vec<(String, Value)> {
-    let _ = approval_resume::ensure_table(sql);
+) -> Result<Vec<(String, Value)>, nacho_kernel::KernelError> {
+    approval_resume::ensure_table(sql)?;
     for timer in timers {
         if approval_resume::is_recovery(&timer.payload) {
             continue;
@@ -1440,10 +1441,10 @@ fn record_resume_timers(
             approval_resume::session_id(&timer.payload),
             approval_resume::intent_payload(&timer.payload),
         ) {
-            let _ = approval_resume::save_intent(sql, &session_id, &payload, now as i64);
+            approval_resume::save_intent(sql, &session_id, &payload, now as i64)?;
         }
     }
-    approval_resume::load_intents(sql).unwrap_or_default()
+    approval_resume::load_intents(sql)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1537,8 +1538,6 @@ async fn process_approval_resume(task: ResumeTask) {
         alarms,
         inflight,
     } = task;
-    let claim_sql = sql.clone();
-    let claim_id = session_id.clone();
     let result = match Payload::json(&payload) {
         Ok(turn_payload) => {
             turns
@@ -1549,14 +1548,13 @@ async fn process_approval_resume(task: ResumeTask) {
                         method: "resume",
                         payload: turn_payload,
                     },
-                    move || approval_resume::remove_intent(&claim_sql, &claim_id),
                 )
                 .await
         }
         Err(error) => Err(error),
     };
     match result {
-        Ok(_) => {}
+        Ok(_) => approval_resume::remove_intent(&sql, &session_id),
         Err(error) if approval_resume::is_busy_error(&error) => {
             let retry = ScheduleTimerReq {
                 timer_id: Some(approval_resume::retry_timer_id(&session_id)),

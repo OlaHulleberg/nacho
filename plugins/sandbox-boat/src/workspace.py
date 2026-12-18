@@ -86,8 +86,12 @@ def clean_remote(raw):
 
 
 def set_origin(directory, remote):
-    git_run(directory, ["remote", "remove", "origin"], check=False)
-    if remote:
+    if not remote:
+        git_run(directory, ["remote", "remove", "origin"], check=False)
+        return
+    if git_ok(directory, ["remote", "get-url", "origin"]):
+        git_run(directory, ["remote", "set-url", "origin", remote])
+    else:
         git_run(directory, ["remote", "add", "origin", remote])
     git_run(directory, ["config", "--unset-all", "remote.origin.pushurl"], check=False)
 
@@ -136,12 +140,18 @@ def hydrate(directory, repo):
         bundle = directory.with_name("repo.bundle")
         bundle.write_bytes(base64.b64decode(repo["bundle_base64"], validate=True))
         git_run(directory, ["clone", str(bundle), "."])
-        set_origin(directory, remote)
-    elif repo.get("remote_url"):
+        if remote:
+            set_origin(directory, remote)
+        checkout_repo(directory, repo)
+        if not remote:
+            set_origin(directory, None)
+    elif remote or repo.get("remote_url"):
         clone_remote = remote or repo["remote_url"]
         git_run(directory, ["clone", "--depth", "50", "--", clone_remote, "."])
         set_origin(directory, remote)
-    checkout_repo(directory, repo)
+        checkout_repo(directory, repo)
+    else:
+        checkout_repo(directory, repo)
     if repo.get("patch"):
         git_run(directory, ["apply", "--whitespace=nowarn", "-"], data=repo["patch"].encode())
 

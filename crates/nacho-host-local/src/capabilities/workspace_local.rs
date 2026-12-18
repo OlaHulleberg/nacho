@@ -331,7 +331,7 @@ impl LocalWorkspacePlugin {
                 let req: GitRefShaReq = input.parse_json()?;
                 let sha = run_git(
                     &req.root,
-                    &["rev-parse", "--verify", &req.reference],
+                    &["rev-parse", "--verify", "--end-of-options", &req.reference],
                 )
                 .await
                 .map(|value| value.trim().to_owned())
@@ -342,7 +342,13 @@ impl LocalWorkspacePlugin {
                 let req: GitIsAncestorReq = input.parse_json()?;
                 let ancestor = run_git(
                     &req.root,
-                    &["merge-base", "--is-ancestor", &req.ancestor, &req.descendant],
+                    &[
+                        "merge-base",
+                        "--is-ancestor",
+                        "--end-of-options",
+                        &req.ancestor,
+                        &req.descendant,
+                    ],
                 )
                 .await
                 .is_some();
@@ -832,7 +838,7 @@ async fn git_push_exact(req: GitPushExactReq) -> Result<Payload, KernelError> {
     {
         return Err(KernelError::plugin(
             "push_remote_mismatch",
-            "The repository's effective push URL does not match the reviewed GitHub repository.",
+            "The repository's effective push URL does not match the reviewed repository URL.",
         ));
     }
     check_push_commit(root, &req.source_oid).await?;

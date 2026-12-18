@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use nacho_contracts::github::{
     CloudPushIntentReq, CloudPushIntentRes, GithubAuthorityApiReq, GithubCloudEffectivePolicy,
-    github_branch_push_allowed,
 };
+
+use crate::github_policy::github_branch_push_allowed;
 use nacho_contracts::services;
 use nacho_contracts::workspace_git::{WorkspaceGitProofCommit, WorkspaceGitProofRes};
 use serde::Deserialize;
@@ -288,7 +289,7 @@ async fn refresh_capability(
             || updated.provider_service != inv.provider_service
             || updated.instance_id != inv.instance_id
             || updated.instance_generation != inv.instance_generation
-            || updated.boot_id.is_some() && inv.boot_id.is_some() && updated.boot_id != inv.boot_id)
+            || updated.boot_id.is_some() && updated.boot_id != inv.boot_id)
     {
         return Err(GitError::new(
             403,

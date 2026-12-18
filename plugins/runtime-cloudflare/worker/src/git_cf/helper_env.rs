@@ -21,13 +21,18 @@ pub(super) fn helper_env(
     env.insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
     let instead_of = format!("url.{remote_url}.insteadOf");
     let mut entries: Vec<(String, String)> = vec![
-        ("credential.helper".to_owned(), String::new()),
         (
-            "credential.helper".to_owned(),
+            format!("credential.{remote_url}.helper"),
             format!("!python3 {path} credential"),
         ),
-        ("credential.useHttpPath".to_owned(), "true".to_owned()),
-        ("http.followRedirects".to_owned(), "false".to_owned()),
+        (
+            format!("credential.{remote_url}.useHttpPath"),
+            "true".to_owned(),
+        ),
+        (
+            format!("http.{remote_url}.followRedirects"),
+            "false".to_owned(),
+        ),
         ("core.hooksPath".to_owned(), hooks),
     ];
     for candidate in [

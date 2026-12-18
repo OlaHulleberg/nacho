@@ -8,9 +8,10 @@ use std::task::{Context, Poll, Waker};
 use nacho_contracts::github::{
     GithubAuthMode, GithubAuthorityApiReq, GithubAuthorityDeleteRepoPolicyReq,
     GithubAuthoritySetPolicyReq, GithubAuthoritySetRepoPolicyReq, GithubCloudRepoPolicy,
-    GithubCloudWritePolicy, effective_cloud_policy,
+    GithubCloudWritePolicy,
 };
 use nacho_contracts::http::HttpResponse;
+use crate::github_policy::effective_cloud_policy;
 use nacho_contracts::services;
 use serde_json::{Value, json};
 

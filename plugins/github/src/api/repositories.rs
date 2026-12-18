@@ -1,6 +1,6 @@
 use nacho_contracts::github::{
     GithubAuthorityDeleteRepoPolicyReq, GithubAuthoritySetRepoPolicyReq, GithubCloudAccountView,
-    GithubCloudRepoPolicy, GithubCloudWritePolicy, validate_github_repo_policy,
+    GithubCloudRepoPolicy, GithubCloudWritePolicy,
 };
 use nacho_contracts::services;
 use nacho_contracts::ui::UiActionRes;
@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 use crate::host::{Host, HostError, decode, encode};
+use crate::policy_rules::validate_github_repo_policy;
 use crate::{cloud, write};
 
 #[derive(Deserialize)]

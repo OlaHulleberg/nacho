@@ -7,9 +7,10 @@ use nacho_contracts::github::{
     GithubAuthMode, GithubAuthorityApiReq, GithubAuthorityApiRes,
     GithubAuthorityDeleteRepoPolicyReq, GithubAuthoritySetPolicyReq,
     GithubAuthoritySetRepoPolicyReq, GithubCloudAccountView, GithubCloudEffectivePolicy,
-    GithubCloudWritePolicy, GithubCloudRepoPolicy, effective_cloud_policy,
-    validate_github_repo_policy,
+    GithubCloudWritePolicy, GithubCloudRepoPolicy,
 };
+
+use crate::github_policy::{effective_cloud_policy, validate_github_repo_policy};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::{services, topics};
 use serde::Deserialize;

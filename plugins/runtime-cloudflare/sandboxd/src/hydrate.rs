@@ -281,8 +281,11 @@ fn apply_overlay(
 }
 
 async fn set_origin(ctx: &CheckoutCtx<'_>, remote: &str) -> Result<(), String> {
-    let _ = run_git(ctx.root, &["remote", "remove", "origin"], ctx.env).await;
-    run_git(ctx.root, &["remote", "add", "origin", remote], ctx.env).await?;
+    if get_origin(ctx).await.is_some() {
+        run_git(ctx.root, &["remote", "set-url", "origin", remote], ctx.env).await?;
+    } else {
+        run_git(ctx.root, &["remote", "add", "origin", remote], ctx.env).await?;
+    }
     let _ = run_git(
         ctx.root,
         &["config", "--unset-all", "remote.origin.pushurl"],

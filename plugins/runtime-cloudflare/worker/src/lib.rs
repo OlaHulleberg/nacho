@@ -20,6 +20,8 @@ mod http_cf;
 mod git_cf;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod github_authority;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod github_policy;
 #[cfg(target_arch = "wasm32")]
 mod kernel_control_cf;
 #[cfg(target_arch = "wasm32")]

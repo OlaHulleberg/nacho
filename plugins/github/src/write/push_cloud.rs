@@ -963,7 +963,7 @@ async fn ask_intent<H: Host>(
     Ok(CloudPushIntentRes {
         ok: false,
         status: "pending".to_owned(),
-        message: "Cloud GitHub push approval is required. Approve it in Nacho, then run the push again."
+        message: "Cloud GitHub push approval is required. Approve it in Nacho to run the push."
             .to_owned(),
         permit_id: None,
         write_request_id: Some(request.id.clone()),

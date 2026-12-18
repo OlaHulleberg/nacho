@@ -1,7 +1,9 @@
 use nacho_contracts::github::{
     GithubCloudAccountView, GithubCloudEffectivePolicy, GithubCloudRepoPolicy,
-    GithubCloudWritePolicy, GithubConfig, effective_cloud_policy, github_branch_push_allowed,
+    GithubCloudWritePolicy, GithubConfig,
 };
+
+use crate::policy_rules::{effective_cloud_policy, github_branch_push_allowed};
 use nacho_contracts::workspace_git::WorkspaceGitAuthorizationBasis as Basis;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

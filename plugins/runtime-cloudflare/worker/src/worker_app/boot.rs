@@ -217,6 +217,7 @@ impl NachoSessionDo {
         plugins.push(Arc::new(DecisionsNativePlugin::new()));
         plugins.push(Arc::new(crate::decisions_bridge::DecisionsBridgePlugin::new(
             self.env.clone(),
+            sql.clone(),
         )));
         plugins.push(Arc::new(
             crate::github_authority::plugin::GithubAuthorityPlugin::session(
