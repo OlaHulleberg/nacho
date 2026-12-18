@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-pub(super) const HELPER_VERSION: &str = "1";
+pub(super) const HELPER_VERSION: &str = "2";
 
 pub(super) fn helper_env(
     remote_url: &str,

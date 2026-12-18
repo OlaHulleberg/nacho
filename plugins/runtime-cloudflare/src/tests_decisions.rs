@@ -137,6 +137,31 @@ fn cloud_decisions_reconcile_redacts_and_clears_on_tombstone() {
 }
 
 #[test]
+fn cloud_decisions_rehydrate_ephemeral_projection_for_unchanged_root() {
+    let host = capable_host();
+    let cfg = host.config().unwrap();
+    for _ in 0..2 {
+        host.http_responses.lock().unwrap().push_back(http(
+            200,
+            json!({"roots":[{"root_session_id":"root","revision":2,"has_pending":true}],"next":null}),
+        ));
+        host.http_responses.lock().unwrap().push_back(http(
+            200,
+            json!({"decisions":[decision_record("cloud-dec-1")]}),
+        ));
+    }
+    block_on(crate::decisions::reconcile(&host, &cfg)).unwrap();
+    assert_eq!(projections(&host).len(), 1);
+    host.store
+        .lock()
+        .unwrap()
+        .retain(|(namespace, _), _| namespace != "decision_projections");
+    block_on(crate::decisions::reconcile(&host, &cfg)).unwrap();
+    assert_eq!(projections(&host).len(), 1);
+    assert_eq!(host.http_requests().len(), 4);
+}
+
+#[test]
 fn cloud_decisions_clear_on_reassignment_and_unmount() {
     let host = capable_host();
     seed_projection(&host, "root", "cloud-dec-1");

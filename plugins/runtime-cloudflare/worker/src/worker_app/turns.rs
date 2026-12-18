@@ -5,7 +5,9 @@ use worker::send::SendWrapper;
 use super::*;
 use futures_channel::mpsc::Receiver;
 use futures_util::{StreamExt, stream};
-use nacho_contracts::session::{SessionKind, SessionMeta};
+use nacho_contracts::session::{
+    CreateSessionReq, GetSessionReq, GetSessionRes, SessionKind, SessionMeta,
+};
 use nacho_contracts::tools::CancelTurnReq;
 use stream_cf::SseChunk;
 
@@ -251,6 +253,7 @@ impl TurnHost {
             payload,
             fallback_title,
         } = turn;
+        ensure_session_meta(&kernel, &session_id, fallback_title.as_deref()).await;
         let sql = self.sql();
         let meta = session_meta(&sql, &session_id);
         let kind: Option<SessionKind> = meta.as_ref().map(|meta| meta.kind);
@@ -330,6 +333,34 @@ impl TurnHost {
         }
         let payload = result?;
         Ok(payload.parse_json::<Value>().unwrap_or(Value::Null))
+    }
+}
+
+async fn ensure_session_meta(kernel: &Kernel, session_id: &str, title: Option<&str>) {
+    let lookup = GetSessionReq {
+        id: session_id.to_owned(),
+    };
+    if let Ok(input) = Payload::json(&lookup)
+        && let Ok(output) = kernel
+            .call_service(nacho_contracts::services::SESSION, "get_session", input)
+            .await
+        && let Ok(result) = output.parse_json::<GetSessionRes>()
+        && result.session.is_some()
+    {
+        return;
+    }
+    let create = CreateSessionReq {
+        id: session_id.to_owned(),
+        title: title
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("New Thread")
+            .to_owned(),
+    };
+    if let Ok(input) = Payload::json(&create) {
+        let _ = kernel
+            .call_service(nacho_contracts::services::SESSION, "create_session", input)
+            .await;
     }
 }
 

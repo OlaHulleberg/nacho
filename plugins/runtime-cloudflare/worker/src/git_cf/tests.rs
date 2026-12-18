@@ -543,6 +543,12 @@ fn helper_env_rewrites_only_the_bound_github_repository() {
 }
 
 #[test]
+fn cloud_git_helper_sets_an_explicit_intent_user_agent() {
+    let source = include_str!("../../../../github/sandbox/git_access.py");
+    assert!(source.contains("\"User-Agent\": \"nacho-cloud-git/1\""));
+}
+
+#[test]
 fn thread_authorization_only_bypasses_the_approval_prompt() {
     use super::permits::check_authorization;
     use nacho_contracts::github::GithubCloudWritePolicy::{Ask, FullAccess, ReadOnly};

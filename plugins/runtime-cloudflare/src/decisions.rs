@@ -374,6 +374,16 @@ async fn refresh_root_with_error<H: Host>(
     Ok(records)
 }
 
+async fn root_projected<H: Host>(
+    host: &H,
+    deployment: &str,
+    root: &str,
+) -> Result<bool, HostError> {
+    Ok(list_projections(host).await?.into_iter().any(|(_, entry)| {
+        entry.deployment == deployment && entry.root_session_id == root
+    }))
+}
+
 pub(crate) async fn clear_all<H: Host>(host: &H) {
     let Ok(entries) = list_projections(host).await else {
         return;
@@ -498,7 +508,9 @@ pub(crate) async fn reconcile<H: Host>(
             );
             continue;
         }
-        let unchanged = previous.has_pending && previous.revision >= item.revision;
+        let unchanged = previous.has_pending
+            && previous.revision >= item.revision
+            && root_projected(host, &deployment, root).await?;
         if unchanged {
             continue;
         }
@@ -571,7 +583,10 @@ pub(crate) async fn handle_changed<H: Host>(
         return save_state(host, config, &state).await;
     }
     let previous = state.roots.get(root).cloned().unwrap_or_default();
-    if revision.is_some_and(|value| previous.has_pending && value <= previous.revision) {
+    let deployment = deployment_key(config);
+    if revision.is_some_and(|value| previous.has_pending && value <= previous.revision)
+        && root_projected(host, &deployment, root).await?
+    {
         return Ok(());
     }
     let records = refresh_root_with_error(host, config, root).await?;

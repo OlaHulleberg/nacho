@@ -246,6 +246,9 @@ pub fn commit(
     repo_id: Option<u64>,
 ) -> Result<Value, KernelError> {
     let sql = state.storage().sql();
+    GitDb::from_sql(sql.clone())
+        .initialize()
+        .map_err(|error| conflict(error.message))?;
     let id = session.to_owned();
     let transaction = Closure::once(move || -> Result<(), JsValue> {
         publish(&sql, &id, body, repo_id).map_err(|err| JsValue::from_str(&err.to_string()))

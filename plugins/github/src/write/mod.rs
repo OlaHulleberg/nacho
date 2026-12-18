@@ -635,7 +635,9 @@ pub(crate) async fn migrate_cloud<H: Host>(host: &H) -> Result<(), HostError> {
     let items: Vec<(String, WriteRequest)> =
         store::list_prefix(host, store::REQUEST_PREFIX).await?;
     for (_, mut request) in items {
-        if !matches!(request.state, WriteState::Pending | WriteState::Dispatching) {
+        if request.config_marker.starts_with("cloud:")
+            || !matches!(request.state, WriteState::Pending | WriteState::Dispatching)
+        {
             continue;
         }
         request.state = WriteState::Failed;

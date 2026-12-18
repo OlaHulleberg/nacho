@@ -331,6 +331,25 @@ fn cloud_mount_migrates_legacy_state_and_marks_inflight_failed() {
 }
 
 #[test]
+fn cloud_mount_preserves_cloud_pending_requests() {
+    let host = CloudHost::new();
+    let op = legacy_op();
+    let mut request = legacy_request(&op, "cloud-pending", "pending");
+    request["config_marker"] = json!("cloud:3:7");
+    host.kv.lock().unwrap().insert(
+        ("github".into(), "write_request:cloud-pending".into()),
+        request,
+    );
+    block_on(crate::api::mount(&host)).unwrap();
+    let kv = host.kv.lock().unwrap();
+    let pending: Value = kv
+        .get(&("github".into(), "write_request:cloud-pending".into()))
+        .unwrap()
+        .clone();
+    assert_eq!(pending["state"], "pending");
+}
+
+#[test]
 fn cloud_credential_and_local_routes_are_denied() {
     let host = CloudHost::new();
     let denied = dispatch(

@@ -238,6 +238,8 @@ def pre_push(args):
         headers={
             "Authorization": "Basic " + encoded,
             "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "nacho-cloud-git/1",
         },
     )
     try:
