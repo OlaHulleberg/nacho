@@ -125,6 +125,9 @@ pub async fn hydrate(
     if has_files && !state.workspace_dir.join(".git").exists() {
         let _ = init_baseline_git(&state.workspace_dir, req.branch.as_deref(), &req.env).await;
     }
+    ensure_git_defaults(&state.workspace_dir, &req.env)
+        .await
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err))?;
     state.mark_hydrated().await;
     Ok((
         StatusCode::OK,
@@ -191,6 +194,54 @@ async fn init_baseline_git(
     run_git(root, &["commit", "-q", "--allow-empty", "-m", "workspace baseline"], env).await
 }
 
+async fn git_config_has(root: &Path, key: &str, env: &BTreeMap<String, String>) -> bool {
+    run_git(root, &["config", "--get", key], env)
+        .await
+        .is_ok()
+}
+
+async fn set_git_default(
+    root: &Path,
+    key: &str,
+    value: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    if git_config_has(root, key, env).await {
+        return Ok(());
+    }
+    run_git(root, &["config", key, value], env).await
+}
+
+async fn ensure_git_defaults(
+    root: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    if !root.join(".git").exists() {
+        return Ok(());
+    }
+    for (key, value) in [
+        ("user.name", "Nacho"),
+        ("user.email", "nacho@local"),
+        ("push.autoSetupRemote", "true"),
+    ] {
+        set_git_default(root, key, value, env).await?;
+    }
+    if !git_config_has(root, "remote.origin.url", env).await {
+        return Ok(());
+    }
+    let Ok(branch) = git_stdout(root, &["symbolic-ref", "--short", "HEAD"], env).await else {
+        return Ok(());
+    };
+    let branch = branch.trim();
+    if branch.is_empty() {
+        return Ok(());
+    }
+    let remote_key = format!("branch.{branch}.remote");
+    let merge_key = format!("branch.{branch}.merge");
+    set_git_default(root, &remote_key, "origin", env).await?;
+    set_git_default(root, &merge_key, &format!("refs/heads/{branch}"), env).await
+}
+
 pub async fn sync(
     State(state): State<AppState>,
     Json(req): Json<SyncReq>,
@@ -203,6 +254,9 @@ pub async fn sync(
     if !state.workspace_dir.join(".git").exists() && (written > 0 || deleted > 0) {
         state.refresh_baseline().await;
     }
+    ensure_git_defaults(&state.workspace_dir, &req.env)
+        .await
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err))?;
     Ok(Json(HydrateRes {
         ok: true,
         boot_id: state.boot_id.clone(),

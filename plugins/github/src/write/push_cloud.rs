@@ -207,7 +207,7 @@ async fn load_info<H: Host>(
             ) {
                 HostError::new(
                     "push_unavailable",
-                    "Cloud workspace Git service is unavailable. Use github_commit_files and github_create_pr instead.",
+                    "Cloud workspace Git service is unavailable. Bind the workspace and retry with normal git.",
                 )
             } else {
                 error
@@ -637,7 +637,7 @@ async fn authorize_intent<H: Host>(
     if authorization.is_none() && !valid_live_binding(req) {
         return Err(HostError::new(
             "push_requires_tool",
-            "Ordinary Cloud Git push needs a live turn/tool binding for approval. Use github_push instead.",
+            "Ordinary Cloud Git push needs a live turn/tool binding for approval. Retry the push from an agent turn.",
         ));
     }
     verify_intent_remote(host, &cfg, req).await?;

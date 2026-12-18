@@ -188,6 +188,10 @@ function createFixture(base, record, certs) {
     const hook = "#!/bin/sh\nexec python3 \"" + helperPath + "\" pre-push \"$@\"\n";
     writeFileSync(join(hooks, "pre-push"), hook);
     chmodSync(join(hooks, "pre-push"), 0o755);
+    writeFileSync(
+      join(dir, "gitconfig"),
+      "[user]\n\tname = Nacho\n\temail = nacho@local\n[push]\n\tautoSetupRemote = true\n",
+    );
   }
 
   function sessionFor(id) {

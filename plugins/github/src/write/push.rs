@@ -157,7 +157,7 @@ async fn resolve_project<H: Host>(
         .ok_or_else(|| {
             HostError::new(
                 "push_requires_project",
-                "Bind this thread to a workspace project before using github_push.",
+                "Bind this thread to a workspace project before pushing.",
             )
         })?;
     let branch = match args.branch {
@@ -188,7 +188,7 @@ fn push_unavailable(error: HostError) -> HostError {
     ) {
         HostError::new(
             "push_unavailable",
-            "github_push is only available for local workspace threads. Use github_commit_files and github_create_pr instead.",
+            "Managed pushing is only available for local workspace threads; use normal git in a bound workspace.",
         )
     } else {
         error

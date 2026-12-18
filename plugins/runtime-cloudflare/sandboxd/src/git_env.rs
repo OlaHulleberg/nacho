@@ -86,14 +86,22 @@ pub fn install_helper(helper: Option<&HelperReq>) -> Result<(), String> {
     let dir = helper_dir(helper);
     let helper_path = dir.join("git_access.py");
     let hook_path = dir.join("hooks").join("pre-push");
+    let config_path = dir.join("gitconfig");
     let existing = fs::read_to_string(&helper_path).ok();
-    if existing.as_deref() == Some(helper.source.as_str()) && hook_path.exists() {
+    if existing.as_deref() == Some(helper.source.as_str())
+        && hook_path.exists()
+        && config_path.exists()
+    {
         return Ok(());
     }
     fs::create_dir_all(dir.join("hooks")).map_err(|err| err.to_string())?;
     write_private(&helper_path, &helper.source)?;
     let hook = "#!/bin/sh\nexec python3 \"$NACHO_GIT_HELPER_PATH\" pre-push \"$@\"\n";
     write_private(&hook_path, hook)?;
+    write_private(
+        &config_path,
+        "[user]\n\tname = Nacho\n\temail = nacho@local\n[push]\n\tautoSetupRemote = true\n",
+    )?;
     Ok(())
 }
 
@@ -122,7 +130,6 @@ fn forbidden_override(key: &str) -> bool {
         "GIT_CONFIG"
             | "GIT_CONFIG_PARAMETERS"
             | "GIT_CONFIG_GLOBAL"
-            | "GIT_CONFIG_SYSTEM"
             | "GIT_CONFIG_NOSYSTEM"
             | "GIT_ASKPASS"
             | "SSH_ASKPASS"
@@ -135,12 +142,7 @@ fn forbidden_override(key: &str) -> bool {
 pub fn apply_env(command: &mut Command, env: &BTreeMap<String, String>) {
     let mediated = env.contains_key("NACHO_GIT_CAPABILITY");
     if mediated {
-        let inherited: Vec<String> = std::env::vars().map(|(key, _)| key).collect();
-        for key in inherited {
-            if conflicting(&key) {
-                command.env_remove(key);
-            }
-        }
+        clear_conflicting_env(command);
         command.env("GIT_TERMINAL_PROMPT", "0");
     }
     for (key, value) in env {
@@ -148,5 +150,14 @@ pub fn apply_env(command: &mut Command, env: &BTreeMap<String, String>) {
             continue;
         }
         command.env(key, value);
+    }
+}
+
+fn clear_conflicting_env(command: &mut Command) {
+    let inherited: Vec<String> = std::env::vars().map(|(key, _)| key).collect();
+    for key in inherited {
+        if conflicting(&key) {
+            command.env_remove(key);
+        }
     }
 }

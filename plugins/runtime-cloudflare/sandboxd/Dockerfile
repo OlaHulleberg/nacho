@@ -23,6 +23,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rustup component add clippy rustfmt \
     && rustup target add wasm32-unknown-unknown wasm32-wasip2
 COPY --from=builder /src/target/release/nacho-sandboxd /usr/local/bin/nacho-sandboxd
+RUN git config --system user.name Nacho \
+    && git config --system user.email nacho@local \
+    && git config --system push.autoSetupRemote true
 RUN mkdir -p /workspace /cache/cargo /persist
 ENV NACHO_SANDBOX_PORT=8080 \
     NACHO_WORKSPACE_DIR=/workspace \

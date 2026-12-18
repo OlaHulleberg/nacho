@@ -17,7 +17,6 @@ use crate::ui;
 use crate::write;
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
-    tools::register_tools(host).await;
     ui::register(host).await;
     if host.cloud() {
         write::migrate_cloud(host).await?;

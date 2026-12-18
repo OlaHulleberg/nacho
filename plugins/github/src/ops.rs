@@ -604,7 +604,7 @@ pub(crate) async fn read_issue<H: Host>(host: &H, args: ReadIssueArgs) -> Result
         return Err(HostError::new(
             "not_an_issue",
             format!(
-                "number {} is a pull request; use read_pr / github_read_pr instead",
+                "number {} is a pull request, not an issue",
                 args.number
             ),
         ));

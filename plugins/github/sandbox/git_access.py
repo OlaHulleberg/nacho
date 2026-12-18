@@ -10,7 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "1"
+VERSION = "2"
 ZERO_OID = "0" * 40
 MAX_PROOF_COMMITS = 128
 MAX_PROOF_BYTES = 512 * 1024
@@ -43,6 +43,29 @@ def remote_url():
     return value.rstrip("/")
 
 
+def proxy_base():
+    remote = remote_url()
+    base = os.environ.get("NACHO_GIT_PROXY_BASE", "").strip().rstrip("/")
+    if not base:
+        parsed = urllib.parse.urlsplit(remote)
+        parts = parsed.path.rstrip("/").split("/")
+        if len(parts) >= 5:
+            base = urllib.parse.urlunsplit(
+                (parsed.scheme, parsed.netloc, "/".join(parts[:-2]), "", "")
+            )
+    parsed = urllib.parse.urlsplit(base)
+    if (
+        parsed.scheme not in ("https", "http")
+        or not parsed.netloc
+        or parsed.password
+        or parsed.username
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise SystemExit("invalid Cloud Git proxy base")
+    return base
+
+
 def credential(operation=""):
     lines = sys.stdin.read().strip().splitlines()
     if not lines:
@@ -56,13 +79,17 @@ def credential(operation=""):
         return 0
     if action != "get":
         return 0
-    remote = remote_url()
-    parsed = urllib.parse.urlsplit(remote)
+    base = proxy_base()
+    parsed = urllib.parse.urlsplit(base)
     protocol = fields.get("protocol", "")
     host = fields.get("host", "")
-    path = fields.get("path", "").lstrip("/")
-    expected_path = parsed.path.lstrip("/")
-    if protocol != parsed.scheme or host != parsed.netloc or path != expected_path:
+    path = fields.get("path", "").lstrip("/").rstrip("/")
+    base_path = parsed.path.lstrip("/").rstrip("/")
+    if protocol != parsed.scheme or host != parsed.netloc:
+        return 0
+    if path != base_path and not path.startswith(base_path + "/"):
+        return 0
+    if ".." in path.split("/"):
         return 0
     sys.stdout.write("username=nacho\npassword=" + capability() + "\n")
     sys.stdout.flush()
@@ -179,8 +206,11 @@ def destination_matches(args, remote):
     repo = parts[-1][:-4] if parts[-1].endswith(".git") else parts[-1]
     if not owner or not repo:
         return False
+    base = proxy_base()
     candidates = {
         remote.rstrip("/"),
+        f"{base}/{owner}/{repo}",
+        f"{base}/{owner}/{repo}.git",
         f"https://github.com/{owner}/{repo}.git",
         f"https://github.com/{owner}/{repo}",
         f"git@github.com:{owner}/{repo}.git",

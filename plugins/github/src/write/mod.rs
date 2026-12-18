@@ -216,7 +216,7 @@ pub(crate) async fn direct<H: Host>(
     if access != GithubCloudWritePolicy::FullAccess {
         return Err(HostError::new(
             "approval_required",
-            "This GitHub write requires human approval because GitHub write access is set to Ask before writing. Use the Nacho GitHub tool or switch Settings -> GitHub to Full access.",
+            "This GitHub write requires human approval because GitHub write access is set to Ask before writing. Switch Settings -> GitHub to Full access.",
         ));
     }
     match execute::execute_direct(host, &cfg, method, input).await {
