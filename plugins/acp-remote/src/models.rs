@@ -369,9 +369,7 @@ fn catalog_to_list_models_value(catalog: &AcpDiscoveredCatalog) -> Value {
     for m in &catalog.models {
         models.push(m.id.clone());
         labels.insert(m.id.clone(), m.label.clone());
-        if !m.reasoning_levels.is_empty() {
-            reasoning.insert(m.id.clone(), m.reasoning_levels.clone());
-        }
+        reasoning.insert(m.id.clone(), m.reasoning_levels.clone());
         vision.insert(m.id.clone(), true);
     }
     json!({

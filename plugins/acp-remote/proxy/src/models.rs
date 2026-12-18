@@ -60,35 +60,118 @@ async fn discover_acp_session(
     state
         .probe_pool
         .run(spec, |proc, _reused| {
-            Box::pin(async move {
-                let req_id = proc.next_id();
-                let create = json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "method": "session/new",
-                    "params": {
-                        "cwd": std::env::temp_dir().to_string_lossy().into_owned(),
-                        "mcpServers": []
-                    },
-                });
-                proc.write_line(&create).await?;
-                let resp = proc
-                    .wait_matching(DISCOVERY_TIMEOUT, "model discovery", |v| {
-                        v.get("id").and_then(Value::as_u64) == Some(req_id)
-                    })
-                    .await?;
-                if let Some(err) = resp.get("error") {
-                    return Err(ProbeError::Application(format!("ACP session/new failed: {err}")));
-                }
-                let result = resp.get("result").cloned().unwrap_or(Value::Null);
-                let catalog = parse_acp_session_catalog(&result);
-                if let Some(sid) = result.get("sessionId").and_then(Value::as_str) {
-                    proc.fire_and_forget_acp_cleanup(sid).await;
-                }
-                Ok(catalog)
-            })
+            Box::pin(discover_acp_catalog_on_process(proc))
         })
         .await
+}
+
+async fn discover_acp_catalog_on_process(
+    proc: &mut WarmProbeProcess,
+) -> Result<AcpDiscoveredCatalog, ProbeError> {
+    let result = create_discovery_session(proc).await?;
+    let mut catalog = parse_acp_session_catalog(&result);
+    if let Some(session_id) = result.get("sessionId").and_then(Value::as_str) {
+        probe_model_thought_levels(proc, session_id, &result, &mut catalog).await;
+        proc.fire_and_forget_acp_cleanup(session_id).await;
+    }
+    Ok(catalog)
+}
+
+async fn create_discovery_session(
+    proc: &mut WarmProbeProcess,
+) -> Result<Value, ProbeError> {
+    let req_id = proc.next_id();
+    let create = json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": "session/new",
+        "params": {
+            "cwd": std::env::temp_dir().to_string_lossy().into_owned(),
+            "mcpServers": []
+        },
+    });
+    proc.write_line(&create).await?;
+    let resp = proc
+        .wait_matching(DISCOVERY_TIMEOUT, "model discovery", |v| {
+            v.get("id").and_then(Value::as_u64) == Some(req_id)
+        })
+        .await?;
+    if let Some(err) = resp.get("error") {
+        return Err(ProbeError::Application(format!("ACP session/new failed: {err}")));
+    }
+    Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+}
+
+async fn probe_model_thought_levels(
+    proc: &mut WarmProbeProcess,
+    session_id: &str,
+    result: &Value,
+    catalog: &mut AcpDiscoveredCatalog,
+) {
+    let Some(model_config_id) = catalog.model_config_id.clone() else {
+        return;
+    };
+    let model_ids: Vec<String> = catalog.models.iter().map(|m| m.id.clone()).collect();
+    if model_ids.len() <= 1 {
+        return;
+    }
+    let current = model_current_value(result);
+    for model_id in model_ids {
+        if current.as_deref() == Some(model_id.as_str()) {
+            continue;
+        }
+        probe_one_model_thought(proc, session_id, &model_config_id, &model_id, catalog).await;
+    }
+}
+
+async fn probe_one_model_thought(
+    proc: &mut WarmProbeProcess,
+    session_id: &str,
+    model_config_id: &str,
+    model_id: &str,
+    catalog: &mut AcpDiscoveredCatalog,
+) {
+    let req_id = proc.next_id();
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": "session/set_config_option",
+        "params": {
+            "sessionId": session_id,
+            "configId": model_config_id,
+            "value": model_id,
+        },
+    });
+    if proc.write_line(&request).await.is_err() {
+        return;
+    }
+    let Ok(resp) = proc
+        .wait_matching(DISCOVERY_TIMEOUT, "model discovery", |v| {
+            v.get("id").and_then(Value::as_u64) == Some(req_id)
+        })
+        .await
+    else {
+        return;
+    };
+    if resp.get("error").is_some() {
+        return;
+    }
+    let Some(options) = resp
+        .pointer("/result/configOptions")
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    let thought = extract_thought_option(options);
+    if let Some(option) = &thought
+        && option.config_id.is_some()
+    {
+        catalog.thought_config_id = option.config_id.clone();
+    }
+    let levels = thought.map(|option| option.levels()).unwrap_or_default();
+    if let Some(model) = catalog.models.iter_mut().find(|model| model.id == model_id) {
+        model.reasoning_levels = levels;
+    }
 }
 
 async fn discover_control_initialize(
@@ -235,7 +318,13 @@ pub(crate) fn parse_acp_session_catalog(result: &Value) -> AcpDiscoveredCatalog 
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let default_levels = extract_thought_option(config_options, &mut catalog);
+    let thought = extract_thought_option(config_options);
+    if let Some(option) = &thought {
+        catalog.thought_config_id = option.config_id.clone();
+    }
+    let default_levels = thought
+        .map(|option| option.levels())
+        .unwrap_or_default();
     extract_mode_option(result, config_options, &mut catalog);
     extract_model_option(config_options, &default_levels, &mut catalog);
     if catalog.models.is_empty() {
@@ -244,25 +333,71 @@ pub(crate) fn parse_acp_session_catalog(result: &Value) -> AcpDiscoveredCatalog 
     catalog
 }
 
-fn extract_thought_option(
-    options: &[Value],
-    catalog: &mut AcpDiscoveredCatalog,
-) -> Vec<ReasoningEffort> {
-    let Some(opt) = options.iter().find(|o| {
-        let cat = o.get("category").and_then(Value::as_str);
-        let id = o.get("id").and_then(Value::as_str);
-        cat == Some("thought_level")
-            || cat == Some("thinking")
-            || matches!(id, Some("thought_level" | "thinking" | "effort" | "reasoning_effort"))
-    }) else {
-        return Vec::new();
-    };
-    catalog.thought_config_id = opt.get("id").and_then(Value::as_str).map(str::to_owned);
-    let raw: Vec<String> = flatten_select_options(opt)
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ThoughtOption {
+    pub config_id: Option<String>,
+    entries: Vec<(String, ReasoningEffort)>,
+}
+
+impl ThoughtOption {
+    pub(crate) fn levels(&self) -> Vec<ReasoningEffort> {
+        let mut levels = Vec::new();
+        for (_, level) in &self.entries {
+            if !levels.contains(level) {
+                levels.push(*level);
+            }
+        }
+        levels
+    }
+
+    pub(crate) fn values_for(&self, effort: ReasoningEffort) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|(_, level)| *level == effort)
+            .map(|(value, _)| value.clone())
+            .collect()
+    }
+}
+
+pub(crate) fn extract_thought_option(options: &[Value]) -> Option<ThoughtOption> {
+    let opt = find_config_option(
+        options,
+        &["thought_level", "thinking"],
+        &["thought_level", "thinking", "effort", "reasoning_effort"],
+    )?;
+    let entries = flatten_select_options(opt)
         .into_iter()
-        .filter_map(|item| item.get("value").and_then(Value::as_str).map(str::to_owned))
+        .filter_map(|item| {
+            let value = item.get("value").and_then(Value::as_str)?;
+            let level = parse_effort(value)?;
+            Some((value.to_owned(), level))
+        })
         .collect();
-    parse_effort_list(&raw)
+    Some(ThoughtOption {
+        config_id: option_id(opt).map(str::to_owned),
+        entries,
+    })
+}
+
+fn find_config_option<'a>(
+    options: &'a [Value],
+    categories: &[&str],
+    ids: &[&str],
+) -> Option<&'a Value> {
+    options.iter().find(|option| {
+        option
+            .get("category")
+            .and_then(Value::as_str)
+            .is_some_and(|category| categories.contains(&category))
+            || option_id(option).is_some_and(|id| ids.contains(&id))
+    })
+}
+
+fn option_id(option: &Value) -> Option<&str> {
+    option
+        .get("id")
+        .or_else(|| option.get("configId"))
+        .and_then(Value::as_str)
 }
 
 pub(crate) fn extract_mode_option(
@@ -271,11 +406,8 @@ pub(crate) fn extract_mode_option(
     catalog: &mut AcpDiscoveredCatalog,
 ) {
     let mut seen = BTreeSet::new();
-    if let Some(opt) = options.iter().find(|o| {
-        o.get("category").and_then(Value::as_str) == Some("mode")
-            || o.get("id").and_then(Value::as_str) == Some("mode")
-    }) {
-        catalog.mode_config_id = opt.get("id").and_then(Value::as_str).map(str::to_owned);
+    if let Some(opt) = find_config_option(options, &["mode"], &["mode"]) {
+        catalog.mode_config_id = option_id(opt).map(str::to_owned);
         for item in flatten_select_options(opt) {
             if let Some(val) = item.get("value").and_then(Value::as_str).filter(|s| !s.is_empty())
                 && seen.insert(val.to_owned())
@@ -304,51 +436,85 @@ fn extract_model_option(
     default_levels: &[ReasoningEffort],
     catalog: &mut AcpDiscoveredCatalog,
 ) {
-    let Some(opt) = options.iter().find(|o| {
-        o.get("category").and_then(Value::as_str) == Some("model")
-            || o.get("id").and_then(Value::as_str) == Some("model")
-    }) else {
+    let Some(opt) = find_config_option(options, &["model"], &["model"]) else {
         return;
     };
-    catalog.model_config_id = opt.get("id").and_then(Value::as_str).map(str::to_owned);
+    catalog.model_config_id = option_id(opt).map(str::to_owned);
+    let current = opt
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let entries: Vec<(&Value, &str)> = unique_model_entries(opt);
+    let only_model = entries.len() == 1;
+    for (item, id) in entries {
+        let label = model_label(item, id);
+        let levels = explicit_model_levels(item).unwrap_or_else(|| {
+            if current == Some(id) || current.is_none() && only_model {
+                default_levels.to_vec()
+            } else {
+                Vec::new()
+            }
+        });
+        catalog.models.push(AcpDiscoveredModel {
+            id: id.to_owned(),
+            label,
+            reasoning_levels: levels,
+        });
+    }
+}
+
+fn unique_model_entries(opt: &Value) -> Vec<(&Value, &str)> {
     let mut seen = BTreeSet::new();
+    let mut entries = Vec::new();
     for item in flatten_select_options(opt) {
         let Some(id) = item
             .get("value")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|id| !id.is_empty())
         else {
             continue;
         };
-        if !seen.insert(id.to_owned()) {
-            continue;
+        if seen.insert(id.to_owned()) {
+            entries.push((item, id));
         }
-        let label = item
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(id)
-            .to_owned();
-        let meta_levels = item
-            .pointer("/_meta/thinking_levels")
-            .or_else(|| item.pointer("/_meta/reasoning_levels"))
-            .and_then(Value::as_array)
-            .map(|arr| {
-                let raw: Vec<String> = arr
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect();
-                parse_effort_list(&raw)
-            })
-            .filter(|v| !v.is_empty());
-        catalog.models.push(AcpDiscoveredModel {
-            id: id.to_owned(),
-            label,
-            reasoning_levels: meta_levels.unwrap_or_else(|| default_levels.to_vec()),
-        });
     }
+    entries
+}
+
+fn model_label(item: &Value, id: &str) -> String {
+    item.get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id)
+        .to_owned()
+}
+
+fn explicit_model_levels(item: &Value) -> Option<Vec<ReasoningEffort>> {
+    item.pointer("/_meta/thinking_levels")
+        .or_else(|| item.pointer("/_meta/reasoning_levels"))
+        .or_else(|| item.pointer("/_meta/thinkingLevels"))
+        .or_else(|| item.pointer("/_meta/reasoningLevels"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            let raw: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            parse_effort_list(&raw)
+        })
+}
+
+fn model_current_value(result: &Value) -> Option<String> {
+    let config = result.get("configOptions").and_then(Value::as_array)?;
+    let opt = find_config_option(config, &["model"], &["model"])?;
+    opt.get("currentValue")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 fn extract_legacy_acp_models(
@@ -362,33 +528,47 @@ fn extract_legacy_acp_models(
     else {
         return;
     };
+    let current = result
+        .pointer("/models/currentModelId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let entries: Vec<(&Value, &str)> = unique_legacy_entries(avail);
+    for (item, id) in entries {
+        let label = model_label(item, id);
+        let levels = explicit_model_levels(item).unwrap_or_else(|| {
+            if current.is_none() || current == Some(id) {
+                default_levels.to_vec()
+            } else {
+                Vec::new()
+            }
+        });
+        catalog.models.push(AcpDiscoveredModel {
+            id: id.to_owned(),
+            label,
+            reasoning_levels: levels,
+        });
+    }
+}
+
+fn unique_legacy_entries(avail: &[Value]) -> Vec<(&Value, &str)> {
     let mut seen = BTreeSet::new();
+    let mut entries = Vec::new();
     for item in avail {
         let Some(id) = item
             .get("modelId")
             .or_else(|| item.get("id"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|id| !id.is_empty())
         else {
             continue;
         };
-        if !seen.insert(id.to_owned()) {
-            continue;
+        if seen.insert(id.to_owned()) {
+            entries.push((item, id));
         }
-        let label = item
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(id)
-            .to_owned();
-        catalog.models.push(AcpDiscoveredModel {
-            id: id.to_owned(),
-            label,
-            reasoning_levels: default_levels.to_vec(),
-        });
     }
+    entries
 }
 
 fn flatten_select_options(opt: &Value) -> Vec<&Value> {
@@ -667,7 +847,7 @@ pub(crate) fn parse_effort_list(raw: &[String]) -> Vec<ReasoningEffort> {
     out
 }
 
-fn parse_effort(raw: &str) -> Option<ReasoningEffort> {
+pub(crate) fn parse_effort(raw: &str) -> Option<ReasoningEffort> {
     let lower = raw.trim().to_ascii_lowercase();
     let norm = lower
         .strip_prefix("effort-")
