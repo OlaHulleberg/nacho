@@ -1,7 +1,7 @@
 /**
  * @typedef {"default" | "accent" | "muted" | "success" | "warning" | "danger"} UiTone
  * @typedef {"xs" | "sm" | "base" | "lg" | "xl"} TextSize
- * @typedef {"primary" | "secondary" | "ghost" | "icon" | "compact_icon" | "circle_send" | "circle_stop" | "danger"} ButtonVariant
+ * @typedef {"primary" | "split_primary" | "split_menu" | "secondary" | "ghost" | "icon" | "compact_icon" | "circle_send" | "circle_stop" | "danger"} ButtonVariant
  * @typedef {"transparent" | "canvas" | "panel" | "card" | "hover" | "code" | "accent" | "accent_soft" | "success_soft" | "warning_soft" | "danger_soft" | "user_bubble"} SurfaceBg
  * @typedef {"all" | "top" | "bottom" | "left" | "right"} BorderSide
  * @typedef {"start" | "center" | "end" | "stretch"} Align
@@ -38,7 +38,7 @@
  *   image_patch_atlas?: ImagePatchAtlas,
  *   key?: string, layout_transition?: {duration_ms: number, on_action?: string}, submit_preview?: SubmitPreview,
  *   axis?: Axis, gap?: number | null, width?: number | null, max_width?: number | null,
- *   height?: number | null, max_height_pct?: number | null, padding_x?: number | null,
+ *   height?: number | null, max_height?: number | null, max_height_pct?: number | null, padding_x?: number | null,
  *   padding_y?: number | null, flex_grow?: number | null, bg?: SurfaceBg | null,
  *   border?: BorderSide | null, radius?: number | null, align?: Align | null,
  *   justify?: Justify | null, animation?: AnimationSpec | null, exit?: ExitMotion | null, text_motion?: TextMotion | null, center_x?: boolean,

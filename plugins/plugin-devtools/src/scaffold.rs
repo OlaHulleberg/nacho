@@ -371,7 +371,9 @@ impl NachoPlugin for ToolPlugin {
             backend_used: None,
             exit_code: None,
             images: Vec::new(),
-        })
+
+            pending: None,
+    })
     }
 }
 

@@ -27,6 +27,8 @@ pub enum TextSize {
 #[serde(rename_all = "snake_case")]
 pub enum ButtonVariant {
     Primary,
+    SplitPrimary,
+    SplitMenu,
     #[default]
     Secondary,
     Ghost,
@@ -447,6 +449,8 @@ pub struct NodeStyle {
     pub height: Option<u16>,
     #[serde(default)]
     pub max_height_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_height: Option<u16>,
     #[serde(default)]
     pub padding_x: Option<u16>,
     #[serde(default)]

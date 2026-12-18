@@ -54,8 +54,21 @@ impl NachoPlugin for DurableLoopPlugin {
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let host = WasmHost { ctx };
         poll_once(store::reset_stale_running(&host))?;
+        let _ = ctx.subscribe(api::APPROVAL_RESUME_TOPIC);
         let _ = ctx.provide_service(services::LOOP)?;
         poll_once(api::mount(&host))?.map_err(plugin_error)?;
+        Ok(())
+    }
+
+    fn on_event(
+        &self,
+        ctx: PluginCtx,
+        topic: &str,
+        data: Payload,
+    ) -> Result<(), PluginError> {
+        let value = request_json(&data)?;
+        let host = WasmHost { ctx };
+        poll_once(api::handle_event(&host, topic, value))?.map_err(plugin_error)?;
         Ok(())
     }
 

@@ -1,6 +1,7 @@
 mod api;
 mod cli;
 mod client;
+mod git_access;
 use nacho_boat_client::{host, lease, store};
 mod hydrate;
 
@@ -18,3 +19,5 @@ pub use native::SandboxBoatNativePlugin;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod workspace_tests;

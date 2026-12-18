@@ -1,4 +1,5 @@
 mod db;
+mod decisions;
 mod devices;
 mod enrollment;
 mod index;
@@ -75,6 +76,7 @@ impl Fixture {
                 .db
                 .revoke(body["device_id"].as_str().ok_or(INVALID)?, 3),
             "/sync/search" => self.db.search(arg),
+            "/sync/decision-roots" => self.db.decision_roots_page("", None),
             "/sessions/s/events" => Ok(
                 json!({"events":[{"session_id":"s","seq":1,"kind":"user_message","payload":{"content":"hello"}}]}),
             ),

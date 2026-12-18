@@ -5,7 +5,9 @@ use worker::send::SendWrapper;
 use super::*;
 use futures_channel::mpsc::Receiver;
 use futures_util::{StreamExt, stream};
-use nacho_contracts::session::{SessionKind, SessionMeta};
+use nacho_contracts::session::{
+    CreateSessionReq, GetSessionReq, GetSessionRes, SessionKind, SessionMeta,
+};
 use nacho_contracts::tools::CancelTurnReq;
 use stream_cf::SseChunk;
 
@@ -15,6 +17,12 @@ struct Turn {
     method: &'static str,
     payload: Payload,
     fallback_title: Option<String>,
+}
+
+pub(crate) struct ScheduledTurn {
+    pub session_id: String,
+    pub method: &'static str,
+    pub payload: Payload,
 }
 
 #[derive(Clone)]
@@ -183,12 +191,33 @@ impl TurnHost {
         method: &'static str,
         payload: Payload,
     ) -> Result<Payload, KernelError> {
+        self.run_claimed(
+            kernel,
+            ScheduledTurn {
+                session_id: session_id.to_owned(),
+                method,
+                payload,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn run_claimed(
+        &self,
+        kernel: &Kernel,
+        scheduled: ScheduledTurn,
+    ) -> Result<Payload, KernelError> {
+        let ScheduledTurn {
+            session_id,
+            method,
+            payload,
+        } = scheduled;
         let sql = self.sql();
-        let root_id = session_root(&sql, session_id);
-        let seq = account::root_seq(sql.clone(), session_id)?;
+        let root_id = session_root(&sql, &session_id);
+        let seq = account::root_seq(sql.clone(), &session_id)?;
         let guard = self
             .hub
-            .try_begin_logical_turn(session_id, &root_id, seq)
+            .try_begin_logical_turn(&session_id, &root_id, seq)
             .ok_or_else(|| {
                 KernelError::plugin(
                     "turn_busy",
@@ -196,7 +225,7 @@ impl TurnHost {
                 )
             })?;
         let turn = Turn {
-            session_id: session_id.to_owned(),
+            session_id,
             root_id,
             method,
             payload,
@@ -224,6 +253,7 @@ impl TurnHost {
             payload,
             fallback_title,
         } = turn;
+        ensure_session_meta(&kernel, &session_id, fallback_title.as_deref()).await;
         let sql = self.sql();
         let meta = session_meta(&sql, &session_id);
         let kind: Option<SessionKind> = meta.as_ref().map(|meta| meta.kind);
@@ -303,6 +333,34 @@ impl TurnHost {
         }
         let payload = result?;
         Ok(payload.parse_json::<Value>().unwrap_or(Value::Null))
+    }
+}
+
+async fn ensure_session_meta(kernel: &Kernel, session_id: &str, title: Option<&str>) {
+    let lookup = GetSessionReq {
+        id: session_id.to_owned(),
+    };
+    if let Ok(input) = Payload::json(&lookup)
+        && let Ok(output) = kernel
+            .call_service(nacho_contracts::services::SESSION, "get_session", input)
+            .await
+        && let Ok(result) = output.parse_json::<GetSessionRes>()
+        && result.session.is_some()
+    {
+        return;
+    }
+    let create = CreateSessionReq {
+        id: session_id.to_owned(),
+        title: title
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("New Thread")
+            .to_owned(),
+    };
+    if let Ok(input) = Payload::json(&create) {
+        let _ = kernel
+            .call_service(nacho_contracts::services::SESSION, "create_session", input)
+            .await;
     }
 }
 

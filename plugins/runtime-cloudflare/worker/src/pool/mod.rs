@@ -1,4 +1,4 @@
-mod access;
+pub(crate) mod access;
 #[cfg(target_arch = "wasm32")]
 mod bridge;
 pub(crate) mod deploy_lease;

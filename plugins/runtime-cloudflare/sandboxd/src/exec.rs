@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::changes::collect_delta;
+use crate::git_env::{self, HelperReq};
 use crate::state::{AppState, safe_rel_path};
 
 const DEFAULT_TIMEOUT_MS: u64 = 300_000;
@@ -32,10 +34,13 @@ pub struct ExecReq {
     pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub helper: Option<HelperReq>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecRes {
+    pub boot_id: String,
     pub stdout: String,
     pub stderr: String,
     pub exit_code: i32,
@@ -44,26 +49,38 @@ pub struct ExecRes {
     pub backend_used: String,
 }
 
-pub async fn exec_sync(State(state): State<AppState>, Json(req): Json<ExecReq>) -> Json<ExecRes> {
+pub async fn exec_sync(
+    State(state): State<AppState>,
+    Json(req): Json<ExecReq>,
+) -> Result<Json<ExecRes>, (StatusCode, String)> {
+    validate_request(&req)?;
     let res = run_command(&state, &req, None).await;
-    Json(res)
+    Ok(Json(res))
 }
 
 pub async fn exec_stream(
     State(state): State<AppState>,
     Json(req): Json<ExecReq>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
+    validate_request(&req)?;
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
     tokio::spawn(async move {
         let res = run_command(&state, &req, Some(tx.clone())).await;
         let frame = json!({ "type": "done", "result": res });
         let _ = tx.send(Ok(Event::default().data(frame.to_string()))).await;
     });
-    Sse::new(ReceiverStream::new(rx)).keep_alive(
+    Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(10))
             .text("keepalive"),
-    )
+    ))
+}
+
+fn validate_request(req: &ExecReq) -> Result<(), (StatusCode, String)> {
+    git_env::validate_env(&req.env)
+        .and_then(|_| git_env::validate_helper(req.helper.as_ref()))
+        .and_then(|_| git_env::install_helper(req.helper.as_ref()))
+        .map_err(|err| (StatusCode::BAD_REQUEST, err))
 }
 
 fn build_shell_command(state: &AppState, req: &ExecReq) -> Command {
@@ -78,9 +95,7 @@ fn build_shell_command(state: &AppState, req: &ExecReq) -> Command {
         .env("TERM", "dumb")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for (k, v) in &req.env {
-        cmd.env(k, v);
-    }
+    git_env::apply_env(&mut cmd, &req.env);
     cmd
 }
 
@@ -97,7 +112,7 @@ async fn run_command(
     let mut cmd = build_shell_command(state, req);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(err) => return failed_exec(format!("failed to spawn shell: {err}")),
+        Err(err) => return failed_exec(format!("failed to spawn shell: {err}"), &state.boot_id),
     };
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -128,6 +143,7 @@ async fn run_command(
         state.refresh_baseline().await;
     }
     ExecRes {
+        boot_id: state.boot_id.clone(),
         stdout,
         stderr,
         exit_code,
@@ -219,8 +235,9 @@ fn interpret_exit(exit: std::process::ExitStatus) -> (i32, bool, Option<String>)
     (exit.code().unwrap_or(1), false, None)
 }
 
-fn failed_exec(stderr: String) -> ExecRes {
+fn failed_exec(stderr: String, boot_id: &str) -> ExecRes {
     ExecRes {
+        boot_id: boot_id.to_owned(),
         stdout: String::new(),
         stderr,
         exit_code: 1,

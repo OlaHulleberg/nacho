@@ -54,7 +54,7 @@ impl DurableLoopNativePlugin {
         };
         let lock = self.session_lock(session_id);
         match method {
-            "run_turn" | "resume" => Ok(Some(lock.lock_owned().await)),
+            "run_turn" | "resume" | "resolve_tool_approval" => Ok(Some(lock.lock_owned().await)),
             "compact" | "clear" | "run_command" => lock
                 .try_lock_owned()
                 .map(Some)
@@ -133,6 +133,7 @@ impl PluginInstance for DurableLoopNativePlugin {
             let host = ContextHost { ctx };
             store::reset_stale_running(&host).await;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(host.ctx.clone());
+            let _ = host.ctx.subscribe(api::APPROVAL_RESUME_TOPIC)?;
             let _ = host.ctx.provide_service(services::LOOP)?;
             api::mount(&host).await.map_err(kernel_error)
         })
@@ -146,6 +147,23 @@ impl PluginInstance for DurableLoopNativePlugin {
             }
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = None;
             Ok(())
+        })
+    }
+
+    fn on_event<'a>(
+        &'a self,
+        topic: &'a str,
+        data: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            let ctx = self.context()?;
+            let host = ContextHost { ctx };
+            let value = request_json(&data)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            let _guard = self.session_guard("resolve_tool_approval", &value).await?;
+            api::handle_event(&host, topic, value)
+                .await
+                .map_err(kernel_error)
         })
     }
 

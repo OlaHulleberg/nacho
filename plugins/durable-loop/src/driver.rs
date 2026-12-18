@@ -3,7 +3,10 @@ use nacho_contracts::agent::{
 };
 use nacho_contracts::exec::{CodeModeRunReq, CodeModeRunRes};
 use nacho_contracts::llm::{CompleteReq, CompleteRes, ImageAttachment, ToolDef};
-use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes};
+use nacho_contracts::timer::ScheduleTimerReq;
+use nacho_contracts::tools::{
+    InvokeToolReq, InvokeToolRes, ListToolsRes, ResolvePendingToolReq, ToolInvocation,
+};
 use nacho_contracts::usage::UsageRecord;
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
@@ -12,7 +15,7 @@ use crate::attachments;
 use crate::compact;
 use crate::external;
 use crate::hooks::{self, TurnAdmission};
-use crate::host::{Host, HostError, call_json};
+use crate::host::{Host, HostError, call_json, call_void};
 use crate::machine::{self, Advance, ExecCall};
 use crate::store;
 
@@ -63,6 +66,13 @@ async fn start_admitted_turn(
         None => false,
     };
     let is_external = external_service.is_some();
+    if previous
+        .as_ref()
+        .is_some_and(|checkpoint| matches!(checkpoint.phase, LoopPhase::PendingApproval { .. }))
+    {
+        let payload = json!({ "session_id": &request.session_id });
+        let _ = host.emit(topics::AGENT_CANCEL_REQUESTED, payload).await;
+    }
     let mut checkpoint = machine::new_turn(previous, &request);
     if let Some(service) = external_service {
         checkpoint.phase = LoopPhase::PendingExternal { service };
@@ -217,6 +227,21 @@ pub(crate) async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Turn
     let result = drive(host, checkpoint, request.step_budget).await;
     store::finish_turn(host, &request.session_id).await;
     result
+}
+
+pub(crate) async fn cancel_suspended<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<(), HostError> {
+    let Some(mut checkpoint) = store::load(host, session_id).await? else {
+        return Ok(());
+    };
+    if !matches!(checkpoint.phase, LoopPhase::PendingApproval { .. }) {
+        return Ok(());
+    }
+    cancelled(host, &mut checkpoint).await?;
+    store::finish_turn(host, session_id).await;
+    Ok(())
 }
 
 async fn finish_owned<H: Host>(host: &H, session: &str, result: &Result<TurnRes, HostError>) {
@@ -558,7 +583,114 @@ async fn exec_step<H: Host>(
     if store::is_cancelled(host, &checkpoint.session_id).await {
         return cancelled(host, checkpoint).await;
     }
+    if let Some(pending) = result.get("pending").filter(|value| value.is_object()) {
+        return suspend_for_approval(host, checkpoint, &call, pending).await;
+    }
     record_tool_result(host, checkpoint, &call.call_id, result, ok).await
+}
+
+async fn suspend_for_approval<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+    call: &ExecCall,
+    pending: &Value,
+) -> Result<(), HostError> {
+    let request_id = pending
+        .get("request_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let summary = pending
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("Approval required")
+        .to_owned();
+    checkpoint.phase = LoopPhase::PendingApproval {
+        call_id: call.call_id.clone(),
+        request_id: request_id.clone(),
+    };
+    store::save(host, checkpoint).await?;
+    let payload = json!({
+        "call_id": &call.call_id,
+        "name": &call.name,
+        "request_id": request_id,
+        "summary": summary
+    });
+    store::append(host, &checkpoint.session_id, "tool_pending", payload).await?;
+    emit_ui(host, checkpoint).await;
+    Ok(())
+}
+
+pub(crate) async fn resolve_pending_tool<H: Host>(
+    host: &H,
+    request: ResolvePendingToolReq,
+) -> Result<TurnRes, HostError> {
+    store::require_local(host, &request.session_id).await?;
+    let mut checkpoint = store::load(host, &request.session_id)
+        .await?
+        .ok_or_else(|| {
+            HostError::new(
+                "no_checkpoint",
+                format!("no checkpoint for session {}", request.session_id),
+            )
+        })?;
+    let LoopPhase::PendingApproval { call_id, .. } = checkpoint.phase.clone() else {
+        return Err(HostError::new(
+            "no_pending_approval",
+            "session is not waiting for tool approval",
+        ));
+    };
+    if call_id != request.call_id {
+        return Err(HostError::new(
+            "pending_call_mismatch",
+            "approval does not match the pending tool call",
+        ));
+    }
+    let serialized = serde_json::to_string(&request.result)
+        .map_err(|error| HostError::new("tool_encode", error.to_string()))?;
+    let images = request.result.images.clone();
+    let ok = request.result.ok;
+    let next_phase = machine::accept_tool_result(&mut checkpoint, &call_id, &serialized, images);
+    store::save(host, &checkpoint).await?;
+    let payload = json!({
+        "call_id": call_id,
+        "ok": ok,
+        "result": request.result
+    });
+    store::append(host, &checkpoint.session_id, "tool_result", payload.clone()).await?;
+    let _ = host.emit(topics::AGENT_TOOL_RESULT, payload).await;
+    if let LoopPhase::Failed { error } = next_phase {
+        on_failure(host, &checkpoint, &error, None).await?;
+        store::finish_turn(host, &checkpoint.session_id).await;
+        return Ok(machine::turn_response(&checkpoint, 0));
+    }
+    store::resume_turn(host, &checkpoint.session_id, checkpoint.step).await;
+    emit_ui(host, &checkpoint).await;
+    if schedule_approval_resume(host, &checkpoint.session_id).await {
+        return Ok(machine::turn_response(&checkpoint, 0));
+    }
+    let result = drive(host, checkpoint, None).await;
+    finish_owned(host, &request.session_id, &result).await;
+    result
+}
+
+async fn schedule_approval_resume<H: Host>(host: &H, session_id: &str) -> bool {
+    let Ok(payload) = serde_json::to_value(ResumeReq {
+        session_id: session_id.to_owned(),
+        step_budget: None,
+    }) else {
+        return false;
+    };
+    let request = ScheduleTimerReq {
+        timer_id: Some(format!("approval-resume:{session_id}")),
+        delay_ms: 50,
+        topic: crate::api::APPROVAL_RESUME_TOPIC.to_owned(),
+        payload,
+        owner_plugin_id: crate::manifest::ID.to_owned(),
+    };
+    call_void(host, services::TIMER, "schedule", &request)
+        .await
+        .is_ok()
 }
 
 async fn record_tool_result<H: Host>(
@@ -636,6 +768,11 @@ async fn invoke_tool<H: Host>(
         session_id: checkpoint.session_id.clone(),
         tool_name: call.name.clone(),
         arguments: call.arguments.clone(),
+        invocation: Some(ToolInvocation {
+            turn_id: Some(checkpoint.turn_id),
+            call_id: Some(call.call_id.clone()),
+            external: false,
+        }),
     };
     let response: InvokeToolRes = call_json(host, services::TOOLS, "invoke", &request).await?;
     serde_json::to_value(&response)
@@ -654,6 +791,12 @@ async fn run_code<H: Host>(
         backend: call.backend,
         compute_tier: call.compute_tier,
         timeout_ms: None,
+        logical_session_id: Some(checkpoint.session_id.clone()),
+        invocation: Some(ToolInvocation {
+            turn_id: Some(checkpoint.turn_id),
+            call_id: Some(call.call_id.clone()),
+            external: false,
+        }),
     };
     let response: CodeModeRunRes = call_json(host, services::CODEMODE, "run", &request).await?;
     let ok = response.exit_code == 0;

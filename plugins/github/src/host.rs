@@ -35,6 +35,10 @@ pub(crate) trait Host: Sync {
     ) -> HostFuture<'a, Result<Value, HostError>>;
 
     fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>>;
+
+    fn cloud(&self) -> bool {
+        false
+    }
 }
 
 pub(crate) async fn call_json<H, Req, Res>(
@@ -76,4 +80,18 @@ pub(crate) fn encode<T: Serialize>(value: &T) -> Result<Value, HostError> {
 
 pub(crate) fn decode<T: DeserializeOwned>(value: Value) -> Result<T, HostError> {
     serde_json::from_value(value).map_err(|error| HostError::new("deserialize", error.to_string()))
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) fn now_ms() -> u64 {
+    js_sys::Date::now().max(0.0) as u64
 }

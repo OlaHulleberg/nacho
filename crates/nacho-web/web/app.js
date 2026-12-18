@@ -10,7 +10,7 @@ import { handleDropdownKey } from "./render/dropdown.js";
 import { spinner, syncPlayback } from "./render/content.js";
 import { RefreshGate } from "./transport.js";
 import { DARK, applyTheme, applyThemePatch } from "./theme.js";
-import { createClientState, fieldState } from "./state.js";
+import { createClientState, fieldState, markInvalidField } from "./state.js";
 import { isTextEntry, matchKeybinding } from "./keybindings.js";
 import { readViewport, trackViewport } from "./mobile.js";
 import { icon } from "./icons.js";
@@ -465,7 +465,11 @@ export function boot(transport, options = {}) {
         /** @type {{ changed?: unknown }} */ (outcome.res.data).changed === false;
       if (sent && !unchanged) await fetchAndApply(true);
       const msg = outcome.res && typeof outcome.res.message === "string" ? outcome.res.message.trim() : "";
-      if (msg) toast(msg, outcome.res?.ok === false ? "danger" : "default");
+      if (msg && outcome.res?.ok === false && markInvalidField(state, req, outcome.res.data, msg)) {
+        schedule(true);
+      } else if (msg) {
+        toast(msg, outcome.res?.ok === false ? "danger" : "default");
+      }
       const accepted = sent && outcome.res?.ok === true;
       if (restoreExit && exitMatch) {
         if (!accepted) {

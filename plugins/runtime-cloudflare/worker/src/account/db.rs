@@ -18,6 +18,10 @@ impl Db {
         {
             self.rows(stmt, vec![])?;
         }
+        self.rows(
+            "DELETE FROM config_items WHERE collection='github' AND item_key='config'",
+            vec![],
+        )?;
         Ok(())
     }
 

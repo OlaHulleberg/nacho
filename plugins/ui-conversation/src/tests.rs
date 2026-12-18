@@ -615,6 +615,7 @@ fn target(
         disconnect_action: connect.map(|_| "sign_out".to_owned()),
         deploy_plan: None,
         inventory: None,
+        capabilities: Vec::new(),
     }
 }
 

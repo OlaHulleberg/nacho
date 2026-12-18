@@ -193,6 +193,10 @@ fn tool_def() -> Result<Value, HostError> {
 
 async fn run<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: CodeModeRunReq = decode(input)?;
+    let logical_session_id = request
+        .logical_session_id
+        .clone()
+        .unwrap_or_else(|| request.session_id.clone());
     let session = resolve_workspace_session_id(host, &request.session_id).await;
     let workspace_files = vfs::snapshot(host, &session).await?;
     let hydration = load_hydration(host, &session).await;
@@ -206,6 +210,9 @@ async fn run<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
         compute_tier: request.compute_tier,
         timeout_ms,
         hydration,
+        logical_session_id: Some(logical_session_id),
+        invocation: request.invocation,
+        git_handle: None,
     };
     let result: ExecResult = call_json(host, services::EXEC, "exec", &exec_request).await?;
     let report = vfs::commit(host, &session, result.file_changes, result.deleted_files).await?;
@@ -216,6 +223,7 @@ async fn run<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
         files_modified: report.modified,
         files_deleted: report.deleted,
         backend_used: result.backend_used,
+        pending: result.pending,
     })
 }
 

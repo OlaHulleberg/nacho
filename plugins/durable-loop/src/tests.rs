@@ -14,13 +14,17 @@ use nacho_contracts::llm::{
     CompleteReq, CompleteRes, ImageAttachment, ModelConfig, ToolCall, ToolDef,
 };
 use nacho_contracts::services;
+use nacho_contracts::timer::ScheduleTimerReq;
 use nacho_contracts::session::{
     AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq,
 };
 use nacho_contracts::storage::{
     KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
 };
-use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes, TurnStatusRes};
+use nacho_contracts::tools::{
+    InvokeToolReq, InvokeToolRes, ListToolsRes, PendingToolCall, ResolvePendingToolReq,
+    TurnStatusRes,
+};
 use nacho_contracts::topics;
 use serde_json::{Value, json};
 
@@ -118,6 +122,7 @@ fn exec_result() -> CodeModeRunRes {
         files_modified: vec!["out.txt".to_owned()],
         files_deleted: Vec::new(),
         backend_used: "isolate".to_owned(),
+        pending: None,
     }
 }
 
@@ -351,6 +356,7 @@ struct FakeHost {
     pre_turn_override: Mutex<Option<(ModelConfig, Option<String>)>>,
     done_events: Mutex<Vec<Value>>,
     command_calls: Mutex<Vec<(String, Value)>>,
+    timers: Mutex<Vec<ScheduleTimerReq>>,
     commands_fail: bool,
     cancel_in_complete: Mutex<bool>,
     steer_in_complete: Mutex<Option<nacho_contracts::agent::SteerReq>>,
@@ -406,6 +412,19 @@ impl FakeHost {
             (services::STORAGE, "kv_put") => self.kv_put(input),
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
             (services::COMMANDS, _) => self.record_command(method, input),
+            (services::TIMER, "schedule") => {
+                let request: ScheduleTimerReq = decode(input)?;
+                let timer_id = request
+                    .timer_id
+                    .clone()
+                    .unwrap_or_else(|| "timer-1".to_owned());
+                let delay_ms = request.delay_ms;
+                self.timers
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(request);
+                Ok(json!({"timer_id": timer_id, "delay_ms": delay_ms}))
+            }
             (services::FILE_STORE, "resolve_for_session") => self.file_resolve(input),
             (services::FILE_STORE, "read_bytes") => self.file_read_bytes(input),
             _ => Err(HostError::new("unknown", "unknown method")),
@@ -586,6 +605,24 @@ impl FakeHost {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(request.tool_name.clone());
+        if request.tool_name == "approval_tool" {
+            return encode(&InvokeToolRes {
+                ok: false,
+                summary: "Awaiting approval".to_owned(),
+                output: "approval required".to_owned(),
+                file_path: None,
+                additions: 0,
+                deletions: 0,
+                backend_used: None,
+                exit_code: None,
+                images: Vec::new(),
+                pending: Some(PendingToolCall {
+                    request_id: "req-1".to_owned(),
+                    summary: "Create issue".to_owned(),
+                    detail: "octocat/demo".to_owned(),
+                }),
+            });
+        }
         let ok = request.tool_name != "run_command";
         let images = if request.tool_name == "screenshot" {
             vec![ImageAttachment {
@@ -613,7 +650,9 @@ impl FakeHost {
             backend_used: None,
             exit_code: None,
             images,
-        })
+
+        pending: None,
+    })
     }
 
     fn kv_get(&self, input: Value) -> Result<Value, HostError> {
@@ -1411,4 +1450,164 @@ fn non_vision_model_strips_historical_images_in_request_copy() {
     let first_user = &reqs[0].messages[0];
     assert!(first_user.images.is_empty());
     assert!(first_user.content.contains("[image omitted]"));
+}
+
+fn pending_approval_host() -> FakeHost {
+    let mut host = FakeHost::default();
+    host.completions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(response(
+            "",
+            vec![ToolCall {
+                id: "call-1".to_owned(),
+                name: "approval_tool".to_owned(),
+                arguments: "{}".to_owned(),
+            }],
+        ));
+    host.completions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(response("approved done", Vec::new()));
+    host.tools = true;
+    host.extra_tools = vec!["approval_tool".to_owned()];
+    host
+}
+
+fn approved_issue_result() -> InvokeToolRes {
+    InvokeToolRes {
+        ok: true,
+        summary: "Created issue #5".to_owned(),
+        output: "{\"number\":5}".to_owned(),
+        file_path: None,
+        additions: 0,
+        deletions: 0,
+        backend_used: None,
+        exit_code: None,
+        images: Vec::new(),
+        pending: None,
+    }
+}
+
+#[test]
+fn pending_tool_approval_suspends_and_resumes_with_actual_result() {
+    let host = pending_approval_host();
+    let outcome = block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "run_turn",
+        json!(request(4, None)),
+    ))
+    .unwrap();
+    let turn: TurnRes = decode(outcome).unwrap();
+    assert!(matches!(
+        turn.phase,
+        LoopPhase::PendingApproval { ref call_id, ref request_id }
+            if call_id == "call-1" && request_id == "req-1"
+    ));
+    assert!(!event_kinds(&host).contains(&"tool_result".to_owned()));
+
+    let resolved = block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "resolve_tool_approval",
+        encode(&ResolvePendingToolReq {
+            session_id: "session".to_owned(),
+            call_id: "call-1".to_owned(),
+            result: approved_issue_result(),
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    let turn: TurnRes = decode(resolved).unwrap();
+    assert!(matches!(turn.phase, LoopPhase::PendingModel));
+    let events = host.events.lock().unwrap().clone();
+    assert!(events.iter().any(|(kind, payload)| {
+        kind == "tool_result"
+            && payload["call_id"] == "call-1"
+            && payload["result"]["summary"] == "Created issue #5"
+    }));
+    assert!(!events.iter().any(|(kind, _)| kind == "assistant_message"));
+    let timer = host
+        .timers
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .pop()
+        .expect("approval resume timer");
+    assert_eq!(timer.topic, api::APPROVAL_RESUME_TOPIC);
+    assert_eq!(timer.owner_plugin_id, crate::manifest::ID);
+    block_on(api::handle_event(&host, &timer.topic, timer.payload.clone())).unwrap();
+    let checkpoint = host
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+        .expect("checkpoint");
+    assert!(matches!(
+        checkpoint.phase,
+        LoopPhase::Completed { ref answer } if answer == "approved done"
+    ));
+}
+
+#[test]
+fn new_turn_cancels_superseded_pending_approval_and_turn_cancel_settles_checkpoint() {
+    let host = pending_approval_host();
+    let outcome = block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "run_turn",
+        json!(request(4, None)),
+    ))
+    .unwrap();
+    let turn: TurnRes = decode(outcome).unwrap();
+    assert!(matches!(turn.phase, LoopPhase::PendingApproval { .. }));
+    let canceled = block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "cancel_turn",
+        json!({"session_id": "session"}),
+    ))
+    .unwrap();
+    assert!(canceled.is_null());
+    let checkpoint = host
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+        .expect("checkpoint");
+    assert_eq!(
+        checkpoint.phase,
+        LoopPhase::Completed {
+            answer: "Stopped.".to_owned()
+        }
+    );
+    assert!(event_kinds(&host).iter().any(|kind| kind == "cancelled"));
+    assert!(emitted_topics(&host)
+        .iter()
+        .any(|topic| topic == topics::AGENT_CANCEL_REQUESTED));
+
+    let host = pending_approval_host();
+    let _ = block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "run_turn",
+        json!(request(4, None)),
+    ))
+    .unwrap();
+    host.emitted.lock().unwrap().clear();
+    let next = block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "run_turn",
+        json!(request(4, None)),
+    ))
+    .unwrap();
+    let turn: TurnRes = decode(next).unwrap();
+    assert!(matches!(
+        turn.phase,
+        LoopPhase::Completed { ref answer } if answer == "approved done"
+    ));
+    assert!(emitted_topics(&host)
+        .iter()
+        .any(|topic| topic == topics::AGENT_CANCEL_REQUESTED));
 }

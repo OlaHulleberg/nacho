@@ -265,6 +265,7 @@ async fn handle_event<H: Host>(host: &H, topic: &str, value: &Value) {
     let Some(session_id) = value.get("session_id").and_then(Value::as_str) else {
         return;
     };
+    tasks::sync_task_on_session_done(host, session_id, value).await;
     tasks::on_session_done(host, session_id).await;
 }
 

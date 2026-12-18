@@ -325,12 +325,16 @@ fn exec_meters_small_rate_and_sleeps_cleanly() {
             compute_tier: None,
             timeout_ms: 30_000,
             hydration: None,
+            logical_session_id: None,
+            invocation: None,
+            git_handle: None,
         },
         cwd: String::new(),
         env_vars: BTreeMap::new(),
         pending_deletes: Vec::new(),
         synced_hashes: BTreeMap::new(),
         now_ms: None,
+        git_handle: None,
     };
     let exec_res: SandboxExecRes = serde_json::from_value(
         block_on(api::dispatch(
@@ -384,12 +388,16 @@ fn maps_payment_required_to_quota_exhausted_for_failover() {
             compute_tier: None,
             timeout_ms: 10_000,
             hydration: None,
+            logical_session_id: None,
+            invocation: None,
+            git_handle: None,
         },
         cwd: String::new(),
         env_vars: BTreeMap::new(),
         pending_deletes: Vec::new(),
         synced_hashes: BTreeMap::new(),
         now_ms: None,
+        git_handle: None,
     };
     let err = block_on(api::dispatch(
         &host,
@@ -421,12 +429,16 @@ fn transient_404_reconciles_same_workspace_without_second_post() {
             compute_tier: None,
             timeout_ms: 10_000,
             hydration: None,
+            logical_session_id: None,
+            invocation: None,
+            git_handle: None,
         },
         cwd: String::new(),
         env_vars: BTreeMap::new(),
         pending_deletes: Vec::new(),
         synced_hashes: BTreeMap::new(),
         now_ms: None,
+        git_handle: None,
     };
     let _ = block_on(api::dispatch(
         &host,
@@ -459,12 +471,16 @@ fn tier_exec_req(session_id: &str, compute_tier: Option<ComputeTier>) -> Sandbox
             compute_tier,
             timeout_ms: 30_000,
             hydration: None,
+            logical_session_id: None,
+            invocation: None,
+            git_handle: None,
         },
         cwd: String::new(),
         env_vars: BTreeMap::new(),
         pending_deletes: Vec::new(),
         synced_hashes: BTreeMap::new(),
         now_ms: None,
+        git_handle: None,
     }
 }
 

@@ -69,6 +69,14 @@ pub fn glyph(name: &str) -> &'static str {
 
 fn display_glyph(name: &str) -> &'static str {
     match name {
+        "circle" => "○",
+        "circle-dot" => "◉",
+        "square-check" => "☑",
+        "circle-alert" | "triangle-alert" => "!",
+        "message-circle" => "◌",
+        "git-pull-request" => "⑂",
+        "file-pen" | "pencil" => "✎",
+        "shield-off" => "◇",
         "maximize" | "minimize" => "⛶",
         "compass" => "◈",
         "sun" => "☀",

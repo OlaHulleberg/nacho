@@ -51,6 +51,7 @@ struct FakeHost {
     runtimes: Mutex<Option<ListRuntimesRes>>,
     thread_runtimes: Mutex<BTreeMap<String, String>>,
     fail_sessions: Mutex<BTreeSet<String>>,
+    pending_sessions: Mutex<BTreeSet<String>>,
     emitted: Mutex<Vec<(String, Value)>>,
     run_turns: Mutex<Vec<RunTurnReq>>,
     resolve_requests: Mutex<Vec<Value>>,
@@ -326,6 +327,23 @@ impl FakeHost {
         }
     }
 
+    fn pending_turn(&self, session_id: &str) -> Option<Value> {
+        if !self.pending_sessions.lock().unwrap().contains(session_id) {
+            return None;
+        }
+        let res = TurnRes {
+            session_id: session_id.to_owned(),
+            turn_id: 1,
+            step: 1,
+            steps_executed: 1,
+            phase: LoopPhase::PendingApproval {
+                call_id: "call-child".to_owned(),
+                request_id: "req-child".to_owned(),
+            },
+        };
+        serde_json::to_value(res).ok()
+    }
+
     fn handle_loop(&self, method: &str, input: Value) -> Result<Value, HostError> {
         match method {
             "run_turn" => {
@@ -336,6 +354,9 @@ impl FakeHost {
                         "turn_busy",
                         "Another turn is already running on this thread.",
                     ));
+                }
+                if let Some(res) = self.pending_turn(&req.session_id) {
+                    return Ok(res);
                 }
                 let answer = format!("Handled: {}", req.prompt.lines().last().unwrap_or(""));
                 let mut map = self.events.lock().unwrap();
@@ -554,6 +575,7 @@ fn runtime_target(id: &str) -> RuntimeTarget {
         disconnect_action: None,
         deploy_plan: None,
         inventory: None,
+        capabilities: Vec::new(),
     }
 }
 
@@ -750,6 +772,8 @@ fn invoke_tool_routes_delegate_task_cleanly() {
             "role": "test",
             "mode": "wait"
         }),
+
+        invocation: None,
     };
     let out = run(api::dispatch(
         &host,
@@ -800,7 +824,9 @@ fn unready_providers_inherits_caller_checkpoint_for_delegate_and_launch() {
             session_id: "cf-parent".to_owned(),
             tool_name: "delegate_task".to_owned(),
             arguments: json!({ "task": "Say hi", "mode": "wait" }),
-        })
+
+        invocation: None,
+    })
         .unwrap(),
     );
     assert!(del.ok);
@@ -811,7 +837,9 @@ fn unready_providers_inherits_caller_checkpoint_for_delegate_and_launch() {
             session_id: "cf-parent".to_owned(),
             tool_name: "launch_thread".to_owned(),
             arguments: json!({ "title": "Peer", "message": "Hi", "mode": "wait" }),
-        })
+
+        invocation: None,
+    })
         .unwrap(),
     );
     assert!(launched.ok);

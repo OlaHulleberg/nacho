@@ -2,7 +2,9 @@ use nacho_contracts::agent::{
     AgentEngineDescriptor, CompactReq, ResumeReq, RunTurnReq, SteerReq, SteerRes,
 };
 use nacho_contracts::services;
-use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
+use nacho_contracts::tools::{
+    CancelTurnReq, TurnStatusReq, TurnStatusRes,
+};
 use nacho_contracts::topics;
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde_json::{Value, json};
@@ -41,6 +43,10 @@ pub(crate) async fn dispatch<H: Host>(
         "compact" => compact_session(host, decode(input)?).await,
         "clear" => encode(&clear::clear(host, decode(input)?).await?),
         "run_command" => encode(&commands::run_command(host, decode(input)?).await?),
+        "resolve_tool_approval" => {
+            let response = driver::resolve_pending_tool(host, decode(input)?).await?;
+            encode(&response)
+        }
         "cancel_turn" => cancel_turn(host, decode(input)?).await,
         "turn_status" => turn_status(host, decode(input)?).await,
         "ui_action" => stop_action(host, decode(input)?).await,
@@ -50,6 +56,20 @@ pub(crate) async fn dispatch<H: Host>(
 }
 
 pub(crate) const ENGINE_ICON_SVG: &str = include_str!("../icon.svg");
+pub(crate) const APPROVAL_RESUME_TOPIC: &str = "loop.approval.resume";
+
+pub(crate) async fn handle_event<H: Host>(
+    host: &H,
+    topic: &str,
+    payload: Value,
+) -> Result<(), HostError> {
+    if topic != APPROVAL_RESUME_TOPIC {
+        return Ok(());
+    }
+    let request: ResumeReq = decode(payload)?;
+    let _ = driver::resume(host, request).await?;
+    Ok(())
+}
 
 fn describe() -> Result<Value, HostError> {
     encode(&AgentEngineDescriptor {
@@ -102,6 +122,7 @@ async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError>
 async fn cancel_turn<H: Host>(host: &H, request: CancelTurnReq) -> Result<Value, HostError> {
     store::require_local(host, &request.session_id).await?;
     store::cancel(host, &request.session_id).await?;
+    driver::cancel_suspended(host, &request.session_id).await?;
     let payload = encode(&request)?;
     let _ = host.emit(topics::AGENT_CANCEL_REQUESTED, payload).await;
     let payload = json!({

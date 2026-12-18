@@ -36,7 +36,7 @@ pub(super) fn bearer(req: &Request) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub(super) async fn internal(
+pub(crate) async fn internal(
     env: &Env,
     path: &str,
     token: Option<&str>,

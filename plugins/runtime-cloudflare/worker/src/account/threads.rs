@@ -171,6 +171,9 @@ impl Db {
             refresh = next.title != previous.0 || next.deleted != previous.1 || body.is_some();
         }
         self.write_thread(&next, next_rev)?;
+        if next.deleted {
+            let _ = self.delete_decision_root(&next.session_id);
+        }
         if refresh {
             self.refresh_index(&next, body)?;
         }

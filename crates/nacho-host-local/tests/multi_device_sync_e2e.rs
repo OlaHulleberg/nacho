@@ -242,7 +242,7 @@ async fn verify_preferences(k: &Kernel) {
         get(k, "ui_state", "studio").await,
         json!({"theme_mode":"dark"})
     );
-    assert_eq!(get(k, "github", "config").await["token"], "user-token");
+    assert!(get(k, "github", "config").await.is_null());
     assert_eq!(get(k, "thread_titles", "settings").await["mode"], "off");
 }
 

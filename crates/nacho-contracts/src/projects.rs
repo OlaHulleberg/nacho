@@ -203,6 +203,45 @@ pub struct GitStatusReq {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitRefShaReq {
+    pub root: String,
+    pub reference: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitIsAncestorReq {
+    pub root: String,
+    pub ancestor: String,
+    pub descendant: String,
+}
+
+fn default_git_remote() -> String {
+    "origin".to_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitPushExactReq {
+    pub root: String,
+    #[serde(default = "default_git_remote")]
+    pub remote: String,
+    pub remote_url: String,
+    pub source_oid: String,
+    pub refspec: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_old_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitPushExactRes {
+    pub remote_url: String,
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitChangedFile {
     pub path: String,
     pub status: String,

@@ -1,8 +1,7 @@
 use super::*;
 use nacho_contracts::storage::KvListRes;
 
-const SINGLE: [(&str, &str, &str); 6] = [
-    ("github:config", "github", "config"),
+const SINGLE: [(&str, &str, &str); 5] = [
     ("thread_titles:settings", "thread_titles", "settings"),
     ("ui_prefs:pinned_models", "ui_state", "pinned_models"),
     ("plugins:plugin_repos.sources", "plugin_repos", "sources"),
@@ -117,17 +116,6 @@ fn preferences(v: &Value) -> Value {
 fn portable(id: &str, v: &Value) -> Value {
     match id {
         "ui_prefs:preferences" => preferences(v),
-        "github:config" => select(
-            v,
-            &[
-                "token",
-                "auth_mode",
-                "account",
-                "app_id",
-                "installation_id",
-                "api_base",
-            ],
-        ),
         "thread_titles:settings" => {
             select(v, &["mode", "instructions", "selection", "custom_prompt"])
         }

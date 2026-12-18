@@ -45,6 +45,35 @@ fn set_checkpoint(host: &FakeHost, session_id: &str, spec: CheckpointSpec<'_>) {
         .insert(session_id.to_owned(), serde_json::to_value(checkpoint).unwrap());
 }
 
+fn set_phase_checkpoint(host: &FakeHost, session_id: &str, phase: LoopPhase) {
+    let checkpoint = LoopCheckpoint {
+        session_id: session_id.to_owned(),
+        turn_id: 1,
+        step: 1,
+        max_steps: 32,
+        phase,
+        model_config: ModelConfig {
+            provider: "mock".to_owned(),
+            model: "mock-model".to_owned(),
+            base_url: None,
+            api_key: None,
+            max_tokens: None,
+            reasoning_effort: None,
+            account_id: None,
+            permission_mode: None,
+        },
+        messages: Vec::new(),
+        drop_on_compaction_indices: Vec::new(),
+        supports_vision: None,
+        context_window: None,
+        prompt_usage: None,
+    };
+    host.checkpoints
+        .lock()
+        .unwrap()
+        .insert(session_id.to_owned(), serde_json::to_value(checkpoint).unwrap());
+}
+
 fn wave_provider_state() -> ProviderStateRes {
     let mut claude = provider_preset(
         "acp_claude",
@@ -916,4 +945,99 @@ fn pending_wakeups_use_disjoint_keys_per_task_and_preserve_siblings() {
             .len(),
         1
     );
+}
+
+#[test]
+fn pending_approval_keeps_task_working_until_resumed_outcome_arrives() {
+    let host = FakeHost::default();
+    host.pending_sessions
+        .lock()
+        .unwrap()
+        .insert("sub-pending".to_owned());
+    let task = sample_task("task-pending", "root-pending", "sub-pending", 1);
+    run(store::save_task(&host, &task)).unwrap();
+    let executed: Value = call_orch(
+        &host,
+        "_execute_task",
+        json!({"task_id": "task-pending", "spawned_async": true}),
+    );
+    assert_eq!(executed["work_state"], json!("working"));
+    let stored = run(store::load_task(&host, "task-pending"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.work_state, WorkState::Working);
+    assert!(stored.finished_at_ms.is_none());
+    assert!(!stored.delivered);
+    assert_eq!(parent_run_count(&host, "root-pending"), 0);
+    assert!(
+        run(store::load_pending_wakeups(&host, "root-pending"))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !run(store::is_task_executing(&host, "task-pending"))
+            .unwrap()
+    );
+    set_phase_checkpoint(
+        &host,
+        "sub-pending",
+        LoopPhase::Completed {
+            answer: "approval resolved".to_owned(),
+        },
+    );
+    run(tasks::sync_task_on_session_done(
+        &host,
+        "sub-pending",
+        &json!({"session_id": "sub-pending"}),
+    ));
+    let stored = run(store::load_task(&host, "task-pending"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.work_state, WorkState::ResultAvailable);
+    assert_eq!(stored.summary.as_deref(), Some("approval resolved"));
+    assert!(stored.finished_at_ms.is_some());
+    assert!(stored.delivered);
+    assert_eq!(parent_run_count(&host, "root-pending"), 1);
+}
+
+#[test]
+fn child_wakeup_does_not_overwrite_parent_waiting_for_approval() {
+    let host = FakeHost::default();
+    set_phase_checkpoint(
+        &host,
+        "parent-wait",
+        LoopPhase::PendingApproval {
+            call_id: "call-parent".to_owned(),
+            request_id: "req-parent".to_owned(),
+        },
+    );
+    let task = settled_task("task-child", "parent-wait", "child-wait", "Child", 5);
+    run(store::save_task(&host, &task)).unwrap();
+    run(tasks::notify_parent_of_settled(&host, &task, true));
+    assert_eq!(parent_run_count(&host, "parent-wait"), 0);
+    assert_eq!(
+        run(store::load_pending_wakeups(&host, "parent-wait"))
+            .unwrap()
+            .len(),
+        1
+    );
+    set_phase_checkpoint(
+        &host,
+        "parent-wait",
+        LoopPhase::Completed {
+            answer: "approved".to_owned(),
+        },
+    );
+    let _: Value = run(api::dispatch(
+        &host,
+        services::ORCHESTRATION,
+        "_retry_pending_wakeups",
+        json!({"parent_session_id": "parent-wait", "delay_ms": 0}),
+    ))
+    .unwrap();
+    assert_eq!(parent_run_count(&host, "parent-wait"), 1);
+    let stored = run(store::load_task(&host, "task-child"))
+        .unwrap()
+        .unwrap();
+    assert!(stored.delivered);
 }

@@ -13,6 +13,7 @@ mod cancel;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod cli;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod decisions;
 mod deploy;
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 mod guest;

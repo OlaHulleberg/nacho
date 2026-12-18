@@ -9,6 +9,7 @@ use nacho_catalog_models_dev::CatalogModelsDevNativePlugin;
 use nacho_codemode::CodeModeNativePlugin;
 use nacho_commands::CommandsNativePlugin;
 use nacho_durable_loop::DurableLoopNativePlugin;
+use nacho_decisions::DecisionsNativePlugin;
 use nacho_github::GithubNativePlugin;
 use nacho_kernel::{BoxFuture, PluginInstance};
 use nacho_orchestration::{BackgroundExecutor, OrchestrationNativePlugin};
@@ -152,17 +153,30 @@ impl NachoSessionDo {
             Arc::new(DurableLoopNativePlugin::new()),
             Arc::new(OrchestrationNativePlugin::with_executor(executor)),
             Arc::new(SwarmNativePlugin::new()),
-            Arc::new(GithubNativePlugin::new()),
             Arc::new(ProvidersNativePlugin::new()),
         ]
     }
 
     fn plugins(&self, kernel: &Kernel, restoring: bool) -> Plugins {
-        let storage = DoSqliteStoragePlugin::new(
-            self.state.storage().sql(),
-            self.hub.clone(),
-            self.env.clone(),
-        );
+        let sql = self.state.storage().sql();
+        let mut plugins = self.base_plugins(kernel, sql.clone());
+        match self.role {
+            Role::Pool => {
+                plugins.push(Arc::new(AcpHostBoatNativePlugin::new()));
+                mount_timer(&mut plugins, self.alarms.clone(), restoring);
+            }
+            Role::Session => self.session_role_plugins(&mut plugins, sql, restoring),
+            Role::Ui => self.ui_role_plugins(&mut plugins, sql),
+            Role::Account => {}
+        }
+        if self.role != Role::Pool {
+            plugins.push(Arc::new(nacho_thread_titles::ThreadTitlesNativePlugin::new()));
+        }
+        plugins
+    }
+
+    fn base_plugins(&self, kernel: &Kernel, sql: worker::SqlStorage) -> Plugins {
+        let storage = DoSqliteStoragePlugin::new(sql, self.hub.clone(), self.env.clone());
         let storage = match self.role {
             Role::Pool => storage.for_pool(),
             Role::Session => storage.for_session(),
@@ -190,19 +204,48 @@ impl NachoSessionDo {
             plugins.extend(provider_plugins());
         }
         plugins.extend(compute_plugins());
-        match self.role {
-            Role::Pool => {
-                plugins.push(Arc::new(AcpHostBoatNativePlugin::new()));
-                mount_timer(&mut plugins, self.alarms.clone(), restoring);
-            }
-            Role::Session => mount_timer(&mut plugins, self.alarms.clone(), restoring),
-            Role::Ui => plugins.extend(ui_plugins()),
-            Role::Account => {}
-        }
-        if self.role != Role::Pool {
-            plugins.push(Arc::new(nacho_thread_titles::ThreadTitlesNativePlugin::new()));
-        }
         plugins
+    }
+
+    fn session_role_plugins(
+        &self,
+        plugins: &mut Plugins,
+        sql: worker::SqlStorage,
+        restoring: bool,
+    ) {
+        plugins.extend(ui_plugins());
+        plugins.push(Arc::new(DecisionsNativePlugin::new()));
+        plugins.push(Arc::new(crate::decisions_bridge::DecisionsBridgePlugin::new(
+            self.env.clone(),
+            sql.clone(),
+        )));
+        plugins.push(Arc::new(
+            crate::github_authority::plugin::GithubAuthorityPlugin::session(
+                sql,
+                self.env.clone(),
+            ),
+        ));
+        plugins.push(Arc::new(
+            crate::git_cf::service::WorkspaceGitPlugin::new(
+                self.state.clone(),
+                self.env.clone(),
+                self.state.id().to_string(),
+            ),
+        ));
+        plugins.push(Arc::new(GithubNativePlugin::cloud()));
+        mount_timer(plugins, self.alarms.clone(), restoring);
+    }
+
+    fn ui_role_plugins(&self, plugins: &mut Plugins, sql: worker::SqlStorage) {
+        plugins.extend(ui_plugins());
+        plugins.push(Arc::new(DecisionsNativePlugin::new()));
+        plugins.push(Arc::new(
+            crate::github_authority::plugin::GithubAuthorityPlugin::ui(
+                sql,
+                self.env.clone(),
+            ),
+        ));
+        plugins.push(Arc::new(GithubNativePlugin::cloud()));
     }
 
     async fn boot_kernel(&self, restoring: bool) -> Result<Kernel, KernelError> {

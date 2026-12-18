@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
+use crate::tools::{PendingToolCall, ToolInvocation};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecBackendHint {
@@ -52,6 +54,12 @@ pub struct ExecRequest {
     pub timeout_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hydration: Option<RepoHydration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation: Option<ToolInvocation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_handle: Option<String>,
 }
 
 fn default_language() -> String {
@@ -72,6 +80,8 @@ pub struct ExecResult {
     #[serde(default)]
     pub deleted_files: Vec<String>,
     pub backend_used: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<PendingToolCall>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +96,10 @@ pub struct CodeModeRunReq {
     pub compute_tier: Option<ComputeTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation: Option<ToolInvocation>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,4 +110,6 @@ pub struct CodeModeRunRes {
     pub files_modified: Vec<String>,
     pub files_deleted: Vec<String>,
     pub backend_used: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<PendingToolCall>,
 }

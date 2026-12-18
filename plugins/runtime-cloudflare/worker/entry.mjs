@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import workerDefault, { NachoSessionDo } from "./build/index.js";
+import { handleGitProxy } from "./git_proxy.mjs";
 
 const SANDBOX_PORT = 8080;
 const SLEEP_AFTER_MS = 10 * 60 * 1000;
@@ -21,6 +22,7 @@ export class SandboxContainer extends DurableObject {
     super(ctx, env);
     this.hydrated = false;
     this.inFlight = 0;
+    this.bootId = null;
     this.sessionId = null;
     const container = ctx.container;
     ctx.blockConcurrencyWhile(async () => {
@@ -165,14 +167,34 @@ export class SandboxContainer extends DurableObject {
     }
     if (!container.running) {
       this.hydrated = false;
+      this.bootId = null;
       await container.start({ enableInternet: true });
       await this.renewTimeout(container);
       await this.waitUntilReady(container);
       await this.restoreFromR2(container);
     } else {
+      if (!this.bootId) {
+        await this.healthBootId(container);
+      }
       await this.renewTimeout(container);
     }
     return container;
+  }
+
+  async healthBootId(container) {
+    try {
+      const port = container.getTcpPort(SANDBOX_PORT);
+      const resp = await port.fetch(new Request("http://sandbox.internal/health"));
+      if (!resp.ok) {
+        return null;
+      }
+      const value = await resp.json();
+      if (typeof value?.boot_id === "string" && value.boot_id.length > 0) {
+        this.bootId = value.boot_id;
+        return value.boot_id;
+      }
+    } catch (_) {}
+    return null;
   }
 
   async waitUntilReady(container) {
@@ -182,6 +204,10 @@ export class SandboxContainer extends DurableObject {
       try {
         const resp = await port.fetch(new Request("http://sandbox.internal/health"));
         if (resp.ok) {
+          const value = await resp.json();
+          if (typeof value?.boot_id === "string" && value.boot_id.length > 0) {
+            this.bootId = value.boot_id;
+          }
           return;
         }
       } catch (_) {}
@@ -203,37 +229,65 @@ export class SandboxContainer extends DurableObject {
       } catch (_) {}
     }
     this.hydrated = false;
+    this.bootId = null;
+  }
+
+  async statusPayload() {
+    if (!this.ctx.container) {
+      return {
+        state: "isolate_only",
+        boot_id: null,
+        instance_size: null,
+        hydrated: false,
+        r2_enabled: Boolean(this.r2Bucket()),
+        detail: "Zero-container isolate (deploy with [[containers]] to enable Linux builds)",
+      };
+    }
+    const running = Boolean(this.ctx.container.running);
+    if (running) {
+      await this.healthBootId(this.ctx.container);
+    } else {
+      this.hydrated = false;
+      this.bootId = null;
+    }
+    const r2Tag = this.r2Bucket() ? " · R2 persist" : "";
+    return {
+      state: running ? "awake" : "sleeping",
+      boot_id: running ? this.bootId : null,
+      instance_size: this.instanceSize(),
+      hydrated: running && this.hydrated,
+      r2_enabled: Boolean(this.r2Bucket()),
+      detail: running
+        ? this.hydrated
+          ? `Container awake (${this.instanceSize()}) · hydrated${r2Tag}`
+          : `Container awake (${this.instanceSize()})${r2Tag}`
+        : `Container sleeping (${this.instanceSize()}, wakes on demand)${r2Tag}`,
+    };
+  }
+
+  withBootHeader(response) {
+    if (this.bootId) {
+      try {
+        response.headers.set("x-nacho-boot-id", this.bootId);
+      } catch (_) {}
+    }
+    return response;
   }
 
   async fetch(request) {
     await this.rememberSession(request);
     const url = new URL(request.url);
     if (url.pathname === "/__sandbox/status") {
+      const payload = await this.statusPayload();
+      return this.withBootHeader(Response.json(payload));
+    }
+    if (url.pathname === "/__sandbox/ensure") {
       if (!this.ctx.container) {
-        return Response.json({
-          state: "isolate_only",
-          instance_size: null,
-          hydrated: false,
-          r2_enabled: Boolean(this.r2Bucket()),
-          detail: "Zero-container isolate (deploy with [[containers]] to enable Linux builds)",
-        });
+        return Response.json(await this.statusPayload());
       }
-      const running = Boolean(this.ctx.container.running);
-      if (!running) {
-        this.hydrated = false;
-      }
-      const r2Tag = this.r2Bucket() ? " · R2 persist" : "";
-      return Response.json({
-        state: running ? "awake" : "sleeping",
-        instance_size: this.instanceSize(),
-        hydrated: running && this.hydrated,
-        r2_enabled: Boolean(this.r2Bucket()),
-        detail: running
-          ? this.hydrated
-            ? `Container awake (${this.instanceSize()}) · hydrated${r2Tag}`
-            : `Container awake (${this.instanceSize()})${r2Tag}`
-          : `Container sleeping (${this.instanceSize()}, wakes on demand)${r2Tag}`,
-      });
+      await this.ensureRunning();
+      const payload = await this.statusPayload();
+      return this.withBootHeader(Response.json(payload));
     }
     if (url.pathname === "/__sandbox/sleep") {
       const container = this.ctx.container;
@@ -242,6 +296,7 @@ export class SandboxContainer extends DurableObject {
         await container.destroy();
       }
       this.hydrated = false;
+      this.bootId = null;
       await this.ctx.storage.deleteAlarm();
       return Response.json({ ok: true, state: "sleeping" });
     }
@@ -268,16 +323,18 @@ export class SandboxContainer extends DurableObject {
           void this.renewTimeout(container);
         });
         this.ctx.waitUntil(done);
+        const headers = new Headers(response.headers);
+        if (this.bootId) headers.set("x-nacho-boot-id", this.bootId);
         return new Response(readable, {
           status: response.status,
           statusText: response.statusText,
-          headers: response.headers,
+          headers,
         });
       }
       clearInterval(ticker);
       this.inFlight = Math.max(0, this.inFlight - 1);
       await this.renewTimeout(container);
-      return response;
+      return this.withBootHeader(response);
     } catch (error) {
       clearInterval(ticker);
       this.inFlight = Math.max(0, this.inFlight - 1);
@@ -287,4 +344,27 @@ export class SandboxContainer extends DurableObject {
 }
 
 export { NachoSessionDo };
-export default workerDefault;
+
+class NachoWorkerEntrypoint extends workerDefault {
+  constructor(ctx, env) {
+    super(ctx, env);
+  }
+
+  async fetch(request, env, ctx) {
+    const bindings = env || this.env;
+    const context = ctx || this.ctx;
+    const url = new URL(request.url);
+    if (url.pathname.startsWith("/internal/")) {
+      return new Response(JSON.stringify({ error: "not_found" }), {
+        status: 404,
+        headers: { "content-type": "application/json", "cache-control": "no-store" },
+      });
+    }
+    if (url.pathname.startsWith("/git/v1/")) {
+      return handleGitProxy(request, bindings);
+    }
+    return super.fetch(request, bindings, context);
+  }
+}
+
+export default NachoWorkerEntrypoint;

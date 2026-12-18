@@ -760,12 +760,16 @@ fn build_long_exec_req(session_id: &str) -> SandboxExecReq {
             compute_tier: None,
             timeout_ms: 30_000,
             hydration: None,
+            logical_session_id: None,
+            invocation: None,
+            git_handle: None,
         },
         cwd: String::new(),
         env_vars: BTreeMap::new(),
         pending_deletes: Vec::new(),
         synced_hashes: BTreeMap::new(),
         now_ms: None,
+        git_handle: None,
     }
 }
 

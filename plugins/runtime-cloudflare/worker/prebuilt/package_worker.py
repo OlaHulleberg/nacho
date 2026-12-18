@@ -21,10 +21,12 @@ def write_json(path, value):
 
 
 def stage_project(project, env):
-    for name in ("package.json", "package-lock.json", "cloudflare.config.ts", "smoke.mjs", "account.mjs", "leases.mjs", "pool.mjs", "ownership.mjs", "reattach.mjs"):
+    for name in ("package.json", "package-lock.json", "cloudflare.config.ts", "smoke.mjs", "account.mjs", "leases.mjs", "pool.mjs", "ownership.mjs", "reattach.mjs", "git_fixture.mjs"):
         shutil.copyfile(HERE / name, project / name)
+    helper = WORKER.parent.parent / "github" / "sandbox" / "git_access.py"
+    shutil.copyfile(helper, project / "git_access.py")
     (project / "build").mkdir()
-    for name in ("entry.mjs", "build/index.js", "build/index_bg.wasm", "build/package.json"):
+    for name in ("entry.mjs", "git_proxy.mjs", "build/index.js", "build/index_bg.wasm", "build/package.json"):
         check_neutral(WORKER / name)
         shutil.copyfile(WORKER / name, project / name)
     subprocess.run(["npm", "ci", "--ignore-scripts", "--no-fund", "--no-audit"], cwd=project, env=env, check=True)

@@ -2203,6 +2203,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacho-decisions"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "js-sys",
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nacho-durable-loop"
 version = "0.1.17"
 dependencies = [
@@ -2233,11 +2246,14 @@ name = "nacho-github"
 version = "0.1.8"
 dependencies = [
  "base64 0.22.1",
+ "getrandom 0.3.4",
+ "js-sys",
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",
  "serde",
  "serde_json",
+ "sha1",
 ]
 
 [[package]]
@@ -2264,6 +2280,7 @@ dependencies = [
  "nacho-codemode",
  "nacho-commands",
  "nacho-contracts",
+ "nacho-decisions",
  "nacho-durable-loop",
  "nacho-file-store-local",
  "nacho-github",

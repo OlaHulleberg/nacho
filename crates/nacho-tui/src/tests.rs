@@ -683,3 +683,141 @@ fn motion_metadata_is_inert_in_terminal_layout() {
 }
 
 mod image_fallback;
+
+#[test]
+fn bounded_scroll_only_reserves_rows_for_its_content_up_to_the_limit() {
+    let rows = |count| UiNode::Scroll {
+        id: "bounded".to_owned(),
+        style: NodeStyle {
+            max_height: Some(60),
+            ..NodeStyle::default()
+        },
+        mode: ScrollMode::Standard,
+        on_near_start: None,
+        on_near_end: None,
+        children: vec![UiNode::Divider; count],
+    };
+    let state = TuiState::default();
+    assert_eq!(crate::measure::flex_weight(&rows(1), Axis::Vertical), None);
+    assert_eq!(crate::measure::measure_height(&rows(1), 40, &state), 1);
+    assert_eq!(crate::measure::measure_height(&rows(9), 40, &state), 3);
+}
+
+#[test]
+fn narrow_action_groups_wrap_at_the_spacer_and_keep_button_hits() {
+    let action = |name: &str| UiNode::ActionButton {
+        id: name.to_owned(),
+        label: Some(name.to_owned()),
+        icon: None,
+        tooltip: None,
+        variant: ButtonVariant::Secondary,
+        service: "svc.list".to_owned(),
+        plugin_id: "p.list".to_owned(),
+        action_id: name.to_owned(),
+        payload: json!({}),
+        field_ids: Vec::new(),
+        disabled: false,
+        loading: false,
+    };
+    let group = UiNode::Row {
+        gap: 8,
+        children: vec![action("Cancel"), action("Save")],
+    };
+    let row = UiNode::Row {
+        gap: 8,
+        children: vec![action("Other options"), UiNode::Spacer, group],
+    };
+    let mut state = TuiState::default();
+    assert_eq!(crate::measure::measure_height(&row, 24, &state), 2);
+    assert_eq!(crate::measure::measure_height(&row, 80, &state), 1);
+    let snapshot = UiSnapshot {
+        root: Some(row),
+        ..UiSnapshot::default()
+    };
+    let rendered = render_to_string(&snapshot, &mut state, 24, 2);
+    let lines: Vec<_> = rendered.lines().collect();
+    assert!(lines[0].contains("Other options"));
+    assert!(lines[1].contains("Cancel") && lines[1].contains("Save"));
+    let clicked = handle_mouse(click(21, 1), &mut state);
+    assert!(matches!(clicked, EventOutcome::Dispatch(req) if req.action_id == "Save"));
+}
+
+#[test]
+fn tiny_form_keeps_both_the_label_and_the_selected_value_visible() {
+    let mut control = sample_dropdown_snapshot().root.unwrap();
+    if let UiNode::Dropdown { label, .. } = &mut control {
+        *label = "Long selection".to_owned();
+    }
+    let row = UiNode::Box {
+        style: NodeStyle {
+            axis: Axis::Horizontal,
+            gap: Some(8),
+            ..NodeStyle::default()
+        },
+        children: vec![
+            UiNode::Box {
+                style: NodeStyle {
+                    flex_grow: Some(1),
+                    ..NodeStyle::default()
+                },
+                children: vec![UiNode::Text {
+                    value: "Choose".to_owned(),
+                    bold: true,
+                    tone: UiTone::Default,
+                }],
+            },
+            control,
+        ],
+    };
+    let mut state = TuiState::default();
+    assert_eq!(crate::measure::measure_height(&row, 15, &state), 2);
+    assert_eq!(crate::measure::measure_height(&row, 48, &state), 1);
+    let snapshot = UiSnapshot {
+        root: Some(row),
+        ..UiSnapshot::default()
+    };
+    let text = render_to_string(&snapshot, &mut state, 15, 2);
+    let lines: Vec<_> = text.lines().collect();
+    assert!(lines[0].contains("Choose"));
+    assert!(lines[1].contains("Long selection"));
+}
+
+#[test]
+fn split_button_has_adjacent_independent_hit_targets() {
+    let mut snapshot = sample_dropdown_snapshot();
+    let mut menu = snapshot.root.take().unwrap();
+    if let UiNode::Dropdown { variant, .. } = &mut menu {
+        *variant = ButtonVariant::SplitMenu;
+    }
+    let mut state = TuiState::default();
+    assert_eq!(crate::measure::measure_width(&menu, &state), 3);
+    let primary = UiNode::ActionButton {
+        id: "apply".into(),
+        label: Some("Apply".into()),
+        icon: None,
+        tooltip: None,
+        variant: ButtonVariant::SplitPrimary,
+        service: "svc.m".into(),
+        plugin_id: "p.m".into(),
+        action_id: "apply_one".into(),
+        payload: json!({}),
+        field_ids: Vec::new(),
+        disabled: false,
+        loading: false,
+    };
+    snapshot.root = Some(UiNode::Box {
+        style: NodeStyle {
+            axis: Axis::Horizontal,
+            gap: Some(0),
+            ..Default::default()
+        },
+        children: vec![primary, menu],
+    });
+    let screen = render_to_string(&snapshot, &mut state, 40, 10);
+    assert!(screen.contains("Apply │▾"), "{screen}");
+    let main = handle_mouse(click(2, 0), &mut state);
+    assert!(matches!(main, EventOutcome::Dispatch(req) if req.action_id == "apply_one"));
+    let more = handle_mouse(click(8, 0), &mut state);
+    assert!(matches!(more, EventOutcome::Redraw));
+    assert!(state.open_dropdown.is_some());
+}

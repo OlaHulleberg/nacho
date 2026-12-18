@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use wasm_bindgen::JsValue;
 use worker::{Env, Headers, Method, Request, RequestInit};
 
-use crate::container_cf::{self, ExecContext};
+use crate::container_cf::{self, ExecContext, GitExecContext};
 use crate::stream_cf::StreamHub;
 
 const PLUGIN_ID: &str = "nacho.cf.container-backend";
@@ -23,11 +23,23 @@ const MAX_FAILOVER_ATTEMPTS: usize = 4;
 pub struct CfContainerBackendPlugin {
     env: Env,
     hub: StreamHub,
+    ctx: std::sync::Mutex<Option<Context>>,
 }
 
 impl CfContainerBackendPlugin {
     pub fn new(env: Env, hub: StreamHub) -> Self {
-        Self { env, hub }
+        Self {
+            env,
+            hub,
+            ctx: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn mounted_ctx(&self) -> Option<Context> {
+        self.ctx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     async fn exec(&self, req: SandboxExecReq) -> Result<SandboxExecRes, KernelError> {
@@ -38,11 +50,24 @@ impl CfContainerBackendPlugin {
             ));
         }
         let start_ms = js_sys::Date::now();
+        let ctx = self.mounted_ctx();
+        let handle = req
+            .git_handle
+            .as_deref()
+            .or(req.exec.git_handle.as_deref());
+        let git = ctx.as_ref().map(|ctx| GitExecContext {
+            ctx,
+            session_id: &req.exec.session_id,
+            logical_session_id: req.exec.logical_session_id.as_deref(),
+            invocation: req.exec.invocation.as_ref(),
+            handle,
+        });
         let exec_ctx = ExecContext {
             cwd: &req.cwd,
             env_vars: &req.env_vars,
             pending_deletes: &req.pending_deletes,
             synced_hashes: &req.synced_hashes,
+            git,
         };
         let result = container_cf::exec_streaming(
             &self.env,
@@ -128,6 +153,7 @@ impl PluginInstance for CfContainerBackendPlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             ctx.provide_service(BACKEND_SERVICE)?;
+            *self.ctx.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ctx);
             Ok(())
         })
     }
@@ -139,6 +165,16 @@ impl PluginInstance for CfContainerBackendPlugin {
         input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(dispatch(self, method, input))
+    }
+
+    fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            self.ctx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            Ok(())
+        })
     }
 }
 

@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 
 root = Path(sys.argv[1])
 operation = sys.argv[2]
@@ -54,21 +55,105 @@ def snapshot(directory):
     return files
 
 
-def hydrate(directory, repo):
-    def git(*args, data=None):
-        subprocess.run(["git", *args], cwd=directory, check=True, input=data,
-                       stdout=subprocess.DEVNULL)
+def git_run(directory, args, data=None, check=True):
+    return subprocess.run(
+        ["git", *args],
+        cwd=directory,
+        check=check,
+        input=data,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
 
+
+def git_ok(directory, args):
+    return git_run(directory, args, check=False).returncode == 0
+
+
+def git_text(directory, args):
+    return git_run(directory, args).stdout.decode(errors="replace").strip()
+
+
+def clean_remote(raw):
+    value = (raw or "").strip()
+    if not value:
+        return None
+    if "://" in value:
+        parsed = urllib.parse.urlsplit(value)
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise ValueError("Remote URL must not contain credentials or query data")
+    return value
+
+
+def set_origin(directory, remote):
+    if not remote:
+        git_run(directory, ["remote", "remove", "origin"], check=False)
+        return
+    if git_ok(directory, ["remote", "get-url", "origin"]):
+        git_run(directory, ["remote", "set-url", "origin", remote])
+    else:
+        git_run(directory, ["remote", "add", "origin", remote])
+    git_run(directory, ["config", "--unset-all", "remote.origin.pushurl"], check=False)
+
+
+def has_commit(directory, commit):
+    return git_ok(directory, ["rev-parse", "--verify", commit + "^{commit}"])
+
+
+def ensure_commit(directory, commit):
+    if has_commit(directory, commit):
+        return
+    for args in (["fetch", "--depth=1", "origin", commit], ["fetch", "origin", commit]):
+        git_run(directory, args, check=False)
+        if has_commit(directory, commit):
+            return
+    raise ValueError(f"Pinned commit {commit} is unavailable from origin")
+
+
+def checkout_repo(directory, repo):
+    commit = (repo.get("commit") or "").strip()
+    branch = (repo.get("branch") or "").strip()
+    if commit:
+        ensure_commit(directory, commit)
+        if branch and branch != "HEAD":
+            git_run(directory, ["checkout", "--force", "-B", branch, commit])
+            current = git_text(directory, ["branch", "--show-current"])
+            if current != branch:
+                raise ValueError(f"Failed to restore branch {branch}")
+        else:
+            git_run(directory, ["checkout", "--force", "--detach", commit])
+        head = git_text(directory, ["rev-parse", "HEAD"])
+        if head.lower() != commit.lower():
+            raise ValueError(f"Checkout did not reach pinned commit {commit}")
+    elif branch and branch != "HEAD":
+        git_run(directory, ["checkout", "--force", branch])
+        current = git_text(directory, ["branch", "--show-current"])
+        if current != branch:
+            raise ValueError(f"Failed to restore branch {branch}")
+
+
+def hydrate(directory, repo):
+    remote = clean_remote(os.environ.get("NACHO_GIT_REMOTE_URL")) or clean_remote(
+        repo.get("remote_url")
+    )
     if repo.get("bundle_base64"):
         bundle = directory.with_name("repo.bundle")
         bundle.write_bytes(base64.b64decode(repo["bundle_base64"], validate=True))
-        git("clone", str(bundle), ".")
-    elif repo.get("remote_url"):
-        git("clone", "--depth", "50", "--", repo["remote_url"], ".")
-    if repo.get("commit"):
-        git("checkout", "--detach", repo["commit"])
+        git_run(directory, ["clone", str(bundle), "."])
+        if remote:
+            set_origin(directory, remote)
+        checkout_repo(directory, repo)
+        if not remote:
+            set_origin(directory, None)
+    elif remote or repo.get("remote_url"):
+        clone_remote = remote or repo["remote_url"]
+        git_run(directory, ["clone", "--depth", "50", "--", clone_remote, "."])
+        set_origin(directory, remote)
+        checkout_repo(directory, repo)
+    else:
+        checkout_repo(directory, repo)
     if repo.get("patch"):
-        git("apply", "--whitespace=nowarn", "-", data=repo["patch"].encode())
+        git_run(directory, ["apply", "--whitespace=nowarn", "-"], data=repo["patch"].encode())
 
 
 def apply(directory, updates):
@@ -110,6 +195,13 @@ def sync(request, state, temp):
                 files.pop(name, None)
             else:
                 files[name] = value
+        if request.get("rehydrate") and repo and (root / ".git").exists():
+            remote = clean_remote(os.environ.get("NACHO_GIT_REMOTE_URL")) or clean_remote(
+                repo.get("remote_url")
+            )
+            if remote:
+                set_origin(root, remote)
+            checkout_repo(root, repo)
     saved = temp / "baseline.json"
     saved.write_text(json.dumps({"revision": operation, "files": files}))
     saved.replace(baseline)

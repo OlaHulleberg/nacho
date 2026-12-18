@@ -276,7 +276,8 @@ function renderTextInput(node, ctx) {
   const sync = (el) => {
     if (el.value !== entry.value) el.value = entry.value;
   };
-  return h("label", { class: "n-input" }, [
+  const error = !node.masked && entry.error;
+  return h("label", { class: cx("n-input", error && "has-error") }, [
     node.icon ? icon(node.icon, 14, { class: "n-input-icon" }) : null,
     h("input", {
       class: "n-input-field",
@@ -288,10 +289,16 @@ function renderTextInput(node, ctx) {
       enterkeyhint: node.submit_action ? "go" : undefined,
       "data-field": node.field_id,
       "aria-label": node.placeholder || node.field_id,
+      "aria-invalid": error ? "true" : undefined,
+      "aria-errormessage": error ? `error-${node.field_id}` : undefined,
       on: {
         input: (/** @type {Event} */ event) => {
           entry.value = /** @type {HTMLInputElement} */ (event.currentTarget).value;
           entry.dirty = true;
+          if (entry.error) {
+            delete entry.error;
+            ctx.requestRender();
+          }
           if (node.change_action && !node.masked) {
             const text = entry.value;
             void ctx.dispatch({
@@ -344,6 +351,9 @@ function renderTextInput(node, ctx) {
         )
       : null,
     hint ? h("kbd", { class: "n-kbd" }, hint) : null,
+    error ? h("span", { class: "n-input-error", id: `error-${node.field_id}`, role: "alert" }, [
+      icon("circle-alert", 13), error,
+    ]) : null,
   ]);
 }
 

@@ -137,9 +137,11 @@ def check_output(root, variant):
     require(exports and {item.split()[-1] for item in exports[1].split(",")} ==
             {*CLASSES.values(), "default"}, "Missing Worker entrypoint or Durable Object export")
     source_map = json.loads((bundle / "entry.js.map").read_bytes())
-    require(source_map["sourcesContent"] == [
-        (WORKER / "entry.mjs").read_text(), (WORKER / "build/index.js").read_text()
-    ], "Unexpected source map inputs")
+    require(sorted(source_map["sourcesContent"]) == sorted([
+        (WORKER / "entry.mjs").read_text(),
+        (WORKER / "git_proxy.mjs").read_text(),
+        (WORKER / "build/index.js").read_text(),
+    ]), "Unexpected source map inputs")
     for path in files:
         check_neutral(root / path)
     tag = check_container(root / CONTAINER_CONFIG) if variant == "container" else None

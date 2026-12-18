@@ -7,7 +7,9 @@ use std::sync::Mutex;
 use nacho_contracts::agent::TurnRes;
 use nacho_contracts::projects::ShellRunReq;
 use nacho_contracts::providers::ReadEnvKeyReq;
-use nacho_contracts::runtime::{RegisterRuntimeReq, RuntimeReadiness, SetDefaultRuntimeReq};
+use nacho_contracts::runtime::{
+    IntegrationSettingsRes, RegisterRuntimeReq, RuntimeReadiness, SetDefaultRuntimeReq,
+};
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvPutReq};
 use nacho_contracts::topics;
@@ -51,9 +53,11 @@ struct FakeHost {
 impl FakeHost {
     fn handle(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
         match (service, method) {
-            (services::PROJECTS, "get_session_project") if input["session_id"] == "portable" => Ok(
-                json!({"session_id":"portable","project":{"id":"bound","name":"Remote","root_path":"  "}}),
-            ),
+            (services::PROJECTS, "get_session_project" | "get_bound_session_project")
+                if input["session_id"] == "portable" =>
+            {
+                Ok(json!({"session_id":"portable","project":{"id":"bound","name":"Remote","root_path":"  "}}))
+            }
             (services::PROJECTS, "list") => Ok(json!({
                 "active_project_id":"local",
                 "projects":[{"id":"local","name":"Other","root_path":"/unrelated"}]
@@ -1075,7 +1079,7 @@ fn bound_portable_project_skips_upload_and_ignores_active_checkout() {
     .unwrap();
     assert_eq!(
         *host.calls.lock().unwrap(),
-        ["service.projects.get_session_project"]
+        ["service.projects.get_bound_session_project"]
     );
 }
 
@@ -1140,3 +1144,59 @@ fn sign_in_opens_compute_sheet_or_falls_back_to_settings_runtimes() {
 
 #[path="tests_account.rs"]
 mod account;
+
+#[test]
+fn integration_settings_forward_to_enrolled_worker_settings_route() {
+    let host = with_http(json!({
+        "connected": false,
+        "credential_generation": 2,
+        "policy": "ask",
+        "policy_revision": 4,
+        "capability_version": 1
+    }));
+    let value = dispatch(
+        &host,
+        "integration_settings",
+        json!({"integration":"github","action":"status","payload":{}}),
+    )
+    .unwrap();
+    let res: IntegrationSettingsRes = decode(value).unwrap();
+    assert!(res.ok);
+    assert_eq!(res.data.unwrap()["credential_generation"], 2);
+    let request = host.http_requests().last().cloned().unwrap();
+    assert_eq!(request["method"], "GET");
+    assert_eq!(
+        request["url"],
+        format!("{}/ui/integrations/github", worker_url().trim_end_matches('/'))
+    );
+    assert_eq!(
+        request["headers"]["authorization"],
+        "Bearer ndev_test"
+    );
+    *host.http.lock().unwrap() = Some(json!({
+        "status": 409,
+        "headers": {},
+        "body": json!({"error":"conflict","message":"Cloud GitHub policy changed."}).to_string()
+    }));
+    let value = dispatch(
+        &host,
+        "integration_settings",
+        json!({"integration":"github","action":"set-policy","payload":{"policy":"ask"}}),
+    )
+    .unwrap();
+    let res: IntegrationSettingsRes = decode(value).unwrap();
+    assert!(!res.ok);
+    assert!(res.message.unwrap().contains("changed"));
+    let request = host.http_requests().last().cloned().unwrap();
+    assert_eq!(request["method"], "POST");
+    assert_eq!(
+        request["url"],
+        format!("{}/ui/integrations/github", worker_url().trim_end_matches('/'))
+    );
+    let body: Value = serde_json::from_str(request["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["action"], "set-policy");
+    assert_eq!(body["integration"], "github");
+}
+
+#[path="tests_decisions.rs"]
+mod decisions;

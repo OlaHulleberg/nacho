@@ -108,6 +108,7 @@ impl FakeHost {
                         file_changes: BTreeMap::new(),
                         deleted_files: Vec::new(),
                         backend_used: service.to_owned(),
+                        pending: None,
                     },
                     provider_id: service.to_owned(),
                     usage: SandboxUsageDelta {
@@ -375,12 +376,16 @@ fn exec_fails_over_on_quota_exhausted_and_records_usage() {
             compute_tier: None,
             timeout_ms: 30_000,
             hydration: None,
+            logical_session_id: None,
+            invocation: None,
+            git_handle: None,
         },
         cwd: String::new(),
         env_vars: BTreeMap::new(),
         pending_deletes: Vec::new(),
         synced_hashes: BTreeMap::new(),
         now_ms: Some(1_796_800_000_000),
+        git_handle: None,
     };
     let res: SandboxExecRes =
         serde_json::from_value(call(&host, "exec", encode(&exec_req).unwrap())).unwrap();

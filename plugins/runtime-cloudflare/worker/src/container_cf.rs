@@ -1,11 +1,14 @@
-use std::future::Future;
+use std::collections::BTreeMap;
 
 use nacho_contracts::runtime::{ComputeState, ComputeStatus};
+use nacho_contracts::workspace_git::WorkspaceGitAccessRes;
 use serde::Deserialize;
 
+#[cfg(test)]
 pub(crate) const STATUS_PROBE_TIMEOUT_MS: u64 = 3_500;
 
 #[derive(Deserialize, Default)]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 struct SandboxStatusPayload {
     #[serde(default)]
     state: String,
@@ -14,7 +17,28 @@ struct SandboxStatusPayload {
     #[serde(default)]
     hydrated: bool,
     #[serde(default)]
+    boot_id: Option<String>,
+    #[serde(default)]
     detail: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) struct ContainerProbe {
+    pub status: ComputeStatus,
+    pub hydrated: bool,
+    pub boot_id: Option<String>,
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn parse_probe_payload(session_id: &str, text: &str) -> ContainerProbe {
+    let parsed: SandboxStatusPayload = serde_json::from_str(text).unwrap_or_default();
+    let status = parse_status_payload(session_id, text);
+    ContainerProbe {
+        status,
+        hydrated: parsed.hydrated,
+        boot_id: parsed.boot_id.filter(|value| !value.trim().is_empty()),
+    }
 }
 
 fn sleeping_status(session_id: &str, size: Option<String>) -> ComputeStatus {
@@ -30,6 +54,7 @@ fn sleeping_status(session_id: &str, size: Option<String>) -> ComputeStatus {
     }
 }
 
+#[cfg(test)]
 fn timed_out_status(session_id: &str) -> ComputeStatus {
     ComputeStatus {
         session_id: session_id.to_owned(),
@@ -70,6 +95,7 @@ fn parse_status_payload(session_id: &str, text: &str) -> ComputeStatus {
     }
 }
 
+#[cfg(test)]
 fn status_from_probe(session_id: &str, outcome: Option<Result<String, String>>) -> ComputeStatus {
     match outcome {
         Some(Ok(text)) => parse_status_payload(session_id, &text),
@@ -78,6 +104,7 @@ fn status_from_probe(session_id: &str, outcome: Option<Result<String, String>>) 
     }
 }
 
+#[cfg(test)]
 async fn probe_status_with<W, WFut, P, PFut>(
     session_id: &str,
     within: W,
@@ -93,6 +120,47 @@ where
     status_from_probe(session_id, outcome)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn conflicting_git_var(key: &str) -> bool {
+    matches!(
+        key,
+        "GIT_CONFIG"
+            | "GIT_CONFIG_COUNT"
+            | "GIT_CONFIG_PARAMETERS"
+            | "GIT_CONFIG_GLOBAL"
+            | "GIT_CONFIG_SYSTEM"
+            | "GIT_CONFIG_NOSYSTEM"
+            | "GIT_ASKPASS"
+            | "SSH_ASKPASS"
+            | "GIT_SSH"
+            | "GIT_SSH_COMMAND"
+            | "GIT_TERMINAL_PROMPT"
+            | "GIT_CREDENTIAL_HELPER"
+    ) || key.starts_with("GIT_CONFIG_KEY_")
+        || key.starts_with("GIT_CONFIG_VALUE_")
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn merge_git_env(
+    base: &BTreeMap<String, String>,
+    access: Option<&WorkspaceGitAccessRes>,
+) -> BTreeMap<String, String> {
+    let Some(access) = access else {
+        return base.clone();
+    };
+    if access.env.is_empty() {
+        return base.clone();
+    }
+    let mediated = access.env.contains_key("NACHO_GIT_CAPABILITY");
+    let mut env: BTreeMap<String, String> = base
+        .iter()
+        .filter(|(key, _)| !mediated || !conflicting_git_var(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    env.extend(access.env.clone());
+    env
+}
+
 #[cfg(target_arch = "wasm32")]
 mod wasm {
     use std::collections::BTreeMap;
@@ -101,13 +169,19 @@ mod wasm {
     use js_sys::{Array, Function, Promise, Reflect};
     use nacho_contracts::exec::{ExecRequest, ExecResult};
     use nacho_contracts::runtime::{ComputeState, ComputeStatus};
+    use nacho_contracts::services;
+    use nacho_contracts::tools::ToolInvocation;
+    use nacho_contracts::workspace_git::{
+        SandboxTarget, WorkspaceGitAccessReq, WorkspaceGitAccessRes,
+    };
+    use nacho_kernel::{Context, KernelError, Payload};
     use serde::Serialize;
     use serde_json::Value;
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
     use worker::{Env, Headers, Method, Request, RequestInit, Response, Stub};
 
-    use super::{probe_status_with, sleeping_status};
+    use super::{ContainerProbe, merge_git_env, parse_probe_payload, sleeping_status};
     use crate::deadline;
     use crate::stream_cf::StreamHub;
 
@@ -116,6 +190,24 @@ mod wasm {
 
     const CONTAINER_BASE_URL: &str = "https://sandbox.internal";
     const CHANGES_TIMEOUT_MS: u64 = 10_000;
+
+    #[derive(Serialize)]
+    struct HelperBody<'a> {
+        version: &'a str,
+        source: &'a str,
+    }
+
+    fn helper_body(access: Option<&WorkspaceGitAccessRes>) -> Option<HelperBody<'_>> {
+        let access = access?;
+        let version = access.helper_version.trim();
+        if version.is_empty() || access.helper_source.is_empty() {
+            return None;
+        }
+        Some(HelperBody {
+            version,
+            source: access.helper_source.as_str(),
+        })
+    }
 
     #[derive(Serialize)]
     struct HydrateBody<'a> {
@@ -132,12 +224,18 @@ mod wasm {
         patch: Option<&'a str>,
         files: &'a BTreeMap<String, String>,
         deleted_files: &'a [String],
+        env: &'a BTreeMap<String, String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        helper: Option<HelperBody<'a>>,
     }
 
     #[derive(Serialize)]
     struct SyncBody<'a> {
         files: &'a BTreeMap<String, String>,
         deleted_files: &'a [String],
+        env: &'a BTreeMap<String, String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        helper: Option<HelperBody<'a>>,
     }
 
     #[derive(Serialize)]
@@ -147,6 +245,16 @@ mod wasm {
         cwd: &'a str,
         timeout_ms: u64,
         env: &'a BTreeMap<String, String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        helper: Option<HelperBody<'a>>,
+    }
+
+    pub struct GitExecContext<'a> {
+        pub ctx: &'a Context,
+        pub session_id: &'a str,
+        pub logical_session_id: Option<&'a str>,
+        pub invocation: Option<&'a ToolInvocation>,
+        pub handle: Option<&'a str>,
     }
 
     pub struct ExecContext<'a> {
@@ -154,6 +262,7 @@ mod wasm {
         pub env_vars: &'a BTreeMap<String, String>,
         pub pending_deletes: &'a [String],
         pub synced_hashes: &'a BTreeMap<String, u64>,
+        pub git: Option<GitExecContext<'a>>,
     }
 
     pub fn content_hash(text: &str) -> u64 {
@@ -259,22 +368,127 @@ mod wasm {
             .map_err(|e| e.to_string())
     }
 
+    async fn fetch_probe(
+        env: &Env,
+        session_id: &str,
+        ensure: bool,
+        timeout_ms: u64,
+    ) -> Option<ContainerProbe> {
+        let stub = container_stub(env, session_id).ok()?;
+        let request = if ensure {
+            build_request(session_id, Method::Post, "/__sandbox/ensure", Some("{}".to_owned()))
+        } else {
+            build_request(session_id, Method::Get, "/__sandbox/status", None)
+        }
+        .ok()?;
+        let text = deadline::within(timeout_ms, async move {
+            let mut resp = stub
+                .fetch_with_request(request)
+                .await
+                .map_err(|e| e.to_string())?;
+            resp.text().await.map_err(|e| e.to_string())
+        })
+        .await?
+        .ok()?;
+        Some(parse_probe_payload(session_id, &text))
+    }
+
+    pub async fn probe(env: &Env, session_id: &str) -> Option<ContainerProbe> {
+        fetch_probe(env, session_id, false, 3_500).await
+    }
+
     pub async fn status(env: &Env, session_id: &str) -> ComputeStatus {
-        let Ok(stub) = container_stub(env, session_id) else {
+        if container_stub(env, session_id).is_err() {
             return isolate_only_status(session_id);
+        }
+        match probe(env, session_id).await {
+            Some(probe) => probe.status,
+            None => sleeping_status(session_id, None),
+        }
+    }
+
+    async fn begin_access(
+        git: Option<&GitExecContext<'_>>,
+        workspace_session_id: &str,
+        boot_id: Option<&str>,
+    ) -> Result<Option<(String, WorkspaceGitAccessRes)>, String> {
+        let Some(git) = git else {
+            return Ok(None);
         };
-        let Ok(req) = build_request(session_id, Method::Get, "/__sandbox/status", None) else {
-            return sleeping_status(session_id, None);
+        let Some(handle) = git
+            .handle
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+        else {
+            return Ok(None);
         };
-        probe_status_with(session_id, deadline::within, || async move {
-                let mut resp = stub
-                    .fetch_with_request(req)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                resp.text().await.map_err(|e| e.to_string())
+        let request = WorkspaceGitAccessReq {
+            session_id: workspace_session_id.to_owned(),
+            root_session_id: String::new(),
+            handle: handle.clone(),
+            logical_session_id: git.logical_session_id.map(str::to_owned),
+            invocation: git.invocation.cloned(),
+            target: SandboxTarget {
+                provider_id: "cloudflare".to_owned(),
+                provider_service: "service.sandbox.cloudflare".to_owned(),
+                instance_id: git.session_id.to_owned(),
+                instance_generation: 1,
+                boot_id: boot_id.map(str::to_owned),
             },
-        )
-        .await
+        };
+        let payload = Payload::json(&request).map_err(|error| error.to_string())?;
+        let output = match git
+            .ctx
+            .call_service(services::WORKSPACE_GIT, "begin_git", payload)
+            .await
+        {
+            Ok(output) => output,
+            Err(KernelError::ServiceNotFound(_)) => return Ok(None),
+            Err(KernelError::Plugin { code, .. })
+                if code == "unknown_service" || code == "unknown_method" =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        let res: WorkspaceGitAccessRes =
+            output.parse_json().map_err(|error| error.to_string())?;
+        Ok(Some((handle, res)))
+    }
+
+    async fn finish_access(
+        git: Option<&GitExecContext<'_>>,
+        handled: Option<(String, WorkspaceGitAccessRes)>,
+    ) -> Result<WorkspaceGitAccessRes, String> {
+        let Some((handle, _)) = handled else {
+            return Ok(WorkspaceGitAccessRes::default());
+        };
+        let Some(git) = git else {
+            return Ok(WorkspaceGitAccessRes::default());
+        };
+        let request = WorkspaceGitAccessReq {
+            handle,
+            ..WorkspaceGitAccessReq::default()
+        };
+        let payload = Payload::json(&request).map_err(|error| error.to_string())?;
+        let output = match git
+            .ctx
+            .call_service(services::WORKSPACE_GIT, "finish_git", payload)
+            .await
+        {
+            Ok(output) => output,
+            Err(KernelError::ServiceNotFound(_)) => {
+                return Ok(WorkspaceGitAccessRes::default());
+            }
+            Err(KernelError::Plugin { code, .. })
+                if code == "unknown_service" || code == "unknown_method" =>
+            {
+                return Ok(WorkspaceGitAccessRes::default());
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        output.parse_json().map_err(|error| error.to_string())
     }
 
     fn isolate_only_status(session_id: &str) -> ComputeStatus {
@@ -326,16 +540,21 @@ mod wasm {
         env: &Env,
         req: &ExecRequest,
         ctx: &ExecContext<'_>,
+        probe: &ContainerProbe,
+        access: Option<&WorkspaceGitAccessRes>,
     ) -> Result<(), String> {
         let stub = container_stub(env, &req.session_id)?;
-        let current = status(env, &req.session_id).await;
-        let already_hydrated = current.state == ComputeState::Awake
-            && current
-                .detail
-                .as_deref()
-                .is_some_and(|d| d.contains("hydrated") || d.contains("Hydrated"));
-        if !already_hydrated {
-            return post_full_hydrate(&stub, req, ctx.pending_deletes).await;
+        let access_env = merge_git_env(ctx.env_vars, access);
+        let helper = helper_body(access);
+        if probe.status.state != ComputeState::Awake || !probe.hydrated {
+            return post_full_hydrate(
+                &stub,
+                req,
+                ctx.pending_deletes,
+                &access_env,
+                helper,
+            )
+            .await;
         }
         let delta: BTreeMap<String, String> = req
             .workspace_files
@@ -349,6 +568,8 @@ mod wasm {
         let sync = SyncBody {
             files: &delta,
             deleted_files: ctx.pending_deletes,
+            env: &access_env,
+            helper,
         };
         let payload = serde_json::to_string(&sync).map_err(|e| e.to_string())?;
         let http_req = build_request(&req.session_id, Method::Post, "/sync", Some(payload))?;
@@ -367,6 +588,8 @@ mod wasm {
         stub: &Stub,
         req: &ExecRequest,
         deleted_files: &[String],
+        env: &BTreeMap<String, String>,
+        helper: Option<HelperBody<'_>>,
     ) -> Result<(), String> {
         let mut merged = req.workspace_files.clone();
         if let Some(h) = req.hydration.as_ref() {
@@ -374,9 +597,13 @@ mod wasm {
                 merged.entry(k.clone()).or_insert_with(|| v.clone());
             }
         }
+        let remote_override = env
+            .get("NACHO_GIT_REMOTE_URL")
+            .map(String::as_str)
+            .filter(|value| !value.trim().is_empty());
         let body = HydrateBody {
             session_id: &req.session_id,
-            remote_url: req.hydration.as_ref().and_then(|h| h.remote_url.as_deref()),
+            remote_url: remote_override.or(req.hydration.as_ref().and_then(|h| h.remote_url.as_deref())),
             branch: req.hydration.as_ref().and_then(|h| h.branch.as_deref()),
             commit: req.hydration.as_ref().and_then(|h| h.commit.as_deref()),
             bundle_base64: req
@@ -386,6 +613,8 @@ mod wasm {
             patch: req.hydration.as_ref().and_then(|h| h.patch.as_deref()),
             files: &merged,
             deleted_files,
+            env,
+            helper,
         };
         let payload = serde_json::to_string(&body).map_err(|e| e.to_string())?;
         let http_req = build_request(&req.session_id, Method::Post, "/hydrate", Some(payload))?;
@@ -400,21 +629,49 @@ mod wasm {
         Ok(())
     }
 
-    pub async fn exec_streaming(
+    async fn select_probe(
         env: &Env,
-        hub: &StreamHub,
+        req: &ExecRequest,
+        git: Option<&GitExecContext<'_>>,
+    ) -> Result<ContainerProbe, String> {
+        if git.is_some_and(|item| item.handle.is_some()) {
+            fetch_probe(env, &req.session_id, true, 60_000)
+                .await
+                .ok_or_else(|| "Container ensure request timed out".to_owned())
+        } else {
+            probe(env, &req.session_id)
+                .await
+                .ok_or_else(|| "Container status probe timed out".to_owned())
+        }
+    }
+
+    struct StreamTarget<'a> {
+        hub: &'a StreamHub,
+        session_id: &'a str,
+    }
+
+    struct ExecBootstrap<'a> {
+        probe: &'a ContainerProbe,
+        access: Option<&'a WorkspaceGitAccessRes>,
+    }
+
+    async fn execute_request(
+        env: &Env,
         req: &ExecRequest,
         ctx: &ExecContext<'_>,
-        event_session_id: &str,
+        target: &StreamTarget<'_>,
+        bootstrap: &ExecBootstrap<'_>,
     ) -> Result<ExecResult, String> {
-        ensure_hydrated(env, req, ctx).await?;
+        ensure_hydrated(env, req, ctx, bootstrap.probe, bootstrap.access).await?;
         let stub = container_stub(env, &req.session_id)?;
+        let exec_env = merge_git_env(ctx.env_vars, bootstrap.access);
         let body = ContainerExecBody {
             session_id: &req.session_id,
             command: &req.code,
             cwd: ctx.cwd,
             timeout_ms: req.timeout_ms,
-            env: ctx.env_vars,
+            env: &exec_env,
+            helper: helper_body(bootstrap.access),
         };
         let payload = serde_json::to_string(&body).map_err(|e| e.to_string())?;
         let http_req =
@@ -431,11 +688,39 @@ mod wasm {
                     resp.status_code()
                 ));
             }
-            stream_sse_response(event_session_id, &mut resp, hub).await
+            stream_sse_response(target.session_id, &mut resp, target.hub).await
         };
         deadline::within(deadline::exec_ms(req.timeout_ms), work)
             .await
             .ok_or_else(|| "Container execution timed out".to_owned())?
+    }
+
+    pub async fn exec_streaming(
+        env: &Env,
+        hub: &StreamHub,
+        req: &ExecRequest,
+        ctx: &ExecContext<'_>,
+        event_session_id: &str,
+    ) -> Result<ExecResult, String> {
+        let git = ctx.git.as_ref();
+        let probe = select_probe(env, req, git).await?;
+        let handoff = begin_access(git, &req.session_id, probe.boot_id.as_deref()).await?;
+        let access = handoff.as_ref().map(|(_, res)| res);
+        let target = StreamTarget {
+            hub,
+            session_id: event_session_id,
+        };
+        let bootstrap = ExecBootstrap { probe: &probe, access };
+        let work = execute_request(env, req, ctx, &target, &bootstrap).await;
+        let finish = finish_access(git, handoff).await;
+        match (work, finish) {
+            (Ok(mut result), Ok(finished)) => {
+                result.pending = finished.pending;
+                Ok(result)
+            }
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+        }
     }
 
     async fn stream_sse_response(
@@ -477,6 +762,7 @@ mod wasm {
         let mut parsed: ExecResult = serde_json::from_str(&raw_body)
             .map_err(|_| "container command stream interrupted before completion".to_owned())?;
         parsed.backend_used = CONTAINER_BACKEND.to_owned();
+        parsed.pending = None;
         Ok(parsed)
     }
 
@@ -496,6 +782,7 @@ mod wasm {
         }
         let mut parsed: ExecResult = serde_json::from_str(raw).map_err(|e| e.to_string())?;
         parsed.backend_used = CONTAINER_BACKEND.to_owned();
+        parsed.pending = None;
         Ok(parsed)
     }
 
@@ -518,6 +805,7 @@ mod wasm {
                 let res_val = value.get("result")?;
                 let mut parsed: ExecResult = serde_json::from_value(res_val.clone()).ok()?;
                 parsed.backend_used = CONTAINER_BACKEND.to_owned();
+                parsed.pending = None;
                 Some(parsed)
             }
             _ => None,
@@ -531,6 +819,7 @@ pub use wasm::*;
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::future::Future;
     use std::pin::pin;
     use std::task::{Context, Poll, Waker};
 

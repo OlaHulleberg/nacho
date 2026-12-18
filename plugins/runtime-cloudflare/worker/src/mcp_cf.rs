@@ -5,7 +5,7 @@ use nacho_contracts::exec::{CodeModeRunReq, CodeModeRunRes};
 use nacho_contracts::llm::ToolDef;
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
-use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes};
+use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes, ToolInvocation};
 use nacho_kernel::{Kernel, KernelError, Payload};
 use serde_json::{Value, json};
 use worker::{Request, Response};
@@ -148,9 +148,9 @@ async fn call_tool(
     )
     .await;
     let outcome = if name == CODE_EXEC {
-        invoke_codemode(kernel, session_id, arguments).await
+        invoke_codemode(kernel, session_id, &call_id, arguments).await
     } else {
-        invoke_standard_tool(kernel, session_id, name, arguments).await
+        invoke_standard_tool(kernel, session_id, name, &call_id, arguments).await
     };
     let (mcp_reply, ok, result_val) = match outcome {
         Ok(done) => done,
@@ -182,12 +182,18 @@ async fn invoke_standard_tool(
     kernel: &Kernel,
     session_id: &str,
     name: &str,
+    call_id: &str,
     arguments: Value,
 ) -> Result<(Value, bool, Value), (i32, String)> {
     let req = InvokeToolReq {
         session_id: session_id.to_owned(),
         tool_name: name.to_owned(),
         arguments,
+        invocation: Some(ToolInvocation {
+            turn_id: None,
+            call_id: Some(call_id.to_owned()),
+            external: true,
+        }),
     };
     let payload = Payload::json(&req).map_err(|e| (-32603, e.to_string()))?;
     let out = match kernel.call_service(services::TOOLS, "invoke", payload).await {
@@ -199,12 +205,8 @@ async fn invoke_standard_tool(
         }
     };
     let res: InvokeToolRes = out.parse_json().map_err(|e| (-32603, e.to_string()))?;
-    let text = if res.output.is_empty() {
-        res.summary.clone()
-    } else {
-        res.output.clone()
-    };
-    let ok = res.ok;
+    let text = tool_reply_text(&res);
+    let ok = res.ok && res.pending.is_none();
     let result_val = serde_json::to_value(&res).unwrap_or_else(|_| json!({ "ok": ok }));
     let reply = json!({
         "content": [{ "type": "text", "text": text }],
@@ -216,14 +218,24 @@ async fn invoke_standard_tool(
 async fn invoke_codemode(
     kernel: &Kernel,
     session_id: &str,
+    call_id: &str,
     arguments: Value,
 ) -> Result<(Value, bool, Value), (i32, String)> {
     let mut args = arguments;
     if let Some(obj) = args.as_object_mut() {
         obj.insert("session_id".to_owned(), Value::String(session_id.to_owned()));
+        obj.remove("logical_session_id");
+        obj.remove("invocation");
+        obj.remove("pending");
     }
-    let req: CodeModeRunReq =
+    let mut req: CodeModeRunReq =
         serde_json::from_value(args).map_err(|e| (-32602, e.to_string()))?;
+    req.logical_session_id = Some(session_id.to_owned());
+    req.invocation = Some(ToolInvocation {
+        turn_id: None,
+        call_id: Some(call_id.to_owned()),
+        external: true,
+    });
     let payload = Payload::json(&req).map_err(|e| (-32603, e.to_string()))?;
     let out = match kernel.call_service(services::CODEMODE, "run", payload).await {
         Ok(out) => out,
@@ -234,20 +246,42 @@ async fn invoke_codemode(
         }
     };
     let res: CodeModeRunRes = out.parse_json().map_err(|e| (-32603, e.to_string()))?;
-    let ok = res.exit_code == 0;
-    let text = serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.stdout.clone());
+    let ok = res.exit_code == 0 && res.pending.is_none();
+    let text = if let Some(pending) = &res.pending {
+        format!(
+            "Approval required: {}\nRequest: {}\nStop and wait for the user to accept or reject this request in Nacho. Do not retry automatically.",
+            pending.summary, pending.request_id
+        )
+    } else {
+        serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.stdout.clone())
+    };
     let result_val = json!({
         "ok": ok,
-        "summary": if ok { "Executed code" } else { "Code execution failed" },
+        "summary": if ok { "Executed code" } else if res.pending.is_some() { "Awaiting approval" } else { "Code execution failed" },
         "output": if res.stderr.is_empty() { res.stdout } else { format!("{}\n{}", res.stdout, res.stderr) },
         "exit_code": res.exit_code,
         "backend_used": res.backend_used,
+        "pending": res.pending,
     });
     let reply = json!({
         "content": [{ "type": "text", "text": text }],
         "isError": !ok,
     });
     Ok((reply, ok, result_val))
+}
+
+fn tool_reply_text(res: &InvokeToolRes) -> String {
+    if let Some(pending) = &res.pending {
+        return format!(
+            "Approval required: {}\nRequest: {}\nStop and wait for the user to accept or reject this request in Nacho. Do not retry automatically.",
+            pending.summary, pending.request_id
+        );
+    }
+    if res.output.is_empty() {
+        res.summary.clone()
+    } else {
+        res.output.clone()
+    }
 }
 
 fn boot_prefix() -> &'static str {

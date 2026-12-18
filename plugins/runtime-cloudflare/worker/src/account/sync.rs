@@ -26,6 +26,10 @@ pub(super) fn valid_json(text: &str) -> bool {
 }
 
 impl Config {
+    fn forbidden_secret(&self) -> bool {
+        self.collection == "github" && self.item_key == "config"
+    }
+
     fn valid(&self) -> bool {
         valid_key(&self.collection)
             && valid_key(&self.item_key)
@@ -186,6 +190,9 @@ impl Db {
         let mut config = 0;
         let mut threads = 0;
         for item in push.config_items {
+            if item.forbidden_secret() {
+                continue;
+            }
             if self.config_at(item, device, rev + 1)? {
                 rev += 1;
                 config += 1;

@@ -54,6 +54,13 @@ pub fn is_skipped(node: &UiNode) -> bool {
 pub fn flex_weight(node: &UiNode, axis: Axis) -> Option<u16> {
     match node {
         UiNode::Spacer => Some(1),
+        UiNode::Scroll { style, .. }
+            if axis == Axis::Vertical
+                && style.max_height.is_some()
+                && style.flex_grow.is_none() =>
+        {
+            None
+        }
         UiNode::Scroll { style, .. } => Some(u16::from(style.flex_grow.unwrap_or(1).max(1))),
         UiNode::SplitPane { .. } => Some(1),
         UiNode::Box { style, children } | UiNode::Clickable { style, children, .. } => {
@@ -96,7 +103,13 @@ pub fn measure_width(node: &UiNode, state: &TuiState) -> u16 {
         UiNode::Spinner { label, .. } => label
             .as_deref()
             .map_or(2, |text| str_cols(text).saturating_add(2)),
-        UiNode::ActionButton { label, icon, .. } => measure_action_btn_w(label.as_deref(), icon.as_deref()),
+        UiNode::ActionButton { label, icon, .. } => {
+            measure_action_btn_w(label.as_deref(), icon.as_deref())
+        }
+        UiNode::Dropdown {
+            variant: nacho_contracts::ui::ButtonVariant::SplitMenu,
+            ..
+        } => 3,
         UiNode::Dropdown { label, icon, .. } => measure_dropdown_w(label, icon.as_deref()),
         UiNode::ToggleSwitch { label, .. } => label
             .as_deref()
@@ -209,13 +222,13 @@ pub fn measure_height(node: &UiNode, width: u16, state: &TuiState) -> u16 {
         UiNode::Column { gap, children } => {
             measure_stack_h(children, gap_cells(*gap, Axis::Vertical), avail, state)
         }
-        UiNode::Row { children, .. } => measure_row_h(children, avail, state),
+        UiNode::Row { children, gap } => measure_wrapped_row(children, *gap, avail, state),
         UiNode::Grid {
             columns,
             gap,
             children,
         } => measure_grid_h(*columns, *gap, children, avail, state),
-        UiNode::Scroll { style, .. } => style.height.map_or(6, px_to_rows),
+        UiNode::Scroll { style, children, .. } => measure_scroll(style, children, avail, state),
         UiNode::SplitPane { .. } => 8,
         _ => 1,
     }
@@ -288,7 +301,10 @@ fn measure_box_h(style: &NodeStyle, children: &[UiNode], avail: u16, state: &Tui
             inner_w,
             state,
         ),
-        Axis::Horizontal => measure_row_h(children, inner_w, state),
+        Axis::Horizontal => match stacked_control(children, inner_w, state) {
+            Some((label, _)) => measure_row_h(label, inner_w, state).saturating_add(1),
+            None => measure_row_h(children, inner_w, state),
+        },
     };
     inner_h
         .saturating_add(pad_y(style).saturating_mul(2))
@@ -306,6 +322,60 @@ pub fn measure_stack_h(children: &[UiNode], gap: u16, avail_w: u16, state: &TuiS
         .map(|child| measure_height(child, avail_w, state))
         .fold(0u16, u16::saturating_add);
     sum.saturating_add(gap.saturating_mul((visible.len().saturating_sub(1)) as u16))
+}
+
+fn measure_scroll(style: &NodeStyle, children: &[UiNode], width: u16, state: &TuiState) -> u16 {
+    match style.max_height {
+        Some(limit) => measure_box_h(style, children, width.saturating_sub(1), state)
+            .min(px_to_rows(limit)),
+        None => style.height.map_or(6, px_to_rows),
+    }
+}
+
+pub fn stacked_control<'a>(
+    children: &'a [UiNode],
+    width: u16,
+    state: &TuiState,
+) -> Option<(&'a [UiNode], &'a UiNode)> {
+    let (control, label) = children.split_last()?;
+    let copy = match label {
+        [UiNode::Box { style, .. }] | [UiNode::Icon { .. }, UiNode::Box { style, .. }] => style,
+        _ => return None,
+    };
+    copy.flex_grow?;
+    let compact = match control {
+        UiNode::ActionButton { label: Some(_), .. } | UiNode::Dropdown { .. } => true,
+        UiNode::Box { children, .. } => matches!(children.as_slice(), [UiNode::Dropdown { .. }]),
+        _ => false,
+    };
+    (compact && width < measure_width(control, state).saturating_add(12))
+        .then_some((label, control))
+}
+
+fn measure_wrapped_row(children: &[UiNode], gap: u16, width: u16, state: &TuiState) -> u16 {
+    if action_row_break(children, gap, width, state).is_some() {
+        2
+    } else {
+        measure_row_h(children, width, state)
+    }
+}
+
+pub fn action_row_break(
+    children: &[UiNode],
+    gap: u16,
+    width: u16,
+    state: &TuiState,
+) -> Option<usize> {
+    let split = children.iter().position(|node| matches!(node, UiNode::Spacer))?;
+    if split == 0 || split + 1 == children.len() {
+        return None;
+    }
+    let buttons = children.iter().all(|child| match child {
+        UiNode::ActionButton { .. } | UiNode::Spacer => true,
+        UiNode::Row { children, .. } => children.iter().all(|c| matches!(c, UiNode::ActionButton { .. })),
+        _ => false,
+    });
+    (buttons && measure_row_w(gap, children, state) > width).then_some(split)
 }
 
 fn measure_row_h(children: &[UiNode], avail_w: u16, state: &TuiState) -> u16 {

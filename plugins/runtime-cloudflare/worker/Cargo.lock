@@ -634,6 +634,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacho-decisions"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "js-sys",
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nacho-durable-loop"
 version = "0.1.17"
 dependencies = [
@@ -651,18 +664,21 @@ name = "nacho-github"
 version = "0.1.8"
 dependencies = [
  "base64",
+ "getrandom",
+ "js-sys",
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",
  "serde",
  "serde_json",
+ "sha1",
 ]
 
 [[package]]
 name = "nacho-host-cf"
 version = "0.1.30"
 dependencies = [
- "nacho-boat-client",
+ "base64",
  "futures-channel",
  "futures-util",
  "getrandom",
@@ -675,10 +691,12 @@ dependencies = [
  "nacho-acp-harness-vibe",
  "nacho-acp-host-boat",
  "nacho-acp-remote",
+ "nacho-boat-client",
  "nacho-catalog-models-dev",
  "nacho-codemode",
  "nacho-commands",
  "nacho-contracts",
+ "nacho-decisions",
  "nacho-durable-loop",
  "nacho-github",
  "nacho-kernel",
@@ -743,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-plugin-usage"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "base64",
  "js-sys",
@@ -756,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-projects"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -936,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-compute"
-version = "0.1.18"
+version = "0.1.20"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -947,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.45"
+version = "0.1.47"
 dependencies = [
  "getrandom",
  "nacho-contracts",
@@ -970,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-shell"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -981,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-sidebar"
-version = "0.1.24"
+version = "0.1.26"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -1003,7 +1021,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-workbench"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -1225,6 +1243,17 @@ dependencies = [
  "nacho-sdk",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "sha1"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
 ]
 
 [[package]]

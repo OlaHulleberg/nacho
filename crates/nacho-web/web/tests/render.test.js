@@ -764,3 +764,69 @@ test("dropdown details follow pointer, keyboard and filtered results without dis
   assert.equal(root.querySelector(".n-menu-detail"), null);
   app.destroy();
 });
+
+test("field rejection preserves the draft, announces the problem and clears on edit", async () => {
+  const { win, doc } = installFakeDom();
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const transport = fakeTransport({
+    root: { type: "text_input", field_id: "note", service: "ui", submit_action: "save" },
+  });
+  transport.dispatchAction = async () => ({ ok: false, message: "Too long", data: { invalid_field: "note" } });
+  const app = boot(transport, { root, window: win });
+  await tick();
+  win.flushFrames();
+  const field = root.querySelector(".n-input-field");
+  field.value = "draft";
+  field.dispatchEvent(new FakeEvent("input"));
+  field.dispatchEvent(new FakeEvent("keydown", { key: "Enter" }));
+  await tick();
+  win.flushFrames();
+  assert.equal(field.value, "draft");
+  assert.equal(field.getAttribute("aria-invalid"), "true");
+  assert.equal(root.querySelector(".n-input-error").textContent, "Too long");
+  field.value = "new";
+  field.dispatchEvent(new FakeEvent("input"));
+  win.flushFrames();
+  assert.equal(root.querySelector(".n-input-error"), null);
+  assert.equal(root.querySelector(".n-input-field"), field);
+  app.destroy();
+});
+
+test("split primary action and attached menu dispatch independently", async () => {
+  const { win, doc } = installFakeDom({ width: 1280 });
+  const transport = fakeTransport({
+    root: {
+      type: "box", style: { axis: "horizontal", gap: 0 },
+      children: [
+        { type: "action_button", variant: "split_primary", label: "Apply", tooltip: "This item", id: "apply", action_id: "apply_one" },
+        { type: "dropdown", variant: "split_menu", label: "More options", id: "apply-menu", placement: "top",
+          items: [{ id: "all", label: "Apply to all", subtitle: "Every item", action_id: "apply_all" }] },
+      ],
+    },
+  });
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const app = boot(/** @type {any} */ (transport), { root, window: /** @type {any} */ (win) });
+  await tick();
+  win.flushFrames();
+  const primary = root.querySelector(".n-btn-split-primary");
+  assert.equal(primary.textContent, "Apply");
+  primary.click();
+  await tick();
+  win.flushFrames();
+  assert.equal(transport.actions.at(-1)?.action_id, "apply_one");
+  const menu = root.querySelector(".n-btn-split-menu");
+  assert.equal(menu.getAttribute("aria-label"), "More options");
+  menu.click();
+  win.flushFrames();
+  assert.equal(transport.actions.length, 1);
+  const item = root.querySelector(".n-menu-item");
+  assert.ok(item.textContent.includes("Every item"));
+  item.click();
+  await tick();
+  win.flushFrames();
+  assert.equal(transport.actions.at(-1)?.action_id, "apply_all");
+  assert.equal(app.state.dropdown, null);
+  app.destroy();
+});

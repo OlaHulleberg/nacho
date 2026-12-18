@@ -65,6 +65,7 @@ impl Host for FakeHost {
                     file_changes: BTreeMap::new(),
                     deleted_files: Vec::new(),
                     backend_used: "cf-container".to_owned(),
+                    pending: None,
                 },
                 provider_id: "cloudflare".to_owned(),
                 usage: SandboxUsageDelta {
@@ -107,12 +108,16 @@ fn registers_cloudflare_five_dollar_plan_meters_and_estimates_usage() {
             compute_tier: None,
             timeout_ms: 30_000,
             hydration: None,
+            logical_session_id: None,
+            invocation: None,
+            git_handle: None,
         },
         cwd: String::new(),
         env_vars: BTreeMap::new(),
         pending_deletes: Vec::new(),
         synced_hashes: BTreeMap::new(),
         now_ms: None,
+        git_handle: None,
     };
     let res: SandboxExecRes = serde_json::from_value(
         block_on(api::dispatch(&host, SERVICE, "exec", encode(&exec_req).unwrap())).unwrap(),
@@ -142,12 +147,16 @@ fn returns_sandbox_unavailable_when_backend_not_attached() {
             compute_tier: None,
             timeout_ms: 30_000,
             hydration: None,
+            logical_session_id: None,
+            invocation: None,
+            git_handle: None,
         },
         cwd: String::new(),
         env_vars: BTreeMap::new(),
         pending_deletes: Vec::new(),
         synced_hashes: BTreeMap::new(),
         now_ms: None,
+        git_handle: None,
     };
     let err = block_on(api::dispatch(&host, SERVICE, "exec", encode(&exec_req).unwrap()))
         .unwrap_err();

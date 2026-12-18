@@ -111,7 +111,9 @@ fn query(req: &Request, key: &str) -> Result<Option<String>> {
 
 fn upsert(state: &State, update: Update) -> Result<Value> {
     let sid = update.thread.session_id.clone();
+    let root_sid = sid.clone();
     let running = update.running;
+    let deleted = update.thread.deleted;
     let result = atomic(state, move |db| {
         let now = edge::now();
         db.prune(now)?;
@@ -120,8 +122,13 @@ fn upsert(state: &State, update: Update) -> Result<Value> {
             db.set_active(&update.thread.session_id, running, now)?;
         }
         let applied = db.upsert(update.thread, Some((update.body, update.has_meta)))?;
+        let removed_root = if deleted {
+            db.delete_decision_root(&root_sid)?
+        } else {
+            false
+        };
         let rev = db.rev()?;
-        Ok(json!({"applied":applied, "rev":rev, "changed":before != rev}))
+        Ok(json!({"applied":applied, "rev":rev, "changed":before != rev, "removed_root":removed_root}))
     })?;
     if result["changed"] == true {
         watch::broadcast(
@@ -132,7 +139,51 @@ fn upsert(state: &State, update: Update) -> Result<Value> {
             None,
         );
     }
+    if result["removed_root"] == true {
+        watch::broadcast(
+            state,
+            json!({"type":"decisions_changed","root_session_id":sid,"deleted":true,"has_pending":false}),
+            None,
+        );
+    }
     Ok(result)
+}
+
+fn decision_publish(state: &State, input: Value) -> Result<Value> {
+    let root = super::decisions::parse_root(&input)?;
+    let revision = super::decisions::parse_revision(&input)?;
+    let has_pending = super::decisions::parse_has_pending(&input)?;
+    let changed = {
+        let db = Db(state.storage().sql());
+        db.publish_decision_root(root, revision, has_pending, edge::now())?
+    };
+    if changed {
+        watch::broadcast(
+            state,
+            json!({
+                "type":"decisions_changed","root_session_id":root,"revision":revision,
+                "has_pending":has_pending,"deleted":false
+            }),
+            None,
+        );
+    }
+    Ok(json!({"ok": true, "changed": changed}))
+}
+
+fn decision_delete(state: &State, input: Value) -> Result<Value> {
+    let root = super::decisions::parse_root(&input)?;
+    let removed = {
+        let db = Db(state.storage().sql());
+        db.delete_decision_root(root)?
+    };
+    if removed {
+        watch::broadcast(
+            state,
+            json!({"type":"decisions_changed","root_session_id":root,"deleted":true,"has_pending":false}),
+            None,
+        );
+    }
+    Ok(json!({"ok": true, "removed": removed}))
 }
 
 async fn push(state: &State, req: &mut Request, device: String) -> Result<Value> {
@@ -166,58 +217,118 @@ pub(super) fn resolve_device(db: &Db, req: &Request) -> Result<String> {
         .ok_or(DENIED)
 }
 
+fn internal_notify(state: &State, method: &str, path: &str) -> Option<Value> {
+    let frame = match (method, path) {
+        ("POST", "/internal/pool/notify") => json!({"type":"pool_changed"}),
+        ("POST", "/internal/notify/github-settings") => {
+            json!({"type":"settings_changed","integration":"github"})
+        }
+        _ => return None,
+    };
+    watch::broadcast(state, frame, None);
+    Some(json!({"ok": true}))
+}
+
+struct Route<'a> {
+    state: &'a State,
+    env: &'a Env,
+    db: &'a Db,
+    req: &'a mut Request,
+}
+
+impl Route<'_> {
+    async fn internal(&mut self, method: &str, path: &str) -> Option<Result<Value>> {
+        if let Some(value) = internal_notify(self.state, method, path) {
+            return Some(Ok(value));
+        }
+        let db = self.db;
+        match (method, path) {
+            ("POST", "/internal/auth/verify") => Some(
+                db.verify(&edge::bearer(self.req).unwrap_or_default(), edge::now()),
+            ),
+            ("POST", "/internal/threads/upsert") => {
+                Some(body(self.req, 65_536).await.and_then(|input| upsert(self.state, input)))
+            }
+            ("POST", "/internal/threads/heartbeat") => Some(
+                body(self.req, 4096).await.and_then(|input: Value| {
+                    db.renew_active(input["session_id"].as_str().ok_or(INVALID)?, edge::now())?;
+                    Ok(json!({"ok":true}))
+                }),
+            ),
+            ("POST", "/internal/decisions/publish") => Some(
+                body(self.req, 4096)
+                    .await
+                    .and_then(|input: Value| decision_publish(self.state, input)),
+            ),
+            ("POST", "/internal/decisions/delete") => Some(
+                body(self.req, 4096)
+                    .await
+                    .and_then(|input: Value| decision_delete(self.state, input)),
+            ),
+            ("GET", "/internal/providers/config") => Some(db.provider_config()),
+            ("POST", "/sync/enroll") => Some(self.enroll().await),
+            _ => None,
+        }
+    }
+
+    async fn enroll(&mut self) -> Result<Value> {
+        let enrolled = enroll(self.state, self.env, self.req).await?;
+        summary(self.env, self.db, enrolled).await
+    }
+
+    async fn device(&mut self, method: &str, path: &str) -> Result<Value> {
+        let db = self.db;
+        let device = resolve_device(db, self.req)?;
+        match (method, path) {
+            ("GET", "/sync/decision-roots") => {
+                let after = query(self.req, "after")?.unwrap_or_default();
+                let limit = query(self.req, "limit")?
+                    .map(|value| value.parse::<usize>().map_err(|_| INVALID))
+                    .transpose()?;
+                db.decision_roots_page(&after, limit)
+            }
+            ("GET", "/sync/changes") => {
+                let after = query(self.req, "after_rev")?
+                    .unwrap_or_else(|| "0".into())
+                    .parse()
+                    .map_err(|_| INVALID)?;
+                let changes = db.changes(after, &device, edge::now())?;
+                if full_sync(after) {
+                    summary(self.env, db, changes).await
+                } else {
+                    Ok(changes)
+                }
+            }
+            ("POST", "/sync/push") => push(self.state, self.req, device).await,
+            ("GET", "/sync/devices") => db.devices(&device),
+            ("POST", "/sync/devices/revoke") => {
+                let input: Value = body(self.req, 4096).await?;
+                db.active(&device)?;
+                let id = input["device_id"].as_str().ok_or(INVALID)?;
+                let result = db.revoke(id, edge::now())?;
+                watch::revoke(self.state, id);
+                Ok(result)
+            }
+            ("GET", "/sync/search") => db.search(&query(self.req, "q")?.unwrap_or_default()),
+            _ => Err(Failure(404, "not_found")),
+        }
+    }
+}
+
 async fn handle(state: &State, env: &Env, req: &mut Request) -> Result<Value> {
     let db = Db(state.storage().sql());
     let method = req.method();
     let path = req.path();
-    let route = (method.as_ref(), path.as_str());
-    match route {
-        ("POST", "/internal/auth/verify") => {
-            return db.verify(&edge::bearer(req).unwrap_or_default(), edge::now());
-        }
-        ("POST", "/internal/threads/upsert") => {
-            return upsert(state, body(req, 65_536).await?);
-        }
-        ("POST", "/internal/threads/heartbeat") => {
-            let input: Value = body(req, 4096).await?;
-            db.renew_active(input["session_id"].as_str().ok_or(INVALID)?, edge::now())?;
-            return Ok(json!({"ok":true}));
-        }
-        ("POST", "/internal/pool/notify") => {
-            watch::broadcast(state, json!({"type":"pool_changed"}), None);
-            return Ok(json!({"ok": true}));
-        }
-        ("GET", "/internal/providers/config") => return db.provider_config(),
-        ("POST", "/sync/enroll") => return summary(env, &db, enroll(state, env, req).await?).await,
-        _ => {}
+    let mut route = Route {
+        state,
+        env,
+        db: &db,
+        req,
+    };
+    if let Some(value) = route.internal(method.as_ref(), path.as_str()).await {
+        return value;
     }
-    let device = resolve_device(&db, req)?;
-    match route {
-        ("GET", "/sync/changes") => {
-            let after = query(req, "after_rev")?
-                .unwrap_or_else(|| "0".into())
-                .parse()
-                .map_err(|_| INVALID)?;
-            let changes = db.changes(after, &device, edge::now())?;
-            if full_sync(after) {
-                summary(env, &db, changes).await
-            } else {
-                Ok(changes)
-            }
-        }
-        ("POST", "/sync/push") => push(state, req, device).await,
-        ("GET", "/sync/devices") => db.devices(&device),
-        ("POST", "/sync/devices/revoke") => {
-            let input: Value = body(req, 4096).await?;
-            db.active(&device)?;
-            let id = input["device_id"].as_str().ok_or(INVALID)?;
-            let result = db.revoke(id, edge::now())?;
-            watch::revoke(state, id);
-            Ok(result)
-        }
-        ("GET", "/sync/search") => db.search(&query(req, "q")?.unwrap_or_default()),
-        _ => Err(Failure(404, "not_found")),
-    }
+    route.device(method.as_ref(), path.as_str()).await
 }
 
 pub(crate) async fn dispatch(

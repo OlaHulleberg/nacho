@@ -366,7 +366,10 @@ export function boxStyle(input, options) {
     css.height = px(style.height);
     if (!grow) css["flex-shrink"] = "0";
   }
-  if (style.max_height_pct) {
+  if (style.max_height != null) {
+    css["max-height"] = px(style.max_height);
+    css["min-height"] = "0";
+  } else if (style.max_height_pct) {
     css["max-height"] = style.max_height_pct >= 100 ? "100%" : `${style.max_height_pct}%`;
     css["min-height"] = "0";
   }

@@ -7,10 +7,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nacho_contracts::projects::{
-    GitChangedFile, GitDiffReq, GitDiffRes, GitStatusReq, GitStatusRes, GitWorktreeAddReq,
-    GitWorktreeAddRes, GitWorktreeRemoveReq, LocalFileEntry, LocalFsEditReq, LocalFsListReq,
-    LocalFsListRes, LocalFsReadReq, LocalFsReadRes, LocalFsSearchReq, LocalFsSearchRes,
-    LocalFsWriteReq, SearchHit, ShellCancelReq, ShellRunReq, ShellRunRes, ShellRunWithLimitsReq,
+    GitChangedFile, GitDiffReq, GitDiffRes, GitIsAncestorReq, GitPushExactReq, GitPushExactRes,
+    GitRefShaReq, GitStatusReq, GitStatusRes, GitWorktreeAddReq, GitWorktreeAddRes,
+    GitWorktreeRemoveReq, LocalFileEntry, LocalFsEditReq, LocalFsListReq, LocalFsListRes,
+    LocalFsReadReq, LocalFsReadRes, LocalFsSearchReq, LocalFsSearchRes, LocalFsWriteReq, SearchHit,
+    ShellCancelReq, ShellRunReq, ShellRunRes, ShellRunWithLimitsReq,
 };
 use nacho_contracts::tools::CancelTurnReq;
 use nacho_contracts::ui::{DiffLine, DiffLineKind};
@@ -326,6 +327,34 @@ impl LocalWorkspacePlugin {
                 Payload::json(&url.as_deref().map(str::trim))
             }
             "status" => self.git_status(input.parse_json()?).await,
+            "ref_sha" => {
+                let req: GitRefShaReq = input.parse_json()?;
+                let sha = run_git(
+                    &req.root,
+                    &["rev-parse", "--verify", "--end-of-options", &req.reference],
+                )
+                .await
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty());
+                Payload::json(&sha)
+            }
+            "is_ancestor" => {
+                let req: GitIsAncestorReq = input.parse_json()?;
+                let ancestor = run_git(
+                    &req.root,
+                    &[
+                        "merge-base",
+                        "--is-ancestor",
+                        "--end-of-options",
+                        &req.ancestor,
+                        &req.descendant,
+                    ],
+                )
+                .await
+                .is_some();
+                Payload::json(&ancestor)
+            }
+            "push_exact" => git_push_exact(input.parse_json()?).await,
             "diff" => git_diff(input.parse_json()?).await,
             "worktree_add" => git_worktree_add(input.parse_json()?).await,
             "worktree_remove" => git_worktree_remove(input.parse_json()?).await,
@@ -788,6 +817,313 @@ fn parse_branch_header(header: &str) -> Option<String> {
         .unwrap_or(trimmed);
     let name = clean.split("...").next().unwrap_or(clean).trim();
     (!name.is_empty()).then(|| name.to_owned())
+}
+
+const PUSH_TIMEOUT_MS: u64 = 120_000;
+
+async fn git_push_exact(req: GitPushExactReq) -> Result<Payload, KernelError> {
+    validate_push_request(&req)?;
+    let root = req.root.trim();
+    if !Path::new(root).is_dir() {
+        return Err(KernelError::plugin(
+            "git",
+            format!("repo root not found: {root}"),
+        ));
+    }
+    let remote = req.remote.trim();
+    let push_urls = resolve_push_urls(root, remote).await?;
+    if push_urls
+        .iter()
+        .any(|url| !same_repo_url(url, &req.remote_url))
+    {
+        return Err(KernelError::plugin(
+            "push_remote_mismatch",
+            "The repository's effective push URL does not match the reviewed repository URL.",
+        ));
+    }
+    check_push_commit(root, &req.source_oid).await?;
+    let output = run_git_push(root, remote, &req).await?;
+    let effective_url = push_urls.first().cloned().unwrap_or_default();
+    Payload::json(&GitPushExactRes {
+        remote_url: effective_url,
+        stdout: truncate_text(&String::from_utf8_lossy(&output.stdout), MAX_OUTPUT_BYTES),
+        stderr: truncate_text(&String::from_utf8_lossy(&output.stderr), MAX_OUTPUT_BYTES),
+        exit_code: output.status.code().unwrap_or(1),
+    })
+}
+
+async fn run_git_push(
+    root: &str,
+    remote: &str,
+    req: &GitPushExactReq,
+) -> Result<std::process::Output, KernelError> {
+    let dest = req
+        .refspec
+        .split_once(':')
+        .map(|(_, dest)| dest)
+        .unwrap_or_default();
+    let expected_old = req
+        .expected_old_oid
+        .as_deref()
+        .filter(|sha| !sha.bytes().all(|byte| byte == b'0'))
+        .unwrap_or_default();
+    let lease = format!("--force-with-lease={dest}:{expected_old}");
+    let timeout_ms = req
+        .timeout_ms
+        .unwrap_or(PUSH_TIMEOUT_MS)
+        .clamp(1_000, MAX_TIMEOUT_MS);
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(root)
+        .args(["push", "--porcelain"])
+        .arg(remote)
+        .arg(&req.refspec)
+        .arg(&lease)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    tokio::time::timeout(Duration::from_millis(timeout_ms), cmd.output())
+        .await
+        .map_err(|_| {
+            KernelError::plugin(
+                "git_push_timeout",
+                format!("git push timed out after {timeout_ms}ms"),
+            )
+        })?
+        .map_err(io_err)
+}
+
+fn validate_push_request(req: &GitPushExactReq) -> Result<(), KernelError> {
+    if req.root.trim().is_empty() {
+        return Err(push_invalid("root must not be empty"));
+    }
+    let remote = req.remote.trim();
+    if remote.is_empty()
+        || remote.starts_with('-')
+        || remote
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return Err(push_invalid("invalid git remote name"));
+    }
+    validate_push_oid(&req.source_oid, "source OID")?;
+    if let Some(expected) = req.expected_old_oid.as_deref() {
+        validate_push_oid(expected, "expected old OID")?;
+    }
+    let (source, dest) = req
+        .refspec
+        .split_once(':')
+        .ok_or_else(|| push_invalid("refspec must be <source>:<destination>"))?;
+    if dest.contains(':') || source != req.source_oid {
+        return Err(push_invalid("refspec must push the exact source OID"));
+    }
+    validate_push_branch(dest)?;
+    if normalize_repo_url(&req.remote_url).is_none() {
+        return Err(push_invalid("invalid reviewed repository URL"));
+    }
+    Ok(())
+}
+
+fn validate_push_oid(raw: &str, label: &str) -> Result<(), KernelError> {
+    let valid = raw.len() == 40
+        && raw
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    if valid {
+        Ok(())
+    } else {
+        Err(push_invalid(&format!(
+            "{label} must be a 40-character lowercase hex SHA"
+        )))
+    }
+}
+
+fn validate_push_branch(reference: &str) -> Result<(), KernelError> {
+    let Some(branch) = reference.strip_prefix("refs/heads/") else {
+        return Err(push_invalid("destination must be a branch ref"));
+    };
+    let invalid = branch.is_empty()
+        || branch.starts_with('/')
+        || branch.ends_with('/')
+        || branch == "@"
+        || branch.contains("..")
+        || branch.contains("//")
+        || branch.contains("@{")
+        || branch.ends_with('.')
+        || branch.chars().any(|character| {
+            character.is_control()
+                || character.is_whitespace()
+                || matches!(character, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        })
+        || branch
+            .split('/')
+            .any(|segment| segment.starts_with('.') || segment.ends_with(".lock"));
+    if invalid {
+        Err(push_invalid(&format!("invalid branch ref `{reference}`")))
+    } else {
+        Ok(())
+    }
+}
+
+fn push_invalid(message: &str) -> KernelError {
+    KernelError::plugin("invalid_argument", message)
+}
+
+async fn resolve_push_urls(root: &str, remote: &str) -> Result<Vec<String>, KernelError> {
+    let output = Command::new("git")
+        .args(["-C", root, "remote", "get-url", "--push", "--all", remote])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(io_err)?;
+    if !output.status.success() {
+        return Err(KernelError::plugin(
+            "push_remote_not_found",
+            format!("could not resolve the push URL for remote `{remote}`"),
+        ));
+    }
+    let urls: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if urls.is_empty() {
+        return Err(KernelError::plugin(
+            "push_remote_not_found",
+            format!("remote `{remote}` has no push URL"),
+        ));
+    }
+    Ok(urls)
+}
+
+async fn check_push_commit(root: &str, source_oid: &str) -> Result<(), KernelError> {
+    let output = Command::new("git")
+        .args([
+            "-C",
+            root,
+            "rev-parse",
+            "--verify",
+            &format!("{source_oid}^{{commit}}"),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(io_err)?;
+    let resolved = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if output.status.success() && resolved == source_oid {
+        Ok(())
+    } else {
+        Err(KernelError::plugin(
+            "push_commit_missing",
+            format!("commit {source_oid} is not available in the repository"),
+        ))
+    }
+}
+
+fn same_repo_url(left: &str, right: &str) -> bool {
+    normalize_repo_url(left)
+        .zip(normalize_repo_url(right))
+        .is_some_and(|(left, right)| left == right)
+}
+
+fn normalize_repo_url(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        return Some(("file".to_owned(), normalize_local_repo_path(rest)?));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with("./") || trimmed.starts_with("../") {
+        return Some(("local".to_owned(), normalize_local_repo_path(trimmed)?));
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let scheme = scheme.to_ascii_lowercase();
+        if !matches!(
+            scheme.as_str(),
+            "https" | "http" | "ssh" | "git+ssh" | "git"
+        ) {
+            return None;
+        }
+        let (authority, path) = rest.split_once('/')?;
+        let host = normalize_url_host(authority, &scheme)?;
+        let path = normalize_hosted_repo_path(path)?;
+        return Some((host, path));
+    }
+    let (left, path) = trimmed.split_once(':')?;
+    if left.contains('/') || left.is_empty() {
+        return None;
+    }
+    let host = left
+        .rsplit('@')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !valid_host_name(&host) {
+        return None;
+    }
+    let path = normalize_hosted_repo_path(path)?;
+    Some((host, path))
+}
+
+fn normalize_url_host(authority: &str, scheme: &str) -> Option<String> {
+    let hostport = authority.rsplit('@').next().unwrap_or_default();
+    let (host, port) = hostport
+        .rsplit_once(':')
+        .map_or((hostport, None), |(host, port)| (host, Some(port)));
+    let host = host.to_ascii_lowercase();
+    if !valid_host_name(&host) {
+        return None;
+    }
+    let default_port = match scheme {
+        "https" => Some("443"),
+        "http" => Some("80"),
+        "ssh" | "git+ssh" | "git" => Some("22"),
+        _ => None,
+    };
+    match port {
+        Some(port) if Some(port) != default_port => Some(format!("{host}:{port}")),
+        _ => Some(host),
+    }
+}
+
+fn valid_host_name(host: &str) -> bool {
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+}
+
+fn normalize_hosted_repo_path(path: &str) -> Option<String> {
+    if path.contains('?') || path.contains('#') || path.contains('\\') {
+        return None;
+    }
+    let clean = path.trim_matches('/');
+    let clean = clean.strip_suffix(".git").unwrap_or(clean);
+    if clean.is_empty()
+        || clean
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return None;
+    }
+    Some(clean.to_ascii_lowercase())
+}
+
+fn normalize_local_repo_path(path: &str) -> Option<String> {
+    let clean = path.trim_end_matches('/');
+    let clean = clean.strip_suffix(".git").unwrap_or(clean);
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_owned())
+    }
 }
 
 async fn git_diff(req: GitDiffReq) -> Result<Payload, KernelError> {

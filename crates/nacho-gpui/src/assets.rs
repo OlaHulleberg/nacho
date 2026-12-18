@@ -148,6 +148,8 @@ mod tests {
             "settings",
             "puzzle",
             "message-square",
+            "square-check",
+            "circle-dot",
         ] {
             let path = resolve_icon_path(icon);
             assert!(

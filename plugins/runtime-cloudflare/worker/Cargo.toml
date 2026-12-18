@@ -22,6 +22,7 @@ nacho-durable-loop = { path = "../../durable-loop", features = ["native"] }
 nacho-orchestration = { path = "../../orchestration", features = ["native"] }
 nacho-swarm = { path = "../../swarm", features = ["native"] }
 nacho-github = { path = "../../github", features = ["native"] }
+nacho-decisions = { path = "../../decisions", features = ["native"] }
 nacho-providers = { path = "../../providers", features = ["native"] }
 nacho-catalog-models-dev = { path = "../../catalog-models-dev", features = ["native"] }
 nacho-provider-alibaba-token-plan = { path = "../../provider-alibaba-token-plan", features = ["native"] }
@@ -59,6 +60,7 @@ js-sys = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+base64 = "0.22"
 tracing = "0.1"
 subtle = "2.6"
 getrandom = { version = "0.3", features = ["wasm_js"] }

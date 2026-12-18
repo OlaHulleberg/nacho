@@ -899,7 +899,7 @@ fn harness_auth_row(harness: &AcpHarnessProfile, auth: &HarnessAuthView<'_>) -> 
     )
 }
 
-#[cfg(feature = "native")]
+#[cfg(all(feature = "native", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 fn format_checked_time(checked_at_ms: u64) -> String {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -919,7 +919,7 @@ fn format_checked_time(checked_at_ms: u64) -> String {
     }
 }
 
-#[cfg(not(feature = "native"))]
+#[cfg(any(not(feature = "native"), all(target_arch = "wasm32", target_os = "unknown")))]
 fn format_checked_time(checked_at_ms: u64) -> String {
     let secs = (checked_at_ms / 1000) % 86_400;
     let hh = secs / 3600;

@@ -19,6 +19,7 @@ nacho-codemode = { path = "../../plugins/codemode", features = ["native"] }
 nacho-contracts = { workspace = true }
 nacho-durable-loop = { path = "../../plugins/durable-loop", features = ["native"] }
 nacho-github = { path = "../../plugins/github", features = ["native"] }
+nacho-decisions = { path = "../../plugins/decisions", features = ["native"] }
 nacho-kernel = { workspace = true }
 nacho-orchestration = { path = "../../plugins/orchestration", features = ["native"] }
 nacho-plugin-devtools = { path = "../../plugins/plugin-devtools", features = ["native"] }

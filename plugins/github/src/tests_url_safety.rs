@@ -6,7 +6,9 @@ use std::sync::Mutex;
 use nacho_contracts::github::{GithubAuthMode, GithubConfigureReq};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::services;
-use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::storage::{
+    KvComparePutReq, KvDeleteReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
+};
 use serde_json::{Value, json};
 
 use crate::api;
@@ -52,6 +54,35 @@ impl UrlFakeHost {
                 let req: KvDeleteReq = serde_json::from_value(input).unwrap();
                 self.kv.lock().unwrap().remove(&(req.namespace, req.key));
                 Ok(Value::Null)
+            }
+            "kv_list" => {
+                let req: KvListReq = serde_json::from_value(input).unwrap();
+                let entries = self
+                    .kv
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|((ns, key), _)| {
+                        ns == &req.namespace && key.starts_with(&req.prefix)
+                    })
+                    .map(|((_, key), value)| nacho_contracts::storage::KvEntry {
+                        key: key.clone(),
+                        value: value.clone(),
+                    })
+                    .collect();
+                Ok(serde_json::to_value(KvListRes { entries }).unwrap())
+            }
+            "kv_compare_put" => {
+                let req: KvComparePutReq = serde_json::from_value(input).unwrap();
+                let mut guard = self.kv.lock().unwrap();
+                let current = guard
+                    .get(&(req.write.namespace.clone(), req.write.key.clone()))
+                    .cloned();
+                if current != req.expected {
+                    return Ok(Value::Bool(false));
+                }
+                guard.insert((req.write.namespace, req.write.key), req.write.value);
+                Ok(Value::Bool(true))
             }
             _ => Err(HostError::new("unknown_method", method)),
         }

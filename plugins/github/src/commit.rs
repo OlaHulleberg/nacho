@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use nacho_contracts::github::GithubConfig;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::client;
@@ -15,7 +15,7 @@ pub(crate) const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_FILES_PER_COMMIT: usize = 200;
 const MAX_BASE64_LEN: usize = MAX_FILE_BYTES.div_ceil(3) * 4;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum FileEncoding {
     #[default]
     #[serde(rename = "utf-8")]
@@ -33,7 +33,7 @@ impl FileEncoding {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum FileMode {
     #[default]
     #[serde(rename = "100644")]
@@ -54,7 +54,7 @@ impl FileMode {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CommitFileInput {
     pub path: String,
     pub content: String,
@@ -64,7 +64,7 @@ pub(crate) struct CommitFileInput {
     pub mode: FileMode,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CommitFilesArgs {
     pub owner: String,
     pub repo: String,
@@ -79,20 +79,29 @@ pub(crate) struct CommitFilesArgs {
     pub create_branch: bool,
 }
 
+#[cfg(test)]
 pub(crate) async fn commit_files<H: Host>(
     host: &H,
     args: CommitFilesArgs,
 ) -> Result<Value, HostError> {
-    let repo_prefix = validate_args(&args)?;
     let cfg = client::require_config(host).await?;
+    commit_files_with(host, &cfg, args).await
+}
+
+pub(crate) async fn commit_files_with<H: Host>(
+    host: &H,
+    cfg: &GithubConfig,
+    args: CommitFilesArgs,
+) -> Result<Value, HostError> {
+    let repo_prefix = validate_args(&args)?;
     if !args.create_branch {
-        verify_branch_head(host, &cfg, &repo_prefix, &args.branch, &args.parent_sha).await?;
+        verify_branch_head(host, cfg, &repo_prefix, &args.branch, &args.parent_sha).await?;
     }
-    let base_tree = fetch_base_tree(host, &cfg, &repo_prefix, &args.parent_sha).await?;
-    let entries = create_tree_entries(host, &cfg, &repo_prefix, &args).await?;
-    let tree_sha = create_tree(host, &cfg, &repo_prefix, &base_tree, entries).await?;
-    let commit_sha = create_commit_object(host, &cfg, &repo_prefix, &args, &tree_sha).await?;
-    publish_branch_ref(host, &cfg, &repo_prefix, &args, &commit_sha).await?;
+    let base_tree = fetch_base_tree(host, cfg, &repo_prefix, &args.parent_sha).await?;
+    let entries = create_tree_entries(host, cfg, &repo_prefix, &args).await?;
+    let tree_sha = create_tree(host, cfg, &repo_prefix, &base_tree, entries).await?;
+    let commit_sha = create_commit_object(host, cfg, &repo_prefix, &args, &tree_sha).await?;
+    publish_branch_ref(host, cfg, &repo_prefix, &args, &commit_sha).await?;
     Ok(json!({
         "branch": args.branch,
         "commit_sha": commit_sha,
@@ -104,7 +113,7 @@ pub(crate) async fn commit_files<H: Host>(
     }))
 }
 
-fn validate_args(args: &CommitFilesArgs) -> Result<String, HostError> {
+pub(crate) fn validate_args(args: &CommitFilesArgs) -> Result<String, HostError> {
     let repo_prefix = url::repo_prefix(&args.owner, &args.repo)?;
     validate_branch_ref(&args.branch)?;
     validate_commit_sha(&args.parent_sha)?;

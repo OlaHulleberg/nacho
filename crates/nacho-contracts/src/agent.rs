@@ -26,6 +26,10 @@ pub enum LoopPhase {
     PendingExternal {
         service: String,
     },
+    PendingApproval {
+        call_id: String,
+        request_id: String,
+    },
     Completed {
         answer: String,
     },

@@ -404,6 +404,57 @@ fn get_session_project_falls_back_to_active() {
 }
 
 #[test]
+fn bound_session_project_does_not_fall_back_to_active() {
+    let host = FakeHost::new();
+    let info = add(&host, "/work/nacho", None);
+    let project_id = info["id"].as_str().unwrap().to_owned();
+    let active: SessionProjectRes = decode(
+        call(
+            &host,
+            "get_session_project",
+            encode(&GetSessionProjectReq {
+                session_id: "unbound".to_owned(),
+            })
+            .unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(active.project.unwrap().id, project_id);
+    let bound: SessionProjectRes = decode(
+        call(
+            &host,
+            "get_bound_session_project",
+            encode(&GetSessionProjectReq {
+                session_id: "unbound".to_owned(),
+            })
+            .unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(bound.project.is_none());
+    let bind = ProjectSessionReq {
+        session_id: "unbound".to_owned(),
+        project_id,
+    };
+    call(&host, "bind_session", encode(&bind).unwrap()).unwrap();
+    let bound: SessionProjectRes = decode(
+        call(
+            &host,
+            "get_bound_session_project",
+            encode(&GetSessionProjectReq {
+                session_id: "unbound".to_owned(),
+            })
+            .unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(bound.project.is_some());
+}
+
+#[test]
 fn project_info_is_enriched_with_git_status() {
     let host = FakeHost::new();
     let projects = list(&host);

@@ -324,6 +324,9 @@ export function renderDropdown(node, ctx) {
     },
   };
   const common = { title: label || undefined, type: "button", "data-dd-trigger": node.id, "aria-haspopup": "listbox", "aria-expanded": String(open), on };
+  if (node.variant === "split_menu") {
+    return h("button", { ...common, class: "n-btn n-btn-split-menu", "aria-label": label }, icon("chevron-down", 14));
+  }
   if (profile) {
     const avatar = h(
       "span",
