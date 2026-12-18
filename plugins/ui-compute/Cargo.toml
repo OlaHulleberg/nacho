@@ -1,6 +1,6 @@
 [package]
 name = "nacho-ui-compute"
-version = "0.1.20"
+version = "0.1.21"
 edition = "2024"
 license = "MIT"
 description = "Unified vendor-agnostic Compute & agents settings UI plugin for Nacho."
