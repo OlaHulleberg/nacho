@@ -1200,3 +1200,37 @@ fn integration_settings_forward_to_enrolled_worker_settings_route() {
 
 #[path="tests_decisions.rs"]
 mod decisions;
+
+#[test]
+fn github_proxy_forwards_the_versioned_request_using_device_auth() {
+    let host = with_http(json!({"status":404,"body":"{}"}));
+    let input = json!({
+        "integration":"github","action":"api-request",
+        "payload":{"method":"GET","relative_path":"/repos/octocat/demo",
+                   "expected_generation":4,"expected_policy_revision":7}
+    });
+    let result = dispatch(&host, "integration_settings", input.clone()).unwrap();
+    assert_eq!(result["data"]["status"], 404);
+    let req = host.http_requests().pop().unwrap();
+    assert_eq!(req["method"], "POST");
+    assert_eq!(req["headers"]["authorization"], "Bearer ndev_test");
+    assert_eq!(
+        serde_json::from_str::<Value>(req["body"].as_str().unwrap()).unwrap(),
+        input
+    );
+}
+
+#[test]
+fn github_proxy_is_restricted_to_the_github_plugin() {
+    for action in ["api-request", " API_REQUEST "] {
+        let req = json!({"action": action});
+        for caller in [None, Some("other.plugin")] {
+            let err =
+                crate::api::authorize_proxy(caller, "integration_settings", &req).unwrap_err();
+            assert_eq!(err.code, "forbidden_caller");
+        }
+        assert!(
+            crate::api::authorize_proxy(Some("nacho.github"), "integration_settings", &req).is_ok()
+        );
+    }
+}

@@ -2,7 +2,7 @@ mod repositories;
 
 use nacho_contracts::decision::DecisionHandlerReq;
 use nacho_contracts::github::{
-    CloudGitFinishReq, CloudPushIntentReq, GithubConfigureReq,
+    CloudGitFinishReq, CloudPushIntentReq, GithubCloudWritePolicy as WritePolicy,
 };
 use nacho_contracts::services;
 use nacho_contracts::tools::{CancelTurnReq, InvokeToolReq};
@@ -10,11 +10,11 @@ use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde_json::{Value, json};
 
 use crate::client;
-use crate::host::{Host, HostError, decode, encode};
+use crate::host::{Host, HostError, call_json, decode, encode};
 use crate::ops;
 use crate::tools;
 use crate::ui;
-use crate::write::{self, WritePolicy};
+use crate::write;
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     tools::register_tools(host).await;
@@ -22,16 +22,12 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     if host.cloud() {
         write::migrate_cloud(host).await?;
     }
-    let _ = client::sync_stored_account(host).await;
+    let _ = client::sync_account(host).await;
     write::recover_interrupted(host).await;
     Ok(())
 }
 
-pub(crate) async fn on_event<H: Host>(
-    host: &H,
-    topic: &str,
-    data: Value,
-) -> Result<(), HostError> {
+pub(crate) async fn on_event<H: Host>(host: &H, topic: &str, data: Value) -> Result<(), HostError> {
     if topic == nacho_contracts::topics::AGENT_CANCEL_REQUESTED
         && let Ok(request) = decode::<CancelTurnReq>(data)
     {
@@ -43,6 +39,7 @@ pub(crate) async fn on_event<H: Host>(
 pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
     tools::unregister_tools(host).await;
     ui::unregister(host).await;
+    client::unregister_account(host).await;
     Ok(())
 }
 
@@ -66,7 +63,10 @@ pub(crate) async fn dispatch_with_caller<H: Host>(
     if service != services::GITHUB {
         return Err(unknown(service, method));
     }
-    if matches!(method, "cloud_push_intent" | "cloud_git_finish" | "cloud_git_account") {
+    if matches!(
+        method,
+        "cloud_push_intent" | "cloud_git_finish" | "cloud_git_account"
+    ) {
         return dispatch_cloud_internal(host, caller_plugin, method, input).await;
     }
     if matches!(
@@ -82,22 +82,22 @@ pub(crate) async fn dispatch_with_caller<H: Host>(
     ) {
         return write::direct(host, method, input).await;
     }
-    dispatch_basic(host, caller_plugin, service, method, input).await
+    dispatch_basic(host, service, method, input).await
 }
 
 async fn dispatch_basic<H: Host>(
     host: &H,
-    caller_plugin: Option<&str>,
     service: &str,
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
     match method {
         "status" => encode(&client::sync_account(host).await?),
-        "configure" => configure(host, decode(input)?).await,
-        "sign_in" => sign_in(host).await,
-        "sign_out" => sign_out(host).await,
-        "get_credential" => get_credential(host, caller_plugin, decode(input)?).await,
+        "configure" | "sign_in" | "sign_out" => Err(crate::cloud::cloud_settings_error()),
+        "get_credential" => Err(HostError::new(
+            "forbidden_caller",
+            "GitHub credentials are never exposed to callers.",
+        )),
         "whoami" => encode(&ops::whoami(host).await?),
         "invoke_tool" => encode(&tools::invoke_tool(host, decode::<InvokeToolReq>(input)?).await?),
         "render_ui" => ui::render(host, input).await,
@@ -124,66 +124,23 @@ async fn dispatch_read<H: Host>(
     }
 }
 
-async fn configure<H: Host>(host: &H, req: GithubConfigureReq) -> Result<Value, HostError> {
-    let status = client::configure(host, req).await?;
-    write::clear_credential_state(host).await?;
-    encode(&status)
-}
-
-async fn sign_in<H: Host>(host: &H) -> Result<Value, HostError> {
-    let status = client::sign_in_gh_cli(host).await?;
-    write::clear_credential_state(host).await?;
-    encode(&status)
-}
-
-async fn sign_out<H: Host>(host: &H) -> Result<Value, HostError> {
-    let status = client::sign_out(host).await?;
-    write::clear_credential_state(host).await?;
-    encode(&status)
-}
-
-async fn get_credential<H: Host>(
-    host: &H,
-    caller_plugin: Option<&str>,
-    req: nacho_contracts::accounts::AccountCredentialReq,
-) -> Result<Value, HostError> {
-    if host.cloud() {
-        return Err(HostError::new(
-            "forbidden_caller",
-            "Cloud GitHub credentials are only available inside the Cloud authority and are never exposed to callers.",
-        ));
-    }
-    if caller_plugin.is_none() {
-        return Err(HostError::new(
-            "forbidden_caller",
-            "GitHub credentials are only available to trusted integration plugins.",
-        ));
-    }
-    encode(&client::get_credential(host, req).await?)
-}
-
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<UiActionRes, HostError> {
-    if host.cloud()
-        && matches!(
-            request.action_id.as_str(),
-            "sign_in" | "sign_out" | "configure" | "configure_token" | "cloud_connect"
-        )
-    {
-        return Ok(failed(
-            "Manage your GitHub account in Cloud settings. Local sign-in and token configuration are disabled for Cloud sessions.",
-        ));
-    }
     match request.action_id.as_str() {
-        "sign_in" => ui_result(sign_in(host).await),
-        "sign_out" => ui_result(sign_out(host).await),
-        "configure" => {
-            let req = decode::<GithubConfigureReq>(request.payload)?;
-            ui_result(configure(host, req).await)
+        "cloud_retry" => {
+            write::emit_state_ui(host).await;
+            ui_result(Ok(Value::Null))
         }
-        "configure_token" => configure_token(host, &request.payload).await,
-        "cloud_connect" => cloud_connect(host, &request.payload).await,
-        "cloud_disconnect" => cloud_disconnect(host, &request.payload).await,
-        "cloud_reset" => cloud_reset(host, &request.payload).await,
+        "cloud_connect" | "cloud_disconnect" | "cloud_reset" => {
+            account_action(host, &request.action_id, &request.payload).await
+        }
+        "cloud_connect_gh_cli" => connect_gh_cli(host, &request.payload).await,
+        "cloud_device_start"
+        | "cloud_device_poll"
+        | "cloud_device_cancel"
+        | "cloud_check_installation" => {
+            device_action(host, &request.action_id, &request.payload).await
+        }
+        "cloud_device_open" => open_url(host, &request.payload).await,
         "cloud_set_policy" => cloud_set_policy(host, &request.payload).await,
         _ => policy_action(host, request).await,
     }
@@ -191,36 +148,20 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<UiActionRe
 
 async fn policy_action<H: Host>(host: &H, request: UiActionReq) -> Result<UiActionRes, HostError> {
     match request.action_id.as_str() {
-        "set_repo_policy"
-        | "delete_repo_policy"
-        | "cloud_set_repo_policy"
-        | "cloud_delete_repo_policy" => {
+        "cloud_set_repo_policy" | "cloud_delete_repo_policy" => {
             repositories::action(host, &request.action_id, request.payload).await
         }
         "cloud_clear_thread_grants" => {
             let mut result = cloud_set_policy(host, &request.payload).await?;
             if result.ok {
-                result.message = Some("Cloud thread approvals cleared".to_owned());
+                result.message = Some("Remembered approvals cleared".to_owned());
             }
             Ok(result)
         }
-        "clear_thread_grants" if !host.cloud() => {
-            write::policy::invalidate_local_grants(host).await?;
-            write::emit_state_ui(host).await;
-            Ok(UiActionRes {
-                ok: true,
-                message: Some("Local thread approvals cleared".to_owned()),
-                data: Value::Null,
-            })
-        }
         "set_write_policy" => set_write_policy(host, &request.payload).await,
         "reset_write_grants" => {
-            write::reset_grants(host).await?;
-            let message = if host.cloud() {
-                "Cloud GitHub now asks before writing by default"
-            } else {
-                "GitHub now asks before writing by default"
-            };
+            write::reset_grants(host, &request.payload).await?;
+            let message = "GitHub now asks before writing by default";
             Ok(UiActionRes {
                 ok: true,
                 message: Some(message.to_owned()),
@@ -243,10 +184,11 @@ async fn set_write_policy<H: Host>(host: &H, payload: &Value) -> Result<UiAction
     else {
         return Ok(failed("Invalid GitHub write policy"));
     };
-    write::set_policy(host, policy).await?;
+    write::set_policy(host, policy, payload).await?;
     let message = match policy {
         WritePolicy::FullAccess => "GitHub now allows writes by default",
         WritePolicy::Ask => "GitHub now asks before writing by default",
+        WritePolicy::ReadOnly => "GitHub is now read only by default",
     };
     Ok(UiActionRes {
         ok: true,
@@ -258,101 +200,125 @@ async fn set_write_policy<H: Host>(host: &H, payload: &Value) -> Result<UiAction
 pub(crate) async fn cloud_settings_view<H: Host>(
     host: &H,
 ) -> Result<nacho_contracts::github::GithubCloudAccountView, HostError> {
-    if host.cloud() {
-        crate::cloud::account(host).await
-    } else {
-        decode(cloud_settings(host, "status", json!({})).await?)
-    }
+    crate::cloud::account(host).await
 }
 
-async fn cloud_runtime_target<H: Host>(host: &H) -> Result<Option<String>, HostError> {
-    let Ok(value) = host.call(nacho_contracts::services::RUNTIMES, "list", Value::Null).await
-    else {
-        return Ok(None);
-    };
-    let Ok(list) = decode::<nacho_contracts::runtime::ListRuntimesRes>(value) else {
-        return Ok(None);
-    };
-    Ok(list
-        .runtimes
-        .into_iter()
-        .find(|target| {
-            target.enabled
-                && target.readiness == nacho_contracts::runtime::RuntimeReadiness::Ready
-                && target
-                    .capabilities
-                    .iter()
-                    .any(|cap| cap == "integration_settings_v1")
-        })
-        .map(|target| target.service))
-}
-
-async fn cloud_settings<H: Host>(
+async fn account_action<H: Host>(
     host: &H,
     action: &str,
-    payload: Value,
-) -> Result<Value, HostError> {
-    let Some(service) = cloud_runtime_target(host).await? else {
-        return Err(HostError::new(
-            "cloud_settings_unavailable",
-            "No ready Cloud runtime advertises integration settings.",
-        ));
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let (Some(generation), Some(revision)) = (
+        payload["expected_generation"].as_u64(),
+        payload["expected_policy_revision"].as_u64(),
+    ) else {
+        return Ok(failed("Refresh GitHub settings and try again."));
     };
-    let req = nacho_contracts::runtime::IntegrationSettingsReq {
-        integration: "github".to_owned(),
-        action: action.to_owned(),
-        payload,
-    };
-    let input = encode(&req)?;
-    let value = host.call(&service, "integration_settings", input).await?;
-    let res: nacho_contracts::runtime::IntegrationSettingsRes = decode(value)?;
-    if !res.ok {
-        return Err(HostError::new(
-            "cloud_settings_failed",
-            res.message
-                .unwrap_or_else(|| "Cloud GitHub settings request failed.".to_owned()),
-        ));
+    let mut body = json!({"expected_generation":generation,"expected_policy_revision":revision});
+    if action == "cloud_connect" {
+        let token = payload
+            .get("token")
+            .or_else(|| {
+                payload
+                    .get("fields")
+                    .and_then(|fields| fields.get("github-cloud-token"))
+            })
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let Some(token) = token else {
+            return Ok(failed("Enter a GitHub access token"));
+        };
+        body["token"] = json!(token);
+        if let Some(mode) = payload.get("auth_mode").and_then(Value::as_str) {
+            body["auth_mode"] = json!(mode);
+        }
+        if let Some(app_id) = payload.get("app_id").and_then(Value::as_str) {
+            body["app_id"] = json!(app_id);
+        }
+        if let Some(installation_id) = payload.get("installation_id").and_then(Value::as_str)
+            && !installation_id.trim().is_empty()
+        {
+            body["installation_id"] = json!(installation_id);
+        }
     }
-    Ok(res.data.unwrap_or(Value::Null))
+    let method = action.trim_start_matches("cloud_");
+    let result = crate::cloud::call(host, method, body)
+        .await
+        .and_then(crate::cloud::decode_view);
+    if let Ok(view) = &result {
+        client::register_account(host, &crate::cloud::status_from_view(view)).await;
+    }
+    crate::cloud::emit_invalidation(host).await;
+    write::emit_state_ui(host).await;
+    ui_result(result.and_then(|view| encode(&view)))
 }
 
-async fn cloud_connect<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    let token = payload
-        .get("token")
-        .or_else(|| payload.get("fields").and_then(|fields| fields.get("github-cloud-token")))
+async fn device_action<H: Host>(
+    host: &H,
+    action: &str,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let (Some(generation), Some(revision)) = (
+        payload["expected_generation"].as_u64(),
+        payload["expected_policy_revision"].as_u64(),
+    ) else {
+        return Ok(failed("Refresh GitHub settings and try again."));
+    };
+    let method = action.trim_start_matches("cloud_");
+    let body = json!({
+        "expected_generation": generation,
+        "expected_policy_revision": revision
+    });
+    let result = crate::cloud::call(host, method, body)
+        .await
+        .and_then(crate::cloud::decode_view);
+    if let Ok(view) = &result {
+        client::register_account(host, &crate::cloud::status_from_view(view)).await;
+    }
+    crate::cloud::emit_invalidation(host).await;
+    write::emit_state_ui(host).await;
+    ui_result(result.and_then(|view| encode(&view)))
+}
+
+async fn open_url<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(url) = payload
+        .get("url")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let Some(token) = token else {
-        return Ok(failed("Enter a GitHub token for the Cloud account"));
+        .filter(|value| value.starts_with("https://github.com/"))
+    else {
+        return Ok(failed("Invalid GitHub sign-in URL"));
     };
-    let mut body = json!({ "token": token });
-    if let Some(mode) = payload.get("auth_mode").and_then(Value::as_str) {
-        body["auth_mode"] = json!(mode);
-    }
-    if let Some(app_id) = payload.get("app_id").and_then(Value::as_str) {
-        body["app_id"] = json!(app_id);
-    }
-    if let Some(installation_id) = payload.get("installation_id").and_then(Value::as_str)
-        && !installation_id.trim().is_empty()
-    {
-        body["installation_id"] = json!(installation_id);
-    }
-    if let Some(generation) = payload.get("expected_generation").and_then(Value::as_u64) {
-        body["expected_generation"] = json!(generation);
-    }
-    if let Some(revision) = payload.get("expected_policy_revision").and_then(Value::as_u64) {
-        body["expected_policy_revision"] = json!(revision);
-    }
-    ui_result(cloud_settings(host, "connect", body).await)
+    let req = nacho_contracts::browser_auth::OpenUrlReq {
+        url: url.to_owned(),
+    };
+    let result = call_json::<_, _, nacho_contracts::browser_auth::OpenUrlRes>(
+        host,
+        services::BROWSER_AUTH,
+        "open_url",
+        &req,
+    )
+    .await
+    .map(|_| Value::Null);
+    ui_result(result)
 }
 
-async fn cloud_disconnect<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    ui_result(cloud_settings(host, "disconnect", payload.clone()).await)
-}
-
-async fn cloud_reset<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    ui_result(cloud_settings(host, "reset", payload.clone()).await)
+async fn connect_gh_cli<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    if host.cloud() {
+        return Ok(failed(
+            "GitHub CLI import is only available in the desktop app.",
+        ));
+    }
+    let token = match client::discover_gh_cli_token(host).await {
+        Ok(token) => token,
+        Err(error) => return Ok(failed(&error.message)),
+    };
+    let mut request = payload.clone();
+    if let Some(object) = request.as_object_mut() {
+        object.insert("token".to_owned(), json!(token));
+        object.insert("auth_mode".to_owned(), json!("token"));
+    }
+    account_action(host, "cloud_connect", &request).await
 }
 
 async fn cloud_set_policy<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
@@ -361,30 +327,17 @@ async fn cloud_set_policy<H: Host>(host: &H, payload: &Value) -> Result<UiAction
         .and_then(Value::as_str)
         .and_then(nacho_contracts::github::GithubCloudWritePolicy::parse)
     else {
-        return Ok(failed("Invalid GitHub Cloud write policy"));
+        return Ok(failed("Invalid GitHub access level"));
     };
     let Some(revision) = payload["expected_policy_revision"].as_u64() else {
-        return Ok(failed(
-            "Refresh GitHub settings before changing Cloud access.",
-        ));
+        return Ok(failed("Refresh GitHub settings before changing access."));
     };
     let Some(generation) = payload["expected_generation"].as_u64() else {
-        return Ok(failed(
-            "Refresh GitHub settings before changing Cloud access.",
-        ));
+        return Ok(failed("Refresh GitHub settings before changing access."));
     };
-    let result = if host.cloud() {
-        crate::cloud::set_policy(host, policy, revision, Some(generation))
-            .await
-            .and_then(|v| encode(&v))
-    } else {
-        let body = json!({
-            "policy": policy,
-            "expected_generation": generation,
-            "expected_policy_revision": revision,
-        });
-        cloud_settings(host, "set-policy", body).await
-    };
+    let result = crate::cloud::set_policy(host, policy, revision, Some(generation))
+        .await
+        .and_then(|v| encode(&v));
     crate::cloud::emit_invalidation(host).await;
     write::emit_state_ui(host).await;
     ui_result(result)
@@ -405,28 +358,6 @@ async fn resolve_decision<H: Host>(
         Ok(result) => encode(&write::decision::handler_response(action, result)),
         Err(error) => encode(&write::decision::failed_response(&error.message)),
     }
-}
-
-async fn configure_token<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    let token = payload
-        .get("fields")
-        .and_then(|fields| fields.get("github-token"))
-        .and_then(Value::as_str)
-        .or_else(|| payload.get("token").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|token| !token.is_empty());
-    let Some(token) = token else {
-        return Ok(failed("Enter a GitHub token"));
-    };
-    let existing = crate::store::load_config(host).await.ok().flatten();
-    let req = GithubConfigureReq {
-        token: token.to_owned(),
-        auth_mode: nacho_contracts::github::GithubAuthMode::Token,
-        app_id: None,
-        installation_id: None,
-        api_base: existing.and_then(|cfg| cfg.api_base),
-    };
-    ui_result(configure(host, req).await)
 }
 
 fn ui_result(result: Result<Value, HostError>) -> Result<UiActionRes, HostError> {
@@ -473,7 +404,9 @@ async fn dispatch_cloud_internal<H: Host>(
 ) -> Result<Value, HostError> {
     ensure_workspace_git_caller(caller_plugin)?;
     if method == "cloud_push_intent" {
-        return encode(&write::cloud_push_intent(host, decode::<CloudPushIntentReq>(input)?).await?);
+        return encode(
+            &write::cloud_push_intent(host, decode::<CloudPushIntentReq>(input)?).await?,
+        );
     }
     if method == "cloud_git_account" {
         let view = crate::cloud::account(host).await?;

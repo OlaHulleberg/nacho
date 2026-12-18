@@ -29,7 +29,13 @@ fn thread_grant_covers_root_subagents_and_push_but_not_forks_or_direct_writes() 
     ))
     .unwrap_err();
     assert_eq!(direct.code, "approval_required");
-    assert_eq!(host.ui_action("clear_thread_grants", json!({}))["ok"], true);
+    assert_eq!(
+        host.ui_action(
+            "cloud_clear_thread_grants",
+            json!({"policy":"ask","expected_generation":3,"expected_policy_revision":8})
+        )["ok"],
+        true
+    );
     assert!(issue(&host, "s1").pending.is_some());
 }
 
@@ -41,7 +47,7 @@ fn thread_grants_expire_on_reset_policy_change_and_reconnecting_same_account() {
         assert_eq!(host.resolve(&pending, "always_accept_thread")["ok"], true);
         assert!(issue(&host, "s1").ok);
         if action == "reconnect" {
-            host.configure_with("ghp_write", None);
+            host.replace_token("ghp_write");
         } else {
             assert_eq!(host.ui_action(action, json!({"policy":"ask"}))["ok"], true);
         }
@@ -63,10 +69,9 @@ fn find_button(node: &Value, action: &str, access: &str, repo: Option<&str>) -> 
         .find_map(|n| find_button(n, action, access, repo))
 }
 
-fn form(root: &Value, cloud: bool, access: &str, repo: Option<&str>) -> Value {
-    let prefix = if cloud { "cloud_" } else { "" };
+fn form(root: &Value, access: &str, repo: Option<&str>) -> Value {
     let verb = if access.is_empty() { "delete" } else { "set" };
-    let action = format!("{prefix}{verb}_repo_policy");
+    let action = format!("cloud_{verb}_repo_policy");
     let button = find_button(root, &action, access, repo).expect("repository action");
     let mut payload = button["payload"].clone();
     if let Some(fields) = button["field_ids"].as_array() {
@@ -83,8 +88,8 @@ fn form(root: &Value, cloud: bool, access: &str, repo: Option<&str>) -> Value {
     json!({"surface_id":button["id"],"plugin_id":"nacho.github","service":services::GITHUB,"action_id":action,"payload":payload})
 }
 
-fn local_form(host: &ApprovalHost, access: &str, repo: Option<&str>) -> Value {
-    form(&host.render("settings:github")["root"], false, access, repo)
+fn desktop_form(host: &ApprovalHost, access: &str, repo: Option<&str>) -> Value {
+    form(&host.render("settings:github")["root"], access, repo)
 }
 
 fn submit(host: &ApprovalHost, req: &Value) -> Value {
@@ -100,23 +105,23 @@ fn submit(host: &ApprovalHost, req: &Value) -> Value {
 #[test]
 fn repository_editor_adds_edits_deletes_and_preserves_default() {
     let host = ApprovalHost::configured_ask();
-    let new = local_form(&host, "full_access", None);
+    let new = desktop_form(&host, "full_access", None);
     let saved = submit(&host, &new);
     assert_eq!(saved["ok"], true, "{saved}");
     assert_eq!(submit(&host, &new)["ok"], false);
     assert_eq!(host.write_state()["write_policy"], "ask");
     verify_repo_scope(&host);
     let repo = Some("Octocat/Demo");
-    let edit = local_form(&host, "ask", repo);
+    let edit = desktop_form(&host, "ask", repo);
     assert_eq!(submit(&host, &edit)["ok"], true);
     assert!(issue(&host, "s2").pending.is_some());
     let pending = pending_request_id(&issue(&host, "s1"));
-    let readonly = local_form(&host, "read_only", repo);
+    let readonly = desktop_form(&host, "read_only", repo);
     assert_eq!(submit(&host, &readonly)["ok"], true);
     assert_eq!(host.resolve(&pending, "always_accept_thread")["ok"], false);
     let err = host.invoke_err("s1", "github_put_file", put_file_args());
     assert_eq!(err.code, "github_read_only");
-    let delete = local_form(&host, "", repo);
+    let delete = desktop_form(&host, "", repo);
     assert_eq!(submit(&host, &delete)["ok"], true);
     assert!(issue(&host, "s1").pending.is_some());
     assert!(
@@ -130,7 +135,7 @@ fn repository_editor_adds_edits_deletes_and_preserves_default() {
 #[test]
 fn branch_rules_apply_before_thread_grants_and_to_direct_writes() {
     let host = ApprovalHost::configured_ask();
-    let new = local_form(&host, "ask", None);
+    let new = desktop_form(&host, "ask", None);
     assert_eq!(submit(&host, &new)["ok"], true);
     let pending = pending_request_id(&issue(&host, "s1"));
     assert_eq!(host.resolve(&pending, "always_accept_thread")["ok"], true);
@@ -155,7 +160,7 @@ fn branch_rules_apply_before_thread_grants_and_to_direct_writes() {
     let err = run(api::dispatch(&host, services::GITHUB, "put_file", args)).unwrap_err();
     assert_eq!(err.code, "branch_required");
     assert!(host.invoke("s1", "github_put_file", put_file_args()).ok);
-    let edit = local_form(&host, "ask", Some("Octocat/Demo"));
+    let edit = desktop_form(&host, "ask", Some("Octocat/Demo"));
     assert_eq!(submit(&host, &edit)["ok"], true);
     assert!(issue(&host, "s1").pending.is_some());
 }
@@ -168,14 +173,14 @@ fn invalid_or_duplicate_repository_rules_are_rejected() {
         ("prefixes", "../"),
         ("protected", "bad name"),
     ] {
-        let mut req = local_form(&host, "ask", None);
+        let mut req = desktop_form(&host, "ask", None);
         let id = format!("{}-{field}", req["payload"]["form_id"].as_str().unwrap());
         req["payload"]["fields"][id] = json!(bad);
         assert_eq!(submit(&host, &req)["ok"], false);
     }
-    assert_eq!(submit(&host, &local_form(&host, "ask", None))["ok"], true);
+    assert_eq!(submit(&host, &desktop_form(&host, "ask", None))["ok"], true);
     assert_eq!(
-        submit(&host, &local_form(&host, "full_access", None))["ok"],
+        submit(&host, &desktop_form(&host, "full_access", None))["ok"],
         false
     );
     assert!(issue(&host, "s1").pending.is_some());
@@ -229,7 +234,7 @@ impl RuntimeHost {
             json!({}),
         ))
         .unwrap();
-        form(&settings["root"], true, access, repo)
+        form(&settings["root"], access, repo)
     }
 
     fn save(&self, req: Value) -> Value {
@@ -305,7 +310,7 @@ fn verify_repo_scope(host: &ApprovalHost) {
 fn protected_merge_target_blocks_tools_and_direct_api() {
     let host = ApprovalHost::configured();
     assert_eq!(
-        submit(&host, &local_form(&host, "full_access", None))["ok"],
+        submit(&host, &desktop_form(&host, "full_access", None))["ok"],
         true
     );
     let args = json!({"owner":"octocat","repo":"demo","number":7});

@@ -1,102 +1,39 @@
 use nacho_contracts::github::{
-    GithubCloudAccountView, GithubCloudEffectivePolicy, GithubCloudRepoPolicy,
-    GithubCloudWritePolicy, GithubConfig,
+    GithubCloudAccountView, GithubCloudEffectivePolicy, GithubCloudWritePolicy, GithubConfig,
 };
 
-use crate::policy_rules::{effective_cloud_policy, github_branch_push_allowed};
 use nacho_contracts::workspace_git::WorkspaceGitAuthorizationBasis as Basis;
-use serde::{Deserialize, Serialize};
+
 use serde_json::{Value, json};
 
-use super::{WriteOp, WritePolicy, load_policy};
+use super::WriteOp;
 use crate::client;
-use crate::host::{Host, HostError, decode, encode};
+use crate::host::{Host, HostError};
+use crate::policy_rules::{effective_cloud_policy, github_branch_push_allowed};
 use crate::{store, url};
 
-const RULES: &str = "repository_rules";
 const GRANT_PREFIX: &str = "thread_grant:";
 
-#[derive(Default, Serialize, Deserialize)]
-struct Rules {
-    revision: u64,
-    repos: Vec<GithubCloudRepoPolicy>,
-}
-
-async fn rules<H: Host>(host: &H) -> Result<(Rules, Option<Value>), HostError> {
-    let raw = store::get_value(host, RULES).await?;
-    let rules = raw.clone().map(decode).transpose()?.unwrap_or_default();
-    Ok((rules, raw))
-}
-
-pub(crate) async fn local_view<H: Host>(host: &H) -> Result<GithubCloudAccountView, HostError> {
-    let (rules, _) = rules(host).await?;
-    Ok(GithubCloudAccountView {
-        policy: match load_policy(host).await? {
-            WritePolicy::FullAccess => GithubCloudWritePolicy::FullAccess,
-            WritePolicy::Ask => GithubCloudWritePolicy::Ask,
-        },
-        repo_policies: rules.repos,
-        policy_revision: rules.revision,
-        ..Default::default()
-    })
-}
-
-async fn view<H: Host>(host: &H) -> Result<GithubCloudAccountView, HostError> {
-    if host.cloud() {
-        crate::cloud::account(host).await
-    } else {
-        local_view(host).await
-    }
-}
-
-fn conflict() -> HostError {
-    HostError::new(
-        "conflict",
-        "GitHub settings changed. Review the refreshed rules and try again.",
-    )
-}
-
-async fn save_rules<H: Host>(
+async fn matching_view<H: Host>(
     host: &H,
-    mut rules: Rules,
-    raw: Option<Value>,
-) -> Result<(), HostError> {
-    rules.revision += 1;
-    if !store::compare_put(host, RULES, raw, encode(&rules)?).await? {
-        return Err(conflict());
+    cfg: &GithubConfig,
+) -> Result<GithubCloudAccountView, HostError> {
+    let view = crate::cloud::account(host).await?;
+    if !view.connected
+        || cfg.account != view.account
+        || Some(view.credential_generation) != cfg.credential_generation
+        || Some(view.policy_revision) != cfg.policy_revision
+    {
+        return Err(HostError::new(
+            "conflict",
+            "GitHub settings changed. Review the settings and try again.",
+        ));
     }
-    Ok(())
-}
-
-pub(crate) async fn invalidate_local_grants<H: Host>(host: &H) -> Result<(), HostError> {
-    let (rules, raw) = rules(host).await?;
-    save_rules(host, rules, raw).await
-}
-
-pub(crate) async fn update_local_repo<H: Host>(
-    host: &H,
-    revision: u64,
-    repo: GithubCloudRepoPolicy,
-    delete: bool,
-) -> Result<(), HostError> {
-    let (mut rules, raw) = rules(host).await?;
-    if revision != rules.revision {
-        return Err(conflict());
-    }
-    rules.repos.retain(|item| {
-        !item.owner.eq_ignore_ascii_case(&repo.owner) || !item.repo.eq_ignore_ascii_case(&repo.repo)
-    });
-    if !delete {
-        rules.repos.push(repo);
-    }
-    rules
-        .repos
-        .sort_by_cached_key(|item| format!("{}/{}", item.owner, item.repo).to_ascii_lowercase());
-    save_rules(host, rules, raw).await
+    Ok(view)
 }
 
 pub(super) struct Access {
-    policy: WritePolicy,
+    policy: GithubCloudWritePolicy,
     revision: u64,
 }
 
@@ -126,7 +63,7 @@ impl Access {
         cfg: &GithubConfig,
         root: &str,
     ) -> Result<Option<Basis>, HostError> {
-        if self.policy == WritePolicy::FullAccess {
+        if self.policy == GithubCloudWritePolicy::FullAccess {
             return Ok(Some(Basis::CurrentFullAccess));
         }
         if !root.trim().is_empty()
@@ -170,16 +107,13 @@ pub(super) fn access(
     branch: Option<&str>,
 ) -> Result<Access, HostError> {
     let effective = effective(view, target);
-    let policy = match effective.access {
-        GithubCloudWritePolicy::FullAccess => WritePolicy::FullAccess,
-        GithubCloudWritePolicy::Ask => WritePolicy::Ask,
-        GithubCloudWritePolicy::ReadOnly => {
-            return Err(HostError::new(
-                "github_read_only",
-                "GitHub write access is read-only for this repository.",
-            ));
-        }
-    };
+    let policy = effective.access;
+    if policy == GithubCloudWritePolicy::ReadOnly {
+        return Err(HostError::new(
+            "github_read_only",
+            "GitHub write access is read-only for this repository.",
+        ));
+    }
     if let Some(branch) = branch {
         check_branch(&effective, branch)?;
     }
@@ -195,7 +129,10 @@ pub(crate) async fn validate_branch_policy<H: Host>(
     repo: &str,
     branch: &str,
 ) -> Result<(), HostError> {
-    check_branch(&effective(&view(host).await?, Some((owner, repo))), branch)
+    check_branch(
+        &effective(&crate::cloud::account(host).await?, Some((owner, repo))),
+        branch,
+    )
 }
 
 async fn implicit_target<H: Host>(
@@ -234,7 +171,7 @@ pub(super) async fn for_op<H: Host>(
     cfg: &GithubConfig,
     op: &WriteOp,
 ) -> Result<Access, HostError> {
-    let view = view(host).await?;
+    let view = matching_view(host, cfg).await?;
     let (target, branch) = super::op_scope(op);
     let access = access(&view, target, branch)?;
     match op {
@@ -254,8 +191,8 @@ pub(super) async fn direct<H: Host>(
     cfg: &GithubConfig,
     method: &str,
     input: &Value,
-) -> Result<WritePolicy, HostError> {
-    let view = view(host).await?;
+) -> Result<GithubCloudWritePolicy, HostError> {
+    let view = matching_view(host, cfg).await?;
     let target = input["owner"]
         .as_str()
         .zip(input["repo"].as_str())

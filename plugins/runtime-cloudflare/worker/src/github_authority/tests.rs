@@ -391,18 +391,18 @@ fn api_request_rejects_large_bodies() {
 fn upstream_auth_is_anonymous_only_when_disconnected_and_hides_token() {
     let host = FakeHost::new();
     let db = db();
-    let anonymous = block_on(service::upstream_auth(&db, None, None)).unwrap();
+    let anonymous = block_on(service::upstream_auth(&host, &db, None, None)).unwrap();
     assert!(anonymous.anonymous);
     assert!(anonymous.authorization.is_none());
     host.enqueue(200, json!({"login": "octocat"}));
     block_on(service::settings_post(&host, &db, connect_payload(0, 0))).unwrap();
-    let connected = block_on(service::upstream_auth(&db, Some(1), Some(0))).unwrap();
+    let connected = block_on(service::upstream_auth(&host, &db, Some(1), Some(0))).unwrap();
     assert!(!connected.anonymous);
     let header = connected.authorization.unwrap();
     assert!(header.starts_with("Basic "));
     assert!(!header.contains("ghp_test_secret"));
     assert_eq!(
-        block_on(service::upstream_auth(&db, Some(0), Some(0)))
+        block_on(service::upstream_auth(&host, &db, Some(0), Some(0)))
             .err()
             .unwrap()
             .status,
@@ -478,4 +478,310 @@ fn repository_settings_keep_ask_default_and_require_fresh_revision_and_generatio
     .unwrap();
     assert!(deleted.repo_policies.is_empty());
     assert_eq!(deleted.policy, GithubCloudWritePolicy::Ask);
+}
+
+#[test]
+fn desktop_api_requests_require_both_versions_and_do_not_change_settings() {
+    let host = FakeHost::new();
+    let db = db();
+    host.enqueue(200, json!({"login": "octocat"}));
+    let view = block_on(service::settings_post(&host, &db, connect_payload(0, 0))).unwrap();
+    let mut input = json!({
+        "integration":"github","action":"api-request","payload":{
+            "method":"POST","relative_path":"/repos/octocat/demo/issues",
+            "body":{"title":"test"},"expected_generation":view.credential_generation,
+            "expected_policy_revision":view.policy_revision
+        }
+    });
+    for key in ["expected_generation", "expected_policy_revision"] {
+        let mut bad = input.clone();
+        bad["payload"][key] = Value::Null;
+        let err = block_on(service::settings_request(&host, &db, bad.clone())).unwrap_err();
+        assert_eq!(err.status, 400);
+        bad["payload"][key] = json!(999);
+        let err = block_on(service::settings_request(&host, &db, bad)).unwrap_err();
+        assert_eq!(err.status, 409);
+    }
+    host.enqueue(201, json!({"number":1}));
+    let (response, changed) =
+        block_on(service::settings_request(&host, &db, input.clone())).unwrap();
+    assert!(!changed);
+    assert_eq!(response["status"], 201);
+    assert!(!response.to_string().contains("ghp_test_secret"));
+    assert_eq!(host.emitted.lock().unwrap().len(), 2);
+    input["payload"]["relative_path"] = json!("https://example.com/");
+    assert!(block_on(service::settings_request(&host, &db, input)).is_err());
+    let calls = host.requests.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[1]["headers"]["authorization"],
+        "Bearer ghp_test_secret"
+    );
+    assert_eq!(
+        calls[1]["url"],
+        "https://api.github.com/repos/octocat/demo/issues"
+    );
+}
+
+fn device_action(action: &str, generation: u64, revision: u64) -> Value {
+    json!({
+        "action": action,
+        "payload": {
+            "expected_generation": generation,
+            "expected_policy_revision": revision
+        }
+    })
+}
+
+#[test]
+fn schema_migration_adds_expiring_token_columns() {
+    let raw = rusqlite::Connection::open_in_memory().unwrap();
+    raw.execute_batch("CREATE TABLE github_cloud_account (id INTEGER PRIMARY KEY CHECK (id = 1), connected INTEGER NOT NULL DEFAULT 0, token TEXT, auth_mode TEXT, identity TEXT, app_id TEXT, installation_id TEXT, credential_generation INTEGER NOT NULL DEFAULT 0, policy TEXT NOT NULL DEFAULT 'full_access', policy_revision INTEGER NOT NULL DEFAULT 0, repo_policies_json TEXT NOT NULL DEFAULT '[]', warning TEXT, created_at_ms INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL DEFAULT 0, disconnected_at_ms INTEGER)").unwrap();
+    let db = Db(Mutex::new(raw));
+    db.initialize().unwrap();
+    let columns = db
+        .rows("PRAGMA table_info(github_cloud_account)", vec![])
+        .unwrap();
+    for name in [
+        "refresh_token",
+        "token_expires_at_ms",
+        "refresh_token_expires_at_ms",
+    ] {
+        assert!(columns.iter().any(|row| row["name"] == name), "{name}");
+    }
+}
+
+fn enqueue_device_start(host: &FakeHost) {
+    host.enqueue(
+        200,
+        json!({
+            "device_code":"device-secret",
+            "user_code":"WDJB-MJHT",
+            "verification_uri":"https://github.com/login/device",
+            "expires_in":900,
+            "interval":5
+        }),
+    );
+}
+
+fn enqueue_device_connect(host: &FakeHost, installs: u64) {
+    host.enqueue(
+        200,
+        json!({
+            "access_token":"ghu_secret",
+            "refresh_token":"ghr_secret",
+            "expires_in":28800,
+            "refresh_token_expires_in":15897600
+        }),
+    );
+    host.enqueue(200, json!({"login":"octocat"}));
+    host.enqueue(
+        200,
+        json!({"total_count":installs,"installations":[]}),
+    );
+}
+
+fn start_device(host: &FakeHost, db: &Db) -> nacho_contracts::github::GithubCloudAccountView {
+    enqueue_device_start(host);
+    block_on(service::settings_post(
+        host,
+        db,
+        device_action("device-start", 0, 0),
+    ))
+    .unwrap()
+}
+
+fn connect_device(host: &FakeHost, db: &Db) -> nacho_contracts::github::GithubCloudAccountView {
+    let started = start_device(host, db);
+    assert!(started.device_flow.is_some());
+    enqueue_device_connect(host, 0);
+    block_on(service::settings_post(
+        host,
+        db,
+        device_action("device-poll", 0, 0),
+    ))
+    .unwrap()
+}
+
+#[test]
+fn device_start_and_cancel_show_code_without_exposing_device_secret() {
+    let host = FakeHost::new();
+    let db = db();
+    let started = start_device(&host, &db);
+    assert!(!started.connected);
+    let flow = started.device_flow.clone().unwrap();
+    assert_eq!(flow.user_code, "WDJB-MJHT");
+    assert!(!serde_json::to_string(&started).unwrap().contains("device-secret"));
+    {
+        let calls = host.requests.lock().unwrap();
+        assert_eq!(calls[0]["url"], "https://github.com/login/device/code");
+        let body = calls[0]["body"].as_str().unwrap();
+        assert!(body.contains("client_id=Iv23ct7kiaXnvL1SKkXh"));
+        assert!(body.contains("offline_access"));
+    }
+    let cancelled = block_on(service::settings_post(
+        &host,
+        &db,
+        device_action("device-cancel", 0, 0),
+    ))
+    .unwrap();
+    assert!(cancelled.device_flow.is_none());
+    assert!(db.load_device_flow().unwrap().is_none());
+}
+
+#[test]
+fn device_poll_pending_keeps_the_verification_code() {
+    let host = FakeHost::new();
+    let db = db();
+    start_device(&host, &db);
+    host.enqueue(200, json!({"error":"authorization_pending"}));
+    let pending = block_on(service::settings_post(
+        &host,
+        &db,
+        device_action("device-poll", 0, 0),
+    ))
+    .unwrap();
+    assert!(!pending.connected);
+    assert_eq!(
+        pending.device_flow.as_ref().map(|flow| flow.user_code.as_str()),
+        Some("WDJB-MJHT")
+    );
+}
+
+#[test]
+fn device_poll_connects_identity_and_hides_tokens() {
+    let host = FakeHost::new();
+    let db = db();
+    let connected = connect_device(&host, &db);
+    assert!(connected.connected);
+    assert_eq!(connected.auth_mode, Some(GithubAuthMode::AppUser));
+    assert_eq!(connected.account.as_deref(), Some("octocat"));
+    assert_eq!(connected.app_id.as_deref(), Some("6285716"));
+    assert_eq!(connected.credential_generation, 1);
+    assert!(connected.device_flow.is_none());
+    assert!(connected.warning.as_deref().unwrap().contains("Install"));
+    let serialized = serde_json::to_string(&connected).unwrap();
+    assert!(!serialized.contains("ghu_secret"));
+    assert!(!serialized.contains("ghr_secret"));
+}
+
+#[test]
+fn device_poll_saves_expiring_tokens_and_requests() {
+    let host = FakeHost::new();
+    let db = db();
+    connect_device(&host, &db);
+    let raw = db
+        .rows(
+            "SELECT token,refresh_token,token_expires_at_ms,refresh_token_expires_at_ms FROM github_cloud_account",
+            vec![],
+        )
+        .unwrap();
+    assert_eq!(raw[0]["token"], "ghu_secret");
+    assert_eq!(raw[0]["refresh_token"], "ghr_secret");
+    assert!(raw[0]["token_expires_at_ms"].as_i64().is_some());
+    assert!(raw[0]["refresh_token_expires_at_ms"].as_i64().is_some());
+    let calls = host.requests.lock().unwrap();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[1]["url"], "https://github.com/login/oauth/access_token");
+    assert_eq!(calls[2]["url"], "https://api.github.com/user");
+    assert_eq!(
+        calls[3]["url"],
+        "https://api.github.com/user/installations?per_page=1"
+    );
+}
+
+#[test]
+fn check_installation_clears_missing_install_warning() {
+    let host = FakeHost::new();
+    let db = db();
+    let connected = connect_device(&host, &db);
+    assert!(connected.warning.is_some());
+    host.enqueue(200, json!({"total_count":1,"installations":[{"id":1}]}));
+    let checked = block_on(service::settings_post(
+        &host,
+        &db,
+        device_action("check-installation", 1, 0),
+    ))
+    .unwrap();
+    assert!(checked.warning.is_none());
+}
+
+#[test]
+fn device_poll_denial_clears_pending_code() {
+    let host = FakeHost::new();
+    let db = db();
+    start_device(&host, &db);
+    host.enqueue(200, json!({"error":"access_denied"}));
+    let denied = block_on(service::settings_post(
+        &host,
+        &db,
+        device_action("device-poll", 0, 0),
+    ))
+    .unwrap_err();
+    assert_eq!(denied.code, "github_auth_denied");
+    assert!(db.load_device_flow().unwrap().is_none());
+    let missing = block_on(service::settings_post(
+        &host,
+        &db,
+        device_action("device-poll", 0, 0),
+    ))
+    .unwrap_err();
+    assert_eq!(missing.code, "invalid_request");
+}
+
+#[test]
+fn expiring_github_app_token_refreshes_without_bumping_generation() {
+    let host = FakeHost::new();
+    let db = db();
+    host.enqueue(200, json!({"login":"octocat"}));
+    let connected = block_on(service::settings_post(&host, &db, connect_payload(0, 0))).unwrap();
+    {
+        let conn = db.0.lock().unwrap();
+        conn.execute(
+            "UPDATE github_cloud_account SET auth_mode='app_user',token='ghu_old',refresh_token='ghr_old',token_expires_at_ms=1,refresh_token_expires_at_ms=9999999999999 WHERE id=1",
+            [],
+        )
+        .unwrap();
+    }
+    let req = |path: &str| GithubAuthorityApiReq {
+        method: "GET".to_owned(),
+        relative_path: path.to_owned(),
+        body: None,
+        expected_generation: Some(connected.credential_generation),
+        expected_policy_revision: Some(connected.policy_revision),
+    };
+    host.enqueue(
+        200,
+        json!({
+            "access_token":"ghu_new",
+            "refresh_token":"ghr_new",
+            "expires_in":28800,
+            "refresh_token_expires_in":15897600
+        }),
+    );
+    host.enqueue(200, json!({"id":1}));
+    let response = block_on(service::api_request(&host, &db, req("/repos/octocat/demo"))).unwrap();
+    assert_eq!(response.status, 200);
+    let calls = host.requests.lock().unwrap().clone();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[1]["url"], "https://github.com/login/oauth/access_token");
+    let refresh_body = calls[1]["body"].as_str().unwrap();
+    assert!(refresh_body.contains("grant_type=refresh_token"));
+    assert!(refresh_body.contains("refresh_token=ghr_old"));
+    assert_eq!(calls[2]["headers"]["authorization"], "Bearer ghu_new");
+    let raw = db
+        .rows(
+            "SELECT token,refresh_token,credential_generation,policy_revision FROM github_cloud_account",
+            vec![],
+        )
+        .unwrap();
+    assert_eq!(raw[0]["token"], "ghu_new");
+    assert_eq!(raw[0]["refresh_token"], "ghr_new");
+    assert_eq!(raw[0]["credential_generation"], 1);
+    assert_eq!(raw[0]["policy_revision"], 0);
+    host.enqueue(200, json!({"id":2}));
+    let second =
+        block_on(service::api_request(&host, &db, req("/repos/octocat/demo"))).unwrap();
+    assert_eq!(second.status, 200);
+    assert_eq!(host.requests.lock().unwrap().len(), 4);
 }

@@ -1,23 +1,13 @@
-use std::collections::BTreeMap;
-
-use nacho_contracts::accounts::{
-    AccountCredentialReq, AccountCredentialRes, AccountProvider, AccountScope, AccountStatus,
-    RegisterAccountReq,
-};
-use nacho_contracts::github::{GithubAuthMode, GithubConfig, GithubConfigureReq, GithubStatusRes};
-use nacho_contracts::http::{HttpRequest, HttpResponse};
+use nacho_contracts::accounts::{AccountProvider, AccountScope, AccountStatus, RegisterAccountReq};
+use nacho_contracts::github::{GithubConfig, GithubStatusRes};
+use nacho_contracts::http::HttpResponse;
 use nacho_contracts::projects::{ShellRunReq, ShellRunRes};
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void};
 use crate::manifest::{DEFAULT_API_BASE, ID};
-use crate::store;
 use crate::url::repo_prefix;
-
-const USER_AGENT: &str = "nacho-github-plugin/0.1";
-const ACCEPT_HEADER: &str = "application/vnd.github+json";
-const API_VERSION: &str = "2022-11-28";
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct RepoPermissions {
@@ -39,128 +29,17 @@ impl RepoPermissions {
     }
 }
 
-pub(crate) async fn sync_stored_account<H: Host>(host: &H) -> Result<GithubStatusRes, HostError> {
-    if host.cloud() {
-        let view = crate::cloud::account(host).await?;
-        let status = crate::cloud::status_from_view(&view);
-        register_account(host, &status).await;
-        return Ok(status);
-    }
-    let config = store::load_config(host).await?;
-    let status = status_from_config(config.as_ref());
-    register_account(host, &status).await;
-    Ok(status)
-}
-
 pub(crate) async fn sync_account<H: Host>(host: &H) -> Result<GithubStatusRes, HostError> {
-    if host.cloud() {
-        let view = crate::cloud::account(host).await?;
-        let status = crate::cloud::status_from_view(&view);
-        register_account(host, &status).await;
-        return Ok(status);
-    }
-    let config = store::load_config(host).await?;
-    let status = status_from_config(config.as_ref());
-    register_account(host, &status).await;
-    Ok(status)
-}
-
-pub(crate) async fn configure<H: Host>(
-    host: &H,
-    req: GithubConfigureReq,
-) -> Result<GithubStatusRes, HostError> {
-    if host.cloud() {
-        return Err(crate::cloud::cloud_settings_error());
-    }
-    let token = req.token.trim().to_owned();
-    if token.is_empty() {
-        return Err(HostError::new("invalid_token", "GitHub token must not be empty"));
-    }
-    let api_base = req
-        .api_base
-        .map(|base| base.trim().trim_end_matches('/').to_owned())
-        .filter(|base| !base.is_empty());
-    let mut cfg = GithubConfig {
-        token,
-        auth_mode: req.auth_mode,
-        account: None,
-        app_id: req.app_id,
-        installation_id: req.installation_id,
-        api_base,
-        credential_generation: None,
-        policy_revision: None,
+    let view = match crate::cloud::account(host).await {
+        Ok(view) => view,
+        Err(error) => {
+            unregister_account(host).await;
+            return Err(error);
+        }
     };
-    cfg.account = Some(fetch_identity_required(host, &cfg).await?);
-    store::save_config(host, &cfg).await?;
-    let status = status_from_config(Some(&cfg));
+    let status = crate::cloud::status_from_view(&view);
     register_account(host, &status).await;
-    emit_updated(host, &status).await;
     Ok(status)
-}
-
-pub(crate) async fn sign_in_gh_cli<H: Host>(host: &H) -> Result<GithubStatusRes, HostError> {
-    if host.cloud() {
-        return Err(crate::cloud::cloud_settings_error());
-    }
-    let Some(mut cfg) = discover_cli_config(host).await else {
-        return Err(HostError::new(
-            "github_auth_unavailable",
-            "Could not obtain a verified token from `gh auth token`. Configure a write-capable GitHub token or GitHub App installation token instead.",
-        ));
-    };
-    cfg.account = Some(fetch_identity_required(host, &cfg).await?);
-    store::save_config(host, &cfg).await?;
-    let status = status_from_config(Some(&cfg));
-    register_account(host, &status).await;
-    emit_updated(host, &status).await;
-    Ok(status)
-}
-
-pub(crate) async fn sign_out<H: Host>(host: &H) -> Result<GithubStatusRes, HostError> {
-    if host.cloud() {
-        return Err(crate::cloud::cloud_settings_error());
-    }
-    store::clear_config(host).await?;
-    let status = status_from_config(None);
-    register_account(host, &status).await;
-    emit_updated(host, &status).await;
-    Ok(status)
-}
-
-pub(crate) async fn get_credential<H: Host>(
-    host: &H,
-    req: AccountCredentialReq,
-) -> Result<AccountCredentialRes, HostError> {
-    if host.cloud() {
-        return Err(HostError::new(
-            "forbidden_caller",
-            "Cloud GitHub credentials are only available inside the Cloud authority and are never exposed to callers.",
-        ));
-    }
-    let cfg = require_config(host).await?;
-    let allowed = allowed_hosts_for(&cfg);
-    let wanted = req.host.trim().to_ascii_lowercase();
-    if wanted.is_empty() || !allowed.iter().any(|h| h == &wanted) {
-        return Err(HostError::new(
-            "host_not_allowed",
-            format!("GitHub credentials cannot be sent to host `{wanted}`."),
-        ));
-    }
-    Ok(AccountCredentialRes {
-        scheme: "Bearer".to_owned(),
-        token: cfg.token,
-        allowed_hosts: allowed,
-        identity: cfg.account,
-    })
-}
-
-fn allowed_hosts_for(cfg: &GithubConfig) -> Vec<String> {
-    let host = extract_url_host(api_base(cfg)).unwrap_or_default();
-    if host == "api.github.com" || host == "github.com" || host.is_empty() {
-        vec!["api.github.com".to_owned(), "github.com".to_owned()]
-    } else {
-        vec![host]
-    }
 }
 
 pub(crate) fn extract_url_host(url: &str) -> Option<String> {
@@ -174,15 +53,57 @@ pub(crate) fn extract_url_host(url: &str) -> Option<String> {
 }
 
 pub(crate) async fn require_config<H: Host>(host: &H) -> Result<GithubConfig, HostError> {
-    if host.cloud() {
-        return crate::cloud::config(host).await;
+    crate::cloud::config(host).await
+}
+
+async fn gh_cli_token<H: Host>(host: &H, timeout_ms: u64) -> Result<String, HostError> {
+    let req = ShellRunReq {
+        cwd: ".".to_owned(),
+        command: "gh auth token".to_owned(),
+        timeout_ms: Some(timeout_ms),
+        session_id: None,
+        stdin: None,
+    };
+    let res: ShellRunRes = call_json(host, services::SHELL_LOCAL, "run", &req)
+        .await
+        .map_err(|error| {
+            if matches!(
+                error.code.as_str(),
+                "service_not_found" | "unknown_service" | "unknown_method"
+            ) {
+                HostError::new(
+                    "github_cli_unavailable",
+                    "GitHub CLI import is only available in the desktop app.",
+                )
+            } else {
+                HostError::new(
+                    "github_cli_unavailable",
+                    "Could not read the GitHub CLI login. Run `gh auth login` and try again.",
+                )
+            }
+        })?;
+    let token = res.stdout.trim().to_owned();
+    if res.exit_code != 0 || token.is_empty() {
+        return Err(HostError::new(
+            "github_cli_unavailable",
+            "No GitHub CLI login found. Run `gh auth login` and try again.",
+        ));
     }
-    store::load_config(host).await?.ok_or_else(|| {
-        HostError::new(
-            "github_unconfigured",
-            "GitHub is not connected. Connect a GitHub account in Settings -> GitHub.",
-        )
-    })
+    if token.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err(HostError::new(
+            "github_cli_invalid",
+            "GitHub CLI returned an invalid token. Run `gh auth login` and try again.",
+        ));
+    }
+    Ok(token)
+}
+
+pub(crate) async fn gh_cli_ready<H: Host>(host: &H) -> bool {
+    gh_cli_token(host, 800).await.is_ok()
+}
+
+pub(crate) async fn discover_gh_cli_token<H: Host>(host: &H) -> Result<String, HostError> {
+    gh_cli_token(host, 4_000).await
 }
 
 pub(crate) fn api_base(cfg: &GithubConfig) -> &str {
@@ -194,20 +115,11 @@ pub(crate) fn api_base(cfg: &GithubConfig) -> &str {
 }
 
 pub(crate) fn config_marker(cfg: &GithubConfig) -> String {
-    if let Some(marker) = crate::cloud::cloud_marker(cfg) {
-        return marker;
-    }
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in cfg.token.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    let mode = match cfg.auth_mode {
-        GithubAuthMode::Token => "token",
-        GithubAuthMode::AppInstallation => "app_installation",
-        GithubAuthMode::GhCli => "gh_cli",
-    };
-    format!("{hash:016x}:{mode}:{}", api_base(cfg))
+    format!(
+        "cloud:{}:{}",
+        cfg.credential_generation.unwrap_or_default(),
+        cfg.policy_revision.unwrap_or_default()
+    )
 }
 
 pub(crate) fn account_label(cfg: &GithubConfig) -> String {
@@ -258,39 +170,17 @@ async fn send_request<H: Host>(
     url: &str,
     body: Option<&Value>,
 ) -> Result<HttpResponse, HostError> {
-    if host.cloud() {
-        let base = api_base(cfg);
-        let relative = url
-            .strip_prefix(base)
-            .filter(|path| path.starts_with('/'))
-            .ok_or_else(|| {
-                HostError::new("invalid_argument", "Cloud GitHub requests must use relative API paths.")
-            })?;
-        return crate::cloud::api_request(host, cfg, method, relative, body).await;
-    }
-    let mut headers = BTreeMap::new();
-    headers.insert("authorization".to_owned(), format!("Bearer {}", cfg.token));
-    headers.insert("accept".to_owned(), ACCEPT_HEADER.to_owned());
-    headers.insert("x-github-api-version".to_owned(), API_VERSION.to_owned());
-    headers.insert("user-agent".to_owned(), USER_AGENT.to_owned());
-    let serialized = match body {
-        Some(value) => {
-            headers.insert("content-type".to_owned(), "application/json".to_owned());
-            Some(
-                serde_json::to_string(value)
-                    .map_err(|error| HostError::new("serialize", error.to_string()))?,
+    let base = api_base(cfg);
+    let relative = url
+        .strip_prefix(base)
+        .filter(|path| path.starts_with('/'))
+        .ok_or_else(|| {
+            HostError::new(
+                "invalid_argument",
+                "GitHub requests must use relative API paths.",
             )
-        }
-        None => None,
-    };
-    let req = HttpRequest {
-        method: method.to_owned(),
-        url: url.to_owned(),
-        headers,
-        body: serialized,
-        timeout_ms: None,
-    };
-    call_json(host, services::HTTP, "request", &req).await
+        })?;
+    crate::cloud::api_request(host, cfg, method, relative, body).await
 }
 
 fn parse_github_response(url: &str, resp: &HttpResponse) -> Result<Value, HostError> {
@@ -313,84 +203,6 @@ fn parse_github_response(url: &str, resp: &HttpResponse) -> Result<Value, HostEr
     }
     serde_json::from_str(&resp.body)
         .map_err(|error| HostError::new("github_decode", error.to_string()))
-}
-
-async fn discover_cli_config<H: Host>(host: &H) -> Option<GithubConfig> {
-    let req = ShellRunReq {
-        cwd: ".".to_owned(),
-        command: "gh auth token".to_owned(),
-        timeout_ms: Some(4_000),
-        session_id: None,
-        stdin: None,
-    };
-    let res: ShellRunRes = call_json(host, services::SHELL_LOCAL, "run", &req)
-        .await
-        .ok()?;
-    if res.exit_code != 0 {
-        return None;
-    }
-    let token = res.stdout.trim().to_owned();
-    if token.is_empty() {
-        return None;
-    }
-    Some(GithubConfig {
-        token,
-        auth_mode: GithubAuthMode::GhCli,
-        account: None,
-        app_id: None,
-        installation_id: None,
-        api_base: None,
-        credential_generation: None,
-        policy_revision: None,
-    })
-}
-
-async fn fetch_identity_required<H: Host>(
-    host: &H,
-    cfg: &GithubConfig,
-) -> Result<String, HostError> {
-    fetch_identity(host, cfg).await.ok_or_else(|| {
-        HostError::new(
-            "github_auth_invalid",
-            "GitHub rejected the credential or it has no accessible repositories. Connect a write-capable account.",
-        )
-    })
-}
-
-async fn fetch_identity<H: Host>(host: &H, cfg: &GithubConfig) -> Option<String> {
-    if let Ok(user) = request_json(host, cfg, "GET", "/user", None).await
-        && let Some(login) = user.get("login").and_then(Value::as_str)
-        && !login.trim().is_empty()
-    {
-        return Some(login.to_owned());
-    }
-    installation_owner(host, cfg).await
-}
-
-async fn installation_owner<H: Host>(host: &H, cfg: &GithubConfig) -> Option<String> {
-    if cfg.auth_mode != GithubAuthMode::AppInstallation && cfg.installation_id.is_none() {
-        return None;
-    }
-    let repos = request_json(
-        host,
-        cfg,
-        "GET",
-        "/installation/repositories?per_page=1",
-        None,
-    )
-    .await
-    .ok()?;
-    repos
-        .get("repositories")
-        .and_then(Value::as_array)?
-        .iter()
-        .find_map(|repo| {
-            repo.get("owner")
-                .and_then(|owner| owner.get("login"))
-                .and_then(Value::as_str)
-                .filter(|login| !login.trim().is_empty())
-                .map(str::to_owned)
-        })
 }
 
 pub(crate) async fn repo_permissions<H: Host>(
@@ -439,13 +251,17 @@ pub(crate) fn status_from_config(cfg: Option<&GithubConfig>) -> GithubStatusRes 
     }
 }
 
-async fn register_account<H: Host>(host: &H, status: &GithubStatusRes) {
-    let detail = match status.auth_mode {
-        Some(GithubAuthMode::AppInstallation) => Some("GitHub App".to_owned()),
-        Some(GithubAuthMode::GhCli) => Some("GitHub CLI".to_owned()),
-        Some(GithubAuthMode::Token) => Some("GitHub Token".to_owned()),
-        None => None,
-    };
+pub(crate) async fn unregister_account<H: Host>(host: &H) {
+    let _ = call_void(
+        host,
+        services::ACCOUNTS,
+        "unregister",
+        &json!({"id":"github"}),
+    )
+    .await;
+}
+
+pub(crate) async fn register_account<H: Host>(host: &H, status: &GithubStatusRes) {
     let req = RegisterAccountReq {
         provider: AccountProvider {
             id: "github".to_owned(),
@@ -461,9 +277,9 @@ async fn register_account<H: Host>(host: &H, status: &GithubStatusRes) {
                 AccountStatus::SignedOut
             },
             identity: status.account.clone(),
-            detail,
-            sign_in_action: Some("sign_in".to_owned()),
-            sign_out_action: Some("sign_out".to_owned()),
+            detail: None,
+            sign_in_action: None,
+            sign_out_action: None,
         },
     };
     let _ = call_void(host, services::ACCOUNTS, "register", &req).await;

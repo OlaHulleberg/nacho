@@ -36,34 +36,6 @@ pub(crate) enum WriteState {
     Expired,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum WritePolicy {
-    #[default]
-    FullAccess,
-    Ask,
-}
-
-impl WritePolicy {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::FullAccess => "full_access",
-            Self::Ask => "ask",
-        }
-    }
-
-    pub(crate) fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "full_access" | "full-access" | "allow_all" | "allow-all" | "auto" => {
-                Some(Self::FullAccess)
-            }
-            "ask" | "ask_before_writing" | "ask-before-writing" | "read_only" | "read-only"
-            | "supervised" => Some(Self::Ask),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CredentialIssue {
     pub config_marker: String,
@@ -241,7 +213,7 @@ pub(crate) async fn direct<H: Host>(
     prepare::validate_direct(method, &input)?;
     let cfg = client::require_config(host).await?;
     let access = policy::direct(host, &cfg, method, &input).await?;
-    if access == WritePolicy::Ask {
+    if access != GithubCloudWritePolicy::FullAccess {
         return Err(HostError::new(
             "approval_required",
             "This GitHub write requires human approval because GitHub write access is set to Ask before writing. Use the Nacho GitHub tool or switch Settings -> GitHub to Full access.",
@@ -261,9 +233,6 @@ async fn apply_always<H: Host>(
     request: &mut WriteRequest,
     cfg: &mut GithubConfig,
 ) -> Result<(), HostError> {
-    if !host.cloud() {
-        return set_policy(host, WritePolicy::FullAccess).await;
-    }
     let view = crate::cloud::set_policy(
         host,
         GithubCloudWritePolicy::FullAccess,
@@ -308,9 +277,8 @@ async fn reject_request<H: Host>(
     request.state = WriteState::Rejected;
     request.result_ok = Some(false);
     request.result_summary = Some("Rejected by user".to_owned());
-    request.result_output = Some(
-        "The user rejected this GitHub write request. Do not retry automatically.".to_owned(),
-    );
+    request.result_output =
+        Some("The user rejected this GitHub write request. Do not retry automatically.".to_owned());
     request.finish_marker = Some("finished".to_owned());
     claim(host, &request, expected).await?;
     emit_pending_ui(host).await;
@@ -359,9 +327,9 @@ pub(crate) async fn decide<H: Host>(
     }
     let (mut request, mut cfg, access) =
         match prepare_dispatch_config(host, request, expected.clone()).await? {
-        Ok(prepared) => prepared,
-        Err(result) => return Ok(result),
-    };
+            Ok(prepared) => prepared,
+            Err(result) => return Ok(result),
+        };
     request.state = WriteState::Dispatching;
     claim(host, &request, expected).await?;
     let grant = match decision {
@@ -464,7 +432,8 @@ pub(super) async fn record_credential_failure<H: Host>(
     }
     let issue = CredentialIssue {
         config_marker: client::config_marker(cfg),
-        message: "GitHub rejected the last write. Connect a write-capable account to try again.".to_owned(),
+        message: "GitHub rejected the last write. Connect a write-capable account to try again."
+            .to_owned(),
         at_ms: now_ms(),
     };
     store::put_value(host, store::CREDENTIAL_ISSUE_KEY, encode(&issue)?).await?;
@@ -569,39 +538,13 @@ pub(crate) async fn save_request<H: Host>(
     store::put_value(host, &request_key(&request.id), encode(request)?).await
 }
 
-pub(crate) async fn load_policy<H: Host>(host: &H) -> Result<WritePolicy, HostError> {
-    if host.cloud() {
-        let view = crate::cloud::account(host).await?;
-        return Ok(crate::cloud::write_policy(&view));
-    }
-    match store::get_value(host, store::WRITE_POLICY_KEY).await {
-        Ok(Some(value)) => Ok(decode(value).unwrap_or(WritePolicy::Ask)),
-        Ok(None) => Ok(WritePolicy::default()),
-        Err(_) => Ok(WritePolicy::Ask),
-    }
-}
-
-pub(crate) async fn set_policy<H: Host>(host: &H, policy: WritePolicy) -> Result<(), HostError> {
-    if host.cloud() {
-        let cloud_policy = match policy {
-            WritePolicy::FullAccess => GithubCloudWritePolicy::FullAccess,
-            WritePolicy::Ask => GithubCloudWritePolicy::Ask,
-        };
-        crate::cloud::update_policy(host, cloud_policy, &json!({})).await?;
-        crate::cloud::emit_invalidation(host).await;
-        emit_state_ui(host).await;
-        return Ok(());
-    }
-    policy::invalidate_local_grants(host).await?;
-    store::put_value(host, store::WRITE_POLICY_KEY, encode(&policy)?).await?;
-    emit_state_ui(host).await;
-    Ok(())
-}
-
-pub(crate) async fn clear_credential_state<H: Host>(host: &H) -> Result<(), HostError> {
-    policy::invalidate_local_grants(host).await?;
-    store::delete_key(host, store::GRANT_KEY).await?;
-    store::delete_key(host, store::CREDENTIAL_ISSUE_KEY).await?;
+pub(crate) async fn set_policy<H: Host>(
+    host: &H,
+    policy: GithubCloudWritePolicy,
+    payload: &Value,
+) -> Result<(), HostError> {
+    crate::cloud::update_policy(host, policy, payload).await?;
+    crate::cloud::emit_invalidation(host).await;
     emit_state_ui(host).await;
     Ok(())
 }
@@ -615,8 +558,8 @@ pub(crate) async fn load_credential_issue<H: Host>(
     decode(value).map(Some)
 }
 
-pub(crate) async fn reset_grants<H: Host>(host: &H) -> Result<(), HostError> {
-    set_policy(host, WritePolicy::Ask).await?;
+pub(crate) async fn reset_grants<H: Host>(host: &H, payload: &Value) -> Result<(), HostError> {
+    set_policy(host, GithubCloudWritePolicy::Ask, payload).await?;
     store::delete_key(host, store::GRANT_KEY).await?;
     store::delete_key(host, store::CREDENTIAL_ISSUE_KEY).await?;
     emit_state_ui(host).await;
@@ -642,7 +585,8 @@ pub(crate) async fn migrate_cloud<H: Host>(host: &H) -> Result<(), HostError> {
         }
         request.state = WriteState::Failed;
         request.result_ok = Some(false);
-        request.result_summary = Some("Cloud GitHub settings changed; reconnect GitHub.".to_owned());
+        request.result_summary =
+            Some("Cloud GitHub settings changed; reconnect GitHub.".to_owned());
         request.result_output = Some(
             "Cloud GitHub account settings changed. Reconnect the account in Cloud settings, then ask the agent to retry."
                 .to_owned(),
@@ -655,26 +599,16 @@ pub(crate) async fn migrate_cloud<H: Host>(host: &H) -> Result<(), HostError> {
 fn op_scope(op: &WriteOp) -> (Option<(&str, &str)>, Option<&str>) {
     match op {
         WriteOp::CreateRepo(_) => (None, None),
-        WriteOp::CreateBranch { args, .. } => (
-            Some((&args.owner, &args.repo)),
-            Some(args.branch.as_str()),
-        ),
-        WriteOp::PutFile { args, .. } => (
-            Some((&args.owner, &args.repo)),
-            args.branch.as_deref(),
-        ),
-        WriteOp::CommitFiles(args) => (
-            Some((&args.owner, &args.repo)),
-            Some(args.branch.as_str()),
-        ),
+        WriteOp::CreateBranch { args, .. } => {
+            (Some((&args.owner, &args.repo)), Some(args.branch.as_str()))
+        }
+        WriteOp::PutFile { args, .. } => (Some((&args.owner, &args.repo)), args.branch.as_deref()),
+        WriteOp::CommitFiles(args) => (Some((&args.owner, &args.repo)), Some(args.branch.as_str())),
         WriteOp::CreatePr { args, .. } => (Some((&args.owner, &args.repo)), None),
         WriteOp::MergePr { args, .. } => (Some((&args.owner, &args.repo)), None),
         WriteOp::CreateIssue(args) => (Some((&args.owner, &args.repo)), None),
         WriteOp::CommentIssue(args) => (Some((&args.owner, &args.repo)), None),
-        WriteOp::PushBranch(spec) => (
-            Some((&spec.owner, &spec.repo)),
-            Some(spec.branch.as_str()),
-        ),
+        WriteOp::PushBranch(spec) => (Some((&spec.owner, &spec.repo)), Some(spec.branch.as_str())),
     }
 }
 
@@ -701,8 +635,9 @@ pub(crate) async fn cancel_session<H: Host>(host: &H, session_id: &str) -> Resul
 }
 
 pub(crate) async fn write_state<H: Host>(host: &H) -> Result<Value, HostError> {
-    let cfg = client::require_config(host).await.ok();
-    let policy = load_policy(host).await?;
+    let view = crate::cloud::account(host).await?;
+    let cfg = crate::cloud::config_from_view(&view).ok();
+    let policy = view.policy;
     let issue = load_credential_issue(host).await?.filter(|issue| {
         cfg.as_ref()
             .is_some_and(|cfg| client::config_marker(cfg) == issue.config_marker)

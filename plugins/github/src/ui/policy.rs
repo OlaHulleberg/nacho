@@ -2,217 +2,298 @@ use nacho_contracts::ui::{DropdownItem, DropdownTriggerStyle, MenuDivider, MenuP
 
 use super::*;
 
-pub(super) fn group(policy: WritePolicy, pending: usize) -> UiNode {
-    let (_, description, _) = write_policy_meta(policy);
-    let policy_row = identity(
-        "shield",
-        "Local write access",
-        description,
-        boxed(
-            NodeStyle {
-                width: Some(176),
-                ..Default::default()
-            },
-            vec![write_policy_dropdown(policy)],
-        ),
-    );
-    let mut rows = vec![
-        policy_row,
-        UiNode::Divider,
-        identity(
-            "message-square",
-            "Thread approvals",
-            "Clear “Always accept” choices on this device. Keep the default and repository rules.",
-            button(
-                "github-clear-threads",
-                "Clear approvals",
-                "clear_thread_grants",
-                None,
-            ),
-        ),
-    ];
-    if pending > 0 {
-        rows.push(UiNode::Divider);
-        rows.push(pending_row(pending));
-    }
-    section(rows)
+const APP_INSTALL_URL: &str = "https://github.com/apps/nacho-harness-cloud/installations/new";
+
+pub(super) fn unavailable() -> UiNode {
+    section(vec![identity(
+        "triangle-alert",
+        "GitHub settings are unavailable",
+        "Check your connection and try again.",
+        cloud_action_button("github-retry", "Retry", "cloud_retry", json!({})),
+    )])
 }
 
-pub(super) fn pending_row(pending: usize) -> UiNode {
-    let plural = if pending == 1 { "" } else { "s" };
-    let label = format!("{pending} pending write approval{plural}");
+fn pending_row(pending: usize) -> UiNode {
+    let label = if pending == 1 {
+        "1 request needs your approval".to_owned()
+    } else {
+        format!("{pending} requests need your approval")
+    };
     inset(vec![line(vec![
         icon("clock", UiTone::Muted),
         grow(vec![
-            text(&label, TextSize::Sm, UiTone::Default),
-            text(
-                "Open a request in For you to review it in its thread.",
-                TextSize::Xs,
-                UiTone::Muted,
-            ),
+            bold(&label),
+            text("Review in For you.", TextSize::Xs, UiTone::Muted),
         ]),
     ])])
 }
 
-fn write_policy_meta(policy: WritePolicy) -> (&'static str, &'static str, &'static str) {
-    match policy {
-        WritePolicy::FullAccess => (
-            "Full access",
-            "Allow writes by default. Repository rules can restrict access.",
-            "shield-off",
-        ),
-        WritePolicy::Ask => (
-            "Ask before writing",
-            "Ask before writing unless a repository rule or thread approval allows it.",
-            "shield",
-        ),
-    }
-}
-
-fn write_policy_dropdown(active: WritePolicy) -> UiNode {
-    let (active_label, _, active_icon) = write_policy_meta(active);
-    let items = [WritePolicy::FullAccess, WritePolicy::Ask]
-        .into_iter()
-        .map(|policy| {
-            let (label, description, icon) = write_policy_meta(policy);
-            DropdownItem {
-                id: format!("github-write-policy-{}", policy.as_str()),
-                label: label.to_owned(),
-                subtitle: Some(description.to_owned()),
-                icon: Some(icon.to_owned()),
-                badge: None,
-                group: None,
-                group_icon: None,
-                subgroup: None,
-                subgroup_icon: None,
-                detail: None,
-                divider: MenuDivider::None,
-                active: active == policy,
-                disabled: false,
-                tone: UiTone::Default,
-                service: services::GITHUB.to_owned(),
-                plugin_id: ID.to_owned(),
-                action_id: "set_write_policy".to_owned(),
-                payload: json!({ "policy": policy.as_str() }),
-                pin: None,
-            }
-        })
-        .collect();
-    UiNode::Dropdown {
-        id: "github-write-policy".to_owned(),
-        search_placeholder: None,
-        label: active_label.to_owned(),
-        subtitle: None,
-        icon: Some(active_icon.to_owned()),
-        avatar: None,
-        status_tone: None,
-        variant: ButtonVariant::Secondary,
-        trigger_style: DropdownTriggerStyle::Default,
-        placement: MenuPlacement::Bottom,
-        menu_animation: None,
-        items,
-        side_panel: None,
-        header_action: None,
-        rail_actions: Vec::new(),
-        on_open_action: None,
-    }
-}
-
-pub(super) fn cloud_account(
-    view: Option<&GithubCloudAccountView>,
-    errors: &[String],
-    allow_mutations: bool,
+pub(super) fn account(
+    view: &GithubCloudAccountView,
+    pending: usize,
+    allow_gh_cli: bool,
+    gh_cli_ready: bool,
 ) -> UiNode {
-    let mut rows = vec![inset(vec![line(vec![
-        icon("cloud", UiTone::Muted),
-        grow(vec![
-            bold("Cloud account"),
-            text(
-                "Cloud sessions and Git pushes use this account. Credentials stay encrypted in the Cloud.",
-                TextSize::Xs,
-                UiTone::Muted,
-            ),
-        ]),
-    ])])];
-    match view {
-        Some(view) => rows.extend(cloud_connected_rows(view, allow_mutations)),
-        None if !errors.is_empty() => {}
-        None => rows.push(inset(vec![text(
-            "Cloud GitHub settings are unavailable. Reconnect a ready Cloud runtime to manage the Cloud account.",
-            TextSize::Xs,
-            UiTone::Muted,
-        )])),
+    let mut rows = if view.connected {
+        vec![connected_identity(view)]
+    } else if let Some(flow) = view.device_flow.as_ref() {
+        vec![device_pending_panel(view, flow, allow_gh_cli)]
+    } else {
+        vec![connect_panel(view, allow_gh_cli, gh_cli_ready)]
+    };
+    if pending > 0 {
+        rows.extend([UiNode::Divider, pending_row(pending)]);
     }
-    for message in errors {
-        rows.push(inset(vec![line(vec![
-            icon("triangle-alert", UiTone::Warning),
-            grow(vec![text(message, TextSize::Xs, UiTone::Default)]),
-        ])]));
+    if view.connected {
+        rows.extend([
+            UiNode::Divider,
+            identity(
+                "shield",
+                "Default access",
+                description(view.policy),
+                boxed(
+                    NodeStyle {
+                        width: Some(176),
+                        ..Default::default()
+                    },
+                    vec![cloud_policy_dropdown(view)],
+                ),
+            ),
+            UiNode::Divider,
+            manage(view, allow_gh_cli),
+        ]);
     }
     section(rows)
 }
 
-fn cloud_connected_rows(view: &GithubCloudAccountView, allow_mutations: bool) -> Vec<UiNode> {
-    let mut rows = Vec::new();
-    if view.connected {
-        let account_name = view.account.as_deref().unwrap_or("GitHub");
-        let mode = auth_label(view.auth_mode);
-        let detail = format!(
-            "{mode} · Default access · {}",
-            cloud_policy_label(view.policy)
-        );
-        let controls = if allow_mutations {
-            cloud_controls(view)
-        } else {
-            line(vec![cloud_policy_dropdown(view)])
-        };
-        rows.push(inset(vec![line(vec![
-            icon("github", UiTone::Muted),
-            grow(vec![
-                bold(&format!("Connected as {account_name}")),
-                text(&detail, TextSize::Xs, UiTone::Muted),
-                controls,
-            ]),
-        ])]));
-        rows.push(UiNode::Divider);
-        rows.push(cloud_thread_approvals(view));
-    } else {
-        rows.push(inset(vec![text(
-            "Not connected. Connect a GitHub token in Cloud settings to let Cloud sessions read and write GitHub.",
-            TextSize::Xs,
-            UiTone::Default,
-        )]));
-        if allow_mutations {
-            rows.push(cloud_connect_form(view));
-        }
-    }
-    if let Some(warning) = view.warning.as_deref() {
-        rows.push(line(vec![
+fn connected_identity(view: &GithubCloudAccountView) -> UiNode {
+    let name = view.account.as_deref().unwrap_or("GitHub");
+    let mut identity = vec![line(vec![
+        icon("github", UiTone::Muted),
+        bold(&format!("Connected as {name}")),
+    ])];
+    if let Some(warning) = view.warning.as_deref().filter(|s| !s.trim().is_empty()) {
+        identity.push(line(vec![
             icon("triangle-alert", UiTone::Warning),
             grow(vec![text(warning, TextSize::Xs, UiTone::Default)]),
         ]));
     }
-    rows
+    if view.auth_mode == Some(GithubAuthMode::AppUser) {
+        identity.push(line(vec![
+            grow(vec![UiNode::Markdown {
+                id: "github-app-install-link".to_owned(),
+                content: format!("[Install or manage repositories on GitHub]({APP_INSTALL_URL})"),
+                stream_smooth: false,
+            }]),
+            cloud_action_button(
+                "github-cloud-check-installation",
+                "Check access",
+                "cloud_check_installation",
+                versions(view),
+            ),
+        ]));
+    }
+    inset(identity)
 }
 
-fn cloud_thread_approvals(view: &GithubCloudAccountView) -> UiNode {
-    let payload = json!({
-        "policy": view.policy,
-        "expected_generation": view.credential_generation,
-        "expected_policy_revision": view.policy_revision,
+fn connect_panel(
+    view: &GithubCloudAccountView,
+    allow_gh_cli: bool,
+    gh_cli_ready: bool,
+) -> UiNode {
+    let mut form = vec![
+        bold("Connect GitHub"),
+        text(
+            "Let Nacho work with your repositories.",
+            TextSize::Sm,
+            UiTone::Muted,
+        ),
+        device_start_row(view),
+    ];
+    if allow_gh_cli && gh_cli_ready {
+        form.push(line(vec![
+            grow(vec![text(
+                "Or use your local GitHub CLI login.",
+                TextSize::Xs,
+                UiTone::Muted,
+            )]),
+            gh_cli_action_button(view, "Continue with gh CLI", ButtonVariant::Secondary),
+        ]));
+    }
+    form.push(UiNode::Collapsible {
+        id: "github-cloud-token-fallback".to_owned(),
+        title: "Use a personal access token".to_owned(),
+        subtitle: None,
+        trailing: None,
+        icon: Some("key-round".to_owned()),
+        tone: UiTone::Default,
+        default_open: false,
+        live: false,
+        children: vec![token_form(view, false)],
     });
+    form.push(text(
+        "Stored only in your own Nacho deployment, never on central Nacho infrastructure. Only you can access it.",
+        TextSize::Xs,
+        UiTone::Muted,
+    ));
+    inset(form)
+}
+
+fn device_start_row(view: &GithubCloudAccountView) -> UiNode {
+    line(vec![
+        grow(vec![
+            bold("Use your GitHub account"),
+            text(
+                "Authorize Nacho on GitHub without copying a token.",
+                TextSize::Xs,
+                UiTone::Muted,
+            ),
+        ]),
+        device_start_button(view),
+    ])
+}
+
+fn device_pending_panel(
+    view: &GithubCloudAccountView,
+    flow: &GithubCloudDeviceFlowView,
+    desktop: bool,
+) -> UiNode {
+    let code = UiNode::RichText {
+        value: flow.user_code.clone(),
+        size: TextSize::Lg,
+        tone: UiTone::Default,
+        bold: true,
+        mono: true,
+        truncate: false,
+        color: None,
+        size_px: None,
+        weight: None,
+    };
+    let mut actions = vec![
+        device_check_button(view),
+        device_copy_button(&flow.user_code),
+        device_cancel_button(view),
+    ];
+    if desktop {
+        actions.push(device_open_button(&flow.verification_uri));
+    }
+    inset(vec![
+        bold("Authorize GitHub"),
+        text(
+            "Enter this code on GitHub to connect Nacho.",
+            TextSize::Sm,
+            UiTone::Muted,
+        ),
+        boxed(
+            NodeStyle {
+                padding_x: Some(12),
+                padding_y: Some(10),
+                radius: Some(8),
+                bg: Some(SurfaceBg::Hover),
+                ..Default::default()
+            },
+            vec![code],
+        ),
+        line(actions),
+        UiNode::Markdown {
+            id: "github-device-link".to_owned(),
+            content: format!("[Open GitHub device sign-in]({})", flow.verification_uri),
+            stream_smooth: false,
+        },
+        text(
+            "Waiting for you to authorize Nacho on GitHub. Your GitHub authorization is stored only in your own Nacho deployment.",
+            TextSize::Xs,
+            UiTone::Muted,
+        ),
+    ])
+}
+
+fn description(policy: GithubCloudWritePolicy) -> &'static str {
+    match policy {
+        GithubCloudWritePolicy::ReadOnly => "Nacho can read repositories without making changes.",
+        GithubCloudWritePolicy::Ask => {
+            "Nacho asks before writing unless a rule or approval allows it."
+        }
+        GithubCloudWritePolicy::FullAccess => {
+            "Nacho can write without asking by default. Rules can still restrict access or branches."
+        }
+    }
+}
+
+fn versions(view: &GithubCloudAccountView) -> Value {
+    json!({"expected_generation":view.credential_generation,"expected_policy_revision":view.policy_revision})
+}
+
+fn manage(view: &GithubCloudAccountView, allow_gh_cli: bool) -> UiNode {
+    let mut approval = versions(view);
+    approval["policy"] = json!(view.policy);
     let clear = cloud_action_button(
         "github-cloud-clear-threads",
         "Clear approvals",
         "cloud_clear_thread_grants",
-        payload,
+        approval,
     );
-    identity(
-        "message-square",
-        "Thread approvals",
-        "Clear “Always accept” choices across Cloud threads. Keep the default and repository rules.",
-        clear,
-    )
+    let disconnect = cloud_action_button(
+        "github-cloud-disconnect",
+        "Disconnect",
+        "cloud_disconnect",
+        versions(view),
+    );
+    let reset = cloud_action_button("github-cloud-reset", "Reset", "cloud_reset", versions(view));
+    inset(vec![UiNode::Collapsible {
+        id: "github-manage".to_owned(),
+        title: "Manage account".to_owned(),
+        subtitle: None,
+        trailing: None,
+        icon: Some("settings".to_owned()),
+        tone: UiTone::Default,
+        default_open: false,
+        live: false,
+        children: vec![
+            identity(
+                "message-square",
+                "Remembered approvals",
+                "Forget “Always accept” choices across all threads. Default access and repository rules stay.",
+                clear,
+            ),
+            UiNode::Divider,
+            token_management(view, allow_gh_cli),
+            UiNode::Divider,
+            identity(
+                "unlink",
+                "Disconnect GitHub",
+                "Removes the token and keeps your rules.",
+                disconnect,
+            ),
+            UiNode::Divider,
+            identity(
+                "trash-2",
+                "Reset GitHub",
+                "Disconnects, removes rules, and restores Full access.",
+                reset,
+            ),
+        ],
+    }])
+}
+
+fn token_management(view: &GithubCloudAccountView, allow_gh_cli: bool) -> UiNode {
+    let mut form = vec![bold("Replace token"), token_form(view, true)];
+    if allow_gh_cli {
+        form.push(line(vec![
+            grow(vec![text(
+                "Or use your local GitHub CLI login.",
+                TextSize::Xs,
+                UiTone::Muted,
+            )]),
+            gh_cli_button(view),
+        ]));
+    }
+    form.push(text(
+        "Your token stays in your own Nacho deployment. Central Nacho never receives or stores it.",
+        TextSize::Xs,
+        UiTone::Muted,
+    ));
+    inset(form)
 }
 
 pub(super) fn cloud_policy_label(policy: GithubCloudWritePolicy) -> &'static str {
@@ -223,25 +304,17 @@ pub(super) fn cloud_policy_label(policy: GithubCloudWritePolicy) -> &'static str
     }
 }
 
-fn cloud_controls(view: &GithubCloudAccountView) -> UiNode {
-    let payload = json!({
-        "expected_generation": view.credential_generation,
-        "expected_policy_revision": view.policy_revision
-    });
-    line(vec![
-        cloud_policy_dropdown(view),
-        cloud_action_button("github-cloud-disconnect", "Disconnect", "cloud_disconnect", payload.clone()),
-        cloud_action_button("github-cloud-reset", "Reset", "cloud_reset", payload),
-    ])
-}
-
 fn cloud_action_button(id: &str, label: &str, action: &str, payload: Value) -> UiNode {
     UiNode::ActionButton {
         id: id.to_owned(),
         label: Some(label.to_owned()),
         icon: None,
         tooltip: None,
-        variant: ButtonVariant::Secondary,
+        variant: if action == "cloud_reset" {
+            ButtonVariant::Danger
+        } else {
+            ButtonVariant::Secondary
+        },
         service: services::GITHUB.to_owned(),
         plugin_id: ID.to_owned(),
         action_id: action.to_owned(),
@@ -252,24 +325,149 @@ fn cloud_action_button(id: &str, label: &str, action: &str, payload: Value) -> U
     }
 }
 
-fn cloud_connect_form(view: &GithubCloudAccountView) -> UiNode {
+fn gh_cli_button(view: &GithubCloudAccountView) -> UiNode {
+    gh_cli_action_button(view, "Use gh CLI", ButtonVariant::Secondary)
+}
+
+fn device_start_button(view: &GithubCloudAccountView) -> UiNode {
+    UiNode::ActionButton {
+        id: "github-device-start".to_owned(),
+        label: Some("Connect with GitHub".to_owned()),
+        icon: Some("github".to_owned()),
+        tooltip: None,
+        variant: ButtonVariant::Primary,
+        service: services::GITHUB.to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "cloud_device_start".to_owned(),
+        payload: versions(view),
+        field_ids: Vec::new(),
+        disabled: false,
+        loading: false,
+    }
+}
+
+fn device_check_button(view: &GithubCloudAccountView) -> UiNode {
+    UiNode::ActionButton {
+        id: "github-device-check".to_owned(),
+        label: Some("Check connection".to_owned()),
+        icon: Some("refresh-cw".to_owned()),
+        tooltip: None,
+        variant: ButtonVariant::Primary,
+        service: services::GITHUB.to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "cloud_device_poll".to_owned(),
+        payload: versions(view),
+        field_ids: Vec::new(),
+        disabled: false,
+        loading: false,
+    }
+}
+
+fn device_copy_button(code: &str) -> UiNode {
+    UiNode::ActionButton {
+        id: "github-device-copy".to_owned(),
+        label: Some("Copy code".to_owned()),
+        icon: Some("copy".to_owned()),
+        tooltip: None,
+        variant: ButtonVariant::Secondary,
+        service: "client.clipboard".to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "copy".to_owned(),
+        payload: json!({"text": code}),
+        field_ids: Vec::new(),
+        disabled: false,
+        loading: false,
+    }
+}
+
+fn device_cancel_button(view: &GithubCloudAccountView) -> UiNode {
+    UiNode::ActionButton {
+        id: "github-device-cancel".to_owned(),
+        label: Some("Cancel".to_owned()),
+        icon: None,
+        tooltip: None,
+        variant: ButtonVariant::Secondary,
+        service: services::GITHUB.to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "cloud_device_cancel".to_owned(),
+        payload: versions(view),
+        field_ids: Vec::new(),
+        disabled: false,
+        loading: false,
+    }
+}
+
+fn device_open_button(url: &str) -> UiNode {
+    UiNode::ActionButton {
+        id: "github-device-open".to_owned(),
+        label: Some("Open browser".to_owned()),
+        icon: Some("external-link".to_owned()),
+        tooltip: None,
+        variant: ButtonVariant::Secondary,
+        service: services::GITHUB.to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "cloud_device_open".to_owned(),
+        payload: json!({"url": url}),
+        field_ids: Vec::new(),
+        disabled: false,
+        loading: false,
+    }
+}
+
+fn gh_cli_action_button(
+    view: &GithubCloudAccountView,
+    label: &str,
+    variant: ButtonVariant,
+) -> UiNode {
+    UiNode::ActionButton {
+        id: "github-cloud-gh-cli".to_owned(),
+        label: Some(label.to_owned()),
+        icon: Some("terminal".to_owned()),
+        tooltip: Some("Uses the GitHub CLI login from this computer.".to_owned()),
+        variant,
+        service: services::GITHUB.to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "cloud_connect_gh_cli".to_owned(),
+        payload: json!({
+            "auth_mode": "token",
+            "expected_generation": view.credential_generation,
+            "expected_policy_revision": view.policy_revision
+        }),
+        field_ids: Vec::new(),
+        disabled: false,
+        loading: false,
+    }
+}
+
+fn token_form(view: &GithubCloudAccountView, primary: bool) -> UiNode {
     let token_input = UiNode::TextInput {
         field_id: "github-cloud-token".to_owned(),
-        placeholder: "Cloud GitHub token".to_owned(),
+        placeholder: "GitHub access token".to_owned(),
         value: String::new(),
         icon: Some("key-round".to_owned()),
         shortcut_hint: None,
         masked: true,
         service: services::GITHUB.to_owned(),
         plugin_id: ID.to_owned(),
-        submit_action: Some("cloud_connect".to_owned()),
+        submit_action: None,
     };
     let connect = UiNode::ActionButton {
         id: "github-cloud-connect".to_owned(),
-        label: Some("Connect Cloud account".to_owned()),
+        label: Some(
+            if view.connected {
+                "Save token"
+            } else {
+                "Connect with token"
+            }
+            .to_owned(),
+        ),
         icon: None,
         tooltip: None,
-        variant: ButtonVariant::Primary,
+        variant: if primary {
+            ButtonVariant::Primary
+        } else {
+            ButtonVariant::Secondary
+        },
         service: services::GITHUB.to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "cloud_connect".to_owned(),
@@ -282,7 +480,7 @@ fn cloud_connect_form(view: &GithubCloudAccountView) -> UiNode {
         disabled: false,
         loading: false,
     };
-    inset(vec![line(vec![grow(vec![token_input]), connect])])
+    line(vec![grow(vec![token_input]), connect])
 }
 
 fn cloud_policy_dropdown(view: &GithubCloudAccountView) -> UiNode {

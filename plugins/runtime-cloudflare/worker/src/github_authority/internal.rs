@@ -95,8 +95,12 @@ pub(crate) fn error_from_response(status: u16, value: &Value) -> AuthorityError 
         .as_str()
         .or_else(|| value["error"].as_str())
         .unwrap_or("Cloud GitHub authority request failed.");
-    let _ = code;
-    AuthorityError::new(status.max(400), "github_authority_error", message.to_owned())
+    let kind = if code == "conflict" {
+        "conflict"
+    } else {
+        "github_authority_error"
+    };
+    AuthorityError::new(status.max(400), kind, message.to_owned())
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -8,10 +8,9 @@ use std::time::Duration;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::{Json, Router};
 use nacho_contracts::agent::{LoopCheckpoint, LoopPhase, RunTurnReq};
-use nacho_contracts::github::{GithubAuthMode, GithubConfigureReq};
 use nacho_contracts::llm::{ChatMessage, ModelConfig, ToolCall};
 use nacho_contracts::services;
 use nacho_contracts::session::{CheckpointSaveReq, CreateSessionReq, GetEventsReq, GetEventsRes};
@@ -24,6 +23,7 @@ use serde_json::{Value, json};
 
 #[derive(Default)]
 struct GithubState {
+    account: Mutex<Value>,
     mutations: Mutex<Vec<String>>,
     issue_number: Mutex<u64>,
     remote_branch: Mutex<Option<(String, String)>>,
@@ -31,11 +31,12 @@ struct GithubState {
 
 async fn spawn_github() -> Result<(SocketAddr, Arc<GithubState>), Box<dyn Error>> {
     let state = Arc::new(GithubState::default());
+    *state.account.lock().unwrap() = json!({
+        "connected":true,"account":"octocat","credential_generation":1,
+        "policy_revision":0,"policy":"full_access"
+    });
     let app = Router::new()
-        .route("/user", get(user))
-        .route("/repos/octocat/demo", get(repo))
-        .route("/repos/octocat/demo/git/ref/heads/{branch}", get(branch_ref))
-        .route("/repos/octocat/demo/issues", post(create_issue))
+        .route("/ui/integrations/github", get(account).post(integration))
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -45,8 +46,46 @@ async fn spawn_github() -> Result<(SocketAddr, Arc<GithubState>), Box<dyn Error>
     Ok((addr, state))
 }
 
-async fn user() -> Json<Value> {
-    Json(json!({"login": "octocat"}))
+async fn account(State(state): State<Arc<GithubState>>) -> Json<Value> {
+    Json(state.account.lock().unwrap().clone())
+}
+
+async fn integration(
+    State(state): State<Arc<GithubState>>,
+    Json(input): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let payload = &input["payload"];
+    assert_eq!(input["integration"], "github");
+    {
+        let mut account = state.account.lock().unwrap();
+        if payload["expected_generation"] != account["credential_generation"]
+            || payload["expected_policy_revision"] != account["policy_revision"]
+        {
+            return (StatusCode::CONFLICT, Json(json!({"error":"conflict"})));
+        }
+        if input["action"] == "set-policy" {
+            account["policy"] = payload["policy"].clone();
+            account["policy_revision"] = json!(account["policy_revision"].as_u64().unwrap() + 1);
+            return (StatusCode::OK, Json(account.clone()));
+        }
+    }
+    assert_eq!(input["action"], "api-request");
+    let path = payload["relative_path"].as_str().unwrap();
+    let (status, Json(body)) = match (payload["method"].as_str(), path) {
+        (Some("GET"), "/repos/octocat/demo") => (StatusCode::OK, repo().await),
+        (Some("POST"), "/repos/octocat/demo/issues") => create_issue(State(state)).await,
+        (Some("GET"), path) => {
+            let branch = path
+                .strip_prefix("/repos/octocat/demo/git/ref/heads/")
+                .unwrap();
+            branch_ref(State(state), Path(branch.to_owned())).await
+        }
+        _ => panic!("unexpected GitHub request {input}"),
+    };
+    (
+        StatusCode::OK,
+        Json(json!({"status":status.as_u16(),"body":body.to_string()})),
+    )
 }
 
 async fn repo() -> Json<Value> {
@@ -290,19 +329,30 @@ async fn create_session(kernel: &Kernel, id: &str) -> Result<(), Box<dyn Error>>
 }
 
 async fn configure_kernel(kernel: &Kernel, github_addr: SocketAddr) -> Result<(), Box<dyn Error>> {
-    let configured = call_json::<_, Value>(
+    let _: Value = call_json(
         kernel,
-        services::GITHUB,
-        "configure",
-        &serde_json::to_value(GithubConfigureReq {
-            token: "ghp_e2e".to_owned(),
-            auth_mode: GithubAuthMode::Token,
-            app_id: None,
-            installation_id: None,
-            api_base: Some(format!("http://{github_addr}")),
-        })?,
+        services::STORAGE,
+        "kv_put",
+        &json!({
+            "namespace":"runtime_cf","key":"config","value":{
+                "worker_url":format!("http://{github_addr}"),"account":"test",
+                "device_id":"test","api_token":"ndev_test"
+            }
+        }),
     )
     .await?;
+    let _: Value = call_json(
+        kernel,
+        services::RUNTIMES,
+        "register",
+        &json!({"target":{
+            "id":"cloudflare","label":"Cloud","plugin_id":"nacho.runtime.cloudflare",
+            "service":"service.runtime.cloudflare","icon":"cloud","description":"",
+            "readiness":"ready","capabilities":["integration_settings_v1"]
+        }}),
+    )
+    .await?;
+    let configured: Value = call_json(kernel, services::GITHUB, "status", &Value::Null).await?;
     assert_eq!(configured["account"], "octocat");
     Ok(())
 }
@@ -431,25 +481,24 @@ async fn verify_settings_section(kernel: &Kernel) -> Result<(), Box<dyn Error>> 
     .await?;
     kernel.drain_events().await;
     let rendered = snapshot_text(kernel).await?;
-    assert!(rendered.contains("Import gh CLI login"), "{rendered}");
-    assert!(rendered.contains("Local repository rules"), "{rendered}");
+    assert!(!rendered.contains("Import gh CLI login"), "{rendered}");
+    assert!(rendered.contains("Repository rules"), "{rendered}");
     assert!(rendered.contains("Add repository"), "{rendered}");
     assert!(rendered.contains("Connected as octocat"), "{rendered}");
     assert!(
-        rendered
-            .contains("Ask before writing unless a repository rule or thread approval allows it."),
+        rendered.contains("Nacho asks before writing unless a rule or approval allows it."),
         "{rendered}"
     );
     switch_write_policy(
         kernel,
         "full_access",
-        "Allow writes by default. Repository rules can restrict access.",
+        "Nacho can write without asking by default. Rules can still restrict access or branches.",
     )
     .await?;
     switch_write_policy(
         kernel,
         "ask",
-        "Ask before writing unless a repository rule or thread approval allows it.",
+        "Nacho asks before writing unless a rule or approval allows it.",
     )
     .await?;
     let _ = ui_dispatch(
@@ -566,7 +615,7 @@ async fn verify_reset_and_pending_state(kernel: &Kernel) -> Result<(), Box<dyn E
         })?,
     )
     .await?;
-    assert_eq!(stored.value, Some(json!("ask")));
+    assert!(stored.value.is_none());
     Ok(())
 }
 
@@ -818,15 +867,7 @@ async fn failed_accept_precondition_settles_both_records_and_delivers_error()
         .ok_or("expected pending approval")?
         .request_id
         .clone();
-    let cfg = GithubConfigureReq {
-        token: "ghp_other".to_owned(),
-        auth_mode: GithubAuthMode::Token,
-        app_id: None,
-        installation_id: None,
-        api_base: Some(format!("http://{github_addr}")),
-    };
-    let _: Value =
-        call_json(&kernel, services::GITHUB, "configure", &serde_json::to_value(cfg)?).await?;
+    github.account.lock().unwrap()["credential_generation"] = json!(2);
     kernel.drain_events().await;
     let resolved = resolve_decision(&kernel, &request_id, "accept").await?;
     assert_precondition_failure(&kernel, &github, &request_id, &resolved).await
@@ -868,7 +909,7 @@ async fn push_prepares_exact_real_local_commit_for_approval() -> Result<(), Box<
     let (github_addr, github) = spawn_github().await?;
     let (kernel, _rpc) = setup_kernel(github_addr).await?;
     let (temp, branch, remote_head, head) =
-        prepare_push_repo(&format!("http://{github_addr}/octocat/demo")).await?;
+        prepare_push_repo("https://github.com/octocat/demo.git").await?;
     *github.remote_branch.lock().unwrap() = Some((branch.clone(), remote_head.clone()));
     let project: Value = call_json(
         &kernel,
@@ -942,6 +983,7 @@ async fn full_access_default_and_policy_persist_across_restart() -> Result<(), B
     drop(kernel);
 
     let (restarted, _rpc) = boot_full_kernel_with_options(Some(&db), false).await?;
+    configure_kernel(&restarted, github_addr).await?;
     let state: Value =
         call_json(&restarted, services::GITHUB, "write_state", &Value::Null).await?;
     assert_eq!(state["write_policy"], "ask");
@@ -958,6 +1000,7 @@ async fn full_access_default_and_policy_persist_across_restart() -> Result<(), B
     drop(restarted);
 
     let (final_kernel, _rpc) = boot_full_kernel_with_options(Some(&db), false).await?;
+    configure_kernel(&final_kernel, github_addr).await?;
     let state: Value =
         call_json(&final_kernel, services::GITHUB, "write_state", &Value::Null).await?;
     assert_eq!(state["write_policy"], "full_access");
@@ -997,7 +1040,11 @@ async fn thread_approval_is_isolated_and_can_be_cleared() -> Result<(), Box<dyn 
     );
     let clear = ui_dispatch(
         &kernel,
-        action(services::GITHUB, "clear_thread_grants", json!({})),
+        action(
+            services::GITHUB,
+            "cloud_clear_thread_grants",
+            json!({"policy":"ask","expected_generation":1,"expected_policy_revision":1}),
+        ),
     )
     .await?;
     assert!(clear.ok);

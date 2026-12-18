@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 
-use nacho_contracts::github::{GithubAuthMode, GithubConfigureReq};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::services;
 use nacho_contracts::storage::{
@@ -16,6 +15,7 @@ use crate::host::{Host, HostError, HostFuture};
 
 #[derive(Default)]
 struct UrlFakeHost {
+    runtime: crate::test_runtime::Runtime,
     kv: Mutex<BTreeMap<(String, String), Value>>,
     http_calls: Mutex<Vec<(String, String)>>,
     responses: Mutex<VecDeque<(u16, Value)>>,
@@ -121,7 +121,10 @@ impl Host for UrlFakeHost {
     ) -> HostFuture<'a, Result<Value, HostError>> {
         let out = match service {
             services::STORAGE => self.handle_storage(method, input),
-            services::HTTP if method == "request" => self.handle_http(input),
+            services::RUNTIMES if method == "list" => Ok(crate::test_runtime::runtimes()),
+            "test.runtime" if method == "integration_settings" => self
+                .runtime
+                .call(input, |request| self.handle_http(request)),
             services::ACCOUNTS if method == "register" => Ok(Value::Null),
             _ => Err(HostError::new("service_not_found", service)),
         };
@@ -142,16 +145,7 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
 }
 
 fn configured_host() -> UrlFakeHost {
-    let host = UrlFakeHost::default();
-    let cfg = GithubConfigureReq {
-        token: "ghp_test".to_owned(),
-        auth_mode: GithubAuthMode::Token,
-        app_id: None,
-        installation_id: None,
-        api_base: None,
-    };
-    run(api::dispatch(&host, services::GITHUB, "configure", json!(cfg))).unwrap();
-    host
+    UrlFakeHost::default()
 }
 
 fn repo_payload(method: &str, owner: &str, repo: &str) -> Value {

@@ -42,3 +42,8 @@ mod url;
 pub use native::GithubNativePlugin;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 pub use write::proof::{ProofError, VerifiedAncestry, verify_ancestry};
+
+#[cfg(all(test, feature = "native"))]
+mod settings_tests;
+#[cfg(all(test, feature = "native"))]
+mod test_runtime;

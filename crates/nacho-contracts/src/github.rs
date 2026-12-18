@@ -9,6 +9,7 @@ pub enum GithubAuthMode {
     #[default]
     Token,
     AppInstallation,
+    AppUser,
     GhCli,
 }
 
@@ -121,6 +122,13 @@ pub struct GithubCloudEffectivePolicy {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubCloudDeviceFlowView {
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GithubCloudAccountView {
     #[serde(default)]
     pub connected: bool,
@@ -146,6 +154,8 @@ pub struct GithubCloudAccountView {
     pub updated_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repo_policies: Vec<GithubCloudRepoPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_flow: Option<GithubCloudDeviceFlowView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

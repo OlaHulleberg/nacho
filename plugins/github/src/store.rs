@@ -1,47 +1,17 @@
-use nacho_contracts::github::GithubConfig;
 use nacho_contracts::services;
 use nacho_contracts::storage::{
     KvComparePutReq, KvDeleteReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
 };
 use serde::de::DeserializeOwned;
 
-use crate::host::{Host, HostError, call_json, call_void, decode, encode};
+use crate::host::{Host, HostError, call_json, call_void};
 
 const NAMESPACE: &str = "github";
-const CONFIG_KEY: &str = "config";
+
 pub(crate) const WRITE_POLICY_KEY: &str = "write_policy";
 pub(crate) const GRANT_KEY: &str = "write_grant";
 pub(crate) const CREDENTIAL_ISSUE_KEY: &str = "credential_issue";
 pub(crate) const REQUEST_PREFIX: &str = "write_request:";
-
-pub(crate) async fn load_config<H: Host>(host: &H) -> Result<Option<GithubConfig>, HostError> {
-    let req = KvGetReq {
-        namespace: NAMESPACE.to_owned(),
-        key: CONFIG_KEY.to_owned(),
-    };
-    let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await?;
-    match res.value {
-        Some(value) => Ok(Some(decode(value)?)),
-        None => Ok(None),
-    }
-}
-
-pub(crate) async fn save_config<H: Host>(host: &H, config: &GithubConfig) -> Result<(), HostError> {
-    let req = KvPutReq {
-        namespace: NAMESPACE.to_owned(),
-        key: CONFIG_KEY.to_owned(),
-        value: encode(config)?,
-    };
-    call_void(host, services::STORAGE, "kv_put", &req).await
-}
-
-pub(crate) async fn clear_config<H: Host>(host: &H) -> Result<(), HostError> {
-    let req = KvDeleteReq {
-        namespace: NAMESPACE.to_owned(),
-        key: CONFIG_KEY.to_owned(),
-    };
-    call_void(host, services::STORAGE, "kv_delete", &req).await
-}
 
 pub(crate) async fn get_value<H: Host>(
     host: &H,

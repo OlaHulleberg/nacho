@@ -112,6 +112,13 @@ fn ensure_caller(caller: &Caller) -> Result<(), KernelError> {
 #[cfg(target_arch = "wasm32")]
 async fn forward_session(env: &worker::Env, method: &str, input: Value) -> Result<Value, AuthorityError> {
     let path = match method {
+        "connect" => "/internal/github/connect",
+        "device_start" => "/internal/github/device-start",
+        "device_poll" => "/internal/github/device-poll",
+        "device_cancel" => "/internal/github/device-cancel",
+        "check_installation" => "/internal/github/check-installation",
+        "disconnect" => "/internal/github/disconnect",
+        "reset" => "/internal/github/reset",
         "account_status" => "/internal/github/account-status",
         "set_policy" => "/internal/github/set-policy",
         "set_repo_policy" => "/internal/github/set-repo-policy",
@@ -139,6 +146,17 @@ async fn dispatch_ui<H: AuthorityHost>(
     input: Value,
 ) -> Result<Value, AuthorityError> {
     match method {
+        "connect"
+        | "device_start"
+        | "device_poll"
+        | "device_cancel"
+        | "check_installation"
+        | "disconnect"
+        | "reset" => {
+            let action = method.replace('_', "-");
+            let request = serde_json::json!({"action":action,"payload":input});
+            json_value(&service::settings_post(host, db, request).await?)
+        }
         "account_status" => json_value(&service::account_status(db)?),
         "set_policy" => {
             let req: GithubAuthoritySetPolicyReq = decode_value(input)?;

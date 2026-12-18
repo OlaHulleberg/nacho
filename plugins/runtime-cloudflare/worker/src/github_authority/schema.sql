@@ -2,6 +2,9 @@ CREATE TABLE IF NOT EXISTS github_cloud_account (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     connected INTEGER NOT NULL DEFAULT 0,
     token TEXT,
+    refresh_token TEXT,
+    token_expires_at_ms INTEGER,
+    refresh_token_expires_at_ms INTEGER,
     auth_mode TEXT,
     identity TEXT,
     app_id TEXT,
@@ -14,4 +17,15 @@ CREATE TABLE IF NOT EXISTS github_cloud_account (
     created_at_ms INTEGER NOT NULL DEFAULT 0,
     updated_at_ms INTEGER NOT NULL DEFAULT 0,
     disconnected_at_ms INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS github_cloud_device_flow (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    device_code TEXT NOT NULL,
+    user_code TEXT NOT NULL,
+    verification_uri TEXT NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    interval_secs INTEGER NOT NULL DEFAULT 5,
+    last_poll_ms INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL DEFAULT 0
 )

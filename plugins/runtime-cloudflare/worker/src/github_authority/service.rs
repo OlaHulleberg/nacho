@@ -17,8 +17,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::db::{
-    AccountRow, AuthorityError, ConnectRecord, Db, DeleteRepoPolicy, PolicyUpdate, Result,
+    AccountRow, AuthorityError, ConnectRecord, Db, DeleteRepoPolicy, DeviceFlowRecord,
+    PolicyUpdate, RefreshRecord, Result,
 };
+use super::device;
 use super::host::{AuthorityHost, HostError};
 
 const API_BASE: &str = "https://api.github.com";
@@ -28,6 +30,8 @@ const API_VERSION: &str = "2022-11-28";
 const MAX_TOKEN_LEN: usize = 4096;
 const MAX_BODY_BYTES: usize = 1_048_576;
 const MAX_WARNING_CHARS: usize = 240;
+const INSTALL_WARNING: &str = "Install Nacho on GitHub to grant repository access.";
+const REFRESH_WINDOW_MS: u64 = 300_000;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -144,7 +148,7 @@ fn check_expected(row: &AccountRow, generation: Option<u64>, revision: Option<u6
         return Err(AuthorityError::new(
             409,
             "conflict",
-            "Cloud GitHub account changed. Refresh settings and retry.",
+            "GitHub settings changed. Refresh and try again.",
         ));
     }
     Ok(())
@@ -240,6 +244,25 @@ fn parse_json_body(response: &HttpResponse) -> Option<Value> {
     serde_json::from_str::<Value>(&response.body).ok()
 }
 
+async fn token_login<H: AuthorityHost>(host: &H, token: &str) -> Result<String> {
+    let response = github_call(host, "GET", "/user", Some(token), None).await?;
+    if response.status != 200 {
+        return Err(AuthorityError::new(
+            400,
+            "github_auth_invalid",
+            "GitHub rejected the token. Check the token and try again.",
+        ));
+    }
+    let value = parse_json_body(&response).unwrap_or(Value::Null);
+    device::login_from_user(&value).ok_or_else(|| {
+        AuthorityError::new(
+            400,
+            "github_auth_invalid",
+            "GitHub rejected the token. Check the token and try again.",
+        )
+    })
+}
+
 async fn validate_token_credential<H: AuthorityHost>(
     host: &H,
     token: &str,
@@ -251,23 +274,10 @@ async fn validate_token_credential<H: AuthorityHost>(
             "Token authentication cannot include app_id or installation_id.",
         ));
     }
-    let response = github_call(host, "GET", "/user", Some(token), None).await?;
-    let value = parse_json_body(&response).unwrap_or(Value::Null);
-    let login = value
-        .get("login")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|login| valid_identity(login));
-    if response.status != 200 || login.is_none() {
-        return Err(AuthorityError::new(
-            400,
-            "github_auth_invalid",
-            "GitHub rejected the token. Check the token and try again.",
-        ));
-    }
+    let login = token_login(host, token).await?;
     Ok(ValidatedCredential {
         auth_mode: GithubAuthMode::Token,
-        identity: login.unwrap_or_default().to_owned(),
+        identity: login,
         app_id: None,
         installation_id: None,
     })
@@ -339,6 +349,9 @@ async fn validate_credential<H: AuthorityHost>(
         GithubAuthMode::GhCli => Err(invalid(
             "GitHub CLI discovery is not available for Cloud accounts.",
         )),
+        GithubAuthMode::AppUser => Err(invalid(
+            "GitHub App sign-in must use Connect with GitHub.",
+        )),
         GithubAuthMode::Token => {
             validate_token_credential(
                 host,
@@ -364,6 +377,7 @@ fn auth_mode_text(mode: GithubAuthMode) -> &'static str {
     match mode {
         GithubAuthMode::Token => "token",
         GithubAuthMode::AppInstallation => "app_installation",
+        GithubAuthMode::AppUser => "app_user",
         GithubAuthMode::GhCli => "token",
     }
 }
@@ -380,15 +394,249 @@ async fn connect<H: AuthorityHost>(
     let credential = validate_credential(host, &payload).await?;
     let row = db.save_connected(ConnectRecord {
         token: payload.token.trim(),
+        refresh_token: None,
+        token_expires_at_ms: None,
+        refresh_token_expires_at_ms: None,
         auth_mode: auth_mode_text(credential.auth_mode),
         identity: &credential.identity,
         app_id: credential.app_id.as_deref(),
         installation_id: credential.installation_id.as_deref(),
+        warning: None,
         expected_generation,
         expected_policy_revision: expected_revision,
         now: now_ms(),
     })?;
     Ok(row.view())
+}
+
+fn expiry_from_seconds(now: i64, seconds: Option<u64>) -> Option<u64> {
+    let now = u64::try_from(now.max(0)).ok()?;
+    seconds.map(|value| now.saturating_add(value.saturating_mul(1_000)))
+}
+
+fn token_needs_refresh(row: &AccountRow, now: i64) -> bool {
+    let now = u64::try_from(now.max(0)).unwrap_or_default();
+    row.token_expires_at_ms
+        .is_some_and(|expires| expires <= now.saturating_add(REFRESH_WINDOW_MS))
+}
+
+async fn active_token<H: AuthorityHost>(host: &H, db: &Db) -> Result<String> {
+    let row = db.load()?;
+    if !row.connected {
+        return Err(AuthorityError::new(
+            401,
+            "github_unconfigured",
+            "GitHub is not connected in Cloud settings.",
+        ));
+    }
+    let Some(token) = row.token.clone() else {
+        return Err(AuthorityError::new(
+            401,
+            "github_unconfigured",
+            "GitHub is not connected in Cloud settings.",
+        ));
+    };
+    if !token_needs_refresh(&row, now_ms()) {
+        return Ok(token);
+    }
+    let Some(refresh_token) = row.refresh_token.clone() else {
+        return Ok(token);
+    };
+    let grant = match device::refresh(host, &refresh_token).await {
+        Ok(grant) => grant,
+        Err(error) => {
+            if error.code == "github_auth_expired" {
+                let _ = db.update_warning(Some(&error.message), now_ms());
+            }
+            return Err(error);
+        }
+    };
+    let now = now_ms();
+    let next_refresh = grant.refresh_token.as_deref().or(Some(refresh_token.as_str()));
+    let updated = db.update_refreshed_token(RefreshRecord {
+        old_token: &token,
+        new_token: &grant.access_token,
+        refresh_token: next_refresh,
+        token_expires_at_ms: expiry_from_seconds(now, grant.expires_in_secs),
+        refresh_token_expires_at_ms: expiry_from_seconds(now, grant.refresh_token_expires_in_secs)
+            .or(row.refresh_token_expires_at_ms),
+        now,
+    })?;
+    if !updated.connected {
+        return Err(AuthorityError::new(
+            401,
+            "github_unconfigured",
+            "GitHub is not connected in Cloud settings.",
+        ));
+    }
+    updated.token.ok_or_else(|| {
+        AuthorityError::new(
+            401,
+            "github_unconfigured",
+            "GitHub is not connected in Cloud settings.",
+        )
+    })
+}
+
+async fn has_installation<H: AuthorityHost>(host: &H, token: &str) -> Result<bool> {
+    let response = github_call(
+        host,
+        "GET",
+        "/user/installations?per_page=1",
+        Some(token),
+        None,
+    )
+    .await?;
+    if response.status != 200 {
+        return Err(AuthorityError::new(
+            502,
+            "github_installations_unavailable",
+            "Could not check GitHub app installations.",
+        ));
+    }
+    let value = parse_json_body(&response).unwrap_or(Value::Null);
+    device::installation_count(&value)
+        .map(|count| count > 0)
+        .ok_or_else(|| {
+            AuthorityError::new(
+                502,
+                "github_installations_unavailable",
+                "GitHub returned an invalid installation list.",
+            )
+        })
+}
+
+async fn device_start<H: AuthorityHost>(
+    host: &H,
+    db: &Db,
+    payload: StatePayload,
+) -> Result<AccountRow> {
+    let (generation, revision) =
+        required_expected(payload.expected_generation, payload.expected_policy_revision)?;
+    let current = db.load()?;
+    check_expected(&current, Some(generation), Some(revision))?;
+    if current.connected {
+        return Err(invalid("Disconnect GitHub before signing in again."));
+    }
+    let flow = device::start(host).await?;
+    let now = now_ms();
+    let expires_at_ms = u64::try_from(now.max(0))
+        .unwrap_or_default()
+        .saturating_add(flow.expires_in_secs.saturating_mul(1_000));
+    db.save_device_flow(DeviceFlowRecord {
+        device_code: &flow.device_code,
+        user_code: &flow.user_code,
+        verification_uri: &flow.verification_uri,
+        expires_at_ms,
+        interval_secs: flow.interval_secs,
+        last_poll_ms: 0,
+        now,
+    })?;
+    db.load()
+}
+
+async fn complete_device_connect<H: AuthorityHost>(
+    host: &H,
+    db: &Db,
+    grant: device::TokenGrant,
+    expected: (u64, u64),
+    now: i64,
+) -> Result<AccountRow> {
+    let login = token_login(host, &grant.access_token).await?;
+    let warning = match has_installation(host, &grant.access_token).await {
+        Ok(false) => Some(INSTALL_WARNING),
+        _ => None,
+    };
+    let row = db.save_connected(ConnectRecord {
+        token: &grant.access_token,
+        refresh_token: grant.refresh_token.as_deref(),
+        token_expires_at_ms: expiry_from_seconds(now, grant.expires_in_secs),
+        refresh_token_expires_at_ms: expiry_from_seconds(now, grant.refresh_token_expires_in_secs),
+        auth_mode: "app_user",
+        identity: &login,
+        app_id: Some(device::APP_ID),
+        installation_id: None,
+        warning,
+        expected_generation: expected.0,
+        expected_policy_revision: expected.1,
+        now,
+    })?;
+    Ok(row)
+}
+
+async fn device_poll<H: AuthorityHost>(
+    host: &H,
+    db: &Db,
+    payload: StatePayload,
+) -> Result<AccountRow> {
+    let (generation, revision) =
+        required_expected(payload.expected_generation, payload.expected_policy_revision)?;
+    let current = db.load()?;
+    check_expected(&current, Some(generation), Some(revision))?;
+    let Some(flow) = db.load_device_flow()? else {
+        return Err(invalid("No GitHub sign-in is in progress."));
+    };
+    let now = now_ms();
+    let now_u64 = u64::try_from(now.max(0)).unwrap_or_default();
+    if flow.expires_at_ms <= now_u64 {
+        db.clear_device_flow()?;
+        return Err(AuthorityError::new(
+            400,
+            "github_device_expired",
+            "GitHub sign-in code expired. Start again.",
+        ));
+    }
+    let outcome = match device::poll(host, &flow.device_code).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            if matches!(
+                error.code,
+                "github_auth_denied" | "github_device_expired" | "github_device_failed"
+            ) {
+                let _ = db.clear_device_flow();
+            }
+            return Err(error);
+        }
+    };
+    match outcome {
+        device::PollOutcome::Pending => db.load(),
+        device::PollOutcome::Token(grant) => {
+            complete_device_connect(host, db, grant, (generation, revision), now).await
+        }
+    }
+}
+
+fn device_cancel(db: &Db, payload: StatePayload) -> Result<AccountRow> {
+    let (generation, revision) =
+        required_expected(payload.expected_generation, payload.expected_policy_revision)?;
+    let current = db.load()?;
+    check_expected(&current, Some(generation), Some(revision))?;
+    db.clear_device_flow()?;
+    db.load()
+}
+
+async fn check_installation<H: AuthorityHost>(
+    host: &H,
+    db: &Db,
+    payload: StatePayload,
+) -> Result<AccountRow> {
+    let (generation, revision) =
+        required_expected(payload.expected_generation, payload.expected_policy_revision)?;
+    let current = db.load()?;
+    check_expected(&current, Some(generation), Some(revision))?;
+    if !current.connected {
+        return Err(AuthorityError::new(
+            401,
+            "github_unconfigured",
+            "GitHub is not connected in Cloud settings.",
+        ));
+    }
+    let token = active_token(host, db).await?;
+    let warning = match has_installation(host, &token).await? {
+        true => None,
+        false => Some(INSTALL_WARNING),
+    };
+    db.update_warning(warning, now_ms())
 }
 
 async fn disconnect(db: &Db, payload: StatePayload) -> Result<GithubCloudAccountView> {
@@ -573,23 +821,18 @@ pub(crate) async fn api_request<H: AuthorityHost>(
     db: &Db,
     req: GithubAuthorityApiReq,
 ) -> Result<GithubAuthorityApiRes> {
+    required_expected(req.expected_generation, req.expected_policy_revision)?;
     let method = validate_method(&req.method)?;
     validate_relative_path(&req.relative_path)?;
     validate_body(req.body.as_ref())?;
     let row = db.load()?;
-    if !row.connected || row.token.is_none() {
-        return Err(AuthorityError::new(
-            401,
-            "github_unconfigured",
-            "GitHub is not connected in Cloud settings.",
-        ));
-    }
     check_expected(&row, req.expected_generation, req.expected_policy_revision)?;
+    let token = active_token(host, db).await?;
     let response = github_call(
         host,
         method,
         &req.relative_path,
-        row.token.as_deref(),
+        Some(&token),
         req.body.as_ref(),
     )
     .await?;
@@ -600,7 +843,8 @@ pub(crate) async fn api_request<H: AuthorityHost>(
     })
 }
 
-pub(crate) async fn upstream_auth(
+pub(crate) async fn upstream_auth<H: AuthorityHost>(
+    host: &H,
     db: &Db,
     expected_generation: Option<u64>,
     expected_policy_revision: Option<u64>,
@@ -615,13 +859,7 @@ pub(crate) async fn upstream_auth(
             policy_revision: row.policy_revision,
         });
     }
-    let token = row.token.ok_or_else(|| {
-        AuthorityError::new(
-            500,
-            "github_account_invalid",
-            "Cloud GitHub credential is unavailable.",
-        )
-    })?;
+    let token = active_token(host, db).await?;
     let pair = STANDARD.encode(format!("x-access-token:{token}"));
     Ok(UpstreamAuth {
         authorization: Some(format!("Basic {pair}")),
@@ -641,12 +879,13 @@ pub(crate) async fn repo_identity<H: AuthorityHost>(
     if !row.connected {
         return Ok(None);
     }
+    let token = active_token(host, db).await?;
     let path = format!(
         "/repos/{}/{}",
         percent_encode(owner),
         percent_encode(repo)
     );
-    let response = github_call(host, "GET", &path, row.token.as_deref(), None).await?;
+    let response = github_call(host, "GET", &path, Some(&token), None).await?;
     if response.status == 404 {
         return Err(AuthorityError::new(
             404,
@@ -710,12 +949,8 @@ fn parse_settings_payload(input: Value) -> Result<(String, Value)> {
 }
 
 fn parse_json<T: for<'de> Deserialize<'de>>(payload: Value) -> Result<T> {
-    serde_json::from_value(payload).map_err(|error| {
-        AuthorityError::new(
-            400,
-            "invalid_request",
-            format!("Invalid settings payload: {error}"),
-        )
+    serde_json::from_value(payload).map_err(|_| {
+        AuthorityError::new(400, "invalid_request", "Invalid GitHub settings payload.")
     })
 }
 
@@ -735,9 +970,24 @@ pub(crate) async fn settings_post<H: AuthorityHost>(
     input: Value,
 ) -> Result<GithubCloudAccountView> {
     let (action, payload) = parse_settings_payload(input)?;
-    let view = match action.as_str() {
+    settings_action(host, db, &action, payload).await
+}
+
+async fn settings_action<H: AuthorityHost>(
+    host: &H,
+    db: &Db,
+    action: &str,
+    payload: Value,
+) -> Result<GithubCloudAccountView> {
+    let view = match action {
         "status" | "get" => db.view()?,
         "connect" => connect(host, db, parse_json(payload)?).await?,
+        "device-start" => device_start(host, db, parse_json(payload)?).await?.view(),
+        "device-poll" => device_poll(host, db, parse_json(payload)?).await?.view(),
+        "device-cancel" => device_cancel(db, parse_json(payload)?)?.view(),
+        "check-installation" => {
+            check_installation(host, db, parse_json(payload)?).await?.view()
+        }
         "disconnect" => disconnect(db, parse_json(payload)?).await?,
         "reset" => reset(db, parse_json(payload)?).await?,
         "set-policy" => set_policy(db, parse_json(payload)?)?,
@@ -749,4 +999,19 @@ pub(crate) async fn settings_post<H: AuthorityHost>(
         emit_invalidation(host).await;
     }
     Ok(view)
+}
+
+pub(crate) async fn settings_request<H: AuthorityHost>(
+    host: &H,
+    db: &Db,
+    input: Value,
+) -> Result<(Value, bool)> {
+    let (action, payload) = parse_settings_payload(input)?;
+    if action == "api-request" {
+        let req: GithubAuthorityApiReq = parse_json(payload)?;
+        let response = api_request(host, db, req).await?;
+        return Ok((json!(response), false));
+    }
+    let view = settings_action(host, db, &action, payload).await?;
+    Ok((json!(view), !matches!(action.as_str(), "status" | "get")))
 }
