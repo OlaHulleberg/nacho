@@ -651,6 +651,7 @@ fn finish_spawn(
         applied_mode: None,
         applied_model: None,
         applied_effort: None,
+        config_options: Vec::new(),
     })
 }
 
@@ -696,7 +697,7 @@ async fn ensure_acp_session(
     if let Some(existing) = &resume_id
         && io.proc.open_session_id.as_deref() == Some(existing.as_str())
     {
-        return Ok((existing.clone(), AcpDiscoveredCatalog::default()));
+        return Ok((existing.clone(), live_catalog_from_proc(&io.proc)));
     }
     close_open_session(io).await?;
     let mcp_params = session_mcp_params(state, req).await;
@@ -725,28 +726,56 @@ async fn ensure_acp_session(
 }
 
 fn record_live_session_state(proc: &mut WarmAcpProcess, result: &Value) -> AcpDiscoveredCatalog {
-    let mut live = AcpDiscoveredCatalog::default();
     let cfg_opts = result
         .get("configOptions")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    crate::models::extract_mode_option(result, cfg_opts, &mut live);
-    proc.applied_mode = current_config_value(cfg_opts, "mode", "mode");
-    proc.applied_model = current_config_value(cfg_opts, "model", "model");
-    proc.applied_effort = current_config_value(cfg_opts, "thought_level", "effort")
-        .or_else(|| current_config_value(cfg_opts, "thought_level", "thought_level"));
+    proc.config_options = cfg_opts.to_vec();
+    let live = crate::models::parse_acp_session_catalog(result);
+    proc.applied_mode = current_option_value(cfg_opts, &["mode"], live.mode_config_id.as_deref());
+    proc.applied_model = current_option_value(cfg_opts, &["model"], live.model_config_id.as_deref());
+    proc.applied_effort = current_option_value(
+        cfg_opts,
+        &["thought_level", "thinking"],
+        live.thought_config_id.as_deref(),
+    );
     live
 }
 
-fn current_config_value(options: &[Value], category: &str, id: &str) -> Option<String> {
+fn live_catalog_from_proc(proc: &WarmAcpProcess) -> AcpDiscoveredCatalog {
+    if proc.config_options.is_empty() {
+        return AcpDiscoveredCatalog::default();
+    }
+    crate::models::parse_acp_session_catalog(
+        &json!({ "configOptions": &proc.config_options }),
+    )
+}
+
+fn update_config_options(proc: &mut WarmAcpProcess, result: &Value) {
+    if let Some(options) = result.get("configOptions").and_then(Value::as_array) {
+        proc.config_options = options.clone();
+    }
+}
+
+fn current_option_value(
+    options: &[Value],
+    categories: &[&str],
+    config_id: Option<&str>,
+) -> Option<String> {
     options
         .iter()
-        .find(|o| {
-            o.get("category").and_then(Value::as_str) == Some(category)
-                || o.get("id").and_then(Value::as_str) == Some(id)
+        .find(|option| {
+            option
+                .get("category")
+                .and_then(Value::as_str)
+                .is_some_and(|category| categories.contains(&category))
+                || config_id.is_some_and(|id| {
+                    option.get("id").and_then(Value::as_str) == Some(id)
+                        || option.get("configId").and_then(Value::as_str) == Some(id)
+                })
         })
-        .and_then(|o| o.get("currentValue").and_then(Value::as_str))
+        .and_then(|option| option.get("currentValue").and_then(Value::as_str))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -756,14 +785,14 @@ async fn try_rpc_call(
     io: &mut TurnIo<'_>,
     method: &str,
     params: Value,
-) -> Result<bool, AttemptErr> {
+) -> Result<Option<Value>, AttemptErr> {
     let id = io.proc.next_id();
     send_rpc(&mut io.proc.stdin, id, method, params)
         .await
         .map_err(AttemptErr::Retryable)?;
     match read_until_id(io, id, method).await {
-        Ok(_) => Ok(true),
-        Err(AcpReplyErr::Server(_)) => Ok(false),
+        Ok(result) => Ok(Some(result)),
+        Err(AcpReplyErr::Server(_)) => Ok(None),
         Err(AcpReplyErr::Fatal(err)) => Err(AttemptErr::Retryable(err)),
         Err(AcpReplyErr::Cancelled) => Err(AttemptErr::Cancelled),
     }
@@ -792,28 +821,46 @@ async fn apply_acp_model(
         return Ok(());
     }
     let config_id = req.model_config_id.as_deref().unwrap_or("model");
-    if try_rpc_call(
+    if let Some(result) = try_rpc_call(
         io,
         "session/set_config_option",
         json!({ "sessionId": ext_id, "configId": config_id, "value": model }),
     )
     .await?
     {
+        update_config_options(&mut io.proc, &result);
         io.proc.applied_model = Some(model.to_owned());
         return Ok(());
     }
-    if try_rpc_call(
+    if let Some(result) = try_rpc_call(
         io,
         "session/set_model",
         json!({ "sessionId": ext_id, "modelId": model }),
     )
     .await?
     {
+        update_config_options(&mut io.proc, &result);
         io.proc.applied_model = Some(model.to_owned());
     } else if req.ephemeral {
         return Err(AttemptErr::Final("Requested model unavailable".to_owned()));
     }
     Ok(())
+}
+
+fn effort_candidates(
+    effort: nacho_contracts::llm::ReasoningEffort,
+    thought: Option<&crate::models::ThoughtOption>,
+) -> Vec<String> {
+    let mut values = thought
+        .map(|option| option.values_for(effort))
+        .unwrap_or_default();
+    if values.is_empty() {
+        values.push(effort_wire_str(effort).to_owned());
+        if effort == nacho_contracts::llm::ReasoningEffort::Off {
+            values.push("none".to_owned());
+        }
+    }
+    values
 }
 
 async fn apply_acp_effort(
@@ -824,33 +871,33 @@ async fn apply_acp_effort(
     let Some(effort) = req.reasoning_effort else {
         return Ok(());
     };
-    let value = effort_wire_str(effort);
-    let alt = (effort == nacho_contracts::llm::ReasoningEffort::Off).then_some("none");
-    if io.proc.applied_effort.as_deref() == Some(value)
-        || alt.is_some() && io.proc.applied_effort.as_deref() == alt
+    let thought = crate::models::extract_thought_option(&io.proc.config_options);
+    let candidates = effort_candidates(effort, thought.as_ref());
+    if candidates.is_empty()
+        || io
+            .proc
+            .applied_effort
+            .as_ref()
+            .is_some_and(|current| candidates.contains(current))
     {
         return Ok(());
     }
-    let config_id = req.thought_config_id.as_deref().unwrap_or("thought_level");
-    if try_rpc_call(
-        io,
-        "session/set_config_option",
-        json!({ "sessionId": ext_id, "configId": config_id, "value": value }),
-    )
-    .await?
-    {
-        io.proc.applied_effort = Some(value.to_owned());
-        return Ok(());
-    }
-    if let Some(fallback) = alt
-        && try_rpc_call(
+    let config_id = thought
+        .and_then(|option| option.config_id)
+        .or_else(|| req.thought_config_id.clone())
+        .unwrap_or_else(|| "thought_level".to_owned());
+    for value in candidates {
+        if let Some(result) = try_rpc_call(
             io,
             "session/set_config_option",
-            json!({ "sessionId": ext_id, "configId": config_id, "value": fallback }),
+            json!({ "sessionId": ext_id, "configId": config_id, "value": value }),
         )
         .await?
-    {
-        io.proc.applied_effort = Some(fallback.to_owned());
+        {
+            update_config_options(&mut io.proc, &result);
+            io.proc.applied_effort = Some(value);
+            return Ok(());
+        }
     }
     Ok(())
 }
@@ -898,23 +945,25 @@ async fn apply_acp_permission_mode(
         .or(req.mode_config_id.as_deref())
         .or(req.harness.launch.mode_config_id.as_deref())
         .unwrap_or("mode");
-    if try_rpc_call(
+    if let Some(result) = try_rpc_call(
         io,
         "session/set_config_option",
         json!({ "sessionId": ext_id, "configId": config_id, "value": mode_id }),
     )
     .await?
     {
+        update_config_options(&mut io.proc, &result);
         io.proc.applied_mode = Some(mode_id.to_owned());
         return Ok(());
     }
-    if try_rpc_call(
+    if let Some(result) = try_rpc_call(
         io,
         "session/set_mode",
         json!({ "sessionId": ext_id, "modeId": mode_id }),
     )
     .await?
     {
+        update_config_options(&mut io.proc, &result);
         io.proc.applied_mode = Some(mode_id.to_owned());
     }
     Ok(())
@@ -1171,6 +1220,16 @@ async fn read_prompt_stream(io: &mut TurnIo<'_>, target_id: u64) -> Result<Strin
             }
             emit_acp_prompt_usage(val.get("result"), &acc, io.tx);
             return Ok(acc.text);
+        }
+        if val
+            .pointer("/params/update/sessionUpdate")
+            .and_then(Value::as_str)
+            == Some("config_option_update")
+            && let Some(options) = val
+                .pointer("/params/update/configOptions")
+                .and_then(Value::as_array)
+        {
+            io.proc.config_options = options.clone();
         }
         forward_notification(&val, io.tx, &mut acc);
     }
