@@ -145,6 +145,37 @@ fn concurrent_conditional_writers_have_only_one_winner() {
 }
 
 #[test]
+fn activity_touch_survives_exhausted_compare_contention() {
+    let store = FakeStore::default();
+    call(&store, "create_session", &session("s", "Original"));
+    store.with(|state| state.reject_compares = usize::MAX);
+    let event = call(
+        &store,
+        "append_event",
+        &json!({"session_id":"s","kind":"user","payload":{"text":"hi"}}),
+    );
+    assert_eq!(event["seq"], 1);
+    let events = call(&store, "get_events", &json!({"session_id":"s"}));
+    assert_eq!(events["events"].as_array().expect("events").len(), 1);
+    assert_eq!(store.with(|state| state.emitted.len()), 1);
+}
+
+#[test]
+fn exhausted_title_update_reports_unchanged_without_error() {
+    let store = FakeStore::default();
+    call(&store, "create_session", &session("s", "Original"));
+    store.with(|state| state.reject_compares = usize::MAX);
+    let response = call(
+        &store,
+        "set_title",
+        &json!({"id":"s","title":"Renamed","source":"manual"}),
+    );
+    assert_eq!(response["updated"], false);
+    assert_eq!(response["session"]["title"], "Original");
+    assert!(store.with(|state| state.emitted.is_empty()));
+}
+
+#[test]
 fn explicit_regeneration_can_replace_only_the_expected_manual_title() {
     let store = FakeStore::default();
     call(&store, "create_session", &session("s", "Seed"));
