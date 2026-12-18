@@ -2174,7 +2174,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-codemode"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2617,7 +2617,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-tools-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "base64 0.22.1",
  "nacho-contracts",

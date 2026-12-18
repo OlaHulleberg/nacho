@@ -1,6 +1,6 @@
 use nacho_contracts::exec::{
     CodeModeRunReq, CodeModeRunRes, ComputeTier, ExecBackendHint, ExecRequest, ExecResult,
-    RepoHydration,
+    ExecWorkspaceReq, ExecWorkspaceRes, RepoHydration,
 };
 use nacho_contracts::llm::ToolDef;
 use nacho_contracts::services;
@@ -139,9 +139,44 @@ fn effective_timeout_ms(
     requested.unwrap_or(default_ms).clamp(1_000, MAX_TIMEOUT_MS)
 }
 
+fn exec_workspace_unavailable(error: &HostError) -> bool {
+    let lower = error.message.to_ascii_lowercase();
+    error.code == "unknown"
+        || (matches!(
+            error.code.as_str(),
+            "unknown_method" | "unknown_service" | "service_not_found" | "unknown" | "kernel"
+        ) && (lower.contains("unknown method")
+            || lower.contains("unknown_method")
+            || lower.contains("unknown_service")
+            || lower.contains("service_not_found")
+            || lower.contains("unknown exec method")))
+}
+
+async fn exec_workspace<H: Host>(
+    host: &H,
+    request: &ExecWorkspaceReq,
+) -> Result<Option<ExecWorkspaceRes>, HostError> {
+    match call_json::<_, _, ExecWorkspaceRes>(host, services::EXEC, "workspace", request).await {
+        Ok(response) => Ok(Some(response)),
+        Err(error) if exec_workspace_unavailable(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 async fn read_file<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: ReadFileReq = decode(input)?;
     let session = resolve_workspace_session_id(host, &request.session_id).await;
+    let exec = ExecWorkspaceReq {
+        session_id: session.clone(),
+        op: "read_file".to_owned(),
+        path: Some(request.path.clone()),
+        ..ExecWorkspaceReq::default()
+    };
+    if let Some(response) = exec_workspace(host, &exec).await? {
+        return encode(&ReadFileRes {
+            content: response.content,
+        });
+    }
     let content = vfs::read(host, &session, &request.path).await?;
     encode(&ReadFileRes { content })
 }
@@ -149,6 +184,17 @@ async fn read_file<H: Host>(host: &H, input: Value) -> Result<Value, HostError> 
 async fn read_files<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: ReadFilesReq = decode(input)?;
     let session = resolve_workspace_session_id(host, &request.session_id).await;
+    let exec = ExecWorkspaceReq {
+        session_id: session.clone(),
+        op: "read_files".to_owned(),
+        paths: request.paths.clone(),
+        ..ExecWorkspaceReq::default()
+    };
+    if let Some(response) = exec_workspace(host, &exec).await? {
+        return encode(&ReadFilesRes {
+            files: response.files,
+        });
+    }
     let files = vfs::read_many(host, &session, &request.paths).await?;
     encode(&ReadFilesRes { files })
 }
@@ -156,6 +202,16 @@ async fn read_files<H: Host>(host: &H, input: Value) -> Result<Value, HostError>
 async fn write_file<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: WriteFileReq = decode(input)?;
     let session = resolve_workspace_session_id(host, &request.session_id).await;
+    let exec = ExecWorkspaceReq {
+        session_id: session.clone(),
+        op: "write_file".to_owned(),
+        path: Some(request.path.clone()),
+        content: Some(request.content.clone()),
+        ..ExecWorkspaceReq::default()
+    };
+    if exec_workspace(host, &exec).await?.is_some() {
+        return Ok(Value::Null);
+    }
     vfs::write(host, &session, &request.path, &request.content).await?;
     Ok(Value::Null)
 }
@@ -163,6 +219,15 @@ async fn write_file<H: Host>(host: &H, input: Value) -> Result<Value, HostError>
 async fn delete_file<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: DeleteFileReq = decode(input)?;
     let session = resolve_workspace_session_id(host, &request.session_id).await;
+    let exec = ExecWorkspaceReq {
+        session_id: session.clone(),
+        op: "delete_file".to_owned(),
+        path: Some(request.path.clone()),
+        ..ExecWorkspaceReq::default()
+    };
+    if exec_workspace(host, &exec).await?.is_some() {
+        return Ok(Value::Null);
+    }
     vfs::remove(host, &session, &request.path).await?;
     Ok(Value::Null)
 }
@@ -170,6 +235,17 @@ async fn delete_file<H: Host>(host: &H, input: Value) -> Result<Value, HostError
 async fn list_files<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: ListFilesReq = decode(input)?;
     let session = resolve_workspace_session_id(host, &request.session_id).await;
+    let exec = ExecWorkspaceReq {
+        session_id: session.clone(),
+        op: "list_files".to_owned(),
+        prefix: request.prefix.clone(),
+        ..ExecWorkspaceReq::default()
+    };
+    if let Some(response) = exec_workspace(host, &exec).await? {
+        return encode(&ListFilesRes {
+            files: response.listed,
+        });
+    }
     let files = vfs::list(host, &session, &request.prefix).await?;
     encode(&ListFilesRes { files })
 }
@@ -177,6 +253,16 @@ async fn list_files<H: Host>(host: &H, input: Value) -> Result<Value, HostError>
 async fn fingerprints<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: SnapshotReq = decode(input)?;
     let session = resolve_workspace_session_id(host, &request.session_id).await;
+    let exec = ExecWorkspaceReq {
+        session_id: session.clone(),
+        op: "fingerprints".to_owned(),
+        ..ExecWorkspaceReq::default()
+    };
+    if let Some(response) = exec_workspace(host, &exec).await? {
+        return encode(&FileFingerprintsRes {
+            files: response.fingerprints,
+        });
+    }
     let files = vfs::fingerprints(host, &session).await?;
     encode(&FileFingerprintsRes { files })
 }
@@ -184,6 +270,16 @@ async fn fingerprints<H: Host>(host: &H, input: Value) -> Result<Value, HostErro
 async fn snapshot<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: SnapshotReq = decode(input)?;
     let session = resolve_workspace_session_id(host, &request.session_id).await;
+    let exec = ExecWorkspaceReq {
+        session_id: session.clone(),
+        op: "snapshot".to_owned(),
+        ..ExecWorkspaceReq::default()
+    };
+    if let Some(response) = exec_workspace(host, &exec).await? {
+        return encode(&SnapshotRes {
+            files: response.files,
+        });
+    }
     let files = vfs::snapshot(host, &session).await?;
     encode(&SnapshotRes { files })
 }
@@ -191,6 +287,16 @@ async fn snapshot<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
 async fn file_sizes<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: SnapshotReq = decode(input)?;
     let session = resolve_workspace_session_id(host, &request.session_id).await;
+    let exec = ExecWorkspaceReq {
+        session_id: session.clone(),
+        op: "file_sizes".to_owned(),
+        ..ExecWorkspaceReq::default()
+    };
+    if let Some(response) = exec_workspace(host, &exec).await? {
+        return encode(&FileSizesRes {
+            files: response.file_sizes,
+        });
+    }
     let files = vfs::file_sizes(host, &session).await?;
     encode(&FileSizesRes { files })
 }
@@ -253,7 +359,21 @@ async fn run<H: Host>(
         git_handle: None,
     };
     let result: ExecResult = call_json(host, services::EXEC, "exec", &exec_request).await?;
-    let report = vfs::commit(host, &session, result.file_changes, result.deleted_files).await?;
+    let commit_req = ExecWorkspaceReq {
+        session_id: session.clone(),
+        op: "commit".to_owned(),
+        files: result.file_changes.clone(),
+        deleted_files: result.deleted_files.clone(),
+        ..ExecWorkspaceReq::default()
+    };
+    let report = if let Some(response) = exec_workspace(host, &commit_req).await? {
+        vfs::CommitReport {
+            modified: response.modified,
+            deleted: response.deleted,
+        }
+    } else {
+        vfs::commit(host, &session, result.file_changes, result.deleted_files).await?
+    };
     encode(&CodeModeRunRes {
         stdout: result.stdout,
         stderr: result.stderr,

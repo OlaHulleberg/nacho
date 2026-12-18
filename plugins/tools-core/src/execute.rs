@@ -1,5 +1,6 @@
 use nacho_contracts::exec::CodeModeRunReq;
 use nacho_contracts::exec::CodeModeRunRes;
+use nacho_contracts::exec::{ExecWorkspaceReq, ExecWorkspaceRes};
 use nacho_contracts::projects::{
     GetSessionProjectReq, LocalFsEditReq, LocalFsReadReq, LocalFsReadRes, LocalFsWriteReq,
     ProjectInfo, SessionProjectRes, ShellRunReq, ShellRunRes,
@@ -68,6 +69,30 @@ fn service_unavailable(error: &HostError, service: &str) -> bool {
         || (error.message.contains("not found") && error.message.contains(service))
 }
 
+fn exec_workspace_unavailable(error: &HostError) -> bool {
+    let lower = error.message.to_ascii_lowercase();
+    error.code == "unknown"
+        || (matches!(
+            error.code.as_str(),
+            "unknown_method" | "unknown_service" | "service_not_found" | "unknown" | "kernel"
+        ) && (lower.contains("unknown method")
+            || lower.contains("unknown_method")
+            || lower.contains("unknown_service")
+            || lower.contains("service_not_found")
+            || lower.contains("unknown exec method")))
+}
+
+async fn exec_workspace<H: Host>(
+    host: &H,
+    request: &ExecWorkspaceReq,
+) -> Result<Option<ExecWorkspaceRes>, HostError> {
+    match call_json::<_, _, ExecWorkspaceRes>(host, services::EXEC, "workspace", request).await {
+        Ok(response) => Ok(Some(response)),
+        Err(error) if exec_workspace_unavailable(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 async fn read_file_tool<H: Host>(
     host: &H,
     request: &InvokeToolReq,
@@ -86,6 +111,29 @@ async fn read_file_tool<H: Host>(
             Err(error) if service_unavailable(&error, services::FS_LOCAL) => {}
             Err(error) => return Err(error),
         }
+    }
+    let exec = ExecWorkspaceReq {
+        session_id: request.session_id.clone(),
+        op: "read_file".to_owned(),
+        path: Some(args.path.clone()),
+        start_line: args.start_line,
+        end_line: args.end_line,
+        ..ExecWorkspaceReq::default()
+    };
+    if let Some(response) = exec_workspace(host, &exec).await? {
+        let Some(content) = response.content else {
+            return Err(not_found(&args.path));
+        };
+        let total_lines = response
+            .total_lines
+            .unwrap_or_else(|| content.lines().count() as u32);
+        return Ok(read_result(
+            &args.path,
+            LocalFsReadRes {
+                content,
+                total_lines,
+            },
+        ));
     }
     let workspace = ReadFileReq {
         session_id: request.session_id.clone(),
@@ -130,7 +178,6 @@ async fn write_file_tool<H: Host>(
     let args: WriteArgs = decode_args(&request.arguments)?;
     if let Some(project) = project_info(host, &request.session_id).await {
         let previous = read_local_optional(host, &project.root_path, &args.path).await;
-        let (additions, deletions) = diff_counts(&previous, &args.content);
         let local = LocalFsWriteReq {
             root: project.root_path,
             path: args.path.clone(),
@@ -138,6 +185,7 @@ async fn write_file_tool<H: Host>(
         };
         match call_json::<_, _, Value>(host, services::FS_LOCAL, "write", &local).await {
             Ok(_) => {
+                let (additions, deletions) = diff_counts(&previous, &args.content);
                 return Ok(write_result(
                     &args.path,
                     args.content.len(),
@@ -148,6 +196,21 @@ async fn write_file_tool<H: Host>(
             Err(error) if service_unavailable(&error, services::FS_LOCAL) => {}
             Err(error) => return Err(error),
         }
+    }
+    let exec = ExecWorkspaceReq {
+        session_id: request.session_id.clone(),
+        op: "write_file".to_owned(),
+        path: Some(args.path.clone()),
+        content: Some(args.content.clone()),
+        ..ExecWorkspaceReq::default()
+    };
+    if let Some(response) = exec_workspace(host, &exec).await? {
+        return Ok(write_result(
+            &args.path,
+            args.content.len(),
+            response.additions,
+            response.deletions,
+        ));
     }
     let previous = read_workspace(host, &request.session_id, &args.path)
         .await
@@ -206,7 +269,6 @@ async fn edit_file_tool<H: Host>(
             "old_text must not be empty",
         ));
     }
-    let (additions, deletions) = diff_counts(&args.old_text, &args.new_text);
     if let Some(project) = project_info(host, &request.session_id).await {
         let local = LocalFsEditReq {
             root: project.root_path,
@@ -215,13 +277,32 @@ async fn edit_file_tool<H: Host>(
             new_text: args.new_text.clone(),
         };
         match call_json::<_, _, Value>(host, services::FS_LOCAL, "edit", &local).await {
-            Ok(_) => return Ok(edit_result(&args.path, additions, deletions)),
+            Ok(_) => {
+                let (additions, deletions) = diff_counts(&args.old_text, &args.new_text);
+                return Ok(edit_result(&args.path, additions, deletions));
+            }
             Err(error) if service_unavailable(&error, services::FS_LOCAL) => {}
             Err(error) => return Err(error),
         }
     }
+    let exec = ExecWorkspaceReq {
+        session_id: request.session_id.clone(),
+        op: "edit_file".to_owned(),
+        path: Some(args.path.clone()),
+        old_text: Some(args.old_text.clone()),
+        new_text: Some(args.new_text.clone()),
+        ..ExecWorkspaceReq::default()
+    };
+    if let Some(response) = exec_workspace(host, &exec).await? {
+        return Ok(edit_result(
+            &args.path,
+            response.additions,
+            response.deletions,
+        ));
+    }
     let current = read_workspace(host, &request.session_id, &args.path).await?;
     let updated = apply_edit(&current, &args.old_text, &args.new_text)?;
+    let (additions, deletions) = diff_counts(&args.old_text, &args.new_text);
     let workspace = WriteFileReq {
         session_id: request.session_id.clone(),
         path: args.path.clone(),

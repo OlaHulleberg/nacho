@@ -13,6 +13,7 @@ members = [
 ]
 exclude = [
     "plugins/runtime-cloudflare/worker",
+    "plugins/runtime-cloudflare/isolate",
     "crates/nacho-gpui",
     "plugins/session-log",
     "plugins/llm",

@@ -1,17 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Mutex;
 
 use js_sys::{Array, Object, Reflect};
-use nacho_contracts::exec::{ComputeTier, ExecBackendHint, ExecRequest, ExecResult};
+use nacho_contracts::exec::{
+    ComputeTier, ExecBackendHint, ExecRequest, ExecResult, ExecWorkspaceReq, ExecWorkspaceRes,
+};
 use nacho_contracts::sandbox::SandboxExecReq;
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvGetReq, KvGetRes};
 use nacho_contracts::tools::PendingToolCall;
-use nacho_contracts::workspace::{
-    FileSizesRes, ListFilesReq, ListFilesRes, ReadFilesReq, ReadFilesRes, SnapshotReq, SnapshotRes,
-};
+use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
 use nacho_contracts::workspace_git::WorkspaceGitAccessRes;
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde::Serialize;
@@ -25,8 +23,11 @@ use crate::container_cf::{
     js_message, lookup_binding,
 };
 use crate::sandbox_cf;
-use crate::shell;
 use crate::stream_cf::StreamHub;
+
+mod isolate_cf;
+
+use isolate_cf::{ShellIsolateOutcome, ShellOutcome, ShellRunFlags};
 
 const PLUGIN_ID: &str = "nacho.cf.exec";
 const VERSION: &str = "0.2.0";
@@ -36,7 +37,6 @@ const COMPATIBILITY_DATE: &str = "2026-11-01";
 const MAIN_MODULE: &str = "nacho-exec.js";
 const USER_MODULE: &str = "user-code.js";
 const EXEC_URL: &str = "https://nacho.internal/exec";
-const READ_FILES_CHUNK: usize = 16;
 
 const ISOLATE_MAIN_JS: &str = r#"import runUser from "./user-code.js";
 export default {
@@ -83,34 +83,6 @@ export default {
   },
 };
 "#;
-
-struct WorkspaceLoader {
-    ctx: Context,
-    session_id: String,
-}
-
-impl shell::FileLoader for WorkspaceLoader {
-    fn load<'a>(
-        &'a self,
-        paths: Vec<String>,
-    ) -> Pin<Box<dyn Future<Output = Result<BTreeMap<String, String>, String>> + 'a>> {
-        Box::pin(async move {
-            let mut files = BTreeMap::new();
-            for chunk in paths.chunks(READ_FILES_CHUNK) {
-                let request = ReadFilesReq {
-                    session_id: self.session_id.clone(),
-                    paths: chunk.to_vec(),
-                };
-                let response: ReadFilesRes =
-                    workspace_call(&self.ctx, "read_files", &request)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                files.extend(response.files);
-            }
-            Ok(files)
-        })
-    }
-}
 
 async fn workspace_call<Req: Serialize, Res: DeserializeOwned>(
     ctx: &Context,
@@ -278,7 +250,7 @@ impl CfExecRouterPlugin {
             .unwrap_or_default()
     }
 
-    fn save_session_ctx(&self, session_id: &str, outcome: &shell::ShellRunOutcome) {
+    fn save_session_ctx(&self, session_id: &str, outcome: &ShellOutcome) {
         let mut guard = self
             .sessions
             .lock()
@@ -346,47 +318,6 @@ impl CfExecRouterPlugin {
             req.workspace_deferred = false;
         }
         Ok(())
-    }
-
-    async fn run_lazy_shell(
-        &self,
-        req: &ExecRequest,
-        cwd: String,
-        env_vars: BTreeMap<String, String>,
-        abort_on_missing: bool,
-    ) -> Result<shell::ShellRunOutcome, KernelError> {
-        let ctx = self.mounted_ctx().ok_or_else(|| {
-            plugin_err(
-                "workspace_unavailable",
-                "Workspace service is not available on this runtime.",
-            )
-        })?;
-        let list_request = ListFilesReq {
-            session_id: req.session_id.clone(),
-            prefix: String::new(),
-        };
-        let listed: ListFilesRes = workspace_call(&ctx, "list_files", &list_request).await?;
-        let size_request = SnapshotReq {
-            session_id: req.session_id.clone(),
-        };
-        let sizes: FileSizesRes =
-            workspace_call(&ctx, "file_sizes_uncached", &size_request).await?;
-        let loader = WorkspaceLoader {
-            ctx,
-            session_id: req.session_id.clone(),
-        };
-        Ok(shell::run_lazy(
-            req,
-            shell::LazyWorkspace {
-                keys: listed.files,
-                sizes: sizes.files,
-                loader: &loader,
-            },
-            cwd,
-            env_vars,
-            abort_on_missing,
-        )
-        .await)
     }
 
     async fn run_isolate(&self, mut req: ExecRequest) -> Result<ExecResult, KernelError> {
@@ -632,31 +563,33 @@ impl CfExecRouterPlugin {
         {
             return self.run_container(req, event_session_id).await;
         }
-        if req.backend == ExecBackendHint::Auto
-            && let Some(missing) = shell::command_needs_container(&req.code)
-        {
-            if self.has_tier2_sandbox(&req.session_id).await {
-                return self.run_container(req, event_session_id).await;
-            }
-            return Ok(ExecResult {
-                stdout: String::new(),
-                stderr: format!(
-                    "cf-shell: {missing}: requires full Linux sandbox/container (none active in sandbox pool). Configure Boat.dev or Cloudflare Containers in Settings -> Sandboxes, or use Tier 1 isolate tools."
-                ),
-                exit_code: 127,
-                file_changes: BTreeMap::new(),
-                deleted_files: Vec::new(),
-                backend_used: "cf-shell".to_owned(),
-                pending: None,
-            });
-        }
         let (cwd, env_vars, _, _) = self.session_ctx(&req.session_id);
-        let abort_on_missing = req.backend == ExecBackendHint::Auto;
-        let outcome = if req.workspace_deferred {
-            self.run_lazy_shell(&req, cwd, env_vars, abort_on_missing)
-                .await?
-        } else {
-            shell::run_stateful(&req, cwd, env_vars, abort_on_missing).await
+        let auto = req.backend == ExecBackendHint::Auto;
+        let flags = ShellRunFlags {
+            abort_on_missing: auto,
+            check_container: auto,
+        };
+        let outcome = self
+            .run_shell_isolate(&req, cwd, env_vars, flags)
+            .await?;
+        let outcome = match outcome {
+            ShellIsolateOutcome::NeedsContainer(missing) => {
+                if self.has_tier2_sandbox(&req.session_id).await {
+                    return self.run_container(req, event_session_id).await;
+                }
+                return Ok(ExecResult {
+                    stdout: String::new(),
+                    stderr: format!(
+                        "cf-shell: {missing}: requires full Linux sandbox/container (none active in sandbox pool). Configure Boat.dev or Cloudflare Containers in Settings -> Sandboxes, or use Tier 1 isolate tools."
+                    ),
+                    exit_code: 127,
+                    file_changes: BTreeMap::new(),
+                    deleted_files: Vec::new(),
+                    backend_used: "cf-shell".to_owned(),
+                    pending: None,
+                });
+            }
+            ShellIsolateOutcome::Done(outcome) => outcome,
         };
         if outcome.missing_command.is_some()
             && req.backend == ExecBackendHint::Auto
@@ -677,6 +610,11 @@ async fn dispatch(
     match method {
         "exec" => {
             let result = handle_exec(plugin, input).await?;
+            Payload::json(&result)
+        }
+        "workspace" => {
+            let request: ExecWorkspaceReq = input.parse_json()?;
+            let result: ExecWorkspaceRes = plugin.handle_workspace(request).await?;
             Payload::json(&result)
         }
         other => Err(KernelError::plugin("unknown_method", other)),

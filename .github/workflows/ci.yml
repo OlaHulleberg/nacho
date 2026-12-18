@@ -93,7 +93,7 @@ jobs:
               crates/*)
                 rust_workspace=true
                 ;;
-              plugins/runtime-cloudflare/worker/*|plugins/runtime-cloudflare/sandboxd/*|plugins/plugin-repos/worker/*|plugins/plugin-repos/publisher/*)
+              plugins/runtime-cloudflare/worker/*|plugins/runtime-cloudflare/isolate/*|plugins/runtime-cloudflare/sandboxd/*|plugins/plugin-repos/worker/*|plugins/plugin-repos/publisher/*)
                 rust_workspace=true
                 workers=true
                 ;;
@@ -292,6 +292,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Strict Clippy (runtime-cloudflare worker wasm32)
         run: cargo clippy --manifest-path plugins/runtime-cloudflare/worker/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+      - name: Strict Clippy & Tests (isolate runtime)
+        run: |
+          cargo clippy --manifest-path plugins/runtime-cloudflare/isolate/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path plugins/runtime-cloudflare/isolate/Cargo.toml
       - uses: actions/setup-node@v5
         if: github.event_name == 'pull_request'
         with:
