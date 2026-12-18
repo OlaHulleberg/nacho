@@ -9,6 +9,8 @@ use crate::codec::{self, SESSIONS};
 use crate::fault::Fault;
 use crate::store::Store;
 
+const MAX_UPDATE_ATTEMPTS: usize = 64;
+
 pub(super) async fn set_title<S: Store + Sync>(
     store: &S,
     request: SetTitleReq,
@@ -67,8 +69,11 @@ pub(crate) async fn touch_session<S: Store + Sync>(
     session_id: &str,
 ) -> Result<(), Fault> {
     let now = codec::next_timestamp_ms();
-    update(store, session_id, |meta| {
-        meta.updated_at_ms = meta.updated_at_ms.max(now);
+    let _ = update(store, session_id, |meta| {
+        if meta.updated_at_ms >= now {
+            return false;
+        }
+        meta.updated_at_ms = now;
         true
     })
     .await?;
@@ -80,7 +85,7 @@ async fn update<S: Store + Sync>(
     id: &str,
     change: impl Fn(&mut SessionMeta) -> bool,
 ) -> Result<(bool, Option<SessionMeta>), Fault> {
-    for _ in 0..16 {
+    for _ in 0..MAX_UPDATE_ATTEMPTS {
         let Some(raw) = store.kv_get(SESSIONS, id).await? else {
             return Ok((false, None));
         };
@@ -100,8 +105,13 @@ async fn update<S: Store + Sync>(
             return Ok((true, Some(meta)));
         }
     }
-    Err(Fault::new(
-        "session_conflict",
-        "Session changed too frequently",
-    ))
+    Ok((false, current_meta(store, id).await?))
+}
+
+async fn current_meta<S: Store + Sync>(store: &S, id: &str) -> Result<Option<SessionMeta>, Fault> {
+    Ok(store
+        .kv_get(SESSIONS, id)
+        .await?
+        .map(serde_json::from_value)
+        .transpose()?)
 }

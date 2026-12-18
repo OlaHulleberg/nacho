@@ -22,6 +22,7 @@ struct Fake {
     emitted: Vec<(String, Value)>,
     batch_enabled: bool,
     batch_calls: usize,
+    reject_compares: usize,
 }
 
 #[derive(Default)]
@@ -55,6 +56,16 @@ impl Store for FakeStore {
     async fn kv_compare_put(&self, request: KvComparePutReq) -> Result<bool, Fault> {
         if let Some((method, body)) = self.with(|state| state.before_compare.take()) {
             call(self, method, &body);
+        }
+        let rejected = self.with(|state| {
+            if state.reject_compares == 0 {
+                return false;
+            }
+            state.reject_compares -= 1;
+            true
+        });
+        if rejected {
+            return Ok(false);
         }
         self.with(|state| {
             let key = (request.write.namespace, request.write.key);
