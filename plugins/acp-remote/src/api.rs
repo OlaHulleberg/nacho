@@ -1739,23 +1739,33 @@ fn resolve_harness_models(
         for m in &cat.models {
             ids.push(m.id.clone());
             labels.insert(m.id.clone(), m.label.clone());
-            if !m.reasoning_levels.is_empty() {
-                levels.insert(m.id.clone(), m.reasoning_levels.clone());
-            }
+            levels.insert(m.id.clone(), m.reasoning_levels.clone());
         }
         return (ids, labels, levels);
     }
     if !harness.models.is_empty() {
+        let levels = harness
+            .models
+            .iter()
+            .map(|model| {
+                let model_levels = harness
+                    .model_reasoning_levels
+                    .get(model)
+                    .cloned()
+                    .unwrap_or_default();
+                (model.clone(), model_levels)
+            })
+            .collect();
         return (
             harness.models.clone(),
             harness.model_labels.clone(),
-            harness.model_reasoning_levels.clone(),
+            levels,
         );
     }
     (
         vec![harness.id.clone()],
         BTreeMap::from([(harness.id.clone(), harness.label.clone())]),
-        BTreeMap::new(),
+        BTreeMap::from([(harness.id.clone(), Vec::new())]),
     )
 }
 
