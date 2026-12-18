@@ -534,11 +534,10 @@ fn extract_legacy_acp_models(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     let entries: Vec<(&Value, &str)> = unique_legacy_entries(avail);
-    let only_model = entries.len() == 1;
     for (item, id) in entries {
         let label = model_label(item, id);
         let levels = explicit_model_levels(item).unwrap_or_else(|| {
-            if current == Some(id) || current.is_none() && only_model {
+            if current.is_none() || current == Some(id) {
                 default_levels.to_vec()
             } else {
                 Vec::new()
