@@ -56,11 +56,11 @@ pub(crate) async fn require_config<H: Host>(host: &H) -> Result<GithubConfig, Ho
     crate::cloud::config(host).await
 }
 
-pub(crate) async fn discover_gh_cli_token<H: Host>(host: &H) -> Result<String, HostError> {
+async fn gh_cli_token<H: Host>(host: &H, timeout_ms: u64) -> Result<String, HostError> {
     let req = ShellRunReq {
         cwd: ".".to_owned(),
         command: "gh auth token".to_owned(),
-        timeout_ms: Some(4_000),
+        timeout_ms: Some(timeout_ms),
         session_id: None,
         stdin: None,
     };
@@ -96,6 +96,14 @@ pub(crate) async fn discover_gh_cli_token<H: Host>(host: &H) -> Result<String, H
         ));
     }
     Ok(token)
+}
+
+pub(crate) async fn gh_cli_ready<H: Host>(host: &H) -> bool {
+    gh_cli_token(host, 800).await.is_ok()
+}
+
+pub(crate) async fn discover_gh_cli_token<H: Host>(host: &H) -> Result<String, HostError> {
+    gh_cli_token(host, 4_000).await
 }
 
 pub(crate) fn api_base(cfg: &GithubConfig) -> &str {

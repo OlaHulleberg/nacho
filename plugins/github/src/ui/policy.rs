@@ -30,11 +30,12 @@ pub(super) fn account(
     view: &GithubCloudAccountView,
     pending: usize,
     allow_gh_cli: bool,
+    gh_cli_ready: bool,
 ) -> UiNode {
     let mut rows = if view.connected {
         vec![connected_identity(view)]
     } else {
-        vec![connect_panel(view, allow_gh_cli)]
+        vec![connect_panel(view, allow_gh_cli, gh_cli_ready)]
     };
     if pending > 0 {
         rows.extend([UiNode::Divider, pending_row(pending)]);
@@ -76,7 +77,11 @@ fn connected_identity(view: &GithubCloudAccountView) -> UiNode {
     inset(identity)
 }
 
-fn connect_panel(view: &GithubCloudAccountView, allow_gh_cli: bool) -> UiNode {
+fn connect_panel(
+    view: &GithubCloudAccountView,
+    allow_gh_cli: bool,
+    gh_cli_ready: bool,
+) -> UiNode {
     let mut form = vec![
         bold("Connect GitHub"),
         text(
@@ -84,19 +89,48 @@ fn connect_panel(view: &GithubCloudAccountView, allow_gh_cli: bool) -> UiNode {
             TextSize::Sm,
             UiTone::Muted,
         ),
-        token_form(view),
     ];
-    let helper = text(
-        "Your token is stored securely in Nacho.",
-        TextSize::Xs,
-        UiTone::Muted,
-    );
-    if allow_gh_cli {
-        form.push(line(vec![grow(vec![helper]), gh_cli_button(view)]));
+    if gh_cli_ready {
+        form.push(gh_cli_primary_row(view));
+        form.push(text(
+            "Or use a personal access token.",
+            TextSize::Xs,
+            UiTone::Muted,
+        ));
+        form.push(token_form(view, false));
+        form.push(text(
+            "Credentials are stored securely in Nacho.",
+            TextSize::Xs,
+            UiTone::Muted,
+        ));
     } else {
-        form.push(helper);
+        form.push(token_form(view, true));
+        let helper = text(
+            "Your token is stored securely in Nacho.",
+            TextSize::Xs,
+            UiTone::Muted,
+        );
+        if allow_gh_cli {
+            form.push(line(vec![grow(vec![helper]), gh_cli_button(view)]));
+        } else {
+            form.push(helper);
+        }
     }
     inset(form)
+}
+
+fn gh_cli_primary_row(view: &GithubCloudAccountView) -> UiNode {
+    line(vec![
+        grow(vec![
+            bold("Use your GitHub CLI login"),
+            text(
+                "Already signed in on this computer.",
+                TextSize::Xs,
+                UiTone::Muted,
+            ),
+        ]),
+        gh_cli_action_button(view, "Continue with gh CLI", ButtonVariant::Primary),
+    ])
 }
 
 fn description(policy: GithubCloudWritePolicy) -> &'static str {
@@ -168,7 +202,7 @@ fn manage(view: &GithubCloudAccountView, allow_gh_cli: bool) -> UiNode {
 }
 
 fn token_management(view: &GithubCloudAccountView, allow_gh_cli: bool) -> UiNode {
-    let mut form = vec![bold("Replace token"), token_form(view)];
+    let mut form = vec![bold("Replace token"), token_form(view, true)];
     if allow_gh_cli {
         form.push(line(vec![
             grow(vec![text(
@@ -212,12 +246,20 @@ fn cloud_action_button(id: &str, label: &str, action: &str, payload: Value) -> U
 }
 
 fn gh_cli_button(view: &GithubCloudAccountView) -> UiNode {
+    gh_cli_action_button(view, "Use gh CLI", ButtonVariant::Secondary)
+}
+
+fn gh_cli_action_button(
+    view: &GithubCloudAccountView,
+    label: &str,
+    variant: ButtonVariant,
+) -> UiNode {
     UiNode::ActionButton {
         id: "github-cloud-gh-cli".to_owned(),
-        label: Some("Use gh CLI".to_owned()),
+        label: Some(label.to_owned()),
         icon: Some("terminal".to_owned()),
         tooltip: Some("Uses the GitHub CLI login from this computer.".to_owned()),
-        variant: ButtonVariant::Secondary,
+        variant,
         service: services::GITHUB.to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "cloud_connect_gh_cli".to_owned(),
@@ -232,7 +274,7 @@ fn gh_cli_button(view: &GithubCloudAccountView) -> UiNode {
     }
 }
 
-fn token_form(view: &GithubCloudAccountView) -> UiNode {
+fn token_form(view: &GithubCloudAccountView, primary: bool) -> UiNode {
     let token_input = UiNode::TextInput {
         field_id: "github-cloud-token".to_owned(),
         placeholder: "GitHub access token".to_owned(),
@@ -256,7 +298,11 @@ fn token_form(view: &GithubCloudAccountView) -> UiNode {
         ),
         icon: None,
         tooltip: None,
-        variant: ButtonVariant::Primary,
+        variant: if primary {
+            ButtonVariant::Primary
+        } else {
+            ButtonVariant::Secondary
+        },
         service: services::GITHUB.to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "cloud_connect".to_owned(),

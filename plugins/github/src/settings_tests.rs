@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 struct SettingsHost {
     runtime: Runtime,
     cloud: bool,
+    shell_fail: bool,
     decisions: Vec<Value>,
 }
 
@@ -17,11 +18,11 @@ impl SettingsHost {
         match (service, method) {
             (services::DECISIONS, "list") => Ok(json!({"decisions":self.decisions})),
             (services::RUNTIMES, "list") if !self.cloud => Ok(runtimes()),
-            (services::SHELL_LOCAL, "run") => Ok(json!({
-                "stdout": "ghp_cli_secret\n",
-                "stderr": "",
-                "exit_code": 0
-            })),
+            (services::SHELL_LOCAL, "run") => Ok(if self.shell_fail {
+                json!({"stdout": "", "stderr": "not logged in", "exit_code": 1})
+            } else {
+                json!({"stdout": "ghp_cli_secret\n", "stderr": "", "exit_code": 0})
+            }),
             ("test.runtime", "integration_settings") if !self.cloud => {
                 self.runtime.call(input, |_| unreachable!())
             }
@@ -234,6 +235,9 @@ async fn gh_cli_button_imports_the_local_login_into_the_cloud_account() {
     let button = control(&page, "github-cloud-gh-cli");
     assert_eq!(button["action_id"], "cloud_connect_gh_cli");
     assert_eq!(button["icon"], "terminal");
+    assert_eq!(button["label"], "Continue with gh CLI");
+    assert_eq!(button["variant"], "primary");
+    assert_eq!(control(&page, "github-cloud-connect")["variant"], "secondary");
     let result = host.submit(button).await;
     assert_eq!(result["ok"], true, "{result}");
     assert!(!result.to_string().contains("ghp_cli_secret"));
@@ -253,4 +257,28 @@ async fn gh_cli_button_imports_the_local_login_into_the_cloud_account() {
         }))
         .await;
     assert_eq!(result["ok"], false);
+}
+
+#[tokio::test]
+async fn detected_gh_cli_becomes_the_primary_connect_action() {
+    let host = SettingsHost::default();
+    host.runtime.0.lock().unwrap()["connected"] = json!(false);
+    let page = host.render().await;
+    let button = control(&page, "github-cloud-gh-cli");
+    assert_eq!(button["label"], "Continue with gh CLI");
+    assert_eq!(button["variant"], "primary");
+    assert_eq!(control(&page, "github-cloud-connect")["variant"], "secondary");
+    let text = page.to_string();
+    assert!(text.contains("Use your GitHub CLI login"));
+    assert!(text.contains("Or use a personal access token."));
+
+    let missing = SettingsHost {
+        shell_fail: true,
+        ..Default::default()
+    };
+    missing.runtime.0.lock().unwrap()["connected"] = json!(false);
+    let page = missing.render().await;
+    assert_eq!(control(&page, "github-cloud-gh-cli")["label"], "Use gh CLI");
+    assert_eq!(control(&page, "github-cloud-gh-cli")["variant"], "secondary");
+    assert_eq!(control(&page, "github-cloud-connect")["variant"], "primary");
 }
