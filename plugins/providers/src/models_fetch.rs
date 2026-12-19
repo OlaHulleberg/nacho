@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::http::{HttpRequest, HttpResponse};
-use nacho_contracts::llm::ReasoningEffort;
+use nacho_contracts::llm::{ReasoningEffort, ReasoningOption};
 use nacho_contracts::providers::ProviderPreset;
 use nacho_contracts::services;
 use serde_json::{Value, json};
@@ -14,6 +14,7 @@ pub(crate) struct FetchedModels {
     pub models: Vec<String>,
     pub labels: BTreeMap<String, String>,
     pub reasoning: BTreeMap<String, Vec<ReasoningEffort>>,
+    pub reasoning_options: BTreeMap<String, Vec<ReasoningOption>>,
     pub vision: BTreeMap<String, bool>,
 }
 
@@ -176,6 +177,10 @@ fn parse_list_models_value(val: &Value) -> Option<FetchedModels> {
         .get("reasoning_levels")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
+    let reasoning_options = val
+        .get("reasoning_options")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
     let vision = val
         .get("vision")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -184,6 +189,7 @@ fn parse_list_models_value(val: &Value) -> Option<FetchedModels> {
         models,
         labels,
         reasoning,
+        reasoning_options,
         vision,
     })
 }
@@ -223,6 +229,7 @@ async fn fetch_generic_models<H: Host>(
             models: ids,
             labels: BTreeMap::new(),
             reasoning: BTreeMap::new(),
+            reasoning_options: BTreeMap::new(),
             vision: BTreeMap::new(),
         })
     }

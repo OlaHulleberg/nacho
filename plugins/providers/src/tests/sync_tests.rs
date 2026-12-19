@@ -86,6 +86,34 @@ fn sync_stale_models_refreshes_stale_and_skips_fresh_within_ttl() {
 }
 
 #[test]
+fn sync_models_preserves_native_reasoning_options() {
+    let host = FakeHost::default();
+    register(&host, plugin_preset("native-alpha", true));
+    set_list_models(
+        &host,
+        "native-alpha",
+        Ok(json!({
+            "models": ["native-model"],
+            "reasoning_levels": { "native-model": [] },
+            "reasoning_options": {
+                "native-model": [{ "value": "turbo", "label": "Max Harness" }]
+            }
+        })),
+    );
+    save(&host, "native-alpha", Some("sk-alpha-1234"), None, None);
+    let res = dispatch(&host, "sync_stale_models", json!({}));
+    let after: ProviderStateRes = serde_json::from_value(res).unwrap();
+    let options = &find(&after, "native-alpha").model_reasoning_options["native-model"];
+    assert_eq!(options[0].value, "turbo");
+    assert_eq!(options[0].label(), "Max Harness");
+    let stored = load_stored_cfg(&host, "native-alpha");
+    assert_eq!(
+        stored.fetched_reasoning_options["native-model"][0].value,
+        "turbo"
+    );
+}
+
+#[test]
 fn sync_stale_models_migrates_stale_active_model_and_handles_legacy_zero_timestamp() {
     let host = FakeHost::default();
     register(&host, plugin_preset("legacy-alpha", false));

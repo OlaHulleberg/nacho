@@ -63,6 +63,7 @@ pub(crate) fn clear_fetched_models(config: &mut ProviderConfig) {
     config.fetched_models.clear();
     config.fetched_labels.clear();
     config.fetched_reasoning.clear();
+    config.fetched_reasoning_options.clear();
     config.fetched_vision.clear();
     config.models_synced = false;
     config.models_synced_at_ms = 0;
@@ -76,10 +77,12 @@ pub(crate) fn apply_fetched_models(
     let changed = config.fetched_models != fetched.models
         || config.fetched_labels != fetched.labels
         || config.fetched_reasoning != fetched.reasoning
+        || config.fetched_reasoning_options != fetched.reasoning_options
         || config.fetched_vision != fetched.vision;
     config.fetched_models = fetched.models;
     config.fetched_labels = fetched.labels;
     config.fetched_reasoning = fetched.reasoning;
+    config.fetched_reasoning_options = fetched.reasoning_options;
     config.fetched_vision = fetched.vision;
     config.models_synced = true;
     config.models_synced_at_ms = synced_at_ms;

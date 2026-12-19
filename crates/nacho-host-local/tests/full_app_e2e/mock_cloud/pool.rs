@@ -67,6 +67,7 @@ fn catalog(models: &[(&str, &str)]) -> AcpDiscoveredCatalog {
                     ReasoningEffort::Medium,
                     ReasoningEffort::High,
                 ],
+                reasoning_options: Vec::new(),
             })
             .collect(),
         ..Default::default()

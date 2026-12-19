@@ -315,6 +315,7 @@ fn preset(id: &str, requires_key: bool) -> ProviderPreset {
         base_url_override: None,
         masked_key: None,
         model_reasoning_levels: Default::default(),
+        model_reasoning_options: Default::default(),
         model_vision: Default::default(),
         supported_permission_modes: Vec::new(),
     }
@@ -643,6 +644,66 @@ fn set_reasoning_filters_and_clamps_by_model_capabilities() {
         ))
         .is_err()
     );
+}
+
+#[test]
+fn set_reasoning_uses_native_harness_option_value() {
+    use nacho_contracts::llm::{ReasoningEffort, ReasoningOption};
+
+    let host = FakeHost::default();
+    let mut alpha = preset("alpha", true);
+    alpha.model_reasoning_options.insert(
+        "native-model".to_owned(),
+        vec![
+            ReasoningOption {
+                value: "low".to_owned(),
+                label: "Low".to_owned(),
+                effort: Some(ReasoningEffort::Low),
+            },
+            ReasoningOption {
+                value: "turbo".to_owned(),
+                label: "Max Harness".to_owned(),
+                effort: None,
+            },
+        ],
+    );
+    register(&host, alpha);
+    save(&host, "alpha", Some("sk-alpha"), None, Some("native-model"));
+    let selected: ProviderStateRes = serde_json::from_value(dispatch(
+        &host,
+        "set_reasoning",
+        json!({ "reasoning_effort_value": "turbo" }),
+    ))
+    .expect("state");
+    assert_eq!(
+        selected.active_reasoning_effort_value.as_deref(),
+        Some("turbo")
+    );
+    assert_eq!(selected.active_reasoning_effort, None);
+    assert_eq!(selected.active_reasoning_options[1].label(), "Max Harness");
+    let resolved: ResolveModelRes =
+        serde_json::from_value(dispatch(&host, "resolve_model", Value::Null)).expect("resolve");
+    assert_eq!(
+        resolved.config.reasoning_effort_value.as_deref(),
+        Some("turbo")
+    );
+    assert_eq!(resolved.config.reasoning_effort, None);
+    assert!(
+        block_on(api::dispatch(
+            &host,
+            SERVICE,
+            "set_reasoning",
+            json!({ "reasoning_effort_value": "missing" }),
+        ))
+        .is_err()
+    );
+    let auto: ProviderStateRes = serde_json::from_value(dispatch(
+        &host,
+        "set_reasoning",
+        json!({ "reasoning_effort": null, "reasoning_effort_value": null }),
+    ))
+    .expect("auto");
+    assert!(auto.active_reasoning_effort_value.is_none());
 }
 
 #[test]

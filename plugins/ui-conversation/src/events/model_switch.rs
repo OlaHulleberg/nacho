@@ -16,6 +16,8 @@ pub(super) struct TurnModelMeta {
     pub model: String,
     #[serde(default)]
     pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub reasoning_effort_value: Option<String>,
 }
 
 pub(super) fn extract(event: &SessionEvent) -> Option<TurnModelMeta> {
@@ -30,8 +32,11 @@ pub(super) fn render_switch(
     providers: &ProvidersView,
 ) -> UiNode {
     let show_reasoning = prev.reasoning_effort != next.reasoning_effort
+        || prev.reasoning_effort_value != next.reasoning_effort_value
         || prev.reasoning_effort.is_some()
-        || next.reasoning_effort.is_some();
+        || next.reasoning_effort.is_some()
+        || prev.reasoning_effort_value.is_some()
+        || next.reasoning_effort_value.is_some();
     let (from_icon, from_label) = resolve_display(prev, providers, show_reasoning);
     let (to_icon, to_label) = resolve_display(next, providers, show_reasoning);
     let from = nodes::row(
@@ -88,7 +93,15 @@ fn resolve_display(
         .and_then(|p| p.model_labels.get(&meta.model).cloned())
         .unwrap_or_else(|| providers::split_model_display(&meta.model).0.to_owned());
     let label = if show_reasoning {
-        format!("{base} · {}", providers::reasoning_label(meta.reasoning_effort))
+        format!(
+            "{base} · {}",
+            providers::reasoning_label_for_model(
+                preset,
+                &meta.model,
+                meta.reasoning_effort,
+                meta.reasoning_effort_value.as_deref(),
+            )
+        )
     } else {
         base
     };

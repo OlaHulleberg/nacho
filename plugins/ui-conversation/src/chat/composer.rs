@@ -1,4 +1,4 @@
-use nacho_contracts::llm::{PermissionMode, ReasoningEffort};
+use nacho_contracts::llm::{PermissionMode, ReasoningEffort, ReasoningOption};
 use nacho_contracts::runtime::RuntimeReadiness;
 use nacho_contracts::ui::{
     Align, Axis, ButtonVariant, DropdownAction, DropdownItem, DropdownPin, DropdownSidePanel,
@@ -484,19 +484,34 @@ pub(crate) fn reasoning_side_panel(providers: &ProvidersView) -> Option<Dropdown
         return None;
     }
     let supported = &providers.state.active_reasoning_levels;
-    let items = if supported.is_empty() {
+    let supported_options = &providers.state.active_reasoning_options;
+    let items = if supported.is_empty() && supported_options.is_empty() {
         permission_dropdown_items(providers)
     } else {
         let active = providers.state.active_reasoning_effort;
+        let active_value = providers.state.active_reasoning_effort_value.as_deref();
         let session = providers.session_id.as_deref();
-        let mut items = vec![reasoning_item(None, "auto", active, session)];
-        for &effort in supported {
-            items.push(reasoning_item(
-                Some(effort),
-                reasoning_key(effort),
-                active,
-                session,
-            ));
+        let mut items = vec![reasoning_item(None, "auto", active, active_value, session)];
+        if !supported_options.is_empty() {
+            for (index, option) in supported_options.iter().enumerate() {
+                items.push(native_reasoning_item(
+                    index,
+                    option,
+                    active,
+                    active_value,
+                    session,
+                ));
+            }
+        } else {
+            for &effort in supported {
+                items.push(reasoning_item(
+                    Some(effort),
+                    reasoning_key(effort),
+                    active,
+                    active_value,
+                    session,
+                ));
+            }
         }
         items
     };
@@ -579,7 +594,8 @@ fn reasoning_key(effort: ReasoningEffort) -> &'static str {
 fn reasoning_item(
     effort: Option<ReasoningEffort>,
     key: &str,
-    active: Option<ReasoningEffort>,
+    active_effort: Option<ReasoningEffort>,
+    active_value: Option<&str>,
     session_id: Option<&str>,
 ) -> DropdownItem {
     DropdownItem {
@@ -594,13 +610,51 @@ fn reasoning_item(
         subgroup_icon: None,
         detail: None,
         divider: MenuDivider::None,
-        active: active == effort,
+        active: active_value.is_none() && active_effort == effort,
         disabled: false,
         tone: UiTone::Default,
         service: SERVICE.to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "set_reasoning".to_owned(),
         payload: json!({ "reasoning_effort": effort, "session_id": session_id }),
+        pin: None,
+    }
+}
+
+fn native_reasoning_item(
+    index: usize,
+    option: &ReasoningOption,
+    active_effort: Option<ReasoningEffort>,
+    active_value: Option<&str>,
+    session_id: Option<&str>,
+) -> DropdownItem {
+    let active = active_value == Some(option.value.as_str())
+        || active_value.is_none()
+            && active_effort.is_some()
+            && active_effort == option.effort;
+    DropdownItem {
+        id: format!("reasoning-level-native-{index}"),
+        label: format!("Thinking · {}", option.label()),
+        subtitle: None,
+        icon: None,
+        badge: None,
+        group: None,
+        group_icon: None,
+        subgroup: None,
+        subgroup_icon: None,
+        detail: None,
+        divider: MenuDivider::None,
+        active,
+        disabled: false,
+        tone: UiTone::Default,
+        service: SERVICE.to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "set_reasoning".to_owned(),
+        payload: json!({
+            "reasoning_effort": option.effort,
+            "reasoning_effort_value": option.value,
+            "session_id": session_id,
+        }),
         pin: None,
     }
 }

@@ -171,6 +171,7 @@ impl FakeHost {
             api_key: None,
             max_tokens: None,
             reasoning_effort: reasoning,
+            reasoning_effort_value: None,
             permission_mode: Some(perm),
             account_id: req.account_id,
         };
@@ -505,6 +506,7 @@ fn unready_resolve(
             api_key: None,
             max_tokens: None,
             reasoning_effort,
+            reasoning_effort_value: None,
             permission_mode,
             account_id: None,
         },
@@ -552,6 +554,7 @@ fn provider_preset(
         base_url_override: None,
         masked_key: None,
         model_reasoning_levels,
+        model_reasoning_options: Default::default(),
         model_vision: BTreeMap::new(),
         supported_permission_modes: Vec::new(),
     }
@@ -804,6 +807,7 @@ fn unready_providers_inherits_caller_checkpoint_for_delegate_and_launch() {
             api_key: Some("sk-remote".to_owned()),
             max_tokens: None,
             reasoning_effort: None,
+            reasoning_effort_value: None,
             account_id: None,
             permission_mode: None,
         },

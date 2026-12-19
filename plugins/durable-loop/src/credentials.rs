@@ -14,6 +14,7 @@ pub(crate) async fn resolve(host: &impl Host, config: &mut ModelConfig) {
         model: Some(config.model.clone()),
         account_id: Some(config.effective_account_id().to_owned()),
         reasoning_effort: config.reasoning_effort,
+        reasoning_effort_value: config.reasoning_effort_value.clone(),
         permission_mode: config.permission_mode,
     };
     let Ok(resolved) =

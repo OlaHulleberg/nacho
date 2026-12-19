@@ -73,6 +73,7 @@ async fn submit<H: Host>(
         permission_mode: PermissionMode::Supervised,
         model: selected_turn_model(&harness, &config.model),
         reasoning_effort: config.reasoning_effort,
+        reasoning_effort_value: config.reasoning_effort_value,
         mode_config_id: catalog
             .mode_config_id
             .or_else(|| harness.launch.mode_config_id.clone()),

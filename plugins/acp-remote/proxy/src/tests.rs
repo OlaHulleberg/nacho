@@ -58,6 +58,7 @@ pub(crate) fn sample_req(
         idle_timeout_secs: 300,
         model: None,
         reasoning_effort: None,
+        reasoning_effort_value: None,
         model_config_id: None,
         thought_config_id: None,
         permission_mode: nacho_contracts::llm::PermissionMode::FullAccess,
@@ -424,6 +425,50 @@ fn parses_acp_session_config_options_models() {
         acp.models[1].reasoning_levels,
         vec![ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::High]
     );
+}
+
+#[test]
+fn parses_native_reasoning_options_without_renaming_them() {
+    use nacho_contracts::llm::ReasoningOption;
+    use serde_json::json;
+
+    let acp = crate::models::parse_acp_session_catalog(&json!({
+        "sessionId": "s1",
+        "configOptions": [
+            {
+                "id": "model",
+                "category": "model",
+                "currentValue": "m1",
+                "options": [
+                    { "value": "m1", "name": "Model One" }
+                ]
+            },
+            {
+                "id": "thinking",
+                "category": "thought_level",
+                "options": [
+                    { "value": "low", "name": "Low" },
+                    { "value": "turbo", "name": "Max Harness" }
+                ]
+            }
+        ]
+    }));
+    assert_eq!(
+        acp.models[0].reasoning_options,
+        vec![
+            ReasoningOption {
+                value: "low".to_owned(),
+                label: "Low".to_owned(),
+                effort: Some(nacho_contracts::llm::ReasoningEffort::Low),
+            },
+            ReasoningOption {
+                value: "turbo".to_owned(),
+                label: "Max Harness".to_owned(),
+                effort: None,
+            },
+        ]
+    );
+    assert_eq!(acp.models[0].reasoning_options[1].label(), "Max Harness");
 }
 
 #[test]
@@ -1273,6 +1318,7 @@ fn mock_acp_turn_req(
         idle_timeout_secs: 300,
         model: None,
         reasoning_effort: None,
+        reasoning_effort_value: None,
         model_config_id: None,
         thought_config_id: None,
         permission_mode: nacho_contracts::llm::PermissionMode::FullAccess,

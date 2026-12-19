@@ -1,4 +1,4 @@
-use nacho_contracts::llm::ReasoningEffort;
+use nacho_contracts::llm::{ReasoningEffort, ReasoningOption};
 use nacho_contracts::providers::ProviderPreset;
 
 use crate::store::ProviderConfig;
@@ -40,6 +40,51 @@ pub(crate) fn levels_for(
         };
     }
     infer_generic_levels(trimmed)
+}
+
+pub(crate) fn options_for(
+    preset: &ProviderPreset,
+    config: Option<&ProviderConfig>,
+    model: &str,
+) -> Vec<ReasoningOption> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Some(options) = config.and_then(|cfg| cfg.fetched_reasoning_options.get(trimmed)) {
+        return options.clone();
+    }
+    preset
+        .model_reasoning_options
+        .get(trimmed)
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub(crate) fn options_for_case_insensitive(
+    preset: &ProviderPreset,
+    config: Option<&ProviderConfig>,
+    model: &str,
+) -> Vec<ReasoningOption> {
+    let exact = options_for(preset, config, model);
+    if !exact.is_empty() {
+        return exact;
+    }
+    let trimmed = model.trim();
+    if let Some(options) = config.and_then(|cfg| {
+        cfg.fetched_reasoning_options
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(trimmed))
+            .map(|(_, options)| options.clone())
+    }) {
+        return options;
+    }
+    preset
+        .model_reasoning_options
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(trimmed))
+        .map(|(_, options)| options.clone())
+        .unwrap_or_default()
 }
 
 pub(crate) fn clamp(

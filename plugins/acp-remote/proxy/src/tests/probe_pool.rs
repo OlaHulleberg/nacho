@@ -145,9 +145,7 @@ for line in sys.stdin:
     let _ = std::fs::remove_file(&flag);
 }
 
-#[tokio::test]
-async fn acp_model_discovery_probes_thought_levels_per_model() {
-    let script = r#"
+const PER_MODEL_DISCOVERY_SCRIPT: &str = r#"
 import json, sys
 def options(model, levels):
     return [
@@ -175,10 +173,17 @@ for line in sys.stdin:
             "configOptions": options(value, levels),
         }}), flush=True)
 "#;
+
+#[tokio::test]
+async fn acp_model_discovery_probes_thought_levels_per_model() {
     let harness = python_harness(
         "acp-per-model",
         AcpHarnessLaunchSpec {
-            base_args: vec!["-u".to_owned(), "-c".to_owned(), script.to_owned()],
+            base_args: vec![
+                "-u".to_owned(),
+                "-c".to_owned(),
+                PER_MODEL_DISCOVERY_SCRIPT.to_owned(),
+            ],
             model_discovery: AcpModelDiscovery::AcpSession,
             ..AcpHarnessLaunchSpec::default()
         },
@@ -201,6 +206,14 @@ for line in sys.stdin:
             ReasoningEffort::High,
             ReasoningEffort::Extra,
         ]
+    );
+    assert_eq!(
+        catalog.models[1]
+            .reasoning_options
+            .iter()
+            .map(|option| option.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["none", "low", "high", "max"]
     );
     state.evict_warm_for_harness(&harness.id).await;
 }
@@ -236,7 +249,16 @@ fn acp_session_catalog_keeps_default_levels_only_for_current_model() {
         acp.models[0].reasoning_levels,
         vec![ReasoningEffort::Low, ReasoningEffort::High]
     );
+    assert_eq!(
+        acp.models[0]
+            .reasoning_options
+            .iter()
+            .map(|option| option.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["low", "high"]
+    );
     assert!(acp.models[1].reasoning_levels.is_empty());
+    assert!(acp.models[1].reasoning_options.is_empty());
 }
 
 const MODEL_EFFORT_SCRIPT: &str = r#"
@@ -323,7 +345,8 @@ async fn run_model_effort_turn(
     script: String,
     capture: &std::path::Path,
     model: &str,
-    effort: nacho_contracts::llm::ReasoningEffort,
+    effort: Option<nacho_contracts::llm::ReasoningEffort>,
+    effort_value: Option<&str>,
 ) -> Vec<serde_json::Value> {
     use tokio::sync::{mpsc, oneshot};
     let state = ProxyState::try_new(None, 300, false).unwrap();
@@ -336,7 +359,8 @@ async fn run_model_effort_turn(
     req.model = Some(model.to_owned());
     req.model_config_id = Some("model".to_owned());
     req.thought_config_id = Some("stale".to_owned());
-    req.reasoning_effort = Some(effort);
+    req.reasoning_effort = effort;
+    req.reasoning_effort_value = effort_value.map(str::to_owned);
     let (tx, _rx) = mpsc::unbounded_channel();
     let (_cancel_tx, cancel_rx) = oneshot::channel();
     let answer = crate::acp_stdio::run_acp_stdio(&state, &req, &tx, cancel_rx)
@@ -350,13 +374,7 @@ async fn run_model_effort_turn(
 async fn acp_stdio_uses_model_specific_harness_option_values() {
     let capture = temp_capture("nacho-acp-effort");
     let script = model_effort_script(&capture, "low", &["none", "low", "max_harness"], None);
-    let calls = run_model_effort_turn(
-        script,
-        &capture,
-        "m2",
-        nacho_contracts::llm::ReasoningEffort::Extra,
-    )
-    .await;
+    let calls = run_model_effort_turn(script, &capture, "m2", None, Some("max_harness")).await;
     assert!(calls.iter().any(|call| {
         call["configId"] == "model" && call["value"] == "m2"
     }));
@@ -373,7 +391,8 @@ async fn acp_model_switch_resets_stale_effort_before_applying_request() {
         script,
         &capture,
         "m2",
-        nacho_contracts::llm::ReasoningEffort::High,
+        Some(nacho_contracts::llm::ReasoningEffort::High),
+        None,
     )
     .await;
     assert!(calls.iter().any(|call| {

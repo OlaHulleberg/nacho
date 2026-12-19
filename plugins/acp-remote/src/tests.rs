@@ -513,6 +513,7 @@ fn intercepts_acp_remote_provider_turns_only() {
             account_id: None,
             max_tokens: None,
             reasoning_effort: None,
+            reasoning_effort_value: None,
             permission_mode: None,
         },
         external_loop_service: None,
@@ -611,6 +612,7 @@ fn sample_turn() -> ExternalTurnReq {
             account_id: None,
             max_tokens: None,
             reasoning_effort: None,
+            reasoning_effort_value: None,
             permission_mode: None,
         },
     }
@@ -797,6 +799,7 @@ fn single_model_catalog(
             id: id.to_owned(),
             label: label.to_owned(),
             reasoning_levels: Vec::new(),
+            reasoning_options: Vec::new(),
         }],
         ..AcpDiscoveredCatalog::default()
     }
@@ -851,6 +854,7 @@ fn auth_transition_to_signed_in_clears_stale_cache_when_discovery_fails() {
             id: "stale-old-model".to_owned(),
             label: "Stale".to_owned(),
             reasoning_levels: Vec::new(),
+            reasoning_options: Vec::new(),
         }],
         model_config_id: None,
         thought_config_id: None,
@@ -1047,6 +1051,7 @@ fn update_harness_refreshes_models_and_schedules_clear_timer() {
                 id: "model-v2".to_owned(),
                 label: "Model V2".to_owned(),
                 reasoning_levels: Vec::new(),
+                reasoning_options: Vec::new(),
             }],
             ..AcpDiscoveredCatalog::default()
         })
@@ -1467,6 +1472,7 @@ fn sample_turn_req(session_id: &str) -> ExternalTurnReq {
             account_id: None,
             max_tokens: None,
             reasoning_effort: None,
+            reasoning_effort_value: None,
             permission_mode: None,
         },
     }
@@ -2276,7 +2282,9 @@ fn cloud_cold_projection() -> Value {
                 "models": [{"id": "claude-opus", "label": "Claude Opus", "reasoning_levels": ["low", "high"]}],
                 "available_modes": ["supervised", "full_access"]
             },
-            "codex": {"models": [{"id": "gpt-5", "label": "GPT-5"}]},
+            "codex": {"models": [{"id": "gpt-5", "label": "GPT-5", "reasoning_options": [
+                {"value": "turbo", "label": "Max Harness"}
+            ]}]},
             "opencode": {"models": [{"id": "opencode-pro", "label": "OpenCode Pro"}]},
             "vibe": {"models": [{"id": "vibe-max", "label": "Vibe Max"}]}
         },
@@ -2306,6 +2314,9 @@ fn assert_reconciled_cloud_presets(host: &FakeHost) {
         codex.model_reasoning_levels.get("gpt-5"),
         Some(&Vec::new())
     );
+    let codex_options = codex.model_reasoning_options.get("gpt-5").unwrap();
+    assert_eq!(codex_options[0].value, "turbo");
+    assert_eq!(codex_options[0].label(), "Max Harness");
     assert_eq!(
         claude.supported_permission_modes,
         vec![

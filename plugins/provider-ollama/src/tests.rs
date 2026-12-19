@@ -104,6 +104,7 @@ fn request() -> CompleteReq {
             api_key: Some("sk-x".to_owned()),
             max_tokens: None,
             reasoning_effort: None,
+            reasoning_effort_value: None,
             account_id: None,
             permission_mode: None,
         },

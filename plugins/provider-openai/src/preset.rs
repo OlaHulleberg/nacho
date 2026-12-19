@@ -51,6 +51,7 @@ pub(crate) fn preset() -> ProviderPreset {
         base_url_override: None,
         masked_key: None,
         model_reasoning_levels,
+        model_reasoning_options: BTreeMap::new(),
         model_vision,
         supported_permission_modes: Vec::new(),
     }
