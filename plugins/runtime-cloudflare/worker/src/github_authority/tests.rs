@@ -7,8 +7,8 @@ use std::task::{Context, Poll, Waker};
 
 use nacho_contracts::github::{
     GithubAuthMode, GithubAuthorityApiReq, GithubAuthorityDeleteRepoPolicyReq,
-    GithubAuthoritySetPolicyReq, GithubAuthoritySetRepoPolicyReq, GithubCloudRepoPolicy,
-    GithubCloudWritePolicy,
+    GithubAuthoritySetGitIdentityReq, GithubAuthoritySetPolicyReq,
+    GithubAuthoritySetRepoPolicyReq, GithubCloudRepoPolicy, GithubCloudWritePolicy,
 };
 use nacho_contracts::http::HttpResponse;
 use crate::github_policy::effective_cloud_policy;
@@ -784,4 +784,112 @@ fn expiring_github_app_token_refreshes_without_bumping_generation() {
         block_on(service::api_request(&host, &db, req("/repos/octocat/demo"))).unwrap();
     assert_eq!(second.status, 200);
     assert_eq!(host.requests.lock().unwrap().len(), 4);
+}
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn git_identity_uses_profile_defaults_overrides_and_clears_on_replacement() {
+    let host = FakeHost::new();
+    let db = db();
+    let initial = service::runtime_auth(&db).unwrap();
+    assert!(!initial.connected);
+    assert_eq!(initial.git_name, "Nacho");
+    assert_eq!(initial.git_email, "nacho@local");
+    host.enqueue(
+        200,
+        json!({
+            "login":"octocat",
+            "id":583231,
+            "name":"The Octocat",
+            "email":"octocat@github.com"
+        }),
+    );
+    let view = block_on(service::settings_post(&host, &db, connect_payload(0, 0))).unwrap();
+    assert_eq!(view.git_identity.name, "The Octocat");
+    assert_eq!(view.git_identity.email, "octocat@github.com");
+    assert_eq!(view.git_identity_revision, 1);
+    let runtime = service::runtime_auth(&db).unwrap();
+    assert_eq!(runtime.git_name, "The Octocat");
+    assert_eq!(runtime.git_email, "octocat@github.com");
+    let request = |name: Option<&str>, email: Option<&str>, revision: u64| {
+        GithubAuthoritySetGitIdentityReq {
+            git_name: name.map(str::to_owned),
+            git_email: email.map(str::to_owned),
+            expected_generation: Some(1),
+            expected_policy_revision: 0,
+            expected_git_identity_revision: revision,
+        }
+    };
+    assert_eq!(
+        service::set_git_identity(&db, request(Some("Custom"), Some("invalid"), 1))
+            .unwrap_err()
+            .status,
+        400
+    );
+    assert_eq!(
+        service::set_git_identity(&db, request(Some("Custom"), None, 0))
+            .unwrap_err()
+            .status,
+        409
+    );
+    let overridden = service::set_git_identity(
+        &db,
+        request(Some("Custom Name"), Some("custom@example.com"), 1),
+    )
+    .unwrap();
+    assert_eq!(overridden.git_identity.name, "Custom Name");
+    assert_eq!(overridden.git_identity.email, "custom@example.com");
+    assert_eq!(
+        overridden.git_name_override.as_deref(),
+        Some("Custom Name")
+    );
+    assert_eq!(
+        overridden.git_email_override.as_deref(),
+        Some("custom@example.com")
+    );
+    assert_eq!(overridden.git_identity_revision, 2);
+    assert_eq!(overridden.policy_revision, 0);
+    host.enqueue(
+        200,
+        json!({"login":"octocat","id":583231,"name":"Renamed","email":null}),
+    );
+    let reconnect = block_on(service::settings_post(&host, &db, connect_payload(1, 0))).unwrap();
+    assert_eq!(reconnect.credential_generation, 2);
+    assert_eq!(reconnect.git_identity.name, "Custom Name");
+    assert_eq!(reconnect.git_identity.email, "custom@example.com");
+    assert!(reconnect.git_identity_revision > overridden.git_identity_revision);
+    host.enqueue(200, json!({"login":"hubot","id":2,"name":null,"email":null}));
+    let replaced = block_on(service::settings_post(&host, &db, connect_payload(2, 0))).unwrap();
+    assert_eq!(replaced.credential_generation, 3);
+    assert!(replaced.git_name_override.is_none());
+    assert!(replaced.git_email_override.is_none());
+    assert_eq!(replaced.git_identity.name, "hubot");
+    assert_eq!(
+        replaced.git_identity.email,
+        "2+hubot@users.noreply.github.com"
+    );
+    let current = replaced.clone();
+    let overridden = service::set_git_identity(
+        &db,
+        GithubAuthoritySetGitIdentityReq {
+            git_name: Some("Temporary".to_owned()),
+            git_email: Some("temporary@example.com".to_owned()),
+            expected_generation: Some(3),
+            expected_policy_revision: 0,
+            expected_git_identity_revision: current.git_identity_revision,
+        },
+    )
+    .unwrap();
+    assert_eq!(overridden.git_identity.name, "Temporary");
+    let reset = block_on(service::settings_post(
+        &host,
+        &db,
+        json!({"action":"reset","payload":{"expected_generation":3,"expected_policy_revision":0}}),
+    ))
+    .unwrap();
+    assert!(!reset.connected);
+    assert!(reset.git_name_override.is_none());
+    assert!(reset.git_email_override.is_none());
+    assert_eq!(reset.git_identity.name, "Nacho");
+    assert_eq!(reset.git_identity.email, "nacho@local");
 }

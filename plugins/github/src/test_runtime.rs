@@ -13,11 +13,30 @@ pub(crate) fn runtimes() -> Value {
 
 pub(crate) struct Runtime(pub Mutex<Value>);
 
+fn set_identity(payload: &Value, view: &mut Value) -> Option<Value> {
+    let expected = payload["expected_git_identity_revision"].as_u64();
+    if expected != view["git_identity_revision"].as_u64() {
+        return None;
+    }
+    let name = payload.get("git_name").and_then(Value::as_str);
+    let email = payload.get("git_email").and_then(Value::as_str);
+    view["git_name_override"] = name.map_or(Value::Null, |value| json!(value));
+    view["git_email_override"] = email.map_or(Value::Null, |value| json!(value));
+    view["git_identity"]["name"] = json!(name.unwrap_or("Octo Cat"));
+    view["git_identity"]["email"] =
+        json!(email.unwrap_or("octocat@users.noreply.github.com"));
+    view["git_identity_revision"] =
+        json!(view["git_identity_revision"].as_u64().unwrap_or_default() + 1);
+    Some(json!({"ok":true,"data":*view}))
+}
+
 impl Default for Runtime {
     fn default() -> Self {
         Self(Mutex::new(
             json!({"connected":true,"account":"octocat","auth_mode":"app_installation",
-            "credential_generation":3,"policy_revision":7,"policy":"full_access","repo_policies":[]}),
+            "credential_generation":3,"policy_revision":7,"policy":"full_access","repo_policies":[],
+            "git_identity":{"name":"Octo Cat","email":"octocat@users.noreply.github.com"},
+            "git_identity_revision":1}),
         ))
     }
 }
@@ -51,6 +70,12 @@ impl Runtime {
             }))?;
             return Ok(json!({"ok":true,"data":response}));
         }
+        if action == "set-git-identity" {
+            return Ok(set_identity(payload, &mut view).unwrap_or_else(|| json!({
+                "ok":false,"message":"GitHub identity changed.",
+                "data":{"error":"conflict"}
+            })));
+        }
         if let Some(result) = device_action(action, payload, &mut view) {
             return result;
         }
@@ -67,6 +92,12 @@ impl Runtime {
                 }
                 view["policy"] = json!("full_access");
                 view["repo_policies"] = json!([]);
+                view["git_name_override"] = Value::Null;
+                view["git_email_override"] = Value::Null;
+                view["git_identity"] =
+                    json!({"name":"Nacho","email":"nacho@local"});
+                view["git_identity_revision"] =
+                    json!(view["git_identity_revision"].as_u64().unwrap_or_default() + 1);
             }
             "set-policy" => view["policy"] = payload["policy"].clone(),
             "set-repo-policy" => view["repo_policies"] = json!([payload["repo_policy"]]),

@@ -60,10 +60,96 @@ pub(super) fn account(
                 ),
             ),
             UiNode::Divider,
+            git_identity(view),
+            UiNode::Divider,
             manage(view, allow_gh_cli),
         ]);
     }
     section(rows)
+}
+
+fn git_identity_inputs(view: &GithubCloudAccountView) -> Vec<UiNode> {
+    vec![
+        UiNode::TextInput {
+            field_id: "github-git-name".to_owned(),
+            placeholder: format!("Default: {}", view.git_identity.name),
+            value: view.git_name_override.clone().unwrap_or_default(),
+            icon: None,
+            shortcut_hint: None,
+            masked: false,
+            service: services::GITHUB.to_owned(),
+            plugin_id: ID.to_owned(),
+            submit_action: None,
+        },
+        UiNode::TextInput {
+            field_id: "github-git-email".to_owned(),
+            placeholder: format!("Default: {}", view.git_identity.email),
+            value: view.git_email_override.clone().unwrap_or_default(),
+            icon: None,
+            shortcut_hint: None,
+            masked: false,
+            service: services::GITHUB.to_owned(),
+            plugin_id: ID.to_owned(),
+            submit_action: None,
+        },
+    ]
+}
+
+fn git_identity_actions(view: &GithubCloudAccountView) -> Vec<UiNode> {
+    let payload = json!({
+        "expected_generation": view.credential_generation,
+        "expected_policy_revision": view.policy_revision,
+        "expected_git_identity_revision": view.git_identity_revision
+    });
+    let mut actions = vec![UiNode::ActionButton {
+        id: "github-git-identity-save".to_owned(),
+        label: Some("Save identity".to_owned()),
+        icon: None,
+        tooltip: None,
+        variant: ButtonVariant::Secondary,
+        service: services::GITHUB.to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "cloud_set_git_identity".to_owned(),
+        payload: payload.clone(),
+        field_ids: vec!["github-git-name".to_owned(), "github-git-email".to_owned()],
+        disabled: false,
+        loading: false,
+    }];
+    if view.git_name_override.is_some() || view.git_email_override.is_some() {
+        actions.push(UiNode::ActionButton {
+            id: "github-git-identity-reset".to_owned(),
+            label: Some("Use GitHub defaults".to_owned()),
+            icon: None,
+            tooltip: None,
+            variant: ButtonVariant::Ghost,
+            service: services::GITHUB.to_owned(),
+            plugin_id: ID.to_owned(),
+            action_id: "cloud_reset_git_identity".to_owned(),
+            payload,
+            field_ids: Vec::new(),
+            disabled: false,
+            loading: false,
+        });
+    }
+    actions
+}
+
+fn git_identity(view: &GithubCloudAccountView) -> UiNode {
+    inset(vec![
+        line(vec![
+            icon("user", UiTone::Muted),
+            grow(vec![
+                bold("Git identity"),
+                text(
+                    "Name and email for commits in cloud workspaces. Leave empty to use your GitHub identity.",
+                    TextSize::Xs,
+                    UiTone::Muted,
+                ),
+            ]),
+        ]),
+        column(6, git_identity_inputs(view)),
+        line(git_identity_actions(view)),
+    ])
 }
 
 fn connected_identity(view: &GithubCloudAccountView) -> UiNode {

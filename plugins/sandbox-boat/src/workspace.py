@@ -136,19 +136,20 @@ def hydrate(directory, repo):
     remote = clean_remote(os.environ.get("NACHO_GIT_REMOTE_URL")) or clean_remote(
         repo.get("remote_url")
     )
+    origin = clean_remote(os.environ.get("NACHO_GIT_CANONICAL_URL")) or remote
     if repo.get("bundle_base64"):
         bundle = directory.with_name("repo.bundle")
         bundle.write_bytes(base64.b64decode(repo["bundle_base64"], validate=True))
         git_run(directory, ["clone", str(bundle), "."])
-        if remote:
-            set_origin(directory, remote)
+        if origin:
+            set_origin(directory, origin)
         checkout_repo(directory, repo)
-        if not remote:
+        if not origin:
             set_origin(directory, None)
     elif remote or repo.get("remote_url"):
         clone_remote = remote or repo["remote_url"]
         git_run(directory, ["clone", "--depth", "50", "--", clone_remote, "."])
-        set_origin(directory, remote)
+        set_origin(directory, origin)
         checkout_repo(directory, repo)
     else:
         checkout_repo(directory, repo)
@@ -239,8 +240,9 @@ def sync(request, state, temp):
             remote = clean_remote(os.environ.get("NACHO_GIT_REMOTE_URL")) or clean_remote(
                 repo.get("remote_url")
             )
-            if remote:
-                set_origin(root, remote)
+            origin = clean_remote(os.environ.get("NACHO_GIT_CANONICAL_URL")) or remote
+            if origin:
+                set_origin(root, origin)
             checkout_repo(root, repo)
     ensure_git_defaults(root)
     saved = temp / "baseline.json"

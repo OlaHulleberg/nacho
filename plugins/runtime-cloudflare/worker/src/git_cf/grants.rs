@@ -246,10 +246,12 @@ impl Db {
 }
 
 impl Db {
-    pub(crate) fn create_pending_invocation(
+    fn insert_pending_invocation(
         &self,
         req: PendingInvocation<'_>,
-        binding: &BindingRow,
+        binding_generation: u64,
+        owner: &str,
+        repo: &str,
     ) -> Result<(String, InvocationRow)> {
         let invocation_id = format!("giti_{}", &canonical_hex32()?[..16]);
         let handle = format!("{HANDLE_PREFIX}{}", canonical_hex32()?);
@@ -266,9 +268,9 @@ impl Db {
                 req.logical_session_id.into(),
                 req.root_session_id.into(),
                 req.workspace_session_id.into(),
-                (binding.binding_generation as i64).into(),
-                binding.owner.as_str().into(),
-                binding.repo.as_str().into(),
+                (binding_generation as i64).into(),
+                owner.into(),
+                repo.into(),
                 req.turn_id.into(),
                 req.call_id.into(),
                 if req.external { 1i64 } else { 0i64 }.into(),
@@ -283,6 +285,27 @@ impl Db {
             .ok_or_else(|| GitError::new(500, "git_invocation", "Cloud Git invocation was not stored."))?;
         let _ = req.session_id;
         Ok((handle, row))
+    }
+
+    pub(crate) fn create_pending_invocation(
+        &self,
+        req: PendingInvocation<'_>,
+        binding: &BindingRow,
+    ) -> Result<(String, InvocationRow)> {
+        self.insert_pending_invocation(
+            req,
+            binding.binding_generation,
+            &binding.owner,
+            &binding.repo,
+        )
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn create_unbound_invocation(
+        &self,
+        req: PendingInvocation<'_>,
+    ) -> Result<(String, InvocationRow)> {
+        self.insert_pending_invocation(req, 0, "", "")
     }
 
     fn ensure_redeemable(
@@ -377,7 +400,7 @@ impl Db {
         &self,
         capability: &str,
         now: i64,
-    ) -> Result<(InvocationRow, BindingRow)> {
+    ) -> Result<(InvocationRow, Option<BindingRow>)> {
         if !valid_capability_shape(capability) {
             return Err(GitError::denied("Invalid Cloud Git capability."));
         }
@@ -408,15 +431,20 @@ impl Db {
         }
         let binding = self
             .load_binding(&row.root_session_id)?
-            .or(self.load_binding(&row.workspace_session_id)?)
-            .ok_or_else(|| GitError::denied("Workspace has no Cloud Git binding."))?;
-        if binding.binding_generation != row.binding_generation
-            || binding.owner != row.owner
-            || binding.repo != row.repo
-        {
+            .or(self.load_binding(&row.workspace_session_id)?);
+        if let Some(binding) = binding {
+            if binding.binding_generation != row.binding_generation
+                || binding.owner != row.owner
+                || binding.repo != row.repo
+            {
+                return Err(GitError::denied("Cloud Git capability is stale."));
+            }
+            return Ok((row, Some(binding)));
+        }
+        if row.binding_generation != 0 || !row.owner.is_empty() || !row.repo.is_empty() {
             return Err(GitError::denied("Cloud Git capability is stale."));
         }
-        Ok((row, binding))
+        Ok((row, None))
     }
 
     pub(crate) fn close_invocation(

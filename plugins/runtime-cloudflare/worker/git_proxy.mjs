@@ -169,7 +169,7 @@ export function parseBasicCapability(header) {
   if (separator <= 0) return { error: "unauthorized" };
   const username = text.slice(0, separator);
   const credential = text.slice(separator + 1);
-  if (username !== "nacho" || !CAPABILITY_PATTERN.test(credential)) {
+  if ((username !== "nacho" && username !== "x-access-token") || !CAPABILITY_PATTERN.test(credential)) {
     return { error: "unauthorized" };
   }
   return { capability: credential };

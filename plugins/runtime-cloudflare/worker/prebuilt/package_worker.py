@@ -26,7 +26,7 @@ def stage_project(project, env):
     helper = WORKER.parent.parent / "github" / "sandbox" / "git_access.py"
     shutil.copyfile(helper, project / "git_access.py")
     (project / "build").mkdir()
-    for name in ("entry.mjs", "git_proxy.mjs", "build/index.js", "build/index_bg.wasm", "build/package.json"):
+    for name in ("entry.mjs", "git_proxy.mjs", "gh_proxy.mjs", "build/index.js", "build/index_bg.wasm", "build/package.json"):
         check_neutral(WORKER / name)
         shutil.copyfile(WORKER / name, project / name)
     subprocess.run(["npm", "ci", "--ignore-scripts", "--no-fund", "--no-audit"], cwd=project, env=env, check=True)
@@ -41,7 +41,11 @@ def stage_container(project):
     dest = project / "sandboxd"
     (dest / "src").mkdir(parents=True)
     files = [source / name for name in ("Dockerfile", "Cargo.toml", "clippy.toml")]
-    for path in files + sorted((source / "src").glob("*.rs")):
+    src_files = [
+        source / "src" / name
+        for name in sorted(path.name for path in (source / "src").iterdir() if path.is_file())
+    ]
+    for path in files + src_files:
         check_neutral(path)
         shutil.copyfile(path, dest / path.relative_to(source))
 

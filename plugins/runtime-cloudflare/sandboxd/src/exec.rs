@@ -109,6 +109,7 @@ async fn run_command(
             .unwrap_or(DEFAULT_TIMEOUT_MS)
             .clamp(1_000, MAX_TIMEOUT_MS),
     );
+    crate::gh_bridge::configure(&req.env);
     let mut cmd = build_shell_command(state, req);
     let mut child = match cmd.spawn() {
         Ok(child) => child,

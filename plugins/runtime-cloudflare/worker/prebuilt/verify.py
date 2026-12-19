@@ -140,6 +140,7 @@ def check_output(root, variant):
     require(sorted(source_map["sourcesContent"]) == sorted([
         (WORKER / "entry.mjs").read_text(),
         (WORKER / "git_proxy.mjs").read_text(),
+        (WORKER / "gh_proxy.mjs").read_text(),
         (WORKER / "build/index.js").read_text(),
     ]), "Unexpected source map inputs")
     for path in files:

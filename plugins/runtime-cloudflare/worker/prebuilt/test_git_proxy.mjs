@@ -80,6 +80,8 @@ for (const bad of [
 }
 
 assert.equal(parseBasicCapability(basic).capability, CAP);
+const ghBasic = "Basic " + Buffer.from("x-access-token:" + CAP).toString("base64");
+assert.equal(parseBasicCapability(ghBasic).capability, CAP);
 for (const header of [
   null,
   "Bearer ndev_abc",

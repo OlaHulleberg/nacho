@@ -65,7 +65,7 @@ struct CheckoutCtx<'a> {
     root: &'a Path,
     branch: Option<&'a str>,
     commit: Option<&'a str>,
-    remote_url: Option<&'a str>,
+    origin_url: Option<&'a str>,
     env: &'a BTreeMap<String, String>,
 }
 
@@ -149,11 +149,17 @@ async fn hydrate_git_source(root: &Path, req: &HydrateReq) -> Result<(), String>
         .map(String::as_str)
         .filter(|value| !value.trim().is_empty());
     let remote = mediated_remote.or(req.remote_url.as_deref());
+    let origin = req
+        .env
+        .get("NACHO_GIT_CANONICAL_URL")
+        .map(String::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .or(remote);
     let ctx = CheckoutCtx {
         root,
         branch: req.branch.as_deref(),
         commit: req.commit.as_deref(),
-        remote_url: remote,
+        origin_url: origin,
         env: &req.env,
     };
     if let Some(bundle) = req.bundle_base64.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -188,8 +194,7 @@ async fn init_baseline_git(
         .filter(|b| !b.is_empty() && *b != "HEAD")
         .unwrap_or("main");
     run_git(root, &["init", "-q", "-b", target_branch], env).await?;
-    run_git(root, &["config", "user.name", "Nacho"], env).await?;
-    run_git(root, &["config", "user.email", "nacho@local"], env).await?;
+    ensure_git_defaults(root, env).await?;
     run_git(root, &["add", "-A"], env).await?;
     run_git(root, &["commit", "-q", "--allow-empty", "-m", "workspace baseline"], env).await
 }
@@ -370,17 +375,18 @@ async fn unpack_bundle(ctx: &CheckoutCtx<'_>, bundle_b64: &str) -> Result<(), St
     };
     let _ = fs::remove_file(&bundle_path);
     res?;
-    if let Some(remote) = ctx.remote_url.filter(|s| !s.trim().is_empty()) {
-        set_origin(ctx, remote).await?;
+    if let Some(origin) = ctx.origin_url.filter(|s| !s.trim().is_empty()) {
+        set_origin(ctx, origin).await?;
     }
     checkout_target(ctx).await
 }
 
 async fn clone_remote(ctx: &CheckoutCtx<'_>, remote: &str) -> Result<(), String> {
+    let origin_target = ctx.origin_url.unwrap_or(remote);
     if ctx.root.join(".git").exists() {
         let origin = get_origin(ctx).await;
-        if origin.as_deref() != Some(remote) {
-            set_origin(ctx, remote).await?;
+        if origin.as_deref() != Some(origin_target) {
+            set_origin(ctx, origin_target).await?;
         } else {
             let _ = run_git(
                 ctx.root,
@@ -402,7 +408,7 @@ async fn clone_remote(ctx: &CheckoutCtx<'_>, remote: &str) -> Result<(), String>
     args.push(remote);
     args.push(".");
     run_git(ctx.root, &args, ctx.env).await?;
-    set_origin(ctx, remote).await?;
+    set_origin(ctx, origin_target).await?;
     checkout_target(ctx).await
 }
 

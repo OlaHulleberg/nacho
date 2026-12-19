@@ -1,6 +1,7 @@
 
 use nacho_contracts::github::{
-    GithubAuthorityApiReq, GithubAuthorityDeleteRepoPolicyReq, GithubAuthoritySetPolicyReq,
+    GithubAuthorityApiReq, GithubAuthorityDeleteRepoPolicyReq,
+    GithubAuthoritySetGitIdentityReq, GithubAuthoritySetPolicyReq,
     GithubAuthoritySetRepoPolicyReq, GithubCloudAccountView,
 };
 use nacho_contracts::topics;
@@ -210,6 +211,7 @@ pub(crate) async fn dispatch_internal(
                     | "/internal/github/set-policy"
                     | "/internal/github/set-repo-policy"
                     | "/internal/github/delete-repo-policy"
+                    | "/internal/github/set-git-identity"
             ) {
                 super::internal::notify_account_settings(env).await;
             }
@@ -263,6 +265,13 @@ async fn dispatch_internal_action(
             emit_view(host, &view).await;
             encode(view)
         }
+        "/internal/github/set-git-identity" => {
+            let req: GithubAuthoritySetGitIdentityReq = decode(input)?;
+            let view = service::set_git_identity(db, req)?;
+            emit_view(host, &view).await;
+            encode(view)
+        }
+        "/internal/github/runtime-auth" => encode(service::runtime_auth(db)?),
         "/internal/github/api-request" => {
             let req: GithubAuthorityApiReq = decode(input)?;
             encode(service::api_request(host, db, req).await?)

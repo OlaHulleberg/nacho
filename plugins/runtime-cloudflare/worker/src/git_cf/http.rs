@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use nacho_contracts::github::{
-    CloudPushIntentReq, CloudPushIntentRes, GithubAuthorityApiReq, GithubCloudEffectivePolicy,
+    CloudPushIntentReq, CloudPushIntentRes, GithubAuthorityApiReq, GithubAuthorityApiRes,
+    GithubCloudAccountView, GithubCloudEffectivePolicy, GithubCloudWritePolicy,
 };
 
 use crate::github_policy::github_branch_push_allowed;
@@ -18,7 +19,7 @@ use super::grants::{GitScopes, InvocationRow, PendingInvocation};
 use super::permits::{ClaimTuple, validate_oid, validate_ref_name};
 use crate::github_authority::internal::{INTERNAL_HEADER, INTERNAL_VALUE, ui_call};
 
-const MAX_INTERNAL_BODY: usize = 1_100_000;
+const MAX_INTERNAL_BODY: usize = 2_500_000;
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 
 #[derive(Debug, Clone, Deserialize)]
@@ -57,6 +58,15 @@ struct ClaimReq {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct GhReq {
+    capability: String,
+    method: String,
+    path: String,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 enum TurnId {
     Number(u64),
@@ -71,6 +81,7 @@ impl TurnId {
         }
     }
 }
+
 
 #[derive(Debug, Clone, Deserialize)]
 struct MintReq {
@@ -122,7 +133,7 @@ struct ApiResultInfo {
 
 struct CapabilityContext {
     inv: InvocationRow,
-    binding: BindingRow,
+    binding: Option<BindingRow>,
     upstream: UpstreamAuthInfo,
 }
 
@@ -136,9 +147,8 @@ enum ScopeKind {
 impl ScopeKind {
     fn flags(self) -> (bool, bool, bool) {
         match self {
-            Self::Read => (true, false, true),
-            Self::Intent => (true, true, false),
-            Self::Claim => (true, false, false),
+            Self::Read | Self::Claim => (true, false, true),
+            Self::Intent => (true, true, true),
         }
     }
 }
@@ -279,42 +289,46 @@ async fn refresh_capability(
         return Err(GitError::denied("Cloud Git capability lacks the required scope."));
     }
     if !allow_other_repo
-        && (inv.owner != check.owner
-            || inv.repo != check.repo
-            || binding.owner != check.owner
-            || binding.repo != check.repo)
+        && (inv.owner != check.owner || inv.repo != check.repo)
     {
         return Err(GitError::denied(
             "Cloud Git capability does not match this repository.",
         ));
     }
     let upstream = fetch_upstream(server.env).await?;
-    let (updated, bumped) = server.db.ensure_binding_account_generation(
-        &binding.session_id,
-        upstream.credential_generation,
-        upstream.policy_revision,
-        server.now,
-    )?;
-    if bumped || updated.binding_generation != inv.binding_generation {
-        return Err(GitError::new(
-            403,
-            "git_capability_stale",
-            "Cloud Git capability is stale; start a new session operation.",
-        ));
-    }
-    if !updated.provider_id.is_empty()
-        && (updated.provider_id != inv.provider_id
-            || updated.provider_service != inv.provider_service
-            || updated.instance_id != inv.instance_id
-            || updated.instance_generation != inv.instance_generation
-            || updated.boot_id.is_some() && updated.boot_id != inv.boot_id)
-    {
-        return Err(GitError::new(
-            403,
-            "git_capability_stale",
-            "Cloud Git capability no longer matches the active sandbox instance.",
-        ));
-    }
+    let updated = match binding {
+        Some(binding) => {
+            let (updated, bumped) = server.db.ensure_binding_account_generation(
+                &binding.session_id,
+                upstream.credential_generation,
+                upstream.policy_revision,
+                server.now,
+            )?;
+            if bumped || updated.binding_generation != inv.binding_generation {
+                return Err(GitError::new(
+                    403,
+                    "git_capability_stale",
+                    "Cloud Git capability is stale; start a new session operation.",
+                ));
+            }
+            let provider_id = &updated.provider_id;
+            if !provider_id.is_empty()
+                && (provider_id != &inv.provider_id
+                    || updated.provider_service != inv.provider_service
+                    || updated.instance_id != inv.instance_id
+                    || updated.instance_generation != inv.instance_generation
+                    || updated.boot_id.is_some() && updated.boot_id != inv.boot_id)
+            {
+                return Err(GitError::new(
+                    403,
+                    "git_capability_stale",
+                    "Cloud Git capability no longer matches the active sandbox instance.",
+                ));
+            }
+            Some(updated)
+        }
+        None => None,
+    };
     Ok(CapabilityContext {
         inv,
         binding: updated,
@@ -379,7 +393,7 @@ async fn handle_authorize(
         "anonymous": ctx.upstream.anonymous,
         "credential_generation": ctx.upstream.credential_generation,
         "policy_revision": ctx.upstream.policy_revision,
-        "binding_generation": ctx.binding.binding_generation,
+        "binding_generation": ctx.binding.as_ref().map_or(0, |item| item.binding_generation),
     })))
 }
 
@@ -390,17 +404,20 @@ async fn handle_mint(server: &ServerContext<'_>, input: Value) -> Result<Handler
     } else {
         req.session_id.as_str()
     };
-    let binding = server
-        .db
-        .load_binding_for_workspace(session_id)?
-        .ok_or_else(|| GitError::new(404, "workspace_not_bound", "Workspace has no Cloud Git binding."))?;
+    let binding = server.db.load_binding_for_workspace(session_id)?;
     let root = if req.root_session_id.trim().is_empty() {
-        binding.session_id.clone()
+        binding
+            .as_ref()
+            .map(|item| item.session_id.clone())
+            .unwrap_or_else(|| session_id.to_owned())
     } else {
         req.root_session_id.clone()
     };
     let workspace = if req.workspace_session_id.trim().is_empty() {
-        binding.workspace_session_id.clone()
+        binding
+            .as_ref()
+            .map(|item| item.workspace_session_id.clone())
+            .unwrap_or_else(|| session_id.to_owned())
     } else {
         req.workspace_session_id.clone()
     };
@@ -424,7 +441,10 @@ async fn handle_mint(server: &ServerContext<'_>, input: Value) -> Result<Handler
         deadline_ms: req.deadline_ms,
         now: server.now,
     };
-    let (handle, row) = server.db.create_pending_invocation(pending, &binding)?;
+    let (handle, row) = match binding.as_ref() {
+        Some(binding) => server.db.create_pending_invocation(pending, binding)?,
+        None => server.db.create_unbound_invocation(pending)?,
+    };
     Ok(HandlerOutput::ok(json!({
         "handle": handle,
         "invocation_id": row.invocation_id,
@@ -464,33 +484,57 @@ async fn fetch_effective_policy(
 
 async fn verify_repo_identity(
     server: &ServerContext<'_>,
-    binding: &BindingRow,
-) -> Result<BindingRow, GitError> {
+    binding: Option<&BindingRow>,
+    owner: &str,
+    repo: &str,
+    expected_id: Option<u64>,
+) -> Result<(), GitError> {
     let value = ui_json(
         server.env,
         "/internal/github/repo-identity",
-        json!({"owner": binding.owner, "repo": binding.repo}),
+        json!({"owner": owner, "repo": repo}),
     )
     .await?;
     let identity: Option<RepoIdentityInfo> = decode(value)?;
     let Some(identity) = identity else {
         return Err(GitError::denied("Connect GitHub in Cloud settings before pushing."));
     };
-    server
-        .db
-        .verify_repo_identity(&binding.session_id, identity.id, &identity.full_name)
+    let expected_name = format!("{owner}/{repo}");
+    if !identity.full_name.eq_ignore_ascii_case(&expected_name) {
+        return Err(GitError::conflict(
+            "Repository identity changed. Rebind the workspace project before pushing.",
+        ));
+    }
+    if let Some(expected) = expected_id
+        && expected != identity.id
+    {
+        return Err(GitError::conflict(
+            "Repository was replaced. Rebind the workspace project before pushing.",
+        ));
+    }
+    if let Some(binding) = binding
+        && binding.owner.eq_ignore_ascii_case(owner)
+        && binding.repo.eq_ignore_ascii_case(repo)
+    {
+        server
+            .db
+            .verify_repo_identity(&binding.session_id, identity.id, &identity.full_name)?;
+    }
+    Ok(())
 }
 
 async fn verify_remote_ref(
     server: &ServerContext<'_>,
     ctx: &CapabilityContext,
+    owner: &str,
+    repo: &str,
     branch: &str,
     old_oid: &str,
 ) -> Result<(), GitError> {
     let relative_path = format!(
         "/repos/{}/{}/git/ref/heads/{}",
-        percent_segment(&ctx.binding.owner),
-        percent_segment(&ctx.binding.repo),
+        percent_segment(owner),
+        percent_segment(repo),
         encode_branch_path(branch)
     );
     let req = GithubAuthorityApiReq {
@@ -570,6 +614,13 @@ fn build_intent_request(
     proof: &WorkspaceGitProofRes,
     ctx: &CapabilityContext,
 ) -> CloudPushIntentReq {
+    let binding = ctx.binding.as_ref();
+    let repo_id = binding.and_then(|item| {
+        (item.owner.eq_ignore_ascii_case(&req.owner)
+            && item.repo.eq_ignore_ascii_case(&req.repo))
+        .then_some(item.repo_id)
+        .flatten()
+    });
     CloudPushIntentReq {
         invocation_id: ctx.inv.invocation_id.clone(),
         kind: ctx.inv.kind.clone(),
@@ -583,10 +634,10 @@ fn build_intent_request(
             .and_then(|value| value.parse::<u64>().ok()),
         call_id: ctx.inv.call_id.clone(),
         external: ctx.inv.external,
-        binding_generation: ctx.binding.binding_generation,
-        owner: ctx.binding.owner.clone(),
-        repo: ctx.binding.repo.clone(),
-        repo_id: ctx.binding.repo_id,
+        binding_generation: binding.map_or(0, |item| item.binding_generation),
+        owner: req.owner.clone(),
+        repo: req.repo.clone(),
+        repo_id,
         branch: req.branch.clone(),
         old_oid: req.old_oid.clone(),
         new_oid: req.new_oid.clone(),
@@ -704,29 +755,37 @@ async fn authorize_claim(
     server: &ServerContext<'_>,
     ctx: &CapabilityContext,
     req: &ClaimReq,
-) -> Result<BindingRow, GitError> {
+) -> Result<(), GitError> {
     let branch = req
         .ref_name
         .strip_prefix("refs/heads/")
         .ok_or_else(|| GitError::bad_request("Only branch updates are supported."))?;
+    let binding_generation = ctx.binding.as_ref().map_or(0, |item| item.binding_generation);
     let permit = server.db.peek_claimable_permit(ClaimTuple {
         invocation_id: &ctx.inv.invocation_id,
-        binding_generation: ctx.binding.binding_generation,
+        binding_generation,
         credential_generation: ctx.upstream.credential_generation,
         policy_revision: ctx.upstream.policy_revision,
-        owner: &ctx.binding.owner,
-        repo: &ctx.binding.repo,
+        owner: &req.owner,
+        repo: &req.repo,
         ref_name: &req.ref_name,
         old_oid: &req.old_oid,
         new_oid: &req.new_oid,
         now: server.now,
     })?;
-    let policy = fetch_effective_policy(server, &ctx.binding.owner, &ctx.binding.repo).await?;
+    let policy = fetch_effective_policy(server, &req.owner, &req.repo).await?;
     super::permits::check_authorization(&permit.authorization, policy.access)?;
     push_policy_allows(&policy, branch)?;
-    let binding = verify_repo_identity(server, &ctx.binding).await?;
-    verify_remote_ref(server, ctx, branch, &req.old_oid).await?;
-    Ok(binding)
+    verify_repo_identity(
+        server,
+        ctx.binding.as_ref(),
+        &req.owner,
+        &req.repo,
+        permit.repo_id,
+    )
+    .await?;
+    verify_remote_ref(server, ctx, &req.owner, &req.repo, branch, &req.old_oid).await?;
+    Ok(())
 }
 
 async fn handle_claim(
@@ -745,14 +804,15 @@ async fn handle_claim(
     if ctx.upstream.anonymous {
         return Err(GitError::denied("Connect GitHub in Cloud settings before pushing."));
     }
-    let binding = authorize_claim(server, &ctx, &req).await?;
+    authorize_claim(server, &ctx, &req).await?;
+    let binding_generation = ctx.binding.as_ref().map_or(0, |item| item.binding_generation);
     let claimed = server.db.claim_permit(ClaimTuple {
         invocation_id: &ctx.inv.invocation_id,
-        binding_generation: binding.binding_generation,
+        binding_generation,
         credential_generation: ctx.upstream.credential_generation,
         policy_revision: ctx.upstream.policy_revision,
-        owner: &binding.owner,
-        repo: &binding.repo,
+        owner: &req.owner,
+        repo: &req.repo,
         ref_name: &req.ref_name,
         old_oid: &req.old_oid,
         new_oid: &req.new_oid,
@@ -762,11 +822,145 @@ async fn handle_claim(
         "ok": true,
         "permit_id": claimed.permit_id,
         "state": claimed.state,
-        "owner": ctx.binding.owner,
-        "repo": ctx.binding.repo,
+        "owner": req.owner,
+        "repo": req.repo,
         "authorization": ctx.upstream.authorization,
         "anonymous": ctx.upstream.anonymous
     })))
+}
+
+fn gh_path_valid(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() <= 2048
+        && !path.starts_with("//")
+        && !path.contains(['\\', '#', '\0'])
+        && !path.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        && !path.contains("://")
+}
+
+fn gh_graphql_is_mutation(body: Option<&Value>) -> bool {
+    let Some(query) = body
+        .and_then(|value| value.get("query"))
+        .and_then(Value::as_str)
+    else {
+        return true;
+    };
+    let trimmed = query.trim_start();
+    let without_comments = trimmed
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    without_comments
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, '{' | '(' | '$'))
+        .any(|token| token == "mutation")
+}
+
+fn gh_repo_from_path(path: &str) -> Option<(&str, &str)> {
+    let path_only = path.split('?').next().unwrap_or(path);
+    let parts: Vec<&str> = path_only.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.len() >= 3 && parts[0] == "repos" && !parts[1].is_empty() && !parts[2].is_empty() {
+        return Some((parts[1], parts[2]));
+    }
+    None
+}
+
+async fn require_gh_write_policy(
+    server: &ServerContext<'_>,
+    path: &str,
+) -> Result<(), GitError> {
+    let denied = || {
+        GitError::new(
+            403,
+            "github_write_denied",
+            "GitHub write access is read-only for this request. Switch Settings -> GitHub to Full access.",
+        )
+    };
+    if let Some((owner, repo)) = gh_repo_from_path(path) {
+        let value = ui_json(
+            server.env,
+            "/internal/github/effective-policy",
+            json!({"owner": owner, "repo": repo}),
+        )
+        .await?;
+        let policy: GithubCloudEffectivePolicy = decode(value)?;
+        return if policy.access == GithubCloudWritePolicy::FullAccess {
+            Ok(())
+        } else {
+            Err(denied())
+        };
+    }
+    let value = ui_json(server.env, "/internal/github/account-status", json!({})).await?;
+    let view: GithubCloudAccountView = decode(value)?;
+    if view.policy == GithubCloudWritePolicy::FullAccess {
+        Ok(())
+    } else {
+        Err(denied())
+    }
+}
+
+async fn handle_gh(
+    server: &ServerContext<'_>,
+    input: Value,
+) -> Result<HandlerOutput, GitError> {
+    let req: GhReq = decode(input)?;
+    if !gh_path_valid(&req.path) {
+        return Err(GitError::bad_request("Invalid GitHub API path."));
+    }
+    let (inv, _) = server.db.verify_capability(&req.capability, server.now)?;
+    if !inv.scope.read {
+        return Err(GitError::denied("Cloud Git capability lacks the required scope."));
+    }
+    let upstream = fetch_upstream(server.env).await?;
+    if upstream.anonymous {
+        return Err(GitError::denied(
+            "Connect GitHub in Cloud settings before using gh.",
+        ));
+    }
+    let method = req.method.trim().to_ascii_uppercase();
+    if !matches!(
+        method.as_str(),
+        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE"
+    ) {
+        return Err(GitError::bad_request("Unsupported GitHub API method."));
+    }
+    let body = match req.body.as_deref().filter(|text| !text.trim().is_empty()) {
+        Some(text) => Some(
+            serde_json::from_str::<Value>(text)
+                .map_err(|_| GitError::bad_request("GitHub CLI request body must be JSON."))?,
+        ),
+        None => None,
+    };
+    let path_only = req.path.split('?').next().unwrap_or(&req.path);
+    let graphql = path_only == "/graphql";
+    let write = if matches!(method.as_str(), "GET" | "HEAD") {
+        false
+    } else if graphql {
+        gh_graphql_is_mutation(body.as_ref())
+    } else {
+        true
+    };
+    if write {
+        require_gh_write_policy(server, &req.path).await?;
+    }
+    let api_req = GithubAuthorityApiReq {
+        method: if method == "HEAD" {
+            "GET".to_owned()
+        } else {
+            method
+        },
+        relative_path: req.path.clone(),
+        body,
+        expected_generation: Some(upstream.credential_generation),
+        expected_policy_revision: Some(upstream.policy_revision),
+    };
+    let payload = serde_json::to_value(&api_req)
+        .map_err(|_| GitError::bad_request("Invalid GitHub API request."))?;
+    let value = ui_json(server.env, "/internal/github/api-request", payload).await?;
+    let response: GithubAuthorityApiRes = decode(value)?;
+    let value = serde_json::to_value(response)
+        .map_err(|_| GitError::new(502, "github_api_failed", "Invalid GitHub API response."))?;
+    Ok(HandlerOutput::ok(value))
 }
 
 async fn run_path(
@@ -785,6 +979,7 @@ async fn run_path(
         }
         "/internal/git/claim" => handle_claim(server, input).await,
         "/internal/git/mint" => handle_mint(server, input).await,
+        "/internal/git/gh" => handle_gh(server, input).await,
         _ => Err(GitError::new(404, "not_found", "Not found.")),
     }
 }

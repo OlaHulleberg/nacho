@@ -1,7 +1,8 @@
 use std::sync::Mutex;
 
 use nacho_contracts::github::{
-    GithubAuthorityApiReq, GithubAuthorityDeleteRepoPolicyReq, GithubAuthoritySetPolicyReq,
+    GithubAuthorityApiReq, GithubAuthorityDeleteRepoPolicyReq,
+    GithubAuthoritySetGitIdentityReq, GithubAuthoritySetPolicyReq,
     GithubAuthoritySetRepoPolicyReq,
 };
 use nacho_contracts::services;
@@ -123,6 +124,8 @@ async fn forward_session(env: &worker::Env, method: &str, input: Value) -> Resul
         "set_policy" => "/internal/github/set-policy",
         "set_repo_policy" => "/internal/github/set-repo-policy",
         "delete_repo_policy" => "/internal/github/delete-repo-policy",
+        "set_git_identity" => "/internal/github/set-git-identity",
+        "runtime_auth" => "/internal/github/runtime-auth",
         "api_request" => "/internal/github/api-request",
         _ => {
             return Err(AuthorityError::new(
@@ -176,6 +179,13 @@ async fn dispatch_ui<H: AuthorityHost>(
             emit_mutation(host, &view).await;
             json_value(&view)
         }
+        "set_git_identity" => {
+            let req: GithubAuthoritySetGitIdentityReq = decode_value(input)?;
+            let view = service::set_git_identity(db, req)?;
+            emit_mutation(host, &view).await;
+            json_value(&view)
+        }
+        "runtime_auth" => json_value(&service::runtime_auth(db)?),
         "api_request" => {
             let req: GithubAuthorityApiReq = decode_value(input)?;
             json_value(&service::api_request(host, db, req).await?)
@@ -242,7 +252,7 @@ impl PluginInstance for GithubAuthorityPlugin {
                 let result = dispatch_ui(&host, &db, method, value)
                     .await
                     .map_err(kernel_error)?;
-                if !matches!(method, "account_status" | "api_request") {
+                if !matches!(method, "account_status" | "api_request" | "runtime_auth") {
                     super::internal::notify_account_settings(&self.env).await;
                 }
                 result

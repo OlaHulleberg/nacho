@@ -2,7 +2,8 @@ mod repositories;
 
 use nacho_contracts::decision::DecisionHandlerReq;
 use nacho_contracts::github::{
-    CloudGitFinishReq, CloudPushIntentReq, GithubCloudWritePolicy as WritePolicy,
+    CloudGitFinishReq, CloudPushIntentReq, GithubAuthoritySetGitIdentityReq,
+    GithubCloudWritePolicy as WritePolicy,
 };
 use nacho_contracts::services;
 use nacho_contracts::tools::{CancelTurnReq, InvokeToolReq};
@@ -141,8 +142,62 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<UiActionRe
         }
         "cloud_device_open" => open_url(host, &request.payload).await,
         "cloud_set_policy" => cloud_set_policy(host, &request.payload).await,
+        "cloud_set_git_identity" | "cloud_reset_git_identity" => {
+            set_git_identity_action(host, &request.action_id, &request.payload).await
+        }
         _ => policy_action(host, request).await,
     }
+}
+
+fn identity_field(payload: &Value, key: &str, field: &str) -> Option<String> {
+    payload
+        .get(key)
+        .and_then(Value::as_str)
+        .or_else(|| {
+            payload
+                .get("fields")
+                .and_then(|fields| fields.get(field))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+async fn set_git_identity_action<H: Host>(
+    host: &H,
+    action: &str,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let (Some(policy_revision), Some(identity_revision)) = (
+        payload["expected_policy_revision"].as_u64(),
+        payload["expected_git_identity_revision"].as_u64(),
+    ) else {
+        return Ok(failed("Refresh GitHub settings and try again."));
+    };
+    let generation = payload["expected_generation"].as_u64();
+    let (git_name, git_email) = if action == "cloud_reset_git_identity" {
+        (None, None)
+    } else {
+        (
+            identity_field(payload, "git_name", "github-git-name"),
+            identity_field(payload, "git_email", "github-git-email"),
+        )
+    };
+    let result = crate::cloud::set_git_identity(
+        host,
+        GithubAuthoritySetGitIdentityReq {
+            git_name,
+            git_email,
+            expected_generation: generation,
+            expected_policy_revision: policy_revision,
+            expected_git_identity_revision: identity_revision,
+        },
+    )
+    .await;
+    crate::cloud::emit_invalidation(host).await;
+    write::emit_state_ui(host).await;
+    ui_result(result.and_then(|view| encode(&view)))
 }
 
 async fn policy_action<H: Host>(host: &H, request: UiActionReq) -> Result<UiActionRes, HostError> {
@@ -409,11 +464,7 @@ async fn dispatch_cloud_internal<H: Host>(
     }
     if method == "cloud_git_account" {
         let view = crate::cloud::account(host).await?;
-        return Ok(json!({
-            "connected": view.connected,
-            "credential_generation": view.credential_generation,
-            "policy_revision": view.policy_revision,
-        }));
+        return encode(&crate::cloud::runtime_auth_from_view(&view));
     }
     encode(&write::cloud_git_finish(host, decode::<CloudGitFinishReq>(input)?).await?)
 }
