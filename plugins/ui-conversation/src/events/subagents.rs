@@ -1154,8 +1154,8 @@ mod tests {
         assert!(!tree.contains("Inspect capabilities"));
         assert!(!tree.contains("[Delegated Subagent Results]"));
         assert!(tree.contains("Cat finished!"));
-        assert!(tree.contains("Run ls"));
-        assert!(tree.contains("Run pwd"));
+        assert!(tree.contains("$ ls"));
+        assert!(tree.contains("$ pwd"));
     }
 
     #[test]

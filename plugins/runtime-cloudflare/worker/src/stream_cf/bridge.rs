@@ -1,4 +1,4 @@
-use super::StreamHub;
+use super::{ExecChunk, StreamHub};
 use nacho_contracts::{services, topics};
 use nacho_kernel::{BoxFuture, Context, Kernel, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::{Value, json};
@@ -61,9 +61,12 @@ impl PluginInstance for CfStreamBridgePlugin {
                 if let Some(chunk) = value["chunk"].as_str() {
                     self.hub.broadcast_exec(
                         session_id,
-                        value["stream"].as_str().unwrap_or("stdout"),
-                        chunk,
-                        value["backend"].as_str(),
+                        ExecChunk {
+                            call_id: value["call_id"].as_str(),
+                            stream: value["stream"].as_str().unwrap_or("stdout"),
+                            chunk,
+                            backend: value["backend"].as_str(),
+                        },
                     );
                 }
             } else if topic == topics::SESSION_EVENT {

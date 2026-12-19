@@ -71,7 +71,7 @@ async fn page(uri: Uri, headers: HeaderMap) -> Json<Value> {
 fn snapshot() -> Value {
     json!({
         "type":"snapshot","seq":1,"status":{"session_id":"s","running":true,"step":7},
-        "drafts":{"s":"new"},"exec_drafts":{"s":{"text":"start","backend":"shell"}}
+        "drafts":{"s":"new"},"exec_drafts":{"s":{"call_id":"one","text":"start","backend":"shell"}}
     })
 }
 
@@ -84,7 +84,7 @@ async fn snapshot_replays_to_sequence_replaces_drafts_and_appends_live_frames() 
             frame(json!({"type":"exec_output","chunk":"discard"})),
             frame(snapshot()),
             frame(json!({"type":"delta","delta":"!"})),
-            frame(json!({"type":"exec_output","chunk":" end"})),
+            frame(json!({"type":"exec_output","call_id":"one","chunk":" end"})),
             frame(json!({"type":"done"})),
         ]
         .concat()
@@ -102,7 +102,7 @@ async fn snapshot_replays_to_sequence_replaces_drafts_and_appends_live_frames() 
     assert_eq!(stored(&client, "loop_stream").await?, "new!");
     assert_eq!(
         stored(&client, "exec_stream").await?,
-        json!({"text":"start end","backend":"shell"})
+        json!({"call_id":"one","text":"start end","backend":"shell"})
     );
     let req = Payload::json(&json!({"session_id":"s"}))?;
     let log: Value = kernel
@@ -208,4 +208,36 @@ async fn initiating_stream_supersedes_passive_and_releases_writer_on_completion(
     let response = timeout(WAIT, writer).await???.parse_json::<Value>()?;
     assert_eq!(response["body"], frame(json!({"type":"done"})));
     state(&client, false, false).await
+}
+
+#[tokio::test]
+async fn completing_one_call_preserves_other_pending_and_replayed_output() -> Result {
+    let (_kernel, mut client) = init().await?;
+    let stream = || async {
+        [
+            frame(snapshot()),
+            frame(json!({"type":"exec_output","call_id":"two","chunk":"keep"})),
+            frame(json!({"type":"exec_output","call_id":"one","chunk":"discard"})),
+            frame(json!({"type":"event","event":{
+                "session_id":"s","seq":2,"kind":"tool_result",
+                "payload":{"call_id":"one","result":{"ok":true}}
+            }})),
+            frame(json!({"type":"exec_output","call_id":"two","chunk":" going"})),
+            frame(json!({"type":"done"})),
+        ]
+        .concat()
+    };
+    let app = Router::new()
+        .route("/s/turn/stream", get(stream))
+        .route("/s/events", get(page));
+    let base = serve(app).await?;
+    let generation = client.call("watch", watch(&base)).await?["generation"].take();
+    client.event("open", &generation).await?;
+    let close = client.event("closed", &generation).await?;
+    assert_eq!(close["terminal"], "done", "{close}");
+    assert_eq!(
+        stored(&client, "exec_stream").await?,
+        json!({"call_id":"two","text":"keep going","backend":null})
+    );
+    Ok(())
 }

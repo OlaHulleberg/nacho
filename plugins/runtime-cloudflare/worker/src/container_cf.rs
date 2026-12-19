@@ -183,7 +183,7 @@ mod wasm {
 
     use super::{ContainerProbe, merge_git_env, parse_probe_payload, sleeping_status};
     use crate::deadline;
-    use crate::stream_cf::StreamHub;
+    use crate::stream_cf::{ExecChunk, StreamHub};
 
     pub const CONTAINER_BINDING: &str = "SANDBOX_CONTAINER";
     pub const CONTAINER_BACKEND: &str = "cf-container";
@@ -646,6 +646,7 @@ mod wasm {
     }
 
     struct StreamTarget<'a> {
+        call_id: Option<&'a str>,
         hub: &'a StreamHub,
         session_id: &'a str,
     }
@@ -688,7 +689,7 @@ mod wasm {
                     resp.status_code()
                 ));
             }
-            stream_sse_response(target.session_id, &mut resp, target.hub).await
+            stream_sse_response(target, &mut resp).await
         };
         deadline::within(deadline::exec_ms(req.timeout_ms), work)
             .await
@@ -709,6 +710,7 @@ mod wasm {
         let target = StreamTarget {
             hub,
             session_id: event_session_id,
+            call_id: req.invocation.as_ref().and_then(|i| i.call_id.as_deref()),
         };
         let bootstrap = ExecBootstrap { probe: &probe, access };
         let work = execute_request(env, req, ctx, &target, &bootstrap).await;
@@ -724,13 +726,12 @@ mod wasm {
     }
 
     async fn stream_sse_response(
-        session_id: &str,
+        target: &StreamTarget<'_>,
         resp: &mut Response,
-        hub: &StreamHub,
     ) -> Result<ExecResult, String> {
         let Ok(mut stream) = resp.stream() else {
             let raw = response_text(resp).await?;
-            return parse_fallback_response(session_id, &raw, hub);
+            return parse_fallback_response(target, &raw);
         };
         let mut raw_body = String::new();
         let mut line_buf = String::new();
@@ -743,13 +744,13 @@ mod wasm {
             while let Some(pos) = line_buf.find('\n') {
                 let line = line_buf[..pos].trim_end_matches('\r').to_owned();
                 line_buf.drain(..=pos);
-                if let Some(done) = handle_sse_line(session_id, &line, hub) {
+                if let Some(done) = handle_sse_line(target, &line) {
                     final_result = Some(done);
                 }
             }
         }
         if !line_buf.trim().is_empty()
-            && let Some(done) = handle_sse_line(session_id, line_buf.trim(), hub)
+            && let Some(done) = handle_sse_line(target, line_buf.trim())
         {
             final_result = Some(done);
         }
@@ -766,14 +767,10 @@ mod wasm {
         Ok(parsed)
     }
 
-    fn parse_fallback_response(
-        session_id: &str,
-        raw: &str,
-        hub: &StreamHub,
-    ) -> Result<ExecResult, String> {
+    fn parse_fallback_response(target: &StreamTarget<'_>, raw: &str) -> Result<ExecResult, String> {
         let mut final_result = None;
         for line in raw.lines() {
-            if let Some(done) = handle_sse_line(session_id, line, hub) {
+            if let Some(done) = handle_sse_line(target, line) {
                 final_result = Some(done);
             }
         }
@@ -786,17 +783,20 @@ mod wasm {
         Ok(parsed)
     }
 
-    fn handle_sse_line(session_id: &str, line: &str, hub: &StreamHub) -> Option<ExecResult> {
+    fn handle_sse_line(target: &StreamTarget<'_>, line: &str) -> Option<ExecResult> {
         let data = line.trim().strip_prefix("data:")?;
         let value: Value = serde_json::from_str(data.trim()).ok()?;
         match value.get("type").and_then(Value::as_str) {
             Some("chunk") => {
                 if let Some(chunk) = value.get("chunk").and_then(Value::as_str) {
-                    hub.broadcast_exec(
-                        session_id,
-                        value["stream"].as_str().unwrap_or("stdout"),
-                        chunk,
-                        Some(CONTAINER_BACKEND),
+                    target.hub.broadcast_exec(
+                        target.session_id,
+                        ExecChunk {
+                            call_id: target.call_id,
+                            stream: value["stream"].as_str().unwrap_or("stdout"),
+                            chunk,
+                            backend: Some(CONTAINER_BACKEND),
+                        },
                     );
                 }
                 None

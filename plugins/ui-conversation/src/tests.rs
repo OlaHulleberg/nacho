@@ -1347,7 +1347,7 @@ fn deduplicates_resumed_tool_calls_by_call_id() {
             ],
         );
     let tree = render(&host);
-    assert_eq!(tree.matches("\"id\":\"tool-call-1\"").count(), 1);
+    assert_eq!(tree.matches("$ cargo test").count(), 1);
     assert!(tree.contains("Run workspace tests"));
 }
 
@@ -1662,8 +1662,7 @@ fn seeded_conversation_cache() -> crate::cache::ConversationCache {
             phase: LivePhase::Running,
             detail: None,
             markdown: None,
-            exec_text: None,
-            exec_backend: None,
+            exec: Default::default(),
         },
         header: UiNode::Text {
             value: "hdr".to_owned(),
@@ -1671,11 +1670,14 @@ fn seeded_conversation_cache() -> crate::cache::ConversationCache {
             bold: false,
         },
         banner: None,
-        history_nodes: vec![UiNode::Text {
-            value: "old-msg".to_owned(),
-            tone: UiTone::Default,
-            bold: false,
-        }],
+        history: crate::events::History {
+            nodes: vec![UiNode::Text {
+                value: "old-msg".to_owned(),
+                tone: UiTone::Default,
+                bold: false,
+            }],
+            ..Default::default()
+        },
         dock: Some(UiNode::Spacer),
         drawer_nodes: Vec::new(),
         subagents_fp: 0,
@@ -1701,7 +1703,7 @@ fn conversation_cache_emits_o1_patches_for_active_stream_and_ignores_background_
     let (v2, mode, updated_frame) = cache.cached_tail_plan().expect("tail plan");
     assert_eq!(mode, CacheMode::TailFromMemory);
     assert_eq!(updated_frame.live.markdown.as_deref(), Some("Hel"));
-    assert_eq!(updated_frame.history_nodes.len(), 1);
+    assert_eq!(updated_frame.history.nodes.len(), 1);
     cache.store_frame(v2, Some(updated_frame));
 
     assert_eq!(
@@ -1757,29 +1759,7 @@ fn conversation_cache_ignores_unrelated_slot_updates_and_matches_fast_key() {
     assert!(cache.cached_tail_plan().is_none());
 }
 
-#[test]
-fn conversation_cache_emits_o1_patches_for_exec_stream_tail() {
-    use crate::cache::{CacheMode, StreamEventOutcome};
-    use nacho_contracts::ui::UiPatchOp;
-
-    let mut cache = seeded_conversation_cache();
-    assert_eq!(
-        cache.on_exec_output("sess-active", "out1\n", Some("shell")),
-        StreamEventOutcome::SlotUpdated
-    );
-    let (v2, mode, exec_frame) = cache.cached_tail_plan().expect("exec tail plan");
-    assert_eq!(mode, CacheMode::TailFromMemory);
-    cache.store_frame(v2, Some(exec_frame));
-
-    assert_eq!(
-        cache.on_exec_output("sess-active", "out2\n", Some("shell")),
-        StreamEventOutcome::Patch(UiPatchOp::SetCollapsibleCode {
-            id: "exec-live-stream".to_owned(),
-            value: "out2\n".to_owned(),
-            append: true,
-        })
-    );
-}
+mod execution;
 
 #[test]
 fn clean_error_message_strips_nested_plugin_error_prefixes() {
@@ -2375,36 +2355,4 @@ fn title_event_invalidates_other_wasm_instances_stream_keys() {
             .matching_fast_frame(Some("sess-active"), key())
             .is_none()
     );
-}
-
-
-#[test]
-fn live_tool_output_stays_collapsed_by_default() {
-    use crate::cache::{CachedChatFrame, LiveDraftState, LivePhase};
-    use nacho_contracts::ui::{UiNode, UiTone};
-    let frame = CachedChatFrame {
-        session_id: Some("sess-live".to_owned()),
-        has_messages: true,
-        live: LiveDraftState {
-            phase: LivePhase::Running,
-            detail: None,
-            markdown: None,
-            exec_text: Some("streaming output".to_owned()),
-            exec_backend: Some("container".to_owned()),
-        },
-        header: UiNode::Text {
-            value: "hdr".to_owned(),
-            tone: UiTone::Default,
-            bold: false,
-        },
-        banner: None,
-        history_nodes: Vec::new(),
-        dock: None,
-        drawer_nodes: Vec::new(),
-        subagents_fp: 0,
-    };
-    let root = crate::chat::assemble_stage_from_frame(&frame);
-    let json = serde_json::to_string(&root).unwrap();
-    assert!(json.contains("\"id\":\"exec-live-stream\""));
-    assert!(json.contains("\"default_open\":false"));
 }

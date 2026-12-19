@@ -71,7 +71,7 @@ impl<'a> Replay<'a> {
         &self,
         ctx: &Context,
         cursors: &mut BTreeMap<String, u64>,
-        event: SessionEvent,
+        event: &SessionEvent,
         live: bool,
     ) -> Result<bool, KernelError> {
         let sid = &event.session_id;
@@ -93,12 +93,12 @@ impl<'a> Replay<'a> {
                 return Ok(false);
             }
         }
-        let next = self.project(ctx, sid, Some(&event), live).await?;
+        let next = self.project(ctx, sid, Some(event), live).await?;
         cursors.insert(sid.clone(), next);
         if next < event.seq {
             let (_, caught_up) = self.read_until(ctx, sid, Some(event.seq - 1)).await?;
             cursors.insert(sid.clone(), caught_up);
-            let retry = self.project(ctx, sid, Some(&event), live).await?;
+            let retry = self.project(ctx, sid, Some(event), live).await?;
             cursors.insert(sid.clone(), retry);
             if retry < event.seq {
                 return Err(invalid("Incomplete remote event gap"));
