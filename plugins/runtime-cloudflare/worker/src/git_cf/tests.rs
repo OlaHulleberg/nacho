@@ -573,7 +573,8 @@ fn helper_env_sets_git_identity_and_capability_based_gh_auth() {
         "https://github.com/octocat/demo.git"
     );
     assert_eq!(env["GH_TOKEN"], "ngit1_test");
-    assert_eq!(env["GH_REPO"], "octocat/demo");
+    assert!(!env.contains_key("GH_REPO"));
+    assert_eq!(env["NACHO_GH_FALLBACK_REPO"], "octocat/demo");
     assert_eq!(env["GH_CONFIG_DIR"], "/tmp/nacho-gh/config");
     assert_eq!(
         env["NACHO_GH_PROXY_BASE"],
@@ -595,6 +596,7 @@ fn helper_env_sets_git_identity_and_capability_based_gh_auth() {
     assert!(!unbound.contains_key("NACHO_GIT_REMOTE_URL"));
     assert!(!unbound.contains_key("GH_TOKEN"));
     assert!(!unbound.contains_key("GH_REPO"));
+    assert!(!unbound.contains_key("NACHO_GH_FALLBACK_REPO"));
 }
 
 #[test]
