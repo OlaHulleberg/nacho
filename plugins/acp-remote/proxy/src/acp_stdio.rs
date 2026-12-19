@@ -733,14 +733,18 @@ fn record_live_session_state(proc: &mut WarmAcpProcess, result: &Value) -> AcpDi
         .unwrap_or(&[]);
     proc.config_options = cfg_opts.to_vec();
     let live = crate::models::parse_acp_session_catalog(result);
-    proc.applied_mode = current_option_value(cfg_opts, &["mode"], live.mode_config_id.as_deref());
-    proc.applied_model = current_option_value(cfg_opts, &["model"], live.model_config_id.as_deref());
+    sync_applied_options(proc, cfg_opts, &live);
+    live
+}
+
+fn sync_applied_options(proc: &mut WarmAcpProcess, options: &[Value], live: &AcpDiscoveredCatalog) {
+    proc.applied_mode = current_option_value(options, &["mode"], live.mode_config_id.as_deref());
+    proc.applied_model = current_option_value(options, &["model"], live.model_config_id.as_deref());
     proc.applied_effort = current_option_value(
-        cfg_opts,
+        options,
         &["thought_level", "thinking"],
         live.thought_config_id.as_deref(),
     );
-    live
 }
 
 fn live_catalog_from_proc(proc: &WarmAcpProcess) -> AcpDiscoveredCatalog {
@@ -752,10 +756,28 @@ fn live_catalog_from_proc(proc: &WarmAcpProcess) -> AcpDiscoveredCatalog {
     )
 }
 
-fn update_config_options(proc: &mut WarmAcpProcess, result: &Value) {
-    if let Some(options) = result.get("configOptions").and_then(Value::as_array) {
-        proc.config_options = options.clone();
+fn set_config_options(proc: &mut WarmAcpProcess, options: &[Value]) {
+    proc.config_options = options.to_vec();
+    let live = crate::models::parse_acp_session_catalog(
+        &json!({ "configOptions": options }),
+    );
+    sync_applied_options(proc, options, &live);
+}
+
+fn update_config_options(proc: &mut WarmAcpProcess, result: &Value) -> bool {
+    let Some(options) = result.get("configOptions").and_then(Value::as_array) else {
+        return false;
+    };
+    set_config_options(proc, options);
+    true
+}
+
+fn finish_model_update(proc: &mut WarmAcpProcess, result: &Value, model: &str) {
+    if !update_config_options(proc, result) {
+        proc.config_options.clear();
+        proc.applied_effort = None;
     }
+    proc.applied_model = Some(model.to_owned());
 }
 
 fn current_option_value(
@@ -828,8 +850,7 @@ async fn apply_acp_model(
     )
     .await?
     {
-        update_config_options(&mut io.proc, &result);
-        io.proc.applied_model = Some(model.to_owned());
+        finish_model_update(&mut io.proc, &result, model);
         return Ok(());
     }
     if let Some(result) = try_rpc_call(
@@ -839,8 +860,7 @@ async fn apply_acp_model(
     )
     .await?
     {
-        update_config_options(&mut io.proc, &result);
-        io.proc.applied_model = Some(model.to_owned());
+        finish_model_update(&mut io.proc, &result, model);
     } else if req.ephemeral {
         return Err(AttemptErr::Final("Requested model unavailable".to_owned()));
     }
@@ -1229,7 +1249,7 @@ async fn read_prompt_stream(io: &mut TurnIo<'_>, target_id: u64) -> Result<Strin
                 .pointer("/params/update/configOptions")
                 .and_then(Value::as_array)
         {
-            io.proc.config_options = options.clone();
+            set_config_options(&mut io.proc, options);
         }
         forward_notification(&val, io.tx, &mut acc);
     }

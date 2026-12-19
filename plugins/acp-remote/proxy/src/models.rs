@@ -369,7 +369,11 @@ pub(crate) fn extract_thought_option(options: &[Value]) -> Option<ThoughtOption>
         .into_iter()
         .filter_map(|item| {
             let value = item.get("value").and_then(Value::as_str)?;
-            let level = parse_effort(value)?;
+            let level = parse_effort(value).or_else(|| {
+                item.get("name")
+                    .and_then(Value::as_str)
+                    .and_then(parse_effort)
+            })?;
             Some((value.to_owned(), level))
         })
         .collect();
@@ -450,7 +454,7 @@ fn extract_model_option(
     for (item, id) in entries {
         let label = model_label(item, id);
         let levels = explicit_model_levels(item).unwrap_or_else(|| {
-            if current == Some(id) || current.is_none() && only_model {
+            if current == Some(id) || only_model {
                 default_levels.to_vec()
             } else {
                 Vec::new()
@@ -853,12 +857,39 @@ pub(crate) fn parse_effort(raw: &str) -> Option<ReasoningEffort> {
         .strip_prefix("effort-")
         .or_else(|| lower.strip_prefix("thinking-"))
         .unwrap_or(&lower);
+    parse_effort_exact(norm).or_else(|| parse_effort_tokens(norm))
+}
+
+fn parse_effort_exact(norm: &str) -> Option<ReasoningEffort> {
     match norm {
         "off" | "none" => Some(ReasoningEffort::Off),
-        "low" => Some(ReasoningEffort::Low),
-        "medium" => Some(ReasoningEffort::Medium),
+        "low" | "minimal" => Some(ReasoningEffort::Low),
+        "medium" | "med" | "moderate" => Some(ReasoningEffort::Medium),
         "high" => Some(ReasoningEffort::High),
-        "xhigh" | "extra" | "max" | "ultra" => Some(ReasoningEffort::Extra),
+        "xhigh" | "extra" | "max" | "maximum" | "maximal" | "ultra" => {
+            Some(ReasoningEffort::Extra)
+        }
         _ => None,
     }
+}
+
+fn parse_effort_tokens(norm: &str) -> Option<ReasoningEffort> {
+    let tokens: Vec<&str> = norm
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .collect();
+    const GROUPS: [(&[&str], ReasoningEffort); 5] = [
+        (
+            &["xhigh", "extra", "max", "maximum", "maximal", "ultra"],
+            ReasoningEffort::Extra,
+        ),
+        (&["high"], ReasoningEffort::High),
+        (&["medium", "med", "moderate"], ReasoningEffort::Medium),
+        (&["low", "minimal", "min"], ReasoningEffort::Low),
+        (&["off", "none", "disabled", "disable"], ReasoningEffort::Off),
+    ];
+    GROUPS
+        .iter()
+        .find(|(aliases, _)| tokens.iter().any(|token| aliases.contains(token)))
+        .map(|(_, level)| *level)
 }

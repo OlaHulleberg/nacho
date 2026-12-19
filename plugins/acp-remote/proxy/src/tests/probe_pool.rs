@@ -239,54 +239,93 @@ fn acp_session_catalog_keeps_default_levels_only_for_current_model() {
     assert!(acp.models[1].reasoning_levels.is_empty());
 }
 
-#[tokio::test]
-async fn acp_stdio_uses_model_specific_harness_option_values() {
-    use tokio::sync::{mpsc, oneshot};
-
-    let capture = std::env::temp_dir().join(format!(
-        "nacho-acp-effort-{}.log",
-        crate::state::random_hex_secret().unwrap()
-    ));
-    let script = format!(
-        r#"
+const MODEL_EFFORT_SCRIPT: &str = r#"
 import json, sys
-path = {:?}
-def options(model, levels):
+path = __CAPTURE__
+def options(model, levels, current=None):
     return [
-        {{"id":"model","category":"model","currentValue":model,"options":[
-            {{"value":"m1","name":"M1"}},{{"value":"m2","name":"M2"}}
-        ]}},
-        {{"id":"reasoning","category":"thought_level","currentValue":levels[0],"options":[
-            {{"value":level,"name":level}} for level in levels
-        ]}},
+        {"id":"model","category":"model","currentValue":model,"options":[
+            {"value":"m1","name":"M1"},{"value":"m2","name":"M2"}
+        ]},
+        {"id":"reasoning","category":"thought_level","currentValue":current or levels[0],"options":[
+            {"value":level,"name":level} for level in levels
+        ]},
     ]
 for line in sys.stdin:
     msg = json.loads(line)
     method, req_id = msg.get("method"), msg.get("id")
     if method == "initialize":
-        print(json.dumps({{"jsonrpc":"2.0","id":req_id,"result":{{}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{}}), flush=True)
     elif method == "session/new":
-        print(json.dumps({{"jsonrpc":"2.0","id":req_id,"result":{{
+        print(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{
             "sessionId":"s-model-effort",
-            "configOptions": options("m1", ["low", "high"]),
-        }}}}), flush=True)
+            "configOptions": options("m1", ["low", "high"], __M1_CURRENT__),
+        }}), flush=True)
     elif method == "session/set_config_option":
-        params = msg.get("params", {{}})
+        params = msg.get("params", {})
         with open(path, "a") as f:
             f.write(json.dumps(params) + "\n")
         model = params.get("value") if params.get("configId") == "model" else "m2"
-        levels = ["none", "low", "max_harness"] if model == "m2" else ["low", "high"]
-        print(json.dumps({{"jsonrpc":"2.0","id":req_id,"result":{{
-            "configOptions": options(model, levels),
-        }}}}), flush=True)
+        if model == "m2":
+            levels = __M2_LEVELS__
+            current = __M2_CURRENT__
+        else:
+            levels = ["low", "high"]
+            current = __M1_CURRENT__
+        print(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{
+            "configOptions": options(model, levels, current),
+        }}), flush=True)
     elif method == "session/prompt":
-        print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{
-            "update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"ok"}}}}
-        }}}}), flush=True)
-        print(json.dumps({{"jsonrpc":"2.0","id":req_id,"result":{{"stopReason":"end_turn"}}}}), flush=True)
-"#,
-        capture.to_string_lossy()
-    );
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+            "update":{"sessionUpdate":"agent_message_chunk","content":{"text":"ok"}}
+        }}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"stopReason":"end_turn"}}), flush=True)
+"#;
+
+fn model_effort_script(
+    capture: &std::path::Path,
+    m1_current: &str,
+    m2_levels: &[&str],
+    m2_current: Option<&str>,
+) -> String {
+    let m1 = serde_json::to_string(m1_current).unwrap();
+    let levels = serde_json::to_string(m2_levels).unwrap();
+    let m2 = m2_current
+        .map(|value| serde_json::to_string(value).unwrap())
+        .unwrap_or_else(|| "None".to_owned());
+    MODEL_EFFORT_SCRIPT
+        .replace(
+            "__CAPTURE__",
+            &serde_json::to_string(&capture.to_string_lossy()).unwrap(),
+        )
+        .replace("__M1_CURRENT__", &m1)
+        .replace("__M2_LEVELS__", &levels)
+        .replace("__M2_CURRENT__", &m2)
+}
+
+fn temp_capture(prefix: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "{prefix}-{}.log",
+        crate::state::random_hex_secret().unwrap()
+    ))
+}
+
+fn read_captured_calls(capture: &std::path::Path) -> Vec<serde_json::Value> {
+    let captured = std::fs::read_to_string(capture).unwrap();
+    let _ = std::fs::remove_file(capture);
+    captured
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+async fn run_model_effort_turn(
+    script: String,
+    capture: &std::path::Path,
+    model: &str,
+    effort: nacho_contracts::llm::ReasoningEffort,
+) -> Vec<serde_json::Value> {
+    use tokio::sync::{mpsc, oneshot};
     let state = ProxyState::try_new(None, 300, false).unwrap();
     let mut req = super::mock_acp_turn_req(
         "sess-model-effort",
@@ -294,27 +333,54 @@ for line in sys.stdin:
         "python3",
         vec!["-u".to_owned(), "-c".to_owned(), script],
     );
-    req.model = Some("m2".to_owned());
+    req.model = Some(model.to_owned());
     req.model_config_id = Some("model".to_owned());
     req.thought_config_id = Some("stale".to_owned());
-    req.reasoning_effort = Some(nacho_contracts::llm::ReasoningEffort::Extra);
+    req.reasoning_effort = Some(effort);
     let (tx, _rx) = mpsc::unbounded_channel();
     let (_cancel_tx, cancel_rx) = oneshot::channel();
     let answer = crate::acp_stdio::run_acp_stdio(&state, &req, &tx, cancel_rx)
         .await
         .unwrap();
     assert_eq!(answer, "ok");
-    let captured = std::fs::read_to_string(&capture).unwrap();
-    let _ = std::fs::remove_file(&capture);
-    let calls: Vec<serde_json::Value> = captured
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
+    read_captured_calls(capture)
+}
+
+#[tokio::test]
+async fn acp_stdio_uses_model_specific_harness_option_values() {
+    let capture = temp_capture("nacho-acp-effort");
+    let script = model_effort_script(&capture, "low", &["none", "low", "max_harness"], None);
+    let calls = run_model_effort_turn(
+        script,
+        &capture,
+        "m2",
+        nacho_contracts::llm::ReasoningEffort::Extra,
+    )
+    .await;
     assert!(calls.iter().any(|call| {
         call["configId"] == "model" && call["value"] == "m2"
     }));
     assert!(calls.iter().any(|call| {
         call["configId"] == "reasoning" && call["value"] == "max_harness"
+    }));
+}
+
+#[tokio::test]
+async fn acp_model_switch_resets_stale_effort_before_applying_request() {
+    let capture = temp_capture("nacho-acp-reset");
+    let script = model_effort_script(&capture, "high", &["low", "high"], Some("low"));
+    let calls = run_model_effort_turn(
+        script,
+        &capture,
+        "m2",
+        nacho_contracts::llm::ReasoningEffort::High,
+    )
+    .await;
+    assert!(calls.iter().any(|call| {
+        call["configId"] == "model" && call["value"] == "m2"
+    }));
+    assert!(calls.iter().any(|call| {
+        call["configId"] == "reasoning" && call["value"] == "high"
     }));
 }
 
