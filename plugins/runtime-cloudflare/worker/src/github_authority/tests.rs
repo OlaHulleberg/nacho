@@ -367,6 +367,27 @@ fn api_request_enforces_paths_body_limits_and_generation_cas() {
 }
 
 #[test]
+fn api_request_allows_root_probe_for_gh_auth_status() {
+    let host = FakeHost::new();
+    let db = db();
+    host.enqueue(200, json!({"login": "octocat"}));
+    block_on(service::settings_post(&host, &db, connect_payload(0, 0))).unwrap();
+    host.requests.lock().unwrap().clear();
+    host.enqueue(200, json!({"current_user_url": "https://api.github.com/user"}));
+    let req = GithubAuthorityApiReq {
+        method: "GET".to_owned(),
+        relative_path: "/".to_owned(),
+        body: None,
+        expected_generation: Some(1),
+        expected_policy_revision: Some(0),
+    };
+    let response = block_on(service::api_request(&host, &db, req)).unwrap();
+    assert_eq!(response.status, 200);
+    let sent = host.requests.lock().unwrap().pop().unwrap();
+    assert_eq!(sent["url"], "https://api.github.com/");
+}
+
+#[test]
 fn api_request_rejects_large_bodies() {
     let host = FakeHost::new();
     let db = db();
