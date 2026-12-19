@@ -190,7 +190,7 @@ fn build_path_env(cargo_home: &Path) -> String {
     });
     let cargo_bin = cargo_home.join("bin");
     format!(
-        "{}:/usr/local/cargo/bin:{base}",
+        "/tmp/nacho-gh/bin:{}:/usr/local/cargo/bin:{base}",
         cargo_bin.to_string_lossy()
     )
 }

@@ -11,12 +11,20 @@ const SOCKET: &str = "/tmp/nacho-gh/gh.sock";
 const ENDPOINT: &str = "/tmp/nacho-gh/endpoint";
 const SCRIPT: &str = "/tmp/nacho-gh/bridge.mjs";
 const BRIDGE_SOURCE: &str = include_str!("gh_bridge.mjs");
+const BIN_DIR: &str = "/tmp/nacho-gh/bin";
+const GH_WRAPPER: &str = "/tmp/nacho-gh/bin/gh";
+const WRAPPER_SOURCE: &str = include_str!("gh_wrapper.sh");
 
 const CONFIG_SOURCE: &str = "version: \"1\"\ngit_protocol: https\nprompt: disabled\nhttp_unix_socket: /tmp/nacho-gh/gh.sock\ntelemetry: disabled\n";
 
 fn write_private(path: &str, content: &str) {
     let _ = fs::write(path, content);
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+fn write_executable(path: &str, content: &str) {
+    let _ = fs::write(path, content);
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
 }
 
 fn ensure_dir(path: &str) {
@@ -30,6 +38,10 @@ fn ensure_dir(path: &str) {
 pub fn ensure_ready() {
     ensure_dir(ROOT);
     ensure_dir(CONFIG_DIR);
+    ensure_dir(BIN_DIR);
+    if fs::read_to_string(GH_WRAPPER).ok().as_deref() != Some(WRAPPER_SOURCE) {
+        write_executable(GH_WRAPPER, WRAPPER_SOURCE);
+    }
     if fs::read_to_string(CONFIG_PATH).ok().as_deref() != Some(CONFIG_SOURCE) {
         write_private(CONFIG_PATH, CONFIG_SOURCE);
     }
