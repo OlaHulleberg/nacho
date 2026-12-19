@@ -45,7 +45,7 @@ function parseGhPath(pathname) {
   if (["account-v1", "ui", "sandbox-pool"].includes(session)) {
     return { error: "forbidden_session", message: "Protected Cloud session id." };
   }
-  if (!rest || rest === "/" || rest.startsWith("//")) {
+  if (!rest || rest.startsWith("//")) {
     return { error: "invalid_path", message: "Invalid GitHub CLI path." };
   }
   return { session, path: rest };

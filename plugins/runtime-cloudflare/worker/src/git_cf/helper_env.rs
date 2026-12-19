@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::github::GithubRuntimeAuthRes;
 
-pub(super) const HELPER_VERSION: &str = "4";
+pub(super) const HELPER_VERSION: &str = "5";
 
 fn config_entries(
     proxy_base: &str,
@@ -26,6 +26,7 @@ fn config_entries(
             "false".to_owned(),
         ),
         ("core.hooksPath".to_owned(), hooks.to_owned()),
+        ("init.defaultBranch".to_owned(), "main".to_owned()),
     ];
     for candidate in [
         "https://github.com/",

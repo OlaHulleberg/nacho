@@ -69,6 +69,25 @@ pub fn helper_dir(helper: &HelperReq) -> PathBuf {
     Path::new("/tmp/nacho-git").join(&helper.version)
 }
 
+const GIT_WRAPPER: &str = "#!/bin/sh\nif [ \"${1:-}\" = \"remote\" ] && [ -n \"${NACHO_GIT_PROXY_BASE:-}\" ]; then\n  helper_bin=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n  exec python3 \"$helper_bin/git-remote\" \"$@\"\nfi\nexec /usr/bin/git \"$@\"\n";
+const GIT_REMOTE_WRAPPER: &str = r#"import os
+import subprocess
+import sys
+
+base = os.environ.get("NACHO_GIT_PROXY_BASE", "").strip().rstrip("/")
+if not base:
+    sys.exit(subprocess.run(["/usr/bin/git", *sys.argv[1:]]).returncode)
+result = subprocess.run(
+    ["/usr/bin/git", *sys.argv[1:]],
+    stdout=subprocess.PIPE,
+    text=True,
+    errors="replace",
+)
+if result.stdout:
+    sys.stdout.write(result.stdout.replace(base + "/", "https://github.com/"))
+sys.exit(result.returncode)
+"#;
+
 fn write_private(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| err.to_string())?;
@@ -78,7 +97,66 @@ fn write_private(path: &Path, content: &str) -> Result<(), String> {
         .map_err(|err| err.to_string())
 }
 
-pub fn install_helper(helper: Option<&HelperReq>) -> Result<(), String> {
+fn clean_config_value(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn config_identity(env: &BTreeMap<String, String>) -> (String, String) {
+    let mut name = None;
+    let mut email = None;
+    for (key, value) in env {
+        let Some(index) = key.strip_prefix("GIT_CONFIG_KEY_") else {
+            continue;
+        };
+        if value != "user.name" && value != "user.email" {
+            continue;
+        }
+        let Some(setting) = env.get(&format!("GIT_CONFIG_VALUE_{index}")) else {
+            continue;
+        };
+        let setting = clean_config_value(setting);
+        if setting.is_empty() {
+            continue;
+        }
+        if value == "user.name" {
+            name = Some(setting);
+        } else {
+            email = Some(setting);
+        }
+    }
+    (
+        name.unwrap_or_else(|| "Nacho".to_owned()),
+        email.unwrap_or_else(|| "nacho@local".to_owned()),
+    )
+}
+
+fn config_quote(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+fn helper_configs(env: &BTreeMap<String, String>) -> (String, String) {
+    let (name, email) = config_identity(env);
+    let user = format!(
+        "[user]\n\tname = {}\n\temail = {}\n",
+        config_quote(&name),
+        config_quote(&email)
+    );
+    let system = format!(
+        "{user}[init]\n\tdefaultBranch = main\n[push]\n\tautoSetupRemote = true\n"
+    );
+    (system, user)
+}
+
+pub fn install_helper(
+    helper: Option<&HelperReq>,
+    env: &BTreeMap<String, String>,
+) -> Result<(), String> {
     let Some(helper) = helper else {
         return Ok(());
     };
@@ -87,22 +165,42 @@ pub fn install_helper(helper: Option<&HelperReq>) -> Result<(), String> {
     let helper_path = dir.join("git_access.py");
     let hook_path = dir.join("hooks").join("pre-push");
     let config_path = dir.join("gitconfig");
-    let existing = fs::read_to_string(&helper_path).ok();
-    if existing.as_deref() == Some(helper.source.as_str())
-        && hook_path.exists()
-        && config_path.exists()
+    let global_path = dir.join("globalconfig");
+    let wrapper_path = dir.join("bin").join("git");
+    let remote_wrapper_path = dir.join("bin").join("git-remote");
+    let hook = "#!/bin/sh\nexec python3 \"$NACHO_GIT_HELPER_PATH\" pre-push \"$@\"\n";
+    let (system_config, global_config) = helper_configs(env);
+    let current = |path: &Path| fs::read_to_string(path).ok();
+    if current(&helper_path).as_deref() == Some(helper.source.as_str())
+        && current(&hook_path).as_deref() == Some(hook)
+        && current(&config_path).as_deref() == Some(system_config.as_str())
+        && current(&global_path).as_deref() == Some(global_config.as_str())
+        && current(&wrapper_path).as_deref() == Some(GIT_WRAPPER)
+        && current(&remote_wrapper_path).as_deref() == Some(GIT_REMOTE_WRAPPER)
     {
         return Ok(());
     }
     fs::create_dir_all(dir.join("hooks")).map_err(|err| err.to_string())?;
+    fs::create_dir_all(dir.join("bin")).map_err(|err| err.to_string())?;
     write_private(&helper_path, &helper.source)?;
-    let hook = "#!/bin/sh\nexec python3 \"$NACHO_GIT_HELPER_PATH\" pre-push \"$@\"\n";
     write_private(&hook_path, hook)?;
-    write_private(
-        &config_path,
-        "[user]\n\tname = Nacho\n\temail = nacho@local\n[push]\n\tautoSetupRemote = true\n",
-    )?;
+    write_private(&config_path, &system_config)?;
+    write_private(&global_path, &global_config)?;
+    write_private(&wrapper_path, GIT_WRAPPER)?;
+    write_private(&remote_wrapper_path, GIT_REMOTE_WRAPPER)?;
     Ok(())
+}
+
+pub fn global_config(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let system = env.get("GIT_CONFIG_SYSTEM")?;
+    let path = Path::new(system).parent()?.join("globalconfig");
+    path.is_file().then_some(path)
+}
+
+pub fn bin_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let helper = env.get("NACHO_GIT_HELPER_PATH")?;
+    let dir = Path::new(helper).parent()?.join("bin");
+    dir.is_dir().then_some(dir)
 }
 
 fn conflicting(name: &str) -> bool {
@@ -150,6 +248,11 @@ pub fn apply_env(command: &mut Command, env: &BTreeMap<String, String>) {
             continue;
         }
         command.env(key, value);
+    }
+    if mediated
+        && let Some(global) = global_config(env)
+    {
+        command.env("GIT_CONFIG_GLOBAL", global);
     }
 }
 

@@ -286,13 +286,25 @@ async fn hydrate_rejects_failed_required_git_source_with_overlay_and_installs_me
 
     let version = "sandboxd-test-helper";
     let capability = format!("ngit1_{}", "a".repeat(64));
+    let helper_dir = std::path::Path::new("/tmp/nacho-git").join(version);
+    let git_env = json!({
+        "NACHO_GIT_CAPABILITY": capability,
+        "NACHO_GIT_HELPER_PATH": helper_dir.join("git_access.py").to_string_lossy(),
+        "GIT_CONFIG_SYSTEM": helper_dir.join("gitconfig").to_string_lossy(),
+        "GIT_ASKPASS": "bad",
+        "GIT_CONFIG_COUNT": "2",
+        "GIT_CONFIG_KEY_0": "user.name",
+        "GIT_CONFIG_VALUE_0": "Octo Cat",
+        "GIT_CONFIG_KEY_1": "user.email",
+        "GIT_CONFIG_VALUE_1": "octocat@example.com"
+    });
     let (status, hydrated) = call_json(
         &app,
         Method::POST,
         "/hydrate",
         Some(json!({
             "files": {"b.txt": "b"},
-            "env": {"NACHO_GIT_CAPABILITY": capability, "GIT_ASKPASS": "bad"},
+            "env": git_env,
             "helper": {"version": version, "source": "print('ok')\n"}
         })),
     )
@@ -308,26 +320,42 @@ async fn hydrate_rejects_failed_required_git_source_with_overlay_and_installs_me
         .join("hooks")
         .join("pre-push")
         .exists());
-    let gitconfig = std::fs::read_to_string(
-        std::path::Path::new("/tmp/nacho-git")
-            .join(version)
-            .join("gitconfig"),
-    )
-    .unwrap_or_default();
+    let gitconfig = std::fs::read_to_string(helper_dir.join("gitconfig")).unwrap_or_default();
     assert!(gitconfig.contains("autoSetupRemote = true"), "{gitconfig}");
+    assert!(gitconfig.contains("defaultBranch = main"), "{gitconfig}");
+    assert!(gitconfig.contains("Octo Cat"), "{gitconfig}");
+    let globalconfig = std::fs::read_to_string(helper_dir.join("globalconfig")).unwrap_or_default();
+    assert!(globalconfig.contains("Octo Cat"), "{globalconfig}");
+    assert!(globalconfig.contains("octocat@example.com"), "{globalconfig}");
+    assert!(helper_dir.join("bin").join("git").exists());
     let (_, exec) = call_json(
         &app,
         Method::POST,
         "/exec",
         Some(json!({
             "command": "printf '%s|%s' \"$NACHO_GIT_CAPABILITY\" \"$GIT_ASKPASS\"",
-            "env": {"NACHO_GIT_CAPABILITY": capability, "GIT_ASKPASS": "bad"},
+            "env": git_env,
             "helper": {"version": version, "source": "print('ok')\n"}
         })),
     )
     .await;
     assert_eq!(exec["exit_code"], json!(0));
     assert_eq!(exec["stdout"], json!(format!("{}|", capability)));
+    let (_, config_exec) = call_json(
+        &app,
+        Method::POST,
+        "/exec",
+        Some(json!({
+            "command": "git config --global user.name && git config --system --get init.defaultBranch && git config --global --list",
+            "env": git_env,
+            "helper": {"version": version, "source": "print('ok')\n"}
+        })),
+    )
+    .await;
+    assert_eq!(config_exec["exit_code"], json!(0));
+    let stdout = config_exec["stdout"].as_str().unwrap_or_default();
+    assert!(stdout.contains("Octo Cat"), "{stdout}");
+    assert!(stdout.contains("main"), "{stdout}");
     let (status, _) = call_json(
         &app,
         Method::POST,

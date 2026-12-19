@@ -19,6 +19,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     zstd \
+    clang \
+    sqlite3 \
+    fd-find \
+    fzf \
+    tmux \
+    && ln -s /usr/bin/fdfind /usr/local/bin/fd \
     && rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /etc/apt/keyrings \
     && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg \
@@ -32,7 +38,9 @@ RUN mkdir -p /etc/apt/keyrings \
 COPY --from=builder /src/target/release/nacho-sandboxd /usr/local/bin/nacho-sandboxd
 RUN git config --system user.name Nacho \
     && git config --system user.email nacho@local \
-    && git config --system push.autoSetupRemote true
+    && git config --system push.autoSetupRemote true \
+    && git config --system init.defaultBranch main \
+    && git config --global init.defaultBranch main
 RUN mkdir -p /workspace /cache/cargo /persist
 ENV NACHO_SANDBOX_PORT=8080 \
     NACHO_WORKSPACE_DIR=/workspace \

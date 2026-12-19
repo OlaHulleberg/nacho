@@ -80,7 +80,7 @@ fn validate_git_payload(
 ) -> Result<(), String> {
     git_env::validate_env(env)?;
     git_env::validate_helper(helper)?;
-    git_env::install_helper(helper)
+    git_env::install_helper(helper, env)
 }
 
 pub async fn hydrate(
