@@ -5,6 +5,7 @@ import { handleGitProxy } from "./git_proxy.mjs";
 
 const SANDBOX_PORT = 8080;
 const SLEEP_AFTER_MS = 10 * 60 * 1000;
+const CONTAINER_INACTIVITY_MS = SLEEP_AFTER_MS * 2;
 const RENEW_INTERVAL_MS = 60 * 1000;
 const READY_TIMEOUT_MS = 20_000;
 const READY_POLL_MS = 150;
@@ -35,7 +36,7 @@ export class SandboxContainer extends DurableObject {
       } catch (_) {}
       if (container && container.running && typeof container.setInactivityTimeout === "function") {
         try {
-          await container.setInactivityTimeout(SLEEP_AFTER_MS);
+          await container.setInactivityTimeout(CONTAINER_INACTIVITY_MS);
         } catch (_) {}
       }
     });
@@ -49,9 +50,17 @@ export class SandboxContainer extends DurableObject {
     return this.env?.NACHO_STORAGE || null;
   }
 
-  persistKey() {
+  sessionKey(name) {
     const clean = sanitizeKeyPart(this.sessionId);
-    return clean ? `sessions/${clean}/persist.tar.zst` : null;
+    return clean ? `sessions/${clean}/${name}` : null;
+  }
+
+  persistKey() {
+    return this.sessionKey("persist.tar.zst");
+  }
+
+  tmpKey() {
+    return this.sessionKey("tmp.tar.zst");
   }
 
   async rememberSession(request) {
@@ -69,7 +78,7 @@ export class SandboxContainer extends DurableObject {
   async renewTimeout(container) {
     if (container && typeof container.setInactivityTimeout === "function") {
       try {
-        await container.setInactivityTimeout(SLEEP_AFTER_MS);
+        await container.setInactivityTimeout(CONTAINER_INACTIVITY_MS);
       } catch (_) {}
     }
     try {
@@ -150,6 +159,7 @@ export class SandboxContainer extends DurableObject {
     const port = container.getTcpPort(SANDBOX_PORT);
     await this.restoreScope(port, CARGO_CACHE_KEY, "cargo");
     await this.restoreScope(port, this.persistKey(), "persist");
+    await this.restoreScope(port, this.tmpKey(), "tmp");
   }
 
   async snapshotToR2(container) {
@@ -158,6 +168,7 @@ export class SandboxContainer extends DurableObject {
     }
     const port = container.getTcpPort(SANDBOX_PORT);
     await this.snapshotScope(port, this.persistKey(), "persist", false);
+    await this.snapshotScope(port, this.tmpKey(), "tmp", false);
     await this.snapshotScope(port, CARGO_CACHE_KEY, "cargo", true);
   }
 

@@ -45,6 +45,7 @@ RUN mkdir -p /workspace /cache/cargo /persist
 ENV NACHO_SANDBOX_PORT=8080 \
     NACHO_WORKSPACE_DIR=/workspace \
     NACHO_PERSIST_DIR=/persist \
+    NACHO_TMP_DIR=/tmp \
     CARGO_HOME=/cache/cargo \
     CARGO_BUILD_JOBS=2 \
     CARGO_PROFILE_DEV_DEBUG=0 \

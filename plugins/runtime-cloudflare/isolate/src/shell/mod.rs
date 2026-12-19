@@ -159,6 +159,17 @@ impl ShellState {
     }
 }
 
+fn redirects_host_abs(redirects: &parser::Redirects) -> bool {
+    redirects
+        .stdout_path
+        .as_ref()
+        .is_some_and(|(path, _)| is_host_abs_path(path))
+        || redirects
+            .stdin_path
+            .as_deref()
+            .is_some_and(is_host_abs_path)
+}
+
 pub fn command_needs_container(script: &str) -> Option<String> {
     if let Some(reason) = needs_bash_syntax(script) {
         return Some(reason.to_owned());
@@ -168,6 +179,9 @@ pub fn command_needs_container(script: &str) -> Option<String> {
     for (_, chain) in split_chains(script) {
         for stage in split_pipes(&chain) {
             let parsed = parse_stage(&stage, &env, 0, "", &known);
+            if redirects_host_abs(&parsed.redirects) {
+                return Some("host-fs".to_owned());
+            }
             let Some(cmd) = parsed.argv.first() else {
                 continue;
             };

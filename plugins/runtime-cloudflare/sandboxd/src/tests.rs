@@ -33,10 +33,12 @@ fn new_test_app() -> (tempfile::TempDir, axum::Router) {
     let ws = dir.path().join("workspace");
     let cargo_home = dir.path().join("cargo");
     let persist_dir = dir.path().join("persist");
+    let tmp_dir = dir.path().join("tmp");
     std::fs::create_dir_all(&ws).unwrap_or_else(|_| unreachable!());
     std::fs::create_dir_all(&cargo_home).unwrap_or_else(|_| unreachable!());
     std::fs::create_dir_all(&persist_dir).unwrap_or_else(|_| unreachable!());
-    let app = router(AppState::new(ws, cargo_home, persist_dir));
+    std::fs::create_dir_all(&tmp_dir).unwrap_or_else(|_| unreachable!());
+    let app = router(AppState::new(ws, cargo_home, persist_dir, tmp_dir));
     (dir, app)
 }
 
@@ -188,6 +190,78 @@ async fn storage_export_and_import_roundtrips_persist_scope() {
     assert_eq!(restored, "survives-sleep-via-r2");
 }
 
+#[tokio::test]
+async fn storage_export_and_import_roundtrips_tmp_scope_without_internal_dirs() {
+    let (dir, app) = new_test_app();
+    let (empty_status, _) = export_scope_archive(&app, "tmp").await;
+    assert_eq!(empty_status, StatusCode::NO_CONTENT);
+
+    let tmp_dir = dir.path().join("tmp");
+    for internal in ["nacho-gh", "nacho-git"] {
+        let path = tmp_dir.join(internal);
+        std::fs::create_dir_all(&path).unwrap_or_else(|_| unreachable!());
+        std::fs::write(path.join("state.txt"), "internal").unwrap_or_else(|_| unreachable!());
+    }
+    let (internal_status, _) = export_scope_archive(&app, "tmp").await;
+    assert_eq!(internal_status, StatusCode::NO_CONTENT);
+
+    let work = tmp_dir.join("work");
+    std::fs::create_dir_all(&work).unwrap_or_else(|_| unreachable!());
+    std::fs::write(work.join("notes.txt"), "survives-sleep-via-r2")
+        .unwrap_or_else(|_| unreachable!());
+    let (status, archive) = export_scope_archive(&app, "tmp").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!archive.is_empty());
+
+    let (dir2, app2) = new_test_app();
+    assert_eq!(
+        import_scope_archive(&app2, "tmp", archive.clone()).await,
+        StatusCode::OK
+    );
+    let restored = std::fs::read_to_string(dir2.path().join("tmp/work/notes.txt"))
+        .unwrap_or_default();
+    assert_eq!(restored, "survives-sleep-via-r2");
+    assert!(!dir2.path().join("tmp/nacho-gh").exists());
+    assert!(!dir2.path().join("tmp/nacho-git").exists());
+
+    let (dir3, app3) = new_test_app();
+    let (other_status, _) = export_scope_archive(&app3, "tmp").await;
+    assert_eq!(other_status, StatusCode::NO_CONTENT);
+    assert!(!dir3.path().join("tmp/work/notes.txt").exists());
+}
+
+async fn export_scope_archive(app: &axum::Router, scope: &str) -> (StatusCode, Vec<u8>) {
+    let export_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/storage/export?scope={scope}"))
+        .body(Body::empty())
+        .unwrap_or_else(|_| unreachable!());
+    let export_resp = app
+        .clone()
+        .oneshot(export_req)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let status = export_resp.status();
+    let archive = to_bytes(export_resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    (status, archive.to_vec())
+}
+
+async fn import_scope_archive(app: &axum::Router, scope: &str, archive: Vec<u8>) -> StatusCode {
+    let import_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/storage/import?scope={scope}"))
+        .header("content-type", "application/zstd")
+        .body(Body::from(archive))
+        .unwrap_or_else(|_| unreachable!());
+    app.clone()
+        .oneshot(import_req)
+        .await
+        .unwrap_or_else(|_| unreachable!())
+        .status()
+}
+
 fn git_available() -> bool {
     std::process::Command::new("git")
         .arg("--version")
@@ -239,12 +313,14 @@ async fn boot_id_is_stable_per_process_and_reported_in_health_hydrate_exec() {
         dir.path().join("workspace"),
         dir.path().join("cargo"),
         dir.path().join("persist"),
+        dir.path().join("tmp"),
     );
     assert_eq!(state.boot_id.len(), 32);
     let other = AppState::new(
         dir.path().join("workspace2"),
         dir.path().join("cargo2"),
         dir.path().join("persist2"),
+        dir.path().join("tmp2"),
     );
     assert_ne!(state.boot_id, other.boot_id);
     let (status, health) = call_json(&app, Method::GET, "/health", None).await;

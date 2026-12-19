@@ -28,21 +28,56 @@ fn scope_dir(state: &AppState, scope: &str) -> Option<PathBuf> {
     match scope {
         "persist" => Some(state.persist_dir.clone()),
         "cargo" => Some(state.cargo_home.join("registry").join("cache")),
+        "tmp" => Some(state.tmp_dir.clone()),
         _ => None,
     }
 }
 
-fn dir_has_entries(dir: &Path) -> bool {
-    std::fs::read_dir(dir)
-        .ok()
-        .and_then(|mut it| it.next())
-        .is_some()
+fn scope_excludes(scope: &str) -> &'static [&'static str] {
+    if scope == "tmp" {
+        &["nacho-gh", "nacho-git"]
+    } else {
+        &[]
+    }
 }
 
-fn temp_archive_path(scope: &str) -> PathBuf {
+fn dir_has_entries(dir: &Path, excludes: &[&str]) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let excluded = name
+            .to_str()
+            .is_some_and(|name| excludes.contains(&name));
+        if !excluded {
+            return true;
+        }
+    }
+    false
+}
+
+fn temp_archive_path(state: &AppState, scope: &str) -> PathBuf {
     let seq = EXPORT_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    std::env::temp_dir().join(format!("nacho-export-{scope}-{pid}-{seq}.tar.zst"))
+    state
+        .cargo_home
+        .join(format!(".nacho-export-{scope}-{pid}-{seq}.tar.zst"))
+}
+
+fn export_command(archive: &Path, dir: &Path, scope: &str) -> Command {
+    let mut cmd = Command::new("tar");
+    cmd.arg("--zstd").arg("-cf").arg(archive);
+    for excluded in scope_excludes(scope) {
+        cmd.arg(format!("--exclude=./{excluded}"));
+    }
+    cmd.arg("-C")
+        .arg(dir)
+        .arg(".")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
 }
 
 fn error_response(status: StatusCode, msg: &str) -> Response {
@@ -56,20 +91,17 @@ pub async fn export_scope(
     let Some(dir) = scope_dir(&state, &query.scope) else {
         return error_response(StatusCode::BAD_REQUEST, "unsupported storage scope");
     };
-    if !dir_has_entries(&dir) {
+    if !dir_has_entries(&dir, scope_excludes(&query.scope)) {
         return StatusCode::NO_CONTENT.into_response();
     }
-    let archive = temp_archive_path(&query.scope);
-    let status = Command::new("tar")
-        .arg("--zstd")
-        .arg("-cf")
-        .arg(&archive)
-        .arg("-C")
-        .arg(&dir)
-        .arg(".")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+    if tokio::fs::create_dir_all(&state.cargo_home).await.is_err() {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to create temp dir",
+        );
+    }
+    let archive = temp_archive_path(&state, &query.scope);
+    let status = export_command(&archive, &dir, &query.scope)
         .status()
         .await;
     if !status.map(|s| s.success()).unwrap_or(false) {

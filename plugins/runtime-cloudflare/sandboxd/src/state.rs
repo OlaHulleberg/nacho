@@ -16,6 +16,7 @@ pub struct AppState {
     pub workspace_dir: PathBuf,
     pub cargo_home: PathBuf,
     pub persist_dir: PathBuf,
+    pub tmp_dir: PathBuf,
     pub started_at: Instant,
     pub boot_id: String,
     pub inner: Arc<RwLock<SandboxMeta>>,
@@ -45,11 +46,17 @@ fn new_boot_id() -> String {
 }
 
 impl AppState {
-    pub fn new(workspace_dir: PathBuf, cargo_home: PathBuf, persist_dir: PathBuf) -> Self {
+    pub fn new(
+        workspace_dir: PathBuf,
+        cargo_home: PathBuf,
+        persist_dir: PathBuf,
+        tmp_dir: PathBuf,
+    ) -> Self {
         Self {
             workspace_dir,
             cargo_home,
             persist_dir,
+            tmp_dir,
             started_at: Instant::now(),
             boot_id: new_boot_id(),
             inner: Arc::new(RwLock::new(SandboxMeta::default())),

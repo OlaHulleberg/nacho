@@ -228,6 +228,15 @@ fn detects_container_escalation_for_cargo_bash_and_host_paths() {
         Some("host-fs".to_owned())
     );
     assert_eq!(
+        command_needs_container("echo hi > /tmp/out.txt"),
+        Some("host-fs".to_owned())
+    );
+    assert_eq!(
+        command_needs_container("cat < /tmp/in.txt"),
+        Some("host-fs".to_owned())
+    );
+    assert_eq!(command_needs_container("echo hi > out.txt"), None);
+    assert_eq!(
         command_needs_container("find src -name '*.rs' | sort | wc -l"),
         None
     );
