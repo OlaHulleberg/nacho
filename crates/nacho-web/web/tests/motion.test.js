@@ -287,6 +287,33 @@ test("collapsible renders single rotating chevron and animated grid body wrapper
   app.destroy();
 });
 
+test("collapsible exposes the icon meaning and status without duplicating visible text", async () => {
+  const { win, doc } = installFakeDom();
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const snapshot = {
+    root: {
+      type: "collapsible",
+      id: "move",
+      icon: '<svg aria-label="Move" viewBox="0 0 16 16"><path d="M4 5 8 1 12 5"/></svg>',
+      title: "Page 3",
+      subtitle: "Up",
+      trailing: "ok",
+    },
+  };
+  const app = boot(fakeTransport(snapshot), { root, window: win });
+  await tick();
+  win.flushFrames();
+  const button = root.querySelector(".n-coll-head");
+  assert.equal(button.getAttribute("aria-label"), "Move, Page 3, Up, ok");
+  assert.equal(button.getAttribute("title"), "Move");
+  assert.equal(button.getAttribute("aria-expanded"), "false");
+  assert.equal(button.querySelector(".n-coll-title").textContent, "Page 3");
+  assert.equal(button.querySelector(".n-coll-icon").getAttribute("viewBox"), "0 0 16 16");
+  assert.ok(!button.textContent.includes("Move"));
+  app.destroy();
+});
+
 test("mounted button outside exiting banner does not trigger unrelated sibling exit", async () => {
   const { win, doc } = installFakeDom();
   const root = doc.createElement("div");

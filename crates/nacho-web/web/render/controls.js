@@ -211,6 +211,12 @@ function renderCollapsible(node, ctx) {
   const closing = !reduced && !open && ctx.state.collapsing.has(node.id);
   const tone = node.tone ?? "default";
   const subtitle = node.subtitle?.trim();
+  const mark = node.icon ? icon(node.icon, 14, {
+    class: cx("n-coll-icon", tone !== "default" && "is-toned"),
+    color: tone === "default" ? undefined : toneFg(tone),
+  }) : null;
+  const label = mark?.attrs["aria-label"];
+  const name = [label !== node.title && label, node.title, subtitle, node.trailing].filter(Boolean).join(", ");
   const toggle = () => {
     const next = !open;
     ctx.state.collapsibles.set(node.id, next);
@@ -235,6 +241,8 @@ function renderCollapsible(node, ctx) {
       {
         type: "button",
         class: "n-coll-head",
+        title: label,
+        "aria-label": name || undefined,
         "aria-expanded": String(open),
         on: {
           click: (/** @type {MouseEvent} */ event) => {
@@ -246,7 +254,7 @@ function renderCollapsible(node, ctx) {
       [
         h("span", { class: "n-coll-left" }, [
           icon("chevron-right", 14, { class: "n-coll-chevron" }),
-          node.icon ? icon(node.icon, 14, { class: cx("n-coll-icon", tone !== "default" && "is-toned"), color: tone === "default" ? undefined : toneFg(tone) }) : null,
+          mark,
           h("span", { class: "n-coll-title", style: { color: toneFg(tone) } }, node.title),
           subtitle ? h("span", { class: "n-coll-sub" }, subtitle) : null,
         ]),

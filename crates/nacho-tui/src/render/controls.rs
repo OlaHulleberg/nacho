@@ -320,11 +320,15 @@ fn render_collapsible<'a>(
     if let Some(sub) = subtitle.as_deref().filter(|s| !s.is_empty()) {
         label.push_str(&format!(" · {sub}"));
     }
-    if let Some(trail) = trailing.as_deref().filter(|s| !s.is_empty()) {
-        label.push_str(&format!(" ({trail})"));
-    }
+    let suffix = trailing
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|trail| format!(" ({trail})"))
+        .unwrap_or_default();
+    let available = area.width.saturating_sub(crate::measure::str_cols(&suffix));
+    let label = markdown::truncate(&label, usize::from(available.max(5).min(area.width)));
     let header_rect = Rect::new(area.x, area.y, area.width, 1);
-    Paragraph::new(markdown::truncate(&label, usize::from(area.width)))
+    Paragraph::new(format!("{label}{suffix}"))
         .style(Style::default().fg(ctx.palette.tone(*tone)).bg(bg))
         .render(header_rect, buf);
     ctx.record_hit(HitRegion {

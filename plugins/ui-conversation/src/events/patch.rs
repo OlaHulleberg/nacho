@@ -11,7 +11,7 @@ pub(super) fn preview(event: &SessionEvent, tools: &ToolIndex) -> Option<UiNode>
     }
     let args = &event.payload["arguments"];
     let path = result.file_path.as_deref().or_else(|| args["path"].as_str())?;
-    let lines = match tool_name(event).as_str() {
+    let lines = match tool_name(event) {
         "edit_file" => changed_lines(args["old_text"].as_str()?, args["new_text"].as_str()?),
         "write_file" if result.deletions == 0 => {
             let content = args["content"].as_str()?;

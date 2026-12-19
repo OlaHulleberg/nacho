@@ -159,13 +159,13 @@ fn collect_candidates(
             continue;
         }
         let name = tool_name(event);
-        if is_capabilities_tool(&name) {
+        if name == "orchestrator_capabilities" {
             if tools.result(event).is_some_and(is_ok) {
                 by_turn.entry(turn).or_default().capability_seqs.push(event.seq);
             }
             continue;
         }
-        if !is_delegate_tool(&name) {
+        if name != "delegate_task" {
             continue;
         }
         if let Some(candidate) = resolve_candidate(event, tools, by_id) {
@@ -241,18 +241,6 @@ fn decode_fallback_task(output: &str) -> Option<TaskView> {
         finished_at_ms: raw.get("finished_at_ms").and_then(Value::as_u64),
         revision: raw.get("updated_seq").and_then(Value::as_u64).unwrap_or(0),
     })
-}
-
-fn is_delegate_tool(name: &str) -> bool {
-    name == "delegate_task"
-        || name.ends_with("__delegate_task")
-        || name.ends_with(":delegate_task")
-}
-
-fn is_capabilities_tool(name: &str) -> bool {
-    name == "orchestrator_capabilities"
-        || name.ends_with("__orchestrator_capabilities")
-        || name.ends_with(":orchestrator_capabilities")
 }
 
 struct GroupStats {
@@ -476,7 +464,7 @@ fn icon_tile(icon: &str, offset: i16, index: usize) -> UiNode {
 
 pub(crate) fn provider_icon(providers: &ProvidersView, provider_id: Option<&str>) -> String {
     let Some(id) = provider_id.map(str::trim).filter(|id| !id.is_empty()) else {
-        return "bot".to_owned();
+        return super::tool_icons::AGENT.svg();
     };
     let normalized = id.replace(':', "_");
     let matched = providers.state.providers.iter().find(|provider| {
@@ -498,8 +486,8 @@ pub(crate) fn provider_icon(providers: &ProvidersView, provider_id: Option<&str>
                         .flatten()
                 })
         })
-        .unwrap_or("bot")
-        .to_owned()
+        .map(str::to_owned)
+        .unwrap_or_else(|| super::tool_icons::AGENT.svg())
 }
 
 fn subagent_row(task: &TaskView, providers: &ProvidersView, now_ms: u64) -> UiNode {
@@ -1029,6 +1017,7 @@ mod tests {
         ))
         .to_string();
         assert!(!collapsed.contains("subagent-row-t1"));
+        assert!(collapsed.contains("Delegate task"));
         assert!(collapsed.contains("chevron-down"));
         let mut expanded_set = BTreeSet::new();
         expanded_set.insert(key.to_owned());
