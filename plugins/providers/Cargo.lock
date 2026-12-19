@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-providers"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
