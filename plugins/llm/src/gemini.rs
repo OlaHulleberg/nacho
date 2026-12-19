@@ -451,6 +451,7 @@ mod tests {
                 api_key: Some("gm-test".to_owned()),
                 max_tokens,
                 reasoning_effort: None,
+                reasoning_effort_value: None,
                 account_id: None,
                 permission_mode: None,
             },

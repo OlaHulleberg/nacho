@@ -134,14 +134,21 @@ pub(crate) fn apply_model_and_effort_args(req: &AcpProxyTurnReq, args: &mut Vec<
         args.push(flag.to_owned());
         args.push(model.to_owned());
     }
-    if let Some(effort) = req.reasoning_effort {
-        let level = effort_str(effort);
+    let native = req
+        .reasoning_effort_value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(level) = native.map(str::to_owned).or_else(|| {
+        req.reasoning_effort
+            .map(|effort| effort_str(effort).to_owned())
+    }) {
         if let Some(flag) = req.harness.launch.effort_flag.as_deref().filter(|s| !s.is_empty()) {
             args.push(flag.to_owned());
-            args.push(level.to_owned());
+            args.push(level);
         } else {
             for arg in &req.harness.launch.effort_args {
-                args.push(arg.replace("{effort}", level));
+                args.push(arg.replace("{effort}", &level));
             }
         }
     }

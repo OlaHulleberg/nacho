@@ -318,6 +318,7 @@ fn batch_item_err(provider_id: &str, error: &str) -> Value {
         "models": [],
         "model_labels": {},
         "reasoning_levels": {},
+        "reasoning_options": {},
         "vision": {},
         "error": error,
     })
@@ -365,17 +366,20 @@ fn catalog_to_list_models_value(catalog: &AcpDiscoveredCatalog) -> Value {
     let mut models = Vec::with_capacity(catalog.models.len());
     let mut labels = BTreeMap::new();
     let mut reasoning = BTreeMap::new();
+    let mut reasoning_options = BTreeMap::new();
     let mut vision = BTreeMap::new();
     for m in &catalog.models {
         models.push(m.id.clone());
         labels.insert(m.id.clone(), m.label.clone());
         reasoning.insert(m.id.clone(), m.reasoning_levels.clone());
+        reasoning_options.insert(m.id.clone(), m.reasoning_options.clone());
         vision.insert(m.id.clone(), true);
     }
     json!({
         "models": models,
         "model_labels": labels,
         "reasoning_levels": reasoning,
+        "reasoning_options": reasoning_options,
         "vision": vision,
     })
 }

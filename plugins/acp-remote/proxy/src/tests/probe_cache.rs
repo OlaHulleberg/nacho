@@ -307,6 +307,7 @@ async fn opportunistic_models_does_not_overwrite_fresher_entry() {
             id: "new-model".to_owned(),
             label: "New".to_owned(),
             reasoning_levels: Vec::new(),
+            reasoning_options: Vec::new(),
         }],
         ..AcpDiscoveredCatalog::default()
     };
@@ -326,6 +327,7 @@ async fn opportunistic_models_does_not_overwrite_fresher_entry() {
             id: "old-model".to_owned(),
             label: "Old".to_owned(),
             reasoning_levels: Vec::new(),
+            reasoning_options: Vec::new(),
         }],
         ..AcpDiscoveredCatalog::default()
     };

@@ -91,6 +91,7 @@ impl Host for UsageFakeHost {
                         api_key,
                         max_tokens: None,
                         reasoning_effort: None,
+                        reasoning_effort_value: None,
                         permission_mode: None,
                         account_id: None,
                     },

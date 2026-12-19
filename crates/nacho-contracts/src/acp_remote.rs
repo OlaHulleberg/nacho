@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::llm::{ImageAttachment, PermissionMode, ReasoningEffort};
+use crate::llm::{ImageAttachment, PermissionMode, ReasoningEffort, ReasoningOption};
 use crate::providers::FastModelCandidate;
 use crate::usage::UsageLimitWindow;
 
@@ -790,6 +790,8 @@ pub struct AcpDiscoveredModel {
     pub label: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasoning_levels: Vec<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_options: Vec<ReasoningOption>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -902,6 +904,8 @@ pub struct AcpProxyTurnReq {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort_value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_config_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

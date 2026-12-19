@@ -1,4 +1,4 @@
-use crate::llm::{ModelConfig, PermissionMode, ReasoningEffort};
+use crate::llm::{ModelConfig, PermissionMode, ReasoningEffort, ReasoningOption};
 use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
@@ -101,6 +101,8 @@ pub struct ProviderPreset {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_reasoning_levels: BTreeMap<String, Vec<ReasoningEffort>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_reasoning_options: BTreeMap<String, Vec<ReasoningOption>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_vision: BTreeMap<String, bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supported_permission_modes: Vec<PermissionMode>,
@@ -125,8 +127,12 @@ pub struct ProviderStateRes {
     pub active_account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_reasoning_effort_value: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_reasoning_levels: Vec<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_reasoning_options: Vec<ReasoningOption>,
     #[serde(default)]
     pub active_permission_mode: PermissionMode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -156,6 +162,8 @@ pub struct SelectModelReq {
     #[serde(default)]
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
 }
 
@@ -163,6 +171,8 @@ pub struct SelectModelReq {
 pub struct SetReasoningReq {
     #[serde(default)]
     pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort_value: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +205,8 @@ pub struct ResolveModelReq {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort_value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<PermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

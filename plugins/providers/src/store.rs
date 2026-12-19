@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use nacho_contracts::llm::{PermissionMode, ReasoningEffort};
+use nacho_contracts::llm::{PermissionMode, ReasoningEffort, ReasoningOption};
 use nacho_contracts::providers::{DEFAULT_ACCOUNT_ID, ProviderPreset, normalize_account_id};
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
@@ -22,6 +22,8 @@ pub(crate) struct ActiveChoice {
     pub account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort_value: Option<String>,
     #[serde(default)]
     pub permission_mode: PermissionMode,
 }
@@ -37,6 +39,8 @@ pub(crate) struct ProviderConfig {
     pub fetched_labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fetched_reasoning: BTreeMap<String, Vec<ReasoningEffort>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fetched_reasoning_options: BTreeMap<String, Vec<ReasoningOption>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fetched_vision: BTreeMap<String, bool>,
     pub models_synced: bool,

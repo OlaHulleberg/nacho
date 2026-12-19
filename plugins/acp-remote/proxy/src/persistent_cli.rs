@@ -45,7 +45,12 @@ pub(crate) async fn run_persistent_cli(
 
 fn persistent_match_key(req: &AcpProxyTurnReq, mcp: Option<&AcpMcpBinding>) -> String {
     let model = req.model.as_deref().unwrap_or("");
-    let effort = req.reasoning_effort.map(|e| format!("{e:?}")).unwrap_or_default();
+    let effort = req
+        .reasoning_effort_value
+        .as_deref()
+        .map(str::to_owned)
+        .or_else(|| req.reasoning_effort.map(|e| format!("{e:?}")))
+        .unwrap_or_default();
     let mode = format!("{:?}", req.permission_mode);
     let mcp_name = mcp.map(|m| m.server_name.as_str()).unwrap_or("");
     format!(

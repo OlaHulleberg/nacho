@@ -428,6 +428,7 @@ async fn token_by_token_sse_streaming_emits_live_deltas_and_clears_draft()
             api_key: Some("test-key".to_owned()),
             max_tokens: None,
             reasoning_effort: None,
+            reasoning_effort_value: None,
             account_id: None,
             permission_mode: None,
         },

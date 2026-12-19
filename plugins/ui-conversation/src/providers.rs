@@ -1,5 +1,5 @@
 use nacho_contracts::agent::AgentEngineDescriptor;
-use nacho_contracts::llm::{ModelConfig, ReasoningEffort};
+use nacho_contracts::llm::{ModelConfig, ReasoningEffort, ReasoningOption};
 use nacho_contracts::orchestration::{ListTaskViewsReq, ListTaskViewsRes};
 use nacho_contracts::providers::{KeySource, ProviderPreset, ProviderStateRes, ResolveModelRes};
 use nacho_contracts::services;
@@ -43,7 +43,9 @@ pub(crate) fn fallback() -> ProviderStateRes {
         active_model: String::new(),
         active_account_id: None,
         active_reasoning_effort: None,
+        active_reasoning_effort_value: None,
         active_reasoning_levels: Vec::new(),
+        active_reasoning_options: Vec::new(),
         active_permission_mode: Default::default(),
         active_permission_modes: Vec::new(),
         active_supports_vision: false,
@@ -64,6 +66,8 @@ pub(crate) struct ThreadModel {
     pub provider_id: String,
     pub model: String,
     pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort_value: Option<String>,
 }
 
 pub(crate) async fn load_thread_model<H: Host>(
@@ -81,18 +85,12 @@ pub(crate) async fn load_thread_model<H: Host>(
 pub(crate) async fn save_thread_model<H: Host>(
     host: &H,
     session_id: &str,
-    provider_id: &str,
-    model: &str,
-    reasoning_effort: Option<ReasoningEffort>,
+    model: &ThreadModel,
 ) -> Result<(), HostError> {
     let request = KvPutReq {
         namespace: THREAD_MODEL.into(),
         key: session_id.into(),
-        value: encode(&ThreadModel {
-            provider_id: provider_id.into(),
-            model: model.into(),
-            reasoning_effort,
-        })?,
+        value: encode(model)?,
     };
     call_void(host, services::STORAGE, "kv_put", &request).await
 }
@@ -143,6 +141,7 @@ async fn load_subagent_model<H: Host>(host: &H, session_id: &str) -> Option<Thre
         provider_id,
         model,
         reasoning_effort: task.reasoning_effort,
+        reasoning_effort_value: None,
     })
 }
 
@@ -164,10 +163,68 @@ async fn load_checkpoint_model<H: Host>(host: &H, session_id: &str) -> Option<Th
         provider_id,
         model,
         reasoning_effort: model_cfg.reasoning_effort,
+        reasoning_effort_value: model_cfg.reasoning_effort_value,
     })
 }
 
-async fn overlay_model<H: Host>(host: &H, state: &mut ProviderStateRes, mut choice: ThreadModel) {
+fn selected_option_value(
+    options: &[ReasoningOption],
+    stored: Option<&str>,
+    effort: Option<ReasoningEffort>,
+) -> Option<String> {
+    if options.is_empty() {
+        return None;
+    }
+    if let Some(stored) = stored.map(str::trim).filter(|value| !value.is_empty())
+        && let Some(option) = options.iter().find(|option| option.value == stored)
+    {
+        return Some(option.value.clone());
+    }
+    effort
+        .and_then(|effort| options.iter().find(|option| option.effort == Some(effort)))
+        .map(|option| option.value.clone())
+}
+
+fn apply_overlay_permission_modes(
+    state: &mut ProviderStateRes,
+    modes: Vec<nacho_contracts::llm::PermissionMode>,
+) {
+    state.active_permission_modes = modes;
+    if let Some(first) = state.active_permission_modes.first()
+        && !state
+            .active_permission_modes
+            .contains(&state.active_permission_mode)
+    {
+        state.active_permission_mode = *first;
+    }
+}
+
+fn overlay_needs_resolve(
+    ready: bool,
+    vision: Option<bool>,
+    levels: Option<&[ReasoningEffort]>,
+    options: &[ReasoningOption],
+    choice: &ThreadModel,
+) -> bool {
+    ready
+        && (vision.is_none()
+            || levels.is_none() && choice.reasoning_effort.is_some()
+            || options.is_empty() && choice.reasoning_effort_value.is_some())
+}
+
+fn apply_overlay_reasoning(state: &mut ProviderStateRes, choice: &ThreadModel) {
+    state.active_reasoning_effort = choice.reasoning_effort;
+    state.active_reasoning_effort_value = selected_option_value(
+        &state.active_reasoning_options,
+        choice.reasoning_effort_value.as_deref(),
+        choice.reasoning_effort,
+    );
+}
+
+fn normalize_overlay_choice(
+    state: &ProviderStateRes,
+    mut choice: ThreadModel,
+) -> ThreadModel {
     let preset = state
         .providers
         .iter()
@@ -181,32 +238,37 @@ async fn overlay_model<H: Host>(host: &H, state: &mut ProviderStateRes, mut choi
     if let Some(matched) = preset {
         choice.provider_id = matched.id.clone();
     }
+    choice
+}
+
+async fn overlay_model<H: Host>(host: &H, state: &mut ProviderStateRes, choice: ThreadModel) {
+    let choice = normalize_overlay_choice(state, choice);
     let same_provider = state.active_provider_id == choice.provider_id;
     if same_provider && state.active_model == choice.model {
-        state.active_reasoning_effort = choice.reasoning_effort;
+        apply_overlay_reasoning(state, &choice);
         return;
     }
     if !same_provider {
         state.active_account_id = None;
     }
     let preset = state.providers.iter().find(|p| p.id == choice.provider_id);
-    state.ready = preset.is_some_and(|p| ready(p) && p.models.contains(&choice.model));
-    state.active_permission_modes = preset
-        .map(|p| p.supported_permission_modes.clone())
-        .unwrap_or_default();
-    if let Some(first) = state.active_permission_modes.first()
-        && !state
-            .active_permission_modes
-            .contains(&state.active_permission_mode)
-    {
-        state.active_permission_mode = *first;
-    }
-    let levels = preset.and_then(|p| p.model_reasoning_levels.get(&choice.model));
-    let vision = preset
-        .and_then(|p| p.model_vision.get(&choice.model))
-        .copied();
-    let inferred = if state.ready
-        && (vision.is_none() || levels.is_none() && choice.reasoning_effort.is_some())
+    let (ready_now, modes, levels, options, vision) = match preset {
+        Some(preset) => (
+            ready(preset) && preset.models.contains(&choice.model),
+            preset.supported_permission_modes.clone(),
+            preset.model_reasoning_levels.get(&choice.model).cloned(),
+            preset
+                .model_reasoning_options
+                .get(&choice.model)
+                .cloned()
+                .unwrap_or_default(),
+            preset.model_vision.get(&choice.model).copied(),
+        ),
+        None => (false, Vec::new(), None, Vec::new(), None),
+    };
+    state.ready = ready_now;
+    apply_overlay_permission_modes(state, modes);
+    let inferred = if overlay_needs_resolve(state.ready, vision, levels.as_deref(), &options, &choice)
     {
         resolve_choice(host, &choice).await.filter(|res| res.ready)
     } else {
@@ -214,15 +276,16 @@ async fn overlay_model<H: Host>(host: &H, state: &mut ProviderStateRes, mut choi
     };
     state.active_supports_vision = state.ready
         && vision.unwrap_or_else(|| inferred.as_ref().is_some_and(|res| res.supports_vision));
-    state.active_reasoning_levels = levels.cloned().unwrap_or_else(|| {
+    state.active_reasoning_levels = levels.unwrap_or_else(|| {
         inferred
             .and_then(|res| res.config.reasoning_effort)
             .into_iter()
             .collect()
     });
-    state.active_provider_id = choice.provider_id;
-    state.active_model = choice.model;
-    state.active_reasoning_effort = choice.reasoning_effort;
+    state.active_reasoning_options = options;
+    state.active_provider_id = choice.provider_id.clone();
+    state.active_model = choice.model.clone();
+    apply_overlay_reasoning(state, &choice);
 }
 
 async fn resolve_choice<H: Host>(host: &H, choice: &ThreadModel) -> Option<ResolveModelRes> {
@@ -233,8 +296,9 @@ async fn resolve_choice<H: Host>(host: &H, choice: &ThreadModel) -> Option<Resol
     if response.config.model != choice.model {
         return None;
     }
-    if choice.reasoning_effort.is_none() {
+    if choice.reasoning_effort.is_none() && choice.reasoning_effort_value.is_none() {
         response.config.reasoning_effort = None;
+        response.config.reasoning_effort_value = None;
     }
     Some(response)
 }
@@ -294,6 +358,54 @@ pub(crate) fn reasoning_label(effort: Option<ReasoningEffort>) -> &'static str {
     }
 }
 
+pub(crate) fn selected_reasoning_label(state: &ProviderStateRes) -> String {
+    if let Some(value) = state.active_reasoning_effort_value.as_deref()
+        && let Some(option) = state
+            .active_reasoning_options
+            .iter()
+            .find(|option| option.value == value)
+    {
+        return option.label().to_owned();
+    }
+    if let Some(effort) = state.active_reasoning_effort
+        && let Some(option) = state
+            .active_reasoning_options
+            .iter()
+            .find(|option| option.effort == Some(effort))
+    {
+        return option.label().to_owned();
+    }
+    reasoning_label(state.active_reasoning_effort).to_owned()
+}
+
+pub(crate) fn reasoning_label_for_model(
+    preset: Option<&ProviderPreset>,
+    model: &str,
+    effort: Option<ReasoningEffort>,
+    value: Option<&str>,
+) -> String {
+    let options = preset.and_then(|preset| preset.model_reasoning_options.get(model));
+    if let Some(option) = value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| {
+            options.and_then(|options| options.iter().find(|option| option.value == value))
+        })
+    {
+        return option.label().to_owned();
+    }
+    if let Some(option) = effort.and_then(|effort| {
+        options.and_then(|options| {
+            options
+                .iter()
+                .find(|option| option.effort == Some(effort))
+        })
+    }) {
+        return option.label().to_owned();
+    }
+    reasoning_label(effort).to_owned()
+}
+
 pub(crate) fn active_model_display(state: &ProviderStateRes) -> String {
     if state.active_model.is_empty() {
         return String::new();
@@ -312,9 +424,12 @@ pub(crate) fn active_model_display(state: &ProviderStateRes) -> String {
 pub(crate) fn model_label(state: &ProviderStateRes) -> String {
     if state.ready && !state.active_model.is_empty() {
         let base = active_model_display(state);
-        match state.active_reasoning_effort {
-            Some(effort) => format!("{base} {}", reasoning_label(Some(effort))),
-            None => base,
+        if state.active_reasoning_effort.is_some()
+            || state.active_reasoning_effort_value.is_some()
+        {
+            format!("{base} {}", selected_reasoning_label(state))
+        } else {
+            base
         }
     } else {
         "Select model".to_owned()
@@ -352,11 +467,27 @@ fn capability_tags(
         } else {
             &[]
         });
+    let options = provider
+        .model_reasoning_options
+        .get(model)
+        .map(Vec::as_slice)
+        .unwrap_or(if active {
+            &state.active_reasoning_options
+        } else {
+            &[]
+        });
     let mut tags = Vec::new();
     if vision {
         tags.push("Vision".to_owned());
     }
-    if levels.iter().any(|level| *level != ReasoningEffort::Off) {
+    let has_reasoning = if options.is_empty() {
+        levels.iter().any(|level| *level != ReasoningEffort::Off)
+    } else {
+        options
+            .iter()
+            .any(|option| option.effort != Some(ReasoningEffort::Off))
+    };
+    if has_reasoning {
         tags.push("Reasoning".to_owned());
     }
     tags
@@ -455,6 +586,7 @@ async fn fallback_resolve<H: Host>(host: &H) -> Resolved {
             api_key: None,
             max_tokens: None,
             reasoning_effort: state.active_reasoning_effort,
+            reasoning_effort_value: state.active_reasoning_effort_value.clone(),
             account_id: state.active_account_id,
             permission_mode: None,
         },
@@ -481,6 +613,7 @@ fn not_ready() -> Resolved {
             api_key: None,
             max_tokens: None,
             reasoning_effort: None,
+            reasoning_effort_value: None,
             account_id: None,
             permission_mode: None,
         },

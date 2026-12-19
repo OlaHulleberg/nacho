@@ -193,6 +193,7 @@ async fn append_user_turn<H: Host>(
                 "provider": request.model_config.provider,
                 "model": request.model_config.model,
                 "reasoning_effort": request.model_config.reasoning_effort,
+                "reasoning_effort_value": request.model_config.reasoning_effort_value,
             }),
         );
     }

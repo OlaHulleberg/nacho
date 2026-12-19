@@ -677,12 +677,21 @@ fn build_turn_params(
     if let Some(model) = req.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         obj.insert("model".to_owned(), Value::String(model.to_owned()));
     }
-    if let Some(effort) = req.reasoning_effort {
-        let level = match effort_str(effort) {
-            "max" => "xhigh",
-            other => other,
-        };
-        obj.insert("effort".to_owned(), Value::String(level.to_owned()));
+    let native = req
+        .reasoning_effort_value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(level) = native.map(str::to_owned).or_else(|| {
+        req.reasoning_effort.map(|effort| {
+            let level = match effort_str(effort) {
+                "max" => "xhigh",
+                other => other,
+            };
+            level.to_owned()
+        })
+    }) {
+        obj.insert("effort".to_owned(), Value::String(level));
     }
     if let Some(binding) = req
         .harness

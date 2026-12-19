@@ -107,7 +107,8 @@ async fn sync_registered_preset_state<H: Host>(
             && !cfg.fetched_models.is_empty()
             && (cfg.fetched_models != preset.models
                 || cfg.fetched_labels != preset.model_labels
-                || cfg.fetched_reasoning != preset.model_reasoning_levels)
+                || cfg.fetched_reasoning != preset.model_reasoning_levels
+                || cfg.fetched_reasoning_options != preset.model_reasoning_options)
         {
             sync::clear_fetched_models(&mut cfg);
             let _ = store::save_config(host, &preset.id, None, &cfg).await;
@@ -166,6 +167,7 @@ async fn save_provider<H: Host>(
             model,
             account_id,
             reasoning_effort: loaded.active.reasoning_effort,
+            reasoning_effort_value: loaded.active.reasoning_effort_value.clone(),
             permission_mode: loaded.active.permission_mode,
         },
     )
@@ -199,6 +201,7 @@ pub(crate) async fn migrate_stale_active<H: Host>(
                 model: first.clone(),
                 account_id: active.account_id,
                 reasoning_effort: active.reasoning_effort,
+                reasoning_effort_value: active.reasoning_effort_value,
                 permission_mode: active.permission_mode,
             },
         )
@@ -226,13 +229,28 @@ async fn select_model<H: Host>(
     let model = presets::non_empty(Some(request.model.as_str()))
         .ok_or_else(|| HostError::new("invalid_model", "model must not be empty"))?;
     remember_model(host, preset, account_id.as_deref(), &model).await?;
+    let reasoning_effort = request.reasoning_effort.or_else(|| {
+        if request.reasoning_effort_value.is_some() {
+            None
+        } else {
+            loaded.active.reasoning_effort
+        }
+    });
+    let reasoning_effort_value = request.reasoning_effort_value.or_else(|| {
+        if request.reasoning_effort.is_none() {
+            loaded.active.reasoning_effort_value.clone()
+        } else {
+            None
+        }
+    });
     store::save_active(
         host,
         &ActiveChoice {
             provider_id: preset.id.clone(),
             model,
             account_id,
-            reasoning_effort: request.reasoning_effort.or(loaded.active.reasoning_effort),
+            reasoning_effort,
+            reasoning_effort_value,
             permission_mode: loaded.active.permission_mode,
         },
     )
@@ -247,21 +265,47 @@ async fn set_reasoning<H: Host>(
 ) -> Result<ProviderStateRes, HostError> {
     let loaded = state::load(host).await?;
     let built = state::build(&loaded);
-    if let Some(effort) = request.reasoning_effort
-        && !built.active_reasoning_levels.contains(&effort)
-    {
-        return Err(HostError::new(
-            "unsupported_reasoning",
-            format!("{} does not support that reasoning level.", built.active_model),
-        ));
-    }
+    let requested_value = request
+        .reasoning_effort_value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let (reasoning_effort, reasoning_effort_value) = if let Some(value) = requested_value {
+        let Some(option) = built
+            .active_reasoning_options
+            .iter()
+            .find(|option| option.value == value)
+        else {
+            return Err(HostError::new(
+                "unsupported_reasoning",
+                format!("{} does not support that reasoning level.", built.active_model),
+            ));
+        };
+        (option.effort, Some(option.value.clone()))
+    } else if let Some(effort) = request.reasoning_effort {
+        if !built.active_reasoning_levels.contains(&effort) {
+            return Err(HostError::new(
+                "unsupported_reasoning",
+                format!("{} does not support that reasoning level.", built.active_model),
+            ));
+        }
+        let value = built
+            .active_reasoning_options
+            .iter()
+            .find(|option| option.effort == Some(effort))
+            .map(|option| option.value.clone());
+        (Some(effort), value)
+    } else {
+        (None, None)
+    };
     store::save_active(
         host,
         &ActiveChoice {
             provider_id: loaded.active.provider_id,
             model: loaded.active.model,
             account_id: loaded.active.account_id,
-            reasoning_effort: request.reasoning_effort,
+            reasoning_effort,
+            reasoning_effort_value,
             permission_mode: loaded.active.permission_mode,
         },
     )
@@ -291,12 +335,31 @@ async fn set_permission_mode<H: Host>(
             model: loaded.active.model,
             account_id: loaded.active.account_id,
             reasoning_effort: loaded.active.reasoning_effort,
+            reasoning_effort_value: loaded.active.reasoning_effort_value.clone(),
             permission_mode: request.mode,
         },
     )
     .await?;
     emit(host).await?;
     reload(host).await
+}
+
+fn resolve_request_value(
+    request: &ResolveModelReq,
+    preset: &ProviderPreset,
+    built: &nacho_contracts::providers::ProviderStateRes,
+    model: &str,
+) -> Option<String> {
+    request.reasoning_effort_value.clone().or_else(|| {
+        if preset.id == built.active_provider_id
+            && model == built.active_model
+            && request.reasoning_effort.is_none()
+        {
+            built.active_reasoning_effort_value.clone()
+        } else {
+            None
+        }
+    })
 }
 
 async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRes, HostError> {
@@ -327,6 +390,7 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
         account_id.as_deref(),
         &loaded,
     );
+    let reasoning_effort_value = resolve_request_value(&override_req, preset, &built, &model);
     let config = model_config(
         preset,
         account_config.as_ref(),
@@ -343,6 +407,7 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
         &ResolvedMeta {
             model: &model,
             reasoning_effort,
+            reasoning_effort_value: reasoning_effort_value.as_deref(),
             requested_perm: override_req
                 .permission_mode
                 .unwrap_or(built.active_permission_mode),
@@ -355,6 +420,7 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
 struct ResolvedMeta<'a> {
     model: &'a str,
     reasoning_effort: Option<ReasoningEffort>,
+    reasoning_effort_value: Option<&'a str>,
     requested_perm: PermissionMode,
     catalog_caps: Option<&'a ModelCapabilities>,
 }
@@ -372,7 +438,28 @@ fn finalize_resolved_model(
         meta.catalog_caps.and_then(|caps| caps.reasoning),
         meta.model,
     );
-    config.reasoning_effort = reasoning::clamp(meta.reasoning_effort, &supported);
+    let options = reasoning::options_for_case_insensitive(preset, account_config, meta.model);
+    let requested_option = meta.reasoning_effort_value.and_then(|value| {
+        let value = value.trim();
+        (!value.is_empty()).then(|| {
+            options
+                .iter()
+                .find(|option| option.value == value)
+        })?
+    });
+    if let Some(option) = requested_option {
+        config.reasoning_effort = option.effort;
+        config.reasoning_effort_value = Some(option.value.clone());
+    } else {
+        let effort = reasoning::clamp(meta.reasoning_effort, &supported);
+        config.reasoning_effort = effort;
+        config.reasoning_effort_value = effort.and_then(|effort| {
+            options
+                .iter()
+                .find(|option| option.effort == Some(effort))
+                .map(|option| option.value.clone())
+        });
+    }
     let perm_modes = state::supported_permission_modes(Some(preset));
     config.permission_mode = Some(state::clamp_permission_mode(meta.requested_perm, &perm_modes));
     let supports_vision = vision::supports_vision(
@@ -432,6 +519,7 @@ fn unready_resolve(model: String, reasoning_effort: Option<ReasoningEffort>) -> 
             api_key: None,
             max_tokens: None,
             reasoning_effort,
+            reasoning_effort_value: None,
             permission_mode: Some(PermissionMode::default()),
             account_id: None,
         },
@@ -494,6 +582,7 @@ async fn test_provider<H: Host>(
     }
     config.max_tokens = Some(8);
     config.reasoning_effort = None;
+    config.reasoning_effort_value = None;
     match probe_completion(host, config).await {
         Ok(()) => Ok(TestProviderRes {
             ok: true,
@@ -552,6 +641,7 @@ fn next_connected_choice(
             model: presets::first_model(preset),
             account_id: None,
             reasoning_effort: loaded.active.reasoning_effort,
+            reasoning_effort_value: loaded.active.reasoning_effort_value.clone(),
             permission_mode: loaded.active.permission_mode,
         })
         .unwrap_or_default()
@@ -625,6 +715,7 @@ fn model_config(
         api_key: presets::stored_key(config).map(str::to_owned),
         max_tokens: None,
         reasoning_effort,
+        reasoning_effort_value: None,
         permission_mode: None,
         account_id,
     }

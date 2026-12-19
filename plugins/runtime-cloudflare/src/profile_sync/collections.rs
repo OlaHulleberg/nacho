@@ -76,6 +76,7 @@ fn provider(key: &str, v: &Value) -> Option<Value> {
                 "account_id",
                 "model",
                 "reasoning_effort",
+                "reasoning_effort_value",
                 "permission_mode",
             ],
         ))

@@ -846,6 +846,7 @@ fn build_proxy_turn_req(
         idle_timeout_secs: cfg.idle_timeout_secs,
         model: meta.selected_model,
         reasoning_effort: req.model_config.reasoning_effort,
+        reasoning_effort_value: req.model_config.reasoning_effort_value,
         model_config_id: cat.and_then(|c| c.model_config_id.clone()),
         thought_config_id: cat.and_then(|c| c.thought_config_id.clone()),
         permission_mode: req.model_config.permission_mode.unwrap_or_default(),
@@ -1661,7 +1662,8 @@ pub(crate) fn preset_for_harness(
     ready: bool,
     warm: bool,
 ) -> ProviderPreset {
-    let (models, model_labels, model_reasoning_levels) = resolve_harness_models(harness, catalog);
+    let (models, model_labels, model_reasoning_levels, model_reasoning_options) =
+        resolve_harness_models(harness, catalog);
     let model_vision = models.iter().map(|m| (m.clone(), true)).collect();
     ProviderPreset {
         id: harness_provider_id(&harness.id),
@@ -1685,6 +1687,7 @@ pub(crate) fn preset_for_harness(
         base_url_override: None,
         masked_key: None,
         model_reasoning_levels,
+        model_reasoning_options,
         model_vision,
         supported_permission_modes: resolve_harness_permission_modes(harness, catalog),
     }
@@ -1724,6 +1727,7 @@ type ResolvedModels = (
     Vec<String>,
     BTreeMap<String, String>,
     BTreeMap<String, Vec<nacho_contracts::llm::ReasoningEffort>>,
+    BTreeMap<String, Vec<nacho_contracts::llm::ReasoningOption>>,
 );
 
 fn resolve_harness_models(
@@ -1736,23 +1740,27 @@ fn resolve_harness_models(
         let mut ids = Vec::with_capacity(cat.models.len());
         let mut labels = BTreeMap::new();
         let mut levels = BTreeMap::new();
+        let mut options = BTreeMap::new();
         for m in &cat.models {
             ids.push(m.id.clone());
             labels.insert(m.id.clone(), m.label.clone());
             levels.insert(m.id.clone(), m.reasoning_levels.clone());
+            options.insert(m.id.clone(), m.reasoning_options.clone());
         }
-        return (ids, labels, levels);
+        return (ids, labels, levels, options);
     }
     if !harness.models.is_empty() {
         return (
             harness.models.clone(),
             harness.model_labels.clone(),
             harness.model_reasoning_levels.clone(),
+            BTreeMap::new(),
         );
     }
     (
         vec![harness.id.clone()],
         BTreeMap::from([(harness.id.clone(), harness.label.clone())]),
+        BTreeMap::new(),
         BTreeMap::new(),
     )
 }

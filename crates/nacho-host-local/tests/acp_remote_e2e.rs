@@ -477,6 +477,7 @@ fn claude_acp_model() -> ModelConfig {
         api_key: None,
         max_tokens: None,
         reasoning_effort: None,
+        reasoning_effort_value: None,
         account_id: None,
         permission_mode: None,
     }

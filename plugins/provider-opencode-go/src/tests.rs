@@ -85,6 +85,7 @@ pub(crate) fn request(model: &str, base_url: Option<&str>) -> CompleteReq {
             api_key: Some("oc-test".to_owned()),
             max_tokens: None,
             reasoning_effort: None,
+            reasoning_effort_value: None,
             account_id: None,
             permission_mode: None,
         },

@@ -356,14 +356,13 @@ async fn prepare_session<H: Host>(
         ));
     }
     let session_id = create_session(host, prompt).await?;
-    providers::save_thread_model(
-        host,
-        &session_id,
-        &state.active_provider_id,
-        &resolved.config.model,
-        resolved.config.reasoning_effort,
-    )
-    .await?;
+    let thread_model = providers::ThreadModel {
+        provider_id: state.active_provider_id.clone(),
+        model: resolved.config.model.clone(),
+        reasoning_effort: resolved.config.reasoning_effort,
+        reasoning_effort_value: resolved.config.reasoning_effort_value.clone(),
+    };
+    providers::save_thread_model(host, &session_id, &thread_model).await?;
     studio.selected_session_id = Some(session_id.clone());
     studio.drawer = "closed".into();
     studio.selected_file = None;
@@ -455,14 +454,7 @@ pub(super) async fn fork_session<H: Host>(
     };
     let _: SessionMeta = call_json(host, services::SESSION, "fork_session", &request).await?;
     if let Some(choice) = choice {
-        providers::save_thread_model(
-            host,
-            &id,
-            &choice.provider_id,
-            &choice.model,
-            choice.reasoning_effort,
-        )
-        .await?;
+        providers::save_thread_model(host, &id, &choice).await?;
     }
     studio.selected_session_id = Some(id.clone());
     studio.active_view = state::CHAT.to_owned();

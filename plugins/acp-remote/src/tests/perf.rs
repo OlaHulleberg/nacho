@@ -171,6 +171,11 @@ fn sample_batch_models_response() -> AcpProxyModelsBatchRes {
                         id: "alpha-1".to_owned(),
                         label: "Alpha One".to_owned(),
                         reasoning_levels: vec![ReasoningEffort::High],
+                        reasoning_options: vec![nacho_contracts::llm::ReasoningOption {
+                            value: "high".to_owned(),
+                            label: "High".to_owned(),
+                            effort: Some(ReasoningEffort::High),
+                        }],
                     }],
                     ..AcpDiscoveredCatalog::default()
                 }),
@@ -215,6 +220,10 @@ fn list_models_batch_matches_providers_schema_updates_cache_and_isolates_errors(
     assert_eq!(items[0]["models"], json!(["alpha-1"]));
     assert_eq!(items[0]["model_labels"]["alpha-1"], "Alpha One");
     assert_eq!(items[0]["reasoning_levels"]["alpha-1"], json!(["high"]));
+    assert_eq!(
+        items[0]["reasoning_options"]["alpha-1"][0]["value"],
+        json!("high")
+    );
     assert_eq!(items[0]["vision"]["alpha-1"], true);
     assert!(items[0]["error"].is_null());
     assert_eq!(items[1]["provider_id"], "acp_beta");

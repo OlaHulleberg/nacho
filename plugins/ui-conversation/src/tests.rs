@@ -201,8 +201,13 @@ impl FakeHost {
                     state["active_provider_id"] = input["provider_id"].clone();
                     state["active_model"] = input["model"].clone();
                 }
-                if method == "set_reasoning" || !input["reasoning_effort"].is_null() {
+                if method == "set_reasoning"
+                    || !input["reasoning_effort"].is_null()
+                    || !input["reasoning_effort_value"].is_null()
+                {
                     state["active_reasoning_effort"] = input["reasoning_effort"].clone();
+                    state["active_reasoning_effort_value"] =
+                        input["reasoning_effort_value"].clone();
                 }
                 Ok(state.clone())
             }
@@ -382,6 +387,7 @@ impl FakeHost {
                 "provider": input.get("provider_id").unwrap_or(&state["active_provider_id"]),
                 "model": input.get("model").unwrap_or(&state["active_model"]),
                 "reasoning_effort": input.get("reasoning_effort").filter(|v| !v.is_null()).unwrap_or(&state["active_reasoning_effort"]),
+                "reasoning_effort_value": input.get("reasoning_effort_value").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| state["active_reasoning_effort_value"].clone()),
                 "base_url": null,
                 "api_key": null,
                 "max_tokens": null
@@ -1259,6 +1265,55 @@ fn model_dropdown_filters_reasoning_levels_and_hosts_workbench_below_header() {
     };
     let plain_tree = render(&plain_host);
     assert!(!plain_tree.contains("\"title\":\"Reasoning\""));
+}
+
+#[test]
+fn model_dropdown_shows_native_harness_reasoning_efforts() {
+    let mut state = provider_state(true);
+    state["active_reasoning_effort"] = Value::Null;
+    state["active_reasoning_effort_value"] = json!("turbo");
+    state["active_reasoning_levels"] = json!([]);
+    state["active_reasoning_options"] = json!([
+        { "value": "low", "label": "Low", "effort": "low" },
+        { "value": "turbo", "label": "Max Harness" }
+    ]);
+    let host = FakeHost {
+        providers: Mutex::new(state),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({ "selected_session_id": "sess-native" }));
+    host.events
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            "sess-native".to_owned(),
+            vec![tool_event(1, "user_message", json!({ "content": "hi" }))],
+        );
+    let tree = render(&host);
+    for needle in [
+        "claude-sonnet-4-5 Max Harness",
+        "Thinking · Max Harness",
+        "Thinking · Low",
+        "\"id\":\"reasoning-level-native-1\"",
+        "\"reasoning_effort_value\":\"turbo\"",
+    ] {
+        assert!(tree.contains(needle), "missing {needle}");
+    }
+    assert!(!tree.contains("\"id\":\"reasoning-level-extra\""));
+    assert!(
+        action(
+            &host,
+            "set_reasoning",
+            json!({ "reasoning_effort": null, "reasoning_effort_value": "turbo" }),
+        )
+        .ok
+    );
+    assert_eq!(
+        host.providers()["active_reasoning_effort_value"],
+        json!("turbo")
+    );
 }
 
 #[test]
@@ -2149,6 +2204,41 @@ fn model_and_reasoning_are_bound_to_the_original_thread_and_new_default() {
 }
 
 #[test]
+fn native_reasoning_value_is_bound_to_the_thread_and_resolved() {
+    let host = model_host();
+    {
+        let mut providers = host.providers.lock().unwrap_or_else(|e| e.into_inner());
+        providers["providers"][0]["model_reasoning_options"] = json!({
+            "first": [{ "value": "turbo", "label": "Max Harness" }]
+        });
+        providers["active_reasoning_options"] =
+            json!([{ "value": "turbo", "label": "Max Harness" }]);
+    }
+    host.seed_studio(json!({"selected_session_id": "a"}));
+    assert!(
+        action(
+            &host,
+            "set_model",
+            json!({"provider_id":"fixture","model":"first"})
+        )
+        .ok
+    );
+    assert!(
+        action(
+            &host,
+            "set_reasoning",
+            json!({"reasoning_effort": null, "reasoning_effort_value": "turbo"})
+        )
+        .ok
+    );
+    let stored = host.store.lock().expect("store")[&("thread_model".into(), "a".into())].clone();
+    assert_eq!(stored["reasoning_effort_value"], "turbo");
+    assert!(render(&host).contains("First Max Harness"));
+    let resolved = block_on(crate::providers::resolve(&host));
+    assert_eq!(resolved.config.reasoning_effort_value.as_deref(), Some("turbo"));
+}
+
+#[test]
 fn auto_clears_the_last_default_without_rewriting_other_threads() {
     let host = model_host();
     host.seed_studio(json!({"selected_session_id": "a"}));
@@ -2257,7 +2347,14 @@ fn unavailable_thread_provider_never_borrows_default_capabilities() {
     let host = model_host();
     host.seed_studio(json!({"selected_session_id":"existing"}));
     block_on(crate::providers::save_thread_model(
-        &host, "existing", "absent", "first", None,
+        &host,
+        "existing",
+        &crate::providers::ThreadModel {
+            provider_id: "absent".to_owned(),
+            model: "first".to_owned(),
+            reasoning_effort: None,
+            reasoning_effort_value: None,
+        },
     ))
     .expect("save");
     let view = block_on(crate::providers::load(&host));

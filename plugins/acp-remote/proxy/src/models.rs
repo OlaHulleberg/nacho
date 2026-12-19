@@ -4,7 +4,7 @@ use std::time::Duration;
 use nacho_contracts::acp_remote::{
     AcpDiscoveredCatalog, AcpDiscoveredModel, AcpHarnessProfile, AcpModelDiscovery,
 };
-use nacho_contracts::llm::ReasoningEffort;
+use nacho_contracts::llm::{ReasoningEffort, ReasoningOption};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
@@ -168,9 +168,12 @@ async fn probe_one_model_thought(
     {
         catalog.thought_config_id = option.config_id.clone();
     }
-    let levels = thought.map(|option| option.levels()).unwrap_or_default();
+    let (levels, model_options) = thought
+        .map(|option| (option.levels(), option.options()))
+        .unwrap_or_default();
     if let Some(model) = catalog.models.iter_mut().find(|model| model.id == model_id) {
         model.reasoning_levels = levels;
+        model.reasoning_options = model_options;
     }
 }
 
@@ -319,32 +322,47 @@ pub(crate) fn parse_acp_session_catalog(result: &Value) -> AcpDiscoveredCatalog 
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let thought = extract_thought_option(config_options);
-    if let Some(option) = &thought {
-        catalog.thought_config_id = option.config_id.clone();
-    }
-    let default_levels = thought
-        .map(|option| option.levels())
-        .unwrap_or_default();
+    let (default_levels, default_options) = match thought {
+        Some(option) => {
+            catalog.thought_config_id = option.config_id.clone();
+            (option.levels(), option.options())
+        }
+        None => (Vec::new(), Vec::new()),
+    };
     extract_mode_option(result, config_options, &mut catalog);
-    extract_model_option(config_options, &default_levels, &mut catalog);
+    extract_model_option(
+        config_options,
+        &default_levels,
+        &default_options,
+        &mut catalog,
+    );
     if catalog.models.is_empty() {
-        extract_legacy_acp_models(result, &default_levels, &mut catalog);
+        extract_legacy_acp_models(result, &default_levels, &default_options, &mut catalog);
     }
     catalog
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ThoughtEntry {
+    value: String,
+    label: String,
+    effort: Option<ReasoningEffort>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ThoughtOption {
     pub config_id: Option<String>,
-    entries: Vec<(String, ReasoningEffort)>,
+    entries: Vec<ThoughtEntry>,
 }
 
 impl ThoughtOption {
     pub(crate) fn levels(&self) -> Vec<ReasoningEffort> {
         let mut levels = Vec::new();
-        for (_, level) in &self.entries {
-            if !levels.contains(level) {
-                levels.push(*level);
+        for entry in &self.entries {
+            if let Some(level) = entry.effort
+                && !levels.contains(&level)
+            {
+                levels.push(level);
             }
         }
         levels
@@ -353,8 +371,19 @@ impl ThoughtOption {
     pub(crate) fn values_for(&self, effort: ReasoningEffort) -> Vec<String> {
         self.entries
             .iter()
-            .filter(|(_, level)| *level == effort)
-            .map(|(value, _)| value.clone())
+            .filter(|entry| entry.effort == Some(effort))
+            .map(|entry| entry.value.clone())
+            .collect()
+    }
+
+    pub(crate) fn options(&self) -> Vec<ReasoningOption> {
+        self.entries
+            .iter()
+            .map(|entry| ReasoningOption {
+                value: entry.value.clone(),
+                label: entry.label.clone(),
+                effort: entry.effort,
+            })
             .collect()
     }
 }
@@ -368,13 +397,23 @@ pub(crate) fn extract_thought_option(options: &[Value]) -> Option<ThoughtOption>
     let entries = flatten_select_options(opt)
         .into_iter()
         .filter_map(|item| {
-            let value = item.get("value").and_then(Value::as_str)?;
-            let level = parse_effort(value).or_else(|| {
-                item.get("name")
-                    .and_then(Value::as_str)
-                    .and_then(parse_effort)
-            })?;
-            Some((value.to_owned(), level))
+            let value = item
+                .get("value")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())?;
+            let label = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            let effort = parse_effort(value).or_else(|| parse_effort(&label));
+            Some(ThoughtEntry {
+                value: value.to_owned(),
+                label,
+                effort,
+            })
         })
         .collect();
     Some(ThoughtOption {
@@ -438,6 +477,7 @@ pub(crate) fn extract_mode_option(
 fn extract_model_option(
     options: &[Value],
     default_levels: &[ReasoningEffort],
+    default_options: &[ReasoningOption],
     catalog: &mut AcpDiscoveredCatalog,
 ) {
     let Some(opt) = find_config_option(options, &["model"], &["model"]) else {
@@ -453,17 +493,18 @@ fn extract_model_option(
     let only_model = entries.len() == 1;
     for (item, id) in entries {
         let label = model_label(item, id);
-        let levels = explicit_model_levels(item).unwrap_or_else(|| {
+        let (levels, model_options) = explicit_model_meta(item).unwrap_or_else(|| {
             if current == Some(id) || only_model {
-                default_levels.to_vec()
+                (default_levels.to_vec(), default_options.to_vec())
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             }
         });
         catalog.models.push(AcpDiscoveredModel {
             id: id.to_owned(),
             label,
             reasoning_levels: levels,
+            reasoning_options: model_options,
         });
     }
 }
@@ -496,19 +537,37 @@ fn model_label(item: &Value, id: &str) -> String {
         .to_owned()
 }
 
-fn explicit_model_levels(item: &Value) -> Option<Vec<ReasoningEffort>> {
-    item.pointer("/_meta/thinking_levels")
+fn explicit_model_meta(
+    item: &Value,
+) -> Option<(Vec<ReasoningEffort>, Vec<ReasoningOption>)> {
+    let raw: Vec<String> = item
+        .pointer("/_meta/thinking_levels")
         .or_else(|| item.pointer("/_meta/reasoning_levels"))
         .or_else(|| item.pointer("/_meta/thinkingLevels"))
         .or_else(|| item.pointer("/_meta/reasoningLevels"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            let raw: Vec<String> = arr
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-            parse_effort_list(&raw)
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|value| value.as_str().map(str::to_owned))
+        .collect();
+    let options = options_from_raw(&raw);
+    let levels = parse_effort_list(&raw);
+    Some((levels, options))
+}
+
+fn options_from_raw(raw: &[String]) -> Vec<ReasoningOption> {
+    raw.iter()
+        .filter_map(|value| {
+            let value = value.trim();
+            if value.is_empty() {
+                return None;
+            }
+            Some(ReasoningOption {
+                value: value.to_owned(),
+                label: String::new(),
+                effort: parse_effort(value),
+            })
         })
+        .collect()
 }
 
 fn model_current_value(result: &Value) -> Option<String> {
@@ -524,6 +583,7 @@ fn model_current_value(result: &Value) -> Option<String> {
 fn extract_legacy_acp_models(
     result: &Value,
     default_levels: &[ReasoningEffort],
+    default_options: &[ReasoningOption],
     catalog: &mut AcpDiscoveredCatalog,
 ) {
     let Some(avail) = result
@@ -540,17 +600,18 @@ fn extract_legacy_acp_models(
     let entries: Vec<(&Value, &str)> = unique_legacy_entries(avail);
     for (item, id) in entries {
         let label = model_label(item, id);
-        let levels = explicit_model_levels(item).unwrap_or_else(|| {
+        let (levels, model_options) = explicit_model_meta(item).unwrap_or_else(|| {
             if current.is_none() || current == Some(id) {
-                default_levels.to_vec()
+                (default_levels.to_vec(), default_options.to_vec())
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             }
         });
         catalog.models.push(AcpDiscoveredModel {
             id: id.to_owned(),
             label,
             reasoning_levels: levels,
+            reasoning_options: model_options,
         });
     }
 }
@@ -638,6 +699,7 @@ pub(crate) fn parse_control_initialize_catalog(resp: &Value) -> AcpDiscoveredCat
             id: id.to_owned(),
             label,
             reasoning_levels: parse_effort_list(&raw_levels),
+            reasoning_options: options_from_raw(&raw_levels),
         });
     }
     AcpDiscoveredCatalog {
@@ -836,6 +898,7 @@ fn parse_jsonrpc_model_item(
         id: id.to_owned(),
         label,
         reasoning_levels: parse_effort_list(&raw_levels),
+        reasoning_options: options_from_raw(&raw_levels),
     })
 }
 
@@ -857,10 +920,6 @@ pub(crate) fn parse_effort(raw: &str) -> Option<ReasoningEffort> {
         .strip_prefix("effort-")
         .or_else(|| lower.strip_prefix("thinking-"))
         .unwrap_or(&lower);
-    parse_effort_exact(norm).or_else(|| parse_effort_tokens(norm))
-}
-
-fn parse_effort_exact(norm: &str) -> Option<ReasoningEffort> {
     match norm {
         "off" | "none" => Some(ReasoningEffort::Off),
         "low" | "minimal" => Some(ReasoningEffort::Low),
@@ -871,25 +930,4 @@ fn parse_effort_exact(norm: &str) -> Option<ReasoningEffort> {
         }
         _ => None,
     }
-}
-
-fn parse_effort_tokens(norm: &str) -> Option<ReasoningEffort> {
-    let tokens: Vec<&str> = norm
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|token| !token.is_empty())
-        .collect();
-    const GROUPS: [(&[&str], ReasoningEffort); 5] = [
-        (
-            &["xhigh", "extra", "max", "maximum", "maximal", "ultra"],
-            ReasoningEffort::Extra,
-        ),
-        (&["high"], ReasoningEffort::High),
-        (&["medium", "med", "moderate"], ReasoningEffort::Medium),
-        (&["low", "minimal", "min"], ReasoningEffort::Low),
-        (&["off", "none", "disabled", "disable"], ReasoningEffort::Off),
-    ];
-    GROUPS
-        .iter()
-        .find(|(aliases, _)| tokens.iter().any(|token| aliases.contains(token)))
-        .map(|(_, level)| *level)
 }

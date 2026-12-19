@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use nacho_contracts::llm::PermissionMode;
+use nacho_contracts::llm::{PermissionMode, ReasoningEffort, ReasoningOption};
 use nacho_contracts::model_catalog::{CatalogLookupReq, CatalogLookupRes, ModelCapabilities};
 use nacho_contracts::providers::{KeySource, ProviderPreset, ProviderStateRes};
 use nacho_contracts::services;
@@ -159,8 +159,17 @@ async fn lookup_active_caps<H: Host>(host: &H, loaded: &LoadedState) -> Option<M
     lookup_catalog_caps(host, &preset.id, &loaded.active.model, base_url).await
 }
 
+#[derive(Clone)]
+struct ChosenReasoning {
+    effort: Option<ReasoningEffort>,
+    value: Option<String>,
+}
+
 fn choose_active(stored: Option<&ActiveChoice>, lookup: &AccountLookup<'_>) -> ActiveChoice {
-    let reasoning = stored.and_then(|choice| choice.reasoning_effort);
+    let reasoning = ChosenReasoning {
+        effort: stored.and_then(|choice| choice.reasoning_effort),
+        value: stored.and_then(|choice| choice.reasoning_effort_value.clone()),
+    };
     let perm_mode = stored.map_or(PermissionMode::FullAccess, |choice| choice.permission_mode);
     if let Some(choice) = stored.filter(|choice| !choice.provider_id.is_empty())
         && let Ok(account_id) = lookup.select(&choice.provider_id, choice.account_id.as_deref())
@@ -183,14 +192,15 @@ fn choose_active(stored: Option<&ActiveChoice>, lookup: &AccountLookup<'_>) -> A
             continue;
         };
         if is_connected(&preset) {
-            return choice_for(&preset, None, account_id, reasoning, perm_mode);
+            return choice_for(&preset, None, account_id, reasoning.clone(), perm_mode);
         }
     }
     ActiveChoice {
         provider_id: String::new(),
         model: String::new(),
         account_id: None,
-        reasoning_effort: reasoning,
+        reasoning_effort: reasoning.effort,
+        reasoning_effort_value: reasoning.value,
         permission_mode: perm_mode,
     }
 }
@@ -260,7 +270,7 @@ fn choice_for(
     preset: &ProviderPreset,
     requested: Option<&str>,
     account_id: Option<String>,
-    reasoning_effort: Option<nacho_contracts::llm::ReasoningEffort>,
+    reasoning: ChosenReasoning,
     permission_mode: PermissionMode,
 ) -> ActiveChoice {
     let model = requested
@@ -271,9 +281,28 @@ fn choice_for(
         provider_id: preset.id.clone(),
         model,
         account_id,
-        reasoning_effort,
+        reasoning_effort: reasoning.effort,
+        reasoning_effort_value: reasoning.value,
         permission_mode,
     }
+}
+
+fn selected_option_value(
+    options: &[ReasoningOption],
+    stored: Option<&str>,
+    effort: Option<ReasoningEffort>,
+) -> Option<String> {
+    if options.is_empty() {
+        return None;
+    }
+    if let Some(stored) = stored.map(str::trim).filter(|value| !value.is_empty())
+        && let Some(option) = options.iter().find(|option| option.value == stored)
+    {
+        return Some(option.value.clone());
+    }
+    effort
+        .and_then(|effort| options.iter().find(|option| option.effort == Some(effort)))
+        .map(|option| option.value.clone())
 }
 
 pub(crate) fn build(loaded: &LoadedState) -> ProviderStateRes {
@@ -295,8 +324,22 @@ pub(crate) fn build(loaded: &LoadedState) -> ProviderStateRes {
     } else {
         Vec::new()
     };
+    let active_reasoning_options = if ready {
+        active_preset
+            .map(|preset| {
+                reasoning::options_for_case_insensitive(preset, cfg, &active_model)
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let active_reasoning_effort =
         reasoning::clamp(loaded.active.reasoning_effort, &active_reasoning_levels);
+    let active_reasoning_effort_value = selected_option_value(
+        &active_reasoning_options,
+        loaded.active.reasoning_effort_value.as_deref(),
+        active_reasoning_effort,
+    );
     let active_permission_modes = supported_permission_modes(active_preset);
     let active_permission_mode =
         clamp_permission_mode(loaded.active.permission_mode, &active_permission_modes);
@@ -311,7 +354,9 @@ pub(crate) fn build(loaded: &LoadedState) -> ProviderStateRes {
         active_model,
         active_account_id: loaded.active.account_id.clone(),
         active_reasoning_effort,
+        active_reasoning_effort_value,
         active_reasoning_levels,
+        active_reasoning_options,
         active_permission_mode,
         active_permission_modes,
         active_supports_vision,

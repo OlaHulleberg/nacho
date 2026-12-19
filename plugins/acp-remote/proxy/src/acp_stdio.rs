@@ -883,16 +883,30 @@ fn effort_candidates(
     values
 }
 
+fn requested_effort_values(
+    req: &AcpProxyTurnReq,
+    thought: Option<&crate::models::ThoughtOption>,
+) -> Vec<String> {
+    if let Some(value) = req
+        .reasoning_effort_value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return vec![value.to_owned()];
+    }
+    req.reasoning_effort
+        .map(|effort| effort_candidates(effort, thought))
+        .unwrap_or_default()
+}
+
 async fn apply_acp_effort(
     req: &AcpProxyTurnReq,
     ext_id: &str,
     io: &mut TurnIo<'_>,
 ) -> Result<(), AttemptErr> {
-    let Some(effort) = req.reasoning_effort else {
-        return Ok(());
-    };
     let thought = crate::models::extract_thought_option(&io.proc.config_options);
-    let candidates = effort_candidates(effort, thought.as_ref());
+    let candidates = requested_effort_values(req, thought.as_ref());
     if candidates.is_empty()
         || io
             .proc

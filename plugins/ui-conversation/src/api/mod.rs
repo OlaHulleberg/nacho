@@ -297,14 +297,13 @@ async fn persist_selection<H: Host>(
     selected: ProviderStateRes,
 ) -> Result<UiActionRes, HostError> {
     if let Some(id) = session_id {
-        providers::save_thread_model(
-            host,
-            id,
-            &selected.active_provider_id,
-            &selected.active_model,
-            selected.active_reasoning_effort,
-        )
-        .await?;
+        let model = providers::ThreadModel {
+            provider_id: selected.active_provider_id.clone(),
+            model: selected.active_model.clone(),
+            reasoning_effort: selected.active_reasoning_effort,
+            reasoning_effort_value: selected.active_reasoning_effort_value.clone(),
+        };
+        providers::save_thread_model(host, id, &model).await?;
     }
     update(host, |studio| {
         studio.selected_provider_id = selected.active_provider_id
@@ -313,6 +312,7 @@ async fn persist_selection<H: Host>(
     Ok(done(json!({
         "model": selected.active_model,
         "reasoning_effort": selected.active_reasoning_effort,
+        "reasoning_effort_value": selected.active_reasoning_effort_value,
     })))
 }
 
@@ -322,9 +322,14 @@ async fn select_default<H: Host>(
 ) -> Result<ProviderStateRes, HostError> {
     let selected: ProviderStateRes =
         call_json(host, services::PROVIDERS, "select_model", request).await?;
-    if request.reasoning_effort.is_none() && selected.active_reasoning_effort.is_some() {
+    if request.reasoning_effort.is_none()
+        && request.reasoning_effort_value.is_none()
+        && (selected.active_reasoning_effort.is_some()
+            || selected.active_reasoning_effort_value.is_some())
+    {
         let auto = SetReasoningReq {
             reasoning_effort: None,
+            reasoning_effort_value: None,
         };
         return call_json(host, services::PROVIDERS, "set_reasoning", &auto).await;
     }
@@ -339,17 +344,23 @@ async fn set_model<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, Ho
         return Ok(failed("missing model".to_owned()));
     };
     let session = selection_session(host, payload).await?;
-    let reasoning_effort = if payload.get("reasoning_effort").is_some() {
-        decode::<SetReasoningReq>(payload.clone())?.reasoning_effort
+    let (reasoning_effort, reasoning_effort_value) = if payload.get("reasoning_effort").is_some()
+        || payload.get("reasoning_effort_value").is_some()
+    {
+        let request = decode::<SetReasoningReq>(payload.clone())?;
+        (request.reasoning_effort, request.reasoning_effort_value)
     } else {
-        providers::thread_state(host, session.as_deref())
-            .await?
-            .active_reasoning_effort
+        let state = providers::thread_state(host, session.as_deref()).await?;
+        (
+            state.active_reasoning_effort,
+            state.active_reasoning_effort_value,
+        )
     };
     let request = SelectModelReq {
         provider_id,
         model,
         reasoning_effort,
+        reasoning_effort_value,
         account_id: None,
     };
     let selected = select_default(host, &request).await?;
@@ -373,6 +384,7 @@ async fn set_reasoning<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes
                 provider_id: choice.provider_id,
                 model: choice.model,
                 reasoning_effort: request.reasoning_effort,
+                reasoning_effort_value: request.reasoning_effort_value,
                 account_id: None,
             },
         )

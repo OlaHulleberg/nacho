@@ -15,6 +15,9 @@ pub(crate) fn respond(
         for (k, v) in &cfg.fetched_reasoning {
             preset.model_reasoning_levels.insert(k.clone(), v.clone());
         }
+        for (k, v) in &cfg.fetched_reasoning_options {
+            preset.model_reasoning_options.insert(k.clone(), v.clone());
+        }
         for (k, v) in &cfg.fetched_vision {
             preset.model_vision.insert(k.clone(), *v);
         }

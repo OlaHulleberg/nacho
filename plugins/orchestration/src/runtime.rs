@@ -131,6 +131,17 @@ async fn resolve_with_state<H: Host>(
         model: model.as_deref().unwrap_or(""),
     };
     let reasoning = select_reasoning(&selection, spec.reasoning_effort)?;
+    let reasoning_effort_value = if spec.reasoning_effort.is_some() {
+        None
+    } else {
+        select_native_reasoning_value(
+            preset,
+            state,
+            parent_cfg,
+            same_provider,
+            model.as_deref().unwrap_or(""),
+        )
+    };
     let perm = select_permission_mode(preset, spec.permission_mode, parent_perm)?;
     let account_id = same_provider
         .then(|| parent_cfg.and_then(|c| c.account_id.clone()))
@@ -139,6 +150,7 @@ async fn resolve_with_state<H: Host>(
         "provider_id": &preset.id,
         "model": model,
         "reasoning_effort": reasoning,
+        "reasoning_effort_value": reasoning_effort_value,
         "permission_mode": perm,
         "account_id": account_id,
     });
@@ -218,6 +230,27 @@ fn validate_explicit_model(
     ))
 }
 
+fn select_native_reasoning_value(
+    preset: &ProviderPreset,
+    state: &ProviderStateRes,
+    parent_cfg: Option<&ModelConfig>,
+    same_provider: bool,
+    model: &str,
+) -> Option<String> {
+    if same_provider
+        && let Some(parent) = parent_cfg
+        && parent.model.trim().eq_ignore_ascii_case(model.trim())
+    {
+        return parent.reasoning_effort_value.clone();
+    }
+    if preset.id == state.active_provider_id
+        && state.active_model.trim().eq_ignore_ascii_case(model.trim())
+    {
+        return state.active_reasoning_effort_value.clone();
+    }
+    None
+}
+
 fn validate_explicit_reasoning(
     res: &ResolveModelRes,
     check: &ResolveCheck<'_>,
@@ -248,10 +281,18 @@ async fn resolve_without_state<H: Host>(
         .and_then(|c| c.permission_mode)
         .unwrap_or_default();
     check_permission_ceiling(spec.permission_mode, parent_perm)?;
+    let reasoning_effort_value = if spec.reasoning_effort.is_none() {
+        parent_cfg
+            .as_ref()
+            .and_then(|cfg| cfg.reasoning_effort_value.clone())
+    } else {
+        None
+    };
     let request = json!({
         "provider_id": spec.provider_id,
         "model": spec.model,
         "reasoning_effort": spec.reasoning_effort,
+        "reasoning_effort_value": reasoning_effort_value,
         "permission_mode": spec.permission_mode.or(parent_cfg.as_ref().and_then(|c| c.permission_mode)),
     });
     match call_json::<_, _, ResolveModelRes>(host, services::PROVIDERS, "resolve_model", &request)
@@ -335,10 +376,14 @@ fn inherit_raw_checkpoint(
 ) -> ResolvedTarget {
     let mut cfg = parent_cfg.clone();
     if let Some(model) = spec.model.map(str::trim).filter(|m| !m.is_empty()) {
+        if !cfg.model.eq_ignore_ascii_case(model) {
+            cfg.reasoning_effort_value = None;
+        }
         cfg.model = model.to_owned();
     }
     if let Some(effort) = spec.reasoning_effort {
         cfg.reasoning_effort = Some(effort);
+        cfg.reasoning_effort_value = None;
     }
     cfg.permission_mode = Some(spec.permission_mode.unwrap_or(parent_perm));
     ResolvedTarget {
@@ -737,6 +782,7 @@ fn mock_model_config(
         api_key: None,
         max_tokens: None,
         reasoning_effort,
+        reasoning_effort_value: None,
         account_id: None,
         permission_mode,
     }
