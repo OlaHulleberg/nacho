@@ -5,6 +5,9 @@ use nacho_contracts::github::{
     GithubCloudAccountView, GithubCloudEffectivePolicy, GithubCloudWritePolicy,
 };
 
+use super::gh_policy::{
+    gh_graphql_is_mutation, gh_path_valid, gh_repo_from_path, is_repo_path,
+};
 use crate::github_policy::github_branch_push_allowed;
 use nacho_contracts::services;
 use nacho_contracts::workspace_git::{WorkspaceGitProofCommit, WorkspaceGitProofRes};
@@ -526,18 +529,19 @@ async fn verify_repo_identity(
 async fn verify_remote_ref(
     server: &ServerContext<'_>,
     ctx: &CapabilityContext,
-    owner: &str,
-    repo: &str,
-    branch: &str,
-    old_oid: &str,
+    req: &ClaimReq,
 ) -> Result<(), GitError> {
+    let branch = req
+        .ref_name
+        .strip_prefix("refs/heads/")
+        .ok_or_else(|| GitError::bad_request("Only branch updates are supported."))?;
     let relative_path = format!(
         "/repos/{}/{}/git/ref/heads/{}",
-        percent_segment(owner),
-        percent_segment(repo),
+        percent_segment(&req.owner),
+        percent_segment(&req.repo),
         encode_branch_path(branch)
     );
-    let req = GithubAuthorityApiReq {
+    let api_req = GithubAuthorityApiReq {
         method: "GET".to_owned(),
         relative_path,
         body: None,
@@ -547,11 +551,11 @@ async fn verify_remote_ref(
     let value = ui_json(
         server.env,
         "/internal/github/api-request",
-        serde_json::to_value(&req).map_err(|_| GitError::bad_request("Invalid API request."))?,
+        serde_json::to_value(&api_req).map_err(|_| GitError::bad_request("Invalid API request."))?,
     )
     .await?;
     let result: ApiResultInfo = decode(value)?;
-    let creation = old_oid == ZERO_OID;
+    let creation = req.old_oid == ZERO_OID;
     if creation {
         return match result.status {
             404 => Ok(()),
@@ -570,7 +574,7 @@ async fn verify_remote_ref(
         .as_deref()
         .and_then(|body| serde_json::from_str(body).ok())
         .unwrap_or(Value::Null);
-    if parsed["object"]["sha"].as_str() != Some(old_oid) {
+    if parsed["object"]["sha"].as_str() != Some(req.old_oid.as_str()) {
         return Err(GitError::conflict("Remote branch moved; push preparation is stale."));
     }
     Ok(())
@@ -784,7 +788,7 @@ async fn authorize_claim(
         permit.repo_id,
     )
     .await?;
-    verify_remote_ref(server, ctx, &req.owner, &req.repo, branch, &req.old_oid).await?;
+    verify_remote_ref(server, ctx, req).await?;
     Ok(())
 }
 
@@ -829,42 +833,6 @@ async fn handle_claim(
     })))
 }
 
-fn gh_path_valid(path: &str) -> bool {
-    path.starts_with('/')
-        && path.len() <= 2048
-        && !path.starts_with("//")
-        && !path.contains(['\\', '#', '\0'])
-        && !path.chars().any(|ch| ch.is_control() || ch.is_whitespace())
-        && !path.contains("://")
-}
-
-fn gh_graphql_is_mutation(body: Option<&Value>) -> bool {
-    let Some(query) = body
-        .and_then(|value| value.get("query"))
-        .and_then(Value::as_str)
-    else {
-        return true;
-    };
-    let trimmed = query.trim_start();
-    let without_comments = trimmed
-        .lines()
-        .filter(|line| !line.trim_start().starts_with('#'))
-        .collect::<Vec<_>>()
-        .join("\n");
-    without_comments
-        .split(|ch: char| ch.is_whitespace() || matches!(ch, '{' | '(' | '$'))
-        .any(|token| token == "mutation")
-}
-
-fn gh_repo_from_path(path: &str) -> Option<(&str, &str)> {
-    let path_only = path.split('?').next().unwrap_or(path);
-    let parts: Vec<&str> = path_only.split('/').filter(|part| !part.is_empty()).collect();
-    if parts.len() >= 3 && parts[0] == "repos" && !parts[1].is_empty() && !parts[2].is_empty() {
-        return Some((parts[1], parts[2]));
-    }
-    None
-}
-
 async fn require_gh_write_policy(
     server: &ServerContext<'_>,
     path: &str,
@@ -876,7 +844,10 @@ async fn require_gh_write_policy(
             "GitHub write access is read-only for this request. Switch Settings -> GitHub to Full access.",
         )
     };
-    if let Some((owner, repo)) = gh_repo_from_path(path) {
+    if is_repo_path(path) {
+        let Some((owner, repo)) = gh_repo_from_path(path) else {
+            return Err(GitError::bad_request("Invalid GitHub API repository path."));
+        };
         let value = ui_json(
             server.env,
             "/internal/github/effective-policy",

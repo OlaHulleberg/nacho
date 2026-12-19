@@ -691,3 +691,29 @@ fn thread_authorization_only_bypasses_the_approval_prompt() {
         assert!(check_authorization(basis, ReadOnly).is_err());
     }
 }
+
+
+#[test]
+fn github_cli_repo_policy_paths_decode_and_reject_encoded_traversal() {
+    use super::gh_policy::{gh_graphql_is_mutation, gh_path_valid, gh_repo_from_path, is_repo_path};
+    assert_eq!(
+        gh_repo_from_path("/repos/OctoCat/demo/issues?state=all"),
+        Some(("OctoCat".to_owned(), "demo".to_owned()))
+    );
+    assert_eq!(
+        gh_repo_from_path("/repos/octo%63at/demo/issues"),
+        Some(("octocat".to_owned(), "demo".to_owned()))
+    );
+    assert!(gh_repo_from_path("/repos/octocat/demo%2fevil/issues").is_none());
+    assert!(gh_repo_from_path("/repos/../demo/issues").is_none());
+    assert!(gh_repo_from_path("/graphql").is_none());
+    assert!(is_repo_path("/repos/octocat/demo/issues"));
+    assert!(is_repo_path("/REPOS/octocat/demo"));
+    assert!(!is_repo_path("/user/repos"));
+    assert!(!is_repo_path("/graphql"));
+    assert!(gh_graphql_is_mutation(Some(&json!({"query":"mutation Foo { x }"}))));
+    assert!(!gh_graphql_is_mutation(Some(&json!({"query":"query Foo { x }"}))));
+    assert!(gh_graphql_is_mutation(None));
+    assert!(gh_path_valid("/repos/octocat/demo"));
+    assert!(!gh_path_valid("//evil/repos"));
+}

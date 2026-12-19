@@ -112,6 +112,42 @@ fn valid_public_origin(raw: &str) -> Option<String> {
     (secure || local).then(|| format!("{scheme}://{host}"))
 }
 
+fn issue_push_permit(
+    db: &Db,
+    plan: &PushPlan,
+    req: &WorkspaceGitPushReq,
+    invocation_id: &str,
+    now: i64,
+) -> Result<(), GitError> {
+    let authorization = match req.authorization {
+        WorkspaceGitAuthorizationBasis::ApprovedOnce => "approved_once",
+        WorkspaceGitAuthorizationBasis::CurrentFullAccess => "current_full_access",
+        WorkspaceGitAuthorizationBasis::ThreadGrant => "thread_grant",
+    };
+    let binding_repo_id = (plan.binding.owner.eq_ignore_ascii_case(&req.owner)
+        && plan.binding.repo.eq_ignore_ascii_case(&req.repo))
+    .then_some(plan.binding.repo_id)
+    .flatten();
+    db.issue_permit(NewPermit {
+        invocation_id,
+        decision_id: req.decision_id.as_deref(),
+        write_request_id: req.write_request_id.as_deref(),
+        authorization,
+        binding_generation: plan.binding.binding_generation,
+        credential_generation: req.credential_generation,
+        policy_revision: req.policy_revision,
+        owner: &req.owner,
+        repo: &req.repo,
+        repo_id: req.repo_id.or(binding_repo_id),
+        ref_name: &plan.ref_name,
+        old_oid: &plan.old_oid,
+        new_oid: &req.source_sha,
+        proof_verdict: req.proof_verdict.as_deref(),
+        now,
+    })?;
+    Ok(())
+}
+
 impl WorkspaceGitPlugin {
     pub fn new(state: std::sync::Arc<State>, env: Env, do_id: String) -> Self {
         Self {
@@ -783,34 +819,7 @@ impl WorkspaceGitPlugin {
             boot_id: req.target.boot_id.as_deref(),
         };
         db.pin_invocation_target(&row.invocation_id, &target)?;
-        let authorization = match req.authorization {
-            WorkspaceGitAuthorizationBasis::ApprovedOnce => "approved_once",
-            WorkspaceGitAuthorizationBasis::CurrentFullAccess => "current_full_access",
-            WorkspaceGitAuthorizationBasis::ThreadGrant => "thread_grant",
-        };
-        let repo_id = req.repo_id.or_else(|| {
-            (plan.binding.owner.eq_ignore_ascii_case(&req.owner)
-                && plan.binding.repo.eq_ignore_ascii_case(&req.repo))
-            .then_some(plan.binding.repo_id)
-            .flatten()
-        });
-        if let Err(error) = db.issue_permit(NewPermit {
-            invocation_id: &row.invocation_id,
-            decision_id: req.decision_id.as_deref(),
-            write_request_id: req.write_request_id.as_deref(),
-            authorization,
-            binding_generation: plan.binding.binding_generation,
-            credential_generation: req.credential_generation,
-            policy_revision: req.policy_revision,
-            owner: &req.owner,
-            repo: &req.repo,
-            repo_id,
-            ref_name: &plan.ref_name,
-            old_oid: &plan.old_oid,
-            new_oid: &req.source_sha,
-            proof_verdict: req.proof_verdict.as_deref(),
-            now,
-        }) {
+        if let Err(error) = issue_push_permit(db, plan, req, &row.invocation_id, now) {
             let _ = db.close_invocation(&handle, now);
             return Err(error);
         }
@@ -906,18 +915,12 @@ fn synthetic_push_binding(req: &WorkspaceGitPushReq, session: &str, workspace: &
     }
 }
 
-fn plan_push(db: &Db, req: &WorkspaceGitPushReq) -> Result<PushPlan, GitError> {
-    if !super::binding::valid_repo_parts(&req.owner, &req.repo) {
-        return Err(GitError::bad_request("Invalid GitHub repository."));
-    }
-    let session = if !req.workspace_session_id.trim().is_empty() {
-        req.workspace_session_id.as_str()
-    } else if !req.session_id.trim().is_empty() {
-        req.session_id.as_str()
-    } else {
-        req.root_session_id.as_str()
-    };
-    let (binding, unbound) = match db.load_binding_for_workspace(session)? {
+fn resolve_push_binding(
+    db: &Db,
+    req: &WorkspaceGitPushReq,
+    session: &str,
+) -> Result<(BindingRow, bool), GitError> {
+    match db.load_binding_for_workspace(session)? {
         Some(binding) => {
             if req.binding_generation != 0 && binding.binding_generation != req.binding_generation {
                 return Err(GitError::new(
@@ -927,7 +930,7 @@ fn plan_push(db: &Db, req: &WorkspaceGitPushReq) -> Result<PushPlan, GitError> {
                 ));
             }
             verify_pinned_target(&binding, &req.target)?;
-            (binding, false)
+            Ok((binding, false))
         }
         None => {
             if req.binding_generation != 0 {
@@ -953,9 +956,23 @@ fn plan_push(db: &Db, req: &WorkspaceGitPushReq) -> Result<PushPlan, GitError> {
                 req.workspace_session_id.clone()
             };
             let binding = synthetic_push_binding(req, session, &workspace);
-            (binding, true)
+            Ok((binding, true))
         }
+    }
+}
+
+fn plan_push(db: &Db, req: &WorkspaceGitPushReq) -> Result<PushPlan, GitError> {
+    if !super::binding::valid_repo_parts(&req.owner, &req.repo) {
+        return Err(GitError::bad_request("Invalid GitHub repository."));
+    }
+    let session = if !req.workspace_session_id.trim().is_empty() {
+        req.workspace_session_id.as_str()
+    } else if !req.session_id.trim().is_empty() {
+        req.session_id.as_str()
+    } else {
+        req.root_session_id.as_str()
     };
+    let (binding, unbound) = resolve_push_binding(db, req, session)?;
     validate_oid(&req.source_sha, "source commit")?;
     let old_oid = req
         .expected_remote_sha

@@ -1,9 +1,5 @@
 
-use nacho_contracts::github::{
-    GithubAuthorityApiReq, GithubAuthorityDeleteRepoPolicyReq,
-    GithubAuthoritySetGitIdentityReq, GithubAuthoritySetPolicyReq,
-    GithubAuthoritySetRepoPolicyReq, GithubCloudAccountView,
-};
+use nacho_contracts::github::{GithubAuthorityApiReq, GithubCloudAccountView};
 use nacho_contracts::topics;
 use nacho_kernel::{Kernel, KernelError, Payload};
 use serde::Deserialize;
@@ -248,28 +244,16 @@ async fn dispatch_internal_action(
         "/internal/github/account-status" => Ok(serde_json::to_value(service::account_status(db)?)
             .map_err(|_| AuthorityError::new(500, "encode", "Encode failed."))?),
         "/internal/github/set-policy" => {
-            let req: GithubAuthoritySetPolicyReq = decode(input)?;
-            let view = service::set_policy_req(db, req)?;
-            emit_view(host, &view).await;
-            encode(view)
+            emit_encoded_view(host, service::set_policy_req(db, decode(input)?)?).await
         }
         "/internal/github/set-repo-policy" => {
-            let req: GithubAuthoritySetRepoPolicyReq = decode(input)?;
-            let view = service::set_repo_policy(db, req)?;
-            emit_view(host, &view).await;
-            encode(view)
+            emit_encoded_view(host, service::set_repo_policy(db, decode(input)?)?).await
         }
         "/internal/github/delete-repo-policy" => {
-            let req: GithubAuthorityDeleteRepoPolicyReq = decode(input)?;
-            let view = service::delete_repo_policy(db, req)?;
-            emit_view(host, &view).await;
-            encode(view)
+            emit_encoded_view(host, service::delete_repo_policy(db, decode(input)?)?).await
         }
         "/internal/github/set-git-identity" => {
-            let req: GithubAuthoritySetGitIdentityReq = decode(input)?;
-            let view = service::set_git_identity(db, req)?;
-            emit_view(host, &view).await;
-            encode(view)
+            emit_encoded_view(host, service::set_git_identity(db, decode(input)?)?).await
         }
         "/internal/github/runtime-auth" => encode(service::runtime_auth(db)?),
         "/internal/github/api-request" => {
@@ -304,6 +288,14 @@ async fn dispatch_internal_action(
     }
 }
 
+
+async fn emit_encoded_view(
+    host: &KernelHost,
+    view: GithubCloudAccountView,
+) -> Result<Value, AuthorityError> {
+    emit_view(host, &view).await;
+    encode(view)
+}
 fn decode<T: for<'de> Deserialize<'de>>(input: Value) -> Result<T, AuthorityError> {
     serde_json::from_value(input).map_err(|_| {
         AuthorityError::new(400, "invalid_request", "Invalid request payload.")
