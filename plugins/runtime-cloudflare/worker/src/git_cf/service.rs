@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use base64::Engine as _;
 use nacho_contracts::github::{
     CloudGitFinishReq, CloudGitFinishRes, CloudGitPermitReport, CloudGitPermitUpdate,
+    GithubRuntimeAuthRes,
 };
 use nacho_contracts::exec::RepoHydration;
 use nacho_contracts::sandbox::SandboxExecReq;
@@ -111,6 +112,42 @@ fn valid_public_origin(raw: &str) -> Option<String> {
     (secure || local).then(|| format!("{scheme}://{host}"))
 }
 
+fn issue_push_permit(
+    db: &Db,
+    plan: &PushPlan,
+    req: &WorkspaceGitPushReq,
+    invocation_id: &str,
+    now: i64,
+) -> Result<(), GitError> {
+    let authorization = match req.authorization {
+        WorkspaceGitAuthorizationBasis::ApprovedOnce => "approved_once",
+        WorkspaceGitAuthorizationBasis::CurrentFullAccess => "current_full_access",
+        WorkspaceGitAuthorizationBasis::ThreadGrant => "thread_grant",
+    };
+    let binding_repo_id = (plan.binding.owner.eq_ignore_ascii_case(&req.owner)
+        && plan.binding.repo.eq_ignore_ascii_case(&req.repo))
+    .then_some(plan.binding.repo_id)
+    .flatten();
+    db.issue_permit(NewPermit {
+        invocation_id,
+        decision_id: req.decision_id.as_deref(),
+        write_request_id: req.write_request_id.as_deref(),
+        authorization,
+        binding_generation: plan.binding.binding_generation,
+        credential_generation: req.credential_generation,
+        policy_revision: req.policy_revision,
+        owner: &req.owner,
+        repo: &req.repo,
+        repo_id: req.repo_id.or(binding_repo_id),
+        ref_name: &plan.ref_name,
+        old_oid: &plan.old_oid,
+        new_oid: &req.source_sha,
+        proof_verdict: req.proof_verdict.as_deref(),
+        now,
+    })?;
+    Ok(())
+}
+
 impl WorkspaceGitPlugin {
     pub fn new(state: std::sync::Arc<State>, env: Env, do_id: String) -> Self {
         Self {
@@ -153,33 +190,48 @@ impl WorkspaceGitPlugin {
             })
     }
 
-    fn worker_remote(&self, binding: &BindingRow) -> Result<String, GitError> {
-        let origin = self.public_origin()?;
-        Ok(format!(
+    fn worker_remote(&self, origin: &str, binding: &BindingRow) -> String {
+        format!(
             "{origin}/git/v1/{}/{}/{}.git",
             self.do_id, binding.owner, binding.repo
-        ))
+        )
     }
 
-    fn access_response(
+    async fn fetch_runtime_auth(&self) -> Option<GithubRuntimeAuthRes> {
+        let ctx = self.context().ok()?;
+        let payload = Payload::json(&json!({})).ok()?;
+        let output = ctx
+            .call_service(services::GITHUB, "cloud_git_account", payload)
+            .await
+            .ok()?;
+        output.parse_json().ok()
+    }
+
+    async fn access_response(
         &self,
         session_id: &str,
         capability: String,
         expires_at_ms: u64,
+        auth: Option<GithubRuntimeAuthRes>,
     ) -> Result<WorkspaceGitAccessRes, GitError> {
         let db = self.db();
-        let Some(binding) = db.load_binding_for_workspace(session_id)? else {
-            return Err(GitError::new(
-                404,
-                "workspace_not_bound",
-                "Workspace has no Cloud Git binding.",
-            ));
-        };
-        let remote_url = self.worker_remote(&binding)?;
-        let env = helper_env(&remote_url, &binding.owner, &binding.repo, capability);
+        let binding = db.load_binding_for_workspace(session_id)?;
+        let origin = self.public_origin()?;
+        let proxy_base = format!("{origin}/git/v1/{}", self.do_id);
+        let remote_url = binding.as_ref().map(|item| self.worker_remote(&origin, item));
+        let canonical_url = binding
+            .as_ref()
+            .map(|item| format!("https://github.com/{}/{}.git", item.owner, item.repo));
+        let env = helper_env(
+            remote_url.as_deref(),
+            &proxy_base,
+            canonical_url.as_deref(),
+            capability,
+            auth.as_ref(),
+        );
         let _ = &self.env;
         Ok(WorkspaceGitAccessRes {
-            remote_url: Some(remote_url),
+            remote_url,
             env,
             helper_version: HELPER_VERSION.to_owned(),
             helper_source: HELPER_SOURCE.to_owned(),
@@ -188,7 +240,7 @@ impl WorkspaceGitPlugin {
         })
     }
 
-    fn begin_git(&self, req: WorkspaceGitAccessReq) -> Result<WorkspaceGitAccessRes, GitError> {
+    async fn begin_git(&self, req: WorkspaceGitAccessReq) -> Result<WorkspaceGitAccessRes, GitError> {
         let db = self.db();
         let logical = req.logical_session_id.as_deref();
         let now = self.now();
@@ -204,11 +256,14 @@ impl WorkspaceGitPlugin {
             logical,
             now,
         )?;
-        self.access_response(
-            &invocation.root_session_id,
-            capability,
-            invocation.deadline_ms,
-        )
+        let auth = self.fetch_runtime_auth().await;
+        let session = if invocation.workspace_session_id.trim().is_empty() {
+            invocation.root_session_id.as_str()
+        } else {
+            invocation.workspace_session_id.as_str()
+        };
+        self.access_response(session, capability, invocation.deadline_ms, auth)
+            .await
     }
 
     async fn finish_permits(
@@ -304,16 +359,16 @@ impl WorkspaceGitPlugin {
         } else {
             req.workspace_session_id.as_str()
         };
-        let binding = db.load_binding_for_workspace(session_id)?.ok_or_else(|| {
-            GitError::new(
-                404,
-                "workspace_not_bound",
-                "Workspace has no Cloud Git binding.",
-            )
-        })?;
-        let binding = self.reconcile_binding_account(&db, binding).await;
+        let rt = self.fetch_runtime_auth().await;
+        let binding = match db.load_binding_for_workspace(session_id)? {
+            Some(binding) => Some(self.reconcile_binding_account(&db, binding, rt.as_ref()).await),
+            None => None,
+        };
         let root = if req.root_session_id.trim().is_empty() {
-            binding.session_id.clone()
+            binding
+                .as_ref()
+                .map(|item| item.session_id.clone())
+                .unwrap_or_else(|| session_id.to_owned())
         } else {
             req.root_session_id.clone()
         };
@@ -323,7 +378,10 @@ impl WorkspaceGitPlugin {
             req.logical_session_id.clone()
         };
         let workspace = if req.workspace_session_id.trim().is_empty() {
-            binding.workspace_session_id.clone()
+            binding
+                .as_ref()
+                .map(|item| item.workspace_session_id.clone())
+                .unwrap_or_else(|| session_id.to_owned())
         } else {
             req.workspace_session_id.clone()
         };
@@ -341,7 +399,10 @@ impl WorkspaceGitPlugin {
             deadline_ms: req.deadline_ms,
             now: self.now(),
         };
-        let (handle, row) = db.create_pending_invocation(pending, &binding)?;
+        let (handle, row) = match &binding {
+            Some(binding) => db.create_pending_invocation(pending, binding)?,
+            None => db.create_unbound_invocation(pending)?,
+        };
         Ok(json!({
             "handle": handle,
             "invocation_id": row.invocation_id,
@@ -349,28 +410,21 @@ impl WorkspaceGitPlugin {
         }))
     }
 
-    async fn reconcile_binding_account(&self, db: &Db, binding: BindingRow) -> BindingRow {
-        let Ok(ctx) = self.context() else {
+    async fn reconcile_binding_account(
+        &self,
+        db: &Db,
+        binding: BindingRow,
+        runtime: Option<&GithubRuntimeAuthRes>,
+    ) -> BindingRow {
+        let Some(runtime) = runtime else {
             return binding;
         };
-        let Ok(payload) = Payload::json(&json!({})) else {
-            return binding;
-        };
-        let Ok(output) = ctx
-            .call_service(services::GITHUB, "cloud_git_account", payload)
-            .await
-        else {
-            return binding;
-        };
-        let Ok(value) = output.parse_json::<Value>() else {
-            return binding;
-        };
-        if value["connected"] != true {
-            return binding;
-        }
-        let generation = value["credential_generation"].as_u64().unwrap_or_default();
-        let policy = value["policy_revision"].as_u64().unwrap_or_default();
-        match db.ensure_binding_account_generation(&binding.session_id, generation, policy, self.now()) {
+        match db.ensure_binding_account_generation(
+            &binding.session_id,
+            runtime.credential_generation,
+            runtime.policy_revision,
+            self.now(),
+        ) {
             Ok((updated, _)) => updated,
             Err(_) => binding,
         }
@@ -386,7 +440,10 @@ impl WorkspaceGitPlugin {
         let Some(binding) = db.load_binding_for_workspace(session)? else {
             return Ok(WorkspaceGitInfoRes::default());
         };
-        let binding = self.reconcile_binding_account(&db, binding).await;
+        let rt = self.fetch_runtime_auth().await;
+        let binding = self
+            .reconcile_binding_account(&db, binding, rt.as_ref())
+            .await;
         let sql = self.state.storage().sql();
         let _ = ensure_tables(&sql);
         let hydration: Option<nacho_contracts::exec::RepoHydration> =
@@ -394,7 +451,10 @@ impl WorkspaceGitPlugin {
                 .or_else(|_| read_kv(&sql, "repo_hydration", session))
                 .ok()
                 .flatten();
-        let remote_url = self.worker_remote(&binding).ok();
+        let remote_url = self
+            .public_origin()
+            .map(|origin| self.worker_remote(&origin, &binding))
+            .ok();
         let mut info = WorkspaceGitInfoRes {
             branch: hydration.as_ref().and_then(|item| item.branch.clone()),
             head_sha: hydration.as_ref().and_then(|item| item.commit.clone()),
@@ -536,17 +596,15 @@ impl WorkspaceGitPlugin {
         } else {
             req.session_id.as_str()
         };
-        let binding = db.load_binding_for_workspace(session)?.ok_or_else(|| {
-            GitError::new(
-                404,
-                "workspace_not_bound",
-                "Workspace has no Cloud Git binding.",
-            )
-        })?;
-        if binding.binding_generation != req.binding_generation
-            || binding.owner != req.owner
-            || binding.repo != req.repo
-        {
+        if !super::binding::valid_repo_parts(&req.owner, &req.repo) {
+            return Err(GitError::bad_request("Invalid GitHub repository."));
+        }
+        let binding = db.load_binding_for_workspace(session)?;
+        if let Some(binding) = binding.as_ref() {
+            if binding.binding_generation != req.binding_generation {
+                return Err(GitError::conflict("Cloud Git binding changed."));
+            }
+        } else if req.binding_generation != 0 {
             return Err(GitError::conflict("Cloud Git binding changed."));
         }
         let invocation_id = req
@@ -563,17 +621,23 @@ impl WorkspaceGitPlugin {
             WorkspaceGitAuthorizationBasis::CurrentFullAccess => "current_full_access",
             WorkspaceGitAuthorizationBasis::ThreadGrant => "thread_grant",
         };
+        let binding_repo_id = binding.as_ref().and_then(|item| {
+            (item.owner.eq_ignore_ascii_case(&req.owner)
+                && item.repo.eq_ignore_ascii_case(&req.repo))
+            .then_some(item.repo_id)
+            .flatten()
+        });
         let permit = db.issue_permit(NewPermit {
             invocation_id,
             decision_id: req.decision_id.as_deref(),
             write_request_id: req.write_request_id.as_deref(),
             authorization,
-            binding_generation: binding.binding_generation,
+            binding_generation: req.binding_generation,
             credential_generation: req.credential_generation,
             policy_revision: req.policy_revision,
-            owner: &binding.owner,
-            repo: &binding.repo,
-            repo_id: req.repo_id.or(binding.repo_id),
+            owner: &req.owner,
+            repo: &req.repo,
+            repo_id: req.repo_id.or(binding_repo_id),
             ref_name: &ref_name,
             old_oid: &old_oid,
             new_oid: &req.new_oid,
@@ -742,7 +806,11 @@ impl WorkspaceGitPlugin {
             deadline_ms: Some(150_000),
             now,
         };
-        let (handle, row) = db.create_pending_invocation(pending, &plan.binding)?;
+        let (handle, row) = if plan.unbound {
+            db.create_unbound_invocation(pending)?
+        } else {
+            db.create_pending_invocation(pending, &plan.binding)?
+        };
         let target = RedeemTarget {
             provider_id: &req.target.provider_id,
             provider_service: &req.target.provider_service,
@@ -751,28 +819,7 @@ impl WorkspaceGitPlugin {
             boot_id: req.target.boot_id.as_deref(),
         };
         db.pin_invocation_target(&row.invocation_id, &target)?;
-        let authorization = match req.authorization {
-            WorkspaceGitAuthorizationBasis::ApprovedOnce => "approved_once",
-            WorkspaceGitAuthorizationBasis::CurrentFullAccess => "current_full_access",
-            WorkspaceGitAuthorizationBasis::ThreadGrant => "thread_grant",
-        };
-        if let Err(error) = db.issue_permit(NewPermit {
-            invocation_id: &row.invocation_id,
-            decision_id: req.decision_id.as_deref(),
-            write_request_id: req.write_request_id.as_deref(),
-            authorization,
-            binding_generation: plan.binding.binding_generation,
-            credential_generation: req.credential_generation,
-            policy_revision: req.policy_revision,
-            owner: &plan.binding.owner,
-            repo: &plan.binding.repo,
-            repo_id: req.repo_id.or(plan.binding.repo_id),
-            ref_name: &plan.ref_name,
-            old_oid: &plan.old_oid,
-            new_oid: &req.source_sha,
-            proof_verdict: req.proof_verdict.as_deref(),
-            now,
-        }) {
+        if let Err(error) = issue_push_permit(db, plan, req, &row.invocation_id, now) {
             let _ = db.close_invocation(&handle, now);
             return Err(error);
         }
@@ -783,7 +830,7 @@ impl WorkspaceGitPlugin {
         match method {
             "begin_git" => {
                 let req: WorkspaceGitAccessReq = parse_input(input)?;
-                Payload::json(&self.begin_git(req).map_err(kernel_error)?)
+                Payload::json(&self.begin_git(req).await.map_err(kernel_error)?)
             }
             "finish_git" | "finish_execution" => {
                 let req: WorkspaceGitAccessReq = parse_input(input)?;
@@ -840,9 +887,84 @@ struct PushPlan {
     old_oid: String,
     ref_name: String,
     logical: String,
+    unbound: bool,
+}
+
+fn synthetic_push_binding(req: &WorkspaceGitPushReq, session: &str, workspace: &str) -> BindingRow {
+    BindingRow {
+        session_id: if req.root_session_id.trim().is_empty() {
+            session.to_owned()
+        } else {
+            req.root_session_id.clone()
+        },
+        workspace_session_id: workspace.to_owned(),
+        project_id: String::new(),
+        owner: req.owner.clone(),
+        repo: req.repo.clone(),
+        repo_id: req.repo_id,
+        origin: format!("https://github.com/{}/{}.git", req.owner, req.repo),
+        binding_generation: 0,
+        credential_generation: req.credential_generation,
+        policy_revision: req.policy_revision,
+        provider_id: req.target.provider_id.clone(),
+        provider_service: req.target.provider_service.clone(),
+        instance_id: req.target.instance_id.clone(),
+        instance_generation: req.target.instance_generation,
+        boot_id: req.target.boot_id.clone(),
+        updated_at_ms: 0,
+    }
+}
+
+fn resolve_push_binding(
+    db: &Db,
+    req: &WorkspaceGitPushReq,
+    session: &str,
+) -> Result<(BindingRow, bool), GitError> {
+    match db.load_binding_for_workspace(session)? {
+        Some(binding) => {
+            if req.binding_generation != 0 && binding.binding_generation != req.binding_generation {
+                return Err(GitError::new(
+                    409,
+                    "binding_changed",
+                    "Cloud Git binding changed. Prepare the push again.",
+                ));
+            }
+            verify_pinned_target(&binding, &req.target)?;
+            Ok((binding, false))
+        }
+        None => {
+            if req.binding_generation != 0 {
+                return Err(GitError::new(
+                    409,
+                    "binding_changed",
+                    "Cloud Git binding changed. Prepare the push again.",
+                ));
+            }
+            if req.target.provider_id.trim().is_empty()
+                || req.target.provider_service.trim().is_empty()
+                || req.target.instance_id.trim().is_empty()
+            {
+                return Err(GitError::new(
+                    409,
+                    "sandbox_unavailable",
+                    "Workspace has no pinned sandbox instance.",
+                ));
+            }
+            let workspace = if req.workspace_session_id.trim().is_empty() {
+                session.to_owned()
+            } else {
+                req.workspace_session_id.clone()
+            };
+            let binding = synthetic_push_binding(req, session, &workspace);
+            Ok((binding, true))
+        }
+    }
 }
 
 fn plan_push(db: &Db, req: &WorkspaceGitPushReq) -> Result<PushPlan, GitError> {
+    if !super::binding::valid_repo_parts(&req.owner, &req.repo) {
+        return Err(GitError::bad_request("Invalid GitHub repository."));
+    }
     let session = if !req.workspace_session_id.trim().is_empty() {
         req.workspace_session_id.as_str()
     } else if !req.session_id.trim().is_empty() {
@@ -850,24 +972,7 @@ fn plan_push(db: &Db, req: &WorkspaceGitPushReq) -> Result<PushPlan, GitError> {
     } else {
         req.root_session_id.as_str()
     };
-    let binding = db.load_binding_for_workspace(session)?.ok_or_else(|| {
-        GitError::new(
-            404,
-            "workspace_not_bound",
-            "Workspace has no Cloud Git binding.",
-        )
-    })?;
-    if binding.owner != req.owner || binding.repo != req.repo {
-        return Err(GitError::conflict("Cloud Git binding changed."));
-    }
-    if req.binding_generation != 0 && binding.binding_generation != req.binding_generation {
-        return Err(GitError::new(
-            409,
-            "binding_changed",
-            "Cloud Git binding changed. Prepare the push again.",
-        ));
-    }
-    verify_pinned_target(&binding, &req.target)?;
+    let (binding, unbound) = resolve_push_binding(db, req, session)?;
     validate_oid(&req.source_sha, "source commit")?;
     let old_oid = req
         .expected_remote_sha
@@ -885,6 +990,7 @@ fn plan_push(db: &Db, req: &WorkspaceGitPushReq) -> Result<PushPlan, GitError> {
         old_oid,
         ref_name,
         logical,
+        unbound,
     })
 }
 
@@ -894,6 +1000,8 @@ fn push_command(req: &WorkspaceGitPushReq) -> String {
         .as_deref()
         .is_none_or(|value| value == ZERO_OID);
     let payload = json!({
+        "owner": req.owner,
+        "repo": req.repo,
         "branch": req.branch,
         "source_sha": req.source_sha,
         "expected_remote_sha": if old_zero { None } else { req.expected_remote_sha.as_deref() },

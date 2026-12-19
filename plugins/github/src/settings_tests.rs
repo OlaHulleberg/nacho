@@ -55,6 +55,16 @@ impl SettingsHost {
             assert_eq!(control["field_ids"], json!(["github-cloud-token"]));
             payload["fields"][control["field_ids"][0].as_str().unwrap()] = json!("ghp_test_secret");
         }
+        if control["action_id"] == "cloud_set_git_identity" {
+            assert_eq!(
+                control["field_ids"],
+                json!(["github-git-name", "github-git-email"])
+            );
+            payload["fields"] = json!({
+                "github-git-name": "Custom Name",
+                "github-git-email": "custom@example.com"
+            });
+        }
         let req = json!({"surface_id":"github","plugin_id":"nacho.github","service":services::GITHUB,
             "action_id":control["action_id"],"payload":payload});
         let result = api::dispatch(self, services::GITHUB, "ui_action", req)
@@ -334,4 +344,42 @@ async fn device_flow_shows_code_and_connects_the_cloud_account() {
     let page = cloud.render().await;
     assert!(find(&page, "github-device-open").is_none());
     assert!(page.to_string().contains("https://github.com/login/device"));
+}
+
+
+#[tokio::test]
+async fn git_identity_settings_save_and_reset() {
+    for cloud in [false, true] {
+        let host = SettingsHost {
+            cloud,
+            ..Default::default()
+        };
+        let page = host.render().await;
+        assert_eq!(
+            control(&page, "github-git-name")["placeholder"],
+            "Default: Octo Cat"
+        );
+        assert_eq!(
+            control(&page, "github-git-email")["placeholder"],
+            "Default: octocat@users.noreply.github.com"
+        );
+        assert!(find(&page, "github-git-identity-reset").is_none());
+        let saved = host.submit(control(&page, "github-git-identity-save")).await;
+        assert_eq!(saved["ok"], true, "{saved}");
+        assert_eq!(saved["data"]["git_identity"]["name"], "Custom Name");
+        assert_eq!(saved["data"]["git_identity"]["email"], "custom@example.com");
+        assert_eq!(saved["data"]["git_name_override"], "Custom Name");
+        let page = host.render().await;
+        assert_eq!(control(&page, "github-git-name")["value"], "Custom Name");
+        assert_eq!(control(&page, "github-git-email")["value"], "custom@example.com");
+        assert!(find(&page, "github-git-identity-reset").is_some());
+        let reset = host
+            .submit(control(&page, "github-git-identity-reset"))
+            .await;
+        assert_eq!(reset["ok"], true, "{reset}");
+        assert!(reset["data"]["git_name_override"].is_null());
+        let page = host.render().await;
+        assert_eq!(control(&page, "github-git-name")["value"], "");
+        assert!(find(&page, "github-git-identity-reset").is_none());
+    }
 }

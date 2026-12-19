@@ -5,9 +5,10 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use nacho_contracts::github::{
     GithubAuthMode, GithubAuthorityApiReq, GithubAuthorityApiRes,
-    GithubAuthorityDeleteRepoPolicyReq, GithubAuthoritySetPolicyReq,
-    GithubAuthoritySetRepoPolicyReq, GithubCloudAccountView, GithubCloudEffectivePolicy,
-    GithubCloudWritePolicy, GithubCloudRepoPolicy,
+    GithubAuthorityDeleteRepoPolicyReq, GithubAuthoritySetGitIdentityReq,
+    GithubAuthoritySetPolicyReq, GithubAuthoritySetRepoPolicyReq, GithubCloudAccountView,
+    GithubCloudEffectivePolicy, GithubCloudWritePolicy, GithubCloudRepoPolicy,
+    GithubRuntimeAuthRes,
 };
 
 use crate::github_policy::{effective_cloud_policy, validate_github_repo_policy};
@@ -18,7 +19,7 @@ use serde_json::{Value, json};
 
 use super::db::{
     AccountRow, AuthorityError, ConnectRecord, Db, DeleteRepoPolicy, DeviceFlowRecord,
-    PolicyUpdate, RefreshRecord, Result,
+    IdentityUpdate, PolicyUpdate, RefreshRecord, Result,
 };
 use super::device;
 use super::host::{AuthorityHost, HostError};
@@ -76,8 +77,18 @@ struct SetPolicyPayload {
 struct ValidatedCredential {
     auth_mode: GithubAuthMode,
     identity: String,
+    identity_id: Option<u64>,
+    identity_name: Option<String>,
+    identity_email: Option<String>,
     app_id: Option<String>,
     installation_id: Option<String>,
+}
+
+struct LoginUser {
+    login: String,
+    id: Option<u64>,
+    name: Option<String>,
+    email: Option<String>,
 }
 
 pub(crate) struct UpstreamAuth {
@@ -244,7 +255,15 @@ fn parse_json_body(response: &HttpResponse) -> Option<Value> {
     serde_json::from_str::<Value>(&response.body).ok()
 }
 
-async fn token_login<H: AuthorityHost>(host: &H, token: &str) -> Result<String> {
+fn optional_text(value: &Value, key: &str, max: usize) -> Option<String> {
+    let text = value.get(key)?.as_str()?.trim();
+    (!text.is_empty()
+        && text.len() <= max
+        && !text.chars().any(|ch| ch.is_control()))
+    .then(|| text.to_owned())
+}
+
+async fn token_login<H: AuthorityHost>(host: &H, token: &str) -> Result<LoginUser> {
     let response = github_call(host, "GET", "/user", Some(token), None).await?;
     if response.status != 200 {
         return Err(AuthorityError::new(
@@ -254,12 +273,18 @@ async fn token_login<H: AuthorityHost>(host: &H, token: &str) -> Result<String> 
         ));
     }
     let value = parse_json_body(&response).unwrap_or(Value::Null);
-    device::login_from_user(&value).ok_or_else(|| {
+    let login = device::login_from_user(&value).ok_or_else(|| {
         AuthorityError::new(
             400,
             "github_auth_invalid",
             "GitHub rejected the token. Check the token and try again.",
         )
+    })?;
+    Ok(LoginUser {
+        login,
+        id: value["id"].as_u64().filter(|id| *id > 0),
+        name: optional_text(&value, "name", 128),
+        email: optional_text(&value, "email", 254),
     })
 }
 
@@ -274,10 +299,13 @@ async fn validate_token_credential<H: AuthorityHost>(
             "Token authentication cannot include app_id or installation_id.",
         ));
     }
-    let login = token_login(host, token).await?;
+    let user = token_login(host, token).await?;
     Ok(ValidatedCredential {
         auth_mode: GithubAuthMode::Token,
-        identity: login,
+        identity: user.login,
+        identity_id: user.id,
+        identity_name: user.name,
+        identity_email: user.email,
         app_id: None,
         installation_id: None,
     })
@@ -324,6 +352,9 @@ async fn validate_installation_credential<H: AuthorityHost>(
     Ok(ValidatedCredential {
         auth_mode: GithubAuthMode::AppInstallation,
         identity: owner,
+        identity_id: None,
+        identity_name: None,
+        identity_email: None,
         app_id: Some(app_id),
         installation_id: Some(installation_id),
     })
@@ -399,6 +430,9 @@ async fn connect<H: AuthorityHost>(
         refresh_token_expires_at_ms: None,
         auth_mode: auth_mode_text(credential.auth_mode),
         identity: &credential.identity,
+        identity_id: credential.identity_id,
+        identity_name: credential.identity_name.as_deref(),
+        identity_email: credential.identity_email.as_deref(),
         app_id: credential.app_id.as_deref(),
         installation_id: credential.installation_id.as_deref(),
         warning: None,
@@ -542,7 +576,7 @@ async fn complete_device_connect<H: AuthorityHost>(
     expected: (u64, u64),
     now: i64,
 ) -> Result<AccountRow> {
-    let login = token_login(host, &grant.access_token).await?;
+    let user = token_login(host, &grant.access_token).await?;
     let warning = match has_installation(host, &grant.access_token).await {
         Ok(false) => Some(INSTALL_WARNING),
         _ => None,
@@ -553,7 +587,10 @@ async fn complete_device_connect<H: AuthorityHost>(
         token_expires_at_ms: expiry_from_seconds(now, grant.expires_in_secs),
         refresh_token_expires_at_ms: expiry_from_seconds(now, grant.refresh_token_expires_in_secs),
         auth_mode: "app_user",
-        identity: &login,
+        identity: &user.login,
+        identity_id: user.id,
+        identity_name: user.name.as_deref(),
+        identity_email: user.email.as_deref(),
         app_id: Some(device::APP_ID),
         installation_id: None,
         warning,
@@ -716,6 +753,72 @@ pub(crate) fn delete_repo_policy(
         now: now_ms(),
     })?;
     Ok(row.view())
+}
+
+fn clean_identity_value(value: Option<String>, label: &str, max: usize) -> Result<Option<String>> {
+    let Some(trimmed) = value.as_deref().map(str::trim).filter(|item| !item.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.len() > max
+        || trimmed.chars().any(|ch| ch.is_control())
+        || trimmed.contains(['<', '>'])
+    {
+        return Err(invalid(format!("Enter a valid Git {label}.")));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn validate_git_email(value: Option<String>) -> Result<Option<String>> {
+    let Some(email) = clean_identity_value(value, "email", 254)? else {
+        return Ok(None);
+    };
+    let (local, domain) = email
+        .split_once('@')
+        .ok_or_else(|| invalid("Enter a valid Git email."))?;
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || email.chars().any(char::is_whitespace)
+    {
+        return Err(invalid("Enter a valid Git email."));
+    }
+    Ok(Some(email))
+}
+
+pub(crate) fn set_git_identity(
+    db: &Db,
+    req: GithubAuthoritySetGitIdentityReq,
+) -> Result<GithubCloudAccountView> {
+    let git_name = clean_identity_value(req.git_name, "name", 128)?;
+    let git_email = validate_git_email(req.git_email)?;
+    let current = db.load()?;
+    if current.policy_revision != req.expected_policy_revision {
+        return Err(AuthorityError::new(
+            409,
+            "conflict",
+            "Cloud GitHub settings changed. Refresh settings and retry.",
+        ));
+    }
+    let row = db.set_git_identity(IdentityUpdate {
+        git_name: git_name.as_deref(),
+        git_email: git_email.as_deref(),
+        expected_generation: req.expected_generation,
+        expected_git_identity_revision: req.expected_git_identity_revision,
+        now: now_ms(),
+    })?;
+    Ok(row.view())
+}
+
+pub(crate) fn runtime_auth(db: &Db) -> Result<GithubRuntimeAuthRes> {
+    let view = db.view()?;
+    Ok(GithubRuntimeAuthRes {
+        connected: view.connected,
+        git_name: view.git_identity.name,
+        git_email: view.git_identity.email,
+        credential_generation: view.credential_generation,
+        policy_revision: view.policy_revision,
+        git_identity_revision: view.git_identity_revision,
+    })
 }
 
 pub(crate) fn account_status(db: &Db) -> Result<GithubCloudAccountView> {
@@ -993,6 +1096,7 @@ async fn settings_action<H: AuthorityHost>(
         "set-policy" => set_policy(db, parse_json(payload)?)?,
         "set-repo-policy" => set_repo_policy(db, parse_json(payload)?)?,
         "delete-repo-policy" => delete_repo_policy(db, parse_json(payload)?)?,
+        "set-git-identity" => set_git_identity(db, parse_json(payload)?)?,
         _ => return Err(invalid("Unsupported GitHub settings action.")),
     };
     if action != "status" && action != "get" {

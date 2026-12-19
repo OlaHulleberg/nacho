@@ -321,11 +321,8 @@ async fn verify_execute_workspace<H: Host>(
     cloud: &CloudPushSpec,
 ) -> Result<(), HostError> {
     let info = load_info(host, &cloud.workspace_session_id, &cloud.root_session_id).await?;
-    let (info_owner, info_repo) = bound_repo(&info)?;
-    if info.binding_generation != cloud.binding_generation
-        || info_owner != spec.owner
-        || info_repo != spec.repo
-    {
+    let _ = bound_repo(&info)?;
+    if info.binding_generation != cloud.binding_generation {
         return Err(HostError::new(
             "binding_changed",
             "Cloud Git binding changed after preparation. Prepare the push again.",

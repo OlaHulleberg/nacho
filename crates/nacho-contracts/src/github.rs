@@ -129,6 +129,14 @@ pub struct GithubCloudDeviceFlowView {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubGitIdentity {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub email: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GithubCloudAccountView {
     #[serde(default)]
     pub connected: bool,
@@ -146,6 +154,14 @@ pub struct GithubCloudAccountView {
     pub policy: GithubCloudWritePolicy,
     #[serde(default)]
     pub policy_revision: u64,
+    #[serde(default)]
+    pub git_identity: GithubGitIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_name_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_email_override: Option<String>,
+    #[serde(default)]
+    pub git_identity_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
     #[serde(default)]
@@ -175,6 +191,34 @@ pub struct GithubAuthoritySetRepoPolicyReq {
     pub expected_policy_revision: u64,
     #[serde(default)]
     pub expected_generation: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubAuthoritySetGitIdentityReq {
+    #[serde(default)]
+    pub git_name: Option<String>,
+    #[serde(default)]
+    pub git_email: Option<String>,
+    #[serde(default)]
+    pub expected_generation: Option<u64>,
+    pub expected_policy_revision: u64,
+    pub expected_git_identity_revision: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubRuntimeAuthRes {
+    #[serde(default)]
+    pub connected: bool,
+    #[serde(default)]
+    pub git_name: String,
+    #[serde(default)]
+    pub git_email: String,
+    #[serde(default)]
+    pub credential_generation: u64,
+    #[serde(default)]
+    pub policy_revision: u64,
+    #[serde(default)]
+    pub git_identity_revision: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

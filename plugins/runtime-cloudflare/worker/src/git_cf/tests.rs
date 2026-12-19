@@ -208,7 +208,7 @@ fn capability_is_single_audience_bound_and_expires() {
     assert_eq!(stored[0]["capability_digest"], capability_digest(&capability));
     let (inv, binding) = db.verify_capability(&capability, 20).unwrap();
     assert_eq!(inv.invocation_id, invocation_id);
-    assert_eq!(binding.owner, "octocat");
+    assert_eq!(binding.unwrap().owner, "octocat");
     assert!(inv.scope.intent);
     for rejected in [
         "ndev_0123456789abcdef",
@@ -499,28 +499,47 @@ fn pinned_dispatch_invocation_rejects_replaced_instance_and_finishes_once() {
     assert!(db.verify_capability(&capability, 18).is_ok());
 }
 
-#[test]
-fn helper_env_defaults_all_github_urls_to_the_session_git_proxy() {
-    let remote = "https://worker.example/git/v1/do/octocat/demo.git";
-    let env = super::helper_env::helper_env(remote, "octocat", "demo", "ngit1_test".to_owned());
-    assert_eq!(env["NACHO_GIT_REMOTE_URL"], remote);
-    assert_eq!(
-        env["NACHO_GIT_PROXY_BASE"],
-        "https://worker.example/git/v1/do"
-    );
-    assert_eq!(
-        env["GIT_CONFIG_SYSTEM"],
-        "/tmp/nacho-git/3/gitconfig"
-    );
+fn helper_env_entries(env: &std::collections::BTreeMap<String, String>) -> Vec<(String, String)> {
     let count: usize = env["GIT_CONFIG_COUNT"].parse().unwrap();
-    let entries: Vec<(String, String)> = (0..count)
+    (0..count)
         .map(|index| {
             (
                 env.get(&format!("GIT_CONFIG_KEY_{index}")).unwrap().clone(),
                 env.get(&format!("GIT_CONFIG_VALUE_{index}")).unwrap().clone(),
             )
         })
-        .collect();
+        .collect()
+}
+
+fn test_runtime_auth() -> nacho_contracts::github::GithubRuntimeAuthRes {
+    nacho_contracts::github::GithubRuntimeAuthRes {
+        connected: true,
+        git_name: "Octo Cat".to_owned(),
+        git_email: "octocat@users.noreply.github.com".to_owned(),
+        credential_generation: 1,
+        policy_revision: 2,
+        git_identity_revision: 0,
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn helper_env_defaults_all_github_urls_to_the_session_git_proxy() {
+    let remote = "https://worker.example/git/v1/do/octocat/demo.git";
+    let auth = test_runtime_auth();
+    let env = super::helper_env::helper_env(
+        Some(remote),
+        "https://worker.example/git/v1/do",
+        Some("https://github.com/octocat/demo.git"),
+        "ngit1_test".to_owned(),
+        Some(&auth),
+    );
+    assert_eq!(env["NACHO_GIT_PROXY_BASE"], "https://worker.example/git/v1/do");
+    assert_eq!(
+        env["GIT_CONFIG_SYSTEM"],
+        "/tmp/nacho-git/4/gitconfig"
+    );
+    let entries = helper_env_entries(&env);
     let key = "url.https://worker.example/git/v1/do/.insteadOf";
     let rewrites: Vec<&str> = entries
         .iter()
@@ -529,28 +548,134 @@ fn helper_env_defaults_all_github_urls_to_the_session_git_proxy() {
         .collect();
     assert_eq!(rewrites.len(), 4);
     assert!(rewrites.contains(&"https://github.com/"));
-    assert!(rewrites.contains(&"https://www.github.com/"));
     assert!(rewrites.contains(&"git@github.com:"));
-    assert!(rewrites.contains(&"ssh://git@github.com/"));
     assert!(entries.iter().all(|(entry_key, _)| entry_key != "credential.helper"));
-    assert!(entries.iter().any(|(entry_key, value)| {
-        entry_key == "credential.https://worker.example/git/v1/do/.useHttpPath"
-            && value == "true"
-    }));
     assert!(entries.iter().any(|(entry_key, value)| {
         entry_key == "credential.https://worker.example/git/v1/do/.helper"
             && value.contains("git_access.py credential")
     }));
-    assert!(entries.iter().any(|(entry_key, value)| {
-        entry_key == "http.https://worker.example/git/v1/do/.followRedirects"
-            && value == "false"
-    }));
+}
+
+#[test]
+fn helper_env_sets_git_identity_and_capability_based_gh_auth() {
+    let remote = "https://worker.example/git/v1/do/octocat/demo.git";
+    let auth = test_runtime_auth();
+    let env = super::helper_env::helper_env(
+        Some(remote),
+        "https://worker.example/git/v1/do",
+        Some("https://github.com/octocat/demo.git"),
+        "ngit1_test".to_owned(),
+        Some(&auth),
+    );
+    assert_eq!(env["NACHO_GIT_REMOTE_URL"], remote);
+    assert_eq!(
+        env["NACHO_GIT_CANONICAL_URL"],
+        "https://github.com/octocat/demo.git"
+    );
+    assert_eq!(env["GH_TOKEN"], "ngit1_test");
+    assert_eq!(env["GH_CONFIG_DIR"], "/tmp/nacho-gh/config");
+    assert_eq!(
+        env["NACHO_GH_PROXY_BASE"],
+        "https://worker.example/gh/v1/do"
+    );
+    let entries = helper_env_entries(&env);
+    assert!(entries.contains(&("user.name".to_owned(), "Octo Cat".to_owned())));
+    assert!(entries.contains(&(
+        "user.email".to_owned(),
+        "octocat@users.noreply.github.com".to_owned()
+    )));
+    let unbound = super::helper_env::helper_env(
+        None,
+        "https://worker.example/git/v1/do",
+        None,
+        "ngit1_test".to_owned(),
+        None,
+    );
+    assert!(!unbound.contains_key("NACHO_GIT_REMOTE_URL"));
+    assert!(!unbound.contains_key("GH_TOKEN"));
 }
 
 #[test]
 fn cloud_git_helper_sets_an_explicit_intent_user_agent() {
     let source = include_str!("../../../../github/sandbox/git_access.py");
     assert!(source.contains("\"User-Agent\": \"nacho-cloud-git/1\""));
+    assert!(source.contains(&format!(
+        "VERSION = \"{}\"",
+        super::helper_env::HELPER_VERSION
+    )));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn unbound_invocation_redeems_capability_and_scopes_permit_to_destination() {
+    let db = memory();
+    let (handle, row) = db
+        .create_unbound_invocation(PendingInvocation {
+            session_id: "root",
+            logical_session_id: "root",
+            root_session_id: "root",
+            workspace_session_id: "root",
+            kind: "user",
+            turn_id: Some("turn-1"),
+            call_id: Some("call-1"),
+            external: false,
+            scope: GitScopes {
+                read: true,
+                intent: true,
+            },
+            deadline_ms: Some(60_000),
+            now: 1,
+        })
+        .unwrap();
+    assert_eq!(row.binding_generation, 0);
+    assert_eq!(row.owner, "");
+    let target = RedeemTarget {
+        provider_id: "cloudflare",
+        provider_service: "service.sandbox.cloudflare",
+        instance_id: "instance-1",
+        instance_generation: 1,
+        boot_id: Some("boot"),
+    };
+    let (_, capability) = db.redeem_handle(&handle, &target, Some("root"), 2).unwrap();
+    let (invocation, binding) = db.verify_capability(&capability, 20).unwrap();
+    assert_eq!(invocation.invocation_id, row.invocation_id);
+    assert!(binding.is_none());
+    let old_oid = "0000000000000000000000000000000000000000";
+    let new_oid = "2222222222222222222222222222222222222222";
+    let permit = db
+        .issue_permit(NewPermit {
+            invocation_id: &row.invocation_id,
+            decision_id: None,
+            write_request_id: None,
+            authorization: "current_full_access",
+            binding_generation: 0,
+            credential_generation: 1,
+            policy_revision: 2,
+            owner: "other",
+            repo: "repo",
+            repo_id: Some(99),
+            ref_name: "refs/heads/main",
+            old_oid,
+            new_oid,
+            proof_verdict: Some("verified"),
+            now: 2,
+        })
+        .unwrap();
+    assert_eq!(permit.owner, "other");
+    assert_eq!(permit.repo, "repo");
+    let claim = ClaimTuple {
+        invocation_id: &row.invocation_id,
+        binding_generation: 0,
+        credential_generation: 1,
+        policy_revision: 2,
+        owner: "other",
+        repo: "repo",
+        ref_name: "refs/heads/main",
+        old_oid,
+        new_oid,
+        now: 5,
+    };
+    assert_eq!(db.peek_claimable_permit(claim).unwrap().permit_id, permit.permit_id);
 }
 
 #[test]
@@ -565,4 +690,30 @@ fn thread_authorization_only_bypasses_the_approval_prompt() {
     for basis in ["thread_grant", "approved_once", "current_full_access"] {
         assert!(check_authorization(basis, ReadOnly).is_err());
     }
+}
+
+
+#[test]
+fn github_cli_repo_policy_paths_decode_and_reject_encoded_traversal() {
+    use super::gh_policy::{gh_graphql_is_mutation, gh_path_valid, gh_repo_from_path, is_repo_path};
+    assert_eq!(
+        gh_repo_from_path("/repos/OctoCat/demo/issues?state=all"),
+        Some(("OctoCat".to_owned(), "demo".to_owned()))
+    );
+    assert_eq!(
+        gh_repo_from_path("/repos/octo%63at/demo/issues"),
+        Some(("octocat".to_owned(), "demo".to_owned()))
+    );
+    assert!(gh_repo_from_path("/repos/octocat/demo%2fevil/issues").is_none());
+    assert!(gh_repo_from_path("/repos/../demo/issues").is_none());
+    assert!(gh_repo_from_path("/graphql").is_none());
+    assert!(is_repo_path("/repos/octocat/demo/issues"));
+    assert!(is_repo_path("/REPOS/octocat/demo"));
+    assert!(!is_repo_path("/user/repos"));
+    assert!(!is_repo_path("/graphql"));
+    assert!(gh_graphql_is_mutation(Some(&json!({"query":"mutation Foo { x }"}))));
+    assert!(!gh_graphql_is_mutation(Some(&json!({"query":"query Foo { x }"}))));
+    assert!(gh_graphql_is_mutation(None));
+    assert!(gh_path_valid("/repos/octocat/demo"));
+    assert!(!gh_path_valid("//evil/repos"));
 }

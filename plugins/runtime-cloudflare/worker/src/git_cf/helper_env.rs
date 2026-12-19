@@ -1,39 +1,18 @@
 use std::collections::BTreeMap;
 
-pub(super) const HELPER_VERSION: &str = "3";
+use nacho_contracts::github::GithubRuntimeAuthRes;
 
-fn proxy_base(remote_url: &str, owner: &str, repo: &str) -> String {
-    let trimmed = remote_url.trim_end_matches('/');
-    let suffix = format!("/{owner}/{repo}.git");
-    trimmed
-        .strip_suffix(&suffix)
-        .map_or_else(|| trimmed.to_owned(), str::to_owned)
-}
+pub(super) const HELPER_VERSION: &str = "4";
 
-pub(super) fn helper_env(
-    remote_url: &str,
-    owner: &str,
-    repo: &str,
-    capability: String,
-) -> BTreeMap<String, String> {
-    let path = format!("/tmp/nacho-git/{HELPER_VERSION}/git_access.py");
-    let hooks = format!("/tmp/nacho-git/{HELPER_VERSION}/hooks");
-    let config = format!("/tmp/nacho-git/{HELPER_VERSION}/gitconfig");
-    let base = proxy_base(remote_url, owner, repo);
-    let mut env = BTreeMap::new();
-    env.insert("NACHO_GIT_CAPABILITY".to_owned(), capability);
-    env.insert("NACHO_GIT_REMOTE_URL".to_owned(), remote_url.to_owned());
-    env.insert("NACHO_GIT_PROXY_BASE".to_owned(), base.clone());
-    env.insert(
-        "NACHO_GIT_HELPER_VERSION".to_owned(),
-        HELPER_VERSION.to_owned(),
-    );
-    env.insert("NACHO_GIT_HELPER_PATH".to_owned(), path.clone());
-    env.insert("GIT_CONFIG_SYSTEM".to_owned(), config);
-    env.insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
-    let proxy_url = format!("{base}/");
+fn config_entries(
+    proxy_base: &str,
+    path: &str,
+    hooks: &str,
+    auth: Option<&GithubRuntimeAuthRes>,
+) -> Vec<(String, String)> {
+    let proxy_url = format!("{proxy_base}/");
     let instead_of = format!("url.{proxy_url}.insteadOf");
-    let mut entries: Vec<(String, String)> = vec![
+    let mut entries = vec![
         (
             format!("credential.{proxy_url}.helper"),
             format!("!python3 {path} credential"),
@@ -46,7 +25,7 @@ pub(super) fn helper_env(
             format!("http.{proxy_url}.followRedirects"),
             "false".to_owned(),
         ),
-        ("core.hooksPath".to_owned(), hooks),
+        ("core.hooksPath".to_owned(), hooks.to_owned()),
     ];
     for candidate in [
         "https://github.com/",
@@ -56,10 +35,81 @@ pub(super) fn helper_env(
     ] {
         entries.push((instead_of.clone(), candidate.to_owned()));
     }
+    if let Some(auth) = auth {
+        if !auth.git_name.trim().is_empty() {
+            entries.push(("user.name".to_owned(), auth.git_name.trim().to_owned()));
+        }
+        if !auth.git_email.trim().is_empty() {
+            entries.push(("user.email".to_owned(), auth.git_email.trim().to_owned()));
+        }
+    }
+    entries
+}
+
+fn apply_gh_env(
+    env: &mut BTreeMap<String, String>,
+    proxy_base: &str,
+    capability: &str,
+    auth: Option<&GithubRuntimeAuthRes>,
+) {
+    if !auth.is_some_and(|item| item.connected) {
+        return;
+    }
+    env.insert("GH_TOKEN".to_owned(), capability.to_owned());
+    env.insert(
+        "GH_CONFIG_DIR".to_owned(),
+        "/tmp/nacho-gh/config".to_owned(),
+    );
+    env.insert("GH_HOST".to_owned(), "github.com".to_owned());
+    env.insert("GH_PROMPT_DISABLED".to_owned(), "1".to_owned());
+    env.insert("GH_NO_UPDATE_NOTIFIER".to_owned(), "1".to_owned());
+    env.insert("GH_NO_EXTENSION_UPDATE_NOTIFIER".to_owned(), "1".to_owned());
+    env.insert("GH_TELEMETRY".to_owned(), "false".to_owned());
+    env.insert(
+        "NACHO_GH_PROXY_BASE".to_owned(),
+        proxy_base.replace("/git/v1/", "/gh/v1/"),
+    );
+}
+
+fn apply_git_config(env: &mut BTreeMap<String, String>, entries: Vec<(String, String)>) {
     env.insert("GIT_CONFIG_COUNT".to_owned(), entries.len().to_string());
     for (index, (key, value)) in entries.into_iter().enumerate() {
         env.insert(format!("GIT_CONFIG_KEY_{index}"), key);
         env.insert(format!("GIT_CONFIG_VALUE_{index}"), value);
     }
+}
+
+pub(super) fn helper_env(
+    remote_url: Option<&str>,
+    proxy_base: &str,
+    canonical_url: Option<&str>,
+    capability: String,
+    auth: Option<&GithubRuntimeAuthRes>,
+) -> BTreeMap<String, String> {
+    let path = format!("/tmp/nacho-git/{HELPER_VERSION}/git_access.py");
+    let hooks = format!("/tmp/nacho-git/{HELPER_VERSION}/hooks");
+    let config = format!("/tmp/nacho-git/{HELPER_VERSION}/gitconfig");
+    let mut env = BTreeMap::new();
+    env.insert("NACHO_GIT_CAPABILITY".to_owned(), capability.clone());
+    if let Some(remote_url) = remote_url {
+        env.insert("NACHO_GIT_REMOTE_URL".to_owned(), remote_url.to_owned());
+    }
+    if let Some(canonical_url) = canonical_url {
+        env.insert(
+            "NACHO_GIT_CANONICAL_URL".to_owned(),
+            canonical_url.to_owned(),
+        );
+    }
+    env.insert("NACHO_GIT_PROXY_BASE".to_owned(), proxy_base.to_owned());
+    env.insert(
+        "NACHO_GIT_HELPER_VERSION".to_owned(),
+        HELPER_VERSION.to_owned(),
+    );
+    env.insert("NACHO_GIT_HELPER_PATH".to_owned(), path.clone());
+    env.insert("GIT_CONFIG_SYSTEM".to_owned(), config);
+    env.insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
+    let entries = config_entries(proxy_base, &path, &hooks, auth);
+    apply_git_config(&mut env, entries);
+    apply_gh_env(&mut env, proxy_base, &capability, auth);
     env
 }

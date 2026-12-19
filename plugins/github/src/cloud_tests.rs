@@ -1239,3 +1239,94 @@ fn cloud_clear_uses_revision_and_keeps_repository_rules() {
     let pending = cloud_invoke(&host, "github_create_issue", args).unwrap();
     assert!(pending["pending"]["request_id"].is_string());
 }
+
+
+#[test]
+fn full_access_intent_allows_unbound_secondary_destination_and_respects_rules() {
+    let host = CloudHost::new();
+    let new_sha = configure_push_fixture(&host, false);
+    let mut request = push_intent(&new_sha);
+    request.root_session_id = "unbound".into();
+    request.workspace_session_id = "unbound".into();
+    request.logical_session_id = "unbound".into();
+    request.binding_generation = 0;
+    request.owner = "other".into();
+    request.repo = "repo".into();
+    request.repo_id = None;
+    host.enqueue_api(
+        200,
+        json!({"id": 99, "full_name": "other/repo", "permissions": {"push": true}}),
+    );
+    host.enqueue_api(404, json!({"message": "Not Found"}));
+    let armed = dispatch(
+        &host,
+        services::GITHUB,
+        "cloud_push_intent",
+        serde_json::to_value(&request).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(armed["status"], "armed");
+    let arm = host
+        .workspace_git_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(method, _)| method == "arm_write")
+        .map(|(_, input)| input.clone())
+        .unwrap();
+    assert_eq!(arm["owner"], "other");
+    assert_eq!(arm["repo"], "repo");
+    assert_eq!(arm["binding_generation"], 0);
+    assert_eq!(arm["authorization"], "current_full_access");
+    host.configure_view(|view| {
+        view.repo_policies.push(GithubCloudRepoPolicy {
+            owner: "other".into(),
+            repo: "repo".into(),
+            access: Some(GithubCloudWritePolicy::ReadOnly),
+            ..Default::default()
+        });
+    });
+    let denied = dispatch(
+        &host,
+        services::GITHUB,
+        "cloud_push_intent",
+        serde_json::to_value(&request).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(denied.code, "github_read_only");
+}
+
+
+#[test]
+fn full_access_intent_arms_secondary_or_unbound_destination() {
+    let host = CloudHost::new();
+    let (new_sha, _) = commit_proof();
+    let mut request = push_intent(&new_sha);
+    request.owner = "octocat".into();
+    request.repo = "other".into();
+    request.repo_id = None;
+    request.binding_generation = 0;
+    host.enqueue_api(
+        200,
+        json!({"id": 99, "full_name": "octocat/other", "permissions": {"push": true}}),
+    );
+    host.enqueue_api(404, json!({"message": "Not Found"}));
+    let armed = dispatch(
+        &host,
+        services::GITHUB,
+        "cloud_push_intent",
+        serde_json::to_value(&request).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(armed["status"], "armed");
+    let calls = host.workspace_git_calls.lock().unwrap();
+    let arm = calls
+        .iter()
+        .find(|(method, _)| method == "arm_write")
+        .map(|(_, input)| input.clone())
+        .unwrap();
+    assert_eq!(arm["owner"], "octocat");
+    assert_eq!(arm["repo"], "other");
+    assert_eq!(arm["binding_generation"], 0);
+    assert_eq!(arm["authorization"], "current_full_access");
+}

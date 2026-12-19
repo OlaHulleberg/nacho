@@ -1,5 +1,6 @@
 mod changes;
 mod exec;
+mod gh_bridge;
 mod git_env;
 mod hydrate;
 mod state;
@@ -75,6 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&workspace_dir)?;
     std::fs::create_dir_all(&cargo_home)?;
     std::fs::create_dir_all(&persist_dir)?;
+    gh_bridge::ensure_ready();
     let app = router(AppState::new(workspace_dir, cargo_home, persist_dir));
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;

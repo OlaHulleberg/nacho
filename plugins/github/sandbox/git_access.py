@@ -10,7 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2"
+VERSION = "4"
 ZERO_OID = "0" * 40
 MAX_PROOF_COMMITS = 128
 MAX_PROOF_BYTES = 512 * 1024
@@ -44,15 +44,17 @@ def remote_url():
 
 
 def proxy_base():
-    remote = remote_url()
     base = os.environ.get("NACHO_GIT_PROXY_BASE", "").strip().rstrip("/")
     if not base:
+        remote = remote_url()
         parsed = urllib.parse.urlsplit(remote)
         parts = parsed.path.rstrip("/").split("/")
         if len(parts) >= 5:
             base = urllib.parse.urlunsplit(
                 (parsed.scheme, parsed.netloc, "/".join(parts[:-2]), "", "")
             )
+    if not base:
+        raise SystemExit("missing Cloud Git proxy base")
     parsed = urllib.parse.urlsplit(base)
     if (
         parsed.scheme not in ("https", "http")
@@ -197,47 +199,70 @@ def decode_payload(raw):
     return json.loads(base64.b64decode(raw.encode(), validate=True).decode())
 
 
-def destination_matches(args, remote):
-    parsed = urllib.parse.urlsplit(remote)
-    parts = [part for part in parsed.path.split("/") if part]
-    if len(parts) < 2:
-        return False
-    owner = parts[-2]
-    repo = parts[-1][:-4] if parts[-1].endswith(".git") else parts[-1]
-    if not owner or not repo:
-        return False
-    base = proxy_base()
-    candidates = {
-        remote.rstrip("/"),
-        f"{base}/{owner}/{repo}",
-        f"{base}/{owner}/{repo}.git",
-        f"https://github.com/{owner}/{repo}.git",
-        f"https://github.com/{owner}/{repo}",
-        f"git@github.com:{owner}/{repo}.git",
-        f"git@github.com:{owner}/{repo}",
-        f"ssh://git@github.com/{owner}/{repo}.git",
-        f"ssh://git@github.com/{owner}/{repo}",
-    }
-    if len(args) >= 2 and args[1].strip().rstrip("/") in candidates:
-        return True
+def parse_destination(raw, base):
+    value = (raw or "").strip().rstrip("/")
+    if not value or any(ch.isspace() or ord(ch) < 32 for ch in value):
+        return None
+    parsed = urllib.parse.urlsplit(value)
+    if parsed.scheme in ("http", "https") and parsed.netloc:
+        base_parsed = urllib.parse.urlsplit(base)
+        base_path = base_parsed.path.rstrip("/")
+        if parsed.scheme == base_parsed.scheme and parsed.netloc == base_parsed.netloc:
+            if not base_path or not parsed.path.startswith(base_path + "/"):
+                return None
+            rest = parsed.path[len(base_path) + 1:]
+        elif parsed.hostname and parsed.hostname.lower() in ("github.com", "www.github.com"):
+            rest = parsed.path.lstrip("/")
+        else:
+            return None
+    elif value.startswith("git@github.com:"):
+        rest = value[len("git@github.com:"):]
+    elif value.startswith("ssh://git@github.com/"):
+        rest = value[len("ssh://git@github.com/"):]
+    else:
+        return None
+    rest = rest.strip("/")
+    if rest.endswith(".git"):
+        rest = rest[:-4]
+    parts = [part for part in rest.split("/") if part]
+    if len(parts) != 2:
+        return None
+    owner, repo = parts
+    if owner in (".", "..") or repo in (".", "..") or not owner or not repo:
+        return None
+    return owner, repo
+
+
+def destination(args, base):
+    urls = []
+    if len(args) >= 2 and args[1].strip():
+        urls.append(args[1].strip())
     if args and args[0]:
         completed = run_git(
             ["remote", "get-url", "--push", "--all", args[0]],
             check=False,
         )
         if completed.returncode == 0:
-            urls = completed.stdout.decode(errors="replace").splitlines()
-            if any(url.strip().rstrip("/") in candidates for url in urls):
-                return True
-    return len(args) >= 2 and args[1].strip().rstrip("/") == remote.rstrip("/")
+            urls.extend(
+                line.strip()
+                for line in completed.stdout.decode(errors="replace").splitlines()
+                if line.strip()
+            )
+    for url in urls:
+        found = parse_destination(url, base)
+        if found:
+            return found
+    return None
 
 
 def pre_push(args):
     if os.environ.get("NACHO_GIT_SKIP_INTENT") == "1":
         return 0
-    expected = os.environ.get("NACHO_GIT_REMOTE_URL", "").strip()
-    if not expected or not destination_matches(args, expected):
+    base = proxy_base()
+    target = destination(args, base)
+    if not target:
         return 0
+    owner, repo = target
     lines = [line.split() for line in sys.stdin.read().splitlines() if line.strip()]
     if len(lines) != 1 or len(lines[0]) != 4:
         raise SystemExit("Cloud Git supports exactly one branch update per push")
@@ -259,10 +284,12 @@ def pre_push(args):
         "commits": proof["commits"],
         "shallow": proof["shallow"],
     }
-    remote = remote_url()
     encoded = base64.b64encode(("nacho:" + capability()).encode()).decode()
+    intent_url = (
+        f"{base}/{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(repo, safe='')}.git/nacho-intent"
+    )
     request = urllib.request.Request(
-        remote + "/nacho-intent",
+        intent_url,
         data=json.dumps(payload).encode(),
         method="POST",
         headers={
@@ -302,6 +329,30 @@ def pre_push(args):
     return 0
 
 
+def valid_repo_part(value):
+    return (
+        bool(value)
+        and len(value) <= 100
+        and value not in (".", "..")
+        and all(ch.isalnum() or ch in "-_." for ch in value)
+        and not value.endswith(".git")
+    )
+
+
+def destination_remote(payload):
+    owner = str(payload.get("owner", "")).strip()
+    repo = str(payload.get("repo", "")).strip()
+    if not owner and not repo:
+        return remote_url()
+    if not valid_repo_part(owner) or not valid_repo_part(repo):
+        raise SystemExit("invalid push repository")
+    base = proxy_base()
+    return (
+        f"{base}/{urllib.parse.quote(owner, safe='')}/"
+        f"{urllib.parse.quote(repo, safe='')}.git"
+    )
+
+
 def push_payload(payload):
     branch = str(payload.get("branch", ""))
     source = str(payload.get("source_sha", "")).lower()
@@ -320,7 +371,7 @@ def push_payload(payload):
         raise SystemExit("invalid source commit")
     if expected and (len(expected) != 40 or any(ch not in "0123456789abcdef" for ch in expected)):
         raise SystemExit("invalid expected remote commit")
-    remote = remote_url()
+    remote = destination_remote(payload)
     ref = "refs/heads/" + branch
     refspec = source + ":" + ref
     lease = "--force-with-lease=" + ref + ":" + expected

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::github::{
     GithubAuthMode, GithubCloudAccountView, GithubCloudDeviceFlowView, GithubCloudRepoPolicy,
-    GithubCloudWritePolicy,
+    GithubCloudWritePolicy, GithubGitIdentity,
 };
 use serde_json::Value;
 
@@ -37,6 +37,9 @@ pub(crate) struct ConnectRecord<'a> {
     pub refresh_token_expires_at_ms: Option<u64>,
     pub auth_mode: &'a str,
     pub identity: &'a str,
+    pub identity_id: Option<u64>,
+    pub identity_name: Option<&'a str>,
+    pub identity_email: Option<&'a str>,
     pub app_id: Option<&'a str>,
     pub installation_id: Option<&'a str>,
     pub warning: Option<&'a str>,
@@ -97,6 +100,15 @@ pub(crate) struct DeleteRepoPolicy<'a> {
     pub now: i64,
 }
 
+#[allow(dead_code)]
+pub(crate) struct IdentityUpdate<'a> {
+    pub git_name: Option<&'a str>,
+    pub git_email: Option<&'a str>,
+    pub expected_generation: Option<u64>,
+    pub expected_git_identity_revision: u64,
+    pub now: i64,
+}
+
 #[cfg(target_arch = "wasm32")]
 pub(crate) struct Db(pub worker::SqlStorage);
 #[cfg(not(target_arch = "wasm32"))]
@@ -111,11 +123,17 @@ pub(crate) struct AccountRow {
     pub refresh_token_expires_at_ms: Option<u64>,
     pub auth_mode: Option<String>,
     pub identity: Option<String>,
+    pub identity_id: Option<u64>,
+    pub identity_name: Option<String>,
+    pub identity_email: Option<String>,
     pub app_id: Option<String>,
     pub installation_id: Option<String>,
     pub credential_generation: u64,
     pub policy: GithubCloudWritePolicy,
     pub policy_revision: u64,
+    pub git_name_override: Option<String>,
+    pub git_email_override: Option<String>,
+    pub git_identity_revision: u64,
     pub repo_policies: Vec<GithubCloudRepoPolicy>,
     pub warning: Option<String>,
     pub updated_at_ms: u64,
@@ -132,11 +150,17 @@ impl Default for AccountRow {
             refresh_token_expires_at_ms: None,
             auth_mode: None,
             identity: None,
+            identity_id: None,
+            identity_name: None,
+            identity_email: None,
             app_id: None,
             installation_id: None,
             credential_generation: 0,
             policy: GithubCloudWritePolicy::FullAccess,
             policy_revision: 0,
+            git_name_override: None,
+            git_email_override: None,
+            git_identity_revision: 0,
             repo_policies: Vec::new(),
             warning: None,
             updated_at_ms: 0,
@@ -145,8 +169,45 @@ impl Default for AccountRow {
     }
 }
 
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|item| !item.is_empty())
+}
+
 impl AccountRow {
+    pub(crate) fn default_git_identity(&self) -> GithubGitIdentity {
+        let Some(login) = non_empty(self.identity.as_deref()) else {
+            return GithubGitIdentity {
+                name: "Nacho".to_owned(),
+                email: "nacho@local".to_owned(),
+            };
+        };
+        let name = non_empty(self.identity_name.as_deref())
+            .unwrap_or(login)
+            .to_owned();
+        let email = match non_empty(self.identity_email.as_deref()) {
+            Some(email) => email.to_owned(),
+            None => match self.identity_id {
+                Some(id) => format!("{id}+{login}@users.noreply.github.com"),
+                None => format!("{login}@users.noreply.github.com"),
+            },
+        };
+        GithubGitIdentity { name, email }
+    }
+
+    pub(crate) fn git_identity(&self) -> GithubGitIdentity {
+        let default = self.default_git_identity();
+        GithubGitIdentity {
+            name: non_empty(self.git_name_override.as_deref())
+                .unwrap_or(&default.name)
+                .to_owned(),
+            email: non_empty(self.git_email_override.as_deref())
+                .unwrap_or(&default.email)
+                .to_owned(),
+        }
+    }
+
     pub(crate) fn view(&self) -> GithubCloudAccountView {
+        let git_identity = self.git_identity();
         GithubCloudAccountView {
             connected: self.connected,
             auth_mode: parse_auth_mode(self.auth_mode.as_deref()),
@@ -156,6 +217,10 @@ impl AccountRow {
             credential_generation: self.credential_generation,
             policy: self.policy,
             policy_revision: self.policy_revision,
+            git_identity,
+            git_name_override: non_empty(self.git_name_override.as_deref()).map(str::to_owned),
+            git_email_override: non_empty(self.git_email_override.as_deref()).map(str::to_owned),
+            git_identity_revision: self.git_identity_revision,
             warning: self.warning.clone(),
             capability_version: CAPABILITY_VERSION,
             updated_at_ms: (self.updated_at_ms > 0).then_some(self.updated_at_ms),
@@ -287,6 +352,30 @@ impl Db {
                 "refresh_token_expires_at_ms",
                 "ALTER TABLE github_cloud_account ADD COLUMN refresh_token_expires_at_ms INTEGER",
             ),
+            (
+                "identity_id",
+                "ALTER TABLE github_cloud_account ADD COLUMN identity_id INTEGER",
+            ),
+            (
+                "identity_name",
+                "ALTER TABLE github_cloud_account ADD COLUMN identity_name TEXT",
+            ),
+            (
+                "identity_email",
+                "ALTER TABLE github_cloud_account ADD COLUMN identity_email TEXT",
+            ),
+            (
+                "git_name_override",
+                "ALTER TABLE github_cloud_account ADD COLUMN git_name_override TEXT",
+            ),
+            (
+                "git_email_override",
+                "ALTER TABLE github_cloud_account ADD COLUMN git_email_override TEXT",
+            ),
+            (
+                "git_identity_revision",
+                "ALTER TABLE github_cloud_account ADD COLUMN git_identity_revision INTEGER NOT NULL DEFAULT 0",
+            ),
         ] {
             if !names.contains(&name) {
                 self.exec(ddl, Vec::new())?;
@@ -305,7 +394,7 @@ impl Db {
     pub(crate) fn load(&self) -> Result<AccountRow> {
         let row = self
             .rows(
-                "SELECT connected,token,refresh_token,token_expires_at_ms,refresh_token_expires_at_ms,auth_mode,identity,app_id,installation_id,credential_generation,policy,policy_revision,repo_policies_json,warning,updated_at_ms FROM github_cloud_account WHERE id=1 LIMIT 1",
+                "SELECT connected,token,refresh_token,token_expires_at_ms,refresh_token_expires_at_ms,auth_mode,identity,identity_id,identity_name,identity_email,app_id,installation_id,credential_generation,policy,policy_revision,git_name_override,git_email_override,git_identity_revision,repo_policies_json,warning,updated_at_ms FROM github_cloud_account WHERE id=1 LIMIT 1",
                 vec![],
             )?
             .pop();
@@ -323,6 +412,9 @@ impl Db {
             refresh_token_expires_at_ms: row["refresh_token_expires_at_ms"].as_u64(),
             auth_mode: row["auth_mode"].as_str().map(str::to_owned),
             identity: row["identity"].as_str().map(str::to_owned),
+            identity_id: row["identity_id"].as_u64(),
+            identity_name: row["identity_name"].as_str().map(str::to_owned),
+            identity_email: row["identity_email"].as_str().map(str::to_owned),
             app_id: row["app_id"].as_str().map(str::to_owned),
             installation_id: row["installation_id"].as_str().map(str::to_owned),
             credential_generation: row["credential_generation"].as_u64().unwrap_or_default(),
@@ -331,6 +423,9 @@ impl Db {
                 .and_then(GithubCloudWritePolicy::parse)
                 .unwrap_or_default(),
             policy_revision: row["policy_revision"].as_u64().unwrap_or_default(),
+            git_name_override: row["git_name_override"].as_str().map(str::to_owned),
+            git_email_override: row["git_email_override"].as_str().map(str::to_owned),
+            git_identity_revision: row["git_identity_revision"].as_u64().unwrap_or_default(),
             repo_policies: row["repo_policies_json"]
                 .as_str()
                 .map(decode_repo_policies)
@@ -387,8 +482,19 @@ impl Db {
 
     pub(crate) fn save_connected(&self, record: ConnectRecord<'_>) -> Result<AccountRow> {
         self.ensure_row(record.now)?;
+        let current = self.load()?;
+        let same_account = current
+            .identity
+            .as_deref()
+            .is_some_and(|login| login.eq_ignore_ascii_case(record.identity));
+        let git_name_override = same_account
+            .then_some(current.git_name_override.as_deref())
+            .flatten();
+        let git_email_override = same_account
+            .then_some(current.git_email_override.as_deref())
+            .flatten();
         let changed = self.rows(
-            "UPDATE github_cloud_account SET connected=1,token=?,refresh_token=?,token_expires_at_ms=?,refresh_token_expires_at_ms=?,auth_mode=?,identity=?,app_id=?,installation_id=?,credential_generation=credential_generation+1,warning=?,updated_at_ms=?,disconnected_at_ms=NULL WHERE id=1 AND credential_generation=? AND policy_revision=? RETURNING id",
+            "UPDATE github_cloud_account SET connected=1,token=?,refresh_token=?,token_expires_at_ms=?,refresh_token_expires_at_ms=?,auth_mode=?,identity=?,identity_id=?,identity_name=?,identity_email=?,app_id=?,installation_id=?,credential_generation=credential_generation+1,git_name_override=?,git_email_override=?,git_identity_revision=git_identity_revision+1,warning=?,updated_at_ms=?,disconnected_at_ms=NULL WHERE id=1 AND credential_generation=? AND policy_revision=? RETURNING id",
             vec![
                 record.token.into(),
                 record.refresh_token.into(),
@@ -396,8 +502,13 @@ impl Db {
                 record.refresh_token_expires_at_ms.map(|value| value as i64).into(),
                 record.auth_mode.into(),
                 record.identity.into(),
+                record.identity_id.map(|value| value as i64).into(),
+                record.identity_name.into(),
+                record.identity_email.into(),
                 record.app_id.into(),
                 record.installation_id.into(),
+                git_name_override.into(),
+                git_email_override.into(),
                 record.warning.into(),
                 record.now.into(),
                 (record.expected_generation as i64).into(),
@@ -424,7 +535,7 @@ impl Db {
     ) -> Result<AccountRow> {
         self.ensure_row(now)?;
         let changed = self.rows(
-            "UPDATE github_cloud_account SET connected=0,token=NULL,refresh_token=NULL,token_expires_at_ms=NULL,refresh_token_expires_at_ms=NULL,auth_mode=NULL,identity=NULL,app_id=NULL,installation_id=NULL,credential_generation=credential_generation+1,warning=?,updated_at_ms=?,disconnected_at_ms=? WHERE id=1 AND credential_generation=? AND policy_revision=? RETURNING id",
+            "UPDATE github_cloud_account SET connected=0,token=NULL,refresh_token=NULL,token_expires_at_ms=NULL,refresh_token_expires_at_ms=NULL,auth_mode=NULL,identity=NULL,identity_id=NULL,identity_name=NULL,identity_email=NULL,app_id=NULL,installation_id=NULL,credential_generation=credential_generation+1,git_identity_revision=git_identity_revision+1,warning=?,updated_at_ms=?,disconnected_at_ms=? WHERE id=1 AND credential_generation=? AND policy_revision=? RETURNING id",
             vec![
                 warning.into(),
                 now.into(),
@@ -452,7 +563,7 @@ impl Db {
     ) -> Result<AccountRow> {
         self.ensure_row(now)?;
         let changed = self.rows(
-            "UPDATE github_cloud_account SET connected=0,token=NULL,refresh_token=NULL,token_expires_at_ms=NULL,refresh_token_expires_at_ms=NULL,auth_mode=NULL,identity=NULL,app_id=NULL,installation_id=NULL,credential_generation=credential_generation+1,policy='full_access',policy_revision=policy_revision+1,repo_policies_json='[]',warning=?,updated_at_ms=?,disconnected_at_ms=? WHERE id=1 AND credential_generation=? AND policy_revision=? RETURNING id",
+            "UPDATE github_cloud_account SET connected=0,token=NULL,refresh_token=NULL,token_expires_at_ms=NULL,refresh_token_expires_at_ms=NULL,auth_mode=NULL,identity=NULL,identity_id=NULL,identity_name=NULL,identity_email=NULL,app_id=NULL,installation_id=NULL,credential_generation=credential_generation+1,policy='full_access',policy_revision=policy_revision+1,git_name_override=NULL,git_email_override=NULL,git_identity_revision=git_identity_revision+1,repo_policies_json='[]',warning=?,updated_at_ms=?,disconnected_at_ms=? WHERE id=1 AND credential_generation=? AND policy_revision=? RETURNING id",
             vec![
                 "Cloud GitHub was reset. Connect an account in Cloud settings.".into(),
                 now.into(),
@@ -532,6 +643,41 @@ impl Db {
                 409,
                 "conflict",
                 "Cloud GitHub policy changed. Refresh settings and retry.",
+            ));
+        }
+        self.load()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_git_identity(&self, update: IdentityUpdate<'_>) -> Result<AccountRow> {
+        self.ensure_row(update.now)?;
+        let current = self.load()?;
+        if current.git_identity_revision != update.expected_git_identity_revision
+            || update
+                .expected_generation
+                .is_some_and(|value| value != current.credential_generation)
+        {
+            return Err(AuthorityError::new(
+                409,
+                "conflict",
+                "Cloud GitHub identity changed. Refresh settings and retry.",
+            ));
+        }
+        let changed = self.rows(
+            "UPDATE github_cloud_account SET git_name_override=?,git_email_override=?,git_identity_revision=git_identity_revision+1,updated_at_ms=? WHERE id=1 AND credential_generation=? AND git_identity_revision=? RETURNING id",
+            vec![
+                update.git_name.into(),
+                update.git_email.into(),
+                update.now.into(),
+                (current.credential_generation as i64).into(),
+                (current.git_identity_revision as i64).into(),
+            ],
+        )?;
+        if changed.is_empty() {
+            return Err(AuthorityError::new(
+                409,
+                "conflict",
+                "Cloud GitHub identity changed. Refresh settings and retry.",
             ));
         }
         self.load()

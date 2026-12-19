@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import workerDefault, { NachoSessionDo } from "./build/index.js";
+import { handleGhProxy } from "./gh_proxy.mjs";
 import { handleGitProxy } from "./git_proxy.mjs";
 
 const SANDBOX_PORT = 8080;
@@ -362,6 +363,9 @@ class NachoWorkerEntrypoint extends workerDefault {
     }
     if (url.pathname.startsWith("/git/v1/")) {
       return handleGitProxy(request, bindings);
+    }
+    if (url.pathname.startsWith("/gh/v1/")) {
+      return handleGhProxy(request, bindings);
     }
     return super.fetch(request, bindings, context);
   }
