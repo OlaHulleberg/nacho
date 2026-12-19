@@ -28,4 +28,32 @@ EOF
     export GH_REPO="$NACHO_GH_FALLBACK_REPO"
   fi
 fi
+if [ "$1" = "repo" ] && [ "$2" = "view" ] && [ -n "${GH_REPO:-}" ]; then
+  shift 2
+  has_repo=0
+  skip=0
+  for arg in "$@"; do
+    if [ "$skip" = "1" ]; then
+      skip=0
+      continue
+    fi
+    case "$arg" in
+      --json|-q|--jq|-t|--template|-b|--branch)
+        skip=1
+        ;;
+      --)
+        ;;
+      -*)
+        ;;
+      *)
+        has_repo=1
+        break
+        ;;
+    esac
+  done
+  if [ "$has_repo" = "0" ]; then
+    exec /usr/bin/gh repo view "$GH_REPO" "$@"
+  fi
+  exec /usr/bin/gh repo view "$@"
+fi
 exec /usr/bin/gh "$@"

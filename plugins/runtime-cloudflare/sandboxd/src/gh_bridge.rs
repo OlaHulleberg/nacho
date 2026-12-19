@@ -130,4 +130,68 @@ mod tests {
         assert_eq!(run("")?, "");
         Ok(())
     }
+
+    fn repo_view_output(
+        dir: &Path,
+        script: &str,
+        args: &[&str],
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let output = Command::new("sh")
+            .current_dir(dir)
+            .env_remove("GH_REPO")
+            .env("NACHO_GH_FALLBACK_REPO", "bound/project")
+            .args(["-c", script, "gh"])
+            .args(args)
+            .output()?;
+        assert!(output.status.success());
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    #[test]
+    fn repo_view_uses_resolved_repository_when_omitted() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let fake = dir.path().join("gh");
+        fs::write(&fake, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n")?;
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+        let script =
+            WRAPPER_SOURCE.replace("exec /usr/bin/gh", &format!("exec {}", fake.display()));
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/octocat/Hello-World.git",
+            ][..],
+        ] {
+            assert!(
+                Command::new("git")
+                    .current_dir(dir.path())
+                    .args(args)
+                    .status()?
+                    .success()
+            );
+        }
+        assert_eq!(
+            repo_view_output(dir.path(), &script, &["repo", "view", "--json", "x"])?,
+            "repo\nview\noctocat/Hello-World\n--json\nx\n"
+        );
+        assert_eq!(
+            repo_view_output(
+                dir.path(),
+                &script,
+                &["repo", "view", "--branch", "main", "--json", "x"],
+            )?,
+            "repo\nview\noctocat/Hello-World\n--branch\nmain\n--json\nx\n"
+        );
+        assert_eq!(
+            repo_view_output(dir.path(), &script, &["repo", "view", "other/repo", "--json", "x"])?,
+            "repo\nview\nother/repo\n--json\nx\n"
+        );
+        assert_eq!(
+            repo_view_output(dir.path(), &script, &["pr", "list"])?,
+            "pr\nlist\n"
+        );
+        Ok(())
+    }
 }
