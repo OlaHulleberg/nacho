@@ -11,6 +11,7 @@ nacho-contracts = { workspace = true }
 nacho-kernel = { workspace = true }
 nacho-host-local = { path = "../nacho-host-local" }
 ratatui = "0.29"
+roxmltree = "0.21"
 crossterm = { version = "0.28", features = ["event-stream"] }
 unicode-width = "0.2"
 serde = { workspace = true }

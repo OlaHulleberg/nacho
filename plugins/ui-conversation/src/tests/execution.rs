@@ -171,7 +171,8 @@ fn reused_ids_and_switching_sessions_keep_code_output_scoped() {
     draft(&host, json!({"call_id":"same","text":"current output"}));
     let root = serde_json::from_str(&render(&host)).unwrap();
     let card = find_card(&root, "tool-sess-tools-3-same").unwrap();
-    assert_eq!(card["title"], "Code");
+    assert_eq!(card["title"], "console.log(1)");
+    assert!(card["icon"].as_str().unwrap().contains("Run code"));
     assert_eq!(
         card["children"][0]["children"][0]["value"],
         "console.log(1)"
@@ -185,4 +186,61 @@ fn reused_ids_and_switching_sessions_keep_code_output_scoped() {
     let switched = render(&host);
     assert!(!switched.contains("current output"));
     assert!(switched.contains("tool-switched-3-same"));
+}
+
+#[test]
+fn described_commands_keep_their_identity_and_context_through_failure() {
+    let host = host_for(&[]);
+    let call = tool_event(
+        1,
+        "tool_call",
+        json!({
+            "call_id": "cmd", "name": "code_exec",
+            "arguments": {"language":"sh", "description":"Run checks", "code":"make check"}
+        }),
+    );
+    let mut log = host.events.lock().unwrap();
+    log.get_mut("sess-tools").unwrap().push(call);
+    drop(log);
+    let root = serde_json::from_str(&render(&host)).unwrap();
+    let live = find_card(&root, "tool-sess-tools-1-cmd").unwrap();
+    assert_eq!(live["title"], "Run checks");
+    assert!(live["icon"].as_str().unwrap().contains("Shell command"));
+    assert_eq!(live["children"][0]["children"][0]["value"], "$ make check");
+    assert_eq!(live["trailing"], "running");
+    assert!(live["subtitle"].is_null());
+    let mut log = host.events.lock().unwrap();
+    log.get_mut("sess-tools").unwrap().push(tool_event(
+        2,
+        "tool_result",
+        json!({"call_id":"cmd","result":{"exit_code":2,"backend_used":"container","stderr":"bad"}}),
+    ));
+    drop(log);
+    let root = serde_json::from_str(&render(&host)).unwrap();
+    let failed = find_card(&root, "tool-sess-tools-1-cmd").unwrap();
+    assert_eq!(failed["title"], live["title"]);
+    assert_eq!(failed["icon"], live["icon"]);
+    assert_eq!(failed["subtitle"], "container · exit 2");
+    assert_eq!(failed["trailing"], "failed");
+    assert_eq!(failed["default_open"], false);
+    assert_eq!(failed["children"][1]["value"], "bad");
+}
+
+#[test]
+fn legacy_exec_previews_one_line_without_truncating_the_input() {
+    let host = host_for(&[]);
+    let code = format!("\n{}\nsecond line", "λ".repeat(120));
+    let call = tool_event(
+        1,
+        "tool_call",
+        json!({"call_id":"legacy","code":code,"language":"js"}),
+    );
+    let mut log = host.events.lock().unwrap();
+    log.get_mut("sess-tools").unwrap().push(call);
+    drop(log);
+    let root = serde_json::from_str(&render(&host)).unwrap();
+    let card = find_card(&root, "tool-sess-tools-1-legacy").unwrap();
+    assert_eq!(card["title"], format!("{}…", "λ".repeat(95)));
+    assert_eq!(card["children"][0]["children"][0]["value"], code);
+    assert!(card["icon"].as_str().unwrap().contains("Run code"));
 }

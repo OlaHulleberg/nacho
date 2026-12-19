@@ -4,19 +4,12 @@ use serde_json::{Value, json};
 
 use crate::nodes::{self, Action};
 
+use super::tool_icons::{self, Icon};
 use super::{ToolIndex, ToolResult, execution};
 
 pub(super) fn tool_call(event: &SessionEvent, tools: &ToolIndex) -> UiNode {
-    disclosure(event, tools, false)
-}
-
-pub(super) fn grouped_file(event: &SessionEvent, tools: &ToolIndex) -> UiNode {
-    disclosure(event, tools, true)
-}
-
-fn disclosure(event: &SessionEvent, tools: &ToolIndex, grouped: bool) -> UiNode {
     let name = tool_name(event);
-    let id = if execution::is_exec(&name) {
+    let id = if execution::is_exec(name) {
         execution::card_id(event)
     } else {
         tools.ui_id(event, "tool")
@@ -28,25 +21,21 @@ fn disclosure(event: &SessionEvent, tools: &ToolIndex, grouped: bool) -> UiNode 
     } else {
         UiTone::Danger
     };
-    let children = tool_body(event, &name, result);
+    let children = tool_body(event, name, result);
+    let (icon, title) = header(event, name, result);
+    let subtitle = tool_subtitle(event, name, result).filter(|text| *text != title);
     let collapsible = UiNode::Collapsible {
         id: id.clone(),
-        title: if grouped {
-            arg_str(event, "path")
-                .map(str::to_owned)
-                .unwrap_or_else(|| tool_title(event, &name, result))
-        } else {
-            tool_title(event, &name, result)
-        },
-        subtitle: tool_subtitle(event, &name, result),
-        trailing: Some(tool_trailing(&name, result)),
-        icon: Some(tool_icon(&name, result).to_owned()),
+        title,
+        subtitle,
+        trailing: Some(tool_trailing(name, result)),
+        icon: Some(icon.svg()),
         tone,
         default_open: false,
         live: result.is_none(),
         children,
     };
-    let links = spawned_thread_links(&name, result, &id);
+    let links = spawned_thread_links(name, result, &id);
     if links.is_empty() {
         return collapsible;
     }
@@ -81,7 +70,7 @@ fn tool_body(event: &SessionEvent, name: &str, result: Option<&ToolResult>) -> V
         children.push(UiNode::Collapsible {
             id: format!("tool-details-{}", event.seq),
             title: "Details".into(),
-            subtitle: Some(name.to_owned()),
+            subtitle: Some(raw_name(event).to_owned()),
             trailing: None,
             icon: None,
             tone: UiTone::Muted,
@@ -198,7 +187,7 @@ fn arg_u64(event: &SessionEvent, key: &str) -> Option<u64> {
         .and_then(Value::as_u64)
 }
 
-fn compact_snippet(text: &str, max_chars: usize) -> String {
+pub(super) fn compact_snippet(text: &str, max_chars: usize) -> String {
     let first = text.lines().next().unwrap_or(text).trim();
     if first.chars().count() <= max_chars {
         return first.to_owned();
@@ -207,64 +196,58 @@ fn compact_snippet(text: &str, max_chars: usize) -> String {
     format!("{prefix}…")
 }
 
-fn tool_title(event: &SessionEvent, name: &str, result: Option<&ToolResult>) -> String {
-    match name {
-        "read_file" | "write_file" | "edit_file" => {
-            let action = match name {
-                "read_file" => "Read",
-                "write_file" => "Write",
-                _ => "Edit",
-            };
-            let path = arg_str(event, "path")
-                .or_else(|| result.and_then(|item| item.file_path.as_deref()))
-                .unwrap_or("file");
-            format!("{action} {path}")
-        }
-        "run_command" | "code_exec" => execution::title(event, name).to_owned(),
-        "list_files" => arg_str(event, "path")
-            .map_or_else(|| "List files".to_owned(), |path| format!("List {path}")),
-        "search_files" => arg_str(event, "query")
-            .map_or_else(|| "Search files".to_owned(), |q| format!("Search \"{q}\"")),
-        other => orchestration_tool_title(event, other),
+fn header(event: &SessionEvent, name: &str, result: Option<&ToolResult>) -> (Icon, String) {
+    if execution::is_exec(name) {
+        return execution::header(event, name);
     }
+    let Some(icon) = tool_icons::lookup(name) else {
+        let raw = raw_name(event);
+        let icon = if name != raw || raw.starts_with("mcp_") {
+            tool_icons::EXTENSION
+        } else {
+            tool_icons::TOOL
+        };
+        return (icon, raw.to_owned());
+    };
+    let title = match name {
+        "read_file" | "write_file" | "edit_file" => {
+            arg_str(event, "path").or_else(|| result.and_then(|item| item.file_path.as_deref()))
+        }
+        "list_files" | "plugin_load_file" => arg_str(event, "path"),
+        "search_files" | "web_search" | "list_threads" => arg_str(event, "query"),
+        "web_fetch" => arg_str(event, "url").and_then(page_target),
+        "ask_user" | "launch_thread" | "swarm_title" => arg_str(event, "title"),
+        "delegate_task" => arg_str(event, "title").or_else(|| arg_str(event, "task")),
+        "orchestrator_capabilities" => arg_str(event, "search"),
+        "task_status" | "task_cancel" => arg_str(event, "task_id"),
+        "read_thread" | "wait_thread" | "send_to_thread" => arg_str(event, "thread_id"),
+        "swarm_post" => arg_str(event, "body"),
+        "swarm_add" | "swarm_kill" => {
+            let worker = arg_str(event, "name").map(|worker| format!("@{worker}"));
+            return (icon, worker.unwrap_or_else(|| icon.label.to_owned()));
+        }
+        "nacho_docs" => arg_str(event, "topic"),
+        "ui_register_surface" | "ui_remove_surface" => arg_str(event, "surface_id"),
+        "plugin_scaffold" | "plugin_repo_add" => arg_str(event, "name"),
+        "plugin_repo_refresh" => arg_str(event, "repo_id"),
+        _ => arg_str(event, "plugin_id"),
+    };
+    let title = title
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or(icon.label);
+    let title = match name {
+        "swarm_post" | "delegate_task" => compact_snippet(title, 96),
+        _ => title.to_owned(),
+    };
+    (icon, title)
 }
 
-fn orchestration_tool_title(event: &SessionEvent, name: &str) -> String {
-    match name {
-        "orchestrator_capabilities" => "Inspect capabilities".to_owned(),
-        "delegate_task" => arg_str(event, "title")
-            .or_else(|| arg_str(event, "task"))
-            .map_or_else(
-                || "Delegate subagent".to_owned(),
-                |text| format!("Delegate: {}", compact_snippet(text, 44)),
-            ),
-        "task_status" => arg_str(event, "task_id")
-            .map_or_else(|| "Check subagent".to_owned(), |id| format!("Status {id}")),
-        "task_cancel" => arg_str(event, "task_id")
-            .map_or_else(|| "Cancel subagent".to_owned(), |id| format!("Cancel {id}")),
-        "launch_thread" => arg_str(event, "title")
-            .map_or_else(|| "Launch thread".to_owned(), |t| format!("Launch \"{t}\"")),
-        "list_threads" => "List threads".to_owned(),
-        "read_thread" => arg_str(event, "thread_id")
-            .map_or_else(|| "Read thread".to_owned(), |id| format!("Read {id}")),
-        "send_to_thread" => arg_str(event, "thread_id")
-            .map_or_else(|| "Message thread".to_owned(), |id| format!("Send to {id}")),
-        "wait_thread" => arg_str(event, "thread_id")
-            .map_or_else(|| "Wait for thread".to_owned(), |id| format!("Wait {id}")),
-        "swarm_title" => arg_str(event, "title")
-            .map_or_else(|| "Name swarm".to_owned(), |t| format!("Swarm: {t}")),
-        "swarm_add" => arg_str(event, "name")
-            .map_or_else(|| "Spawn swarm worker".to_owned(), |n| format!("Spawn @{n}")),
-        "swarm_post" => arg_str(event, "body").map_or_else(
-            || "Post to swarm".to_owned(),
-            |body| format!("Board: {}", compact_snippet(body, 48)),
-        ),
-        "swarm_read" => "Read swarm board".to_owned(),
-        "swarm_status" => "Swarm status".to_owned(),
-        "swarm_kill" => arg_str(event, "name")
-            .map_or_else(|| "Stop worker".to_owned(), |n| format!("Kill @{n}")),
-        _ => name.to_owned(),
-    }
+fn page_target(url: &str) -> Option<&str> {
+    let address = url.split(['?', '#']).next()?;
+    let address = address.split_once("://").map_or(address, |(_, rest)| rest);
+    let authority = address.split('/').next()?;
+    let start = authority.rfind('@').map_or(0, |index| index + 1);
+    address.get(start..).filter(|text| !text.is_empty())
 }
 
 fn tool_subtitle(
@@ -282,24 +265,8 @@ fn tool_subtitle(
     if matches!(name, "write_file" | "edit_file") {
         return None;
     }
-    if matches!(name, "run_command" | "code_exec") {
-        let tier = result
-            .and_then(|item| item.backend_used.as_deref())
-            .and_then(backend_tier);
-        if let Some(item) = result
-            && !is_ok(item)
-        {
-            return match (tier, item.exit_code.filter(|&code| code != 0)) {
-                (Some(label), Some(code)) => Some(format!("{label} · exit {code}")),
-                (None, Some(code)) => Some(format!("exit {code}")),
-                (Some(label), None) => Some(label.to_owned()),
-                (None, None) => None,
-            };
-        }
-        return match (arg_str(event, "description"), tier) {
-            (Some(description), Some(label)) => Some(format!("{description} · {label}")),
-            (description, label) => description.or(label).map(str::to_owned),
-        };
+    if execution::is_exec(name) {
+        return execution::subtitle(result?);
     }
     let item = result?;
     if !item.summary.is_empty() {
@@ -309,19 +276,6 @@ fn tool_subtitle(
         return Some(backend.clone());
     }
     item.file_path.clone()
-}
-
-fn backend_tier(backend: &str) -> Option<&'static str> {
-    let lower = backend.to_ascii_lowercase();
-    if lower.contains("container") {
-        Some("container")
-    } else if lower.contains("shell") || lower.contains("isolate") {
-        Some("isolate")
-    } else if lower.contains("wasm") {
-        Some("wasm")
-    } else {
-        None
-    }
 }
 
 fn tool_trailing(name: &str, result: Option<&ToolResult>) -> String {
@@ -343,36 +297,27 @@ fn tool_trailing(name: &str, result: Option<&ToolResult>) -> String {
     "ok".to_owned()
 }
 
-fn tool_icon(name: &str, result: Option<&ToolResult>) -> &'static str {
-    match name {
-        "read_file" => "eye",
-        "write_file" | "edit_file" => "file-pen-line",
-        "list_files" => "folder",
-        "search_files" => "search",
-        "web_fetch" => "globe",
-        "orchestrator_capabilities" | "delegate_task" | "task_status" | "task_cancel" => "bot",
-        "launch_thread" | "list_threads" | "read_thread" | "send_to_thread" | "wait_thread" => {
-            "git-fork"
-        }
-        "swarm_title" | "swarm_add" | "swarm_post" | "swarm_read" | "swarm_status"
-        | "swarm_kill" => "users",
-        "run_command" | "code_exec" => "terminal",
-        _ => match result {
-            Some(item) if !item.files_modified.is_empty() || item.file_path.is_some() => {
-                "file-pen-line"
+fn raw_name(event: &SessionEvent) -> &str {
+    event.payload["name"]
+        .as_str()
+        .or_else(|| event.payload["tool"].as_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| {
+            if event.payload["code"].is_string() || arg_str(event, "code").is_some() {
+                "code_exec"
+            } else if arg_str(event, "command").is_some() {
+                "run_command"
+            } else {
+                "Unknown tool"
             }
-            _ => "terminal",
-        },
-    }
+        })
 }
 
-pub(super) fn tool_name(event: &SessionEvent) -> String {
-    event
-        .payload
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or("code_exec")
-        .to_owned()
+pub(super) fn tool_name(event: &SessionEvent) -> &str {
+    let raw = raw_name(event);
+    let local = raw.rsplit("__").next().unwrap_or(raw);
+    local.rsplit(':').next().unwrap_or(local)
 }
 
 pub(super) fn output(result: &ToolResult) -> Vec<UiNode> {

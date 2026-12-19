@@ -168,6 +168,7 @@ const SVG_ELEMENTS = new Set([
 ]);
 
 const SVG_ATTRIBUTES = new Set([
+  "aria-label",
   "viewbox",
   "d",
   "cx",
@@ -369,6 +370,7 @@ export function icon(name, size, options = {}) {
   if (inline) {
     const parsed = sanitizeSvg(inline, `-i${++svgScopeCounter}`);
     const attrs = parsed ? parsed.attrs : {};
+    const label = attrs["aria-label"]?.trim() || undefined;
     return s(
       "svg",
       {
@@ -381,7 +383,9 @@ export function icon(name, size, options = {}) {
         "stroke-width": attrs["stroke-width"],
         "stroke-linecap": attrs["stroke-linecap"],
         "stroke-linejoin": attrs["stroke-linejoin"],
-        "aria-hidden": "true",
+        role: label ? "img" : undefined,
+        "aria-label": label,
+        "aria-hidden": label ? undefined : "true",
       },
       parsed ? parsed.children : [],
     );

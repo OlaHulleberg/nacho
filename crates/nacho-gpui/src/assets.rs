@@ -26,6 +26,13 @@ fn inline_svg(icon: &str) -> Option<&str> {
         .or_else(|| trimmed.starts_with("<svg").then_some(trimmed))
 }
 
+pub fn icon_label(icon: &str) -> Option<String> {
+    let svg = inline_svg(icon).filter(|svg| svg.contains("aria-label"))?;
+    let document = roxmltree::Document::parse(svg).ok()?;
+    let label = document.root_element().attribute("aria-label")?.trim();
+    (!label.is_empty()).then(|| label.to_owned())
+}
+
 fn has_explicit_color(svg: &str) -> bool {
     let lower = svg.to_ascii_lowercase();
     lower.contains("fill=\"#")
@@ -127,6 +134,15 @@ impl AssetSource for NachoAssets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_root_svg_labels_become_tooltips() {
+        let icon = r#"<svg aria-label=" Move up "><path d="M1 2L2 1"/></svg>"#;
+        assert_eq!(icon_label(icon).as_deref(), Some("Move up"));
+        assert_eq!(icon_label("arrow-up"), None);
+        assert_eq!(icon_label(r#"<svg><path aria-label="nested"/></svg>"#), None);
+        assert_eq!(icon_label(r#"svg:<svg aria-label="partial">"#), None);
+    }
 
     #[test]
     fn named_view_icons_resolve() {

@@ -163,6 +163,27 @@ fn input_buffer_and_keybinding_scoping_work() {
 }
 
 #[test]
+fn narrow_disclosure_keeps_svg_glyph_and_status() {
+    let snapshot = UiSnapshot {
+        root: Some(UiNode::Collapsible {
+            id: "item".into(),
+            title: "A long title that exceeds the viewport".into(),
+            subtitle: None,
+            trailing: Some("failed".into()),
+            icon: Some(r#"<svg data-glyph="λ"><path d="M1 1h2"/></svg>"#.into()),
+            tone: UiTone::Danger,
+            default_open: false,
+            live: false,
+            children: Vec::new(),
+        }),
+        ..UiSnapshot::default()
+    };
+    let screen = render_to_string(&snapshot, &mut TuiState::default(), 24, 2);
+    assert!(screen.contains("▸ λ A long"));
+    assert!(screen.contains("… (failed)"));
+}
+
+#[test]
 fn composer_typing_and_enter_dispatches_fields_and_clears() {
     let snapshot = UiSnapshot {
         root: Some(UiNode::Composer {

@@ -2,6 +2,7 @@ use nacho_contracts::exec::ExecStreams;
 use nacho_contracts::session::SessionEvent;
 use nacho_contracts::ui::{Axis, Justify, NodeStyle, UiNode, UiPatchOp, UiTone, apply_patch_op};
 
+use super::tool_icons::{self, Icon};
 use super::{History, ToolResult, arg_str, event_call_id, is_ok, tools};
 use crate::nodes;
 
@@ -31,21 +32,59 @@ fn is_shell(language: &str) -> bool {
     matches!(language, "shell" | "sh" | "bash" | "zsh")
 }
 
-pub(super) fn title(event: &SessionEvent, name: &str) -> &'static str {
-    if is_shell(language(event, name)) {
-        "Shell"
+pub(super) fn header(event: &SessionEvent, name: &str) -> (Icon, String) {
+    let icon = if is_shell(language(event, name)) {
+        tool_icons::SHELL
     } else {
-        "Code"
+        tool_icons::CODE
+    };
+    let title = match arg_str(event, "description") {
+        Some(description) => description.to_owned(),
+        None => tools::compact_snippet(source(event).unwrap_or("No input").trim(), 96),
+    };
+    (icon, title)
+}
+
+pub(super) fn subtitle(result: &ToolResult) -> Option<String> {
+    let tier = result.backend_used.as_deref().and_then(backend_tier);
+    match (
+        tier,
+        result.exit_code.filter(|&code| code != 0 && !is_ok(result)),
+    ) {
+        (Some(label), Some(code)) => Some(format!("{label} · exit {code}")),
+        (None, Some(code)) => Some(format!("exit {code}")),
+        (label, None) => label.map(str::to_owned),
     }
 }
 
-fn input(event: &SessionEvent, name: &str) -> Vec<UiNode> {
+fn backend_tier(backend: &str) -> Option<&'static str> {
+    let lower = backend.to_ascii_lowercase();
+    if lower.contains("container") {
+        Some("container")
+    } else if lower.contains("shell") || lower.contains("isolate") {
+        Some("isolate")
+    } else if lower.contains("wasm") {
+        Some("wasm")
+    } else {
+        None
+    }
+}
+
+fn source(event: &SessionEvent) -> Option<&str> {
     let args = &event.payload["arguments"];
-    let code = [&args["command"], &args["code"], &event.payload["code"]]
-        .into_iter()
-        .filter_map(|value| value.as_str())
-        .find(|value| !value.trim().is_empty());
-    let Some(code) = code else {
+    [
+        &args["command"],
+        &args["code"],
+        &event.payload["code"],
+        args,
+    ]
+    .into_iter()
+    .filter_map(|value| value.as_str())
+    .find(|value| !value.trim().is_empty())
+}
+
+fn input(event: &SessionEvent, name: &str) -> Vec<UiNode> {
+    let Some(code) = source(event) else {
         return tools::call_input(event);
     };
     let language = language(event, name);

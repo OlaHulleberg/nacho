@@ -2,6 +2,7 @@ mod execution;
 mod model_switch;
 mod patch;
 pub(crate) mod subagents;
+mod tool_icons;
 mod tools;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -127,7 +128,7 @@ pub(crate) fn build_history(
     let exec_targets = events
         .iter()
         .filter(|e| e.kind == "tool_call" && !tools.duplicate_calls.contains(&e.seq))
-        .filter(|e| tools.result(e).is_none() && execution::is_exec(&tool_name(e)))
+        .filter(|e| tools.result(e).is_none() && execution::is_exec(tool_name(e)))
         .map(|e| (event_call_id(e).to_owned(), execution::card_id(e)))
         .collect();
     History {
@@ -393,10 +394,7 @@ pub(crate) fn has_active_tool(nodes: &[UiNode]) -> bool {
 }
 
 fn is_file_rw(event: &SessionEvent) -> bool {
-    matches!(
-        tool_name(event).as_str(),
-        "read_file" | "write_file" | "edit_file"
-    )
+    matches!(tool_name(event), "read_file" | "write_file" | "edit_file")
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -464,15 +462,7 @@ fn file_rw_group(group: &[&SessionEvent], tools: &ToolIndex) -> UiNode {
         || "tool-rw-group-group".to_owned(),
         |e| tools.ui_id(e, "tool-rw-group"),
     );
-    let children = group
-        .iter()
-        .map(|e| tools::grouped_file(e, tools))
-        .collect();
-    let icon = if stats.writes > 0 {
-        "file-pen-line"
-    } else {
-        "eye"
-    };
+    let children = group.iter().map(|e| tool_call(e, tools)).collect();
     let subtitle = (!stats.names.is_empty()).then(|| summarize_names(&stats.names));
     let tone = if stats.status == GroupStatus::Failed {
         UiTone::Danger
@@ -484,7 +474,7 @@ fn file_rw_group(group: &[&SessionEvent], tools: &ToolIndex) -> UiNode {
         title: file_rw_group_title(stats.reads, stats.writes),
         subtitle,
         trailing: Some(file_rw_group_trailing(&stats)),
-        icon: Some(icon.to_owned()),
+        icon: Some(tool_icons::FILES.svg()),
         tone,
         default_open: false,
         live: stats.status == GroupStatus::Running,
@@ -1000,7 +990,8 @@ mod tests {
         let running = tool_call(&call, &ToolIndex::default());
         assert!(has_active_tool(std::slice::from_ref(&running)));
         let value = json!(running);
-        assert_eq!(value["title"], "Shell");
+        assert_eq!(value["title"], "echo sample");
+        assert_eq!(value["icon"], tool_icons::SHELL.svg());
         assert_eq!(value["trailing"], "running");
         assert_eq!(value["default_open"], false);
         assert_eq!(
@@ -1021,6 +1012,29 @@ mod tests {
         assert_eq!(row["trailing"], "failed");
         assert_eq!(row["tone"], "danger");
         assert_eq!(row["default_open"], false);
+    }
+
+    #[test]
+    fn tool_rows_lead_with_the_target_and_keep_namespaced_details() {
+        for (name, args, title, icon) in [
+            ("read_file", json!({"path":"a.rs"}), "a.rs", "Read file"),
+            ("write_file", json!({"path":"a.rs"}), "a.rs", "Write file"),
+            ("edit_file", json!({"path":"a.rs"}), "a.rs", "Edit file"),
+            ("list_files", json!({"path":"src"}), "src", "List files"),
+            ("search_files", json!({"query":"needle"}), "needle", "Search files"),
+            ("web_fetch", json!({"url":"https://user@example.com/@docs?key=hidden"}), "example.com/@docs", "Fetch page"),
+            ("mcp__bridge__send_to_thread", json!({"thread_id":"one"}), "one", "Send to thread"),
+            ("bridge:swarm_add", json!({"name":"scout"}), "@scout", "Add worker"),
+            ("mcp__bridge__lookup", json!({}), "mcp__bridge__lookup", "Connected tool"),
+            ("custom_action", json!({}), "custom_action", "Tool"),
+        ] {
+            let call = event(1, "tool_call", json!({"name":name, "arguments":args}));
+            let card = json!(tool_call(&call, &ToolIndex::default()));
+            assert_eq!(card["title"], title, "{name}");
+            assert_eq!(card["children"][0]["subtitle"], name);
+            assert_eq!(card["default_open"], false);
+            assert!(card["icon"].as_str().is_some_and(|svg| svg.contains(icon)), "{name}");
+        }
     }
 
     #[test]
@@ -1086,7 +1100,7 @@ mod tests {
         let rendered = serde_json::to_string(&build(&history, &BTreeMap::new(), &providers)).unwrap();
         let first_group = rendered.find("1 write, 1 read");
         let mid_text = rendered.find("Wrote a.rs and checked b.rs, now updating c.rs.");
-        let second_write = rendered.find("Write c.rs");
+        let second_write = rendered.find(r#""title":"c.rs""#);
         let final_text = rendered.find("All done.");
         assert!(rendered.find("2 writes").is_none());
         assert!(first_group.is_some());

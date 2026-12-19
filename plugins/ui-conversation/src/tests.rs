@@ -1069,7 +1069,7 @@ fn tool_event(seq: u64, kind: &str, payload: Value) -> SessionEvent {
 }
 
 #[test]
-fn tool_rows_show_description_eye_and_write_diff() {
+fn tool_rows_show_description_and_distinct_file_operations() {
     let host = FakeHost {
         providers: Mutex::new(provider_state(true)),
         runtimes: Mutex::new(runtimes(true)),
@@ -1097,9 +1097,10 @@ fn tool_rows_show_description_eye_and_write_diff() {
     assert!(tree.contains("Fetch Remote egress IP"));
     assert!(tree.contains("1 write, 1 read"));
     assert!(tree.contains("main.rs, scratch.txt"));
-    assert!(tree.contains("\"icon\":\"eye\""));
+    assert!(tree.contains("File activity"));
+    assert!(tree.contains("Read file"));
     assert!(tree.contains("\"title\":\"src/main.rs\""));
-    assert!(tree.contains("\"icon\":\"file-pen-line\""));
+    assert!(tree.contains("Write file"));
     assert!(tree.contains("\"title\":\"scratch.txt\""));
     assert!(tree.contains("\"+3 -1\""));
     assert!(tree.contains("Copy message"));
@@ -1563,7 +1564,9 @@ fn subagent_grouping_degrades_when_orchestration_is_unavailable() {
     let tree = render(&host);
     assert!(!tree.contains("subagents-group"));
     assert!(tree.contains("tool-d1"));
-    assert!(tree.contains("Delegate: Investigate"));
+    assert!(tree.contains(r#""title":"Investigate""#));
+    assert!(tree.contains("Delegate task"));
+    assert!(tree.contains("Watch subagent"));
 }
 
 fn subagent_composer_providers() -> Value {

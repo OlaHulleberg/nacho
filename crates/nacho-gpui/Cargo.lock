@@ -4767,6 +4767,7 @@ dependencies = [
  "nacho-host-local",
  "nacho-kernel",
  "reqwest 0.13.5",
+ "roxmltree 0.21.2",
  "serde",
  "serde_json",
  "tokio",
