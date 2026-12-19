@@ -10,7 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "4"
+VERSION = "5"
 ZERO_OID = "0" * 40
 MAX_PROOF_COMMITS = 128
 MAX_PROOF_BYTES = 512 * 1024
@@ -255,6 +255,23 @@ def destination(args, base):
     return None
 
 
+def configure_upstream(remote_name, local_ref, remote_ref):
+    if not remote_name or not local_ref.startswith("refs/heads/"):
+        return
+    branch = local_ref[len("refs/heads/"):]
+    if not branch or len(branch) > 255 or any(ch.isspace() or ord(ch) < 32 for ch in branch):
+        return
+    existing = run_git(["config", "--get", f"branch.{branch}.remote"], check=False)
+    if existing.returncode == 0 and existing.stdout.strip():
+        return
+    remotes = run_git(["remote"], check=False)
+    names = {line.strip() for line in remotes.stdout.decode(errors="replace").splitlines()}
+    if remote_name not in names:
+        return
+    run_git(["config", f"branch.{branch}.remote", remote_name], check=False)
+    run_git(["config", f"branch.{branch}.merge", remote_ref], check=False)
+
+
 def pre_push(args):
     if os.environ.get("NACHO_GIT_SKIP_INTENT") == "1":
         return 0
@@ -266,7 +283,7 @@ def pre_push(args):
     lines = [line.split() for line in sys.stdin.read().splitlines() if line.strip()]
     if len(lines) != 1 or len(lines[0]) != 4:
         raise SystemExit("Cloud Git supports exactly one branch update per push")
-    _local_ref, local_oid, remote_ref, remote_oid = lines[0]
+    local_ref, local_oid, remote_ref, remote_oid = lines[0]
     if not remote_ref.startswith("refs/heads/"):
         raise SystemExit("Cloud Git only supports pushing branches")
     branch = remote_ref[len("refs/heads/"):]
@@ -326,6 +343,7 @@ def pre_push(args):
     if status != 200 or not value.get("ok"):
         message = value.get("message") or "Cloud Git push was not authorized"
         raise SystemExit(sanitize(message))
+    configure_upstream(args[0] if args else "", local_ref, remote_ref)
     return 0
 
 

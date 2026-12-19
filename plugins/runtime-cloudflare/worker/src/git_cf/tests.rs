@@ -537,7 +537,7 @@ fn helper_env_defaults_all_github_urls_to_the_session_git_proxy() {
     assert_eq!(env["NACHO_GIT_PROXY_BASE"], "https://worker.example/git/v1/do");
     assert_eq!(
         env["GIT_CONFIG_SYSTEM"],
-        "/tmp/nacho-git/4/gitconfig"
+        "/tmp/nacho-git/5/gitconfig"
     );
     let entries = helper_env_entries(&env);
     let key = "url.https://worker.example/git/v1/do/.insteadOf";
@@ -550,6 +550,7 @@ fn helper_env_defaults_all_github_urls_to_the_session_git_proxy() {
     assert!(rewrites.contains(&"https://github.com/"));
     assert!(rewrites.contains(&"git@github.com:"));
     assert!(entries.iter().all(|(entry_key, _)| entry_key != "credential.helper"));
+    assert!(entries.contains(&("init.defaultBranch".to_owned(), "main".to_owned())));
     assert!(entries.iter().any(|(entry_key, value)| {
         entry_key == "credential.https://worker.example/git/v1/do/.helper"
             && value.contains("git_access.py credential")

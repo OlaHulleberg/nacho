@@ -79,13 +79,13 @@ pub async fn exec_stream(
 fn validate_request(req: &ExecReq) -> Result<(), (StatusCode, String)> {
     git_env::validate_env(&req.env)
         .and_then(|_| git_env::validate_helper(req.helper.as_ref()))
-        .and_then(|_| git_env::install_helper(req.helper.as_ref()))
+        .and_then(|_| git_env::install_helper(req.helper.as_ref(), &req.env))
         .map_err(|err| (StatusCode::BAD_REQUEST, err))
 }
 
 fn build_shell_command(state: &AppState, req: &ExecReq) -> Command {
     let work_dir = resolve_work_dir(&state.workspace_dir, &req.cwd);
-    let path_env = build_path_env(&state.cargo_home);
+    let path_env = build_path_env(&state.cargo_home, &req.env);
     let mut cmd = Command::new("/bin/bash");
     cmd.arg("-c")
         .arg(&req.command)
@@ -184,13 +184,16 @@ async fn pump_stream<R: AsyncRead + Unpin>(
     acc
 }
 
-fn build_path_env(cargo_home: &Path) -> String {
+fn build_path_env(cargo_home: &Path, env: &BTreeMap<String, String>) -> String {
     let base = std::env::var("PATH").unwrap_or_else(|_| {
         "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned()
     });
     let cargo_bin = cargo_home.join("bin");
+    let git_bin = git_env::bin_dir(env)
+        .map(|dir| format!("{}:", dir.to_string_lossy()))
+        .unwrap_or_default();
     format!(
-        "/tmp/nacho-gh/bin:{}:/usr/local/cargo/bin:{base}",
+        "{git_bin}/tmp/nacho-gh/bin:{}:/usr/local/cargo/bin:{base}",
         cargo_bin.to_string_lossy()
     )
 }

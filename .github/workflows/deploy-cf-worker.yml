@@ -8,6 +8,7 @@ on:
       - "plugins/runtime-cloudflare/worker/**"
       - "plugins/runtime-cloudflare/isolate/**"
       - "plugins/runtime-cloudflare/sandboxd/**"
+      - "plugins/github/sandbox/**"
       - "crates/nacho-contracts/**"
       - "crates/nacho-kernel/**"
       - "plugins/*/src/**"

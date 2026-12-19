@@ -345,6 +345,45 @@ pub(crate) fn merged_env(
     env
 }
 
+fn config_value(env: &BTreeMap<String, String>, name: &str, fallback: &str) -> String {
+    for (key, value) in env {
+        let Some(index) = key.strip_prefix("GIT_CONFIG_KEY_") else {
+            continue;
+        };
+        if value != name {
+            continue;
+        }
+        let Some(setting) = env.get(&format!("GIT_CONFIG_VALUE_{index}")) else {
+            continue;
+        };
+        let cleaned: String = setting
+            .trim()
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        let cleaned = cleaned.trim();
+        if !cleaned.is_empty() {
+            return cleaned.to_owned();
+        }
+    }
+    fallback.to_owned()
+}
+
+fn config_quote(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+fn helper_config(env: &BTreeMap<String, String>) -> String {
+    let name = config_value(env, "user.name", "Nacho");
+    let email = config_value(env, "user.email", "nacho@local");
+    format!(
+        "[user]\n\tname = {}\n\temail = {}\n[init]\n\tdefaultBranch = main\n[push]\n\tautoSetupRemote = true\n",
+        config_quote(&name),
+        config_quote(&email)
+    )
+}
+
 pub(crate) async fn install_helper<H: Host>(
     host: &H,
     cfg: &BoatConfig,
@@ -369,8 +408,8 @@ pub(crate) async fn install_helper<H: Host>(
     client::write_file(host, cfg, sandbox_id, &helper, &access.helper_source).await?;
     let hook_body = "#!/bin/sh\nexec python3 \"$NACHO_GIT_HELPER_PATH\" pre-push \"$@\"\n";
     client::write_file(host, cfg, sandbox_id, &hook, hook_body).await?;
-    let config_body = "[user]\n\tname = Nacho\n\temail = nacho@local\n[push]\n\tautoSetupRemote = true\n";
-    client::write_file(host, cfg, sandbox_id, &config, config_body).await?;
+    let config_body = helper_config(&access.env);
+    client::write_file(host, cfg, sandbox_id, &config, &config_body).await?;
     let command = format!("chmod 700 '{helper}' '{hook}'");
     let output = client::run_command(
         host,
