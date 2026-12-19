@@ -2301,6 +2301,11 @@ fn assert_reconciled_cloud_presets(host: &FakeHost) {
             nacho_contracts::llm::ReasoningEffort::High
         ])
     );
+    let codex = presets.get("acp_codex").unwrap();
+    assert_eq!(
+        codex.model_reasoning_levels.get("gpt-5"),
+        Some(&Vec::new())
+    );
     assert_eq!(
         claude.supported_permission_modes,
         vec![

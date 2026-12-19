@@ -398,6 +398,7 @@ fn parses_acp_session_config_options_models() {
             {
                 "id": "model",
                 "category": "model",
+                "currentValue": "model-b",
                 "options": [
                     { "value": "model-a", "name": "Model A", "_meta": { "thinking_levels": ["low", "high"] } },
                     { "value": "model-b", "name": "Model B" }

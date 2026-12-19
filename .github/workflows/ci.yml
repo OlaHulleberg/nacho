@@ -21,6 +21,7 @@ jobs:
       rust_workspace: ${{ steps.filter.outputs.rust_workspace }}
       plugins_scope: ${{ steps.filter.outputs.plugins_scope }}
       plugin_shards: ${{ steps.filter.outputs.plugin_shards }}
+      acp_proxy: ${{ steps.filter.outputs.acp_proxy }}
       gpui: ${{ steps.filter.outputs.gpui }}
       workers: ${{ steps.filter.outputs.workers }}
       web: ${{ steps.filter.outputs.web }}
@@ -41,6 +42,7 @@ jobs:
             echo "rust_workspace=true" >> "$GITHUB_OUTPUT"
             echo "plugins_scope=all" >> "$GITHUB_OUTPUT"
             echo "plugin_shards=[0,1]" >> "$GITHUB_OUTPUT"
+            echo "acp_proxy=true" >> "$GITHUB_OUTPUT"
             echo "gpui=true" >> "$GITHUB_OUTPUT"
             echo "workers=true" >> "$GITHUB_OUTPUT"
             echo "web=true" >> "$GITHUB_OUTPUT"
@@ -57,6 +59,7 @@ jobs:
 
           rust_workspace=false
           plugins_all=false
+          acp_proxy=false
           gpui=false
           workers=false
           web=false
@@ -68,6 +71,7 @@ jobs:
               Cargo.toml|Cargo.lock|clippy.toml|.github/workflows/ci.yml)
                 rust_workspace=true
                 plugins_all=true
+                acp_proxy=true
                 gpui=true
                 workers=true
                 web=true
@@ -75,6 +79,7 @@ jobs:
               crates/nacho-contracts/*|crates/nacho-sdk/*|crates/nacho-wit/*)
                 rust_workspace=true
                 plugins_all=true
+                acp_proxy=true
                 gpui=true
                 workers=true
                 ;;
@@ -104,6 +109,10 @@ jobs:
                 touched_plugins[plugins/acp-host-boat]=1
                 touched_plugins[plugins/sandbox-boat]=1
                 ;;
+              plugins/acp-remote/proxy/*)
+                rust_workspace=true
+                acp_proxy=true
+                ;;
               plugins/*)
                 rust_workspace=true
                 pdir="plugins/$(echo "$file" | cut -d/ -f2)"
@@ -131,6 +140,7 @@ jobs:
           echo "rust_workspace=$rust_workspace" >> "$GITHUB_OUTPUT"
           echo "plugins_scope=$plugins_scope" >> "$GITHUB_OUTPUT"
           echo "plugin_shards=$plugin_shards" >> "$GITHUB_OUTPUT"
+          echo "acp_proxy=$acp_proxy" >> "$GITHUB_OUTPUT"
           echo "gpui=$gpui" >> "$GITHUB_OUTPUT"
           echo "workers=$workers" >> "$GITHUB_OUTPUT"
           echo "web=$web" >> "$GITHUB_OUTPUT"
@@ -237,6 +247,35 @@ jobs:
             cargo test --manifest-path "$dir/Cargo.toml" --features native
           done
 
+  acp-proxy:
+    name: ACP Proxy Clippy & Tests
+    needs: changes
+    if: needs.changes.outputs.acp_proxy == 'true'
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install mold linker
+        uses: taiki-e/install-action@v2
+        with:
+          tool: mold
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "plugins/acp-remote/proxy -> target"
+          shared-key: acp-proxy-v1
+          cache-all-crates: false
+          cache-on-failure: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Strict Clippy & Tests (ACP proxy)
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --manifest-path plugins/acp-remote/proxy/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path plugins/acp-remote/proxy/Cargo.toml
+
   gpui:
     name: GPUI Clippy & Tests
     needs: changes
@@ -331,7 +370,7 @@ jobs:
 
   workspace-and-guardrails:
     name: workspace-and-guardrails
-    needs: [changes, workspace, plugins-native, gpui, workers-and-publisher, web-and-site]
+    needs: [changes, workspace, plugins-native, acp-proxy, gpui, workers-and-publisher, web-and-site]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -340,6 +379,7 @@ jobs:
           RES_CHANGES: ${{ needs.changes.result }}
           RES_WORKSPACE: ${{ needs.workspace.result }}
           RES_PLUGINS: ${{ needs.plugins-native.result }}
+          RES_ACP_PROXY: ${{ needs.acp-proxy.result }}
           RES_GPUI: ${{ needs.gpui.result }}
           RES_WORKERS: ${{ needs.workers-and-publisher.result }}
           RES_WEB: ${{ needs.web-and-site.result }}
@@ -351,6 +391,7 @@ jobs:
             echo "| changes | $RES_CHANGES |"
             echo "| workspace | $RES_WORKSPACE |"
             echo "| plugins-native | $RES_PLUGINS |"
+            echo "| acp-proxy | $RES_ACP_PROXY |"
             echo "| gpui | $RES_GPUI |"
             echo "| workers-and-publisher | $RES_WORKERS |"
             echo "| web-and-site | $RES_WEB |"
@@ -363,6 +404,7 @@ jobs:
           for pair in \
             "workspace:$RES_WORKSPACE" \
             "plugins-native:$RES_PLUGINS" \
+            "acp-proxy:$RES_ACP_PROXY" \
             "gpui:$RES_GPUI" \
             "workers-and-publisher:$RES_WORKERS" \
             "web-and-site:$RES_WEB"; do

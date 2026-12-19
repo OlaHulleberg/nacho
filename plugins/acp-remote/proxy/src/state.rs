@@ -31,6 +31,7 @@ pub(crate) struct WarmAcpProcess {
     pub applied_mode: Option<String>,
     pub applied_model: Option<String>,
     pub applied_effort: Option<String>,
+    pub config_options: Vec<serde_json::Value>,
 }
 
 impl WarmAcpProcess {

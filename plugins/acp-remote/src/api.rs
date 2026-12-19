@@ -1739,9 +1739,7 @@ fn resolve_harness_models(
         for m in &cat.models {
             ids.push(m.id.clone());
             labels.insert(m.id.clone(), m.label.clone());
-            if !m.reasoning_levels.is_empty() {
-                levels.insert(m.id.clone(), m.reasoning_levels.clone());
-            }
+            levels.insert(m.id.clone(), m.reasoning_levels.clone());
         }
         return (ids, labels, levels);
     }
