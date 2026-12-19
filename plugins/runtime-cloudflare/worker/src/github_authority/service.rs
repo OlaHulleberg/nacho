@@ -888,10 +888,11 @@ fn validate_relative_path(path: &str) -> Result<()> {
         Some((path_part, query_part)) => (path_part, Some(query_part)),
         None => (path, None),
     };
-    if path_part
-        .split('/')
-        .skip(1)
-        .any(|segment| !path_segment_valid(segment))
+    if path_part != "/"
+        && path_part
+            .split('/')
+            .skip(1)
+            .any(|segment| !path_segment_valid(segment))
     {
         return Err(invalid("Invalid GitHub API path."));
     }
