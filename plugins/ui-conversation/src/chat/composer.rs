@@ -491,7 +491,7 @@ pub(crate) fn reasoning_side_panel(providers: &ProvidersView) -> Option<Dropdown
         let active = providers.state.active_reasoning_effort;
         let active_value = providers.state.active_reasoning_effort_value.as_deref();
         let session = providers.session_id.as_deref();
-        let mut items = vec![reasoning_item(None, "auto", active, active_value, session)];
+        let mut items = Vec::new();
         if !supported_options.is_empty() {
             for (index, option) in supported_options.iter().enumerate() {
                 items.push(native_reasoning_item(
@@ -505,7 +505,7 @@ pub(crate) fn reasoning_side_panel(providers: &ProvidersView) -> Option<Dropdown
         } else {
             for &effort in supported {
                 items.push(reasoning_item(
-                    Some(effort),
+                    effort,
                     reasoning_key(effort),
                     active,
                     active_value,
@@ -592,7 +592,7 @@ fn reasoning_key(effort: ReasoningEffort) -> &'static str {
 }
 
 fn reasoning_item(
-    effort: Option<ReasoningEffort>,
+    effort: ReasoningEffort,
     key: &str,
     active_effort: Option<ReasoningEffort>,
     active_value: Option<&str>,
@@ -600,7 +600,7 @@ fn reasoning_item(
 ) -> DropdownItem {
     DropdownItem {
         id: format!("reasoning-level-{key}"),
-        label: providers::reasoning_label(effort).to_owned(),
+        label: providers::reasoning_label(Some(effort)).to_owned(),
         subtitle: None,
         icon: None,
         badge: None,
@@ -610,7 +610,7 @@ fn reasoning_item(
         subgroup_icon: None,
         detail: None,
         divider: MenuDivider::None,
-        active: active_value.is_none() && active_effort == effort,
+        active: active_value.is_none() && active_effort == Some(effort),
         disabled: false,
         tone: UiTone::Default,
         service: SERVICE.to_owned(),

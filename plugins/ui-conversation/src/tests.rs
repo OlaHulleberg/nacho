@@ -1231,7 +1231,6 @@ fn model_dropdown_filters_reasoning_levels_and_hosts_workbench_below_header() {
         "claude-sonnet-4-5 High",
         "\"title\":\"Current model\"",
         "\"subtitle\":\"claude-sonnet-4-5\"",
-        "\"id\":\"reasoning-level-auto\"",
         "\"id\":\"reasoning-level-low\"",
         "\"id\":\"reasoning-level-medium\"",
         "\"id\":\"reasoning-level-high\"",
@@ -1245,6 +1244,7 @@ fn model_dropdown_filters_reasoning_levels_and_hosts_workbench_below_header() {
     assert!(!tree.contains("conv-toggle-panel"));
     assert!(!tree.contains("conv-drawer-agents"));
     assert!(!tree.contains("conv-jump-settings"));
+    assert!(!tree.contains("\"id\":\"reasoning-level-auto\""));
     assert!(!tree.contains("\"id\":\"reasoning-level-off\""));
     assert!(!tree.contains("\"id\":\"reasoning-level-extra\""));
     let res = action(&host, "set_reasoning", json!({ "reasoning_effort": "high" }));
@@ -1296,14 +1296,13 @@ fn model_dropdown_shows_native_harness_reasoning_efforts() {
         "claude-sonnet-4-5 Max Harness",
         "\"label\":\"Max Harness\"",
         "\"label\":\"Low\"",
-        "\"label\":\"Auto\"",
         "\"id\":\"reasoning-level-native-1\"",
         "\"reasoning_effort_value\":\"turbo\"",
     ] {
         assert!(tree.contains(needle), "missing {needle}");
     }
     assert!(!tree.contains("\"label\":\"Thinking · Max Harness\""));
-    assert!(!tree.contains("\"label\":\"Thinking · Auto\""));
+    assert!(!tree.contains("\"id\":\"reasoning-level-auto\""));
     assert!(!tree.contains("\"id\":\"reasoning-level-extra\""));
     assert!(
         action(
