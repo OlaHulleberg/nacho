@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-provider-gemini"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -852,7 +852,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-provider-openrouter"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-providers"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

@@ -432,12 +432,7 @@ fn finalize_resolved_model(
     mut config: ModelConfig,
     meta: &ResolvedMeta<'_>,
 ) -> ResolveModelRes {
-    let supported = reasoning::levels_for(
-        preset,
-        account_config,
-        meta.catalog_caps.and_then(|caps| caps.reasoning),
-        meta.model,
-    );
+    let supported = reasoning::levels_for(preset, account_config, meta.model);
     let options = reasoning::options_for_case_insensitive(preset, account_config, meta.model);
     let requested_option = meta.reasoning_effort_value.and_then(|value| {
         let value = value.trim();

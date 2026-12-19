@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::http::{HttpRequest, HttpResponse};
-use nacho_contracts::llm::{CompleteReq, CompleteRes, ReasoningEffort};
+use nacho_contracts::llm::{CompleteReq, CompleteRes};
 use nacho_contracts::providers::RegisterProviderReq;
 use nacho_contracts::services;
 use serde_json::{Value, json};
@@ -83,7 +83,6 @@ fn parse_openrouter_models(body: &str) -> Value {
         return json!({ "models": [] });
     };
     let mut ids = Vec::new();
-    let mut reasoning_levels = BTreeMap::new();
     let mut vision = BTreeMap::new();
     for entry in items {
         let Some(id) = entry
@@ -94,9 +93,6 @@ fn parse_openrouter_models(body: &str) -> Value {
         else {
             continue;
         };
-        if let Some(levels) = extract_reasoning(entry) {
-            reasoning_levels.insert(id.to_owned(), levels);
-        }
         if let Some(has_image) = extract_vision(entry) {
             vision.insert(id.to_owned(), has_image);
         }
@@ -110,30 +106,8 @@ fn parse_openrouter_models(body: &str) -> Value {
     ids.dedup();
     json!({
         "models": ids,
-        "reasoning_levels": reasoning_levels,
         "vision": vision
     })
-}
-
-fn extract_reasoning(entry: &Value) -> Option<Vec<ReasoningEffort>> {
-    let params = entry.get("supported_parameters")?.as_array()?;
-    let has_reasoning = params.iter().any(|p| {
-        matches!(
-            p.as_str(),
-            Some("reasoning" | "include_reasoning" | "reasoning_effort")
-        )
-    });
-    if has_reasoning {
-        Some(vec![
-            ReasoningEffort::Off,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Extra,
-        ])
-    } else {
-        Some(Vec::new())
-    }
 }
 
 fn extract_vision(entry: &Value) -> Option<bool> {

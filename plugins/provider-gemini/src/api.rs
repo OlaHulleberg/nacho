@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::http::{HttpRequest, HttpResponse};
-use nacho_contracts::llm::{CompleteReq, CompleteRes, ReasoningEffort};
+use nacho_contracts::llm::{CompleteReq, CompleteRes};
 use nacho_contracts::providers::RegisterProviderReq;
 use nacho_contracts::services;
 use serde_json::{Value, json};
@@ -92,21 +92,8 @@ fn parse_gemini_models(body: &str) -> Value {
             continue;
         }
         let levels = match entry.get("thinking").and_then(Value::as_bool) {
-            Some(true) => {
-                let inferred = preset::reasoning_levels_for(&id);
-                if inferred.is_empty() {
-                    vec![
-                        ReasoningEffort::Off,
-                        ReasoningEffort::Low,
-                        ReasoningEffort::Medium,
-                        ReasoningEffort::High,
-                    ]
-                } else {
-                    inferred
-                }
-            }
             Some(false) => Vec::new(),
-            None => preset::reasoning_levels_for(&id),
+            Some(true) | None => preset::reasoning_levels_for(&id),
         };
         reasoning_levels.insert(id.clone(), levels);
         vision.insert(id.clone(), true);

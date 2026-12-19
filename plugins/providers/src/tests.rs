@@ -707,6 +707,16 @@ fn set_reasoning_uses_native_harness_option_value() {
 }
 
 #[test]
+fn models_without_explicit_reasoning_have_no_reasoning_options() {
+    let host = FakeHost::default();
+    register(&host, preset("alpha", true));
+    save(&host, "alpha", Some("sk-alpha"), None, Some("reasoner-model"));
+    let state = state(&host);
+    assert!(state.active_reasoning_levels.is_empty());
+    assert!(state.active_reasoning_options.is_empty());
+}
+
+#[test]
 fn native_empty_options_override_generic_reasoning_levels() {
     use nacho_contracts::llm::ReasoningEffort;
 
