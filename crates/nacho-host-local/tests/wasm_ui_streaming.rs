@@ -146,7 +146,17 @@ async fn read(kernel: &Kernel, namespace: &str) -> Result<Value> {
 async fn update(kernel: &Kernel, version: &mut u64) -> Result<String> {
     kernel.drain_events().await;
     let req = json!({"since_version":*version,"include_surfaces":false});
-    let res = call(kernel, services::UI, "get_update", req).await?;
+    let mut res = call(kernel, services::UI, "get_update", req).await?;
+    if res["kind"] == "patch" {
+        assert_eq!(res["patch"]["base_version"], *version);
+        res = call(
+            kernel,
+            services::UI,
+            "get_update",
+            json!({"include_surfaces":false}),
+        )
+        .await?;
+    }
     let snapshot = &res["snapshot"];
     let next = snapshot["version"]
         .as_u64()
@@ -204,7 +214,7 @@ async fn exercise(
     assert!(!turn.is_finished());
     verify_stream(kernel, rx, &tx, &mut version).await?;
     assert!(!turn.is_finished());
-    tx.send(event(2, "assistant_message", "gold sky")).await?;
+    tx.send(event(4, "assistant_message", "gold sky")).await?;
     tx.send(
         json!({"type":"done","turn":{"session_id":SID,"turn_id":1,"step":1,
         "phase":{"phase":"completed","answer":"gold sky"},"steps_executed":1}}),
@@ -301,12 +311,78 @@ async fn verify_stream(
         assert!(live.contains(&format!("\"content\":\"{text}\"")));
     }
     verify_stream_title(kernel, rx, version).await?;
-    tx.send(json!({"type":"exec_output","chunk":"line one"}))
-        .await?;
-    notification(rx, topics::EXEC_OUTPUT, "").await?;
-    notification(rx, topics::UI_UPDATED, "exec_stream").await?;
-    assert!(update(kernel, version).await?.contains("line one"));
+    verify_command(kernel, rx, tx, version).await
+}
+
+async fn verify_command(
+    kernel: &Kernel,
+    rx: &mut broadcast::Receiver<RpcNotification>,
+    tx: &mpsc::Sender<Value>,
+    version: &mut u64,
+) -> Result<()> {
+    let mut call = event(2, "tool_call", "");
+    call["event"]["payload"] = json!({
+        "name":"run_command","call_id":"cmd","arguments":{"command":"echo hello"}
+    });
+    tx.send(call).await?;
+    notification(rx, topics::UI_UPDATED, "stream_event").await?;
+    let running = update(kernel, version).await?;
+    assert!(running.contains("$ echo hello"));
+    verify_command_chunks(kernel, rx, tx, version).await?;
+    verify_command_result(kernel, rx, tx, version).await
+}
+
+async fn verify_command_chunks(
+    kernel: &Kernel,
+    rx: &mut broadcast::Receiver<RpcNotification>,
+    tx: &mpsc::Sender<Value>,
+    version: &mut u64,
+) -> Result<()> {
+    for (chunk, text) in [("line", "line"), (" one", "line one")] {
+        tx.send(json!({"type":"exec_output","call_id":"cmd","chunk":chunk}))
+            .await?;
+        notification(rx, topics::EXEC_OUTPUT, "").await?;
+        notification(rx, topics::UI_UPDATED, "exec_stream").await?;
+        let live = update(kernel, version).await?;
+        assert!(!live.contains("exec-live-stream"));
+        let root = serde_json::from_str(&live)?;
+        let card = command_card(&root).ok_or("missing running command")?;
+        assert_eq!(card["default_open"], false);
+        assert_eq!(card["children"][1]["value"], text);
+    }
     Ok(())
+}
+
+async fn verify_command_result(
+    kernel: &Kernel,
+    rx: &mut broadcast::Receiver<RpcNotification>,
+    tx: &mpsc::Sender<Value>,
+    version: &mut u64,
+) -> Result<()> {
+    let mut result = event(3, "tool_result", "");
+    result["event"]["payload"] =
+        json!({"call_id":"cmd","result":{"ok":true,"output":"final output"}});
+    tx.send(result).await?;
+    notification(rx, topics::UI_UPDATED, "stream_event").await?;
+    let finished = update(kernel, version).await?;
+    let root = serde_json::from_str(&finished)?;
+    let card = command_card(&root).ok_or("missing completed command")?;
+    assert_eq!(card["children"][1]["value"], "final output");
+    assert_eq!(card["trailing"], "ok");
+    assert!(!finished.contains("line one"));
+    assert!(read(kernel, "exec_stream").await?.is_null());
+    Ok(())
+}
+
+fn command_card(node: &Value) -> Option<&Value> {
+    if node["id"] == "tool-streaming-2-cmd" {
+        return Some(node);
+    }
+    match node {
+        Value::Object(map) => map.values().find_map(command_card),
+        Value::Array(list) => list.iter().find_map(command_card),
+        _ => None,
+    }
 }
 
 fn contains_renamed_header(node: &Value) -> bool {
@@ -344,7 +420,7 @@ async fn verify_finish(kernel: &Kernel, version: &mut u64) -> Result<()> {
     let final_view = update(kernel, version).await?;
     assert!(final_view.contains("\"key\":\"reply-0\""));
     assert_eq!(final_view.matches("\"id\":\"user-").count(), 1);
-    assert!(final_view.contains("\"id\":\"assistant-2\"") && final_view.contains("gold sky"));
+    assert!(final_view.contains("\"id\":\"assistant-4\"") && final_view.contains("gold sky"));
     assert!(
         !final_view.contains("assistant-live-stream") && !final_view.contains("exec-live-stream")
     );
@@ -354,6 +430,16 @@ async fn verify_finish(kernel: &Kernel, version: &mut u64) -> Result<()> {
     for ns in ["loop_pending_user", "loop_stream", "exec_stream"] {
         assert!(read(kernel, ns).await?.is_null());
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_conversation_streams_during_send() -> Result<()> {
+    let (kernel, rpc) = boot_full_kernel(None).await?;
+    let (url, tx) = serve().await?;
+    configure(&kernel, &url).await?;
+    let mut rx = rpc.subscribe_notifications();
+    timeout(Duration::from_secs(20), exercise(&kernel, &mut rx, tx)).await??;
     Ok(())
 }
 

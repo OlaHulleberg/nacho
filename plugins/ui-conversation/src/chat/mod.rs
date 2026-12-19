@@ -4,6 +4,7 @@ mod suggest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, OnceLock};
 
+use nacho_contracts::exec::ExecStreams;
 use nacho_contracts::orchestration::{ListTaskViewsReq, ListTaskViewsRes, TaskView};
 use nacho_contracts::projects::{GitStatusRes, ProjectInfo};
 use nacho_contracts::runtime::{RuntimeReadiness, RuntimeTarget};
@@ -46,7 +47,7 @@ struct CachedEventUi {
     has_events: bool,
     latest_context: Option<(u64, Option<u64>)>,
     files: BTreeMap<String, usize>,
-    nodes: Vec<UiNode>,
+    history: events::History,
     raw: Vec<u8>,
 }
 
@@ -73,8 +74,8 @@ fn build_and_store(
     input: &EventsRenderInputs<'_>,
     providers_fp: u64,
     events: &[SessionEvent],
-) -> Vec<UiNode> {
-    let built = events::build_with_subagents(
+) -> events::History {
+    let built = events::build_history(
         events,
         input.files,
         input.providers,
@@ -93,7 +94,7 @@ fn build_and_store(
         has_events: chunk.has_events,
         latest_context: chunk.latest_context,
         files: input.files.clone(),
-        nodes: built.clone(),
+        history: built.clone(),
         raw: chunk.raw,
     });
     built
@@ -110,7 +111,7 @@ enum LoadedEvents {
         has_events: bool,
         latest_context: Option<(u64, Option<u64>)>,
         files: BTreeMap<String, usize>,
-        nodes: Vec<UiNode>,
+        history: events::History,
         raw: Vec<u8>,
     },
     Fresh {
@@ -167,10 +168,10 @@ impl LoadedEvents {
         }
     }
 
-    fn into_nodes(self, input: &EventsRenderInputs<'_>) -> Vec<UiNode> {
+    fn into_history(self, input: &EventsRenderInputs<'_>) -> events::History {
         let pfp = providers_fingerprint(input.providers);
         match self {
-            Self::Empty => Vec::new(),
+            Self::Empty => events::History::default(),
             Self::Cached {
                 session_id,
                 fingerprint,
@@ -180,14 +181,14 @@ impl LoadedEvents {
                 has_events,
                 latest_context,
                 files: cached_files,
-                nodes,
+                history,
                 raw,
             } => {
                 if &cached_files == input.files
                     && providers_fp == pfp
                     && subagents_fp == input.subagents_fp
                 {
-                    return nodes;
+                    return history;
                 }
                 let events = parse_events_bytes(&raw);
                 build_and_store(
@@ -520,8 +521,7 @@ pub(crate) async fn stage_with_frame_info_preloaded<H: Host>(
         },
         detail: inputs.turn_detail.clone(),
         markdown: extras.stream_draft,
-        exec_text: extras.exec_draft.as_ref().map(|d| d.text.clone()),
-        exec_backend: extras.exec_draft.and_then(|d| d.backend),
+        exec: extras.exec_draft.unwrap_or_default(),
     };
     let (node, frame) = finalize_chat_stage(StageBuildContext {
         studio,
@@ -539,7 +539,7 @@ pub(crate) async fn stage_with_frame_info_preloaded<H: Host>(
 
 struct StageExtras {
     stream_draft: Option<String>,
-    exec_draft: Option<ExecStreamDraft>,
+    exec_draft: Option<ExecStreams>,
     files: BTreeMap<String, usize>,
     git: GitStatusRes,
     header_extra: Vec<UiNode>,
@@ -649,7 +649,7 @@ fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
         frame.subagents_fp = subagents_fp;
         return (root, frame);
     }
-    let mut history_nodes = ctx.inputs.loaded_events.into_nodes(&EventsRenderInputs {
+    let mut history = ctx.inputs.loaded_events.into_history(&EventsRenderInputs {
         files: &ctx.files,
         providers: &ctx.inputs.providers,
         tasks: &ctx.inputs.task_views,
@@ -658,7 +658,7 @@ fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
         subagents_fp,
     });
     if let Some(draft) = ctx.inputs.pending {
-        history_nodes.push(events::pending_message(draft));
+        history.nodes.push(events::pending_message(draft));
     }
     let dock_node = build_dock(composer, ctx.composer_top, ctx.inputs.cancel_action);
     let frame = CachedChatFrame {
@@ -667,7 +667,7 @@ fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
         live: ctx.live,
         header: top,
         banner,
-        history_nodes,
+        history,
         dock: Some(dock_node),
         drawer_nodes: ctx.drawer_nodes,
         subagents_fp,
@@ -696,7 +696,7 @@ fn build_hero_frame(
         live,
         header: top,
         banner,
-        history_nodes: Vec::new(),
+        history: events::History::default(),
         dock: None,
         drawer_nodes,
         subagents_fp: 0,
@@ -709,15 +709,10 @@ pub(crate) fn assemble_stage_from_frame(frame: &CachedChatFrame) -> UiNode {
     if let Some(row) = &frame.banner {
         main.push(row.clone());
     }
-    let exec_draft = frame.live.exec_text.as_ref().map(|text| ExecStreamDraft {
-        text: text.clone(),
-        backend: frame.live.exec_backend.clone(),
-    });
     let mut body = vec![stream(
         frame.session_id.as_deref(),
-        frame.history_nodes.clone(),
+        frame.history.with_output(&frame.live.exec),
         &frame.live,
-        exec_draft.as_ref(),
     )];
     body.extend(frame.dock.iter().cloned());
     main.push(nodes::boxed(NodeStyle { flex_grow: Some(1), ..Default::default() }, body));
@@ -744,8 +739,7 @@ pub(crate) async fn reload_live_drafts<H: Host>(
         phase: LivePhase::Running,
         detail: status.turn.detail,
         markdown,
-        exec_text: exec.as_ref().map(|d| d.text.clone()),
-        exec_backend: exec.and_then(|d| d.backend),
+        exec: exec.unwrap_or_default(),
     }
 }
 
@@ -769,8 +763,7 @@ pub(crate) async fn reload_live_drafts_if_running<H: Host>(
         phase: LivePhase::Running,
         detail: status.turn.detail,
         markdown,
-        exec_text: exec.as_ref().map(|d| d.text.clone()),
-        exec_backend: exec.and_then(|d| d.backend),
+        exec: exec.unwrap_or_default(),
     })
 }
 
@@ -821,7 +814,7 @@ async fn load_live_drafts<H: Host>(
     host: &H,
     studio: &StudioState,
     running: bool,
-) -> (Option<String>, Option<ExecStreamDraft>) {
+) -> (Option<String>, Option<ExecStreams>) {
     if !running {
         return (None, None);
     }
@@ -969,7 +962,7 @@ fn cached_events_by_tail(session_id: &str, tail_fp: Option<(usize, u64)>) -> Opt
         has_events: cached.has_events,
         latest_context: cached.latest_context,
         files: cached.files.clone(),
-        nodes: cached.nodes.clone(),
+        history: cached.history.clone(),
         raw: cached.raw.clone(),
     })
 }
@@ -994,7 +987,7 @@ fn cached_events_by_raw(
         has_events: cached.has_events,
         latest_context: cached.latest_context,
         files: cached.files.clone(),
-        nodes: cached.nodes.clone(),
+        history: cached.history.clone(),
         raw: raw.to_vec(),
     })
 }
@@ -1037,12 +1030,7 @@ async fn load_stream_draft<H: Host>(host: &H, session_id: Option<&str>) -> Optio
         .filter(|text| !text.is_empty())
 }
 
-struct ExecStreamDraft {
-    text: String,
-    backend: Option<String>,
-}
-
-async fn load_exec_stream<H: Host>(host: &H, session_id: Option<&str>) -> Option<ExecStreamDraft> {
+async fn load_exec_stream<H: Host>(host: &H, session_id: Option<&str>) -> Option<ExecStreams> {
     let session_id = session_id?;
     let request = KvGetReq {
         namespace: "exec_stream".to_owned(),
@@ -1051,16 +1039,7 @@ async fn load_exec_stream<H: Host>(host: &H, session_id: Option<&str>) -> Option
     let response: KvGetRes = call_json(host, services::STORAGE, "kv_get", &request)
         .await
         .ok()?;
-    let val = response.value?;
-    let text = val.get("text").and_then(Value::as_str)?.to_owned();
-    if text.trim().is_empty() {
-        return None;
-    }
-    let backend = val
-        .get("backend")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    Some(ExecStreamDraft { text, backend })
+    serde_json::from_value(response.value?).ok()
 }
 
 #[derive(Default, Deserialize)]
@@ -1353,29 +1332,21 @@ fn preview_stream(session_id: Option<&str>) -> UiNode {
         phase: LivePhase::Running,
         detail: Some("Starting...".to_owned()),
         markdown: None,
-        exec_text: None,
-        exec_backend: None,
+        exec: ExecStreams::default(),
     };
-    stream(session_id, vec![events::preview_message()], &live, None)
+    stream(session_id, vec![events::preview_message()], &live)
 }
 
 fn stream(
     session_id: Option<&str>,
     mut children: Vec<UiNode>,
     live: &LiveDraftState,
-    exec_draft: Option<&ExecStreamDraft>,
 ) -> UiNode {
     let mut live_items = Vec::new();
-    if let Some(exec) = exec_draft {
-        live_items.push(live_exec_output(exec));
-    }
     if let Some(text) = live.markdown.as_deref() {
         live_items.push(live_draft(text));
     }
-    if live.phase == LivePhase::Running
-        && !events::has_active_tool(&children)
-        && exec_draft.is_none()
-    {
+    if live.phase == LivePhase::Running && !events::has_active_tool(&children) {
         live_items.push(running_row(live.markdown.is_some(), live.detail.as_deref()));
     }
     if !live_items.is_empty() {
@@ -1446,32 +1417,6 @@ fn append_live_items(children: &mut Vec<UiNode>, live_items: Vec<UiNode>) {
         },
         live_items,
     ));
-}
-
-fn live_exec_output(exec: &ExecStreamDraft) -> UiNode {
-    let subtitle = exec.backend.as_deref().and_then(|b| {
-        if b.contains("container") {
-            Some("container".to_owned())
-        } else if b.contains("shell") || b.contains("isolate") {
-            Some("isolate".to_owned())
-        } else {
-            None
-        }
-    });
-    UiNode::Collapsible {
-        id: "exec-live-stream".to_owned(),
-        title: "Live output".to_owned(),
-        subtitle,
-        trailing: None,
-        icon: Some("terminal".to_owned()),
-        tone: UiTone::Default,
-        default_open: false,
-        live: true,
-        children: vec![UiNode::Code {
-            value: exec.text.clone(),
-            language: None,
-        }],
-    }
 }
 
 fn live_draft(text: &str) -> UiNode {

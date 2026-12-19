@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use crate::nodes::{self, Action};
 
-use super::{ToolIndex, ToolResult};
+use super::{ToolIndex, ToolResult, execution};
 
 pub(super) fn tool_call(event: &SessionEvent, tools: &ToolIndex) -> UiNode {
     disclosure(event, tools, false)
@@ -15,8 +15,12 @@ pub(super) fn grouped_file(event: &SessionEvent, tools: &ToolIndex) -> UiNode {
 }
 
 fn disclosure(event: &SessionEvent, tools: &ToolIndex, grouped: bool) -> UiNode {
-    let id = tools.ui_id(event, "tool");
     let name = tool_name(event);
+    let id = if execution::is_exec(&name) {
+        execution::card_id(event)
+    } else {
+        tools.ui_id(event, "tool")
+    };
     let result = tools.result(event);
     let succeeded = result.is_none_or(is_ok);
     let tone = if succeeded {
@@ -68,6 +72,9 @@ fn disclosure(event: &SessionEvent, tools: &ToolIndex, grouped: bool) -> UiNode 
 }
 
 fn tool_body(event: &SessionEvent, name: &str, result: Option<&ToolResult>) -> Vec<UiNode> {
+    if execution::is_exec(name) {
+        return execution::body(event, name, result);
+    }
     let mut children = result.map(output).unwrap_or_default();
     let details = call_input(event);
     if !details.is_empty() {
@@ -144,7 +151,7 @@ pub(super) fn is_ok(result: &ToolResult) -> bool {
         .unwrap_or_else(|| result.exit_code.is_none_or(|code| code == 0))
 }
 
-fn call_input(event: &SessionEvent) -> Vec<UiNode> {
+pub(super) fn call_input(event: &SessionEvent) -> Vec<UiNode> {
     if let Some(code) = event.payload["code"]
         .as_str()
         .filter(|code| !code.trim().is_empty())
@@ -213,26 +220,7 @@ fn tool_title(event: &SessionEvent, name: &str, result: Option<&ToolResult>) -> 
                 .unwrap_or("file");
             format!("{action} {path}")
         }
-        "run_command" | "code_exec" => {
-            if let Some(desc) = arg_str(event, "description") {
-                return desc.to_owned();
-            }
-            if let Some(cmd) = arg_str(event, "command") {
-                return format!("Run {}", compact_snippet(cmd, 56));
-            }
-            if let Some(code) = arg_str(event, "code")
-                .or_else(|| event.payload.get("code").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return format!("Run {}", compact_snippet(code, 56));
-            }
-            if name == "run_command" {
-                "Run command".to_owned()
-            } else {
-                "Run script".to_owned()
-            }
-        }
+        "run_command" | "code_exec" => execution::title(event, name).to_owned(),
         "list_files" => arg_str(event, "path")
             .map_or_else(|| "List files".to_owned(), |path| format!("List {path}")),
         "search_files" => arg_str(event, "query")
@@ -295,7 +283,9 @@ fn tool_subtitle(
         return None;
     }
     if matches!(name, "run_command" | "code_exec") {
-        let tier = result.and_then(|item| backend_tier(&item.backend_used));
+        let tier = result
+            .and_then(|item| item.backend_used.as_deref())
+            .and_then(backend_tier);
         if let Some(item) = result
             && !is_ok(item)
         {
@@ -306,14 +296,17 @@ fn tool_subtitle(
                 (None, None) => None,
             };
         }
-        return tier.map(str::to_owned);
+        return match (arg_str(event, "description"), tier) {
+            (Some(description), Some(label)) => Some(format!("{description} · {label}")),
+            (description, label) => description.or(label).map(str::to_owned),
+        };
     }
     let item = result?;
     if !item.summary.is_empty() {
         return Some(item.summary.clone());
     }
-    if !item.backend_used.is_empty() {
-        return Some(item.backend_used.clone());
+    if let Some(backend) = item.backend_used.as_ref().filter(|s| !s.is_empty()) {
+        return Some(backend.clone());
     }
     item.file_path.clone()
 }
@@ -382,7 +375,7 @@ pub(super) fn tool_name(event: &SessionEvent) -> String {
         .to_owned()
 }
 
-fn output(result: &ToolResult) -> Vec<UiNode> {
+pub(super) fn output(result: &ToolResult) -> Vec<UiNode> {
     let mut children = Vec::new();
     if !is_ok(result) && !result.summary.is_empty() && result.summary != result.output {
         children.push(nodes::text(&result.summary, TextSize::Sm, UiTone::Danger));

@@ -242,6 +242,12 @@ fn terminal_turns_replay_even_without_a_pending_sequence_and_clear_drafts() {
             json!({"running":true,"step":4,"session_id":"root"}),
         );
         put(&host, "loop_stream", "root", json!("text"));
+        put(
+            &host,
+            "exec_stream",
+            "root",
+            json!({"call_id":"shell","text":"out"}),
+        );
         watch_event(
             &host,
             "turn",
@@ -254,6 +260,7 @@ fn terminal_turns_replay_even_without_a_pending_sequence_and_clear_drafts() {
             false
         );
         assert!(host.stored("loop_stream", "root").is_none());
+        assert!(host.stored("exec_stream", "root").is_none());
         assert_eq!(host.emitted().last().unwrap(), topics::UI_UPDATED);
         assert!(host.appended_events.lock().unwrap().is_empty());
         assert_eq!(timer(&host)["topic"], PULL);

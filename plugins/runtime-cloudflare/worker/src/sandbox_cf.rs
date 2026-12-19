@@ -74,7 +74,10 @@ impl CfContainerBackendPlugin {
             &self.hub,
             &req.exec,
             &exec_ctx,
-            &req.exec.session_id,
+            req.exec
+                .logical_session_id
+                .as_deref()
+                .unwrap_or(&req.exec.session_id),
         )
             .await
             .map_err(|err| KernelError::plugin("cf_container", err))?;

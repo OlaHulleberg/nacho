@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures_channel::mpsc::{self, Receiver, Sender};
-use serde::Serialize;
+use nacho_contracts::exec::ExecStreams;
 use serde_json::{Value, json};
 
 #[cfg(target_arch = "wasm32")]
@@ -16,10 +16,11 @@ const CAPACITY: usize = 256;
 const MAX_EXEC_BYTES: usize = 16_384;
 pub type SseChunk = Result<Vec<u8>, worker::Error>;
 
-#[derive(Default, Serialize)]
-struct ExecDraft {
-    text: String,
-    backend: Option<String>,
+pub struct ExecChunk<'a> {
+    pub call_id: Option<&'a str>,
+    pub stream: &'a str,
+    pub chunk: &'a str,
+    pub backend: Option<&'a str>,
 }
 
 #[derive(Default)]
@@ -28,7 +29,7 @@ struct Channel {
     has_child_events: bool,
     status: Value,
     drafts: BTreeMap<String, String>,
-    exec_drafts: BTreeMap<String, ExecDraft>,
+    exec_drafts: BTreeMap<String, ExecStreams>,
     sinks: Vec<Sender<SseChunk>>,
 }
 
@@ -69,16 +70,17 @@ impl Channel {
             .push_str(delta);
     }
 
-    fn apply_exec(&mut self, sid: &str, chunk: &str, backend: Option<&str>) {
-        let draft = self.exec_drafts.entry(sid.to_owned()).or_default();
-        draft.text.push_str(chunk);
+    fn apply_exec(&mut self, sid: &str, output: &ExecChunk<'_>) {
+        let drafts = self.exec_drafts.entry(sid.to_owned()).or_default();
+        let draft = drafts.entry(output.call_id);
+        draft.text.push_str(output.chunk);
         if draft.text.len() > MAX_EXEC_BYTES {
             let start = draft
                 .text
                 .ceil_char_boundary(draft.text.len() - MAX_EXEC_BYTES);
             draft.text.drain(..start);
         }
-        if let Some(name) = backend {
+        if let Some(name) = output.backend {
             draft.backend = Some(name.to_owned());
         }
     }
@@ -96,6 +98,15 @@ impl Channel {
             Some("usage_recorded" | "context_updated")
         ) {
             self.drafts.remove(sid);
+            if matches!(event["kind"].as_str(), Some("tool_call" | "tool_result"))
+                && let Some(drafts) = self.exec_drafts.get_mut(sid)
+            {
+                drafts.remove(None);
+                drafts.remove(event["payload"]["call_id"].as_str());
+                if !drafts.primary.text.is_empty() {
+                    return;
+                }
+            }
             self.exec_drafts.remove(sid);
         }
     }
@@ -166,7 +177,10 @@ impl HubState {
         }
     }
 
-    fn aggregate_descendants(&self, root_id: &str) -> (BTreeMap<String, String>, BTreeMap<String, ExecDraft>) {
+    fn aggregate_descendants(
+        &self,
+        root_id: &str,
+    ) -> (BTreeMap<String, String>, BTreeMap<String, ExecStreams>) {
         let mut drafts = BTreeMap::new();
         let mut exec_drafts = BTreeMap::new();
         for (sid, run) in &self.runs {
@@ -174,15 +188,7 @@ impl HubState {
                 continue;
             }
             drafts.extend(run.channel.drafts.clone());
-            for (key, draft) in &run.channel.exec_drafts {
-                exec_drafts.insert(
-                    key.clone(),
-                    ExecDraft {
-                        text: draft.text.clone(),
-                        backend: draft.backend.clone(),
-                    },
-                );
-            }
+            exec_drafts.extend(run.channel.exec_drafts.clone());
         }
         (drafts, exec_drafts)
     }
@@ -343,33 +349,37 @@ impl StreamHub {
         }
     }
 
-    pub fn broadcast_exec(&self, sid: &str, stream: &str, chunk: &str, backend: Option<&str>) {
+    pub fn broadcast_exec(&self, sid: &str, output: ExecChunk<'_>) {
+        if output.chunk.is_empty() {
+            return;
+        }
         let frame = json!({
-            "type":"exec_output","session_id":sid,"stream":stream,"chunk":chunk,"backend":backend
+            "type":"exec_output","session_id":sid,"call_id":output.call_id,
+            "stream":output.stream,"chunk":output.chunk,"backend":output.backend
         });
         let mut state = self.state();
         let Some(root_id) = state.resolve_root(sid) else {
             for run in state.runs.values_mut() {
-                run.channel.apply_exec(sid, chunk, backend);
+                run.channel.apply_exec(sid, &output);
                 run.channel.send(&frame);
             }
             for passive in state.passive.values_mut() {
-                passive.apply_exec(sid, chunk, backend);
+                passive.apply_exec(sid, &output);
                 passive.send(&frame);
             }
             return;
         };
         let child_active = state.runs.contains_key(sid);
         if child_active && let Some(run) = state.runs.get_mut(sid) {
-            run.channel.apply_exec(sid, chunk, backend);
+            run.channel.apply_exec(sid, &output);
             run.channel.send(&frame);
         }
         if root_id != sid {
             state.deliver_root(&root_id, &frame, |channel| {
-                channel.apply_exec(sid, chunk, backend);
+                channel.apply_exec(sid, &output);
             });
         } else if !child_active && let Some(passive) = state.passive.get_mut(&root_id) {
-            passive.apply_exec(sid, chunk, backend);
+            passive.apply_exec(sid, &output);
             passive.send(&frame);
         }
     }

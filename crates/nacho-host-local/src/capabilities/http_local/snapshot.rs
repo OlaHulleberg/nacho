@@ -2,21 +2,13 @@ use super::*;
 use std::collections::BTreeSet;
 
 #[derive(serde::Deserialize)]
-struct ExecDraft {
-    #[serde(default)]
-    text: String,
-    #[serde(default)]
-    backend: Option<String>,
-}
-
-#[derive(serde::Deserialize)]
 pub(super) struct Snapshot {
     seq: u64,
     status: TurnStatusRes,
     #[serde(default)]
     drafts: BTreeMap<String, String>,
     #[serde(default)]
-    exec_drafts: BTreeMap<String, ExecDraft>,
+    exec_drafts: BTreeMap<String, ExecStreams>,
 }
 
 impl Snapshot {
@@ -45,11 +37,7 @@ impl Snapshot {
         tracker.pending_deltas.clear();
         tracker.pending_exec.clear();
         tracker.drafts = self.drafts;
-        tracker.exec_drafts = self
-            .exec_drafts
-            .into_iter()
-            .map(|(sid, draft)| (sid, (draft.text, draft.backend)))
-            .collect();
+        tracker.exec_drafts = self.exec_drafts;
         let status = KvPutReq {
             namespace: "loop_status".into(),
             key: root.clone(),
@@ -63,11 +51,7 @@ impl Snapshot {
                 .get(&sid)
                 .filter(|text| !text.is_empty())
                 .map(|text| json!(text));
-            let exec = tracker
-                .exec_drafts
-                .get(&sid)
-                .filter(|(text, _)| !text.is_empty())
-                .map(|(text, backend)| json!({"text":text,"backend":backend}));
+            let exec = exec::stored(tracker, &sid);
             write(ctx, STREAM_NS, &sid, draft).await?;
             write(ctx, EXEC_STREAM_NS, &sid, exec).await?;
         }
@@ -77,7 +61,7 @@ impl Snapshot {
     }
 }
 
-async fn write(
+pub(super) async fn write(
     ctx: &Context,
     namespace: &str,
     key: &str,

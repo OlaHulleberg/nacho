@@ -33,6 +33,15 @@ fn single_writer_even_without_sinks_and_stale_guards_cannot_end_new_runs() {
     assert!(hub.is_root_session("other"));
 }
 
+fn untagged<'a>(stream: &'a str, chunk: &'a str, backend: Option<&'a str>) -> ExecChunk<'a> {
+    ExecChunk {
+        call_id: None,
+        stream,
+        chunk,
+        backend,
+    }
+}
+
 #[test]
 fn snapshot_precedes_fifo_updates_and_tracks_each_session_independently() {
     let hub = StreamHub::default();
@@ -41,13 +50,13 @@ fn snapshot_precedes_fifo_updates_and_tracks_each_session_independently() {
     hub.broadcast_status("root", status.clone());
     hub.broadcast_delta("root", "hel");
     hub.broadcast_delta("root", "lo");
-    hub.broadcast_exec("root", "stdout", "test", Some("local"));
+    hub.broadcast_exec("root", untagged("stdout", "test", Some("local")));
     hub.broadcast_delta("child", "work");
-    hub.broadcast_exec("child", "stderr", "error", None);
+    hub.broadcast_exec("child", untagged("stderr", "error", None));
     hub.broadcast_event("root", &json!({"kind":"usage_recorded","seq":41}));
     let mut rx = hub.attach("root").unwrap();
     hub.broadcast_delta("root", "!");
-    hub.broadcast_exec("root", "stderr", "ing", None);
+    hub.broadcast_exec("root", untagged("stderr", "ing", None));
     hub.broadcast_event("child", &json!({"kind":"message","seq":555}));
     assert_eq!(
         next(&mut rx),
@@ -287,4 +296,35 @@ fn passive_root_attachment_closes_into_root_turn_without_child_completion_ending
     assert!(matches!(root_rx.try_recv(), Err(TryRecvError::Closed)));
     drop(child);
     drop(root);
+}
+
+#[test]
+fn concurrent_exec_streams_survive_reconnect_until_their_own_result() {
+    let hub = StreamHub::default();
+    let _guard = hub.try_begin_turn("s", 0).unwrap();
+    let mut rx = hub.open("s").unwrap();
+    for id in ["first", "second"] {
+        hub.broadcast_event("s", &json!({"kind":"tool_call","payload":{"call_id":id}}));
+        next(&mut rx);
+        hub.broadcast_exec(
+            "s",
+            ExecChunk {
+                call_id: Some(id),
+                stream: "stdout",
+                chunk: id,
+                backend: None,
+            },
+        );
+        assert_eq!(next(&mut rx)["call_id"], id);
+    }
+    let snapshot = next(&mut hub.attach("s").unwrap());
+    assert_eq!(snapshot["exec_drafts"]["s"]["call_id"], "first");
+    assert_eq!(snapshot["exec_drafts"]["s"]["others"][0]["text"], "second");
+    hub.broadcast_event(
+        "s",
+        &json!({"kind":"tool_result","payload":{"call_id":"first"}}),
+    );
+    let snapshot = next(&mut hub.attach("s").unwrap());
+    assert_eq!(snapshot["exec_drafts"]["s"]["call_id"], "second");
+    assert_eq!(snapshot["exec_drafts"]["s"]["text"], "second");
 }

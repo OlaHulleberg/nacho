@@ -72,7 +72,7 @@ fn apply_gh_env(
         return;
     }
     if let Some(repo) = canonical_url.and_then(gh_repo_from_canonical_url) {
-        env.insert("GH_REPO".to_owned(), repo);
+        env.insert("NACHO_GH_FALLBACK_REPO".to_owned(), repo);
     }
     env.insert("GH_TOKEN".to_owned(), capability.to_owned());
     env.insert(

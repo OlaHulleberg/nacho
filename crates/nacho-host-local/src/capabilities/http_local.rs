@@ -1,3 +1,4 @@
+mod exec;
 mod replay;
 mod snapshot;
 mod watch;
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use futures_util::StreamExt;
+use nacho_contracts::exec::ExecStreams;
 use nacho_contracts::http::{
     HttpMultipartPart, HttpMultipartRequest, HttpRequest, HttpResponse, HttpStreamReq,
     HttpWatchReq, SseDeltaExtractor,
@@ -356,8 +358,8 @@ struct StreamTracker {
     line_start: usize,
     drafts: BTreeMap<String, String>,
     pending_deltas: BTreeMap<String, String>,
-    exec_drafts: BTreeMap<String, (String, Option<String>)>,
-    pending_exec: BTreeMap<String, (String, String, Option<String>)>,
+    exec_drafts: BTreeMap<String, ExecStreams>,
+    pending_exec: BTreeMap<String, exec::Pending>,
     cursors: BTreeMap<String, u64>,
     frames: Vec<TurnFrame>,
     terminal: Option<(&'static str, Option<String>)>,
@@ -480,26 +482,6 @@ impl StreamTracker {
         self.drafts.entry(sid.clone()).or_default().push_str(delta);
         self.pending_deltas.entry(sid).or_default().push_str(delta);
     }
-
-    fn push_exec(&mut self, sid: String, stream: String, chunk: String, backend: Option<String>) {
-        let entry = self
-            .exec_drafts
-            .entry(sid.clone())
-            .or_insert_with(|| (String::new(), None));
-        entry.0.push_str(&chunk);
-        trim_head(&mut entry.0, MAX_EXEC_STREAM_BYTES);
-        if backend.is_some() {
-            entry.1 = backend.clone();
-        }
-        let pending = self
-            .pending_exec
-            .entry(sid)
-            .or_insert_with(|| (stream, String::new(), backend.clone()));
-        pending.1.push_str(&chunk);
-        if backend.is_some() {
-            pending.2 = backend;
-        }
-    }
 }
 
 #[derive(serde::Deserialize)]
@@ -526,12 +508,7 @@ enum TurnFrame {
         session_id: Option<String>,
         delta: String,
     },
-    ExecOutput {
-        session_id: Option<String>,
-        stream: Option<String>,
-        chunk: String,
-        backend: Option<String>,
-    },
+    ExecOutput(exec::Chunk),
 }
 
 fn trim_head(text: &mut String, max_bytes: usize) {
@@ -773,7 +750,7 @@ async fn flush_segments(
         let _ = ctx
             .call_service(services::SESSION, "append_event", Payload::json(&req)?)
             .await;
-        clear_draft(ctx, tracker, &sid, false).await?;
+        clear_draft(ctx, tracker, &sid).await?;
     }
     Ok(())
 }
@@ -783,7 +760,7 @@ async fn flush_pending(ctx: &Context, tracker: &mut StreamTracker) {
         flush_deltas(ctx, tracker).await;
     }
     if !tracker.pending_exec.is_empty() {
-        flush_exec_output(ctx, tracker).await;
+        exec::flush(ctx, tracker).await;
     }
 }
 
@@ -818,28 +795,19 @@ async fn flush_frames(
             }
             TurnFrame::Event { event } => {
                 let sid = event.session_id.clone();
-                let tool = matches!(event.kind.as_str(), "tool_result" | "tool_call");
                 let keep_draft =
                     matches!(event.kind.as_str(), "usage_recorded" | "context_updated");
-                if replay.live(ctx, &mut tracker.cursors, event, live).await? && !keep_draft {
-                    clear_draft(ctx, tracker, &sid, tool).await?;
+                if replay.live(ctx, &mut tracker.cursors, &event, live).await? && !keep_draft {
+                    exec::clear(ctx, tracker, &event).await?;
+                    clear_draft(ctx, tracker, &sid).await?;
                 }
             }
             TurnFrame::Delta { session_id, delta } if !delta.is_empty() => {
                 tracker.push_delta(target(session_id), &delta);
             }
-            TurnFrame::ExecOutput {
-                session_id,
-                stream,
-                chunk,
-                backend,
-            } if !chunk.is_empty() => {
-                tracker.push_exec(
-                    target(session_id),
-                    stream.unwrap_or_else(|| "stdout".to_owned()),
-                    chunk,
-                    backend,
-                );
+            TurnFrame::ExecOutput(mut output) if !output.chunk.is_empty() => {
+                let sid = target(output.session_id.take());
+                exec::push(tracker, sid, output);
             }
             _ => {}
         }
@@ -854,23 +822,10 @@ async fn clear_draft(
     ctx: &Context,
     tracker: &mut StreamTracker,
     sid: &str,
-    tool: bool,
 ) -> Result<(), KernelError> {
     tracker.drafts.remove(sid);
     tracker.pending_deltas.remove(sid);
-    if tool {
-        tracker.exec_drafts.remove(sid);
-        tracker.pending_exec.remove(sid);
-    }
-    for namespace in [Some(STREAM_NS), tool.then_some(EXEC_STREAM_NS)].into_iter().flatten() {
-        let del = KvDeleteReq {
-            namespace: namespace.to_owned(),
-            key: sid.to_owned(),
-        };
-        let _ = ctx
-            .call_service(services::STORAGE, "kv_delete", Payload::json(&del)?)
-            .await;
-    }
+    snapshot::write(ctx, STREAM_NS, sid, None).await?;
     let payload = Payload::json(&json!({ "kind": "stream_event", "session_id": sid }))?;
     let _ = ctx.emit(topics::UI_UPDATED, payload).await;
     Ok(())
@@ -898,41 +853,6 @@ async fn flush_deltas(ctx: &Context, tracker: &mut StreamTracker) {
             let _ = ctx.emit(topics::AGENT_DELTA, payload).await;
         }
         if let Ok(payload) = Payload::json(&json!({ "kind": "stream", "session_id": &sid })) {
-            let _ = ctx.emit(topics::UI_UPDATED, payload).await;
-        }
-    }
-}
-
-async fn flush_exec_output(ctx: &Context, tracker: &mut StreamTracker) {
-    let pending = std::mem::take(&mut tracker.pending_exec);
-    tracker.last_flush = Instant::now();
-    for (sid, (stream, chunk, backend)) in pending {
-        let (text, stored_backend) = tracker
-            .exec_drafts
-            .get(&sid)
-            .cloned()
-            .unwrap_or_else(|| (chunk.clone(), backend.clone()));
-        let put = KvPutReq {
-            namespace: EXEC_STREAM_NS.to_owned(),
-            key: sid.clone(),
-            value: json!({
-                "text": text,
-                "backend": stored_backend,
-            }),
-        };
-        if let Ok(payload) = Payload::json(&KvMutation::ephemeral(put)) {
-            let _ = ctx.call_service(services::STORAGE, "kv_put", payload).await;
-        }
-        let event = json!({
-            "session_id": &sid,
-            "stream": stream,
-            "chunk": chunk,
-            "backend": backend,
-        });
-        if let Ok(payload) = Payload::json(&event) {
-            let _ = ctx.emit(topics::EXEC_OUTPUT, payload).await;
-        }
-        if let Ok(payload) = Payload::json(&json!({ "kind": "exec_stream", "session_id": &sid })) {
             let _ = ctx.emit(topics::UI_UPDATED, payload).await;
         }
     }

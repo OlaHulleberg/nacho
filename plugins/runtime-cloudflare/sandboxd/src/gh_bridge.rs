@@ -78,3 +78,56 @@ pub fn configure(env: &BTreeMap<String, String>) {
     }
     write_private(ENDPOINT, raw);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_repo_then_clone_remote_then_workspace_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let run = |explicit: &str| -> std::io::Result<String> {
+            let script = WRAPPER_SOURCE.replace("exec /usr/bin/gh", "printf '%s' \"$GH_REPO\"");
+            let output = Command::new("sh")
+                .current_dir(dir.path())
+                .env("GH_REPO", explicit)
+                .env("NACHO_GH_FALLBACK_REPO", "bound/project")
+                .args(["-c", &script])
+                .output()?;
+            assert!(output.status.success());
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        };
+        assert_eq!(run("")?, "bound/project");
+        let git = |args: &[&str]| -> std::io::Result<()> {
+            assert!(
+                Command::new("git")
+                    .current_dir(dir.path())
+                    .args(args)
+                    .status()?
+                    .success()
+            );
+            Ok(())
+        };
+        git(&["init", "-q"])?;
+        assert_eq!(run("")?, "bound/project");
+        git(&["remote", "add", "origin", "git@github.com:another/repo.git"])?;
+        assert_eq!(run("")?, "another/repo");
+        assert_eq!(run("manual/override")?, "manual/override");
+        git(&[
+            "remote",
+            "set-url",
+            "origin",
+            "https://example.com/git/v1/id/other/fork.git",
+        ])?;
+        assert_eq!(run("")?, "other/fork");
+        git(&[
+            "remote",
+            "set-url",
+            "origin",
+            "https://example.com/unrelated.git",
+        ])?;
+        assert_eq!(run("")?, "");
+        Ok(())
+    }
+}

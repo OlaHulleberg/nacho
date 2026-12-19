@@ -170,3 +170,53 @@ pub struct ExecWorkspaceRes {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExecStreamDraft {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(default)]
+    pub text: String,
+    pub backend: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExecStreams {
+    #[serde(flatten)]
+    pub primary: ExecStreamDraft,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<ExecStreamDraft>,
+}
+
+impl ExecStreams {
+    pub fn iter(&self) -> impl Iterator<Item = &ExecStreamDraft> {
+        std::iter::once(&self.primary).chain(&self.others)
+    }
+
+    pub fn entry(&mut self, call_id: Option<&str>) -> &mut ExecStreamDraft {
+        if self.primary.text.is_empty() {
+            self.primary.call_id = call_id.map(str::to_owned);
+        }
+        if self.primary.call_id.as_deref() == call_id {
+            return &mut self.primary;
+        }
+        let index = self
+            .others
+            .iter()
+            .position(|d| d.call_id.as_deref() == call_id);
+        match index {
+            Some(i) => &mut self.others[i],
+            None => self.others.push_mut(ExecStreamDraft {
+                call_id: call_id.map(str::to_owned),
+                ..Default::default()
+            }),
+        }
+    }
+
+    pub fn remove(&mut self, call_id: Option<&str>) {
+        self.others.retain(|d| d.call_id.as_deref() != call_id);
+        if self.primary.call_id.as_deref() == call_id {
+            self.primary = self.others.pop().unwrap_or_default();
+        }
+    }
+}

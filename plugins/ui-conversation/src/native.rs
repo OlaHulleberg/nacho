@@ -77,8 +77,8 @@ impl ConversationNativePlugin {
                         .get("chunk")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
-                    let backend = value.get("backend").and_then(Value::as_str);
-                    cache.on_exec_output(session_id, chunk, backend)
+                    let call_id = value.get("call_id").and_then(Value::as_str);
+                    cache.on_exec_output(session_id, call_id, chunk)
                 }
                 _ => StreamEventOutcome::NoOp,
             },

@@ -1,3 +1,4 @@
+use nacho_contracts::exec::ExecStreams;
 use nacho_contracts::ui::{UiNode, UiPatchOp};
 use serde_json::Value;
 
@@ -5,8 +6,6 @@ use serde_json::Value;
 const MAX_EXEC_STREAM_BYTES: usize = 16_384;
 #[cfg_attr(not(feature = "native"), allow(dead_code))]
 const LIVE_MARKDOWN_ID: &str = "assistant-live-stream";
-#[cfg_attr(not(feature = "native"), allow(dead_code))]
-const LIVE_EXEC_ID: &str = "exec-live-stream";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LivePhase {
@@ -19,8 +18,7 @@ pub(crate) struct LiveDraftState {
     pub phase: LivePhase,
     pub detail: Option<String>,
     pub markdown: Option<String>,
-    pub exec_text: Option<String>,
-    pub exec_backend: Option<String>,
+    pub exec: ExecStreams,
 }
 
 #[derive(Debug, Clone)]
@@ -30,7 +28,7 @@ pub(crate) struct CachedChatFrame {
     pub live: LiveDraftState,
     pub header: UiNode,
     pub banner: Option<UiNode>,
-    pub history_nodes: Vec<UiNode>,
+    pub history: crate::events::History,
     pub dock: Option<UiNode>,
     pub drawer_nodes: Vec<UiNode>,
     pub subagents_fp: u64,
@@ -232,36 +230,30 @@ impl ConversationCache {
     pub(crate) fn on_exec_output(
         &mut self,
         session_id: &str,
+        call_id: Option<&str>,
         chunk: &str,
-        backend: Option<&str>,
     ) -> StreamEventOutcome {
-        self.last_stream_handled = Some("exec_stream".to_owned());
-        if chunk.is_empty() {
-            return StreamEventOutcome::NoOp;
-        }
         let Some(frame) = self.frame.as_mut() else {
             return StreamEventOutcome::NoOp;
         };
-        if frame.session_id.as_deref() != Some(session_id) {
+        if chunk.is_empty() || frame.session_id.as_deref() != Some(session_id) {
             return StreamEventOutcome::NoOp;
         }
-        if !frame.has_messages || frame.live.phase != LivePhase::Running || frame.dock.is_none() {
+        self.last_stream_handled = Some("exec_stream".to_owned());
+        let Some(id) = frame.history.exec_target(call_id) else {
+            return StreamEventOutcome::NoOp;
+        };
+        if frame.live.phase != LivePhase::Running || frame.dock.is_none() {
             self.invalidate_full();
             return StreamEventOutcome::SlotUpdated;
         }
-        if let Some(b) = backend {
-            frame.live.exec_backend = Some(b.to_owned());
+        let entry = &mut frame.live.exec.entry(call_id).text;
+        self.version += 1;
+        if self.mode == CacheMode::Clean {
+            return diff_exec_patch(id, entry, chunk);
         }
-        if self.mode == CacheMode::Clean
-            && let Some(prev) = frame.live.exec_text.as_mut()
-        {
-            return diff_exec_patch(prev, chunk);
-        }
-        let entry = frame.live.exec_text.get_or_insert_default();
         entry.push_str(chunk);
         trim_head(entry, MAX_EXEC_STREAM_BYTES);
-        self.version += 1;
-        self.mode = CacheMode::TailFromMemory;
         StreamEventOutcome::SlotUpdated
     }
 
@@ -332,18 +324,18 @@ fn diff_markdown_patch(prev: &mut String, next: String) -> StreamEventOutcome {
 }
 
 #[cfg_attr(not(feature = "native"), allow(dead_code))]
-fn diff_exec_patch(prev: &mut String, chunk: &str) -> StreamEventOutcome {
+fn diff_exec_patch(id: &str, prev: &mut String, chunk: &str) -> StreamEventOutcome {
     prev.push_str(chunk);
     if prev.len() > MAX_EXEC_STREAM_BYTES {
         trim_head(prev, MAX_EXEC_STREAM_BYTES);
         return StreamEventOutcome::Patch(UiPatchOp::SetCollapsibleCode {
-            id: LIVE_EXEC_ID.to_owned(),
+            id: id.to_owned(),
             value: prev.clone(),
             append: false,
         });
     }
     StreamEventOutcome::Patch(UiPatchOp::SetCollapsibleCode {
-        id: LIVE_EXEC_ID.to_owned(),
+        id: id.to_owned(),
         value: chunk.to_owned(),
         append: true,
     })

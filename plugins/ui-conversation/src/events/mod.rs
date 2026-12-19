@@ -1,3 +1,4 @@
+mod execution;
 mod model_switch;
 mod patch;
 pub(crate) mod subagents;
@@ -43,7 +44,7 @@ pub(super) struct ToolResult {
     #[serde(default)]
     exit_code: Option<i32>,
     #[serde(default)]
-    backend_used: String,
+    backend_used: Option<String>,
     #[serde(default)]
     files_modified: Vec<String>,
 }
@@ -76,7 +77,7 @@ pub(crate) struct SubagentsInput<'a> {
     pub(crate) now_ms: u64,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn build(
     events: &[SessionEvent],
     files: &BTreeMap<String, usize>,
@@ -95,19 +96,44 @@ pub(crate) fn build(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn build_with_subagents(
     events: &[SessionEvent],
     files: &BTreeMap<String, usize>,
     providers: &ProvidersView,
     sub: SubagentsInput<'_>,
 ) -> Vec<UiNode> {
+    build_history(events, files, providers, sub).nodes
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct History {
+    pub nodes: Vec<UiNode>,
+    pub exec_targets: BTreeMap<String, String>,
+}
+
+pub(crate) fn build_history(
+    events: &[SessionEvent],
+    files: &BTreeMap<String, usize>,
+    providers: &ProvidersView,
+    sub: SubagentsInput<'_>,
+) -> History {
     let tools = collect_tools(events);
     let plan = subagents::GroupPlan::build(events, sub.tasks, &tools, sub.expanded);
     let mut nodes = render_events(events, &tools, &plan, providers, sub.now_ms);
     if !files.is_empty() {
         nodes.push(changed_files(files));
     }
-    nodes
+    let exec_targets = events
+        .iter()
+        .filter(|e| e.kind == "tool_call" && !tools.duplicate_calls.contains(&e.seq))
+        .filter(|e| tools.result(e).is_none() && execution::is_exec(&tool_name(e)))
+        .map(|e| (event_call_id(e).to_owned(), execution::card_id(e)))
+        .collect();
+    History {
+        nodes,
+        exec_targets,
+    }
 }
 
 fn render_events(
@@ -962,7 +988,7 @@ mod tests {
     }
 
     #[test]
-    fn active_command_has_one_status_and_collapsed_parameters() {
+    fn active_command_has_one_status_and_visible_command_inside_collapsed_card() {
         let call = event(
             1,
             "tool_call",
@@ -974,12 +1000,13 @@ mod tests {
         let running = tool_call(&call, &ToolIndex::default());
         assert!(has_active_tool(std::slice::from_ref(&running)));
         let value = json!(running);
-        assert_eq!(value["title"], "Run echo sample");
+        assert_eq!(value["title"], "Shell");
         assert_eq!(value["trailing"], "running");
-        let details = &value["children"][0];
-        assert_eq!(details["title"], "Details");
-        assert_eq!(details["default_open"], false);
-        assert_eq!(details["children"][0]["language"], "json");
+        assert_eq!(value["default_open"], false);
+        assert_eq!(
+            value["children"][0]["children"][0]["value"],
+            "$ echo sample"
+        );
         let stopped = collect_tools(&[call.clone(), event(2, "cancelled", Value::Null)]);
         assert_eq!(json!(tool_call(&call, &stopped))["trailing"], "stopped");
         let failure = event(
