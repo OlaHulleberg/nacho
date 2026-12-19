@@ -600,7 +600,7 @@ fn reasoning_item(
 ) -> DropdownItem {
     DropdownItem {
         id: format!("reasoning-level-{key}"),
-        label: format!("Thinking · {}", providers::reasoning_label(effort)),
+        label: providers::reasoning_label(effort).to_owned(),
         subtitle: None,
         icon: None,
         badge: None,
@@ -634,7 +634,7 @@ fn native_reasoning_item(
             && active_effort == option.effort;
     DropdownItem {
         id: format!("reasoning-level-native-{index}"),
-        label: format!("Thinking · {}", option.label()),
+        label: option.label().to_owned(),
         subtitle: None,
         icon: None,
         badge: None,

@@ -26,6 +26,12 @@ pub(crate) fn levels_for(
     if trimmed.is_empty() {
         return Vec::new();
     }
+    let native_options = config
+        .and_then(|cfg| cfg.fetched_reasoning_options.get(trimmed))
+        .or_else(|| preset.model_reasoning_options.get(trimmed));
+    if let Some(options) = native_options {
+        return native_levels(options);
+    }
     if let Some(levels) = config.and_then(|cfg| cfg.fetched_reasoning.get(trimmed)) {
         return levels.clone();
     }
@@ -40,6 +46,18 @@ pub(crate) fn levels_for(
         };
     }
     infer_generic_levels(trimmed)
+}
+
+fn native_levels(options: &[ReasoningOption]) -> Vec<ReasoningEffort> {
+    let mut levels = Vec::new();
+    for option in options {
+        if let Some(effort) = option.effort
+            && !levels.contains(&effort)
+        {
+            levels.push(effort);
+        }
+    }
+    levels
 }
 
 pub(crate) fn options_for(

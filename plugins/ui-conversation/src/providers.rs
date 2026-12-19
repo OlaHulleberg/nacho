@@ -253,17 +253,27 @@ async fn overlay_model<H: Host>(host: &H, state: &mut ProviderStateRes, choice: 
     }
     let preset = state.providers.iter().find(|p| p.id == choice.provider_id);
     let (ready_now, modes, levels, options, vision) = match preset {
-        Some(preset) => (
-            ready(preset) && preset.models.contains(&choice.model),
-            preset.supported_permission_modes.clone(),
-            preset.model_reasoning_levels.get(&choice.model).cloned(),
-            preset
-                .model_reasoning_options
-                .get(&choice.model)
-                .cloned()
-                .unwrap_or_default(),
-            preset.model_vision.get(&choice.model).copied(),
-        ),
+        Some(preset) => {
+            let native = preset.model_reasoning_options.get(&choice.model).cloned();
+            let levels = native.as_ref().map(|options| {
+                let mut levels = Vec::new();
+                for option in options {
+                    if let Some(effort) = option.effort
+                        && !levels.contains(&effort)
+                    {
+                        levels.push(effort);
+                    }
+                }
+                levels
+            });
+            (
+                ready(preset) && preset.models.contains(&choice.model),
+                preset.supported_permission_modes.clone(),
+                levels.or_else(|| preset.model_reasoning_levels.get(&choice.model).cloned()),
+                native.unwrap_or_default(),
+                preset.model_vision.get(&choice.model).copied(),
+            )
+        }
         None => (false, Vec::new(), None, Vec::new(), None),
     };
     state.ready = ready_now;
@@ -467,25 +477,20 @@ fn capability_tags(
         } else {
             &[]
         });
-    let options = provider
+    let native_options = provider
         .model_reasoning_options
         .get(model)
         .map(Vec::as_slice)
-        .unwrap_or(if active {
-            &state.active_reasoning_options
-        } else {
-            &[]
-        });
+        .or_else(|| active.then_some(state.active_reasoning_options.as_slice()));
     let mut tags = Vec::new();
     if vision {
         tags.push("Vision".to_owned());
     }
-    let has_reasoning = if options.is_empty() {
-        levels.iter().any(|level| *level != ReasoningEffort::Off)
-    } else {
-        options
+    let has_reasoning = match native_options {
+        Some(options) => options
             .iter()
-            .any(|option| option.effort != Some(ReasoningEffort::Off))
+            .any(|option| option.effort != Some(ReasoningEffort::Off)),
+        None => levels.iter().any(|level| *level != ReasoningEffort::Off),
     };
     if has_reasoning {
         tags.push("Reasoning".to_owned());

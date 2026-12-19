@@ -1294,13 +1294,16 @@ fn model_dropdown_shows_native_harness_reasoning_efforts() {
     let tree = render(&host);
     for needle in [
         "claude-sonnet-4-5 Max Harness",
-        "Thinking · Max Harness",
-        "Thinking · Low",
+        "\"label\":\"Max Harness\"",
+        "\"label\":\"Low\"",
+        "\"label\":\"Auto\"",
         "\"id\":\"reasoning-level-native-1\"",
         "\"reasoning_effort_value\":\"turbo\"",
     ] {
         assert!(tree.contains(needle), "missing {needle}");
     }
+    assert!(!tree.contains("\"label\":\"Thinking · Max Harness\""));
+    assert!(!tree.contains("\"label\":\"Thinking · Auto\""));
     assert!(!tree.contains("\"id\":\"reasoning-level-extra\""));
     assert!(
         action(
@@ -1314,6 +1317,30 @@ fn model_dropdown_shows_native_harness_reasoning_efforts() {
         host.providers()["active_reasoning_effort_value"],
         json!("turbo")
     );
+}
+
+#[test]
+fn model_without_native_reasoning_exposes_no_reasoning_items() {
+    let mut state = provider_state(true);
+    state["active_reasoning_levels"] = json!([]);
+    state["active_reasoning_options"] = json!([]);
+    let host = FakeHost {
+        providers: Mutex::new(state),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({ "selected_session_id": "sess-none" }));
+    host.events
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            "sess-none".to_owned(),
+            vec![tool_event(1, "user_message", json!({ "content": "hi" }))],
+        );
+    let tree = render(&host);
+    assert!(!tree.contains("\"action_id\":\"set_reasoning\""));
+    assert!(!tree.contains("\"id\":\"reasoning-level-auto\""));
 }
 
 #[test]

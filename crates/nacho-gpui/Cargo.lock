@@ -5015,7 +5015,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-providers"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -5157,7 +5157,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.51"
+version = "0.1.52"
 dependencies = [
  "getrandom 0.3.4",
  "nacho-contracts",

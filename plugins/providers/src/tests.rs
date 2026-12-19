@@ -707,6 +707,27 @@ fn set_reasoning_uses_native_harness_option_value() {
 }
 
 #[test]
+fn native_empty_options_override_generic_reasoning_levels() {
+    use nacho_contracts::llm::ReasoningEffort;
+
+    let host = FakeHost::default();
+    let mut alpha = preset("alpha", true);
+    alpha.models = vec!["reasoner-model".to_owned()];
+    alpha.model_reasoning_levels.insert(
+        "reasoner-model".to_owned(),
+        vec![ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::High],
+    );
+    alpha
+        .model_reasoning_options
+        .insert("reasoner-model".to_owned(), Vec::new());
+    register(&host, alpha);
+    save(&host, "alpha", Some("sk-alpha"), None, Some("reasoner-model"));
+    let state = state(&host);
+    assert!(state.active_reasoning_levels.is_empty());
+    assert!(state.active_reasoning_options.is_empty());
+}
+
+#[test]
 fn vision_support_tracks_active_model() {
     let host = FakeHost::default();
     let mut alpha = preset("alpha", true);
