@@ -1465,7 +1465,7 @@ fn live_exec_output(exec: &ExecStreamDraft) -> UiNode {
         trailing: None,
         icon: Some("terminal".to_owned()),
         tone: UiTone::Default,
-        default_open: true,
+        default_open: false,
         live: true,
         children: vec![UiNode::Code {
             value: exec.text.clone(),

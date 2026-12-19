@@ -46,14 +46,33 @@ fn config_entries(
     entries
 }
 
+fn gh_repo_from_canonical_url(url: &str) -> Option<String> {
+    let path = url.strip_prefix("https://github.com/")?;
+    let path = path.strip_suffix(".git").unwrap_or(path).trim_end_matches('/');
+    let (owner, repo) = path.split_once('/')?;
+    if owner.is_empty()
+        || repo.is_empty()
+        || repo.contains('/')
+        || matches!(owner, "." | "..")
+        || matches!(repo, "." | "..")
+    {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
 fn apply_gh_env(
     env: &mut BTreeMap<String, String>,
     proxy_base: &str,
+    canonical_url: Option<&str>,
     capability: &str,
     auth: Option<&GithubRuntimeAuthRes>,
 ) {
     if !auth.is_some_and(|item| item.connected) {
         return;
+    }
+    if let Some(repo) = canonical_url.and_then(gh_repo_from_canonical_url) {
+        env.insert("GH_REPO".to_owned(), repo);
     }
     env.insert("GH_TOKEN".to_owned(), capability.to_owned());
     env.insert(
@@ -110,6 +129,6 @@ pub(super) fn helper_env(
     env.insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
     let entries = config_entries(proxy_base, &path, &hooks, auth);
     apply_git_config(&mut env, entries);
-    apply_gh_env(&mut env, proxy_base, &capability, auth);
+    apply_gh_env(&mut env, proxy_base, canonical_url, &capability, auth);
     env
 }

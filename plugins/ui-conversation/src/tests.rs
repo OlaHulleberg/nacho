@@ -2376,3 +2376,35 @@ fn title_event_invalidates_other_wasm_instances_stream_keys() {
             .is_none()
     );
 }
+
+
+#[test]
+fn live_tool_output_stays_collapsed_by_default() {
+    use crate::cache::{CachedChatFrame, LiveDraftState, LivePhase};
+    use nacho_contracts::ui::{UiNode, UiTone};
+    let frame = CachedChatFrame {
+        session_id: Some("sess-live".to_owned()),
+        has_messages: true,
+        live: LiveDraftState {
+            phase: LivePhase::Running,
+            detail: None,
+            markdown: None,
+            exec_text: Some("streaming output".to_owned()),
+            exec_backend: Some("container".to_owned()),
+        },
+        header: UiNode::Text {
+            value: "hdr".to_owned(),
+            tone: UiTone::Default,
+            bold: false,
+        },
+        banner: None,
+        history_nodes: Vec::new(),
+        dock: None,
+        drawer_nodes: Vec::new(),
+        subagents_fp: 0,
+    };
+    let root = crate::chat::assemble_stage_from_frame(&frame);
+    let json = serde_json::to_string(&root).unwrap();
+    assert!(json.contains("\"id\":\"exec-live-stream\""));
+    assert!(json.contains("\"default_open\":false"));
+}
