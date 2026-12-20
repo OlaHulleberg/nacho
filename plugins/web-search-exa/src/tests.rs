@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::too_many_lines)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::too_many_lines, clippy::cognitive_complexity)]
 
 use std::future::Future;
 use std::task::{Context as TaskContext, Poll, Waker};
@@ -119,7 +119,7 @@ fn manifest_and_provider_info_are_stable() {
 }
 
 #[test]
-fn search_uses_mcp_endpoint_parses_sse_and_encodes_api_key() {
+fn search_uses_mcp_endpoint_parses_sse_and_sends_api_key_header() {
     let host = std::sync::Mutex::new(FakeHost {
         env_key: Some("key with/+chars".to_owned()),
         http_response: Some(Ok(response(200, &sse_body()))),
@@ -139,10 +139,8 @@ fn search_uses_mcp_endpoint_parses_sse_and_encodes_api_key() {
     assert_eq!(guard.env_calls, 1);
     let request = &guard.requests[0];
     assert_eq!(request.method, "POST");
-    assert_eq!(
-        request.url,
-        "https://mcp.exa.ai/mcp?exaApiKey=key%20with%2F%2Bchars"
-    );
+    assert_eq!(request.url, "https://mcp.exa.ai/mcp");
+    assert_eq!(request.headers["x-api-key"], "key with/+chars");
     assert_eq!(request.headers["Accept"], "application/json, text/event-stream");
     let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
     assert_eq!(body["method"], "tools/call");
@@ -169,6 +167,7 @@ fn search_works_keyless_with_json_response_and_plain_jsonrpc_body() {
     assert_eq!(response.results[0].snippet, "Body");
     let guard = host.lock().unwrap();
     assert_eq!(guard.requests[0].url, "https://mcp.exa.ai/mcp");
+    assert!(!guard.requests[0].headers.contains_key("x-api-key"));
     let body: Value = serde_json::from_str(guard.requests[0].body.as_deref().unwrap()).unwrap();
     assert_eq!(body["params"]["arguments"]["numResults"], 5);
 }

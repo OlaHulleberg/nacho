@@ -62,13 +62,16 @@ async fn env_key<H: Host>(host: &H) -> Option<String> {
 }
 
 fn build_request(query: &str, limit: u8, key: Option<&str>) -> HttpRequest {
-    let headers = BTreeMap::from([
+    let mut headers = BTreeMap::from([
         ("Content-Type".to_owned(), "application/json".to_owned()),
         (
             "Accept".to_owned(),
             "application/json, text/event-stream".to_owned(),
         ),
     ]);
+    if let Some(key) = key {
+        headers.insert("x-api-key".to_owned(), key.to_owned());
+    }
     let body = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -80,30 +83,11 @@ fn build_request(query: &str, limit: u8, key: Option<&str>) -> HttpRequest {
     });
     HttpRequest {
         method: "POST".to_owned(),
-        url: endpoint(key),
+        url: ENDPOINT.to_owned(),
         headers,
         body: Some(body.to_string()),
         timeout_ms: Some(TIMEOUT_MS),
     }
-}
-
-fn endpoint(key: Option<&str>) -> String {
-    match key {
-        Some(key) => format!("{ENDPOINT}?exaApiKey={}", percent_encode(key)),
-        None => ENDPOINT.to_owned(),
-    }
-}
-
-fn percent_encode(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
 
 fn extract_text(body: &str) -> Result<String, HostError> {

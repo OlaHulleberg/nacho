@@ -90,6 +90,11 @@ fn body_json() -> String {
             {
                 "url": "https://example.org/no-title",
                 "content": ""
+            },
+            {
+                "title": "Missing URL",
+                "url": "   ",
+                "content": "should be skipped"
             }
         ]
     })

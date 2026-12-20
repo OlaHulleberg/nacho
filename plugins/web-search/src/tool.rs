@@ -125,10 +125,14 @@ fn format_result(response: &WebSearchRes) -> InvokeToolRes {
 }
 
 fn format_item(result: &nacho_contracts::web_search::WebSearchResult) -> String {
-    let url = result.url.trim();
+    let url = markdown_destination(&result.url);
     let title = clean_inline(&result.title);
-    let label = if title.is_empty() { url } else { &title };
-    let mut block = format!("## [{}]({url})", markdown_label(label));
+    let label = if title.is_empty() {
+        url.as_str()
+    } else {
+        title.as_str()
+    };
+    let mut block = format!("## [{}](<{url}>)", markdown_label(label));
     if let Some(published) = result
         .published
         .as_deref()
@@ -151,6 +155,12 @@ fn clean_inline(text: &str) -> String {
 
 fn markdown_label(text: &str) -> String {
     text.replace('[', "(").replace(']', ")")
+}
+
+fn markdown_destination(url: &str) -> String {
+    url.chars()
+        .filter(|ch| !ch.is_whitespace() && !matches!(ch, '<' | '>'))
+        .collect()
 }
 
 fn compact_text(text: &str, max_chars: usize) -> String {

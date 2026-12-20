@@ -106,13 +106,17 @@ fn decode_results(body: &str) -> Result<WebSearchProviderRes, HostError> {
     let results = parsed
         .results
         .into_iter()
-        .map(to_result)
+        .filter_map(to_result)
         .collect::<Vec<_>>();
     Ok(WebSearchProviderRes { results })
 }
 
-fn to_result(item: SearchItem) -> WebSearchResult {
-    let url = item.url.trim().to_owned();
+fn to_result(item: SearchItem) -> Option<WebSearchResult> {
+    let url = item.url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    let url = url.to_owned();
     let title = item
         .title
         .map(|value| value.trim().to_owned())
@@ -126,12 +130,12 @@ fn to_result(item: SearchItem) -> WebSearchResult {
         .published_date
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty());
-    WebSearchResult {
+    Some(WebSearchResult {
         title,
         url,
         snippet,
         published,
-    }
+    })
 }
 
 fn truncate(text: String, max_chars: usize) -> String {

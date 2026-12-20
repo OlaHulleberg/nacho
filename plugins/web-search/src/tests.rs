@@ -331,7 +331,7 @@ fn tool_invocation_formats_markdown_results_and_clamps_limit() {
         true,
         reply(vec![result(
             "Rust [lang]",
-            "https://rust-lang.org",
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)",
             "  First line\nsecond line  ",
         )]),
     );
@@ -347,7 +347,7 @@ fn tool_invocation_formats_markdown_results_and_clamps_limit() {
     assert_eq!(response.backend_used.as_deref(), Some("exa"));
     assert_eq!(
         response.output,
-        "## [Rust (lang)](https://rust-lang.org)\n\nPublished: 2026-01-02\n\nFirst line second line"
+        "## [Rust (lang)](<https://en.wikipedia.org/wiki/Rust_(programming_language)>)\n\nPublished: 2026-01-02\n\nFirst line second line"
     );
     assert_eq!(host.lock().unwrap().searches[0].1.limit, Some(10));
 
