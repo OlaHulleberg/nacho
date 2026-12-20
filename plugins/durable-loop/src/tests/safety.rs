@@ -76,7 +76,8 @@ fn external_checkpoint_compares_and_writes_without_transient_keys() {
     block_on(store::commit_external(&host, &previous, &completed)).unwrap();
     assert_eq!(stored_checkpoint(&host).model_config.api_key, None);
     assert_eq!(stored_checkpoint(&host).phase, completed.phase);
-    assert!(block_on(store::commit_external(&host, &previous, &completed)).is_err());
+    assert!(!block_on(store::commit_external(&host, &previous, &completed)).unwrap());
+    assert_eq!(stored_checkpoint(&host).phase, completed.phase);
 }
 
 #[test]

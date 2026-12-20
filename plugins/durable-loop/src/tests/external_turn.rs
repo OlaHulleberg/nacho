@@ -949,7 +949,8 @@ fn late_external_answer_cannot_replace_a_recovered_terminal_checkpoint() {
     ))
     .unwrap();
     host.release.notify_one();
-    assert_eq!(block_on(turn).unwrap_err().code, "operation_superseded");
+    let stale = block_on(turn).expect("stale external turn should settle quietly");
+    assert_eq!(stale.phase, recovered.phase);
     assert_eq!(stored_checkpoint(&host.fake).phase, recovered.phase);
     assert_eq!(host.fake.done_events.lock().unwrap().len(), 1);
 }

@@ -58,7 +58,7 @@ pub(crate) async fn load<H: Host>(
             nacho_contracts::agent::LoopPhase::PendingExternal { .. }
         )
     {
-        compare_checkpoint(host, value, &checkpoint).await?;
+        let _ = compare_checkpoint(host, value, &checkpoint).await;
     }
     Ok(Some(checkpoint))
 }
@@ -163,7 +163,7 @@ pub(crate) async fn commit_external<H: Host>(
     host: &H,
     previous: &LoopCheckpoint,
     checkpoint: &LoopCheckpoint,
-) -> Result<(), HostError> {
+) -> Result<bool, HostError> {
     compare_checkpoint(host, checkpoint_value(previous)?, checkpoint).await
 }
 
@@ -171,7 +171,7 @@ async fn compare_checkpoint(
     host: &impl Host,
     expected: Value,
     checkpoint: &LoopCheckpoint,
-) -> Result<(), HostError> {
+) -> Result<bool, HostError> {
     let request = nacho_contracts::storage::KvComparePutReq {
         write: KvPutReq {
             namespace: CHECKPOINTS_NS.to_owned(),
@@ -180,10 +180,7 @@ async fn compare_checkpoint(
         },
         expected: Some(expected),
     };
-    if call_json(host, services::STORAGE, "kv_compare_put", &request).await? {
-        return Ok(());
-    }
-    Err(HostError::new("operation_superseded", "External checkpoint changed"))
+    call_json(host, services::STORAGE, "kv_compare_put", &request).await
 }
 
 pub(crate) async fn resume_turn<H: Host>(host: &H, session_id: &str, step: u32) {

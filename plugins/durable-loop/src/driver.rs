@@ -300,10 +300,8 @@ pub(crate) async fn cancel_suspended<H: Host>(
     Ok(())
 }
 
-async fn finish_owned<H: Host>(host: &H, session: &str, result: &Result<TurnRes, HostError>) {
-    if !matches!(result, Err(error) if error.code == "operation_superseded") {
-        store::finish_turn(host, session).await;
-    }
+async fn finish_owned<H: Host>(host: &H, session: &str, _result: &Result<TurnRes, HostError>) {
+    store::finish_turn(host, session).await;
 }
 
 async fn drive<H: Host>(
@@ -885,7 +883,9 @@ pub(crate) async fn cancelled<H: Host>(
     if matches!(checkpoint.phase, LoopPhase::PendingExternal { .. }) {
         let previous = checkpoint.clone();
         machine::set_completed(checkpoint, "Stopped.");
-        store::commit_external(host, &previous, checkpoint).await?;
+        if !store::commit_external(host, &previous, checkpoint).await? {
+            return Ok(());
+        }
     } else {
         machine::set_completed(checkpoint, "Stopped.");
         store::save(host, checkpoint).await?;

@@ -98,14 +98,13 @@ pub(crate) async fn claim<H: Host>(
     let id = identity(&deployment, &req.session_id, req.turn_id);
     let ticket = grant.ticket.as_ref().unwrap_or(&Value::Null);
     let resource = ticket["vm"].as_str().unwrap_or(&grant.endpoint.host_id);
-    let attach = resume || previous.as_ref().is_some_and(|r| r.turn_id >= req.turn_id);
+    let attach = resume || previous.as_ref().is_some_and(|r| r.turn_id == req.turn_id);
     let receipt = if attach {
-        let mut old = previous
-            .clone()
-            .filter(|r| r.turn_id == req.turn_id)
-            .ok_or_else(interrupted)?;
+        let Some(mut old) = previous.clone().filter(|r| r.turn_id == req.turn_id) else {
+            return Err(interrupted());
+        };
         if old.operation_id != id || old.resource != resource {
-            old.finish(host, &req.session_id, false).await?;
+            old.finish(host, &req.session_id, false).await;
             old.release(host).await;
             return Err(interrupted());
         }
@@ -126,11 +125,11 @@ pub(crate) async fn claim<H: Host>(
             result_ref: None,
         }
     };
-    if !compare_put(host, &key, json!(previous), json!(receipt)).await? {
-        return Err(HostError::new(
-            "operation_superseded",
-            "External operation ownership changed",
-        ));
+    let stale_previous = previous
+        .as_ref()
+        .is_some_and(|old| old.turn_id > receipt.turn_id);
+    if !stale_previous {
+        store::put(host, NAMESPACE, &key, &receipt).await?;
     }
     if let Some(old) = previous {
         if !attach {
@@ -161,25 +160,26 @@ impl Receipt {
         }
     }
 
-    pub async fn finish<H: Host>(
-        &self,
-        host: &H,
-        session: &str,
-        success: bool,
-    ) -> Result<(), HostError> {
+    pub async fn finish<H: Host>(&self, host: &H, session: &str, success: bool) {
         let key = format!("operation:{session}");
         let mut done = self.clone();
         done.lease = None;
         done.phase = if success { "completed" } else { "failed" }.to_owned();
         done.result_ref = success.then(|| format!("/v1/operations/{}", self.operation_id));
-        if !compare_put(host, &key, json!(self), json!(done)).await? {
-            return Err(HostError::new(
-                "operation_superseded",
-                "External operation ownership changed",
-            ));
+        let current = store::get::<Receipt, _>(host, NAMESPACE, &key)
+            .await
+            .ok()
+            .flatten();
+        let owns_key = current.as_ref().is_none_or(|stored| {
+            stored.operation_id == self.operation_id
+                && stored.turn_id == self.turn_id
+                && stored.owner_epoch <= self.owner_epoch
+        });
+        if owns_key {
+            let expected = current.map_or(Value::Null, |stored| json!(stored));
+            let _ = compare_put(host, &key, expected, json!(done)).await;
         }
         self.revoke(host).await;
-        Ok(())
     }
 
     pub async fn recover<H: Host>(

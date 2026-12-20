@@ -1907,7 +1907,7 @@ fn disconnect_and_repeated_resume_only_read_the_original_operation() {
 }
 
 #[test]
-fn stale_operation_cannot_replace_a_new_owner() {
+fn stale_operation_finish_preserves_new_owner_receipt() {
     let host = setup_configured_host();
     let req = sample_turn();
     let grant = block_on(crate::grant::acquire(
@@ -1925,9 +1925,22 @@ fn stale_operation_cannot_replace_a_new_owner() {
     ))
     .unwrap();
     assert!(attach);
-    let stale = block_on(old.finish(&host, &req.session_id, true)).unwrap_err();
-    assert_eq!(stale.code, "operation_superseded");
-    block_on(current.finish(&host, &req.session_id, true)).unwrap();
+    block_on(old.finish(&host, &req.session_id, true));
+    let key = (
+        crate::manifest::NAMESPACE.to_owned(),
+        "operation:sess-42".to_owned(),
+    );
+    {
+        let kv = host.kv.lock().unwrap();
+        let stored = kv.get(&key).unwrap();
+        assert_eq!(stored["owner_epoch"], 2);
+        assert_eq!(stored["phase"], "reattaching");
+    }
+    block_on(current.finish(&host, &req.session_id, true));
+    let kv = host.kv.lock().unwrap();
+    let stored = kv.get(&key).unwrap();
+    assert_eq!(stored["owner_epoch"], 2);
+    assert_eq!(stored["phase"], "completed");
 }
 
 #[test]

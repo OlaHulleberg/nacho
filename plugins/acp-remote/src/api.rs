@@ -720,7 +720,7 @@ async fn run_granted_turn<H: Host>(
     };
     receipt
         .finish(host, &proxy_req.session_id, turn_result.is_ok())
-        .await?;
+        .await;
     finalize_external_turn(
         host,
         &cfg,

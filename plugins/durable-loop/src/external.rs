@@ -84,11 +84,6 @@ async fn finish<H: Host>(
     result: Result<ExternalTurnRes, HostError>,
     steps: u32,
 ) -> Result<TurnRes, HostError> {
-    if let Err(err) = &result
-        && err.code == "operation_superseded"
-    {
-        return Err(err.clone());
-    }
     if store::is_cancelled(host, &checkpoint.session_id).await {
         cancelled(host, checkpoint).await?;
         return Ok(machine::turn_response(checkpoint, steps));
@@ -96,14 +91,33 @@ async fn finish<H: Host>(
     let previous = checkpoint.clone();
     checkpoint.step += steps;
     match result {
-        Ok(res) => complete(host, checkpoint, &previous, service, res).await?,
+        Ok(res) => {
+            if !complete(host, checkpoint, &previous, service, res).await? {
+                return stale_response(host, checkpoint).await;
+            }
+        }
+        Err(error) if error.code == "operation_superseded" => {
+            return stale_response(host, checkpoint).await;
+        }
         Err(error) => {
             machine::set_failed(checkpoint, &error.message);
-            store::commit_external(host, &previous, checkpoint).await?;
+            if !store::commit_external(host, &previous, checkpoint).await? {
+                return stale_response(host, checkpoint).await;
+            }
             on_failure(host, checkpoint, &error.message, Some(&error.code)).await?;
         }
     }
     Ok(machine::turn_response(checkpoint, steps))
+}
+
+async fn stale_response<H: Host>(
+    host: &H,
+    checkpoint: &LoopCheckpoint,
+) -> Result<TurnRes, HostError> {
+    let latest = store::load(host, &checkpoint.session_id)
+        .await?
+        .unwrap_or_else(|| checkpoint.clone());
+    Ok(machine::turn_response(&latest, 0))
 }
 
 async fn complete<H: Host>(
@@ -112,7 +126,7 @@ async fn complete<H: Host>(
     previous: &LoopCheckpoint,
     service: &str,
     res: ExternalTurnRes,
-) -> Result<(), HostError> {
+) -> Result<bool, HostError> {
     let answer = res.answer;
     let has_answer = !answer.trim().is_empty();
     if has_answer {
@@ -134,7 +148,9 @@ async fn complete<H: Host>(
         checkpoint.context_window = Some(window);
     }
     machine::set_completed(checkpoint, &answer);
-    store::commit_external(host, previous, checkpoint).await?;
+    if !store::commit_external(host, previous, checkpoint).await? {
+        return Ok(false);
+    }
     store::save_external_receipt(
         host,
         &checkpoint.session_id,
@@ -158,7 +174,7 @@ async fn complete<H: Host>(
     });
     let _ = host.emit(topics::AGENT_DONE, payload).await;
     emit_ui(host, checkpoint).await;
-    Ok(())
+    Ok(true)
 }
 
 fn system_prompt(checkpoint: &LoopCheckpoint) -> Option<String> {
