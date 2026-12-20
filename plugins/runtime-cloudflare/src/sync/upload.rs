@@ -12,6 +12,7 @@ use nacho_contracts::projects::{GetSessionProjectReq, ProjectInfo};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::protocol::ParallelCall;
 use nacho_contracts::services;
+use nacho_contracts::storage::KvListRes;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,6 +36,42 @@ pub(super) fn key(config: &CloudflareConfig, session: &str) -> String {
         "workspace_receipt:{}:{session}",
         config.worker_url.trim_end_matches('/')
     )
+}
+
+fn initialized_key(config: &CloudflareConfig, session: &str) -> String {
+    format!(
+        "workspace_sync_initialized:{}:{session}",
+        config.worker_url.trim_end_matches('/')
+    )
+}
+
+pub(crate) async fn migrate_initialized_markers<H: Host>(host: &H) -> Result<(), HostError> {
+    let list: KvListRes = call_json(
+        host,
+        services::STORAGE,
+        "kv_list",
+        &serde_json::json!({
+            "namespace": NAMESPACE,
+            "prefix": "workspace_receipt:"
+        }),
+    )
+    .await?;
+    for entry in list.entries {
+        let Some(suffix) = entry.key.strip_prefix("workspace_receipt:") else {
+            continue;
+        };
+        let has_revision = entry
+            .value
+            .get("revision")
+            .and_then(Value::as_str)
+            .is_some_and(|revision| !revision.is_empty());
+        if !has_revision {
+            continue;
+        }
+        let marker = format!("workspace_sync_initialized:{suffix}");
+        store::put(host, NAMESPACE, &marker, &true).await?;
+    }
+    Ok(())
 }
 
 struct RemoteHead {
@@ -253,34 +290,41 @@ pub(crate) async fn sync_project_workspace<H: Host>(
     session: &str,
 ) -> Result<(), HostError> {
     let key = key(config, session);
+    let initialized = initialized_key(config, session);
     let local: Option<Receipt> = store::get(host, NAMESPACE, &key).await?;
-    if local
-        .as_ref()
-        .is_some_and(|receipt| !receipt.revision.is_empty())
+    if store::get::<bool, _>(host, NAMESPACE, &initialized)
+        .await?
+        .unwrap_or(false)
     {
         return Ok(());
     }
     let Some(project) = bound_project(host, session).await? else {
         return Ok(());
     };
-    if project.root_path.trim().is_empty() {
+    let result = if project.root_path.trim().is_empty() {
         if project
             .remote_url
             .as_deref()
             .and_then(normalize_github_origin)
             .is_none()
         {
-            return Ok(());
+            Ok(())
+        } else {
+            publish_remote_only(host, config, session, &project, local).await
         }
-        return publish_remote_only(host, config, session, &project, local).await;
-    }
-    let uploader = Uploader {
-        host,
-        config,
-        session,
-        project: &project,
+    } else {
+        let uploader = Uploader {
+            host,
+            config,
+            session,
+            project: &project,
+        };
+        uploader.sync(local).await
     };
-    uploader.sync(local).await
+    if result.is_ok() {
+        store::put(host, NAMESPACE, &initialized, &true).await?;
+    }
+    result
 }
 
 async fn publish_remote_only<H: Host>(

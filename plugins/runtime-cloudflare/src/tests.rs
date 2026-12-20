@@ -1116,7 +1116,12 @@ fn bound_portable_project_skips_upload_and_ignores_active_checkout() {
     .unwrap();
     assert_eq!(
         *host.calls.lock().unwrap(),
-        ["service.storage.kv_get", "service.projects.get_bound_session_project"]
+        [
+            "service.storage.kv_get",
+            "service.storage.kv_get",
+            "service.projects.get_bound_session_project",
+            "service.storage.kv_put"
+        ]
     );
 }
 
@@ -1137,13 +1142,18 @@ fn started_thread_keeps_its_own_workspace_without_resync() {
             "deleted_files": []
         }),
     );
+    block_on(crate::sync::migrate_initialized_markers(&host)).unwrap();
+    host.calls.lock().unwrap().clear();
     block_on(crate::sync::sync_project_workspace(
         &host,
         &config(),
         "started",
     ))
     .unwrap();
-    assert_eq!(*host.calls.lock().unwrap(), ["service.storage.kv_get"]);
+    assert_eq!(
+        *host.calls.lock().unwrap(),
+        ["service.storage.kv_get", "service.storage.kv_get"]
+    );
     assert!(host.http_requests().is_empty());
 }
 

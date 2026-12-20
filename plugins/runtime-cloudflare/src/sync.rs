@@ -14,7 +14,7 @@ use nacho_contracts::runtime::{ComputeState, ComputeStatus, PullChangesRes};
 use nacho_contracts::services;
 use serde::Deserialize;
 use serde_json::json;
-pub(crate) use upload::sync_project_workspace;
+pub(crate) use upload::{migrate_initialized_markers, sync_project_workspace};
 
 use crate::api::{
     CHANGES_TIMEOUT_MS, COMPUTE_STATUS_TIMEOUT_MS, CloudflareConfig, auth_headers, get_timeout_ms,

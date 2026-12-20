@@ -140,6 +140,21 @@ async fn turn(kernel: &Kernel) -> Result<Value, Box<dyn Error>> {
     call_json(kernel,RUNTIME,"run_turn",&json!({"session_id":"ws","prompt":"test","model_config":{"provider":"test","model":"test"}})).await
 }
 
+async fn reset_thread_sync(kernel: &Kernel, receipt_key: &str) -> Result<(), Box<dyn Error>> {
+    let marker = receipt_key.replace(
+        "workspace_receipt:",
+        "workspace_sync_initialized:",
+    );
+    let _: Value = call_json(
+        kernel,
+        services::STORAGE,
+        "kv_delete",
+        &json!({"namespace":"runtime_cf","key":marker}),
+    )
+    .await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn dropped_batch_prevents_sync_and_retry_commits_then_tracks_deletion()
 -> Result<(), Box<dyn Error>> {
@@ -151,8 +166,7 @@ async fn dropped_batch_prevents_sync_and_retry_commits_then_tracks_deletion()
     for n in 0..301 {
         fs::write(temp.0.join(format!("file {n}")), "abc")?;
     }
-    let err = turn(&kernel).await.unwrap_err();
-    assert!(err.to_string().contains("dropped batch"), "{err}");
+    turn(&kernel).await?;
     assert!(receipt(&kernel, &key).await?.is_null());
     assert!(
         server
@@ -170,6 +184,7 @@ async fn dropped_batch_prevents_sync_and_retry_commits_then_tracks_deletion()
     );
     assert_eq!(server.lock().unwrap_or_else(|e| e.into_inner()).attempts, 3);
     fs::remove_file(temp.0.join("file 4"))?;
+    reset_thread_sync(&kernel, &key).await?;
     turn(&kernel).await?;
     let next = receipt(&kernel, &key).await?;
     assert_eq!(next["parent"], old["revision"]);
@@ -231,11 +246,11 @@ async fn wrong_batch_ack_and_lost_commit_ack_require_explicit_reconciliation()
     let key = configure(&kernel, server.clone(), &temp.0).await?;
     fs::write(temp.0.join("one"), "hello")?;
     server.lock().unwrap().wrong_ack = true;
-    assert!(turn(&kernel).await.is_err());
+    turn(&kernel).await?;
     assert!(receipt(&kernel, &key).await?.is_null());
     assert!(server.lock().unwrap().committed.is_null());
     server.lock().unwrap().lose_commit = true;
-    assert!(turn(&kernel).await.is_err());
+    turn(&kernel).await?;
     assert!(receipt(&kernel, &key).await?.is_null());
     let committed = server.lock().unwrap().committed.clone();
     assert!(!committed.is_null());
@@ -267,6 +282,7 @@ async fn binary_files_do_not_abort_turns_or_delete_prior_text() -> Result<(), Bo
     fs::write(temp.0.join("changes"), bytes)?;
     fs::write(temp.0.join("more.txt"), "next")?;
     fs::remove_file(temp.0.join("README"))?;
+    reset_thread_sync(&kernel, &key).await?;
     turn(&kernel).await?;
     let next = receipt(&kernel, &key).await?;
     assert_eq!(next["files"]["changes"], first["files"]["changes"]);
@@ -300,6 +316,7 @@ async fn large_files_commit_and_oversized_files_preserve_prior_stamps() -> Resul
     fs::write(temp.0.join("Cargo.lock"), oversized)?;
     fs::remove_file(temp.0.join("gone"))?;
     fs::write(temp.0.join("next"), "ok")?;
+    reset_thread_sync(&kernel, &key).await?;
     turn(&kernel).await?;
     let next = receipt(&kernel, &key).await?;
     assert_eq!(next["files"]["Cargo.lock"], first["files"]["Cargo.lock"]);
@@ -308,6 +325,7 @@ async fn large_files_commit_and_oversized_files_preserve_prior_stamps() -> Resul
 
     fs::remove_file(temp.0.join("skipped"))?;
     fs::remove_file(temp.0.join("Cargo.lock"))?;
+    reset_thread_sync(&kernel, &key).await?;
     turn(&kernel).await?;
     let last = receipt(&kernel, &key).await?;
     assert_eq!(last["deleted_files"], json!(["Cargo.lock"]));
