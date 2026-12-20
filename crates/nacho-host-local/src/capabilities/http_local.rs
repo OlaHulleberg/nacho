@@ -367,6 +367,7 @@ struct StreamTracker {
     pending_status: Option<KvPutReq>,
     pending_segments: Vec<(String, String)>,
     last_proxy_status: String,
+    proxy_status: ProxyStatusState,
     last_flush: Instant,
     last_cancel_check: Instant,
 }
@@ -388,6 +389,7 @@ impl StreamTracker {
             pending_status: None,
             pending_segments: Vec::new(),
             last_proxy_status: String::new(),
+            proxy_status: ProxyStatusState::default(),
             last_flush: now.checked_sub(FLUSH_INTERVAL).unwrap_or(now),
             last_cancel_check: now,
         }
@@ -430,7 +432,7 @@ impl StreamTracker {
         }
         if spec.protocol == "acp-proxy" {
             self.capture_proxy_segment(line, spec.session_id);
-            if let Some(detail) = extract_proxy_status_detail(line)
+            if let Some(detail) = self.proxy_status.apply_line(line)
                 && self.last_proxy_status != detail
             {
                 self.last_proxy_status = detail.clone();
@@ -522,29 +524,89 @@ fn trim_head(text: &mut String, max_bytes: usize) {
     text.drain(..start);
 }
 
-fn extract_proxy_status_detail(line: &str) -> Option<String> {
-    let data = line.trim().strip_prefix("data:")?.trim();
-    let val: Value = serde_json::from_str(data).ok()?;
-    match val.get("type").and_then(Value::as_str)? {
-        "status" => val
+const PROXY_REASONING_LABEL_CHARS: usize = 110;
+
+#[derive(Default)]
+struct ProxyStatusState {
+    reasoning: String,
+}
+
+impl ProxyStatusState {
+    fn apply_line(&mut self, line: &str) -> Option<String> {
+        let data = line.trim().strip_prefix("data:")?.trim();
+        let val: Value = serde_json::from_str(data).ok()?;
+        match val.get("type").and_then(Value::as_str)? {
+            "status" => self.apply_status(&val),
+            "thinking" => self.apply_thinking(&val),
+            "tool_call" => {
+                self.reasoning.clear();
+                let tool = val
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("tool");
+                Some(format_proxy_tool_status(tool))
+            }
+            "tool_result" => {
+                self.reasoning.clear();
+                Some("Thinking...".to_owned())
+            }
+            _ => None,
+        }
+    }
+
+    fn apply_status(&mut self, val: &Value) -> Option<String> {
+        let detail = val
             .get("detail")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        "thinking" => Some("Thinking...".to_owned()),
-        "tool_call" => {
-            let tool = val
-                .get("tool")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("tool");
-            Some(format_proxy_tool_status(tool))
-        }
-        "tool_result" => Some("Thinking...".to_owned()),
-        _ => None,
+            .filter(|s| !s.is_empty())?;
+        self.reasoning.clear();
+        Some(detail.to_owned())
     }
+
+    fn apply_thinking(&mut self, val: &Value) -> Option<String> {
+        if val.get("kind").and_then(Value::as_str) == Some("raw") {
+            return None;
+        }
+        let delta = val.get("detail").and_then(Value::as_str)?;
+        if delta.is_empty() {
+            return None;
+        }
+        if delta.trim().is_empty() {
+            if self
+                .reasoning
+                .chars()
+                .last()
+                .is_some_and(|ch| !ch.is_whitespace())
+            {
+                self.reasoning.push(' ');
+            }
+            return None;
+        }
+        if delta.starts_with(self.reasoning.as_str()) && delta.len() > self.reasoning.len() {
+            self.reasoning = delta.to_owned();
+        } else if delta == self.reasoning.as_str() {
+            return None;
+        } else {
+            self.reasoning.push_str(delta);
+        }
+        Some(proxy_reasoning_label(&self.reasoning))
+    }
+}
+
+fn proxy_reasoning_label(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = collapsed.chars().count();
+    if count <= PROXY_REASONING_LABEL_CHARS {
+        return collapsed;
+    }
+    let tail: String = collapsed
+        .chars()
+        .skip(count - PROXY_REASONING_LABEL_CHARS)
+        .collect();
+    format!("…{tail}")
 }
 
 fn format_proxy_tool_status(raw: &str) -> String {
@@ -1151,43 +1213,77 @@ mod tests {
 
     #[test]
     fn extracts_human_friendly_proxy_status_details() {
+        let mut status = ProxyStatusState::default();
+        let mut apply = |line: &str| status.apply_line(line);
         assert_eq!(
-            extract_proxy_status_detail(
-                r#"data: {"type":"tool_call","tool":"mcp__nacho__read_file"}"#
-            )
-            .as_deref(),
+            apply(r#"data: {"type":"tool_call","tool":"mcp__nacho__read_file"}"#).as_deref(),
             Some("Reading file...")
         );
         assert_eq!(
-            extract_proxy_status_detail(
-                r#"data: {"type":"tool_call","tool":"mcp_nacho.read_file"}"#
-            )
-            .as_deref(),
+            apply(r#"data: {"type":"tool_call","tool":"mcp_nacho.read_file"}"#).as_deref(),
             Some("Reading file...")
         );
         assert_eq!(
-            extract_proxy_status_detail(
-                r#"data: {"type":"tool_call","tool":"Reading Cargo.toml"}"#
-            )
-            .as_deref(),
+            apply(r#"data: {"type":"tool_call","tool":"Reading Cargo.toml"}"#).as_deref(),
             Some("Reading Cargo.toml...")
         );
         assert_eq!(
-            extract_proxy_status_detail(
-                r#"data: {"type":"tool_call","tool":"Searching for relevant tools..."}"#
-            )
-            .as_deref(),
+            apply(r#"data: {"type":"tool_call","tool":"Searching for relevant tools..."}"#)
+                .as_deref(),
             Some("Searching for relevant tools...")
         );
         assert_eq!(
-            extract_proxy_status_detail(r#"data: {"type":"tool_result","tool":"read_file"}"#)
-                .as_deref(),
+            apply(r#"data: {"type":"tool_result","tool":"read_file"}"#).as_deref(),
             Some("Thinking...")
         );
         assert_eq!(
-            extract_proxy_status_detail(r#"data: {"type":"status","detail":"Starting..."}"#)
-                .as_deref(),
+            apply(r#"data: {"type":"status","detail":"Starting..."}"#).as_deref(),
             Some("Starting...")
+        );
+    }
+
+    #[test]
+    fn streams_reasoning_summary_deltas_into_proxy_status() {
+        let mut status = ProxyStatusState::default();
+        assert_eq!(
+            status
+                .apply_line(r#"data: {"type":"thinking","detail":"Inspecting the","kind":"summary"}"#)
+                .as_deref(),
+            Some("Inspecting the")
+        );
+        assert_eq!(
+            status
+                .apply_line(r#"data: {"type":"thinking","detail":" parser","kind":"summary"}"#)
+                .as_deref(),
+            Some("Inspecting the parser")
+        );
+        assert_eq!(
+            status.apply_line(
+                r#"data: {"type":"thinking","detail":"Inspecting the parser","kind":"summary"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            status.apply_line(r#"data: {"type":"thinking","detail":"raw chain","kind":"raw"}"#),
+            None
+        );
+        assert_eq!(
+            status
+                .apply_line(r#"data: {"type":"thinking","detail":"\n\nNext part"}"#)
+                .as_deref(),
+            Some("Inspecting the parser Next part")
+        );
+        assert_eq!(
+            status
+                .apply_line(r#"data: {"type":"tool_call","tool":"run_command"}"#)
+                .as_deref(),
+            Some("Running command...")
+        );
+        assert_eq!(
+            status
+                .apply_line(r#"data: {"type":"thinking","detail":"fresh thought","kind":"summary"}"#)
+                .as_deref(),
+            Some("fresh thought")
         );
     }
 

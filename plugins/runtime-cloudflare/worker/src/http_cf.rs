@@ -277,8 +277,7 @@ async fn read_sse_stream(
     let idle_ms = stream_idle_timeout_ms(spec.protocol);
     let mut raw_body = String::new();
     let mut line_buf = String::new();
-    let mut last_status = String::new();
-    let mut pending_text = String::new();
+    let mut state = ProxyStreamState::default();
     loop {
         let Some(next) = deadline::within(idle_ms, stream.next()).await else {
             return Err(KernelError::plugin(
@@ -297,23 +296,56 @@ async fn read_sse_stream(
             let line = line_buf[..pos].trim_end_matches('\r').to_owned();
             line_buf.drain(..=pos);
             if let Some(ref ctx) = ctx {
-                process_sse_line(ctx, spec, &line, &mut last_status, &mut pending_text).await;
+                process_sse_line(ctx, spec, &line, &mut state).await;
             }
+        }
+        if let Some(ref ctx) = ctx {
+            flush_proxy_status(ctx, spec.session_id, &mut state).await;
         }
     }
     Ok(raw_body)
+}
+
+#[derive(Default)]
+struct ProxyStreamState {
+    last_status: String,
+    pending_text: String,
+    status: ProxyStatusState,
+    pending_detail: Option<String>,
+}
+
+async fn flush_proxy_status(ctx: &Context, session_id: &str, state: &mut ProxyStreamState) {
+    let Some(detail) = state.pending_detail.take() else {
+        return;
+    };
+    if state.last_status == detail {
+        return;
+    }
+    state.last_status = detail.clone();
+    let req = KvPutReq {
+        namespace: LOOP_STATUS_NS.to_owned(),
+        key: session_id.to_owned(),
+        value: json!({
+            "running": true,
+            "external": true,
+            "step": 0,
+            "detail": detail,
+        }),
+    };
+    if let Ok(payload) = Payload::json(&req) {
+        let _ = ctx.call_service(services::STORAGE, "kv_put", payload).await;
+    }
 }
 
 async fn process_sse_line(
     ctx: &Context,
     spec: &SseLineSpec<'_>,
     line: &str,
-    last_status: &mut String,
-    pending_text: &mut String,
+    state: &mut ProxyStreamState,
 ) {
     if let Some(delta) = spec.extractor.and_then(|ext| ext.extract_line(line)) {
         if spec.protocol == "acp-proxy" {
-            pending_text.push_str(&delta);
+            state.pending_text.push_str(&delta);
         }
         let event = json!({ "session_id": spec.session_id, "delta": delta });
         if let Ok(payload) = Payload::json(&event) {
@@ -324,28 +356,11 @@ async fn process_sse_line(
     if spec.protocol != "acp-proxy" {
         return;
     }
-    if let Some(segment) = take_proxy_segment(line, pending_text) {
+    if let Some(segment) = take_proxy_segment(line, &mut state.pending_text) {
         append_assistant_segment(ctx, spec.session_id, segment).await;
     }
-    let Some(detail) = extract_proxy_status_detail(line) else {
-        return;
-    };
-    if *last_status == detail {
-        return;
-    }
-    *last_status = detail.clone();
-    let req = KvPutReq {
-        namespace: LOOP_STATUS_NS.to_owned(),
-        key: spec.session_id.to_owned(),
-        value: json!({
-            "running": true,
-            "external": true,
-            "step": 0,
-            "detail": detail,
-        }),
-    };
-    if let Ok(payload) = Payload::json(&req) {
-        let _ = ctx.call_service(services::STORAGE, "kv_put", payload).await;
+    if let Some(detail) = state.status.apply_line(line) {
+        state.pending_detail = Some(detail);
     }
 }
 
@@ -384,29 +399,89 @@ async fn append_assistant_segment(ctx: &Context, session_id: &str, text: String)
     }
 }
 
-fn extract_proxy_status_detail(line: &str) -> Option<String> {
-    let data = line.trim().strip_prefix("data:")?.trim();
-    let val: Value = serde_json::from_str(data).ok()?;
-    match val.get("type").and_then(Value::as_str)? {
-        "status" => val
+const PROXY_REASONING_LABEL_CHARS: usize = 110;
+
+#[derive(Default)]
+struct ProxyStatusState {
+    reasoning: String,
+}
+
+impl ProxyStatusState {
+    fn apply_line(&mut self, line: &str) -> Option<String> {
+        let data = line.trim().strip_prefix("data:")?.trim();
+        let val: Value = serde_json::from_str(data).ok()?;
+        match val.get("type").and_then(Value::as_str)? {
+            "status" => self.apply_status(&val),
+            "thinking" => self.apply_thinking(&val),
+            "tool_call" => {
+                self.reasoning.clear();
+                let tool = val
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("tool");
+                Some(format_proxy_tool_status(tool))
+            }
+            "tool_result" => {
+                self.reasoning.clear();
+                Some("Thinking...".to_owned())
+            }
+            _ => None,
+        }
+    }
+
+    fn apply_status(&mut self, val: &Value) -> Option<String> {
+        let detail = val
             .get("detail")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        "thinking" => Some("Thinking...".to_owned()),
-        "tool_call" => {
-            let tool = val
-                .get("tool")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("tool");
-            Some(format_proxy_tool_status(tool))
-        }
-        "tool_result" => Some("Thinking...".to_owned()),
-        _ => None,
+            .filter(|s| !s.is_empty())?;
+        self.reasoning.clear();
+        Some(detail.to_owned())
     }
+
+    fn apply_thinking(&mut self, val: &Value) -> Option<String> {
+        if val.get("kind").and_then(Value::as_str) == Some("raw") {
+            return None;
+        }
+        let delta = val.get("detail").and_then(Value::as_str)?;
+        if delta.is_empty() {
+            return None;
+        }
+        if delta.trim().is_empty() {
+            if self
+                .reasoning
+                .chars()
+                .last()
+                .is_some_and(|ch| !ch.is_whitespace())
+            {
+                self.reasoning.push(' ');
+            }
+            return None;
+        }
+        if delta.starts_with(self.reasoning.as_str()) && delta.len() > self.reasoning.len() {
+            self.reasoning = delta.to_owned();
+        } else if delta == self.reasoning.as_str() {
+            return None;
+        } else {
+            self.reasoning.push_str(delta);
+        }
+        Some(proxy_reasoning_label(&self.reasoning))
+    }
+}
+
+fn proxy_reasoning_label(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = collapsed.chars().count();
+    if count <= PROXY_REASONING_LABEL_CHARS {
+        return collapsed;
+    }
+    let tail: String = collapsed
+        .chars()
+        .skip(count - PROXY_REASONING_LABEL_CHARS)
+        .collect();
+    format!("…{tail}")
 }
 
 fn format_proxy_tool_status(raw: &str) -> String {

@@ -2,9 +2,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, AppContext as _, Context, Corners, Entity, Hsla, Image, IntoElement,
-    ParentElement as _, Pixels, Render, RenderImage, SharedString, StyleRefinement, Styled as _,
-    Task, Transformation, Window, canvas, div, ease_in_out, img, percentage, svg,
+    AnyElement, AppContext as _, Context, Corners, Entity, HighlightStyle, Hsla, Image,
+    IntoElement, ParentElement as _, Pixels, Render, RenderImage, Rgba, SharedString,
+    StyleRefinement, Styled as _, StyledText, Task, Transformation, Window, canvas, div,
+    ease_in_out, img, percentage, svg,
 };
 use gpui_component::h_flex;
 
@@ -14,7 +15,15 @@ use crate::ui_renderer::RenderCtx;
 pub const REPEAT_MAX_FPS: f32 = 30.0;
 pub const REPEAT_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const PULSE_DURATION_MS: u64 = 1400;
+const SHIMMER_DURATION_MS: u64 = 2200;
+const SHIMMER_HALF_CHARS: f32 = 6.0;
 const SPIN_ICON_DURATION_MS: u64 = 800;
+
+#[derive(Clone, Copy)]
+pub struct SpinnerColors {
+    pub label: Hsla,
+    pub highlight: Hsla,
+}
 
 pub fn clamp_repeat_interval(requested: Duration) -> Duration {
     requested.max(REPEAT_FRAME_INTERVAL)
@@ -25,6 +34,7 @@ pub struct LeafFrame {
     pub frame_index: usize,
     pub pulse_opacity: f32,
     pub rotation_turns: f32,
+    pub shimmer_phase: Option<f32>,
     pub next_delay: Option<Duration>,
 }
 
@@ -80,6 +90,7 @@ impl LeafClock {
                 frame_index: 0,
                 pulse_opacity: 1.0,
                 rotation_turns: 0.0,
+                shimmer_phase: None,
                 next_delay: None,
             };
         }
@@ -89,10 +100,13 @@ impl LeafClock {
         let (frame_index, frame_delay) = self.sample_frame(elapsed_ms);
         let pulse_opacity = if self.pulsing {
             let phase = (elapsed_ms % PULSE_DURATION_MS) as f32 / PULSE_DURATION_MS as f32;
-            0.50 + 0.50 * ping_pong(ease_in_out(phase))
+            0.86 + 0.14 * ping_pong(ease_in_out(phase))
         } else {
             1.0
         };
+        let shimmer_phase = self
+            .pulsing
+            .then(|| (elapsed_ms % SHIMMER_DURATION_MS) as f32 / SHIMMER_DURATION_MS as f32);
         let rotation_turns = if self.spin_duration_ms > 0 {
             (elapsed_ms % self.spin_duration_ms) as f32 / self.spin_duration_ms as f32
         } else {
@@ -105,6 +119,7 @@ impl LeafClock {
             frame_index,
             pulse_opacity,
             rotation_turns,
+            shimmer_phase,
             next_delay,
         }
     }
@@ -130,7 +145,7 @@ enum LeafVisual {
         fallback: Arc<Image>,
         size: Pixels,
         label: Option<String>,
-        label_color: Hsla,
+        colors: SpinnerColors,
     },
     SpinIcon {
         path: SharedString,
@@ -187,13 +202,13 @@ impl AnimatedLeaf {
         }));
     }
 
-    fn sync_spinner(&mut self, size: Pixels, label: Option<&str>, label_color: Hsla) {
+    fn sync_spinner(&mut self, size: Pixels, label: Option<&str>, colors: SpinnerColors) {
         let pulsing = label.is_some_and(|text| !text.trim().is_empty());
         self.clock.pulsing = pulsing;
         if let LeafVisual::Spinner {
             size: cur_size,
             label: cur_label,
-            label_color: cur_color,
+            colors: cur_colors,
             ..
         } = &mut self.visual
         {
@@ -202,7 +217,7 @@ impl AnimatedLeaf {
             if *cur_label != next_label {
                 *cur_label = next_label;
             }
-            *cur_color = label_color;
+            *cur_colors = colors;
         }
     }
 
@@ -231,13 +246,13 @@ impl Render for AnimatedLeaf {
                 fallback,
                 size,
                 label,
-                label_color,
+                colors,
             } => render_spinner_visual(
                 frames.clone(),
                 Arc::clone(fallback),
                 *size,
                 label.as_deref(),
-                (*label_color, frame.frame_index, frame.pulse_opacity),
+                (*colors, frame),
             ),
             LeafVisual::SpinIcon { path, size, color } => svg()
                 .path(path.clone())
@@ -250,15 +265,13 @@ impl Render for AnimatedLeaf {
     }
 }
 
-fn render_spinner_visual(
+fn spinner_icon(
     frames: Option<Arc<RenderImage>>,
     fallback: Arc<Image>,
     size: Pixels,
-    label: Option<&str>,
-    paint: (Hsla, usize, f32),
+    frame_index: usize,
 ) -> AnyElement {
-    let (label_color, frame_index, pulse_opacity) = paint;
-    let icon = match frames.filter(|data| data.frame_count() > 0) {
+    match frames.filter(|data| data.frame_count() > 0) {
         Some(data) => {
             let idx = frame_index % data.frame_count();
             canvas(
@@ -279,10 +292,22 @@ fn render_spinner_visual(
             .into_any_element()
         }
         None => img(fallback).size(size).flex_shrink_0().into_any_element(),
-    };
+    }
+}
+
+fn render_spinner_visual(
+    frames: Option<Arc<RenderImage>>,
+    fallback: Arc<Image>,
+    size: Pixels,
+    label: Option<&str>,
+    paint: (SpinnerColors, LeafFrame),
+) -> AnyElement {
+    let (colors, frame) = paint;
+    let icon = spinner_icon(frames, fallback, size, frame.frame_index);
     let Some(text) = label.filter(|t| !t.trim().is_empty()) else {
         return icon;
     };
+    let label = shimmer_label(text, colors, frame.shimmer_phase);
     h_flex()
         .items_center()
         .gap_2()
@@ -292,11 +317,60 @@ fn render_spinner_visual(
             div()
                 .text_xs()
                 .whitespace_nowrap()
-                .text_color(label_color)
-                .opacity(pulse_opacity)
-                .child(text.to_owned()),
+                .text_color(colors.label)
+                .opacity(frame.pulse_opacity)
+                .child(label),
         )
         .into_any_element()
+}
+
+fn shimmer_label(text: &str, colors: SpinnerColors, phase: Option<f32>) -> StyledText {
+    let text: SharedString = text.to_owned().into();
+    let Some(phase) = phase else {
+        return StyledText::new(text);
+    };
+    let highlights = shimmer_highlights(&text, phase, colors);
+    StyledText::new(text).with_highlights(highlights)
+}
+
+fn shimmer_highlights(
+    text: &str,
+    phase: f32,
+    colors: SpinnerColors,
+) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let span = chars.len().saturating_sub(1).max(1) as f32;
+    let center = -SHIMMER_HALF_CHARS + phase * (span + SHIMMER_HALF_CHARS * 2.0);
+    chars
+        .into_iter()
+        .enumerate()
+        .map(|(index, (start, ch))| {
+            let distance = (index as f32 - center).abs();
+            let band = (1.0 - distance / SHIMMER_HALF_CHARS).clamp(0.0, 1.0);
+            let color = mix_hsla(colors.label, colors.highlight, band.powf(1.6));
+            let range = start..start + ch.len_utf8();
+            (
+                range,
+                HighlightStyle {
+                    color: Some(color),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect()
+}
+
+fn mix_hsla(base: Hsla, highlight: Hsla, amount: f32) -> Hsla {
+    let a = base.to_rgb();
+    let b = highlight.to_rgb();
+    let channel = |x: f32, y: f32| x + amount * (y - x);
+    Rgba {
+        r: channel(a.r, b.r),
+        g: channel(a.g, b.g),
+        b: channel(a.b, b.b),
+        a: channel(a.a, b.a),
+    }
+    .into()
 }
 
 fn fixed_size_style(size: Pixels) -> StyleRefinement {
@@ -314,6 +388,20 @@ pub fn mount_spinner_leaf(
     label: Option<&str>,
     label_color: Hsla,
 ) -> AnyElement {
+    let colors = SpinnerColors {
+        label: label_color,
+        highlight: label_color,
+    };
+    mount_spinner_leaf_colored(rctx, key, size, label, colors)
+}
+
+pub fn mount_spinner_leaf_colored(
+    rctx: &mut RenderCtx<'_, '_>,
+    key: SharedString,
+    size: Pixels,
+    label: Option<&str>,
+    colors: SpinnerColors,
+) -> AnyElement {
     let frames = rctx.app.spinner_frames.clone();
     let fallback = Arc::clone(&rctx.app.spinner_image);
     let label_owned = label.filter(|t| !t.trim().is_empty()).map(str::to_owned);
@@ -325,13 +413,13 @@ pub fn mount_spinner_leaf(
             fallback,
             size,
             label: label_owned,
-            label_color,
+            colors,
         };
         cx.new(|cx| AnimatedLeaf::new(visual, clock, window, cx))
     });
     let leaf: Entity<AnimatedLeaf> = holder.read(rctx.cx).clone();
     leaf.update(rctx.cx, |this, _| {
-        this.sync_spinner(size, label, label_color);
+        this.sync_spinner(size, label, colors);
     });
     if has_label {
         leaf.into_any_element()
@@ -402,16 +490,19 @@ mod tests {
         let start = Instant::now();
         let first = clock.sample(start, true);
         assert_eq!(first.frame_index, 0);
+        assert!(first.shimmer_phase.is_some());
         assert_eq!(first.next_delay, Some(REPEAT_FRAME_INTERVAL));
 
         let mid = clock.sample(start + Duration::from_millis(33), true);
         assert_eq!(mid.frame_index, 2);
         assert_eq!(mid.next_delay, Some(REPEAT_FRAME_INTERVAL));
         assert!(mid.pulse_opacity > 0.5 && mid.pulse_opacity <= 1.0);
+        assert_ne!(mid.shimmer_phase, first.shimmer_phase);
 
         let paused = clock.sample(start + Duration::from_millis(66), false);
         assert_eq!(paused.frame_index, 0);
         assert!((paused.pulse_opacity - 1.0).abs() < f32::EPSILON);
+        assert!(paused.shimmer_phase.is_none());
         assert_eq!(paused.next_delay, None);
     }
 

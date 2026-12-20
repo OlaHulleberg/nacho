@@ -808,10 +808,10 @@ fn handle_rpc_notification(
                 collector.push_delta(delta, tx);
             }
         }
-        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
-            if let Some(delta) = params.get("delta").and_then(Value::as_str) {
-                let _ = tx.send(json!({ "type": "thinking", "detail": delta }));
-            }
+        "item/reasoning/summaryPartAdded"
+        | "item/reasoning/summaryTextDelta"
+        | "item/reasoning/textDelta" => {
+            handle_reasoning_notification(method, params, tx);
         }
         "item/started" => handle_item_started(params.get("item"), tx, collector),
         "item/completed" => handle_item_completed(params.get("item"), tx, collector),
@@ -840,6 +840,22 @@ fn handle_rpc_notification(
         _ => {}
     }
     false
+}
+
+fn handle_reasoning_notification(method: &str, params: &Value, tx: &mpsc::UnboundedSender<Value>) {
+    if method == "item/reasoning/summaryPartAdded" {
+        let _ = tx.send(json!({ "type": "thinking", "detail": "\n\n", "kind": "summary" }));
+        return;
+    }
+    let Some(delta) = params.get("delta").and_then(Value::as_str) else {
+        return;
+    };
+    let kind = if method == "item/reasoning/textDelta" {
+        "raw"
+    } else {
+        "summary"
+    };
+    let _ = tx.send(json!({ "type": "thinking", "detail": delta, "kind": kind }));
 }
 
 fn emit_rpc_token_usage(params: &Value, tx: &mpsc::UnboundedSender<Value>) {
