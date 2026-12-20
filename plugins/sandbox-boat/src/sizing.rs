@@ -284,6 +284,7 @@ fn is_tier_fallback_error(err: &HostError) -> bool {
     err.message.contains("HTTP 400")
         || err.message.contains("HTTP 403")
         || err.message.contains("HTTP 422")
+        || (err.message.contains("HTTP 409") && err.message.contains("does not fit"))
 }
 
 fn tier_to_machine(tier: Option<ComputeTier>, default_machine: &str) -> &str {
@@ -307,7 +308,7 @@ fn candidate_machines(desired: &str, available: &[String]) -> Vec<String> {
     let base: &[&str] = match desired {
         "large" => &["large", "default", "small"],
         "default" => &["default", "small"],
-        _ => &["small"],
+        _ => &["small", "default", "large"],
     };
     if available.is_empty() {
         return base.iter().map(|s| (*s).to_owned()).collect();

@@ -616,6 +616,29 @@ fn large_tier_falls_back_to_default_when_plan_locked_and_caches_cap() {
 }
 
 #[test]
+fn oversized_small_sandbox_falls_back_to_a_larger_machine() {
+    let host = FakeHost::default();
+    let _ = block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "set_api_key",
+        json!({ "api_key": "boat_secret_123" }),
+    ))
+    .unwrap();
+    let _ = run_tier_exec(&host, "sess-oversized", None);
+    *host.sandbox_state_sequence.lock().unwrap() = vec!["stopped".to_owned()];
+    host.reject_type(
+        "small",
+        409,
+        r#"{"message":"This sandbox uses 77.2 GB of disk, which does not fit any available 'small' machine (largest budget: 76.0 GB)."}"#,
+    );
+    let res = run_tier_exec(&host, "sess-oversized", None);
+    assert_eq!(res.result.exit_code, 0);
+    assert_eq!(res.result.backend_used, "boat-default");
+    assert_eq!(host.count_posts("/resume"), 2);
+}
+
+#[test]
 fn cli_probe_detects_not_installed_unauthenticated_and_authenticated_states() {
     use nacho_contracts::sandbox::SandboxCliAuthState;
 
