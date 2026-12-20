@@ -508,8 +508,21 @@ fn render_returns_right_drawer_surface() {
     assert_eq!(surface.priority, 100);
 }
 
+fn assert_compute_summary(tree: &str, name: &str, state: &str, size: Option<&str>) {
+    let surface: Value = serde_json::from_str(tree).unwrap_or_default();
+    let scroll = &surface["root"]["children"][0]["children"][1];
+    let section = &scroll["children"][2];
+    let header = section["children"][0].to_string();
+    let detail = &section["children"][1];
+    assert_eq!(section["style"]["axis"], "vertical");
+    assert!(header.contains(name));
+    assert!(header.contains(state));
+    assert_eq!(detail["children"][1]["value"].as_str(), size);
+}
+
 #[test]
 fn compute_section_renders_awake_container_with_sleep_and_pull_actions() {
+    let size = "8 vCPU / 16 GiB / 51 GB (large · 2x)";
     let host = FakeHost {
         projects: Mutex::new(projects()),
         status: Mutex::new(json!({"is_repo": true, "branch": "main", "files": [], "total_additions": 0, "total_deletions": 0})),
@@ -518,7 +531,7 @@ fn compute_section_renders_awake_container_with_sleep_and_pull_actions() {
             "runtime_id": "remote",
             "state": "awake",
             "tier": "container",
-            "instance_size": "standard-3",
+            "instance_size": size,
             "can_sleep": true,
             "can_pull_changes": true
         })),
@@ -530,8 +543,7 @@ fn compute_section_renders_awake_container_with_sleep_and_pull_actions() {
         "drawer": "changes"
     }));
     let tree = render(&host);
-    assert!(tree.contains("Container · Awake"));
-    assert!(tree.contains("standard-3"));
+    assert_compute_summary(&tree, "Container", "Awake", Some(size));
     assert!(tree.contains("compute-sleep"));
     assert!(tree.contains("compute-pull-changes"));
     let slept = action(&host, "sleep_compute", json!({"session_id": "sess-1"}));
@@ -562,7 +574,7 @@ fn compute_section_hides_sleeping_container_until_active() {
         "drawer": "changes"
     }));
     let clean_tree = render(&clean);
-    assert!(!clean_tree.contains("Container · Sleeping"));
+    assert!(!clean_tree.contains("\"value\":\"Container\""));
     assert!(!clean_tree.contains("4 vCPU"));
     assert!(!clean_tree.contains("compute-pull-changes"));
 
@@ -586,7 +598,7 @@ fn compute_section_hides_sleeping_container_until_active() {
         "drawer": "changes"
     }));
     let dirty_tree = render(&dirty);
-    assert!(!dirty_tree.contains("Container · Sleeping"));
+    assert!(!dirty_tree.contains("\"value\":\"Container\""));
     assert!(!dirty_tree.contains("4 vCPU"));
     assert!(dirty_tree.contains("Cloud changes"));
     assert!(dirty_tree.contains("compute-pull-changes"));

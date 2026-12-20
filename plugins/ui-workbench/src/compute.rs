@@ -6,7 +6,7 @@ use nacho_contracts::runtime::{
 use nacho_contracts::sandbox::SandboxSessionReq;
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvGetReq, KvGetRes};
-use nacho_contracts::ui::{Align, Axis, ButtonVariant, NodeStyle, TextSize, UiNode, UiTone};
+use nacho_contracts::ui::{ButtonVariant, NodeStyle, TextSize, UiNode, UiTone};
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json};
@@ -209,32 +209,33 @@ fn container_row(status: &ComputeStatus, remote_dirty: usize, sandbox: bool) -> 
     } else {
         ("Waking", UiTone::Accent)
     };
-    let mut text = vec![nodes::text(format!("{name} · {state}"), TextSize::Sm, tone)];
-    if let Some(size) = &status.instance_size {
-        text.push(nodes::mono(size, TextSize::Xs, UiTone::Muted));
+    let title = vec![
+        nodes::icon("box", 15, UiTone::Accent),
+        nodes::bold(name, TextSize::Sm, UiTone::Default),
+        UiNode::StatusDot {
+            tone,
+            size: Some(6),
+        },
+        nodes::text(state, TextSize::Xs, tone),
+    ];
+    let actions = section_actions(status, remote_dirty, sandbox);
+    let controls = (!actions.is_empty()).then(|| nodes::row(4, actions));
+    let mut children = vec![nodes::summary_header(title, controls)];
+    if let Some(size) = status.instance_size.as_deref().filter(|s| !s.is_empty()) {
+        children.push(nodes::summary_detail(
+            "cpu",
+            nodes::text(size, TextSize::Xs, UiTone::Muted),
+        ));
     }
-    let title = nodes::boxed(
+    nodes::boxed(
         NodeStyle {
-            axis: Axis::Horizontal,
-            gap: Some(7),
-            align: Some(Align::Center),
-            flex_grow: Some(1),
+            padding_x: Some(8),
+            padding_y: Some(6),
+            gap: Some(2),
             ..NodeStyle::default()
         },
-        vec![
-            nodes::icon("cpu", 15, tone),
-            UiNode::Column {
-                gap: 2,
-                children: text,
-            },
-        ],
-    );
-    let mut children = vec![title];
-    let actions = section_actions(status, remote_dirty, sandbox);
-    if !actions.is_empty() {
-        children.push(nodes::row(4, actions));
-    }
-    nodes::boxed(nodes::row_style(), children)
+        children,
+    )
 }
 
 fn pull_action(status: &ComputeStatus) -> UiNode {

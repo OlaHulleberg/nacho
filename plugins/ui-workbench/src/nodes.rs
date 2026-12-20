@@ -62,6 +62,50 @@ pub(crate) fn row(gap: u16, children: Vec<UiNode>) -> UiNode {
     UiNode::Row { gap, children }
 }
 
+pub(crate) fn inline_style(gap: u16) -> NodeStyle {
+    NodeStyle {
+        axis: Axis::Horizontal,
+        align: Some(Align::Center),
+        gap: Some(gap),
+        ..NodeStyle::default()
+    }
+}
+
+pub(crate) fn summary_header(title: Vec<UiNode>, trailing: Option<UiNode>) -> UiNode {
+    let mut children = vec![boxed(
+        NodeStyle {
+            flex_grow: Some(1),
+            ..inline_style(7)
+        },
+        title,
+    )];
+    children.extend(trailing);
+    boxed(
+        NodeStyle {
+            justify: Some(Justify::Between),
+            ..inline_style(8)
+        },
+        children,
+    )
+}
+
+pub(crate) fn summary_detail(icon_name: &str, label: UiNode) -> UiNode {
+    boxed(
+        NodeStyle {
+            align: Some(Align::Start),
+            ..inline_style(7)
+        },
+        vec![icon(icon_name, 15, UiTone::Muted), label],
+    )
+}
+
+pub(crate) fn single_line(mut label: UiNode) -> UiNode {
+    if let UiNode::RichText { truncate, .. } = &mut label {
+        *truncate = true;
+    }
+    label
+}
+
 pub(crate) fn text(value: impl Into<String>, size: TextSize, tone: UiTone) -> UiNode {
     UiNode::RichText {
         value: value.into(),
@@ -122,14 +166,11 @@ pub(crate) fn badge(label: impl Into<String>, tone: UiTone) -> UiNode {
 
 pub(crate) fn row_style() -> NodeStyle {
     NodeStyle {
-        axis: Axis::Horizontal,
-        gap: Some(8),
         padding_x: Some(8),
         padding_y: Some(6),
         radius: Some(8),
-        align: Some(Align::Center),
         justify: Some(Justify::Between),
-        ..NodeStyle::default()
+        ..inline_style(8)
     }
 }
 

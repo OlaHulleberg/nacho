@@ -95,8 +95,7 @@ fn live_sandbox_has_its_own_sleep_action_and_disappears_when_stopped() {
         }),
     );
     let tree = render(&host);
-    assert!(tree.contains("Sandbox · Awake"));
-    assert!(tree.contains("2 CPU · 4 GB"));
+    super::assert_compute_summary(&tree, "Sandbox", "Awake", Some("2 CPU · 4 GB"));
     assert!(tree.contains("compute-sleep"));
     assert!(tree.contains("\"sandbox\":true"));
     let sleeping = json!({"session_id":"sess-3","state":"sleeping"});
@@ -133,6 +132,7 @@ fn registered_drawer_tabs_keep_their_slot_and_action() {
     assert!(action(&host, "set_drawer", json!({"drawer":"logs"})).ok);
     let tree = render(&host);
     assert!(tree.contains("drawer-tab-logs"));
+    assert!(tree.contains("terminal"));
     assert!(!tree.contains("Duplicate"));
     assert!(tree.contains("Event log"));
     assert!(!tree.contains("changes-collapse-toggle"));

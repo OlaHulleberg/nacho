@@ -1,5 +1,5 @@
 use nacho_contracts::ui::{
-    Align, Axis, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
+    Axis, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
 };
 use serde_json::json;
 
@@ -21,9 +21,9 @@ pub(super) fn header(
     extra_tabs: &[DrawerTabExt],
 ) -> UiNode {
     let tabs = vec![
-        tab(studio, "changes", "file-diff", counted("Changes", dirty)),
-        tab(studio, "files", "folder", "Files".into()),
-        tab(studio, "agents", "bot", counted("Agents", active_agents)),
+        tab(studio, "changes", None, counted("Changes", dirty)),
+        tab(studio, "files", None, "Files".into()),
+        tab(studio, "agents", None, counted("Agents", active_agents)),
     ];
     let refresh = Action::new("workbench-refresh", SERVICE, "refresh")
         .icon("refresh-cw")
@@ -38,18 +38,15 @@ pub(super) fn header(
         .build();
     let mut rows = vec![nodes::boxed(
         NodeStyle {
-            axis: Axis::Horizontal,
-            gap: Some(6),
             height: Some(ROW_HEIGHT),
-            align: Some(Align::Center),
-            ..NodeStyle::default()
+            ..nodes::inline_style(6)
         },
         vec![segments(tabs), refresh, close],
     )];
     for group in extra_tabs.chunks(3) {
         let buttons = group
             .iter()
-            .map(|ext| tab(studio, &ext.id, &ext.icon, ext.label.clone()));
+            .map(|ext| tab(studio, &ext.id, Some(&ext.icon), ext.label.clone()));
         rows.push(nodes::boxed(
             NodeStyle {
                 axis: Axis::Horizontal,
@@ -96,7 +93,7 @@ fn segments(buttons: Vec<UiNode>) -> UiNode {
     )
 }
 
-fn tab(studio: &StudioState, name: &str, icon: &str, label: String) -> UiNode {
+fn tab(studio: &StudioState, name: &str, icon: Option<&str>, label: String) -> UiNode {
     let active = studio.drawer_is(name);
     let tone = if active {
         UiTone::Accent
@@ -108,26 +105,27 @@ fn tab(studio: &StudioState, name: &str, icon: &str, label: String) -> UiNode {
     } else {
         nodes::text(label, TextSize::Xs, tone)
     };
+    let mut children = Vec::new();
+    if let Some(icon) = icon {
+        children.push(nodes::icon(icon, 13, tone));
+    }
+    children.push(nodes::single_line(title));
     UiNode::Clickable {
         id: format!("drawer-tab-{name}"),
         style: NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
             justify: Some(Justify::Center),
-            width: (name == "files").then_some(69),
-            flex_grow: (name != "files").then_some(1),
+            flex_grow: Some(1),
             height: Some(TAB_HEIGHT),
-            gap: Some(4),
             bg: active.then_some(SurfaceBg::AccentSoft),
             radius: Some(6),
-            ..NodeStyle::default()
+            ..nodes::inline_style(4)
         },
         active,
         service: SERVICE.into(),
         plugin_id: ID.into(),
         action_id: "set_drawer".into(),
         payload: json!({"drawer": name, "session_id": studio.selected_session_id}),
-        children: vec![nodes::icon(icon, 13, tone), title],
+        children,
         context_menu: Vec::new(),
     }
 }
