@@ -162,6 +162,29 @@ fn busy_remote_turn_returns_the_draft_failure_without_writing_history() {
     }
 }
 
+#[test]
+fn remote_workspace_conflict_is_not_reported_as_runtime_unavailable() {
+    let host = FakeHost {
+        turn_error: Some(super::HostError::new(
+            "workspace_conflict",
+            "Concurrent workspace edit: src/lib.rs",
+        )),
+        ..FakeHost::default()
+    };
+    *host.providers.lock().unwrap() = super::provider_state(true);
+    host.seed_studio(json!({"selected_session_id":"s"}));
+    host.store
+        .lock()
+        .unwrap()
+        .insert(("runtime_threads".into(), "s".into()), json!("remote"));
+    let result = action(&host, "send_prompt", json!({"text": "continue"}));
+    assert!(!result.ok);
+    let message = result.message.unwrap_or_default();
+    assert!(message.contains("workspace_conflict"), "{message}");
+    assert!(message.contains("Concurrent workspace edit: src/lib.rs"), "{message}");
+    assert!(!message.contains("runtime_unavailable"), "{message}");
+}
+
 fn assert_busy_failure(error: super::HostError, message: &str) {
     let host = FakeHost {
         turn_error: Some(error),

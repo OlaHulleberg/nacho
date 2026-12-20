@@ -208,10 +208,26 @@ async fn forward_turn(
     request: &impl Serialize,
 ) -> Result<Value, HostError> {
     match forward(host, &target.service, method, request).await {
-        Err(error) if error.code == "turn_busy" => Err(error),
-        Err(error) if target.id != LOCAL => Err(unavailable(&target.id, &error.message)),
+        Err(error) if target.id != LOCAL && runtime_missing(&error) => {
+            Err(unavailable(&target.id, &error.message))
+        }
         result => result,
     }
+}
+
+fn runtime_missing(error: &HostError) -> bool {
+    matches!(
+        error.code.as_str(),
+        "service_not_found"
+            | "unknown_service"
+            | "unknown"
+            | "unknown_method"
+            | "kernel"
+            | "runtime_unavailable"
+    ) || error.message.contains("service not found")
+        || error.message.contains("unknown call")
+        || (error.message.contains("service 'service.")
+            && error.message.contains("' not found"))
 }
 
 fn unavailable(id: &str, reason: &str) -> HostError {

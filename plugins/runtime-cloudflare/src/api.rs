@@ -858,12 +858,47 @@ fn forbidden_reason(body: &str) -> Option<String> {
     })
 }
 
+fn workspace_conflict_detail(body: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let raw = value.get("error").and_then(Value::as_str)?.trim();
+    if !raw.contains("[workspace_conflict]") {
+        return None;
+    }
+    let mut detail = raw;
+    loop {
+        let trimmed = detail.trim();
+        let Some(rest) = trimmed.strip_prefix("plugin error [") else {
+            detail = trimmed;
+            break;
+        };
+        let Some((_, after)) = rest.split_once("]: ") else {
+            detail = trimmed;
+            break;
+        };
+        detail = after.trim();
+    }
+    if detail.is_empty() || detail.contains("[workspace_conflict]") {
+        return None;
+    }
+    Some(detail.to_owned())
+}
+
 pub(crate) fn http_status_error(url: &str, status: u16, body: &str) -> HostError {
     if status == 409 && serde_json::from_str::<Value>(body).is_ok_and(|v| v["error"] == "turn_busy")
     {
         return HostError::new(
             "turn_busy",
             "Another turn is already running on this thread.",
+        );
+    }
+    if status == 409
+        && let Some(detail) = workspace_conflict_detail(body)
+    {
+        return HostError::new(
+            "workspace_conflict",
+            format!(
+                "Cloud workspace changed before upload: {detail}. Pull cloud changes or reconcile them before retrying."
+            ),
         );
     }
     if status == 403

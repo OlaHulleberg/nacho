@@ -73,27 +73,30 @@ pub(crate) async fn turn_call<T: serde::de::DeserializeOwned>(
     if turn_rejected(&error) {
         return Err(error);
     }
-    if let Some(owner) = stored_owner(host, session_id).await?
-        && owner != DEFAULT_ID
-    {
-        return Err(HostError::new(
-            "runtime_unavailable",
-            format!(
-                "Runtime {owner} is unavailable. Enable or reconnect it and retry. {}",
-                error.message
-            ),
-        ));
+    if runtime_missing(&error) {
+        if let Some(owner) = stored_owner(host, session_id).await?
+            && owner != DEFAULT_ID
+        {
+            return Err(HostError::new(
+                "runtime_unavailable",
+                format!(
+                    "Runtime {owner} is unavailable. Enable or reconnect it and retry. {}",
+                    error.message
+                ),
+            ));
+        }
+        return call_json(host, services::LOOP, method, request).await;
     }
-    if matches!(
+    Err(error)
+}
+
+fn runtime_missing(error: &HostError) -> bool {
+    matches!(
         error.code.as_str(),
         "unknown" | "service_not_found" | "unknown_service"
     ) || error
         .message
         .contains(&format!("service '{}' not found", services::RUNTIMES))
-    {
-        return call_json(host, services::LOOP, method, request).await;
-    }
-    Err(error)
 }
 
 pub(crate) async fn list<H: Host>(host: &H) -> ListRuntimesRes {

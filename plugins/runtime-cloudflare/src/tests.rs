@@ -1069,6 +1069,19 @@ fn only_auth_failures_suggest_reconnecting() {
 }
 
 #[test]
+fn workspace_conflict_response_keeps_domain_code_and_path() {
+    let body = json!({
+        "error": "plugin error [workspace_conflict]: plugin error [workspace_conflict]: Concurrent workspace edit: src/lib.rs"
+    })
+    .to_string();
+    let error = api::http_status_error("https://worker/sessions/s/workspace/commit", 409, &body);
+    assert_eq!(error.code, "workspace_conflict");
+    assert!(error.message.contains("Concurrent workspace edit: src/lib.rs"));
+    assert!(error.message.contains("reconcile"));
+    assert!(!error.message.contains("plugin error"));
+}
+
+#[test]
 fn bound_portable_project_skips_upload_and_ignores_active_checkout() {
     let host = FakeHost::default();
     block_on(crate::sync::sync_project_workspace(

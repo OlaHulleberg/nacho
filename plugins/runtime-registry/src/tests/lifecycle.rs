@@ -4,7 +4,7 @@ use serde_json::json;
 
 use nacho_contracts::runtime::RuntimeReadiness;
 
-use super::{FakeHost, decode, ok, register, target};
+use super::{FakeHost, HostError, decode, ok, register, target};
 
 fn register_pair(host: &FakeHost) {
     register(
@@ -247,5 +247,27 @@ fn remote_busy_turn_keeps_its_code_and_message() {
         let error = super::call(&host, method, input.clone()).unwrap_err();
         assert_eq!(error.code, "turn_busy");
         assert_eq!(error.message, "Already running.");
+    }
+}
+
+#[test]
+fn remote_domain_errors_keep_their_code_and_message() {
+    let host = FakeHost::default();
+    register_pair(&host);
+    assign(&host, "s", "remote");
+    *host
+        .remote_turn_error
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(HostError::new(
+        "workspace_conflict",
+        "Concurrent workspace edit: src/lib.rs",
+    ));
+    let input = json!({
+        "session_id":"s", "prompt":"hi", "model_config":{"provider":"p","model":"m"}
+    });
+    for method in ["run_turn", "resume"] {
+        let error = super::call(&host, method, input.clone()).unwrap_err();
+        assert_eq!(error.code, "workspace_conflict");
+        assert_eq!(error.message, "Concurrent workspace edit: src/lib.rs");
     }
 }

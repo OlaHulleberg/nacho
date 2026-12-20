@@ -27,6 +27,7 @@ struct FakeHost {
     emitted: Mutex<Vec<String>>,
     kernel: Mutex<Option<Value>>,
     bindings: Mutex<Vec<Option<Value>>>,
+    remote_turn_error: Mutex<Option<HostError>>,
 }
 
 impl FakeHost {
@@ -39,7 +40,14 @@ impl FakeHost {
             (services::KERNEL_CONTROL, "status") => self.kernel_status(),
             ("service.runtime.remote", "pool_operation") => Ok(input),
             ("service.runtime.remote", "run_turn" | "resume") => {
-                Err(HostError::new("turn_busy", "Already running."))
+                let override_error = self
+                    .remote_turn_error
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone();
+                Err(override_error.unwrap_or_else(|| {
+                    HostError::new("turn_busy", "Already running.")
+                }))
             }
             ("service.runtime.local", "run_turn") => {
                 self.record_binding(&input);

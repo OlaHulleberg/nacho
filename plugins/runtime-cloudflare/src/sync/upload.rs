@@ -15,6 +15,8 @@ use nacho_contracts::services;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod recovery;
+
 const MAX_TOTAL_FILES: usize = 10_000;
 const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SINGLE_FILE_BYTES: usize = 1_536 * 1024;
@@ -128,6 +130,42 @@ struct Uploader<'a, H> {
 
 impl<'a, H: Host> Uploader<'a, H> {
     async fn sync(&self, local: Option<Receipt>) -> Result<(), HostError> {
+        self.sync_with_recovery(local, true).await
+    }
+
+    async fn sync_with_recovery(
+        &self,
+        local: Option<Receipt>,
+        allow_recovery: bool,
+    ) -> Result<(), HostError> {
+        let mut local = local;
+        let mut allow = allow_recovery;
+        loop {
+            match self.sync_once(local.clone()).await {
+                Ok(()) => return Ok(()),
+                Err(error) if allow && recovery::is_concurrent_conflict(&error) => {
+                    let receipt = recovery::commit_remote_changes(
+                        self.host,
+                        self.config,
+                        self.session,
+                        self.project,
+                        local.as_ref(),
+                    )
+                    .await;
+                    match receipt {
+                        Ok(Some(receipt)) => {
+                            local = Some(receipt);
+                            allow = false;
+                        }
+                        _ => return Err(error),
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn sync_once(&self, local: Option<Receipt>) -> Result<(), HostError> {
         let (head_res, snap_res) = join2(
             head(self.host, self.config, self.session),
             snapshot(self.host, &self.project.root_path, self.session),
