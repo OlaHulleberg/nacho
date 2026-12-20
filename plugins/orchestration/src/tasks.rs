@@ -581,11 +581,13 @@ fn apply_phase(task: &mut DelegatedTask, phase: &LoopPhase, active_children: usi
     match phase {
         LoopPhase::Failed { error } => {
             task.work_state = WorkState::Failed;
+            task.summary = None;
             task.error = Some(error.clone());
             true
         }
         LoopPhase::Completed { answer } => {
             task.summary = (!answer.trim().is_empty()).then(|| answer.clone());
+            task.error = None;
             task.work_state = if active_children > 0 {
                 WorkState::WaitingForChildren
             } else {
@@ -953,6 +955,8 @@ pub(crate) async fn sync_task_on_turn_start<H: Host>(host: &H, session_id: &str)
     }
     task.work_state = WorkState::Working;
     task.delivered = false;
+    task.summary = None;
+    task.error = None;
     task.finished_at_ms = None;
     if task.started_at_ms.is_none() {
         let now = host.now_ms();
@@ -961,6 +965,40 @@ pub(crate) async fn sync_task_on_turn_start<H: Host>(host: &H, session_id: &str)
     task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
     let _ = store::save_task(host, &task).await;
     emit_updated(host, &task).await;
+}
+
+pub(crate) async fn ensure_thread_accepts_followup<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<(), HostError> {
+    let Some(task) = store::find_by_child_session(host, session_id).await? else {
+        return Ok(());
+    };
+    if task.work_state == WorkState::Cancelled {
+        return Err(HostError::new(
+            "thread_cancelled",
+            format!("thread {session_id} is cancelled and cannot accept follow-up messages"),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn begin_thread_turn_execution<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Option<String> {
+    let task = store::find_by_child_session(host, session_id).await.ok().flatten()?;
+    if task.work_state != WorkState::Working {
+        return None;
+    }
+    store::set_task_executing(host, &task.task_id, true).await.ok();
+    Some(task.task_id)
+}
+
+pub(crate) async fn end_thread_turn_execution<H: Host>(host: &H, task_id: Option<&str>) {
+    if let Some(task_id) = task_id {
+        let _ = store::set_task_executing(host, task_id, false).await;
+    }
 }
 
 pub(crate) async fn sync_task_on_turn_done<H: Host>(
@@ -983,11 +1021,36 @@ pub(crate) async fn sync_task_on_turn_done<H: Host>(
     if task.summary.is_none() && task.work_state == WorkState::ResultAvailable {
         task.summary = runtime::latest_summary(host, session_id).await;
     }
+    task.delivered = false;
     mark_finished(host, &mut task);
     task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
     let _ = store::save_task(host, &task).await;
     emit_updated(host, &task).await;
-    notify_parent_of_settled(host, &task, false).await;
+    notify_parent_of_settled(host, &task, true).await;
+}
+
+pub(crate) async fn sync_task_on_turn_error<H: Host>(
+    host: &H,
+    session_id: &str,
+    error: &HostError,
+) {
+    let Ok(Some(mut task)) = store::find_by_child_session(host, session_id).await else {
+        return;
+    };
+    if task.work_state != WorkState::Working {
+        return;
+    }
+    task.work_state = WorkState::Failed;
+    task.summary = None;
+    task.error = Some(error.message.clone());
+    task.delivered = false;
+    mark_finished(host, &mut task);
+    task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
+    if store::save_task(host, &task).await.is_err() {
+        return;
+    }
+    emit_updated(host, &task).await;
+    notify_parent_of_settled(host, &task, true).await;
 }
 
 pub(crate) async fn sync_task_on_session_done<H: Host>(
@@ -1022,6 +1085,7 @@ pub(crate) async fn sync_task_on_session_done<H: Host>(
     if task.summary.is_none() && task.work_state == WorkState::ResultAvailable {
         task.summary = runtime::latest_summary(host, session_id).await;
     }
+    task.delivered = false;
     mark_finished(host, &mut task);
     task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
     if store::save_task(host, &task).await.is_err() {

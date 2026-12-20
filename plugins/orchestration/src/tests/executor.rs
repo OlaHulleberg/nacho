@@ -81,6 +81,7 @@ struct KernelServices {
     fake: Arc<FakeHost>,
     started_children: AtomicUsize,
     child_turns: Mutex<usize>,
+    parent_turns: AtomicUsize,
 }
 
 impl PluginInstance for KernelServices {
@@ -161,6 +162,7 @@ impl KernelServices {
             *self.child_turns.lock().unwrap() += 1;
             "child done".to_owned()
         } else {
+            self.parent_turns.fetch_add(1, Ordering::SeqCst);
             "parent done".to_owned()
         };
         let response = TurnRes {
@@ -204,6 +206,7 @@ fn mount_kernel() -> (Kernel, Arc<FakeHost>, Arc<QueueExecutor>, Arc<KernelServi
         fake: Arc::clone(&fake),
         started_children: AtomicUsize::new(0),
         child_turns: Mutex::new(0),
+        parent_turns: AtomicUsize::new(0),
     });
     test_block_on(kernel.register_plugin(services.clone(), Payload::empty())).unwrap();
     let plugin = Arc::new(OrchestrationNativePlugin::with_executor(
@@ -281,4 +284,52 @@ fn injected_background_executor_spawns_three_async_children_concurrently() {
             .unwrap();
         assert_eq!(stored.work_state, WorkState::ResultAvailable);
     }
+}
+
+#[test]
+fn async_followup_to_completed_subagent_runs_turn_and_wakes_parent_again() {
+    let (kernel, fake, executor, services) = mount_kernel();
+    let results = test_block_on(call_three(&kernel));
+    assert!(executor.drain());
+    let target = &results[0].task;
+    let before_parent_turns = services.parent_turns.load(Ordering::SeqCst);
+    let before_child_turns = *services.child_turns.lock().unwrap();
+    let request = SendThreadReq {
+        thread_id: target.child_session_id.clone(),
+        message: "Please revise the result".to_owned(),
+        mode: ThreadSendMode::Auto,
+        wait: false,
+    };
+    let payload = test_block_on(kernel.call_service(
+        services::ORCHESTRATION,
+        "send_to_thread",
+        Payload::json(&request).unwrap(),
+    ))
+    .unwrap();
+    let sent: nacho_contracts::orchestration::SendThreadRes = payload.parse_json().unwrap();
+    assert!(sent.dispatched);
+    let pending = run(crate::store::load_task(fake.as_ref(), &target.task_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.work_state, WorkState::Working);
+    assert!(!pending.delivered);
+    assert!(pending.summary.is_none());
+    assert!(executor.drain());
+    let stored = run(crate::store::load_task(fake.as_ref(), &target.task_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.work_state, WorkState::ResultAvailable);
+    assert!(stored.delivered);
+    assert_eq!(stored.error, None);
+    assert_eq!(
+        *services.child_turns.lock().unwrap(),
+        before_child_turns + 1
+    );
+    assert_eq!(
+        services.parent_turns.load(Ordering::SeqCst),
+        before_parent_turns + 1
+    );
+    assert!(run(crate::store::load_pending_wakeups(fake.as_ref(), "root-conc"))
+        .unwrap()
+        .is_empty());
 }

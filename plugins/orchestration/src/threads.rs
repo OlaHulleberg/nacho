@@ -121,17 +121,33 @@ pub(crate) async fn execute_thread_turn<H: Host>(
     host: &H,
     request: ExecuteThreadTurnReq,
 ) -> Result<Option<String>, HostError> {
-    let resolved = resolve_thread_model(host, &request).await?;
+    let resolved = match resolve_thread_model(host, &request).await {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            tasks::sync_task_on_turn_error(host, &request.thread_id, &error).await;
+            return Err(error);
+        }
+    };
     tasks::sync_task_on_turn_start(host, &request.thread_id).await;
-    let turn = runtime::run_session_turn(
+    let executing = tasks::begin_thread_turn_execution(host, &request.thread_id).await;
+    let turn = match runtime::run_session_turn(
         host,
         &request.thread_id,
         request.message,
         resolved.config,
         resolved.context_window,
     )
-    .await?;
+    .await
+    {
+        Ok(turn) => turn,
+        Err(error) => {
+            tasks::end_thread_turn_execution(host, executing.as_deref()).await;
+            tasks::sync_task_on_turn_error(host, &request.thread_id, &error).await;
+            return Err(error);
+        }
+    };
     tasks::sync_task_on_turn_done(host, &request.thread_id, &turn).await;
+    tasks::end_thread_turn_execution(host, executing.as_deref()).await;
     let _ = host
         .emit(topics::UI_UPDATED, json!({ "session_id": &request.thread_id }))
         .await;
@@ -215,6 +231,7 @@ pub(crate) async fn send_to_thread<H: Host>(
         return Err(HostError::new("invalid_message", "message must not be empty"));
     }
     ensure_thread_exists(host, &request.thread_id).await?;
+    tasks::ensure_thread_accepts_followup(host, &request.thread_id).await?;
     if request.mode == ThreadSendMode::Restart {
         runtime::cancel_session_turn(host, &request.thread_id).await;
     }

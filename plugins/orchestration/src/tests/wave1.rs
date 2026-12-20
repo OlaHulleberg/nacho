@@ -1045,3 +1045,86 @@ fn child_wakeup_does_not_overwrite_parent_waiting_for_approval() {
         .unwrap();
     assert!(stored.delivered);
 }
+
+#[test]
+fn followup_to_cancelled_subagent_is_rejected_without_dispatching() {
+    let host = FakeHost::default();
+    host.insert_session(SessionMeta {
+        id: "sub-stop".to_owned(),
+        title: "Stopped".to_owned(),
+        title_source: Default::default(),
+        parent_session_id: Some("root-stop".to_owned()),
+        forked_from_seq: None,
+        kind: SessionKind::Subagent,
+        archived: false,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    });
+    let mut task = sample_task("task-stop", "root-stop", "sub-stop", 1);
+    task.work_state = WorkState::Cancelled;
+    run(store::save_task(&host, &task)).unwrap();
+    let error = run(api::dispatch(
+        &host,
+        services::ORCHESTRATION,
+        "send_to_thread",
+        serde_json::to_value(SendThreadReq {
+            thread_id: "sub-stop".to_owned(),
+            message: "Try again".to_owned(),
+            mode: ThreadSendMode::Auto,
+            wait: true,
+        })
+        .unwrap(),
+    ))
+    .unwrap_err();
+    assert_eq!(error.code, "thread_cancelled");
+    assert_eq!(parent_run_count(&host, "sub-stop"), 0);
+    let stored = run(store::load_task(&host, "task-stop")).unwrap().unwrap();
+    assert_eq!(stored.work_state, WorkState::Cancelled);
+}
+
+#[test]
+fn failed_followup_marks_task_failed_and_notifies_parent() {
+    let host = FakeHost::default();
+    host.insert_session(SessionMeta {
+        id: "sub-boom".to_owned(),
+        title: "Boom".to_owned(),
+        title_source: Default::default(),
+        parent_session_id: Some("root-boom".to_owned()),
+        forked_from_seq: None,
+        kind: SessionKind::Subagent,
+        archived: false,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    });
+    let task = settled_task("task-boom", "root-boom", "sub-boom", "Boom", 5);
+    let mut delivered = task.clone();
+    delivered.delivered = true;
+    run(store::save_task(&host, &delivered)).unwrap();
+    host.fail_sessions
+        .lock()
+        .unwrap()
+        .insert("sub-boom".to_owned());
+    let before = parent_run_count(&host, "root-boom");
+    let error = run(api::dispatch(
+        &host,
+        services::ORCHESTRATION,
+        "send_to_thread",
+        serde_json::to_value(SendThreadReq {
+            thread_id: "sub-boom".to_owned(),
+            message: "Please retry".to_owned(),
+            mode: ThreadSendMode::Auto,
+            wait: true,
+        })
+        .unwrap(),
+    ))
+    .unwrap_err();
+    assert_eq!(error.code, "turn_busy");
+    let stored = run(store::load_task(&host, "task-boom")).unwrap().unwrap();
+    assert_eq!(stored.work_state, WorkState::Failed);
+    assert!(stored.error.unwrap().contains("Another turn"));
+    assert!(stored.delivered);
+    assert_eq!(parent_run_count(&host, "root-boom"), before + 1);
+    assert!(run(store::load_pending_wakeups(&host, "root-boom"))
+        .unwrap()
+        .is_empty());
+}
