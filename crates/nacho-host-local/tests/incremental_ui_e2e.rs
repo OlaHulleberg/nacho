@@ -214,6 +214,7 @@ async fn assert_http_coalesced_patch(
     base_version: u64,
     expected_delta: &str,
 ) -> Result<u64, Box<dyn Error>> {
+    kernel.drain_events().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let router = build_router(kernel.clone(), rpc);
