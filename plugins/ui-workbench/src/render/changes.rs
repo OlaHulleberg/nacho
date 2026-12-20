@@ -101,8 +101,8 @@ fn totals(status: &GitStatusRes, expanded: bool) -> UiNode {
     if status.total_additions == 0 && status.total_deletions == 0 {
         return nodes::icon(chevron, 13, UiTone::Muted);
     }
-    nodes::row(
-        6,
+    nodes::boxed(
+        nodes::inline_style(6),
         vec![
             nodes::mono(
                 format!("+{}", status.total_additions),

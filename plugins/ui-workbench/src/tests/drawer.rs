@@ -52,7 +52,10 @@ fn long_workspace_labels_stay_with_their_icons_and_expand_in_place() {
         let toggle = &scroll["children"][0];
         assert_eq!(toggle["id"], "changes-collapse-toggle");
         let title = &toggle["children"][0]["children"][0];
+        let totals = &toggle["children"][0]["children"][1];
         let detail = &toggle["children"][1];
+        assert_eq!(totals["type"], "box");
+        assert_eq!(totals["style"]["axis"], "horizontal");
         for (row, icon, text) in [(title, "folder", name), (detail, "git-branch", branch)] {
             assert_eq!(row["type"], "box");
             assert_eq!(row["style"]["axis"], "horizontal");

@@ -219,7 +219,7 @@ fn container_row(status: &ComputeStatus, remote_dirty: usize, sandbox: bool) -> 
         nodes::text(state, TextSize::Xs, tone),
     ];
     let actions = section_actions(status, remote_dirty, sandbox);
-    let controls = (!actions.is_empty()).then(|| nodes::row(4, actions));
+    let controls = (!actions.is_empty()).then(|| nodes::boxed(nodes::inline_style(4), actions));
     let mut children = vec![nodes::summary_header(title, controls)];
     if let Some(size) = status.instance_size.as_deref().filter(|s| !s.is_empty()) {
         children.push(nodes::summary_detail(
