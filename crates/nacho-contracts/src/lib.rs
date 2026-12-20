@@ -42,6 +42,8 @@ pub mod services {
     pub const UPDATE_PROVIDER_PREFIX: &str = "service.update_provider.";
     pub const USAGE: &str = "service.usage";
     pub const USAGE_LIMITS_PREFIX: &str = "service.usage_limits.";
+    pub const WEB_SEARCH: &str = "service.web_search";
+    pub const WEB_SEARCH_PROVIDER_PREFIX: &str = "service.web_search_provider.";
 }
 
 pub mod topics {
@@ -102,3 +104,4 @@ pub mod file_store;
 pub mod app_update;
 pub mod usage;
 pub mod managed_updates;
+pub mod web_search;

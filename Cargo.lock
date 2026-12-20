@@ -2317,6 +2317,9 @@ dependencies = [
  "nacho-ui-theme-obsidian",
  "nacho-ui-workbench",
  "nacho-web",
+ "nacho-web-search",
+ "nacho-web-search-exa",
+ "nacho-web-search-tavily",
  "reqwest 0.13.5",
  "rpc-acp",
  "rusqlite",
@@ -2738,6 +2741,39 @@ dependencies = [
 [[package]]
 name = "nacho-web"
 version = "0.1.0"
+
+[[package]]
+name = "nacho-web-search"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-web-search-exa"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-web-search-tavily"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "nacho-wit"

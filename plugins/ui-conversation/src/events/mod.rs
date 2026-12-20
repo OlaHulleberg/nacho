@@ -1027,6 +1027,37 @@ mod tests {
     }
 
     #[test]
+    fn web_search_results_render_as_markdown() {
+        let history = vec![
+            event(
+                1,
+                "tool_call",
+                json!({"call_id":"w1", "name":"web_search", "arguments":{"query":"rust"}}),
+            ),
+            event(
+                2,
+                "tool_result",
+                json!({
+                    "call_id":"w1",
+                    "ok":true,
+                    "result":{"summary":"1 result via Exa", "output":"## [Rust](https://rust-lang.org)\n\nFast and safe."}
+                }),
+            ),
+        ];
+        let tree = serde_json::to_value(build(&history, &BTreeMap::new(), &providers())).unwrap();
+        let card = find_node(&tree, "collapsible", "rust").unwrap();
+        assert_eq!(card["subtitle"], "1 result via Exa");
+        assert_eq!(card["children"][0]["type"], "markdown");
+        assert_eq!(card["children"][0]["id"], "web-search-1");
+        assert!(
+            card["children"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("## [Rust](https://rust-lang.org)")
+        );
+    }
+
+    #[test]
     fn retry_requires_the_latest_failed_request_and_never_replays_tools() {
         let prompt = event(1, "user_message", json!({"content":"hello"}));
         let failure = event(2, "error", json!({"content":"model error: EOF"}));

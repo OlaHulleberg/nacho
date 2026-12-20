@@ -33,6 +33,9 @@ use nacho_ui_shell::ShellNativePlugin;
 use nacho_ui_sidebar::SidebarNativePlugin;
 use nacho_ui_theme_obsidian::ThemeObsidianNativePlugin;
 use nacho_ui_workbench::WorkbenchNativePlugin;
+use nacho_web_search::WebSearchNativePlugin;
+use nacho_web_search_exa::WebSearchExaNativePlugin;
+use nacho_web_search_tavily::WebSearchTavilyNativePlugin;
 use session_log::SessionLogNativePlugin;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -149,6 +152,9 @@ impl NachoSessionDo {
             Arc::new(CodeModeNativePlugin::new_deferred()),
             Arc::new(ProjectsNativePlugin::new()),
             Arc::new(ToolsCoreNativePlugin::new()),
+            Arc::new(WebSearchExaNativePlugin::new()),
+            Arc::new(WebSearchTavilyNativePlugin::new()),
+            Arc::new(WebSearchNativePlugin::new()),
             Arc::new(CommandsNativePlugin::new()),
             Arc::new(DurableLoopNativePlugin::new()),
             Arc::new(OrchestrationNativePlugin::with_executor(executor)),

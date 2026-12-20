@@ -68,7 +68,17 @@ fn tool_body(event: &SessionEvent, name: &str, result: Option<&ToolResult>) -> V
     if execution::is_exec(name) {
         return execution::body(event, name, result);
     }
-    let mut children = result.map(output).unwrap_or_default();
+    let mut children = match result {
+        Some(item) if name == "web_search" && is_ok(item) && !item.output.trim().is_empty() => {
+            vec![UiNode::Markdown {
+                id: format!("web-search-{}", event.seq),
+                content: item.output.clone(),
+                stream_smooth: false,
+            }]
+        }
+        Some(item) => output(item),
+        None => Vec::new(),
+    };
     let details = call_input(event);
     if !details.is_empty() {
         children.push(UiNode::Collapsible {

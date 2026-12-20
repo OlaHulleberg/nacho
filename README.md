@@ -30,6 +30,7 @@
 - **Malleable at runtime** — Every capability (agent loop, providers, sandboxes, accounts, themes, and the Studio UI itself) is a hot-swappable plugin with atomic rollback.
 - **Native GPU desktop, Ratatui terminal & browser renderers** — Run the frameless GPUI desktop app, the full-featured `ratatui` TUI, or the browser renderer served by any host (phone-friendly, with side panels as drawers) against the exact same live plugin tree (`service.ui`), with smooth streaming, true-color theming, mouse & keyboard navigation, and zero domain logic in any renderer.
 - **Bring any model or runtime** — Switch across Anthropic, OpenRouter, OpenAI, DeepSeek, Google Gemini, and local Ollama from the split model picker, and run threads locally or in isolated Cloudflare Worker sandboxes.
+- **Web search for every agent** — Native turns and ACP harnesses share a pluggable `web_search` tool with provider failover and keyless Exa/Tavily defaults.
 - **Zero-lockout plugin control** — Inspect, disable, re-enable, unload, or hot-load any local `wasm32-wasip2` plugin at runtime with zero special-cased protected modules.
 
 ---
