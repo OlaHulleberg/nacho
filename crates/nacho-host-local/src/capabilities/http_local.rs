@@ -617,6 +617,7 @@ fn format_proxy_tool_status(raw: &str) -> String {
         "edit_file" => "Editing file...".to_owned(),
         "glob" | "list_dir" | "list_files" => "Searching files...".to_owned(),
         "grep" | "search_files" => "Searching code...".to_owned(),
+        "web_search" => "Searching the web...".to_owned(),
         "run_command" => "Running command...".to_owned(),
         "code_exec" => "Running code...".to_owned(),
         other => format!("Running {other}..."),
