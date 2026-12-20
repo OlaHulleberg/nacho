@@ -187,6 +187,8 @@ To allow automatic writes to one repository, set **Default access** to **Ask bef
 
 Approvals are stored when the decision is made, even if the operation later fails. They never bypass credentials, read-only access, branch restrictions or exact-commit checks. Local shell commands run outside the GitHub plugin.
 
+Cloud Git push mediation currently supports one branch update per push. Pushing tags, deleting remote branches, and multi-ref pushes are not supported yet.
+
 ### Managed updates
 
 Declare a unique `service.update_provider.<name>` in your manifest and provide it when mounted. Settings → Updates discovers active services through `service.kernel_control.status`. The service name and the item's stable `id` identify one update. The provider owns release verification, credentials, installation and recovery.

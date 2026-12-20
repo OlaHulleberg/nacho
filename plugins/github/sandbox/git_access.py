@@ -10,7 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "5"
+VERSION = "6"
 ZERO_OID = "0" * 40
 MAX_PROOF_COMMITS = 128
 MAX_PROOF_BYTES = 512 * 1024

@@ -537,7 +537,7 @@ fn helper_env_defaults_all_github_urls_to_the_session_git_proxy() {
     assert_eq!(env["NACHO_GIT_PROXY_BASE"], "https://worker.example/git/v1/do");
     assert_eq!(
         env["GIT_CONFIG_SYSTEM"],
-        "/tmp/nacho-git/5/gitconfig"
+        "/tmp/nacho-git/6/gitconfig"
     );
     let entries = helper_env_entries(&env);
     let key = "url.https://worker.example/git/v1/do/.insteadOf";
@@ -582,11 +582,11 @@ fn helper_env_sets_git_identity_and_capability_based_gh_auth() {
         "https://worker.example/gh/v1/do"
     );
     let entries = helper_env_entries(&env);
-    assert!(entries.contains(&("user.name".to_owned(), "Octo Cat".to_owned())));
-    assert!(entries.contains(&(
-        "user.email".to_owned(),
-        "octocat@users.noreply.github.com".to_owned()
-    )));
+    assert_eq!(env["NACHO_GIT_USER_NAME"], "Octo Cat");
+    assert_eq!(env["NACHO_GIT_USER_EMAIL"], "octocat@users.noreply.github.com");
+    assert!(entries.iter().all(|(entry_key, _)| entry_key != "user.name"));
+    assert!(entries.iter().all(|(entry_key, _)| entry_key != "user.email"));
+    assert!(entries.iter().all(|(entry_key, _)| entry_key != "core.hooksPath"));
     let unbound = super::helper_env::helper_env(
         None,
         "https://worker.example/git/v1/do",

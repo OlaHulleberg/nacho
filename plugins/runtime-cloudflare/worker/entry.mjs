@@ -10,7 +10,7 @@ const RENEW_INTERVAL_MS = 60 * 1000;
 const READY_TIMEOUT_MS = 20_000;
 const READY_POLL_MS = 150;
 const SESSION_ID_KEY = "session_id";
-const CARGO_CACHE_KEY = "cache/cargo.tar.zst";
+const CARGO_CACHE_KEY = "cache/cargo-registry-v1.tar.zst";
 
 function sanitizeKeyPart(raw) {
   return String(raw || "")

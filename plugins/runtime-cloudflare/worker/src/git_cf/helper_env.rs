@@ -2,14 +2,9 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::github::GithubRuntimeAuthRes;
 
-pub(super) const HELPER_VERSION: &str = "5";
+pub(super) const HELPER_VERSION: &str = "6";
 
-fn config_entries(
-    proxy_base: &str,
-    path: &str,
-    hooks: &str,
-    auth: Option<&GithubRuntimeAuthRes>,
-) -> Vec<(String, String)> {
+fn config_entries(proxy_base: &str, path: &str) -> Vec<(String, String)> {
     let proxy_url = format!("{proxy_base}/");
     let instead_of = format!("url.{proxy_url}.insteadOf");
     let mut entries = vec![
@@ -25,7 +20,6 @@ fn config_entries(
             format!("http.{proxy_url}.followRedirects"),
             "false".to_owned(),
         ),
-        ("core.hooksPath".to_owned(), hooks.to_owned()),
         ("init.defaultBranch".to_owned(), "main".to_owned()),
     ];
     for candidate in [
@@ -36,15 +30,28 @@ fn config_entries(
     ] {
         entries.push((instead_of.clone(), candidate.to_owned()));
     }
-    if let Some(auth) = auth {
-        if !auth.git_name.trim().is_empty() {
-            entries.push(("user.name".to_owned(), auth.git_name.trim().to_owned()));
-        }
-        if !auth.git_email.trim().is_empty() {
-            entries.push(("user.email".to_owned(), auth.git_email.trim().to_owned()));
-        }
-    }
     entries
+}
+
+fn apply_git_identity(
+    env: &mut BTreeMap<String, String>,
+    auth: Option<&GithubRuntimeAuthRes>,
+) {
+    let Some(auth) = auth else {
+        return;
+    };
+    if !auth.git_name.trim().is_empty() {
+        env.insert(
+            "NACHO_GIT_USER_NAME".to_owned(),
+            auth.git_name.trim().to_owned(),
+        );
+    }
+    if !auth.git_email.trim().is_empty() {
+        env.insert(
+            "NACHO_GIT_USER_EMAIL".to_owned(),
+            auth.git_email.trim().to_owned(),
+        );
+    }
 }
 
 fn gh_repo_from_canonical_url(url: &str) -> Option<String> {
@@ -107,7 +114,6 @@ pub(super) fn helper_env(
     auth: Option<&GithubRuntimeAuthRes>,
 ) -> BTreeMap<String, String> {
     let path = format!("/tmp/nacho-git/{HELPER_VERSION}/git_access.py");
-    let hooks = format!("/tmp/nacho-git/{HELPER_VERSION}/hooks");
     let config = format!("/tmp/nacho-git/{HELPER_VERSION}/gitconfig");
     let mut env = BTreeMap::new();
     env.insert("NACHO_GIT_CAPABILITY".to_owned(), capability.clone());
@@ -128,8 +134,9 @@ pub(super) fn helper_env(
     env.insert("NACHO_GIT_HELPER_PATH".to_owned(), path.clone());
     env.insert("GIT_CONFIG_SYSTEM".to_owned(), config);
     env.insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
-    let entries = config_entries(proxy_base, &path, &hooks, auth);
+    let entries = config_entries(proxy_base, &path);
     apply_git_config(&mut env, entries);
+    apply_git_identity(&mut env, auth);
     apply_gh_env(&mut env, proxy_base, canonical_url, &capability, auth);
     env
 }

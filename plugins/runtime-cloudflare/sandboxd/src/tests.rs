@@ -538,3 +538,96 @@ async fn hydrate_clone_restores_branch_fetches_pinned_commit_and_rejects_bad_che
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
     assert_eq!(res["ok"], json!(false));
 }
+
+#[tokio::test]
+async fn local_repo_identity_and_hooks_survive_cloud_git_helper() {
+    let (_dir, app) = new_test_app();
+    let version = "identity-hooks-test";
+    let capability = format!("ngit1_{}", "b".repeat(64));
+    let helper_dir = std::path::Path::new("/tmp/nacho-git").join(version);
+    let git_env = json!({
+        "NACHO_GIT_CAPABILITY": capability,
+        "NACHO_GIT_HELPER_PATH": helper_dir.join("git_access.py").to_string_lossy(),
+        "NACHO_GIT_PROXY_BASE": "https://worker.example/git/v1/do",
+        "GIT_CONFIG_SYSTEM": helper_dir.join("gitconfig").to_string_lossy(),
+        "NACHO_GIT_USER_NAME": "Cloud User",
+        "NACHO_GIT_USER_EMAIL": "cloud@example.com"
+    });
+    let helper = json!({"version": version, "source": "print('ok')\n"});
+    let (status, hydrated) = call_json(
+        &app,
+        Method::POST,
+        "/hydrate",
+        Some(json!({"files": {}, "env": git_env, "helper": helper})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{hydrated}");
+    let command = r#"set -e
+git init -q -b main
+git config user.name LocalName
+git config user.email local@example.com
+echo one > a.txt
+git add a.txt
+git commit -q -m first
+echo "AUTHOR=$(git log -1 --pretty='%an|%ae')"
+mkdir -p .git/hooks
+printf '#!/bin/sh\necho RAN > .git/hook-ran\n' > .git/hooks/pre-commit
+chmod +x .git/hooks/pre-commit
+echo two >> a.txt
+git add a.txt
+git commit -q -m second
+test "$(cat .git/hook-ran)" = RAN
+git init -q --bare ../origin.git
+git remote add origin ../origin.git
+printf '#!/bin/sh\necho PREPUSH > .git/prepush-ran\n' > .git/hooks/pre-push
+chmod +x .git/hooks/pre-push
+git push -q origin main
+cat .git/prepush-ran
+"#;
+    let (status, exec) = call_json(
+        &app,
+        Method::POST,
+        "/exec",
+        Some(json!({"command": command, "env": git_env, "helper": helper})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{exec}");
+    assert_eq!(exec["exit_code"], json!(0), "stdout: {}\nstderr: {}", exec["stdout"], exec["stderr"]);
+    let stdout = exec["stdout"].as_str().unwrap_or_default();
+    assert!(stdout.contains("AUTHOR=LocalName|local@example.com"), "{stdout}");
+    assert!(stdout.contains("PREPUSH"), "{stdout}");
+}
+
+#[tokio::test]
+async fn storage_export_and_import_roundtrips_cargo_registry_without_sources() {
+    let (dir, app) = new_test_app();
+    let registry = dir.path().join("cargo/registry");
+    for (path, content) in [
+        ("index/index.crates.io/config.json", "{}"),
+        ("cache/index.crates.io/demo.crate", "crate-bytes"),
+        ("src/index.crates.io/demo/lib.rs", "pub fn demo() {}"),
+    ] {
+        let target = registry.join(path);
+        std::fs::create_dir_all(target.parent().unwrap_or_else(|| unreachable!()))
+            .unwrap_or_else(|_| unreachable!());
+        std::fs::write(target, content).unwrap_or_else(|_| unreachable!());
+    }
+    let (status, archive) = export_scope_archive(&app, "cargo").await;
+    assert_eq!(status, StatusCode::OK);
+    let (dir2, app2) = new_test_app();
+    assert_eq!(
+        import_scope_archive(&app2, "cargo", archive).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir2.path().join("cargo/registry/index/index.crates.io/config.json"))
+            .unwrap_or_default(),
+        "{}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir2.path().join("cargo/registry/cache/index.crates.io/demo.crate"))
+            .unwrap_or_default(),
+        "crate-bytes"
+    );
+    assert!(!dir2.path().join("cargo/registry/src").exists());
+}

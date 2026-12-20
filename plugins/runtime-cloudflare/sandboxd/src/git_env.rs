@@ -69,7 +69,76 @@ pub fn helper_dir(helper: &HelperReq) -> PathBuf {
     Path::new("/tmp/nacho-git").join(&helper.version)
 }
 
-const GIT_WRAPPER: &str = "#!/bin/sh\nif [ \"${1:-}\" = \"remote\" ] && [ -n \"${NACHO_GIT_PROXY_BASE:-}\" ]; then\n  helper_bin=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n  exec python3 \"$helper_bin/git-remote\" \"$@\"\nfi\nexec /usr/bin/git \"$@\"\n";
+const GIT_WRAPPER: &str = r#"#!/bin/sh
+if [ "${1:-}" = "remote" ] && [ -n "${NACHO_GIT_PROXY_BASE:-}" ]; then
+  helper_bin=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+  exec python3 "$helper_bin/git-remote" "$@"
+fi
+if [ -n "${NACHO_GIT_HELPER_PATH:-}" ] && [ "${NACHO_GIT_SKIP_INTENT:-}" != "1" ]; then
+  is_push=0
+  skip=0
+  for arg in "$@"; do
+    if [ "$skip" = "1" ]; then
+      skip=0
+      continue
+    fi
+    case "$arg" in
+      -C|-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env)
+        skip=1
+        ;;
+      push)
+        is_push=1
+        break
+        ;;
+      -*)
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+  if [ "$is_push" = "1" ]; then
+    hooks_dir="$(dirname "$NACHO_GIT_HELPER_PATH")/hooks"
+    if [ -d "$hooks_dir" ]; then
+      exec /usr/bin/git -c core.hooksPath="$hooks_dir" "$@"
+    fi
+  fi
+fi
+exec /usr/bin/git "$@"
+"#;
+const PRE_PUSH_HOOK: &str = r#"#!/bin/sh
+input=$(mktemp) || exit 1
+cat >"$input"
+status=0
+local_hooks=$(git config --local --get core.hooksPath 2>/dev/null || true)
+if [ -n "$local_hooks" ]; then
+  case "$local_hooks" in
+    /*) hook_dir="$local_hooks" ;;
+    *)
+      repo_root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+      hook_dir="$repo_root/$local_hooks"
+      ;;
+  esac
+else
+  git_dir=$(git rev-parse --git-dir 2>/dev/null || true)
+  case "$git_dir" in
+    /*) hook_dir="$git_dir/hooks" ;;
+    "") hook_dir="" ;;
+    *)
+      repo_root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+      hook_dir="$repo_root/$git_dir/hooks"
+      ;;
+  esac
+fi
+if [ -n "$hook_dir" ] && [ -x "$hook_dir/pre-push" ] && [ "$hook_dir/pre-push" != "$0" ]; then
+  "$hook_dir/pre-push" "$@" <"$input" || status=$?
+fi
+if [ "$status" -eq 0 ] && [ -n "${NACHO_GIT_HELPER_PATH:-}" ] && [ "${NACHO_GIT_SKIP_INTENT:-}" != "1" ]; then
+  python3 "$NACHO_GIT_HELPER_PATH" pre-push "$@" <"$input" || status=$?
+fi
+rm -f "$input"
+exit "$status"
+"#;
 const GIT_REMOTE_WRAPPER: &str = r#"import os
 import subprocess
 import sys
@@ -107,26 +176,36 @@ fn clean_config_value(raw: &str) -> String {
 }
 
 fn config_identity(env: &BTreeMap<String, String>) -> (String, String) {
-    let mut name = None;
-    let mut email = None;
-    for (key, value) in env {
-        let Some(index) = key.strip_prefix("GIT_CONFIG_KEY_") else {
-            continue;
-        };
-        if value != "user.name" && value != "user.email" {
-            continue;
-        }
-        let Some(setting) = env.get(&format!("GIT_CONFIG_VALUE_{index}")) else {
-            continue;
-        };
-        let setting = clean_config_value(setting);
-        if setting.is_empty() {
-            continue;
-        }
-        if value == "user.name" {
-            name = Some(setting);
-        } else {
-            email = Some(setting);
+    let direct_name = env
+        .get("NACHO_GIT_USER_NAME")
+        .map(|value| clean_config_value(value))
+        .filter(|value| !value.is_empty());
+    let direct_email = env
+        .get("NACHO_GIT_USER_EMAIL")
+        .map(|value| clean_config_value(value))
+        .filter(|value| !value.is_empty());
+    let mut name = direct_name;
+    let mut email = direct_email;
+    if name.is_none() || email.is_none() {
+        for (key, value) in env {
+            let Some(index) = key.strip_prefix("GIT_CONFIG_KEY_") else {
+                continue;
+            };
+            if value != "user.name" && value != "user.email" {
+                continue;
+            }
+            let Some(setting) = env.get(&format!("GIT_CONFIG_VALUE_{index}")) else {
+                continue;
+            };
+            let setting = clean_config_value(setting);
+            if setting.is_empty() {
+                continue;
+            }
+            if value == "user.name" && name.is_none() {
+                name = Some(setting);
+            } else if value == "user.email" && email.is_none() {
+                email = Some(setting);
+            }
         }
     }
     (
@@ -168,7 +247,7 @@ pub fn install_helper(
     let global_path = dir.join("globalconfig");
     let wrapper_path = dir.join("bin").join("git");
     let remote_wrapper_path = dir.join("bin").join("git-remote");
-    let hook = "#!/bin/sh\nexec python3 \"$NACHO_GIT_HELPER_PATH\" pre-push \"$@\"\n";
+    let hook = PRE_PUSH_HOOK;
     let (system_config, global_config) = helper_configs(env);
     let current = |path: &Path| fs::read_to_string(path).ok();
     if current(&helper_path).as_deref() == Some(helper.source.as_str())

@@ -27,17 +27,17 @@ pub struct ScopeQuery {
 fn scope_dir(state: &AppState, scope: &str) -> Option<PathBuf> {
     match scope {
         "persist" => Some(state.persist_dir.clone()),
-        "cargo" => Some(state.cargo_home.join("registry").join("cache")),
+        "cargo" => Some(state.cargo_home.join("registry")),
         "tmp" => Some(state.tmp_dir.clone()),
         _ => None,
     }
 }
 
 fn scope_excludes(scope: &str) -> &'static [&'static str] {
-    if scope == "tmp" {
-        &["nacho-gh", "nacho-git"]
-    } else {
-        &[]
+    match scope {
+        "tmp" => &["nacho-gh", "nacho-git"],
+        "cargo" => &["src"],
+        _ => &[],
     }
 }
 
