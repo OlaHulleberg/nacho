@@ -59,6 +59,7 @@ exclude = [
     "plugins/tools-core",
     "plugins/commands",
     "plugins/orchestration",
+    "plugins/automations",
     "plugins/swarm",
     "plugins/github",
     "plugins/decisions",
