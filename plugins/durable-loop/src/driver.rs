@@ -27,8 +27,19 @@ pub(crate) async fn run_turn<H: Host>(
     request: RunTurnReq,
 ) -> Result<TurnRes, HostError> {
     let session_id = request.session_id.clone();
-    let mut response = run_turn_once(host, request).await?;
-    while let Some(follow_up) = queued_follow_up(host, &session_id).await? {
+    let response = run_turn_once(host, request).await?;
+    drain_follow_ups(host, &session_id, response).await
+}
+
+async fn drain_follow_ups<H: Host>(
+    host: &H,
+    session_id: &str,
+    mut response: TurnRes,
+) -> Result<TurnRes, HostError> {
+    while machine::terminal(&response.phase) {
+        let Some(follow_up) = queued_follow_up(host, session_id).await? else {
+            break;
+        };
         response = run_turn_once(host, follow_up).await?;
     }
     Ok(response)
@@ -239,6 +250,12 @@ async fn append_user_turn<H: Host>(
 }
 
 pub(crate) async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<TurnRes, HostError> {
+    let session_id = request.session_id.clone();
+    let response = resume_once(host, request).await?;
+    drain_follow_ups(host, &session_id, response).await
+}
+
+async fn resume_once<H: Host>(host: &H, request: ResumeReq) -> Result<TurnRes, HostError> {
     store::require_local(host, &request.session_id).await?;
     let mut checkpoint = store::load(host, &request.session_id)
         .await?

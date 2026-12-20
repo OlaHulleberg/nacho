@@ -1005,3 +1005,78 @@ fn follow_up_external_turn_preserves_learned_context_window_on_same_model() {
             && payload["context_window"] == 200_000
     }));
 }
+
+#[test]
+fn non_terminal_turn_leaves_queued_steer_for_resume() {
+    let host = ExternalHost {
+        route_external: AtomicBool::new(false),
+        ..Default::default()
+    };
+    host.fake.completions.lock().unwrap().push_back(response(
+        "",
+        vec![nacho_contracts::llm::ToolCall {
+            id: "call-1".to_owned(),
+            name: "code_exec".to_owned(),
+            arguments: r#"{"code":"echo hi"}"#.to_owned(),
+        }],
+    ));
+    *host.hold_call.lock().unwrap() = Some((services::LLM, "complete"));
+
+    let mut turn = std::pin::pin!(driver::run_turn(&host, request(4, Some(1))));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(turn.as_mut().poll(&mut context), Poll::Pending));
+
+    assert_eq!(dispatch_steer(&host, "wait until done")["queued"], 1);
+
+    *host.hold_call.lock().unwrap() = None;
+    host.release.notify_one();
+    let res = block_on(turn).expect("stepped turn");
+    assert_eq!(res.turn_id, 1);
+    assert!(matches!(res.phase, LoopPhase::PendingExec { .. }));
+    let queued = block_on(store::take_next_steer(&host, "session"))
+        .unwrap()
+        .expect("steer must stay queued while turn is non-terminal");
+    assert_eq!(queued.content, "wait until done");
+}
+
+#[test]
+fn steer_queued_during_resumed_external_turn_runs_follow_up() {
+    let host = ExternalHost {
+        hold_external: AtomicBool::new(true),
+        ..Default::default()
+    };
+    host.set_answer("resumed follow up");
+    {
+        let mut turn = std::pin::pin!(driver::run_turn(&host, request(4, None)));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(turn.as_mut().poll(&mut context), Poll::Pending));
+    }
+    block_on(store::reset_stale_running(&host));
+    host.hold_external.store(false, Ordering::Relaxed);
+    host.paused.store(0, Ordering::Relaxed);
+    *host.hold_call.lock().unwrap() = Some((EXT_SERVICE, "resume_external_turn"));
+
+    let mut resumed = std::pin::pin!(driver::resume(
+        &host,
+        ResumeReq {
+            session_id: "session".to_owned(),
+            step_budget: None,
+        },
+    ));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(resumed.as_mut().poll(&mut context), Poll::Pending));
+
+    assert_eq!(dispatch_steer(&host, "after resume")["queued"], 1);
+
+    *host.hold_call.lock().unwrap() = None;
+    host.release.notify_one();
+    let res = block_on(resumed).expect("resumed turn");
+    assert_eq!(res.turn_id, 2);
+    assert_eq!(
+        res.phase,
+        LoopPhase::Completed {
+            answer: "resumed follow up".to_owned()
+        }
+    );
+    assert_eq!(user_messages(&host), ["hello", "after resume"]);
+}
