@@ -55,6 +55,9 @@ impl SettingsHost {
             assert_eq!(control["field_ids"], json!(["github-cloud-token"]));
             payload["fields"][control["field_ids"][0].as_str().unwrap()] = json!("ghp_test_secret");
         }
+        if control["action_id"] == "cloud_set_coauthor_commits" {
+            payload["checked"] = json!(!payload["coauthor_commits"].as_bool().unwrap_or(true));
+        }
         if control["action_id"] == "cloud_set_git_identity" {
             assert_eq!(
                 control["field_ids"],
@@ -381,5 +384,28 @@ async fn git_identity_settings_save_and_reset() {
         let page = host.render().await;
         assert_eq!(control(&page, "github-git-name")["value"], "");
         assert!(find(&page, "github-git-identity-reset").is_none());
+    }
+}
+
+#[tokio::test]
+async fn coauthor_toggle_is_on_by_default_and_persists() {
+    for cloud in [false, true] {
+        let host = SettingsHost {
+            cloud,
+            ..Default::default()
+        };
+        let page = host.render().await;
+        let toggle = control(&page, "github-coauthor-commits");
+        assert_eq!(toggle["type"], "toggle_switch");
+        assert_eq!(toggle["checked"], true);
+        assert_eq!(toggle["action_id"], "cloud_set_coauthor_commits");
+        let saved = host.submit(toggle).await;
+        assert_eq!(saved["ok"], true, "{saved}");
+        assert_eq!(saved["data"]["coauthor_commits"], false);
+        let page = host.render().await;
+        assert_eq!(control(&page, "github-coauthor-commits")["checked"], false);
+        let saved = host.submit(control(&page, "github-coauthor-commits")).await;
+        assert_eq!(saved["ok"], true, "{saved}");
+        assert_eq!(saved["data"]["coauthor_commits"], true);
     }
 }

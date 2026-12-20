@@ -347,7 +347,7 @@ pub(crate) async fn put_file_at<H: Host>(
         .clone()
         .filter(|value| !value.is_empty());
     let mut body = json!({
-        "message": args.message,
+        "message": crate::coauthor::message_with_coauthor(cfg, &args.message),
         "content": STANDARD.encode(args.content.as_bytes()),
     });
     if let Some(branch) = branch {

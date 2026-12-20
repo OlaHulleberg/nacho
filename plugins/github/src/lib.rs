@@ -6,6 +6,8 @@ mod client;
 mod cloud;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod commit;
+#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
+mod coauthor;
 #[cfg(all(test, feature = "native"))]
 mod approval_tests;
 #[cfg(all(test, feature = "native"))]

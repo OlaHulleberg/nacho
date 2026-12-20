@@ -7,8 +7,9 @@ use std::task::{Context, Poll, Waker};
 
 use nacho_contracts::github::{
     GithubAuthMode, GithubAuthorityApiReq, GithubAuthorityDeleteRepoPolicyReq,
-    GithubAuthoritySetGitIdentityReq, GithubAuthoritySetPolicyReq,
-    GithubAuthoritySetRepoPolicyReq, GithubCloudRepoPolicy, GithubCloudWritePolicy,
+    GithubAuthoritySetCoauthorReq, GithubAuthoritySetGitIdentityReq,
+    GithubAuthoritySetPolicyReq, GithubAuthoritySetRepoPolicyReq, GithubCloudRepoPolicy,
+    GithubCloudWritePolicy,
 };
 use nacho_contracts::http::HttpResponse;
 use crate::github_policy::effective_cloud_policy;
@@ -913,4 +914,50 @@ fn git_identity_uses_profile_defaults_overrides_and_clears_on_replacement() {
     assert!(reset.git_email_override.is_none());
     assert_eq!(reset.git_identity.name, "Nacho");
     assert_eq!(reset.git_identity.email, "nacho@local");
+}
+
+#[test]
+fn coauthor_commits_defaults_on_persists_and_resets() {
+    let host = FakeHost::new();
+    let db = db();
+    let initial = service::runtime_auth(&db).unwrap();
+    assert!(initial.coauthor_commits);
+    host.enqueue(200, json!({"login":"octocat","id":583231,"name":"Octo Cat","email":null}));
+    let connected = block_on(service::settings_post(&host, &db, connect_payload(0, 0))).unwrap();
+    assert!(connected.coauthor_commits);
+    assert_eq!(connected.git_identity_revision, 1);
+    let disabled = service::set_coauthor(
+        &db,
+        GithubAuthoritySetCoauthorReq {
+            coauthor_commits: false,
+            expected_generation: Some(1),
+            expected_policy_revision: 0,
+            expected_git_identity_revision: 1,
+        },
+    )
+    .unwrap();
+    assert!(!disabled.coauthor_commits);
+    assert_eq!(disabled.git_identity_revision, 2);
+    assert!(!service::runtime_auth(&db).unwrap().coauthor_commits);
+    let stale = service::set_coauthor(
+        &db,
+        GithubAuthoritySetCoauthorReq {
+            coauthor_commits: true,
+            expected_generation: Some(1),
+            expected_policy_revision: 0,
+            expected_git_identity_revision: 1,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(stale.status, 409);
+    host.enqueue(200, json!({"login":"octocat","id":583231,"name":"Octo Cat","email":null}));
+    let reconnect = block_on(service::settings_post(&host, &db, connect_payload(1, 0))).unwrap();
+    assert!(!reconnect.coauthor_commits);
+    let reset = block_on(service::settings_post(
+        &host,
+        &db,
+        json!({"action":"reset","payload":{"expected_generation":2,"expected_policy_revision":0}}),
+    ))
+    .unwrap();
+    assert!(reset.coauthor_commits);
 }

@@ -10,7 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "7"
+VERSION = "8"
 ZERO_OID = "0" * 40
 MAX_PROOF_COMMITS = 128
 MAX_PROOF_BYTES = 512 * 1024
@@ -440,12 +440,51 @@ def push_payload(payload):
     return done.returncode
 
 
+def commit_command(args):
+    trailer = os.environ.get("NACHO_GIT_COAUTHOR_TRAILER", "").strip()
+    if trailer and os.environ.get("NACHO_GIT_SKIP_INTENT") != "1":
+        skip = False
+        command_index = None
+        for index, arg in enumerate(args):
+            if skip:
+                skip = False
+                continue
+            if arg in (
+                "-C",
+                "-c",
+                "--git-dir",
+                "--work-tree",
+                "--namespace",
+                "--super-prefix",
+                "--config-env",
+            ):
+                skip = True
+                continue
+            if arg.startswith("-"):
+                continue
+            command_index = index
+            break
+        if command_index is not None and args[command_index] == "commit":
+            separator = next(
+                (
+                    index
+                    for index in range(command_index + 1, len(args))
+                    if args[index] == "--"
+                ),
+                len(args),
+            )
+            args = [*args[:separator], "--trailer", trailer, *args[separator:]]
+    os.execv("/usr/bin/git", ["git", *args])
+
+
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     if mode == "credential":
         return credential(sys.argv[2] if len(sys.argv) > 2 else "")
     if mode == "pre-push":
         return pre_push(sys.argv[2:])
+    if mode == "commit":
+        return commit_command(sys.argv[2:])
     if mode == "inspect":
         print(json.dumps(inspect_repo()))
         return 0

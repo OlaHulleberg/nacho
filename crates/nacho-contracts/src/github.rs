@@ -3,6 +3,17 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub const NACHO_APP_ID: &str = "6285716";
+pub const NACHO_BOT_LOGIN: &str = "nacho-app[bot]";
+pub const NACHO_COAUTHOR_NAME: &str = "Nacho";
+pub const NACHO_COAUTHOR_EMAIL: &str = "370770757+nacho-app[bot]@users.noreply.github.com";
+pub const NACHO_COAUTHOR_TRAILER: &str =
+    "Co-authored-by: Nacho <370770757+nacho-app[bot]@users.noreply.github.com>";
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GithubAuthMode {
@@ -30,6 +41,8 @@ pub struct GithubConfig {
     pub credential_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_revision: Option<u64>,
+    #[serde(default = "default_true")]
+    pub coauthor_commits: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,7 +149,7 @@ pub struct GithubGitIdentity {
     pub email: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GithubCloudAccountView {
     #[serde(default)]
     pub connected: bool,
@@ -162,6 +175,8 @@ pub struct GithubCloudAccountView {
     pub git_email_override: Option<String>,
     #[serde(default)]
     pub git_identity_revision: u64,
+    #[serde(default = "default_true")]
+    pub coauthor_commits: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
     #[serde(default)]
@@ -172,6 +187,31 @@ pub struct GithubCloudAccountView {
     pub repo_policies: Vec<GithubCloudRepoPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_flow: Option<GithubCloudDeviceFlowView>,
+}
+
+impl Default for GithubCloudAccountView {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            auth_mode: None,
+            account: None,
+            app_id: None,
+            installation_id: None,
+            credential_generation: 0,
+            policy: GithubCloudWritePolicy::default(),
+            policy_revision: 0,
+            git_identity: GithubGitIdentity::default(),
+            git_name_override: None,
+            git_email_override: None,
+            git_identity_revision: 0,
+            coauthor_commits: true,
+            warning: None,
+            capability_version: 0,
+            updated_at_ms: None,
+            repo_policies: Vec::new(),
+            device_flow: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +234,17 @@ pub struct GithubAuthoritySetRepoPolicyReq {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubAuthoritySetCoauthorReq {
+    pub coauthor_commits: bool,
+    #[serde(default)]
+    pub expected_generation: Option<u64>,
+    #[serde(default)]
+    pub expected_policy_revision: u64,
+    #[serde(default)]
+    pub expected_git_identity_revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GithubAuthoritySetGitIdentityReq {
     #[serde(default)]
     pub git_name: Option<String>,
@@ -205,7 +256,7 @@ pub struct GithubAuthoritySetGitIdentityReq {
     pub expected_git_identity_revision: u64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GithubRuntimeAuthRes {
     #[serde(default)]
     pub connected: bool,
@@ -219,6 +270,22 @@ pub struct GithubRuntimeAuthRes {
     pub policy_revision: u64,
     #[serde(default)]
     pub git_identity_revision: u64,
+    #[serde(default = "default_true")]
+    pub coauthor_commits: bool,
+}
+
+impl Default for GithubRuntimeAuthRes {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            git_name: String::new(),
+            git_email: String::new(),
+            credential_generation: 0,
+            policy_revision: 0,
+            git_identity_revision: 0,
+            coauthor_commits: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
