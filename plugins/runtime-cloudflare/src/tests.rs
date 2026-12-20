@@ -58,6 +58,11 @@ impl FakeHost {
             {
                 Ok(json!({"session_id":"portable","project":{"id":"bound","name":"Remote","root_path":"  "}}))
             }
+            (services::PROJECTS, "get_bound_session_project")
+                if input["session_id"] == "sync-fail" =>
+            {
+                Err(HostError::new("fs_io", "workspace unreadable"))
+            }
             (services::PROJECTS, "list") => Ok(json!({
                 "active_project_id":"local",
                 "projects":[{"id":"local","name":"Other","root_path":"/unrelated"}]
@@ -596,6 +601,25 @@ fn run_turn_without_config_requires_sign_in() {
     assert_eq!(
         error.message,
         "Sign in with Cloudflare or switch this thread to This machine"
+    );
+}
+
+#[test]
+fn run_turn_starts_when_workspace_sync_fails() {
+    let host = with_http(turn_body("sync-fail"));
+    let value = dispatch(&host, "run_turn", run_input("sync-fail")).expect("turn should start");
+    let response: TurnRes = decode(value).expect("turn");
+    assert_eq!(response.session_id, "sync-fail");
+    let requests = host.http_requests();
+    assert!(
+        requests
+            .iter()
+            .any(|req| req["url"].as_str().is_some_and(|url| url.ends_with("/sessions/sync-fail/turn/stream")))
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|req| !req["url"].as_str().is_some_and(|url| url.contains("/workspace/")))
     );
 }
 

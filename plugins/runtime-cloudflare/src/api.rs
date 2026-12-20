@@ -675,7 +675,7 @@ async fn run_turn_synced<H: Host>(
     config: &CloudflareConfig,
     request: &RunTurnReq,
 ) -> Result<(TurnRes, bool), HostError> {
-    sync::sync_project_workspace(host, config, &request.session_id).await?;
+    let _ = sync::sync_project_workspace(host, config, &request.session_id).await;
     execute_turn_with_recovery(host, config, request).await
 }
 
