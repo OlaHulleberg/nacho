@@ -112,23 +112,22 @@ cat >"$input"
 status=0
 local_hooks=$(git config --local --get core.hooksPath 2>/dev/null || true)
 if [ -n "$local_hooks" ]; then
-  case "$local_hooks" in
-    /*) hook_dir="$local_hooks" ;;
-    *)
-      repo_root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-      hook_dir="$repo_root/$local_hooks"
-      ;;
-  esac
+  if [ "${local_hooks#/}" != "$local_hooks" ]; then
+    hook_dir="$local_hooks"
+  else
+    repo_root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    hook_dir="$repo_root/$local_hooks"
+  fi
 else
   git_dir=$(git rev-parse --git-dir 2>/dev/null || true)
-  case "$git_dir" in
-    /*) hook_dir="$git_dir/hooks" ;;
-    "") hook_dir="" ;;
-    *)
-      repo_root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-      hook_dir="$repo_root/$git_dir/hooks"
-      ;;
-  esac
+  if [ -z "$git_dir" ]; then
+    hook_dir=""
+  elif [ "${git_dir#/}" != "$git_dir" ]; then
+    hook_dir="$git_dir/hooks"
+  else
+    repo_root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    hook_dir="$repo_root/$git_dir/hooks"
+  fi
 fi
 if [ -n "$hook_dir" ] && [ -x "$hook_dir/pre-push" ] && [ "$hook_dir/pre-push" != "$0" ]; then
   "$hook_dir/pre-push" "$@" <"$input" || status=$?
