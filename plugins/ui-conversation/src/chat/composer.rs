@@ -136,6 +136,7 @@ fn composer_right(running: bool, providers: &ProvidersView) -> Vec<UiNode> {
                 .variant(ButtonVariant::CircleStop)
                 .build(),
         );
+        return controls;
     }
     if !providers.state.ready {
         controls.push(
@@ -149,11 +150,7 @@ fn composer_right(running: bool, providers: &ProvidersView) -> Vec<UiNode> {
     }
     let send = Action::new("conv-send", SERVICE, "send_prompt")
         .icon("arrow-up")
-        .tooltip(if running {
-            "Queue follow-up (Enter)"
-        } else {
-            "Send message (Enter)"
-        })
+        .tooltip("Send message (Enter)")
         .variant(ButtonVariant::CircleSend)
         .fields(&["prompt"])
         .build();
