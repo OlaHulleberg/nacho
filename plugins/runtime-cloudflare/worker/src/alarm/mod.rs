@@ -32,7 +32,7 @@ use worker::{Env, State, Storage, send::SendWrapper};
 #[cfg(target_arch = "wasm32")]
 use boat::Connection;
 #[cfg(target_arch = "wasm32")]
-use schedule::{Grant, HOLDER_ACTIVE_GRACE_MS, MAX_OPERATION, MINUTE, Schedule, Ticket};
+use schedule::{Grant, MAX_OPERATION, MINUTE, Schedule, Ticket};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use timer::TimerPlugin;
 
@@ -633,7 +633,7 @@ impl Owner {
         let last_turn = self.last_turn.load(Ordering::Relaxed);
         let active_turn = last_turn != 0 && crate::busy::recent(Some(last_turn), now);
         if active_turn {
-            lease.hold_active(now.saturating_add(HOLDER_ACTIVE_GRACE_MS));
+            lease.hold_active(now.saturating_add(MAX_OPERATION));
         }
         lease.expire(now);
         lease.owner_epoch = next;
