@@ -69,6 +69,8 @@ struct CronSpec {
     day: Vec<u8>,
     month: Vec<u8>,
     weekday: Vec<u8>,
+    day_wildcard: bool,
+    weekday_wildcard: bool,
 }
 
 fn parse_cron(expression: &str) -> Option<CronSpec> {
@@ -76,12 +78,21 @@ fn parse_cron(expression: &str) -> Option<CronSpec> {
     if fields.len() != 5 {
         return None;
     }
+    let mut weekday = parse_field(fields[4], 0, 7)?;
+    weekday = weekday
+        .into_iter()
+        .map(|value| if value == 7 { 0 } else { value })
+        .collect();
+    weekday.sort_unstable();
+    weekday.dedup();
     Some(CronSpec {
         minute: parse_field(fields[0], 0, 59)?,
         hour: parse_field(fields[1], 0, 23)?,
         day: parse_field(fields[2], 1, 31)?,
         month: parse_field(fields[3], 1, 12)?,
-        weekday: parse_field(fields[4], 0, 6)?,
+        weekday,
+        day_wildcard: fields[2].trim() == "*",
+        weekday_wildcard: fields[4].trim() == "*",
     })
 }
 
@@ -117,11 +128,17 @@ fn parse_field(field: &str, min: u8, max: u8) -> Option<Vec<u8>> {
             return None;
         }
         let mut value = start;
-        while value <= end {
+        loop {
             if !values.contains(&value) {
                 values.push(value);
             }
-            value = value.checked_add(step)?;
+            let Some(next) = value.checked_add(step) else {
+                break;
+            };
+            if next > end {
+                break;
+            }
+            value = next;
         }
     }
     values.sort_unstable();
@@ -149,10 +166,21 @@ fn cron_matches(cron: &CronSpec, stamp_ms: u64) -> bool {
     let days = hours / 24;
     let (year, month, day) = civil_from_days(days as i64);
     let weekday = ((days + 4) % 7) as u8;
+    let day_matches = cron.day.contains(&day);
+    let weekday_matches = cron.weekday.contains(&weekday);
+    let calendar_matches = if cron.day_wildcard && cron.weekday_wildcard {
+        true
+    } else if cron.day_wildcard {
+        weekday_matches
+    } else if cron.weekday_wildcard {
+        day_matches
+    } else {
+        day_matches || weekday_matches
+    };
     cron.minute.contains(&minute)
         && cron.hour.contains(&hour)
         && cron.month.contains(&month)
-        && (cron.day.contains(&day) || cron.weekday.contains(&weekday))
+        && calendar_matches
         && u16::try_from(year).is_ok_and(|year| year <= 9999)
 }
 

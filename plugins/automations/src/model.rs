@@ -227,19 +227,40 @@ pub(crate) fn bounded_output(text: &str) -> String {
 }
 
 pub(crate) fn render_prompt(template: Option<&str>, name: &str, output: &str) -> String {
-    let base = template
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            format!(
-                "Monitor \"{name}\" triggered. Output:\n{output}\n\nReview the output and continue as appropriate."
-            )
-        });
-    base.replace("{{name}}", name)
-        .replace("{{output}}", output)
-        .replace("{name}", name)
-        .replace("{output}", output)
+    let Some(template) = template.map(str::trim).filter(|value| !value.is_empty()) else {
+        return format!(
+            "Monitor \"{name}\" triggered. Output:\n{output}\n\nReview the output and continue as appropriate."
+        );
+    };
+    let mut rendered = String::with_capacity(template.len() + output.len());
+    let mut rest = template;
+    while let Some(index) = rest.find('{') {
+        rendered.push_str(&rest[..index]);
+        let tail = &rest[index..];
+        let Some((value, token_len)) = template_token(tail, name, output) else {
+            rendered.push('{');
+            rest = &tail[1..];
+            continue;
+        };
+        rendered.push_str(value);
+        rest = &tail[token_len..];
+    }
+    rendered.push_str(rest);
+    rendered
+}
+
+fn template_token<'a>(tail: &'a str, name: &'a str, output: &'a str) -> Option<(&'a str, usize)> {
+    for (token, value) in [
+        ("{{name}}", name),
+        ("{{output}}", output),
+        ("{name}", name),
+        ("{output}", output),
+    ] {
+        if tail.starts_with(token) {
+            return Some((value, token.len()));
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -287,7 +308,7 @@ pub(crate) fn apply_update(
             current.status = Status::Active;
         }
     }
-    apply_action_update(current, input.prompt, input.code, input.language);
+    apply_action_update(current, input.prompt, input.code, input.language)?;
     if let Some(target) = input.target_session_id {
         if target.trim().is_empty() {
             return Err(HostError::new(
@@ -316,8 +337,24 @@ fn apply_action_update(
     prompt: Option<String>,
     code: Option<String>,
     language: Option<String>,
-) {
-    if let Some(new_prompt) = prompt {
+) -> Result<(), HostError> {
+    let new_prompt = match prompt {
+        Some(value) => Some(validated_text(value, "invalid_prompt", "prompt must not be empty")?),
+        None => None,
+    };
+    let new_code = match code {
+        Some(value) => Some(validated_text(value, "invalid_code", "code must not be empty")?),
+        None => None,
+    };
+    let new_language = match language {
+        Some(value) => Some(validated_text(
+            value,
+            "invalid_language",
+            "language must not be empty",
+        )?),
+        None => None,
+    };
+    if let Some(new_prompt) = new_prompt {
         match &mut current.action {
             Action::Prompt { prompt } | Action::Code { prompt: Some(prompt), .. } => {
                 *prompt = new_prompt;
@@ -325,28 +362,48 @@ fn apply_action_update(
             Action::Code { prompt, .. } => *prompt = Some(new_prompt),
         }
     }
-    if let Some(code) = code {
+    if let Some(new_code) = new_code {
         match &mut current.action {
             Action::Code {
-                code: existing,
-                language: existing_language,
+                code,
+                language,
                 ..
             } => {
-                *existing = code;
-                if let Some(language) = language {
-                    *existing_language = language;
+                *code = new_code;
+                if let Some(new_lang) = new_language {
+                    *language = new_lang;
                 }
             }
             Action::Prompt { prompt } => {
-                let prompt_value = prompt.clone();
+                let prompt_value = prompt.trim().to_owned();
                 current.action = Action::Code {
-                    code,
-                    language: language.unwrap_or_else(default_language),
-                    prompt: (!prompt_value.trim().is_empty()).then_some(prompt_value),
+                    code: new_code,
+                    language: new_language.unwrap_or_else(default_language),
+                    prompt: (!prompt_value.is_empty()).then_some(prompt_value),
                 };
             }
         }
+    } else if let Some(language) = new_language
+        && let Action::Code {
+            language: existing,
+            ..
+        } = &mut current.action
+    {
+        *existing = language;
     }
+    Ok(())
+}
+
+fn validated_text(
+    value: String,
+    code: &str,
+    message: &str,
+) -> Result<String, HostError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(HostError::new(code, message));
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn apply_enabled(current: &mut Automation, enabled: bool, now: u64) {

@@ -369,6 +369,16 @@ pub(crate) async fn reschedule_timer<H: Host>(host: &H) -> Result<(), HostError>
             },
         )
         .await?;
+    } else {
+        call_void(
+            host,
+            services::TIMER,
+            "cancel",
+            &CancelTimerReq {
+                timer_id: TICK_TIMER_ID.to_owned(),
+            },
+        )
+        .await?;
     }
     Ok(())
 }

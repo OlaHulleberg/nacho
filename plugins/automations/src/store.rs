@@ -9,37 +9,42 @@ use crate::model::Automation;
 
 const NAMESPACE: &str = "automations";
 const META: &str = "automations_meta";
+const MAX_SEQ_RETRIES: usize = 32;
 
 pub(crate) async fn next_id<H: Host>(host: &H) -> Result<String, HostError> {
-    let current: KvGetRes = call_json(
-        host,
-        services::STORAGE,
-        "kv_get",
-        &KvGetReq {
-            namespace: META.to_owned(),
-            key: "seq".to_owned(),
-        },
-    )
-    .await?;
-    let seq = current
-        .value
-        .as_ref()
-        .and_then(|value| value.as_u64())
-        .unwrap_or(0)
-        .saturating_add(1);
-    let compare = KvComparePutReq {
-        write: KvPutReq {
-            namespace: META.to_owned(),
-            key: "seq".to_owned(),
-            value: json!(seq),
-        },
-        expected: current.value,
-    };
-    if call_json::<_, _, bool>(host, services::STORAGE, "kv_compare_put", &compare).await? {
-        Ok(format!("auto-{seq}"))
-    } else {
-        Err(HostError::new("conflict", "automation sequence is busy"))
+    for _ in 0..MAX_SEQ_RETRIES {
+        let current: KvGetRes = call_json(
+            host,
+            services::STORAGE,
+            "kv_get",
+            &KvGetReq {
+                namespace: META.to_owned(),
+                key: "seq".to_owned(),
+            },
+        )
+        .await?;
+        let seq = current
+            .value
+            .as_ref()
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0)
+            .saturating_add(1);
+        let compare = KvComparePutReq {
+            write: KvPutReq {
+                namespace: META.to_owned(),
+                key: "seq".to_owned(),
+                value: json!(seq),
+            },
+            expected: current.value,
+        };
+        if call_json::<_, _, bool>(host, services::STORAGE, "kv_compare_put", &compare).await? {
+            return Ok(format!("auto-{seq}"));
+        }
     }
+    Err(HostError::new(
+        "conflict",
+        "automation sequence is busy; retry",
+    ))
 }
 
 pub(crate) async fn save<H: Host>(host: &H, automation: &Automation) -> Result<(), HostError> {

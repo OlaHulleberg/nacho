@@ -21,6 +21,7 @@ struct FakeHost {
     code_requests: Mutex<Vec<Value>>,
     sent: Mutex<Vec<Value>>,
     timers: Mutex<Vec<Value>>,
+    cancelled: Mutex<Vec<Value>>,
     emitted: Mutex<Vec<(String, Value)>>,
 }
 
@@ -104,7 +105,10 @@ impl Host for FakeHost {
                 self.timers.lock().unwrap().push(input);
                 Ok(json!({ "timer_id": "automations:tick", "delay_ms": 1000 }))
             }
-            services::TIMER if method == "cancel" => Ok(json!({ "cancelled": true })),
+            services::TIMER if method == "cancel" => {
+                self.cancelled.lock().unwrap().push(input);
+                Ok(json!({ "cancelled": true }))
+            }
             services::CODEMODE if method == "run" => {
                 self.code_requests.lock().unwrap().push(input);
                 let (exit_code, stdout, stderr) = self.code_output.lock().unwrap().clone();
@@ -231,6 +235,9 @@ fn schedule_prompt_runs_once_and_pause_resume_delete_work() {
     let stored = run(api::list_all(&host)).unwrap();
     assert_eq!(stored[0].status, Status::Done);
     assert_eq!(stored[0].run_count, 1);
+    assert!(host.cancelled.lock().unwrap().iter().any(|request| {
+        request["timer_id"] == json!("automations:tick")
+    }));
     run(api::delete(&host, &created.id)).unwrap();
     assert!(run(api::list_all(&host)).unwrap().is_empty());
 }
@@ -310,4 +317,90 @@ fn trigger_schedule_math_supports_interval_at_and_cron() {
         expression: "not a cron".to_owned(),
     };
     assert!(bad.validate().is_err());
+    let weekend = Trigger::Cron {
+        expression: "0 9 * * 1-5".to_owned(),
+    };
+    assert_eq!(
+        first_run(&weekend, 1_700_215_200_000),
+        Some(1_700_470_800_000)
+    );
+    let day15 = Trigger::Cron {
+        expression: "0 9 15 * *".to_owned(),
+    };
+    assert_eq!(
+        first_run(&day15, 1_700_000_000_000),
+        Some(1_700_038_800_000)
+    );
+    assert_eq!(
+        next_run(&day15, Some(1_700_038_800_000), 1_700_042_400_000),
+        Some(1_702_630_800_000)
+    );
+}
+
+#[test]
+fn updates_validate_text_and_update_language_independently() {
+    let mut item = run(api::create(
+        &FakeHost::default(),
+        "thread-1",
+        CreateInput {
+            kind: "monitor".to_owned(),
+            name: "Code".to_owned(),
+            target_session_id: None,
+            trigger: Trigger::Every { every_ms: 10_000 },
+            action: None,
+            prompt: None,
+            code: Some("console.log('x')".to_owned()),
+            language: None,
+            enabled: true,
+            max_runs: None,
+            expires_at_ms: None,
+        },
+    ))
+    .unwrap();
+    let update = crate::model::UpdateInput {
+        id: item.id.clone(),
+        name: None,
+        trigger: None,
+        prompt: None,
+        code: None,
+        language: Some("typescript".to_owned()),
+        enabled: None,
+        max_runs: None,
+        expires_at_ms: None,
+        target_session_id: None,
+    };
+    crate::model::apply_update(&mut item, update, NOW).unwrap();
+    assert!(matches!(
+        &item.action,
+        Action::Code { language, .. } if language == "typescript"
+    ));
+    for (prompt, code, expected) in [
+        (Some("   ".to_owned()), None, "invalid_prompt"),
+        (None, Some("  ".to_owned()), "invalid_code"),
+    ] {
+        let update = crate::model::UpdateInput {
+            id: item.id.clone(),
+            name: None,
+            trigger: None,
+            prompt,
+            code,
+            language: None,
+            enabled: None,
+            max_runs: None,
+            expires_at_ms: None,
+            target_session_id: None,
+        };
+        let error = crate::model::apply_update(&mut item, update, NOW).unwrap_err();
+        assert_eq!(error.code, expected);
+    }
+}
+
+#[test]
+fn default_monitor_prompt_does_not_reexpand_placeholders_in_output() {
+    let output = "literal {{output}} and {name}";
+    let rendered = crate::model::render_prompt(None, "Watch", output);
+    assert_eq!(rendered.matches(output).count(), 1);
+    assert!(rendered.contains(output));
+    let custom = crate::model::render_prompt(Some("Watch {{name}}: {{output}}"), "Watch", output);
+    assert!(custom.starts_with("Watch Watch: literal {{output}} and {name}"));
 }
