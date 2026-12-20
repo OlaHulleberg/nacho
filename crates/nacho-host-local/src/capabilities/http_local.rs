@@ -574,17 +574,6 @@ impl ProxyStatusState {
         if delta.is_empty() {
             return None;
         }
-        if delta.trim().is_empty() {
-            if self
-                .reasoning
-                .chars()
-                .last()
-                .is_some_and(|ch| !ch.is_whitespace())
-            {
-                self.reasoning.push(' ');
-            }
-            return None;
-        }
         if delta.starts_with(self.reasoning.as_str()) && delta.len() > self.reasoning.len() {
             self.reasoning = delta.to_owned();
         } else if delta == self.reasoning.as_str() {
@@ -592,21 +581,28 @@ impl ProxyStatusState {
         } else {
             self.reasoning.push_str(delta);
         }
-        Some(proxy_reasoning_label(&self.reasoning))
+        proxy_reasoning_label(&self.reasoning)
     }
 }
 
-fn proxy_reasoning_label(text: &str) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+fn proxy_reasoning_label(text: &str) -> Option<String> {
+    let paragraph = text
+        .rsplit(|ch| ch == '\n' || ch == '\r')
+        .next()?
+        .trim();
+    if paragraph.is_empty() {
+        return None;
+    }
+    let collapsed = paragraph.split_whitespace().collect::<Vec<_>>().join(" ");
     let count = collapsed.chars().count();
     if count <= PROXY_REASONING_LABEL_CHARS {
-        return collapsed;
+        return Some(collapsed);
     }
-    let tail: String = collapsed
+    let head: String = collapsed
         .chars()
-        .skip(count - PROXY_REASONING_LABEL_CHARS)
+        .take(PROXY_REASONING_LABEL_CHARS)
         .collect();
-    format!("…{tail}")
+    Some(format!("{head}…"))
 }
 
 fn format_proxy_tool_status(raw: &str) -> String {
@@ -1271,7 +1267,7 @@ mod tests {
             status
                 .apply_line(r#"data: {"type":"thinking","detail":"\n\nNext part"}"#)
                 .as_deref(),
-            Some("Inspecting the parser Next part")
+            Some("Next part")
         );
         assert_eq!(
             status
@@ -1284,6 +1280,48 @@ mod tests {
                 .apply_line(r#"data: {"type":"thinking","detail":"fresh thought","kind":"summary"}"#)
                 .as_deref(),
             Some("fresh thought")
+        );
+    }
+
+    #[test]
+    fn shows_only_the_start_of_the_current_reasoning_paragraph() {
+        let mut status = ProxyStatusState::default();
+        let prefix = "First paragraph opening ";
+        let expected = format!(
+            "{prefix}{}…",
+            "x".repeat(PROXY_REASONING_LABEL_CHARS - prefix.len())
+        );
+        let opening = format!("{prefix}{}", "x".repeat(150));
+        let first = status.apply_line(&format!(
+            r#"data: {{"type":"thinking","detail":{},"kind":"summary"}}"#,
+            serde_json::Value::String(opening)
+        ));
+        assert_eq!(first.as_deref(), Some(expected.as_str()));
+        let continued = status
+            .apply_line(&format!(
+                r#"data: {{"type":"thinking","detail":{},"kind":"summary"}}"#,
+                serde_json::Value::String("y".repeat(150))
+            ));
+        assert_eq!(continued.as_deref(), Some(expected.as_str()));
+        assert_eq!(
+            status.apply_line(r#"data: {"type":"thinking","detail":"\n\n","kind":"summary"}"#),
+            None
+        );
+        assert_eq!(
+            status
+                .apply_line(
+                    r#"data: {"type":"thinking","detail":"Second paragraph starts here","kind":"summary"}"#
+                )
+                .as_deref(),
+            Some("Second paragraph starts here")
+        );
+        assert_eq!(
+            status
+                .apply_line(
+                    r#"data: {"type":"thinking","detail":" and continues","kind":"summary"}"#
+                )
+                .as_deref(),
+            Some("Second paragraph starts here and continues")
         );
     }
 
