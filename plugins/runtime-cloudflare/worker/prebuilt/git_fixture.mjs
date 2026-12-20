@@ -177,21 +177,132 @@ function createFixture(base, record, certs) {
   };
   const helperSource = readFileSync(fileURLToPath(new URL("./git_access.py", import.meta.url)), "utf8");
 
-  function installHelper(helper) {
+  const gitWrapper = `#!/bin/sh
+if [ "\${1:-}" = "remote" ] && [ -n "\${NACHO_GIT_PROXY_BASE:-}" ]; then
+  helper_bin=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+  exec python3 "$helper_bin/git-remote" "$@"
+fi
+if [ -n "\${NACHO_GIT_HELPER_PATH:-}" ] && [ "\${NACHO_GIT_SKIP_INTENT:-}" != "1" ]; then
+  is_push=0
+  skip=0
+  for arg in "$@"; do
+    if [ "$skip" = "1" ]; then
+      skip=0
+      continue
+    fi
+    case "$arg" in
+      -C|-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env)
+        skip=1
+        ;;
+      push)
+        is_push=1
+        break
+        ;;
+      -*)
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+  if [ "$is_push" = "1" ]; then
+    hooks_dir="$(dirname "$NACHO_GIT_HELPER_PATH")/hooks"
+    if [ -d "$hooks_dir" ]; then
+      exec /usr/bin/git -c core.hooksPath="$hooks_dir" "$@"
+    fi
+  fi
+fi
+exec /usr/bin/git "$@"
+`;
+  const prePushHook = `#!/bin/sh
+input=$(mktemp) || exit 1
+cat >"$input"
+status=0
+local_hooks=$(git config --local --get core.hooksPath 2>/dev/null || true)
+if [ -n "$local_hooks" ]; then
+  case "$local_hooks" in
+    /*) hook_dir="$local_hooks" ;;
+    *)
+      repo_root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+      hook_dir="$repo_root/$local_hooks"
+      ;;
+  esac
+else
+  git_dir=$(git rev-parse --git-dir 2>/dev/null || true)
+  case "$git_dir" in
+    /*) hook_dir="$git_dir/hooks" ;;
+    "") hook_dir="" ;;
+    *)
+      repo_root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+      hook_dir="$repo_root/$git_dir/hooks"
+      ;;
+  esac
+fi
+if [ -n "$hook_dir" ] && [ -x "$hook_dir/pre-push" ] && [ "$hook_dir/pre-push" != "$0" ]; then
+  "$hook_dir/pre-push" "$@" <"$input" || status=$?
+fi
+if [ "$status" -eq 0 ] && [ -n "\${NACHO_GIT_HELPER_PATH:-}" ] && [ "\${NACHO_GIT_SKIP_INTENT:-}" != "1" ]; then
+  python3 "$NACHO_GIT_HELPER_PATH" pre-push "$@" <"$input" || status=$?
+fi
+rm -f "$input"
+exit "$status"
+`;
+  const gitRemoteWrapper = `import os
+import subprocess
+import sys
+
+base = os.environ.get("NACHO_GIT_PROXY_BASE", "").strip().rstrip("/")
+if not base:
+    sys.exit(subprocess.run(["/usr/bin/git", *sys.argv[1:]]).returncode)
+result = subprocess.run(
+    ["/usr/bin/git", *sys.argv[1:]],
+    stdout=subprocess.PIPE,
+    text=True,
+    errors="replace",
+)
+if result.stdout:
+    sys.stdout.write(result.stdout.replace(base + "/", "https://github.com/"))
+sys.exit(result.returncode)
+`;
+  function helperIdentity(env = {}) {
+    const direct = value => {
+      const cleaned = String(value || "").trim().replace(/[\u0000-\u001f\u007f]/g, " ");
+      return cleaned;
+    };
+    let name = direct(env.NACHO_GIT_USER_NAME) || "";
+    let email = direct(env.NACHO_GIT_USER_EMAIL) || "";
+    const count = Number(env.GIT_CONFIG_COUNT || 0);
+    for (let index = 0; index < count; index += 1) {
+      const key = String(env["GIT_CONFIG_KEY_" + index] || "");
+      const value = direct(env["GIT_CONFIG_VALUE_" + index]);
+      if (key === "user.name" && !name && value) name = value;
+      if (key === "user.email" && !email && value) email = value;
+    }
+    return { name: name || "Nacho", email: email || "nacho@local" };
+  }
+  function configQuote(value) {
+    return "\"" + String(value).replace(/\\/g, "\\\\").replace(/"/g, "\\\"") + "\"";
+  }
+  function installHelper(helper, env = {}) {
     if (!helper?.source || !helper?.version) return;
     const dir = join("/tmp", "nacho-git", String(helper.version));
     const helperPath = join(dir, "git_access.py");
     const hooks = join(dir, "hooks");
+    const bin = join(dir, "bin");
     mkdirSync(hooks, { recursive: true });
+    mkdirSync(bin, { recursive: true });
     writeFileSync(helperPath, helper.source);
     chmodSync(helperPath, 0o755);
-    const hook = "#!/bin/sh\nexec python3 \"" + helperPath + "\" pre-push \"$@\"\n";
-    writeFileSync(join(hooks, "pre-push"), hook);
-    chmodSync(join(hooks, "pre-push"), 0o755);
-    writeFileSync(
-      join(dir, "gitconfig"),
-      "[user]\n\tname = Nacho\n\temail = nacho@local\n[push]\n\tautoSetupRemote = true\n",
-    );
+    writeFileSync(join(hooks, "pre-push"), prePushHook);
+    chmodSync(join(hooks, "pre-push"), 0o700);
+    const identity = helperIdentity(env);
+    const user = "[user]\n\tname = " + configQuote(identity.name) + "\n\temail = " + configQuote(identity.email) + "\n";
+    writeFileSync(join(dir, "gitconfig"), user + "[init]\n\tdefaultBranch = main\n[push]\n\tautoSetupRemote = true\n");
+    writeFileSync(join(dir, "globalconfig"), user);
+    writeFileSync(join(bin, "git"), gitWrapper);
+    chmodSync(join(bin, "git"), 0o700);
+    writeFileSync(join(bin, "git-remote"), gitRemoteWrapper);
+    chmodSync(join(bin, "git-remote"), 0o700);
   }
 
   function sessionFor(id) {
@@ -225,6 +336,11 @@ function createFixture(base, record, certs) {
     for (const [key, value] of Object.entries(extra || {})) {
       if (value !== undefined && value !== null) merged[key] = String(value);
     }
+    if (merged.NACHO_GIT_HELPER_PATH) {
+      const dir = dirname(merged.NACHO_GIT_HELPER_PATH);
+      merged.PATH = join(dir, "bin") + ":" + merged.PATH;
+      merged.GIT_CONFIG_GLOBAL = join(dir, "globalconfig");
+    }
     if (merged.NACHO_GIT_CAPABILITY) seenCapabilities.add(merged.NACHO_GIT_CAPABILITY);
     return merged;
   }
@@ -233,7 +349,7 @@ function createFixture(base, record, certs) {
     installHelper(body.helper || (body.env && typeof body.env.NACHO_GIT_HELPER_VERSION === "string" ? {
       version: body.env.NACHO_GIT_HELPER_VERSION,
       source: helperSource,
-    } : null));
+    } : null), body.env || {});
     mkdirSync(session.root, { recursive: true });
     const env = childEnv(session, body.env);
     if (!existsSync(join(session.repo, ".git"))) {
@@ -418,7 +534,10 @@ function createFixture(base, record, certs) {
   }
 
   async function executeStream(body, session) {
-    installHelper(body.helper || null);
+    installHelper(body.helper || (body.env && typeof body.env.NACHO_GIT_HELPER_VERSION === "string" ? {
+      version: body.env.NACHO_GIT_HELPER_VERSION,
+      source: helperSource,
+    } : null), body.env || {});
     const env = childEnv(session, body.env);
     if (env.NACHO_GIT_CAPABILITY) session.capability = env.NACHO_GIT_CAPABILITY;
     const command = String(body.command || "");
