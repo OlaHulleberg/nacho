@@ -186,6 +186,14 @@ async fn run_scenario_2() -> Result<(), String> {
     });
 
     tokio::time::sleep(Duration::from_millis(80)).await;
+    let status = driver
+        .call(services::KERNEL_CONTROL, "status", json!({}))
+        .await?;
+    if status["active_work_count"] != 0 || status["is_idle"] != true {
+        return Err(format!(
+            "active cloud turn must not count as local active work: {status}"
+        ));
+    }
     let _ = driver
         .reload_wasm(&ACP_REMOTE_WASM, &acp_remote_bytes)
         .await?;

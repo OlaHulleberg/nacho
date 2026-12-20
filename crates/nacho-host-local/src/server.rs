@@ -143,15 +143,12 @@ fn protect_turns(policy: DispatchPolicy) -> DispatchPolicy {
     policy
         .with_stream_selector("ui_action", "action_id", turns)
         .with_stream_selector("dispatch_action", "action_id", turns)
-        .with_blocking_method("run_turn")
-        .with_blocking_method("resume")
-        .with_blocking_method("run_external_turn")
-        .with_blocking_method("resume_external_turn")
+        .with_blocking_service_method(services::LOOP, "run_turn")
+        .with_blocking_service_method(services::LOOP, "resume")
+        .with_blocking_service_method(services::ACP_REMOTE, "run_external_turn")
+        .with_blocking_service_method(services::ACP_REMOTE, "resume_external_turn")
         .with_blocking_service_method(services::LLM, "complete")
         .with_blocking_service_method(services::LLM, "chat_stream")
-        .with_blocking_service_method(services::HTTP, "request_stream")
-        .with_blocking_service_method(services::ORCHESTRATION, "_execute_thread_turn")
-        .with_blocking_service_method(services::SWARM, "_wake_member")
 }
 
 #[derive(Clone)]
