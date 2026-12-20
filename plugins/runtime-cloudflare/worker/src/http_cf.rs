@@ -450,17 +450,6 @@ impl ProxyStatusState {
         if delta.is_empty() {
             return None;
         }
-        if delta.trim().is_empty() {
-            if self
-                .reasoning
-                .chars()
-                .last()
-                .is_some_and(|ch| !ch.is_whitespace())
-            {
-                self.reasoning.push(' ');
-            }
-            return None;
-        }
         if delta.starts_with(self.reasoning.as_str()) && delta.len() > self.reasoning.len() {
             self.reasoning = delta.to_owned();
         } else if delta == self.reasoning.as_str() {
@@ -468,21 +457,25 @@ impl ProxyStatusState {
         } else {
             self.reasoning.push_str(delta);
         }
-        Some(proxy_reasoning_label(&self.reasoning))
+        proxy_reasoning_label(&self.reasoning)
     }
 }
 
-fn proxy_reasoning_label(text: &str) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+fn proxy_reasoning_label(text: &str) -> Option<String> {
+    let paragraph = text.rsplit(['\n', '\r']).next()?.trim();
+    if paragraph.is_empty() {
+        return None;
+    }
+    let collapsed = paragraph.split_whitespace().collect::<Vec<_>>().join(" ");
     let count = collapsed.chars().count();
     if count <= PROXY_REASONING_LABEL_CHARS {
-        return collapsed;
+        return Some(collapsed);
     }
-    let tail: String = collapsed
+    let head: String = collapsed
         .chars()
-        .skip(count - PROXY_REASONING_LABEL_CHARS)
+        .take(PROXY_REASONING_LABEL_CHARS)
         .collect();
-    format!("…{tail}")
+    Some(format!("{head}…"))
 }
 
 fn format_proxy_tool_status(raw: &str) -> String {
