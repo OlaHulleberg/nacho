@@ -83,7 +83,7 @@ fn swr_paints_cached_status_immediately_and_emits_scoped_slot_update_only_on_cha
     *host.compute.lock().expect("compute") = initial_compute;
 
     let tree = render(&host);
-    assert!(tree.contains("Container · Waking"));
+    super::assert_compute_summary(&tree, "Container", "Waking", None);
     assert!(tree.contains("+12"));
     assert_eq!(call_count(&host, "service.projects.git_status"), 0);
     assert_eq!(call_count(&host, "service.runtimes.compute_status"), 0);

@@ -1,5 +1,5 @@
 use nacho_contracts::projects::{GitChangedFile, GitStatusRes, ProjectInfo};
-use nacho_contracts::ui::{Align, Axis, Justify, NodeStyle, TextSize, UiNode, UiTone};
+use nacho_contracts::ui::{NodeStyle, TextSize, UiNode, UiTone};
 use serde_json::json;
 
 use super::{DrawerContext, files, hint};
@@ -101,8 +101,8 @@ fn totals(status: &GitStatusRes, expanded: bool) -> UiNode {
     if status.total_additions == 0 && status.total_deletions == 0 {
         return nodes::icon(chevron, 13, UiTone::Muted);
     }
-    nodes::row(
-        6,
+    nodes::boxed(
+        nodes::inline_style(6),
         vec![
             nodes::mono(
                 format!("+{}", status.total_additions),
@@ -125,30 +125,22 @@ fn changes_toggle_header(
     expanded: bool,
     studio: &StudioState,
 ) -> UiNode {
-    let title = nodes::row(
-        7,
-        vec![
-            nodes::icon("folder", 15, UiTone::Accent),
-            nodes::bold(&project.name, TextSize::Sm, UiTone::Default),
-        ],
-    );
-    let mut children = vec![nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
-            justify: Some(Justify::Between),
-            gap: Some(8),
-            ..NodeStyle::default()
-        },
-        vec![title, totals(status, expanded)],
-    )];
+    let label = |text| {
+        if expanded {
+            text
+        } else {
+            nodes::single_line(text)
+        }
+    };
+    let title = vec![
+        nodes::icon("folder", 15, UiTone::Accent),
+        label(nodes::bold(&project.name, TextSize::Sm, UiTone::Default)),
+    ];
+    let mut children = vec![nodes::summary_header(title, Some(totals(status, expanded)))];
     if let Some(branch) = status.branch.as_deref().or(project.git_branch.as_deref()) {
-        children.push(nodes::row(
-            7,
-            vec![
-                nodes::icon("git-branch", 15, UiTone::Muted),
-                nodes::mono(branch, TextSize::Xs, UiTone::Muted),
-            ],
+        children.push(nodes::summary_detail(
+            "git-branch",
+            label(nodes::mono(branch, TextSize::Xs, UiTone::Muted)),
         ));
     }
     UiNode::Clickable {

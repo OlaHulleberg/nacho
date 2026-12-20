@@ -40,6 +40,34 @@ fn tree(host: &FakeHost) -> Value {
 }
 
 #[test]
+fn long_workspace_labels_stay_with_their_icons_and_expand_in_place() {
+    let host = host();
+    let name = "workspace-with-a-long-descriptive-project-name";
+    let branch = "fix/compact-the-workbench-without-losing-the-full-branch-name";
+    host.projects.lock().unwrap()["projects"][0]["name"] = json!(name);
+    host.status.lock().unwrap()["branch"] = json!(branch);
+    for collapsed in [true, false] {
+        let frame = tree(&host);
+        let scroll = &frame["children"][0]["children"][1];
+        let toggle = &scroll["children"][0];
+        assert_eq!(toggle["id"], "changes-collapse-toggle");
+        let title = &toggle["children"][0]["children"][0];
+        let totals = &toggle["children"][0]["children"][1];
+        let detail = &toggle["children"][1];
+        assert_eq!(totals["type"], "box");
+        assert_eq!(totals["style"]["axis"], "horizontal");
+        for (row, icon, text) in [(title, "folder", name), (detail, "git-branch", branch)] {
+            assert_eq!(row["type"], "box");
+            assert_eq!(row["style"]["axis"], "horizontal");
+            assert_eq!(row["children"][0]["name"], icon);
+            assert_eq!(row["children"][1]["value"], text);
+            assert_eq!(row["children"][1]["truncate"] == true, collapsed);
+        }
+        assert!(action(&host, "toggle_changes", Value::Null).ok);
+    }
+}
+
+#[test]
 fn file_and_patch_share_totals_without_counting_preview_lines() {
     let host = fixture();
     host.seed_studio(json!({"drawer":"changes","selected_file":"src/main.rs"}));
