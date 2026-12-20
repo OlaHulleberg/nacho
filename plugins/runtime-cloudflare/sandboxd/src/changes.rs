@@ -66,7 +66,7 @@ pub async fn collect_delta(
 
 pub async fn collect_changes(state: &AppState) -> ChangesPayload {
     if state.workspace_dir.join(".git").exists() {
-        return collect_git_changes(&state.workspace_dir).await;
+        return collect_git_changes(state).await;
     }
     collect_hash_changes(state).await
 }
@@ -132,7 +132,8 @@ impl ChangeAcc {
     }
 }
 
-async fn collect_git_changes(root: &Path) -> ChangesPayload {
+async fn collect_git_changes(state: &AppState) -> ChangesPayload {
+    let root = &state.workspace_dir;
     let branch = git_stdout(root, &["rev-parse", "--abbrev-ref", "HEAD"])
         .await
         .map(|s| s.trim().to_owned())
@@ -158,7 +159,20 @@ async fn collect_git_changes(root: &Path) -> ChangesPayload {
             acc.record_file(rel, status_tag, content, diff);
         }
     }
+    record_missing_baseline(root, state, &mut acc).await;
     acc.finish("container_git", true, branch)
+}
+
+async fn record_missing_baseline(root: &Path, state: &AppState, acc: &mut ChangeAcc) {
+    let baseline = state.baseline_hashes().await;
+    for rel in baseline.keys() {
+        if acc.files.contains_key(rel) || acc.deleted_files.contains(rel) {
+            continue;
+        }
+        if !root.join(rel).is_file() {
+            acc.record_deleted(rel.clone());
+        }
+    }
 }
 
 fn read_syncable_text(path: &Path) -> Option<String> {

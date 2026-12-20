@@ -140,9 +140,7 @@ async fn run_command(
         );
     }
     let (file_changes, deleted_files) = collect_delta(state).await;
-    if !state.workspace_dir.join(".git").exists() {
-        state.refresh_baseline().await;
-    }
+    state.refresh_baseline().await;
     ExecRes {
         boot_id: state.boot_id.clone(),
         stdout,

@@ -98,6 +98,113 @@ async fn hydrates_execs_streams_and_reports_changes() {
 }
 
 #[tokio::test]
+async fn deleting_synced_untracked_file_reports_deletion() {
+    let (_dir, app) = new_test_app();
+    let _ = call_json(
+        &app,
+        Method::POST,
+        "/hydrate",
+        Some(json!({ "files": { "seed.txt": "seed\n" } })),
+    )
+    .await;
+    let (status, created) = call_json(
+        &app,
+        Method::POST,
+        "/exec",
+        Some(json!({ "command": "printf 'temp\\n' > temp.txt" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(created["file_changes"]["temp.txt"].is_string(), "{created}");
+    let (status, removed) = call_json(
+        &app,
+        Method::POST,
+        "/exec",
+        Some(json!({ "command": "rm temp.txt" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let deleted: Vec<&str> = removed["deleted_files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(deleted.contains(&"temp.txt"), "{removed}");
+}
+
+#[tokio::test]
+async fn deleting_file_synced_from_host_reports_deletion() {
+    let (_dir, app) = new_test_app();
+    let _ = call_json(
+        &app,
+        Method::POST,
+        "/hydrate",
+        Some(json!({ "files": { "seed.txt": "seed\n" } })),
+    )
+    .await;
+    let (status, synced) = call_json(
+        &app,
+        Method::POST,
+        "/sync",
+        Some(json!({ "files": { "host.txt": "host\n" }, "deleted_files": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(synced["files_written"], json!(1));
+    let (status, removed) = call_json(
+        &app,
+        Method::POST,
+        "/exec",
+        Some(json!({ "command": "rm host.txt" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let deleted: Vec<&str> = removed["deleted_files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(deleted.contains(&"host.txt"), "{removed}");
+}
+
+#[tokio::test]
+async fn hydrate_clone_keeps_recent_history() {
+    if !git_available() {
+        return;
+    }
+    let (dir, app) = new_test_app();
+    let repo = dir.path().join("source");
+    std::fs::create_dir_all(&repo).unwrap_or_else(|_| unreachable!());
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    for index in 0..3 {
+        std::fs::write(repo.join("file.txt"), format!("{index}\n"))
+            .unwrap_or_else(|_| unreachable!());
+        run_git(&repo, &["add", "-A"]);
+        let message = format!("commit {index}");
+        run_git(&repo, &["commit", "-q", "-m", &message]);
+    }
+    let url = format!("file://{}", repo.display());
+    let (status, res) = call_json(
+        &app,
+        Method::POST,
+        "/hydrate",
+        Some(json!({
+            "remote_url": url,
+            "branch": "main",
+            "files": {},
+            "deleted_files": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let workspace = dir.path().join("workspace");
+    let count = run_git(&workspace, &["rev-list", "--count", "HEAD"]);
+    assert_eq!(count, "3");
+}
+
+#[tokio::test]
 async fn sync_skips_unchanged_files() {
     let (_dir, app) = new_test_app();
     let manifest = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";

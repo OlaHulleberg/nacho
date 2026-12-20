@@ -15,6 +15,7 @@ use crate::git_env::{self, HelperReq};
 use crate::state::{AppState, safe_rel_path};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+const CLONE_DEPTH_ARG: &str = "--depth=50";
 
 #[derive(Debug, Deserialize)]
 pub struct HydrateReq {
@@ -256,7 +257,7 @@ pub async fn sync(
     fs::create_dir_all(&state.workspace_dir).map_err(internal_err)?;
     let (written, deleted) = apply_overlay(&state.workspace_dir, &req.files, &req.deleted_files)
         .map_err(internal_err)?;
-    if !state.workspace_dir.join(".git").exists() && (written > 0 || deleted > 0) {
+    if written > 0 || deleted > 0 {
         state.refresh_baseline().await;
     }
     ensure_git_defaults(&state.workspace_dir, &req.env)
@@ -395,11 +396,11 @@ async fn clone_remote(ctx: &CheckoutCtx<'_>, remote: &str) -> Result<(), String>
             )
             .await;
         }
-        let _ = run_git(ctx.root, &["fetch", "--depth=1", "origin"], ctx.env).await;
+        let _ = run_git(ctx.root, &["fetch", CLONE_DEPTH_ARG, "origin"], ctx.env).await;
         return checkout_target(ctx).await;
     }
     clear_workspace(ctx.root).map_err(|e| e.to_string())?;
-    let mut args = vec!["clone", "--depth=1"];
+    let mut args = vec!["clone", CLONE_DEPTH_ARG];
     if let Some(branch) = ctx.branch.filter(|b| !is_default_branch(b)) {
         args.push("--branch");
         args.push(branch);
