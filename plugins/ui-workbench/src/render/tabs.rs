@@ -39,7 +39,7 @@ pub(super) fn header(
     let mut rows = vec![nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
-            gap: Some(6),
+            gap: Some(4),
             height: Some(ROW_HEIGHT),
             align: Some(Align::Center),
             ..NodeStyle::default()
@@ -114,7 +114,8 @@ fn tab(studio: &StudioState, name: &str, icon: &str, label: String) -> UiNode {
             axis: Axis::Horizontal,
             align: Some(Align::Center),
             justify: Some(Justify::Center),
-            width: (name == "files").then_some(69),
+            width: (name == "files").then_some(60),
+            max_width: (name == "agents").then_some(78),
             flex_grow: (name != "files").then_some(1),
             height: Some(TAB_HEIGHT),
             gap: Some(4),

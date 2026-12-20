@@ -95,7 +95,8 @@ fn live_sandbox_has_its_own_sleep_action_and_disappears_when_stopped() {
         }),
     );
     let tree = render(&host);
-    assert!(tree.contains("Sandbox · Awake"));
+    assert!(tree.contains("Sandbox"));
+    assert!(tree.contains("Awake"));
     assert!(tree.contains("2 CPU · 4 GB"));
     assert!(tree.contains("compute-sleep"));
     assert!(tree.contains("\"sandbox\":true"));

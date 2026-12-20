@@ -1,5 +1,5 @@
 use nacho_contracts::projects::{GitChangedFile, GitStatusRes, ProjectInfo};
-use nacho_contracts::ui::{Align, Axis, Justify, NodeStyle, TextSize, UiNode, UiTone};
+use nacho_contracts::ui::{TextSize, UiNode, UiTone};
 use serde_json::json;
 
 use super::{DrawerContext, files, hint};
@@ -92,31 +92,34 @@ async fn review<H: Host>(
     ]
 }
 
-fn totals(status: &GitStatusRes, expanded: bool) -> UiNode {
+fn totals(status: &GitStatusRes, expanded: bool) -> Vec<UiNode> {
     let chevron = if expanded {
         "chevron-down"
     } else {
         "chevron-right"
     };
-    if status.total_additions == 0 && status.total_deletions == 0 {
-        return nodes::icon(chevron, 13, UiTone::Muted);
+    let mut totals = Vec::new();
+    if status.total_additions > 0 || status.total_deletions > 0 {
+        totals.push(nodes::mono(
+            format!("+{}", status.total_additions),
+            TextSize::Sm,
+            UiTone::Success,
+        ));
+        totals.push(nodes::mono(
+            format!("-{}", status.total_deletions),
+            TextSize::Sm,
+            UiTone::Danger,
+        ));
     }
-    nodes::row(
-        6,
-        vec![
-            nodes::mono(
-                format!("+{}", status.total_additions),
-                TextSize::Sm,
-                UiTone::Success,
-            ),
-            nodes::mono(
-                format!("-{}", status.total_deletions),
-                TextSize::Sm,
-                UiTone::Danger,
-            ),
-            nodes::icon(chevron, 13, UiTone::Muted),
-        ],
-    )
+    totals.push(nodes::icon(chevron, 13, UiTone::Muted));
+    totals
+}
+
+fn summary_label(mut label: UiNode, expanded: bool) -> UiNode {
+    if let UiNode::RichText { truncate, .. } = &mut label {
+        *truncate = !expanded;
+    }
+    label
 }
 
 fn changes_toggle_header(
@@ -125,41 +128,24 @@ fn changes_toggle_header(
     expanded: bool,
     studio: &StudioState,
 ) -> UiNode {
-    let title = nodes::row(
-        7,
+    let name = nodes::bold(&project.name, TextSize::Sm, UiTone::Default);
+    let mut children = vec![nodes::summary_header(
         vec![
-            nodes::icon("folder", 15, UiTone::Accent),
-            nodes::bold(&project.name, TextSize::Sm, UiTone::Default),
+            nodes::summary_icon("folder", UiTone::Accent),
+            summary_label(name, expanded),
         ],
-    );
-    let mut children = vec![nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
-            justify: Some(Justify::Between),
-            gap: Some(8),
-            ..NodeStyle::default()
-        },
-        vec![title, totals(status, expanded)],
+        totals(status, expanded),
     )];
     if let Some(branch) = status.branch.as_deref().or(project.git_branch.as_deref()) {
-        children.push(nodes::row(
-            7,
-            vec![
-                nodes::icon("git-branch", 15, UiTone::Muted),
-                nodes::mono(branch, TextSize::Xs, UiTone::Muted),
-            ],
+        let label = nodes::mono(branch, TextSize::Xs, UiTone::Muted);
+        children.push(nodes::summary_detail(
+            Some("git-branch"),
+            summary_label(label, expanded),
         ));
     }
     UiNode::Clickable {
         id: "changes-collapse-toggle".to_owned(),
-        style: NodeStyle {
-            padding_x: Some(8),
-            padding_y: Some(7),
-            radius: Some(8),
-            gap: Some(5),
-            ..NodeStyle::default()
-        },
+        style: nodes::summary_style(),
         active: false,
         service: SERVICE.to_owned(),
         plugin_id: ID.to_owned(),

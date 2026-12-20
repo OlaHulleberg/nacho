@@ -7,6 +7,8 @@ use nacho_contracts::ui::{
 use crate::manifest::ID;
 
 const DRAWER_MS: u32 = 210;
+const SUMMARY_ICON: u16 = 15;
+const SUMMARY_GAP: u16 = 7;
 
 pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
     let card = UiNode::Box {
@@ -120,16 +122,72 @@ pub(crate) fn badge(label: impl Into<String>, tone: UiTone) -> UiNode {
     }
 }
 
+fn inline_style(gap: u16) -> NodeStyle {
+    NodeStyle {
+        axis: Axis::Horizontal,
+        gap: Some(gap),
+        align: Some(Align::Center),
+        ..NodeStyle::default()
+    }
+}
+
+pub(crate) fn summary_style() -> NodeStyle {
+    NodeStyle {
+        padding_x: Some(8),
+        padding_y: Some(6),
+        gap: Some(4),
+        radius: Some(8),
+        ..NodeStyle::default()
+    }
+}
+
+pub(crate) fn summary_icon(name: &str, tone: UiTone) -> UiNode {
+    icon(name, SUMMARY_ICON, tone)
+}
+
+pub(crate) fn summary_header(title: Vec<UiNode>, trailing: Vec<UiNode>) -> UiNode {
+    let mut children = vec![boxed(
+        NodeStyle {
+            flex_grow: Some(1),
+            ..inline_style(SUMMARY_GAP)
+        },
+        title,
+    )];
+    if !trailing.is_empty() {
+        children.push(boxed(inline_style(6), trailing));
+    }
+    boxed(
+        NodeStyle {
+            justify: Some(Justify::Between),
+            ..inline_style(8)
+        },
+        children,
+    )
+}
+
+pub(crate) fn summary_detail(leading: Option<&str>, label: UiNode) -> UiNode {
+    let mut children = Vec::new();
+    if let Some(name) = leading {
+        children.push(summary_icon(name, UiTone::Muted));
+    }
+    children.push(label);
+    boxed(
+        NodeStyle {
+            align: Some(Align::Start),
+            padding_x: leading.is_none().then_some(SUMMARY_ICON + SUMMARY_GAP),
+            ..inline_style(SUMMARY_GAP)
+        },
+        children,
+    )
+}
+
 pub(crate) fn row_style() -> NodeStyle {
     NodeStyle {
         axis: Axis::Horizontal,
         gap: Some(8),
-        padding_x: Some(8),
-        padding_y: Some(6),
-        radius: Some(8),
         align: Some(Align::Center),
         justify: Some(Justify::Between),
-        ..NodeStyle::default()
+        ..summary_style()
     }
 }
 

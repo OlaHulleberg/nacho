@@ -40,6 +40,32 @@ fn tree(host: &FakeHost) -> Value {
 }
 
 #[test]
+fn collapsed_summary_keeps_the_full_branch_for_expansion() {
+    let mut host = host();
+    let branch = "fix/keep-long-branch-names-aligned-with-the-branch-icon";
+    let mut status = super::status();
+    status["branch"] = json!(branch);
+    host.respond(services::PROJECTS, "git_status", status);
+    host.seed_studio(json!({"drawer":"changes"}));
+
+    for expanded in [false, true] {
+        if expanded {
+            assert!(action(&host, "toggle_changes", json!({})).ok);
+        }
+        let frame = tree(&host);
+        let toggle = &frame["children"][0]["children"][1]["children"][0];
+        assert_eq!(toggle["id"], "changes-collapse-toggle");
+        let row = &toggle["children"][1];
+        assert_eq!(row["type"], "box");
+        assert_eq!(row["style"]["axis"], "horizontal");
+        assert_eq!(row["children"][0]["name"], "git-branch");
+        assert_eq!(row["children"][1]["value"], branch);
+        let truncated = row["children"][1]["truncate"].as_bool().unwrap_or_default();
+        assert_eq!(truncated, !expanded);
+    }
+}
+
+#[test]
 fn file_and_patch_share_totals_without_counting_preview_lines() {
     let host = fixture();
     host.seed_studio(json!({"drawer":"changes","selected_file":"src/main.rs"}));

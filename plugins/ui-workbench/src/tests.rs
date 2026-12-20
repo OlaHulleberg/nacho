@@ -529,11 +529,20 @@ fn compute_section_renders_awake_container_with_sleep_and_pull_actions() {
         "selected_session_id": "sess-1",
         "drawer": "changes"
     }));
-    let tree = render(&host);
-    assert!(tree.contains("Container · Awake"));
-    assert!(tree.contains("standard-3"));
-    assert!(tree.contains("compute-sleep"));
-    assert!(tree.contains("compute-pull-changes"));
+    let surface = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");
+    let scroll = &surface["root"]["children"][0]["children"][1];
+    let compute = &scroll["children"][2];
+    assert_eq!(compute["style"]["axis"], "vertical");
+    let header = &compute["children"][0];
+    let title = &header["children"][0]["children"];
+    assert_eq!(title[1]["value"], "Container");
+    assert_eq!(title[3]["value"], "Awake");
+    assert_eq!(title[3]["tone"], "success");
+    let actions = &header["children"][1]["children"];
+    assert_eq!(actions[0]["id"], "compute-pull-changes");
+    assert_eq!(actions[1]["id"], "compute-sleep");
+    let detail = &compute["children"][1];
+    assert_eq!(detail["children"][0]["value"], "standard-3");
     let slept = action(&host, "sleep_compute", json!({"session_id": "sess-1"}));
     assert!(slept.ok);
     let pulled = action(&host, "pull_changes", json!({"session_id": "sess-1"}));
@@ -562,7 +571,7 @@ fn compute_section_hides_sleeping_container_until_active() {
         "drawer": "changes"
     }));
     let clean_tree = render(&clean);
-    assert!(!clean_tree.contains("Container · Sleeping"));
+    assert!(!clean_tree.contains("Container"));
     assert!(!clean_tree.contains("4 vCPU"));
     assert!(!clean_tree.contains("compute-pull-changes"));
 
@@ -586,7 +595,7 @@ fn compute_section_hides_sleeping_container_until_active() {
         "drawer": "changes"
     }));
     let dirty_tree = render(&dirty);
-    assert!(!dirty_tree.contains("Container · Sleeping"));
+    assert!(!dirty_tree.contains("Container"));
     assert!(!dirty_tree.contains("4 vCPU"));
     assert!(dirty_tree.contains("Cloud changes"));
     assert!(dirty_tree.contains("compute-pull-changes"));
