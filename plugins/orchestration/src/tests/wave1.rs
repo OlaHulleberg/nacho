@@ -1100,7 +1100,7 @@ fn failed_followup_marks_task_failed_and_notifies_parent() {
     let mut delivered = task.clone();
     delivered.delivered = true;
     run(store::save_task(&host, &delivered)).unwrap();
-    host.fail_sessions
+    host.provider_fail_sessions
         .lock()
         .unwrap()
         .insert("sub-boom".to_owned());
@@ -1118,13 +1118,142 @@ fn failed_followup_marks_task_failed_and_notifies_parent() {
         .unwrap(),
     ))
     .unwrap_err();
-    assert_eq!(error.code, "turn_busy");
+    assert_eq!(error.code, "provider_error");
     let stored = run(store::load_task(&host, "task-boom")).unwrap().unwrap();
     assert_eq!(stored.work_state, WorkState::Failed);
-    assert!(stored.error.unwrap().contains("Another turn"));
+    assert!(stored.error.unwrap().contains("Provider request failed"));
     assert!(stored.delivered);
     assert_eq!(parent_run_count(&host, "root-boom"), before + 1);
     assert!(run(store::load_pending_wakeups(&host, "root-boom"))
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn busy_followup_leaves_running_task_working_and_keeps_owner_guard() {
+    let host = FakeHost::default();
+    host.insert_session(SessionMeta {
+        id: "sub-busy".to_owned(),
+        title: "Busy".to_owned(),
+        title_source: Default::default(),
+        parent_session_id: Some("root-busy".to_owned()),
+        forked_from_seq: None,
+        kind: SessionKind::Subagent,
+        archived: false,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    });
+    let mut task = sample_task("task-busy", "root-busy", "sub-busy", 1);
+    task.summary = Some("live".to_owned());
+    run(store::save_task(&host, &task)).unwrap();
+    run(store::set_task_executing(&host, "task-busy", true)).unwrap();
+    let error = run(api::dispatch(
+        &host,
+        services::ORCHESTRATION,
+        "send_to_thread",
+        serde_json::to_value(SendThreadReq {
+            thread_id: "sub-busy".to_owned(),
+            message: "Interrupt".to_owned(),
+            mode: ThreadSendMode::Auto,
+            wait: true,
+        })
+        .unwrap(),
+    ))
+    .unwrap_err();
+    assert_eq!(error.code, "turn_busy");
+    let stored = run(store::load_task(&host, "task-busy")).unwrap().unwrap();
+    assert_eq!(stored.work_state, WorkState::Working);
+    assert_eq!(stored.summary.as_deref(), Some("live"));
+    assert!(run(store::is_task_executing(&host, "task-busy"))
+        .unwrap());
+    assert_eq!(parent_run_count(&host, "root-busy"), 0);
+}
+
+#[test]
+fn sync_followup_from_parent_marks_delivered_without_duplicate_wakeup() {
+    let host = FakeHost::default();
+    host.insert_session(SessionMeta {
+        id: "sub-sync".to_owned(),
+        title: "Sync".to_owned(),
+        title_source: Default::default(),
+        parent_session_id: Some("root-sync".to_owned()),
+        forked_from_seq: None,
+        kind: SessionKind::Subagent,
+        archived: false,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    });
+    let task = settled_task("task-sync", "root-sync", "sub-sync", "Sync", 5);
+    run(store::save_task(&host, &task)).unwrap();
+    host.running_sessions
+        .lock()
+        .unwrap()
+        .push("root-sync".to_owned());
+    let out: Value = call_orch(
+        &host,
+        "invoke_tool",
+        serde_json::to_value(InvokeToolReq {
+            session_id: "root-sync".to_owned(),
+            tool_name: "send_to_thread".to_owned(),
+            arguments: json!({
+                "thread_id": "sub-sync",
+                "message": "Finish synchronously",
+                "mode": "auto",
+                "wait": true
+            }),
+            invocation: None,
+        })
+        .unwrap(),
+    );
+    assert_eq!(out["ok"], json!(true));
+    let stored = run(store::load_task(&host, "task-sync")).unwrap().unwrap();
+    assert!(stored.delivered);
+    assert!(run(store::load_pending_wakeups(&host, "root-sync"))
+        .unwrap()
+        .is_empty());
+    assert_eq!(parent_run_count(&host, "root-sync"), 0);
+}
+
+#[test]
+fn failed_async_preflight_resolution_leaves_settled_task_unchanged() {
+    let host = FakeHost::default();
+    host.insert_session(SessionMeta {
+        id: "sub-preflight".to_owned(),
+        title: "Preflight".to_owned(),
+        title_source: Default::default(),
+        parent_session_id: Some("root-preflight".to_owned()),
+        forked_from_seq: None,
+        kind: SessionKind::Subagent,
+        archived: false,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    });
+    *host.provider_state.lock().unwrap() = Some(wave_provider_state());
+    *host.providers_unready.lock().unwrap() = true;
+    *host.spawn_enabled.lock().unwrap() = true;
+    let mut task = settled_task("task-preflight", "root-preflight", "sub-preflight", "Preflight", 5);
+    task.delivered = true;
+    run(store::save_task(&host, &task)).unwrap();
+    let error = run(api::dispatch(
+        &host,
+        services::ORCHESTRATION,
+        "send_to_thread",
+        serde_json::to_value(SendThreadReq {
+            thread_id: "sub-preflight".to_owned(),
+            message: "Run async".to_owned(),
+            mode: ThreadSendMode::Auto,
+            wait: false,
+        })
+        .unwrap(),
+    ))
+    .unwrap_err();
+    assert_eq!(error.code, "provider_not_ready");
+    assert!(host.spawn_calls.lock().unwrap().is_empty());
+    let stored = run(store::load_task(&host, "task-preflight"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.work_state, WorkState::ResultAvailable);
+    assert!(stored.delivered);
+    assert_eq!(stored.summary.as_deref(), Some("done task-preflight"));
+    assert!(stored.finished_at_ms.is_some());
 }

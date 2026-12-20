@@ -51,6 +51,7 @@ struct FakeHost {
     runtimes: Mutex<Option<ListRuntimesRes>>,
     thread_runtimes: Mutex<BTreeMap<String, String>>,
     fail_sessions: Mutex<BTreeSet<String>>,
+    provider_fail_sessions: Mutex<BTreeSet<String>>,
     pending_sessions: Mutex<BTreeSet<String>>,
     emitted: Mutex<Vec<(String, Value)>>,
     run_turns: Mutex<Vec<RunTurnReq>>,
@@ -345,16 +346,34 @@ impl FakeHost {
         serde_json::to_value(res).ok()
     }
 
+    fn turn_failure(&self, session_id: &str) -> Option<HostError> {
+        if self.fail_sessions.lock().unwrap().contains(session_id) {
+            return Some(HostError::new(
+                "turn_busy",
+                "Another turn is already running on this thread.",
+            ));
+        }
+        if self
+            .provider_fail_sessions
+            .lock()
+            .unwrap()
+            .contains(session_id)
+        {
+            return Some(HostError::new(
+                "provider_error",
+                "Provider request failed.",
+            ));
+        }
+        None
+    }
+
     fn handle_loop(&self, method: &str, input: Value) -> Result<Value, HostError> {
         match method {
             "run_turn" => {
                 let req: RunTurnReq = serde_json::from_value(input).unwrap();
                 self.run_turns.lock().unwrap().push(req.clone());
-                if self.fail_sessions.lock().unwrap().contains(&req.session_id) {
-                    return Err(HostError::new(
-                        "turn_busy",
-                        "Another turn is already running on this thread.",
-                    ));
+                if let Some(error) = self.turn_failure(&req.session_id) {
+                    return Err(error);
                 }
                 if let Some(res) = self.pending_turn(&req.session_id) {
                     return Ok(res);

@@ -1,3 +1,4 @@
+use nacho_contracts::agent::TurnRes;
 use nacho_contracts::llm::{PermissionMode, ReasoningEffort};
 use nacho_contracts::orchestration::{
     LaunchThreadReq, LaunchThreadRes, ReadThreadReq, ReadThreadRes, SendThreadReq, SendThreadRes,
@@ -124,40 +125,77 @@ pub(crate) async fn execute_thread_turn<H: Host>(
     let resolved = match resolve_thread_model(host, &request).await {
         Ok(resolved) => resolved,
         Err(error) => {
-            tasks::sync_task_on_turn_error(host, &request.thread_id, &error).await;
+            if !is_busy_error(&error) {
+                tasks::sync_task_on_turn_error(host, &request.thread_id, &error).await;
+            }
             return Err(error);
         }
     };
+    let task_id = acquire_thread_turn_execution(host, &request.thread_id).await?;
     tasks::sync_task_on_turn_start(host, &request.thread_id).await;
-    let executing = tasks::begin_thread_turn_execution(host, &request.thread_id).await;
-    let turn = match runtime::run_session_turn(
+    let outcome = runtime::run_session_turn(
         host,
         &request.thread_id,
         request.message,
         resolved.config,
         resolved.context_window,
     )
-    .await
-    {
-        Ok(turn) => turn,
-        Err(error) => {
-            tasks::end_thread_turn_execution(host, executing.as_deref()).await;
-            tasks::sync_task_on_turn_error(host, &request.thread_id, &error).await;
-            return Err(error);
-        }
-    };
-    tasks::sync_task_on_turn_done(host, &request.thread_id, &turn).await;
-    tasks::end_thread_turn_execution(host, executing.as_deref()).await;
+    .await;
+    let turn = settle_thread_turn(host, &request.thread_id, task_id.as_deref(), outcome).await?;
     let _ = host
         .emit(topics::UI_UPDATED, json!({ "session_id": &request.thread_id }))
         .await;
-    let answer = match turn.phase {
-        nacho_contracts::agent::LoopPhase::Completed { answer } if !answer.trim().is_empty() => {
-            Some(answer)
+    Ok(turn_answer(host, &request.thread_id, &turn).await)
+}
+
+async fn acquire_thread_turn_execution<H: Host>(
+    host: &H,
+    thread_id: &str,
+) -> Result<Option<String>, HostError> {
+    match tasks::begin_thread_turn_execution(host, thread_id).await {
+        tasks::ThreadTurnExecution::NotTask => Ok(None),
+        tasks::ThreadTurnExecution::Acquired(task_id) => Ok(Some(task_id)),
+        tasks::ThreadTurnExecution::Busy => Err(tasks::turn_busy_error(thread_id)),
+    }
+}
+
+async fn settle_thread_turn<H: Host>(
+    host: &H,
+    thread_id: &str,
+    task_id: Option<&str>,
+    outcome: Result<TurnRes, HostError>,
+) -> Result<TurnRes, HostError> {
+    match outcome {
+        Ok(turn) => {
+            tasks::sync_task_on_turn_done(host, thread_id, &turn).await;
+            tasks::end_thread_turn_execution(host, task_id).await;
+            Ok(turn)
         }
-        _ => runtime::latest_summary(host, &request.thread_id).await,
-    };
-    Ok(answer)
+        Err(error) => {
+            tasks::end_thread_turn_execution(host, task_id).await;
+            if !is_busy_error(&error) {
+                tasks::sync_task_on_turn_error(host, thread_id, &error).await;
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn turn_answer<H: Host>(host: &H, thread_id: &str, turn: &TurnRes) -> Option<String> {
+    match &turn.phase {
+        nacho_contracts::agent::LoopPhase::Completed { answer } if !answer.trim().is_empty() => {
+            Some(answer.clone())
+        }
+        _ => runtime::latest_summary(host, thread_id).await,
+    }
+}
+
+fn is_busy_error(error: &HostError) -> bool {
+    error.code == "turn_busy"
+        || error.code == "session_busy"
+        || error.message.contains("turn_busy")
+        || error.message.contains("session_busy")
+        || error.message.contains("already running")
 }
 
 pub(crate) async fn list_threads<H: Host>(
@@ -234,8 +272,10 @@ pub(crate) async fn send_to_thread<H: Host>(
     tasks::ensure_thread_accepts_followup(host, &request.thread_id).await?;
     if request.mode == ThreadSendMode::Restart {
         runtime::cancel_session_turn(host, &request.thread_id).await;
+    } else {
+        tasks::ensure_thread_idle_for_followup(host, &request.thread_id).await?;
     }
-    tasks::sync_task_on_turn_start(host, &request.thread_id).await;
+    let caller_for_delivery = caller_session_id.clone();
     let turn_req = ExecuteThreadTurnReq {
         thread_id: request.thread_id.clone(),
         message: body.to_owned(),
@@ -245,7 +285,18 @@ pub(crate) async fn send_to_thread<H: Host>(
         reasoning_effort: None,
         permission_mode: None,
     };
-    let summary = dispatch_thread_message(host, turn_req, request.wait).await?;
+    resolve_thread_model(host, &turn_req).await?;
+    tasks::sync_task_on_turn_start(host, &request.thread_id).await;
+    let outcome = dispatch_thread_message(host, turn_req, request.wait).await;
+    if request.wait {
+        tasks::mark_followup_delivered_to_caller(
+            host,
+            &request.thread_id,
+            caller_for_delivery.as_deref(),
+        )
+        .await;
+    }
+    let summary = outcome?;
     Ok(SendThreadRes {
         thread_id: request.thread_id,
         dispatched: true,
@@ -315,7 +366,10 @@ async fn dispatch_thread_message<H: Host>(
     wait: bool,
 ) -> Result<Option<String>, HostError> {
     if !wait && host.can_spawn() {
-        let _ = resolve_thread_model(host, &turn).await?;
+        if let Err(error) = resolve_thread_model(host, &turn).await {
+            tasks::sync_task_on_turn_error(host, &turn.thread_id, &error).await;
+            return Err(error);
+        }
         let spawned = host.spawn_call(
             services::ORCHESTRATION.to_owned(),
             "_execute_thread_turn".to_owned(),

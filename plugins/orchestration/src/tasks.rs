@@ -983,22 +983,77 @@ pub(crate) async fn ensure_thread_accepts_followup<H: Host>(
     Ok(())
 }
 
+pub(crate) async fn ensure_thread_idle_for_followup<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<(), HostError> {
+    let Some(task) = store::find_by_child_session(host, session_id).await? else {
+        return Ok(());
+    };
+    if store::is_task_executing(host, &task.task_id)
+        .await
+        .unwrap_or(false)
+    {
+        return Err(turn_busy_error(session_id));
+    }
+    Ok(())
+}
+
+pub(crate) enum ThreadTurnExecution {
+    NotTask,
+    Acquired(String),
+    Busy,
+}
+
 pub(crate) async fn begin_thread_turn_execution<H: Host>(
     host: &H,
     session_id: &str,
-) -> Option<String> {
-    let task = store::find_by_child_session(host, session_id).await.ok().flatten()?;
-    if task.work_state != WorkState::Working {
-        return None;
+) -> ThreadTurnExecution {
+    let Ok(Some(task)) = store::find_by_child_session(host, session_id).await else {
+        return ThreadTurnExecution::NotTask;
+    };
+    if task.work_state == WorkState::Cancelled {
+        return ThreadTurnExecution::NotTask;
     }
-    store::set_task_executing(host, &task.task_id, true).await.ok();
-    Some(task.task_id)
+    match store::claim_task_executing(host, &task.task_id).await {
+        Ok(true) => ThreadTurnExecution::Acquired(task.task_id),
+        _ => ThreadTurnExecution::Busy,
+    }
 }
 
 pub(crate) async fn end_thread_turn_execution<H: Host>(host: &H, task_id: Option<&str>) {
     if let Some(task_id) = task_id {
         let _ = store::set_task_executing(host, task_id, false).await;
     }
+}
+
+pub(crate) fn turn_busy_error(session_id: &str) -> HostError {
+    HostError::new(
+        "turn_busy",
+        format!("Thread {session_id} is already running a turn."),
+    )
+}
+
+pub(crate) async fn mark_followup_delivered_to_caller<H: Host>(
+    host: &H,
+    session_id: &str,
+    caller_session_id: Option<&str>,
+) {
+    let Ok(Some(mut task)) = store::find_by_child_session(host, session_id).await else {
+        return;
+    };
+    if caller_session_id != Some(task.parent_session_id.as_str()) {
+        return;
+    }
+    if !matches!(
+        task.work_state,
+        WorkState::ResultAvailable | WorkState::Failed
+    ) {
+        return;
+    }
+    task.delivered = true;
+    let _ = store::save_task(host, &task).await;
+    let _ = store::remove_pending_task(host, &task.parent_session_id, &task.task_id).await;
 }
 
 pub(crate) async fn sync_task_on_turn_done<H: Host>(
@@ -1038,6 +1093,12 @@ pub(crate) async fn sync_task_on_turn_error<H: Host>(
         return;
     };
     if task.work_state != WorkState::Working {
+        return;
+    }
+    if store::is_task_executing(host, &task.task_id)
+        .await
+        .unwrap_or(false)
+    {
         return;
     }
     task.work_state = WorkState::Failed;
