@@ -36,11 +36,15 @@ impl NachoApp {
             .collect()
     }
 
+    fn draft_submitting(&self, key: &str) -> bool {
+        self.drafts.pending.contains_key(key) && !self.composers.contains_key(key)
+    }
+
     pub fn send_disabled(&self, ids: &[String], cx: &App) -> bool {
         let local = self.local_fields(ids);
         !local.is_empty()
             && (self.composer_has_uploading_files(&local)
-                || local.iter().any(|k| self.drafts.pending.contains_key(k))
+                || local.iter().any(|k| self.draft_submitting(k))
                 || local.iter().all(|k| {
                     self.composers
                         .get(k)
@@ -57,7 +61,7 @@ impl NachoApp {
         window: &Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        if ids.iter().any(|id| self.drafts.pending.contains_key(id)) {
+        if ids.iter().any(|id| self.draft_submitting(id)) {
             return;
         }
         let mut submissions = Vec::new();

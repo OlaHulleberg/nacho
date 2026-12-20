@@ -4629,7 +4629,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.40"
+version = "0.1.45"
 dependencies = [
  "getrandom 0.3.4",
  "js-sys",
@@ -4644,7 +4644,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-app-updater"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -4682,7 +4682,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-codemode"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -4725,7 +4725,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-durable-loop"
-version = "0.1.18"
+version = "0.1.21"
 dependencies = [
  "js-sys",
  "nacho-contracts",
@@ -4734,6 +4734,18 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "nacho-file-store-local"
+version = "0.1.1"
+dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.3.4",
+ "libc",
+ "nacho-contracts",
+ "nacho-kernel",
+ "serde_json",
 ]
 
 [[package]]
@@ -4800,6 +4812,7 @@ dependencies = [
  "nacho-contracts",
  "nacho-decisions",
  "nacho-durable-loop",
+ "nacho-file-store-local",
  "nacho-github",
  "nacho-kernel",
  "nacho-orchestration",
@@ -5026,7 +5039,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.57"
+version = "0.1.59"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -5066,7 +5079,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-boat"
-version = "0.1.16"
+version = "0.1.19"
 dependencies = [
  "nacho-boat-client",
  "nacho-contracts",
@@ -5134,7 +5147,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-tools-core"
-version = "0.1.6"
+version = "0.1.8"
 dependencies = [
  "base64 0.22.1",
  "nacho-contracts",
@@ -5146,7 +5159,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-compute"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -5157,7 +5170,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.54"
+version = "0.1.55"
 dependencies = [
  "getrandom 0.3.4",
  "nacho-contracts",
@@ -5224,7 +5237,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-workbench"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -7526,7 +7539,7 @@ dependencies = [
 
 [[package]]
 name = "session-log"
-version = "0.1.10"
+version = "0.1.12"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

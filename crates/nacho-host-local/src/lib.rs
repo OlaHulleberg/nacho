@@ -18,7 +18,7 @@ pub use capabilities::{
 pub use diagnostics::{DiagnosticLogLayer, default_log_path, init_tracing, init_tracing_default};
 pub use files::default_file_staging_dir;
 pub use server::{
-    HostBootOverrides, boot_full_kernel, boot_full_kernel_with_options,
+    FileStoreDirs, HostBootOverrides, boot_full_kernel, boot_full_kernel_with_options,
     boot_full_kernel_with_overrides, boot_full_kernel_with_policy, build_router,
     build_router_with_staging_dir, build_router_with_token, default_host_dispatch_policy,
     dispatch_ui_action, serve, serve_with_token,

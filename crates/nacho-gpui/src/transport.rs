@@ -126,6 +126,27 @@ mod tests {
         transport.get_ui_snapshot().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn in_process_upload_uses_mounted_local_file_store() {
+        let (notify_tx, _notify_rx) = mpsc::unbounded_channel();
+        let transport = boot_in_process(None, false, notify_tx).await.unwrap();
+        let uploaded = upload_file_bytes(
+            &transport,
+            FileUpload {
+                scope_id: "default",
+                name: "image.png",
+                mime_type: "image/png",
+                bytes: b"png-bytes".to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(uploaded.name, "image.png");
+        assert_eq!(uploaded.mime_type, "image/png");
+        assert_eq!(uploaded.size_bytes, 9);
+        assert!(uploaded.id.starts_with("att_"));
+    }
+
     fn temp_file(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!("nacho-gpui-{label}-{}", std::process::id()))
     }

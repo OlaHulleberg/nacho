@@ -18,6 +18,7 @@ nacho-app-updater = { path = "../../plugins/app-updater", features = ["native"] 
 nacho-codemode = { path = "../../plugins/codemode", features = ["native"] }
 nacho-contracts = { workspace = true }
 nacho-durable-loop = { path = "../../plugins/durable-loop", features = ["native"] }
+nacho-file-store-local = { path = "../../plugins/file-store-local" }
 nacho-github = { path = "../../plugins/github", features = ["native"] }
 nacho-decisions = { path = "../../plugins/decisions", features = ["native"] }
 nacho-kernel = { workspace = true }
@@ -82,7 +83,6 @@ libc = "0.2"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
-nacho-file-store-local = { path = "../../plugins/file-store-local" }
 
 [lints]
 workspace = true

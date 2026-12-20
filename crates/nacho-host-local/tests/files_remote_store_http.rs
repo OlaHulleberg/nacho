@@ -11,7 +11,10 @@ use nacho_contracts::file_store::{
     AttachmentMeta, AttachmentRef, GetMetaReq, PutFileReq, ReadBytesReq, ReadBytesRes,
 };
 use nacho_contracts::services;
-use nacho_host_local::{boot_full_kernel, build_router_with_staging_dir};
+use nacho_host_local::{
+    HostBootOverrides, boot_full_kernel_with_overrides, build_router_with_staging_dir,
+    default_host_dispatch_policy,
+};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use tokio::net::TcpListener;
 
@@ -102,7 +105,18 @@ impl PluginInstance for RemoteStore {
 }
 
 async fn spawn_remote(staging: PathBuf) -> SocketAddr {
-    let (kernel, rpc) = boot_full_kernel(None).await.expect("boot");
+    let overrides = HostBootOverrides {
+        disable_file_store: true,
+        ..Default::default()
+    };
+    let (kernel, rpc) = boot_full_kernel_with_overrides(
+        None,
+        false,
+        default_host_dispatch_policy(),
+        overrides,
+    )
+    .await
+    .expect("boot");
     kernel
         .register_plugin(Arc::new(RemoteStore::default()), Payload::empty())
         .await
