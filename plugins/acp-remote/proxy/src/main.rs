@@ -24,6 +24,7 @@ mod version;
 mod tests;
 
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
@@ -42,7 +43,7 @@ use nacho_contracts::acp_remote::{
     AcpProxyUsageLimitsReq, AcpProxyVersionsCheckReq,
 };
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::state::ProxyState;
 
@@ -53,6 +54,7 @@ const BUILD_ID: &str = match option_env!("NACHO_ACP_BUILD_ID") {
     None => concat!("local-", env!("CARGO_PKG_VERSION")),
 };
 const SSE_KEEPALIVE_SECS: u64 = 15;
+const OPERATION_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 
 struct CliArgs {
     bind: IpAddr,
@@ -224,38 +226,93 @@ async fn run_turn_stream(
     let task_state = state.clone();
     tokio::spawn(async move {
         let reader = access.prepare(&task_state, &req.harness, false).await;
+        let (frame_tx, frame_rx) = mpsc::unbounded_channel::<Value>();
+        let (activity_tx, mut activity_rx) = watch::channel(0_u64);
+        let forwarder = spawn_frame_forwarder(frame_rx, activity_tx, tx.clone());
         let run = async {
             reader.as_ref().map_err(Clone::clone)?;
-            run_harness(&task_state, &req, &tx, cancel_rx).await
+            run_harness(&task_state, &req, &frame_tx, cancel_rx).await
         };
         let outcome = if operation.is_some() {
-            tokio::time::timeout(Duration::from_secs(3600), run)
-                .await
-                .unwrap_or_else(|_| Err("Proxy operation deadline exceeded".to_owned()))
+            run_operation_with_idle_timeout(run, &mut activity_rx, OPERATION_IDLE_TIMEOUT).await
         } else {
             run.await
         };
-        let ext_id = task_state.external_id(&req.session_id).await;
-        let final_frame = match outcome {
-            Ok(answer) => json!({
-                "type": "done",
-                "answer": answer,
-                "external_session_id": ext_id,
-            }),
-            Err(message) => json!({ "type": "error", "message": message }),
-        };
-        let frame = if let Some((id, sender)) = operation {
-            let frame = task_state.operations.finish(id, final_frame).await;
-            let _ = sender.send(Some(frame.clone()));
-            frame
-        } else {
-            final_frame
-        };
-        let _ = tx.send(frame);
-        task_state.clear_turn(&req.session_id).await;
+        drop(frame_tx);
+        let _ = forwarder.await;
+        finish_turn(&task_state, &req, operation, outcome, &tx).await;
         drop(reader);
     });
     sse_response(rx)
+}
+
+fn spawn_frame_forwarder(
+    mut frames: mpsc::UnboundedReceiver<Value>,
+    activity: watch::Sender<u64>,
+    tx: mpsc::UnboundedSender<Value>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut sequence = 0_u64;
+        while let Some(frame) = frames.recv().await {
+            let _ = tx.send(frame);
+            sequence = sequence.wrapping_add(1);
+            let _ = activity.send(sequence);
+        }
+    })
+}
+
+async fn run_operation_with_idle_timeout(
+    run: impl Future<Output = Result<String, String>>,
+    activity: &mut watch::Receiver<u64>,
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut run = std::pin::pin!(run);
+    loop {
+        let idle = tokio::time::sleep_until(tokio::time::Instant::now() + timeout);
+        tokio::pin!(idle);
+        tokio::select! {
+            biased;
+            outcome = run.as_mut() => return outcome,
+            changed = activity.changed() => {
+                if changed.is_err() {
+                    return run.await;
+                }
+            }
+            _ = idle.as_mut() => {
+                return Err(format!(
+                    "Proxy operation idle timeout exceeded after {}s without activity",
+                    timeout.as_secs()
+                ));
+            }
+        }
+    }
+}
+
+async fn finish_turn(
+    state: &ProxyState,
+    req: &AcpProxyTurnReq,
+    operation: Option<(String, watch::Sender<Option<Value>>)>,
+    outcome: Result<String, String>,
+    tx: &mpsc::UnboundedSender<Value>,
+) {
+    let ext_id = state.external_id(&req.session_id).await;
+    let final_frame = match outcome {
+        Ok(answer) => json!({
+            "type": "done",
+            "answer": answer,
+            "external_session_id": ext_id,
+        }),
+        Err(message) => json!({ "type": "error", "message": message }),
+    };
+    let frame = if let Some((id, sender)) = operation {
+        let frame = state.operations.finish(id, final_frame).await;
+        let _ = sender.send(Some(frame.clone()));
+        frame
+    } else {
+        final_frame
+    };
+    let _ = tx.send(frame);
+    state.clear_turn(&req.session_id).await;
 }
 
 async fn run_harness(

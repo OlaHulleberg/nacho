@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub(super) const MINUTE: u64 = 60_000;
 pub(super) const MAX_OPERATION: u64 = 60 * MINUTE;
+pub(super) const HOLDER_ACTIVE_GRACE_MS: u64 = 5 * MINUTE;
 
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct Schedule {
@@ -144,6 +145,12 @@ impl Lease {
                 .map(|holder| holder.deadline)
                 .fold(self.renew_at, u64::min)
         })
+    }
+
+    pub fn hold_active(&mut self, deadline: u64) {
+        for holder in self.holders.values_mut() {
+            holder.deadline = deadline;
+        }
     }
 
     pub fn expire(&mut self, now: u64) {

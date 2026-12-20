@@ -19,7 +19,7 @@ use crate::standby_pool::{
 use crate::state::{ProxyState, WarmAcpProcess, render_template};
 
 const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 45;
-const DEFAULT_PROMPT_IDLE_TIMEOUT_SECS: u64 = 300;
+const DEFAULT_PROMPT_IDLE_TIMEOUT_SECS: u64 = 3600;
 const EPHEMERAL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct TurnIo<'a> {

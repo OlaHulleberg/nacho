@@ -12,7 +12,6 @@ use crate::host::{Host, HostError, call_json};
 use crate::manifest::{MCP_TOKENS_NAMESPACE, NAMESPACE};
 use crate::store;
 use crate::stream::{self, SseTurnOutcome};
-use crate::updates::now_epoch_ms;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Receipt {
@@ -23,8 +22,6 @@ pub(crate) struct Receipt {
     lease: Option<u64>,
     owner_epoch: u64,
     phase: String,
-    deadline: u64,
-    last_seen: u64,
     result_ref: Option<String>,
 }
 
@@ -82,11 +79,6 @@ pub(crate) async fn pending<H: Host>(
         .await?
         .filter(|r| r.turn_id == req.turn_id)
         .ok_or_else(interrupted)?;
-    if old.deadline <= now_epoch_ms() {
-        old.revoke(host).await;
-        old.release(host).await;
-        return Err(interrupted());
-    }
     Ok(old)
 }
 
@@ -106,19 +98,17 @@ pub(crate) async fn claim<H: Host>(
     let id = identity(&deployment, &req.session_id, req.turn_id);
     let ticket = grant.ticket.as_ref().unwrap_or(&Value::Null);
     let resource = ticket["vm"].as_str().unwrap_or(&grant.endpoint.host_id);
-    let now = now_epoch_ms();
     let attach = resume || previous.as_ref().is_some_and(|r| r.turn_id >= req.turn_id);
     let receipt = if attach {
         let mut old = previous
             .clone()
             .filter(|r| r.turn_id == req.turn_id)
             .ok_or_else(interrupted)?;
-        if old.operation_id != id || old.resource != resource || old.deadline <= now {
+        if old.operation_id != id || old.resource != resource {
             old.finish(host, &req.session_id, false).await?;
             old.release(host).await;
             return Err(interrupted());
         }
-        old.last_seen = now;
         old.owner_epoch += 1;
         old.lease = ticket["operation_id"].as_u64();
         old.generation = ticket["generation"].as_u64().unwrap_or(0);
@@ -133,8 +123,6 @@ pub(crate) async fn claim<H: Host>(
             lease: ticket["operation_id"].as_u64(),
             owner_epoch: 1,
             phase: "dispatching".to_owned(),
-            deadline: now + 3_600_000,
-            last_seen: now,
             result_ref: None,
         }
     };
@@ -181,7 +169,6 @@ impl Receipt {
     ) -> Result<(), HostError> {
         let key = format!("operation:{session}");
         let mut done = self.clone();
-        done.last_seen = now_epoch_ms();
         done.lease = None;
         done.phase = if success { "completed" } else { "failed" }.to_owned();
         done.result_ref = success.then(|| format!("/v1/operations/{}", self.operation_id));

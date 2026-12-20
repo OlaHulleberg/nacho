@@ -14,6 +14,11 @@ mod schedule;
 mod timer;
 
 #[cfg(target_arch = "wasm32")]
+use std::sync::Arc;
+#[cfg(target_arch = "wasm32")]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(target_arch = "wasm32")]
 use futures_util::future::try_join;
 #[cfg(target_arch = "wasm32")]
 use nacho_acp_host_boat::LeaseLock;
@@ -27,7 +32,7 @@ use worker::{Env, State, Storage, send::SendWrapper};
 #[cfg(target_arch = "wasm32")]
 use boat::Connection;
 #[cfg(target_arch = "wasm32")]
-use schedule::{Grant, MAX_OPERATION, MINUTE, Schedule, Ticket};
+use schedule::{Grant, HOLDER_ACTIVE_GRACE_MS, MAX_OPERATION, MINUTE, Schedule, Ticket};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use timer::TimerPlugin;
 
@@ -177,6 +182,7 @@ pub(crate) struct Owner {
     transition: LeaseLock,
     env: Env,
     pool: bool,
+    last_turn: Arc<AtomicU64>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -274,12 +280,18 @@ impl AlarmDriver for Owner {
 
 #[cfg(target_arch = "wasm32")]
 impl Owner {
-    pub fn new(state: &State, env: &Env, pool: bool) -> Self {
+    pub fn new(
+        state: &State,
+        env: &Env,
+        pool: bool,
+        last_turn: Arc<AtomicU64>,
+    ) -> Self {
         Self {
             storage: SendWrapper::new(state.storage()),
             transition: LeaseLock::default(),
             env: env.clone(),
             pool,
+            last_turn,
         }
     }
 
@@ -617,6 +629,11 @@ impl Owner {
         };
         if lease.owner_epoch != epoch || lease.next_alarm() > now {
             return Ok(LeaseCheck::ok());
+        }
+        let last_turn = self.last_turn.load(Ordering::Relaxed);
+        let active_turn = last_turn != 0 && crate::busy::recent(Some(last_turn), now);
+        if active_turn {
+            lease.hold_active(now.saturating_add(HOLDER_ACTIVE_GRACE_MS));
         }
         lease.expire(now);
         lease.owner_epoch = next;

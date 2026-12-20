@@ -21,7 +21,7 @@ After a disconnect, use the same authorization headers for both reads.
 - `GET /v1/operations/{id}/stream` waits with SSE keepalives and emits only the terminal frame. This avoids replay of tool activity.
 - Treat missing (404), evicted (410) and interrupted operations as interrupted. Never submit the prompt again to recover it.
 
-Keep `NACHO_ACP_STATE_DIR` (default `~/.nacho/acp-proxy`) private and persistent across restarts. One proxy process owns this directory. Its SQLite journal stores session identifiers and terminal answers or errors. On restart, unfinished operations become interrupted. The journal limits active operations to 64 for up to one hour each, keeps 256 recent terminal frames up to 1 MiB each and retains IDs for 24 hours, pruning on admission. Oversized frames become explicit errors. Admission returns HTTP 429 at 16,384 retained IDs. Clients must never reuse expired IDs.
+Keep `NACHO_ACP_STATE_DIR` (default `~/.nacho/acp-proxy`) private and persistent across restarts. One proxy process owns this directory. Its SQLite journal stores session identifiers and terminal answers or errors. On restart, unfinished operations become interrupted. The journal limits active operations to 64, stops an operation after one hour without activity, keeps 256 recent terminal frames up to 1 MiB each and retains IDs for 24 hours, pruning on admission. Oversized frames become explicit errors. Admission returns HTTP 429 at 16,384 retained IDs. Clients must never reuse expired IDs.
 
 Run the local process reset gate from the repository root on Unix.
 

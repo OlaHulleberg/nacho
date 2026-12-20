@@ -926,7 +926,7 @@ fn is_pre_first_byte_transport_error(err: &HostError) -> bool {
     }
     match err.code.as_str() {
         "network" | "network_error" | "transport" => true,
-        "http_timeout" => !lower.contains("3600000ms"),
+        "http_timeout" => true,
         "http" => [
             "error sending request",
             "connection refused",

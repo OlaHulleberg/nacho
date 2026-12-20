@@ -1703,3 +1703,39 @@ mod probe_cache;
 mod probe_pool;
 pub(crate) mod safety;
 mod standby_pool;
+
+#[tokio::test(start_paused = true)]
+async fn operation_idle_timeout_resets_while_activity_continues() {
+    let (tx, mut rx) = tokio::sync::watch::channel(0_u64);
+    let run = async move {
+        for seq in 1..=4 {
+            tokio::time::sleep(std::time::Duration::from_secs(1_800)).await;
+            let _ = tx.send(seq);
+        }
+        Ok("done".to_owned())
+    };
+    let outcome = crate::run_operation_with_idle_timeout(
+        run,
+        &mut rx,
+        std::time::Duration::from_secs(3_600),
+    )
+    .await;
+    assert_eq!(outcome.unwrap(), "done");
+}
+
+#[tokio::test(start_paused = true)]
+async fn operation_idle_timeout_stops_when_activity_stalls() {
+    let (_tx, mut rx) = tokio::sync::watch::channel(0_u64);
+    let run = async {
+        tokio::time::sleep(std::time::Duration::from_secs(7_200)).await;
+        Ok("done".to_owned())
+    };
+    let outcome = crate::run_operation_with_idle_timeout(
+        run,
+        &mut rx,
+        std::time::Duration::from_secs(3_600),
+    )
+    .await;
+    let error = outcome.unwrap_err();
+    assert!(error.contains("idle timeout"));
+}

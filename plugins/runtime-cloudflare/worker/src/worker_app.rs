@@ -7,6 +7,8 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
 use std::sync::Arc;
+#[cfg(target_arch = "wasm32")]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(target_arch = "wasm32")]
 use crate::{
@@ -567,13 +569,11 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
     };
     let namespace = env.durable_object(SESSION_BINDING)?;
     let stub = namespace.id_from_name(name)?.get_stub()?;
-    let response = crate::deadline::within(crate::deadline::MAX_MS, stub.fetch_with_request(req))
-        .await
-        .ok_or_else(|| worker::Error::RustError("Durable Object request timed out".into()))?;
+    let response = stub.fetch_with_request(req).await?;
     if path == "/sync/devices/revoke" {
         account::edge::invalidate();
     }
-    response
+    Ok(response)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -583,6 +583,7 @@ pub struct NachoSessionDo {
     account_ready: std::cell::Cell<bool>,
     fast_tables_ready: std::cell::Cell<bool>,
     last_turn: Rc<std::cell::Cell<Option<u64>>>,
+    turn_heartbeat: Arc<AtomicU64>,
     vfs_tracker_ready: std::cell::Cell<bool>,
     origin: Arc<std::sync::OnceLock<String>>,
     kernel: std::cell::OnceCell<Kernel>,
@@ -1086,7 +1087,9 @@ impl NachoSessionDo {
                 return json_response(&setup, 200).map(Some);
             }
             ("POST", "/internal/turn-heartbeat") => {
-                self.last_turn.set(Some(js_sys::Date::now() as u64));
+                let now = js_sys::Date::now() as u64;
+                self.last_turn.set(Some(now));
+                self.turn_heartbeat.store(now, Ordering::Relaxed);
                 return json_response(&true, 200).map(Some);
             }
             ("GET", "/pool/busy") => {
@@ -1318,16 +1321,24 @@ impl DurableObject for NachoSessionDo {
         let state = Arc::new(state);
         let hub = StreamHub::default();
         let turns = turns::TurnHost::new(state.clone(), env.clone(), hub.clone());
+        let last_turn = Rc::new(std::cell::Cell::new(None));
+        let turn_heartbeat = Arc::new(AtomicU64::new(0));
         Self {
             role,
             account_ready: Default::default(),
             fast_tables_ready: Default::default(),
-            last_turn: Rc::new(std::cell::Cell::new(None)),
+            last_turn: last_turn.clone(),
+            turn_heartbeat: turn_heartbeat.clone(),
             vfs_tracker_ready: std::cell::Cell::new(false),
             origin: Arc::default(),
             kernel: std::cell::OnceCell::new(),
             boot: LeaseLock::default(),
-            alarms: Arc::new(alarm::Owner::new(state.as_ref(), &env, role == Role::Pool)),
+            alarms: Arc::new(alarm::Owner::new(
+                state.as_ref(),
+                &env,
+                role == Role::Pool,
+                turn_heartbeat,
+            )),
             resume_inflight: Rc::new(RefCell::new(BTreeSet::new())),
             updates: Rc::new(pool::updates::Coordinator::default()),
             hub,

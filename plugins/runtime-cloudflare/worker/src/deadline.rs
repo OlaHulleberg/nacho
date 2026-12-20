@@ -1,11 +1,6 @@
 pub(crate) const DEFAULT_MS: u64 = 60_000;
-pub(crate) const MAX_MS: u64 = 3_600_000;
-
 pub(crate) fn request_ms(timeout: Option<u64>) -> u64 {
-    timeout
-        .filter(|ms| *ms > 0)
-        .unwrap_or(DEFAULT_MS)
-        .min(MAX_MS)
+    timeout.filter(|ms| *ms > 0).unwrap_or(DEFAULT_MS)
 }
 
 pub(crate) fn exec_ms(requested: u64) -> u64 {
@@ -37,6 +32,6 @@ mod tests {
         for ms in [1_500, 30_000, 300_000, 665_000] {
             assert_eq!(request_ms(Some(ms)), ms);
         }
-        assert_eq!(request_ms(Some(u64::MAX)), MAX_MS);
+        assert_eq!(request_ms(Some(u64::MAX)), u64::MAX);
     }
 }

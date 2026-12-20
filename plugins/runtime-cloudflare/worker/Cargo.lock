@@ -564,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.42"
+version = "0.1.43"
 dependencies = [
  "getrandom",
  "js-sys",
@@ -676,7 +676,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-host-cf"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "base64",
  "futures-channel",
@@ -1021,7 +1021,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-workbench"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

@@ -199,12 +199,13 @@ impl CfHttpPlugin {
             protocol: &req.protocol,
             extractor: req.delta_extractor.as_ref(),
         };
-        let body = race_timeout(
-            read_sse_stream(&mut response, self.context(), &line_spec),
-            deadline::MAX_MS,
-            controller,
-        )
-        .await?;
+        let body = match read_sse_stream(&mut response, self.context(), &line_spec).await {
+            Ok(body) => body,
+            Err(error) => {
+                controller.abort();
+                return Err(error);
+            }
+        };
         Ok(http::HttpResponse {
             status,
             headers,

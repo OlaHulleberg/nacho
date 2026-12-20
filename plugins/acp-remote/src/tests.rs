@@ -1896,7 +1896,7 @@ fn disconnect_and_repeated_resume_only_read_the_original_operation() {
     assert_eq!(receipt["owner_epoch"], 3);
     assert_eq!(receipt["phase"], "completed");
     assert!(!receipt.to_string().contains("proxy-secret"));
-    receipt["deadline"] = Value::from(0);
+    receipt["operation_id"] = Value::from("superseded");
     drop(kv);
     let err = block_on(api::dispatch(
         &host,
