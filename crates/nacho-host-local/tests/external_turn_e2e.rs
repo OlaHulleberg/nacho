@@ -513,7 +513,7 @@ async fn wasm_external_turn_lifecycle_failure_restart_and_clear() -> Result<(), 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn native_external_turn_stop_and_steer_rejection() -> Result<(), Box<dyn Error>> {
+async fn native_external_turn_stop_and_queued_steer_cleared() -> Result<(), Box<dyn Error>> {
     let (kernel, _) = boot_full_kernel_with_options(None, true).await?;
     let ext = Arc::new(FakeExternalLoop::holding("late answer"));
     kernel.register_plugin(ext.clone(), Payload::empty()).await?;
@@ -523,17 +523,14 @@ async fn native_external_turn_stop_and_steer_rejection() -> Result<(), Box<dyn E
     let turn_fut = call_json::<_, TurnRes>(&kernel, services::LOOP, "run_turn", &req);
     let stop_fut = async {
         ext.started.notified().await;
-        let Err(steer_err) = kernel
+        let steer = kernel
             .call_service(
                 services::LOOP,
                 "steer",
                 Payload::json(&json!({ "session_id": "ext-stop", "content": "nope" }))?,
             )
-            .await
-        else {
-            return Err("steer must be rejected during external turn".into());
-        };
-        assert!(steer_err.to_string().contains("steer_unsupported"));
+            .await?;
+        assert_eq!(steer.parse_json::<Value>()?["queued"], 1);
         kernel
             .call_service(
                 services::LOOP,
@@ -571,5 +568,11 @@ async fn native_external_turn_stop_and_steer_rejection() -> Result<(), Box<dyn E
     )
     .await?;
     assert!(events.events.iter().any(|ev| ev.kind == "cancelled"));
+    assert!(
+        events
+            .events
+            .iter()
+            .all(|ev| ev.payload["content"] != json!("nope"))
+    );
     Ok(())
 }

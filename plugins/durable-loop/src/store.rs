@@ -210,15 +210,6 @@ pub(crate) async fn finish_turn<H: Host>(host: &H, session_id: &str) {
     let _ = put_status(host, session_id, &status).await;
 }
 
-pub(crate) async fn is_external_running<H: Host>(
-    host: &H,
-    session_id: &str,
-) -> Result<bool, HostError> {
-    Ok(get_status(host, session_id)
-        .await?
-        .is_some_and(|status| status.running && status.external))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ExternalReceipt {
     pub service: String,
@@ -424,6 +415,25 @@ pub(crate) async fn enqueue_steer<H: Host>(
     let count = items.len();
     save_inbox(host, &request.session_id, &items).await?;
     Ok(count)
+}
+
+pub(crate) async fn take_next_steer<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<Option<PreModelMessage>, HostError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let _guard = inbox_lock(session_id).lock_owned().await;
+    let mut items = load_inbox(host, session_id).await?;
+    if items.is_empty() {
+        return Ok(None);
+    }
+    let next = items.remove(0);
+    if items.is_empty() {
+        delete_key(host, INBOX_NS, session_id).await;
+    } else {
+        save_inbox(host, session_id, &items).await?;
+    }
+    Ok(Some(next))
 }
 
 pub(crate) async fn drain_steer<H: Host>(
