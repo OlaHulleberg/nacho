@@ -48,6 +48,7 @@ pub(crate) async fn dispatch<H: Host>(
         "run_command" => encode(&commands::run_command(host, decode(input)?).await?),
         "followups_read" => followups_read(host, decode(input)?).await,
         "followups_apply" => followups_apply(host, decode(input)?).await,
+        "run_followups" => run_followups(host, decode(input)?).await,
         "resolve_tool_approval" => {
             let response = driver::resolve_pending_tool(host, decode(input)?).await?;
             encode(&response)
@@ -168,10 +169,20 @@ async fn followups_apply<H: Host>(host: &H, request: FollowUpApplyReq) -> Result
     encode(&result)
 }
 
+async fn run_followups<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostError> {
+    if let Some(response) = driver::run_followups(host, &request.session_id).await? {
+        return encode(&response);
+    }
+    if let Some(checkpoint) = store::load(host, &request.session_id).await? {
+        return encode(&crate::machine::turn_response(&checkpoint, 0));
+    }
+    Ok(Value::Null)
+}
+
 async fn schedule_followup_resume<H: Host>(host: &H, session_id: &str) {
     let request = ScheduleTimerReq {
         timer_id: Some(format!("followup-resume:{session_id}")),
-        delay_ms: 30,
+        delay_ms: 50,
         topic: FOLLOWUP_RESUME_TOPIC.to_owned(),
         payload: json!({ "session_id": session_id }),
         owner_plugin_id: crate::manifest::ID.to_owned(),

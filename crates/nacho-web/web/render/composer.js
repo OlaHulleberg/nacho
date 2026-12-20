@@ -136,6 +136,7 @@ export function renderComposer(node, ctx) {
     if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return null;
     const chord = event.key === "Enter" ? "Enter" : event.key === "Tab" ? "Tab" : null;
     if (!chord) return null;
+    if (chord === "Tab" && entry.value.trim() === "" && pending.length === 0) return null;
     return bindings.find((binding) => binding && binding.chord === chord) ?? null;
   };
   /** @param {HTMLTextAreaElement} el */

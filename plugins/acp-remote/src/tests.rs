@@ -2467,3 +2467,52 @@ fn delegated_child_grant_routes_mcp_callback_to_root_session() {
     .unwrap();
     assert_eq!(legacy.url, "https://worker.example.com/sessions/root-2/mcp");
 }
+
+#[test]
+fn cancel_requested_cancels_only_active_acp_operations() {
+    use serde_json::json;
+
+    let host = setup_configured_host();
+    let request = json!({ "session_id": "sess-42" });
+    block_on(api::handle_event(
+        &host,
+        topics::AGENT_CANCEL_REQUESTED,
+        request.clone(),
+    ))
+    .unwrap();
+    assert!(host.http_requests.lock().unwrap().is_empty());
+
+    let key = (
+        crate::manifest::NAMESPACE.to_owned(),
+        "operation:sess-42".to_owned(),
+    );
+    host.kv
+        .lock()
+        .unwrap()
+        .insert(key.clone(), json!({ "phase": "completed" }));
+    block_on(api::handle_event(
+        &host,
+        topics::AGENT_CANCEL_REQUESTED,
+        request.clone(),
+    ))
+    .unwrap();
+    assert!(host.http_requests.lock().unwrap().is_empty());
+
+    host.kv
+        .lock()
+        .unwrap()
+        .insert(key, json!({ "phase": "dispatching" }));
+    block_on(api::handle_event(
+        &host,
+        topics::AGENT_CANCEL_REQUESTED,
+        request,
+    ))
+    .unwrap();
+    let requests = host.http_requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].0,
+        "https://acp.example.com/v1/sessions/sess-42/cancel"
+    );
+    assert_eq!(requests[0].1, Some(json!({})));
+}

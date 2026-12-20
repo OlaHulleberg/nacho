@@ -253,6 +253,10 @@ test("composer submit bindings route enter and tab to their targets", async () =
   await tick();
   win.flushFrames();
   const area = root.querySelector(".n-composer-input");
+  const emptyTab = new FakeEvent("keydown", { key: "Tab", bubbles: true });
+  area.dispatchEvent(emptyTab);
+  assert.equal(emptyTab.defaultPrevented, false);
+  assert.equal(transport.actions.length, 0);
   area.value = "first";
   area.dispatchEvent(new FakeEvent("input", { bubbles: true }));
   const tab = new FakeEvent("keydown", { key: "Tab", bubbles: true });

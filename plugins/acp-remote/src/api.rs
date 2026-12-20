@@ -131,6 +131,21 @@ pub(crate) async fn handle_event<H: Host>(
     if topic == topics::UI_UPDATED {
         return handle_ui_updated(host, &payload).await;
     }
+    if topic == topics::AGENT_CANCEL_REQUESTED {
+        if let Some(session_id) = payload
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            && crate::operation::active(host, session_id).await
+        {
+            let request = AcpSessionReq {
+                session_id: session_id.to_owned(),
+            };
+            let _ = cancel_session(host, request).await;
+        }
+        return Ok(());
+    }
     if cloud::selected(host).await? {
         return Ok(());
     }
