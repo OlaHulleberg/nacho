@@ -586,10 +586,7 @@ impl ProxyStatusState {
 }
 
 fn proxy_reasoning_label(text: &str) -> Option<String> {
-    let paragraph = text
-        .rsplit(|ch| ch == '\n' || ch == '\r')
-        .next()?
-        .trim();
+    let paragraph = text.rsplit(['\n', '\r']).next()?.trim();
     if paragraph.is_empty() {
         return None;
     }
