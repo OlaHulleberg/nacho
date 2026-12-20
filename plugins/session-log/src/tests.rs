@@ -164,7 +164,7 @@ impl Store for FakeStore {
                 data,
             })
             .filter(|entry| entry.seq > after_seq)
-            .take(limit.unwrap_or(usize::MAX))
+            .take(limit.unwrap_or(100))
             .collect())
     }
 
@@ -273,6 +273,23 @@ fn appends_emits_and_reads_events() {
     assert_eq!(response.events.len(), 1);
     assert_eq!(response.events[0].kind, "assistant");
     assert_eq!(store.with(|state| state.emitted.len()), 2);
+}
+
+#[test]
+fn get_events_reads_all_pages_when_limit_is_omitted() {
+    let store = FakeStore::default();
+    call(&store, "create_session", &session("s1", "Session"));
+    for index in 0..1_105 {
+        block_on(store.log_append("session:s1", json!({"index": index}))).expect("append");
+    }
+    let response: GetEventsRes = serde_json::from_value(call(
+        &store,
+        "get_events",
+        &json!({"session_id": "s1", "after_seq": 0}),
+    ))
+    .expect("events");
+    assert_eq!(response.events.len(), 1_105);
+    assert_eq!(response.events.last().map(|event| event.seq), Some(1_105));
 }
 
 #[test]

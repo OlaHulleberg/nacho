@@ -12,6 +12,8 @@ use serde_json::Value;
 
 use crate::fault::Fault;
 
+const READ_PAGE: usize = 1_000;
+
 #[cfg(target_arch = "wasm32")]
 pub trait MaybeSend {}
 
@@ -79,6 +81,37 @@ pub trait Store {
         after_seq: u64,
         limit: Option<usize>,
     ) -> impl Future<Output = Result<Vec<LogEntry>, Fault>> + MaybeSend;
+
+    fn log_read_all(
+        &self,
+        stream: &str,
+        after_seq: u64,
+        limit: Option<usize>,
+    ) -> impl Future<Output = Result<Vec<LogEntry>, Fault>> + MaybeSend
+    where
+        Self: Sync,
+    {
+        async move {
+            if let Some(limit) = limit {
+                return self.log_read(stream, after_seq, Some(limit)).await;
+            }
+            let mut entries = Vec::new();
+            let mut cursor = after_seq;
+            loop {
+                let page = self.log_read(stream, cursor, Some(READ_PAGE)).await?;
+                let Some(last) = page.last().map(|entry| entry.seq) else {
+                    break;
+                };
+                let short = page.len() < READ_PAGE;
+                entries.extend(page);
+                if short {
+                    break;
+                }
+                cursor = last;
+            }
+            Ok(entries)
+        }
+    }
 
     fn emit(&self, topic: &str, data: Value) -> impl Future<Output = Result<(), Fault>> + MaybeSend;
 }

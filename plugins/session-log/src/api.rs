@@ -128,7 +128,7 @@ async fn get_events<S: Store + Sync>(
     request: GetEventsReq,
 ) -> Result<Value, Fault> {
     let entries = store
-        .log_read(&codec::stream(&request.session_id), request.after_seq, request.limit)
+        .log_read_all(&codec::stream(&request.session_id), request.after_seq, request.limit)
         .await?;
     let events = entries
         .iter()
@@ -210,7 +210,7 @@ async fn read_up_to<S: Store + Sync>(
     session_id: &str,
     up_to_seq: Option<u64>,
 ) -> Result<Vec<LogEntry>, Fault> {
-    let entries = store.log_read(&codec::stream(session_id), 0, None).await?;
+    let entries = store.log_read_all(&codec::stream(session_id), 0, None).await?;
     Ok(entries
         .into_iter()
         .filter(|entry| up_to_seq.is_none_or(|limit| entry.seq <= limit))

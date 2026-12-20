@@ -82,7 +82,7 @@ impl SessionLogPlugin {
                 });
             }
         }
-        let entries = poll_once(store.log_read(&stream, req.after_seq, req.limit))??;
+        let entries = poll_once(store.log_read_all(&stream, req.after_seq, req.limit))??;
         let last_seq = entries.last().map_or(0, |entry| entry.seq);
         let events = entries
             .iter()

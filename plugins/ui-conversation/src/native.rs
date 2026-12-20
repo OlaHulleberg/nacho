@@ -140,7 +140,7 @@ impl ConversationNativePlugin {
         };
         if let Some((version, mode, mut frame)) = tail_plan {
             let fp = chat::subagents_fingerprint(host, frame.session_id.as_deref()).await;
-            if frame.subagents_fp == fp {
+            if mode != CacheMode::Clean && frame.subagents_fp == fp {
                 if mode == CacheMode::TailReloadDrafts {
                     frame.live = chat::reload_live_drafts(host, frame.session_id.as_deref()).await;
                 }

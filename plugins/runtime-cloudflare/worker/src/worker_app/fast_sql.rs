@@ -40,8 +40,26 @@ fn read_events(
     limit: Option<usize>,
 ) -> Result<Vec<SessionEvent>, KernelError> {
     let stream = format!("session:{session_id}");
-    let capped = limit.unwrap_or(DEFAULT_LOG_LIMIT).min(MAX_LOG_LIMIT);
-    let rows = sql.read_logs_json(&stream, after_seq, capped)?;
+    let rows = match limit {
+        Some(limit) => sql.read_logs_json(&stream, after_seq, limit.min(MAX_LOG_LIMIT))?,
+        None => {
+            let mut rows = Vec::new();
+            let mut cursor = after_seq;
+            loop {
+                let page = sql.read_logs_json(&stream, cursor, DEFAULT_LOG_LIMIT)?;
+                let Some(last) = page.last().map(|(seq, _)| *seq) else {
+                    break;
+                };
+                let short = page.len() < DEFAULT_LOG_LIMIT;
+                rows.extend(page);
+                if short {
+                    break;
+                }
+                cursor = last;
+            }
+            rows
+        }
+    };
     Ok(rows
         .into_iter()
         .map(|(seq, data)| event_from_record(seq, session_id, &data))

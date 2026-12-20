@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "session-log"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

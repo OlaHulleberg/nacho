@@ -5,7 +5,7 @@ use nacho_contracts::services;
 use nacho_contracts::session::{GetEventsReq, GetEventsRes};
 use nacho_contracts::storage::{
     KvComparePutReq, KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
-    LogAppendReq, LogAppendRes, LogEntry, LogReadReq, LogReadRes,
+    LogAppendReq, LogAppendRes, LogEntry, LogReadReq, LogReadRes, LogTailReq,
 };
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde::Serialize;
@@ -40,6 +40,15 @@ impl<'a> NativeStore<'a> {
         let input = Payload::json(request)?;
         self.ctx.call_service(services::STORAGE, method, input).await?;
         Ok(())
+    }
+
+    async fn log_tail_seq(&self, stream: &str) -> Result<Option<u64>, Fault> {
+        let request = LogTailReq {
+            stream: stream.to_owned(),
+            limit: 1,
+        };
+        let response: LogReadRes = self.call("log_tail", &request).await?;
+        Ok(response.entries.last().map(|entry| entry.seq))
     }
 }
 
@@ -127,9 +136,14 @@ impl Store for NativeStore<'_> {
     }
 }
 
+struct CachedEvents {
+    last_seq: u64,
+    bytes: Arc<[u8]>,
+}
+
 pub struct SessionLogNativePlugin {
     context: Mutex<Option<Context>>,
-    events_cache: RwLock<HashMap<String, Arc<[u8]>>>,
+    events_cache: RwLock<HashMap<String, CachedEvents>>,
 }
 
 impl SessionLogNativePlugin {
@@ -159,15 +173,23 @@ impl SessionLogNativePlugin {
     ) -> Result<Payload, KernelError> {
         let req: GetEventsReq = codec::decode(body)?;
         let cacheable = req.after_seq == 0 && req.limit.is_none();
-        if cacheable {
+        let stream = codec::stream(&req.session_id);
+        let tail_seq = if cacheable {
+            store.log_tail_seq(&stream).await.ok()
+        } else {
+            None
+        };
+        if let Some(latest) = tail_seq {
+            let expected = latest.unwrap_or(0);
             let guard = self.events_cache.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(bytes) = guard.get(&req.session_id) {
-                return Ok(json_payload(bytes));
+            if let Some(entry) = guard.get(&req.session_id)
+                && entry.last_seq == expected
+            {
+                return Ok(json_payload(&entry.bytes));
             }
         }
-        let entries = store
-            .log_read(&codec::stream(&req.session_id), req.after_seq, req.limit)
-            .await?;
+        let entries = store.log_read_all(&stream, req.after_seq, req.limit).await?;
+        let last_seq = entries.last().map_or(0, |entry| entry.seq);
         let events = entries
             .iter()
             .map(|entry| codec::event_from_record(entry.seq, &req.session_id, &entry.data))
@@ -175,7 +197,13 @@ impl SessionLogNativePlugin {
         let payload = Payload::json(&GetEventsRes { events })?;
         if cacheable {
             let mut guard = self.events_cache.write().unwrap_or_else(|e| e.into_inner());
-            guard.insert(req.session_id, Arc::from(payload.body.as_slice()));
+            guard.insert(
+                req.session_id,
+                CachedEvents {
+                    last_seq,
+                    bytes: Arc::from(payload.body.as_slice()),
+                },
+            );
         }
         Ok(payload)
     }
