@@ -7,7 +7,8 @@ use std::collections::{HashMap, HashSet};
 #[derive(Default)]
 pub struct Drafts {
     pub active: HashMap<String, String>,
-    pending: HashSet<String>,
+    pending: HashMap<String, u64>,
+    next_pending: u64,
     pub edited: HashSet<String>,
     refocus: HashSet<String>,
     replaced: HashMap<String, Entity<TextareaState>>,
@@ -15,6 +16,7 @@ pub struct Drafts {
 
 pub(super) struct Submission {
     key: String,
+    token: u64,
     editor: Entity<TextareaState>,
     images: Vec<PendingImage>,
     files: Vec<PendingFile>,
@@ -38,7 +40,7 @@ impl NachoApp {
         let local = self.local_fields(ids);
         !local.is_empty()
             && (self.composer_has_uploading_files(&local)
-                || local.iter().any(|k| self.drafts.pending.contains(k))
+                || local.iter().any(|k| self.drafts.pending.contains_key(k))
                 || local.iter().all(|k| {
                     self.composers
                         .get(k)
@@ -55,7 +57,7 @@ impl NachoApp {
         window: &Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        if ids.iter().any(|id| self.drafts.pending.contains(id)) {
+        if ids.iter().any(|id| self.drafts.pending.contains_key(id)) {
             return;
         }
         let mut submissions = Vec::new();
@@ -69,10 +71,13 @@ impl NachoApp {
                 if editor.focus_handle(cx).is_focused(window) {
                     self.drafts.refocus.insert(key.clone());
                 }
-                self.drafts.pending.insert(key.clone());
+                self.drafts.next_pending = self.drafts.next_pending.wrapping_add(1);
+                let token = self.drafts.next_pending;
+                self.drafts.pending.insert(key.clone(), token);
                 self.drafts.edited.remove(key);
                 submissions.push(Submission {
                     key: key.clone(),
+                    token,
                     editor,
                     images: self.composer_attachments.remove(key).unwrap_or_default(),
                     files: self.composer_files.remove(key).unwrap_or_default(),
@@ -91,11 +96,14 @@ impl NachoApp {
     fn finish_submission(&mut self, submission: Submission, accepted: bool) {
         let Submission {
             key,
+            token,
             editor,
             images,
             files,
         } = submission;
-        self.drafts.pending.remove(&key);
+        if self.drafts.pending.get(&key) == Some(&token) {
+            self.drafts.pending.remove(&key);
+        }
         let edited = self.drafts.edited.remove(&key);
         if accepted {
             return;
@@ -112,6 +120,10 @@ impl NachoApp {
 }
 
 impl Drafts {
+    pub(super) fn detach_pending(&mut self, key: &str) {
+        self.pending.remove(key);
+    }
+
     pub fn focus_editor(
         &mut self,
         key: &str,
@@ -165,5 +177,18 @@ mod tests {
             }
             .key(&["first".into(), "dock".into()], None)
         );
+    }
+
+    #[test]
+    fn detached_submissions_do_not_block_reused_composer_keys() {
+        let mut drafts = Drafts::default();
+        drafts.pending.insert("draft".into(), 1);
+        drafts.detach_pending("draft");
+        assert!(!drafts.pending.contains_key("draft"));
+        drafts.pending.insert("draft".into(), 2);
+        if drafts.pending.get("draft") == Some(&1) {
+            drafts.pending.remove("draft");
+        }
+        assert_eq!(drafts.pending.get("draft"), Some(&2));
     }
 }

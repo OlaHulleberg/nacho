@@ -239,7 +239,8 @@ impl NachoApp {
             return;
         };
         let surface_id = req.surface_id.clone();
-        self.begin_dispatched_action(&req, cx);
+        let track_pending = drafts.is_empty();
+        self.begin_dispatched_action(&req, track_pending, cx);
         let runtime = Arc::clone(&self.runtime);
         let snapshot_gen = Arc::clone(&self.snapshot_gen);
         let synced_version = Arc::clone(&self.synced_version);
@@ -294,11 +295,18 @@ impl NachoApp {
         .detach();
     }
 
-    fn begin_dispatched_action(&mut self, req: &UiActionReq, cx: &mut Context<Self>) {
+    fn begin_dispatched_action(
+        &mut self,
+        req: &UiActionReq,
+        track_pending: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.begin_preview(req);
         self.exits
             .begin_for_action(self.ui_root.as_deref(), req, Instant::now());
-        self.mark_action_pending(&req.surface_id, cx);
+        if track_pending {
+            self.mark_action_pending(&req.surface_id, cx);
+        }
     }
 
     fn finish_dispatched_action(&mut self, done: ActionCompletion, cx: &mut Context<Self>) {
