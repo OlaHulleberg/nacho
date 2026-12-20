@@ -1,7 +1,7 @@
 use nacho_contracts::ui::{DiffLine, DiffLineKind, FontWeightSpec, TextSize, UiNode, UiTone};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Gauge, Paragraph, Widget, Wrap};
 
@@ -217,11 +217,48 @@ fn render_spinner(ctx: &RenderCtx<'_>, label: Option<&str>, area: Rect, buf: &mu
     )];
     if let Some(text) = label {
         spans.push(Span::styled(
-            format!(" {text}"),
+            " ".to_owned(),
             Style::default().fg(ctx.palette.muted).bg(ctx.parent_bg),
+        ));
+        spans.extend(shimmer_spans(
+            ctx,
+            text,
+            usize::from(area.width.saturating_sub(2)),
         ));
     }
     Paragraph::new(Line::from(spans)).render(area, buf);
+}
+
+fn shimmer_spans(ctx: &RenderCtx<'_>, text: &str, max_chars: usize) -> Vec<Span<'static>> {
+    let mut chars: Vec<char> = text.chars().collect();
+    if max_chars > 0 && chars.len() > max_chars {
+        chars = chars.split_off(chars.len() - max_chars);
+    }
+    let span = chars.len().saturating_sub(1).max(1) as f32;
+    let phase = (ctx.state.spinner_frame % 18) as f32 / 18.0;
+    let center = -6.0 + phase * (span + 12.0);
+    chars
+        .into_iter()
+        .enumerate()
+        .map(|(index, ch)| {
+            let distance = (index as f32 - center).abs();
+            let band = (1.0 - distance / 6.0).clamp(0.0, 1.0);
+            let color = mix_color(ctx.palette.muted, ctx.palette.text, band.powf(1.6));
+            Span::styled(ch.to_string(), Style::default().fg(color).bg(ctx.parent_bg))
+        })
+        .collect()
+}
+
+fn mix_color(a: Color, b: Color, amount: f32) -> Color {
+    let (Color::Rgb(ar, ag, ab), Color::Rgb(br, bg, bb)) = (a, b) else {
+        return if amount > 0.5 { b } else { a };
+    };
+    let channel = |x: u8, y: u8| {
+        let start = f32::from(x);
+        let end = f32::from(y);
+        (start + amount * (end - start)).round().clamp(0.0, 255.0) as u8
+    };
+    Color::Rgb(channel(ar, br), channel(ag, bg), channel(ab, bb))
 }
 
 fn render_code(

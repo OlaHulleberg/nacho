@@ -10,7 +10,9 @@ use nacho_contracts::ui::{
     TextSize, UiNode, UiTone,
 };
 
-use crate::render_anim::{apply_animation, mount_spinner_leaf};
+use crate::render_anim::{
+    SpinnerColors, apply_animation, mount_spinner_leaf_colored,
+};
 use crate::theme::{NachoPalette, ui_mono};
 use crate::ui_renderer::{RenderCtx, tone_badge_colors, tone_dot_color, tone_fg};
 
@@ -674,12 +676,15 @@ fn render_spinner(
     palette: NachoPalette,
 ) -> AnyElement {
     let icon_px = px(f32::from(size.unwrap_or(20).max(14)));
-    let leaf = mount_spinner_leaf(
+    let leaf = mount_spinner_leaf_colored(
         rctx,
         SharedString::from(format!("spinner-leaf-{path}")),
         icon_px,
         label,
-        palette.muted,
+        SpinnerColors {
+            label: palette.muted,
+            highlight: palette.text,
+        },
     );
     if rctx.virtual_row.is_some() {
         return leaf;

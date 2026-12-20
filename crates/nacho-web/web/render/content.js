@@ -184,7 +184,7 @@ export function spinner(label, size, ctx) {
   const text = label?.trim();
   return h("div", { class: "n-spinner", role: "status" }, [
     h("img", { class: "n-spinner-img", src: ctx.assetUrl("assets/nacho-spinner.webp"), alt: "", width: dim, height: dim, style: { width: px(dim), height: px(dim) } }),
-    text ? h("span", { class: "n-spinner-label" }, text) : h("span", { class: "n-sr-only" }, "Loading"),
+    text ? h("span", { class: "n-spinner-label", "data-text": text }, text) : h("span", { class: "n-sr-only" }, "Loading"),
   ]);
 }
 
