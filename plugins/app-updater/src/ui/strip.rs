@@ -6,8 +6,8 @@ use nacho_contracts::ui::{
 };
 use serde_json::json;
 
-use super::{boxed, rich_text};
-use crate::manifest::{ID, SETTINGS_SECTION_ID, UI_SERVICE, UI_SHELL_SERVICE};
+use super::boxed;
+use crate::manifest::{ID, UI_SERVICE};
 
 pub(crate) fn dock(compact: bool, children: Vec<UiNode>) -> UiNode {
     dock_with_exit(compact, None, None, children)
@@ -122,73 +122,4 @@ pub(crate) fn progress(message: &str, compact: bool) -> UiNode {
         });
     }
     dock(compact, children)
-}
-
-pub(crate) fn summary(count: usize, compact: bool) -> UiNode {
-    let message = format!(
-        "{count} update{} installed in the background",
-        if count == 1 { "" } else { "s" }
-    );
-    let dismiss = UiNode::ActionButton {
-        id: "dismiss-update-summary".into(),
-        label: None,
-        icon: Some(if compact { "check" } else { "x" }.into()),
-        tooltip: Some(format!("Dismiss · {message}")),
-        variant: ButtonVariant::CompactIcon,
-        service: UI_SERVICE.into(),
-        plugin_id: ID.into(),
-        action_id: "dismiss_update_notice".into(),
-        payload: json!({}),
-        field_ids: vec![],
-        disabled: false,
-        loading: false,
-    };
-    if compact {
-        return dock_with_exit(
-            true,
-            Some("app-updater-summary-strip"),
-            Some("dismiss_update_notice"),
-            vec![dismiss],
-        );
-    }
-    dock_with_exit(
-        false,
-        Some("app-updater-summary-strip"),
-        Some("dismiss_update_notice"),
-        vec![summary_link(&message), dismiss],
-    )
-}
-
-fn summary_link(message: &str) -> UiNode {
-    UiNode::Clickable {
-        id: "background-update-history".into(),
-        active: false,
-        style: NodeStyle {
-            axis: Axis::Horizontal,
-            gap: Some(8),
-            flex_grow: Some(1),
-            align: Some(Align::Center),
-            ..Default::default()
-        },
-        service: UI_SHELL_SERVICE.into(),
-        plugin_id: "nacho.ui.shell".into(),
-        action_id: "set_view".into(),
-        payload: json!({"view":"settings","tab":SETTINGS_SECTION_ID}),
-        children: vec![
-            UiNode::Icon {
-                name: "check-circle".into(),
-                size: Some(16),
-                tone: UiTone::Success,
-                color: None,
-            },
-            boxed(
-                NodeStyle {
-                    flex_grow: Some(1),
-                    ..Default::default()
-                },
-                vec![rich_text(message, TextSize::Xs, UiTone::Muted, false)],
-            ),
-        ],
-        context_menu: vec![],
-    }
 }

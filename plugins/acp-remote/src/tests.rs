@@ -972,7 +972,7 @@ fn set_json_resp(slot: &Mutex<Option<HttpResponse>>, body: String) {
 }
 
 #[test]
-fn check_versions_renders_sidebar_strip_and_dismisses() {
+fn check_versions_never_renders_sidebar_strip_and_dismisses() {
     use nacho_contracts::acp_remote::{
         AcpHarnessVersionStatus, AcpProxyInstalledVersion, AcpProxyVersionsCheckRes,
     };
@@ -1008,11 +1008,8 @@ fn check_versions_renders_sidebar_strip_and_dismisses() {
     .unwrap();
     assert!(checked.len() == 1 && checked[0].update_available);
 
-    let strip = render_slot(&host, "sidebar_footer").to_string();
-    assert!(strip.contains("Demo CLI update") && strip.contains("v1.5.0 → v2.0.0"));
-    assert!(render_slot(&host, "sidebar_footer_compact")
-        .to_string()
-        .contains("acp-rail-upd-demo-cli"));
+    assert!(render_slot(&host, "sidebar_footer").is_null());
+    assert!(render_slot(&host, "sidebar_footer_compact").is_null());
 
     let _ = block_on(api::dispatch(
         &host,
@@ -1961,14 +1958,14 @@ fn cloud_renders_only_local_projection_and_reflects_pool_updates() {
     };
     refresh("list", &projection);
     assert!(render_slot(&host, "settings:acp-agents").to_string().contains("Remote host"));
-    assert!(render_slot(&host, "sidebar_footer").to_string().contains("v1.0.0 → v2.0.0"));
-    assert!(!render_slot(&host, "sidebar_footer_compact").is_null());
+    assert!(render_slot(&host, "sidebar_footer").is_null());
+    assert!(render_slot(&host, "sidebar_footer_compact").is_null());
     projection["dismissed"] = json!({"demo-cli":"2.0.0"});
     refresh("ui_action", &projection);
     assert!(render_slot(&host, "sidebar_footer").is_null());
     projection["version_statuses"][0]["latest_version"] = json!("3.0.0");
     refresh("check_versions", &projection);
-    assert!(render_slot(&host, "sidebar_footer").to_string().contains("v3.0.0"));
+    assert!(render_slot(&host, "sidebar_footer").is_null());
     projection["version_statuses"][0]["update_available"] = json!(false);
     refresh("update_harness", &projection);
     assert!(render_slot(&host, "sidebar_footer_compact").is_null());

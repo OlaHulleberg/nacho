@@ -108,11 +108,6 @@ pub(crate) async fn cached_deploy_lease<H: Host>(host: &H) -> Option<DeployLease
         .flatten()
 }
 
-pub(crate) async fn cached_active_lease_message<H: Host>(host: &H) -> Option<String> {
-    let state = cached_deploy_lease(host).await?;
-    active_lease_message(&state, now_ms())
-}
-
 pub(crate) async fn save_deploy_lease<H: Host>(
     host: &H,
     state: &DeployLeaseState,

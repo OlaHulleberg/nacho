@@ -8,7 +8,6 @@ mod manifest;
 mod models;
 mod operation;
 mod semver;
-mod sidebar_ui;
 mod store;
 mod stream;
 mod sync;

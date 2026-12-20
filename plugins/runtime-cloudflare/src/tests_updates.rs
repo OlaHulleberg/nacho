@@ -1,11 +1,7 @@
 use super::*;
-use crate::manifest::{
-    CLEAR_UPDATE_NOTICE_TOPIC, SIDEBAR_FOOTER_COMPACT_SLOT, SIDEBAR_FOOTER_SLOT,
-    SIDEBAR_UPDATES_COMPACT_ID, SIDEBAR_UPDATES_ID,
-};
+use crate::manifest::CLEAR_UPDATE_NOTICE_TOPIC;
 use crate::sidebar_ui::{WorkerUpdatePhase, WorkerUpdateState};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use nacho_contracts::ui::UiSurface;
 
 pub(super) fn release(sequence: u64) -> crate::release::Release {
     crate::release::Release {
@@ -32,18 +28,7 @@ fn render_slot(host: &FakeHost, slot: &str) -> Value {
 }
 
 #[test]
-fn sidebar_strip_returns_null_when_disconnected_or_up_to_date() {
-    let disconnected = FakeHost::default();
-    assert!(render_slot(&disconnected, SIDEBAR_FOOTER_SLOT).is_null());
-    assert!(render_slot(&disconnected, SIDEBAR_FOOTER_COMPACT_SLOT).is_null());
-
-    let current = with_config();
-    assert!(render_slot(&current, SIDEBAR_FOOTER_SLOT).is_null());
-    assert!(render_slot(&current, SIDEBAR_FOOTER_COMPACT_SLOT).is_null());
-}
-
-#[test]
-fn sidebar_strip_renders_outdated_and_updating_states() {
+fn worker_updates_never_render_in_sidebar_footer() {
     let host = FakeHost::default();
     set_config(
         &host,
@@ -52,83 +37,38 @@ fn sidebar_strip_renders_outdated_and_updating_states() {
             ..config()
         },
     );
-
-    let outdated = render_slot(&host, SIDEBAR_FOOTER_SLOT);
-    let surface: UiSurface = decode(outdated.clone()).expect("surface");
-    assert_eq!(surface.id, SIDEBAR_UPDATES_ID);
-    let text = outdated.to_string();
-    assert!(text.contains("Cloud worker update"));
-    assert!(text.contains("API 6 · build 2"));
-    assert!(text.contains("update_worker"));
-    assert!(text.contains("dismiss_worker_update"));
-
-    let compact = render_slot(&host, SIDEBAR_FOOTER_COMPACT_SLOT);
-    let compact_surface: UiSurface = decode(compact.clone()).expect("compact surface");
-    assert_eq!(compact_surface.id, SIDEBAR_UPDATES_COMPACT_ID);
-    assert!(compact.to_string().contains("upload"));
-
     block_on(crate::update::mark_updating(&host));
-    let updating = render_slot(&host, SIDEBAR_FOOTER_SLOT).to_string();
-    assert!(updating.contains("Updating worker…"));
-    assert!(
-        render_slot(&host, SIDEBAR_FOOTER_COMPACT_SLOT)
-            .to_string()
-            .contains("spinner")
-    );
+    for slot in ["sidebar_footer", "sidebar_footer_compact"] {
+        assert!(render_slot(&host, slot).is_null());
+    }
 }
 
 #[test]
-fn sidebar_strip_renders_failed_and_succeeded_states_and_clears_notice() {
+fn update_states_keep_tracking_without_sidebar_notices() {
     let host = with_config();
     block_on(crate::update::mark_failed(
         &host,
         "Cloudflare API returned 503",
     ));
-    let failed = render_slot(&host, SIDEBAR_FOOTER_SLOT).to_string();
-    assert!(failed.contains("Cloud worker update failed"));
-    assert!(failed.contains("Cloudflare API returned 503"));
-    assert!(failed.contains("Retry"));
-    assert!(
-        render_slot(&host, SIDEBAR_FOOTER_COMPACT_SLOT)
-            .to_string()
-            .contains("alert-circle")
+    assert!(render_slot(&host, "sidebar_footer").is_null());
+    assert_eq!(
+        block_on(crate::update::load_update_state(&host)).phase,
+        WorkerUpdatePhase::Failed
     );
 
     block_on(crate::update::mark_succeeded(&host));
-    let ok = render_slot(&host, SIDEBAR_FOOTER_SLOT).to_string();
-    assert!(ok.contains("Cloud worker updated"));
+    assert!(render_slot(&host, "sidebar_footer").is_null());
     assert!(host.calls().contains(&"service.timer.schedule".to_owned()));
-    assert!(
-        render_slot(&host, SIDEBAR_FOOTER_COMPACT_SLOT)
-            .to_string()
-            .contains("check-circle")
-    );
 
     block_on(api::handle_event(&host, CLEAR_UPDATE_NOTICE_TOPIC, Value::Null)).expect("clear notice");
-    assert!(render_slot(&host, SIDEBAR_FOOTER_SLOT).is_null());
-}
-
-#[test]
-fn dismiss_hides_available_worker_update() {
-    let host = FakeHost::default();
-    set_config(
-        &host,
-        CloudflareConfig {
-            available: Some(release(2)),
-            ..config()
-        },
+    assert_eq!(
+        block_on(crate::update::load_update_state(&host)).phase,
+        WorkerUpdatePhase::Idle
     );
-    let outdated = render_slot(&host, SIDEBAR_FOOTER_SLOT).to_string();
-    assert!(outdated.contains("API 6 · build 2"));
-
-    let dismiss = ui_action(&host, "dismiss_worker_update");
-    assert!(dismiss.ok);
-    assert!(render_slot(&host, SIDEBAR_FOOTER_SLOT).is_null());
-    assert!(render_slot(&host, SIDEBAR_FOOTER_COMPACT_SLOT).is_null());
 }
 
 #[test]
-fn mount_registers_sidebar_slots_and_resets_stale_updating_and_unmount_cleans_up() {
+fn mount_does_not_register_sidebar_slots_and_resets_stale_updating_and_unmount_cleans_up() {
     let host = with_config();
     block_on(crate::update::save_update_state(
         &host,
@@ -504,8 +444,7 @@ fn interrupted_update_expires_without_remounting() {
     state.expires_at_ms = Some(1);
     block_on(crate::update::save_update_state(&host, &state)).unwrap();
     block_on(api::handle_event(&host, CLEAR_UPDATE_NOTICE_TOPIC, Value::Null)).unwrap();
-    let strip = render_slot(&host, SIDEBAR_FOOTER_SLOT).to_string();
-    assert!(strip.contains("Retry") && strip.contains("timed out"));
+    assert!(render_slot(&host, "sidebar_footer").is_null());
     let list = block_on(crate::managed::dispatch(&host, "list", json!({}))).unwrap();
     assert_eq!(list[0]["status"], "failed");
     assert_eq!(list[0]["can_apply"], true);
@@ -893,8 +832,8 @@ fn lease_held_defers_without_deploying_and_overlays_updating_ui() {
     assert_eq!(list[0]["status"], "updating", "{list}");
     assert_eq!(list[0]["can_apply"], false);
     assert_eq!(list[0]["message"], "Updating via Workstation…");
-    let slot = dispatch(&host, "render_ui", json!({"slot": SIDEBAR_FOOTER_SLOT})).unwrap();
-    assert!(slot.to_string().contains("Updating via Workstation…"));
+    let slot = dispatch(&host, "render_ui", json!({"slot": "sidebar_footer"})).unwrap();
+    assert!(slot.is_null());
 }
 
 fn assert_background_skipped(host: &FakeHost, result: &Value) {

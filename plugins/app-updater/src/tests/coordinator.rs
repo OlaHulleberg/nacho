@@ -52,17 +52,15 @@ fn calls(host: &MockHost, method: &str) -> Vec<Value> {
 }
 
 async fn pin(host: &MockHost) {
-    for key in ["plugin:two", "component:service.update_provider.demo:held"] {
-        assert!(
-            ui_action(host, "set_auto_update", json!({"key":key,"checked":false}))
-                .await
-                .ok
-        );
-    }
+    assert!(
+        ui_action(host, "set_auto_update", json!({"key":"plugin:two","checked":false}))
+            .await
+            .ok
+    );
 }
 
 #[tokio::test]
-async fn migrates_explicit_false_once_and_never_applies_while_off() {
+async fn explicit_false_pauses_plugins_but_managed_components_still_update() {
     for (ns, key, value) in [
         ("app_updater", "state", json!({"auto_check":false})),
         ("app_updater", "state", json!({"auto_update":false})),
@@ -73,7 +71,8 @@ async fn migrates_explicit_false_once_and_never_applies_while_off() {
         assert!(!state::load(&host).await.unwrap().auto_update);
         event(&host, AUTO_CHECK_TOPIC).await;
         assert!(ui_action(&host, "check_updates", Value::Null).await.ok);
-        assert!(calls(&host, "apply").is_empty() && calls(&host, "apply_updates").is_empty());
+        assert!(calls(&host, "apply_updates").is_empty());
+        assert!(!calls(&host, "apply").is_empty());
         assert!(
             ui_action(&host, "set_auto_update", json!({"checked":true}))
                 .await
@@ -85,24 +84,27 @@ async fn migrates_explicit_false_once_and_never_applies_while_off() {
 }
 
 #[tokio::test]
-async fn default_on_scheduling_pins_and_dismissible_summary_without_self_update() {
+async fn default_on_scheduling_updates_components_without_sidebar_summary() {
     let host = setup();
     api::mount(&host).await.unwrap();
     let timers = calls(&host, "schedule");
-    assert_eq!(timers[0]["delay_ms"], 5000);
-    assert!((21_600_000..=21_900_000).contains(&timers[1]["delay_ms"].as_u64().unwrap()));
+    assert_eq!(timers[0]["delay_ms"], 500);
+    assert!((60_000..=65_000).contains(&timers[1]["delay_ms"].as_u64().unwrap()));
     assert!(state::load(&host).await.unwrap().auto_update);
     pin(&host).await;
     event(&host, PERIODIC_TOPIC).await;
     assert_eq!(calls(&host, "schedule").len(), 3);
     assert_eq!(
         calls(&host, "apply"),
-        [json!({"id":"engine","background":true})]
+        [
+            json!({"id":"engine","background":true}),
+            json!({"id":"held","background":true})
+        ]
     );
     assert_eq!(calls(&host, "apply_updates"), [json!({"ids":["one"]})]);
     assert!(calls(&host, "check_update").is_empty());
     let state = state::load(&host).await.unwrap();
-    assert_eq!((state.installed, state.history.len()), (2, 2));
+    assert_eq!((state.installed, state.history.len()), (3, 3));
     assert!(state.last_checked.is_some());
     let strip = api::dispatch(
         &host,
@@ -112,11 +114,7 @@ async fn default_on_scheduling_pins_and_dismissible_summary_without_self_update(
     )
     .await
     .unwrap();
-    assert!(
-        strip
-            .to_string()
-            .contains("2 updates installed in the background")
-    );
+    assert!(strip.is_null());
     assert!(
         ui_action(&host, "dismiss_update_notice", Value::Null)
             .await
@@ -140,7 +138,7 @@ async fn deferrals_are_coalesced_and_retry_only_the_affected_items() {
         json!({"deferred":true}),
     );
     event(&host, AUTO_CHECK_TOPIC).await;
-    assert_eq!(host.live().view().deferred.len(), 2);
+    assert_eq!(host.live().view().deferred.len(), 3);
     assert!(state::load(&host).await.unwrap().history.is_empty());
     event(&host, topics::AGENT_DONE).await;
     event(&host, topics::AGENT_DONE).await;
@@ -154,7 +152,7 @@ async fn deferrals_are_coalesced_and_retry_only_the_affected_items() {
     );
     event(&host, RETRY_TOPIC).await;
     event(&host, topics::AGENT_DONE).await;
-    assert_eq!(calls(&host, "apply").len(), 2);
+    assert_eq!(calls(&host, "apply").len(), 4);
     assert_eq!(calls(&host, "apply_updates").len(), 2);
     assert_eq!(calls(&host, "schedule").len(), 1);
     assert!(host.live().view().deferred.is_empty());
@@ -257,12 +255,15 @@ async fn startup_yields_to_manual_work_and_picks_up_held_changes_before_retry() 
     event(&host, RETRY_TOPIC).await;
     assert_eq!(
         calls(&host, "apply"),
-        [json!({"id":"engine","background":true})]
+        [
+            json!({"id":"engine","background":true}),
+            json!({"id":"held","background":true})
+        ]
     );
 }
 
 #[tokio::test]
-async fn owner_scoped_reconciliation_respects_eligibility_and_global_policy() {
+async fn owner_scoped_reconciliation_respects_eligibility_and_always_updates_components() {
     let host = setup();
     host.respond(services::KERNEL_CONTROL,"status",json!({"active_services":[PROVIDER],"plugins":[{"id":"owner","state":"Active","provides":[PROVIDER]}]}));
     let update = |owner: &str| {
@@ -277,10 +278,10 @@ async fn owner_scoped_reconciliation_respects_eligibility_and_global_policy() {
     assert!(calls(&host, "apply").is_empty());
     pin(&host).await;
     update("owner").await.unwrap();
-    assert_eq!(calls(&host, "apply").len(), 1);
+    assert_eq!(calls(&host, "apply").len(), 2);
     ui_action(&host, "set_auto_update", json!({"checked":false})).await;
     update("owner").await.unwrap();
-    assert_eq!(calls(&host, "apply").len(), 1);
+    assert_eq!(calls(&host, "apply").len(), 4);
 }
 
 #[tokio::test]
@@ -295,12 +296,9 @@ async fn failed_checks_are_visible_without_recording_false_success() {
     event(&host, AUTO_CHECK_TOPIC).await;
     assert!(calls(&host, "apply").is_empty());
     assert!(state::load(&host).await.unwrap().history.is_empty());
-    assert!(
-        slot(&host, SETTINGS_SLOT)
-            .await
-            .to_string()
-            .contains("Failed")
-    );
+    let view = host.live().view().clone();
+    assert!(view.failed.contains(&format!("component:{PROVIDER}:engine")));
+    assert!(!slot(&host, SETTINGS_SLOT).await.to_string().contains("Managed components"));
 }
 
 #[tokio::test]
@@ -351,7 +349,10 @@ async fn per_item_toggle_without_checked_flips_held_state_and_plugin_update_reco
     );
     assert_eq!(
         calls(&host, "apply"),
-        [json!({"id":"engine","background":true})]
+        [
+            json!({"id":"engine","background":true}),
+            json!({"id":"held","background":true})
+        ]
     );
 }
 
@@ -465,7 +466,7 @@ async fn manual_check_falls_back_when_provider_rejects_wildcard_and_parallelizes
 }
 
 #[tokio::test]
-async fn background_reconcile_skips_remote_policy_items() {
+async fn background_reconcile_skips_remote_policy_items_and_forces_fresh_checks() {
     for topic in [AUTO_CHECK_TOPIC, PERIODIC_TOPIC] {
         let host = setup();
         host.respond(
@@ -483,7 +484,7 @@ async fn background_reconcile_skips_remote_policy_items() {
         );
         assert_eq!(
             calls(&host, "check"),
-            [json!({"id":"engine","background":true})]
+            [json!({"id":"engine","background":false})]
         );
     }
 }
@@ -534,7 +535,7 @@ async fn manual_check_still_checks_remote_policy_items() {
 }
 
 #[tokio::test]
-async fn toggling_remote_policy_calls_set_policy_without_mutating_local_held() {
+async fn component_toggle_action_never_mutates_remote_policy() {
     let host = setup();
     let key = format!("component:{PROVIDER}:remote");
     host.respond(
@@ -545,8 +546,6 @@ async fn toggling_remote_policy_calls_set_policy_without_mutating_local_held() {
             "auto_update":true,"can_apply":true,"status":"current","remote_auto_update":true
         }]),
     );
-    host.respond(PROVIDER, "set_policy", Value::Null);
-    let _ = host.take_emitted();
     let disabled = ui_action(
         &host,
         "set_auto_update",
@@ -554,29 +553,7 @@ async fn toggling_remote_policy_calls_set_policy_without_mutating_local_held() {
     )
     .await;
     assert!(disabled.ok);
-    assert_eq!(
-        calls(&host, "set_policy"),
-        [json!({"id":"remote","enabled":false})]
-    );
-    assert!(!state::load(&host).await.unwrap().held.contains(&key));
-    let emitted = host.take_emitted();
-    assert!(emitted.iter().any(|(topic, _)| topic == topics::UI_UPDATED));
-
-    host.respond(
-        PROVIDER,
-        "list",
-        json!([{
-            "id":"remote","label":"Remote","category":"Runtime","target":"Remote",
-            "auto_update":true,"can_apply":true,"status":"current","remote_auto_update":false
-        }]),
-    );
-    let enabled = ui_action(&host, "set_auto_update", json!({"key":key})).await;
-    assert!(enabled.ok);
-    assert_eq!(
-        calls(&host, "set_policy").last().unwrap(),
-        &json!({"id":"remote","enabled":true})
-    );
-    assert!(!state::load(&host).await.unwrap().held.contains(&key));
+    assert!(calls(&host, "set_policy").is_empty());
 }
 
 #[tokio::test]
@@ -642,5 +619,5 @@ async fn background_update_components_schedules_timer_instead_of_blocking_caller
     )
     .await
     .unwrap();
-    assert_eq!(calls(&host, "apply").len(), 1);
+    assert_eq!(calls(&host, "apply").len(), 2);
 }

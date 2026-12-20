@@ -29,12 +29,10 @@ use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::integrations;
 use crate::manifest::{
     CONFIG_KEY, HARNESSES_KEY, HOSTS_KEY, ID, NAMESPACE, PROVIDER_ID, REFRESH_CLOUD_LIST_TOPIC,
-    SETTINGS_SECTION_ID, SETTINGS_SLOT, SIDEBAR_FOOTER_COMPACT_SLOT, SIDEBAR_FOOTER_SLOT,
-    SIDEBAR_UPDATES_COMPACT_ID, SIDEBAR_UPDATES_ID, STATIC_HOST_ID, SYNC_STALE_STATUS_TOPIC,
-    UI_SERVICE, UI_SHELL_SERVICE,
+    SETTINGS_SECTION_ID, SETTINGS_SLOT, STATIC_HOST_ID, SYNC_STALE_STATUS_TOPIC, UI_SERVICE,
+    UI_SHELL_SERVICE,
 };
 use crate::models;
-use crate::sidebar_ui;
 use crate::store;
 use crate::stream;
 use crate::sync;
@@ -56,14 +54,6 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     });
     let _ = call_void(host, UI_SHELL_SERVICE, "register_settings_section", &section).await;
     register_slot(host, "nacho.acp-remote.settings", SETTINGS_SLOT, 100).await;
-    register_slot(host, SIDEBAR_UPDATES_ID, SIDEBAR_FOOTER_SLOT, 20).await;
-    register_slot(
-        host,
-        SIDEBAR_UPDATES_COMPACT_ID,
-        SIDEBAR_FOOTER_COMPACT_SLOT,
-        20,
-    )
-    .await;
     let cfg = load_config(host).await?;
     sync_provider_preset(host, &cfg).await;
     if !cloud::selected(host).await? {
@@ -255,7 +245,7 @@ pub(crate) async fn dispatch<H: Host>(
             let Some(projection) = cloud::cached(host, &runtime).await? else {
                 return Ok(Value::Null);
             };
-            return render_ui(&input, &projection.snapshot, &projection.dismissed);
+            return render_ui(&input, &projection.snapshot);
         }
         return cloud::forward(host, &runtime, service, method, input).await;
     }
@@ -431,46 +421,20 @@ async fn dispatch_ui<H: Host>(
     match method {
         "render_ui" => {
             let snapshot = build_snapshot(host).await?;
-            let dismissed = updates::load_dismissed_for_host(host, &snapshot.active_host_id).await;
-            render_ui(&input, &snapshot, &dismissed)
+            render_ui(&input, &snapshot)
         }
         "ui_action" => ui_action(host, decode(input)?).await,
         _ => Err(unknown(UI_SERVICE, method)),
     }
 }
 
-fn render_ui(
-    input: &Value,
-    snapshot: &ListAcpRemoteRes,
-    dismissed: &BTreeMap<String, String>,
-) -> Result<Value, HostError> {
+fn render_ui(input: &Value, snapshot: &ListAcpRemoteRes) -> Result<Value, HostError> {
     let slot = input
         .get("slot")
         .and_then(Value::as_str)
         .unwrap_or(SETTINGS_SLOT);
-    if slot == SIDEBAR_FOOTER_SLOT {
-        let Some(root) = sidebar_ui::render_sidebar_strip(snapshot, dismissed) else {
-            return Ok(Value::Null);
-        };
-        return encode(&UiSurface {
-            id: SIDEBAR_UPDATES_ID.to_owned(),
-            plugin_id: ID.to_owned(),
-            service: UI_SERVICE.to_owned(),
-            priority: 20,
-            root,
-        });
-    }
-    if slot == SIDEBAR_FOOTER_COMPACT_SLOT {
-        let Some(root) = sidebar_ui::render_compact_strip(snapshot, dismissed) else {
-            return Ok(Value::Null);
-        };
-        return encode(&UiSurface {
-            id: SIDEBAR_UPDATES_COMPACT_ID.to_owned(),
-            plugin_id: ID.to_owned(),
-            service: UI_SERVICE.to_owned(),
-            priority: 20,
-            root,
-        });
+    if slot.starts_with("sidebar_footer") {
+        return Ok(Value::Null);
     }
     let surface = UiSurface {
         id: "nacho.acp-remote.settings".to_owned(),

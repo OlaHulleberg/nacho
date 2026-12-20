@@ -74,21 +74,7 @@ fn header_row(view: &ComputeView) -> UiNode {
         .icon("refresh-cw")
         .variant(ButtonVariant::Ghost)
         .build();
-    let mut items = vec![title];
-    if view.active_host_ready()
-        && view
-            .acp
-            .as_ref()
-            .is_some_and(|a| a.harnesses.iter().any(|h| h.update.is_some()))
-    {
-        items.push(
-            Btn::ui("agents-check-updates", "check_cli_updates")
-                .label("Check updates")
-                .variant(ButtonVariant::Ghost)
-                .build(),
-        );
-    }
-    items.push(check);
+    let items = vec![title, check];
     hrow(8, Justify::Between, items)
 }
 
@@ -158,14 +144,6 @@ fn compute_host_row(row: &ComputeRow) -> UiNode {
     let mut title_parts = vec![bold_truncated(&row.label, TextSize::Sm, UiTone::Default)];
     for cap in &row.capabilities {
         title_parts.push(badge(*cap, UiTone::Muted));
-    }
-    if row
-        .runtime
-        .as_ref()
-        .and_then(|rt| rt.inventory.as_ref())
-        .is_some_and(|inv| inv.update_available)
-    {
-        title_parts.push(badge("Update available", UiTone::Warning));
     }
     let identity = boxed(
         NodeStyle {

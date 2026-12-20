@@ -886,12 +886,10 @@ fn find_nodes<'a>(node: &'a UiNode, pred: &impl Fn(&UiNode) -> bool, out: &mut V
 }
 
 #[test]
-fn host_row_truncates_label_and_update_button_centers_without_broken_icon() {
+fn host_row_truncates_label_and_hides_managed_update_controls() {
     use nacho_contracts::acp_remote::{
         AcpHarnessUpdateSpec, AcpHarnessVersionStatus, AcpUpdatePhase,
     };
-    use nacho_contracts::ui::ButtonVariant;
-
     let mut host = MockHost::full();
     if let Some(acp) = host.acp.as_mut() {
         acp.harnesses[0].update = Some(AcpHarnessUpdateSpec {
@@ -928,22 +926,20 @@ fn host_row_truncates_label_and_update_button_centers_without_broken_icon() {
         UiNode::RichText { truncate: true, .. }
     ));
 
-    let mut update_btns = Vec::new();
-    find_nodes(
-        &surface.root,
-        &|n| matches!(n, UiNode::ActionButton { id, .. } if id == "agents-update-alpha"),
-        &mut update_btns,
-    );
-    assert_eq!(update_btns.len(), 1);
-    assert!(matches!(
-        update_btns[0],
-        UiNode::ActionButton {
-            label: Some(lbl),
-            icon: None,
-            variant: ButtonVariant::Primary,
-            ..
-        } if lbl == "Update"
-    ));
+    for id in [
+        "agents-update-alpha",
+        "agents-panel-update-alpha",
+        "agents-panel-check-alpha",
+        "agents-check-updates",
+    ] {
+        let mut controls = Vec::new();
+        find_nodes(
+            &surface.root,
+            &|n| matches!(n, UiNode::ActionButton { id: got, .. } if got == id),
+            &mut controls,
+        );
+        assert!(controls.is_empty(), "unexpected manual update control {id}");
+    }
 }
 
 fn assert_list_calls_flag(host: &MockHost, flag: &str) {

@@ -517,7 +517,7 @@ fn harness_row(
         auth_text.clone()
     };
     let trailing = combine_trailing(
-        harness_update_trailing(harness, version, host_ready),
+        harness_update_trailing(version),
         harness_row_trailing(harness, control),
     );
     let header = agent_row_header(AgentRowSpec {
@@ -575,7 +575,7 @@ fn multi_provider_harness_row(
         host_requirement(view, &host_label)
     };
     let trailing = combine_trailing(
-        harness_update_trailing(harness, version, host_ready),
+        harness_update_trailing(version),
         integrations::multi_provider_trailing(view, ui_state, harness, host_ready),
     );
     let header = agent_row_header(AgentRowSpec {
@@ -719,59 +719,24 @@ fn combine_trailing(first: Option<UiNode>, second: Option<UiNode>) -> Option<UiN
     }
 }
 
-fn harness_can_update(harness: &AcpHarnessProfile) -> bool {
-    harness
-        .update
-        .as_ref()
-        .and_then(|u| u.update_command.as_deref())
-        .is_some_and(|c| !c.trim().is_empty())
-}
-
-fn harness_update_trailing(
-    harness: &AcpHarnessProfile,
-    version: Option<&AcpHarnessVersionStatus>,
-    host_ready: bool,
-) -> Option<UiNode> {
+fn harness_update_trailing(version: Option<&AcpHarnessVersionStatus>) -> Option<UiNode> {
     let status = version?;
-    if status.phase == AcpUpdatePhase::Updating {
-        return Some(UiNode::Spinner {
-            label: Some("Updating...".to_owned()),
-            size: Some(14),
-        });
-    }
-    if !harness_can_update(harness) || !status.installed {
-        return None;
-    }
-    if status.update_available
-        || matches!(status.phase, AcpUpdatePhase::Failed | AcpUpdatePhase::Unchanged)
-    {
-        let label = if status.phase == AcpUpdatePhase::Failed {
-            "Retry"
-        } else {
-            "Update"
-        };
-        return Some(
-            Btn::ui(format!("agents-update-{}", harness.id), "update_cli_harness")
-                .label(label)
-                .variant(ButtonVariant::Primary)
-                .disabled(!host_ready)
-                .payload(json!({ "harness_id": harness.id }))
-                .build(),
-        );
-    }
-    None
+    (status.phase == AcpUpdatePhase::Updating).then(|| UiNode::Spinner {
+        label: Some("Updating...".to_owned()),
+        size: Some(14),
+    })
 }
 
 fn harness_version_row(
     harness: &AcpHarnessProfile,
     version: Option<&AcpHarnessVersionStatus>,
-    host_ready: bool,
+    _host_ready: bool,
 ) -> Option<UiNode> {
     if harness.update.is_none() && version.is_none() {
         return None;
     }
     let summary = version_summary_text(version);
-    let action = version_row_action(harness, version, host_ready);
+    let action = version_row_action(version);
     let mut lines = vec![
         bold("CLI version", TextSize::Xs, UiTone::Muted),
         text(summary, TextSize::Xs, version_summary_tone(version)),
@@ -782,11 +747,11 @@ fn harness_version_row(
     {
         lines.push(text(msg, TextSize::Xs, version_summary_tone(version)));
     }
-    Some(hrow(
-        12,
-        Justify::Between,
-        vec![vcol(2, lines), action],
-    ))
+    let mut children = vec![vcol(2, lines)];
+    if let Some(action) = action {
+        children.push(action);
+    }
+    Some(hrow(12, Justify::Between, children))
 }
 
 fn version_summary_text(version: Option<&AcpHarnessVersionStatus>) -> String {
@@ -824,42 +789,13 @@ fn version_summary_tone(version: Option<&AcpHarnessVersionStatus>) -> UiTone {
     }
 }
 
-fn version_row_action(
-    harness: &AcpHarnessProfile,
-    version: Option<&AcpHarnessVersionStatus>,
-    host_ready: bool,
-) -> UiNode {
-    if version.is_some_and(|v| v.phase == AcpUpdatePhase::Updating) {
-        return UiNode::Spinner {
+fn version_row_action(version: Option<&AcpHarnessVersionStatus>) -> Option<UiNode> {
+    version
+        .is_some_and(|v| v.phase == AcpUpdatePhase::Updating)
+        .then(|| UiNode::Spinner {
             label: Some("Updating...".to_owned()),
             size: Some(14),
-        };
-    }
-    let outdated_or_issue = version.is_some_and(|v| {
-        v.installed
-            && (v.update_available
-                || matches!(v.phase, AcpUpdatePhase::Failed | AcpUpdatePhase::Unchanged))
-    });
-    if outdated_or_issue && harness_can_update(harness) {
-        return Btn::ui(
-            format!("agents-panel-update-{}", harness.id),
-            "update_cli_harness",
-        )
-        .label("Update")
-        .variant(ButtonVariant::Primary)
-        .disabled(!host_ready)
-        .payload(json!({ "harness_id": harness.id }))
-        .build();
-    }
-    Btn::ui(
-        format!("agents-panel-check-{}", harness.id),
-        "check_cli_updates",
-    )
-    .label("Check updates")
-    .icon("refresh-cw")
-    .variant(ButtonVariant::Ghost)
-    .disabled(!host_ready)
-    .build()
+        })
 }
 
 fn harness_auth_row(harness: &AcpHarnessProfile, auth: &HarnessAuthView<'_>) -> UiNode {

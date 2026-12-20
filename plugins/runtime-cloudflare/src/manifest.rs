@@ -15,9 +15,4 @@ pub(crate) const UPDATE_UI_KEY: &str = "update_ui";
 pub(crate) const LOCAL: &str = "local";
 pub(crate) const UI_SHELL_SERVICE: &str = "service.ui.shell";
 pub(crate) const UI_COMPUTE_SERVICE: &str = "service.ui.compute";
-pub(crate) const SIDEBAR_FOOTER_SLOT: &str = "sidebar_footer";
-pub(crate) const SIDEBAR_FOOTER_COMPACT_SLOT: &str = "sidebar_footer_compact";
-pub(crate) const SIDEBAR_UPDATES_ID: &str = "nacho.runtime.cloudflare.sidebar-updates";
-pub(crate) const SIDEBAR_UPDATES_COMPACT_ID: &str =
-    "nacho.runtime.cloudflare.sidebar-updates-compact";
 pub(crate) const CLEAR_UPDATE_NOTICE_TOPIC: &str = "runtime_cloudflare.clear_update_notice";

@@ -96,6 +96,9 @@ impl Drop for Edit {
             if old.desktop_error != new.desktop_error {
                 view.desktop_error.clone_from(&new.desktop_error);
             }
+            if old.desktop_updating != new.desktop_updating {
+                view.desktop_updating = new.desktop_updating;
+            }
             if old.retry_scheduled != new.retry_scheduled {
                 view.retry_scheduled = new.retry_scheduled;
             }

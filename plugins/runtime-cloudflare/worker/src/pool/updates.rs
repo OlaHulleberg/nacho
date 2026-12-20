@@ -16,7 +16,7 @@ pub(crate) const ACP_UI: &str = "service.ui.acp_remote";
 const UPDATE_NAMESPACE: &str = "pool_updates";
 const HELD_KEY: &str = "held";
 const LAST_IDLE_KEY: &str = "last_idle_ms";
-const IDLE_COOLDOWN_MS: u64 = 3_600_000;
+const IDLE_COOLDOWN_MS: u64 = 120_000;
 
 pub(crate) trait Kv {
     fn get(&self, namespace: &str, key: &str) -> Result<Option<Value>, KernelError>;
@@ -232,11 +232,10 @@ impl Coordinator {
         }
     }
 
-    pub(crate) fn overlay_list<S: Kv>(&self, service: &str, items: Value, store: &S) -> Value {
+    pub(crate) fn overlay_list<S: Kv>(&self, service: &str, items: Value, _store: &S) -> Value {
         let Ok(mut list) = serde_json::from_value::<Vec<ManagedUpdate>>(items.clone()) else {
             return items;
         };
-        let held = read_held(store);
         let target = self
             .active
             .borrow()
@@ -244,7 +243,7 @@ impl Coordinator {
             .map(|active| active.target.clone());
         let busy = target.is_some();
         for item in &mut list {
-            item.remote_auto_update = Some(!held.contains(&policy_key(service, &item.id)));
+            item.remote_auto_update = Some(true);
             if target
                 .as_ref()
                 .is_some_and(|target| target.matches_item(service, &item.id))
@@ -382,12 +381,9 @@ impl Coordinator {
             return;
         };
         let _ = crate::account::notify_pool_changed(&ctx.env).await;
-        let held = read_held(&ctx.sql);
-        let proxy_enabled = !held.contains(&policy_key(PROXY_UPDATES, "proxy"));
-        let proceed = !user_busy(&ctx, initial_turn).await
-            && (!proxy_enabled || self.idle_proxy(&ctx).await);
+        let proceed = !user_busy(&ctx, initial_turn).await && self.idle_proxy(&ctx).await;
         if proceed && !user_busy(&ctx, initial_turn).await {
-            self.idle_harnesses(&ctx, &held, initial_turn).await;
+            self.idle_harnesses(&ctx, initial_turn).await;
         }
         guard.finish();
         let _ = crate::account::notify_pool_changed(&ctx.env).await;
@@ -410,12 +406,7 @@ impl Coordinator {
         applied["outcome"] != "deferred_busy"
     }
 
-    async fn idle_harnesses(
-        &self,
-        ctx: &MaintenanceContext,
-        held: &BTreeSet<String>,
-        initial_turn: Option<u64>,
-    ) {
+    async fn idle_harnesses(&self, ctx: &MaintenanceContext, initial_turn: Option<u64>) {
         self.set_target(UpdateTarget::AllHarnesses);
         let check_input = json!({"id": "*", "background": true});
         if let Some(check) = call_json(ctx, HARNESS_UPDATES, "check", &check_input).await
@@ -431,7 +422,7 @@ impl Coordinator {
             return;
         };
         for item in items {
-            if held.contains(&policy_key(HARNESS_UPDATES, &item.id)) || !item.can_apply {
+            if !item.can_apply {
                 continue;
             }
             if user_busy(ctx, initial_turn).await {
@@ -533,12 +524,15 @@ mod tests {
     }
 
     #[test]
-    fn policy_toggle_stamps_remote_auto_update() {
+    fn managed_updates_stay_automatic_regardless_of_stored_policy() {
         let coord = Coordinator::default();
         let store = MemoryKv::default();
         let items = json!([item("claude", "available", Some("2"))]);
-        let listed = coord.overlay_list(HARNESS_UPDATES, items.clone(), &store);
-        assert_eq!(listed[0]["remote_auto_update"], true);
+        assert_eq!(
+            coord.overlay_list(HARNESS_UPDATES, items.clone(), &store)[0]
+                ["remote_auto_update"],
+            true
+        );
         let response = coord
             .set_policy_in(
                 HARNESS_UPDATES,
@@ -547,17 +541,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(response, json!({"ok": true, "id": "claude", "enabled": false}));
-        let listed = coord.overlay_list(HARNESS_UPDATES, items.clone(), &store);
-        assert_eq!(listed[0]["remote_auto_update"], false);
-        coord
-            .set_policy_in(
-                HARNESS_UPDATES,
-                &json!({"id": "claude", "enabled": true}),
-                &store,
-            )
-            .unwrap();
-        let listed = coord.overlay_list(HARNESS_UPDATES, items, &store);
-        assert_eq!(listed[0]["remote_auto_update"], true);
+        assert_eq!(
+            coord.overlay_list(HARNESS_UPDATES, items, &store)[0]["remote_auto_update"],
+            true
+        );
     }
 
     #[test]

@@ -20,6 +20,8 @@ pub(crate) struct View {
     pub deferred: BTreeSet<String>,
     pub failed: BTreeSet<String>,
     pub desktop_error: Option<String>,
+    #[serde(default)]
+    pub desktop_updating: bool,
     pub retry_scheduled: bool,
 }
 

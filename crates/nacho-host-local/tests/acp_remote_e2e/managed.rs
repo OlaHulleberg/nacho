@@ -52,7 +52,8 @@ async fn open_settings(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
 }
 
 #[tokio::test]
-async fn settings_discovers_companions_and_routes_cli_updates() -> Result<(), Box<dyn Error>> {
+async fn settings_hides_managed_components_and_updates_cli_automatically()
+-> Result<(), Box<dyn Error>> {
     let (addr, checks, updates) = spawn_pr4_version_server("1.5.0").await?;
     let (kernel, _) = boot_full_kernel(None).await?;
     cancel_background_timers(&kernel).await?;
@@ -68,31 +69,30 @@ async fn settings_discovers_companions_and_routes_cli_updates() -> Result<(), Bo
         HARNESSES,
         PROXY,
     ] {
-        assert!(initial.contains(name), "missing {name}");
+        assert!(!initial.contains(name), "unexpected managed UI {name}");
     }
-    let checked = action(&kernel, "managed_check").await?;
-    assert_eq!(checked["ok"], true, "{checked}");
+    let _: Value = call_json(
+        &kernel,
+        services::ACP_REMOTE,
+        "check_versions",
+        &json!({"force": true}),
+    )
+    .await?;
+    let updated: Value = call_json(
+        &kernel,
+        APP,
+        "update_components",
+        &json!({"count": 1, "owner": "nacho.acp-remote"}),
+    )
+    .await?;
+    assert!(updated.is_string(), "{updated}");
     assert!(checks.load(Ordering::SeqCst) > 0);
-    let offered = settings(&kernel).await?;
-    assert!(offered.contains(&format!("managed-apply-{HARNESSES}-pr4-cli")));
-    let applied = action(&kernel, "managed_apply").await?;
-    assert_eq!(applied["ok"], true, "{applied}");
     assert_eq!(updates.load(Ordering::SeqCst), 1);
-    assert!(
-        !settings(&kernel)
-            .await?
-            .contains(&format!("managed-apply-{HARNESSES}-pr4-cli"))
-    );
-    kernel.disable("nacho.acp-host-boat").await?;
-    let without_proxy = settings(&kernel).await?;
-    assert!(!without_proxy.contains(PROXY));
-    assert!(without_proxy.contains(WORKER));
-    kernel.enable("nacho.acp-host-boat").await?;
-    assert!(settings(&kernel).await?.contains(PROXY));
-    kernel.unload("nacho.runtime.cloudflare").await?;
-    assert!(!settings(&kernel).await?.contains(WORKER));
-    kernel.disable("nacho.acp-remote").await?;
-    assert!(!settings(&kernel).await?.contains(HARNESSES));
-    assert_eq!(action(&kernel, "managed_apply").await?["ok"], false);
+    let updated_settings = settings(&kernel).await?;
+    assert!(!updated_settings.contains("Managed components"));
+    assert!(!updated_settings.contains("managed-apply"));
+    assert!(!updated_settings.contains("managed_check"));
+    let unsupported = action(&kernel, "managed_apply").await?;
+    assert_eq!(unsupported["ok"], false);
     Ok(())
 }

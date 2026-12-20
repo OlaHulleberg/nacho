@@ -183,10 +183,15 @@ export async function exerciseLeases(config, token) {
     assert.deepEqual(stops, []);
     now++;
     await clock(true);
+    await delay(50);
+    assert.deepEqual(stops, []);
+    assert.equal((await clock()).leases.shared.idle_at, now + minute);
+    now += minute;
+    await clock(true);
     assert.deepEqual((await clock(true)).leases, {});
     assert.deepEqual(stops, [now]);
     assert.equal((await vmState()).archive_after_ms, null);
-    assert.deepEqual(renewals, Array.from({ length: 13 }, (_, i) => start + minute * i));
+    assert.deepEqual(renewals, Array.from({ length: 14 }, (_, i) => start + minute * i));
     const session = ns.get(ns.idFromName("workspace"));
     await seed("workspace", [["sandbox_boat","config",{api_base:"https://workspace.test",org:"workspace-org"}]]);
     await workspace.exercise(post, async (advance, restart) => {

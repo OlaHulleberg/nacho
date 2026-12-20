@@ -4,7 +4,6 @@ use nacho_contracts::managed_updates::{
 };
 use nacho_contracts::protocol::ParallelCall;
 use nacho_contracts::services;
-use nacho_contracts::ui::UiActionRes;
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, encode};
@@ -116,93 +115,6 @@ fn decode_list_results(services: &[String], results: Vec<Result<Value, String>>)
         }
     }
     entries
-}
-
-pub(crate) async fn setup_tab<H: Host>(host: &H, entries: &[Entry]) -> Option<String> {
-    if !entries
-        .iter()
-        .any(|entry| entry.item.status == UpdateStatus::Unavailable)
-    {
-        return None;
-    }
-    let extensions = host
-        .call(
-            crate::manifest::UI_SHELL_SERVICE,
-            "list_extensions",
-            Value::Null,
-        )
-        .await
-        .ok()?;
-    let sections = extensions["settings_sections"].as_array()?;
-    ["hosts", "agents", "acp-agents", "compute"]
-        .into_iter()
-        .find_map(|tab| {
-            sections.iter().find(|section| {
-                section["id"] == tab
-                    || section["replaces"]
-                        .as_array()
-                        .is_some_and(|ids| ids.iter().any(|id| id == tab))
-            })?["id"]
-                .as_str()
-                .map(str::to_owned)
-        })
-}
-
-pub(crate) async fn action<H: Host>(host: &H, method: &str, payload: &Value) -> UiActionRes {
-    let service = payload["provider"].as_str().unwrap_or_default();
-    let id = payload["id"].as_str().unwrap_or_default();
-    if id.is_empty() || !providers(host, None).await.iter().any(|p| p == service) {
-        return crate::api::failed("This update provider is no longer active.".into());
-    }
-    let Ok(guard) = host.live().start() else {
-        return crate::api::failed("Another update is in progress.".into());
-    };
-    let key = format!("component:{service}:{id}");
-    let entry = list(host, true, None)
-        .await
-        .into_iter()
-        .find(|e| e.key() == key);
-    let label = entry.as_ref().map_or(id, |e| &e.item.label);
-    if method == "apply" {
-        let mut view = host.live().view();
-        view.progress = Some(format!("Updating {label}…"));
-        view.active.insert(key.clone());
-    }
-    crate::api::emit_updated(host).await;
-    let request = ManagedUpdateReq {
-        id: id.into(),
-        background: false,
-        ids: Vec::new(),
-    };
-    let response = match call_json::<_, _, ManagedUpdateRes>(host, service, method, &request).await
-    {
-        Ok(result) => {
-            let outcome = if !result.ok && result.outcome == ManagedUpdateOutcome::Applied {
-                ManagedUpdateOutcome::Failed
-            } else {
-                result.outcome
-            };
-            UiActionRes {
-                ok: result.ok && outcome != ManagedUpdateOutcome::Failed,
-                message: result.message,
-                data: json!({"outcome": outcome}),
-            }
-        }
-        Err(error) => crate::api::failed(error.message),
-    };
-    host.live().view().clear(&key);
-    if !response.ok {
-        host.live().view().failed.insert(key);
-    } else if method == "apply" && response.data["outcome"] == "applied" {
-        let version = entry
-            .as_ref()
-            .and_then(|e| e.item.latest_version.clone())
-            .unwrap_or_default();
-        let _ = crate::state::change(host, |st| st.record(label.into(), version, false)).await;
-    }
-    drop(guard);
-    crate::api::emit_updated(host).await;
-    response
 }
 
 impl Entry {
@@ -359,7 +271,7 @@ pub(crate) async fn request<H: Host>(
 ) -> Result<ManagedUpdateOutcome, String> {
     let req = ManagedUpdateReq {
         id: entry.item.id.clone(),
-        background: true,
+        background: method != "check",
         ids: Vec::new(),
     };
     let result: ManagedUpdateRes = call_json(host, &entry.service, method, &req)

@@ -35,13 +35,42 @@ pub(super) async fn reconcile<H: Host>(host: &H, pass: &mut Pass) -> Result<(), 
     Ok(())
 }
 
+pub(super) async fn apply_available<H: Host>(host: &H, pass: &mut Pass) -> Result<(), HostError> {
+    let mut entries = managed::list(host, false, None).await;
+    entries.retain(|entry| entry.item.remote_auto_update.is_none());
+    let failed = host.live().view().failed.clone();
+    for entry in &entries {
+        let key = entry.key();
+        if !entry.eligible() || entry.item.status != UpdateStatus::Available {
+            continue;
+        }
+        if failed.contains(&key) || !pass.selects(&key) {
+            continue;
+        }
+        let result = apply_ready(host, entry).await;
+        record(host, pass, entry, result);
+    }
+    Ok(())
+}
+
 async fn process<H: Host>(host: &H, pass: &mut Pass, entry: &Entry) -> Result<(), HostError> {
     let key = entry.key();
-    if !pass.selects(&key) || !entry.eligible() || !state::load(host).await?.allows(&key) {
+    if !pass.selects(&key) || !entry.eligible() {
         return Ok(());
     }
-    let label = entry.item.label.clone();
     let result = check_and_apply(host, entry).await;
+    record(host, pass, entry, result);
+    Ok(())
+}
+
+fn record<H: Host>(
+    host: &H,
+    pass: &mut Pass,
+    entry: &Entry,
+    result: Result<Outcome, String>,
+) {
+    let key = entry.key();
+    let label = entry.item.label.clone();
     let mut view = host.live().view();
     view.active.clear();
     view.failed.remove(&key);
@@ -58,7 +87,6 @@ async fn process<H: Host>(host: &H, pass: &mut Pass, entry: &Entry) -> Result<()
         }
         _ => {}
     }
-    Ok(())
 }
 
 async fn check_and_apply<H: Host>(host: &H, entry: &Entry) -> Result<Outcome, String> {
@@ -81,25 +109,22 @@ async fn check_and_apply<H: Host>(host: &H, entry: &Entry) -> Result<Outcome, St
     if !fresh.eligible() || !fresh.item.can_apply || fresh.item.status != UpdateStatus::Available {
         return Ok(Outcome::Skipped);
     }
+    apply_ready(host, &fresh).await
+}
+
+async fn apply_ready<H: Host>(host: &H, entry: &Entry) -> Result<Outcome, String> {
     progress(
         host,
-        format!("Updating {}…", fresh.item.label),
-        BTreeSet::from([fresh.key()]),
+        format!("Updating {}…", entry.item.label),
+        BTreeSet::from([entry.key()]),
     )
     .await;
-    if !state::load(host)
-        .await
-        .map_err(|e| e.message)?
-        .allows(&fresh.key())
-    {
-        return Ok(Outcome::Skipped);
-    }
-    let result = managed::request(host, &fresh, "apply").await?;
+    let result = managed::request(host, entry, "apply").await?;
     if result == Outcome::Applied {
         state::change(host, |st| {
             st.record(
-                fresh.item.label,
-                fresh.item.latest_version.unwrap_or_default(),
+                entry.item.label.clone(),
+                entry.item.latest_version.clone().unwrap_or_default(),
                 true,
             )
         })

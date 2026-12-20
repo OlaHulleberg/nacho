@@ -1,6 +1,5 @@
 use super::*;
-use crate::managed::Entry;
-use nacho_contracts::managed_updates::{ManagedUpdate, UpdateStatus};
+use nacho_contracts::managed_updates::UpdateStatus;
 use serde_json::json;
 
 fn section_card(title: &str, rows: Vec<UiNode>) -> UiNode {
@@ -11,77 +10,6 @@ fn section_card(title: &str, rows: Vec<UiNode>) -> UiNode {
             card(rows),
         ],
     }
-}
-
-pub(super) fn section(page: &Page) -> UiNode {
-    let rows = page
-        .entries
-        .iter()
-        .enumerate()
-        .map(|(i, entry)| {
-            let key = entry.key();
-            let item = &entry.item;
-            let status = page.live.status(&key, item.status);
-            let mut children = vec![details(page, &key, &item.label, &description(item), status)];
-            match status {
-                UpdateStatus::Updating => children.push(UiNode::Spinner {
-                    label: None,
-                    size: Some(16),
-                }),
-                UpdateStatus::Unavailable => {
-                    if let Some(tab) = page.setup {
-                        children.push(settings_link(
-                            format!("managed-setup-{key}"),
-                            tab,
-                            "Set up host",
-                            "arrow-right",
-                            &format!("Set up host for {}", item.label),
-                        ));
-                    }
-                }
-                UpdateStatus::Pinned => {}
-                _ if item.can_apply => {
-                    children.push(button(
-                        entry,
-                        "apply",
-                        Some("Update".into()),
-                        ButtonVariant::Secondary,
-                    ));
-                }
-                _ => children.push(button(entry, "check", None, ButtonVariant::Icon)),
-            }
-            if item.auto_update {
-                let checked = item
-                    .remote_auto_update
-                    .unwrap_or_else(|| !page.st.held.contains(&key));
-                children.push(switch(Some(&key), checked));
-            }
-            let divider = i + 1 < page.entries.len();
-            if let Some(note) = &item.message {
-                UiNode::Column {
-                    gap: 2,
-                    children: vec![
-                        line(children, false),
-                        line(
-                            vec![rich_text(note, TextSize::Xs, UiTone::Muted, false)],
-                            divider,
-                        ),
-                    ],
-                }
-            } else {
-                line(children, divider)
-            }
-        })
-        .collect();
-    section_card("Managed components", rows)
-}
-
-fn description(item: &ManagedUpdate) -> String {
-    let mut detail = format!("{}  ·  {}", item.category, item.target);
-    if let Some(v) = versions(item) {
-        detail.push_str(&format!("  ·  {v}"));
-    }
-    detail
 }
 
 fn details(page: &Page, key: &str, name: &str, detail: &str, status: UpdateStatus) -> UiNode {
@@ -183,49 +111,4 @@ fn plugin_section(catalog: &crate::inventory::Catalog, mut rows: Vec<UiNode>) ->
         });
     }
     section_card("Plugins", rows)
-}
-
-fn revision(version: Option<&str>, build: Option<&str>) -> Option<String> {
-    match (version, build) {
-        (Some(v), Some(b)) => Some(format!("{v} ({b})")),
-        (Some(v), None) | (None, Some(v)) => Some(v.into()),
-        _ => None,
-    }
-}
-
-fn versions(item: &ManagedUpdate) -> Option<String> {
-    let current = revision(
-        item.current_version.as_deref(),
-        item.current_build_id.as_deref(),
-    );
-    let latest = revision(
-        item.latest_version.as_deref(),
-        item.latest_build_id.as_deref(),
-    );
-    match (current, latest) {
-        (Some(old), Some(next)) if old != next => Some(format!("{old}  →  {next}")),
-        (Some(old), _) => Some(old),
-        (_, Some(next)) => Some(format!("Latest {next}")),
-        _ => None,
-    }
-}
-
-fn button(entry: &Entry, method: &str, label: Option<String>, variant: ButtonVariant) -> UiNode {
-    let item = &entry.item;
-    let check = method == "check";
-    let verb = if check { "Check" } else { "Update" };
-    UiNode::ActionButton {
-        id: format!("managed-{method}-{}-{}", entry.service, item.id),
-        label,
-        icon: Some(if check { "refresh-cw" } else { "download" }.into()),
-        tooltip: Some(format!("{verb} {}", item.label)),
-        variant,
-        service: UI_SERVICE.into(),
-        plugin_id: ID.into(),
-        action_id: format!("managed_{method}"),
-        payload: json!({"provider":entry.service,"id":item.id}),
-        field_ids: vec![],
-        disabled: false,
-        loading: false,
-    }
 }

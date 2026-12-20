@@ -143,8 +143,8 @@ pub(crate) fn reconnect_plan(config: &CloudflareConfig) -> RuntimeDeployPlan {
 
 pub(crate) fn sync_update_state(inv: &mut RuntimeDeploymentInventory, config: &CloudflareConfig) {
     let outdated = config.available.is_some();
-    inv.update_action = Some(update_action(outdated).to_owned());
-    inv.update_label = Some(update_button_label(outdated).to_owned());
+    inv.update_action = None;
+    inv.update_label = None;
     inv.update_available = outdated;
     if let Some(worker) = inv.resources.iter_mut().find(|r| r.kind == "Worker") {
         worker.status = if outdated {
@@ -174,8 +174,8 @@ pub(crate) fn baseline_inventory(config: &CloudflareConfig) -> RuntimeDeployment
         resources: core_resources(config),
         refresh_action: Some("refresh_deployments".to_owned()),
         sleep_all_action: Some("sleep_all".to_owned()),
-        update_action: Some(update_action(outdated).to_owned()),
-        update_label: Some(update_button_label(outdated).to_owned()),
+        update_action: None,
+        update_label: None,
         update_available: outdated,
         note: Some(
             "Scoped strictly to Nacho deployments (nacho-host-cf*). Click Refresh to query live sandbox instances.".to_owned(),
@@ -222,8 +222,8 @@ pub(crate) async fn fetch_inventory<H: Host>(
         resources,
         refresh_action: Some("refresh_deployments".to_owned()),
         sleep_all_action: Some("sleep_all".to_owned()),
-        update_action: Some(update_action(outdated).to_owned()),
-        update_label: Some(update_button_label(outdated).to_owned()),
+        update_action: None,
+        update_label: None,
         update_available: outdated,
         note: Some(inventory_note(apps.len(), total_instances)),
     }
@@ -252,17 +252,7 @@ fn worker_detail(config: &CloudflareConfig) -> String {
     config.worker_url.clone()
 }
 
-fn update_action(available: bool) -> &'static str {
-    if available { "update_worker" } else { "check_worker" }
-}
 
-fn update_button_label(outdated: bool) -> &'static str {
-    if outdated {
-        "Update worker"
-    } else {
-        "Check for updates"
-    }
-}
 
 fn core_resources(config: &CloudflareConfig) -> Vec<RuntimeDeployedResource> {
     let outdated = config.available.is_some();

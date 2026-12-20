@@ -64,9 +64,6 @@ impl Pass {
 
 pub(crate) async fn run<H: Host>(host: &H, mode: Mode) -> Result<Value, HostError> {
     let initial = state::load(host).await?;
-    if mode != Mode::Check && !initial.auto_update {
-        return Ok(Value::Null);
-    }
     if matches!(mode, Mode::Automatic | Mode::Startup) && inventory::busy(host).await {
         crate::schedule::postpone(host).await;
         return Ok(Value::Null);
@@ -104,15 +101,15 @@ async fn execute<H: Host>(
     pass: &mut Pass,
 ) -> Result<Value, HostError> {
     if pass.mode == Mode::Check {
-        return execute_check(host, initial).await;
+        return execute_check(host, initial, pass).await;
     }
-    if !matches!(pass.mode, Mode::Components(..) | Mode::Retry) {
+    if !matches!(pass.mode, Mode::Components(..) | Mode::Retry) && initial.auto_update {
         api::emit_updated(host).await;
         let _ = check_desktop(host, initial, &pass.mode).await;
         state::change(host, |st| st.last_checked = Some(state::now())).await?;
         api::emit_updated(host).await;
     }
-    if !matches!(pass.mode, Mode::Components(..)) {
+    if !matches!(pass.mode, Mode::Components(..)) && initial.auto_update {
         plugins::sync(host, pass).await?;
     }
     components::reconcile(host, pass).await?;
@@ -127,7 +124,11 @@ async fn execute<H: Host>(
     }
 }
 
-async fn execute_check<H: Host>(host: &H, initial: &UpdaterState) -> Result<Value, HostError> {
+async fn execute_check<H: Host>(
+    host: &H,
+    initial: &UpdaterState,
+    pass: &mut Pass,
+) -> Result<Value, HostError> {
     api::emit_updated(host).await;
     let include_desktop = state::fetch_env(host).await.is_some();
     let entries = managed::list(host, true, None).await;
@@ -136,6 +137,7 @@ async fn execute_check<H: Host>(host: &H, initial: &UpdaterState) -> Result<Valu
         progress(host, "Checking managed components…".into(), BTreeSet::new()).await;
     }
     let desktop = run_parallel_check(host, initial, include_desktop, &groups).await?;
+    components::apply_available(host, pass).await?;
     state::change(host, |st| st.last_checked = Some(state::now())).await?;
     desktop?;
     encode(&state::load(host).await?)

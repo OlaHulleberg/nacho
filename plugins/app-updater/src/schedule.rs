@@ -45,12 +45,12 @@ async fn periodic<H: Host>(host: &H) {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .subsec_nanos()
-        % 300_001;
-    let _ = schedule(host, PERIODIC_TOPIC, 21_600_000 + u64::from(jitter)).await;
+        % 5_001;
+    let _ = schedule(host, PERIODIC_TOPIC, 60_000 + u64::from(jitter)).await;
 }
 
 pub(crate) async fn start<H: Host>(host: &H) {
-    let _ = schedule(host, AUTO_CHECK_TOPIC, 5000).await;
+    let _ = schedule(host, AUTO_CHECK_TOPIC, 500).await;
     periodic(host).await;
 }
 

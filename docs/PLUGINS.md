@@ -191,12 +191,11 @@ Cloud Git push mediation supports branch updates, tag pushes, ref deletion, and 
 
 ### Managed updates
 
-Declare a unique `service.update_provider.<name>` in your manifest and provide it when mounted. Settings → Updates discovers active services through `service.kernel_control.status`. The service name and the item's stable `id` identify one update. The provider owns release verification, credentials, installation and recovery.
+Declare a unique `service.update_provider.<name>` in your manifest and provide it when mounted. `nacho.app-updater` discovers active services through `service.kernel_control.status` and updates eligible managed components automatically; providers do not expose manual update controls or sidebar notices. The service name and the item's stable `id` identify one update. The provider owns release verification, credentials, installation and recovery.
 
 - `list` takes `ListManagedUpdatesReq` and returns an array of `ManagedUpdate` from `nacho_contracts::managed_updates`. Return cached metadata without waking targets or starting an update. Set `can_apply` only when an update is actionable. Mark pinned and unavailable items with the corresponding status. Keep tokens and private endpoints out of all display fields.
-- When `sidebar_only` is true, return only updates that need the shared sidebar slot. Return an empty array if your plugin already renders its own notice. A desktop update takes priority in the shared slot.
-- `check`, `apply` and optional `dismiss` take `ManagedUpdateReq` with the item ID and return `ManagedUpdateRes` with `ok` and an optional `message`. Refresh release metadata on an explicit check. Revalidate the target before installing. For background work, publish `updating` while it runs.
-- Emit `topics::UPDATES_CHANGED` after state changes. The UI reads the current service list again, so disabling or unloading a provider removes its rows.
+- `check`, `apply` and optional `dismiss` take `ManagedUpdateReq` with the item ID and return `ManagedUpdateRes` with `ok` and an optional `message`. Refresh release metadata on check. Revalidate the target before installing. For background work, publish `updating` while it runs.
+- Emit `topics::UPDATES_CHANGED` after state changes. The UI reads the current service list again, so disabling or unloading a provider removes its capabilities.
 
 ### Usage Limits Providers
 

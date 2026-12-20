@@ -16,8 +16,6 @@ pub(crate) struct Projection {
     pub snapshot: ListAcpRemoteRes,
     #[serde(default)]
     pub fast_text_ready: bool,
-    #[serde(default)]
-    pub dismissed: std::collections::BTreeMap<String, String>,
 }
 
 pub(crate) async fn runtime<H: Host>(host: &H) -> Result<Option<String>, HostError> {

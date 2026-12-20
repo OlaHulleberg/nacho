@@ -288,7 +288,7 @@ async fn check_update_persists_renders_banner_emits_slot_ids_and_clears_after_up
 }
 
 #[tokio::test]
-async fn managed_progress_keeps_cached_siblings_visible_in_settings() {
+async fn managed_components_are_not_rendered_in_settings_updates() {
     let host = MockHost::new(appimage_env("0.1.0"));
     api::mount(&host).await.unwrap();
     let provider = "service.update_provider.test";
@@ -315,17 +315,9 @@ async fn managed_progress_keeps_cached_siblings_visible_in_settings() {
     .await
     .unwrap()
     .to_string();
-    assert!(
-        settings.contains("First component")
-            && settings.contains("Sibling component")
-            && settings.contains("Updating runtime…")
-    );
-    let calls = host.calls.lock().unwrap();
-    assert!(
-        calls
-            .iter()
-            .any(|(s, m, req)| s == provider && m == "list" && req["cached_only"] == true)
-    );
+    assert!(!settings.contains("First component"));
+    assert!(!settings.contains("Sibling component"));
+    assert!(!settings.contains("Managed components"));
 }
 mod coordinator;
 

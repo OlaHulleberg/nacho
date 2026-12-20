@@ -21,7 +21,7 @@ pub(super) fn updates_link() -> UiNode {
         vec![
             nodes::bold("Automatic updates", TextSize::Sm, UiTone::Default),
             nodes::text(
-                "Choose which plugins and managed components update automatically.",
+                "Choose which plugins update automatically.",
                 TextSize::Xs,
                 UiTone::Muted,
             ),

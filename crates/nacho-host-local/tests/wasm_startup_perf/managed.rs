@@ -16,17 +16,21 @@ pub(super) struct Probe {
 impl Probe {
     async fn verify_live_progress(&self) -> Result<(), KernelError> {
         let ctx = self.ctx.get().unwrap();
-        for slot in ["settings.updates", "sidebar_footer"] {
-            let request = Payload::json(&json!({"slot":slot}))?;
-            let response = ctx
-                .call_service("service.ui.app_updater", "render_ui", request)
-                .await?;
-            let surface: Value = response.parse_json()?;
-            assert!(
-                surface.to_string().contains("Updating engine…"),
-                "{surface}"
-            );
-        }
+        let request = Payload::json(&json!({"slot":"settings.updates"}))?;
+        let response = ctx
+            .call_service("service.ui.app_updater", "render_ui", request)
+            .await?;
+        let surface: Value = response.parse_json()?;
+        assert!(
+            surface.to_string().contains("Updating engine…"),
+            "{surface}"
+        );
+        let request = Payload::json(&json!({"slot":"sidebar_footer"}))?;
+        let response = ctx
+            .call_service("service.ui.app_updater", "render_ui", request)
+            .await?;
+        let surface: Value = response.parse_json()?;
+        assert!(surface.is_null(), "{surface}");
         let repos = ctx
             .call_service(
                 nacho_contracts::services::PLUGIN_REPOS,

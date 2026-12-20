@@ -13,7 +13,7 @@ use nacho_contracts::runtime::{
 use nacho_contracts::services;
 use nacho_contracts::session::AppendEventReq;
 use nacho_contracts::topics;
-use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSlotUpdatedEvent, UiSurface};
+use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -23,13 +23,10 @@ use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::inventory;
 use crate::manifest::{
     CLEAR_UPDATE_NOTICE_TOPIC, CONFIG_KEY, ID, INVENTORY_KEY, LOCAL, NAMESPACE, PENDING_CONFIG_KEY,
-    RUNTIME_ID, SERVICE, SIDEBAR_FOOTER_COMPACT_SLOT, SIDEBAR_FOOTER_SLOT,
-    SIDEBAR_UPDATES_COMPACT_ID, SIDEBAR_UPDATES_ID, UI_COMPUTE_SERVICE, UI_SHELL_SERVICE,
-    UPDATE_UI_KEY,
+    RUNTIME_ID, SERVICE, UI_COMPUTE_SERVICE, UI_SHELL_SERVICE, UPDATE_UI_KEY,
 };
 use crate::profile_sync;
 use crate::provision;
-use crate::sidebar_ui;
 use crate::store;
 use crate::sync;
 use crate::update;
@@ -81,14 +78,6 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
         }
     });
     let _ = call_void(host, UI_SHELL_SERVICE, "register_slot_provider", &entry).await;
-    register_sidebar_slot(host, SIDEBAR_UPDATES_ID, SIDEBAR_FOOTER_SLOT, 15).await;
-    register_sidebar_slot(
-        host,
-        SIDEBAR_UPDATES_COMPACT_ID,
-        SIDEBAR_FOOTER_COMPACT_SLOT,
-        15,
-    )
-    .await;
     update::reset_stale_updating(host).await;
     let _ = sync::migrate_initialized_markers(host).await;
     match stored_config(host).await? {
@@ -144,18 +133,6 @@ pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
     };
     let _ = call_void(host, services::RUNTIMES, "unregister", &request).await;
     Ok(())
-}
-
-async fn register_sidebar_slot<H: Host>(host: &H, id: &str, slot: &str, priority: i32) {
-    let req = json!({
-        "id": id,
-        "plugin_id": ID,
-        "service": SERVICE,
-        "slot": slot,
-        "priority": priority,
-        "scoped_invalidation": true
-    });
-    let _ = call_void(host, UI_SHELL_SERVICE, "register_slot_provider", &req).await;
 }
 
 pub(crate) async fn handle_event<H: Host>(
@@ -302,47 +279,7 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
     encode(&response)
 }
 
-async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError> {
-    let slot = input
-        .get("slot")
-        .and_then(Value::as_str)
-        .unwrap_or(SIDEBAR_FOOTER_SLOT);
-    let Ok(config) = load_config(host).await else {
-        return Ok(Value::Null);
-    };
-    let mut state = update::load_update_state(host).await;
-    if let Some(message) = crate::rollout::cached_active_lease_message(host).await {
-        state.phase = sidebar_ui::WorkerUpdatePhase::Updating;
-        state.message = Some(message);
-    }
-    if slot == SIDEBAR_FOOTER_COMPACT_SLOT {
-        let Some(root) =
-            sidebar_ui::render_compact_strip(&config, &state, provision::REQUIRED_WORKER_API)
-        else {
-            return Ok(Value::Null);
-        };
-        return encode(&UiSurface {
-            id: SIDEBAR_UPDATES_COMPACT_ID.to_owned(),
-            plugin_id: ID.to_owned(),
-            service: SERVICE.to_owned(),
-            priority: 15,
-            root,
-        });
-    }
-    if slot == SIDEBAR_FOOTER_SLOT {
-        let Some(root) =
-            sidebar_ui::render_sidebar_strip(&config, &state, provision::REQUIRED_WORKER_API)
-        else {
-            return Ok(Value::Null);
-        };
-        return encode(&UiSurface {
-            id: SIDEBAR_UPDATES_ID.to_owned(),
-            plugin_id: ID.to_owned(),
-            service: SERVICE.to_owned(),
-            priority: 15,
-            root,
-        });
-    }
+async fn render_ui<H: Host>(_host: &H, _input: &Value) -> Result<Value, HostError> {
     Ok(Value::Null)
 }
 
@@ -1310,18 +1247,6 @@ pub(crate) async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
 
 pub(crate) async fn emit_sidebar_slots_updated<H: Host>(host: &H) {
     let _ = host.emit(topics::UPDATES_CHANGED, Value::Null).await;
-    for slot in [SIDEBAR_FOOTER_SLOT, SIDEBAR_FOOTER_COMPACT_SLOT] {
-        let event = UiSlotUpdatedEvent {
-            plugin_id: Some(ID.to_owned()),
-            surface_id: None,
-            slot_id: Some(slot.to_owned()),
-            session_id: None,
-            kind: None,
-        };
-        if let Ok(payload) = encode(&event) {
-            let _ = host.emit(topics::UI_SLOT_UPDATED, payload).await;
-        }
-    }
 }
 
 fn target(state: TargetState, capabilities: Vec<String>) -> RuntimeTarget {

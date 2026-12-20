@@ -585,11 +585,7 @@ fn seed_update_cache(host: &FakeHost) {
 
 fn assert_pool_refresh_events(host: &FakeHost) {
     let emitted = host.emitted();
-    for topic in [
-        topics::UPDATES_CHANGED,
-        topics::UI_SLOT_UPDATED,
-        topics::UI_UPDATED,
-    ] {
+    for topic in [topics::UPDATES_CHANGED, topics::UI_UPDATED] {
         assert!(emitted.contains(&topic.to_owned()), "{emitted:?}");
     }
     let trace = host.trace.lock().unwrap();
@@ -598,7 +594,7 @@ fn assert_pool_refresh_events(host: &FakeHost) {
     }));
     drop(trace);
     let slot = dispatch(host, "render_ui", json!({"slot": "sidebar_footer"})).unwrap();
-    assert!(slot.to_string().contains("Updating via Workstation…"));
+    assert!(slot.is_null());
 }
 
 fn lease_watch_state(device_name: &str) -> Value {

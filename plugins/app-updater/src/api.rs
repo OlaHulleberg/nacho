@@ -6,7 +6,6 @@ use crate::{
     coordinator::{self, Mode},
     inventory, schedule,
 };
-use nacho_contracts::managed_updates::SetManagedUpdatePolicyReq;
 use nacho_contracts::services;
 use nacho_contracts::timer::CancelOwnerTimersReq;
 use nacho_contracts::topics;
@@ -163,7 +162,7 @@ async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError>
 
     if matches!(slot, SIDEBAR_FOOTER_SLOT | SIDEBAR_FOOTER_COMPACT_SLOT) {
         let compact = slot == SIDEBAR_FOOTER_COMPACT_SLOT;
-        let Some(root) = sidebar(&st, live.progress.as_deref(), compact) else {
+        let Some(root) = sidebar(&st, &live, live.progress.as_deref(), compact) else {
             return Ok(Value::Null);
         };
         return encode(&UiSurface {
@@ -182,14 +181,12 @@ async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError>
     if st.last_env.is_none() {
         st.last_env = state::fetch_env(host).await;
     }
-    let entries = managed::list(host, true, None).await;
     let catalog = inventory::catalog(host, false).await.unwrap_or_default();
     let guard = if st.installable_update().is_some() {
         restart_guard(host).await
     } else {
         None
     };
-    let setup = managed::setup_tab(host, &entries).await;
     let surface = UiSurface {
         id: "nacho.app-updater.settings".to_owned(),
         plugin_id: ID.to_owned(),
@@ -197,8 +194,6 @@ async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError>
         priority: 100,
         root: ui::render_settings_page(ui::Page {
             st: &st,
-            entries: &entries,
-            setup: setup.as_deref(),
             live: &live,
             catalog: &catalog,
             guard: guard.as_deref(),
@@ -207,14 +202,19 @@ async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError>
     encode(&surface)
 }
 
-fn sidebar(state: &UpdaterState, notice: Option<&str>, compact: bool) -> Option<UiNode> {
-    if let Some(notice) = notice {
-        return Some(ui::strip::progress(notice, compact));
+fn sidebar(
+    state: &UpdaterState,
+    live: &crate::live::View,
+    notice: Option<&str>,
+    compact: bool,
+) -> Option<UiNode> {
+    if live.desktop_updating {
+        return Some(ui::strip::progress(
+            notice.unwrap_or("Updating desktop app…"),
+            compact,
+        ));
     }
-    if let Some(update) = state.visible_banner_update() {
-        return Some(ui::strip::app(update, compact));
-    }
-    (state.installed > 0).then(|| ui::strip::summary(state.installed, compact))
+    state.visible_banner_update().map(|update| ui::strip::app(update, compact))
 }
 
 async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostError> {
@@ -228,8 +228,6 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostErr
             Ok(_) => ok_res(None),
             Err(err) => failed(err.message),
         },
-        "managed_check" => managed::action(host, "check", &req.payload).await,
-        "managed_apply" => managed::action(host, "apply", &req.payload).await,
         "check_updates" => action_check(host).await?,
         "install_update" => action_install(host, &req.payload).await?,
         "dismiss_banner" => action_dismiss(host, &req.payload).await?,
@@ -318,9 +316,14 @@ async fn action_install<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
     let Ok(guard) = host.live().start() else {
         return Ok(failed("Another update is in progress.".into()));
     };
-    host.live().view().progress = Some("Updating desktop app…".into());
+    {
+        let mut view = host.live().view();
+        view.progress = Some("Updating desktop app…".into());
+        view.desktop_updating = true;
+    }
     emit_updated(host).await;
     if let Some(message) = restart_guard(host).await {
+        host.live().view().desktop_updating = false;
         drop(guard);
         emit_updated(host).await;
         return Ok(failed(message));
@@ -333,6 +336,7 @@ async fn action_install<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
     let result =
         call_json::<_, _, InstallUpdateRes>(host, services::APP_UPDATE, "install_update", &req)
             .await;
+    host.live().view().desktop_updating = false;
     drop(guard);
     let res = match result {
         Ok(res) => {
@@ -368,12 +372,6 @@ async fn action_dismiss<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
 
 async fn action_toggle_auto<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
     let checked = payload["checked"].as_bool();
-    if let Some(key) = payload["key"].as_str()
-        && let Some(entry) = remote_component(host, key).await
-    {
-        let enabled = checked.unwrap_or(!entry.item.remote_auto_update.unwrap_or(true));
-        return toggle_remote_policy(host, &entry, enabled).await;
-    }
     let policy = state::change(host, |st| {
         if let Some(key) = payload["key"].as_str() {
             if checked.unwrap_or_else(|| st.held.contains(key)) {
@@ -387,45 +385,6 @@ async fn action_toggle_auto<H: Host>(host: &H, payload: &Value) -> Result<UiActi
     })
     .await?;
     host.live().view().deferred.retain(|key| policy.allows(key));
-    emit_updated(host).await;
-    Ok(ok_res(None))
-}
-
-async fn remote_component<H: Host>(host: &H, key: &str) -> Option<managed::Entry> {
-    if !key.starts_with("component:") {
-        return None;
-    }
-    let find = |entries: Vec<managed::Entry>| {
-        entries
-            .into_iter()
-            .find(|entry| entry.key() == key && entry.item.remote_auto_update.is_some())
-    };
-    if let Some(entry) = find(managed::list(host, true, None).await) {
-        return Some(entry);
-    }
-    find(managed::list(host, false, None).await)
-}
-
-async fn toggle_remote_policy<H: Host>(
-    host: &H,
-    entry: &managed::Entry,
-    enabled: bool,
-) -> Result<UiActionRes, HostError> {
-    let request = SetManagedUpdatePolicyReq {
-        id: entry.item.id.clone(),
-        enabled,
-    };
-    if let Err(error) = host
-        .call(&entry.service, "set_policy", encode(&request)?)
-        .await
-    {
-        return Ok(failed(error.message));
-    }
-    if !enabled {
-        host.live().view().deferred.remove(&entry.key());
-    }
-    let _ = managed::list(host, false, None).await;
-    let _ = host.emit(topics::UI_UPDATED, json!({"kind":"updates"})).await;
     emit_updated(host).await;
     Ok(ok_res(None))
 }

@@ -5,25 +5,9 @@ use nacho_contracts::ui::{
 };
 use serde_json::Value;
 
-use crate::manifest::{DEFAULT_FEED_URL, ID, UI_SERVICE, UI_SHELL_SERVICE};
+use crate::manifest::{DEFAULT_FEED_URL, ID, UI_SERVICE};
 use crate::state::UpdaterState;
 
-fn settings_link(id: String, tab: &str, label: &str, icon: &str, tooltip: &str) -> UiNode {
-    UiNode::ActionButton {
-        id,
-        label: Some(label.into()),
-        icon: Some(icon.into()),
-        tooltip: Some(tooltip.into()),
-        variant: ButtonVariant::Secondary,
-        service: UI_SHELL_SERVICE.into(),
-        plugin_id: "nacho.ui.shell".into(),
-        action_id: "set_view".into(),
-        payload: serde_json::json!({"view":"settings","tab":tab}),
-        field_ids: vec![],
-        disabled: false,
-        loading: false,
-    }
-}
 
 fn boxed(style: NodeStyle, children: Vec<UiNode>) -> UiNode {
     UiNode::Box { style, children }
@@ -45,8 +29,6 @@ fn rich_text(value: &str, size: TextSize, tone: UiTone, bold: bool) -> UiNode {
 
 pub(crate) struct Page<'a> {
     pub st: &'a UpdaterState,
-    pub entries: &'a [crate::managed::Entry],
-    pub setup: Option<&'a str>,
     pub guard: Option<&'a str>,
     pub live: &'a crate::live::View,
     pub catalog: &'a crate::inventory::Catalog,
@@ -55,9 +37,6 @@ pub(crate) struct Page<'a> {
 pub(crate) fn render_settings_page(page: Page<'_>) -> UiNode {
     let st = page.st;
     let mut children = vec![header(&page), card(vec![policy(st), desktop(&page)])];
-    if !page.entries.is_empty() {
-        children.push(managed::section(&page));
-    }
     if !page.catalog.catalog.is_empty() {
         children.push(managed::plugins(&page));
     }
@@ -120,13 +99,6 @@ fn header(page: &Page) -> UiNode {
         |at| format!("Last checked {}", elapsed(at)),
     );
     let available = usize::from(page.st.available.is_some())
-        + page
-            .entries
-            .iter()
-            .filter(|entry| {
-                entry.item.status == nacho_contracts::managed_updates::UpdateStatus::Available
-            })
-            .count()
         + page
             .catalog
             .catalog

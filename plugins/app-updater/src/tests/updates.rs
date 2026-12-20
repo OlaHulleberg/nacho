@@ -1,5 +1,5 @@
 use super::*;
-use crate::manifest::{AUTO_CHECK_TOPIC, UI_SHELL_SERVICE};
+use crate::manifest::AUTO_CHECK_TOPIC;
 
 const PROVIDER: &str = "service.update_provider.test";
 
@@ -141,7 +141,7 @@ async fn standalone_shows_availability_without_an_install_action_and_overrides_s
 }
 
 #[tokio::test]
-async fn unavailable_component_only_links_to_registered_setup() {
+async fn unavailable_component_setup_prompts_are_not_rendered() {
     let host = MockHost::new(appimage_env("0.1.0"));
     host.respond(
         services::KERNEL_CONTROL,
@@ -156,46 +156,25 @@ async fn unavailable_component_only_links_to_registered_setup() {
             "status":"unavailable","message":"Connect a host."
         }]),
     );
-    for sections in [
-        json!([{"id":"agents"}]),
-        json!([{"id":"acp-agents"}]),
-        json!([{"id":"custom","replaces":["hosts"]}]),
-        json!([]),
-    ] {
-        host.respond(
-            UI_SHELL_SERVICE,
-            "list_extensions",
-            json!({"settings_sections":sections}),
-        );
-        let root = render(&host, SETTINGS_SLOT).await;
-        assert!(root.to_string().contains("Connect a host."));
-        assert!(find(&root, "action_id", "managed_apply").is_none());
-        let link = find(&root, "label", "Set up host");
-        if sections.as_array().unwrap().is_empty() {
-            assert!(link.is_none());
-        } else {
-            let link = link.unwrap();
-            assert_eq!(link["service"], UI_SHELL_SERVICE);
-            assert_eq!(link["action_id"], "set_view");
-            assert_eq!(
-                link["payload"],
-                json!({"view":"settings", "tab":sections[0]["id"]})
-            );
-        }
-    }
+    let root = render(&host, SETTINGS_SLOT).await;
+    let text = root.to_string();
+    assert!(!text.contains("Managed components"));
+    assert!(!text.contains("Connect a host."));
+    assert!(find(&root, "action_id", "managed_apply").is_none());
+    assert!(find(&root, "label", "Set up host").is_none());
 }
 
 #[tokio::test]
-async fn one_progress_surface_and_stable_notice_height() {
+async fn managed_progress_never_appears_in_the_sidebar_footer() {
     let host = MockHost::new(appimage_env("0.1.0"));
-    offer(&host, "0.1.1").await;
-    let initial = render(&host, SIDEBAR_FOOTER_SLOT).await;
     host.live().view().progress = Some("Updating engine…".into());
     for slot in [SIDEBAR_FOOTER_SLOT, SIDEBAR_FOOTER_COMPACT_SLOT] {
+        assert!(render(&host, slot).await.is_null());
+    }
+    host.live().view().desktop_updating = true;
+    for slot in [SIDEBAR_FOOTER_SLOT, SIDEBAR_FOOTER_COMPACT_SLOT] {
         let root = render(&host, slot).await;
-        assert_eq!(root["style"]["height"], initial["style"]["height"]);
         assert!(root.to_string().contains("spinner"));
-        assert!(find(&root, "action_id", "install_update").is_none());
     }
 }
 
@@ -221,84 +200,49 @@ async fn in_flight_checks_respect_dismissals_and_feed_changes() {
 }
 
 #[tokio::test]
-async fn managed_auto_switch_reflects_remote_policy_over_local_held_state() {
+async fn managed_components_are_not_rendered_as_manual_update_controls() {
     let host = MockHost::new(appimage_env("0.1.0"));
     host.respond(
         services::KERNEL_CONTROL,
         "status",
         json!({"active_services":[PROVIDER]}),
     );
-    let on_key = format!("component:{PROVIDER}:remote-on");
-    let off_key = format!("component:{PROVIDER}:remote-off");
-    crate::state::change(&host, |st| {
-        st.held.insert(on_key.clone());
-        st.held.remove(&off_key);
-    })
-    .await
-    .unwrap();
     host.respond(
         PROVIDER,
         "list",
         json!([
             {
                 "id":"remote-on","label":"Remote on","category":"Runtime","target":"Remote",
-                "auto_update":true,"can_apply":true,"status":"current","message":"Updating via Workstation…",
-                "remote_auto_update":true
+                "auto_update":true,"can_apply":true,"status":"available","latest_version":"2",
+                "message":"Updating via Workstation…", "remote_auto_update":true
             },
             {
                 "id":"remote-off","label":"Remote off","category":"Runtime","target":"Remote",
-                "auto_update":true,"can_apply":true,"status":"current","remote_auto_update":false
+                "auto_update":true,"can_apply":true,"status":"available","latest_version":"2",
+                "remote_auto_update":false
             }
         ]),
     );
     let root = render(&host, SETTINGS_SLOT).await;
-    assert_eq!(
-        find(&root, "id", &format!("app-updater-auto-{on_key}")).unwrap()["checked"],
-        true
-    );
-    assert_eq!(
-        find(&root, "id", &format!("app-updater-auto-{off_key}")).unwrap()["checked"],
-        false
-    );
-    assert!(
-        root.to_string()
-            .contains("Updating via Workstation…")
-    );
+    let text = root.to_string();
+    assert!(!text.contains("Managed components"));
+    assert!(!text.contains("Remote on"));
+    assert!(!text.contains("Remote off"));
+    assert!(find(&root, "action_id", "managed_apply").is_none());
+    assert!(find(&root, "action_id", "managed_check").is_none());
+    assert!(!text.contains("app-updater-auto-component:"));
 }
 
 #[tokio::test]
-async fn manual_actions_preserve_outcomes_and_legacy_failures() {
+async fn manual_component_update_action_is_not_exposed() {
     let host = MockHost::new(appimage_env("0.1.0"));
-    host.respond(
-        services::KERNEL_CONTROL,
-        "status",
-        json!({"active_services":[PROVIDER]}),
-    );
-    let payload = json!({"provider":PROVIDER,"id":"item"});
-    for (response, expected, ok) in [
-        (json!({"ok":true}), "applied", true),
-        (json!({"ok":false}), "failed", false),
-        (json!({"ok":true,"outcome":"failed"}), "failed", false),
-        (
-            json!({"ok":true,"outcome":"deferred_busy"}),
-            "deferred_busy",
-            true,
-        ),
-    ] {
-        host.respond(PROVIDER, "apply", response);
-        let result = ui_action(&host, "managed_apply", payload.clone()).await;
-        assert_eq!(result.ok, ok);
-        assert_eq!(result.data["outcome"], expected);
-        assert_eq!(
-            host.calls
-                .lock()
-                .unwrap()
-                .iter()
-                .rev()
-                .find(|(_, m, _)| m == "apply")
-                .unwrap()
-                .2["background"],
-            false
-        );
-    }
+    let result = ui_action(
+        &host,
+        "managed_apply",
+        json!({"provider":PROVIDER,"id":"item"}),
+    )
+    .await;
+    assert!(!result.ok);
+    assert!(result.message.unwrap().contains("unsupported"));
 }
+
