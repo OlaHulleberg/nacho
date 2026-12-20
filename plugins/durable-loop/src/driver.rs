@@ -37,12 +37,47 @@ async fn drain_follow_ups<H: Host>(
     mut response: TurnRes,
 ) -> Result<TurnRes, HostError> {
     while machine::terminal(&response.phase) {
-        let Some(follow_up) = queued_follow_up(host, session_id).await? else {
+        let next = match stored_follow_up(host, session_id).await? {
+            Some(request) => Some(request),
+            None => queued_follow_up(host, session_id).await?,
+        };
+        let Some(follow_up) = next else {
             break;
         };
         response = run_turn_once(host, follow_up).await?;
     }
     Ok(response)
+}
+
+pub(crate) async fn run_followups<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<Option<TurnRes>, HostError> {
+    store::require_local(host, session_id).await?;
+    if store::status(host, session_id).await?.running {
+        return Ok(None);
+    }
+    let Some(request) = stored_follow_up(host, session_id).await? else {
+        return Ok(None);
+    };
+    Ok(Some(run_turn(host, request).await?))
+}
+
+async fn stored_follow_up<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<Option<RunTurnReq>, HostError> {
+    let Some(item) = crate::followups::take_next(host, session_id).await? else {
+        return Ok(None);
+    };
+    build_follow_up_request(
+        host,
+        session_id,
+        item.content,
+        item.images,
+        item.attachments,
+    )
+    .await
 }
 
 async fn queued_follow_up<H: Host>(
@@ -52,17 +87,31 @@ async fn queued_follow_up<H: Host>(
     let Some(message) = store::take_next_steer(host, session_id).await? else {
         return Ok(None);
     };
-    let checkpoint = store::load(host, session_id).await?.ok_or_else(|| {
-        HostError::new(
-            "no_checkpoint",
-            format!("no checkpoint for session {session_id}"),
-        )
-    })?;
+    build_follow_up_request(
+        host,
+        session_id,
+        message.content,
+        message.images,
+        message.attachments,
+    )
+    .await
+}
+
+async fn build_follow_up_request<H: Host>(
+    host: &H,
+    session_id: &str,
+    content: String,
+    images: Vec<ImageAttachment>,
+    attachments: Vec<nacho_contracts::file_store::AttachmentRef>,
+) -> Result<Option<RunTurnReq>, HostError> {
+    let Some(checkpoint) = store::load(host, session_id).await? else {
+        return Ok(None);
+    };
     Ok(Some(RunTurnReq {
         session_id: session_id.to_owned(),
-        prompt: message.content,
-        images: message.images,
-        attachments: message.attachments,
+        prompt: content,
+        images,
+        attachments,
         model_config: checkpoint.model_config,
         max_steps: checkpoint.max_steps,
         step_budget: None,

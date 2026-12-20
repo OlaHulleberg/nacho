@@ -32,11 +32,12 @@ pub fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) 
         bottom_left,
         bottom_right,
         suggest,
+        submit_bindings,
     } = node
     else {
         return div().into_any_element();
     };
-    let spec = ComposerSpec { field_id, placeholder, service, plugin_id, action_id };
+    let spec = ComposerSpec { field_id, placeholder, service, plugin_id, action_id, submit_bindings: submit_bindings.as_deref().unwrap_or(&[]) };
     let scope = attachment_scope
         .as_deref()
         .map(str::trim)

@@ -143,6 +143,17 @@ impl NachoApp {
         if self.lightbox.is_none() && self.suggest_popup.is_some() {
             return;
         }
+        if event.keystroke.key.eq_ignore_ascii_case("tab")
+            && !event.keystroke.modifiers.shift
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.platform
+            && self.dispatch_composer_binding("Tab", window, cx)
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if self.dropdown.id.is_some() {
             if event.keystroke.key != "tab" {
                 return;

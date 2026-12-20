@@ -222,6 +222,62 @@ test("enter in the composer submits text and keeps shift+enter for new lines", a
   app.destroy();
 });
 
+test("composer submit bindings route enter and tab to their targets", async () => {
+  const { win, doc } = installFakeDom({ width: 1280 });
+  const snapshot = {
+    root: {
+      type: "composer",
+      field_id: "prompt",
+      placeholder: "Write a follow-up",
+      service: "svc.chat",
+      plugin_id: "demo.chat",
+      action_id: "send_prompt",
+      submit_bindings: [
+        {
+          chord: "Enter",
+          label: "Interrupt",
+          target: { service: "svc.chat", plugin_id: "demo.chat", action_id: "send_prompt", payload: { followup_mode: "interrupt" } },
+        },
+        {
+          chord: "Tab",
+          label: "Queue",
+          target: { service: "svc.chat", plugin_id: "demo.chat", action_id: "send_prompt", payload: { followup_mode: "queue" } },
+        },
+      ],
+    },
+  };
+  const transport = fakeTransport(snapshot);
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const app = boot(/** @type {any} */ (transport), { root, window: /** @type {any} */ (win) });
+  await tick();
+  win.flushFrames();
+  const area = root.querySelector(".n-composer-input");
+  area.value = "first";
+  area.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  const tab = new FakeEvent("keydown", { key: "Tab", bubbles: true });
+  area.dispatchEvent(tab);
+  assert.equal(tab.defaultPrevented, true);
+  await tick();
+  await tick();
+  assert.deepEqual(transport.actions[0], {
+    surface_id: "prompt",
+    plugin_id: "demo.chat",
+    service: "svc.chat",
+    action_id: "send_prompt",
+    payload: { followup_mode: "queue", text: "first" },
+  });
+  win.flushFrames();
+  area.value = "second";
+  area.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  area.dispatchEvent(new FakeEvent("keydown", { key: "Enter", bubbles: true }));
+  await tick();
+  await tick();
+  assert.equal(transport.actions[1]?.payload.followup_mode, "interrupt");
+  assert.equal(transport.actions[1]?.payload.text, "second");
+  app.destroy();
+});
+
 test("styled input delivers change and submit separately and keeps masked fields private", async () => {
   const { win, doc } = installFakeDom();
   const field = (masked) => ({

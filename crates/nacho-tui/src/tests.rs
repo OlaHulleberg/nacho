@@ -6,9 +6,9 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use nacho_contracts::ui::{
-    Axis, ButtonVariant, DropdownItem, DropdownSidePanel, KeybindingScope, MenuDivider,
-    MenuPlacement, NodeStyle, ScrollMode, ThemePatch, UiActionTarget, UiKeybinding, UiNode,
-    UiSnapshot, UiTone,
+    Axis, ButtonVariant, ComposerBinding, DropdownItem, DropdownSidePanel, KeybindingScope,
+    MenuDivider, MenuPlacement, NodeStyle, ScrollMode, ThemePatch, UiActionTarget, UiKeybinding,
+    UiNode, UiSnapshot, UiTone,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -211,6 +211,7 @@ fn composer_typing_and_enter_dispatches_fields_and_clears() {
                 loading: false,
             }],
             suggest: Vec::new(),
+            submit_bindings: None,
         }),
         ..UiSnapshot::default()
     };
@@ -233,6 +234,64 @@ fn composer_typing_and_enter_dispatches_fields_and_clears() {
         other => panic!("expected dispatch, got {other:?}"),
     }
     assert!(state.input_text("prompt").is_empty());
+}
+
+#[test]
+fn composer_enter_and_tab_bindings_dispatch_their_targets() {
+    let binding = |chord: &str, mode: &str| ComposerBinding {
+        chord: chord.to_owned(),
+        label: mode.to_owned(),
+        target: UiActionTarget {
+            service: "svc.chat".to_owned(),
+            plugin_id: "demo.chat".to_owned(),
+            action_id: "send_prompt".to_owned(),
+            payload: json!({ "followup_mode": mode }),
+        },
+    };
+    let snapshot = UiSnapshot {
+        root: Some(UiNode::Composer {
+            field_id: "prompt".to_owned(),
+            placeholder: "Type here".to_owned(),
+            service: "svc.chat".to_owned(),
+            plugin_id: "demo.chat".to_owned(),
+            action_id: "send_prompt".to_owned(),
+            supports_attachments: false,
+            attachment_scope: None,
+            attachment_hint: None,
+            bottom_left: Vec::new(),
+            bottom_right: Vec::new(),
+            suggest: Vec::new(),
+            submit_bindings: Some(vec![
+                binding("Enter", "interrupt"),
+                binding("Tab", "queue"),
+            ]),
+        }),
+        ..UiSnapshot::default()
+    };
+    let mut state = TuiState::default();
+    let _ = render_to_string(&snapshot, &mut state, 60, 8);
+    for ch in "first".chars() {
+        let _ = handle_key(press(KeyCode::Char(ch), KeyModifiers::NONE), &snapshot, &mut state);
+    }
+    match handle_key(press(KeyCode::Tab, KeyModifiers::NONE), &snapshot, &mut state) {
+        EventOutcome::Dispatch(req) => {
+            assert_eq!(req.action_id, "send_prompt");
+            assert_eq!(req.payload["followup_mode"], "queue");
+            assert_eq!(req.payload["fields"]["prompt"], "first");
+        }
+        other => panic!("expected queue dispatch, got {other:?}"),
+    }
+    assert!(state.input_text("prompt").is_empty());
+    for ch in "second".chars() {
+        let _ = handle_key(press(KeyCode::Char(ch), KeyModifiers::NONE), &snapshot, &mut state);
+    }
+    match handle_key(press(KeyCode::Enter, KeyModifiers::NONE), &snapshot, &mut state) {
+        EventOutcome::Dispatch(req) => {
+            assert_eq!(req.payload["followup_mode"], "interrupt");
+            assert_eq!(req.payload["fields"]["prompt"], "second");
+        }
+        other => panic!("expected interrupt dispatch, got {other:?}"),
+    }
 }
 
 fn sample_side_panel() -> DropdownSidePanel {

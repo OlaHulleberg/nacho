@@ -598,6 +598,23 @@ fn ext_session_key(session_id: &str) -> String {
     format!("ext_session:{session_id}")
 }
 
+pub(crate) async fn remember_external_session_id<H: Host>(
+    host: &H,
+    session_id: &str,
+    harness_id: &str,
+    external_session_id: &str,
+) {
+    let trimmed = external_session_id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let rec = StoredExternalSession {
+        harness_id: harness_id.to_owned(),
+        external_session_id: trimmed.to_owned(),
+    };
+    let _ = store::put(host, NAMESPACE, &ext_session_key(session_id), &rec).await;
+}
+
 async fn set_turn_detail<H: Host>(host: &H, session_id: &str, detail: Option<&str>) {
     if session_id.trim().is_empty() {
         return;

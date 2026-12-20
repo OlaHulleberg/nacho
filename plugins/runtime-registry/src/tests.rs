@@ -57,6 +57,14 @@ impl FakeHost {
             ("service.runtime.local" | "service.runtime.remote", "steer") => {
                 Ok(json!({ "queued": 1 }))
             }
+            (
+                "service.runtime.local" | "service.runtime.remote" | services::LOOP,
+                "followups_read" | "followups_apply",
+            ) => Ok(json!({
+                "session_id": input["session_id"],
+                "items": [],
+                "paused": false
+            })),
             ("service.runtime.local" | "service.runtime.remote", "cancel_turn") => Ok(Value::Null),
             ("service.runtime.local" | "service.runtime.remote", "turn_status") => Ok(json!({
                 "session_id": input["session_id"],
@@ -68,9 +76,11 @@ impl FakeHost {
                 "message": "forwarded",
                 "data": { "runtime": service, "input": input }
             })),
-            ("service.runtime.bare", "steer" | "cancel_turn" | "turn_status") => {
-                Err(HostError::new("unknown_method", "unsupported call"))
-            }
+            (
+                "service.runtime.bare",
+                "steer" | "followups_read" | "followups_apply" | "cancel_turn"
+                | "turn_status",
+            ) => Err(HostError::new("unknown_method", "unsupported call")),
             (services::LOOP, "steer") => Ok(json!({ "queued": 2 })),
             (services::LOOP, "cancel_turn") => Ok(Value::Null),
             (services::LOOP, "turn_status") => Ok(json!({

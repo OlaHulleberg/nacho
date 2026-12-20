@@ -2,7 +2,8 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use nacho_contracts::ui::{
-    Axis, DropdownAction, DropdownItem, ScrollMode, UiActionReq, UiActionTarget, UiSnapshot,
+    Axis, ComposerBinding, DropdownAction, DropdownItem, ScrollMode, UiActionReq, UiActionTarget,
+    UiSnapshot,
 };
 
 use crate::keybindings;
@@ -64,6 +65,22 @@ fn handle_ctrl_c(state: &mut TuiState) -> EventOutcome {
 }
 
 fn handle_navigation_or_focus_key(key: KeyEvent, state: &mut TuiState) -> EventOutcome {
+    if key.code == KeyCode::Tab
+        && key.modifiers.is_empty()
+        && let Some(HitAction::FocusInput {
+            field_id,
+            bindings,
+            multiline,
+            ..
+        }) = state.focused_region().map(|region| region.action.clone())
+        && let Some(binding) = bindings
+            .iter()
+            .find(|binding| binding.chord.eq_ignore_ascii_case("Tab"))
+        && !state.input_text(&field_id).trim().is_empty()
+    {
+        let spec = binding_spec(&field_id, binding);
+        return dispatch_spec(state, &spec, multiline);
+    }
     match key.code {
         KeyCode::Tab => {
             state.cycle_focus(false);
@@ -84,24 +101,53 @@ fn handle_navigation_or_focus_key(key: KeyEvent, state: &mut TuiState) -> EventO
         HitAction::FocusInput {
             field_id,
             submit,
+            bindings,
             multiline,
-        } => handle_input_key(key, state, &field_id, submit, multiline),
+        } => handle_input_key(
+            key,
+            state,
+            &field_id,
+            InputActions {
+                submit,
+                bindings: &bindings,
+                multiline,
+            },
+        ),
         action => handle_control_key(key, state, action),
     }
+}
+
+struct InputActions<'a> {
+    submit: Option<ActionSpec>,
+    bindings: &'a [ComposerBinding],
+    multiline: bool,
 }
 
 fn handle_input_key(
     key: KeyEvent,
     state: &mut TuiState,
     field_id: &str,
-    submit: Option<ActionSpec>,
-    multiline: bool,
+    actions: InputActions<'_>,
 ) -> EventOutcome {
     let mods = key.modifiers;
+    let InputActions {
+        submit,
+        bindings,
+        multiline,
+    } = actions;
     if key.code == KeyCode::Enter {
         if multiline && (mods.contains(KeyModifiers::ALT) || mods.contains(KeyModifiers::SHIFT)) {
             state.ensure_input(field_id, "").insert_char('\n');
             return EventOutcome::Redraw;
+        }
+        if !mods.contains(KeyModifiers::CONTROL)
+            && !mods.contains(KeyModifiers::ALT)
+            && let Some(binding) = bindings
+                .iter()
+                .find(|binding| binding.chord.eq_ignore_ascii_case("Enter"))
+        {
+            let spec = binding_spec(field_id, binding);
+            return dispatch_spec(state, &spec, multiline);
         }
         if let Some(spec) = submit {
             return dispatch_spec(state, &spec, multiline);
@@ -501,6 +547,17 @@ fn dismiss_top_overlay(state: &mut TuiState) -> EventOutcome {
         }
     }
     EventOutcome::None
+}
+
+fn binding_spec(field_id: &str, binding: &ComposerBinding) -> ActionSpec {
+    ActionSpec {
+        surface_id: field_id.to_owned(),
+        service: binding.target.service.clone(),
+        plugin_id: binding.target.plugin_id.clone(),
+        action_id: binding.target.action_id.clone(),
+        payload: binding.target.payload.clone(),
+        field_ids: vec![field_id.to_owned()],
+    }
 }
 
 fn dispatch_spec(state: &mut TuiState, spec: &ActionSpec, clear_inputs: bool) -> EventOutcome {

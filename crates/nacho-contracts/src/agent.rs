@@ -159,6 +159,93 @@ pub struct SteerRes {
     pub queued: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowUpMode {
+    Queue,
+    Hold,
+    Interrupt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowUpItem {
+    pub id: String,
+    pub mode: FollowUpMode,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<crate::llm::ImageAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::file_store::AttachmentRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FollowUpListReq {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FollowUpListRes {
+    pub session_id: String,
+    #[serde(default)]
+    pub items: Vec<FollowUpItem>,
+    #[serde(default)]
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum FollowUpOp {
+    Add {
+        #[serde(default)]
+        id: Option<String>,
+        mode: FollowUpMode,
+        content: String,
+        #[serde(default)]
+        images: Vec<crate::llm::ImageAttachment>,
+        #[serde(default)]
+        attachments: Vec<crate::file_store::AttachmentRef>,
+    },
+    Edit {
+        id: String,
+        content: String,
+        #[serde(default)]
+        images: Vec<crate::llm::ImageAttachment>,
+        #[serde(default)]
+        attachments: Vec<crate::file_store::AttachmentRef>,
+    },
+    SetMode {
+        id: String,
+        mode: FollowUpMode,
+    },
+    Move {
+        id: String,
+        #[serde(default)]
+        before_id: Option<String>,
+    },
+    Remove {
+        id: String,
+    },
+    Clear,
+    SetPaused {
+        paused: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FollowUpApplyReq {
+    pub session_id: String,
+    pub op: FollowUpOp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FollowUpApplyRes {
+    pub session_id: String,
+    pub items: Vec<FollowUpItem>,
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResumeReq {
     pub session_id: String,

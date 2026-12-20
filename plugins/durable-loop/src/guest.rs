@@ -55,6 +55,7 @@ impl NachoPlugin for DurableLoopPlugin {
         let host = WasmHost { ctx };
         poll_once(store::reset_stale_running(&host))?;
         let _ = ctx.subscribe(api::APPROVAL_RESUME_TOPIC);
+        let _ = ctx.subscribe(api::FOLLOWUP_RESUME_TOPIC);
         let _ = ctx.provide_service(services::LOOP)?;
         poll_once(api::mount(&host))?.map_err(plugin_error)?;
         Ok(())

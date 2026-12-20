@@ -367,6 +367,33 @@ fn steer_posts_the_loop_request_with_authorization() {
 }
 
 #[test]
+fn followups_post_to_the_loop_service_with_authorization() {
+    let host = with_http(json!({
+        "session_id": "s",
+        "items": [],
+        "paused": false
+    }));
+    let result = dispatch(
+        &host,
+        "followups_read",
+        json!({"session_id": "s"}),
+    )
+    .unwrap();
+    assert_eq!(result["session_id"], "s");
+    let req = &host.http_requests()[0];
+    assert_eq!(req["method"], "POST");
+    assert_eq!(
+        req["url"],
+        format!(
+            "{}/sessions/s/service/service.loop/followups_read",
+            worker_url()
+        )
+    );
+    assert_eq!(req["headers"]["authorization"], "Bearer ndev_test");
+    assert_eq!(body(&host, 0)["session_id"], "s");
+}
+
+#[test]
 fn stream_and_startup_grace_prevent_orphan_probes() {
     let host = with_http(json!({"session_id":"grace","running":false,"step":0}));
     let probe = || {

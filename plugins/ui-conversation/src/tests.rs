@@ -47,6 +47,8 @@ struct FakeHost {
     running: Mutex<bool>,
     steers: Mutex<Vec<Value>>,
     runtime_steers: Mutex<Vec<Value>>,
+    runtime_followups: Mutex<Vec<Value>>,
+    followups_list: Mutex<Value>,
     remote_running: Mutex<Vec<String>>,
     command_reply: Mutex<Option<Result<Value, HostError>>>,
     command_requests: Mutex<Vec<Value>>,
@@ -86,6 +88,8 @@ impl FakeHost {
             (services::RUNTIMES, "set_default") => self.set_default(input),
             (services::RUNTIMES, "run_turn") => self.run_turn(input),
             (services::RUNTIMES, "steer") if self.remote_mounted() => self.steer_runtime(input),
+            (services::RUNTIMES, "followups_read") => self.followups_read(input),
+            (services::RUNTIMES, "followups_apply") => self.followups_apply(input),
             (services::RUNTIMES, "cancel_turn") => Ok(Value::Null),
             (services::RUNTIMES, "turn_status") if self.remote_mounted() => {
                 self.remote_turn_status(input)
@@ -222,6 +226,31 @@ impl FakeHost {
             .unwrap_or_else(|e| e.into_inner());
         steers.push(input);
         Ok(json!({ "queued": steers.len() }))
+    }
+
+    fn followups_read(&self, input: Value) -> Result<Value, HostError> {
+        let mut list = self
+            .followups_list
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !list.is_object() {
+            list = json!({ "items": [], "paused": false });
+        }
+        list["session_id"] = input["session_id"].clone();
+        Ok(list)
+    }
+
+    fn followups_apply(&self, input: Value) -> Result<Value, HostError> {
+        self.runtime_followups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(input.clone());
+        let mut list = self.followups_read(input)?;
+        if let Some(obj) = list.as_object_mut() {
+            obj.insert("item_id".to_owned(), json!("fu-new"));
+        }
+        Ok(list)
     }
 
     fn remote_turn_status(&self, input: Value) -> Result<Value, HostError> {
@@ -1482,7 +1511,7 @@ fn running_turn_renders_single_stop_button_and_enter_still_steers() {
     assert!(tree.contains("\"id\":\"conv-stop\""));
     assert!(!tree.contains("\"id\":\"conv-send\""));
     assert!(tree.contains("Stop generating"));
-    assert!(tree.contains("Steer or queue a follow-up…"));
+    assert!(tree.contains("Enter interrupts · Tab queues…"));
 
     let res = action(
         &host,
@@ -1495,6 +1524,127 @@ fn running_turn_renders_single_stop_button_and_enter_still_steers() {
     assert_eq!(steers.len(), 1);
     assert_eq!(steers[0]["session_id"], "sess-run");
     assert_eq!(steers[0]["content"], "also check tests");
+}
+
+#[test]
+fn running_turn_bindings_default_to_enter_interrupt_and_tab_queue() {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        running: Mutex::new(true),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({ "selected_session_id": "sess-run" }));
+    host.events
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            "sess-run".to_owned(),
+            vec![tool_event(1, "user_message", json!({ "content": "start" }))],
+        );
+    let tree = render(&host);
+    assert!(tree.contains("\"chord\":\"Enter\""));
+    assert!(tree.contains("\"followup_mode\":\"interrupt\""));
+    assert!(tree.contains("\"chord\":\"Tab\""));
+    assert!(tree.contains("\"followup_mode\":\"queue\""));
+}
+
+#[test]
+fn running_turn_routes_explicit_queue_and_interrupt_modes() {
+    for mode in ["queue", "interrupt"] {
+        let host = FakeHost {
+            providers: Mutex::new(provider_state(true)),
+            runtimes: Mutex::new(runtimes(true)),
+            projects: Mutex::new(projects()),
+            running: Mutex::new(true),
+            ..FakeHost::default()
+        };
+        host.seed_studio(json!({ "selected_session_id": "sess-run" }));
+        host.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                "sess-run".to_owned(),
+                vec![tool_event(1, "user_message", json!({ "content": "start" }))],
+            );
+        let res = action(
+            &host,
+            "send_prompt",
+            json!({
+                "followup_mode": mode,
+                "fields": { "prompt": "next step" }
+            }),
+        );
+        assert!(res.ok, "{mode}: {:?}", res.message);
+        assert!(host.steers.lock().expect("steers").is_empty());
+        assert!(host.runtime_steers.lock().expect("runtime steers").is_empty());
+        let calls = host.runtime_followups.lock().expect("followups");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["session_id"], "sess-run");
+        assert_eq!(calls[0]["op"]["op"], "add");
+        assert_eq!(calls[0]["op"]["mode"], mode);
+        assert_eq!(calls[0]["op"]["content"], "next step");
+    }
+}
+
+#[test]
+fn followup_tray_renders_items_and_management_actions() {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        running: Mutex::new(true),
+        followups_list: Mutex::new(json!({
+            "items": [
+                { "id": "fu-1", "mode": "queue", "content": "review the diff" },
+                { "id": "fu-2", "mode": "hold", "content": "write release notes" }
+            ],
+            "paused": true
+        })),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({ "selected_session_id": "sess-run" }));
+    host.events
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            "sess-run".to_owned(),
+            vec![tool_event(1, "user_message", json!({ "content": "start" }))],
+        );
+    let tree = render(&host);
+    assert!(tree.contains("review the diff"));
+    assert!(tree.contains("write release notes"));
+    assert!(tree.contains("followup-up-fu-2"));
+    assert!(tree.contains("followup-down-fu-1"));
+    assert!(tree.contains("followup-remove-fu-1"));
+    assert!(tree.contains("Resume queue"));
+
+    let moved = action(
+        &host,
+        "followup_move_down",
+        json!({ "id": "fu-1" }),
+    );
+    assert!(moved.ok);
+    let removed = action(&host, "followup_remove", json!({ "id": "fu-2" }));
+    assert!(removed.ok);
+    let changed = action(
+        &host,
+        "followup_set_mode",
+        json!({ "id": "fu-1", "mode": "interrupt" }),
+    );
+    assert!(changed.ok);
+    let resumed = action(&host, "followup_set_paused", json!({ "paused": false }));
+    assert!(resumed.ok);
+    let calls = host.runtime_followups.lock().expect("followups");
+    let ops: Vec<&str> = calls
+        .iter()
+        .map(|call| call["op"]["op"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(ops, ["move", "remove", "set_mode", "set_paused"]);
+    assert_eq!(calls[0]["op"]["before_id"], Value::Null);
+    assert_eq!(calls[2]["op"]["mode"], "interrupt");
+    assert_eq!(calls[3]["op"]["paused"], false);
 }
 
 #[test]
@@ -2345,7 +2495,7 @@ fn mentions_follow_file_sources_and_running_turn_keeps_context() {
     host.seed_studio(json!({"selected_session_id":"active"}));
     *host.running.lock().expect("running") = true;
     let tree = render(&host);
-    assert!(tree.contains("Steer or queue a follow-up…"));
+    assert!(tree.contains("Enter interrupts · Tab queues…"));
     assert!(tree.contains("conv-stop"));
     assert!(tree.contains("0% context"));
     assert!(!tree.contains("Enter to send"));

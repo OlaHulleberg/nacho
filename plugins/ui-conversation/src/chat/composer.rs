@@ -1,9 +1,9 @@
 use nacho_contracts::llm::{PermissionMode, ReasoningEffort, ReasoningOption};
 use nacho_contracts::runtime::RuntimeReadiness;
 use nacho_contracts::ui::{
-    Align, Axis, ButtonVariant, DropdownAction, DropdownItem, DropdownPin, DropdownSidePanel,
-    Justify, MenuDivider, MenuPlacement, NodeStyle, SubmitPreview, SuggestGroup, TextSize, UiNode,
-    UiTone,
+    Align, Axis, ButtonVariant, ComposerBinding, DropdownAction, DropdownItem, DropdownPin,
+    DropdownSidePanel, Justify, MenuDivider, MenuPlacement, NodeStyle, SubmitPreview, SuggestGroup,
+    TextSize, UiActionTarget, UiNode, UiTone,
 };
 use serde_json::json;
 
@@ -80,6 +80,7 @@ pub(super) fn composer_surface(data: ComposerData<'_>) -> UiNode {
         bottom_left: composer_left(data.providers),
         bottom_right: composer_right(data.running, data.providers),
         suggest: data.suggest.to_vec(),
+        submit_bindings: running_bindings(data.running),
     };
     let strip = context_strip(data.runtimes, data.projects, data.context);
     nodes::boxed(
@@ -94,6 +95,33 @@ pub(super) fn composer_surface(data: ComposerData<'_>) -> UiNode {
         },
         vec![card, strip],
     )
+}
+
+fn running_bindings(running: bool) -> Option<Vec<ComposerBinding>> {
+    running.then(|| {
+        vec![
+            ComposerBinding {
+                chord: "Enter".to_owned(),
+                target: UiActionTarget {
+                    service: SERVICE.to_owned(),
+                    plugin_id: ID.to_owned(),
+                    action_id: "send_prompt".to_owned(),
+                    payload: json!({ "followup_mode": "interrupt" }),
+                },
+                label: "Interrupt & send".to_owned(),
+            },
+            ComposerBinding {
+                chord: "Tab".to_owned(),
+                target: UiActionTarget {
+                    service: SERVICE.to_owned(),
+                    plugin_id: ID.to_owned(),
+                    action_id: "send_prompt".to_owned(),
+                    payload: json!({ "followup_mode": "queue" }),
+                },
+                label: "Queue follow-up".to_owned(),
+            },
+        ]
+    })
 }
 
 fn composer_left(providers: &ProvidersView) -> Vec<UiNode> {
@@ -129,6 +157,24 @@ fn composer_right(running: bool, providers: &ProvidersView) -> Vec<UiNode> {
         controls.push(perm);
     }
     if running {
+        if providers.state.ready {
+            controls.push(
+                Action::new("conv-interrupt", SERVICE, "send_prompt")
+                    .label("Interrupt")
+                    .tooltip("Stop this turn and send instead (Enter)")
+                    .fields(&["prompt"])
+                    .payload(json!({ "followup_mode": "interrupt" }))
+                    .build(),
+            );
+            controls.push(
+                Action::new("conv-queue", SERVICE, "send_prompt")
+                    .label("Queue")
+                    .tooltip("Queue a follow-up after this turn (Tab)")
+                    .fields(&["prompt"])
+                    .payload(json!({ "followup_mode": "queue" }))
+                    .build(),
+            );
+        }
         controls.push(
             Action::new("conv-stop", SERVICE, "stop_turn")
                 .icon("square")
