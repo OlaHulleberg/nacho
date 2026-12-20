@@ -383,8 +383,29 @@ fn resume_after_interrupted_external_turn_fails_without_dispatch_and_clear_recov
     );
 }
 
+fn dispatch_steer(host: &ExternalHost, content: &str) -> Value {
+    block_on(api::dispatch(
+        host,
+        services::LOOP,
+        "steer",
+        json!({ "session_id": "session", "content": content }),
+    ))
+    .expect("steer")
+}
+
+fn user_messages(host: &ExternalHost) -> Vec<String> {
+    host.fake
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(kind, _)| kind == "user_message")
+        .filter_map(|(_, payload)| payload["content"].as_str().map(str::to_owned))
+        .collect()
+}
+
 #[test]
-fn steer_rejected_while_external_turn_running_and_does_not_leak_to_native() {
+fn steer_while_external_turn_runs_is_queued_and_delivered_as_follow_up() {
     let host = ExternalHost {
         hold_external: AtomicBool::new(true),
         ..Default::default()
@@ -395,15 +416,10 @@ fn steer_rejected_while_external_turn_running_and_does_not_leak_to_native() {
     let mut context = Context::from_waker(Waker::noop());
     assert!(matches!(turn.as_mut().poll(&mut context), Poll::Pending));
 
-    let steer_err = block_on(api::dispatch(
-        &host,
-        services::LOOP,
-        "steer",
-        json!({ "session_id": "session", "content": "leaked steer" }),
-    ))
-    .unwrap_err();
-    assert_eq!(steer_err.code, "steer_unsupported");
+    let steer = dispatch_steer(&host, "follow up while busy");
+    assert_eq!(steer["queued"], 1);
 
+    host.hold_external.store(false, Ordering::Relaxed);
     host.release.notify_one();
     let ext_res = block_on(turn).expect("external turn");
     assert_eq!(
@@ -412,27 +428,53 @@ fn steer_rejected_while_external_turn_running_and_does_not_leak_to_native() {
             answer: "external done".to_owned()
         }
     );
+    assert_eq!(ext_res.turn_id, 2);
+    let ext_reqs = host.ext_requests.lock().unwrap();
+    assert_eq!(ext_reqs.len(), 2);
+    assert_eq!(ext_reqs[0].prompt, "hello");
+    assert!(ext_reqs[0].fresh);
+    assert_eq!(ext_reqs[1].prompt, "follow up while busy");
+    assert!(!ext_reqs[1].fresh);
+    drop(ext_reqs);
+    assert_eq!(user_messages(&host), ["hello", "follow up while busy"]);
+    assert_eq!(host.fake.done_events.lock().unwrap().len(), 2);
+    assert!(
+        block_on(store::take_next_steer(&host, "session"))
+            .unwrap()
+            .is_none()
+    );
+}
 
-    host.route_external.store(false, Ordering::Relaxed);
-    host.fake
-        .completions
+#[test]
+fn multiple_steers_while_external_turn_runs_are_delivered_in_order() {
+    let host = ExternalHost {
+        hold_external: AtomicBool::new(true),
+        ..Default::default()
+    };
+    host.set_answer("external done");
+
+    let mut turn = std::pin::pin!(driver::run_turn(&host, request(4, None)));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(turn.as_mut().poll(&mut context), Poll::Pending));
+
+    assert_eq!(dispatch_steer(&host, "first follow up")["queued"], 1);
+    assert_eq!(dispatch_steer(&host, "second follow up")["queued"], 2);
+
+    host.hold_external.store(false, Ordering::Relaxed);
+    host.release.notify_one();
+    let ext_res = block_on(turn).expect("external turn");
+    assert_eq!(ext_res.turn_id, 3);
+    let prompts: Vec<String> = host
+        .ext_requests
         .lock()
         .unwrap()
-        .push_back(response("native done", Vec::new()));
-    let native_res = block_on(driver::run_turn(&host, request(4, None))).expect("native turn");
+        .iter()
+        .map(|req| req.prompt.clone())
+        .collect();
+    assert_eq!(prompts, ["hello", "first follow up", "second follow up"]);
     assert_eq!(
-        native_res.phase,
-        LoopPhase::Completed {
-            answer: "native done".to_owned()
-        }
-    );
-    let sent = requests(&host.fake);
-    assert_eq!(sent.len(), 1);
-    assert!(
-        sent[0]
-            .messages
-            .iter()
-            .all(|msg| !msg.content.contains("leaked steer"))
+        user_messages(&host),
+        ["hello", "first follow up", "second follow up"]
     );
 }
 
@@ -601,14 +643,7 @@ fn stop_during_append_user_turn_prevents_external_dispatch() {
     assert_eq!(host.paused.load(Ordering::Relaxed), 1);
     assert!(block_on(store::status(&host, "session")).unwrap().running);
 
-    let steer_err = block_on(api::dispatch(
-        &host,
-        services::LOOP,
-        "steer",
-        json!({ "session_id": "session", "content": "nope" }),
-    ))
-    .unwrap_err();
-    assert_eq!(steer_err.code, "steer_unsupported");
+    assert_eq!(dispatch_steer(&host, "nope")["queued"], 1);
 
     let _ = block_on(api::dispatch(
         &host,
@@ -628,6 +663,11 @@ fn stop_during_append_user_turn_prevents_external_dispatch() {
     );
     assert_eq!(res.steps_executed, 0);
     assert!(host.ext_requests.lock().unwrap().is_empty());
+    assert!(
+        block_on(store::take_next_steer(&host, "session"))
+            .unwrap()
+            .is_none()
+    );
     assert!(!block_on(store::status(&host, "session")).unwrap().running);
 }
 
@@ -675,32 +715,8 @@ fn external_turn_sets_fresh_after_clear_and_pre_dispatch_stop() {
     assert_eq!(flags, vec![true, true]);
 }
 
-fn assert_no_leaked_steer_on_native_turn(host: &ExternalHost) {
-    host.route_external.store(false, Ordering::Relaxed);
-    host.fake
-        .completions
-        .lock()
-        .unwrap()
-        .push_back(response("native done", Vec::new()));
-    let native = block_on(driver::run_turn(host, request(4, None))).expect("native turn");
-    assert_eq!(
-        native.phase,
-        LoopPhase::Completed {
-            answer: "native done".to_owned()
-        }
-    );
-    let sent = requests(&host.fake);
-    assert_eq!(sent.len(), 1);
-    assert!(
-        sent[0]
-            .messages
-            .iter()
-            .all(|msg| !msg.content.contains("leaked steer"))
-    );
-}
-
 #[test]
-fn steer_rejected_during_external_completion_finalization() {
+fn steer_queued_during_external_completion_finalization_runs_follow_up() {
     let host = ExternalHost::default();
     host.set_answer("external done");
     *host.hold_topic.lock().unwrap() = Some(topics::AGENT_DONE);
@@ -708,16 +724,10 @@ fn steer_rejected_during_external_completion_finalization() {
     let mut turn = std::pin::pin!(driver::run_turn(&host, request(4, None)));
     let mut context = Context::from_waker(Waker::noop());
     assert!(matches!(turn.as_mut().poll(&mut context), Poll::Pending));
+    assert_eq!(host.fake.done_events.lock().unwrap().len(), 1);
     assert!(block_on(store::status(&host, "session")).unwrap().running);
 
-    let steer_err = block_on(api::dispatch(
-        &host,
-        services::LOOP,
-        "steer",
-        json!({ "session_id": "session", "content": "leaked steer" }),
-    ))
-    .unwrap_err();
-    assert_eq!(steer_err.code, "steer_unsupported");
+    assert_eq!(dispatch_steer(&host, "queued during done")["queued"], 1);
 
     *host.hold_topic.lock().unwrap() = None;
     host.release.notify_one();
@@ -728,11 +738,16 @@ fn steer_rejected_during_external_completion_finalization() {
             answer: "external done".to_owned()
         }
     );
-    assert_no_leaked_steer_on_native_turn(&host);
+    assert_eq!(res.turn_id, 2);
+    let ext_reqs = host.ext_requests.lock().unwrap();
+    assert_eq!(ext_reqs.len(), 2);
+    assert_eq!(ext_reqs[1].prompt, "queued during done");
+    drop(ext_reqs);
+    assert_eq!(user_messages(&host), ["hello", "queued during done"]);
 }
 
 #[test]
-fn steer_rejected_during_external_failure_finalization() {
+fn steer_queued_during_external_failure_finalization_runs_follow_up() {
     let host = ExternalHost::default();
     host.set_error("auth_expired", "token expired");
     *host.hold_topic.lock().unwrap() = Some(topics::AGENT_DONE);
@@ -742,14 +757,7 @@ fn steer_rejected_during_external_failure_finalization() {
     assert!(matches!(turn.as_mut().poll(&mut context), Poll::Pending));
     assert!(block_on(store::status(&host, "session")).unwrap().running);
 
-    let steer_err = block_on(api::dispatch(
-        &host,
-        services::LOOP,
-        "steer",
-        json!({ "session_id": "session", "content": "leaked steer" }),
-    ))
-    .unwrap_err();
-    assert_eq!(steer_err.code, "steer_unsupported");
+    assert_eq!(dispatch_steer(&host, "queued during failure")["queued"], 1);
 
     *host.hold_topic.lock().unwrap() = None;
     host.release.notify_one();
@@ -760,13 +768,21 @@ fn steer_rejected_during_external_failure_finalization() {
             error: "token expired".to_owned()
         }
     );
-    assert_no_leaked_steer_on_native_turn(&host);
+    assert_eq!(res.turn_id, 2);
+    let ext_reqs = host.ext_requests.lock().unwrap();
+    assert_eq!(ext_reqs.len(), 2);
+    assert_eq!(ext_reqs[1].prompt, "queued during failure");
+    drop(ext_reqs);
+    let done = host.fake.done_events.lock().unwrap();
+    assert_eq!(done.len(), 2);
+    assert_eq!(done[1]["error_code"], json!("auth_expired"));
+    assert_eq!(user_messages(&host), ["hello", "queued during failure"]);
 }
 
 #[test]
-fn steer_rejected_during_external_cancel_finalization() {
+fn steer_queued_during_external_cancel_finalization_runs_follow_up() {
     let host = ExternalHost::default();
-    host.set_answer("should not run");
+    host.set_answer("follow up answer");
     *host.hold_topic.lock().unwrap() = Some(topics::AGENT_THINKING);
 
     let mut turn = std::pin::pin!(driver::run_turn(&host, request(4, None)));
@@ -786,14 +802,7 @@ fn steer_rejected_during_external_cancel_finalization() {
     assert!(matches!(turn.as_mut().poll(&mut context), Poll::Pending));
     assert!(block_on(store::status(&host, "session")).unwrap().running);
 
-    let steer_err = block_on(api::dispatch(
-        &host,
-        services::LOOP,
-        "steer",
-        json!({ "session_id": "session", "content": "leaked steer" }),
-    ))
-    .unwrap_err();
-    assert_eq!(steer_err.code, "steer_unsupported");
+    assert_eq!(dispatch_steer(&host, "queued during cancel")["queued"], 1);
 
     *host.hold_topic.lock().unwrap() = None;
     host.release.notify_one();
@@ -801,10 +810,20 @@ fn steer_rejected_during_external_cancel_finalization() {
     assert_eq!(
         res.phase,
         LoopPhase::Completed {
-            answer: "Stopped.".to_owned()
+            answer: "follow up answer".to_owned()
         }
     );
-    assert_no_leaked_steer_on_native_turn(&host);
+    assert_eq!(res.turn_id, 2);
+    let ext_reqs = host.ext_requests.lock().unwrap();
+    assert_eq!(ext_reqs.len(), 1);
+    assert_eq!(ext_reqs[0].prompt, "queued during cancel");
+    drop(ext_reqs);
+    assert!(
+        event_kinds(&host.fake)
+            .iter()
+            .any(|kind| kind == "cancelled")
+    );
+    assert_eq!(user_messages(&host), ["hello", "queued during cancel"]);
 }
 
 #[test]
@@ -848,7 +867,12 @@ fn empty_external_answer_skips_assistant_message_in_checkpoint_and_log() {
         }
     );
     let checkpoint = stored_checkpoint(&host.fake);
-    assert!(checkpoint.messages.iter().all(|msg| msg.role != "assistant"));
+    assert!(
+        checkpoint
+            .messages
+            .iter()
+            .all(|msg| msg.role != "assistant")
+    );
     let events = host.fake.events.lock().unwrap();
     assert!(events.iter().all(|(kind, _)| kind != "assistant_message"));
 }
@@ -980,4 +1004,79 @@ fn follow_up_external_turn_preserves_learned_context_window_on_same_model() {
             && payload["prompt_tokens"] == 55_000
             && payload["context_window"] == 200_000
     }));
+}
+
+#[test]
+fn non_terminal_turn_leaves_queued_steer_for_resume() {
+    let host = ExternalHost {
+        route_external: AtomicBool::new(false),
+        ..Default::default()
+    };
+    host.fake.completions.lock().unwrap().push_back(response(
+        "",
+        vec![nacho_contracts::llm::ToolCall {
+            id: "call-1".to_owned(),
+            name: "code_exec".to_owned(),
+            arguments: r#"{"code":"echo hi"}"#.to_owned(),
+        }],
+    ));
+    *host.hold_call.lock().unwrap() = Some((services::LLM, "complete"));
+
+    let mut turn = std::pin::pin!(driver::run_turn(&host, request(4, Some(1))));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(turn.as_mut().poll(&mut context), Poll::Pending));
+
+    assert_eq!(dispatch_steer(&host, "wait until done")["queued"], 1);
+
+    *host.hold_call.lock().unwrap() = None;
+    host.release.notify_one();
+    let res = block_on(turn).expect("stepped turn");
+    assert_eq!(res.turn_id, 1);
+    assert!(matches!(res.phase, LoopPhase::PendingExec { .. }));
+    let queued = block_on(store::take_next_steer(&host, "session"))
+        .unwrap()
+        .expect("steer must stay queued while turn is non-terminal");
+    assert_eq!(queued.content, "wait until done");
+}
+
+#[test]
+fn steer_queued_during_resumed_external_turn_runs_follow_up() {
+    let host = ExternalHost {
+        hold_external: AtomicBool::new(true),
+        ..Default::default()
+    };
+    host.set_answer("resumed follow up");
+    {
+        let mut turn = std::pin::pin!(driver::run_turn(&host, request(4, None)));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(turn.as_mut().poll(&mut context), Poll::Pending));
+    }
+    block_on(store::reset_stale_running(&host));
+    host.hold_external.store(false, Ordering::Relaxed);
+    host.paused.store(0, Ordering::Relaxed);
+    *host.hold_call.lock().unwrap() = Some((EXT_SERVICE, "resume_external_turn"));
+
+    let mut resumed = std::pin::pin!(driver::resume(
+        &host,
+        ResumeReq {
+            session_id: "session".to_owned(),
+            step_budget: None,
+        },
+    ));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(resumed.as_mut().poll(&mut context), Poll::Pending));
+
+    assert_eq!(dispatch_steer(&host, "after resume")["queued"], 1);
+
+    *host.hold_call.lock().unwrap() = None;
+    host.release.notify_one();
+    let res = block_on(resumed).expect("resumed turn");
+    assert_eq!(res.turn_id, 2);
+    assert_eq!(
+        res.phase,
+        LoopPhase::Completed {
+            answer: "resumed follow up".to_owned()
+        }
+    );
+    assert_eq!(user_messages(&host), ["hello", "after resume"]);
 }

@@ -24,6 +24,55 @@ const MOCK_PROVIDER: &str = "mock";
 
 pub(crate) async fn run_turn<H: Host>(
     host: &H,
+    request: RunTurnReq,
+) -> Result<TurnRes, HostError> {
+    let session_id = request.session_id.clone();
+    let response = run_turn_once(host, request).await?;
+    drain_follow_ups(host, &session_id, response).await
+}
+
+async fn drain_follow_ups<H: Host>(
+    host: &H,
+    session_id: &str,
+    mut response: TurnRes,
+) -> Result<TurnRes, HostError> {
+    while machine::terminal(&response.phase) {
+        let Some(follow_up) = queued_follow_up(host, session_id).await? else {
+            break;
+        };
+        response = run_turn_once(host, follow_up).await?;
+    }
+    Ok(response)
+}
+
+async fn queued_follow_up<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<Option<RunTurnReq>, HostError> {
+    let Some(message) = store::take_next_steer(host, session_id).await? else {
+        return Ok(None);
+    };
+    let checkpoint = store::load(host, session_id).await?.ok_or_else(|| {
+        HostError::new(
+            "no_checkpoint",
+            format!("no checkpoint for session {session_id}"),
+        )
+    })?;
+    Ok(Some(RunTurnReq {
+        session_id: session_id.to_owned(),
+        prompt: message.content,
+        images: message.images,
+        attachments: message.attachments,
+        model_config: checkpoint.model_config,
+        max_steps: checkpoint.max_steps,
+        step_budget: None,
+        supports_vision: checkpoint.supports_vision,
+        context_window: checkpoint.context_window,
+    }))
+}
+
+async fn run_turn_once<H: Host>(
+    host: &H,
     mut request: RunTurnReq,
 ) -> Result<TurnRes, HostError> {
     store::require_local(host, &request.session_id).await?;
@@ -201,6 +250,12 @@ async fn append_user_turn<H: Host>(
 }
 
 pub(crate) async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<TurnRes, HostError> {
+    let session_id = request.session_id.clone();
+    let response = resume_once(host, request).await?;
+    drain_follow_ups(host, &session_id, response).await
+}
+
+async fn resume_once<H: Host>(host: &H, request: ResumeReq) -> Result<TurnRes, HostError> {
     store::require_local(host, &request.session_id).await?;
     let mut checkpoint = store::load(host, &request.session_id)
         .await?
