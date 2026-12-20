@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::time::Duration;
 use tokio::sync::Notify;
 
-const SERVICE: &str = "service.test.work";
+const SERVICE: &str = services::LOOP;
 const ID: &str = "test.work";
 
 #[derive(Clone, Default)]
@@ -207,24 +207,24 @@ async fn legacy_request_still_installs_during_a_turn() {
 }
 
 #[test]
-fn only_turn_and_stream_dispatches_block_publication() {
+fn only_local_turn_dispatches_block_publication() {
     let policy = default_host_dispatch_policy();
     for (service, method) in [
         (services::LOOP, "run_turn"),
         (services::LOOP, "resume"),
-        (services::RUNTIMES, "run_turn"),
-        (services::RUNTIMES, "resume"),
         (services::ACP_REMOTE, "run_external_turn"),
         (services::ACP_REMOTE, "resume_external_turn"),
         (services::LLM, "complete"),
         (services::LLM, "chat_stream"),
-        (services::HTTP, "request_stream"),
-        (services::ORCHESTRATION, "_execute_thread_turn"),
-        (services::SWARM, "_wake_member"),
     ] {
         assert!(policy.blocks_hot_swap(service, method));
     }
     for (service, method) in [
+        (services::RUNTIMES, "run_turn"),
+        (services::RUNTIMES, "resume"),
+        (services::HTTP, "request_stream"),
+        (services::ORCHESTRATION, "_execute_thread_turn"),
+        (services::SWARM, "_wake_member"),
         (services::UI, "dispatch_action"),
         (services::RPC, "handle"),
         (services::KERNEL_CONTROL, "install_batch"),
