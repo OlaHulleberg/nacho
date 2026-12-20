@@ -67,7 +67,7 @@ pub(crate) enum WriteOp {
     },
     CreateIssue(CreateIssueArgs),
     CommentIssue(CommentIssueArgs),
-    PushBranch(push::PushSpec),
+    PushBranch(Box<push::PushSpec>),
 }
 
 #[derive(Debug, Clone)]
@@ -608,7 +608,12 @@ fn op_scope(op: &WriteOp) -> (Option<(&str, &str)>, Option<&str>) {
         WriteOp::MergePr { args, .. } => (Some((&args.owner, &args.repo)), None),
         WriteOp::CreateIssue(args) => (Some((&args.owner, &args.repo)), None),
         WriteOp::CommentIssue(args) => (Some((&args.owner, &args.repo)), None),
-        WriteOp::PushBranch(spec) => (Some((&spec.owner, &spec.repo)), Some(spec.branch.as_str())),
+        WriteOp::PushBranch(spec) => (
+            Some((&spec.owner, &spec.repo)),
+            spec.full_ref()
+                .starts_with("refs/heads/")
+                .then_some(spec.branch.as_str()),
+        ),
     }
 }
 

@@ -41,7 +41,10 @@ struct IntentReq {
     capability: String,
     owner: String,
     repo: String,
+    #[serde(default)]
     branch: String,
+    #[serde(default)]
+    ref_name: String,
     old_oid: String,
     new_oid: String,
     #[serde(default)]
@@ -455,20 +458,35 @@ async fn handle_mint(server: &ServerContext<'_>, input: Value) -> Result<Handler
     })))
 }
 
-fn proof_from_req(req: &IntentReq) -> Result<WorkspaceGitProofRes, GitError> {
+fn request_ref_name(req: &IntentReq) -> Result<String, GitError> {
+    let ref_name = if req.ref_name.trim().is_empty() {
+        format!("refs/heads/{}", req.branch)
+    } else {
+        req.ref_name.trim().to_owned()
+    };
+    validate_ref_name(&ref_name)?;
+    Ok(ref_name)
+}
+
+fn proof_from_req(req: &IntentReq) -> Result<(WorkspaceGitProofRes, String), GitError> {
     validate_oid(&req.old_oid, "old oid")?;
     validate_oid(&req.new_oid, "new oid")?;
-    if req.new_oid == ZERO_OID || req.new_oid == req.old_oid {
+    if (req.new_oid == ZERO_OID && req.old_oid == ZERO_OID) || req.new_oid == req.old_oid {
         return Err(GitError::bad_request("Invalid update object ids."));
     }
-    let ref_name = format!("refs/heads/{}", req.branch);
-    validate_ref_name(&ref_name)?;
-    Ok(WorkspaceGitProofRes {
+    let ref_name = request_ref_name(req)?;
+    let no_commits = req.new_oid == ZERO_OID || ref_name.starts_with("refs/tags/");
+    let proof = WorkspaceGitProofRes {
         new_oid: req.new_oid.clone(),
         old_oid: Some(req.old_oid.clone()),
-        commits: req.commits.clone(),
-        shallow: req.shallow,
-    })
+        commits: if no_commits {
+            Vec::new()
+        } else {
+            req.commits.clone()
+        },
+        shallow: if no_commits { false } else { req.shallow },
+    };
+    Ok((proof, ref_name))
 }
 
 async fn fetch_effective_policy(
@@ -526,21 +544,28 @@ async fn verify_repo_identity(
     Ok(())
 }
 
+fn github_ref_api_path(owner: &str, repo: &str, ref_name: &str) -> Result<String, GitError> {
+    let (kind, name) = if let Some(name) = ref_name.strip_prefix("refs/heads/") {
+        ("heads", name)
+    } else if let Some(name) = ref_name.strip_prefix("refs/tags/") {
+        ("tags", name)
+    } else {
+        return Err(GitError::bad_request("Invalid Git ref."));
+    };
+    Ok(format!(
+        "/repos/{}/{}/git/ref/{kind}/{}",
+        percent_segment(owner),
+        percent_segment(repo),
+        encode_branch_path(name)
+    ))
+}
+
 async fn verify_remote_ref(
     server: &ServerContext<'_>,
     ctx: &CapabilityContext,
     req: &ClaimReq,
 ) -> Result<(), GitError> {
-    let branch = req
-        .ref_name
-        .strip_prefix("refs/heads/")
-        .ok_or_else(|| GitError::bad_request("Only branch updates are supported."))?;
-    let relative_path = format!(
-        "/repos/{}/{}/git/ref/heads/{}",
-        percent_segment(&req.owner),
-        percent_segment(&req.repo),
-        encode_branch_path(branch)
-    );
+    let relative_path = github_ref_api_path(&req.owner, &req.repo, &req.ref_name)?;
     let api_req = GithubAuthorityApiReq {
         method: "GET".to_owned(),
         relative_path,
@@ -559,12 +584,12 @@ async fn verify_remote_ref(
     if creation {
         return match result.status {
             404 => Ok(()),
-            200 => Err(GitError::conflict("Remote branch already exists.")),
+            200 => Err(GitError::conflict("Remote ref already exists.")),
             _ => Err(GitError::new(502, "github_upstream_error", "GitHub ref check failed.")),
         };
     }
     if result.status == 404 {
-        return Err(GitError::conflict("Remote branch is missing."));
+        return Err(GitError::conflict("Remote ref is missing."));
     }
     if result.status != 200 {
         return Err(GitError::new(502, "github_upstream_error", "GitHub ref check failed."));
@@ -575,12 +600,15 @@ async fn verify_remote_ref(
         .and_then(|body| serde_json::from_str(body).ok())
         .unwrap_or(Value::Null);
     if parsed["object"]["sha"].as_str() != Some(req.old_oid.as_str()) {
-        return Err(GitError::conflict("Remote branch moved; push preparation is stale."));
+        return Err(GitError::conflict("Remote ref moved; push preparation is stale."));
     }
     Ok(())
 }
 
-fn push_policy_allows(policy: &GithubCloudEffectivePolicy, branch: &str) -> Result<(), GitError> {
+fn push_policy_allows(policy: &GithubCloudEffectivePolicy, ref_name: &str) -> Result<(), GitError> {
+    let Some(branch) = ref_name.strip_prefix("refs/heads/") else {
+        return Ok(());
+    };
     github_branch_push_allowed(policy, branch).map_err(|code| {
         let message = match code {
             "protected_branch" => format!("Branch `{branch}` is protected by Cloud GitHub policy."),
@@ -615,6 +643,7 @@ fn plugin_git_error(error: KernelError) -> GitError {
 
 fn build_intent_request(
     req: &IntentReq,
+    ref_name: &str,
     proof: &WorkspaceGitProofRes,
     ctx: &CapabilityContext,
 ) -> CloudPushIntentReq {
@@ -643,6 +672,7 @@ fn build_intent_request(
         repo: req.repo.clone(),
         repo_id,
         branch: req.branch.clone(),
+        ref_name: ref_name.to_owned(),
         old_oid: req.old_oid.clone(),
         new_oid: req.new_oid.clone(),
         commits: proof.commits.clone(),
@@ -711,7 +741,7 @@ async fn handle_intent(
     input: Value,
 ) -> Result<HandlerOutput, GitError> {
     let req: IntentReq = decode(input)?;
-    let proof = proof_from_req(&req)?;
+    let (proof, ref_name) = proof_from_req(&req)?;
     let check = ScopeCheck {
         capability: &req.capability,
         owner: &req.owner,
@@ -722,7 +752,7 @@ async fn handle_intent(
     if ctx.upstream.anonymous {
         return Err(GitError::denied("Connect GitHub in Cloud settings before pushing."));
     }
-    let intent = build_intent_request(&req, &proof, &ctx);
+    let intent = build_intent_request(&req, &ref_name, &proof, &ctx);
     let response = call_push_intent(kernel, &intent).await?;
     if response.status == "pending" {
         return pending_output(server, &ctx.inv.invocation_id, response);
@@ -746,11 +776,8 @@ fn validate_claim_request(req: &ClaimReq) -> Result<(), GitError> {
     validate_ref_name(&req.ref_name)?;
     validate_oid(&req.old_oid, "old oid")?;
     validate_oid(&req.new_oid, "new oid")?;
-    if req.new_oid == ZERO_OID || req.new_oid == req.old_oid {
+    if (req.new_oid == ZERO_OID && req.old_oid == ZERO_OID) || req.new_oid == req.old_oid {
         return Err(GitError::bad_request("Invalid update object ids."));
-    }
-    if !req.ref_name.starts_with("refs/heads/") {
-        return Err(GitError::bad_request("Only branch updates are supported."));
     }
     Ok(())
 }
@@ -760,10 +787,6 @@ async fn authorize_claim(
     ctx: &CapabilityContext,
     req: &ClaimReq,
 ) -> Result<(), GitError> {
-    let branch = req
-        .ref_name
-        .strip_prefix("refs/heads/")
-        .ok_or_else(|| GitError::bad_request("Only branch updates are supported."))?;
     let binding_generation = ctx.binding.as_ref().map_or(0, |item| item.binding_generation);
     let permit = server.db.peek_claimable_permit(ClaimTuple {
         invocation_id: &ctx.inv.invocation_id,
@@ -779,7 +802,7 @@ async fn authorize_claim(
     })?;
     let policy = fetch_effective_policy(server, &req.owner, &req.repo).await?;
     super::permits::check_authorization(&permit.authorization, policy.access)?;
-    push_policy_allows(&policy, branch)?;
+    push_policy_allows(&policy, &req.ref_name)?;
     verify_repo_identity(
         server,
         ctx.binding.as_ref(),

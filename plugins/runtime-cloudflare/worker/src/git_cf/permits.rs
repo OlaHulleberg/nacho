@@ -112,8 +112,14 @@ pub(crate) fn validate_oid(oid: &str, label: &str) -> Result<()> {
 }
 
 pub(crate) fn validate_ref_name(ref_name: &str) -> Result<()> {
-    if !ref_name.starts_with("refs/heads/")
-        || ref_name.len() <= "refs/heads/".len()
+    let prefix = if ref_name.starts_with("refs/heads/") {
+        "refs/heads/"
+    } else if ref_name.starts_with("refs/tags/") {
+        "refs/tags/"
+    } else {
+        return Err(GitError::bad_request("Invalid Git ref."));
+    };
+    if ref_name.len() <= prefix.len()
         || ref_name.len() > 255
         || ref_name.chars().any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
         || ref_name.contains("..")
@@ -127,7 +133,7 @@ pub(crate) fn validate_ref_name(ref_name: &str) -> Result<()> {
             .split('/')
             .any(|part| part.is_empty() || part == "." || part == ".." || part.ends_with(".lock"))
     {
-        return Err(GitError::bad_request("Invalid branch ref."));
+        return Err(GitError::bad_request("Invalid Git ref."));
     }
     Ok(())
 }
@@ -163,12 +169,12 @@ fn issue_permit_tx(db: &Db, permit: OwnedPermit) -> Result<Value> {
         ],
     )?;
     let active = db.rows(
-        "SELECT permit_id FROM git_permit WHERE invocation_id=? AND state='issued' AND expires_at_ms>? LIMIT 1",
+        "SELECT permit_id FROM git_permit WHERE invocation_id=? AND state='issued' AND expires_at_ms>? LIMIT 33",
         vec![permit.invocation_id.as_str().into(), permit.now.into()],
     )?;
-    if !active.is_empty() {
+    if active.len() > 32 {
         return Err(GitError::conflict(
-            "An active Cloud Git permit already exists for this invocation.",
+            "Too many active Cloud Git permits for this invocation.",
         ));
     }
     db.exec(
@@ -202,8 +208,10 @@ impl Db {
         validate_oid(permit.old_oid, "old oid")?;
         validate_oid(permit.new_oid, "new oid")?;
         validate_ref_name(permit.ref_name)?;
-        if permit.new_oid.bytes().all(|byte| byte == b'0') {
-            return Err(GitError::bad_request("Permit new oid must not be zero."));
+        if permit.new_oid.bytes().all(|byte| byte == b'0')
+            && permit.old_oid.bytes().all(|byte| byte == b'0')
+        {
+            return Err(GitError::bad_request("Permit old and new oids must differ."));
         }
         if permit.old_oid == permit.new_oid {
             return Err(GitError::bad_request("Permit old and new oids must differ."));

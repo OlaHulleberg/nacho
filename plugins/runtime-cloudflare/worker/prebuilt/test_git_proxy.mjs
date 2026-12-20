@@ -149,8 +149,7 @@ const invalidBodies = [
   ["zzzz", 400],
   [Buffer.concat([pkt("shallow not-an-oid\n"), command(OLD, NEW, "refs/heads/main"), flush(), Buffer.from("PACK")]), 400],
   [Buffer.concat([command(OLD, NEW, "refs/heads/main"), flush()]), 400],
-  [Buffer.concat([command(OLD, NEW, "refs/tags/v1"), flush(), Buffer.from("PACK")]), 400],
-  [Buffer.concat([command(OLD, ZERO, "refs/heads/main"), flush(), Buffer.from("PACK")]), 400],
+  [Buffer.concat([command(ZERO, ZERO, "refs/heads/main"), flush(), Buffer.from("PACK")]), 400],
   [Buffer.concat([command(OLD, OLD, "refs/heads/main"), flush(), Buffer.from("PACK")]), 400],
   [Buffer.concat([command(OLD, NEW, "refs/heads/main", "push-options"), flush(), Buffer.from("PACK")]), 400],
   [Buffer.concat([command(OLD, NEW, "refs/heads/main", "push-cert=abc"), flush(), Buffer.from("PACK")]), 400],
@@ -165,6 +164,35 @@ for (const [body, status] of invalidBodies) {
   assert.ok(result.error, "expected parse error");
   assert.equal(result.error.status, status);
 }
+
+for (const [body, refName, oldOid, newOid, branch] of [
+  [Buffer.concat([command(OLD, NEW, "refs/tags/v1"), flush(), Buffer.from("PACK")]), "refs/tags/v1", OLD, NEW, null],
+  [Buffer.concat([command(OLD, ZERO, "refs/heads/main"), flush(), Buffer.from("PACK")]), "refs/heads/main", OLD, ZERO, "main"],
+]) {
+  const result = await parseWithChunkSize(body, 3);
+  assert.ok(!result.error, JSON.stringify(result.error));
+  assert.equal(result.refName, refName);
+  assert.equal(result.oldOid, oldOid);
+  assert.equal(result.newOid, newOid);
+  assert.equal(result.branch, branch);
+}
+
+const multiBody = Buffer.concat([
+  command(OLD, NEW, "refs/heads/main"),
+  pkt(`${OLD} ${NEW} refs/tags/v1`),
+  flush(),
+  Buffer.from("PACKmulti"),
+]);
+const multiParsed = await parseWithChunkSize(multiBody, 5);
+assert.ok(!multiParsed.error, JSON.stringify(multiParsed.error));
+assert.equal(multiParsed.commands.length, 2);
+assert.equal(multiParsed.commands[1].refName, "refs/tags/v1");
+
+const deleteOnly = Buffer.concat([command(OLD, ZERO, "refs/heads/main"), flush()]);
+const deleteParsed = await parseWithChunkSize(deleteOnly, 3);
+assert.ok(!deleteParsed.error, JSON.stringify(deleteParsed.error));
+assert.equal(deleteParsed.newOid, ZERO);
+assert.deepEqual(Buffer.from(deleteParsed.prefix), deleteOnly);
 
 const oversized = Buffer.concat([pkt("shallow " + OLD + "\n".repeat(1))]);
 let large = Buffer.alloc(0);
@@ -378,7 +406,7 @@ const intentResponse = await withFetch(async () => {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
-      branch: "main", old_oid: OLD, new_oid: NEW,
+      branch: "main", ref_name: "refs/heads/main", old_oid: OLD, new_oid: NEW,
       commits: [{ oid: NEW, raw_commit_base64: "dHJlZQ==" }], shallow: false,
     }),
   }),

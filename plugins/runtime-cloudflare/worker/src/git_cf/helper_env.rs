@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::github::GithubRuntimeAuthRes;
 
-pub(super) const HELPER_VERSION: &str = "6";
+pub(super) const HELPER_VERSION: &str = "7";
 
 fn config_entries(proxy_base: &str, path: &str) -> Vec<(String, String)> {
     let proxy_url = format!("{proxy_base}/");

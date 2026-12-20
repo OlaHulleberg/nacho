@@ -163,6 +163,8 @@ pub struct WorkspaceGitPermitReq {
     pub repo_id: Option<u64>,
     #[serde(default)]
     pub branch: String,
+    #[serde(default)]
+    pub ref_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_oid: Option<String>,
     #[serde(default)]
@@ -195,6 +197,8 @@ pub struct WorkspaceGitPushReq {
     pub repo: String,
     #[serde(default)]
     pub branch: String,
+    #[serde(default)]
+    pub ref_name: String,
     #[serde(default)]
     pub source_sha: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -746,6 +746,7 @@ fn push_intent(new_sha: &str) -> CloudPushIntentReq {
         repo: "demo".into(),
         repo_id: Some(42),
         branch: "main".into(),
+        ref_name: "refs/heads/main".into(),
         old_oid: ZERO_SHA.into(),
         new_oid: new_sha.to_owned(),
         commits: {
@@ -931,6 +932,7 @@ fn seed_dispatching(host: &CloudHost) -> (String, String) {
         repo: "demo".into(),
         repo_id: Some(42),
         branch: "main".into(),
+        ref_name: "refs/heads/main".into(),
         old_oid: ZERO_SHA.into(),
         new_oid: new_sha.clone(),
         commits: {

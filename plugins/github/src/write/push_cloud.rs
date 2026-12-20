@@ -11,18 +11,46 @@ use nacho_contracts::workspace_git::{
 };
 use serde_json::{Value, json};
 
-use super::push::{
-    self, CloudPushSpec, PushArgs, PushTarget, RepoRef, PushSpec, validate_branch,
-};
+use super::push::{self, CloudPushSpec, PushArgs, PushSpec, PushTarget, RepoRef, validate_branch};
 use super::{
-    ExecutionContext, ExecutedWrite, PreparedWrite, WriteOp, WriteRequest, WriteState, truncate_text,
-    validate_repo, validate_sha,
+    ExecutedWrite, ExecutionContext, PreparedWrite, WriteOp, WriteRequest, WriteState,
+    truncate_text, validate_repo, validate_sha,
 };
 use crate::client;
 use crate::host::{Host, HostError, call_json};
 use crate::url;
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+
+fn is_zero_sha(sha: &str) -> bool {
+    sha.bytes().all(|byte| byte == b'0')
+}
+
+fn resolved_ref_name(branch: &str, ref_name: &str) -> String {
+    let trimmed = ref_name.trim();
+    if trimmed.is_empty() {
+        format!("refs/heads/{}", branch.trim())
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn validate_full_ref(ref_name: &str) -> Result<(), HostError> {
+    let name = ref_name
+        .strip_prefix("refs/heads/")
+        .or_else(|| ref_name.strip_prefix("refs/tags/"))
+        .ok_or_else(|| {
+            HostError::new("invalid_argument", "Only branches and tags are supported.")
+        })?;
+    validate_branch(name)
+}
+
+fn ref_display(ref_name: &str) -> &str {
+    ref_name
+        .strip_prefix("refs/heads/")
+        .or_else(|| ref_name.strip_prefix("refs/tags/"))
+        .unwrap_or(ref_name)
+}
 
 fn repo_path(owner: &str, repo: &str) -> String {
     format!(
@@ -162,7 +190,10 @@ pub(crate) async fn prepare<H: Host>(
     .await?;
     verify_cloud_proof(&proof, &old, &facts.source_sha)?;
     let cloud = cloud_spec_from_facts(&facts, session_id, cfg)?;
-    let summary = format!("Push branch {} to {}/{}", facts.branch, facts.owner, facts.repo);
+    let summary = format!(
+        "Push branch {} to {}/{}",
+        facts.branch, facts.owner, facts.repo
+    );
     let detail = format!(
         "{} -> refs/heads/{} · {} · Account {} · Workspace {}",
         truncate_text(&facts.source_sha, 12),
@@ -172,16 +203,17 @@ pub(crate) async fn prepare<H: Host>(
         truncate_text(&facts.info.workspace_session_id, 24),
     );
     Ok(PreparedWrite {
-        op: WriteOp::PushBranch(PushSpec {
+        op: WriteOp::PushBranch(Box::new(PushSpec {
             owner: facts.owner,
             repo: facts.repo,
+            ref_name: format!("refs/heads/{}", facts.branch),
             branch: facts.branch,
             source_sha: facts.source_sha,
             expected_remote_sha: facts.expected_remote_sha,
             root: None,
             remote_url: None,
             target: PushTarget::Cloud(cloud),
-        }),
+        })),
         summary,
         detail,
         warning: facts.warning,
@@ -220,24 +252,23 @@ fn bound_repo(info: &WorkspaceGitInfoRes) -> Result<(String, String), HostError>
         .owner
         .clone()
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| HostError::new("workspace_not_bound", "Cloud workspace has no Git binding."))?;
+        .ok_or_else(|| {
+            HostError::new("workspace_not_bound", "Cloud workspace has no Git binding.")
+        })?;
     let repo = info
         .repo
         .clone()
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| HostError::new("workspace_not_bound", "Cloud workspace has no Git binding."))?;
+        .ok_or_else(|| {
+            HostError::new("workspace_not_bound", "Cloud workspace has no Git binding.")
+        })?;
     Ok((owner, repo))
 }
 
 fn resolve_branch(info: &WorkspaceGitInfoRes, args: PushArgs) -> Result<String, HostError> {
     let branch = match args.branch {
         Some(branch) => branch.trim().to_owned(),
-        None => info
-            .branch
-            .clone()
-            .unwrap_or_default()
-            .trim()
-            .to_owned(),
+        None => info.branch.clone().unwrap_or_default().trim().to_owned(),
     };
     if branch.is_empty() {
         return Err(HostError::new(
@@ -300,11 +331,7 @@ async fn load_proof<H: Host>(
     call_json(host, services::WORKSPACE_GIT, "prove", &request).await
 }
 
-fn verify_cloud_proof(
-    proof: &WorkspaceGitProofRes,
-    old: &str,
-    new: &str,
-) -> Result<(), HostError> {
+fn verify_cloud_proof(proof: &WorkspaceGitProofRes, old: &str, new: &str) -> Result<(), HostError> {
     if proof.new_oid != new || proof.old_oid.as_deref().unwrap_or(old) != old {
         return Err(HostError::new(
             "proof_mismatch",
@@ -328,27 +355,32 @@ async fn verify_execute_workspace<H: Host>(
             "Cloud Git binding changed after preparation. Prepare the push again.",
         ));
     }
-    if info.branch.as_deref() != Some(spec.branch.as_str())
-        || info.head_sha.as_deref() != Some(spec.source_sha.as_str())
+    let ref_name = spec.full_ref();
+    let branch_update = ref_name.starts_with("refs/heads/") && !spec.is_delete();
+    if branch_update
+        && (info.branch.as_deref() != Some(spec.branch.as_str())
+            || info.head_sha.as_deref() != Some(spec.source_sha.as_str()))
     {
         return Err(HostError::new(
             "workspace_changed",
             "The cloud workspace branch changed after preparation. Prepare the push again.",
         ));
     }
-    let old = spec
-        .expected_remote_sha
-        .clone()
-        .unwrap_or_else(|| ZERO_OID.to_owned());
-    let proof = load_proof(
-        host,
-        &cloud.root_session_id,
-        Some(old.clone()),
-        &spec.source_sha,
-        &spec.branch,
-    )
-    .await?;
-    verify_cloud_proof(&proof, &old, &spec.source_sha)?;
+    if branch_update {
+        let old = spec
+            .expected_remote_sha
+            .clone()
+            .unwrap_or_else(|| ZERO_OID.to_owned());
+        let proof = load_proof(
+            host,
+            &cloud.root_session_id,
+            Some(old.clone()),
+            &spec.source_sha,
+            &spec.branch,
+        )
+        .await?;
+        verify_cloud_proof(&proof, &old, &spec.source_sha)?;
+    }
     let target_matches = info.target.as_ref().is_some_and(|item| {
         item.provider_id == cloud.provider_id
             && item.provider_service == cloud.provider_service
@@ -385,6 +417,7 @@ fn build_cloud_push_req(
         owner: spec.owner.clone(),
         repo: spec.repo.clone(),
         branch: spec.branch.clone(),
+        ref_name: spec.full_ref(),
         source_sha: spec.source_sha.clone(),
         expected_remote_sha: spec.expected_remote_sha.clone(),
         root: String::new(),
@@ -418,7 +451,9 @@ async fn confirm_cloud_push<H: Host>(
                 .unwrap_or_else(|| result.summary.clone()),
         ));
     }
-    if let Some(confirmed) = result.confirmed_sha.as_deref()
+    let ref_name = spec.full_ref();
+    if !spec.is_delete()
+        && let Some(confirmed) = result.confirmed_sha.as_deref()
         && confirmed != spec.source_sha
     {
         return Err(HostError::new(
@@ -430,7 +465,22 @@ async fn confirm_cloud_push<H: Host>(
         owner: &spec.owner,
         repo: &spec.repo,
     };
-    let confirmed = push::remote_branch_sha(host, cfg, target, &spec.branch).await?;
+    let confirmed = push::remote_ref_sha(host, cfg, target, &ref_name).await?;
+    if spec.is_delete() {
+        if confirmed.is_some() {
+            return Err(HostError::new(
+                "push_unverified",
+                "Git push finished but GitHub still shows the deleted ref.",
+            ));
+        }
+        return Ok(ExecutedWrite {
+            summary: format!("Deleted {} from {}/{}", ref_name, spec.owner, spec.repo),
+            value: json!({
+                "ref": ref_name,
+                "repo": format!("{}/{}", spec.owner, spec.repo),
+            }),
+        });
+    }
     if confirmed.as_deref() != Some(spec.source_sha.as_str()) {
         return Err(HostError::new(
             "push_unverified",
@@ -438,11 +488,9 @@ async fn confirm_cloud_push<H: Host>(
         ));
     }
     Ok(ExecutedWrite {
-        summary: format!(
-            "Pushed branch {} to {}/{}",
-            spec.branch, spec.owner, spec.repo
-        ),
+        summary: format!("Pushed {} to {}/{}", ref_name, spec.owner, spec.repo),
         value: json!({
+            "ref": ref_name,
             "branch": spec.branch,
             "sha": spec.source_sha,
             "repo": format!("{}/{}", spec.owner, spec.repo),
@@ -478,7 +526,7 @@ pub(crate) async fn execute<H: Host>(
         owner: &spec.owner,
         repo: &spec.repo,
     };
-    let current = push::remote_branch_sha(host, &fresh_cfg, target, &spec.branch).await?;
+    let current = push::remote_ref_sha(host, &fresh_cfg, target, &spec.full_ref()).await?;
     if current != spec.expected_remote_sha {
         return Err(HostError::new(
             "remote_ref_changed",
@@ -493,12 +541,22 @@ pub(crate) async fn execute<H: Host>(
 }
 
 fn cloud_request_summary(spec: &PushSpec) -> (String, String) {
+    let ref_name = spec.full_ref();
+    if spec.is_delete() {
+        return (
+            format!("Delete {} from {}/{}", ref_name, spec.owner, spec.repo),
+            format!(
+                "delete {ref_name} · {} · Cloud workspace push",
+                remote_state(spec.expected_remote_sha.as_deref())
+            ),
+        );
+    }
     (
-        format!("Push branch {} to {}/{}", spec.branch, spec.owner, spec.repo),
+        format!("Push {} to {}/{}", ref_name, spec.owner, spec.repo),
         format!(
-            "{} -> refs/heads/{} · {} · Cloud workspace push",
+            "{} -> {} · {} · Cloud workspace push",
             truncate_text(&spec.source_sha, 12),
-            spec.branch,
+            ref_name,
             remote_state(spec.expected_remote_sha.as_deref())
         ),
     )
@@ -523,10 +581,16 @@ fn cloud_spec_from_intent(req: &CloudPushIntentReq) -> PushSpec {
         instance_generation: req.instance_generation,
         boot_id: req.boot_id.clone(),
     };
+    let ref_name = resolved_ref_name(&req.branch, &req.ref_name);
+    let branch = ref_name
+        .strip_prefix("refs/heads/")
+        .map(str::to_owned)
+        .unwrap_or_else(|| ref_display(&ref_name).to_owned());
     PushSpec {
         owner: req.owner.clone(),
         repo: req.repo.clone(),
-        branch: req.branch.clone(),
+        branch,
+        ref_name,
         source_sha: req.new_oid.clone(),
         expected_remote_sha: (req.old_oid != ZERO_OID).then(|| req.old_oid.clone()),
         root: None,
@@ -557,9 +621,17 @@ struct IntentAuthorization {
 
 fn validate_intent_fields(req: &CloudPushIntentReq) -> Result<(), HostError> {
     validate_repo(&req.owner, &req.repo)?;
-    validate_branch(&req.branch)?;
+    let ref_name = resolved_ref_name(&req.branch, &req.ref_name);
+    validate_full_ref(&ref_name)?;
     validate_sha(&req.old_oid, "remote commit")?;
-    validate_sha(&req.new_oid, "source commit")
+    validate_sha(&req.new_oid, "source commit")?;
+    if (is_zero_sha(&req.old_oid) && is_zero_sha(&req.new_oid)) || req.old_oid == req.new_oid {
+        return Err(HostError::new(
+            "invalid_argument",
+            "Old and new object ids must differ.",
+        ));
+    }
+    Ok(())
 }
 
 async fn verify_intent_remote<H: Host>(
@@ -578,12 +650,13 @@ async fn verify_intent_remote<H: Host>(
         owner: &req.owner,
         repo: &req.repo,
     };
-    let current = push::remote_branch_sha(host, cfg, target, &req.branch).await?;
+    let ref_name = resolved_ref_name(&req.branch, &req.ref_name);
+    let current = push::remote_ref_sha(host, cfg, target, &ref_name).await?;
     if req.old_oid == ZERO_OID {
         if current.is_some() {
             return Err(HostError::new(
                 "remote_ref_changed",
-                "Remote branch already exists.",
+                "Remote ref already exists.",
             ));
         }
         return Ok(());
@@ -591,13 +664,17 @@ async fn verify_intent_remote<H: Host>(
     if current.as_deref() != Some(req.old_oid.as_str()) {
         return Err(HostError::new(
             "remote_ref_changed",
-            "Remote branch changed before the push. Retry the push.",
+            "Remote ref changed before the push. Retry the push.",
         ));
     }
     Ok(())
 }
 
 fn verify_intent_proof(req: &CloudPushIntentReq) -> Result<(), HostError> {
+    let ref_name = resolved_ref_name(&req.branch, &req.ref_name);
+    if is_zero_sha(&req.new_oid) || ref_name.starts_with("refs/tags/") {
+        return Ok(());
+    }
     let proof = WorkspaceGitProofRes {
         new_oid: req.new_oid.clone(),
         old_oid: Some(req.old_oid.clone()),
@@ -628,7 +705,9 @@ async fn authorize_intent<H: Host>(
     }
     validate_intent_fields(req)?;
     let cfg = crate::cloud::config_from_view(&view)?;
-    let access = super::policy::access(&view, Some((&req.owner, &req.repo)), Some(&req.branch))?;
+    let ref_name = resolved_ref_name(&req.branch, &req.ref_name);
+    let branch = ref_name.strip_prefix("refs/heads/");
+    let access = super::policy::access(&view, Some((&req.owner, &req.repo)), branch)?;
     let (_, root) = intent_session_ids(req);
     let authorization = access.authorization(host, &cfg, &root).await?;
     if authorization.is_none() && !valid_live_binding(req) {
@@ -693,7 +772,7 @@ async fn create_cloud_request<H: Host>(
         account: client::account_label(cfg),
         api_base: client::api_base(cfg).to_owned(),
         config_marker: client::config_marker(cfg),
-        op: WriteOp::PushBranch(spec),
+        op: WriteOp::PushBranch(Box::new(spec)),
         summary,
         detail,
         warning: None,
@@ -725,6 +804,7 @@ pub(crate) async fn arm_permit<H: Host>(
         repo: req.repo.clone(),
         repo_id: req.repo_id,
         branch: req.branch.clone(),
+        ref_name: resolved_ref_name(&req.branch, &req.ref_name),
         old_oid,
         new_oid: req.new_oid.clone(),
         proof_verdict: Some("verified".to_owned()),
@@ -784,45 +864,71 @@ async fn finish_permit_report<H: Host>(
     }
 }
 
+fn report_ref_path(report: &CloudGitPermitReport) -> Option<String> {
+    let (kind, name) = if let Some(name) = report.ref_name.strip_prefix("refs/heads/") {
+        ("heads", name)
+    } else {
+        let name = report.ref_name.strip_prefix("refs/tags/")?;
+        ("tags", name)
+    };
+    Some(format!(
+        "{}/git/ref/{kind}/{}",
+        repo_path(&report.owner, &report.repo),
+        url::encode_path_segments(name)
+    ))
+}
+
+async fn fetch_report_ref<H: Host>(
+    host: &H,
+    cfg: &GithubConfig,
+    report: &CloudGitPermitReport,
+) -> Result<Option<String>, String> {
+    let path = report_ref_path(report)
+        .ok_or_else(|| "Permit ref is not a branch or tag.".to_owned())?;
+    match client::request_json_optional(host, cfg, "GET", &path).await {
+        Ok(Some(value)) => Ok(Some(
+            value["object"]["sha"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        )),
+        Ok(None) => Ok(None),
+        Err(error) => Err(format!("Could not confirm the pushed ref: {}", error.message)),
+    }
+}
+
+fn confirm_deleted(current: Option<&str>, report: &CloudGitPermitReport) -> (String, Option<String>, Option<String>) {
+    if current.is_none() {
+        return ("spent".to_owned(), None, None);
+    }
+    if current == Some(report.old_oid.as_str()) {
+        return (
+            "failed".to_owned(),
+            None,
+            Some("GitHub remote ref was not deleted.".to_owned()),
+        );
+    }
+    (
+        "unknown".to_owned(),
+        None,
+        Some("GitHub remote ref shows a different commit. Inspect GitHub before retrying.".to_owned()),
+    )
+}
+
 async fn confirm_claimed<H: Host>(
     host: &H,
     cfg: &GithubConfig,
     report: &CloudGitPermitReport,
 ) -> (String, Option<String>, Option<String>) {
-    let Some(branch) = report.ref_name.strip_prefix("refs/heads/") else {
-        return (
-            "unknown".to_owned(),
-            None,
-            Some("Permit ref is not a branch.".to_owned()),
-        );
+    let current = match fetch_report_ref(host, cfg, report).await {
+        Ok(value) => value,
+        Err(message) => return ("unknown".to_owned(), None, Some(message)),
     };
-    let path = format!(
-        "{}/git/ref/heads/{}",
-        repo_path(&report.owner, &report.repo),
-        url::encode_path_segments(branch)
-    );
-    let current = match client::request_json_optional(host, cfg, "GET", &path).await {
-        Ok(Some(value)) => Some(
-            value["object"]["sha"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-        ),
-        Ok(None) => None,
-        Err(error) => {
-            return (
-                "unknown".to_owned(),
-                None,
-                Some(format!("Could not confirm the pushed commit: {}", error.message)),
-            );
-        }
-    };
+    if is_zero_sha(&report.new_oid) {
+        return confirm_deleted(current.as_deref(), report);
+    }
     if current.as_deref() == Some(report.new_oid.as_str()) {
-        return (
-            "spent".to_owned(),
-            Some(report.new_oid.clone()),
-            None,
-        );
+        return ("spent".to_owned(), Some(report.new_oid.clone()), None);
     }
     let old_is_zero = report.old_oid == ZERO_OID;
     if (old_is_zero && current.is_none())
@@ -831,45 +937,42 @@ async fn confirm_claimed<H: Host>(
         return (
             "failed".to_owned(),
             None,
-            Some("GitHub remote branch was not updated.".to_owned()),
+            Some("GitHub remote ref was not updated.".to_owned()),
         );
     }
     (
         "unknown".to_owned(),
         None,
-        Some("GitHub remote branch shows a different commit. Inspect GitHub before retrying.".to_owned()),
+        Some("GitHub remote ref shows a different commit. Inspect GitHub before retrying.".to_owned()),
     )
 }
 
-async fn apply_finish_to_request<H: Host>(
-    host: &H,
-    cfg: Option<&GithubConfig>,
+fn finish_request_result(
     report: &CloudGitPermitReport,
     update: &CloudGitPermitUpdate,
-) {
-    let Some(request_id) = report.write_request_id.as_deref() else {
-        return;
+) -> (WriteState, bool, String, String) {
+    let deleted = is_zero_sha(&report.new_oid);
+    let summary_text = if deleted {
+        format!("Deleted {} from {}/{}", report.ref_name, report.owner, report.repo)
+    } else {
+        format!("Pushed {} to {}/{}", report.ref_name, report.owner, report.repo)
     };
-    let Ok(Some(mut request)) = super::load_request(host, request_id).await else {
-        return;
+    let output_value = if deleted {
+        json!({"ref": report.ref_name, "repo": format!("{}/{}", report.owner, report.repo)})
+    } else {
+        json!({
+            "ref": report.ref_name,
+            "branch": ref_display(&report.ref_name),
+            "sha": report.new_oid,
+            "repo": format!("{}/{}", report.owner, report.repo),
+        })
     };
-    if request.finish_marker.is_some()
-        || !matches!(request.state, WriteState::Dispatching | WriteState::Pending)
-    {
-        return;
-    }
-    let branch = report.ref_name.strip_prefix("refs/heads/").unwrap_or(&report.ref_name);
-    let (state, ok, summary, output) = match update.state.as_str() {
+    match update.state.as_str() {
         "spent" => (
             WriteState::Succeeded,
             true,
-            format!("Pushed branch {branch} to {}/{}", report.owner, report.repo),
-            serde_json::to_string_pretty(&json!({
-                "branch": branch,
-                "sha": report.new_oid,
-                "repo": format!("{}/{}", report.owner, report.repo),
-            }))
-            .unwrap_or_default(),
+            summary_text,
+            serde_json::to_string_pretty(&output_value).unwrap_or_default(),
         ),
         "failed" => (
             WriteState::Failed,
@@ -889,7 +992,27 @@ async fn apply_finish_to_request<H: Host>(
                 update.detail.as_deref().unwrap_or("Push outcome could not be confirmed.")
             ),
         ),
+    }
+}
+
+async fn apply_finish_to_request<H: Host>(
+    host: &H,
+    cfg: Option<&GithubConfig>,
+    report: &CloudGitPermitReport,
+    update: &CloudGitPermitUpdate,
+) {
+    let Some(request_id) = report.write_request_id.as_deref() else {
+        return;
     };
+    let Ok(Some(mut request)) = super::load_request(host, request_id).await else {
+        return;
+    };
+    if request.finish_marker.is_some()
+        || !matches!(request.state, WriteState::Dispatching | WriteState::Pending)
+    {
+        return;
+    }
+    let (state, ok, summary, output) = finish_request_result(report, update);
     request.state = state;
     request.result_ok = Some(ok);
     request.result_summary = Some(summary.clone());
@@ -928,7 +1051,7 @@ async fn ask_intent<H: Host>(
         host,
         &session_id,
         &invocation,
-        &WriteOp::PushBranch(spec.clone()),
+        &WriteOp::PushBranch(Box::new(spec.clone())),
     )
     .await?
     {

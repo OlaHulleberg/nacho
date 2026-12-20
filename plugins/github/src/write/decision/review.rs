@@ -60,10 +60,9 @@ fn operation(op: &WriteOp) -> Vec<DecisionFact> {
             ),
             fact("Labels", args.labels.join(", ")),
         ],
-        WriteOp::CommentIssue(args) => vec![fact(
-            "Comment",
-            truncate_text(&args.body, PREVIEW_CHARS),
-        )],
+        WriteOp::CommentIssue(args) => {
+            vec![fact("Comment", truncate_text(&args.body, PREVIEW_CHARS))]
+        }
         WriteOp::PushBranch(spec) => push_facts(spec),
     }
 }
@@ -156,37 +155,49 @@ pub(super) fn inbox_label(op: &WriteOp) -> String {
         WriteOp::MergePr { args, .. } => format!("Merge pull request #{}", args.number),
         WriteOp::CreateIssue(_) => "Create issue".to_owned(),
         WriteOp::CommentIssue(args) => format!("Comment on #{}", args.number),
-        WriteOp::PushBranch(spec) => format!("Push {}", spec.branch),
+        WriteOp::PushBranch(spec) => {
+            if spec.is_delete() {
+                format!("Delete {}", spec.full_ref())
+            } else {
+                format!("Push {}", spec.full_ref())
+            }
+        }
     }
 }
 
 fn push_facts(spec: &crate::write::push::PushSpec) -> Vec<DecisionFact> {
+    let ref_name = spec.full_ref();
+    let change = if spec.is_delete() {
+        "Delete ref"
+    } else if spec.expected_remote_sha.is_none() {
+        "Create ref"
+    } else if ref_name.starts_with("refs/heads/") {
+        "Fast-forward update"
+    } else {
+        "Update ref"
+    };
     let mut fields = vec![
-        fact("Branch", &spec.branch),
+        fact("Ref", &ref_name),
         fact("Source", &spec.source_sha),
         fact(
             "Remote",
-            spec.expected_remote_sha.as_deref().unwrap_or("New branch"),
+            spec.expected_remote_sha.as_deref().unwrap_or("New ref"),
         ),
         fact(
             "Destination",
-            format!("{}/{} refs/heads/{}", spec.owner, spec.repo, spec.branch),
+            format!("{}/{} {ref_name}", spec.owner, spec.repo),
         ),
-        fact(
-            "Change",
-            if spec.expected_remote_sha.is_none() {
-                "Create branch"
-            } else {
-                "Fast-forward update"
-            },
-        ),
+        fact("Change", change),
     ];
     match &spec.target {
         PushTarget::Local { root, .. } => {
             fields.push(fact("Project", truncate_text(root, 160)));
         }
         PushTarget::Cloud(cloud) => {
-            fields.push(fact("Workspace", truncate_text(&cloud.workspace_session_id, 80)));
+            fields.push(fact(
+                "Workspace",
+                truncate_text(&cloud.workspace_session_id, 80),
+            ));
             if cloud.root_session_id != cloud.workspace_session_id {
                 fields.push(fact("Thread", truncate_text(&cloud.root_session_id, 80)));
             }

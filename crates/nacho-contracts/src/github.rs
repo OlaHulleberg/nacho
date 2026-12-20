@@ -349,6 +349,8 @@ pub struct CloudPushIntentReq {
     #[serde(default)]
     pub branch: String,
     #[serde(default)]
+    pub ref_name: String,
+    #[serde(default)]
     pub old_oid: String,
     #[serde(default)]
     pub new_oid: String,

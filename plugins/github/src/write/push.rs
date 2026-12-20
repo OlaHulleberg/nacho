@@ -6,7 +6,10 @@ use nacho_contracts::services;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{ExecutionContext, ExecutedWrite, PreparedWrite, WriteOp, truncate_text, validate_repo, validate_sha};
+use super::{
+    ExecutedWrite, ExecutionContext, PreparedWrite, WriteOp, truncate_text, validate_repo,
+    validate_sha,
+};
 use crate::client;
 use crate::host::{Host, HostError, call_json};
 use crate::url;
@@ -52,10 +55,7 @@ pub(crate) struct CloudPushSpec {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum PushTarget {
-    Local {
-        root: String,
-        remote_url: String,
-    },
+    Local { root: String, remote_url: String },
     Cloud(CloudPushSpec),
 }
 
@@ -64,6 +64,8 @@ pub(crate) struct PushSpec {
     pub owner: String,
     pub repo: String,
     pub branch: String,
+    #[serde(default)]
+    pub ref_name: String,
     pub source_sha: String,
     pub expected_remote_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,6 +73,21 @@ pub(crate) struct PushSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_url: Option<String>,
     pub target: PushTarget,
+}
+
+impl PushSpec {
+    pub(crate) fn full_ref(&self) -> String {
+        let trimmed = self.ref_name.trim();
+        if trimmed.is_empty() {
+            format!("refs/heads/{}", self.branch)
+        } else {
+            trimmed.to_owned()
+        }
+    }
+
+    pub(crate) fn is_delete(&self) -> bool {
+        self.source_sha.bytes().all(|byte| byte == b'0')
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -120,10 +137,11 @@ pub(crate) async fn prepare<H: Host>(
     );
     let remote_url = format!("https://{host_name}/{owner}/{repo}.git");
     Ok(PreparedWrite {
-        op: WriteOp::PushBranch(PushSpec {
+        op: WriteOp::PushBranch(Box::new(PushSpec {
             owner,
             repo,
-            branch,
+            branch: branch.clone(),
+            ref_name: format!("refs/heads/{branch}"),
             source_sha,
             expected_remote_sha,
             root: Some(project.root_path.clone()),
@@ -132,7 +150,7 @@ pub(crate) async fn prepare<H: Host>(
                 root: project.root_path,
                 remote_url,
             },
-        }),
+        })),
         summary,
         detail,
         warning,
@@ -335,17 +353,24 @@ async fn git_ref_sha<H: Host>(
     Ok(sha.filter(|value| !value.trim().is_empty()))
 }
 
-pub(crate) async fn remote_branch_sha<H: Host>(
+pub(crate) async fn remote_ref_sha<H: Host>(
     host: &H,
     cfg: &GithubConfig,
     target: RepoRef<'_>,
-    branch: &str,
+    ref_name: &str,
 ) -> Result<Option<String>, HostError> {
+    let (kind, name) = if let Some(name) = ref_name.strip_prefix("refs/heads/") {
+        ("heads", name)
+    } else if let Some(name) = ref_name.strip_prefix("refs/tags/") {
+        ("tags", name)
+    } else {
+        return Err(HostError::new("invalid_argument", "invalid Git ref"));
+    };
     let path = format!(
-        "/repos/{}/{}/git/ref/heads/{}",
+        "/repos/{}/{}/git/ref/{kind}/{}",
         url::percent_encode_segment(target.owner),
         url::percent_encode_segment(target.repo),
-        url::encode_path_segments(branch)
+        url::encode_path_segments(name)
     );
     let Some(value) = client::request_json_optional(host, cfg, "GET", &path).await? else {
         return Ok(None);
@@ -354,8 +379,17 @@ pub(crate) async fn remote_branch_sha<H: Host>(
         .as_str()
         .filter(|sha| !sha.is_empty())
         .map(str::to_owned)
-        .ok_or_else(|| HostError::new("missing_sha", "could not resolve remote branch SHA"))?;
+        .ok_or_else(|| HostError::new("missing_sha", "could not resolve remote ref SHA"))?;
     Ok(Some(sha))
+}
+
+pub(crate) async fn remote_branch_sha<H: Host>(
+    host: &H,
+    cfg: &GithubConfig,
+    target: RepoRef<'_>,
+    branch: &str,
+) -> Result<Option<String>, HostError> {
+    remote_ref_sha(host, cfg, target, &format!("refs/heads/{branch}")).await
 }
 
 async fn ensure_fast_forward<H: Host>(
@@ -419,8 +453,7 @@ async fn execute_local<H: Host>(
     root: &str,
     remote_url: &str,
 ) -> Result<ExecutedWrite, HostError> {
-    let existing =
-        git_ref_sha(host, root, &format!("{}^{{commit}}", spec.source_sha)).await?;
+    let existing = git_ref_sha(host, root, &format!("{}^{{commit}}", spec.source_sha)).await?;
     if existing.as_deref() != Some(spec.source_sha.as_str()) {
         return Err(HostError::new(
             "commit_missing",
@@ -439,7 +472,8 @@ async fn execute_local<H: Host>(
         owner: &spec.owner,
         repo: &spec.repo,
     };
-    let current = remote_branch_sha(host, cfg, target, &spec.branch).await?;
+    let ref_name = spec.full_ref();
+    let current = remote_ref_sha(host, cfg, target, &ref_name).await?;
     if current != spec.expected_remote_sha {
         return Err(HostError::new(
             "remote_ref_changed",
@@ -450,7 +484,7 @@ async fn execute_local<H: Host>(
         ensure_fast_forward(host, root, expected, &spec.source_sha).await?;
     }
     run_local_push(host, spec, root, remote_url).await?;
-    let confirmed = remote_branch_sha(host, cfg, target, &spec.branch).await?;
+    let confirmed = remote_ref_sha(host, cfg, target, &ref_name).await?;
     if confirmed.as_deref() != Some(spec.source_sha.as_str()) {
         return Err(HostError::new(
             "push_unverified",
@@ -481,7 +515,7 @@ async fn run_local_push<H: Host>(
         remote: "origin".to_owned(),
         remote_url: remote_url.to_owned(),
         source_oid: spec.source_sha.clone(),
-        refspec: format!("{}:refs/heads/{}", spec.source_sha, spec.branch),
+        refspec: format!("{}:{}", spec.source_sha, spec.full_ref()),
         expected_old_oid: spec.expected_remote_sha.clone(),
         timeout_ms: Some(120_000),
     };

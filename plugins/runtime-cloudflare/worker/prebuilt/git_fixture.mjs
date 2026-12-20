@@ -716,18 +716,20 @@ sys.exit(result.returncode)
     if (request.method === "GET") {
       const repo = repoIdentity(url.pathname);
       if (repo) return apiJson(repo);
-      const prefix = "/repos/cloudcat/demo/git/ref/heads/";
-      if (url.pathname.startsWith(prefix)) {
-        const branch = url.pathname.slice(prefix.length).split("/").map(decodeURIComponent).join("/");
+      for (const kind of ["heads", "tags"]) {
+        const prefix = `/repos/cloudcat/demo/git/ref/${kind}/`;
+        if (!url.pathname.startsWith(prefix)) continue;
+        const name = url.pathname.slice(prefix.length).split("/").map(decodeURIComponent).join("/");
+        const ref = `refs/${kind}/${name}`;
         let sha = null;
         try {
-          sha = runGit(["--git-dir", record.bare, "rev-parse", "--verify", "refs/heads/" + branch], { env: record.env }).trim();
+          sha = runGit(["--git-dir", record.bare, "rev-parse", "--verify", ref], { env: record.env }).trim();
         } catch {}
-        if (state.failRefAfterPush && state.failRefBranch === branch && sha) {
+        if (kind === "heads" && state.failRefAfterPush && state.failRefBranch === name && sha) {
           return apiJson({ message: "fixture ref failure" }, 500);
         }
         if (!sha) return apiJson({ message: "Not Found" }, 404);
-        return apiJson({ ref: "refs/heads/" + branch, object: { sha, type: "commit" } });
+        return apiJson({ ref, object: { sha, type: "commit" } });
       }
     }
     return apiJson({ message: `unexpected GitHub fixture request ${request.method} ${url.pathname}` }, 404);
@@ -1236,6 +1238,26 @@ export async function exerciseCloudGit(config) {
       runGit(["--git-dir", record.bare, "rev-parse", "refs/heads/full-topic"], { env: record.env }).trim(),
       fullTopicOid,
     );
+
+    const tagPush = await exec("git tag -a v1.0 -m 'release one' && git push origin v1.0", "call-tag-push");
+    assert.equal(tagPush.exit_code, 0, JSON.stringify(tagPush));
+    const tagOid = runGit(["-C", join(base, "sessions", sessionId, "workspace"), "rev-parse", "refs/tags/v1.0"], { env: record.env }).trim();
+    assert.equal(
+      runGit(["--git-dir", record.bare, "rev-parse", "refs/tags/v1.0"], { env: record.env }).trim(),
+      tagOid,
+    );
+
+    await exec("git checkout -b multi-a && printf 'a\\n' > multi-a.txt && git add multi-a.txt && git commit -m 'multi a' && git checkout -b multi-b && printf 'b\\n' > multi-b.txt && git add multi-b.txt && git commit -m 'multi b'", "call-multi-commit");
+    const multiA = runGit(["-C", join(base, "sessions", sessionId, "workspace"), "rev-parse", "multi-a"], { env: record.env }).trim();
+    const multiB = runGit(["-C", join(base, "sessions", sessionId, "workspace"), "rev-parse", "multi-b"], { env: record.env }).trim();
+    const multiPush = await exec("git push origin multi-a multi-b", "call-multi-push");
+    assert.equal(multiPush.exit_code, 0, JSON.stringify(multiPush));
+    assert.equal(runGit(["--git-dir", record.bare, "rev-parse", "refs/heads/multi-a"], { env: record.env }).trim(), multiA);
+    assert.equal(runGit(["--git-dir", record.bare, "rev-parse", "refs/heads/multi-b"], { env: record.env }).trim(), multiB);
+
+    const deletePush = await exec("git push origin --delete multi-a", "call-delete-push");
+    assert.equal(deletePush.exit_code, 0, JSON.stringify(deletePush));
+    assert.throws(() => runGit(["--git-dir", record.bare, "rev-parse", "refs/heads/multi-a"], { env: record.env }), /failed/);
 
     await setPolicy("ask");
     await exec("git checkout -b stale-ask && printf 'stale ask\\n' > stale-ask.txt && git add stale-ask.txt && git commit -m 'stale ask'", "call-stale-ask-commit");

@@ -10,7 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "6"
+VERSION = "7"
 ZERO_OID = "0" * 40
 MAX_PROOF_COMMITS = 128
 MAX_PROOF_BYTES = 512 * 1024
@@ -272,36 +272,32 @@ def configure_upstream(remote_name, local_ref, remote_ref):
     run_git(["config", f"branch.{branch}.merge", remote_ref], check=False)
 
 
-def pre_push(args):
-    if os.environ.get("NACHO_GIT_SKIP_INTENT") == "1":
-        return 0
-    base = proxy_base()
-    target = destination(args, base)
-    if not target:
-        return 0
-    owner, repo = target
-    lines = [line.split() for line in sys.stdin.read().splitlines() if line.strip()]
-    if len(lines) != 1 or len(lines[0]) != 4:
-        raise SystemExit("Cloud Git supports exactly one branch update per push")
-    local_ref, local_oid, remote_ref, remote_oid = lines[0]
-    if not remote_ref.startswith("refs/heads/"):
-        raise SystemExit("Cloud Git only supports pushing branches")
-    branch = remote_ref[len("refs/heads/"):]
-    if not branch or len(branch) > 255 or any(ch.isspace() or ord(ch) < 32 for ch in branch):
-        raise SystemExit("invalid push branch")
-    new_oid = local_oid.strip().lower()
-    old_oid = remote_oid.strip().lower()
-    if new_oid == ZERO_OID:
-        raise SystemExit("Cloud Git does not support deleting branches")
-    proof = prove(old_oid, new_oid)
-    payload = {
-        "branch": branch,
-        "old_oid": old_oid,
-        "new_oid": new_oid,
-        "commits": proof["commits"],
-        "shallow": proof["shallow"],
-    }
-    encoded = base64.b64encode(("nacho:" + capability()).encode()).decode()
+def validate_ref_name(ref_name):
+    if ref_name.startswith("refs/heads/"):
+        kind = "heads"
+        name = ref_name[len("refs/heads/"):]
+    elif ref_name.startswith("refs/tags/"):
+        kind = "tags"
+        name = ref_name[len("refs/tags/"):]
+    else:
+        raise SystemExit("Cloud Git only supports branches and tags")
+    if (
+        not name
+        or len(name) > 255
+        or name.startswith("/")
+        or name.endswith("/")
+        or name.endswith(".")
+        or ".." in name
+        or "@{" in name
+        or name == "@"
+        or any(ch.isspace() or ord(ch) < 32 or ch in "~^:?*[\\" for ch in name)
+        or any(part in ("", ".", "..") or part.endswith(".lock") for part in name.split("/"))
+    ):
+        raise SystemExit("invalid push ref")
+    return kind, name
+
+
+def post_intent(base, encoded, owner, repo, payload):
     intent_url = (
         f"{base}/{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(repo, safe='')}.git/nacho-intent"
     )
@@ -343,7 +339,49 @@ def pre_push(args):
     if status != 200 or not value.get("ok"):
         message = value.get("message") or "Cloud Git push was not authorized"
         raise SystemExit(sanitize(message))
-    configure_upstream(args[0] if args else "", local_ref, remote_ref)
+
+
+def valid_oid(value):
+    return len(value) == 40 and all(ch in "0123456789abcdef" for ch in value)
+
+
+def pre_push(args):
+    if os.environ.get("NACHO_GIT_SKIP_INTENT") == "1":
+        return 0
+    base = proxy_base()
+    target = destination(args, base)
+    if not target:
+        return 0
+    owner, repo = target
+    lines = [line.split() for line in sys.stdin.read().splitlines() if line.strip()]
+    if not lines or len(lines) > 64 or any(len(line) != 4 for line in lines):
+        raise SystemExit("invalid Cloud Git push updates")
+    encoded = base64.b64encode(("nacho:" + capability()).encode()).decode()
+    for local_ref, local_oid, remote_ref, remote_oid in lines:
+        kind, name = validate_ref_name(remote_ref.strip())
+        new_oid = local_oid.strip().lower()
+        old_oid = remote_oid.strip().lower()
+        if not valid_oid(new_oid) or not valid_oid(old_oid):
+            raise SystemExit("invalid push object id")
+        if old_oid == new_oid or (old_oid == ZERO_OID and new_oid == ZERO_OID):
+            raise SystemExit("invalid push update")
+        if new_oid == ZERO_OID:
+            proof = {"commits": [], "shallow": False}
+        elif kind == "tags":
+            proof = {"commits": [], "shallow": False}
+        else:
+            proof = prove(old_oid, new_oid)
+        payload = {
+            "branch": name if kind == "heads" else "",
+            "ref_name": remote_ref.strip(),
+            "old_oid": old_oid,
+            "new_oid": new_oid,
+            "commits": proof["commits"],
+            "shallow": proof["shallow"],
+        }
+        post_intent(base, encoded, owner, repo, payload)
+        if kind == "heads" and new_oid != ZERO_OID:
+            configure_upstream(args[0] if args else "", local_ref, remote_ref)
     return 0
 
 
@@ -373,25 +411,20 @@ def destination_remote(payload):
 
 def push_payload(payload):
     branch = str(payload.get("branch", ""))
+    ref_name = str(payload.get("ref_name", "")).strip() or ("refs/heads/" + branch)
+    kind, name = validate_ref_name(ref_name)
+    if not branch and kind == "heads":
+        branch = name
     source = str(payload.get("source_sha", "")).lower()
     expected = payload.get("expected_remote_sha")
     expected = "" if not expected or expected == ZERO_OID else str(expected).lower()
-    if (
-        not branch
-        or len(branch) > 255
-        or any(ch.isspace() or ord(ch) < 32 or ch in "~^:?*[\\" for ch in branch)
-        or branch.startswith("-")
-        or ".." in branch
-        or "@{" in branch
-    ):
-        raise SystemExit("invalid push branch")
-    if len(source) != 40 or any(ch not in "0123456789abcdef" for ch in source):
+    if not valid_oid(source):
         raise SystemExit("invalid source commit")
-    if expected and (len(expected) != 40 or any(ch not in "0123456789abcdef" for ch in expected)):
+    if expected and not valid_oid(expected):
         raise SystemExit("invalid expected remote commit")
     remote = destination_remote(payload)
-    ref = "refs/heads/" + branch
-    refspec = source + ":" + ref
+    ref = ref_name
+    refspec = (":" if source == ZERO_OID else source + ":") + ref
     lease = "--force-with-lease=" + ref + ":" + expected
     done = run_git(
         ["push", "--porcelain", lease, remote, refspec],

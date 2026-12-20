@@ -245,7 +245,7 @@ fn pending_invocation(db: &Db, kind: &str, intent: bool) -> (String, super::gran
 }
 
 #[test]
-fn provider_handle_redeems_once_and_allows_one_active_permit() {
+fn provider_handle_redeems_once_and_issues_multiple_ref_permits() {
     let db = memory();
     bind(&db, "root", "https://github.com/octocat/demo.git", 1);
     let (handle, _) = pending_invocation(&db, "user", false);
@@ -282,17 +282,16 @@ fn provider_handle_redeems_once_and_allows_one_active_permit() {
         })
         .unwrap();
     assert_eq!(issued.state, "issued");
-    assert_eq!(
-        db.issue_permit(permit_for(
+    let second = db
+        .issue_permit(permit_for(
             &inv.invocation_id,
             "1111111111111111111111111111111111111111",
             "3333333333333333333333333333333333333333",
-            11
+            11,
         ))
-        .unwrap_err()
-        .status,
-        409
-    );
+        .unwrap();
+    assert_eq!(second.state, "issued");
+    assert_ne!(issued.permit_id, second.permit_id);
     assert!(db.close_invocation(&handle, 12).unwrap().is_some());
     assert_eq!(db.verify_capability(&capability, 13).unwrap_err().status, 403);
 }
@@ -537,7 +536,7 @@ fn helper_env_defaults_all_github_urls_to_the_session_git_proxy() {
     assert_eq!(env["NACHO_GIT_PROXY_BASE"], "https://worker.example/git/v1/do");
     assert_eq!(
         env["GIT_CONFIG_SYSTEM"],
-        "/tmp/nacho-git/6/gitconfig"
+        "/tmp/nacho-git/7/gitconfig"
     );
     let entries = helper_env_entries(&env);
     let key = "url.https://worker.example/git/v1/do/.insteadOf";

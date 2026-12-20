@@ -112,6 +112,15 @@ fn valid_public_origin(raw: &str) -> Option<String> {
     (secure || local).then(|| format!("{scheme}://{host}"))
 }
 
+fn resolve_ref_name(branch: &str, ref_name: &str) -> String {
+    let trimmed = ref_name.trim();
+    if trimmed.is_empty() {
+        format!("refs/heads/{}", branch)
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 fn issue_push_permit(
     db: &Db,
     plan: &PushPlan,
@@ -614,7 +623,7 @@ impl WorkspaceGitPlugin {
         validate_oid(&req.new_oid, "new oid")?;
         let old_oid = req.old_oid.clone().unwrap_or_else(|| ZERO_OID.to_owned());
         validate_oid(&old_oid, "old oid")?;
-        let ref_name = format!("refs/heads/{}", req.branch);
+        let ref_name = resolve_ref_name(&req.branch, &req.ref_name);
         validate_ref_name(&ref_name)?;
         let authorization = match req.authorization {
             WorkspaceGitAuthorizationBasis::ApprovedOnce => "approved_once",
@@ -979,7 +988,7 @@ fn plan_push(db: &Db, req: &WorkspaceGitPushReq) -> Result<PushPlan, GitError> {
         .clone()
         .unwrap_or_else(|| ZERO_OID.to_owned());
     validate_oid(&old_oid, "expected remote commit")?;
-    let ref_name = format!("refs/heads/{}", req.branch);
+    let ref_name = resolve_ref_name(&req.branch, &req.ref_name);
     validate_ref_name(&ref_name)?;
     let logical = req
         .logical_session_id
@@ -999,10 +1008,12 @@ fn push_command(req: &WorkspaceGitPushReq) -> String {
         .expected_remote_sha
         .as_deref()
         .is_none_or(|value| value == ZERO_OID);
+    let ref_name = resolve_ref_name(&req.branch, &req.ref_name);
     let payload = json!({
         "owner": req.owner,
         "repo": req.repo,
         "branch": req.branch,
+        "ref_name": ref_name,
         "source_sha": req.source_sha,
         "expected_remote_sha": if old_zero { None } else { req.expected_remote_sha.as_deref() },
     });
@@ -1142,11 +1153,10 @@ fn push_result_for(
         .or_else(|| updates.first());
     let state = update.map(|item| item.state.as_str()).unwrap_or("unknown");
     let ok = state == "spent";
-    let branch = first.ref_name.strip_prefix("refs/heads/").unwrap_or(&first.ref_name);
     Some(WorkspaceGitPushRes {
         ok,
         summary: if ok {
-            format!("Pushed branch {branch} to {}/{}", first.owner, first.repo)
+            format!("Pushed {} to {}/{}", first.ref_name, first.owner, first.repo)
         } else {
             "Cloud push failed.".to_owned()
         },

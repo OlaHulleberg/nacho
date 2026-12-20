@@ -379,6 +379,38 @@ function validateCapabilities(raw) {
   return caps;
 }
 
+function parseUpdateParts(text) {
+  const parts = text.split(" ");
+  if (parts.length !== 3 || parts.some((part) => !part)) {
+    return { error: { status: 400, code: "invalid_command", message: "Expected ref update command." } };
+  }
+  const [oldOid, newOid, refName] = parts;
+  if (!validOid(oldOid) || !validOid(newOid)) {
+    return { error: { status: 400, code: "invalid_oid", message: "Invalid update object id." } };
+  }
+  const zero = "0".repeat(40);
+  if ((oldOid === zero && newOid === zero) || oldOid === newOid) {
+    return { error: { status: 400, code: "invalid_oid", message: "Invalid update object id." } };
+  }
+  let name;
+  if (refName.startsWith("refs/heads/")) {
+    name = refName.slice("refs/heads/".length);
+  } else if (refName.startsWith("refs/tags/")) {
+    name = refName.slice("refs/tags/".length);
+  } else {
+    return { error: { status: 400, code: "unsupported_ref", message: "Only branch and tag updates are supported." } };
+  }
+  if (!validateBranch(name)) {
+    return { error: { status: 400, code: "invalid_ref", message: "Invalid Git ref." } };
+  }
+  return {
+    oldOid,
+    newOid,
+    refName,
+    branch: refName.startsWith("refs/heads/") ? name : null,
+  };
+}
+
 function parseCommandPacket(payload) {
   const text = bytesAscii(payload);
   if (text === null) {
@@ -388,31 +420,21 @@ function parseCommandPacket(payload) {
   if (nul <= 0) {
     return { error: { status: 400, code: "invalid_command", message: "Missing capability separator." } };
   }
-  const head = text.slice(0, nul);
-  const capsRaw = text.slice(nul + 1);
-  const parts = head.split(" ");
-  if (parts.length !== 3 || parts.some((part) => !part)) {
-    return { error: { status: 400, code: "invalid_command", message: "Expected exactly one branch update." } };
-  }
-  const [oldOid, newOid, refName] = parts;
-  if (!validOid(oldOid) || !validOid(newOid)) {
-    return { error: { status: 400, code: "invalid_oid", message: "Invalid update object id." } };
-  }
-  if (newOid === "0".repeat(40) || oldOid === newOid) {
-    return { error: { status: 400, code: "invalid_oid", message: "Invalid update object id." } };
-  }
-  if (!refName.startsWith("refs/heads/")) {
-    return { error: { status: 400, code: "unsupported_ref", message: "Only branch updates are supported." } };
-  }
-  const branch = refName.slice("refs/heads/".length);
-  if (!validateBranch(branch)) {
-    return { error: { status: 400, code: "invalid_ref", message: "Invalid branch ref." } };
-  }
-  const capabilities = validateCapabilities(capsRaw);
+  const parsed = parseUpdateParts(text.slice(0, nul));
+  if (parsed.error) return parsed;
+  const capabilities = validateCapabilities(text.slice(nul + 1));
   if (!capabilities) {
     return { error: { status: 400, code: "unsupported_capability", message: "Unsupported receive-pack capability." } };
   }
-  return { oldOid, newOid, refName, branch, capabilities };
+  return { ...parsed, capabilities };
+}
+
+function parseFollowingCommandPacket(payload) {
+  const text = bytesAscii(payload);
+  if (text === null || text.includes("\0")) {
+    return { error: { status: 400, code: "invalid_command", message: "Invalid receive-pack command." } };
+  }
+  return parseUpdateParts(text);
 }
 
 async function parseShallowLine(payload) {
@@ -486,12 +508,32 @@ export async function parseReceivePack(stream) {
     }
     const command = parseCommandPacket(packet.payload);
     if (command.error) return command;
-    const flush = await readPacket(reader);
-    if (flush.error) return flush;
-    if (flush.type !== "flush") {
-      return { error: { status: 400, code: "invalid_receive_pack", message: "Expected flush after update command." } };
+    const commands = [command];
+    while (true) {
+      const next = await readPacket(reader);
+      if (next.error) return next;
+      if (next.type === "flush") break;
+      if (next.type !== "data") {
+        return { error: { status: 400, code: "invalid_receive_pack", message: "Expected flush after update commands." } };
+      }
+      if (commands.length >= 64) {
+        return { error: { status: 400, code: "invalid_receive_pack", message: "Too many ref updates." } };
+      }
+      const parsed = parseFollowingCommandPacket(next.payload);
+      if (parsed.error) return parsed;
+      commands.push(parsed);
     }
     const packHeader = await reader.take(4);
+    const deleteOnly = commands.every((item) => item.newOid === "0".repeat(40));
+    if (!packHeader && deleteOnly) {
+      return {
+        probe: false,
+        prefix: reader.prefix(),
+        stream: streamWithPrefix(reader.prefix(), reader),
+        ...command,
+        commands,
+      };
+    }
     if (!packHeader || bytesAscii(packHeader) !== "PACK") {
       return { error: { status: 400, code: "invalid_pack", message: "Expected PACK after receive-pack prefix." } };
     }
@@ -500,6 +542,7 @@ export async function parseReceivePack(stream) {
       prefix: reader.prefix(),
       stream: streamWithPrefix(reader.prefix(), reader),
       ...command,
+      commands,
     };
   } catch (error) {
     if (error && error.status) {
@@ -753,7 +796,8 @@ async function handleIntent(request, env, parsed, capability, owner, repo) {
     capability,
     owner,
     repo,
-    branch: proof.branch,
+    branch: proof.branch ?? "",
+    ref_name: proof.ref_name ?? "",
     old_oid: proof.old_oid,
     new_oid: proof.new_oid,
     commits: proof.commits ?? [],
@@ -831,22 +875,28 @@ export async function handleGitProxy(request, env) {
         },
       });
     }
-    const claim = await sessionCall(env, parsed.session, "/internal/git/claim", {
-      capability: auth.capability,
-      owner: parsed.owner,
-      repo: parsed.repo,
-      ref_name: parsedPack.refName,
-      old_oid: parsedPack.oldOid,
-      new_oid: parsedPack.newOid,
-    });
-    if (claim.status !== 200 || !claim.value?.ok) {
-      return errorFromSession(claim);
-    }
-    if (claim.value.owner !== parsed.owner || claim.value.repo !== parsed.repo) {
-      return errorResponse(403, "repository_mismatch", "Cloud Git binding does not match repository.");
-    }
-    if (!validUpstreamMetadata(claim.value) || (!claim.value.anonymous && !claim.value.authorization)) {
-      return errorResponse(502, "git_authority_unavailable", "Missing upstream authorization.");
+    let upstreamAuthorization = null;
+    let upstreamAnonymous = false;
+    for (const command of parsedPack.commands ?? [parsedPack]) {
+      const claim = await sessionCall(env, parsed.session, "/internal/git/claim", {
+        capability: auth.capability,
+        owner: parsed.owner,
+        repo: parsed.repo,
+        ref_name: command.refName,
+        old_oid: command.oldOid,
+        new_oid: command.newOid,
+      });
+      if (claim.status !== 200 || !claim.value?.ok) {
+        return errorFromSession(claim);
+      }
+      if (claim.value.owner !== parsed.owner || claim.value.repo !== parsed.repo) {
+        return errorResponse(403, "repository_mismatch", "Cloud Git binding does not match repository.");
+      }
+      if (!validUpstreamMetadata(claim.value) || (!claim.value.anonymous && !claim.value.authorization)) {
+        return errorResponse(502, "git_authority_unavailable", "Missing upstream authorization.");
+      }
+      upstreamAnonymous = claim.value.anonymous === true;
+      upstreamAuthorization = claim.value.anonymous ? null : claim.value.authorization;
     }
     try {
       return await forwardUpstream(
@@ -855,7 +905,7 @@ export async function handleGitProxy(request, env) {
         null,
         parsed.owner,
         parsed.repo,
-        claim.value.anonymous ? null : claim.value.authorization,
+        upstreamAnonymous ? null : upstreamAuthorization,
         gitProtocol,
         parsedPack.stream,
         request.signal,

@@ -187,7 +187,7 @@ To allow automatic writes to one repository, set **Default access** to **Ask bef
 
 Approvals are stored when the decision is made, even if the operation later fails. They never bypass credentials, read-only access, branch restrictions or exact-commit checks. Local shell commands run outside the GitHub plugin.
 
-Cloud Git push mediation currently supports one branch update per push. Pushing tags, deleting remote branches, and multi-ref pushes are not supported yet.
+Cloud Git push mediation supports branch updates, tag pushes, ref deletion, and multi-ref pushes. Branch protection and allowed-prefix rules apply to branch pushes and deletions.
 
 ### Managed updates
 
