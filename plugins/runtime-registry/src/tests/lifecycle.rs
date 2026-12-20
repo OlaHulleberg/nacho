@@ -126,6 +126,49 @@ fn steer_reaches_the_local_target_of_the_thread() {
 }
 
 #[test]
+fn followups_reach_the_thread_runtime_and_fall_back_to_the_loop() {
+    let host = FakeHost::default();
+    register_pair(&host);
+    assign(&host, "remote-1", "remote");
+    let listed = ok(
+        &host,
+        "followups_read",
+        json!({ "session_id": "remote-1" }),
+    );
+    assert_eq!(listed["session_id"], json!("remote-1"));
+    ok(
+        &host,
+        "followups_apply",
+        json!({
+            "session_id": "remote-1",
+            "op": { "op": "add", "mode": "queue", "content": "next" }
+        }),
+    );
+    let calls = host.calls();
+    assert!(calls.contains(&"service.runtime.remote.followups_read".to_owned()));
+    assert!(calls.contains(&"service.runtime.remote.followups_apply".to_owned()));
+    let fallback = FakeHost::default();
+    register(
+        &fallback,
+        target(
+            "local",
+            "nacho.runtime.bare",
+            "service.runtime.bare",
+            100,
+            RuntimeReadiness::Ready,
+        ),
+    );
+    assign(&fallback, "bare-1", "local");
+    ok(
+        &fallback,
+        "followups_read",
+        json!({ "session_id": "bare-1" }),
+    );
+    let calls = fallback.calls();
+    assert!(calls.contains(&"service.loop.followups_read".to_owned()));
+}
+
+#[test]
 fn local_runtime_without_lifecycle_methods_falls_back_to_the_loop() {
     let host = FakeHost::default();
     register(

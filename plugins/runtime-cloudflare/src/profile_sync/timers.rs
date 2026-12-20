@@ -116,6 +116,7 @@ pub(crate) async fn event(host: &impl Host, topic: &str, data: &Value) {
     match topic {
         PULL => {
             let _ = run_background(host, &config).await;
+            crate::followups_cache::refresh_cached(host, &config).await;
             schedule_pull(host, &config).await;
         }
         RECONCILE => {

@@ -149,6 +149,13 @@ impl Bridge {
             "resume" => return self.run_turn("resume", input).await.map(Some),
             "turn_status" => return self.turn_status(input).await.map(Some),
             "cancel_turn" => return self.cancel_turn(input).await.map(Some),
+            "followups_read" | "followups_apply" => {
+                return self
+                    .kernel
+                    .call_service(services::LOOP, method, Payload::json(&input)?)
+                    .await
+                    .map(Some);
+            }
             _ => return Ok(None),
         };
         Payload::json(&value).map(Some)

@@ -85,6 +85,15 @@ async fn finish<H: Host>(
     steps: u32,
 ) -> Result<TurnRes, HostError> {
     if store::is_cancelled(host, &checkpoint.session_id).await {
+        store::save_external_receipt(
+            host,
+            &checkpoint.session_id,
+            &ExternalReceipt {
+                service: service.to_owned(),
+                turn_id: checkpoint.turn_id,
+            },
+        )
+        .await;
         cancelled(host, checkpoint).await?;
         return Ok(machine::turn_response(checkpoint, steps));
     }

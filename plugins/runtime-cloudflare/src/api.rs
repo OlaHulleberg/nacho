@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use nacho_contracts::accounts::{
     AccountProvider, AccountScope, AccountStatus, RegisterAccountReq, UnregisterAccountReq,
 };
-use nacho_contracts::agent::{LoopPhase, ResumeReq, RunTurnReq, SteerReq, TurnRes};
+use nacho_contracts::agent::{
+    FollowUpApplyRes, LoopPhase, ResumeReq, RunTurnReq, SteerReq, TurnRes,
+};
 use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
 use nacho_contracts::runtime::{
     ComputeSessionReq, IntegrationSettingsReq, IntegrationSettingsRes, RegisterRuntimeReq,
@@ -254,6 +256,7 @@ async fn dispatch_runtime<H: Host>(
         "pool_operation" => crate::pool::operation(host, input).await,
         "run_turn" => run_turn(host, decode(input)?).await,
         "steer" => steer(host, decode(input)?).await,
+        "followups_read" | "followups_apply" => followups_call(host, method, input).await,
         "resume" => resume(host, decode(input)?).await,
         "cancel_turn" => cancel::cancel_turn(host, decode(input)?).await,
         "turn_status" => cancel::turn_status(host, decode(input)?).await,
@@ -631,6 +634,7 @@ async fn begin_turn_local<H: Host>(host: &H, request: &RunTurnReq) -> Result<(),
 
 pub(crate) async fn finish_turn_local<H: Host>(host: &H, session_id: &str) {
     cancel::clear_local_cancel(host, session_id).await;
+    crate::followups_cache::clear(host, session_id).await;
     store::delete(host, "loop_pending_user", session_id).await;
     store::delete(host, "loop_stream", session_id).await;
     store::delete(host, "exec_stream", session_id).await;
@@ -920,6 +924,32 @@ async fn set_loop_status<H: Host>(host: &H, session_id: &str, running: bool, det
         status["starting_until_ms"] = json!(crate::release::now_ms() + 15_000);
     }
     let _ = store::put(host, "loop_status", session_id, &status).await;
+}
+
+async fn followups_call<H: Host>(
+    host: &H,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    let session_id = input
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| HostError::new("invalid_request", "missing session_id"))?
+        .to_owned();
+    if method == "followups_read" {
+        let list = crate::followups_cache::read(host, &session_id).await;
+        return encode(&list);
+    }
+    let config = load_config(host).await?;
+    let action = format!("service/{}/{method}", services::LOOP);
+    let url = logical_endpoint(host, &config, &session_id, &action).await?;
+    let value = post_json::<_, _, Value>(host, &config, &url, &input).await?;
+    if let Ok(applied) = decode::<FollowUpApplyRes>(value.clone()) {
+        crate::followups_cache::store_apply(host, &applied).await;
+    }
+    Ok(value)
 }
 
 async fn steer(host: &impl Host, request: SteerReq) -> Result<Value, HostError> {

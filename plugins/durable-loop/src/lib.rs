@@ -13,6 +13,8 @@ mod credentials;
 mod driver;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod external;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod followups;
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 mod guest;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]

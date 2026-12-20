@@ -367,6 +367,78 @@ fn steer_posts_the_loop_request_with_authorization() {
 }
 
 #[test]
+fn followups_apply_caches_queue_and_read_never_posts() {
+    let host = with_http(json!({
+        "session_id": "s",
+        "items": [{"id": "fu-1", "mode": "queue", "content": "next"}],
+        "paused": false,
+        "item_id": "fu-1"
+    }));
+    let applied = dispatch(
+        &host,
+        "followups_apply",
+        json!({"session_id": "s", "op": {"op": "add", "mode": "queue", "content": "next"}}),
+    )
+    .unwrap();
+    assert_eq!(applied["item_id"], "fu-1");
+    let req = &host.http_requests()[0];
+    assert_eq!(req["method"], "POST");
+    assert_eq!(
+        req["url"],
+        format!(
+            "{}/sessions/s/service/service.loop/followups_apply",
+            worker_url()
+        )
+    );
+    assert_eq!(req["headers"]["authorization"], "Bearer ndev_test");
+    assert_eq!(body(&host, 0)["session_id"], "s");
+
+    let read = dispatch(&host, "followups_read", json!({"session_id": "s"})).unwrap();
+    assert_eq!(read["session_id"], "s");
+    assert_eq!(read["items"][0]["id"], "fu-1");
+    assert_eq!(host.http_requests().len(), 1);
+
+    block_on(api::finish_turn_local(&host, "s"));
+    let cleared = dispatch(&host, "followups_read", json!({"session_id": "s"})).unwrap();
+    assert_eq!(cleared["items"], json!([]));
+    assert_eq!(host.http_requests().len(), 1);
+}
+
+#[test]
+fn sync_refreshes_cached_followups_in_background() {
+    let host = with_http(json!({
+        "session_id": "s",
+        "items": [{"id": "fu-1", "mode": "queue", "content": "next"}],
+        "paused": false,
+        "item_id": "fu-1"
+    }));
+    dispatch(
+        &host,
+        "followups_apply",
+        json!({"session_id": "s", "op": {"op": "add", "mode": "queue", "content": "next"}}),
+    )
+    .unwrap();
+    *host.http.lock().unwrap() = Some(json!({
+        "status": 200,
+        "headers": {},
+        "body": json!({"session_id": "s", "items": [], "paused": false}).to_string()
+    }));
+    let config = host.config().unwrap();
+    block_on(crate::followups_cache::refresh_cached(&host, &config));
+    let read = dispatch(&host, "followups_read", json!({"session_id": "s"})).unwrap();
+    assert_eq!(read["items"], json!([]));
+    let requests = host.http_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1]["url"],
+        format!(
+            "{}/sessions/s/service/service.loop/followups_read",
+            worker_url()
+        )
+    );
+}
+
+#[test]
 fn stream_and_startup_grace_prevent_orphan_probes() {
     let host = with_http(json!({"session_id":"grace","running":false,"step":0}));
     let probe = || {

@@ -23,6 +23,13 @@ pub struct UiActionTarget {
     pub payload: serde_json::Value,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComposerBinding {
+    pub chord: String,
+    pub target: UiActionTarget,
+    pub label: String,
+}
+
 fn default_split_ratio() -> u8 {
     50
 }
@@ -372,6 +379,8 @@ pub enum UiNode {
         bottom_right: Vec<UiNode>,
         #[serde(default)]
         suggest: Vec<SuggestGroup>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submit_bindings: Option<Vec<ComposerBinding>>,
     },
     ImageGallery {
         id: String,

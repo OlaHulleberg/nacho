@@ -158,6 +158,7 @@ mod tests {
             plugin_id: "editor",
             service: "write",
             action_id: "post",
+            submit_bindings: &[],
         };
         let first = spec.key(&["first".into(), "dock".into()], None);
         assert_ne!(first, spec.key(&["second".into(), "dock".into()], None));
