@@ -1,10 +1,16 @@
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::too_many_lines,
+    clippy::panic
+)]
 
 use nacho_contracts::orchestration::{
     DelegateTaskRes, LaunchThreadRes, ReadThreadRes, SendThreadRes, TaskStatusRes, WaitThreadRes,
     WorkState,
 };
 use nacho_contracts::services;
+use nacho_contracts::session::{GetEventsReq, GetEventsRes};
 use nacho_contracts::swarm::{
     SwarmAddRes, SwarmBoard, SwarmKillRes, SwarmMemberState, SwarmPostRes, SwarmReadRes,
     SwarmStatusRes,
@@ -349,4 +355,129 @@ async fn missing_thread_read_returns_none_and_send_returns_thread_not_found() {
         matches!(error, KernelError::Plugin { ref code, .. } if code == "thread_not_found"),
         "expected thread_not_found plugin error, got {error:?}"
     );
+}
+
+async fn session_events(kernel: &Kernel, session_id: &str) -> Vec<nacho_contracts::session::SessionEvent> {
+    let res: GetEventsRes = call_json(
+        kernel,
+        services::SESSION,
+        "get_events",
+        serde_json::to_value(GetEventsReq {
+            session_id: session_id.to_owned(),
+            after_seq: 0,
+            limit: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    res.events
+}
+
+async fn wait_for_condition<F, Fut>(mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..200 {
+        if check().await {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("condition not satisfied before timeout");
+}
+
+#[tokio::test]
+async fn async_followup_to_completed_subagent_appends_turn_and_wakes_parent_again() {
+    let (kernel, _rpc) = boot_full_kernel(None).await.unwrap();
+    seed_remote_checkpoint(&kernel, "root-follow", "mock-model").await;
+    let delegated_tool = invoke_tool(
+        &kernel,
+        "root-follow",
+        "delegate_task",
+        json!({
+            "task": "Initial delegated task",
+            "role": "research",
+            "mode": "async",
+            "provider_id": "mock",
+            "model": "mock-model"
+        }),
+    )
+    .await;
+    assert!(delegated_tool.ok, "delegate failed: {}", delegated_tool.output);
+    let delegated: DelegateTaskRes = serde_json::from_str(&delegated_tool.output).unwrap();
+    let task_id = delegated.task.task_id.clone();
+    let child_id = delegated.task.child_session_id.clone();
+    wait_for_condition(|| async {
+        let status_tool = invoke_tool(&kernel, "root-follow", "task_status", json!({ "task_id": &task_id })).await;
+        let status: TaskStatusRes = serde_json::from_str(&status_tool.output).unwrap();
+        status.task.work_state == WorkState::ResultAvailable && status.task.delivered
+    })
+    .await;
+    let _ = invoke_tool(
+        &kernel,
+        "root-follow",
+        "wait_thread",
+        json!({ "thread_id": "root-follow", "timeout_ms": 2000 }),
+    )
+    .await;
+    let initial_status_tool = invoke_tool(&kernel, "root-follow", "task_status", json!({ "task_id": &task_id })).await;
+    let initial_status: TaskStatusRes = serde_json::from_str(&initial_status_tool.output).unwrap();
+    let initial_revision = initial_status.task.updated_seq;
+    let parent_notices_before = session_events(&kernel, "root-follow")
+        .await
+        .iter()
+        .filter(|event| {
+            event.kind == "user_message"
+                && event.payload["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains("[Delegated Subagent Results]"))
+        })
+        .count();
+    let child_before = session_events(&kernel, &child_id).await.len();
+    let sent_tool = invoke_tool(
+        &kernel,
+        "root-follow",
+        "send_to_thread",
+        json!({
+            "thread_id": &child_id,
+            "message": "Follow-up revision",
+            "mode": "auto",
+            "wait": false
+        }),
+    )
+    .await;
+    assert!(sent_tool.ok, "send failed: {}", sent_tool.output);
+    let sent: SendThreadRes = serde_json::from_str(&sent_tool.output).unwrap();
+    assert!(sent.dispatched);
+    wait_for_condition(|| async {
+        let status_tool = invoke_tool(&kernel, "root-follow", "task_status", json!({ "task_id": &task_id })).await;
+        let status: TaskStatusRes = serde_json::from_str(&status_tool.output).unwrap();
+        status.task.work_state == WorkState::ResultAvailable
+            && status.task.delivered
+            && status.task.updated_seq > initial_revision + 1
+    })
+    .await;
+    let child_events = session_events(&kernel, &child_id).await;
+    assert!(child_events.len() > child_before);
+    assert!(child_events.iter().any(|event| {
+        event.kind == "user_message"
+            && event.payload["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("Follow-up revision"))
+    }));
+    wait_for_condition(|| async {
+        session_events(&kernel, "root-follow")
+            .await
+            .iter()
+            .filter(|event| {
+                event.kind == "user_message"
+                    && event.payload["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains("[Delegated Subagent Results]"))
+            })
+            .count()
+            > parent_notices_before
+    })
+    .await;
 }
