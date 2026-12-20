@@ -217,6 +217,22 @@ async fn automatic_upgrade_waits_for_active_users_to_release_the_command() {
 }
 
 #[tokio::test]
+async fn unverifiable_cli_version_does_not_block_or_install() {
+    let f = Fixture::new();
+    let binary = f.dir.join("fixture-cli");
+    fs::write(&binary, "#!/bin/sh\necho 'no version reported'\n").unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let guard = ensure_cli_installed_with(&f.state, &f.harness).await;
+    assert!(guard.is_ok());
+    assert!(!f.dir.join("count").exists());
+    let checked = crate::version::check_versions(&f.state, &f.versions()).await;
+    assert_eq!(
+        checked.versions[0].detail.as_deref(),
+        Some("no version reported")
+    );
+}
+
+#[tokio::test]
 async fn passive_checks_leave_missing_and_unconstrained_clis_alone() {
     let mut f = Fixture::new();
     let spec = f.harness.update.take();

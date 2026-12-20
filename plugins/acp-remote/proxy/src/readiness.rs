@@ -128,10 +128,7 @@ async fn install_reason(
         return Ok(install_missing.then(|| "Not installed".to_owned()));
     }
     let Some(version) = probe.version.as_deref() else {
-        let detail = probe.detail.as_deref().unwrap_or("No version reported");
-        return Err(format!(
-            "Could not verify CLI version (requires v{min}+): {detail}"
-        ));
+        return Ok(None);
     };
     Ok(verify(Some(version), min).err())
 }

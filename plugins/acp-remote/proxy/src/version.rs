@@ -102,18 +102,13 @@ pub(crate) async fn probe_harness_version(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    match tokio::time::timeout(Duration::from_secs(VERSION_PROBE_TIMEOUT_SECS), cmd.output()).await
+    let result = match tokio::time::timeout(
+        Duration::from_secs(VERSION_PROBE_TIMEOUT_SECS),
+        cmd.output(),
+    )
+    .await
     {
-        Ok(Ok(out)) => {
-            let result = interpret_version_output(&harness.id, &out);
-            if result.version.is_some() || (out.status.success() && readiness::minimum(harness).is_none()) {
-                state
-                    .probe_cache
-                    .put_version(cache_key, result.clone())
-                    .await;
-            }
-            result
-        }
+        Ok(Ok(out)) => interpret_version_output(&harness.id, &out),
         Ok(Err(err)) => AcpProxyInstalledVersion {
             harness_id: harness.id.clone(),
             installed: true,
@@ -126,7 +121,12 @@ pub(crate) async fn probe_harness_version(
             version: None,
             detail: Some("Version probe timed out".to_owned()),
         },
-    }
+    };
+    state
+        .probe_cache
+        .put_version(cache_key, result.clone())
+        .await;
+    result
 }
 
 fn interpret_version_output(
