@@ -1116,8 +1116,35 @@ fn bound_portable_project_skips_upload_and_ignores_active_checkout() {
     .unwrap();
     assert_eq!(
         *host.calls.lock().unwrap(),
-        ["service.projects.get_bound_session_project"]
+        ["service.storage.kv_get", "service.projects.get_bound_session_project"]
     );
+}
+
+#[test]
+fn started_thread_keeps_its_own_workspace_without_resync() {
+    let host = with_config();
+    let key = format!(
+        "workspace_receipt:{}:started",
+        worker_url().trim_end_matches('/')
+    );
+    host.store.lock().unwrap().insert(
+        ("runtime_cf".to_owned(), key),
+        json!({
+            "revision": "r".repeat(64),
+            "parent": "",
+            "project": "proj",
+            "files": {},
+            "deleted_files": []
+        }),
+    );
+    block_on(crate::sync::sync_project_workspace(
+        &host,
+        &config(),
+        "started",
+    ))
+    .unwrap();
+    assert_eq!(*host.calls.lock().unwrap(), ["service.storage.kv_get"]);
+    assert!(host.http_requests().is_empty());
 }
 
 

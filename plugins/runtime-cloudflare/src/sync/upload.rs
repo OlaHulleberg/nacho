@@ -252,10 +252,17 @@ pub(crate) async fn sync_project_workspace<H: Host>(
     config: &CloudflareConfig,
     session: &str,
 ) -> Result<(), HostError> {
+    let key = key(config, session);
+    let local: Option<Receipt> = store::get(host, NAMESPACE, &key).await?;
+    if local
+        .as_ref()
+        .is_some_and(|receipt| !receipt.revision.is_empty())
+    {
+        return Ok(());
+    }
     let Some(project) = bound_project(host, session).await? else {
         return Ok(());
     };
-    let key = key(config, session);
     if project.root_path.trim().is_empty() {
         if project
             .remote_url
@@ -265,10 +272,8 @@ pub(crate) async fn sync_project_workspace<H: Host>(
         {
             return Ok(());
         }
-        let local: Option<Receipt> = store::get(host, NAMESPACE, &key).await?;
         return publish_remote_only(host, config, session, &project, local).await;
     }
-    let local: Option<Receipt> = store::get(host, NAMESPACE, &key).await?;
     let uploader = Uploader {
         host,
         config,
