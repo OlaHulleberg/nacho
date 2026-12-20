@@ -1101,13 +1101,10 @@ fn tool_rows_show_description_and_distinct_file_operations() {
         );
     let tree = render(&host);
     assert!(tree.contains("Fetch Remote egress IP"));
-    assert!(tree.contains("1 write, 1 read"));
-    assert!(tree.contains("main.rs, scratch.txt"));
-    assert!(tree.contains("File activity"));
-    assert!(tree.contains("Read file"));
+    assert!(tree.contains("Edited scratch.txt"));
     assert!(tree.contains("\"title\":\"src/main.rs\""));
+    assert!(tree.contains("Read file"));
     assert!(tree.contains("Write file"));
-    assert!(tree.contains("\"title\":\"scratch.txt\""));
     assert!(tree.contains("\"+3 -1\""));
     assert!(tree.contains("Copy message"));
     assert!(tree.contains("Copy message link"));
@@ -1464,7 +1461,7 @@ fn settings_permissions_tab_renders_scopes_and_degrades_cleanly() {
 }
 
 #[test]
-fn running_turn_renders_stop_and_send_and_routes_prompt_to_steer() {
+fn running_turn_renders_single_stop_button_and_enter_still_steers() {
     let host = FakeHost {
         providers: Mutex::new(provider_state(true)),
         runtimes: Mutex::new(runtimes(true)),
@@ -1483,8 +1480,9 @@ fn running_turn_renders_stop_and_send_and_routes_prompt_to_steer() {
 
     let tree = render(&host);
     assert!(tree.contains("\"id\":\"conv-stop\""));
-    assert!(tree.contains("\"id\":\"conv-send\""));
-    assert!(tree.contains("Queue follow-up (Enter)"));
+    assert!(!tree.contains("\"id\":\"conv-send\""));
+    assert!(tree.contains("Stop generating"));
+    assert!(tree.contains("Steer or queue a follow-up…"));
 
     let res = action(
         &host,

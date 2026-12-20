@@ -21,7 +21,11 @@ pub(super) fn tool_call(event: &SessionEvent, tools: &ToolIndex) -> UiNode {
     } else {
         UiTone::Danger
     };
-    let children = tool_body(event, name, result);
+    let mut children = Vec::new();
+    if let Some(preview) = super::patch::preview(event, tools) {
+        children.push(preview);
+    }
+    children.extend(tool_body(event, name, result));
     let (icon, title) = header(event, name, result);
     let subtitle = tool_subtitle(event, name, result).filter(|text| *text != title);
     let collapsible = UiNode::Collapsible {
@@ -210,8 +214,17 @@ fn header(event: &SessionEvent, name: &str, result: Option<&ToolResult>) -> (Ico
         return (icon, raw.to_owned());
     };
     let title = match name {
-        "read_file" | "write_file" | "edit_file" => {
+        "read_file" => {
             arg_str(event, "path").or_else(|| result.and_then(|item| item.file_path.as_deref()))
+        }
+        "write_file" | "edit_file" => {
+            let path = arg_str(event, "path")
+                .or_else(|| result.and_then(|item| item.file_path.as_deref()));
+            let title = path.map_or_else(
+                || icon.label.to_owned(),
+                |path| format!("Edited {}", relative_path(path)),
+            );
+            return (icon, title);
         }
         "list_files" | "plugin_load_file" => arg_str(event, "path"),
         "search_files" | "web_search" | "list_threads" => arg_str(event, "query"),
@@ -248,6 +261,11 @@ fn page_target(url: &str) -> Option<&str> {
     let authority = address.split('/').next()?;
     let start = authority.rfind('@').map_or(0, |index| index + 1);
     address.get(start..).filter(|text| !text.is_empty())
+}
+
+fn relative_path(path: &str) -> &str {
+    let trimmed = path.trim();
+    trimmed.strip_prefix("./").unwrap_or(trimmed)
 }
 
 fn tool_subtitle(

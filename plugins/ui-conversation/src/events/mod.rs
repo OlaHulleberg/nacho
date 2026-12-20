@@ -323,28 +323,20 @@ fn build_tool_rows(
     emitted_groups: &mut BTreeSet<usize>,
 ) -> Vec<UiNode> {
     let mut rows = Vec::new();
-    let mut idx = 0;
-    while idx < batch.len() {
-        let event = batch[idx];
+    let mut emitted_files = BTreeSet::new();
+    for event in batch {
         push_group_card(event, ctx, emitted_groups, &mut rows);
         if ctx.plan.hidden_seqs.contains(&event.seq) {
-            idx += 1;
             continue;
         }
-        if is_file_rw(event) {
-            idx = push_file_rw_rows(batch, idx, ctx.tools, &mut rows);
-        } else {
-            rows.push(tool_call(event, ctx.tools));
-            idx += 1;
+        match FileKind::of(event) {
+            Some(kind) if emitted_files.insert(kind) => {
+                rows.push(file_kind_row(batch, ctx, kind));
+            }
+            Some(_) => {}
+            None => rows.push(tool_call(event, ctx.tools)),
         }
     }
-    rows.extend(batch.iter().filter_map(|event| {
-        if ctx.plan.hidden_seqs.contains(&event.seq) {
-            None
-        } else {
-            patch::preview(event, ctx.tools)
-        }
-    }));
     rows
 }
 
@@ -366,25 +358,6 @@ fn push_group_card(
     }
 }
 
-fn push_file_rw_rows(
-    batch: &[&SessionEvent],
-    start: usize,
-    tools: &ToolIndex,
-    rows: &mut Vec<UiNode>,
-) -> usize {
-    let mut idx = start;
-    while idx < batch.len() && is_file_rw(batch[idx]) {
-        idx += 1;
-    }
-    let slice = &batch[start..idx];
-    if slice.len() > 1 {
-        rows.push(file_rw_group(slice, tools));
-    } else if let Some(first) = slice.first() {
-        rows.push(tool_call(first, tools));
-    }
-    idx
-}
-
 pub(crate) fn has_active_tool(nodes: &[UiNode]) -> bool {
     nodes.iter().rev().any(|node| match node {
         UiNode::Collapsible { live, .. } => *live,
@@ -393,8 +366,41 @@ pub(crate) fn has_active_tool(nodes: &[UiNode]) -> bool {
     })
 }
 
-fn is_file_rw(event: &SessionEvent) -> bool {
-    matches!(tool_name(event), "read_file" | "write_file" | "edit_file")
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum FileKind {
+    Read,
+    Edit,
+}
+
+impl FileKind {
+    fn of(event: &SessionEvent) -> Option<Self> {
+        match tool_name(event) {
+            "read_file" => Some(Self::Read),
+            "write_file" | "edit_file" => Some(Self::Edit),
+            _ => None,
+        }
+    }
+
+    fn group_title(self, count: usize) -> String {
+        match self {
+            Self::Read => format!("Read {count} files"),
+            Self::Edit => format!("Edited {count} files"),
+        }
+    }
+}
+
+fn file_kind_row(batch: &[&SessionEvent], ctx: &ToolRunCtx<'_>, kind: FileKind) -> UiNode {
+    let group: Vec<_> = batch
+        .iter()
+        .copied()
+        .filter(|event| {
+            !ctx.plan.hidden_seqs.contains(&event.seq) && FileKind::of(event) == Some(kind)
+        })
+        .collect();
+    if group.len() == 1 {
+        return tool_call(group[0], ctx.tools);
+    }
+    file_group(&group, ctx.tools, kind)
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -407,16 +413,14 @@ enum GroupStatus {
 }
 
 #[derive(Default)]
-struct RwGroupStats {
-    reads: usize,
-    writes: usize,
+struct FileGroupStats {
     adds: u32,
     dels: u32,
     status: GroupStatus,
     names: Vec<String>,
 }
 
-impl RwGroupStats {
+impl FileGroupStats {
     fn collect(group: &[&SessionEvent], tools: &ToolIndex) -> Self {
         let mut stats = Self::default();
         for event in group {
@@ -426,11 +430,6 @@ impl RwGroupStats {
     }
 
     fn record(&mut self, event: &SessionEvent, tools: &ToolIndex) {
-        if tool_name(event) == "read_file" {
-            self.reads += 1;
-        } else {
-            self.writes += 1;
-        }
         let result = tools.result(event);
         match result {
             None if self.status == GroupStatus::Complete => self.status = GroupStatus::Running,
@@ -456,8 +455,8 @@ impl RwGroupStats {
     }
 }
 
-fn file_rw_group(group: &[&SessionEvent], tools: &ToolIndex) -> UiNode {
-    let stats = RwGroupStats::collect(group, tools);
+fn file_group(group: &[&SessionEvent], tools: &ToolIndex, kind: FileKind) -> UiNode {
+    let stats = FileGroupStats::collect(group, tools);
     let id = group.first().map_or_else(
         || "tool-rw-group-group".to_owned(),
         |e| tools.ui_id(e, "tool-rw-group"),
@@ -471,9 +470,9 @@ fn file_rw_group(group: &[&SessionEvent], tools: &ToolIndex) -> UiNode {
     };
     UiNode::Collapsible {
         id,
-        title: file_rw_group_title(stats.reads, stats.writes),
+        title: kind.group_title(group.len()),
         subtitle,
-        trailing: Some(file_rw_group_trailing(&stats)),
+        trailing: Some(file_group_trailing(kind, &stats)),
         icon: Some(tool_icons::FILES.svg()),
         tone,
         default_open: false,
@@ -490,18 +489,6 @@ fn event_call_id(event: &SessionEvent) -> &str {
         .unwrap_or_default()
 }
 
-fn file_rw_group_title(reads: usize, writes: usize) -> String {
-    match (reads, writes) {
-        (r, 0) => format!("Read {r} files"),
-        (0, w) => format!("Updated {w} files"),
-        (r, w) => {
-            let w_label = if w == 1 { "1 write" } else { &format!("{w} writes") };
-            let r_label = if r == 1 { "1 read" } else { &format!("{r} reads") };
-            format!("{w_label}, {r_label}")
-        }
-    }
-}
-
 fn summarize_names(names: &[String]) -> String {
     if names.len() <= 3 {
         return names.join(", ");
@@ -510,12 +497,14 @@ fn summarize_names(names: &[String]) -> String {
     format!("{head} +{}", names.len() - 3)
 }
 
-fn file_rw_group_trailing(stats: &RwGroupStats) -> String {
+fn file_group_trailing(kind: FileKind, stats: &FileGroupStats) -> String {
     match stats.status {
         GroupStatus::Stopped => "stopped".into(),
         GroupStatus::Running => "running".into(),
         GroupStatus::Failed => "failed".into(),
-        GroupStatus::Complete if stats.writes > 0 && (stats.adds > 0 || stats.dels > 0) => {
+        GroupStatus::Complete
+            if kind == FileKind::Edit && (stats.adds > 0 || stats.dels > 0) =>
+        {
             format!("+{} -{}", stats.adds, stats.dels)
         }
         GroupStatus::Complete => "ok".into(),
@@ -1018,8 +1007,8 @@ mod tests {
     fn tool_rows_lead_with_the_target_and_keep_namespaced_details() {
         for (name, args, title, icon) in [
             ("read_file", json!({"path":"a.rs"}), "a.rs", "Read file"),
-            ("write_file", json!({"path":"a.rs"}), "a.rs", "Write file"),
-            ("edit_file", json!({"path":"a.rs"}), "a.rs", "Edit file"),
+            ("write_file", json!({"path":"a.rs"}), "Edited a.rs", "Write file"),
+            ("edit_file", json!({"path":"./a.rs"}), "Edited a.rs", "Edit file"),
             ("list_files", json!({"path":"src"}), "src", "List files"),
             ("search_files", json!({"query":"needle"}), "needle", "Search files"),
             ("web_fetch", json!({"url":"https://user@example.com/@docs?key=hidden"}), "example.com/@docs", "Fetch page"),
@@ -1098,14 +1087,118 @@ mod tests {
             engine: None,
         };
         let rendered = serde_json::to_string(&build(&history, &BTreeMap::new(), &providers)).unwrap();
-        let first_group = rendered.find("1 write, 1 read");
+        let first_edit = rendered.find(r#""title":"Edited a.rs""#);
+        let first_read = rendered.find(r#""title":"b.rs""#);
         let mid_text = rendered.find("Wrote a.rs and checked b.rs, now updating c.rs.");
-        let second_write = rendered.find(r#""title":"c.rs""#);
+        let second_edit = rendered.find(r#""title":"Edited c.rs""#);
         let final_text = rendered.find("All done.");
-        assert!(rendered.find("2 writes").is_none());
-        assert!(first_group.is_some());
-        assert!(first_group < mid_text);
-        assert!(mid_text < second_write);
-        assert!(second_write < final_text);
+        assert!(rendered.find("Edited 2 files").is_none());
+        assert!(first_edit.is_some());
+        assert!(first_edit < mid_text);
+        assert!(first_read.is_some());
+        assert!(first_read < mid_text);
+        assert!(mid_text < second_edit);
+        assert!(second_edit < final_text);
+    }
+
+    fn find_node<'a>(node: &'a Value, node_type: &str, title: &str) -> Option<&'a Value> {
+        if node["type"] == node_type && node["title"] == title {
+            return Some(node);
+        }
+        if let Some(items) = node.as_array() {
+            return items
+                .iter()
+                .find_map(|child| find_node(child, node_type, title));
+        }
+        node["children"]
+            .as_array()?
+            .iter()
+            .find_map(|child| find_node(child, node_type, title))
+    }
+
+    fn count_type(node: &Value, node_type: &str) -> usize {
+        if let Some(items) = node.as_array() {
+            return items
+                .iter()
+                .map(|child| count_type(child, node_type))
+                .sum();
+        }
+        let own = usize::from(node["type"] == node_type);
+        let children = node["children"]
+            .as_array()
+            .map_or(0, |items| items.iter().map(|child| count_type(child, node_type)).sum());
+        own + children
+    }
+
+    fn providers() -> ProvidersView {
+        ProvidersView {
+            state: crate::providers::fallback(),
+            session_id: None,
+            pinned: Vec::new(),
+            engine: None,
+        }
+    }
+
+    fn edit_events(seq: u64, id: &str, path: &str) -> Vec<SessionEvent> {
+        vec![
+            event(
+                seq,
+                "tool_call",
+                json!({
+                    "call_id": id,
+                    "name": "edit_file",
+                    "arguments": { "path": path, "old_text": "a", "new_text": "b" }
+                }),
+            ),
+            event(
+                seq + 1,
+                "tool_result",
+                json!({
+                    "call_id": id,
+                    "ok": true,
+                    "result": { "path": path, "additions": 1, "deletions": 1 }
+                }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn single_edit_keeps_diff_preview_collapsed_under_edited_path() {
+        let mut history = vec![event(1, "user_message", json!({ "content": "edit" }))];
+        history.extend(edit_events(2, "e1", "src/lib.rs"));
+        history.push(event(4, "assistant_message", json!({ "content": "Done." })));
+        let tree = serde_json::to_value(build(&history, &BTreeMap::new(), &providers())).unwrap();
+        let card = find_node(&tree, "collapsible", "Edited src/lib.rs").unwrap();
+        assert_eq!(card["default_open"], false);
+        assert_eq!(count_type(card, "diff_view"), 1);
+        assert_eq!(count_type(&tree, "diff_view"), 1);
+        assert!(card.to_string().contains("Open file"));
+    }
+
+    #[test]
+    fn multiple_edits_in_one_round_collect_into_single_collapsed_group() {
+        let mut history = vec![event(1, "user_message", json!({ "content": "edit two" }))];
+        history.extend(edit_events(2, "e1", "a.rs"));
+        history.push(event(
+            4,
+            "tool_call",
+            json!({ "call_id": "r1", "name": "read_file", "arguments": { "path": "b.rs" } }),
+        ));
+        history.push(event(
+            5,
+            "tool_result",
+            json!({ "call_id": "r1", "ok": true, "result": { "path": "b.rs" } }),
+        ));
+        history.extend(edit_events(6, "e2", "c.rs"));
+        history.push(event(8, "assistant_message", json!({ "content": "Done." })));
+        let tree = serde_json::to_value(build(&history, &BTreeMap::new(), &providers())).unwrap();
+        let group = find_node(&tree, "collapsible", "Edited 2 files").unwrap();
+        assert_eq!(group["default_open"], false);
+        assert_eq!(group["subtitle"], "a.rs, c.rs");
+        assert!(find_node(group, "collapsible", "Edited a.rs").is_some());
+        assert!(find_node(group, "collapsible", "Edited c.rs").is_some());
+        assert_eq!(count_type(group, "diff_view"), 2);
+        assert_eq!(count_type(&tree, "diff_view"), 2);
+        assert!(find_node(&tree, "collapsible", "b.rs").is_some());
     }
 }
