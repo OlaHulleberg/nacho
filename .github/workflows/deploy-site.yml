@@ -20,11 +20,11 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: "26.15.1"
 
       - name: Build static site
         working-directory: site
@@ -40,4 +40,4 @@ jobs:
             echo "::error::CLOUDFLARE_API_TOKEN is not configured in the production environment."
             exit 1
           fi
-          npx --yes wrangler deploy
+          npx --yes wrangler@4.176.1 deploy

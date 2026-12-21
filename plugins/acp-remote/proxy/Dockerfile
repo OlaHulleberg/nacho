@@ -1,4 +1,4 @@
-FROM rust:1.97-slim-bookworm AS builder
+FROM rust:1.100.1-slim-bookworm AS builder
 WORKDIR /src
 COPY crates/nacho-contracts crates/nacho-contracts
 COPY plugins/acp-remote/proxy plugins/acp-remote/proxy

@@ -47,7 +47,7 @@ jobs:
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: lld-link
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Exclude workspace and Cargo paths from Windows Defender
         if: runner.os == 'Windows'
@@ -204,14 +204,14 @@ jobs:
           pathlib.Path(f"upload/platform-meta-{platform}.json").write_text(json.dumps(meta, indent=2))
           '
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: desktop-${{ inputs.platform }}
           path: upload/*
 
       - name: Upload raw Linux x86_64 binary for Flatpak
         if: inputs.upload_raw_binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: raw-bin-linux-x86_64
           path: crates/nacho-gpui/target/${{ inputs.target }}/release/nacho-gpui

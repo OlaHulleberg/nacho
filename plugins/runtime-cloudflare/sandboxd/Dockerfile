@@ -1,10 +1,10 @@
-FROM rust:1-bookworm AS builder
+FROM rust:1.100.1-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml clippy.toml ./
 COPY src ./src
 RUN cargo build --release
 
-FROM rust:1-bookworm
+FROM rust:1.100.1-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     ripgrep \

@@ -39,7 +39,7 @@ jobs:
             target: aarch64-unknown-linux-musl
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install musl toolchain
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
@@ -64,7 +64,7 @@ jobs:
           chmod +x "$OUT"
           NACHO_E2E_PROXY_BIN="$PWD/$OUT" python3 -I plugins/acp-host-boat/tests/deployment.py
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: nacho-acp-proxy-linux-${{ matrix.arch }}
           path: nacho-acp-proxy-linux-${{ matrix.arch }}
@@ -77,9 +77,9 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: nacho-acp-proxy-linux-*
           merge-multiple: true
