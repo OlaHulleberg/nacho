@@ -10,6 +10,7 @@ nacho-contracts = { path = "../nacho-contracts" }
 nacho-host-local = { path = "../nacho-host-local" }
 nacho-kernel = { path = "../nacho-kernel" }
 gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
 gpui-base = "=1.1.0"
 gpui-component = "1.1.0"
 gpui-kit-assets = "1.1.0"
