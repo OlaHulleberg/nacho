@@ -241,10 +241,10 @@ async fn delegate_async(kernel: &Kernel, parent: &str, title: &str) -> DelegateT
     payload.parse_json().unwrap()
 }
 
-async fn call_three(kernel: &Kernel) -> Vec<DelegateTaskRes> {
+async fn call_three(kernel: &Kernel, parent: &str) -> Vec<DelegateTaskRes> {
     let mut results = Vec::new();
     for title in ["one", "two", "three"] {
-        results.push(delegate_async(kernel, "root-conc", title).await);
+        results.push(delegate_async(kernel, parent, title).await);
     }
     results
 }
@@ -252,7 +252,7 @@ async fn call_three(kernel: &Kernel) -> Vec<DelegateTaskRes> {
 #[test]
 fn injected_background_executor_spawns_three_async_children_concurrently() {
     let (kernel, fake, executor, services) = mount_kernel();
-    let results = test_block_on(call_three(&kernel));
+    let results = test_block_on(call_three(&kernel, "root-spawn"));
     assert_eq!(results.len(), 3);
     assert!(results
         .iter()
@@ -289,7 +289,7 @@ fn injected_background_executor_spawns_three_async_children_concurrently() {
 #[test]
 fn async_followup_to_completed_subagent_runs_turn_and_wakes_parent_again() {
     let (kernel, fake, executor, services) = mount_kernel();
-    let results = test_block_on(call_three(&kernel));
+    let results = test_block_on(call_three(&kernel, "root-followup"));
     assert!(executor.drain());
     let target = &results[0].task;
     let before_parent_turns = services.parent_turns.load(Ordering::SeqCst);
@@ -329,7 +329,7 @@ fn async_followup_to_completed_subagent_runs_turn_and_wakes_parent_again() {
         services.parent_turns.load(Ordering::SeqCst),
         before_parent_turns + 1
     );
-    assert!(run(crate::store::load_pending_wakeups(fake.as_ref(), "root-conc"))
+    assert!(run(crate::store::load_pending_wakeups(fake.as_ref(), "root-followup"))
         .unwrap()
         .is_empty());
 }
