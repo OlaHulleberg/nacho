@@ -155,6 +155,9 @@ pub(crate) async fn action<H: Host>(
 ) -> Result<UiActionRes, HostError> {
     match request.action_id.as_str() {
         "submit_workspace_folder" => workspaces::add(host, &request.payload).await,
+        "request_workspace_removal" | "cancel_workspace_removal" | "confirm_workspace_removal" => {
+            workspaces::removal::apply(host, request).await
+        }
         "toggle_scope" | "reset_overrides" => permissions::apply(host, request).await,
         "request_account_sign_out" | "cancel_account_sign_out" | "confirm_account_sign_out" => {
             accounts::apply(host, request).await

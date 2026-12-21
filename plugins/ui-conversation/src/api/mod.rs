@@ -60,6 +60,9 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         "set_runtime" | "set_default_runtime" => runtime_action(host, &request).await?,
         "set_project" => set_project(host, &request.payload).await?,
         "submit_workspace_folder"
+        | "request_workspace_removal"
+        | "cancel_workspace_removal"
+        | "confirm_workspace_removal"
         | "toggle_scope"
         | "reset_overrides"
         | "request_account_sign_out"

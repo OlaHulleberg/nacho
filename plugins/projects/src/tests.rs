@@ -310,6 +310,21 @@ fn add_deduplicates_by_root_path() {
 }
 
 #[test]
+fn registering_a_folder_preserves_the_workspace_selection() {
+    let host = FakeHost::new();
+    let folder = json!({"path":"/work/one"});
+    call(&host, "register", folder.clone()).unwrap();
+    assert_eq!(list(&host).active_project_id, None);
+
+    let selected = add(&host, "/work/two", None);
+    call(&host, "register", folder).unwrap();
+    call(&host, "register", json!({"path":"/work/three"})).unwrap();
+    let projects = list(&host);
+    assert_eq!(projects.projects.len(), 3);
+    assert_eq!(projects.active_project_id.as_deref(), selected["id"].as_str());
+}
+
+#[test]
 fn add_normalizes_relative_segments() {
     let host = FakeHost::new();
     let info = add(&host, "/work/./nacho/../nacho", None);
@@ -331,6 +346,46 @@ fn select_and_remove_project() {
     let projects = list(&host);
     assert_eq!(projects.projects.len(), 1);
     assert_eq!(projects.active_project_id, None);
+}
+
+#[test]
+fn removing_the_last_workspace_keeps_the_registry_empty_across_mounts() {
+    let host = FakeHost::new();
+    let project = &list(&host).projects[0];
+    let target = json!({"project_id": project.id});
+    call(&host, "select", target.clone()).unwrap();
+    call(&host, "remove", target).unwrap();
+    assert_eq!(list(&host), ListProjectsRes::default());
+    block_on(api::mount(&host)).unwrap();
+    assert_eq!(list(&host), ListProjectsRes::default());
+
+    let added = add(&host, &project.root_path, None);
+    assert_eq!(added["id"], project.id);
+    assert_eq!(list(&host).projects.len(), 1);
+}
+
+#[test]
+fn removing_a_workspace_does_not_redirect_its_threads_to_another_folder() {
+    let host = FakeHost::new();
+    let one = add(&host, "/work/one", None);
+    let two = add(&host, "/work/two", None);
+    for (session, project) in [("a", &one), ("b", &one), ("c", &two)] {
+        let bind = json!({"session_id": session, "project_id": project["id"]});
+        call(&host, "bind_session", bind).unwrap();
+    }
+    let root = json!({"session_id":"b","root_path":"/work/one-copy"});
+    call(&host, "set_session_root", root).unwrap();
+    call(&host, "remove", json!({"project_id":one["id"]})).unwrap();
+
+    let projects = list(&host);
+    assert_eq!(projects.active_project_id.as_deref(), two["id"].as_str());
+    for session in ["a", "b"] {
+        let target = json!({"session_id": session});
+        let response = call(&host, "get_session_project", target).unwrap();
+        assert!(response["project"].is_null());
+    }
+    let bindings = call(&host, "list_session_projects", Value::Null).unwrap();
+    assert_eq!(bindings["assignments"], json!({"c":two["id"]}));
 }
 
 #[test]
