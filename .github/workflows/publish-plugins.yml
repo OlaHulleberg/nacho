@@ -34,12 +34,13 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           targets: wasm32-wasip2,wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
@@ -168,6 +169,11 @@ jobs:
               --notes "Incrementally published, Ed25519-signed wasm32-wasip2 plugins for Nacho."
           fi
 
+      - uses: actions/setup-node@v7
+        if: steps.sign.outputs.changed == 'true' || steps.plan.outputs.worker_changed == 'true'
+        with:
+          node-version: "26.15.1"
+
       - name: Deploy repo.nachoapp.dev Cloudflare Worker
         if: steps.sign.outputs.changed == 'true' || steps.plan.outputs.worker_changed == 'true'
         env:
@@ -182,4 +188,4 @@ jobs:
           if [ "${{ steps.sign.outputs.changed }}" != "true" ] && [ -s "../../../target/merge/existing-index.json" ]; then
             cp "../../../target/merge/existing-index.json" repo-index.json
           fi
-          npx --yes wrangler deploy
+          npx --yes wrangler@4.176.1 deploy

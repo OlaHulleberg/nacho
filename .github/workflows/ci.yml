@@ -26,7 +26,7 @@ jobs:
       workers: ${{ steps.filter.outputs.workers }}
       web: ${{ steps.filter.outputs.web }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Classify changed areas
@@ -68,7 +68,7 @@ jobs:
           while IFS= read -r file; do
             [ -z "$file" ] && continue
             case "$file" in
-              Cargo.toml|Cargo.lock|clippy.toml|.github/workflows/ci.yml)
+              Cargo.toml|Cargo.lock|clippy.toml|rust-toolchain.toml|.github/workflows/ci.yml)
                 rust_workspace=true
                 plugins_all=true
                 acp_proxy=true
@@ -153,13 +153,14 @@ jobs:
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install mold and cargo-nextest
         uses: taiki-e/install-action@v2
         with:
           tool: mold,nextest
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           components: clippy
           targets: wasm32-wasip2
       - uses: Swatinem/rust-cache@v2
@@ -170,7 +171,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Restore shared WASM test build cache
         id: wasm-test-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: target/wasm-test-builds/shared
           key: wasm-tests-v2-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'plugins/*/Cargo.lock') }}
@@ -182,7 +183,7 @@ jobs:
         run: cargo nextest run --workspace --no-fail-fast
       - name: Save shared WASM test build cache
         if: github.ref == 'refs/heads/main' && steps.wasm-test-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: target/wasm-test-builds/shared
           key: ${{ steps.wasm-test-cache.outputs.cache-primary-key }}
@@ -200,13 +201,14 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-plugins
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install mold linker
         uses: taiki-e/install-action@v2
         with:
           tool: mold
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -255,13 +257,14 @@ jobs:
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install mold linker
         uses: taiki-e/install-action@v2
         with:
           tool: mold
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -284,7 +287,7 @@ jobs:
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Linux GUI dependencies & mold
         run: |
           sudo apt-get update
@@ -293,8 +296,9 @@ jobs:
             libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
             libxkbcommon-x11-dev
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -314,9 +318,10 @@ jobs:
     if: needs.changes.outputs.workers == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           components: clippy
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
@@ -335,10 +340,10 @@ jobs:
         run: |
           cargo clippy --manifest-path plugins/runtime-cloudflare/isolate/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path plugins/runtime-cloudflare/isolate/Cargo.toml
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         if: github.event_name == 'pull_request'
         with:
-          node-version: "24.24.0"
+          node-version: "26.15.1"
       - name: Build and verify Cloudflare release without credentials
         if: github.event_name == 'pull_request'
         run: plugins/runtime-cloudflare/worker/prebuilt/build.sh "$RUNNER_TEMP/cf-worker"
@@ -357,14 +362,14 @@ jobs:
     if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: "26.15.1"
       - name: Web unit tests
         run: node --test crates/nacho-web/web/tests/*.test.js
       - name: Web TypeScript check
-        run: npx --yes -p typescript tsc -p crates/nacho-web/web/tsconfig.json --noEmit
+        run: npx --yes -p typescript@7.1.2 tsc -p crates/nacho-web/web/tsconfig.json --noEmit
       - name: Site build
         run: node site/build.mjs
 

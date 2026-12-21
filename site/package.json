@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "dev": "node build.mjs && npx wrangler dev",
-    "deploy": "node build.mjs && npx wrangler deploy"
+    "dev": "node build.mjs && npx --yes wrangler@4.176.1 dev",
+    "deploy": "node build.mjs && npx --yes wrangler@4.176.1 deploy"
   }
 }
