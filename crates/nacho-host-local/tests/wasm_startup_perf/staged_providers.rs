@@ -87,10 +87,23 @@ async fn persisted(kernel: &Kernel) -> Result<PersistedPluginsRes, KernelError> 
         .parse_json()
 }
 
+async fn cancel_background_timers(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
+    for owner in ["nacho.app-updater", "nacho.acp-remote", "nacho.github"] {
+        let input = Payload::json(&json!({ "owner_plugin_id": owner }))?;
+        let _: Value = kernel
+            .call_service(services::TIMER, "cancel_owner", input)
+            .await?
+            .parse_json()?;
+    }
+    kernel.drain_events().await;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn install_batch_rolls_back_invalid_slot_then_commits_hidden_slot_and_mount_log()
 -> Result<(), Box<dyn Error>> {
     let (kernel, _) = boot_full_kernel_with_options(None, true).await?;
+    cancel_background_timers(&kernel).await?;
     kernel.disable("nacho.ui-onboarding").await?;
     let invalid = setup(&kernel).await?;
     let plugins = providers(&kernel)?;

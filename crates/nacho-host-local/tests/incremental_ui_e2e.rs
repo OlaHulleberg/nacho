@@ -6,6 +6,7 @@ use axum::http::StatusCode;
 use nacho_contracts::services;
 use nacho_contracts::session::{AppendEventReq, CreateSessionReq};
 use nacho_contracts::storage::KvPutReq;
+use nacho_contracts::timer::CancelOwnerTimersReq;
 use nacho_contracts::topics;
 use nacho_contracts::ui::{
     UiActionReq, UiNode, UiPatchOp, UiSlotUpdatedEvent, UiSnapshot, UiSurface, UiTone, UiUpdateReq,
@@ -277,10 +278,27 @@ async fn assert_scoped_slot_rerender(
     Ok(())
 }
 
+async fn cancel_background_timers(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
+    for owner in ["nacho.app-updater", "nacho.acp-remote", "nacho.github"] {
+        let _: Value = call_json(
+            kernel,
+            services::TIMER,
+            "cancel_owner",
+            &serde_json::to_value(CancelOwnerTimersReq {
+                owner_plugin_id: owner.to_owned(),
+            })?,
+        )
+        .await?;
+    }
+    kernel.drain_events().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn streaming_deltas_serve_incremental_patches_without_rerendering_unchanged_slots()
 -> Result<(), Box<dyn Error>> {
     let (kernel, rpc) = boot_full_kernel(None).await?;
+    cancel_background_timers(&kernel).await?;
     let slot_renders = Arc::new(AtomicUsize::new(0));
     kernel
         .register_plugin(
