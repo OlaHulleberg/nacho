@@ -310,13 +310,25 @@ async fn run_workspace_command<H: Host>(
     store::put(host, SESSIONS_NAMESPACE, &req.exec.session_id, session).await?;
     let cwd = resolve_cwd(&req.cwd);
     let timeout_secs = (req.exec.timeout_ms / 1000).clamp(1, 600);
+    let command = helper_path_command(&req.exec.code, &env);
     let cmd_body = json!({
-        "command": req.exec.code,
+        "command": command,
         "cwd": cwd,
         "env": env,
         "timeoutSeconds": timeout_secs,
     });
     client::run_command(host, cfg, &sandbox_id, cmd_body).await
+}
+
+fn helper_path_command(code: &str, env: &BTreeMap<String, String>) -> String {
+    let Some(helper) = env.get("NACHO_GIT_HELPER_PATH") else {
+        return code.to_owned();
+    };
+    let Some(dir) = std::path::Path::new(helper).parent() else {
+        return code.to_owned();
+    };
+    let bin = dir.join("bin");
+    format!("export PATH=\"{}:$PATH\"\n{code}", bin.display())
 }
 
 fn build_exec_response(

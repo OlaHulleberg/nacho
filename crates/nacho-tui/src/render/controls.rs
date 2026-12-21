@@ -269,6 +269,12 @@ fn render_toggle(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, buf: &mut B
         ));
     }
     Paragraph::new(Line::from(spans)).render(area, buf);
+    let mut payload = payload.clone();
+    if let Some(map) = payload.as_object_mut() {
+        map.insert("checked".to_owned(), serde_json::Value::Bool(!*checked));
+    } else {
+        payload = serde_json::json!({ "checked": !*checked });
+    }
     ctx.record_hit(HitRegion {
         id: id.clone(),
         rect: area,
@@ -277,7 +283,7 @@ fn render_toggle(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, buf: &mut B
             service: service.clone(),
             plugin_id: plugin_id.clone(),
             action_id: action_id.clone(),
-            payload: payload.clone(),
+            payload,
             field_ids: Vec::new(),
         }),
         focusable: true,

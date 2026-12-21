@@ -5,8 +5,9 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use nacho_contracts::github::{
     GithubAuthMode, GithubAuthorityApiReq, GithubAuthorityApiRes,
-    GithubAuthorityDeleteRepoPolicyReq, GithubAuthoritySetGitIdentityReq,
-    GithubAuthoritySetPolicyReq, GithubAuthoritySetRepoPolicyReq, GithubCloudAccountView,
+    GithubAuthorityDeleteRepoPolicyReq, GithubAuthoritySetCoauthorReq,
+    GithubAuthoritySetGitIdentityReq, GithubAuthoritySetPolicyReq,
+    GithubAuthoritySetRepoPolicyReq, GithubCloudAccountView,
     GithubCloudEffectivePolicy, GithubCloudWritePolicy, GithubCloudRepoPolicy,
     GithubRuntimeAuthRes,
 };
@@ -18,8 +19,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::db::{
-    AccountRow, AuthorityError, ConnectRecord, Db, DeleteRepoPolicy, DeviceFlowRecord,
-    IdentityUpdate, PolicyUpdate, RefreshRecord, Result,
+    AccountRow, AuthorityError, CoauthorUpdate, ConnectRecord, Db, DeleteRepoPolicy,
+    DeviceFlowRecord, IdentityUpdate, PolicyUpdate, RefreshRecord, Result,
 };
 use super::device;
 use super::host::{AuthorityHost, HostError};
@@ -809,6 +810,20 @@ pub(crate) fn set_git_identity(
     Ok(row.view())
 }
 
+pub(crate) fn set_coauthor(
+    db: &Db,
+    req: GithubAuthoritySetCoauthorReq,
+) -> Result<GithubCloudAccountView> {
+    let row = db.set_coauthor(CoauthorUpdate {
+        coauthor_commits: req.coauthor_commits,
+        expected_generation: req.expected_generation,
+        expected_policy_revision: req.expected_policy_revision,
+        expected_git_identity_revision: req.expected_git_identity_revision,
+        now: now_ms(),
+    })?;
+    Ok(row.view())
+}
+
 pub(crate) fn runtime_auth(db: &Db) -> Result<GithubRuntimeAuthRes> {
     let view = db.view()?;
     Ok(GithubRuntimeAuthRes {
@@ -818,6 +833,7 @@ pub(crate) fn runtime_auth(db: &Db) -> Result<GithubRuntimeAuthRes> {
         credential_generation: view.credential_generation,
         policy_revision: view.policy_revision,
         git_identity_revision: view.git_identity_revision,
+        coauthor_commits: view.coauthor_commits,
     })
 }
 
@@ -1098,6 +1114,7 @@ async fn settings_action<H: AuthorityHost>(
         "set-repo-policy" => set_repo_policy(db, parse_json(payload)?)?,
         "delete-repo-policy" => delete_repo_policy(db, parse_json(payload)?)?,
         "set-git-identity" => set_git_identity(db, parse_json(payload)?)?,
+        "set-coauthor" => set_coauthor(db, parse_json(payload)?)?,
         _ => return Err(invalid("Unsupported GitHub settings action.")),
     };
     if action != "status" && action != "get" {

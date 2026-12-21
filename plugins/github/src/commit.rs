@@ -384,7 +384,7 @@ async fn create_commit_object<H: Host>(
 ) -> Result<String, HostError> {
     let path = format!("{repo_prefix}/git/commits");
     let body = json!({
-        "message": args.message.trim(),
+        "message": crate::coauthor::message_with_coauthor(cfg, &args.message),
         "tree": tree_sha,
         "parents": [args.parent_sha],
     });

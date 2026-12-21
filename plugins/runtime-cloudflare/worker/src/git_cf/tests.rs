@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use nacho_contracts::github::NACHO_COAUTHOR_TRAILER;
 use nacho_contracts::workspace_git::WorkspaceGitProofCommit;
 use serde_json::json;
 
@@ -518,6 +519,7 @@ fn test_runtime_auth() -> nacho_contracts::github::GithubRuntimeAuthRes {
         credential_generation: 1,
         policy_revision: 2,
         git_identity_revision: 0,
+        coauthor_commits: true,
     }
 }
 
@@ -536,7 +538,7 @@ fn helper_env_defaults_all_github_urls_to_the_session_git_proxy() {
     assert_eq!(env["NACHO_GIT_PROXY_BASE"], "https://worker.example/git/v1/do");
     assert_eq!(
         env["GIT_CONFIG_SYSTEM"],
-        "/tmp/nacho-git/7/gitconfig"
+        "/tmp/nacho-git/8/gitconfig"
     );
     let entries = helper_env_entries(&env);
     let key = "url.https://worker.example/git/v1/do/.insteadOf";
@@ -557,6 +559,7 @@ fn helper_env_defaults_all_github_urls_to_the_session_git_proxy() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn helper_env_sets_git_identity_and_capability_based_gh_auth() {
     let remote = "https://worker.example/git/v1/do/octocat/demo.git";
     let auth = test_runtime_auth();
@@ -586,6 +589,7 @@ fn helper_env_sets_git_identity_and_capability_based_gh_auth() {
     assert!(entries.iter().all(|(entry_key, _)| entry_key != "user.name"));
     assert!(entries.iter().all(|(entry_key, _)| entry_key != "user.email"));
     assert!(entries.iter().all(|(entry_key, _)| entry_key != "core.hooksPath"));
+    assert_eq!(env["NACHO_GIT_COAUTHOR_TRAILER"], NACHO_COAUTHOR_TRAILER);
     let unbound = super::helper_env::helper_env(
         None,
         "https://worker.example/git/v1/do",
@@ -597,6 +601,16 @@ fn helper_env_sets_git_identity_and_capability_based_gh_auth() {
     assert!(!unbound.contains_key("GH_TOKEN"));
     assert!(!unbound.contains_key("GH_REPO"));
     assert!(!unbound.contains_key("NACHO_GH_FALLBACK_REPO"));
+    let mut disabled = test_runtime_auth();
+    disabled.coauthor_commits = false;
+    let no_coauthor = super::helper_env::helper_env(
+        Some(remote),
+        "https://worker.example/git/v1/do",
+        Some("https://github.com/octocat/demo.git"),
+        "ngit1_test".to_owned(),
+        Some(&disabled),
+    );
+    assert!(!no_coauthor.contains_key("NACHO_GIT_COAUTHOR_TRAILER"));
 }
 
 #[test]

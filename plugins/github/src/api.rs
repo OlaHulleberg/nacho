@@ -2,8 +2,8 @@ mod repositories;
 
 use nacho_contracts::decision::DecisionHandlerReq;
 use nacho_contracts::github::{
-    CloudGitFinishReq, CloudPushIntentReq, GithubAuthoritySetGitIdentityReq,
-    GithubCloudWritePolicy as WritePolicy,
+    CloudGitFinishReq, CloudPushIntentReq, GithubAuthoritySetCoauthorReq,
+    GithubAuthoritySetGitIdentityReq, GithubCloudWritePolicy as WritePolicy,
 };
 use nacho_contracts::services;
 use nacho_contracts::tools::{CancelTurnReq, InvokeToolReq};
@@ -145,6 +145,7 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<UiActionRe
         "cloud_set_git_identity" | "cloud_reset_git_identity" => {
             set_git_identity_action(host, &request.action_id, &request.payload).await
         }
+        "cloud_set_coauthor_commits" => set_coauthor_action(host, &request.payload).await,
         _ => policy_action(host, request).await,
     }
 }
@@ -190,6 +191,41 @@ async fn set_git_identity_action<H: Host>(
             git_name,
             git_email,
             expected_generation: generation,
+            expected_policy_revision: policy_revision,
+            expected_git_identity_revision: identity_revision,
+        },
+    )
+    .await;
+    crate::cloud::emit_invalidation(host).await;
+    write::emit_state_ui(host).await;
+    ui_result(result.and_then(|view| encode(&view)))
+}
+
+async fn set_coauthor_action<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let (
+        Some(generation),
+        Some(policy_revision),
+        Some(identity_revision),
+        Some(coauthor_commits),
+    ) = (
+        payload["expected_generation"].as_u64(),
+        payload["expected_policy_revision"].as_u64(),
+        payload["expected_git_identity_revision"].as_u64(),
+        payload["checked"]
+            .as_bool()
+            .or_else(|| payload["coauthor_commits"].as_bool().map(|value| !value)),
+    )
+    else {
+        return Ok(failed("Refresh GitHub settings and try again."));
+    };
+    let result = crate::cloud::set_coauthor(
+        host,
+        GithubAuthoritySetCoauthorReq {
+            coauthor_commits,
+            expected_generation: Some(generation),
             expected_policy_revision: policy_revision,
             expected_git_identity_revision: identity_revision,
         },

@@ -50,6 +50,37 @@ fn hydration_digest(hydration: &nacho_contracts::exec::RepoHydration) -> String 
 const SYNC_CHUNK_BYTES: usize = 256 * 1024;
 const SYNC_CHUNK_FILES: usize = 32;
 
+const GIT_WRAPPER: &str = r#"#!/bin/sh
+if [ -n "${NACHO_GIT_HELPER_PATH:-}" ] && [ "${NACHO_GIT_SKIP_INTENT:-}" != "1" ] && [ -n "${NACHO_GIT_COAUTHOR_TRAILER:-}" ]; then
+  is_commit=0
+  skip=0
+  for arg in "$@"; do
+    if [ "$skip" = "1" ]; then
+      skip=0
+      continue
+    fi
+    case "$arg" in
+      -C|-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env)
+        skip=1
+        ;;
+      commit)
+        is_commit=1
+        break
+        ;;
+      -*)
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+  if [ "$is_commit" = "1" ]; then
+    exec python3 "$NACHO_GIT_HELPER_PATH" commit "$@"
+  fi
+fi
+exec /usr/bin/git "$@"
+"#;
+
 struct DeferredPlan {
     current: BTreeMap<String, FileFingerprint>,
     changed: Vec<String>,
@@ -405,12 +436,14 @@ pub(crate) async fn install_helper<H: Host>(
     let helper = format!("{base}/git_access.py");
     let hook = format!("{base}/hooks/pre-push");
     let config = format!("{base}/gitconfig");
+    let wrapper = format!("{base}/bin/git");
     client::write_file(host, cfg, sandbox_id, &helper, &access.helper_source).await?;
     let hook_body = "#!/bin/sh\nexec python3 \"$NACHO_GIT_HELPER_PATH\" pre-push \"$@\"\n";
     client::write_file(host, cfg, sandbox_id, &hook, hook_body).await?;
     let config_body = helper_config(&access.env);
     client::write_file(host, cfg, sandbox_id, &config, &config_body).await?;
-    let command = format!("chmod 700 '{helper}' '{hook}'");
+    client::write_file(host, cfg, sandbox_id, &wrapper, GIT_WRAPPER).await?;
+    let command = format!("chmod 700 '{helper}' '{hook}' '{wrapper}'");
     let output = client::run_command(
         host,
         cfg,

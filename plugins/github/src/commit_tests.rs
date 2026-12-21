@@ -5,6 +5,7 @@ use std::sync::Mutex;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use nacho_contracts::github::NACHO_COAUTHOR_TRAILER;
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::services;
 use nacho_contracts::storage::{
@@ -273,7 +274,10 @@ fn assert_blob_and_tree_payloads(calls: &[RecordedCall], b64: &str) {
 
 fn assert_commit_and_ref_payloads(calls: &[RecordedCall]) {
     let commit_req = calls[6].body.as_ref().unwrap();
-    assert_eq!(commit_req["message"], "Update files");
+    assert_eq!(
+        commit_req["message"],
+        format!("Update files\n\n{NACHO_COAUTHOR_TRAILER}")
+    );
     assert_eq!(commit_req["tree"], NEW_TREE_SHA);
     assert_eq!(commit_req["parents"], json!([PARENT_SHA]));
     assert_eq!(calls[7].method, "PATCH");
@@ -281,6 +285,17 @@ fn assert_commit_and_ref_payloads(calls: &[RecordedCall]) {
     let ref_req = calls[7].body.as_ref().unwrap();
     assert_eq!(ref_req["sha"], NEW_COMMIT_SHA);
     assert_eq!(ref_req["force"], false);
+}
+
+#[test]
+fn coauthor_trailer_can_be_disabled() {
+    let host = FakeHost::configured();
+    host.runtime.0.lock().unwrap()["coauthor_commits"] = json!(false);
+    enqueue_existing_branch_commit(&host, 1);
+    let res = run(commit_files(&host, sample_args())).unwrap();
+    assert_eq!(res["commit_sha"], NEW_COMMIT_SHA);
+    let calls = host.recorded();
+    assert_eq!(calls[4].body.as_ref().unwrap()["message"], "Update files");
 }
 
 #[test]
