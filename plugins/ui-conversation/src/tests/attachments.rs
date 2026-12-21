@@ -14,7 +14,7 @@ pub(super) fn remote_file(input: Value) -> Value {
     if input["id"] == "b".repeat(64) {
         return json!({
             "file":{"id":input["id"],"name":"video.mp4","mime_type":"video/mp4","size_bytes":524288000},
-            "download_url":"https://example.test/temporary"
+            "download_url":"temporary-download-location"
         });
     }
     json!({
@@ -73,7 +73,7 @@ fn downloads_follow_the_original_thread_not_the_current_selection() {
     let large = json!({"session_id":"source", "id":"b".repeat(64), "name":"video.mp4"});
     let link = action(&host, "download_file", large);
     assert!(link.ok);
-    assert_eq!(link.data["download"]["download_url"], "https://example.test/temporary");
+    assert_eq!(link.data["download"]["download_url"], "temporary-download-location");
     assert!(link.data["download"].get("bytes_base64").is_none());
     host.runtimes.lock().expect("runtimes").runtimes.retain(|r| r.id != "remote");
     let missing = action(&host, "download_file", payload);

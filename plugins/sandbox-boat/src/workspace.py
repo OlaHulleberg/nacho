@@ -310,7 +310,7 @@ def send_part(upload, number, data):
     import time
 
     url = urllib.parse.urlsplit(upload["url"])
-    if url.scheme != "https" or not url.hostname or url.username or url.password:
+    if url.scheme != "https" or not url.hostname or "@" in url.netloc or url.query or url.fragment:
         raise ValueError("Invalid upload endpoint")
     path = f"{url.path}/part/{number}"
     headers = {"Authorization": "Bearer " + upload["token"], "Content-Type": "application/octet-stream"}
