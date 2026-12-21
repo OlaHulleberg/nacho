@@ -51,7 +51,7 @@ impl Connection {
         digest.update(self.org.as_deref().unwrap_or_default().trim());
         digest.update([0]);
         digest.update(self.api_key.trim());
-        format!("{:x}", digest.finalize())
+        hex_lower(digest.finalize())
     }
 
     pub async fn stop(&self, vm: &str) -> Result<HttpResponse, KernelError> {
@@ -114,4 +114,14 @@ impl Connection {
             expires,
         })
     }
+}
+
+fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }

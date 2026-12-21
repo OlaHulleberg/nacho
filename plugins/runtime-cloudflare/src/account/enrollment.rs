@@ -36,7 +36,7 @@ async fn enroll(host: &impl Host, c: &CloudflareConfig, input: &Value) -> Result
     }
     let id = provision::generate_token()?;
     let nonce = provision::generate_token()?;
-    let proof = json!({"nonce_sha256":format!("{:x}",Sha256::digest(nonce.as_bytes())),
+    let proof = json!({"nonce_sha256":hex_lower(Sha256::digest(nonce.as_bytes())),
         "expires_at_ms":release::now_ms()+300_000})
     .to_string();
     cli::run(host, account_id(c)?, Command::Challenge(&id, &proof)).await?;
@@ -113,4 +113,14 @@ async fn finish(
         json!({"account":c.account,"account_id":c.account_id,"worker_url":c.worker_url,
         "deployment_id":c.deployment_id,"device_id":id,"summary":enrolled["summary"],"sync":synced}),
     )
+}
+
+fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }

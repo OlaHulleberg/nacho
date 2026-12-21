@@ -35,7 +35,7 @@ fn invalid() -> HostError {
 }
 
 pub(crate) fn verify(bytes: &[u8], expected: &str) -> Result<(), HostError> {
-    if format!("{:x}", Sha256::digest(bytes)) != expected {
+    if hex_lower(Sha256::digest(bytes)) != expected {
         return Err(HostError::new(
             "cloudflare_bundle",
             "Worker SHA-256 mismatch.",
@@ -53,7 +53,7 @@ fn verify_stream<R: Read>(reader: &mut R, expected: &str, buf: &mut [u8]) -> Res
         }
         hasher.update(&buf[..count]);
     }
-    if format!("{:x}", hasher.finalize()) != expected {
+    if hex_lower(hasher.finalize()) != expected {
         return Err(HostError::new(
             "cloudflare_bundle",
             "Worker SHA-256 mismatch.",
@@ -87,4 +87,14 @@ pub(crate) fn verify_archive(
         return Err(invalid());
     }
     Ok(())
+}
+
+fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }

@@ -36,7 +36,7 @@ async fn seed(kernel: &Kernel, root: &Path, url: &str) -> Result<Payload> {
         "repo":{"name":"Fixture","url":url,"public_key":""},
         "plugins":[{
             "id":plugin.id,"name":plugin.id,"version":plugin.version,
-            "sha256":format!("{:x}",Sha256::digest(&bytes)),
+            "sha256":hex_lower(Sha256::digest(&bytes)),
             "wasm_url":format!("{url}/plugin.wasm")
         }]
     });
@@ -72,4 +72,14 @@ async fn verify_no_redeployment(kernel: &Kernel, root: &Path, req: Payload) -> R
     );
     assert_eq!(deploys(root)?, 2);
     check_cleanup(root)
+}
+
+fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }

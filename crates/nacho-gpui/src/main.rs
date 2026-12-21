@@ -89,14 +89,19 @@ fn main() {
 
             let rt = Arc::clone(&runtime);
             let mode = launch_mode.clone();
-            if let Err(err) = cx.open_window(options, move |window, cx| {
+            let open = cx.open_window(options, move |window, cx| {
                 let view = cx.new(|cx| NachoApp::new(Arc::clone(&rt), mode, window, cx));
                 cx.new(|cx| Root::new(view, window, cx))
-            }) {
-                eprintln!("failed to open Nacho window: {err}");
-                cx.quit();
-                return;
-            }
-            cx.activate(true);
+            });
+            cx.spawn(async move |cx| match open.await {
+                Ok(_) => cx.update(|cx| {
+                    cx.activate(true);
+                }),
+                Err(err) => {
+                    eprintln!("failed to open Nacho window: {err}");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
         });
 }

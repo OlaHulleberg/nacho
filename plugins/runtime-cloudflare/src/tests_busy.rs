@@ -3,7 +3,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 
 fn hash(data: impl AsRef<[u8]>) -> String {
-    format!("{:x}", Sha256::digest(data))
+    hex_lower(Sha256::digest(data))
 }
 
 pub(in crate::tests) fn archive() -> (Vec<u8>, BTreeMap<String, String>) {
@@ -177,4 +177,14 @@ fn assert_heartbeat(host: &FakeHost) {
     assert_eq!(last["method"], "GET");
     assert!(last["url"].as_str().unwrap().ends_with("/pool/busy"));
     assert!(last["headers"]["authorization"].is_string());
+}
+
+fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }

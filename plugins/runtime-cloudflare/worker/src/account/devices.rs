@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub(super) fn hash(input: &str) -> String {
-    format!("{:x}", Sha256::digest(input.as_bytes()))
+    hex_lower(Sha256::digest(input.as_bytes()))
 }
 
 pub(super) fn equal(left: &str, right: &str) -> bool {
@@ -103,4 +103,14 @@ impl Db {
         )?;
         Ok(json!({"ok":true}))
     }
+}
+
+fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }

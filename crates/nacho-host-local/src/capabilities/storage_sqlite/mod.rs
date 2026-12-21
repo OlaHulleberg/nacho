@@ -893,10 +893,20 @@ fn json_err(error: serde_json::Error) -> KernelError {
 fn value_fingerprint(value: &serde_json::Value) -> (String, usize) {
     if let Some(text) = value.as_str() {
         return (
-            format!("{:x}", Sha256::digest(text.as_bytes())),
+            hex_lower(Sha256::digest(text.as_bytes())),
             text.len(),
         );
     }
     let raw = serde_json::to_vec(value).unwrap_or_default();
-    (format!("{:x}", Sha256::digest(&raw)), raw.len())
+    (hex_lower(Sha256::digest(&raw)), raw.len())
+}
+
+fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }

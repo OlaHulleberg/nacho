@@ -9,15 +9,15 @@ description = "Decentralized F-Droid-style plugin repository client with Ed25519
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-base64 = "0.22"
-ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
-getrandom = "0.3"
+base64 = "0.23"
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
+getrandom = "0.4"
 nacho-contracts = { path = "../../crates/nacho-contracts" }
 nacho-kernel = { path = "../../crates/nacho-kernel", optional = true }
 nacho-sdk = { path = "../../crates/nacho-sdk" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sha2 = "0.10"
+sha2 = "0.11"
 
 [features]
 default = []

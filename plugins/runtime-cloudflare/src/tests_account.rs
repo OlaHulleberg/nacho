@@ -187,7 +187,7 @@ fn enroll_r2_sends_only_the_hash_to_storage_and_hydrates_at_zero() {
     )));
     let stdin = proof.stdin.as_ref().unwrap();
     assert!(!stdin.contains(nonce));
-    assert!(stdin.contains(&format!("{:x}", Sha256::digest(nonce))));
+    assert!(stdin.contains(&hex_lower(Sha256::digest(nonce))));
     assert_eq!(
         host.config().unwrap().api_token.as_deref(),
         Some("ndev_laptop")
@@ -252,9 +252,9 @@ fn bundle() -> (Vec<Value>, Value) {
     let index = json!({"worker_api":api,"release":release,"root":".cloudflare/output/v1",
         "tools":{"cf":"1.2.0"},"variants":{"isolate":{"asset":asset,"files":files}}});
     let sums = format!(
-        "{:x}  cf-build-output.json\n{:x}  {asset}",
-        Sha256::digest(index.to_string()),
-        Sha256::digest(&archive)
+        "{}  cf-build-output.json\n{}  {asset}",
+        hex_lower(Sha256::digest(index.to_string())),
+        hex_lower(Sha256::digest(&archive))
     );
     let target = reply(
         json!({"ok":true,"release":release,"worker_api":api,"capabilities":["account_sync_v1"]}),
@@ -725,3 +725,13 @@ fn foreground_sync_defers_plugin_reconciliation_to_background_timer() {
 
 #[path = "tests_watch.rs"]
 mod watch;
+
+fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}

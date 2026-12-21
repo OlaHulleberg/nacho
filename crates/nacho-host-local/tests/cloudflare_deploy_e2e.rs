@@ -62,7 +62,7 @@ fn enroll(root: &Path, body: Value) -> Result<axum::Json<Value>> {
         let nonce = body["nonce"].as_str().ok_or("missing nonce")?;
         assert_eq!(
             proof["nonce_sha256"],
-            format!("{:x}", Sha256::digest(nonce))
+            hex_lower(Sha256::digest(nonce))
         );
         fs::remove_file(root.join("challenge"))?;
     } else {
@@ -537,4 +537,14 @@ fn verify_commands(root: &Path, mode: &str, original: &Value) -> Result<()> {
     assert!(log.ends_with("deploy --prebuilt\n"));
     assert!(!log.contains(original["api_token"].as_str().ok_or("missing secret")?));
     Ok(())
+}
+
+fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }

@@ -6,12 +6,12 @@ license.workspace = true
 description = "Local Wasmtime host runtime for Nacho with live WASM Component hot-swapping."
 
 [dependencies]
-agent-client-protocol = { version = "5.6", features = ["stdio"] }
+agent-client-protocol = { version = "5.9", features = ["stdio"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
-base64 = "0.22"
+base64 = "0.23"
 cargo-packager-updater = "0.2"
 futures-util = "0.3"
-getrandom = "0.3"
+getrandom = "0.4"
 llm = { path = "../../plugins/llm", features = ["native"] }
 nacho-accounts = { path = "../../plugins/accounts", features = ["native"] }
 nacho-app-updater = { path = "../../plugins/app-updater", features = ["native"] }
@@ -68,15 +68,15 @@ nacho-plugin-usage = { path = "../../plugins/usage", features = ["native"] }
 nacho-web = { path = "../nacho-web" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "http2", "stream", "gzip", "brotli", "deflate"] }
 rpc-acp = { path = "../../plugins/rpc-acp" }
-rusqlite = { version = "0.43", features = ["bundled"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8"
 serde = { workspace = true }
 serde_json = { workspace = true }
 session-log = { path = "../../plugins/session-log", features = ["native"] }
-sha2 = "0.10"
+sha2 = "0.11"
 tokio = { workspace = true }
-tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 wasmtime = { workspace = true }
