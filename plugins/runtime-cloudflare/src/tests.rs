@@ -491,6 +491,17 @@ fn attachment_reads_use_the_owner_object_and_keep_logical_session_scope() {
 }
 
 #[test]
+fn attachment_links_are_bound_to_the_configured_origin() {
+    let path = "/attachments/v1/owner/file/token";
+    let url = format!("{}{path}", worker_url());
+    let host = with_http(json!({"download_url":url}));
+    let req = json!({"session_id":"sess","id":"id"});
+    assert_eq!(dispatch(&host, "read_attachment", req.clone()).unwrap()["download_url"], url);
+    let host = with_http(json!({"download_url":format!("https://other.invalid{path}")}));
+    assert!(dispatch(&host, "read_attachment", req).is_err());
+}
+
+#[test]
 fn unsafe_attachment_routes_never_send_device_credentials() {
     let host = with_config();
     for session in ["../other", "x/y", "ui", "sandbox-pool", "x?y"] {

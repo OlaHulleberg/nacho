@@ -28,3 +28,24 @@ test("download rejects mismatched, unsafe or incomplete responses", () => {
     assert.throws(() => saveDownload({}, request, data), /Invalid|Incomplete/);
   }
 });
+
+test("large HTTPS files go to the browser download manager without a Blob", t => {
+  const request = { name: "video.mp4", id: "output" };
+  const file = { ...request, size_bytes: 500 * 1024 * 1024 };
+  const url = "https://example.test/download/opaque";
+  const download = { file, download_url: url };
+  let clicked = 0;
+  const link = { click: () => clicked++, remove() {} };
+  const doc = { createElement: () => link, body: { appendChild() {} } };
+  t.mock.method(URL, "createObjectURL", () => assert.fail("buffered a remote file"));
+  saveDownload(doc, request, { download });
+  assert.equal(link.href, url);
+  assert.equal(link.download, file.name);
+  assert.equal(link.rel, "noopener noreferrer");
+  for (const bad of ["javascript:alert(1)", "http://example.test/", "https://user:pass@example.test/"]) {
+    assert.throws(() => saveDownload(doc, request, {download: {...download, download_url: bad}}));
+  }
+  file.size_bytes = 512 * 1024 * 1024 + 1;
+  assert.throws(() => saveDownload(doc, request, {download}));
+  assert.equal(clicked, 1);
+});

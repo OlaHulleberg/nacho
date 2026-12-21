@@ -305,6 +305,57 @@ def changes(state):
     print(json.dumps(dict(source="boat_vm", bases=bases, files=files, deleted_files=deleted, status=status, diffs=diffs)))
 
 
+def send_part(upload, number, data):
+    import http.client
+    import time
+
+    url = urllib.parse.urlsplit(upload["url"])
+    if url.scheme != "https" or not url.hostname or url.username or url.password:
+        raise ValueError("Invalid upload endpoint")
+    path = f"{url.path}/part/{number}"
+    headers = {"Authorization": "Bearer " + upload["token"], "Content-Type": "application/octet-stream"}
+    for attempt in range(3):
+        conn = http.client.HTTPSConnection(url.hostname, url.port, timeout=60)
+        try:
+            conn.request("PUT", path, body=data, headers=headers)
+            response = conn.getresponse()
+            if response.status == 200:
+                return json.loads(response.read(4096))["etag"]
+            if response.status != 429 and response.status < 500:
+                raise ValueError(f"Upload rejected: {response.status}")
+        except (OSError, http.client.HTTPException):
+            pass
+        finally:
+            conn.close()
+        if attempt < 2:
+            time.sleep(2 ** attempt)
+    raise ValueError("File transfer interrupted; retry attaching the file")
+
+
+def upload_output(fd, info):
+    upload = json.loads(os.environ["NACHO_UPLOAD"])
+    if not stat.S_ISREG(info.st_mode) or info.st_size > min(upload["limit"], 512 * 1024 * 1024):
+        raise ValueError("Expected a regular file up to 512 MiB")
+    part_bytes = upload["part_bytes"]
+    if part_bytes != 8 * 1024 * 1024:
+        raise ValueError("Invalid upload part size")
+    etags = []
+    remaining = info.st_size
+    with os.fdopen(fd, "rb", closefd=False) as file:
+        while remaining:
+            size = min(remaining, part_bytes)
+            data = file.read(size)
+            if len(data) != size:
+                raise ValueError("File truncated during upload")
+            etags.append(send_part(upload, len(etags) + 1, data))
+            remaining -= size
+            del data
+    final = os.fstat(fd)
+    if (final.st_size, final.st_mtime_ns, final.st_ctime_ns) != (info.st_size, info.st_mtime_ns, info.st_ctime_ns):
+        raise ValueError("File changed during upload")
+    print(json.dumps(dict(size_bytes=info.st_size, etags=etags)))
+
+
 def read_bytes():
     parts = os.environ["NACHO_READ_PATH"].split("/")
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -317,6 +368,8 @@ def read_bytes():
             os.close(fd)
             fd = child
         info = os.fstat(fd)
+        if operation == "upload_output":
+            return upload_output(fd, info)
         limit = 4 * 1024 * 1024
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
             raise ValueError("Expected a regular file up to 4 MiB")
@@ -332,7 +385,7 @@ def read_bytes():
 root.parent.mkdir(parents=True, exist_ok=True)
 with root.with_name(".nacho-lock").open("a") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
-    if operation == "read_bytes":
+    if operation in ("read_bytes", "upload_output"):
         read_bytes()
         sys.exit(0)
     saved = json.loads(baseline.read_bytes()) if baseline.exists() else None

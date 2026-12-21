@@ -920,7 +920,7 @@ impl PluginInstance for DoSqliteStoragePlugin {
     }
 }
 
-fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+pub(crate) fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
     use std::fmt::Write as _;
     let bytes = bytes.as_ref();
     let mut out = String::with_capacity(bytes.len() * 2);

@@ -127,6 +127,10 @@ async function exerciseWorkspace(headers) {
     session_id: session, tool_name: "attach_file", arguments: {path: "b"},
   });
   assert.equal(attached.ok, true, JSON.stringify(attached));
+  const duplicate = await request("service/service.tools/invoke", {
+    session_id: session, tool_name: "attach_file", arguments: {path: "b"},
+  });
+  assert.equal(duplicate.ok, true, JSON.stringify(duplicate));
   const {events} = await request("events");
   const file = events.find(event => event.kind === "assistant_attachment")?.payload;
   assert.equal(file?.name, "b");
@@ -138,7 +142,28 @@ async function exerciseWorkspace(headers) {
   const download = await request("service/service.tools/read_attachment", {
     session_id: session, id: file.id,
   });
-  assert.equal(Buffer.from(download.bytes_base64, "base64").toString(), "ü");
+  if (config.env.NACHO_STORAGE) {
+    assert.equal(download.bytes_base64, undefined);
+    assert.ok(!JSON.stringify(events).includes("download_url"));
+    const url = download.download_url;
+    assert.ok(url.startsWith("http://localhost/attachments/v1/"), JSON.stringify(download));
+    const blob = await mf.dispatchFetch(url);
+    assert.equal(blob.status, 200);
+    assert.equal(blob.headers.get("content-disposition"), "attachment; filename*=UTF-8''b");
+    assert.equal(await blob.text(), "ü");
+    const part = await mf.dispatchFetch(url, {headers: {range: "bytes=1-"}});
+    assert.equal(part.status, 206);
+    assert.equal(part.headers.get("content-range"), "bytes 1-1/2");
+    assert.deepEqual(new Uint8Array(await part.arrayBuffer()), Uint8Array.of(0xbc));
+    const wrong = url.slice(0, -1) + (url.endsWith("a") ? "b" : "a");
+    assert.equal((await mf.dispatchFetch(wrong)).status, 404);
+    assert.equal((await mf.dispatchFetch(url, {method: "PUT", body: "bad"})).status, 404);
+    const bucket = await mf.getR2Bucket("NACHO_STORAGE");
+    const {objects} = await bucket.list({prefix: "nacho/outputs/v1/"});
+    assert.deepEqual(objects.map(object => object.size), [2]);
+  } else {
+    assert.equal(Buffer.from(download.bytes_base64, "base64").toString(), "ü");
+  }
   await request("service/service.storage/kv_list", {namespace:"tool_outputs_v1"}, 403);
   await commit(first, 409);
   await request("service/service.storage/kv_put", {namespace:"vfs:manifest",key:"a",value:"remote"});

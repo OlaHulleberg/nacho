@@ -33,6 +33,8 @@ mod peer_threads;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod pool;
 #[cfg(target_arch = "wasm32")]
+mod output_ticket;
+#[cfg(target_arch = "wasm32")]
 mod sandbox_cf;
 #[cfg(target_arch = "wasm32")]
 mod storage_do;

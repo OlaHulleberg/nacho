@@ -1,11 +1,12 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use nacho_contracts::exec::ExecWorkspaceReq;
 use nacho_contracts::file_store::{
-    AttachmentRef, FileDownload, MAX_OUTPUT_FILE_BYTES, ReadBytesRes, ReadOutputFileReq,
+    AttachmentRef, DownloadContent, FileDownload, MAX_INLINE_OUTPUT_BYTES, MAX_OUTPUT_FILE_BYTES,
+    OutputObject, ReadBytesRes, ReadOutputFileReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::session::AppendEventReq;
-use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::storage::{KvComparePutReq, KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
 use nacho_contracts::workspace::ReadFileReq;
 use serde::Deserialize;
@@ -73,7 +74,10 @@ fn mime(name: &str) -> &'static str {
 }
 
 fn too_large() -> HostError {
-    HostError::new("file_too_large", "Attachments must be 4 MiB or smaller")
+    HostError::new(
+        "file_too_large",
+        "Inline attachments must be 4 MiB or smaller. Use a cloud sandbox with object storage for larger files.",
+    )
 }
 
 fn unavailable() -> HostError {
@@ -81,8 +85,8 @@ fn unavailable() -> HostError {
 }
 
 fn checked_bytes(data: ReadBytesRes) -> Result<Vec<u8>, HostError> {
-    if data.size_bytes > MAX_OUTPUT_FILE_BYTES
-        || data.bytes_base64.len() > 4 * (MAX_OUTPUT_FILE_BYTES as usize).div_ceil(3)
+    if data.size_bytes > MAX_INLINE_OUTPUT_BYTES
+        || data.bytes_base64.len() > 4 * (MAX_INLINE_OUTPUT_BYTES as usize).div_ceil(3)
     {
         return Err(too_large());
     }
@@ -162,7 +166,7 @@ async fn save(
     name: &str,
     bytes: &[u8],
 ) -> Result<AttachmentRef, HostError> {
-    if bytes.len() as u64 > MAX_OUTPUT_FILE_BYTES {
+    if bytes.len() as u64 > MAX_INLINE_OUTPUT_BYTES {
         return Err(too_large());
     }
     let file = AttachmentRef {
@@ -184,6 +188,88 @@ async fn save(
     Ok(file)
 }
 
+async fn publish_object(
+    host: &impl Host,
+    session: &str,
+    file: &AttachmentRef,
+    object: &OutputObject,
+) -> Result<(), HostError> {
+    let key = format!("{session}:{}", file.id);
+    let mut metadata = encode(file)?;
+    metadata["object"] = encode(object)?;
+    let request = KvComparePutReq {
+        expected: None,
+        write: KvPutReq {
+            namespace: NAMESPACE.into(),
+            key: key.clone(),
+            value: metadata,
+        },
+    };
+    let stored: bool = call_json(host, services::STORAGE, "kv_compare_put", &request).await?;
+    if !stored {
+        let mut existing = get(host, key).await?;
+        let original: OutputObject = decode(existing["object"].take())?;
+        if original.key != object.key {
+            call_void(host, services::EXEC, "discard_output", object).await?;
+        }
+        if original.size_bytes != object.size_bytes || original.etag != object.etag {
+            return Err(unavailable());
+        }
+    }
+    Ok(())
+}
+
+async fn snapshot(
+    host: &impl Host,
+    req: &ReadFileReq,
+    name: &str,
+    source: Source,
+) -> Result<AttachmentRef, HostError> {
+    let input = json!({
+        "session_id": req.session_id, "path": req.path,
+        "container": matches!(source, Source::Container)
+    });
+    let remote = match call_json::<_, _, Option<OutputObject>>(
+        host,
+        services::EXEC,
+        "snapshot_output",
+        &input,
+    )
+    .await
+    {
+        Ok(object) => object,
+        Err(err) if super::exec_workspace_unavailable(&err) => None,
+        Err(err) => return Err(err),
+    };
+    if let Some(object) = remote {
+        if object.size_bytes > MAX_OUTPUT_FILE_BYTES
+            || object.etag.is_empty()
+            || object.key.is_empty()
+        {
+            return Err(unavailable());
+        }
+        let file = AttachmentRef {
+            id: file_id(
+                &req.session_id,
+                &format!("\0{name}"),
+                object.etag.as_bytes(),
+            ),
+            name: name.into(),
+            mime_type: mime(name).into(),
+            size_bytes: object.size_bytes,
+        };
+        publish_object(host, &req.session_id, &file, &object).await?;
+        return Ok(file);
+    }
+    let bytes = match source {
+        Source::Workspace => workspace(host, req).await?,
+        Source::Container => {
+            checked_bytes(call_json(host, services::EXEC, "read_container_file", req).await?)?
+        }
+    };
+    save(host, &req.session_id, name, &bytes).await
+}
+
 pub(crate) async fn attach(
     host: &impl Host,
     request: &InvokeToolReq,
@@ -195,13 +281,7 @@ pub(crate) async fn attach(
         session_id: request.session_id.clone(),
         path: path.into(),
     };
-    let bytes = match args.source {
-        Source::Workspace => workspace(host, &req).await?,
-        Source::Container => {
-            checked_bytes(call_json(host, services::EXEC, "read_container_file", &req).await?)?
-        }
-    };
-    let file = save(host, &req.session_id, name, &bytes).await?;
+    let file = snapshot(host, &req, name, args.source).await?;
     let mut payload = encode(&file)?;
     payload["session_id"] = json!(req.session_id);
     let event = AppendEventReq {
@@ -229,11 +309,28 @@ pub(crate) async fn download(host: &impl Host, req: ReadOutputFileReq) -> Result
         return Err(unavailable());
     }
     let key = format!("{}:{}", req.session_id, req.id);
-    let file: AttachmentRef = decode(get(host, key.clone()).await?)?;
+    let mut metadata = get(host, key.clone()).await?;
+    let object = metadata["object"].take();
+    let file: AttachmentRef = decode(metadata)?;
     if file.size_bytes > MAX_OUTPUT_FILE_BYTES
         || file.id != req.id
         || filename(&file.name)? != file.name
     {
+        return Err(unavailable());
+    }
+    if !object.is_null() {
+        let object: OutputObject = decode(object)?;
+        if object.size_bytes != file.size_bytes {
+            return Err(unavailable());
+        }
+        let input = json!({"object":object, "name":file.name});
+        let url: String = call_json(host, services::EXEC, "open_output", &input).await?;
+        return encode(&FileDownload {
+            file,
+            content: DownloadContent::DownloadUrl(url),
+        });
+    }
+    if file.size_bytes > MAX_INLINE_OUTPUT_BYTES {
         return Err(unavailable());
     }
     let mut bytes = Vec::with_capacity(file.size_bytes as usize);
@@ -251,6 +348,6 @@ pub(crate) async fn download(host: &impl Host, req: ReadOutputFileReq) -> Result
     }
     encode(&FileDownload {
         file,
-        bytes_base64: STANDARD.encode(bytes),
+        content: DownloadContent::BytesBase64(STANDARD.encode(bytes)),
     })
 }

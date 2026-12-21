@@ -75,12 +75,24 @@ impl FakeHost {
         match (service, method) {
             (services::STORAGE, "kv_get") => self.get(input),
             (services::STORAGE, "kv_put") => self.put(input),
+            (services::STORAGE, "kv_compare_put") => {
+                self.put(input)?;
+                Ok(json!(true))
+            }
             (services::STORAGE, "kv_delete") => self.delete(input),
             (services::STORAGE, "kv_list") => self.list(input),
             (services::PROJECTS, "get_session_project") => self.session_project(input),
             (services::SESSION, "append_event") => {
                 self.outputs.lock().unwrap().push(input);
                 Ok(Value::Null)
+            }
+            (services::EXEC, "snapshot_output") if input["path"] == "dist/large.bin" => {
+                assert_eq!(input["container"], true);
+                Ok(json!({"key":"private-key","etag":"content-tag","size_bytes":524288000}))
+            }
+            (services::EXEC, "open_output") => {
+                assert_eq!(input["object"]["key"], "private-key");
+                Ok(json!("https://example.test/ticket"))
             }
             (services::EXEC, "read_container_file") => {
                 assert_eq!(input["session_id"], "s1");
@@ -474,6 +486,23 @@ fn attachments_reject_missing_large_and_escaping_files_without_recording() {
         assert!(!invoke(&host, "attach_file", json!({"path":path})).ok);
     }
     assert!(host.outputs.lock().unwrap().is_empty());
+}
+
+#[test]
+fn object_outputs_keep_bytes_keys_and_tickets_out_of_history() {
+    let host = FakeHost::without_project();
+    let res = invoke(&host, "attach_file", json!({"path":"dist/large.bin","source":"container"}));
+    assert!(res.ok && res.output.is_empty());
+    let file = host.outputs.lock().unwrap()[0]["payload"].clone();
+    assert_eq!(file["size_bytes"], 524288000);
+    assert!(!file.to_string().contains("private-key"));
+    assert!(!file.to_string().contains("download_url"));
+    assert_eq!(host.storage.lock().unwrap().len(), 1);
+    let req = json!({"session_id":"s1", "id":file["id"]});
+    let download = call(&host, "read_attachment", req).unwrap();
+    assert_eq!(download["download_url"], "https://example.test/ticket");
+    assert!(download.get("bytes_base64").is_none());
+    assert!(call(&host, "read_attachment", json!({"session_id":"s2","id":file["id"]})).is_err());
 }
 
 #[test]

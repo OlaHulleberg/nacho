@@ -1,0 +1,108 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { handleAttachment, storeContainerFile } from "../attachments.mjs";
+
+const owner = "a".repeat(64);
+const token = "b".repeat(64);
+const key = "nacho/outputs/v1/" + owner + "/" + "c".repeat(64);
+const base = "https://worker.invalid/attachments/v1/" + owner;
+const link = base + "/file/" + token;
+const size = 500 * 1024 * 1024;
+
+function environment(bucket, grant) {
+  return {
+    NACHO_STORAGE: bucket,
+    NACHO_SESSION: {
+      idFromString: id => id,
+      get: id => ({
+        fetch: async (url, init) => {
+          assert.equal(url, "https://nacho.internal/internal/output-ticket");
+          if (id !== owner || init.headers["x-output-ticket"] !== token) {
+            return new Response(null, {status: 404});
+          }
+          return Response.json(grant);
+        },
+      }),
+    },
+  };
+}
+
+function generated() {
+  let left = size;
+  return new ReadableStream({
+    pull(controller) {
+      if (!left) return controller.close();
+      const chunk = new Uint8Array(128 * 1024);
+      chunk[0] = 77;
+      controller.enqueue(chunk);
+      left -= chunk.length;
+    },
+  });
+}
+
+async function consume(stream) {
+  let bytes = 0;
+  for await (const chunk of stream) {
+    assert.equal(chunk[0], 77);
+    assert.ok(chunk.length <= 128 * 1024);
+    bytes += chunk.length;
+  }
+  assert.equal(bytes, size);
+}
+
+test("500 MiB container-to-bucket and bucket-to-browser use streams", async t => {
+  const grant = {name: "data (final).bin", read: {key, size_bytes: size, etag: "stored"}};
+  const bucket = {
+    async put(object, body) {
+      assert.equal(object, key);
+      await consume(body);
+    },
+    async get(object) {
+      assert.equal(object, key);
+      return {size, etag: "stored", httpEtag: '"stored"', body: generated()};
+    },
+  };
+  const port = {fetch: async () => new Response(generated(), {headers: {"content-length": size}})};
+  globalThis.FixedLengthStream = class extends TransformStream {
+    constructor(length) {
+      super();
+      assert.equal(length, size);
+    }
+  };
+  t.after(() => delete globalThis.FixedLengthStream);
+  const result = await storeContainerFile(port, bucket, Response.json({key, path: "dist/data.bin"}));
+  assert.equal(result.status, 200);
+  const env = environment(bucket, grant);
+  const download = await handleAttachment(new Request(link), env);
+  assert.equal(download.headers.get("content-disposition"), "attachment; filename*=UTF-8''data%20%28final%29.bin");
+  assert.equal(download.headers.get("content-length"), String(size));
+  await consume(download.body);
+  const invalid = new Request(link, {headers: {range: "bytes=" + size + "-"}});
+  assert.equal((await handleAttachment(invalid, env)).status, 416);
+  assert.equal((await handleAttachment(new Request(link.replace(token, owner)), env)).status, 404);
+});
+
+test("part grants can only write bounded parts to the pinned upload", async () => {
+  let calls = 0;
+  const bucket = {
+    resumeMultipartUpload(object, id) {
+      assert.equal(object, key);
+      assert.equal(id, "only-this-upload");
+      return {async uploadPart(number, body) {
+        calls++;
+        assert.equal(number, 1);
+        assert.equal(await new Response(body).text(), "part");
+        return {etag: "part-tag"};
+      }};
+    },
+  };
+  const env = environment(bucket, {write: {key, upload_id: "only-this-upload"}});
+  const send = async (part, length) => handleAttachment(new Request(base + "/part/" + part, {
+    method: "PUT", body: "part", headers: {authorization: "Bearer " + token, "content-length": length},
+  }), env);
+  assert.deepEqual(await (await send(1, 4)).json(), {etag: "part-tag"});
+  assert.equal((await send(65, 4)).status, 413);
+  assert.equal((await send(1, 8388609)).status, 413);
+  assert.equal((await handleAttachment(new Request(link), env)).status, 404);
+  assert.equal(calls, 1);
+});

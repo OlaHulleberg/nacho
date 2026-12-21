@@ -1154,6 +1154,9 @@ impl NachoSessionDo {
 
     async fn dispatch(&self, req: &mut Request) -> Result<Response, KernelError> {
         let path = req.path();
+        if path == "/internal/output-ticket" && self.role == Role::Session {
+            return crate::output_ticket::resolve(&self.state, req);
+        }
         if path.starts_with("/internal/orchestration/") {
             return self.dispatch_orchestration_internal(&path, req).await;
         }
