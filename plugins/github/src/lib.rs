@@ -14,6 +14,8 @@ mod approval_tests;
 mod cloud_tests;
 #[cfg(all(test, feature = "native"))]
 mod commit_tests;
+#[cfg(all(test, feature = "native"))]
+mod helper_tests;
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 mod guest;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]

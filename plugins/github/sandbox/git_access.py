@@ -440,6 +440,53 @@ def push_payload(payload):
     return done.returncode
 
 
+COMMIT_VALUE_OPTIONS = {
+    "-m",
+    "-F",
+    "-t",
+    "-c",
+    "-C",
+    "--message",
+    "--file",
+    "--template",
+    "--reedit-message",
+    "--reuse-message",
+    "--fixup",
+    "--squash",
+    "--author",
+    "--date",
+    "--cleanup",
+    "--trailer",
+    "--pathspec-from-file",
+}
+
+
+def commit_help_requested(args, start):
+    skip_next = False
+    for arg in args[start:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--":
+            return False
+        if arg in ("-h", "--help"):
+            return True
+        if arg.startswith("--"):
+            name, has_value, _ = arg.partition("=")
+            if not has_value and name in COMMIT_VALUE_OPTIONS:
+                skip_next = True
+            continue
+        if arg.startswith("-") and arg != "-":
+            for position, flag in enumerate(arg[1:], 1):
+                if flag == "h":
+                    return True
+                if f"-{flag}" in COMMIT_VALUE_OPTIONS:
+                    if position == len(arg) - 1:
+                        skip_next = True
+                    break
+    return False
+
+
 def commit_command(args):
     trailer = os.environ.get("NACHO_GIT_COAUTHOR_TRAILER", "").strip()
     if trailer and os.environ.get("NACHO_GIT_SKIP_INTENT") != "1":
@@ -464,16 +511,17 @@ def commit_command(args):
                 continue
             command_index = index
             break
-        if command_index is not None and args[command_index] == "commit":
-            separator = next(
-                (
-                    index
-                    for index in range(command_index + 1, len(args))
-                    if args[index] == "--"
-                ),
-                len(args),
-            )
-            args = [*args[:separator], "--trailer", trailer, *args[separator:]]
+        if (
+            command_index is not None
+            and args[command_index] == "commit"
+            and not commit_help_requested(args, command_index + 1)
+        ):
+            args = [
+                *args[: command_index + 1],
+                "--trailer",
+                trailer,
+                *args[command_index + 1 :],
+            ]
     os.execv("/usr/bin/git", ["git", *args])
 
 
