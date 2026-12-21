@@ -49,7 +49,7 @@ if sys.argv[2] == "bad-file":
     files[str(root / "config.json")] = "0" * 64
 index = dist / "cf-build-output.json"
 index.write_text(json.dumps({
-    "root": str(root), "worker_api": api, "release": release, "tools": {"cf": "1.1.0"},
+    "root": str(root), "worker_api": api, "release": release, "tools": {"cf": "1.2.0"},
     "variants": {variant: {"asset": asset.name, "files": files}},
 }))
 sums = dist / "SHA256SUMS"

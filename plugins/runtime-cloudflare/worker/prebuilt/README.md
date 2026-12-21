@@ -277,7 +277,7 @@ assets and check session events, bindings, storage and existing secrets.
 
 ## Desktop deployment
 
-Install cf 1.1.0 and a GitHub CLI version that supports
+Install cf 1.2.0 and a GitHub CLI version that supports
 `gh attestation verify --bundle --source-ref`. The desktop plugin looks in
 `~/.bun/bin`, `~/.local/bin`, `~/.volta/bin`, Homebrew and system bin directories.
 It accepts checksums attested by the release workflow on the main branch of

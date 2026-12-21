@@ -54,7 +54,7 @@ elif args == ["r2", "buckets", "list", "--name-contains", "nacho-storage"]:
         sys.exit(1)
     print('{"buckets":[]}')
 elif args == ["--version"]:
-    print("1.1.0")
+    print("1.2.0")
 elif args == ["deploy", "--prebuilt"]:
     assert not Path("secrets.json").exists()
     index = json.loads((home / "release/cf-build-output.json").read_text())

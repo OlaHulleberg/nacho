@@ -352,7 +352,7 @@ fn managed_apply_revalidates_current_worker_without_leaving_ready() {
     block_on(api::mount(&host)).unwrap();
     let index = json!({
         "worker_api":6, "release":release(2), "root":".cloudflare/output/v1",
-        "tools":{"cf":"1.1.0"}, "variants":{}
+        "tools":{"cf":"1.2.0"}, "variants":{}
     })
     .to_string();
     let sums = format!("{:x}  cf-build-output.json", Sha256::digest(&index));
@@ -455,7 +455,7 @@ fn signed_bundle(seq: u64) -> (String, String) {
 
     let index = json!({
         "worker_api": 6, "release": release(seq), "root": ".cloudflare/output/v1",
-        "tools": {"cf": "1.1.0"}, "variants": {}
+        "tools": {"cf": "1.2.0"}, "variants": {}
     })
     .to_string();
     let sums = format!("{:x}  cf-build-output.json", Sha256::digest(&index));
@@ -614,7 +614,7 @@ fn lease_bundle() -> (String, String, Vec<u8>) {
         "worker_api": 6,
         "release": release(2),
         "root": ".cloudflare/output/v1",
-        "tools": {"cf": "1.1.0"},
+        "tools": {"cf": "1.2.0"},
         "variants": {"isolate": {"asset": asset, "files": files}}
     })
     .to_string();
