@@ -62,10 +62,41 @@ pub(super) fn account(
             UiNode::Divider,
             git_identity(view),
             UiNode::Divider,
+            coauthor_commits(view),
+            UiNode::Divider,
             manage(view, allow_gh_cli),
         ]);
     }
     section(rows)
+}
+
+fn coauthor_commits(view: &GithubCloudAccountView) -> UiNode {
+    let toggle = UiNode::ToggleSwitch {
+        id: "github-coauthor-commits".to_owned(),
+        label: None,
+        checked: view.coauthor_commits,
+        service: services::GITHUB.to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "cloud_set_coauthor_commits".to_owned(),
+        payload: json!({
+            "expected_generation": view.credential_generation,
+            "expected_policy_revision": view.policy_revision,
+            "expected_git_identity_revision": view.git_identity_revision,
+            "coauthor_commits": view.coauthor_commits
+        }),
+    };
+    inset(vec![line(vec![
+        icon("git-branch", UiTone::Muted),
+        grow(vec![
+            bold("Co-author Nacho on commits"),
+            text(
+                "Add Co-authored-by: Nacho to commits made in cloud workspaces and through GitHub tools.",
+                TextSize::Xs,
+                UiTone::Muted,
+            ),
+        ]),
+        toggle,
+    ])])
 }
 
 fn git_identity_inputs(view: &GithubCloudAccountView) -> Vec<UiNode> {

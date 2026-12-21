@@ -184,6 +184,7 @@ if [ "\${1:-}" = "remote" ] && [ -n "\${NACHO_GIT_PROXY_BASE:-}" ]; then
 fi
 if [ -n "\${NACHO_GIT_HELPER_PATH:-}" ] && [ "\${NACHO_GIT_SKIP_INTENT:-}" != "1" ]; then
   is_push=0
+  is_commit=0
   skip=0
   for arg in "$@"; do
     if [ "$skip" = "1" ]; then
@@ -198,6 +199,10 @@ if [ -n "\${NACHO_GIT_HELPER_PATH:-}" ] && [ "\${NACHO_GIT_SKIP_INTENT:-}" != "1
         is_push=1
         break
         ;;
+      commit)
+        is_commit=1
+        break
+        ;;
       -*)
         ;;
       *)
@@ -210,6 +215,9 @@ if [ -n "\${NACHO_GIT_HELPER_PATH:-}" ] && [ "\${NACHO_GIT_SKIP_INTENT:-}" != "1
     if [ -d "$hooks_dir" ]; then
       exec /usr/bin/git -c core.hooksPath="$hooks_dir" "$@"
     fi
+  fi
+  if [ "$is_commit" = "1" ] && [ -n "\${NACHO_GIT_COAUTHOR_TRAILER:-}" ]; then
+    exec python3 "$NACHO_GIT_HELPER_PATH" commit "$@"
   fi
 fi
 exec /usr/bin/git "$@"

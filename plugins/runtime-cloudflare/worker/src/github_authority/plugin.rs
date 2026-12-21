@@ -2,8 +2,8 @@ use std::sync::Mutex;
 
 use nacho_contracts::github::{
     GithubAuthorityApiReq, GithubAuthorityDeleteRepoPolicyReq,
-    GithubAuthoritySetGitIdentityReq, GithubAuthoritySetPolicyReq,
-    GithubAuthoritySetRepoPolicyReq,
+    GithubAuthoritySetCoauthorReq, GithubAuthoritySetGitIdentityReq,
+    GithubAuthoritySetPolicyReq, GithubAuthoritySetRepoPolicyReq,
 };
 use nacho_contracts::services;
 use nacho_kernel::{BoxFuture, Caller, Context, KernelError, Manifest, Payload, PluginInstance};
@@ -125,6 +125,7 @@ async fn forward_session(env: &worker::Env, method: &str, input: Value) -> Resul
         "set_repo_policy" => "/internal/github/set-repo-policy",
         "delete_repo_policy" => "/internal/github/delete-repo-policy",
         "set_git_identity" => "/internal/github/set-git-identity",
+        "set_coauthor" => "/internal/github/set-coauthor",
         "runtime_auth" => "/internal/github/runtime-auth",
         "api_request" => "/internal/github/api-request",
         _ => {
@@ -182,6 +183,12 @@ async fn dispatch_ui<H: AuthorityHost>(
         "set_git_identity" => {
             let req: GithubAuthoritySetGitIdentityReq = decode_value(input)?;
             let view = service::set_git_identity(db, req)?;
+            emit_mutation(host, &view).await;
+            json_value(&view)
+        }
+        "set_coauthor" => {
+            let req: GithubAuthoritySetCoauthorReq = decode_value(input)?;
+            let view = service::set_coauthor(db, req)?;
             emit_mutation(host, &view).await;
             json_value(&view)
         }

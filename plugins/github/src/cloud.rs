@@ -1,7 +1,7 @@
 use nacho_contracts::github::{
-    GithubAuthorityApiReq, GithubAuthorityApiRes, GithubAuthoritySetGitIdentityReq,
-    GithubAuthoritySetPolicyReq, GithubCloudAccountView, GithubCloudWritePolicy, GithubConfig,
-    GithubRuntimeAuthRes,
+    GithubAuthorityApiReq, GithubAuthorityApiRes, GithubAuthoritySetCoauthorReq,
+    GithubAuthoritySetGitIdentityReq, GithubAuthoritySetPolicyReq, GithubCloudAccountView,
+    GithubCloudWritePolicy, GithubConfig, GithubRuntimeAuthRes,
 };
 use nacho_contracts::http::HttpResponse;
 use nacho_contracts::services;
@@ -136,6 +136,7 @@ pub(crate) fn config_from_view(view: &GithubCloudAccountView) -> Result<GithubCo
         api_base: Some(DEFAULT_API_BASE.to_owned()),
         credential_generation: Some(view.credential_generation),
         policy_revision: Some(view.policy_revision),
+        coauthor_commits: view.coauthor_commits,
     })
 }
 
@@ -203,6 +204,14 @@ pub(crate) async fn set_git_identity<H: Host>(
     decode_view(call(host, "set_git_identity", input).await?)
 }
 
+pub(crate) async fn set_coauthor<H: Host>(
+    host: &H,
+    req: GithubAuthoritySetCoauthorReq,
+) -> Result<GithubCloudAccountView, HostError> {
+    let input = encode(&req)?;
+    decode_view(call(host, "set_coauthor", input).await?)
+}
+
 pub(crate) fn runtime_auth_from_view(view: &GithubCloudAccountView) -> GithubRuntimeAuthRes {
     GithubRuntimeAuthRes {
         connected: view.connected,
@@ -211,6 +220,7 @@ pub(crate) fn runtime_auth_from_view(view: &GithubCloudAccountView) -> GithubRun
         credential_generation: view.credential_generation,
         policy_revision: view.policy_revision,
         git_identity_revision: view.git_identity_revision,
+        coauthor_commits: view.coauthor_commits,
     }
 }
 

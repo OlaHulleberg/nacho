@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS github_cloud_account (
     git_name_override TEXT,
     git_email_override TEXT,
     git_identity_revision INTEGER NOT NULL DEFAULT 0,
+    coauthor_commits INTEGER NOT NULL DEFAULT 1,
     repo_policies_json TEXT NOT NULL DEFAULT '[]',
     warning TEXT,
     created_at_ms INTEGER NOT NULL DEFAULT 0,

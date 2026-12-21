@@ -30,13 +30,38 @@ fn set_identity(payload: &Value, view: &mut Value) -> Option<Value> {
     Some(json!({"ok":true,"data":*view}))
 }
 
+fn set_coauthor(payload: &Value, view: &mut Value) -> Option<Value> {
+    let expected = payload["expected_git_identity_revision"].as_u64();
+    if expected != view["git_identity_revision"].as_u64() {
+        return None;
+    }
+    view["coauthor_commits"] = json!(payload["coauthor_commits"].as_bool().unwrap_or(true));
+    view["git_identity_revision"] =
+        json!(view["git_identity_revision"].as_u64().unwrap_or_default() + 1);
+    Some(json!({"ok":true,"data":*view}))
+}
+
+fn identity_action(action: &str, payload: &Value, view: &mut Value) -> Option<Value> {
+    let result = match action {
+        "set-git-identity" => set_identity(payload, view),
+        "set-coauthor" => set_coauthor(payload, view),
+        _ => return None,
+    };
+    Some(result.unwrap_or_else(|| {
+        json!({
+            "ok":false,"message":"GitHub settings changed.",
+            "data":{"error":"conflict"}
+        })
+    }))
+}
+
 impl Default for Runtime {
     fn default() -> Self {
         Self(Mutex::new(
             json!({"connected":true,"account":"octocat","auth_mode":"app_installation",
             "credential_generation":3,"policy_revision":7,"policy":"full_access","repo_policies":[],
             "git_identity":{"name":"Octo Cat","email":"octocat@users.noreply.github.com"},
-            "git_identity_revision":1}),
+            "git_identity_revision":1,"coauthor_commits":true}),
         ))
     }
 }
@@ -70,11 +95,8 @@ impl Runtime {
             }))?;
             return Ok(json!({"ok":true,"data":response}));
         }
-        if action == "set-git-identity" {
-            return Ok(set_identity(payload, &mut view).unwrap_or_else(|| json!({
-                "ok":false,"message":"GitHub identity changed.",
-                "data":{"error":"conflict"}
-            })));
+        if let Some(result) = identity_action(action, payload, &mut view) {
+            return Ok(result);
         }
         if let Some(result) = device_action(action, payload, &mut view) {
             return result;
@@ -96,6 +118,7 @@ impl Runtime {
                 view["git_email_override"] = Value::Null;
                 view["git_identity"] =
                     json!({"name":"Nacho","email":"nacho@local"});
+                view["coauthor_commits"] = json!(true);
                 view["git_identity_revision"] =
                     json!(view["git_identity_revision"].as_u64().unwrap_or_default() + 1);
             }

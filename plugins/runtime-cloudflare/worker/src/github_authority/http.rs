@@ -208,6 +208,7 @@ pub(crate) async fn dispatch_internal(
                     | "/internal/github/set-repo-policy"
                     | "/internal/github/delete-repo-policy"
                     | "/internal/github/set-git-identity"
+                    | "/internal/github/set-coauthor"
             ) {
                 super::internal::notify_account_settings(env).await;
             }
@@ -254,6 +255,9 @@ async fn dispatch_internal_action(
         }
         "/internal/github/set-git-identity" => {
             emit_encoded_view(host, service::set_git_identity(db, decode(input)?)?).await
+        }
+        "/internal/github/set-coauthor" => {
+            emit_encoded_view(host, service::set_coauthor(db, decode(input)?)?).await
         }
         "/internal/github/runtime-auth" => encode(service::runtime_auth(db)?),
         "/internal/github/api-request" => {

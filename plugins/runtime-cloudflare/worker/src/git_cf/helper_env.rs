@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
-use nacho_contracts::github::GithubRuntimeAuthRes;
+use nacho_contracts::github::{GithubRuntimeAuthRes, NACHO_COAUTHOR_TRAILER};
 
-pub(super) const HELPER_VERSION: &str = "7";
+pub(super) const HELPER_VERSION: &str = "8";
 
 fn config_entries(proxy_base: &str, path: &str) -> Vec<(String, String)> {
     let proxy_url = format!("{proxy_base}/");
@@ -50,6 +50,12 @@ fn apply_git_identity(
         env.insert(
             "NACHO_GIT_USER_EMAIL".to_owned(),
             auth.git_email.trim().to_owned(),
+        );
+    }
+    if auth.coauthor_commits {
+        env.insert(
+            "NACHO_GIT_COAUTHOR_TRAILER".to_owned(),
+            NACHO_COAUTHOR_TRAILER.to_owned(),
         );
     }
 }
