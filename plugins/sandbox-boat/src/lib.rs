@@ -1,6 +1,7 @@
 mod api;
 mod cli;
 mod client;
+mod gh_bridge;
 mod git_access;
 use nacho_boat_client::{host, lease, store};
 mod hydrate;

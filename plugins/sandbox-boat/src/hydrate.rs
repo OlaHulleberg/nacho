@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use nacho_boat_client::ownership::digest;
 use nacho_contracts::exec::ExecRequest;
@@ -28,6 +29,10 @@ pub(crate) struct BoatSessionState {
     #[serde(default)]
     pub helper_version: String,
     #[serde(default)]
+    pub helper_install_revision: String,
+    #[serde(default)]
+    pub gh_bridge_revision: String,
+    #[serde(default)]
     pub hydration_signature: Option<String>,
 }
 
@@ -50,8 +55,14 @@ fn hydration_digest(hydration: &nacho_contracts::exec::RepoHydration) -> String 
 const SYNC_CHUNK_BYTES: usize = 256 * 1024;
 const SYNC_CHUNK_FILES: usize = 32;
 
-const GIT_WRAPPER: &str = r#"#!/bin/sh
-if [ -n "${NACHO_GIT_HELPER_PATH:-}" ] && [ "${NACHO_GIT_SKIP_INTENT:-}" != "1" ] && [ -n "${NACHO_GIT_COAUTHOR_TRAILER:-}" ]; then
+const HELPER_INSTALL_REVISION: &str = "2";
+pub(crate) const GIT_WRAPPER: &str = r#"#!/bin/sh
+if [ "${1:-}" = "remote" ] && [ -n "${NACHO_GIT_PROXY_BASE:-}" ]; then
+  helper_bin=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+  exec python3 "$helper_bin/git-remote" "$@"
+fi
+if [ -n "${NACHO_GIT_HELPER_PATH:-}" ] && [ "${NACHO_GIT_SKIP_INTENT:-}" != "1" ]; then
+  is_push=0
   is_commit=0
   skip=0
   for arg in "$@"; do
@@ -62,6 +73,10 @@ if [ -n "${NACHO_GIT_HELPER_PATH:-}" ] && [ "${NACHO_GIT_SKIP_INTENT:-}" != "1" 
     case "$arg" in
       -C|-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env)
         skip=1
+        ;;
+      push)
+        is_push=1
+        break
         ;;
       commit)
         is_commit=1
@@ -74,13 +89,67 @@ if [ -n "${NACHO_GIT_HELPER_PATH:-}" ] && [ "${NACHO_GIT_SKIP_INTENT:-}" != "1" 
         ;;
     esac
   done
-  if [ "$is_commit" = "1" ]; then
+  if [ "$is_push" = "1" ]; then
+    hooks_dir="$(dirname "$NACHO_GIT_HELPER_PATH")/hooks"
+    if [ -d "$hooks_dir" ]; then
+      exec /usr/bin/git -c core.hooksPath="$hooks_dir" "$@"
+    fi
+  fi
+  if [ "$is_commit" = "1" ] && [ -n "${NACHO_GIT_COAUTHOR_TRAILER:-}" ]; then
     exec python3 "$NACHO_GIT_HELPER_PATH" commit "$@"
   fi
 fi
 exec /usr/bin/git "$@"
 "#;
+pub(crate) const PRE_PUSH_HOOK: &str = r#"#!/bin/sh
+input=$(mktemp) || exit 1
+cat >"$input"
+status=0
+local_hooks=$(git config --local --get core.hooksPath 2>/dev/null || true)
+if [ -n "$local_hooks" ]; then
+  if [ "${local_hooks#/}" != "$local_hooks" ]; then
+    hook_dir="$local_hooks"
+  else
+    repo_root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    hook_dir="$repo_root/$local_hooks"
+  fi
+else
+  git_dir=$(git rev-parse --git-dir 2>/dev/null || true)
+  if [ -z "$git_dir" ]; then
+    hook_dir=""
+  elif [ "${git_dir#/}" != "$git_dir" ]; then
+    hook_dir="$git_dir/hooks"
+  else
+    repo_root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    hook_dir="$repo_root/$git_dir/hooks"
+  fi
+fi
+if [ -n "$hook_dir" ] && [ -x "$hook_dir/pre-push" ] && [ "$hook_dir/pre-push" != "$0" ]; then
+  "$hook_dir/pre-push" "$@" <"$input" || status=$?
+fi
+if [ "$status" -eq 0 ] && [ -n "${NACHO_GIT_HELPER_PATH:-}" ] && [ "${NACHO_GIT_SKIP_INTENT:-}" != "1" ]; then
+  python3 "$NACHO_GIT_HELPER_PATH" pre-push "$@" <"$input" || status=$?
+fi
+rm -f "$input"
+exit "$status"
+"#;
+pub(crate) const GIT_REMOTE_WRAPPER: &str = r#"import os
+import subprocess
+import sys
 
+base = os.environ.get("NACHO_GIT_PROXY_BASE", "").strip().rstrip("/")
+if not base:
+    sys.exit(subprocess.run(["/usr/bin/git", *sys.argv[1:]]).returncode)
+result = subprocess.run(
+    ["/usr/bin/git", *sys.argv[1:]],
+    stdout=subprocess.PIPE,
+    text=True,
+    errors="replace",
+)
+if result.stdout:
+    sys.stdout.write(result.stdout.replace(base + "/", "https://github.com/"))
+sys.exit(result.returncode)
+"#;
 struct DeferredPlan {
     current: BTreeMap<String, FileFingerprint>,
     changed: Vec<String>,
@@ -373,31 +442,62 @@ pub(crate) fn merged_env(
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     env.extend(access.env.clone());
+    if mediated && let Some(system) = env.get("GIT_CONFIG_SYSTEM").cloned()
+        && let Some(parent) = Path::new(&system).parent()
+    {
+        let global = parent.join("globalconfig");
+        env.insert(
+            "GIT_CONFIG_GLOBAL".to_owned(),
+            global.to_string_lossy().into_owned(),
+        );
+    }
     env
 }
 
-fn config_value(env: &BTreeMap<String, String>, name: &str, fallback: &str) -> String {
-    for (key, value) in env {
-        let Some(index) = key.strip_prefix("GIT_CONFIG_KEY_") else {
-            continue;
-        };
-        if value != name {
-            continue;
-        }
-        let Some(setting) = env.get(&format!("GIT_CONFIG_VALUE_{index}")) else {
-            continue;
-        };
-        let cleaned: String = setting
-            .trim()
-            .chars()
-            .map(|ch| if ch.is_control() { ' ' } else { ch })
-            .collect();
-        let cleaned = cleaned.trim();
-        if !cleaned.is_empty() {
-            return cleaned.to_owned();
+fn clean_config_value(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn config_identity(env: &BTreeMap<String, String>) -> (String, String) {
+    let mut name = env
+        .get("NACHO_GIT_USER_NAME")
+        .map(|value| clean_config_value(value))
+        .filter(|value| !value.is_empty());
+    let mut email = env
+        .get("NACHO_GIT_USER_EMAIL")
+        .map(|value| clean_config_value(value))
+        .filter(|value| !value.is_empty());
+    if name.is_none() || email.is_none() {
+        for (key, value) in env {
+            let Some(index) = key.strip_prefix("GIT_CONFIG_KEY_") else {
+                continue;
+            };
+            if value != "user.name" && value != "user.email" {
+                continue;
+            }
+            let Some(setting) = env.get(&format!("GIT_CONFIG_VALUE_{index}")) else {
+                continue;
+            };
+            let setting = clean_config_value(setting);
+            if setting.is_empty() {
+                continue;
+            }
+            if value == "user.name" && name.is_none() {
+                name = Some(setting);
+            } else if value == "user.email" && email.is_none() {
+                email = Some(setting);
+            }
         }
     }
-    fallback.to_owned()
+    (
+        name.unwrap_or_else(|| "Nacho".to_owned()),
+        email.unwrap_or_else(|| "nacho@local".to_owned()),
+    )
 }
 
 fn config_quote(value: &str) -> String {
@@ -405,14 +505,17 @@ fn config_quote(value: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-fn helper_config(env: &BTreeMap<String, String>) -> String {
-    let name = config_value(env, "user.name", "Nacho");
-    let email = config_value(env, "user.email", "nacho@local");
-    format!(
-        "[user]\n\tname = {}\n\temail = {}\n[init]\n\tdefaultBranch = main\n[push]\n\tautoSetupRemote = true\n",
+fn helper_configs(env: &BTreeMap<String, String>) -> (String, String) {
+    let (name, email) = config_identity(env);
+    let user = format!(
+        "[user]\n\tname = {}\n\temail = {}\n",
         config_quote(&name),
         config_quote(&email)
-    )
+    );
+    let system = format!(
+        "{user}[init]\n\tdefaultBranch = main\n[push]\n\tautoSetupRemote = true\n"
+    );
+    (system, user)
 }
 
 pub(crate) async fn install_helper<H: Host>(
@@ -423,7 +526,12 @@ pub(crate) async fn install_helper<H: Host>(
     session: &mut BoatSessionState,
 ) -> Result<(), HostError> {
     let version = access.helper_version.trim();
-    if version.is_empty() || access.helper_source.is_empty() || session.helper_version == version {
+    if version.is_empty() || access.helper_source.is_empty() {
+        return Ok(());
+    }
+    let current = session.helper_version == version
+        && session.helper_install_revision == HELPER_INSTALL_REVISION;
+    if current {
         return Ok(());
     }
     if !version
@@ -436,14 +544,19 @@ pub(crate) async fn install_helper<H: Host>(
     let helper = format!("{base}/git_access.py");
     let hook = format!("{base}/hooks/pre-push");
     let config = format!("{base}/gitconfig");
+    let global = format!("{base}/globalconfig");
     let wrapper = format!("{base}/bin/git");
+    let remote_wrapper = format!("{base}/bin/git-remote");
+    let (system_config, global_config) = helper_configs(&access.env);
     client::write_file(host, cfg, sandbox_id, &helper, &access.helper_source).await?;
-    let hook_body = "#!/bin/sh\nexec python3 \"$NACHO_GIT_HELPER_PATH\" pre-push \"$@\"\n";
-    client::write_file(host, cfg, sandbox_id, &hook, hook_body).await?;
-    let config_body = helper_config(&access.env);
-    client::write_file(host, cfg, sandbox_id, &config, &config_body).await?;
+    client::write_file(host, cfg, sandbox_id, &hook, PRE_PUSH_HOOK).await?;
+    client::write_file(host, cfg, sandbox_id, &config, &system_config).await?;
+    client::write_file(host, cfg, sandbox_id, &global, &global_config).await?;
     client::write_file(host, cfg, sandbox_id, &wrapper, GIT_WRAPPER).await?;
-    let command = format!("chmod 700 '{helper}' '{hook}' '{wrapper}'");
+    client::write_file(host, cfg, sandbox_id, &remote_wrapper, GIT_REMOTE_WRAPPER).await?;
+    let command = format!(
+        "chmod 700 '{helper}' '{hook}' '{wrapper}' '{remote_wrapper}' '{config}' '{global}'"
+    );
     let output = client::run_command(
         host,
         cfg,
@@ -453,10 +566,11 @@ pub(crate) async fn install_helper<H: Host>(
     .await?;
     checked_output(output)?;
     session.helper_version = version.to_owned();
+    session.helper_install_revision = HELPER_INSTALL_REVISION.to_owned();
     Ok(())
 }
 
-fn checked_output(output: BoatCommandRes) -> Result<String, HostError> {
+pub(crate) fn checked_output(output: BoatCommandRes) -> Result<String, HostError> {
     if output.ok == Some(false) || output.timed_out || output.exit_code != Some(0) {
         return Err(HostError::new(
             "boat_workspace",
