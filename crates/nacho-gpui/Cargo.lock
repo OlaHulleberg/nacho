@@ -4892,8 +4892,9 @@ dependencies = [
 
 [[package]]
 name = "nacho-orchestration"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
+ "getrandom 0.3.4",
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",
@@ -4943,7 +4944,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-projects"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -5094,7 +5095,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-boat"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "nacho-boat-client",
  "nacho-contracts",
@@ -5185,7 +5186,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.56"
+version = "0.1.57"
 dependencies = [
  "getrandom 0.3.4",
  "nacho-contracts",
@@ -5230,7 +5231,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-sidebar"
-version = "0.1.27"
+version = "0.1.28"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
