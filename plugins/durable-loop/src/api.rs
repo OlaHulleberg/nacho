@@ -1,7 +1,9 @@
 use nacho_contracts::agent::{
-    AgentEngineDescriptor, CompactReq, ResumeReq, RunTurnReq, SteerReq, SteerRes,
+    AgentEngineDescriptor, CompactReq, FollowUpApplyReq, FollowUpListReq, FollowUpMode, FollowUpOp,
+    ResumeReq, RunTurnReq, SteerReq, SteerRes,
 };
 use nacho_contracts::services;
+use nacho_contracts::timer::ScheduleTimerReq;
 use nacho_contracts::tools::{
     CancelTurnReq, TurnStatusReq, TurnStatusRes,
 };
@@ -13,6 +15,7 @@ use crate::clear;
 use crate::commands;
 use crate::compact;
 use crate::driver;
+use crate::followups;
 use crate::host::{Host, HostError, decode, encode};
 use crate::store;
 
@@ -43,6 +46,9 @@ pub(crate) async fn dispatch<H: Host>(
         "compact" => compact_session(host, decode(input)?).await,
         "clear" => encode(&clear::clear(host, decode(input)?).await?),
         "run_command" => encode(&commands::run_command(host, decode(input)?).await?),
+        "followups_read" => followups_read(host, decode(input)?).await,
+        "followups_apply" => followups_apply(host, decode(input)?).await,
+        "run_followups" => run_followups(host, decode(input)?).await,
         "resolve_tool_approval" => {
             let response = driver::resolve_pending_tool(host, decode(input)?).await?;
             encode(&response)
@@ -57,17 +63,22 @@ pub(crate) async fn dispatch<H: Host>(
 
 pub(crate) const ENGINE_ICON_SVG: &str = include_str!("../icon.svg");
 pub(crate) const APPROVAL_RESUME_TOPIC: &str = "loop.approval.resume";
+pub(crate) const FOLLOWUP_RESUME_TOPIC: &str = "loop.followup.resume";
 
 pub(crate) async fn handle_event<H: Host>(
     host: &H,
     topic: &str,
     payload: Value,
 ) -> Result<(), HostError> {
-    if topic != APPROVAL_RESUME_TOPIC {
+    if topic == APPROVAL_RESUME_TOPIC {
+        let request: ResumeReq = decode(payload)?;
+        let _ = driver::resume(host, request).await?;
         return Ok(());
     }
-    let request: ResumeReq = decode(payload)?;
-    let _ = driver::resume(host, request).await?;
+    if topic == FOLLOWUP_RESUME_TOPIC {
+        let request: ResumeReq = decode(payload)?;
+        let _ = driver::run_followups(host, &request.session_id).await?;
+    }
     Ok(())
 }
 
@@ -113,8 +124,77 @@ async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError>
     encode(&SteerRes { queued })
 }
 
+async fn followups_read<H: Host>(host: &H, request: FollowUpListReq) -> Result<Value, HostError> {
+    store::require_local(host, &request.session_id).await?;
+    encode(&followups::list(host, request).await?)
+}
+
+async fn followups_apply<H: Host>(host: &H, request: FollowUpApplyReq) -> Result<Value, HostError> {
+    let session_id = request.session_id.clone();
+    store::require_local(host, &session_id).await?;
+    let interrupt = matches!(
+        &request.op,
+        FollowUpOp::Add {
+            mode: FollowUpMode::Interrupt,
+            ..
+        } | FollowUpOp::SetMode {
+            mode: FollowUpMode::Interrupt,
+            ..
+        }
+    );
+    let result = followups::apply(host, request).await?;
+    let running = store::status(host, &session_id).await?.running;
+    if interrupt && running {
+        store::cancel(host, &session_id).await?;
+        driver::cancel_suspended(host, &session_id).await?;
+        let payload = encode(&CancelTurnReq {
+            session_id: session_id.clone(),
+        })?;
+        let _ = host.emit(topics::AGENT_CANCEL_REQUESTED, payload).await;
+    }
+    let ready = !result.paused
+        && result
+            .items
+            .iter()
+            .any(|item| item.mode != FollowUpMode::Hold);
+    if ready && !running {
+        schedule_followup_resume(host, &session_id).await;
+    }
+    let payload = json!({
+        "session_id": &session_id,
+        "action": "followups",
+        "count": result.items.len()
+    });
+    let _ = host.emit(topics::UI_UPDATED, payload).await;
+    encode(&result)
+}
+
+async fn run_followups<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostError> {
+    if let Some(response) = driver::run_followups(host, &request.session_id).await? {
+        return encode(&response);
+    }
+    if let Some(checkpoint) = store::load(host, &request.session_id).await? {
+        return encode(&crate::machine::turn_response(&checkpoint, 0));
+    }
+    Ok(Value::Null)
+}
+
+async fn schedule_followup_resume<H: Host>(host: &H, session_id: &str) {
+    let request = ScheduleTimerReq {
+        timer_id: Some(format!("followup-resume:{session_id}")),
+        delay_ms: 50,
+        topic: FOLLOWUP_RESUME_TOPIC.to_owned(),
+        payload: json!({ "session_id": session_id }),
+        owner_plugin_id: crate::manifest::ID.to_owned(),
+    };
+    if let Ok(payload) = encode(&request) {
+        let _ = host.call(services::TIMER, "schedule", payload).await;
+    }
+}
+
 async fn cancel_turn<H: Host>(host: &H, request: CancelTurnReq) -> Result<Value, HostError> {
     store::require_local(host, &request.session_id).await?;
+    followups::set_paused(host, &request.session_id, true).await?;
     store::cancel(host, &request.session_id).await?;
     driver::cancel_suspended(host, &request.session_id).await?;
     let payload = encode(&request)?;

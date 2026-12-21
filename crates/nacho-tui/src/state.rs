@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use nacho_contracts::ui::{
-    Axis, DropdownAction, DropdownItem, DropdownSidePanel, MenuPlacement, ScrollMode, UiActionReq,
-    UiActionTarget,
+    Axis, ComposerBinding, DropdownAction, DropdownItem, DropdownSidePanel, MenuPlacement,
+    ScrollMode, UiActionReq, UiActionTarget,
 };
 use ratatui::layout::Rect;
 use serde_json::Value;
@@ -55,6 +55,7 @@ pub enum HitAction {
     FocusInput {
         field_id: String,
         submit: Option<ActionSpec>,
+        bindings: Vec<ComposerBinding>,
         multiline: bool,
     },
     ToggleCollapsible(String),

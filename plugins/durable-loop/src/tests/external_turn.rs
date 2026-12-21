@@ -445,6 +445,78 @@ fn steer_while_external_turn_runs_is_queued_and_delivered_as_follow_up() {
     );
 }
 
+fn apply_followup(host: &ExternalHost, op: Value) -> Value {
+    block_on(api::dispatch(
+        host,
+        services::LOOP,
+        "followups_apply",
+        json!({ "session_id": "session", "op": op }),
+    ))
+    .expect("followups_apply")
+}
+
+#[test]
+fn queued_followup_runs_after_external_turn_keeps_session() {
+    let host = ExternalHost {
+        hold_external: AtomicBool::new(true),
+        ..Default::default()
+    };
+    host.set_answer("external done");
+    let mut turn = std::pin::pin!(driver::run_turn(&host, request(4, None)));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(turn.as_mut().poll(&mut context), Poll::Pending));
+    apply_followup(
+        &host,
+        json!({ "op": "add", "mode": "queue", "content": "queued next" }),
+    );
+    host.hold_external.store(false, Ordering::Relaxed);
+    host.release.notify_one();
+    let res = block_on(turn).expect("turn");
+    assert_eq!(res.turn_id, 2);
+    let ext_reqs = host.ext_requests.lock().unwrap();
+    assert_eq!(ext_reqs.len(), 2);
+    assert_eq!(ext_reqs[0].prompt, "hello");
+    assert_eq!(ext_reqs[1].prompt, "queued next");
+    assert!(ext_reqs[0].fresh);
+    assert!(!ext_reqs[1].fresh);
+    drop(ext_reqs);
+    assert_eq!(user_messages(&host), ["hello", "queued next"]);
+}
+
+#[test]
+fn interrupt_while_external_turn_runs_replaces_and_keeps_session() {
+    let host = ExternalHost {
+        hold_external: AtomicBool::new(true),
+        ..Default::default()
+    };
+    host.set_answer("external done");
+    let mut turn = std::pin::pin!(driver::run_turn(&host, request(4, None)));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(turn.as_mut().poll(&mut context), Poll::Pending));
+    let applied = apply_followup(
+        &host,
+        json!({ "op": "add", "mode": "interrupt", "content": "replace now" }),
+    );
+    assert_eq!(applied["items"][0]["content"], "replace now");
+    assert_eq!(
+        host.cancel_events.lock().unwrap().as_slice(),
+        &[json!({ "session_id": "session" })]
+    );
+    host.hold_external.store(false, Ordering::Relaxed);
+    host.release.notify_one();
+    let res = block_on(turn).expect("turn");
+    assert_eq!(res.turn_id, 2);
+    let ext_reqs = host.ext_requests.lock().unwrap();
+    assert_eq!(ext_reqs.len(), 2);
+    assert_eq!(ext_reqs[0].prompt, "hello");
+    assert_eq!(ext_reqs[1].prompt, "replace now");
+    assert!(ext_reqs[0].fresh);
+    assert!(!ext_reqs[1].fresh);
+    drop(ext_reqs);
+    assert!(event_kinds(&host.fake).iter().any(|kind| kind == "cancelled"));
+    assert_eq!(user_messages(&host), ["hello", "replace now"]);
+}
+
 #[test]
 fn multiple_steers_while_external_turn_runs_are_delivered_in_order() {
     let host = ExternalHost {

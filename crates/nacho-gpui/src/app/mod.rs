@@ -22,7 +22,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState, TextareaState};
 use gpui_component::text::{TextViewState, TextViewStyle};
 use gpui_component::{Disableable as _, Icon, Sizable as _, Size, h_flex, v_flex};
-use nacho_contracts::ui::{DropdownItem, SuggestGroup, UiNode, UiSnapshot};
+use nacho_contracts::ui::{ComposerBinding, DropdownItem, SuggestGroup, UiNode, UiSnapshot};
 use tokio::sync::{mpsc, watch};
 
 use crate::assets::resolve_icon_path;
@@ -80,6 +80,7 @@ pub struct ComposerSpec<'a> {
     pub service: &'a str,
     pub plugin_id: &'a str,
     pub action_id: &'a str,
+    pub submit_bindings: &'a [ComposerBinding],
 }
 
 type ModeSetup = (
@@ -158,6 +159,8 @@ pub struct NachoApp {
     pub composer_supports_attachments: HashMap<String, bool>,
     pub composer_scopes: HashMap<String, String>,
     pub composer_submits: HashSet<(String, String)>,
+    pub composer_bindings: HashMap<String, Vec<ComposerBinding>>,
+    pub composer_fields: HashMap<String, String>,
     pub composer_suggest: HashMap<String, Vec<SuggestGroup>>,
     pub suggest_popup: Option<SuggestPopup>,
     pub image_cache: HashMap<String, Arc<Image>>,
@@ -236,6 +239,7 @@ impl NachoApp {
             composers: HashMap::new(), composer_attachments: HashMap::new(),
             composer_files: HashMap::new(), composer_supports_attachments: HashMap::new(),
             composer_scopes: HashMap::new(), composer_submits: HashSet::new(),
+            composer_bindings: HashMap::new(), composer_fields: HashMap::new(),
             composer_suggest: HashMap::new(), suggest_popup: None,
             image_cache: HashMap::new(),
             remote_images: crate::remote_image::RemoteImageCache::new(),

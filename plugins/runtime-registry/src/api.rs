@@ -54,6 +54,7 @@ async fn dispatch_compute<H: Host>(
         "run_turn" => run_turn(host, decode(input)?).await,
         "resume" => resume(host, decode(input)?).await,
         "steer" => steer(host, decode(input)?).await,
+        "followups_read" | "followups_apply" => followups(host, method, input).await,
         "cancel_turn" => cancel_turn(host, decode(input)?).await,
         "turn_status" => turn_status(host, decode(input)?).await,
         "compute_status" => compute_status(host, decode(input)?).await,
@@ -166,6 +167,17 @@ async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostErro
 
 async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError> {
     forward_turn_call(host, &request.session_id, "steer", &request).await
+}
+
+async fn followups<H: Host>(host: &H, method: &str, input: Value) -> Result<Value, HostError> {
+    let session_id = input
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| HostError::new("invalid_request", "missing session_id"))?
+        .to_owned();
+    forward_turn_call(host, &session_id, method, &input).await
 }
 
 async fn cancel_turn<H: Host>(host: &H, request: CancelTurnReq) -> Result<Value, HostError> {

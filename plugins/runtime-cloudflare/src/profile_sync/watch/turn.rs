@@ -17,6 +17,7 @@ async fn assigned(host: &impl Host, id: &str) -> Result<bool, HostError> {
 }
 
 async fn update(host: &impl Host, id: &str, old: Value, running: bool) -> Result<bool, HostError> {
+    let was_running = old["running"] == true;
     let next = if running {
         let mut next = if old["running"] == true {
             old.clone()
@@ -36,6 +37,9 @@ async fn update(host: &impl Host, id: &str, old: Value, running: bool) -> Result
     if changed && !running {
         for ns in ["loop_stream", "exec_stream"] {
             store::delete(host, ns, id).await;
+        }
+        if was_running {
+            crate::followups_cache::clear(host, id).await;
         }
     }
     Ok(changed)

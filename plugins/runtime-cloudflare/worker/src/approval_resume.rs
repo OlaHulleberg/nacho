@@ -3,13 +3,16 @@
 use serde_json::{Value, json};
 
 pub(crate) const TOPIC: &str = "loop.approval.resume";
+pub(crate) const FOLLOWUP_TOPIC: &str = "loop.followup.resume";
 pub(crate) const OWNER: &str = "nacho.durable-loop";
 const RECOVERY_KEY: &str = "nacho_recovery";
+const METHOD_KEY: &str = "nacho_method";
+const FOLLOWUP_METHOD: &str = "run_followups";
 const WATCHDOG_DELAY_MS: u64 = 15_000;
 const BUSY_RETRY_MS: u64 = 1_000;
 
 pub(crate) fn is_resume_timer(topic: &str) -> bool {
-    topic == TOPIC
+    topic == TOPIC || topic == FOLLOWUP_TOPIC
 }
 
 pub(crate) fn is_recovery(payload: &Value) -> bool {
@@ -34,7 +37,42 @@ pub(crate) fn intent_payload(payload: &Value) -> Option<Value> {
     {
         value.insert("step_budget".to_owned(), step_budget.clone());
     }
+    if payload.get(METHOD_KEY).and_then(Value::as_str) == Some(FOLLOWUP_METHOD) {
+        value.insert(
+            METHOD_KEY.to_owned(),
+            Value::String(FOLLOWUP_METHOD.to_owned()),
+        );
+    }
     Some(Value::Object(value))
+}
+
+pub(crate) fn intent_for_timer(topic: &str, payload: &Value) -> Option<Value> {
+    let mut intent = intent_payload(payload)?;
+    if topic == FOLLOWUP_TOPIC
+        && let Some(object) = intent.as_object_mut()
+    {
+        object.insert(
+            METHOD_KEY.to_owned(),
+            Value::String(FOLLOWUP_METHOD.to_owned()),
+        );
+    }
+    Some(intent)
+}
+
+pub(crate) fn resume_method(payload: &Value) -> &'static str {
+    if payload.get(METHOD_KEY).and_then(Value::as_str) == Some(FOLLOWUP_METHOD) {
+        FOLLOWUP_METHOD
+    } else {
+        "resume"
+    }
+}
+
+pub(crate) fn turn_payload(payload: &Value) -> Value {
+    let mut value = payload.clone();
+    if let Some(object) = value.as_object_mut() {
+        object.remove(METHOD_KEY);
+    }
+    value
 }
 
 pub(crate) fn watchdog_payload(intent: &Value) -> Value {
@@ -190,6 +228,25 @@ mod recovery_tests {
         assert!(is_recovery(&marked));
         assert_eq!(sanitized["nacho_recovery"], json!(null));
         assert!(is_resume_timer(TOPIC));
+        assert!(is_resume_timer(FOLLOWUP_TOPIC));
         assert!(!is_resume_timer("other"));
+    }
+
+    #[test]
+    fn followup_timers_keep_their_loop_method_through_intents_and_retries() {
+        let timer = json!({"session_id": "session-1", "step_budget": 2});
+        let approval = intent_for_timer(TOPIC, &timer).unwrap();
+        assert_eq!(resume_method(&approval), "resume");
+        assert_eq!(
+            turn_payload(&approval),
+            json!({"session_id": "session-1", "step_budget": 2})
+        );
+        let followup = intent_for_timer(FOLLOWUP_TOPIC, &timer).unwrap();
+        assert_eq!(resume_method(&followup), "run_followups");
+        assert_eq!(turn_payload(&followup), timer);
+        let retried = intent_payload(&followup).unwrap();
+        assert_eq!(resume_method(&retried), "run_followups");
+        let recovered = intent_payload(&watchdog_payload(&followup)).unwrap();
+        assert_eq!(resume_method(&recovered), "run_followups");
     }
 }

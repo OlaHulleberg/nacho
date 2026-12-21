@@ -9,8 +9,10 @@ use axum::body::Bytes;
 use axum::http::StatusCode;
 use nacho_contracts::file_store::{AttachmentRef, ResolveLocalRes};
 use nacho_contracts::services;
-use nacho_file_store_local::FileStoreLocalNativePlugin;
-use nacho_host_local::{boot_full_kernel, build_router_with_staging_dir};
+use nacho_host_local::{
+    FileStoreDirs, HostBootOverrides, boot_full_kernel_with_overrides,
+    build_router_with_staging_dir, default_host_dispatch_policy,
+};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use tokio::net::TcpListener;
 
@@ -58,12 +60,21 @@ async fn spawn_with_file_store(
     token: Option<&str>,
 ) -> (SocketAddr, TempDirs) {
     let dirs = TempDirs::new(label);
-    let (kernel, rpc) = boot_full_kernel(None).await.expect("boot");
-    let store = FileStoreLocalNativePlugin::new(&dirs.root, &dirs.staging);
-    kernel
-        .register_plugin(Arc::new(store), Payload::empty())
-        .await
-        .expect("mount file store");
+    let overrides = HostBootOverrides {
+        file_store_dirs: Some(FileStoreDirs {
+            root: dirs.root.clone(),
+            staging: dirs.staging.clone(),
+        }),
+        ..Default::default()
+    };
+    let (kernel, rpc) = boot_full_kernel_with_overrides(
+        None,
+        false,
+        default_host_dispatch_policy(),
+        overrides,
+    )
+    .await
+    .expect("boot");
     let router = build_router_with_staging_dir(
         kernel,
         rpc,
@@ -77,7 +88,18 @@ async fn spawn_with_file_store(
 #[tokio::test]
 async fn files_routes_return_501_when_file_store_not_mounted() {
     let dirs = TempDirs::new("unmounted");
-    let (kernel, rpc) = boot_full_kernel(None).await.expect("boot");
+    let overrides = HostBootOverrides {
+        disable_file_store: true,
+        ..Default::default()
+    };
+    let (kernel, rpc) = boot_full_kernel_with_overrides(
+        None,
+        false,
+        default_host_dispatch_policy(),
+        overrides,
+    )
+    .await
+    .expect("boot");
     let router = build_router_with_staging_dir(kernel, rpc, None, dirs.staging.clone());
     let addr = spawn_router(router).await;
     let client = reqwest::Client::new();
@@ -353,7 +375,18 @@ async fn get_file_enforces_o_nofollow_on_symlinks() {
     fs::write(&target, b"hello").expect("write target");
     symlink(&target, &link).expect("create symlink");
 
-    let (kernel, rpc) = boot_full_kernel(None).await.expect("boot");
+    let overrides = HostBootOverrides {
+        disable_file_store: true,
+        ..Default::default()
+    };
+    let (kernel, rpc) = boot_full_kernel_with_overrides(
+        None,
+        false,
+        default_host_dispatch_policy(),
+        overrides,
+    )
+    .await
+    .expect("boot");
     let mock = SymlinkMockStore {
         host_path: link.to_string_lossy().into_owned(),
     };

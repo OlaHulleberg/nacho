@@ -17,6 +17,9 @@ nacho-accounts = { path = "../../accounts", features = ["native"] }
 nacho-codemode = { path = "../../codemode", features = ["native"] }
 nacho-projects = { path = "../../projects", features = ["native"] }
 nacho-tools-core = { path = "../../tools-core", features = ["native"] }
+nacho-web-search = { path = "../../web-search", features = ["native"] }
+nacho-web-search-exa = { path = "../../web-search-exa", features = ["native"] }
+nacho-web-search-tavily = { path = "../../web-search-tavily", features = ["native"] }
 nacho-commands = { path = "../../commands", features = ["native"] }
 nacho-durable-loop = { path = "../../durable-loop", features = ["native"] }
 nacho-orchestration = { path = "../../orchestration", features = ["native"] }

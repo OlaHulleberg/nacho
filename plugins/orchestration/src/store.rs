@@ -184,6 +184,21 @@ pub(crate) async fn set_task_executing<H: Host>(
     }
 }
 
+pub(crate) async fn claim_task_executing<H: Host>(
+    host: &H,
+    task_id: &str,
+) -> Result<bool, HostError> {
+    let request = KvComparePutReq {
+        write: KvPutReq {
+            namespace: NAMESPACE_META.to_owned(),
+            key: format!("executing:{task_id}"),
+            value: json!(true),
+        },
+        expected: None,
+    };
+    call_json(host, services::STORAGE, "kv_compare_put", &request).await
+}
+
 pub(crate) async fn is_task_executing<H: Host>(
     host: &H,
     task_id: &str,

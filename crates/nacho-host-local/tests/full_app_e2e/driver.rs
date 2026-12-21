@@ -312,6 +312,7 @@ async fn boot_hermetic_kernel(
             Arc::clone(cloud),
             spy.clone(),
         ))),
+        ..Default::default()
     };
     boot_full_kernel_with_overrides(
         Some(db_path),

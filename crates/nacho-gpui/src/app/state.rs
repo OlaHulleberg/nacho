@@ -3,14 +3,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, FollowMode, Image,
-    PathPromptOptions, Pixels, Point, Window,
+    App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, Focusable as _,
+    FollowMode, Image, PathPromptOptions, Pixels, Point, Window,
 };
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::text::TextViewState;
 use nacho_contracts::file_store::{AttachmentRef, MAX_FILE_BYTES};
 use nacho_contracts::llm::ImageAttachment;
-use nacho_contracts::ui::{DropdownAction, DropdownItem, UiActionReq};
+use nacho_contracts::ui::{ComposerBinding, DropdownAction, DropdownItem, UiActionReq};
 use serde_json::{Map, Value, json};
 
 use crate::client::FileUpload;
@@ -843,6 +843,10 @@ impl NachoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TextareaState> {
+        self.composer_bindings
+            .insert(key.to_owned(), spec.submit_bindings.to_vec());
+        self.composer_fields
+            .insert(key.to_owned(), spec.field_id.to_owned());
         if let Some(existing) = self.composers.get(key) {
             return existing.clone();
         }
@@ -870,17 +874,27 @@ impl NachoApp {
             if matches!(event, InputEvent::PressEnter { shift: false, .. })
                 && this.drafts.active.get(&field_id) == Some(&local)
             {
+                let binding = this.composer_binding(&local, "Enter");
                 let text = entity.read(cx).value().trim().to_owned();
                 let ids = [local.clone()];
                 let Some(payload) = this.build_composer_submit_payload(&ids, text) else {
                     return;
                 };
-                let req = UiActionReq {
-                    surface_id: field_id.clone(),
-                    plugin_id: plugin_id.clone(),
-                    service: service.clone(),
-                    action_id: action_id.clone(),
-                    payload,
+                let req = match binding {
+                    Some(binding) => UiActionReq {
+                        surface_id: field_id.clone(),
+                        plugin_id: binding.target.plugin_id.clone(),
+                        service: binding.target.service.clone(),
+                        action_id: binding.target.action_id.clone(),
+                        payload: merge_composer_payload(binding.target.payload, payload),
+                    },
+                    None => UiActionReq {
+                        surface_id: field_id.clone(),
+                        plugin_id: plugin_id.clone(),
+                        service: service.clone(),
+                        action_id: action_id.clone(),
+                        payload,
+                    },
                 };
                 this.submit(req, &ids, window, cx);
             }
@@ -889,6 +903,60 @@ impl NachoApp {
         self.watch_composer_suggest(key, &state, window, cx);
         self.composers.insert(key.to_owned(), state.clone());
         state
+    }
+
+    fn composer_binding(&self, key: &str, chord: &str) -> Option<ComposerBinding> {
+        self.composer_bindings
+            .get(key)
+            .and_then(|bindings| {
+                bindings
+                    .iter()
+                    .find(|binding| binding.chord.eq_ignore_ascii_case(chord))
+            })
+            .cloned()
+    }
+
+    pub(super) fn dispatch_composer_binding(
+        &mut self,
+        chord: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(key) = self.composers.iter().find_map(|(key, editor)| {
+            editor
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+                .then(|| key.clone())
+        }) else {
+            return false;
+        };
+        let Some(binding) = self.composer_binding(&key, chord) else {
+            return false;
+        };
+        let text = self
+            .composers
+            .get(&key)
+            .map(|editor| editor.read(cx).value().trim().to_owned())
+            .unwrap_or_default();
+        let ids = [key.clone()];
+        let Some(payload) = self.build_composer_submit_payload(&ids, text) else {
+            return false;
+        };
+        let surface_id = self
+            .composer_fields
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| key.clone());
+        let req = UiActionReq {
+            surface_id,
+            plugin_id: binding.target.plugin_id.clone(),
+            service: binding.target.service.clone(),
+            action_id: binding.target.action_id.clone(),
+            payload: merge_composer_payload(binding.target.payload, payload),
+        };
+        self.submit(req, &ids, window, cx);
+        true
     }
 
     fn build_composer_submit_payload(
@@ -930,4 +998,16 @@ impl NachoApp {
         Some(Value::Object(payload))
     }
 
+}
+
+fn merge_composer_payload(mut base: Value, built: Value) -> Value {
+    if !base.is_object() {
+        return built;
+    }
+    if let (Some(target), Some(fields)) = (base.as_object_mut(), built.as_object()) {
+        for (key, value) in fields {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+    base
 }

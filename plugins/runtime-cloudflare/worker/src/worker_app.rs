@@ -1450,7 +1450,7 @@ fn record_resume_timers(
         }
         if let (Some(session_id), Some(payload)) = (
             approval_resume::session_id(&timer.payload),
-            approval_resume::intent_payload(&timer.payload),
+            approval_resume::intent_for_timer(&timer.topic, &timer.payload),
         ) {
             approval_resume::save_intent(sql, &session_id, &payload, now as i64)?;
         }
@@ -1549,14 +1549,16 @@ async fn process_approval_resume(task: ResumeTask) {
         alarms,
         inflight,
     } = task;
-    let result = match Payload::json(&payload) {
+    let method = approval_resume::resume_method(&payload);
+    let turn_payload = approval_resume::turn_payload(&payload);
+    let result = match Payload::json(&turn_payload) {
         Ok(turn_payload) => {
             turns
                 .run_claimed(
                     &kernel,
                     turns::ScheduledTurn {
                         session_id: session_id.clone(),
-                        method: "resume",
+                        method,
                         payload: turn_payload,
                     },
                 )

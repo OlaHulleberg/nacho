@@ -131,6 +131,21 @@ pub(crate) async fn handle_event<H: Host>(
     if topic == topics::UI_UPDATED {
         return handle_ui_updated(host, &payload).await;
     }
+    if topic == topics::AGENT_CANCEL_REQUESTED {
+        if let Some(session_id) = payload
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            && crate::operation::active(host, session_id).await
+        {
+            let request = AcpSessionReq {
+                session_id: session_id.to_owned(),
+            };
+            let _ = cancel_session(host, request).await;
+        }
+        return Ok(());
+    }
     if cloud::selected(host).await? {
         return Ok(());
     }
@@ -596,6 +611,23 @@ fn selected_turn_model(harness: &AcpHarnessProfile, model: &str) -> Option<Strin
 
 fn ext_session_key(session_id: &str) -> String {
     format!("ext_session:{session_id}")
+}
+
+pub(crate) async fn remember_external_session_id<H: Host>(
+    host: &H,
+    session_id: &str,
+    harness_id: &str,
+    external_session_id: &str,
+) {
+    let trimmed = external_session_id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let rec = StoredExternalSession {
+        harness_id: harness_id.to_owned(),
+        external_session_id: trimmed.to_owned(),
+    };
+    let _ = store::put(host, NAMESPACE, &ext_session_key(session_id), &rec).await;
 }
 
 async fn set_turn_detail<H: Host>(host: &H, session_id: &str, detail: Option<&str>) {

@@ -9,6 +9,7 @@ import { handleSuggestKey, renderSuggestMenu, trackSuggest } from "./suggest.js"
  * @typedef {import("./h.js").VElement} VElement
  * @typedef {import("./index.js").RenderCtx} RenderCtx
  * @typedef {import("../types.js").ComposerNode} ComposerNode
+ * @typedef {import("../types.js").ComposerSubmitBinding} ComposerSubmitBinding
  * @typedef {import("../state.js").ClientState} ClientState
  * @typedef {import("../state.js").PendingImage} PendingImage
  */
@@ -107,19 +108,36 @@ export function renderComposer(node, ctx) {
   const groups = node.suggest ?? [];
   const suggesting = groups.length > 0;
   const track = (/** @type {Event} */ event) => trackSuggest(/** @type {HTMLTextAreaElement} */ (event.currentTarget), fieldId, groups, ctx);
-  const submit = async () => {
+  /** @param {ComposerSubmitBinding | null} binding */
+  const submit = async (binding = null) => {
     const text = entry.value.trim();
     const images = pending.map((item) => item.attachment);
     if (text === "" && images.length === 0) return;
     const settle = images.length === 0 || supports ? takeDrafts(ctx.state, [fieldId]) : null;
+    const target = binding?.target;
     /** @type {Record<string, unknown>} */
-    const payload = { text };
+    const payload = { ...(target?.payload && typeof target.payload === "object" ? target.payload : {}), text };
     if (images.length > 0) payload.images = images;
     ctx.armTailFollow();
     ctx.requestRender();
-    const accepted = await ctx.dispatch({ surface_id: node.field_id, plugin_id: node.plugin_id ?? "", service: node.service ?? "", action_id: node.action_id, payload });
+    const accepted = await ctx.dispatch({
+      surface_id: node.field_id,
+      plugin_id: target?.plugin_id || node.plugin_id || "",
+      service: target?.service || node.service || "",
+      action_id: target?.action_id || node.action_id,
+      payload,
+    });
     settle?.(accepted !== false);
     ctx.requestRender();
+  };
+  const bindingFor = (/** @type {KeyboardEvent} */ event) => {
+    const bindings = Array.isArray(node.submit_bindings) ? node.submit_bindings : null;
+    if (!bindings || ctx.viewport.coarse) return null;
+    if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return null;
+    const chord = event.key === "Enter" ? "Enter" : event.key === "Tab" ? "Tab" : null;
+    if (!chord) return null;
+    if (chord === "Tab" && entry.value.trim() === "" && pending.length === 0) return null;
+    return bindings.find((binding) => binding && binding.chord === chord) ?? null;
   };
   /** @param {HTMLTextAreaElement} el */
   const sync = (el) => {
@@ -238,6 +256,13 @@ export function renderComposer(node, ctx) {
           keydown: (/** @type {KeyboardEvent} */ event) => {
             if (event.isComposing) return;
             if (suggesting && handleSuggestKey(event, fieldId, groups, ctx)) return;
+            const binding = bindingFor(event);
+            if (binding) {
+              event.preventDefault();
+              remember(event);
+              void submit(binding);
+              return;
+            }
             if (event.key !== "Enter" || event.shiftKey || ctx.viewport.coarse) return;
             event.preventDefault();
             remember(event);

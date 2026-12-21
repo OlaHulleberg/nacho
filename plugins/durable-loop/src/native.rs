@@ -134,6 +134,7 @@ impl PluginInstance for DurableLoopNativePlugin {
             store::reset_stale_running(&host).await;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(host.ctx.clone());
             let _ = host.ctx.subscribe(api::APPROVAL_RESUME_TOPIC)?;
+            let _ = host.ctx.subscribe(api::FOLLOWUP_RESUME_TOPIC)?;
             let _ = host.ctx.provide_service(services::LOOP)?;
             api::mount(&host).await.map_err(kernel_error)
         })

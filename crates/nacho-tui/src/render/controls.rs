@@ -381,6 +381,7 @@ fn render_text_input(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, buf: &m
         action: HitAction::FocusInput {
             field_id: field_id.clone(),
             submit,
+            bindings: Vec::new(),
             multiline: false,
         },
         focusable: true,
@@ -448,6 +449,7 @@ fn render_composer<'a>(ctx: &mut RenderCtx<'a>, node: &'a UiNode, area: Rect, bu
         action_id,
         bottom_left,
         bottom_right,
+        submit_bindings,
         ..
     } = node
     else {
@@ -477,12 +479,8 @@ fn render_composer<'a>(ctx: &mut RenderCtx<'a>, node: &'a UiNode, area: Rect, bu
     render_composer_text(ctx, (field_id, placeholder, focused), text_rect, buf);
 
     let submit = Some(ActionSpec {
-        surface_id: focus_id.clone(),
-        service: service.clone(),
-        plugin_id: plugin_id.clone(),
-        action_id: action_id.clone(),
-        payload: serde_json::json!({}),
-        field_ids: vec![field_id.clone()],
+        surface_id: focus_id.clone(), service: service.clone(), plugin_id: plugin_id.clone(),
+        action_id: action_id.clone(), payload: serde_json::json!({}), field_ids: vec![field_id.clone()],
     });
     ctx.record_hit(HitRegion {
         id: focus_id,
@@ -490,6 +488,7 @@ fn render_composer<'a>(ctx: &mut RenderCtx<'a>, node: &'a UiNode, area: Rect, bu
         action: HitAction::FocusInput {
             field_id: field_id.clone(),
             submit,
+            bindings: submit_bindings.clone().unwrap_or_default(),
             multiline: true,
         },
         focusable: true,

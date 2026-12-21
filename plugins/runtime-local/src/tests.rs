@@ -31,6 +31,16 @@ impl FakeHost {
             }
             (services::LOOP, "run_turn" | "resume") => Ok(turn_response(input)),
             (services::LOOP, "steer") => Ok(json!({ "queued": 1 })),
+            (services::LOOP, "followups_read") => Ok(json!({
+                "session_id": input["session_id"],
+                "items": [],
+                "paused": false
+            })),
+            (services::LOOP, "followups_apply") => Ok(json!({
+                "session_id": input["session_id"],
+                "items": [],
+                "paused": false
+            })),
             (services::LOOP, "cancel_turn") => Ok(Value::Null),
             (services::LOOP, "turn_status") => Ok(json!({
                 "session_id": input["session_id"],
@@ -155,6 +165,27 @@ fn steer_forwards_to_loop_service() {
     .expect("steer");
     assert_eq!(res["queued"], json!(1));
     assert_eq!(host.calls(), vec!["service.loop.steer".to_owned()]);
+}
+
+#[test]
+fn followups_forward_to_loop_service() {
+    let host = FakeHost::default();
+    let list = call(&host, "followups_read", json!({ "session_id": "s2" })).expect("read");
+    assert_eq!(list["session_id"], json!("s2"));
+    let applied = call(
+        &host,
+        "followups_apply",
+        json!({ "session_id": "s2", "op": { "op": "add", "mode": "queue", "content": "next" } }),
+    )
+    .expect("apply");
+    assert_eq!(applied["session_id"], json!("s2"));
+    assert_eq!(
+        host.calls(),
+        vec![
+            "service.loop.followups_read".to_owned(),
+            "service.loop.followups_apply".to_owned()
+        ]
+    );
 }
 
 #[test]

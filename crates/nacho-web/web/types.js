@@ -98,7 +98,9 @@
  * @typedef {{ type: "text_input", field_id: string, placeholder?: string, value?: string, icon?: string | null, shortcut_hint?: string | null, masked?: boolean, service?: string, plugin_id?: string, submit_action?: string | null, change_action?: string }} TextInputNode
  * @typedef {{ label: string, detail?: string | null, insert: string }} Suggestion
  * @typedef {{ trigger: string, items?: Suggestion[] }} SuggestGroup
- * @typedef {{ type: "composer", field_id: string, placeholder?: string, service?: string, plugin_id?: string, action_id: string, attachment_scope?: string | null, supports_attachments?: boolean, attachment_hint?: string | null, bottom_left?: UiNode[], bottom_right?: UiNode[], suggest?: SuggestGroup[] }} ComposerNode
+ * @typedef {{ service: string, plugin_id?: string, action_id: string, payload?: Record<string, unknown> }} ComposerSubmitTarget
+ * @typedef {{ chord: string, label: string, target: ComposerSubmitTarget }} ComposerSubmitBinding
+ * @typedef {{ type: "composer", field_id: string, placeholder?: string, service?: string, plugin_id?: string, action_id: string, attachment_scope?: string | null, supports_attachments?: boolean, attachment_hint?: string | null, bottom_left?: UiNode[], bottom_right?: UiNode[], suggest?: SuggestGroup[], submit_bindings?: ComposerSubmitBinding[] | null }} ComposerNode
  * @typedef {{ type: "image_gallery", id: string, images?: ImageAttachment[], thumb_size?: number | null }} ImageGalleryNode
  * @typedef {{ type: "key_value", key: string, value: string }} KeyValueNode
  * @typedef {{ type: "progress", value: number, max: number, label?: string | null, tone?: UiTone, compact?: boolean, marker?: number | null, color?: string | null }} ProgressNode

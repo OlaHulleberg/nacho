@@ -78,6 +78,7 @@ pub fn default_host_dispatch_policy() -> DispatchPolicy {
         services::EXEC,
         services::CODEMODE,
         services::TOOLS,
+        services::WEB_SEARCH,
         services::COMMANDS,
         services::BROWSER_AUTH,
         services::ACCOUNTS,
@@ -173,11 +174,19 @@ pub async fn boot_full_kernel_with_options(
     boot_full_kernel_with_policy(db_path, safe_mode, default_host_dispatch_policy()).await
 }
 
+#[derive(Debug, Clone)]
+pub struct FileStoreDirs {
+    pub root: PathBuf,
+    pub staging: PathBuf,
+}
+
 #[derive(Default)]
 pub struct HostBootOverrides {
     pub http_plugin: Option<(Arc<LocalHttpPlugin>, Arc<dyn nacho_kernel::PluginInstance>)>,
     pub env_plugin: Option<Arc<dyn nacho_kernel::PluginInstance>>,
     pub workspace_plugin: Option<Arc<dyn nacho_kernel::PluginInstance>>,
+    pub file_store_dirs: Option<FileStoreDirs>,
+    pub disable_file_store: bool,
 }
 
 pub async fn boot_full_kernel_with_policy(
@@ -233,6 +242,33 @@ async fn mount_storage(
     Ok(storage)
 }
 
+fn default_file_store_dirs(db_path: Option<&Path>) -> FileStoreDirs {
+    let root = db_path
+        .and_then(Path::parent)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join("files"))
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("nacho-files-{}", std::process::id()))
+        });
+    FileStoreDirs {
+        root,
+        staging: crate::files::default_file_staging_dir(),
+    }
+}
+
+async fn mount_file_store(
+    kernel: &Kernel,
+    db_path: Option<&Path>,
+    dirs: Option<FileStoreDirs>,
+) -> Result<(), KernelError> {
+    let dirs = dirs.unwrap_or_else(|| default_file_store_dirs(db_path));
+    let store = nacho_file_store_local::FileStoreLocalNativePlugin::new(dirs.root, dirs.staging);
+    kernel
+        .register_plugin(Arc::new(store), Payload::empty())
+        .await
+        .map(|_| ())
+}
+
 async fn mount_host_capabilities(
     kernel: &Kernel,
     db_path: Option<&Path>,
@@ -240,6 +276,9 @@ async fn mount_host_capabilities(
     overrides: HostBootOverrides,
 ) -> Result<Arc<KernelControlPlugin>, KernelError> {
     let storage = mount_storage(kernel, db_path).await?;
+    if !overrides.disable_file_store {
+        mount_file_store(kernel, db_path, overrides.file_store_dirs.clone()).await?;
+    }
     let (http, http_instance): (Arc<LocalHttpPlugin>, Arc<dyn nacho_kernel::PluginInstance>) =
         match overrides.http_plugin {
             Some(pair) => pair,
@@ -297,6 +336,9 @@ async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
         Arc::new(nacho_codemode::CodeModeNativePlugin::new()),
         Arc::new(nacho_projects::ProjectsNativePlugin::new()),
         Arc::new(nacho_tools_core::ToolsCoreNativePlugin::new()),
+        Arc::new(nacho_web_search_exa::WebSearchExaNativePlugin::new()),
+        Arc::new(nacho_web_search_tavily::WebSearchTavilyNativePlugin::new()),
+        Arc::new(nacho_web_search::WebSearchNativePlugin::new()),
         Arc::new(nacho_commands::CommandsNativePlugin::new()),
         Arc::new(nacho_durable_loop::DurableLoopNativePlugin::new()),
         Arc::new(nacho_orchestration::OrchestrationNativePlugin::new()),

@@ -317,6 +317,15 @@ fn tool_status_label(name: &str, args: &Value) -> String {
         "edit_file" => path.map_or_else(|| "Editing file...".to_owned(), |p| format!("Editing {p}...")),
         "list_files" | "glob" => "Listing files...".to_owned(),
         "grep" | "search_files" => "Searching workspace...".to_owned(),
+        "web_search" => args
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || "Searching the web...".to_owned(),
+                |query| format!("Searching web for {}...", truncate_label(query, 36)),
+            ),
         "run_command" => args
             .get("command")
             .and_then(Value::as_str)

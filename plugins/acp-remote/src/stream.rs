@@ -200,6 +200,7 @@ async fn handle_sse_value<H: Host>(
             Ok(Some((answer, ext_id)))
         }
         Some("error") => {
+            remember_error_session(host, ctx, value).await;
             let msg = value
                 .get("message")
                 .and_then(Value::as_str)
@@ -208,6 +209,17 @@ async fn handle_sse_value<H: Host>(
         }
         _ => Ok(None),
     }
+}
+
+async fn remember_error_session<H: Host>(host: &H, ctx: &SseContext<'_>, value: &Value) {
+    let Some(ext_id) = value
+        .get("external_session_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+    else {
+        return;
+    };
+    crate::api::remember_external_session_id(host, ctx.session_id, ctx.harness_id, ext_id).await;
 }
 
 async fn emit_activity_event<H: Host>(host: &H, session_id: &str, turn_id: u64, value: &Value) {

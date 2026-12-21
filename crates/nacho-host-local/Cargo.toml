@@ -19,6 +19,7 @@ nacho-automations = { path = "../../plugins/automations", features = ["native"] 
 nacho-codemode = { path = "../../plugins/codemode", features = ["native"] }
 nacho-contracts = { workspace = true }
 nacho-durable-loop = { path = "../../plugins/durable-loop", features = ["native"] }
+nacho-file-store-local = { path = "../../plugins/file-store-local" }
 nacho-github = { path = "../../plugins/github", features = ["native"] }
 nacho-decisions = { path = "../../plugins/decisions", features = ["native"] }
 nacho-kernel = { workspace = true }
@@ -50,6 +51,9 @@ nacho-acp-harness-opencode = { path = "../../plugins/acp-harness-opencode", feat
 nacho-acp-harness-vibe = { path = "../../plugins/acp-harness-vibe", features = ["native"] }
 nacho-swarm = { path = "../../plugins/swarm", features = ["native"] }
 nacho-tools-core = { path = "../../plugins/tools-core", features = ["native"] }
+nacho-web-search = { path = "../../plugins/web-search", features = ["native"] }
+nacho-web-search-exa = { path = "../../plugins/web-search-exa", features = ["native"] }
+nacho-web-search-tavily = { path = "../../plugins/web-search-tavily", features = ["native"] }
 nacho-commands = { path = "../../plugins/commands", features = ["native"] }
 nacho-ui-compute = { path = "../../plugins/ui-compute", features = ["native"] }
 nacho-ui-onboarding = { path = "../../plugins/ui-onboarding", features = ["native"] }
@@ -83,7 +87,6 @@ libc = "0.2"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
-nacho-file-store-local = { path = "../../plugins/file-store-local" }
 
 [lints]
 workspace = true

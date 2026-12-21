@@ -302,7 +302,11 @@ async fn finish_turn(
             "answer": answer,
             "external_session_id": ext_id,
         }),
-        Err(message) => json!({ "type": "error", "message": message }),
+        Err(message) => json!({
+            "type": "error",
+            "message": message,
+            "external_session_id": ext_id,
+        }),
     };
     let frame = if let Some((id, sender)) = operation {
         let frame = state.operations.finish(id, final_frame).await;
