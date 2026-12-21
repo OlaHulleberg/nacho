@@ -28,6 +28,8 @@ pub(crate) struct BoatSessionState {
     #[serde(default)]
     pub helper_version: String,
     #[serde(default)]
+    pub helper_signature: String,
+    #[serde(default)]
     pub hydration_signature: Option<String>,
 }
 
@@ -376,6 +378,15 @@ pub(crate) fn merged_env(
     env
 }
 
+fn clean_config_value(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    cleaned.trim().to_owned()
+}
+
 fn config_value(env: &BTreeMap<String, String>, name: &str, fallback: &str) -> String {
     for (key, value) in env {
         let Some(index) = key.strip_prefix("GIT_CONFIG_KEY_") else {
@@ -387,17 +398,26 @@ fn config_value(env: &BTreeMap<String, String>, name: &str, fallback: &str) -> S
         let Some(setting) = env.get(&format!("GIT_CONFIG_VALUE_{index}")) else {
             continue;
         };
-        let cleaned: String = setting
-            .trim()
-            .chars()
-            .map(|ch| if ch.is_control() { ' ' } else { ch })
-            .collect();
-        let cleaned = cleaned.trim();
+        let cleaned = clean_config_value(setting);
         if !cleaned.is_empty() {
-            return cleaned.to_owned();
+            return cleaned;
         }
     }
     fallback.to_owned()
+}
+
+fn direct_identity(env: &BTreeMap<String, String>, key: &str) -> Option<String> {
+    env.get(key)
+        .map(|value| clean_config_value(value))
+        .filter(|value| !value.is_empty())
+}
+
+fn config_identity(env: &BTreeMap<String, String>) -> (String, String) {
+    let name = direct_identity(env, "NACHO_GIT_USER_NAME")
+        .unwrap_or_else(|| config_value(env, "user.name", "Nacho"));
+    let email = direct_identity(env, "NACHO_GIT_USER_EMAIL")
+        .unwrap_or_else(|| config_value(env, "user.email", "nacho@local"));
+    (name, email)
 }
 
 fn config_quote(value: &str) -> String {
@@ -406,12 +426,23 @@ fn config_quote(value: &str) -> String {
 }
 
 fn helper_config(env: &BTreeMap<String, String>) -> String {
-    let name = config_value(env, "user.name", "Nacho");
-    let email = config_value(env, "user.email", "nacho@local");
+    let (name, email) = config_identity(env);
     format!(
         "[user]\n\tname = {}\n\temail = {}\n[init]\n\tdefaultBranch = main\n[push]\n\tautoSetupRemote = true\n",
         config_quote(&name),
         config_quote(&email)
+    )
+}
+
+fn helper_signature(version: &str, source: &str, config: &str) -> String {
+    digest(
+        json!({
+            "version": version,
+            "source": source,
+            "config": config,
+        })
+        .to_string()
+        .as_bytes(),
     )
 }
 
@@ -423,7 +454,12 @@ pub(crate) async fn install_helper<H: Host>(
     session: &mut BoatSessionState,
 ) -> Result<(), HostError> {
     let version = access.helper_version.trim();
-    if version.is_empty() || access.helper_source.is_empty() || session.helper_version == version {
+    if version.is_empty() || access.helper_source.is_empty() {
+        return Ok(());
+    }
+    let config_body = helper_config(&access.env);
+    let signature = helper_signature(version, &access.helper_source, &config_body);
+    if session.helper_signature == signature {
         return Ok(());
     }
     if !version
@@ -440,7 +476,6 @@ pub(crate) async fn install_helper<H: Host>(
     client::write_file(host, cfg, sandbox_id, &helper, &access.helper_source).await?;
     let hook_body = "#!/bin/sh\nexec python3 \"$NACHO_GIT_HELPER_PATH\" pre-push \"$@\"\n";
     client::write_file(host, cfg, sandbox_id, &hook, hook_body).await?;
-    let config_body = helper_config(&access.env);
     client::write_file(host, cfg, sandbox_id, &config, &config_body).await?;
     client::write_file(host, cfg, sandbox_id, &wrapper, GIT_WRAPPER).await?;
     let command = format!("chmod 700 '{helper}' '{hook}' '{wrapper}'");
@@ -453,6 +488,7 @@ pub(crate) async fn install_helper<H: Host>(
     .await?;
     checked_output(output)?;
     session.helper_version = version.to_owned();
+    session.helper_signature = signature;
     Ok(())
 }
 
@@ -542,5 +578,58 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn helper_config_prefers_direct_identity_env() {
+        let env = BTreeMap::from([
+            ("GIT_CONFIG_KEY_0".to_owned(), "user.name".to_owned()),
+            (
+                "GIT_CONFIG_VALUE_0".to_owned(),
+                "Fallback Name".to_owned(),
+            ),
+            ("GIT_CONFIG_KEY_1".to_owned(), "user.email".to_owned()),
+            (
+                "GIT_CONFIG_VALUE_1".to_owned(),
+                "fallback@example.com".to_owned(),
+            ),
+            ("NACHO_GIT_USER_NAME".to_owned(), "Ola\nTester".to_owned()),
+            (
+                "NACHO_GIT_USER_EMAIL".to_owned(),
+                "ola@example.com".to_owned(),
+            ),
+        ]);
+        let config = helper_config(&env);
+        assert!(config.contains("name = \"Ola Tester\""), "{config}");
+        assert!(config.contains("email = \"ola@example.com\""), "{config}");
+        assert!(!config.contains("nacho@local"), "{config}");
+        let empty = BTreeMap::from([
+            ("NACHO_GIT_USER_NAME".to_owned(), "  ".to_owned()),
+            ("NACHO_GIT_USER_EMAIL".to_owned(), String::new()),
+        ]);
+        let fallback = helper_config(&empty);
+        assert!(fallback.contains("name = \"Nacho\""), "{fallback}");
+        assert!(fallback.contains("email = \"nacho@local\""), "{fallback}");
+    }
+
+    #[test]
+    fn helper_signature_changes_with_identity() {
+        let first = helper_config(&BTreeMap::from([(
+            "NACHO_GIT_USER_EMAIL".to_owned(),
+            "first@example.com".to_owned(),
+        )]));
+        let second = helper_config(&BTreeMap::from([(
+            "NACHO_GIT_USER_EMAIL".to_owned(),
+            "second@example.com".to_owned(),
+        )]));
+        let source = "print('ok')\n";
+        assert_ne!(
+            helper_signature("8", source, &first),
+            helper_signature("8", source, &second)
+        );
+        assert_eq!(
+            helper_signature("8", source, &first),
+            helper_signature("8", source, &first)
+        );
     }
 }
