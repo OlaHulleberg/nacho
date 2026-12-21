@@ -88,8 +88,9 @@ jobs:
           }
           lld-link --version
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           targets: ${{ inputs.target }}
 
       - uses: Swatinem/rust-cache@v2

@@ -68,7 +68,7 @@ jobs:
           while IFS= read -r file; do
             [ -z "$file" ] && continue
             case "$file" in
-              Cargo.toml|Cargo.lock|clippy.toml|.github/workflows/ci.yml)
+              Cargo.toml|Cargo.lock|clippy.toml|rust-toolchain.toml|.github/workflows/ci.yml)
                 rust_workspace=true
                 plugins_all=true
                 acp_proxy=true
@@ -158,8 +158,9 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: mold,nextest
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           components: clippy
           targets: wasm32-wasip2
       - uses: Swatinem/rust-cache@v2
@@ -205,8 +206,9 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: mold
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -260,8 +262,9 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: mold
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -293,8 +296,9 @@ jobs:
             libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
             libxkbcommon-x11-dev
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -315,8 +319,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           components: clippy
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2

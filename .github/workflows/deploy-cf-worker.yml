@@ -43,8 +43,9 @@ jobs:
         with:
           node-version: "26.15.1"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
