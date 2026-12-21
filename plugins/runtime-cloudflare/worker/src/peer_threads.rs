@@ -498,7 +498,7 @@ pub(crate) async fn dispatch_internal(
         "/internal/orchestration/wait" => {
             let body: WaitThreadReq = serde_json::from_str(&text)
                 .map_err(|err| KernelError::Serialization(err.to_string()))?;
-            handle_wait(ctx.kernel, body).await
+            handle_wait(ctx, body).await
         }
         _ => return json_response(&json!({ "code": "not_found", "error": "not_found" }), 404),
     };
@@ -777,8 +777,33 @@ async fn handle_send(
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn handle_wait(kernel: &Kernel, req: WaitThreadReq) -> Result<Value, KernelError> {
-    let found: GetSessionRes = kernel
+async fn wait_for_active_turn(
+    ctx: &InternalContext<'_>,
+    thread_id: &str,
+    max_ms: u64,
+) -> Option<u64> {
+    let start = js_sys::Date::now().max(0.0) as u64;
+    loop {
+        let running = ctx
+            .turns
+            .turn_status(ctx.kernel, thread_id)
+            .await
+            .is_ok_and(|status| status.running);
+        let elapsed = (js_sys::Date::now().max(0.0) as u64).saturating_sub(start);
+        if !running {
+            return Some(max_ms.saturating_sub(elapsed));
+        }
+        if elapsed >= max_ms {
+            return None;
+        }
+        worker::Delay::from(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn handle_wait(ctx: &InternalContext<'_>, mut req: WaitThreadReq) -> Result<Value, KernelError> {
+    let found: GetSessionRes = ctx
+        .kernel
         .call_service(
             services::SESSION,
             "get_session",
@@ -797,7 +822,20 @@ async fn handle_wait(kernel: &Kernel, req: WaitThreadReq) -> Result<Value, Kerne
             summary: None,
         }));
     }
-    let out = kernel
+    let max_ms = req.timeout_ms.unwrap_or(30_000).min(120_000);
+    let Some(remaining_ms) = wait_for_active_turn(ctx, &req.thread_id, max_ms).await else {
+        let summary = latest_event_summary(ctx.kernel, &req.thread_id).await;
+        return Ok(json!(WaitThreadRes {
+            thread_id: req.thread_id,
+            settled: false,
+            running: true,
+            active_children: 0,
+            summary,
+        }));
+    };
+    req.timeout_ms = Some(remaining_ms);
+    let out = ctx
+        .kernel
         .call_service(
             services::ORCHESTRATION,
             "wait_thread",
@@ -814,6 +852,11 @@ async fn turn_summary(kernel: &Kernel, session_id: &str, turn: &TurnRes) -> Opti
     {
         return Some(answer.clone());
     }
+    latest_event_summary(kernel, session_id).await
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn latest_event_summary(kernel: &Kernel, session_id: &str) -> Option<String> {
     let req = GetEventsReq {
         session_id: session_id.to_owned(),
         after_seq: 0,

@@ -190,6 +190,7 @@ impl TurnHost {
         session_id: &str,
         req: RunTurnReq,
     ) -> Result<(), KernelError> {
+        let payload = Payload::json(&req)?;
         let sql = self.sql();
         let root_id = session_root(&sql, session_id);
         let seq = account::root_seq(sql.clone(), session_id)?;
@@ -215,7 +216,7 @@ impl TurnHost {
             session_id: session_id.to_owned(),
             root_id,
             method: "run_turn",
-            payload: Payload::json(&req)?,
+            payload,
             fallback_title: None,
         };
         let (tx, _rx) = oneshot::channel();
@@ -353,6 +354,8 @@ impl TurnHost {
             clear_stale_loop_status(kernel, session_id).await;
             status.running = false;
             status.detail = None;
+        } else if !status.running && self.hub.is_root_session(session_id) {
+            status.running = true;
         }
         Ok(status)
     }

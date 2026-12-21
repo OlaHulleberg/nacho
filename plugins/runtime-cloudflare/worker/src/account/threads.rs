@@ -72,10 +72,10 @@ impl Thread {
 
     fn preserve_context(&mut self, old: &Self, has_meta: bool) {
         self.created_at_ms = old.created_at_ms;
-        if self.deleted || self.project_id.is_none() {
+        if self.deleted || old.project_id.is_some() {
             self.project_id.clone_from(&old.project_id);
         }
-        if self.deleted || self.model_json.is_none() {
+        if self.deleted || old.model_json.is_some() {
             self.model_json.clone_from(&old.model_json);
         }
         if self.deleted

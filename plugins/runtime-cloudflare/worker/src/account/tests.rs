@@ -572,3 +572,68 @@ fn session_snapshot_includes_project_and_thread_model_and_list_threads_reads_liv
     assert_eq!(account_db.list_threads(None, 50, true, 600).unwrap()["threads"].as_array().unwrap().len(), 2);
     assert_eq!(account_db.list_threads(Some("boat"), 50, true, 600).unwrap()["threads"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn session_snapshot_fills_missing_context_without_clobbering_synced_updates() {
+    let tid = "thread-aaaabbbbccccddddeeeeffff00001111";
+    let initial_model = json!({
+        "provider_id": "anthropic",
+        "model": "claude-sonnet"
+    });
+    let session_db = seed_session_do_db(tid, &initial_model);
+    let account_db = Db::memory();
+
+    let bare = serde_json::from_value(json!({
+        "session_id": tid,
+        "title": "Initial",
+        "title_source": "seed",
+        "kind": "thread",
+        "runtime_id": "cloudflare",
+        "created_at_ms": 100,
+        "updated_at_ms": 100,
+        "last_seq": 0
+    }))
+    .unwrap();
+    account_db.upsert(bare, None).unwrap();
+
+    let first_snap = session_db.snapshot(tid, false, 200).unwrap();
+    account_db
+        .upsert(first_snap.thread, Some((first_snap.body, first_snap.has_meta)))
+        .unwrap();
+    let filled = account_db.get_thread(tid).unwrap();
+    assert_eq!(filled["thread"]["project_id"], "project-nacho");
+    assert_eq!(
+        serde_json::from_str::<Value>(filled["thread"]["model_json"].as_str().unwrap()).unwrap(),
+        initial_model
+    );
+
+    let updated_model = json!({
+        "provider_id": "anthropic",
+        "model": "claude-opus"
+    });
+    let desktop_sync = serde_json::from_value(json!({
+        "session_id": tid,
+        "title": "Initial",
+        "title_source": "seed",
+        "kind": "thread",
+        "runtime_id": "cloudflare",
+        "project_id": "project-rebound",
+        "model_json": updated_model.to_string(),
+        "created_at_ms": 100,
+        "updated_at_ms": 300,
+        "last_seq": 1
+    }))
+    .unwrap();
+    account_db.upsert(desktop_sync, None).unwrap();
+
+    let later_snap = session_db.snapshot(tid, false, 400).unwrap();
+    account_db
+        .upsert(later_snap.thread, Some((later_snap.body, later_snap.has_meta)))
+        .unwrap();
+    let preserved = account_db.get_thread(tid).unwrap();
+    assert_eq!(preserved["thread"]["project_id"], "project-rebound");
+    assert_eq!(
+        serde_json::from_str::<Value>(preserved["thread"]["model_json"].as_str().unwrap()).unwrap(),
+        updated_model
+    );
+}

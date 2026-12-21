@@ -53,7 +53,7 @@ impl Db {
             .and_then(|v| v["value"].as_str())
             .and_then(|raw| serde_json::from_str::<String>(raw).ok())
             .map(|text| text.trim().to_owned())
-            .filter(|text| !text.is_empty()))
+            .filter(|text| super::valid_key(text)))
     }
 
     fn kv_object_json(&self, namespace: &str, key: &str) -> Result<Option<String>> {
@@ -67,8 +67,9 @@ impl Db {
             .as_ref()
             .and_then(|v| v["value"].as_str())
             .filter(|raw| {
-                serde_json::from_str::<serde_json::Value>(raw)
-                    .is_ok_and(|value| value.is_object())
+                super::sync::valid_json(raw)
+                    && serde_json::from_str::<serde_json::Value>(raw)
+                        .is_ok_and(|value| value.is_object())
             })
             .map(str::to_owned))
     }
