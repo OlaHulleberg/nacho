@@ -1,6 +1,19 @@
 use serde::{Deserialize, Serialize};
 
 pub const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
+pub const MAX_OUTPUT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadOutputFileReq {
+    pub session_id: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDownload {
+    pub file: AttachmentRef,
+    pub bytes_base64: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentRef {

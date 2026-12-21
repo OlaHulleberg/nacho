@@ -4730,6 +4730,7 @@ dependencies = [
  "reqwest 0.13.5",
  "rpc-acp",
  "rusqlite",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "serde",
@@ -5036,6 +5037,7 @@ dependencies = [
  "nacho-sdk",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
 ]
 
 [[package]]

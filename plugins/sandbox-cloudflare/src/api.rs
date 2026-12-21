@@ -77,6 +77,7 @@ pub(crate) async fn dispatch<H: Host>(
         "status" => status(host, decode(input)?).await,
         "sleep" => sleep(host, decode(input)?).await,
         "changes" => changes(host, decode(input)?).await,
+        "read_bytes" => host.call(BACKEND_SERVICE, "read_bytes", input).await,
         "probe_usage" => probe_usage(host).await,
         "ui_action" => ui_action(host, decode(input)?).await,
         "set_preset" => encode(&action_set_preset(host, &input).await?),

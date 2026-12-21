@@ -10,6 +10,65 @@ use super::{FakeHost, action, block_on, projects, provider_state, runtimes};
 use crate::api;
 use crate::manifest::SERVICE;
 
+pub(super) fn remote_file(input: Value) -> Value {
+    json!({
+        "file":{"id":input["id"],"name":"notes.txt","mime_type":"text/plain","size_bytes":1},
+        "bytes_base64":"YQ=="
+    })
+}
+
+#[test]
+fn outputs_are_deduplicated_below_the_final_reply_only() {
+    use super::{render, tool_event};
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({"selected_session_id":"sess-tools"}));
+    let file = json!({"session_id":"original-session","name":"report.pdf","mime_type":"application/pdf","size_bytes":2048,"id":"a".repeat(64)});
+    let second = json!({"session_id":"original-session","name":"plot.png","mime_type":"image/png","size_bytes":17,"id":"b".repeat(64)});
+    host.events.lock().expect("events").insert("sess-tools".into(), vec![
+        tool_event(1, "user_message", json!({"content":"Make two files"})),
+        tool_event(2, "assistant_attachment", file.clone()),
+        tool_event(3, "assistant_message", json!({"content":"Still working"})),
+        tool_event(4, "assistant_attachment", file),
+        tool_event(5, "assistant_attachment", second),
+        tool_event(6, "assistant_attachment", json!({"name":"malformed"})),
+        tool_event(7, "assistant_message", json!({"content":"Here you go"})),
+        tool_event(8, "user_message", json!({"content":"Next question"})),
+        tool_event(9, "assistant_message", json!({"content":"See src/main.rs"})),
+    ]);
+    let tree = render(&host);
+    assert_eq!(tree.matches("download_file").count(), 2);
+    assert_eq!(tree.matches("attachments-7").count(), 1);
+    assert_eq!(tree.matches("original-session").count(), 2);
+    assert!(!tree.contains("attachments-3") && !tree.contains("attachments-9"));
+    assert!(tree.contains("PDF · 2 KB") && tree.contains("plot.png"));
+    assert!(tree.find("Here you go").expect("reply") < tree.find("report.pdf").expect("output"));
+    assert!(tree.find("plot.png").expect("output") < tree.find("Next question").expect("user"));
+    assert!(!tree.contains("malformed"));
+}
+
+#[test]
+fn downloads_follow_the_original_thread_not_the_current_selection() {
+    let host = FakeHost {
+        runtimes: Mutex::new(runtimes(true)),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({"selected_session_id":"another-thread"}));
+    host.assignments.lock().expect("assignments").insert("source".into(), "remote".into());
+    let payload = json!({"session_id":"source", "id":"a".repeat(64), "name":"notes.txt"});
+    let res = action(&host, "download_file", payload.clone());
+    assert!(res.ok);
+    assert_eq!(res.data["download"]["bytes_base64"], "YQ==");
+    host.runtimes.lock().expect("runtimes").runtimes.retain(|r| r.id != "remote");
+    let missing = action(&host, "download_file", payload);
+    assert!(!missing.ok);
+    assert!(!host.calls.lock().expect("calls").iter().any(|call| call == "service.tools.read_attachment"));
+}
+
 fn file_store_kernel_status(active: bool) -> Value {
     let state = if active { "Active" } else { "Disabled" };
     json!({

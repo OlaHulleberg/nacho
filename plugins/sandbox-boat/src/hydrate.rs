@@ -385,7 +385,7 @@ async fn ensure_deferred_synced<H: Host>(
     Ok(())
 }
 
-async fn workspace_command<H: Host>(
+pub(crate) async fn workspace_command<H: Host>(
     host: &H,
     cfg: &BoatConfig,
     sandbox_id: &str,

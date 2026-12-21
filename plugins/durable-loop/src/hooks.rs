@@ -13,7 +13,9 @@ use crate::store;
 const BASE_SYSTEM_PROMPT: &str = "You are Nacho, an autonomous coding agent. Inspect the project \
 with shell commands such as ls, find, grep, and rg before changing it, prefer edit_file for surgical \
 changes, and use available tools to verify your work. Use normal git and gh CLI commands through \
-run_command for repository operations.";
+run_command for repository operations. When a file is the requested deliverable, use attach_file \
+if available before your final reply. A path in chat is not a download. Do not attach secrets or \
+routine source edits.";
 
 pub(crate) async fn build_system_prompt<H: Host>(
     host: &H,

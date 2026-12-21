@@ -10,7 +10,7 @@ pub(super) const SANDBOX_UI: &str = "service.ui.sandboxes";
 fn sandbox_session_method(method: &str) -> bool {
     matches!(
         method,
-        "exec" | "sleep" | "changes" | "status" | "probe_usage" | "release_workspace"
+        "exec" | "sleep" | "changes" | "read_bytes" | "status" | "probe_usage" | "release_workspace"
     )
 }
 
@@ -19,6 +19,7 @@ pub(crate) fn protected_namespace(namespace: &str) -> bool {
     matches!(
         lower.as_str(),
         "github"
+            | "tool_outputs_v1"
             | "decisions"
             | "decision_projections"
             | "git_binding"
@@ -195,6 +196,7 @@ mod tests {
             "status",
             "sleep",
             "changes",
+            "read_bytes",
             "release_workspace",
             "exec",
         ] {
@@ -316,6 +318,12 @@ mod tests {
 
     #[test]
     fn public_routes_block_internal_git_and_decision_state() {
+        assert!(blocked(
+            services::STORAGE,
+            "kv_list",
+            &json!({"namespace":"tool_outputs_v1"}),
+            false
+        ));
         for (service, method, input) in [
             (services::GITHUB_AUTHORITY, "account_status", Value::Null),
             (services::WORKSPACE_GIT, "begin_git", Value::Null),

@@ -82,6 +82,7 @@ impl FakeHost {
             (services::PROJECTS, "git_status") => Ok(self.git_status()),
             (services::PROJECTS, "bind_session") => self.bind(input),
             (services::PROJECTS, _) => Ok(Value::Null),
+            ("service.runtime.remote", "read_attachment") => Ok(attachments::remote_file(input)),
             (services::RUNTIMES, "list") => Ok(json!(self.runtimes())),
             (services::RUNTIMES, "get_thread_runtime") => self.get_thread_runtime(input),
             (services::RUNTIMES, "set_thread_runtime") => self.set_thread_runtime(input),

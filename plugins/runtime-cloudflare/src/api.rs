@@ -214,6 +214,9 @@ pub(crate) async fn dispatch<H: Host>(
     if method == "ui_action" {
         return ui_action(host, decode(input)?).await;
     }
+    if method == "read_attachment" {
+        return read_attachment(host, decode(input)?).await;
+    }
     if method == "integration_settings" {
         return integration_settings(host, decode(input)?).await;
     }
@@ -924,6 +927,19 @@ async fn set_loop_status<H: Host>(host: &H, session_id: &str, running: bool, det
         status["starting_until_ms"] = json!(crate::release::now_ms() + 15_000);
     }
     let _ = store::put(host, "loop_status", session_id, &status).await;
+}
+
+async fn read_attachment(
+    host: &impl Host,
+    req: nacho_contracts::file_store::ReadOutputFileReq,
+) -> Result<Value, HostError> {
+    let config = load_config(host).await?;
+    let root = profile_sync::root_session_id(host, &req.session_id).await?;
+    if !crate::decisions::safe_session_id(&root) || !crate::decisions::safe_session_id(&req.session_id) {
+        return Err(HostError::new("invalid_request", "Invalid attachment session"));
+    }
+    let method = format!("service/{}/read_attachment", services::TOOLS);
+    post_json(host, &config, &worker_endpoint(&config, &root, &method), &req).await
 }
 
 async fn followups_call<H: Host>(

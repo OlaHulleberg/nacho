@@ -30,6 +30,37 @@ import { icon } from "./icons.js";
 const TOAST_MS = 2600;
 
 /**
+ * @param {Document} doc
+ * @param {unknown} request
+ * @param {unknown} data
+ */
+export function saveDownload(doc, request, data) {
+  const expected = /** @type {{ id?: string, name?: string } | null} */ (request);
+  const result = /** @type {{ download?: { file?: { name: string, id: string, size_bytes: number }, bytes_base64: string } } | null} */ (data);
+  const file = result?.download?.file;
+  const encoded = result?.download?.bytes_base64;
+  if (!file || !file.id || file.id !== expected?.id || file.name !== expected.name ||
+      typeof file.name !== "string" || !file.name.trim() || file.name.trimStart().startsWith(".") ||
+      /[\\/:\x00-\x1f\x7f]/.test(file.name) || typeof encoded !== "string" ||
+      !Number.isSafeInteger(file.size_bytes) || file.size_bytes < 0 || file.size_bytes > 4 * 1024 * 1024 ||
+      encoded.length !== 4 * Math.ceil(file.size_bytes / 3)) throw new Error("Invalid download");
+  const raw = atob(encoded);
+  if (raw.length !== file.size_bytes) throw new Error("Incomplete download");
+  const bytes = Uint8Array.from(raw, (ch) => ch.charCodeAt(0));
+  const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+  const link = doc.createElement("a");
+  try {
+    link.href = url;
+    link.download = file.name;
+    doc.body.appendChild(link);
+    link.click();
+  } finally {
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  }
+}
+
+/**
  * @param {string} text
  * @param {Document} doc
  * @returns {Promise<void>}
@@ -463,6 +494,15 @@ export function boot(transport, options = {}) {
         typeof outcome.res.data === "object" &&
         outcome.res.data !== null &&
         /** @type {{ changed?: unknown }} */ (outcome.res.data).changed === false;
+      if (req.action_id === "download_file" && outcome.res?.ok) {
+        try {
+          saveDownload(doc, req.payload, outcome.res.data);
+          return true;
+        } catch {
+          toast("Couldn't save this file. Please try again.", "danger");
+          return false;
+        }
+      }
       if (sent && !unchanged) await fetchAndApply(true);
       const msg = outcome.res && typeof outcome.res.message === "string" ? outcome.res.message.trim() : "";
       if (msg && outcome.res?.ok === false && markInvalidField(state, req, outcome.res.data, msg)) {

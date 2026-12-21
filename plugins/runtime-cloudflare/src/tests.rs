@@ -472,6 +472,34 @@ fn dispatch(host: &FakeHost, method: &str, input: Value) -> Result<Value, HostEr
     block_on(api::dispatch(host, SERVICE, method, input))
 }
 
+#[test]
+fn attachment_reads_use_the_owner_object_and_keep_logical_session_scope() {
+    let host = with_http(json!({"file":{"id":"out"},"bytes_base64":"AA=="}));
+    host.store.lock().unwrap().insert(
+        ("sessions".into(), "child".into()),
+        json!({"id":"child","kind":"subagent","parent_session_id":"parent","title":"Subtask"}),
+    );
+    let input = json!({"session_id":"child","id":"out"});
+    let result = dispatch(&host, "read_attachment", input.clone()).unwrap();
+    assert_eq!(result["bytes_base64"], "AA==");
+    let requests = host.http_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let req = &requests[0];
+    assert_eq!(req["headers"]["authorization"], "Bearer ndev_test");
+    assert_eq!(req["url"], format!("{}/sessions/parent/service/service.tools/read_attachment", worker_url()));
+    assert_eq!(serde_json::from_str::<Value>(req["body"].as_str().unwrap()).unwrap(), input);
+}
+
+#[test]
+fn unsafe_attachment_routes_never_send_device_credentials() {
+    let host = with_config();
+    for session in ["../other", "x/y", "ui", "sandbox-pool", "x?y"] {
+        let req = json!({"session_id":session,"id":"file"});
+        assert!(dispatch(&host, "read_attachment", req).is_err());
+    }
+    assert!(host.http_requests.lock().unwrap().is_empty());
+}
+
 fn ui_action(host: &FakeHost, action_id: &str) -> UiActionRes {
     let request = json!({
         "surface_id": "runtime",
