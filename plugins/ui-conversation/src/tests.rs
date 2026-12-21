@@ -1510,6 +1510,8 @@ fn running_turn_renders_single_stop_button_and_enter_still_steers() {
     let tree = render(&host);
     assert!(tree.contains("\"id\":\"conv-stop\""));
     assert!(!tree.contains("\"id\":\"conv-send\""));
+    assert!(!tree.contains("\"id\":\"conv-interrupt\""));
+    assert!(!tree.contains("\"id\":\"conv-queue\""));
     assert!(tree.contains("Stop generating"));
     assert!(tree.contains("Enter interrupts · Tab queues…"));
 

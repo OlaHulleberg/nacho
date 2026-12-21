@@ -157,24 +157,6 @@ fn composer_right(running: bool, providers: &ProvidersView) -> Vec<UiNode> {
         controls.push(perm);
     }
     if running {
-        if providers.state.ready {
-            controls.push(
-                Action::new("conv-interrupt", SERVICE, "send_prompt")
-                    .label("Interrupt")
-                    .tooltip("Stop this turn and send instead (Enter)")
-                    .fields(&["prompt"])
-                    .payload(json!({ "followup_mode": "interrupt" }))
-                    .build(),
-            );
-            controls.push(
-                Action::new("conv-queue", SERVICE, "send_prompt")
-                    .label("Queue")
-                    .tooltip("Queue a follow-up after this turn (Tab)")
-                    .fields(&["prompt"])
-                    .payload(json!({ "followup_mode": "queue" }))
-                    .build(),
-            );
-        }
         controls.push(
             Action::new("conv-stop", SERVICE, "stop_turn")
                 .icon("square")
