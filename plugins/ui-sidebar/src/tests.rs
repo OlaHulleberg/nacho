@@ -11,6 +11,7 @@ use nacho_contracts::session::{
     CreateSessionReq, DeleteSessionReq, SessionKind, SessionMeta, SetArchivedReq, SetTitleReq,
 };
 use nacho_contracts::storage::{KvGetReq, KvPutReq};
+use nacho_contracts::timer::ScheduleTimerReq;
 use nacho_contracts::tools::TurnStatusReq;
 use nacho_contracts::topics;
 use nacho_contracts::ui::{UiActionRes, UiSurface};
@@ -28,6 +29,8 @@ mod titles;
 
 #[derive(Default)]
 struct FakeHost {
+    now_ms: Mutex<u64>,
+    timers: Mutex<BTreeMap<String, ScheduleTimerReq>>,
     activity: Value,
     store: Mutex<BTreeMap<(String, String), Value>>,
     sessions: Mutex<Vec<SessionMeta>>,
@@ -61,6 +64,7 @@ impl FakeHost {
             (services::SESSION, "create_session") => self.create_session(input),
             (services::SESSION, "delete_session") => self.delete_session(input),
             (services::SESSION, "set_archived") => self.set_archived(input),
+            (services::TIMER, "schedule") => self.schedule_timer(input),
             (services::SESSION, "set_title") => self.set_title(input),
             (services::KERNEL_CONTROL, "status") => self.status(),
             (services::THREAD_TITLES, "regenerate") => self.regenerate(input),
@@ -112,6 +116,16 @@ impl FakeHost {
             }
             _ => Err(HostError::new("unknown", "unknown call")),
         }
+    }
+
+    fn schedule_timer(&self, input: Value) -> Result<Value, HostError> {
+        let timer: ScheduleTimerReq = decode(input)?;
+        let id = timer.timer_id.clone().unwrap_or_default();
+        self.timers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, timer);
+        Ok(Value::Null)
     }
 
     fn provider_state(&self) -> Result<Value, HostError> {
@@ -476,6 +490,10 @@ impl FakeHost {
 }
 
 impl Host for FakeHost {
+    fn now_ms(&self) -> u64 {
+        *self.now_ms.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn call<'a>(
         &'a self,
         service: &'a str,

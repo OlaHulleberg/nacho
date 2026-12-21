@@ -27,6 +27,9 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     });
     let _ = call_void(host, "service.ui.shell", "register_slot_provider", &request).await;
     let ui = state::load_sidebar_ui(host).await;
+    if let Some(undo) = ui.undo {
+        let _ = archive::schedule_expiry(host, undo.expires_at_ms).await;
+    }
     bindings(host, ui.search_open).await;
     Ok(())
 }
