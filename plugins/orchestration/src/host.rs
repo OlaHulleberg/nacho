@@ -1,9 +1,14 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use nacho_contracts::orchestration::{
+    LaunchThreadRes, ReadThreadReq, ReadThreadRes, SendThreadRes, WaitThreadReq, WaitThreadRes,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+
+use crate::peer::{ListThreadsReq, ListThreadsRes, PeerLaunchReq, PeerSendReq};
 
 #[derive(Debug, Clone)]
 pub(crate) struct HostError {
@@ -60,6 +65,45 @@ pub(crate) trait Host: Sync {
         {
             0
         }
+    }
+
+    fn has_peer_threads(&self) -> bool {
+        false
+    }
+
+    fn peer_launch_thread<'a>(
+        &'a self,
+        _req: PeerLaunchReq,
+    ) -> HostFuture<'a, Option<Result<LaunchThreadRes, HostError>>> {
+        Box::pin(async { None })
+    }
+
+    fn peer_list_threads<'a>(
+        &'a self,
+        _req: ListThreadsReq,
+    ) -> HostFuture<'a, Option<Result<ListThreadsRes, HostError>>> {
+        Box::pin(async { None })
+    }
+
+    fn peer_read_thread<'a>(
+        &'a self,
+        _req: ReadThreadReq,
+    ) -> HostFuture<'a, Option<Result<ReadThreadRes, HostError>>> {
+        Box::pin(async { None })
+    }
+
+    fn peer_send_to_thread<'a>(
+        &'a self,
+        _req: PeerSendReq,
+    ) -> HostFuture<'a, Option<Result<SendThreadRes, HostError>>> {
+        Box::pin(async { None })
+    }
+
+    fn peer_wait_thread<'a>(
+        &'a self,
+        _req: WaitThreadReq,
+    ) -> HostFuture<'a, Option<Result<WaitThreadRes, HostError>>> {
+        Box::pin(async { None })
     }
 }
 

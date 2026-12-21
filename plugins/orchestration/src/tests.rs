@@ -693,7 +693,7 @@ fn sample_task(
     }
 }
 
-fn call_orch<T: serde::de::DeserializeOwned>(host: &FakeHost, method: &str, body: Value) -> T {
+fn call_orch<H: Host, T: serde::de::DeserializeOwned>(host: &H, method: &str, body: Value) -> T {
     let out = run(api::dispatch(host, services::ORCHESTRATION, method, body)).unwrap();
     serde_json::from_value(out).unwrap()
 }
@@ -913,4 +913,265 @@ fn send_to_finished_subagent_refreshes_task_status_and_list_threads_hides_subage
     assert_eq!(listed_default["threads"].as_array().unwrap().len(), 0);
     let listed_all: Value = call_orch(&host, "list_threads", json!({ "include_subagents": true }));
     assert_eq!(listed_all["threads"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn launch_thread_mints_unique_global_thread_ids_and_saves_thread_model() {
+    let host = FakeHost::default();
+    let launch = |title: &str| -> nacho_contracts::orchestration::LaunchThreadRes {
+        call_orch(
+            &host,
+            "launch_thread",
+            serde_json::to_value(LaunchThreadReq {
+                title: title.to_owned(),
+                caller_session_id: None,
+                message: Some("Begin".to_owned()),
+                provider_id: None,
+                model: None,
+                reasoning_effort: None,
+                permission_mode: None,
+                runtime_id: None,
+                project_id: None,
+                mode: TaskMode::Wait,
+            })
+            .unwrap(),
+        )
+    };
+    let first = launch("First thread");
+    let second = launch("Second thread");
+    for id in [&first.session.id, &second.session.id] {
+        let hex = id.strip_prefix("thread-").expect("thread- prefix");
+        assert_eq!(hex.len(), 32);
+        assert!(hex.chars().all(|ch| ch.is_ascii_hexdigit()));
+    }
+    assert_ne!(first.session.id, second.session.id);
+    let saved_model = host
+        .kv
+        .lock()
+        .unwrap()
+        .get(&("thread_model".to_owned(), first.session.id.clone()))
+        .cloned()
+        .expect("thread_model saved");
+    assert_eq!(saved_model["provider_id"], "mock");
+    assert_eq!(saved_model["model"], "mock-model");
+}
+
+#[derive(Default)]
+struct PeerHost {
+    inner: FakeHost,
+    launched: Mutex<Vec<crate::peer::PeerLaunchReq>>,
+    sent: Mutex<Vec<crate::peer::PeerSendReq>>,
+    read_ids: Mutex<Vec<String>>,
+    waited_ids: Mutex<Vec<String>>,
+}
+
+fn peer_meta(id: String, title: String, source: nacho_contracts::session::TitleSource) -> SessionMeta {
+    SessionMeta {
+        id,
+        title,
+        title_source: source,
+        parent_session_id: None,
+        forked_from_seq: None,
+        kind: SessionKind::Thread,
+        archived: false,
+        created_at_ms: 10,
+        updated_at_ms: 20,
+    }
+}
+
+impl Host for PeerHost {
+    fn call<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Value,
+    ) -> HostFuture<'a, Result<Value, HostError>> {
+        self.inner.call(service, method, input)
+    }
+
+    fn emit<'a>(
+        &'a self,
+        topic: &'a str,
+        data: Value,
+    ) -> HostFuture<'a, Result<(), HostError>> {
+        self.inner.emit(topic, data)
+    }
+
+    fn has_peer_threads(&self) -> bool {
+        true
+    }
+
+    fn peer_launch_thread<'a>(
+        &'a self,
+        req: crate::peer::PeerLaunchReq,
+    ) -> HostFuture<'a, Option<Result<nacho_contracts::orchestration::LaunchThreadRes, HostError>>>
+    {
+        let id = req.thread_id.clone();
+        let title = req.title.clone();
+        let started = req.message.is_some();
+        self.launched.lock().unwrap().push(req);
+        Box::pin(async move {
+            Some(Ok(nacho_contracts::orchestration::LaunchThreadRes {
+                session: peer_meta(id, title, nacho_contracts::session::TitleSource::Seed),
+                started,
+                summary: None,
+            }))
+        })
+    }
+
+    fn peer_list_threads<'a>(
+        &'a self,
+        _req: crate::peer::ListThreadsReq,
+    ) -> HostFuture<'a, Option<Result<crate::peer::ListThreadsRes, HostError>>> {
+        let launched = self.launched.lock().unwrap().clone();
+        Box::pin(async move {
+            Some(Ok(crate::peer::ListThreadsRes {
+                threads: launched
+                    .into_iter()
+                    .map(|req| crate::peer::ThreadEntry {
+                        session: peer_meta(
+                            req.thread_id,
+                            req.title,
+                            nacho_contracts::session::TitleSource::Seed,
+                        ),
+                        running: true,
+                    })
+                    .collect(),
+            }))
+        })
+    }
+
+    fn peer_read_thread<'a>(
+        &'a self,
+        req: ReadThreadReq,
+    ) -> HostFuture<'a, Option<Result<nacho_contracts::orchestration::ReadThreadRes, HostError>>>
+    {
+        self.read_ids.lock().unwrap().push(req.thread_id.clone());
+        Box::pin(async move {
+            Some(Ok(nacho_contracts::orchestration::ReadThreadRes {
+                session: Some(peer_meta(
+                    req.thread_id,
+                    "Remote peer".into(),
+                    nacho_contracts::session::TitleSource::Auto,
+                )),
+                events: Vec::new(),
+                running: true,
+            }))
+        })
+    }
+
+    fn peer_send_to_thread<'a>(
+        &'a self,
+        req: crate::peer::PeerSendReq,
+    ) -> HostFuture<'a, Option<Result<nacho_contracts::orchestration::SendThreadRes, HostError>>>
+    {
+        let id = req.thread_id.clone();
+        self.sent.lock().unwrap().push(req);
+        Box::pin(async move {
+            Some(Ok(nacho_contracts::orchestration::SendThreadRes {
+                thread_id: id,
+                dispatched: true,
+                summary: None,
+            }))
+        })
+    }
+
+    fn peer_wait_thread<'a>(
+        &'a self,
+        req: WaitThreadReq,
+    ) -> HostFuture<'a, Option<Result<nacho_contracts::orchestration::WaitThreadRes, HostError>>>
+    {
+        self.waited_ids.lock().unwrap().push(req.thread_id.clone());
+        Box::pin(async move {
+            Some(Ok(nacho_contracts::orchestration::WaitThreadRes {
+                thread_id: req.thread_id,
+                settled: true,
+                running: false,
+                active_children: 0,
+                summary: Some("Peer finished".into()),
+            }))
+        })
+    }
+}
+
+#[test]
+fn peer_threads_routes_top_level_launches_and_remote_calls() {
+    use nacho_contracts::orchestration::{
+        LaunchThreadRes, ReadThreadRes, SendThreadRes, WaitThreadRes,
+    };
+
+    let host = PeerHost::default();
+    let launched: LaunchThreadRes = call_orch(
+        &host,
+        "launch_thread",
+        serde_json::to_value(LaunchThreadReq {
+            title: "Cloud peer".into(),
+            caller_session_id: Some("parent-root".into()),
+            message: Some("Do work".into()),
+            provider_id: None,
+            model: None,
+            reasoning_effort: None,
+            permission_mode: None,
+            runtime_id: None,
+            project_id: Some("proj-1".into()),
+            mode: TaskMode::Async,
+        })
+        .unwrap(),
+    );
+    assert!(launched.session.id.starts_with("thread-"));
+    assert!(launched.started);
+    assert!(!host.inner.sessions.lock().unwrap().contains_key(&launched.session.id));
+    assert_eq!(host.launched.lock().unwrap()[0].project_id.as_deref(), Some("proj-1"));
+
+    let listed: crate::peer::ListThreadsRes = call_orch(&host, "list_threads", json!({}));
+    assert_eq!(listed.threads[0].session.id, launched.session.id);
+
+    let read: ReadThreadRes = call_orch(&host, "read_thread", json!({ "thread_id": launched.session.id }));
+    assert_eq!(read.session.unwrap().title, "Remote peer");
+    assert_eq!(host.read_ids.lock().unwrap().as_slice(), std::slice::from_ref(&launched.session.id));
+
+    let sent: SendThreadRes = call_orch(
+        &host,
+        "send_to_thread",
+        json!({ "thread_id": launched.session.id, "message": "Next step" }),
+    );
+    assert!(sent.dispatched);
+    assert_eq!(host.sent.lock().unwrap().len(), 1);
+
+    let waited: WaitThreadRes = call_orch(&host, "wait_thread", json!({ "thread_id": launched.session.id }));
+    assert!(waited.settled);
+    assert_eq!(waited.summary.as_deref(), Some("Peer finished"));
+    assert_eq!(host.waited_ids.lock().unwrap().as_slice(), &[launched.session.id]);
+}
+
+#[test]
+fn peer_threads_keeps_local_subagent_reads_local() {
+    use nacho_contracts::orchestration::{DelegateTaskRes, ReadThreadRes};
+
+    let host = PeerHost::default();
+    let del: DelegateTaskRes = call_orch(
+        &host,
+        "delegate_task",
+        serde_json::to_value(DelegateTaskReq {
+            parent_session_id: "parent-root".into(),
+            task: "Local child work".into(),
+            title: Some("Child".into()),
+            role: TaskRole::Research,
+            mode: TaskMode::Wait,
+            isolation: WorkspaceIsolation::Shared,
+            provider_id: None,
+            model: None,
+            reasoning_effort: None,
+            permission_mode: None,
+            runtime_id: None,
+        })
+        .unwrap(),
+    );
+    let child_read: ReadThreadRes = call_orch(
+        &host,
+        "read_thread",
+        json!({ "thread_id": del.task.child_session_id }),
+    );
+    assert_eq!(child_read.session.unwrap().id, del.task.child_session_id);
+    assert!(host.read_ids.lock().unwrap().is_empty());
 }

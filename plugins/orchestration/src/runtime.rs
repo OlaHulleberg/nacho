@@ -805,7 +805,10 @@ pub(crate) async fn bind_project<H: Host>(
     let _ = host.call(services::PROJECTS, "bind_session", req).await;
 }
 
-async fn parent_project_id<H: Host>(host: &H, parent_session_id: Option<&str>) -> Option<String> {
+pub(crate) async fn parent_project_id<H: Host>(
+    host: &H,
+    parent_session_id: Option<&str>,
+) -> Option<String> {
     let parent = parent_session_id?;
     let req = GetSessionProjectReq {
         session_id: parent.to_owned(),
@@ -815,6 +818,30 @@ async fn parent_project_id<H: Host>(host: &H, parent_session_id: Option<&str>) -
             .await
             .ok()?;
     res.project.map(|project| project.id)
+}
+
+pub(crate) async fn save_thread_model<H: Host>(
+    host: &H,
+    session_id: &str,
+    resolved: &ResolvedTarget,
+) {
+    let value = json!({
+        "provider_id": resolved.provider_id,
+        "model": resolved.config.model,
+        "reasoning_effort": resolved.config.reasoning_effort,
+        "reasoning_effort_value": resolved.config.reasoning_effort_value,
+    });
+    let _ = host
+        .call(
+            services::STORAGE,
+            "kv_put",
+            json!({
+                "namespace": "thread_model",
+                "key": session_id,
+                "value": value,
+            }),
+        )
+        .await;
 }
 
 pub(crate) async fn create_worktree<H: Host>(

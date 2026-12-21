@@ -1,6 +1,6 @@
 [package]
 name = "nacho-orchestration"
-version = "0.1.14"
+version = "0.1.15"
 edition = "2024"
 license = "MIT"
 description = "Independent subagent delegation and multi-thread orchestration plugin for Nacho."
@@ -9,6 +9,7 @@ description = "Independent subagent delegation and multi-thread orchestration pl
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+getrandom = "0.3"
 nacho-contracts = { path = "../../crates/nacho-contracts" }
 nacho-sdk = { path = "../../crates/nacho-sdk" }
 nacho-kernel = { path = "../../crates/nacho-kernel", optional = true }

@@ -9,10 +9,13 @@ use nacho_contracts::session::{
     SessionMeta,
 };
 use nacho_contracts::{services, topics};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json};
+pub(crate) use crate::peer::{
+    ListThreadsReq, ListThreadsRes, PeerLaunchReq, PeerSendReq, ThreadEntry,
+};
 use crate::runtime::{self, TargetSpec};
 use crate::store;
 use crate::tasks;
@@ -36,32 +39,70 @@ pub(crate) struct ExecuteThreadTurnReq {
     pub permission_mode: Option<PermissionMode>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub(crate) struct ListThreadsReq {
-    #[serde(default)]
-    pub query: Option<String>,
-    #[serde(default)]
-    pub limit: Option<usize>,
-    #[serde(default)]
-    pub include_subagents: bool,
+fn new_thread_id() -> Result<String, HostError> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| HostError::new("random_id", error.to_string()))?;
+    Ok(format!("thread-{:032x}", u128::from_be_bytes(bytes)))
 }
 
-#[derive(Debug, Serialize)]
-pub(crate) struct ThreadEntry {
-    pub session: SessionMeta,
-    pub running: bool,
+fn has_explicit_target(request: &LaunchThreadReq) -> bool {
+    request
+        .provider_id
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+        || request
+            .model
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        || request.reasoning_effort.is_some()
+        || request.permission_mode.is_some()
 }
 
-#[derive(Debug, Serialize)]
-pub(crate) struct ListThreadsRes {
-    pub threads: Vec<ThreadEntry>,
+async fn resolve_launch_target<H: Host>(
+    host: &H,
+    request: &LaunchThreadReq,
+    require_ready: bool,
+) -> Result<Option<runtime::ResolvedTarget>, HostError> {
+    let spec = TargetSpec {
+        provider_id: request.provider_id.as_deref(),
+        model: request.model.as_deref(),
+        reasoning_effort: request.reasoning_effort,
+        permission_mode: request.permission_mode,
+    };
+    let result = runtime::resolve_target(host, request.caller_session_id.as_deref(), spec).await;
+    if require_ready || has_explicit_target(request) {
+        result.map(Some)
+    } else {
+        Ok(result.ok())
+    }
+}
+
+async fn resolved_project_id<H: Host>(
+    host: &H,
+    caller_session_id: Option<&str>,
+    explicit_project_id: Option<&str>,
+) -> Option<String> {
+    if let Some(id) = explicit_project_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return Some(id.to_owned());
+    }
+    runtime::parent_project_id(host, caller_session_id).await
+}
+
+struct LaunchPlan {
+    id: String,
+    title: String,
+    runtime_id: Option<String>,
+    message: Option<String>,
 }
 
 pub(crate) async fn launch_thread<H: Host>(
     host: &H,
     request: LaunchThreadReq,
 ) -> Result<LaunchThreadRes, HostError> {
-    let title = request.title.trim();
+    let title = request.title.trim().to_owned();
     if title.is_empty() {
         return Err(HostError::new("invalid_title", "title must not be empty"));
     }
@@ -71,30 +112,88 @@ pub(crate) async fn launch_thread<H: Host>(
         request.runtime_id.as_deref(),
     )
     .await?;
-    let seq = store::next_seq(host).await?;
-    let id = format!("thr-{seq}");
+    let message = request
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    let plan = LaunchPlan {
+        id: new_thread_id()?,
+        title,
+        runtime_id,
+        message,
+    };
+    if host.has_peer_threads() {
+        return launch_peer_thread(host, request, plan).await;
+    }
+    launch_local_thread(host, request, plan).await
+}
+
+async fn launch_peer_thread<H: Host>(
+    host: &H,
+    request: LaunchThreadReq,
+    plan: LaunchPlan,
+) -> Result<LaunchThreadRes, HostError> {
+    let resolved = resolve_launch_target(host, &request, plan.message.is_some()).await?;
+    let project_id = resolved_project_id(
+        host,
+        request.caller_session_id.as_deref(),
+        request.project_id.as_deref(),
+    )
+    .await;
+    let peer_req = PeerLaunchReq {
+        thread_id: plan.id,
+        title: plan.title,
+        caller_session_id: request.caller_session_id,
+        project_id,
+        runtime_id: plan.runtime_id,
+        message: plan.message,
+        wait: request.mode == TaskMode::Wait,
+        provider_id: resolved.as_ref().map(|item| item.provider_id.clone()),
+        context_window: resolved.as_ref().and_then(|item| item.context_window),
+        model_config: resolved.map(|item| item.config),
+    };
+    if let Some(result) = host.peer_launch_thread(peer_req).await {
+        let launched = result?;
+        let _ = host
+            .emit(topics::UI_UPDATED, json!({ "session_id": &launched.session.id }))
+            .await;
+        return Ok(launched);
+    }
+    Err(HostError::new(
+        "peer_unavailable",
+        "Peer thread backend did not handle launch_thread",
+    ))
+}
+
+async fn launch_local_thread<H: Host>(
+    host: &H,
+    request: LaunchThreadReq,
+    plan: LaunchPlan,
+) -> Result<LaunchThreadRes, HostError> {
+    let resolved = resolve_launch_target(host, &request, plan.message.is_some()).await?;
     let create = CreateSessionReq {
-        id: id.clone(),
-        title: title.to_owned(),
+        id: plan.id.clone(),
+        title: plan.title,
     };
     let session: SessionMeta =
         call_json(host, services::SESSION, "create_session", &create).await?;
     runtime::bind_project(
         host,
         request.caller_session_id.as_deref(),
-        &id,
+        &plan.id,
         request.project_id.as_deref(),
     )
     .await;
-    runtime::bind_runtime_id(host, &id, runtime_id.as_deref()).await;
+    runtime::bind_runtime_id(host, &plan.id, plan.runtime_id.as_deref()).await;
+    if let Some(ref target) = resolved {
+        runtime::save_thread_model(host, &plan.id, target).await;
+    }
     let _ = host
-        .emit(topics::UI_UPDATED, json!({ "session_id": &id }))
+        .emit(topics::UI_UPDATED, json!({ "session_id": &plan.id }))
         .await;
-    let Some(message) = request
-        .message
-        .map(|text| text.trim().to_owned())
-        .filter(|text| !text.is_empty())
-    else {
+    let Some(message) = plan.message else {
         return Ok(LaunchThreadRes {
             session,
             started: false,
@@ -102,7 +201,7 @@ pub(crate) async fn launch_thread<H: Host>(
         });
     };
     let turn_req = ExecuteThreadTurnReq {
-        thread_id: id,
+        thread_id: plan.id,
         message,
         caller_session_id: request.caller_session_id,
         provider_id: request.provider_id,
@@ -202,6 +301,9 @@ pub(crate) async fn list_threads<H: Host>(
     host: &H,
     request: ListThreadsReq,
 ) -> Result<ListThreadsRes, HostError> {
+    if let Some(result) = host.peer_list_threads(request.clone()).await {
+        return result;
+    }
     let list: ListSessionsRes =
         call_json(host, services::SESSION, "list_sessions", &Value::Null).await?;
     let needle = request
@@ -244,6 +346,11 @@ pub(crate) async fn read_thread<H: Host>(
         },
     )
     .await?;
+    if session_res.session.is_none()
+        && let Some(result) = host.peer_read_thread(request.clone()).await
+    {
+        return result;
+    }
     let events_req = GetEventsReq {
         session_id: request.thread_id.clone(),
         after_seq: request.after_seq,
@@ -264,11 +371,51 @@ pub(crate) async fn send_to_thread<H: Host>(
     request: SendThreadReq,
     caller_session_id: Option<String>,
 ) -> Result<SendThreadRes, HostError> {
-    let body = request.message.trim();
+    let body = request.message.trim().to_owned();
     if body.is_empty() {
         return Err(HostError::new("invalid_message", "message must not be empty"));
     }
-    ensure_thread_exists(host, &request.thread_id).await?;
+    let local = lookup_local_session(host, &request.thread_id).await?;
+    if local.is_none() && host.has_peer_threads() {
+        let fallback = runtime::resolve_target(
+            host,
+            caller_session_id.as_deref(),
+            TargetSpec::default(),
+        )
+        .await
+        .ok();
+        let peer_req = PeerSendReq {
+            thread_id: request.thread_id,
+            message: body,
+            mode: request.mode,
+            wait: request.wait,
+            caller_session_id,
+            fallback_context_window: fallback.as_ref().and_then(|item| item.context_window),
+            fallback_model_config: fallback.map(|item| item.config),
+        };
+        if let Some(result) = host.peer_send_to_thread(peer_req).await {
+            return result;
+        }
+        return Err(HostError::new(
+            "peer_unavailable",
+            "Peer thread backend did not handle send_to_thread",
+        ));
+    }
+    if local.is_none() {
+        return Err(HostError::new(
+            "thread_not_found",
+            format!("thread {} not found", request.thread_id),
+        ));
+    }
+    send_to_local_thread(host, request, body, caller_session_id).await
+}
+
+async fn send_to_local_thread<H: Host>(
+    host: &H,
+    request: SendThreadReq,
+    body: String,
+    caller_session_id: Option<String>,
+) -> Result<SendThreadRes, HostError> {
     tasks::ensure_thread_accepts_followup(host, &request.thread_id).await?;
     if request.mode == ThreadSendMode::Restart {
         runtime::cancel_session_turn(host, &request.thread_id).await;
@@ -278,7 +425,7 @@ pub(crate) async fn send_to_thread<H: Host>(
     let caller_for_delivery = caller_session_id.clone();
     let turn_req = ExecuteThreadTurnReq {
         thread_id: request.thread_id.clone(),
-        message: body.to_owned(),
+        message: body,
         caller_session_id,
         provider_id: None,
         model: None,
@@ -308,6 +455,11 @@ pub(crate) async fn wait_thread<H: Host>(
     host: &H,
     request: WaitThreadReq,
 ) -> Result<WaitThreadRes, HostError> {
+    if lookup_local_session(host, &request.thread_id).await?.is_none()
+        && let Some(result) = host.peer_wait_thread(request.clone()).await
+    {
+        return result;
+    }
     let max_ms = request.timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS).min(120_000);
     let max_polls = if host.can_spawn() {
         (max_ms / POLL_INTERVAL_MS).max(1)
@@ -346,18 +498,15 @@ pub(crate) async fn wait_thread<H: Host>(
     })
 }
 
-async fn ensure_thread_exists<H: Host>(host: &H, thread_id: &str) -> Result<(), HostError> {
+async fn lookup_local_session<H: Host>(
+    host: &H,
+    thread_id: &str,
+) -> Result<Option<SessionMeta>, HostError> {
     let req = GetSessionReq {
         id: thread_id.to_owned(),
     };
     let res: GetSessionRes = call_json(host, services::SESSION, "get_session", &req).await?;
-    if res.session.is_none() {
-        return Err(HostError::new(
-            "thread_not_found",
-            format!("thread {thread_id} not found"),
-        ));
-    }
-    Ok(())
+    Ok(res.session)
 }
 
 async fn dispatch_thread_message<H: Host>(

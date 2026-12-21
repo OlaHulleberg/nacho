@@ -145,6 +145,16 @@ impl NachoSessionDo {
         let executor: Arc<dyn BackgroundExecutor> = Arc::new(WorkerExecutor {
             state: SendWrapper::new(self.state.clone()),
         });
+        let orchestration = if self.role == Role::Session {
+            let peers = Arc::new(crate::peer_threads::CfPeerThreads::new(
+                self.state.clone(),
+                self.env.clone(),
+                self.origin.clone(),
+            ));
+            OrchestrationNativePlugin::with_executor(executor).with_peer_threads(peers)
+        } else {
+            OrchestrationNativePlugin::with_executor(executor)
+        };
         vec![
             Arc::new(CfExecRouterPlugin::new(self.env.clone(), self.hub.clone())),
             Arc::new(CfStreamBridgePlugin::new(kernel.clone(), self.hub.clone())),
@@ -158,7 +168,7 @@ impl NachoSessionDo {
             Arc::new(WebSearchNativePlugin::new()),
             Arc::new(CommandsNativePlugin::new()),
             Arc::new(DurableLoopNativePlugin::new()),
-            Arc::new(OrchestrationNativePlugin::with_executor(executor)),
+            Arc::new(orchestration),
             Arc::new(SwarmNativePlugin::new()),
             Arc::new(ProvidersNativePlugin::new()),
         ]

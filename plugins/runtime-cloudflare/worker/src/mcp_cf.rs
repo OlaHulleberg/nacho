@@ -136,7 +136,10 @@ async fn call_tool(
         .cloned()
         .unwrap_or_else(|| json!({}));
     let call_id = next_call_id();
-    if matches!(name, "orchestrator_capabilities" | "delegate_task") {
+    if matches!(
+        name,
+        "orchestrator_capabilities" | "delegate_task" | "launch_thread" | "send_to_thread"
+    ) {
         crate::worker_app::hydrate_session_providers(kernel).await;
     }
     set_tool_status(kernel, session_id, &tool_status_label(name, &arguments)).await;
@@ -335,6 +338,7 @@ fn tool_status_label(name: &str, args: &Value) -> String {
         "code_exec" => "Running code...".to_owned(),
         "orchestrator_capabilities" => "Inspecting providers...".to_owned(),
         "delegate_task" => "Delegating subagent...".to_owned(),
+        "launch_thread" => "Launching thread...".to_owned(),
         other => format!("Running {other}..."),
     }
 }

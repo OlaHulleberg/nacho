@@ -11,6 +11,8 @@ mod manifest;
 #[cfg(feature = "native")]
 mod native;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
+mod peer;
+#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod runtime;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod store;
@@ -24,4 +26,6 @@ mod threads;
 mod tools;
 
 #[cfg(feature = "native")]
-pub use native::{BackgroundExecutor, OrchestrationNativePlugin};
+pub use native::{BackgroundExecutor, OrchestrationNativePlugin, PeerThreads};
+#[cfg(feature = "native")]
+pub use peer::{ListThreadsReq, ListThreadsRes, PeerLaunchReq, PeerSendReq, ThreadEntry};
