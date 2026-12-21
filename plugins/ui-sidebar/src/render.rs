@@ -16,9 +16,10 @@ use nacho_contracts::session::{
 };
 use nacho_contracts::storage::{KvListReq, KvListRes};
 use nacho_contracts::ui::{
-    Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide, ButtonVariant,
-    DropdownItem, Justify, MenuDivider, NodeStyle, OverflowMode, SurfaceBg, TextMotion,
-    TextMotionKind, TextSize, UiNode, UiSurface, UiTone, WindowRegion,
+    ActionMatch, Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide,
+    ButtonVariant, DropdownItem, ExitKind, ExitMotion, Justify, LayoutTransition, MenuDivider,
+    NodeStyle, OverflowMode, SurfaceBg, TextMotion, TextMotionKind, TextSize, UiNode, UiSurface,
+    UiTone, WindowRegion,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -47,6 +48,7 @@ struct ThreadMeta<'a> {
 }
 
 struct ThreadListInput<'a> {
+    now: u64,
     studio: &'a StudioState,
     sidebar_ui: &'a SidebarUiState,
     sessions: &'a [SessionMeta],
@@ -124,6 +126,7 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
         )
         .await;
         let list_input = ThreadListInput {
+            now: host.now_ms(),
             studio: &studio,
             sidebar_ui: &sidebar_ui,
             sessions: &sessions,
@@ -476,7 +479,7 @@ fn build_thread_meta<'a>(
         .map(|id| root_ancestor(id, by_id));
     ThreadMeta {
         studio: input.studio,
-        now: search::now_ms(),
+        now: input.now,
         runtimes: input.runtimes,
         projects: input.projects,
         icons: input.icons,
@@ -507,21 +510,16 @@ fn archived_dock(input: &ThreadListInput<'_>) -> Option<UiNode> {
         return None;
     }
     let open = input.sidebar_ui.archived_open;
-    let undo = input
-        .sidebar_ui
-        .undo
-        .as_ref()
-        .map(|undo| &undo.session_id)
-        .filter(|id| archived.iter().any(|s| &s.id == *id));
     let mut bar = vec![archived_toggle_bar(archived.len(), open)];
-    if let Some(id) = undo {
-        bar.push(
-            Action::new("undo-archive", SERVICE, "undo_archive")
-                .label("Undo")
-                .tooltip("Undo archive")
-                .payload(json!({"session_id":id,"revision":input.sidebar_ui.archive_revision}))
-                .build(),
-        );
+    if let Some(undo) = &input.sidebar_ui.undo
+        && undo.expires_at_ms > input.now
+        && archived.iter().any(|s| s.id == undo.session_id)
+    {
+        bar.push(archive_undo(
+            undo,
+            input.sidebar_ui.archive_revision,
+            input.now,
+        ));
     }
     let toggle = nodes::boxed(
         NodeStyle {
@@ -547,14 +545,61 @@ fn archived_dock(input: &ThreadListInput<'_>) -> Option<UiNode> {
     ))
 }
 
+fn archive_undo(undo: &state::ArchiveUndo, revision: u64, now: u64) -> UiNode {
+    let leaving = undo.expires_at_ms.saturating_sub(now) <= u64::from(state::UNDO_MOTION_MS);
+    let button = Action::new("undo-archive", SERVICE, "undo_archive")
+        .icon("undo-2")
+        .variant(ButtonVariant::Icon)
+        .tooltip("Undo archive")
+        .payload(json!({"session_id":undo.session_id,"revision":revision}))
+        .build();
+    nodes::boxed(
+        NodeStyle {
+            key: Some(format!("archive-undo-{revision}-{leaving}")),
+            animation: Some(AnimationSpec {
+                kind: if leaving {
+                    AnimationKind::CollapseOut
+                } else {
+                    AnimationKind::SlideRight
+                },
+                duration_ms: state::UNDO_MOTION_MS,
+                easing: AnimationEasing::EaseOut,
+                repeat: false,
+                live: false,
+            }),
+            exit: Some(Box::new(ExitMotion {
+                kind: ExitKind::SlideLeft,
+                duration_ms: state::UNDO_MOTION_MS,
+                collapse: false,
+                on: vec![ActionMatch {
+                    service: SERVICE.to_owned(),
+                    action_id: "undo_archive".to_owned(),
+                }],
+            })),
+            ..Default::default()
+        },
+        vec![button],
+    )
+}
+
 fn archived_toggle_bar(count: usize, open: bool) -> UiNode {
     let chevron = if open {
         "chevron-down"
     } else {
         "chevron-right"
     };
-    let right = nodes::row(
-        6,
+    let right = nodes::boxed(
+        NodeStyle {
+            key: Some("sidebar-archived-count".into()),
+            layout_transition: Some(Box::new(LayoutTransition {
+                duration_ms: state::UNDO_MOTION_MS,
+                on_action: None,
+            })),
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            gap: Some(6),
+            ..Default::default()
+        },
         vec![
             nodes::label(count.to_string(), TextSize::Xs, UiTone::Muted, false),
             nodes::icon(chevron, 13, UiTone::Muted),
@@ -668,7 +713,7 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
     };
     let style = NodeStyle {
         key: Some(format!("sidebar-{section}-{}", session.id)),
-        layout_transition: Some(Box::new(nacho_contracts::ui::LayoutTransition {
+        layout_transition: Some(Box::new(LayoutTransition {
             duration_ms: 210,
             on_action: None,
         })),

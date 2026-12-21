@@ -30,21 +30,6 @@ pub(crate) fn index<'a>(
     hits
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(super) fn now_ms() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| u64::try_from(d.as_millis()).ok())
-        .unwrap_or_default()
-}
-
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-pub(super) fn now_ms() -> u64 {
-    0
-}
-
 pub(super) fn age(now: u64, session: &SessionMeta) -> Option<String> {
     let timestamp = session.sort_timestamp_ms();
     if timestamp == 0 || now == 0 {
@@ -121,7 +106,7 @@ pub(super) fn results(
     }
     let cursor = ui.search_cursor.min(hits.len() - 1);
     let start = cursor / PAGE * PAGE;
-    let now = now_ms();
+    let now = crate::host::now_ms();
     let rows = hits
         .iter()
         .enumerate()
