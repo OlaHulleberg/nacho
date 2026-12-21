@@ -1,3 +1,4 @@
+mod attachments;
 mod execution;
 mod model_switch;
 mod patch;
@@ -153,6 +154,7 @@ fn render_events(
         nodes: Vec::new(),
         turn_items: Vec::new(),
         pending_tools: Vec::new(),
+        attachments: attachments::Outputs::default(),
         last_model: None,
     };
     for (idx, event) in events.iter().enumerate() {
@@ -164,6 +166,10 @@ fn render_events(
         }
         if event.kind == "tool_call" {
             state.record_call(event);
+            continue;
+        }
+        if event.kind == "assistant_attachment" {
+            state.attachments.record(event);
             continue;
         }
         if event.kind == "tool_result" {
@@ -186,6 +192,7 @@ struct EventRenderState<'a> {
     nodes: Vec<UiNode>,
     turn_items: Vec<UiNode>,
     pending_tools: Vec<&'a SessionEvent>,
+    attachments: attachments::Outputs,
     last_model: Option<model_switch::TurnModelMeta>,
 }
 
@@ -215,6 +222,7 @@ impl<'a> EventRenderState<'a> {
     }
 
     fn flush_reply(&mut self) {
+        self.attachments = attachments::Outputs::default();
         flush_assistant_turn(&mut self.turn_items, &mut self.nodes);
     }
 
@@ -223,7 +231,7 @@ impl<'a> EventRenderState<'a> {
             "user_message" => self.apply_user_message(event),
             "assistant_message" => {
                 let show_actions = !next_in_same_turn(&events[idx + 1..]);
-                self.turn_items.push(assistant_message(event, show_actions));
+                self.turn_items.push(assistant_message(event, show_actions, &self.attachments));
             }
             "cancelled" => self.turn_items.push(cancelled_note()),
             "empty_response" => self.turn_items.push(empty_response_note(event)),
@@ -726,7 +734,7 @@ fn user_bubble(id: &str, display_text: &str, images: Vec<ImageAttachment>) -> Ui
     )
 }
 
-fn assistant_message(event: &SessionEvent, show_actions: bool) -> UiNode {
+fn assistant_message(event: &SessionEvent, show_actions: bool, files: &attachments::Outputs) -> UiNode {
     let group_id = format!("msg-{}", event.seq);
     let text = content(&event.payload);
     let markdown = UiNode::Markdown {
@@ -753,6 +761,7 @@ fn assistant_message(event: &SessionEvent, show_actions: bool) -> UiNode {
     }
     children.push(markdown);
     if show_actions {
+        children.extend(files.section(event));
         children.push(assistant_hover_actions(event.seq, &text, &group_id));
     }
     nodes::boxed(

@@ -8,6 +8,7 @@ description = "Container-side execution and workspace sync daemon for Nacho remo
 [dependencies]
 axum = "0.8"
 base64 = "0.23"
+rustix = { version = "1", features = ["fs"] }
 futures-util = "0.3"
 getrandom = "0.4"
 serde = { version = "1.0", features = ["derive"] }

@@ -30,6 +30,7 @@ struct FakeHost {
     files: Mutex<BTreeMap<String, String>>,
     emitted: Mutex<Vec<String>>,
     last_codemode: Mutex<Option<Value>>,
+    outputs: Mutex<Vec<Value>>,
     project: Option<ProjectInfo>,
     fs: bool,
     shell: bool,
@@ -45,6 +46,7 @@ impl FakeHost {
             files: Mutex::new(files),
             emitted: Mutex::new(Vec::new()),
             last_codemode: Mutex::new(None),
+            outputs: Mutex::new(Vec::new()),
             project: Some(project()),
             fs: true,
             shell: true,
@@ -76,6 +78,15 @@ impl FakeHost {
             (services::STORAGE, "kv_delete") => self.delete(input),
             (services::STORAGE, "kv_list") => self.list(input),
             (services::PROJECTS, "get_session_project") => self.session_project(input),
+            (services::SESSION, "append_event") => {
+                self.outputs.lock().unwrap().push(input);
+                Ok(Value::Null)
+            }
+            (services::EXEC, "read_container_file") => {
+                assert_eq!(input["session_id"], "s1");
+                assert_eq!(input["path"], "plot.png");
+                Ok(json!({"size_bytes":2,"bytes_base64":"/wA="}))
+            }
             (services::FS_LOCAL, "read") => self.fs_read(input),
             (services::FS_LOCAL, "write") => self.fs_write(input),
             (services::FS_LOCAL, "edit") => self.fs_edit(input),
@@ -423,6 +434,7 @@ fn list_defs_exposes_builtin_coding_tools() {
         .map(|tool| tool.name.as_str())
         .collect();
     for expected in [
+        "attach_file",
         "read_file",
         "write_file",
         "edit_file",
@@ -433,6 +445,47 @@ fn list_defs_exposes_builtin_coding_tools() {
     }
     assert!(!names.contains(&"list_files"));
     assert!(!names.contains(&"search_files"));
+}
+
+#[test]
+fn attach_snapshots_only_explicit_files_and_validates_retrieval() {
+    let host = FakeHost::without_project();
+    let args = json!({"path":"docs/readme.md"});
+    assert!(invoke(&host, "attach_file", args.clone()).ok);
+    let first = host.outputs.lock().unwrap()[0].clone();
+    assert_eq!(first["kind"], "assistant_attachment");
+    let request = json!({"session_id":"s1", "id":first["payload"]["id"]});
+    host.files.lock().unwrap().insert("docs/readme.md".into(), "edited".into());
+    assert!(invoke(&host, "attach_file", args).ok);
+    assert_ne!(host.outputs.lock().unwrap()[1]["payload"]["id"], request["id"]);
+    let snapshot = call(&host, "read_attachment", request.clone()).unwrap();
+    assert_eq!(snapshot["bytes_base64"], "YmV0YSBkb2Nz");
+    let id = request["id"].as_str().unwrap();
+    assert!(call(&host, "read_attachment", json!({"session_id":"s2","id":id})).is_err());
+    host.storage.lock().unwrap().insert(("tool_outputs_v1".into(), format!("s1:{id}:0")), json!("AAAAAAAAAAAA"));
+    assert!(call(&host, "read_attachment", request).is_err());
+}
+
+#[test]
+fn attachments_reject_missing_large_and_escaping_files_without_recording() {
+    let host = FakeHost::without_project();
+    host.files.lock().unwrap().insert("big".into(), "x".repeat(4 * 1024 * 1024 + 1));
+    for path in ["big", "missing", "../outside", "/absolute", "a/../b", ".env", "dir/.git/config", "C:\\bad"] {
+        assert!(!invoke(&host, "attach_file", json!({"path":path})).ok);
+    }
+    assert!(host.outputs.lock().unwrap().is_empty());
+}
+
+#[test]
+fn container_outputs_store_raw_bytes_without_echoing_them() {
+    let host = FakeHost::without_project();
+    let res = invoke(&host, "attach_file", json!({"path":"plot.png","source":"container"}));
+    assert!(res.ok && res.output.is_empty());
+    let file = host.outputs.lock().unwrap()[0]["payload"].clone();
+    assert_eq!(file["size_bytes"], 2);
+    assert!(!file.to_string().contains("/wA="));
+    let req = json!({"session_id":"s1", "id":file["id"]});
+    assert_eq!(call(&host, "read_attachment", req).unwrap()["bytes_base64"], "/wA=");
 }
 
 #[test]

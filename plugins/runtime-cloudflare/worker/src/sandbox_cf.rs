@@ -128,6 +128,12 @@ async fn dispatch(
                 .map_err(|err| KernelError::plugin("cf_container", err))?;
             Payload::json(&status)
         }
+        "read_bytes" => {
+            let data = container_cf::read_bytes(&plugin.env, &input.parse_json()?)
+                .await
+                .map_err(|err| KernelError::plugin("cf_container", err))?;
+            Payload::json(&data)
+        }
         "changes" => {
             let req: SandboxSessionReq = input.parse_json()?;
             let val = container_cf::fetch_changes(&plugin.env, &req.session_id)

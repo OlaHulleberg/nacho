@@ -446,7 +446,51 @@ impl NachoApp {
         }
     }
 
+    fn download_file(&mut self, req: UiActionReq, cx: &mut Context<Self>) {
+        let Some(name) = nacho_host_local::client::suggested_download_name(&req) else {
+            self.push_toast("Invalid download name", true, cx);
+            return;
+        };
+        let Some(transport) = self.transport.clone() else {
+            self.push_toast("Not connected", true, cx);
+            return;
+        };
+        let home = std::env::home_dir().unwrap_or_default();
+        let downloads = home.join("Downloads");
+        let directory = if downloads.is_dir() { downloads } else { home };
+        let picker = cx.prompt_for_new_path(&directory, Some(name));
+        let runtime = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let path = match picker.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) => return,
+                _ => {
+                    let _ = this.update(cx, |app, cx| app.push_toast("Couldn't open Save As", true, cx));
+                    return;
+                }
+            };
+            let key = req.surface_id.clone();
+            let _ = this.update(cx, |app, cx| app.mark_action_pending(&key, cx));
+            let result = run_on_tokio(&runtime, async move {
+                transport.save_download(&req, &path).await
+            }).await;
+            let _ = this.update(cx, |app, cx| {
+                app.pending_actions.remove(&key);
+                app.pending_since.remove(&key);
+                app.live_pending_actions.remove(&key);
+                match result {
+                    Ok(()) => app.push_toast("File saved", false, cx),
+                    Err(err) => app.push_toast(err.to_string(), true, cx),
+                }
+            });
+        }).detach();
+    }
+
     fn try_handle_client_action(&mut self, req: &UiActionReq, cx: &mut Context<Self>) -> bool {
+        if req.action_id == "download_file" {
+            self.download_file(req.clone(), cx);
+            return true;
+        }
         if req.service == "client.clipboard" {
             if let Some(text) = req.payload.get("text").and_then(Value::as_str) {
                 self.copy_text(text, cx);

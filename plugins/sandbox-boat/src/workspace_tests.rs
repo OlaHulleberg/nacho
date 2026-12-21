@@ -6,6 +6,33 @@ use std::process::Command;
 use base64::Engine as _;
 use serde_json::{Value, json};
 
+#[test]
+fn export_reads_only_regular_workspace_files_without_syncing() {
+    if !python_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("plot.png"), [0xff, 0]).unwrap();
+    let read = |name| Command::new("python3")
+        .args(["-c", include_str!("workspace.py")])
+        .arg(&root)
+        .arg("read_bytes")
+        .env("NACHO_READ_PATH", name)
+        .output().unwrap();
+    let result = read("plot.png");
+    assert!(result.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&result.stdout).unwrap(),
+        json!({"size_bytes": 2, "bytes_base64": "/wA="}));
+    assert!(!read("../workspace/plot.png").status.success());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&root, root.join("alias")).unwrap();
+        assert!(!read("alias/plot.png").status.success());
+    }
+}
+
 fn python_available() -> bool {
     Command::new("python3")
         .arg("--version")

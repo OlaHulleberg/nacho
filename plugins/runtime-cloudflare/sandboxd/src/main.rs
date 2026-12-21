@@ -1,3 +1,4 @@
+mod binary;
 mod changes;
 mod exec;
 mod gh_bridge;
@@ -52,6 +53,7 @@ pub fn router(state: AppState) -> Router {
         .route("/exec", post(exec::exec_sync))
         .route("/exec/stream", post(exec::exec_stream))
         .route("/changes", get(changes::get_changes))
+        .route("/read-bytes", post(binary::read))
         .route("/storage/export", get(storage::export_scope))
         .route("/storage/import", storage_import)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))

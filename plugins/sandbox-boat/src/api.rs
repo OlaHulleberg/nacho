@@ -87,6 +87,7 @@ pub(crate) async fn dispatch<H: Host>(
         "exec" => exec(host, decode(input)?).await,
         "status" => status(host, decode(input)?).await,
         "sleep" => sleep(host, decode(input)?).await,
+        "read_bytes" => read_bytes(host, decode(input)?).await,
         "changes" | "release_workspace" => {
             changes(host, decode(input)?, method == "release_workspace").await
         }
@@ -448,6 +449,27 @@ async fn sleep<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, HostE
         sizing::active_machine_type(s, &cfg)
     });
     encode(&sleeping_status(&req.session_id, machine))
+}
+
+async fn read_bytes(
+    host: &impl Host,
+    req: nacho_contracts::workspace::ReadFileReq,
+) -> Result<Value, HostError> {
+    let session = store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, &req.session_id)
+        .await?
+        .ok_or_else(|| HostError::new("boat_missing", "Workspace VM unavailable"))?;
+    let cfg = require_config(host).await?;
+    let record = inspect_session(host, &cfg, &req.session_id, &session).await?
+        .ok_or_else(|| HostError::new("boat_missing", "Workspace VM unavailable"))?;
+    if !client::is_active_state(&record.state)
+        || lease::is_record_expired(&record, lease::now_epoch_ms())
+    {
+        return Err(HostError::new("boat_sleeping", "Resume the workspace before attaching files"));
+    }
+    let env = BTreeMap::from([("NACHO_READ_PATH".to_owned(), req.path)]);
+    let raw = hydrate::workspace_command(host, &cfg, &session.sandbox_id, "read_bytes", &env).await?;
+    serde_json::from_str(&raw)
+        .map_err(|_| HostError::new("boat_workspace", "Incomplete workspace file response"))
 }
 
 async fn changes<H: Host>(

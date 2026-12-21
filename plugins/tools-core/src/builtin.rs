@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 pub(crate) const READ_FILE: &str = "read_file";
+pub(crate) const ATTACH_FILE: &str = "attach_file";
 pub(crate) const WRITE_FILE: &str = "write_file";
 pub(crate) const EDIT_FILE: &str = "edit_file";
 pub(crate) const RUN_COMMAND: &str = "run_command";
@@ -63,6 +64,18 @@ pub(crate) struct CodeArgs {
 pub(crate) fn definitions() -> Vec<ToolDef> {
     vec![
         read_definition(),
+        ToolDef {
+            name: ATTACH_FILE.to_owned(),
+            description: "Attach a downloadable snapshot of a finished file (up to 4 MiB) below your final answer. Call once per deliverable before replying; mentioning a path does not attach it. Do not attach incidental source changes or secrets. Use source=container for files generated in a Linux sandbox; workspace for write_file, isolate or local files.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Workspace-relative path to the completed file" },
+                    "source": { "type": "string", "enum": ["workspace", "container"], "description": "Where the file was created (default: workspace)" }
+                },
+                "required": ["path"]
+            }),
+        },
         write_definition(),
         edit_definition(),
         run_definition(),

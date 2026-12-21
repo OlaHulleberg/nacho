@@ -516,6 +516,21 @@ mod wasm {
         Ok(status(env, session_id).await)
     }
 
+    pub async fn read_bytes(env: &Env, req: &nacho_contracts::workspace::ReadFileReq) -> Result<Value, String> {
+        if status(env, &req.session_id).await.state != ComputeState::Awake {
+            return Err("Workspace is not awake; generate the file again before attaching".into());
+        }
+        let stub = container_stub(env, &req.session_id)?;
+        let body = serde_json::to_string(req).map_err(|e| e.to_string())?;
+        let request = build_request(&req.session_id, Method::Post, "/read-bytes", Some(body))?;
+        let mut response = stub_fetch(&stub, request).await?;
+        match response.status_code() {
+            200 => response.json().await.map_err(|e| e.to_string()),
+            413 => Err("Expected a regular file up to 4 MiB".into()),
+            _ => Err("Container file unavailable".into()),
+        }
+    }
+
     pub async fn fetch_changes(env: &Env, session_id: &str) -> Result<Option<Value>, String> {
         let current = status(env, session_id).await;
         if current.state != ComputeState::Awake {

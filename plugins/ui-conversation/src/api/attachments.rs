@@ -2,6 +2,34 @@ use nacho_contracts::file_store::{AttachmentRef, MAX_FILE_BYTES};
 use serde::Deserialize;
 use serde_json::Value;
 
+pub(super) async fn download(
+    host: &impl crate::host::Host,
+    payload: &Value,
+) -> nacho_contracts::ui::UiActionRes {
+    use nacho_contracts::file_store::{FileDownload, ReadOutputFileReq};
+    use crate::{host::call_json, runtime};
+
+    let Ok(req) = ReadOutputFileReq::deserialize(payload) else {
+        return super::failed("Invalid file reference.".into());
+    };
+    let target = runtime::view(host, Some(&req.session_id)).await.active;
+    let service = if target.id == runtime::DEFAULT_ID {
+        nacho_contracts::services::TOOLS
+    } else {
+        &target.service
+    };
+    if service.is_empty() || !target.enabled {
+        return super::failed("Reconnect the original thread’s runtime to download this file.".into());
+    }
+    let response: Result<FileDownload, _> = call_json(host, service, "read_attachment", &req).await;
+    match response {
+        Ok(download) if download.file.id == req.id && payload["name"] == download.file.name => {
+            super::done(serde_json::json!({"download":download}))
+        }
+        _ => super::failed("File unavailable. Check this thread’s runtime connection and try again.".into()),
+    }
+}
+
 pub(super) fn prompt_attachments(payload: &Value) -> Vec<AttachmentRef> {
     payload
         .get("attachments")

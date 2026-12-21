@@ -19,6 +19,8 @@ use crate::host::{Host, HostError, call_json, call_void, decode};
 use crate::images::validate_tool_images;
 use crate::store;
 
+pub(crate) mod outputs;
+
 pub(crate) async fn dispatch_tool<H: Host>(
     host: &H,
     request: &InvokeToolReq,
@@ -35,6 +37,7 @@ pub(crate) async fn dispatch_tool<H: Host>(
     }
     match request.tool_name.as_str() {
         READ_FILE => read_file_tool(host, request).await,
+        crate::builtin::ATTACH_FILE => outputs::attach(host, request).await,
         WRITE_FILE => write_file_tool(host, request).await,
         EDIT_FILE => edit_file_tool(host, request).await,
         RUN_COMMAND => run_command_tool(host, request).await,

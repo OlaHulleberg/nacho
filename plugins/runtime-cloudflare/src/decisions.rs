@@ -104,7 +104,7 @@ fn projection_key(deployment: &str, root: &str, decision: &str) -> String {
     )
 }
 
-fn safe_session_id(value: &str) -> bool {
+pub(crate) fn safe_session_id(value: &str) -> bool {
     let trimmed = value.trim();
     !trimmed.is_empty()
         && trimmed.len() <= 256

@@ -122,9 +122,24 @@ async function exerciseWorkspace(headers) {
   assert.deepEqual(await commit(first), {committed:first});
   assert.deepEqual(await commit(first), {committed:first});
   assert.deepEqual(await snapshot(), {a:"abc",b:"ü"});
+  await request("service/service.session/create_session", {id: session});
+  const attached = await request("service/service.tools/invoke", {
+    session_id: session, tool_name: "attach_file", arguments: {path: "b"},
+  });
+  assert.equal(attached.ok, true, JSON.stringify(attached));
+  const {events} = await request("events");
+  const file = events.find(event => event.kind === "assistant_attachment")?.payload;
+  assert.equal(file?.name, "b");
+  assert.equal(file.size_bytes, 2);
+  assert.ok(!JSON.stringify(events).includes("bytes_base64"));
   const second = manifest({a:stamp("abc")}, first.revision, ["b"]);
   assert.deepEqual(await commit(second), {committed:second});
   assert.deepEqual(await snapshot(), {a:"abc"});
+  const download = await request("service/service.tools/read_attachment", {
+    session_id: session, id: file.id,
+  });
+  assert.equal(Buffer.from(download.bytes_base64, "base64").toString(), "ü");
+  await request("service/service.storage/kv_list", {namespace:"tool_outputs_v1"}, 403);
   await commit(first, 409);
   await request("service/service.storage/kv_put", {namespace:"vfs:manifest",key:"a",value:"remote"});
   const third = manifest({a:stamp("local")}, second.revision);

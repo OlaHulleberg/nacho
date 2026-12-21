@@ -269,6 +269,10 @@ fn spawn_action(
     toast_tx: mpsc::UnboundedSender<String>,
 ) {
     tokio::spawn(async move {
+        if req.action_id == "download_file" {
+            let _ = toast_tx.send(download_file(&transport, &req).await);
+            return;
+        }
         match transport.dispatch_ui_action(&req).await {
             Ok(res) => {
                 if let Some(msg) = res.message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
@@ -281,6 +285,23 @@ fn spawn_action(
         }
         let _ = notify_tx.send(RefreshSignal::ActionFinished);
     });
+}
+
+async fn download_file(transport: &UiTransport, req: &UiActionReq) -> String {
+    let Some(name) = nacho_host_local::client::suggested_download_name(req) else {
+        return "Invalid download name".into();
+    };
+    let Some(dir) = std::env::home_dir().map(|home| home.join("Downloads")) else {
+        return "No downloads directory".into();
+    };
+    if let Err(err) = tokio::fs::create_dir_all(&dir).await {
+        return format!("Cannot create Downloads: {err}");
+    }
+    let path = dir.join(name);
+    match transport.save_download(req, &path).await {
+        Ok(()) => format!("Saved {}", path.display()),
+        Err(err) => err.to_string(),
+    }
 }
 
 fn has_spinner(node: Option<&UiNode>) -> bool {

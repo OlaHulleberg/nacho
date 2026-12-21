@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -304,9 +305,36 @@ def changes(state):
     print(json.dumps(dict(source="boat_vm", bases=bases, files=files, deleted_files=deleted, status=status, diffs=diffs)))
 
 
+def read_bytes():
+    parts = os.environ["NACHO_READ_PATH"].split("/")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(root, flags | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            if not part or part.startswith(".") or "\\" in part:
+                raise ValueError("Invalid workspace path")
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        info = os.fstat(fd)
+        limit = 4 * 1024 * 1024
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError("Expected a regular file up to 4 MiB")
+        with os.fdopen(fd, "rb", closefd=False) as file:
+            data = file.read(limit + 1)
+        if len(data) != info.st_size:
+            raise ValueError("File changed during read")
+        print(json.dumps(dict(size_bytes=len(data), bytes_base64=base64.b64encode(data).decode())))
+    finally:
+        os.close(fd)
+
+
 root.parent.mkdir(parents=True, exist_ok=True)
 with root.with_name(".nacho-lock").open("a") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
+    if operation == "read_bytes":
+        read_bytes()
+        sys.exit(0)
     saved = json.loads(baseline.read_bytes()) if baseline.exists() else None
     if operation == "changes":
         changes(saved)

@@ -26,6 +26,7 @@ pub(crate) async fn dispatch<H: Host>(
         "unregister_plugin" => unregister_plugin(host, decode(input)?).await,
         "set_disabled_builtins" => set_disabled_builtins(host, decode(input)?).await,
         "invoke" => invoke(host, decode(input)?).await,
+        "read_attachment" => execute::outputs::download(host, decode(input)?).await,
         _ => Err(unknown(service, method)),
     }
 }

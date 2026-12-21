@@ -612,6 +612,7 @@ async fn dispatch(
             let result = handle_exec(plugin, input).await?;
             Payload::json(&result)
         }
+        "read_container_file" => read_container_file(plugin, input.parse_json()?).await,
         "workspace" => {
             let request: ExecWorkspaceReq = input.parse_json()?;
             let result: ExecWorkspaceRes = plugin.handle_workspace(request).await?;
@@ -619,6 +620,27 @@ async fn dispatch(
         }
         other => Err(KernelError::plugin("unknown_method", other)),
     }
+}
+
+async fn read_container_file(
+    plugin: &CfExecRouterPlugin,
+    mut req: nacho_contracts::workspace::ReadFileReq,
+) -> Result<Payload, KernelError> {
+    let ctx = plugin.mounted_ctx().ok_or_else(|| plugin_err("unavailable", "No workspace"))?;
+    req.session_id = plugin.workspace_session_id(&req.session_id).await;
+    let pool: nacho_contracts::sandbox::ListSandboxesRes =
+        sandbox_cf::pool_call(&plugin.env, "list", &serde_json::Value::Null)
+            .await
+            .map_err(|err| plugin_err("pool_unavailable", err))?;
+    if let Some(id) = pool.session_assignments.get(&req.session_id) {
+        let provider = pool.providers.iter().find(|view| view.provider.id == *id)
+            .ok_or_else(|| plugin_err("unavailable", "Workspace provider unavailable"))?;
+        return ctx.call_service(&provider.provider.service, "read_bytes", Payload::json(&req)?).await;
+    }
+    let data = container_cf::read_bytes(&plugin.env, &req)
+        .await
+        .map_err(|err| plugin_err("unavailable", err))?;
+    Payload::json(&data)
 }
 
 async fn handle_exec(

@@ -1,0 +1,256 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use nacho_contracts::exec::ExecWorkspaceReq;
+use nacho_contracts::file_store::{
+    AttachmentRef, FileDownload, MAX_OUTPUT_FILE_BYTES, ReadBytesRes, ReadOutputFileReq,
+};
+use nacho_contracts::services;
+use nacho_contracts::session::AppendEventReq;
+use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
+use nacho_contracts::workspace::ReadFileReq;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::host::{Host, HostError, call_json, call_void, decode, encode};
+
+const NAMESPACE: &str = "tool_outputs_v1";
+const CHUNK: usize = 512 * 1024;
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Source {
+    #[default]
+    Workspace,
+    Container,
+}
+
+#[derive(Deserialize)]
+struct Args {
+    path: String,
+    #[serde(default)]
+    source: Source,
+}
+
+fn filename(path: &str) -> Result<&str, HostError> {
+    let name = path.rsplit('/').next().unwrap_or_default();
+    if path.len() > 1024
+        || name.len() > 200
+        || path.trim() != path
+        || name.trim() != name
+        || path.contains(['\\', ':'])
+        || path.chars().any(char::is_control)
+        || path.split('/').any(|p| p.is_empty() || p.starts_with('.'))
+    {
+        return Err(HostError::new(
+            "invalid_path",
+            "Use a non-hidden workspace-relative file path",
+        ));
+    }
+    Ok(name)
+}
+
+fn mime(name: &str) -> &'static str {
+    match name
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "zip" => "application/zip",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "md" => "text/markdown",
+        "txt" => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
+fn too_large() -> HostError {
+    HostError::new("file_too_large", "Attachments must be 4 MiB or smaller")
+}
+
+fn unavailable() -> HostError {
+    HostError::new("file_unavailable", "Attachment missing or incomplete")
+}
+
+fn checked_bytes(data: ReadBytesRes) -> Result<Vec<u8>, HostError> {
+    if data.size_bytes > MAX_OUTPUT_FILE_BYTES
+        || data.bytes_base64.len() > 4 * (MAX_OUTPUT_FILE_BYTES as usize).div_ceil(3)
+    {
+        return Err(too_large());
+    }
+    let bytes = STANDARD
+        .decode(data.bytes_base64)
+        .map_err(|_| unavailable())?;
+    if data.size_bytes != bytes.len() as u64 {
+        return Err(unavailable());
+    }
+    Ok(bytes)
+}
+
+async fn workspace(host: &impl Host, req: &ReadFileReq) -> Result<Vec<u8>, HostError> {
+    if let Some(project) = super::project_info(host, &req.session_id).await {
+        let local = json!({"root": project.root_path, "path": req.path});
+        match call_json(host, services::FS_LOCAL, "read_bytes", &local).await {
+            Ok(data) => return checked_bytes(data),
+            Err(err) if super::service_unavailable(&err, services::FS_LOCAL) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let request = ExecWorkspaceReq {
+        session_id: req.session_id.clone(),
+        op: "read_files".into(),
+        paths: vec![req.path.clone()],
+        ..Default::default()
+    };
+    let content = match super::exec_workspace(host, &request).await? {
+        Some(mut result) => result.files.remove(&req.path).ok_or_else(|| {
+            HostError::new(
+                "not_found",
+                "Not in the workspace. For Linux sandbox files use source=container.",
+            )
+        })?,
+        None => super::read_workspace(host, &req.session_id, &req.path).await?,
+    };
+    Ok(content.into_bytes())
+}
+
+fn file_id(session: &str, name: &str, bytes: &[u8]) -> String {
+    let digest = Sha256::new()
+        .chain_update((session.len() as u64).to_be_bytes())
+        .chain_update(session)
+        .chain_update(name)
+        .chain_update([0])
+        .chain_update(bytes)
+        .finalize();
+    use std::fmt::Write as _;
+    let mut id = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(id, "{byte:02x}");
+    }
+    id
+}
+
+async fn put(host: &impl Host, key: String, value: Value) -> Result<(), HostError> {
+    let req = KvPutReq {
+        namespace: NAMESPACE.into(),
+        key,
+        value,
+    };
+    call_void(host, services::STORAGE, "kv_put", &req).await
+}
+
+async fn get(host: &impl Host, key: String) -> Result<Value, HostError> {
+    let req = KvGetReq {
+        namespace: NAMESPACE.into(),
+        key,
+    };
+    let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await?;
+    res.value.ok_or_else(unavailable)
+}
+
+async fn save(
+    host: &impl Host,
+    session: &str,
+    name: &str,
+    bytes: &[u8],
+) -> Result<AttachmentRef, HostError> {
+    if bytes.len() as u64 > MAX_OUTPUT_FILE_BYTES {
+        return Err(too_large());
+    }
+    let file = AttachmentRef {
+        id: file_id(session, name, bytes),
+        name: name.into(),
+        mime_type: mime(name).into(),
+        size_bytes: bytes.len() as u64,
+    };
+    let key = format!("{session}:{}", file.id);
+    for (index, chunk) in bytes.chunks(CHUNK).enumerate() {
+        put(
+            host,
+            format!("{key}:{index}"),
+            Value::String(STANDARD.encode(chunk)),
+        )
+        .await?;
+    }
+    put(host, key, encode(&file)?).await?;
+    Ok(file)
+}
+
+pub(crate) async fn attach(
+    host: &impl Host,
+    request: &InvokeToolReq,
+) -> Result<InvokeToolRes, HostError> {
+    let args: Args = super::decode_args(&request.arguments)?;
+    let path = args.path.strip_prefix("./").unwrap_or(&args.path);
+    let name = filename(path)?;
+    let req = ReadFileReq {
+        session_id: request.session_id.clone(),
+        path: path.into(),
+    };
+    let bytes = match args.source {
+        Source::Workspace => workspace(host, &req).await?,
+        Source::Container => {
+            checked_bytes(call_json(host, services::EXEC, "read_container_file", &req).await?)?
+        }
+    };
+    let file = save(host, &req.session_id, name, &bytes).await?;
+    let mut payload = encode(&file)?;
+    payload["session_id"] = json!(req.session_id);
+    let event = AppendEventReq {
+        session_id: req.session_id,
+        kind: "assistant_attachment".into(),
+        payload,
+    };
+    call_void(host, services::SESSION, "append_event", &event).await?;
+    Ok(InvokeToolRes {
+        ok: true,
+        summary: format!("Attached {name} ({} bytes)", file.size_bytes),
+        output: String::new(),
+        file_path: Some(req.path),
+        additions: 0,
+        deletions: 0,
+        backend_used: None,
+        exit_code: None,
+        images: Vec::new(),
+        pending: None,
+    })
+}
+
+pub(crate) async fn download(host: &impl Host, req: ReadOutputFileReq) -> Result<Value, HostError> {
+    if req.id.len() != 64 || !req.id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(unavailable());
+    }
+    let key = format!("{}:{}", req.session_id, req.id);
+    let file: AttachmentRef = decode(get(host, key.clone()).await?)?;
+    if file.size_bytes > MAX_OUTPUT_FILE_BYTES
+        || file.id != req.id
+        || filename(&file.name)? != file.name
+    {
+        return Err(unavailable());
+    }
+    let mut bytes = Vec::with_capacity(file.size_bytes as usize);
+    for index in 0..(file.size_bytes as usize).div_ceil(CHUNK) {
+        let part: String = decode(get(host, format!("{key}:{index}")).await?)?;
+        let size = (file.size_bytes as usize - index * CHUNK).min(CHUNK);
+        let chunk = checked_bytes(ReadBytesRes {
+            bytes_base64: part,
+            size_bytes: size as u64,
+        })?;
+        bytes.extend(chunk);
+    }
+    if file_id(&req.session_id, &file.name, &bytes) != file.id {
+        return Err(unavailable());
+    }
+    encode(&FileDownload {
+        file,
+        bytes_base64: STANDARD.encode(bytes),
+    })
+}

@@ -1,3 +1,6 @@
+#[path = "workspace_bytes.rs"]
+mod binary;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -266,6 +269,7 @@ impl LocalWorkspacePlugin {
     fn dispatch_fs(&self, method: &str, input: Payload) -> Result<Payload, KernelError> {
         match method {
             "read" => fs_read(input.parse_json()?),
+            "read_bytes" => binary::read(input.parse_json()?),
             "write" => {
                 let req: LocalFsWriteReq = input.parse_json()?;
                 let root = req.root.clone();
