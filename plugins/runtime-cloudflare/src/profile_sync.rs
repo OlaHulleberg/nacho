@@ -119,7 +119,7 @@ fn hash(key: &str, v: &Value) -> String {
         }
     }
     canonical.sort_all_objects();
-    format!("{:x}", Sha256::digest(canonical.to_string()))
+    hex_lower(Sha256::digest(canonical.to_string()))
 }
 
 impl Baseline {
@@ -500,4 +500,14 @@ async fn sync(host: &impl Host, c: &CloudflareConfig, mode: SyncMode) -> Result<
     Ok(
         json!({"ok":true,"last_pull_rev":state.last_pull_rev,"hydrated":true,"pushed":count,"summary":summary}),
     )
+}
+
+fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }

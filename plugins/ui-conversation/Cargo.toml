@@ -9,7 +9,7 @@ description = "Stateless centered conversation stream and composer provider for 
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-getrandom = "0.3"
+getrandom = "0.4"
 nacho-contracts = { path = "../../crates/nacho-contracts" }
 nacho-sdk = { path = "../../crates/nacho-sdk" }
 nacho-kernel = { path = "../../crates/nacho-kernel", optional = true }

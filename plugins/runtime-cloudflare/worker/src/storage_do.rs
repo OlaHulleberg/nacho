@@ -94,12 +94,12 @@ fn char_count(text: &str) -> i64 {
 fn value_fingerprint(value_json: &str) -> (String, usize) {
     if let Ok(text) = serde_json::from_str::<String>(value_json) {
         return (
-            format!("{:x}", Sha256::digest(text.as_bytes())),
+            hex_lower(Sha256::digest(text.as_bytes())),
             text.len(),
         );
     }
     (
-        format!("{:x}", Sha256::digest(value_json.as_bytes())),
+        hex_lower(Sha256::digest(value_json.as_bytes())),
         value_json.len(),
     )
 }
@@ -413,13 +413,13 @@ impl DoSqliteStoragePlugin {
             .map(|entry| {
                 let (sha256, size_bytes) = match entry.value.as_str() {
                     Some(text) => (
-                        format!("{:x}", Sha256::digest(text.as_bytes())),
+                        hex_lower(Sha256::digest(text.as_bytes())),
                         text.len(),
                     ),
                     None => {
                         let raw = serde_json::to_string(&entry.value).unwrap_or_default();
                         (
-                            format!("{:x}", Sha256::digest(raw.as_bytes())),
+                            hex_lower(Sha256::digest(raw.as_bytes())),
                             raw.len(),
                         )
                     }
@@ -917,4 +917,14 @@ impl PluginInstance for DoSqliteStoragePlugin {
             dispatch(self, caller, method, input).await
         })
     }
+}
+
+fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }

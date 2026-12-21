@@ -355,7 +355,7 @@ fn managed_apply_revalidates_current_worker_without_leaving_ready() {
         "tools":{"cf":"1.2.0"}, "variants":{}
     })
     .to_string();
-    let sums = format!("{:x}  cf-build-output.json", Sha256::digest(&index));
+    let sums = format!("{}  cf-build-output.json", hex_lower(Sha256::digest(&index)));
     let health = json!({"ok":true, "worker_api":6, "release":release(2)});
     *host.http_responses.lock().unwrap() = [sums, "{}".into(), index, health.to_string()]
         .map(|body| json!({"status":200,"body":body,"headers":{}}))
@@ -458,7 +458,7 @@ fn signed_bundle(seq: u64) -> (String, String) {
         "tools": {"cf": "1.2.0"}, "variants": {}
     })
     .to_string();
-    let sums = format!("{:x}  cf-build-output.json", Sha256::digest(&index));
+    let sums = format!("{}  cf-build-output.json", hex_lower(Sha256::digest(&index)));
     (sums, index)
 }
 
@@ -604,7 +604,7 @@ fn health_body(seq: u64) -> String {
 
 fn digest(data: impl AsRef<[u8]>) -> String {
     use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(data))
+    hex_lower(Sha256::digest(data))
 }
 
 fn lease_bundle() -> (String, String, Vec<u8>) {
@@ -904,4 +904,14 @@ fn background_missing_cf_reports_skipped_without_failed_state() {
             .iter()
             .all(|request| !request.command.contains("cf deploy"))
     );
+}
+
+fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }

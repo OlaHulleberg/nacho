@@ -272,7 +272,7 @@ async fn reject_early_push(state: &Shared, base: &str) {
     let nonce = "stale-device-nonce";
     state.lock().unwrap().challenge = Some((
         format!("nacho/enroll/{challenge_id}"),
-        json!({"nonce_sha256":format!("{:x}", Sha256::digest(nonce)), "expires_at_ms":300_000}),
+        json!({"nonce_sha256":hex_lower(Sha256::digest(nonce)), "expires_at_ms":300_000}),
     ));
     let client = reqwest::Client::new();
     let response = client
@@ -375,4 +375,14 @@ async fn desktop_and_laptop_sync() {
     assert_eq!(action(&b, "sync_now").await["pushed"], 0);
     delta_and_revoke(&a, &b, result["device_id"].clone()).await;
     server.abort();
+}
+
+fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }

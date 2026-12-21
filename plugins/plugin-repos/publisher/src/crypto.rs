@@ -65,7 +65,7 @@ pub struct SignedRepoIndex {
 
 pub fn generate_keypair() -> Result<(String, String, String), String> {
     let mut seed = [0u8; 32];
-    getrandom::getrandom(&mut seed).map_err(|err| format!("rng failed: {err}"))?;
+    getrandom::fill(&mut seed).map_err(|err| format!("rng failed: {err}"))?;
     let signing = SigningKey::from_bytes(&seed);
     let verifying = signing.verifying_key();
     let priv_hex = encode_hex(&signing.to_bytes());

@@ -56,7 +56,7 @@ async fn deployment<H: Host>(host: &H, grant: &Grant) -> Result<String, HostErro
         return Ok(id);
     }
     let id = stream::random_bytes_32().ok_or_else(interrupted)?;
-    let id = format!("local-{:x}", Sha256::digest(id));
+    let id = format!("local-{}", hex_lower(Sha256::digest(id)));
     if compare_put(host, key, Value::Null, json!(id)).await? {
         return Ok(id);
     }
@@ -67,7 +67,7 @@ async fn deployment<H: Host>(host: &H, grant: &Grant) -> Result<String, HostErro
 
 fn identity(deployment: &str, session: &str, turn: u64) -> String {
     let key = json!([deployment, session, turn]).to_string();
-    format!("{:x}", Sha256::digest(key.as_bytes()))
+    hex_lower(Sha256::digest(key.as_bytes()))
 }
 
 pub(crate) async fn active<H: Host>(host: &H, session_id: &str) -> bool {
@@ -235,4 +235,14 @@ impl Receipt {
         };
         crate::api::parse_turn(host, endpoint, req, &body).await
     }
+}
+
+fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }

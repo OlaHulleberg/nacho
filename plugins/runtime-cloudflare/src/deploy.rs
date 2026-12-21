@@ -66,7 +66,7 @@ fn header_value(headers: &BTreeMap<String, String>, name: &str) -> Option<String
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex_lower(Sha256::digest(bytes))
 }
 
 fn build_download_request(base: &str, name: &str, if_none_match: Option<&str>) -> HttpRequest {
@@ -375,4 +375,14 @@ impl VerifiedRelease {
         archive::verify_archive(&archive, record.files)?;
         Ok(format!("{}\n{encoded}", encoded.len()))
     }
+}
+
+fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }

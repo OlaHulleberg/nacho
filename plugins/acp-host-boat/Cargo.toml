@@ -12,7 +12,7 @@ icon = "../boat-client/icon.svg"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 nacho-boat-client = { path = "../boat-client" }
 nacho-contracts = { path = "../../crates/nacho-contracts" }
 nacho-sdk = { path = "../../crates/nacho-sdk" }

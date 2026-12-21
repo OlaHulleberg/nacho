@@ -15,7 +15,7 @@ pub struct Stamp {
 impl Stamp {
     pub fn new(content: &str) -> Self {
         Self {
-            sha256: format!("{:x}", Sha256::digest(content.as_bytes())),
+            sha256: hex_lower(Sha256::digest(content.as_bytes())),
             size: content.len(),
         }
     }
@@ -88,7 +88,7 @@ impl Commit {
                 &self.hydration,
             ))?,
         };
-        Ok(format!("{:x}", Sha256::digest(data)))
+        Ok(hex_lower(Sha256::digest(data)))
     }
 }
 
@@ -149,6 +149,16 @@ pub fn valid_path(path: &str) -> bool {
             .any(|p| matches!(p, "" | "." | ".." | ".git"))
 }
 
+fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,7 +186,7 @@ mod tests {
             &legacy.hydration,
         ))
         .unwrap();
-        let expected = format!("{:x}", Sha256::digest(encoded));
+        let expected = hex_lower(Sha256::digest(encoded));
         assert_eq!(legacy.revision("session").unwrap(), expected);
         let with_origin = Commit {
             manifest,
@@ -203,3 +213,4 @@ mod tests {
         }
     }
 }
+

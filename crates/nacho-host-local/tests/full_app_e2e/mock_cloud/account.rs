@@ -154,7 +154,7 @@ impl AccountStore {
             .challenges
             .remove(&key)
             .ok_or((401, "invalid_challenge"))?;
-        let expected = format!("{:x}", Sha256::digest(nonce.as_bytes()));
+        let expected = hex_lower(Sha256::digest(nonce.as_bytes()));
         if proof["nonce_sha256"].as_str() != Some(expected.as_str()) {
             return Err((401, "invalid_nonce"));
         }
@@ -399,4 +399,14 @@ impl AccountStore {
             .collect();
         json!({ "threads": matches })
     }
+}
+
+fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }

@@ -445,7 +445,7 @@ fn list_files_op(request: &WorkspaceRpcReq) -> WorkspaceRpcRes {
 fn fingerprints_op(request: &WorkspaceRpcReq) -> WorkspaceRpcRes {
     let mut fingerprints = BTreeMap::new();
     for (path, content) in &request.files {
-        let sha256 = format!("{:x}", Sha256::digest(content.as_bytes()));
+        let sha256 = hex_lower(Sha256::digest(content.as_bytes()));
         fingerprints.insert(
             path.clone(),
             FileFingerprint {
@@ -478,4 +478,14 @@ fn commit_op(request: &WorkspaceRpcReq) -> WorkspaceRpcRes {
     res.modified = modified;
     res.deleted = deleted;
     res
+}
+
+fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }

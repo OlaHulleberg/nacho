@@ -35,7 +35,7 @@ async fn stage(
     for (name, text) in batch["files"].as_object().into_iter().flatten() {
         let text = text.as_str().unwrap_or_default();
         let stamp =
-            json!({"sha256":format!("{:x}",Sha256::digest(text.as_bytes())),"size":text.len()});
+            json!({"sha256":hex_lower(Sha256::digest(text.as_bytes())),"size":text.len()});
         remote.staged.insert(name.clone(), stamp.clone());
         ack["staged"][name] = stamp;
     }
@@ -367,7 +367,7 @@ async fn nacho_checkout_uploads_the_desktop_lockfile() -> Result<(), Box<dyn Err
         "plugins/plugin-repos/worker/src/storefront/art.css",
     ] {
         let bytes = fs::read(root.join(path))?;
-        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let hash = hex_lower(Sha256::digest(&bytes));
         assert_eq!(files[path], json!({"sha256":hash,"size":bytes.len()}));
         println!("{path} committed {} bytes", bytes.len());
     }
@@ -377,4 +377,14 @@ async fn nacho_checkout_uploads_the_desktop_lockfile() -> Result<(), Box<dyn Err
         serde_json::to_vec(&committed)?.len()
     );
     Ok(())
+}
+
+fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }

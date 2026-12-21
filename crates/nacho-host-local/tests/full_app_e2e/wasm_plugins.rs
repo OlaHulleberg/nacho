@@ -163,7 +163,7 @@ pub async fn install_wasm_batch(
             plugin_id: bundle.plugin_id.clone(),
             version: bundle.version.clone(),
             min_contracts_version: CONTRACTS_VERSION.to_owned(),
-            sha256: format!("{:x}", Sha256::digest(&bundle.bytes)),
+            sha256: hex_lower(Sha256::digest(&bundle.bytes)),
             wasm_base64: base64::engine::general_purpose::STANDARD.encode(&bundle.bytes),
         })
         .collect();
@@ -179,4 +179,14 @@ pub async fn install_wasm_batch(
         .map_err(|e| format!("kernel_control.install_batch failed: {e}"))?;
     out.parse_json()
         .map_err(|e| format!("parse install_batch response: {e}"))
+}
+
+fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }

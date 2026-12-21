@@ -87,7 +87,7 @@ pub(crate) fn token_digest(domain: &[u8], token: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(domain);
     hasher.update(token.as_bytes());
-    format!("{:x}", hasher.finalize())
+    hex_lower(hasher.finalize())
 }
 
 pub(crate) fn handle_digest(handle: &str) -> String {
@@ -496,4 +496,14 @@ pub(crate) fn invocation_json(row: &InvocationRow) -> Value {
         "deadline_ms": row.deadline_ms,
         "state": row.state,
     })
+}
+
+fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
