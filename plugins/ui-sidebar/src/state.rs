@@ -39,7 +39,11 @@ pub(crate) struct PendingSignOut {
 pub(crate) struct ArchiveUndo {
     pub session_id: String,
     pub reopen: bool,
+    #[serde(default)]
+    pub expires_at_ms: u64,
 }
+
+pub(crate) const UNDO_MOTION_MS: u32 = 160;
 
 impl SidebarUiState {
     pub(crate) fn title_field(&self, id: &str) -> String {
@@ -113,12 +117,15 @@ pub(crate) async fn load_sidebar_ui<H: Host>(host: &H) -> SidebarUiState {
         namespace: NAMESPACE.to_owned(),
         key: SIDEBAR_UI_KEY.to_owned(),
     };
-    call_json::<_, _, KvGetRes>(host, services::STORAGE, "kv_get", &request)
-        .await
-        .ok()
-        .and_then(|res| res.value)
-        .and_then(|val| serde_json::from_value(val).ok())
-        .unwrap_or_default()
+    let mut ui: SidebarUiState =
+        call_json::<_, _, KvGetRes>(host, services::STORAGE, "kv_get", &request)
+            .await
+            .ok()
+            .and_then(|res| res.value)
+            .and_then(|val| serde_json::from_value(val).ok())
+            .unwrap_or_default();
+    ui.undo = ui.undo.filter(|undo| undo.expires_at_ms > host.now_ms());
+    ui
 }
 
 pub(crate) async fn save_sidebar_ui<H: Host>(
@@ -138,12 +145,12 @@ pub(crate) async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
         .await
 }
 
+pub(crate) fn rail_update() -> Value {
+    json!({ "kind": "state", "slot": "left_rail" })
+}
+
 pub(crate) async fn emit_rail_updated<H: Host>(host: &H) -> Result<(), HostError> {
-    host.emit(
-        topics::UI_UPDATED,
-        json!({ "kind": "state", "slot": "left_rail" }),
-    )
-    .await
+    host.emit(topics::UI_UPDATED, rail_update()).await
 }
 
 pub(crate) fn payload_string(payload: &Value, key: &str) -> Option<String> {

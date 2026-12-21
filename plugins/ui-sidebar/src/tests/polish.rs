@@ -115,7 +115,10 @@ fn archived_scroll_stays_bounded_and_neighbor_keys_survive_reversals() {
     action(&host, "archive_session", json!({"session_id":"last"}));
     action(&host, "undo_archive", undo);
     let root = tree(&host);
-    assert_eq!(root.to_string().matches("undo_archive").count(), 1);
+    assert_eq!(
+        root.to_string().matches(r#""id":"undo-archive""#).count(),
+        1
+    );
     let current = find(&root, "undo-archive").expect("undo")["payload"].clone();
     assert_eq!(current["session_id"], "last");
     action(&host, "undo_archive", current);
@@ -123,6 +126,80 @@ fn archived_scroll_stays_bounded_and_neighbor_keys_survive_reversals() {
     assert!(find(&root, "undo-archive").is_none());
     assert!(find(&root, "thread-restore-middle").is_some());
     assert!(find(&root, "thread-archive-last").is_some());
+}
+
+fn undo_timing(host: &FakeHost) -> (u64, u64) {
+    let timers = host.timers.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(timers.len(), 2);
+    for timer in timers.values() {
+        assert_eq!(timer.owner_plugin_id, crate::manifest::ID);
+        assert_eq!(timer.topic, topics::UI_UPDATED);
+        assert_eq!(timer.payload["slot"], "left_rail");
+    }
+    let slide = timers["nacho.ui.sidebar.undo.slide"].delay_ms;
+    let end = timers["nacho.ui.sidebar.undo.remove"].delay_ms;
+    assert_eq!(end, 5_000);
+    assert_eq!(end - slide, u64::from(crate::state::UNDO_MOTION_MS));
+    (slide, end)
+}
+
+#[test]
+fn archive_undo_slides_in_then_expires_without_another_action() {
+    let host = FakeHost::default();
+    host.seed_session("one", "First", None);
+    assert!(find(&tree(&host), "undo-archive").is_none());
+    action(&host, "archive_session", json!({"session_id":"one"}));
+    let root = tree(&host);
+    let button = find(&root, "undo-archive").expect("undo");
+    assert!(button["label"].is_null());
+    assert_eq!(button["icon"], "undo-2");
+    assert_eq!(button["variant"], "icon");
+    assert_eq!(button["tooltip"], "Undo archive");
+    let motion = |root: &Value| {
+        let dock = root["children"]
+            .as_array()
+            .expect("rail")
+            .iter()
+            .find(|child| child["children"][0]["id"] == "sidebar-archived-toggle")
+            .expect("dock");
+        dock["children"][1]["style"].clone()
+    };
+    let enter = motion(&root);
+    assert_eq!(enter["animation"]["kind"], "slide_right");
+    assert_eq!(enter["exit"]["kind"], "slide_left");
+    let (slide, end) = undo_timing(&host);
+
+    *host.now_ms.lock().expect("clock") = slide;
+    let exit = motion(&tree(&host));
+    assert_ne!(enter["key"], exit["key"]);
+    assert_eq!(exit["animation"]["kind"], "collapse_out");
+    *host.now_ms.lock().expect("clock") = end;
+    assert!(find(&tree(&host), "undo-archive").is_none());
+    action(&host, "undo_archive", button["payload"].clone());
+    action(&host, "toggle_archived", Value::Null);
+    assert!(find(&tree(&host), "thread-restore-one").is_some());
+}
+
+#[test]
+fn fresh_archive_restarts_undo_but_remount_does_not() {
+    let host = FakeHost::default();
+    for id in ["one", "two"] {
+        host.seed_session(id, id, None);
+        action(&host, "archive_session", json!({"session_id":id}));
+        *host.now_ms.lock().expect("clock") += 3_000;
+    }
+    let root = tree(&host);
+    let button = find(&root, "undo-archive").expect("new undo");
+    assert_eq!(button["payload"]["session_id"], "two");
+    assert_eq!(host.timers.lock().expect("timers").len(), 2);
+    host.timers.lock().expect("timers").clear();
+    block_on(api::mount(&host)).expect("mount");
+    assert_eq!(
+        host.timers.lock().expect("timers")["nacho.ui.sidebar.undo.remove"].delay_ms,
+        2_000
+    );
+    *host.now_ms.lock().expect("clock") += 2_000;
+    assert!(find(&tree(&host), "undo-archive").is_none());
 }
 
 #[test]

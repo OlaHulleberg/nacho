@@ -84,6 +84,7 @@ pub fn glyph(name: &str) -> &str {
 
 fn display_glyph(name: &str) -> &'static str {
     match name {
+        "undo-2" => "↶",
         "circle" => "○",
         "circle-dot" => "◉",
         "square-check" => "☑",
