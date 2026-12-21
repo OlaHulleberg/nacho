@@ -184,6 +184,50 @@ impl TurnHost {
         )
     }
 
+    pub(crate) async fn start_detached_turn(
+        &self,
+        kernel: &Kernel,
+        session_id: &str,
+        req: RunTurnReq,
+    ) -> Result<(), KernelError> {
+        let payload = Payload::json(&req)?;
+        let sql = self.sql();
+        let root_id = session_root(&sql, session_id);
+        let seq = account::root_seq(sql.clone(), session_id)?;
+        let guard = self
+            .hub
+            .try_begin_logical_turn(session_id, &root_id, seq)
+            .ok_or_else(|| {
+                KernelError::plugin(
+                    "turn_busy",
+                    "Another turn is already running on this thread.",
+                )
+            })?;
+        ensure_session_meta(kernel, session_id, None).await;
+        let meta = session_meta(&sql, session_id);
+        let start = account::Publication {
+            running: Some(true),
+            kind: meta.as_ref().map(|item| item.kind),
+            parent_session_id: meta.and_then(|item| item.parent_session_id),
+            ..Default::default()
+        };
+        account::publish(self.env.clone(), sql, session_id.to_owned(), start).await;
+        let turn = Turn {
+            session_id: session_id.to_owned(),
+            root_id,
+            method: "run_turn",
+            payload,
+            fallback_title: None,
+        };
+        let (tx, _rx) = oneshot::channel();
+        let kernel = kernel.clone();
+        let host = self.clone();
+        self.wait_until(async move {
+            host.execute_turn(kernel, turn, guard, tx).await;
+        });
+        Ok(())
+    }
+
     pub(crate) async fn run_logical_turn(
         &self,
         kernel: &Kernel,
@@ -310,6 +354,8 @@ impl TurnHost {
             clear_stale_loop_status(kernel, session_id).await;
             status.running = false;
             status.detail = None;
+        } else if !status.running && self.hub.is_root_session(session_id) {
+            status.running = true;
         }
         Ok(status)
     }

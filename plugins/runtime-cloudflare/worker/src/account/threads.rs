@@ -72,8 +72,12 @@ impl Thread {
 
     fn preserve_context(&mut self, old: &Self, has_meta: bool) {
         self.created_at_ms = old.created_at_ms;
-        self.project_id.clone_from(&old.project_id);
-        self.model_json.clone_from(&old.model_json);
+        if self.deleted || old.project_id.is_some() {
+            self.project_id.clone_from(&old.project_id);
+        }
+        if self.deleted || old.model_json.is_some() {
+            self.model_json.clone_from(&old.model_json);
+        }
         if self.deleted
             || self.title.trim().is_empty()
             || (!has_meta && !old.title.trim().is_empty())
@@ -203,6 +207,78 @@ impl Db {
             vec![body.into(), id.into()],
         )?;
         Ok(())
+    }
+
+    pub fn get_thread(&self, session_id: &str) -> Result<Value> {
+        if !valid_key(session_id) {
+            return Err(INVALID);
+        }
+        let Some(mut row) = self
+            .rows(
+                "SELECT * FROM threads WHERE session_id=? AND deleted=0",
+                vec![session_id.into()],
+            )?
+            .pop()
+        else {
+            return Ok(json!({ "thread": Value::Null }));
+        };
+        flag(&mut row, "archived");
+        flag(&mut row, "deleted");
+        Ok(json!({ "thread": row }))
+    }
+
+    pub fn list_threads(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+        include_subagents: bool,
+        now: i64,
+    ) -> Result<Value> {
+        let active: std::collections::BTreeSet<String> =
+            self.active_sessions(now)?.into_iter().collect();
+        let needle = query
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_lowercase);
+        let max = limit.clamp(1, 200);
+        let rows = self.rows(
+            "SELECT * FROM threads WHERE deleted=0 ORDER BY updated_at_ms DESC",
+            vec![],
+        )?;
+        let mut threads = Vec::new();
+        for mut row in rows {
+            flag(&mut row, "archived");
+            flag(&mut row, "deleted");
+            let thread: Thread = serde_json::from_value(row).map_err(|_| STORAGE)?;
+            if !include_subagents && thread.kind == SessionKind::Subagent {
+                continue;
+            }
+            if let Some(ref query) = needle
+                && !thread.title.to_lowercase().contains(query)
+                && !thread.session_id.to_lowercase().contains(query)
+            {
+                continue;
+            }
+            let running = active.contains(&thread.session_id);
+            threads.push(json!({
+                "session": {
+                    "id": thread.session_id,
+                    "title": thread.title,
+                    "title_source": thread.title_source,
+                    "parent_session_id": thread.parent_session_id,
+                    "forked_from_seq": thread.forked_from_seq.map(|n| n as u64),
+                    "kind": thread.kind,
+                    "archived": thread.archived,
+                    "created_at_ms": thread.created_at_ms as u64,
+                    "updated_at_ms": thread.updated_at_ms as u64,
+                },
+                "running": running,
+            }));
+            if threads.len() >= max {
+                break;
+            }
+        }
+        Ok(json!({ "threads": threads }))
     }
 
     pub fn search(&self, input: &str) -> Result<Value> {

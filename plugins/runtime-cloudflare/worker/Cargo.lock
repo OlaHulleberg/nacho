@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-host-cf"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "base64",
  "futures-channel",
@@ -764,8 +764,9 @@ dependencies = [
 
 [[package]]
 name = "nacho-orchestration"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
+ "getrandom",
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",

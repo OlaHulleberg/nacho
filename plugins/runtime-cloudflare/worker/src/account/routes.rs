@@ -249,6 +249,20 @@ impl Route<'_> {
             ("POST", "/internal/threads/upsert") => {
                 Some(body(self.req, 65_536).await.and_then(|input| upsert(self.state, input)))
             }
+            ("POST", "/internal/threads/list") => Some(
+                body(self.req, 4096).await.and_then(|input: Value| {
+                    let query = input["query"].as_str();
+                    let limit = input["limit"].as_u64().unwrap_or(50) as usize;
+                    let include_subagents = input["include_subagents"] == true;
+                    db.list_threads(query, limit, include_subagents, edge::now())
+                }),
+            ),
+            ("POST", "/internal/threads/get") => Some(
+                body(self.req, 4096).await.and_then(|input: Value| {
+                    let id = input["session_id"].as_str().ok_or(INVALID)?;
+                    db.get_thread(id)
+                }),
+            ),
             ("POST", "/internal/threads/heartbeat") => Some(
                 body(self.req, 4096).await.and_then(|input: Value| {
                     db.renew_active(input["session_id"].as_str().ok_or(INVALID)?, edge::now())?;

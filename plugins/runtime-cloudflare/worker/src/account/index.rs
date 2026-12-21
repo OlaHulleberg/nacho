@@ -41,6 +41,39 @@ impl Db {
         Ok((seq, body))
     }
 
+    fn kv_string(&self, namespace: &str, key: &str) -> Result<Option<String>> {
+        let row = self
+            .rows(
+                "SELECT value FROM kv WHERE namespace=? AND key=?",
+                vec![namespace.into(), key.into()],
+            )?
+            .pop();
+        Ok(row
+            .as_ref()
+            .and_then(|v| v["value"].as_str())
+            .and_then(|raw| serde_json::from_str::<String>(raw).ok())
+            .map(|text| text.trim().to_owned())
+            .filter(|text| super::valid_key(text)))
+    }
+
+    fn kv_object_json(&self, namespace: &str, key: &str) -> Result<Option<String>> {
+        let row = self
+            .rows(
+                "SELECT value FROM kv WHERE namespace=? AND key=?",
+                vec![namespace.into(), key.into()],
+            )?
+            .pop();
+        Ok(row
+            .as_ref()
+            .and_then(|v| v["value"].as_str())
+            .filter(|raw| {
+                super::sync::valid_json(raw)
+                    && serde_json::from_str::<serde_json::Value>(raw)
+                        .is_ok_and(|value| value.is_object())
+            })
+            .map(str::to_owned))
+    }
+
     pub fn snapshot(&self, id: &str, deleted: bool, now: i64) -> Result<Update> {
         let row = self
             .rows(
@@ -52,10 +85,16 @@ impl Db {
             .as_ref()
             .and_then(|v| v["value"].as_str())
             .and_then(|s| serde_json::from_str(s).ok());
-        let (last_seq, body) = if deleted {
-            (0, String::new())
+        let (last_seq, body, project_id, model_json) = if deleted {
+            (0, String::new(), None, None)
         } else {
-            self.recent(id)?
+            let (seq, body) = self.recent(id)?;
+            (
+                seq,
+                body,
+                self.kv_string("project_sessions", id)?,
+                self.kv_object_json("thread_model", id)?,
+            )
         };
         let title = meta.as_ref().map(|m| m.title.as_str()).unwrap_or_default();
         let title = title[..title.floor_char_boundary(4096)].to_owned();
@@ -72,8 +111,8 @@ impl Db {
                 .and_then(|m| m.forked_from_seq.map(|n| n as i64)),
             archived: meta.as_ref().is_some_and(|m| m.archived),
             runtime_id: "cloudflare".into(),
-            project_id: None,
-            model_json: None,
+            project_id,
+            model_json,
             created_at_ms: now,
             updated_at_ms: now,
         };
@@ -159,6 +198,29 @@ pub(crate) async fn notify_pool_changed(env: &worker::Env) {
     let body = serde_json::json!({});
     let send = super::edge::internal(env, "/internal/pool/notify", None, &body);
     let _ = crate::deadline::within(2000, send).await;
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn list_threads(
+    env: &worker::Env,
+    body: &serde_json::Value,
+) -> std::result::Result<serde_json::Value, nacho_kernel::KernelError> {
+    let send = super::edge::internal(env, "/internal/threads/list", None, body);
+    crate::deadline::within(5000, send)
+        .await
+        .ok_or_else(|| nacho_kernel::KernelError::plugin("timeout", "Account thread list timed out"))?
+        .map_err(|err| nacho_kernel::KernelError::plugin("account", err.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn get_thread(env: &worker::Env, id: &str) -> Option<serde_json::Value> {
+    let body = serde_json::json!({ "session_id": id });
+    let send = super::edge::internal(env, "/internal/threads/get", None, &body);
+    crate::deadline::within(3000, send)
+        .await
+        .and_then(|result| result.ok())
+        .and_then(|value| value.get("thread").cloned())
+        .filter(|value| !value.is_null())
 }
 
 #[cfg(target_arch = "wasm32")]

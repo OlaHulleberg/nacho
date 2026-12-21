@@ -1,5 +1,8 @@
 use std::sync::{Arc, Mutex};
 
+use nacho_contracts::orchestration::{
+    LaunchThreadRes, ReadThreadReq, ReadThreadRes, SendThreadRes, WaitThreadReq, WaitThreadRes,
+};
 use nacho_contracts::{services, topics};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::Value;
@@ -7,6 +10,7 @@ use serde_json::Value;
 use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
+use crate::peer::{ListThreadsReq, ListThreadsRes, PeerLaunchReq, PeerSendReq};
 use crate::tasks;
 
 pub trait BackgroundExecutor: Send + Sync + 'static {
@@ -15,9 +19,18 @@ pub trait BackgroundExecutor: Send + Sync + 'static {
     fn now_ms(&self) -> u64;
 }
 
+pub trait PeerThreads: Send + Sync + 'static {
+    fn launch_thread(&self, req: PeerLaunchReq) -> BoxFuture<'static, Result<LaunchThreadRes, KernelError>>;
+    fn list_threads(&self, req: ListThreadsReq) -> BoxFuture<'static, Result<ListThreadsRes, KernelError>>;
+    fn read_thread(&self, req: ReadThreadReq) -> BoxFuture<'static, Result<ReadThreadRes, KernelError>>;
+    fn send_to_thread(&self, req: PeerSendReq) -> BoxFuture<'static, Result<SendThreadRes, KernelError>>;
+    fn wait_thread(&self, req: WaitThreadReq) -> BoxFuture<'static, Result<WaitThreadRes, KernelError>>;
+}
+
 pub struct OrchestrationNativePlugin {
     ctx: Mutex<Option<Context>>,
     executor: Option<Arc<dyn BackgroundExecutor>>,
+    peers: Option<Arc<dyn PeerThreads>>,
 }
 
 impl OrchestrationNativePlugin {
@@ -25,6 +38,7 @@ impl OrchestrationNativePlugin {
         Self {
             ctx: Mutex::new(None),
             executor: None,
+            peers: None,
         }
     }
 
@@ -32,7 +46,13 @@ impl OrchestrationNativePlugin {
         Self {
             ctx: Mutex::new(None),
             executor: Some(executor),
+            peers: None,
         }
+    }
+
+    pub fn with_peer_threads(mut self, peers: Arc<dyn PeerThreads>) -> Self {
+        self.peers = Some(peers);
+        self
     }
 
     fn context(&self) -> Result<Context, KernelError> {
@@ -49,6 +69,7 @@ impl OrchestrationNativePlugin {
         ContextHost {
             ctx,
             executor: self.executor.clone(),
+            peers: self.peers.clone(),
         }
     }
 }
@@ -62,6 +83,7 @@ impl Default for OrchestrationNativePlugin {
 struct ContextHost {
     ctx: Context,
     executor: Option<Arc<dyn BackgroundExecutor>>,
+    peers: Option<Arc<dyn PeerThreads>>,
 }
 
 impl ContextHost {
@@ -174,6 +196,65 @@ impl Host for ContextHost {
             0
         }
     }
+
+    fn has_peer_threads(&self) -> bool {
+        self.peers.is_some()
+    }
+
+    fn peer_launch_thread<'a>(
+        &'a self,
+        req: PeerLaunchReq,
+    ) -> HostFuture<'a, Option<Result<LaunchThreadRes, HostError>>> {
+        let peers = self.peers.clone();
+        Box::pin(async move {
+            let peers = peers?;
+            Some(peers.launch_thread(req).await.map_err(host_error))
+        })
+    }
+
+    fn peer_list_threads<'a>(
+        &'a self,
+        req: ListThreadsReq,
+    ) -> HostFuture<'a, Option<Result<ListThreadsRes, HostError>>> {
+        let peers = self.peers.clone();
+        Box::pin(async move {
+            let peers = peers?;
+            Some(peers.list_threads(req).await.map_err(host_error))
+        })
+    }
+
+    fn peer_read_thread<'a>(
+        &'a self,
+        req: ReadThreadReq,
+    ) -> HostFuture<'a, Option<Result<ReadThreadRes, HostError>>> {
+        let peers = self.peers.clone();
+        Box::pin(async move {
+            let peers = peers?;
+            Some(peers.read_thread(req).await.map_err(host_error))
+        })
+    }
+
+    fn peer_send_to_thread<'a>(
+        &'a self,
+        req: PeerSendReq,
+    ) -> HostFuture<'a, Option<Result<SendThreadRes, HostError>>> {
+        let peers = self.peers.clone();
+        Box::pin(async move {
+            let peers = peers?;
+            Some(peers.send_to_thread(req).await.map_err(host_error))
+        })
+    }
+
+    fn peer_wait_thread<'a>(
+        &'a self,
+        req: WaitThreadReq,
+    ) -> HostFuture<'a, Option<Result<WaitThreadRes, HostError>>> {
+        let peers = self.peers.clone();
+        Box::pin(async move {
+            let peers = peers?;
+            Some(peers.wait_thread(req).await.map_err(host_error))
+        })
+    }
 }
 
 impl PluginInstance for OrchestrationNativePlugin {
@@ -284,7 +365,10 @@ fn response_json(payload: &Payload) -> Result<Value, HostError> {
 }
 
 fn host_error(error: KernelError) -> HostError {
-    HostError::new("kernel", error.to_string())
+    match error {
+        KernelError::Plugin { code, message } => HostError::new(code, message),
+        other => HostError::new("kernel", other.to_string()),
+    }
 }
 
 fn kernel_error(error: HostError) -> KernelError {

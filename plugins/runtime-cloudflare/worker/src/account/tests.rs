@@ -483,3 +483,157 @@ fn assert_decision_root_pages(db: &Db) {
     assert_eq!(second["roots"][0]["has_pending"], true);
     assert!(second["next"].is_null());
 }
+
+fn seed_session_do_db(tid: &str, model: &Value) -> Db {
+    let session_db = Db(rusqlite::Connection::open_in_memory().unwrap());
+    session_db
+        .0
+        .execute_batch(
+            "CREATE TABLE kv (namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (namespace, key));
+             CREATE TABLE logs (stream TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (stream, seq));",
+        )
+        .unwrap();
+    let rows = [
+        (
+            "sessions",
+            json!({
+                "id": tid,
+                "title": "Fix Boat Open PR flow",
+                "title_source": "seed",
+                "kind": "thread",
+                "archived": false,
+                "created_at_ms": 100,
+                "updated_at_ms": 100
+            })
+            .to_string(),
+        ),
+        ("project_sessions", json!("project-nacho").to_string()),
+        ("thread_model", model.to_string()),
+    ];
+    for (namespace, value) in rows {
+        session_db
+            .0
+            .execute(
+                "INSERT INTO kv(namespace, key, value) VALUES(?, ?, ?)",
+                rusqlite::params![namespace, tid, value],
+            )
+            .unwrap();
+    }
+    session_db
+}
+
+#[test]
+fn session_snapshot_includes_project_and_thread_model_and_list_threads_reads_live_state() {
+    let tid = "thread-11112222333344445555666677778888";
+    let model = json!({
+        "provider_id": "acp_opencode",
+        "model": "deepseek-v4",
+        "reasoning_effort": "high"
+    });
+    let update = seed_session_do_db(tid, &model).snapshot(tid, false, 500).unwrap();
+    assert_eq!(update.thread.project_id.as_deref(), Some("project-nacho"));
+    assert_eq!(
+        serde_json::from_str::<Value>(update.thread.model_json.as_deref().unwrap()).unwrap(),
+        model
+    );
+
+    let account_db = Db::memory();
+    account_db
+        .upsert(update.thread, Some((update.body, update.has_meta)))
+        .unwrap();
+    account_db.set_active(tid, true, 500).unwrap();
+
+    let sub = serde_json::from_value(json!({
+        "session_id": "sub-abc-1",
+        "title": "Child helper",
+        "title_source": "seed",
+        "kind": "subagent",
+        "parent_session_id": tid,
+        "runtime_id": "cloudflare",
+        "created_at_ms": 501,
+        "updated_at_ms": 501,
+        "last_seq": 1
+    }))
+    .unwrap();
+    account_db.upsert(sub, Some((String::new(), true))).unwrap();
+
+    let fetched = account_db.get_thread(tid).unwrap();
+    assert_eq!(fetched["thread"]["project_id"], "project-nacho");
+    assert_eq!(
+        serde_json::from_str::<Value>(fetched["thread"]["model_json"].as_str().unwrap()).unwrap(),
+        model
+    );
+
+    let top_only = account_db.list_threads(None, 50, false, 600).unwrap();
+    let items = top_only["threads"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["session"]["id"], tid);
+    assert_eq!(items[0]["running"], true);
+    assert_eq!(account_db.list_threads(None, 50, true, 600).unwrap()["threads"].as_array().unwrap().len(), 2);
+    assert_eq!(account_db.list_threads(Some("boat"), 50, true, 600).unwrap()["threads"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn session_snapshot_fills_missing_context_without_clobbering_synced_updates() {
+    let tid = "thread-aaaabbbbccccddddeeeeffff00001111";
+    let initial_model = json!({
+        "provider_id": "anthropic",
+        "model": "claude-sonnet"
+    });
+    let session_db = seed_session_do_db(tid, &initial_model);
+    let account_db = Db::memory();
+
+    let bare = serde_json::from_value(json!({
+        "session_id": tid,
+        "title": "Initial",
+        "title_source": "seed",
+        "kind": "thread",
+        "runtime_id": "cloudflare",
+        "created_at_ms": 100,
+        "updated_at_ms": 100,
+        "last_seq": 0
+    }))
+    .unwrap();
+    account_db.upsert(bare, None).unwrap();
+
+    let first_snap = session_db.snapshot(tid, false, 200).unwrap();
+    account_db
+        .upsert(first_snap.thread, Some((first_snap.body, first_snap.has_meta)))
+        .unwrap();
+    let filled = account_db.get_thread(tid).unwrap();
+    assert_eq!(filled["thread"]["project_id"], "project-nacho");
+    assert_eq!(
+        serde_json::from_str::<Value>(filled["thread"]["model_json"].as_str().unwrap()).unwrap(),
+        initial_model
+    );
+
+    let updated_model = json!({
+        "provider_id": "anthropic",
+        "model": "claude-opus"
+    });
+    let desktop_sync = serde_json::from_value(json!({
+        "session_id": tid,
+        "title": "Initial",
+        "title_source": "seed",
+        "kind": "thread",
+        "runtime_id": "cloudflare",
+        "project_id": "project-rebound",
+        "model_json": updated_model.to_string(),
+        "created_at_ms": 100,
+        "updated_at_ms": 300,
+        "last_seq": 1
+    }))
+    .unwrap();
+    account_db.upsert(desktop_sync, None).unwrap();
+
+    let later_snap = session_db.snapshot(tid, false, 400).unwrap();
+    account_db
+        .upsert(later_snap.thread, Some((later_snap.body, later_snap.has_meta)))
+        .unwrap();
+    let preserved = account_db.get_thread(tid).unwrap();
+    assert_eq!(preserved["thread"]["project_id"], "project-rebound");
+    assert_eq!(
+        serde_json::from_str::<Value>(preserved["thread"]["model_json"].as_str().unwrap()).unwrap(),
+        updated_model
+    );
+}

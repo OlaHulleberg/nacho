@@ -67,7 +67,7 @@ pub(crate) mod turns;
 use boot::Role;
 
 #[cfg(target_arch = "wasm32")]
-const SESSION_BINDING: &str = "NACHO_SESSION";
+pub(crate) const SESSION_BINDING: &str = "NACHO_SESSION";
 #[cfg(target_arch = "wasm32")]
 const NOT_FOUND: &str = "not_found";
 #[cfg(target_arch = "wasm32")]
@@ -77,7 +77,7 @@ const WORKER_API_VERSION: u32 = 6;
 #[cfg(target_arch = "wasm32")]
 const SSE_KEEPALIVE_SECS: u64 = 15;
 #[cfg(target_arch = "wasm32")]
-const PUBLIC_ORIGIN_HEADER: &str = "x-nacho-public-origin";
+pub(crate) const PUBLIC_ORIGIN_HEADER: &str = "x-nacho-public-origin";
 
 pub(crate) struct EventPoll {
     pub session_id: String,
@@ -737,7 +737,10 @@ impl NachoSessionDo {
         }
         if self.role == Role::Session
             && service == services::ORCHESTRATION
-            && matches!(method, "orchestrator_capabilities" | "delegate_task")
+            && matches!(
+                method,
+                "orchestrator_capabilities" | "delegate_task" | "launch_thread" | "send_to_thread"
+            )
         {
             hydrate_session_providers(kernel).await;
         }
@@ -1130,8 +1133,30 @@ impl NachoSessionDo {
         Ok(None)
     }
 
+    async fn dispatch_orchestration_internal(
+        &self,
+        path: &str,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        if self.role != Role::Session {
+            return not_found_response().map_err(worker_failure);
+        }
+        self.remember_origin(req);
+        let kernel = self.kernel().await?;
+        let ctx = crate::peer_threads::InternalContext {
+            state: &self.state,
+            env: &self.env,
+            kernel: &kernel,
+            turns: &self.turns,
+        };
+        crate::peer_threads::dispatch_internal(&ctx, path, req).await
+    }
+
     async fn dispatch(&self, req: &mut Request) -> Result<Response, KernelError> {
         let path = req.path();
+        if path.starts_with("/internal/orchestration/") {
+            return self.dispatch_orchestration_internal(&path, req).await;
+        }
         if path.starts_with("/internal/git/") {
             if self.role != Role::Session {
                 return not_found_response().map_err(worker_failure);

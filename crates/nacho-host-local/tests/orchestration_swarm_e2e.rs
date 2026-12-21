@@ -302,6 +302,15 @@ async fn remote_session_without_provider_keys_inherits_checkpoint_model_for_spaw
     )
     .await;
     assert!(launched.ok, "launch_thread failed: {}", launched.output);
+    let launch_res: nacho_contracts::orchestration::LaunchThreadRes =
+        serde_json::from_str(&launched.output).unwrap();
+    let launch_hex = launch_res
+        .session
+        .id
+        .strip_prefix("thread-")
+        .expect("launched thread id must use thread- prefix");
+    assert_eq!(launch_hex.len(), 32);
+    assert!(launch_hex.chars().all(|ch| ch.is_ascii_hexdigit()));
     let _ = invoke_tool(&kernel, "cf-root", "swarm_title", json!({ "title": "CF Swarm" })).await;
     let added = invoke_tool(
         &kernel,
