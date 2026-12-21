@@ -23,6 +23,7 @@ nacho-web-search-tavily = { path = "../../web-search-tavily", features = ["nativ
 nacho-commands = { path = "../../commands", features = ["native"] }
 nacho-durable-loop = { path = "../../durable-loop", features = ["native"] }
 nacho-orchestration = { path = "../../orchestration", features = ["native"] }
+nacho-automations = { path = "../../automations", features = ["native"] }
 nacho-swarm = { path = "../../swarm", features = ["native"] }
 nacho-github = { path = "../../github", features = ["native"] }
 nacho-decisions = { path = "../../decisions", features = ["native"] }

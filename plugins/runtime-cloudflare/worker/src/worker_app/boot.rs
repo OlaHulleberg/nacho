@@ -5,6 +5,7 @@ use llm::LlmNativePlugin;
 use nacho_accounts::AccountsNativePlugin;
 use nacho_acp_host_boat::AcpHostBoatNativePlugin;
 use nacho_acp_remote::AcpRemoteNativePlugin;
+use nacho_automations::AutomationsNativePlugin;
 use nacho_catalog_models_dev::CatalogModelsDevNativePlugin;
 use nacho_codemode::CodeModeNativePlugin;
 use nacho_commands::CommandsNativePlugin;
@@ -240,6 +241,7 @@ impl NachoSessionDo {
         ));
         plugins.push(Arc::new(GithubNativePlugin::cloud()));
         mount_timer(plugins, self.alarms.clone(), restoring);
+        plugins.push(Arc::new(AutomationsNativePlugin::new()));
     }
 
     fn ui_role_plugins(&self, plugins: &mut Plugins, sql: worker::SqlStorage) {

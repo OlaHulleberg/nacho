@@ -25,6 +25,7 @@ pub mod services {
     pub const COMMANDS: &str = "service.commands";
     pub const ORCHESTRATION: &str = "service.orchestration";
     pub const SWARM: &str = "service.swarm";
+    pub const AUTOMATIONS: &str = "service.automations";
     pub const GITHUB: &str = "service.github";
     pub const GITHUB_AUTHORITY: &str = "service.github_authority";
     pub const WORKSPACE_GIT: &str = "service.workspace_git";
@@ -68,6 +69,7 @@ pub mod topics {
     pub const UI_PATCH: &str = "ui.patch";
     pub const ORCHESTRATION_UPDATED: &str = "orchestration.updated";
     pub const SWARM_UPDATED: &str = "swarm.updated";
+    pub const AUTOMATIONS_UPDATED: &str = "automations.updated";
     pub const GITHUB_UPDATED: &str = "github.updated";
     pub const DECISIONS_UPDATED: &str = "decisions.updated";
     pub const USAGE_RECORDED: &str = "usage.recorded";

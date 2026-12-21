@@ -1,0 +1,394 @@
+use nacho_contracts::agent::SteerReq;
+use nacho_contracts::exec::CodeModeRunReq;
+use nacho_contracts::orchestration::{SendThreadReq, ThreadSendMode};
+use nacho_contracts::services;
+use nacho_contracts::timer::{CancelTimerReq, ScheduleTimerReq};
+use nacho_contracts::tools::TurnStatusReq;
+use serde_json::{Value, json};
+
+use crate::host::{Host, HostError, call_json, call_void, decode, encode, service_unavailable};
+use crate::manifest::{ID, TICK_TIMER_ID, TICK_TOPIC, UI_TOPIC};
+use crate::model::{
+    Action, Automation, CreateInput, Status, UpdateInput, advance_after_run, apply_update,
+    bounded_output, public_view, render_prompt, resume,
+};
+use crate::store;
+use crate::tools;
+
+const MAX_UPDATE_RETRIES: usize = 4;
+const MAX_TIMER_DELAY_MS: u64 = 86_400_000;
+const MIN_TIMER_DELAY_MS: u64 = 50;
+
+pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
+    tools::register_tools(host).await;
+    let _ = reschedule_timer(host).await;
+    Ok(())
+}
+
+pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
+    tools::unregister_tools(host).await;
+    let _ = call_void(
+        host,
+        services::TIMER,
+        "cancel",
+        &CancelTimerReq {
+            timer_id: TICK_TIMER_ID.to_owned(),
+        },
+    )
+    .await;
+    Ok(())
+}
+
+pub(crate) async fn dispatch<H: Host>(
+    host: &H,
+    service: &str,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    if service != services::AUTOMATIONS {
+        return Err(HostError::new(
+            "unknown_method",
+            format!("unsupported call {service}.{method}"),
+        ));
+    }
+    match method {
+        "invoke_tool" => encode(&tools::invoke_tool(host, decode(input)?).await?),
+        "list" => encode(&list_all(host).await?),
+        "tick" => {
+            tick(host).await;
+            Ok(Value::Null)
+        }
+        _ => Err(HostError::new(
+            "unknown_method",
+            format!("unsupported call {service}.{method}"),
+        )),
+    }
+}
+
+pub(crate) async fn list_all<H: Host>(host: &H) -> Result<Vec<Automation>, HostError> {
+    store::list(host).await
+}
+
+pub(crate) async fn create<H: Host>(
+    host: &H,
+    caller_session_id: &str,
+    input: CreateInput,
+) -> Result<Automation, HostError> {
+    input.trigger.validate()?;
+    let id = store::next_id(host).await?;
+    let now = host.now_ms();
+    let automation = input.build(caller_session_id, id, now)?;
+    store::save(host, &automation).await?;
+    emit_changed(host, &automation).await;
+    let _ = reschedule_timer(host).await;
+    Ok(automation)
+}
+
+pub(crate) async fn update<H: Host>(
+    host: &H,
+    input: UpdateInput,
+) -> Result<Automation, HostError> {
+    for _ in 0..MAX_UPDATE_RETRIES {
+        let Some(mut current) = store::load(host, &input.id).await? else {
+            return Err(not_found(&input.id));
+        };
+        let expected = current.clone();
+        let now = host.now_ms();
+        apply_update(&mut current, input.clone(), now)?;
+        if store::save_if_match(host, &expected, &current).await? {
+            emit_changed(host, &current).await;
+            let _ = reschedule_timer(host).await;
+            return Ok(current);
+        }
+    }
+    Err(HostError::new(
+        "conflict",
+        "automation changed concurrently; retry",
+    ))
+}
+
+pub(crate) async fn pause<H: Host>(host: &H, id: &str) -> Result<Automation, HostError> {
+    for _ in 0..MAX_UPDATE_RETRIES {
+        let Some(mut current) = store::load(host, id).await? else {
+            return Err(not_found(id));
+        };
+        let expected = current.clone();
+        if current.status != Status::Done {
+            current.status = Status::Paused;
+            current.updated_at_ms = host.now_ms();
+        }
+        if store::save_if_match(host, &expected, &current).await? {
+            emit_changed(host, &current).await;
+            let _ = reschedule_timer(host).await;
+            return Ok(current);
+        }
+    }
+    Err(HostError::new("conflict", "automation changed concurrently; retry"))
+}
+
+pub(crate) async fn resume_automation<H: Host>(host: &H, id: &str) -> Result<Automation, HostError> {
+    for _ in 0..MAX_UPDATE_RETRIES {
+        let Some(mut current) = store::load(host, id).await? else {
+            return Err(not_found(id));
+        };
+        let expected = current.clone();
+        resume(&mut current, host.now_ms());
+        if store::save_if_match(host, &expected, &current).await? {
+            emit_changed(host, &current).await;
+            let _ = reschedule_timer(host).await;
+            return Ok(current);
+        }
+    }
+    Err(HostError::new("conflict", "automation changed concurrently; retry"))
+}
+
+pub(crate) async fn delete<H: Host>(host: &H, id: &str) -> Result<(), HostError> {
+    if store::load(host, id).await?.is_none() {
+        return Err(not_found(id));
+    }
+    store::remove(host, id).await?;
+    let _ = host
+        .emit(UI_TOPIC, json!({ "action": "deleted", "id": id }))
+        .await;
+    let _ = reschedule_timer(host).await;
+    Ok(())
+}
+
+pub(crate) async fn run_now<H: Host>(host: &H, id: &str) -> Result<Automation, HostError> {
+    let Some(record) = store::load(host, id).await? else {
+        return Err(not_found(id));
+    };
+    let now = host.now_ms();
+    let (status, output) = execute_action(host, &record, now).await;
+    let Some(mut current) = store::load(host, id).await? else {
+        return Err(not_found(id));
+    };
+    let expected = current.clone();
+    advance_after_run(&mut current, now, false);
+    current.last_run_at_ms = Some(now);
+    current.last_status = Some(status);
+    current.last_output = Some(bounded_output(&output));
+    let _ = store::save_if_match(host, &expected, &current).await;
+    emit_changed(host, &current).await;
+    Ok(current)
+}
+
+pub(crate) async fn tick<H: Host>(host: &H) {
+    let now = host.now_ms();
+    let Ok(items) = store::list(host).await else {
+        return;
+    };
+    for item in items {
+        if !is_due(&item, now) {
+            continue;
+        }
+        process_due(host, item, now).await;
+    }
+    let _ = reschedule_timer(host).await;
+}
+
+fn is_due(item: &Automation, now: u64) -> bool {
+    item.status == Status::Active && item.next_run_at_ms.is_some_and(|at| at <= now)
+}
+
+async fn process_due<H: Host>(host: &H, record: Automation, now: u64) {
+    let mut claimed = record.clone();
+    if claimed.expires_at_ms.is_some_and(|expires| expires <= now) {
+        claimed.status = Status::Done;
+        claimed.next_run_at_ms = None;
+        claimed.updated_at_ms = now;
+        let _ = store::save_if_match(host, &record, &claimed).await;
+        emit_changed(host, &claimed).await;
+        return;
+    }
+    advance_after_run(&mut claimed, now, true);
+    if !matches!(store::save_if_match(host, &record, &claimed).await, Ok(true)) {
+        return;
+    }
+    let (status, output) = execute_action(host, &record, now).await;
+    if let Ok(Some(mut current)) = store::load(host, &record.id).await {
+        let expected = current.clone();
+        if current.run_count == claimed.run_count {
+            current.last_run_at_ms = Some(now);
+            current.last_status = Some(status);
+            current.last_output = Some(bounded_output(&output));
+            if matches!(store::save_if_match(host, &expected, &current).await, Ok(true)) {
+                emit_changed(host, &current).await;
+            }
+        }
+    }
+}
+
+async fn execute_action<H: Host>(
+    host: &H,
+    record: &Automation,
+    now: u64,
+) -> (String, String) {
+    match &record.action {
+        Action::Prompt { prompt } => match deliver_prompt(host, &record.target_session_id, prompt).await {
+            Ok(()) => ("delivered".to_owned(), format!("Prompted {}", record.target_session_id)),
+            Err(error) => ("delivery_failed".to_owned(), error.message),
+        },
+        Action::Code { .. } => run_code_action(host, record, now).await,
+    }
+}
+
+async fn run_code_action<H: Host>(
+    host: &H,
+    record: &Automation,
+    now: u64,
+) -> (String, String) {
+    let Action::Code {
+        code,
+        language,
+        prompt,
+    } = &record.action
+    else {
+        return ("code_error".to_owned(), "automation has no code action".to_owned());
+    };
+    let request = CodeModeRunReq {
+        session_id: record.target_session_id.clone(),
+        code: code.clone(),
+        language: language.clone(),
+        backend: Default::default(),
+        compute_tier: None,
+        timeout_ms: Some(15_000),
+        logical_session_id: None,
+        invocation: None,
+    };
+    let result: Result<nacho_contracts::exec::CodeModeRunRes, HostError> =
+        call_json(host, services::CODEMODE, "run", &request).await;
+    let response = match result {
+        Ok(response) => response,
+        Err(error) => return ("code_error".to_owned(), error.message),
+    };
+    if response.exit_code != 0 {
+        let detail = [response.stderr.trim(), response.stdout.trim()]
+            .into_iter()
+            .find(|text| !text.is_empty())
+            .unwrap_or("code exited non-zero");
+        return ("code_failed".to_owned(), detail.to_owned());
+    }
+    let output = response.stdout.trim();
+    if output.is_empty() {
+        return ("quiet".to_owned(), response.stderr);
+    }
+    let message = render_prompt(prompt.as_deref(), &record.name, output);
+    deliver_prompt(host, &record.target_session_id, &message)
+        .await
+        .map_or_else(
+            |error| ("delivery_failed".to_owned(), error.message),
+            |()| {
+                let stamp = format!("triggered at {now}: {output}");
+                ("triggered".to_owned(), stamp)
+            },
+        )
+}
+
+async fn deliver_prompt<H: Host>(host: &H, session_id: &str, prompt: &str) -> Result<(), HostError> {
+    if turn_running(host, session_id).await {
+        return steer_session(host, session_id, prompt).await;
+    }
+    let request = SendThreadReq {
+        thread_id: session_id.to_owned(),
+        message: prompt.to_owned(),
+        mode: ThreadSendMode::Auto,
+        wait: false,
+    };
+    let _: Value = call_json(host, services::ORCHESTRATION, "send_to_thread", &request).await?;
+    Ok(())
+}
+
+async fn turn_running<H: Host>(host: &H, session_id: &str) -> bool {
+    let request = TurnStatusReq {
+        session_id: session_id.to_owned(),
+    };
+    match call_json::<_, _, nacho_contracts::tools::TurnStatusRes>(
+        host,
+        services::RUNTIMES,
+        "turn_status",
+        &request,
+    )
+    .await
+    {
+        Ok(status) => status.running,
+        Err(error) if service_unavailable(&error) => {
+            call_json::<_, _, nacho_contracts::tools::TurnStatusRes>(
+                host,
+                services::LOOP,
+                "turn_status",
+                &request,
+            )
+            .await
+            .is_ok_and(|status| status.running)
+        }
+        Err(_) => false,
+    }
+}
+
+async fn steer_session<H: Host>(host: &H, session_id: &str, prompt: &str) -> Result<(), HostError> {
+    let request = SteerReq {
+        session_id: session_id.to_owned(),
+        content: prompt.to_owned(),
+        images: Vec::new(),
+        attachments: Vec::new(),
+        visible: true,
+    };
+    match call_json::<_, _, Value>(host, services::RUNTIMES, "steer", &request).await {
+        Ok(_) => Ok(()),
+        Err(error) if service_unavailable(&error) => {
+            let _: Value = call_json(host, services::LOOP, "steer", &request).await?;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) async fn reschedule_timer<H: Host>(host: &H) -> Result<(), HostError> {
+    let items = store::list(host).await?;
+    let next = items
+        .into_iter()
+        .filter(|item| item.status == Status::Active)
+        .filter_map(|item| item.next_run_at_ms)
+        .min();
+    if let Some(at) = next {
+        let now = host.now_ms();
+        let delay = at
+            .saturating_sub(now)
+            .clamp(MIN_TIMER_DELAY_MS, MAX_TIMER_DELAY_MS);
+        call_void(
+            host,
+            services::TIMER,
+            "schedule",
+            &ScheduleTimerReq {
+                timer_id: Some(TICK_TIMER_ID.to_owned()),
+                delay_ms: delay,
+                topic: TICK_TOPIC.to_owned(),
+                payload: json!({}),
+                owner_plugin_id: ID.to_owned(),
+            },
+        )
+        .await?;
+    } else {
+        call_void(
+            host,
+            services::TIMER,
+            "cancel",
+            &CancelTimerReq {
+                timer_id: TICK_TIMER_ID.to_owned(),
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn emit_changed<H: Host>(host: &H, automation: &Automation) {
+    let payload = public_view(automation);
+    let _ = host.emit(UI_TOPIC, payload.clone()).await;
+    let _ = host.emit(nacho_contracts::topics::UI_UPDATED, payload).await;
+}
+
+fn not_found(id: &str) -> HostError {
+    HostError::new("automation_not_found", format!("automation {id} not found"))
+}

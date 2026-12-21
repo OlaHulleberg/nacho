@@ -62,6 +62,7 @@ exclude = [
     "plugins/web-search-tavily",
     "plugins/commands",
     "plugins/orchestration",
+    "plugins/automations",
     "plugins/swarm",
     "plugins/github",
     "plugins/decisions",
