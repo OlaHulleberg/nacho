@@ -1,7 +1,9 @@
+pub(super) mod removal;
+
 use super::*;
 use crate::host::call_void;
 use crate::{api, state};
-use nacho_contracts::projects::{AddProjectReq, LocalFsListReq, ProjectInfo, SelectProjectReq};
+use nacho_contracts::projects::{AddProjectReq, LocalFsListReq, ProjectInfo};
 use nacho_contracts::providers::{ReadEnvKeyReq, ReadEnvKeyRes};
 
 const REVISION: &str = "workspace_path_revision";
@@ -20,18 +22,22 @@ fn field_id(studio: &StudioState) -> String {
 }
 
 pub(super) fn section(projects: &ProjectsView, studio: &StudioState) -> UiNode {
-    let active = projects.active.as_ref().map(|project| &project.id);
+    let pending = removal::pending(studio);
     let mut rows = Vec::new();
     for project in &projects.projects {
         if !rows.is_empty() {
             rows.push(UiNode::Divider);
         }
-        rows.push(project_row(project, active == Some(&project.id)));
+        let confirming = pending == Some(project.id.as_str());
+        rows.push(project_row(project, confirming));
+        if confirming {
+            rows.push(removal::confirmation(project, studio));
+        }
     }
     let mut children = vec![
         section_title(
             "Local Workspaces",
-            "Choose a folder for local file edits, search, commands and Git changes.",
+            "Add folders here, then choose a workspace in New Thread.",
         ),
         add_row(studio),
     ];
@@ -41,35 +47,24 @@ pub(super) fn section(projects: &ProjectsView, studio: &StudioState) -> UiNode {
     UiNode::Column { gap: 16, children }
 }
 
-fn project_row(project: &ProjectInfo, active: bool) -> UiNode {
+fn project_row(project: &ProjectInfo, confirming: bool) -> UiNode {
     let mut detail = project.root_path.clone();
     if let Some(branch) = &project.git_branch {
         detail.push_str(&format!(" · {branch}"));
     }
-    let trailing = if active {
-        nodes::badge("Active", UiTone::Accent)
-    } else {
-        nodes::text("Select", TextSize::Sm, UiTone::Muted)
-    };
-    UiNode::Clickable {
-        id: format!("settings-project-{}", project.id),
-        active,
-        style: NodeStyle {
-            radius: Some(10),
-            ..Default::default()
-        },
-        service: SERVICE.to_owned(),
-        plugin_id: ID.to_owned(),
-        action_id: "set_project".to_owned(),
-        payload: json!({"project_id": project.id}),
-        context_menu: vec![],
-        children: vec![identity_row(
-            "folder",
-            &project.name,
-            &detail,
-            Some(trailing),
-        )],
-    }
+    let remove = (!confirming).then(|| {
+        Action::new(
+            &format!("workspace-remove-{}", project.id),
+            SERVICE,
+            "request_workspace_removal",
+        )
+        .icon("x")
+        .tooltip("Remove workspace")
+        .variant(ButtonVariant::Icon)
+        .payload(json!({"project_id": project.id}))
+        .build()
+    });
+    identity_row("folder", &project.name, &detail, remove)
 }
 
 fn add_row(studio: &StudioState) -> UiNode {
@@ -158,14 +153,9 @@ async fn add_folder<H: Host>(host: &H, input: &str) -> Result<ProjectInfo, &'sta
         name: None,
         remote_url: None,
     };
-    let project: ProjectInfo = call_json(host, services::PROJECTS, "add", &request)
+    call_json(host, services::PROJECTS, "register", &request)
         .await
-        .map_err(|_| "Couldn’t add this folder. Check the path and try again.")?;
-    let select = SelectProjectReq {
-        project_id: project.id.clone(),
-    };
-    let _ = call_void(host, services::PROJECTS, "select", &select).await;
-    Ok(project)
+        .map_err(|_| "Couldn’t add this folder. Check the path and try again.")
 }
 
 async fn expand_folder<H: Host>(host: &H, input: &str) -> String {

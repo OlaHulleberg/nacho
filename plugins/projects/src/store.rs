@@ -25,16 +25,23 @@ pub(crate) struct StoredProject {
 }
 
 pub(crate) async fn load_projects<H: Host>(host: &H) -> Result<Vec<StoredProject>, HostError> {
-    let mut projects: Vec<StoredProject> = kv_get(host, PROJECTS_NS, LIST_KEY)
-        .await?
-        .unwrap_or_default();
+    Ok(saved_projects(host).await?.unwrap_or_default())
+}
+
+pub(crate) async fn saved_projects<H: Host>(
+    host: &H,
+) -> Result<Option<Vec<StoredProject>>, HostError> {
+    let Some(mut projects) = kv_get::<Vec<StoredProject>, _>(host, PROJECTS_NS, LIST_KEY).await?
+    else {
+        return Ok(None);
+    };
     for project in &mut projects {
         project.remote_url = project
             .remote_url
             .as_deref()
             .and_then(crate::remotes::normalize_remote_url);
     }
-    Ok(projects)
+    Ok(Some(projects))
 }
 
 pub(crate) async fn save_projects<H: Host>(
@@ -71,10 +78,6 @@ pub(crate) async fn session_binding<H: Host>(
     session_id: &str,
 ) -> Result<Option<String>, HostError> {
     kv_get(host, SESSIONS_NS, session_id).await
-}
-
-pub(crate) async fn remove_binding<H: Host>(host: &H, session_id: &str) -> Result<(), HostError> {
-    kv_delete(host, SESSIONS_NS, session_id).await
 }
 
 pub(crate) async fn set_session_root<H: Host>(

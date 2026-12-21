@@ -106,7 +106,7 @@ pub(crate) async fn dispatch<H: Host>(
     }
     match method {
         "list" => list_projects(host).await,
-        "add" => add_project(host, decode(input)?).await,
+        "add" | "register" => add_project(host, decode(input)?, method == "add").await,
         "select" => select_project(host, decode(input)?).await,
         "remove" => remove_project(host, decode(input)?).await,
         "bind_session" => bind_session(host, decode(input)?).await,
@@ -145,11 +145,7 @@ struct ReadFileInput {
 
 async fn list_projects<H: Host>(host: &H) -> Result<Value, HostError> {
     let _ = prune_ephemeral_projects(host).await;
-    let mut projects = store::load_projects(host).await?;
-    if projects.is_empty() {
-        let _ = ensure_initial(host).await;
-        projects = store::load_projects(host).await?;
-    }
+    let projects = ensure_initial(host).await?;
     let mut infos = Vec::with_capacity(projects.len());
     for project in &projects {
         infos.push(enrich(host, project).await);
@@ -160,7 +156,11 @@ async fn list_projects<H: Host>(host: &H) -> Result<Value, HostError> {
     })
 }
 
-async fn add_project<H: Host>(host: &H, request: AddProjectReq) -> Result<Value, HostError> {
+async fn add_project<H: Host>(
+    host: &H,
+    request: AddProjectReq,
+    select: bool,
+) -> Result<Value, HostError> {
     let root = paths::normalize_path(&request.path);
     if paths::is_ephemeral_mount_path(&root) {
         return Err(HostError::new(
@@ -182,7 +182,9 @@ async fn add_project<H: Host>(host: &H, request: AddProjectReq) -> Result<Value,
     let mut projects = store::load_projects(host).await?;
     let project = upsert_project(&mut projects, root, remote_url, request.name);
     store::save_projects(host, &projects).await?;
-    store::set_active(host, Some(&project.id)).await?;
+    if select {
+        store::set_active(host, Some(&project.id)).await?;
+    }
     emit_ui(host, "add_project", Some(&project.id)).await;
     encode(&enrich(host, &project).await)
 }
@@ -271,7 +273,8 @@ async fn remove_project<H: Host>(host: &H, request: SelectProjectReq) -> Result<
 async fn remove_project_bindings<H: Host>(host: &H, project_id: &str) -> Result<(), HostError> {
     for (session_id, assigned) in store::bindings(host).await? {
         if assigned == project_id {
-            store::remove_binding(host, &session_id).await?;
+            store::bind_session(host, &session_id, NO_PROJECT_SENTINEL).await?;
+            store::set_session_root(host, &session_id, None).await?;
         }
     }
     Ok(())
@@ -478,13 +481,12 @@ async fn clear_home_active<H: Host>(host: &H) -> Result<(), HostError> {
     Ok(())
 }
 
-async fn ensure_initial<H: Host>(host: &H) -> Result<(), HostError> {
-    let projects = store::load_projects(host).await?;
-    if !projects.is_empty() {
-        return Ok(());
+async fn ensure_initial<H: Host>(host: &H) -> Result<Vec<StoredProject>, HostError> {
+    if let Some(projects) = store::saved_projects(host).await? {
+        return Ok(projects);
     }
     let Some(cwd) = detect_cwd(host).await else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let root = paths::normalize_path(&cwd);
     let home = detect_home(host).await;
@@ -492,17 +494,17 @@ async fn ensure_initial<H: Host>(host: &H) -> Result<(), HostError> {
         || paths::is_ephemeral_mount_path(&root)
         || paths::is_home_or_root_path(&root, home.as_deref())
     {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let project = StoredProject {
-        id: paths::unique_id(&projects, &root),
+        id: paths::project_id(&root),
         name: paths::project_name(&root),
         remote_url: origin_url(host, &root).await,
         root_path: root,
     };
     store::save_projects(host, std::slice::from_ref(&project)).await?;
     emit_ui(host, "initial_project", Some(&project.id)).await;
-    Ok(())
+    Ok(vec![project])
 }
 
 async fn detect_cwd<H: Host>(host: &H) -> Option<String> {

@@ -9,6 +9,7 @@ use std::sync::Mutex;
 struct TestHost {
     studio: Mutex<Value>,
     log: Mutex<Vec<String>>,
+    projects: Mutex<Value>,
     fail_action: bool,
 }
 
@@ -31,10 +32,10 @@ impl Host for TestHost {
                     assert_eq!(input["limit"], 0);
                     Ok(json!({"entries":[]}))
                 }
-                (services::PROJECTS, "add") if !self.fail_action => Ok(json!({
+                (services::PROJECTS, "register") if !self.fail_action => Ok(json!({
                     "name":"workspace","id":"chosen","root_path":"workspace"
                 })),
-                (services::PROJECTS, "select") => Ok(Value::Null),
+                (services::PROJECTS, method) => self.project_call(method, input),
                 (services::DEVTOOLS, "get_permissions") => Ok(json!({"scopes":[{
                     "id":"inspect","label":"Inspect","description":"Read settings","enabled":true
                 }]})),
@@ -70,6 +71,38 @@ fn run<F: Future>(future: F) -> F::Output {
 }
 
 impl TestHost {
+    fn workspaces() -> Self {
+        let host = Self::default();
+        host.tab("workspaces");
+        *host.projects.lock().unwrap() = json!({
+            "projects":[
+                {"id":"one","name":"One","root_path":"/one","git_branch":"main"},
+                {"id":"two","name":"Two","root_path":"/two"}
+            ],
+            "active_project_id":"one"
+        });
+        host
+    }
+
+    fn project_call(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        let mut list = self.projects.lock().unwrap();
+        match method {
+            "list" => Ok(list.clone()),
+            "remove" if !self.fail_action => {
+                let projects = list["projects"].as_array_mut().unwrap();
+                projects.retain(|p| p["id"] != input["project_id"]);
+                Ok(Value::Null)
+            }
+            _ => Err(HostError::new("unavailable", "private diagnostic")),
+        }
+    }
+
+    fn project_calls(&self, method: &str) -> usize {
+        let target = format!("{}.{method}", services::PROJECTS);
+        let calls = self.log.lock().unwrap();
+        calls.iter().filter(|s| **s == target).count()
+    }
+
     fn tab(&self, tab: &str) {
         let mut studio = self.studio.lock().unwrap();
         studio["active_view"] = json!("settings");
@@ -85,6 +118,85 @@ impl TestHost {
         serde_json::from_value(run(api::dispatch(self, SERVICE, "ui_action", req)).unwrap())
             .unwrap()
     }
+}
+
+#[test]
+fn settings_only_offers_add_and_remove_even_with_an_active_workspace() {
+    let host = TestHost::workspaces();
+    let projects = run(projects::load(&host, None));
+    let section = workspaces::section(&projects, &StudioState::default());
+    let tree = serde_json::to_string(&section).unwrap();
+    assert!(tree.contains("/one · main"));
+    assert!(tree.contains("Add workspace"));
+    assert_eq!(tree.matches("request_workspace_removal").count(), 2);
+    assert_eq!(tree.matches("Remove workspace").count(), 2);
+    assert_eq!(tree.matches("\"icon\":\"x\"").count(), 2);
+    for label in ["\"Active\"", "\"Select\"", "In use", "set_project"] {
+        assert!(!tree.contains(label));
+    }
+}
+
+#[test]
+fn workspace_removal_requires_confirmation_for_the_requested_folder() {
+    let host = TestHost::workspaces();
+    let one = json!({"project_id":"one"});
+    let two = json!({"project_id":"two"});
+    let request = "request_workspace_removal";
+    let confirm = "confirm_workspace_removal";
+    assert!(!host.submit(request, json!({"project_id":" "})).ok);
+    assert!(!host.submit(confirm, one.clone()).ok);
+    assert!(host.submit(request, one.clone()).ok);
+    let tree = host.render();
+    assert!(tree.contains("files and chat history"));
+    assert!(tree.contains("cancel_workspace_removal"));
+    assert!(tree.contains(confirm));
+    assert!(!host.submit(confirm, two.clone()).ok);
+    assert!(host.submit("cancel_workspace_removal", one.clone()).ok);
+    assert!(!host.render().contains(confirm));
+    assert!(!host.submit(confirm, one).ok);
+    assert_eq!(host.project_calls("remove"), 0);
+}
+
+#[test]
+fn confirming_workspace_removal_only_removes_the_target() {
+    let host = TestHost::workspaces();
+    let one = json!({"project_id":"one"});
+    let two = json!({"project_id":"two"});
+    let request = "request_workspace_removal";
+    let confirm = "confirm_workspace_removal";
+    assert!(host.submit(request, two).ok);
+    assert!(host.submit(request, one.clone()).ok);
+    let result = host.submit(confirm, one.clone());
+    assert!(result.ok);
+    assert_eq!(result.data["removed"], true);
+    assert!(!host.submit(confirm, one).ok);
+    let tree = host.render();
+    assert!(!tree.contains("/one"));
+    assert!(tree.contains("/two"));
+    assert!(!tree.contains(confirm));
+    assert_eq!(host.project_calls("remove"), 1);
+    assert_eq!(host.project_calls("select"), 0);
+    assert_eq!(host.project_calls("bind_session"), 0);
+}
+
+#[test]
+fn failed_workspace_removal_keeps_the_folder_and_shows_a_local_retry() {
+    let mut host = TestHost::workspaces();
+    host.fail_action = true;
+    let target = json!({"project_id":"two"});
+    host.submit("request_workspace_removal", target.clone());
+    let result = host.submit("confirm_workspace_removal", target.clone());
+    assert!(!result.ok);
+    let tree = host.render();
+    assert!(tree.contains("Couldn’t remove this workspace"));
+    assert!(tree.contains("/two"));
+    assert!(!tree.contains("private diagnostic"));
+    host.fail_action = false;
+    assert!(host.submit("confirm_workspace_removal", target).ok);
+    let tree = host.render();
+    assert!(!tree.contains("Couldn’t remove this workspace"));
+    assert!(!tree.contains("/two"));
+    assert!(tree.contains("/one"));
 }
 
 #[test]
@@ -107,13 +219,7 @@ fn folder_errors_stay_local_and_keep_the_original_field() {
     assert!(tree.contains("folder exists"));
     assert!(!tree.contains("private diagnostic"));
     assert_eq!(tree.matches("workspace_path-0").count(), 2);
-    assert!(
-        !host
-            .log
-            .lock()
-            .unwrap()
-            .contains(&format!("{}.add", services::PROJECTS))
-    );
+    assert_eq!(host.project_calls("register"), 0);
     host.tab("appearance");
     assert!(!host.render().contains("folder exists"));
 }
@@ -131,6 +237,9 @@ fn successful_add_clears_prior_errors_and_rekeys_both_controls() {
     );
     assert_eq!(result.data["added"], true);
     assert_eq!(result.data["project_id"], "chosen");
+    assert_eq!(host.project_calls("register"), 1);
+    assert_eq!(host.project_calls("select"), 0);
+    assert_eq!(host.project_calls("bind_session"), 0);
     assert_eq!(host.render().matches("workspace_path-1").count(), 2);
     assert!(!host.render().contains("folder exists"));
     let stale = json!({"fields":{"workspace_path-0":"workspace"}});
