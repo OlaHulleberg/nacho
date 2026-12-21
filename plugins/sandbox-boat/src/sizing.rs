@@ -206,6 +206,8 @@ async fn resume_and_save_session<H: Host>(
     };
     record_fallback_cap(host, cfg, target, &resolved).await;
     existing.machine_type = resolved;
+    existing.helper_signature.clear();
+    existing.gh_bridge_revision.clear();
     store::put(host, SESSIONS_NAMESPACE, req.session_id, &existing).await?;
     Ok(ReadySession {
         state: existing,

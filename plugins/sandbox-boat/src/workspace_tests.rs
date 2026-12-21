@@ -320,7 +320,6 @@ fn install_helper_scripts(helper: &Path, helper_source: &str) {
             helper.join("hooks").join("pre-push"),
             crate::hydrate::PRE_PUSH_HOOK,
         ),
-        (helper.join("hook_prepush"), crate::hydrate::PRE_PUSH_HOOK),
         (helper.join("git_access.py"), helper_source),
     ] {
         std::fs::write(&path, content).unwrap();

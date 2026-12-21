@@ -29,7 +29,7 @@ pub(crate) struct BoatSessionState {
     #[serde(default)]
     pub helper_version: String,
     #[serde(default)]
-    pub helper_install_revision: String,
+    pub helper_signature: String,
     #[serde(default)]
     pub gh_bridge_revision: String,
     #[serde(default)]
@@ -55,7 +55,6 @@ fn hydration_digest(hydration: &nacho_contracts::exec::RepoHydration) -> String 
 const SYNC_CHUNK_BYTES: usize = 256 * 1024;
 const SYNC_CHUNK_FILES: usize = 32;
 
-const HELPER_INSTALL_REVISION: &str = "2";
 pub(crate) const GIT_WRAPPER: &str = r#"#!/bin/sh
 if [ "${1:-}" = "remote" ] && [ -n "${NACHO_GIT_PROXY_BASE:-}" ]; then
   helper_bin=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -518,6 +517,27 @@ fn helper_configs(env: &BTreeMap<String, String>) -> (String, String) {
     (system, user)
 }
 
+fn helper_signature(
+    version: &str,
+    source: &str,
+    system_config: &str,
+    global_config: &str,
+) -> String {
+    digest(
+        json!({
+            "version": version,
+            "source": source,
+            "system_config": system_config,
+            "global_config": global_config,
+            "wrapper": GIT_WRAPPER,
+            "pre_push": PRE_PUSH_HOOK,
+            "remote_wrapper": GIT_REMOTE_WRAPPER,
+        })
+        .to_string()
+        .as_bytes(),
+    )
+}
+
 pub(crate) async fn install_helper<H: Host>(
     host: &H,
     cfg: &BoatConfig,
@@ -529,14 +549,15 @@ pub(crate) async fn install_helper<H: Host>(
     if version.is_empty() || access.helper_source.is_empty() {
         return Ok(());
     }
-    let current = session.helper_version == version
-        && session.helper_install_revision == HELPER_INSTALL_REVISION;
-    if current {
+    let (system_config, global_config) = helper_configs(&access.env);
+    let signature = helper_signature(version, &access.helper_source, &system_config, &global_config);
+    if session.helper_signature == signature {
         return Ok(());
     }
     if !version
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        || matches!(version, "." | "..")
     {
         return Err(HostError::new("boat_workspace", "Invalid Git helper version"));
     }
@@ -547,7 +568,6 @@ pub(crate) async fn install_helper<H: Host>(
     let global = format!("{base}/globalconfig");
     let wrapper = format!("{base}/bin/git");
     let remote_wrapper = format!("{base}/bin/git-remote");
-    let (system_config, global_config) = helper_configs(&access.env);
     client::write_file(host, cfg, sandbox_id, &helper, &access.helper_source).await?;
     client::write_file(host, cfg, sandbox_id, &hook, PRE_PUSH_HOOK).await?;
     client::write_file(host, cfg, sandbox_id, &config, &system_config).await?;
@@ -566,7 +586,7 @@ pub(crate) async fn install_helper<H: Host>(
     .await?;
     checked_output(output)?;
     session.helper_version = version.to_owned();
-    session.helper_install_revision = HELPER_INSTALL_REVISION.to_owned();
+    session.helper_signature = signature;
     Ok(())
 }
 
@@ -656,5 +676,29 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn helper_configs_prefer_direct_identity_and_signature_tracks_updates() {
+        let env = BTreeMap::from([
+            ("GIT_CONFIG_KEY_0".to_owned(), "user.name".to_owned()),
+            ("GIT_CONFIG_VALUE_0".to_owned(), "Fallback Name".to_owned()),
+            ("NACHO_GIT_USER_NAME".to_owned(), "Ola\nTester".to_owned()),
+            (
+                "NACHO_GIT_USER_EMAIL".to_owned(),
+                "ola@example.com".to_owned(),
+            ),
+        ]);
+        let (system, global) = helper_configs(&env);
+        assert!(system.contains("name = \"Ola Tester\""), "{system}");
+        assert!(global.contains("email = \"ola@example.com\""), "{global}");
+        let (other_system, other_global) = helper_configs(&BTreeMap::from([(
+            "NACHO_GIT_USER_EMAIL".to_owned(),
+            "other@example.com".to_owned(),
+        )]));
+        assert_ne!(
+            helper_signature("8", "print('ok')", &system, &global),
+            helper_signature("8", "print('ok')", &other_system, &other_global)
+        );
     }
 }

@@ -18,9 +18,7 @@ const INSTALL_REVISION: &str = "1";
 const MAX_ENDPOINT_LEN: usize = 512;
 const CHMOD_COMMAND: &str = "mkdir -p /tmp/nacho-gh/config /tmp/nacho-gh/bin && chmod 700 /tmp/nacho-gh /tmp/nacho-gh/config /tmp/nacho-gh/bin /tmp/nacho-gh/bin/gh && chmod 600 /tmp/nacho-gh/config/config.yml /tmp/nacho-gh/bridge.mjs /tmp/nacho-gh/start.py";
 
-pub(crate) const START_COMMAND: &str = r#"mkdir -p /tmp/nacho-gh
-umask 077
-printf '%s' "$NACHO_GH_PROXY_BASE" > /tmp/nacho-gh/endpoint.tmp && mv -f /tmp/nacho-gh/endpoint.tmp /tmp/nacho-gh/endpoint
+pub(crate) const START_COMMAND: &str = r#"(umask 077 && mkdir -p /tmp/nacho-gh && printf '%s' "$NACHO_GH_PROXY_BASE" > /tmp/nacho-gh/endpoint.tmp && mv -f /tmp/nacho-gh/endpoint.tmp /tmp/nacho-gh/endpoint)
 python3 /tmp/nacho-gh/start.py || true
 "#;
 
@@ -119,6 +117,30 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             "repo\nview\noctocat/Hello-World\n--json\nx\n"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn start_command_preserves_caller_umask() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let endpoint = dir.path().join("endpoint");
+        let root = dir.path().display().to_string();
+        let command = START_COMMAND
+            .replace("/tmp/nacho-gh", &root)
+            .replace("python3 ", "true ");
+        let script = format!("umask 022\n{command}umask\n");
+        let output = Command::new("sh")
+            .env("NACHO_GH_PROXY_BASE", "https://example.test/gh/v1/abc")
+            .args(["-c", &script])
+            .output()?;
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "0022");
+        assert_eq!(
+            std::fs::read_to_string(&endpoint)?,
+            "https://example.test/gh/v1/abc"
+        );
+        let mode = std::fs::metadata(&endpoint)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         Ok(())
     }
 }
