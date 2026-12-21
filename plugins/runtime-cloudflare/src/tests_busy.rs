@@ -36,7 +36,7 @@ fn apply(host: &FakeHost, busy: bool, cached_release: bool) -> Value {
     let asset = "cf-build-output-isolate.tar.gz";
     let index = json!({
         "worker_api":6, "release":release(2), "root":".cloudflare/output/v1",
-        "tools":{"cf":"1.1.0"}, "variants":{"isolate":{"asset":asset,"files":files}}
+        "tools":{"cf":"1.2.0"}, "variants":{"isolate":{"asset":asset,"files":files}}
     })
     .to_string();
     let sums = format!(
@@ -124,7 +124,7 @@ fn post_deploy_health_retries_propagation_before_confirming() {
     let asset = "cf-build-output-isolate.tar.gz";
     let index = json!({
         "worker_api":6, "release":release(2), "root":".cloudflare/output/v1",
-        "tools":{"cf":"1.1.0"}, "variants":{"isolate":{"asset":asset,"files":files}}
+        "tools":{"cf":"1.2.0"}, "variants":{"isolate":{"asset":asset,"files":files}}
     })
     .to_string();
     let sums = format!(

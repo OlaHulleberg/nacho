@@ -68,7 +68,7 @@ impl Command<'_> {
 
     fn script(&self, input: &mut String) -> String {
         match self {
-            Self::Version => r#"[[ "$(cf --version </dev/null)" == "1.1.0" ]] || exit 73"#.into(),
+            Self::Version => r#"[[ "$(cf --version </dev/null)" == "1.2.0" ]] || exit 73"#.into(),
             Self::Whoami => "cf auth whoami --json".into(),
             Self::Login => r#"[[ -z "${CLOUDFLARE_API_TOKEN:-}" ]] || exit 74
 cf auth login --browser --no-device --force --use-keyring"#
@@ -76,7 +76,7 @@ cf auth login --browser --no-device --force --use-keyring"#
             Self::Containers => "cf containers applications list".into(),
             Self::GetWorker => "cf workers get --worker nacho-host-cf".into(),
             Self::Metadata => format!(
-                r#"[[ "$(cf --version)" == "1.1.0" ]] || exit 73
+                r#"[[ "$(cf --version)" == "1.2.0" ]] || exit 73
 node --input-type=module -e '{}' "$(command -v cf)""#,
                 include_str!("cli_metadata.mjs")
             ),
@@ -119,9 +119,9 @@ node --input-type=module -e '{}' "$(command -v cf)""#,
         let message = match status {
             71 => "Cloudflare account mismatch. Check CLOUDFLARE_ACCOUNT_ID.",
             72 => "Install GitHub CLI with attestation support to verify the Worker release.",
-            73 => "Install cf 1.1.0 to deploy this Worker release.",
+            73 => "Install cf 1.2.0 to deploy this Worker release.",
             74 => "Invalid CLOUDFLARE_API_TOKEN. Replace or unset it and retry.",
-            127 => "Cloudflare CLI not found. Install cf 1.1.0 and retry.",
+            127 => "Cloudflare CLI not found. Install cf 1.2.0 and retry.",
             _ => match self {
                 Self::Verify(..) => {
                     "Worker signature verification failed. Check GitHub CLI attestation support."

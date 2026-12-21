@@ -250,7 +250,7 @@ fn bundle() -> (Vec<Value>, Value) {
     let release = tests_updates::release(2);
     let api = release.worker_api;
     let index = json!({"worker_api":api,"release":release,"root":".cloudflare/output/v1",
-        "tools":{"cf":"1.1.0"},"variants":{"isolate":{"asset":asset,"files":files}}});
+        "tools":{"cf":"1.2.0"},"variants":{"isolate":{"asset":asset,"files":files}}});
     let sums = format!(
         "{:x}  cf-build-output.json\n{:x}  {asset}",
         Sha256::digest(index.to_string()),

@@ -3,8 +3,8 @@ import {dirname, resolve} from "node:path";
 import {pathToFileURL} from "node:url";
 
 const bin = realpathSync(process.argv[1]);
-const modulePath = resolve(dirname(bin), "../dist/auth-DyniKh7d.mjs");
-const {n: client, i: request} = await import(pathToFileURL(modulePath));
+const modulePath = resolve(dirname(bin), "../dist/auth-b3aa970a.mjs");
+const {k: client, E: request} = await import(pathToFileURL(modulePath));
 const api = await client({});
 const base = "/accounts/" + process.env.CLOUDFLARE_ACCOUNT_ID + "/workers";
 const subdomain = await request(api, "GET", base + "/subdomain");
