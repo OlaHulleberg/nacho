@@ -305,3 +305,208 @@ fn workspace_script_applies_chunked_updates() {
     assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "two");
     assert!(!chunk.exists());
 }
+
+fn install_helper_scripts(helper: &Path, helper_source: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(helper.join("bin")).unwrap();
+    std::fs::create_dir_all(helper.join("hooks")).unwrap();
+    for (path, content) in [
+        (helper.join("bin").join("git"), crate::hydrate::GIT_WRAPPER),
+        (
+            helper.join("bin").join("git-remote"),
+            crate::hydrate::GIT_REMOTE_WRAPPER,
+        ),
+        (
+            helper.join("hooks").join("pre-push"),
+            crate::hydrate::PRE_PUSH_HOOK,
+        ),
+        (helper.join("git_access.py"), helper_source),
+    ] {
+        std::fs::write(&path, content).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+fn helper_env(helper: &Path, proxy_base: &str) -> Vec<(String, String)> {
+    vec![
+        (
+            "NACHO_GIT_HELPER_PATH".to_owned(),
+            helper.join("git_access.py").to_string_lossy().into_owned(),
+        ),
+        ("NACHO_GIT_PROXY_BASE".to_owned(), proxy_base.to_owned()),
+        (
+            "NACHO_GIT_CAPABILITY".to_owned(),
+            format!("ngit1_{}", "a".repeat(64)),
+        ),
+        ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+        (
+            "GIT_CONFIG_GLOBAL".to_owned(),
+            "/dev/null".to_owned(),
+        ),
+    ]
+}
+
+fn run_wrapper_git(
+    helper: &Path,
+    root: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+) -> std::process::Output {
+    let mut command = Command::new(helper.join("bin").join("git"));
+    command
+        .args(args)
+        .current_dir(root)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.test")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.test")
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    command.output().unwrap()
+}
+
+fn prepare_local_push_fixture(temp: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let helper = temp.join("helper");
+    let source = r#"import os
+import sys
+if len(sys.argv) > 1 and sys.argv[1] == "pre-push":
+    with open(os.environ["FAKE_INTENT_MARKER"], "w") as handle:
+        handle.write(sys.stdin.read())
+    sys.exit(int(os.environ.get("FAKE_INTENT_STATUS", "0")))
+sys.exit(0)
+"#;
+    install_helper_scripts(&helper, source);
+    let repo = temp.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+    git(&repo, &["checkout", "-q", "-b", "feature"]);
+    std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+    git(&repo, &["commit", "-q", "-am", "second"]);
+    let bare = temp.join("origin.git");
+    git(temp, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    std::fs::create_dir_all(repo.join(".git").join("hooks")).unwrap();
+    let local_hook = repo.join(".git").join("hooks").join("pre-push");
+    std::fs::write(&local_hook, "#!/bin/sh\necho local >> \"$LOCAL_HOOK_MARKER\"\n").unwrap();
+    std::fs::set_permissions(&local_hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    (helper, repo, bare)
+}
+
+#[test]
+fn git_wrapper_chains_local_prepush_runs_intent_and_rewrites_remote() {
+    if !python_available() || !git_available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (helper, repo, _bare) = prepare_local_push_fixture(temp.path());
+    let intent_marker = temp.path().join("intent.txt");
+    let local_marker = temp.path().join("local.txt");
+    let mut env = helper_env(&helper, "https://worker.example/git/v1/do");
+    env.push(("FAKE_INTENT_MARKER".to_owned(), intent_marker.to_string_lossy().into_owned()));
+    env.push(("LOCAL_HOOK_MARKER".to_owned(), local_marker.to_string_lossy().into_owned()));
+    let output = run_wrapper_git(&helper, &repo, &["push", "-q", "origin", "feature"], &env);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(local_marker.exists());
+    let intent = std::fs::read_to_string(&intent_marker).unwrap();
+    assert!(intent.contains("refs/heads/feature"), "{intent}");
+
+    let mut deny_env = env.clone();
+    deny_env.push(("FAKE_INTENT_STATUS".to_owned(), "1".to_owned()));
+    std::fs::write(repo.join("a.txt"), "three\n").unwrap();
+    git(&repo, &["commit", "-q", "-am", "third"]);
+    let denied = run_wrapper_git(&helper, &repo, &["push", "-q", "origin", "feature"], &deny_env);
+    assert!(!denied.status.success());
+
+    git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://worker.example/git/v1/do/owner/repo.git",
+        ],
+    );
+    let remote = run_wrapper_git(&helper, &repo, &["remote", "-v"], &env);
+    assert!(remote.status.success());
+    let text = String::from_utf8_lossy(&remote.stdout);
+    assert!(text.contains("https://github.com/owner/repo.git"), "{text}");
+    assert!(!text.contains("worker.example"), "{text}");
+}
+
+fn pending_proxy_server() -> (std::process::Child, u16) {
+    use std::io::{BufRead, BufReader};
+    let script = r##"import http.server, json, sys
+def packet(data):
+    return ("%04x" % (len(data) + 4)).encode() + data
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        service = packet(b"# service=git-receive-pack\n")
+        advert = packet(b"0000000000000000000000000000000000000000 capabilities^{}\x00report-status delete-refs side-band-64k ofs-delta\n")
+        body = service + b"0000" + advert + b"0000"
+        self.send_response(200)
+        self.send_header("content-type", "application/x-git-receive-pack-advertisement")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        length = int(self.headers.get("content-length", "0"))
+        self.rfile.read(length)
+        body = json.dumps({"status": "pending", "message": "Cloud GitHub push approval is required."}).encode()
+        self.send_response(202)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+print(server.server_port, flush=True)
+while True:
+    server.handle_request()
+"##;
+    let mut child = Command::new("python3")
+        .args(["-c", script])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut line = String::new();
+    BufReader::new(stdout).read_line(&mut line).unwrap();
+    let port = line.trim().parse().unwrap();
+    (child, port)
+}
+
+#[test]
+fn git_wrapper_surfaces_pending_cloud_push_approval_from_real_helper() {
+    if !python_available() || !git_available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let helper = temp.path().join("helper");
+    let source = include_str!("../../github/sandbox/git_access.py");
+    install_helper_scripts(&helper, source);
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+    let (mut server, port) = pending_proxy_server();
+    let proxy = format!("http://127.0.0.1:{port}/git/v1/do");
+    git(&repo, &["remote", "add", "origin", &format!("{proxy}/owner/repo.git")]);
+    let env = helper_env(&helper, &proxy);
+    let output = run_wrapper_git(&helper, &repo, &["push", "-q", "origin", "main"], &env);
+    let _ = server.kill();
+    let _ = server.wait();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("approval is required"), "{stderr}");
+}

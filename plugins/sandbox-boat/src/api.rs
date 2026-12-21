@@ -17,6 +17,7 @@ mod cloud;
 
 use crate::cli;
 use crate::client::{self, BoatCommandRes, BoatConfig, BoatLimitsRes};
+use crate::gh_bridge;
 use crate::git_access;
 use crate::host::{Host, HostError, call_void, decode, encode};
 use crate::hydrate::{self, BoatSessionState};
@@ -307,6 +308,9 @@ async fn run_workspace_command<H: Host>(
         env: &env,
     };
     hydrate::ensure_workspace_synced(host, cfg, session, &req.exec, &sync).await?;
+    if gh_bridge::endpoint(&env).is_some() {
+        gh_bridge::ensure_installed(host, cfg, &sandbox_id, session).await?;
+    }
     store::put(host, SESSIONS_NAMESPACE, &req.exec.session_id, session).await?;
     let cwd = resolve_cwd(&req.cwd);
     let timeout_secs = (req.exec.timeout_ms / 1000).clamp(1, 600);
@@ -321,14 +325,25 @@ async fn run_workspace_command<H: Host>(
 }
 
 fn helper_path_command(code: &str, env: &BTreeMap<String, String>) -> String {
-    let Some(helper) = env.get("NACHO_GIT_HELPER_PATH") else {
-        return code.to_owned();
-    };
-    let Some(dir) = std::path::Path::new(helper).parent() else {
-        return code.to_owned();
-    };
-    let bin = dir.join("bin");
-    format!("export PATH=\"{}:$PATH\"\n{code}", bin.display())
+    let mut dirs = Vec::new();
+    if let Some(helper) = env.get("NACHO_GIT_HELPER_PATH")
+        && let Some(dir) = std::path::Path::new(helper).parent()
+    {
+        dirs.push(dir.join("bin").display().to_string());
+    }
+    let gh_enabled = gh_bridge::endpoint(env).is_some();
+    if gh_enabled {
+        dirs.push(gh_bridge::BIN_DIR.to_owned());
+    }
+    let mut command = String::new();
+    if !dirs.is_empty() {
+        command.push_str(&format!("export PATH=\"{}:$PATH\"\n", dirs.join(":")));
+    }
+    if gh_enabled {
+        command.push_str(gh_bridge::START_COMMAND);
+    }
+    command.push_str(code);
+    command
 }
 
 fn build_exec_response(

@@ -38,6 +38,7 @@ struct FakeHost {
     sandbox_state_sequence: Mutex<Vec<String>>,
     sandbox_archive_after: Mutex<Option<String>>,
     resume_returns_ready: Mutex<bool>,
+    git_access: Mutex<Option<nacho_contracts::workspace_git::WorkspaceGitAccessRes>>,
 }
 
 impl FakeHost {
@@ -254,6 +255,16 @@ impl Host for FakeHost {
                 Ok(Value::Null)
             }
             (services::SANDBOXES, "unregister") => Ok(Value::Null),
+            (services::WORKSPACE_GIT, "begin_git") => {
+                let access = self.git_access.lock().unwrap().clone();
+                match access {
+                    Some(access) => encode(&access),
+                    None => Err(HostError::new("service_not_found", "no workspace git")),
+                }
+            }
+            (services::WORKSPACE_GIT, "finish_git") => {
+                encode(&nacho_contracts::workspace_git::WorkspaceGitAccessRes::default())
+            }
             _ => Err(HostError::new(
                 "unknown_method",
                 format!("{service}.{method}"),
@@ -895,3 +906,135 @@ mod device;
 
 #[cfg(feature = "native")]
 mod cloud;
+
+fn git_helper_env(version: &str) -> BTreeMap<String, String> {
+    let base = format!("/tmp/nacho-git/{version}");
+    [
+        ("NACHO_GIT_CAPABILITY", format!("ngit1_{}", "a".repeat(64))),
+        ("NACHO_GIT_HELPER_PATH", format!("{base}/git_access.py")),
+        (
+            "NACHO_GIT_PROXY_BASE",
+            "https://worker.example/git/v1/do".to_owned(),
+        ),
+        (
+            "NACHO_GIT_CANONICAL_URL",
+            "https://github.com/owner/repo.git".to_owned(),
+        ),
+        (
+            "NACHO_GH_PROXY_BASE",
+            "https://worker.example/gh/v1/do".to_owned(),
+        ),
+        ("GIT_CONFIG_SYSTEM", format!("{base}/gitconfig")),
+        ("NACHO_GIT_USER_NAME", "Cloud User".to_owned()),
+        ("NACHO_GIT_USER_EMAIL", "cloud@example.com".to_owned()),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value))
+    .collect()
+}
+
+fn uploaded_files(bodies: &[(String, String, Option<Value>)]) -> BTreeMap<String, String> {
+    bodies
+        .iter()
+        .filter(|(method, url, _)| method == "PUT" && url.ends_with("/files"))
+        .filter_map(|(_, _, body)| {
+            let body = body.as_ref()?;
+            Some((
+                body["path"].as_str()?.to_owned(),
+                body["content"].as_str()?.to_owned(),
+            ))
+        })
+        .collect()
+}
+
+fn posted_commands(bodies: &[(String, String, Option<Value>)]) -> Vec<String> {
+    bodies
+        .iter()
+        .filter(|(method, url, _)| method == "POST" && url.ends_with("/commands"))
+        .filter_map(|(_, _, body)| body.as_ref()?.get("command")?.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn assert_helper_files(files: &BTreeMap<String, String>, base: &str) {
+    let wrapper = files.get(&format!("{base}/bin/git")).unwrap();
+    assert!(wrapper.contains("core.hooksPath"), "{wrapper}");
+    assert!(wrapper.contains("git-remote"), "{wrapper}");
+    let hook = files.get(&format!("{base}/hooks/pre-push")).unwrap();
+    assert!(hook.contains("local_hooks"), "{hook}");
+    assert!(hook.contains("NACHO_GIT_SKIP_INTENT"), "{hook}");
+    assert!(files.contains_key(&format!("{base}/bin/git-remote")));
+    let gitconfig = files.get(&format!("{base}/gitconfig")).unwrap();
+    assert!(gitconfig.contains("Cloud User"), "{gitconfig}");
+    assert!(gitconfig.contains("autoSetupRemote = true"), "{gitconfig}");
+    let globalconfig = files.get(&format!("{base}/globalconfig")).unwrap();
+    assert!(globalconfig.contains("cloud@example.com"), "{globalconfig}");
+    assert!(files.contains_key("/tmp/nacho-gh/config/config.yml"));
+    assert!(files.contains_key("/tmp/nacho-gh/bridge.mjs"));
+    assert!(files.contains_key("/tmp/nacho-gh/start.py"));
+    assert!(files.contains_key("/tmp/nacho-gh/bin/gh"));
+}
+
+fn assert_helper_commands(commands: &[String], base: &str) {
+    assert!(
+        commands
+            .iter()
+            .any(|command| command.contains("git-remote") && command.contains("chmod 700"))
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|command| command.contains("/tmp/nacho-gh/bin/gh")
+                && command.contains("chmod"))
+    );
+    let user_command = commands
+        .iter()
+        .find(|command| command.contains("git push -u origin feature"))
+        .unwrap();
+    assert!(
+        user_command.contains(&format!(
+            "export PATH=\"{base}/bin:/tmp/nacho-gh/bin:$PATH\""
+        )),
+        "{user_command}"
+    );
+    assert!(
+        user_command.contains("/tmp/nacho-gh/endpoint"),
+        "{user_command}"
+    );
+    assert!(user_command.contains("start.py"), "{user_command}");
+}
+
+#[test]
+fn boat_exec_installs_push_wrapper_chained_hook_and_gh_bridge() {
+    let host = FakeHost::default();
+    let _ = block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "set_api_key",
+        json!({ "api_key": "boat_secret_123" }),
+    ))
+    .unwrap();
+    let version = "boat-git-test";
+    let base = format!("/tmp/nacho-git/{version}");
+    *host.git_access.lock().unwrap() = Some(
+        nacho_contracts::workspace_git::WorkspaceGitAccessRes {
+            remote_url: Some("https://worker.example/git/v1/do/owner/repo.git".to_owned()),
+            env: git_helper_env(version),
+            helper_version: version.to_owned(),
+            helper_source: "print('ok')\n".to_owned(),
+            ..Default::default()
+        },
+    );
+    let mut req = tier_exec_req("sess-git", None);
+    req.exec.code = "git push -u origin feature".to_owned();
+    req.git_handle = Some("handle-1".to_owned());
+    let res: SandboxExecRes = serde_json::from_value(
+        block_on(api::dispatch(&host, SERVICE, "exec", encode(&req).unwrap())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(res.result.exit_code, 0);
+    let bodies = host.http_bodies.lock().unwrap().clone();
+    let files = uploaded_files(&bodies);
+    assert_helper_files(&files, &base);
+    let commands = posted_commands(&bodies);
+    assert_helper_commands(&commands, &base);
+}
