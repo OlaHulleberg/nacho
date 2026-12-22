@@ -117,7 +117,8 @@ pub(crate) async fn collect_pre_model<H: Host>(
     host: &H,
     checkpoint: &LoopCheckpoint,
 ) -> Result<Vec<PreModelMessage>, HostError> {
-    let drained = store::drain_steer(host, &checkpoint.session_id).await?;
+    let mut drained = store::drain_steer(host, &checkpoint.session_id).await?;
+    drained.extend(crate::followups::steering::take_local(host, &checkpoint.session_id).await?);
     let initial = PreModelPayload {
         session_id: checkpoint.session_id.clone(),
         turn_id: checkpoint.turn_id,

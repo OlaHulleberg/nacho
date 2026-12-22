@@ -647,6 +647,7 @@ pub(crate) async fn on_failure<H: Host>(
     error: &str,
     error_code: Option<&str>,
 ) -> Result<(), HostError> {
+    crate::followups::steering::release(host, &checkpoint.session_id, checkpoint.turn_id).await?;
     let event = json!({"role": "system", "content": error});
     store::append(host, &checkpoint.session_id, "error", event).await?;
     let mut payload = json!({
@@ -936,14 +937,15 @@ pub(crate) async fn cancelled<H: Host>(
     host: &H,
     checkpoint: &mut LoopCheckpoint,
 ) -> Result<(), HostError> {
-    if matches!(checkpoint.phase, LoopPhase::PendingExternal { .. }) {
-        let previous = checkpoint.clone();
-        machine::set_completed(checkpoint, "Stopped.");
+    let previous = matches!(checkpoint.phase, LoopPhase::PendingExternal { .. })
+        .then(|| checkpoint.clone());
+    crate::followups::steering::finish(host, checkpoint).await?;
+    machine::set_completed(checkpoint, "Stopped.");
+    if let Some(previous) = previous {
         if !store::commit_external(host, &previous, checkpoint).await? {
             return Ok(());
         }
     } else {
-        machine::set_completed(checkpoint, "Stopped.");
         store::save(host, checkpoint).await?;
     }
     store::clear_stream(host, &checkpoint.session_id).await;

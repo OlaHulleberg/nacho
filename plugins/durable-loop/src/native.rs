@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use nacho_contracts::services;
-use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
+use nacho_kernel::{
+    BoxFuture, Context, InterceptOutcome, KernelError, Manifest, Payload, PluginInstance,
+};
 use serde_json::Value;
 
 use crate::api;
@@ -135,6 +137,9 @@ impl PluginInstance for DurableLoopNativePlugin {
             let host = ContextHost { ctx };
             store::reset_stale_running(&host).await;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(host.ctx.clone());
+            let _ = host
+                .ctx
+                .intercept(nacho_contracts::topics::AGENT_INPUT_DELIVERY, 0)?;
             let _ = host.ctx.subscribe(api::APPROVAL_RESUME_TOPIC)?;
             let _ = host.ctx.subscribe(api::FOLLOWUP_RESUME_TOPIC)?;
             let _ = host.ctx.provide_service(services::LOOP)?;
@@ -150,6 +155,24 @@ impl PluginInstance for DurableLoopNativePlugin {
             }
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = None;
             Ok(())
+        })
+    }
+
+    fn on_intercept<'a>(
+        &'a self,
+        topic: &'a str,
+        data: Payload,
+    ) -> BoxFuture<'a, Result<InterceptOutcome, KernelError>> {
+        Box::pin(async move {
+            if topic == nacho_contracts::topics::AGENT_INPUT_DELIVERY {
+                let host = ContextHost {
+                    ctx: self.context()?,
+                };
+                crate::followups::steering::receive(&host, data.parse_json()?)
+                    .await
+                    .map_err(kernel_error)?;
+            }
+            Ok(InterceptOutcome::Pass(data))
         })
     }
 

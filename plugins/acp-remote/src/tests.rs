@@ -142,6 +142,14 @@ impl FakeHost {
     fn warm_grant(&self, input: Value) -> Result<Value, HostError> {
         self.remote_calls.lock().unwrap().push("acp_grant".into());
         if input["ephemeral"] != true {
+            if input["harness_id"].is_null() {
+                return Ok(serde_json::json!({
+                    "endpoint":{"host_id":"custom","endpoint_url":"https://session.example.com",
+                        "headers":{"authorization":"Bearer proxy-secret"},"ephemeral":true},
+                    "ticket":"steer-ticket","revision":1,"idle_timeout_secs":60,
+                    "expires_at_ms":crate::updates::now_epoch_ms()+30_000
+                }));
+            }
             assert_eq!(input["harness_id"], "demo-cli");
             assert_eq!(input["session_id"], "sess-42");
             return Ok(serde_json::json!({
@@ -277,6 +285,16 @@ impl FakeHost {
         })
     }
 
+    fn steer_response(req: &nacho_contracts::http::HttpRequest) -> Result<Value, HostError> {
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.headers["authorization"], "Bearer proxy-secret");
+        encode(&HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: r#"{"accepted":true}"#.into(),
+        })
+    }
+
     fn handle_http_request(&self, input: Value) -> Result<Value, HostError> {
         let req: nacho_contracts::http::HttpRequest = serde_json::from_value(input).unwrap();
         self.record_http_request(&req);
@@ -296,6 +314,9 @@ impl FakeHost {
                     body: "archived".to_owned(),
                 });
             }
+        }
+        if req.url.ends_with("/steer") {
+            return Self::steer_response(&req);
         }
         if req.url.ends_with("/v1/complete") {
             return self.handle_complete(req);
@@ -2537,6 +2558,45 @@ fn cancel_requested_cancels_only_active_acp_operations() {
         "https://acp.example.com/v1/sessions/sess-42/cancel"
     );
     assert_eq!(requests[0].1, Some(json!({})));
+}
+
+#[test]
+fn steering_uses_a_session_grant_only_for_the_active_turn() {
+    use serde_json::json;
+    let host = setup_configured_host();
+    block_on(crate::store::put(&host, "runtimes", "default", &"pool")).unwrap();
+    host.kv.lock().unwrap().insert(
+        (
+            crate::manifest::NAMESPACE.into(),
+            "operation:sess-42".into(),
+        ),
+        json!({"phase":"running","turn_id":3}),
+    );
+    for turn_id in [2, 3] {
+        let input = json!({"session_id":"sess-42","turn_id":turn_id,"id":"pending",
+            "prompt":"redirect","images":[]});
+        let response = block_on(api::dispatch(
+            &host,
+            services::ACP_REMOTE,
+            "steer_external_turn",
+            input.clone(),
+        ))
+        .unwrap();
+        assert_eq!(response["accepted"], turn_id == 3);
+        if turn_id == 3 {
+            let requests = host.http_requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(
+                requests[0].0,
+                "https://session.example.com/v1/sessions/sess-42/steer"
+            );
+            assert_eq!(requests[0].1, Some(input));
+        }
+    }
+    assert_eq!(
+        *host.remote_calls.lock().unwrap(),
+        ["acp_grant", "request", "acp_release"]
+    );
 }
 
 #[test]

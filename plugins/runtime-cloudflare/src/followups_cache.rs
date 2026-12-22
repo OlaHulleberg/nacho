@@ -54,11 +54,15 @@ pub(crate) async fn schedule_refresh(host: &impl Host, session_id: &str) {
     if read(host, session_id).await.items.is_empty() {
         return;
     }
+    schedule(host, session_id, 250).await;
+}
+
+async fn schedule(host: &impl Host, session_id: &str, delay: u64) {
     let timer = json!({
         "timer_id": format!("{REFRESH}:{session_id}"),
         "owner_plugin_id": crate::manifest::ID,
         "topic": REFRESH,
-        "delay_ms": 250,
+        "delay_ms": delay,
         "payload": { "session_id": session_id }
     });
     let _ = host.call(services::TIMER, "schedule", timer).await;
@@ -139,6 +143,19 @@ pub(crate) async fn refresh_one(host: &impl Host, session_id: &str) {
                 }),
             )
             .await;
+    }
+    if read(host, session_id)
+        .await
+        .items
+        .iter()
+        .any(|item| item.mode == nacho_contracts::agent::FollowUpMode::Steer)
+        && store::get::<Value, _>(host, "loop_status", session_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|status| status["running"] == true)
+    {
+        schedule(host, session_id, 1000).await;
     }
 }
 

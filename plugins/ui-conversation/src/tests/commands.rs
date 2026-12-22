@@ -138,7 +138,7 @@ fn prompt_typed_during_a_running_turn_is_steered_not_run_as_a_command() {
     assert!(turn_prompts(&host).is_empty());
     let calls = host.runtime_followups.lock().unwrap();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0]["op"]["mode"], "interrupt");
+    assert_eq!(calls[0]["op"]["mode"], "steer");
     assert_eq!(calls[0]["op"]["content"], "/swarm goal");
 }
 

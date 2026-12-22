@@ -395,6 +395,14 @@ impl FakeHost {
                 assert_eq!(input["account_id"], config.effective_account_id());
                 Ok(json!({"config":config,"provider_label":"Test","ready":true}))
             }
+            ("test.ended", "steer_external_turn") => {
+                self.kv_put(json!({
+                    "namespace": "loop_status",
+                    "key": "session",
+                    "value": {"running": false}
+                }))?;
+                Err(HostError::new("http_timeout", "lost reply"))
+            }
             (services::LLM, "complete") => self.complete(input),
             (services::CODEMODE, "tool_def") => tool_definition(),
             (services::CODEMODE, "run") => self.run_code(),

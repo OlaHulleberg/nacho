@@ -468,6 +468,7 @@ pub(crate) async fn reset_stale_running<H: Host>(host: &H) {
                 status.external = false;
                 status.detail = None;
                 status.recovery_attempt = None;
+                let _ = crate::followups::steering::release(host, &entry.key, u64::MAX).await;
                 let _ = put_status(host, &entry.key, &status).await;
             }
         }

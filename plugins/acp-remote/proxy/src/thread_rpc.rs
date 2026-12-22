@@ -84,7 +84,8 @@ pub(crate) async fn run_thread_rpc(
             return Err(err);
         }
     };
-    let turn_res = send_rpc_turn(req, &thread_id, &mut io).await;
+    let mut steering = crate::steering::Steering::open(state, req, tx, true).await;
+    let turn_res = send_rpc_turn(req, &thread_id, &mut io, &mut steering).await;
     drop(mcp_guard);
     finish_rpc_turn(state, req, io.proc, turn_res).await
 }
@@ -153,12 +154,13 @@ async fn send_rpc_turn(
     req: &AcpProxyTurnReq,
     thread_id: &str,
     io: &mut RpcTurnIo<'_>,
+    steering: &mut crate::steering::Steering,
 ) -> Result<String, String> {
     let (turn_params, turn_temp_files) = build_turn_params(req, thread_id)?;
     let _ = io.tx.send(json!({ "type": "status", "detail": "Thinking..." }));
     let turn_req_id = io.proc.next_id();
     send_rpc(&mut io.proc.stdin, turn_req_id, "turn/start", turn_params).await?;
-    let res = read_turn_stream(io, turn_req_id).await;
+    let res = read_turn_stream(io, turn_req_id, thread_id, steering).await;
     for path in &turn_temp_files {
         let _ = std::fs::remove_file(path);
     }
@@ -759,12 +761,73 @@ async fn read_rpc_reply(io: &mut RpcTurnIo<'_>, target_id: u64) -> Result<Value,
     }
 }
 
-async fn read_turn_stream(io: &mut RpcTurnIo<'_>, turn_req_id: u64) -> Result<String, String> {
+async fn steer_turn(
+    io: &mut RpcTurnIo<'_>,
+    steering: &mut crate::steering::Steering,
+    req: nacho_contracts::agent::ExternalSteerReq,
+    thread_id: &str,
+    turn_id: &str,
+) -> Result<(), String> {
+    let id = io.proc.next_id();
+    let mut input = Vec::new();
+    for image in &req.images {
+        let url = format!("data:{};base64,{}", image.mime_type, image.data_base64);
+        input.push(json!({"type":"image","url":url}));
+    }
+    input.push(json!({"type":"text","text":req.prompt}));
+    let params = json!({
+        "threadId":thread_id, "expectedTurnId":turn_id, "input":input,
+        "clientUserMessageId":req.id,
+    });
+    steering.track(&req, req.id.clone(), Some(id));
+    send_rpc(&mut io.proc.stdin, id, "turn/steer", params).await
+}
+
+fn matches_turn(val: &Value, thread_id: &str, active: Option<&str>) -> bool {
+    let params = &val["params"];
+    let turn = params["turnId"].as_str().or(params["turn"]["id"].as_str());
+    params["threadId"].as_str().is_none_or(|id| id == thread_id)
+        && turn.zip(active).is_none_or(|(left, right)| left == right)
+}
+
+fn observe_input(
+    steering: &mut crate::steering::Steering,
+    val: &Value,
+    turn_id: Option<&str>,
+    thread_id: &str,
+) {
+    let p = &val["params"];
+    if matches!(
+        val["method"].as_str(),
+        Some("item/started" | "item/completed")
+    ) && p["threadId"] == thread_id
+        && p["turnId"].as_str() == turn_id
+        && turn_id.is_some()
+        && p["item"]["type"] == "userMessage"
+        && let Some(id) = p["item"]["clientId"].as_str()
+    {
+        steering.receipt(id, true);
+    }
+}
+
+async fn read_turn_stream(
+    io: &mut RpcTurnIo<'_>,
+    turn_req_id: u64,
+    thread_id: &str,
+    steering: &mut crate::steering::Steering,
+) -> Result<String, String> {
     let mut collector = StreamCollector::default();
+    let mut active = None::<String>;
     loop {
-        let line = next_line_or_cancel(io)
-            .await
-            .map_err(RpcLineErr::into_message)?;
+        let line = tokio::select! {
+            line = next_line_or_cancel(io) => line.map_err(RpcLineErr::into_message)?,
+            Some(input) = steering.rx.recv(), if active.is_some() => {
+                if let Some(turn_id) = active.as_deref() {
+                    steer_turn(io, steering, input, thread_id, turn_id).await?;
+                }
+                continue;
+            }
+        };
         let Ok(val) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -775,8 +838,29 @@ async fn read_turn_stream(io: &mut RpcTurnIo<'_>, turn_req_id: u64) -> Result<St
             if let Some(err) = val.get("error") {
                 return Err(format_rpc_error(err));
             }
+            active = val
+                .pointer("/result/turn/id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or(active);
             continue;
         }
+        if steering.rpc_reply(&val, false) {
+            continue;
+        }
+        if val["method"] == "turn/started"
+            && val["params"]["threadId"] == thread_id
+            && active.is_none()
+        {
+            active = val
+                .pointer("/params/turn/id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+        if !matches_turn(&val, thread_id, active.as_deref()) {
+            continue;
+        }
+        observe_input(steering, &val, active.as_deref(), thread_id);
         if handle_rpc_notification(&val, io.tx, &mut collector) {
             break;
         }

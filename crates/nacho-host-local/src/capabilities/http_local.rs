@@ -467,6 +467,15 @@ impl StreamTracker {
 
     fn capture_proxy_segment(&mut self, val: &Value, sid: &str) {
         let kind = val.get("type").and_then(Value::as_str);
+        if kind == Some("input_delivery") {
+            self.pending_segments.push(AppendEventReq {
+                session_id: sid.to_owned(),
+                kind: "input_delivery".to_owned(),
+                payload: json!({"session_id":sid, "id":val["id"], "turn_id":val["turn_id"],
+                    "delivered":val["delivered"]}),
+            });
+            return;
+        }
         if matches!(kind, Some("tool_result" | "status" | "done" | "error")) {
             self.capture_summary(sid);
             return;
@@ -828,6 +837,12 @@ async fn flush_segments(
     tracker: &mut StreamTracker,
 ) -> Result<(), KernelError> {
     for req in std::mem::take(&mut tracker.pending_segments) {
+        if req.kind == "input_delivery" {
+            let _ = ctx
+                .emit(topics::AGENT_INPUT_DELIVERY, Payload::json(&req.payload)?)
+                .await;
+            continue;
+        }
         let _ = ctx
             .call_service(services::SESSION, "append_event", Payload::json(&req)?)
             .await;
@@ -1262,6 +1277,32 @@ mod tests {
         assert_eq!(
             apply(r#"data: {"type":"status","detail":"Starting..."}"#).as_deref(),
             Some("Starting...")
+        );
+    }
+
+    #[test]
+    fn proxy_receipt_uses_the_stream_session_and_survives_fragmented_frames() {
+        let spec = StreamSpec {
+            session_id: "actual",
+            protocol: "acp-proxy",
+            extractor: None,
+            replay: None,
+            passive: false,
+        };
+        let mut tracker = StreamTracker::new();
+        let data = br#"data: {"type":"input_delivery","session_id":"other","turn_id":7,"id":"pending","delivered":true}
+
+"#;
+        for chunk in data.chunks(7) {
+            tracker.push_chunk(chunk, &spec);
+        }
+        assert_eq!(tracker.pending_segments.len(), 1);
+        assert_eq!(tracker.pending_segments[0].kind, "input_delivery");
+        assert_eq!(
+            tracker.pending_segments[0].payload,
+            serde_json::json!({
+                "session_id":"actual","turn_id":7,"id":"pending","delivered":true
+            })
         );
     }
 

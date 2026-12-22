@@ -250,7 +250,7 @@ async fn verify_steer(
 ) -> Result<()> {
     let steer = tokio::spawn(send(kernel.clone(), "change direction"));
     let (request, ack) = followups.recv().await.ok_or("missing follow-up")?;
-    assert_eq!(request["op"]["mode"], "interrupt");
+    assert_eq!(request["op"]["mode"], "steer");
     let pending = update(kernel, version).await?;
     assert!(pending.contains("Steering…") && pending.contains("change direction"));
     assert!(pending.contains("assistant-live-stream"));

@@ -147,7 +147,7 @@ async fn run_prompt<H: Host>(
         }
         let op = FollowUpOp::Add {
             id: Some(random_id("fu")?),
-            mode: mode.unwrap_or(FollowUpMode::Interrupt),
+            mode: mode.unwrap_or(FollowUpMode::Steer),
             content: prompt,
             images,
             attachments: files,
@@ -424,7 +424,7 @@ async fn move_followup<H: Host>(
     id: &str,
     up: bool,
 ) -> Result<UiActionRes, HostError> {
-    let list: FollowUpListRes = runtime::turn_call(
+    let mut list: FollowUpListRes = runtime::turn_call(
         host,
         session_id,
         "followups_read",
@@ -433,6 +433,7 @@ async fn move_followup<H: Host>(
         },
     )
     .await?;
+    list.items.retain(|item| item.mode != FollowUpMode::Steer);
     let Some(index) = list.items.iter().position(|item| item.id == id) else {
         return Ok(failed("follow-up is no longer queued".to_owned()));
     };

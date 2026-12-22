@@ -126,7 +126,7 @@ async fn batch_endpoints_bound_cold_spawns_and_warm_hits_bypass_semaphore() {
         .await
         .unwrap();
     let health: Value = serde_json::from_str(&health_body).unwrap();
-    assert_eq!(health["proxy_api"], 17);
+    assert_eq!(health["proxy_api"], 18);
 
     let harnesses: Vec<AcpHarnessProfile> = ["h1", "h2", "h3", "h4"]
         .into_iter()

@@ -598,7 +598,7 @@ async fn load_stage_extras<H: Host>(
         .await
         .unwrap_or_default();
         let sending = pending::followups::load(host, session_id, &list).await;
-        if let Some(tray) = followup_tray(session_id, &list, sending) {
+        if let Some(tray) = followup_tray(session_id, list, sending) {
             composer_top.push(tray);
         }
     }
@@ -615,22 +615,38 @@ async fn load_stage_extras<H: Host>(
 
 fn followup_tray(
     session_id: &str,
-    list: &FollowUpListRes,
+    mut list: FollowUpListRes,
     sending: Vec<pending::followups::Preview>,
 ) -> Option<UiNode> {
     if list.items.is_empty() && sending.is_empty() {
         return None;
     }
     let mut rows = Vec::new();
+    list.items.retain(|item| {
+        if item.mode != FollowUpMode::Steer {
+            return true;
+        }
+        let preview =
+            pending::followups::preview(&item.content, item.images.len() + item.attachments.len());
+        rows.push(nodes::row(
+            8,
+            vec![
+                nodes::bold("Steering…", TextSize::Xs, UiTone::Muted),
+                nodes::text(preview, TextSize::Sm, UiTone::Default),
+            ],
+        ));
+        false
+    });
     if !list.items.is_empty() {
-        rows.push(followup_tray_header(session_id, list));
+        rows.push(followup_tray_header(session_id, &list));
     }
     for (index, item) in list.items.iter().enumerate() {
         rows.push(followup_row(session_id, item, index, list.items.len()));
     }
     for preview in sending {
         let label = match preview.mode {
-            FollowUpMode::Interrupt => "Steering…",
+            FollowUpMode::Steer => "Steering…",
+            FollowUpMode::Interrupt => "Interrupting…",
             FollowUpMode::Queue => "Queuing…",
             FollowUpMode::Hold => "Holding…",
         };
@@ -735,7 +751,12 @@ fn followup_mode_dropdown(session_id: &str, item: &FollowUpItem) -> UiNode {
     let items = [
         (FollowUpMode::Queue, "queue", "Queue"),
         (FollowUpMode::Hold, "hold", "Hold"),
-        (FollowUpMode::Interrupt, "interrupt", "Steer"),
+        (FollowUpMode::Steer, "steer", "Steer"),
+        (
+            FollowUpMode::Interrupt,
+            "interrupt",
+            "Interrupt and replace",
+        ),
     ]
     .into_iter()
     .map(|(mode, id, label)| DropdownItem {
@@ -763,7 +784,8 @@ fn followup_mode_dropdown(session_id: &str, item: &FollowUpItem) -> UiNode {
     let label = match item.mode {
         FollowUpMode::Queue => "Queue",
         FollowUpMode::Hold => "Hold",
-        FollowUpMode::Interrupt => "Steer",
+        FollowUpMode::Steer => "Steer",
+        FollowUpMode::Interrupt => "Interrupt",
     };
     Dropdown::new(&format!("followup-mode-{}", item.id), label)
         .placement(MenuPlacement::Top)

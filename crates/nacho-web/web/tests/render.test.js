@@ -236,7 +236,7 @@ test("composer submit bindings route enter and tab to their targets", async () =
         {
           chord: "Enter",
           label: "Interrupt",
-          target: { service: "svc.chat", plugin_id: "demo.chat", action_id: "send_prompt", payload: { followup_mode: "interrupt" } },
+          target: { service: "svc.chat", plugin_id: "demo.chat", action_id: "send_prompt", payload: { followup_mode: "steer" } },
         },
         {
           chord: "Tab",
@@ -277,7 +277,7 @@ test("composer submit bindings route enter and tab to their targets", async () =
   area.dispatchEvent(new FakeEvent("keydown", { key: "Enter", bubbles: true }));
   await tick();
   await tick();
-  assert.equal(transport.actions[1]?.payload.followup_mode, "interrupt");
+  assert.equal(transport.actions[1]?.payload.followup_mode, "steer");
   assert.equal(transport.actions[1]?.payload.text, "second");
   app.destroy();
 });

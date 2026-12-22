@@ -39,7 +39,8 @@ struct FakeExternalLoop {
     hold: AtomicBool,
     started: Notify,
     cancelled: Notify,
-    release_after_cancel: Option<Notify>,
+    complete_after_steer: Option<Notify>,
+    steers: Mutex<Vec<Value>>,
 }
 
 impl FakeExternalLoop {
@@ -52,7 +53,8 @@ impl FakeExternalLoop {
             hold: AtomicBool::new(false),
             started: Notify::new(),
             cancelled: Notify::new(),
-            release_after_cancel: None,
+            complete_after_steer: None,
+            steers: Mutex::default(),
         }
     }
 
@@ -107,6 +109,13 @@ impl PluginInstance for FakeExternalLoop {
         input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
+            if method == "steer_external_turn" {
+                self.steers
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .push(input.parse_json()?);
+                return Payload::json(&json!({"accepted":true}));
+            }
             if method != "run_external_turn" {
                 return Err(KernelError::plugin("unknown_method", method));
             }
@@ -117,9 +126,9 @@ impl PluginInstance for FakeExternalLoop {
                 .push(req);
             if self.hold.load(Ordering::Relaxed) {
                 self.started.notify_one();
-                self.cancelled.notified().await;
-                if let Some(release) = &self.release_after_cancel {
-                    release.notified().await;
+                match &self.complete_after_steer {
+                    Some(release) => release.notified().await,
+                    None => self.cancelled.notified().await,
                 }
             }
             let reply = self
@@ -561,31 +570,120 @@ async fn queue_then_steer(
         let input = json!({"session_id":session_id, "text":text, "followup_mode":"queue"});
         send_composer_input(kernel, input).await?;
     }
-    assert!(
-        ext.cancel_events
-            .lock()
-            .map_err(|_| "cancel events")?
-            .is_empty()
-    );
     send_composer_input(kernel, json!({"text":"instead"})).await?;
-    let tree: Value =
-        call_json(kernel, "service.ui.conversation", "render_ui", &Value::Null).await?;
-    let tree = tree.to_string();
-    assert!(tree.contains("Up next · 3"));
-    assert!(tree.contains("instead"));
-    ext.release_after_cancel
+    verify_steering_tray(kernel).await?;
+    let steers = ext.steers.lock().map_err(|_| "steers")?.clone();
+    assert_eq!(steers.len(), 1);
+    let input = &steers[0];
+    assert_eq!(input["prompt"], "instead");
+    assert_eq!(input["session_id"], session_id);
+    assert_eq!(input["turn_id"], 1);
+    verify_delivery(kernel, session_id, &input["id"]).await?;
+    ext.complete_after_steer
         .as_ref()
         .ok_or("release")?
         .notify_one();
     Ok(())
 }
 
+async fn verify_steering_tray(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
+    let tree: Value =
+        call_json(kernel, "service.ui.conversation", "render_ui", &Value::Null).await?;
+    let tree = tree.to_string();
+    assert!(tree.contains("Up next · 2"));
+    assert!(!tree.contains("Up next · 3"));
+    assert!(tree.contains("instead"));
+    assert!(tree.contains("Steering…"));
+    Ok(())
+}
+
+async fn verify_delivery(kernel: &Kernel, sid: &str, id: &Value) -> Result<(), Box<dyn Error>> {
+    for (turn_id, count) in [(2, 3), (1, 2), (1, 2)] {
+        let receipt = json!({"session_id":sid,"turn_id":turn_id,"id":id,"delivered":true});
+        kernel
+            .emit(topics::AGENT_INPUT_DELIVERY, Payload::json(&receipt)?)
+            .await?;
+        let queue: Value = call_json(
+            kernel,
+            services::RUNTIMES,
+            "followups_read",
+            &json!({"session_id":sid}),
+        )
+        .await?;
+        assert_eq!(queue["items"].as_array().ok_or("items")?.len(), count);
+    }
+    let events: GetEventsRes = call_json(
+        kernel,
+        services::SESSION,
+        "get_events",
+        &GetEventsReq {
+            session_id: sid.into(),
+            after_seq: 0,
+            limit: None,
+        },
+    )
+    .await?;
+    let delivered: Vec<_> = events
+        .events
+        .iter()
+        .filter(|e| e.kind == "user_message" && e.payload["steer_id"] == *id)
+        .collect();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].payload["content"], "instead");
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn interrupt_replaces_active_turn_then_runs_queued_prompts_once() -> Result<(), Box<dyn Error>>
-{
+async fn unconfirmed_steer_is_held_without_automatic_replay() -> Result<(), Box<dyn Error>> {
     let (kernel, _) = boot_full_kernel_with_options(None, true).await?;
     let ext = Arc::new(FakeExternalLoop {
-        release_after_cancel: Some(Notify::new()),
+        complete_after_steer: Some(Notify::new()),
+        ..FakeExternalLoop::holding("answer")
+    });
+    kernel
+        .register_plugin(ext.clone(), Payload::empty())
+        .await?;
+    let sid = "unconfirmed";
+    create_session(&kernel, sid).await?;
+    let req = turn_req(sid, "original");
+    let run = call_json::<_, TurnRes>(&kernel, services::RUNTIMES, "run_turn", &req);
+    let controls = async {
+        ext.started.notified().await;
+        ext.hold.store(false, Ordering::Relaxed);
+        let input = json!({"session_id":sid,
+            "op":{"op":"add","mode":"steer","content":"redirect"}
+        });
+        let result: Value =
+            call_json(&kernel, services::RUNTIMES, "followups_apply", &input).await?;
+        assert_eq!(result["items"][0]["mode"], "steer");
+        ext.complete_after_steer
+            .as_ref()
+            .ok_or("release")?
+            .notify_one();
+        Ok::<(), Box<dyn Error>>(())
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::try_join!(run, controls)
+    })
+    .await??;
+    assert_eq!(ext.take_requests().len(), 1);
+    let queue: Value = call_json(
+        &kernel,
+        services::RUNTIMES,
+        "followups_read",
+        &json!({"session_id":sid}),
+    )
+    .await?;
+    assert_eq!(queue["items"][0]["mode"], "hold");
+    assert_eq!(queue["items"][0]["content"], "redirect");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn steer_keeps_active_turn_then_runs_queued_prompts_once() -> Result<(), Box<dyn Error>> {
+    let (kernel, _) = boot_full_kernel_with_options(None, true).await?;
+    let ext = Arc::new(FakeExternalLoop {
+        complete_after_steer: Some(Notify::new()),
         ..FakeExternalLoop::holding("answer")
     });
     kernel
@@ -600,17 +698,16 @@ async fn interrupt_replaces_active_turn_then_runs_queued_prompts_once() -> Resul
         tokio::try_join!(run, controls)
     })
     .await??;
-    assert_eq!(turn.turn_id, 4);
-    assert_eq!(
+    assert_eq!(turn.turn_id, 3);
+    assert!(
         ext.cancel_events
             .lock()
             .map_err(|_| "cancel events")?
-            .as_slice(),
-        &[json!({"session_id": session_id, "turn_id": 1})]
+            .is_empty()
     );
     let requests = ext.take_requests();
     let prompts: Vec<_> = requests.iter().map(|req| req.prompt.as_str()).collect();
-    assert_eq!(prompts, ["original", "instead", "one", "two"]);
+    assert_eq!(prompts, ["original", "one", "two"]);
     assert!(requests[1..].iter().all(|req| !req.fresh));
     let queue: Value = call_json(
         &kernel,

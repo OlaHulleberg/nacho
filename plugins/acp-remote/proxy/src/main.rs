@@ -16,6 +16,8 @@ mod probe_pool;
 mod readiness;
 mod standby_pool;
 mod state;
+mod steering;
+mod session_server;
 mod thread_rpc;
 mod usage;
 mod usage_parse;
@@ -49,7 +51,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::state::ProxyState;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const PROXY_API: u32 = 17;
+const PROXY_API: u32 = 18;
 const BUILD_ID: &str = match option_env!("NACHO_ACP_BUILD_ID") {
     Some(value) => value,
     None => concat!("local-", env!("CARGO_PKG_VERSION")),
@@ -148,6 +150,10 @@ pub(crate) fn router(state: ProxyState) -> Router {
         )
         .route("/v1/operations/{id}", get(operations::lookup))
         .route("/v1/operations/{id}/stream", get(operations::attach))
+        .route(
+            "/v1/sessions/{session_id}/steer",
+            post(steering::submit).layer(DefaultBodyLimit::max(MAX_TURN_BYTES)),
+        )
         .route("/v1/sessions/{session_id}/cancel", post(cancel_session))
         .route("/v1/sessions/{session_id}/stop", post(stop_session))
         .route("/v1/sessions/{session_id}/delete", post(delete_session))
@@ -334,6 +340,12 @@ async fn run_harness(
     tx: &mpsc::UnboundedSender<Value>,
     cancel: oneshot::Receiver<()>,
 ) -> Result<String, String> {
+    if !req.ephemeral
+        && let Some(program) = &req.harness.launch.session_server_command
+        && auth::binary_exists_with(program, &req.harness.launch.extra_path_dirs)
+    {
+        return session_server::run(state, req, tx, cancel, program).await;
+    }
     match req.harness.protocol {
         AcpProtocol::AcpStdio => acp_stdio::run_acp_stdio(state, req, tx, cancel).await,
         AcpProtocol::CliJsonStream => cli_stream::run_cli_stream(state, req, tx, cancel).await,

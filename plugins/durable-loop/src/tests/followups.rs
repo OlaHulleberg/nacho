@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use nacho_contracts::agent::{FollowUpApplyRes, FollowUpListRes};
+use nacho_contracts::agent::{FollowUpApplyRes, FollowUpListRes, FollowUpMode};
 
 use super::*;
 
@@ -69,6 +69,140 @@ fn followup_queue_reorders_changes_mode_and_removes() {
     let cleared = apply(&host, json!({ "op": "clear" }));
     assert!(cleared.items.is_empty());
     assert!(list(&host).items.is_empty());
+}
+
+#[test]
+fn steer_is_consumed_at_the_next_model_boundary_without_draining_tab() {
+    let host = FakeHost::default();
+    let mut cp = checkpoint(4);
+    cp.phase = LoopPhase::PendingModel;
+    block_on(store::save(&host, &cp)).unwrap();
+    block_on(store::start_turn(&host, "session"));
+    apply(
+        &host,
+        json!({"op":"add","mode":"queue","content":"afterwards"}),
+    );
+    apply(&host, json!({"op":"add","mode":"steer","content":"now"}));
+    let take = || block_on(crate::followups::steering::take_local(&host, "session")).unwrap();
+    assert_eq!(take()[0].content, "now");
+    assert!(take().is_empty());
+    assert_eq!(list(&host).items[0].content, "afterwards");
+    assert!(!block_on(store::is_cancelled(&host, "session")));
+}
+
+fn pending_steer(host: &FakeHost, phase: LoopPhase) -> LoopCheckpoint {
+    let mut cp = checkpoint(4);
+    cp.phase = phase;
+    block_on(store::save(host, &cp)).unwrap();
+    block_on(store::start_turn(host, "session"));
+    apply(
+        host,
+        json!({"op":"add","mode":"steer","content":"redirect","id":"pending"}),
+    );
+    cp
+}
+
+#[test]
+fn stopping_a_local_turn_unlocks_the_steer_in_the_paused_queue() {
+    let host = FakeHost::default();
+    let mut cp = pending_steer(&host, LoopPhase::PendingModel);
+    block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "cancel_turn",
+        json!({"session_id":"session"}),
+    ))
+    .unwrap();
+    block_on(driver::cancelled(&host, &mut cp)).unwrap();
+    let stopped = list(&host);
+    assert!(stopped.paused);
+    assert_eq!(stopped.items[0].mode, FollowUpMode::Queue);
+    assert!(
+        apply(&host, json!({"op":"remove","id":"pending"}))
+            .items
+            .is_empty()
+    );
+}
+
+#[test]
+fn failing_a_local_turn_holds_unsent_input_for_manual_retry() {
+    let host = FakeHost::default();
+    let mut cp = pending_steer(&host, LoopPhase::PendingModel);
+    machine::set_failed(&mut cp, "failed");
+    block_on(driver::on_failure(&host, &cp, "failed", None)).unwrap();
+    assert_eq!(list(&host).items[0].mode, FollowUpMode::Hold);
+    let edited = apply(&host, json!({"op":"edit","id":"pending","content":"retry"}));
+    assert_eq!(edited.items[0].content, "retry");
+}
+
+#[test]
+fn a_transport_error_after_turn_end_cannot_leave_the_message_locked() {
+    let host = FakeHost::default();
+    pending_steer(
+        &host,
+        LoopPhase::PendingExternal {
+            service: "test.ended".into(),
+        },
+    );
+    assert_eq!(list(&host).items[0].mode, FollowUpMode::Hold);
+    assert!(apply(&host, json!({"op":"clear"})).items.is_empty());
+}
+
+fn seed_flights(host: &FakeHost) {
+    let items: Vec<_> = ["older", "current", "newer"]
+        .iter()
+        .map(|id| json!({"mode":"steer","id":id,"content":id}))
+        .collect();
+    host.storage.lock().unwrap().insert(
+        ("loop_followups".into(), "session".into()),
+        json!({"items":items, "in_flight":{"older":1,"current":2,"newer":3}}),
+    );
+}
+
+#[test]
+fn finishing_a_turn_releases_older_but_not_newer_flights() {
+    let host = FakeHost::default();
+    seed_flights(&host);
+    let mut cp = checkpoint(4);
+    cp.turn_id = 2;
+    block_on(crate::followups::steering::finish(&host, &mut cp)).unwrap();
+    let items = list(&host).items;
+    assert_eq!(items[0].mode, FollowUpMode::Hold);
+    assert_eq!(items[1].mode, FollowUpMode::Hold);
+    assert_eq!(items[2].mode, FollowUpMode::Steer);
+    assert_eq!(ids(&apply(&host, json!({"op":"clear"}))), ["newer"]);
+}
+
+#[test]
+fn resetting_an_orphaned_local_status_unlocks_inputs_without_replay() {
+    let host = FakeHost::default();
+    seed_flights(&host);
+    block_on(store::start_turn(&host, "session"));
+    block_on(store::reset_stale_running(&host));
+    assert!(!block_on(store::status(&host, "session")).unwrap().running);
+    let items = list(&host).items;
+    assert_eq!(items.len(), 3);
+    assert!(items.iter().all(|item| item.mode == FollowUpMode::Hold));
+    assert!(apply(&host, json!({"op":"clear"})).items.is_empty());
+}
+
+#[test]
+fn unsupported_steer_queues_in_place_and_never_cancels() {
+    let host = FakeHost::default();
+    let mut cp = checkpoint(4);
+    cp.phase = LoopPhase::PendingExternal {
+        service: "test.unsupported".to_owned(),
+    };
+    block_on(store::save(&host, &cp)).unwrap();
+    block_on(store::start_turn(&host, "session"));
+    apply(&host, json!({"op":"add","mode":"queue","content":"first"}));
+    let result = apply(&host, json!({"op":"add","mode":"steer","content":"second"}));
+    assert_eq!(result.items[0].content, "first");
+    assert_eq!(
+        result.items[1].mode,
+        nacho_contracts::agent::FollowUpMode::Queue
+    );
+    assert!(!block_on(store::is_cancelled(&host, "session")));
 }
 
 #[test]
