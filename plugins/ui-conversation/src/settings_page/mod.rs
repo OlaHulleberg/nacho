@@ -1,5 +1,6 @@
 mod accounts;
 mod appearance;
+mod attachments;
 mod permissions;
 mod runtimes;
 #[cfg(test)]
@@ -24,10 +25,11 @@ use crate::projects::{self, ProjectsView};
 use crate::runtime;
 use crate::state::StudioState;
 
-const SECTIONS: [(&str, &str, &str, i32); 5] = [
+const SECTIONS: [(&str, &str, &str, i32); 6] = [
     ("runtimes", "Runtimes", "cpu", 20),
     ("accounts", "Accounts", "user", 30),
     ("workspaces", "Workspaces", "folder", 40),
+    ("attachments", "Attachments", "paperclip", 45),
     ("appearance", "Appearance", "monitor", 50),
     ("permissions", "Permissions", "shield", 60),
 ];
@@ -137,6 +139,7 @@ async fn pane_content<H: Host>(host: &H, view: &NavView<'_>) -> Vec<UiNode> {
             "accounts" => accounts::section(host).await,
             "workspaces" => workspaces::section(view.projects, view.studio),
             "appearance" => appearance::section(view.studio),
+            "attachments" => attachments::section(view.studio),
             "permissions" => permissions::section(host, view.studio).await,
             _ => runtimes_section(view.runtimes),
         }]
@@ -154,6 +157,7 @@ pub(crate) async fn action<H: Host>(
     request: UiActionReq,
 ) -> Result<UiActionRes, HostError> {
     match request.action_id.as_str() {
+        "set_attachment_retention" => attachments::apply(host, &request.payload).await,
         "submit_workspace_folder" => workspaces::add(host, &request.payload).await,
         "request_workspace_removal" | "cancel_workspace_removal" | "confirm_workspace_removal" => {
             workspaces::removal::apply(host, request).await
@@ -205,6 +209,7 @@ fn tab_label(tab: &str, extras: &[ExtraSection]) -> String {
     match tab {
         "accounts" => "Accounts",
         "workspaces" => "Workspaces",
+        "attachments" => "Attachments",
         "appearance" => "Appearance",
         "permissions" => "Permissions",
         _ => "Runtimes",

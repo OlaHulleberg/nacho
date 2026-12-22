@@ -20,6 +20,10 @@ pub(crate) fn protected_namespace(namespace: &str) -> bool {
         lower.as_str(),
         "github"
             | "tool_outputs_v1"
+            | "tool_output_due"
+            | "session_output_changes"
+            | "session_output_copies"
+            | "session_output_origins"
             | "decisions"
             | "decision_projections"
             | "git_binding"

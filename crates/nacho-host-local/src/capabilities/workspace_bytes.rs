@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::Path;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use nacho_contracts::file_store::{MAX_OUTPUT_FILE_BYTES, ReadBytesRes};
+use nacho_contracts::file_store::{MAX_INLINE_OUTPUT_BYTES, ReadBytesRes};
 use nacho_contracts::projects::LocalFsReadReq;
 use nacho_kernel::{KernelError, Payload};
 
@@ -36,14 +36,14 @@ pub(super) fn read(req: LocalFsReadReq) -> Result<Payload, KernelError> {
     super::resolve_scoped(&req.root, &req.path)?;
     let file = open(Path::new(&req.root), &req.path).map_err(super::io_err)?;
     let meta = file.metadata().map_err(super::io_err)?;
-    if !meta.is_file() || meta.len() > MAX_OUTPUT_FILE_BYTES {
+    if !meta.is_file() || meta.len() > MAX_INLINE_OUTPUT_BYTES {
         return Err(KernelError::plugin(
             "invalid_file",
             "Expected a file up to 4 MiB",
         ));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_OUTPUT_FILE_BYTES + 1)
+    file.take(MAX_INLINE_OUTPUT_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(super::io_err)?;
     if bytes.len() as u64 != meta.len() {

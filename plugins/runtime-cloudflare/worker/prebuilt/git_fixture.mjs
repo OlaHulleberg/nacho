@@ -291,15 +291,17 @@ sys.exit(result.returncode)
   function configQuote(value) {
     return "\"" + String(value).replace(/\\/g, "\\\\").replace(/"/g, "\\\"") + "\"";
   }
-  function installHelper(helper, env = {}) {
-    if (!helper?.source || !helper?.version) return;
-    const dir = join("/tmp", "nacho-git", String(helper.version));
+  function installHelper(helper, env) {
+    const version = helper?.version || env.NACHO_GIT_HELPER_VERSION;
+    if (!version && !env.NACHO_GIT_HELPER_PATH) return;
+    assert.match(version, /^[A-Za-z0-9][A-Za-z0-9_.-]*$/);
+    const dir = join(base, "nacho-git", version);
     const helperPath = join(dir, "git_access.py");
     const hooks = join(dir, "hooks");
     const bin = join(dir, "bin");
     mkdirSync(hooks, { recursive: true });
     mkdirSync(bin, { recursive: true });
-    writeFileSync(helperPath, helper.source);
+    writeFileSync(helperPath, helper?.source || helperSource);
     chmodSync(helperPath, 0o755);
     writeFileSync(join(hooks, "pre-push"), prePushHook);
     chmodSync(join(hooks, "pre-push"), 0o700);
@@ -311,6 +313,18 @@ sys.exit(result.returncode)
     chmodSync(join(bin, "git"), 0o700);
     writeFileSync(join(bin, "git-remote"), gitRemoteWrapper);
     chmodSync(join(bin, "git-remote"), 0o700);
+
+    // The smoke test can itself run inside a live Nacho sandbox.
+    const original = env.NACHO_GIT_HELPER_PATH;
+    for (let i = 0; original && i < Number(env.GIT_CONFIG_COUNT); i++) {
+      const key = "GIT_CONFIG_VALUE_" + i;
+      env[key] = env[key].replaceAll(original, '"$NACHO_GIT_HELPER_PATH"');
+    }
+    env.NACHO_GIT_HELPER_PATH = helperPath;
+    env.PATH = bin + ":" + env.PATH;
+    env.GIT_CONFIG_SYSTEM = join(dir, "gitconfig");
+    env.GIT_CONFIG_GLOBAL = join(dir, "globalconfig");
+    env.GH_CONFIG_DIR = join(base, "nacho-gh", "config");
   }
 
   function sessionFor(id) {
@@ -329,7 +343,7 @@ sys.exit(result.returncode)
     return sessions.get(id);
   }
 
-  function childEnv(session, extra = {}) {
+  function childEnv(session, extra = {}, helper) {
     const merged = {
       ...makeBaseGitEnv(base),
       HOME: session.root,
@@ -344,22 +358,14 @@ sys.exit(result.returncode)
     for (const [key, value] of Object.entries(extra || {})) {
       if (value !== undefined && value !== null) merged[key] = String(value);
     }
-    if (merged.NACHO_GIT_HELPER_PATH) {
-      const dir = dirname(merged.NACHO_GIT_HELPER_PATH);
-      merged.PATH = join(dir, "bin") + ":" + merged.PATH;
-      merged.GIT_CONFIG_GLOBAL = join(dir, "globalconfig");
-    }
+    installHelper(helper, merged);
     if (merged.NACHO_GIT_CAPABILITY) seenCapabilities.add(merged.NACHO_GIT_CAPABILITY);
     return merged;
   }
 
   async function hydrate(body, session) {
-    installHelper(body.helper || (body.env && typeof body.env.NACHO_GIT_HELPER_VERSION === "string" ? {
-      version: body.env.NACHO_GIT_HELPER_VERSION,
-      source: helperSource,
-    } : null), body.env || {});
     mkdirSync(session.root, { recursive: true });
-    const env = childEnv(session, body.env);
+    const env = childEnv(session, body.env, body.helper);
     if (!existsSync(join(session.repo, ".git"))) {
       const remote = body.remote_url || env.NACHO_GIT_REMOTE_URL;
       if (!remote) throw new Error("hydrate missing remote");
@@ -542,11 +548,7 @@ sys.exit(result.returncode)
   }
 
   async function executeStream(body, session) {
-    installHelper(body.helper || (body.env && typeof body.env.NACHO_GIT_HELPER_VERSION === "string" ? {
-      version: body.env.NACHO_GIT_HELPER_VERSION,
-      source: helperSource,
-    } : null), body.env || {});
-    const env = childEnv(session, body.env);
+    const env = childEnv(session, body.env, body.helper);
     if (env.NACHO_GIT_CAPABILITY) session.capability = env.NACHO_GIT_CAPABILITY;
     const command = String(body.command || "");
     const cwd = body.cwd && body.cwd.trim() && existsSync(body.cwd) ? body.cwd : session.repo;
@@ -1186,6 +1188,16 @@ export async function exerciseCloudGit(config) {
     const firstExec = await exec("git rev-parse HEAD", "call-pin");
     assert.equal(firstExec.exit_code, 0, JSON.stringify(firstExec));
     assert.equal(firstExec.stdout.trim(), record.mainOid);
+    const identity = await exec(`
+      set -e
+      for path in "$NACHO_GIT_HELPER_PATH" "$GIT_CONFIG_SYSTEM" "$GIT_CONFIG_GLOBAL"; do
+        [[ "$path" == "$NACHO_SMOKE_DIR/"* ]]
+      done
+      git config --system --get user.name
+      git config --global --get user.name
+    `, "call-fixture-identity");
+    assert.equal(identity.exit_code, 0, JSON.stringify(identity));
+    assert.deepEqual(identity.stdout.trim().split("\n"), [connected.account, connected.account]);
 
     await exec("rm -rf \"$NACHO_SMOKE_DIR/clone\" && git clone --depth=1 \"$NACHO_GIT_REMOTE_URL\" \"$NACHO_SMOKE_DIR/clone\" && git -C \"$NACHO_SMOKE_DIR/clone\" rev-parse HEAD && git -C \"$NACHO_SMOKE_DIR/clone\" branch --show-current", "call-clone");
     const advance = await exec("git -C \"$NACHO_SMOKE_DIR/clone\" fetch --depth=1 origin main && git -C \"$NACHO_SMOKE_DIR/clone\" rev-parse FETCH_HEAD", "call-fetch");

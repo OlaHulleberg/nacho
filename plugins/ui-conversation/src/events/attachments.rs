@@ -15,6 +15,7 @@ pub(super) struct Outputs(Vec<Output>);
 #[derive(Deserialize)]
 struct Output {
     session_id: String,
+    expires_at_ms: Option<u64>,
     #[serde(flatten)]
     file: AttachmentRef,
 }
@@ -91,24 +92,31 @@ fn card(reply: &SessionEvent, output: &Output) -> UiNode {
         .unwrap_or("file")
         .to_ascii_uppercase();
     let detail = format!("{kind} · {}", size(file.size_bytes));
+    let mut lines = vec![name, nodes::text(detail, TextSize::Xs, UiTone::Muted)];
+    let expired = output
+        .expires_at_ms
+        .is_some_and(|ms| ms <= super::subagents::now_ms());
+    if let Some(ms) = output.expires_at_ms {
+        let verb = if expired { "Expired" } else { "Expires" };
+        lines.push(nodes::text(
+            format!("{verb} {}", utc_date(ms)),
+            TextSize::Xs,
+            UiTone::Muted,
+        ));
+    }
     let label = nodes::boxed(
         NodeStyle {
             flex_grow: Some(1),
             gap: Some(2),
             ..Default::default()
         },
-        vec![name, nodes::text(detail, TextSize::Xs, UiTone::Muted)],
+        lines,
     );
-    let download = Action::new(
-        &format!("download-{}-{}", reply.seq, file.id),
-        SERVICE,
-        "download_file",
-    )
-    .icon("download")
-    .label("Download")
-    .tooltip(&format!("Download {}", file.name))
-    .payload(json!({"session_id": output.session_id, "id": file.id, "name": file.name}))
-    .build();
+    let download = if expired {
+        nodes::icon("clock", 16, UiTone::Muted)
+    } else {
+        action(reply.seq, output)
+    };
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -123,4 +131,38 @@ fn card(reply: &SessionEvent, output: &Output) -> UiNode {
         },
         vec![nodes::icon(icon, 20, UiTone::Muted), label, download],
     )
+}
+
+fn utc_date(timestamp_ms: u64) -> String {
+    let days = timestamp_ms / 86_400_000 + 719_468;
+    let era = days / 146_097;
+    let day = days % 146_097;
+    let year = (day - day / 1460 + day / 36524 - day / 146_096) / 365;
+    let day_of_year = day - (365 * year + year / 4 - year / 100);
+    let march_month = (5 * day_of_year + 2) / 153;
+    let date = day_of_year - (153 * march_month + 2) / 5 + 1;
+    let month = (march_month + 2) % 12 + 1;
+    let year = year + era * 400 + u64::from(month <= 2);
+    let minutes = timestamp_ms / 60_000;
+    format!(
+        "{year:04}-{month:02}-{date:02} {:02}:{:02} UTC",
+        minutes / 60 % 24,
+        minutes % 60
+    )
+}
+
+fn action(seq: u64, output: &Output) -> UiNode {
+    let file = &output.file;
+    let payload = json!({"session_id":output.session_id,"id":file.id,"name":file.name,
+        "expires_at_ms":output.expires_at_ms});
+    Action::new(
+        &format!("download-{seq}-{}", file.id),
+        SERVICE,
+        "download_file",
+    )
+    .icon("download")
+    .label("Download")
+    .tooltip(&format!("Download {}", file.name))
+    .payload(payload)
+    .build()
 }

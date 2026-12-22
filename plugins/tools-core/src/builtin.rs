@@ -66,7 +66,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         read_definition(),
         ToolDef {
             name: ATTACH_FILE.to_owned(),
-            description: "Attach a downloadable snapshot of a finished file (up to 4 MiB) below your final answer. Call once per deliverable before replying; mentioning a path does not attach it. Do not attach incidental source changes or secrets. Use source=container for files generated in a Linux sandbox; workspace for write_file, isolate or local files.".into(),
+            description: "Attach a downloadable snapshot of a finished file (up to 512 MiB from a Linux sandbox with cloud object storage, 4 MiB inline) below your final answer. Call once per deliverable before replying; mentioning a path does not attach it. Do not attach incidental source changes or secrets. Use source=container for files generated in a Linux sandbox (put large deliverables under dist/ to keep them out of source sync); workspace for write_file, isolate or local files.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

@@ -1,7 +1,20 @@
 use serde::{Deserialize, Serialize};
 
 pub const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
-pub const MAX_OUTPUT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_INLINE_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_OUTPUT_FILE_BYTES: u64 = 512 * 1024 * 1024;
+pub const DEFAULT_RETENTION_DAYS: u64 = 30;
+pub const RETENTION_DAYS: [u64; 4] = [7, 30, 90, 365];
+pub const OUTPUT_CHANGES: &str = "session_output_changes";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutputChange {
+    pub session_id: String,
+    pub holder: String,
+    pub ids: Vec<String>,
+    pub release: bool,
+    pub root: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadOutputFileReq {
@@ -12,7 +25,22 @@ pub struct ReadOutputFileReq {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileDownload {
     pub file: AttachmentRef,
-    pub bytes_base64: String,
+    #[serde(flatten)]
+    pub content: DownloadContent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadContent {
+    BytesBase64(String),
+    DownloadUrl(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputObject {
+    pub key: String,
+    pub etag: String,
+    pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

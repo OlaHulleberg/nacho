@@ -243,6 +243,7 @@ impl Route<'_> {
         }
         let db = self.db;
         match (method, path) {
+            ("POST", "/internal/output-retention") => Some(db.output_retention()),
             ("POST", "/internal/auth/verify") => Some(
                 db.verify(&edge::bearer(self.req).unwrap_or_default(), edge::now()),
             ),

@@ -26,6 +26,7 @@ use crate::sandbox_cf;
 use crate::stream_cf::StreamHub;
 
 mod isolate_cf;
+mod outputs;
 
 use isolate_cf::{ShellIsolateOutcome, ShellOutcome, ShellRunFlags};
 
@@ -113,6 +114,7 @@ struct SessionShellCtx {
 }
 
 pub struct CfExecRouterPlugin {
+    tickets: crate::output_ticket::Tickets,
     env: Env,
     hub: StreamHub,
     ctx: Mutex<Option<Context>>,
@@ -208,8 +210,9 @@ fn error_exec_result(stderr: String, backend: &str) -> ExecResult {
 }
 
 impl CfExecRouterPlugin {
-    pub fn new(env: Env, hub: StreamHub) -> Self {
+    pub(crate) fn new(env: Env, hub: StreamHub, tickets: crate::output_ticket::Tickets) -> Self {
         Self {
+            tickets,
             env,
             hub,
             ctx: Mutex::new(None),
@@ -626,21 +629,28 @@ async fn read_container_file(
     plugin: &CfExecRouterPlugin,
     mut req: nacho_contracts::workspace::ReadFileReq,
 ) -> Result<Payload, KernelError> {
-    let ctx = plugin.mounted_ctx().ok_or_else(|| plugin_err("unavailable", "No workspace"))?;
     req.session_id = plugin.workspace_session_id(&req.session_id).await;
-    let pool: nacho_contracts::sandbox::ListSandboxesRes =
-        sandbox_cf::pool_call(&plugin.env, "list", &serde_json::Value::Null)
-            .await
-            .map_err(|err| plugin_err("pool_unavailable", err))?;
-    if let Some(id) = pool.session_assignments.get(&req.session_id) {
-        let provider = pool.providers.iter().find(|view| view.provider.id == *id)
-            .ok_or_else(|| plugin_err("unavailable", "Workspace provider unavailable"))?;
-        return ctx.call_service(&provider.provider.service, "read_bytes", Payload::json(&req)?).await;
+    if let Some(service) = sandbox_service(plugin, &req.session_id).await? {
+        let ctx = plugin.mounted_ctx().ok_or_else(|| plugin_err("unavailable", "No workspace"))?;
+        return ctx.call_service(&service, "read_bytes", Payload::json(&req)?).await;
     }
     let data = container_cf::read_bytes(&plugin.env, &req)
         .await
         .map_err(|err| plugin_err("unavailable", err))?;
     Payload::json(&data)
+}
+
+async fn sandbox_service(plugin: &CfExecRouterPlugin, session_id: &str) -> Result<Option<String>, KernelError> {
+    let pool: nacho_contracts::sandbox::ListSandboxesRes =
+        sandbox_cf::pool_call(&plugin.env, "list", &serde_json::Value::Null)
+            .await
+            .map_err(|err| plugin_err("pool_unavailable", err))?;
+    let Some(id) = pool.session_assignments.get(session_id) else {
+        return Ok(None);
+    };
+    let provider = pool.providers.iter().find(|view| view.provider.id == *id)
+        .ok_or_else(|| plugin_err("unavailable", "Workspace provider unavailable"))?;
+    Ok(Some(provider.provider.service.clone()))
 }
 
 async fn handle_exec(
@@ -748,12 +758,22 @@ impl PluginInstance for CfExecRouterPlugin {
         })
     }
 
-    fn invoke_service<'a>(
+    fn invoke_service_with_caller<'a>(
         &'a self,
+        caller: &'a nacho_kernel::Caller,
         _service: &'a str,
         method: &'a str,
         input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        if caller.plugin_id() == Some("nacho.tools.core") {
+            match method {
+                "output_retention" => return Box::pin(outputs::retention(self)),
+                "snapshot_output" => return Box::pin(outputs::snapshot(self, input)),
+                "open_output" => return Box::pin(outputs::open(self, input)),
+                "discard_output" => return Box::pin(outputs::discard(self, input)),
+                _ => {}
+            }
+        }
         Box::pin(dispatch(self, method, input))
     }
 }

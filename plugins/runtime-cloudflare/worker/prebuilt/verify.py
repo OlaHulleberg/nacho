@@ -139,6 +139,7 @@ def check_output(root, variant):
     source_map = json.loads((bundle / "entry.js.map").read_bytes())
     require(sorted(source_map["sourcesContent"]) == sorted([
         (WORKER / "entry.mjs").read_text(),
+        (WORKER / "attachments.mjs").read_text(),
         (WORKER / "git_proxy.mjs").read_text(),
         (WORKER / "gh_proxy.mjs").read_text(),
         (WORKER / "build/index.js").read_text(),

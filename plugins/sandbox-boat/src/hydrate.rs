@@ -393,13 +393,18 @@ pub(crate) async fn workspace_command<H: Host>(
     env: &BTreeMap<String, String>,
 ) -> Result<String, HostError> {
     let script = include_str!("workspace.py");
+    let (python, timeout) = if operation == "upload_output" {
+        ("python3 -I", 540)
+    } else {
+        ("python3", 180)
+    };
     let command =
-        format!("python3 - {WORKSPACE_ROOT} {operation} <<'NACHO_PY'\n{script}\nNACHO_PY");
+        format!("{python} - {WORKSPACE_ROOT} {operation} <<'NACHO_PY'\n{script}\nNACHO_PY");
     let output = client::run_command(
         host,
         cfg,
         sandbox_id,
-        json!({ "command": command, "timeoutSeconds": 180, "env": env }),
+        json!({ "command": command, "timeoutSeconds": timeout, "env": env }),
     )
     .await?;
     checked_output(output)

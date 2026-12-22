@@ -33,6 +33,38 @@ fn export_reads_only_regular_workspace_files_without_syncing() {
     }
 }
 
+#[test]
+fn multipart_upload_streams_a_large_file_and_retries_the_same_part() {
+    if !python_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("video.mp4");
+    let file = std::fs::File::create(path).unwrap();
+    let size = 500 * 1024 * 1024;
+    file.set_len(size).unwrap();
+    let script = format!("{}\n{}", include_str!("upload_fixture.py"), include_str!("workspace.py"));
+    let upload = json!({
+        "url":"https://worker.invalid/attachments/v1/owner", "token":"test",
+        "limit":512 * 1024 * 1024, "part_bytes":8 * 1024 * 1024
+    });
+    let run = || Command::new("python3")
+        .args(["-I", "-c", &script]).arg(&root).arg("upload_output")
+        .env("NACHO_READ_PATH", "video.mp4").env("NACHO_UPLOAD", upload.to_string())
+        .output().unwrap();
+    let result = run();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(receipt["size_bytes"], size);
+    assert_eq!(receipt["etags"].as_array().unwrap().len(), 63);
+    assert_eq!(receipt["etags"][62], "63-4194304");
+    assert!(result.stdout.len() < 2048);
+    file.set_len(512 * 1024 * 1024 + 1).unwrap();
+    assert!(!run().status.success());
+}
+
 fn python_available() -> bool {
     Command::new("python3")
         .arg("--version")

@@ -23,6 +23,7 @@ struct Fake {
     batch_enabled: bool,
     batch_calls: usize,
     reject_compares: usize,
+    fail_delete: bool,
 }
 
 #[derive(Default)]
@@ -78,6 +79,9 @@ impl Store for FakeStore {
     }
 
     async fn kv_delete(&self, namespace: &str, key: &str) -> Result<(), Fault> {
+        if self.with(|state| state.fail_delete) {
+            return Err(Fault::new("storage", "Failed to delete"));
+        }
         let lookup = (namespace.to_owned(), key.to_owned());
         self.with(|state| state.entries.remove(&lookup));
         Ok(())
@@ -465,4 +469,50 @@ fn active_remote_writer_notifies_once_without_persisting_live_state() {
         call(&store, "get_events", &json!({"session_id":"s"}))["events"][0],
         event
     );
+}
+
+#[test]
+fn failed_thread_deletion_never_queues_attachment_release() {
+    use nacho_contracts::file_store::OUTPUT_CHANGES;
+    let store = FakeStore::default();
+    call(&store, "create_session", &session("s", "Original"));
+    store.with(|state| state.fail_delete = true);
+    let response = block_on(api::handle(&store, "delete_session", br#"{"id":"s"}"#));
+    assert!(response.is_err());
+    assert!(
+        block_on(store.kv_list(OUTPUT_CHANGES, ""))
+            .expect("jobs")
+            .is_empty()
+    );
+}
+
+#[test]
+fn fork_records_only_copied_outputs_and_routes_releases_after_source_removal() {
+    use nacho_contracts::file_store::OUTPUT_CHANGES;
+    let store = FakeStore::default();
+    call(&store, "create_session", &session("parent", "Original"));
+    block_on(store.kv_put("runtime_threads", "parent", json!("remote"))).expect("route");
+    for id in ["a", "b"] {
+        call(
+            &store,
+            "append_event",
+            &json!({"session_id":"parent","kind":"assistant_attachment",
+            "payload":{"session_id":"parent","id":id.repeat(64)}}),
+        );
+    }
+    call(
+        &store,
+        "fork_session",
+        &json!({"source_session_id":"parent","new_session_id":"child","up_to_seq":1}),
+    );
+    call(&store, "delete_session", &json!({"id":"parent"}));
+    block_on(store.kv_delete("runtime_threads", "parent")).expect("unbind");
+    call(&store, "delete_session", &json!({"id":"child"}));
+    let changes = block_on(store.kv_list(&format!("{OUTPUT_CHANGES}:remote"), "")).expect("jobs");
+    assert_eq!(changes.len(), 3);
+    assert_eq!(changes[0].value["ids"], json!(["a".repeat(64)]));
+    assert_eq!(changes[0].value["release"], false);
+    assert_eq!(changes[1].value["release"], true);
+    assert_eq!(changes[1].value["holder"], "child");
+    assert_eq!(changes[2].value["holder"], "parent");
 }

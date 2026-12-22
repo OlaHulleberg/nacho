@@ -22,6 +22,7 @@ const UI: &[&str] = &[
     "use_system_titlebar",
     "preferences",
     "artwork",
+    "attachment_retention_days",
 ];
 
 pub(super) async fn list(host: &impl Host, namespace: &str) -> Result<Rows, HostError> {

@@ -36,27 +36,50 @@ const TOAST_MS = 2600;
  */
 export function saveDownload(doc, request, data) {
   const expected = /** @type {{ id?: string, name?: string } | null} */ (request);
-  const result = /** @type {{ download?: { file?: { name: string, id: string, size_bytes: number }, bytes_base64: string } } | null} */ (data);
+  const result = /** @type {{ download?: { file?: { name: string, id: string, size_bytes: number }, bytes_base64?: string, download_url?: string } } | null} */ (data);
   const file = result?.download?.file;
   const encoded = result?.download?.bytes_base64;
   if (!file || !file.id || file.id !== expected?.id || file.name !== expected.name ||
       typeof file.name !== "string" || !file.name.trim() || file.name.trimStart().startsWith(".") ||
-      /[\\/:\x00-\x1f\x7f]/.test(file.name) || typeof encoded !== "string" ||
-      !Number.isSafeInteger(file.size_bytes) || file.size_bytes < 0 || file.size_bytes > 4 * 1024 * 1024 ||
+      /[\\/:\x00-\x1f\x7f]/.test(file.name) ||
+      !Number.isSafeInteger(file.size_bytes) || file.size_bytes < 0 || file.size_bytes > 512 * 1024 * 1024) {
+    throw new Error("Invalid download");
+  }
+  const remote = result?.download?.download_url;
+  if (remote !== undefined) {
+    if (typeof remote !== "string" || encoded !== undefined) throw new Error("Invalid download");
+    const url = new URL(remote);
+    if (url.protocol !== "https:" || url.username || url.password) throw new Error("Unsafe download");
+    clickDownload(doc, url.href, file.name, true);
+    return;
+  }
+  if (typeof encoded !== "string" || file.size_bytes > 4 * 1024 * 1024 ||
       encoded.length !== 4 * Math.ceil(file.size_bytes / 3)) throw new Error("Invalid download");
   const raw = atob(encoded);
   if (raw.length !== file.size_bytes) throw new Error("Incomplete download");
   const bytes = Uint8Array.from(raw, (ch) => ch.charCodeAt(0));
   const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
-  const link = doc.createElement("a");
   try {
-    link.href = url;
-    link.download = file.name;
-    doc.body.appendChild(link);
+    clickDownload(doc, url, file.name, false);
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  }
+}
+
+/** @param {Document} doc @param {string} url @param {string} name @param {boolean} remote */
+function clickDownload(doc, url, name, remote) {
+  const link = doc.createElement("a");
+  link.href = url;
+  link.download = name;
+  if (remote) {
+    link.rel = "noopener noreferrer";
+    link.target = "_blank";
+  }
+  doc.body.appendChild(link);
+  try {
     link.click();
   } finally {
     link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 30000);
   }
 }
 

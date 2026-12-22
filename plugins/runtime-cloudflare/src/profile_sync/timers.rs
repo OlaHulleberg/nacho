@@ -6,8 +6,9 @@ pub(super) const PULL: &str = "runtime_cloudflare.profile_sync_pull";
 pub(super) const RECONCILE: &str = "runtime_cloudflare.profile_sync_reconcile";
 pub(super) const ACCOUNT_RETRY: &str = "runtime_cloudflare.account_retry";
 pub(super) const TURN_RETRY: &str = "runtime_cloudflare.turn_retry";
-pub(crate) const TOPICS: [&str; 8] = [
+pub(crate) const TOPICS: [&str; 9] = [
     crate::followups_cache::REFRESH,
+    nacho_contracts::file_store::OUTPUT_CHANGES,
     topics::UI_UPDATED,
     topics::GITHUB_UPDATED,
     PUSH,
@@ -115,6 +116,9 @@ pub(crate) async fn event(host: &impl Host, topic: &str, data: &Value) {
         return;
     }
     match topic {
+        nacho_contracts::file_store::OUTPUT_CHANGES => {
+            schedule(host, PUSH, 100).await;
+        }
         PULL => {
             let _ = run_background(host, &config).await;
             crate::followups_cache::refresh_cached(host, &config).await;

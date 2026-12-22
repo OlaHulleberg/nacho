@@ -104,6 +104,19 @@ impl Db {
         Ok(())
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn output_retention(&self) -> Result<Value> {
+        let rows = self.rows(
+            "SELECT value_json FROM config_items WHERE collection='ui_prefs' AND item_key='attachment_retention_days'",
+            vec![],
+        )?;
+        let days = rows
+            .first()
+            .and_then(|row| row["value_json"].as_str())
+            .and_then(|raw| serde_json::from_str::<u64>(raw).ok());
+        Ok(json!({"days":days}))
+    }
+
     pub fn provider_config(&self) -> Result<Value> {
         let rows = self.rows(
             "SELECT item_key, value_json FROM config_items WHERE collection='providers' AND value_json IS NOT NULL AND (item_key='active' OR item_key LIKE 'cfg:%' OR item_key LIKE 'acct:%') ORDER BY item_key",

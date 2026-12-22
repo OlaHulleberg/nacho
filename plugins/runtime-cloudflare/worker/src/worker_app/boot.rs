@@ -156,7 +156,11 @@ impl NachoSessionDo {
             OrchestrationNativePlugin::with_executor(executor)
         };
         vec![
-            Arc::new(CfExecRouterPlugin::new(self.env.clone(), self.hub.clone())),
+            Arc::new(CfExecRouterPlugin::new(
+                self.env.clone(),
+                self.hub.clone(),
+                crate::output_ticket::Tickets::new(&self.state, self.origin.clone()),
+            )),
             Arc::new(CfStreamBridgePlugin::new(kernel.clone(), self.hub.clone())),
             Arc::new(SessionLogNativePlugin::new()),
             Arc::new(LlmNativePlugin::new()),

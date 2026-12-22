@@ -1,4 +1,5 @@
 mod collections;
+pub(crate) mod outputs;
 mod plugins;
 mod projects;
 mod replay;
@@ -489,6 +490,7 @@ async fn sync(host: &impl Host, c: &CloudflareConfig, mode: SyncMode) -> Result<
     } else {
         prepare_push(host, c, &mut state, &key).await?
     };
+    let _ = outputs::flush(host, c).await;
     let count = match push(host, c, &mut state).await {
         Err(err) if err.code == "hydrate_required" => {
             state.hydrated = false;
