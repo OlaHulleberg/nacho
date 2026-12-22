@@ -5,9 +5,10 @@ use js_sys::{Array, Object, Promise, Uint8Array};
 use nacho_contracts::exec::{ExecRequest, ExecResult, ExecWorkspaceReq, ExecWorkspaceRes};
 use nacho_contracts::services;
 use nacho_contracts::storage::{
-    KvDeleteReq, KvGetReq, KvGetRes, KvListKeysReq, KvListKeysRes, KvListPageReq, KvListPageRes,
-    KvListSizesReq, KvListSizesRes, KvPutReq,
+    KvDeleteReq, KvGetReq, KvGetRes, KvListHashesReq, KvListHashesRes, KvListKeysReq,
+    KvListKeysRes, KvListPageReq, KvListPageRes, KvListSizesReq, KvListSizesRes, KvPutReq,
 };
+use nacho_contracts::workspace::FileFingerprint;
 use nacho_kernel::{Context, KernelError};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -336,26 +337,35 @@ async fn vfs_page(
     Ok((files, response.next))
 }
 
-async fn vfs_fingerprints_op(
+async fn vfs_fingerprints_scan(
     ctx: &Context,
     session_id: &str,
-) -> Result<ExecWorkspaceRes, KernelError> {
+) -> Result<BTreeMap<String, FileFingerprint>, KernelError> {
     let mut fingerprints = BTreeMap::new();
     let mut after = None;
     loop {
-        let (files, next) = vfs_page(ctx, session_id, after).await?;
-        if !files.is_empty() {
-            workspace_ops::append_fingerprints(&mut fingerprints, &files);
+        let request = KvListHashesReq {
+            namespace: vfs_namespace(session_id),
+            prefix: String::new(),
+            after,
+            limit: Some(256),
+        };
+        let response: KvListHashesRes = storage_call(ctx, "kv_list_hashes", &request).await?;
+        for entry in response.entries {
+            fingerprints.insert(
+                entry.key,
+                FileFingerprint {
+                    sha256: entry.sha256,
+                    size: entry.size_bytes,
+                },
+            );
         }
-        match next {
+        match response.next {
             Some(next) => after = Some(next),
             None => break,
         }
     }
-    Ok(ExecWorkspaceRes {
-        fingerprints,
-        ..ExecWorkspaceRes::default()
-    })
+    Ok(fingerprints)
 }
 
 impl CfExecRouterPlugin {
@@ -423,6 +433,40 @@ impl CfExecRouterPlugin {
         .await
     }
 
+    async fn vfs_fingerprints_cached(
+        &self,
+        ctx: &Context,
+        session: &str,
+    ) -> Result<ExecWorkspaceRes, KernelError> {
+        let version = crate::storage_do::vfs_version(&self.sql, session).ok();
+        if let Some(version) = version {
+            let cached = self
+                .fingerprints
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(session, version);
+            if let Some(fingerprints) = cached {
+                return Ok(ExecWorkspaceRes {
+                    fingerprints,
+                    ..ExecWorkspaceRes::default()
+                });
+            }
+        }
+        let fingerprints = vfs_fingerprints_scan(ctx, session).await?;
+        if let Some(version) = version
+            && crate::storage_do::vfs_version(&self.sql, session).ok() == Some(version)
+        {
+            self.fingerprints
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .put(session.to_owned(), version, fingerprints.clone());
+        }
+        Ok(ExecWorkspaceRes {
+            fingerprints,
+            ..ExecWorkspaceRes::default()
+        })
+    }
+
     pub(super) async fn handle_workspace(
         &self,
         request: ExecWorkspaceReq,
@@ -443,7 +487,7 @@ impl CfExecRouterPlugin {
             "list_files" => workspace_list_files(&ctx, &session, &request).await,
             "snapshot" => workspace_snapshot(&ctx, &session).await,
             "file_sizes" | "file_sizes_uncached" => workspace_file_sizes(&ctx, &session).await,
-            "fingerprints" => vfs_fingerprints_op(&ctx, &session).await,
+            "fingerprints" => self.vfs_fingerprints_cached(&ctx, &session).await,
             "commit" => workspace_commit(&ctx, &session, &request).await,
             other => Err(plugin_err("unknown_method", other)),
         }

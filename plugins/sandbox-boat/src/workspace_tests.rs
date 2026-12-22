@@ -570,6 +570,72 @@ fn git_wrapper_surfaces_pending_cloud_push_approval_from_real_helper() {
     assert!(stderr.contains("approval is required"), "{stderr}");
 }
 
+#[cfg(unix)]
+#[test]
+fn bootstrap_bundle_executes_atomically_with_expected_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    if !python_available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bin = root.join("bin");
+    let cfg = root.join("config");
+    let exe_path = bin.join("tool");
+    let secret_path = cfg.join("config.yml");
+    let bundle = crate::bootstrap::BootstrapBundle {
+        dirs: vec![
+            (root.display().to_string(), 0o700),
+            (bin.display().to_string(), 0o700),
+            (cfg.display().to_string(), 0o700),
+        ],
+        files: vec![
+            crate::bootstrap::BootstrapFile {
+                path: exe_path.display().to_string(),
+                mode: 0o700,
+                content: "#!/bin/sh\necho 'quoted $HOME \"ok\"'\n".to_owned(),
+            },
+            crate::bootstrap::BootstrapFile {
+                path: secret_path.display().to_string(),
+                mode: 0o600,
+                content: "version: \"1\"\n".to_owned(),
+            },
+        ],
+    };
+    let command = crate::bootstrap::build_command(&bundle).unwrap();
+    let out = Command::new("sh").args(["-c", &command]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        std::fs::read_to_string(&exe_path).unwrap(),
+        "#!/bin/sh\necho 'quoted $HOME \"ok\"'\n"
+    );
+    assert_eq!(std::fs::read_to_string(&secret_path).unwrap(), "version: \"1\"\n");
+    assert_eq!(std::fs::metadata(&exe_path).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(std::fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn workspace_script_falls_back_from_missing_branch_clone_with_shutil() {
+    if !python_available() || !git_available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (repo, main, _feature) = fixture_repo(temp.path());
+    let remote = repo.to_string_lossy().into_owned();
+    let root = temp.path().join("workspace");
+    let result = run_workspace(
+        &root,
+        &initial_payload(
+            json!({"remote_url": remote, "branch": "local-only-branch", "commit": main}),
+            json!({}),
+        ),
+        &[],
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(git(&root, &["branch", "--show-current"]), "local-only-branch");
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), main);
+}
+
 fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
     use std::fmt::Write as _;
     let bytes = bytes.as_ref();

@@ -1,4 +1,5 @@
 mod api;
+mod bootstrap;
 mod cli;
 mod client;
 mod gh_bridge;

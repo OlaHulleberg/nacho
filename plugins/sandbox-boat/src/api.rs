@@ -15,13 +15,14 @@ use serde_json::{Value, json};
 
 mod cloud;
 
+use crate::bootstrap::{self, BootstrapInputs};
 use crate::cli;
 use crate::client::{self, BoatCommandRes, BoatConfig, BoatLimitsRes};
 use crate::gh_bridge;
 use crate::git_access;
 use crate::host::{Host, HostError, call_void, decode, encode};
 use crate::hydrate::{self, BoatSessionState};
-use crate::lease::{self, EnsureLeaseReq, LeasePolicy, LeaseRunCtx};
+use crate::lease::{self, EnsureLeaseReq, LeaseGrant, LeasePolicy, LeaseRunCtx};
 use crate::manifest::{
     CONFIG_KEY, DEFAULT_MACHINE_TYPE, DEFAULT_TTL_SECONDS, ID, NAMESPACE, PROVIDER_ID, SERVICE,
     SESSIONS_NAMESPACE, WORKSPACE_ROOT,
@@ -233,17 +234,28 @@ async fn execute<H: Host>(
     let policy = LeasePolicy::from_config(&cfg);
     let idle_secs = cfg.ttl_seconds.max(lease::DEFAULT_IDLE_TTL_SECS);
     let op_ttl_secs = policy.active_ttl_secs(idle_secs);
-    let ready = sizing::ensure_session_ready(
-        host,
-        &mut cfg,
-        &SessionReadyReq {
-            session_id: &req.exec.session_id,
-            compute_tier: req.exec.compute_tier,
+    let ready_req = SessionReadyReq {
+        session_id: &req.exec.session_id,
+        compute_tier: req.exec.compute_tier,
+        policy: &policy,
+        op_ttl_secs,
+    };
+    if let Some(hot_session) = sizing::try_hot_session(host, &cfg, &ready_req).await? {
+        let hot = HotExecPlan {
+            session: hot_session,
+            req: &req,
             policy: &policy,
             op_ttl_secs,
-        },
-    )
-    .await?;
+        };
+        match execute_hot(host, &cfg, hot, vm).await {
+            Ok(response) => return Ok(response),
+            Err(err) if is_hot_retry_error(&err) => {
+                let _ = sizing::invalidate_hot_session(host, &req.exec.session_id).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let ready = sizing::ensure_session_ready(host, &mut cfg, &ready_req).await?;
     let mut session = ready.state;
     let sandbox_id = session.sandbox_id.clone();
     vm.clone_from(&sandbox_id);
@@ -254,7 +266,7 @@ async fn execute<H: Host>(
             sandbox_id: &sandbox_id,
             record: &ready.record,
             op_ttl_secs,
-            force_extend: ready.reused,
+            force_extend: false,
         },
     )
     .await?;
@@ -268,7 +280,82 @@ async fn execute<H: Host>(
         execute_in_lease(host, &cfg, &mut session, &req, &sandbox_id).await
     })
     .await?;
+    save_verified_session(host, &req.exec.session_id, &mut session, &lease_grant).await?;
     build_exec_response(&req.exec.session_id, &cfg, &session, cmd_res, pending)
+}
+
+struct HotExecPlan<'a> {
+    session: BoatSessionState,
+    req: &'a SandboxExecReq,
+    policy: &'a LeasePolicy,
+    op_ttl_secs: u64,
+}
+
+async fn execute_hot<H: Host>(
+    host: &H,
+    cfg: &BoatConfig,
+    mut plan: HotExecPlan<'_>,
+    vm: &mut String,
+) -> Result<Value, HostError> {
+    let sandbox_id = plan.session.sandbox_id.clone();
+    vm.clone_from(&sandbox_id);
+    let deadline_ms = plan.session.archive_after_ms.unwrap_or_default();
+    let now_ms = lease::now_epoch_ms();
+    let mut lease_grant = LeaseGrant {
+        archive_after: None,
+        archive_after_ms: Some(deadline_ms),
+        granted_window_ms: deadline_ms.saturating_sub(now_ms),
+        effective_deadline_ms: deadline_ms,
+    };
+    let mut lease_ctx = LeaseRunCtx {
+        sandbox_id: &sandbox_id,
+        lease: &mut lease_grant,
+        policy: plan.policy,
+        op_ttl_secs: plan.op_ttl_secs,
+    };
+    let (cmd_res, pending) = lease::run_with_lease_renewal(host, cfg, &mut lease_ctx, async {
+        execute_in_lease(host, cfg, &mut plan.session, plan.req, &sandbox_id).await
+    })
+    .await?;
+    save_verified_session(host, &plan.req.exec.session_id, &mut plan.session, &lease_grant).await?;
+    build_exec_response(&plan.req.exec.session_id, cfg, &plan.session, cmd_res, pending)
+}
+
+fn is_hot_retry_error(err: &HostError) -> bool {
+    if matches!(
+        err.code.as_str(),
+        "boat_not_found"
+            | "boat_sandbox_stopping"
+            | "boat_sandbox_unresponsive"
+            | "boat_vm_not_ready"
+            | "boat_vm_not_found"
+            | "boat_lease_denied"
+            | "boat_lease_expired"
+            | "boat_lease_invalid"
+            | "boat_workspace"
+    ) {
+        return true;
+    }
+    if err.code == "boat_http" {
+        let lower = err.message.to_ascii_lowercase();
+        return lower.contains("http 409")
+            || lower.contains("http 410")
+            || lower.contains("not running")
+            || lower.contains("stopped")
+            || lower.contains("archived");
+    }
+    false
+}
+
+async fn save_verified_session<H: Host>(
+    host: &H,
+    session_id: &str,
+    session: &mut BoatSessionState,
+    lease_grant: &LeaseGrant,
+) -> Result<(), HostError> {
+    session.verified_at_ms = lease::now_epoch_ms();
+    session.archive_after_ms = lease_grant.archive_after_ms;
+    store::put(host, SESSIONS_NAMESPACE, session_id, session).await
 }
 
 async fn execute_in_lease<H: Host>(
@@ -300,19 +387,34 @@ async fn run_workspace_command<H: Host>(
     access: Option<&nacho_contracts::workspace_git::WorkspaceGitAccessRes>,
 ) -> Result<BoatCommandRes, HostError> {
     let sandbox_id = session.sandbox_id.clone();
-    if let Some(access) = access {
-        hydrate::install_helper(host, cfg, &sandbox_id, access, session).await?;
-    }
     let env = hydrate::merged_env(&req.env_vars, access);
+    let prev_helper = session.helper_signature.clone();
+    let prev_gh = session.gh_bridge_revision.clone();
+    let prev_revision = session.revision.clone();
+    let prev_hydrated = session.hydrated;
+    bootstrap::install_if_needed(
+        host,
+        cfg,
+        &BootstrapInputs {
+            sandbox_id: &sandbox_id,
+            access,
+            env: &env,
+        },
+        session,
+    )
+    .await?;
     let sync = hydrate::WorkspaceSync {
         pending_deletes: &req.pending_deletes,
         env: &env,
     };
     hydrate::ensure_workspace_synced(host, cfg, session, &req.exec, &sync).await?;
-    if gh_bridge::endpoint(&env).is_some() {
-        gh_bridge::ensure_installed(host, cfg, &sandbox_id, session).await?;
+    if session.helper_signature != prev_helper
+        || session.gh_bridge_revision != prev_gh
+        || session.revision != prev_revision
+        || session.hydrated != prev_hydrated
+    {
+        store::put(host, SESSIONS_NAMESPACE, &req.exec.session_id, session).await?;
     }
-    store::put(host, SESSIONS_NAMESPACE, &req.exec.session_id, session).await?;
     let cwd = resolve_cwd(&req.cwd);
     let timeout_secs = (req.exec.timeout_ms / 1000).clamp(1, 600);
     let command = helper_path_command(&req.exec.code, &env);
@@ -444,6 +546,7 @@ async fn sleep<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, HostE
             .is_some()
     {
         let _ = client::stop_sandbox(host, &cfg, &session.sandbox_id).await?;
+        let _ = sizing::invalidate_hot_session(host, &req.session_id).await;
     }
     let machine = session.as_ref().map_or(cfg.machine_type.as_str(), |s| {
         sizing::active_machine_type(s, &cfg)
@@ -534,6 +637,7 @@ async fn collect<H: Host>(
         return Ok((value, Outcome::Clean));
     }
     let _ = client::stop_sandbox(host, cfg, vm).await?;
+    let _ = sizing::invalidate_hot_session(host, session).await;
     let version = lifecycle::stopped_version(host, cfg, session, vm).await?;
     Ok((json!({"released":vm}), Outcome::Released(version)))
 }

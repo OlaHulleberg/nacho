@@ -149,7 +149,42 @@ pub(crate) fn file_sizes_response(
     })
 }
 
+const MAX_CACHED_FINGERPRINT_SESSIONS: usize = 4;
+
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[derive(Default)]
+pub(crate) struct FingerprintCache {
+    entries: BTreeMap<String, (i64, BTreeMap<String, FileFingerprint>)>,
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+impl FingerprintCache {
+    pub(crate) fn get(
+        &self,
+        session_id: &str,
+        version: i64,
+    ) -> Option<BTreeMap<String, FileFingerprint>> {
+        let (cached_version, files) = self.entries.get(session_id)?;
+        (*cached_version == version).then(|| files.clone())
+    }
+
+    pub(crate) fn put(
+        &mut self,
+        session_id: String,
+        version: i64,
+        files: BTreeMap<String, FileFingerprint>,
+    ) {
+        if !self.entries.contains_key(&session_id)
+            && self.entries.len() >= MAX_CACHED_FINGERPRINT_SESSIONS
+            && let Some(first) = self.entries.keys().next().cloned()
+        {
+            self.entries.remove(&first);
+        }
+        self.entries.insert(session_id, (version, files));
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn append_fingerprints(
     target: &mut BTreeMap<String, FileFingerprint>,
     files: &BTreeMap<String, String>,
@@ -239,6 +274,7 @@ fn diff_counts(old_text: &str, new_text: &str) -> (u32, u32) {
     )
 }
 
+#[cfg(test)]
 fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
     let bytes = bytes.as_ref();
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -346,5 +382,26 @@ mod tests {
         bad.insert("../escape".to_owned(), "x".to_owned());
         assert!(validate_commit_paths(&bad, &[]).is_err());
         assert!(snapshot_response(bad).is_err());
+    }
+
+    #[test]
+    fn fingerprint_cache_hits_on_matching_version_and_invalidates_on_bump() {
+        let mut cache = FingerprintCache::default();
+        let files = BTreeMap::from([(
+            "src/lib.rs".to_owned(),
+            FileFingerprint {
+                sha256: "abc".to_owned(),
+                size: 3,
+            },
+        )]);
+        cache.put("sess-1".to_owned(), 7, files.clone());
+        let hit = cache.get("sess-1", 7).unwrap();
+        assert_eq!(hit["src/lib.rs"].sha256, "abc");
+        assert_eq!(hit["src/lib.rs"].size, 3);
+        assert!(cache.get("sess-1", 8).is_none());
+        for idx in 2..=6 {
+            cache.put(format!("sess-{idx}"), 1, files.clone());
+        }
+        assert!(cache.entries.len() <= MAX_CACHED_FINGERPRINT_SESSIONS);
     }
 }

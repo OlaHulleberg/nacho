@@ -1,4 +1,7 @@
 #!/bin/sh
+if [ -n "${NACHO_GH_PROXY_BASE:-}" ] && [ -f /tmp/nacho-gh/start.py ]; then
+  python3 /tmp/nacho-gh/start.py >/dev/null 2>&1 || true
+fi
 if [ -z "${GH_REPO:-}" ]; then
   remotes=$(git config --local --get-regexp '^remote\..*\.url$' 2>/dev/null || true)
   if [ -n "$remotes" ]; then

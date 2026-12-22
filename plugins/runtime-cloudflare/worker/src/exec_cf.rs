@@ -119,8 +119,10 @@ pub struct CfExecRouterPlugin {
     tickets: crate::output_ticket::Tickets,
     env: Env,
     hub: StreamHub,
+    sql: worker::SqlStorage,
     ctx: Mutex<Option<Context>>,
     sessions: Mutex<BTreeMap<String, SessionShellCtx>>,
+    fingerprints: Mutex<workspace_ops::FingerprintCache>,
 }
 
 #[derive(Serialize)]
@@ -232,13 +234,20 @@ fn error_exec_result(stderr: String, backend: &str) -> ExecResult {
 }
 
 impl CfExecRouterPlugin {
-    pub(crate) fn new(env: Env, hub: StreamHub, tickets: crate::output_ticket::Tickets) -> Self {
+    pub(crate) fn new(
+        env: Env,
+        hub: StreamHub,
+        tickets: crate::output_ticket::Tickets,
+        sql: worker::SqlStorage,
+    ) -> Self {
         Self {
             tickets,
             env,
             hub,
+            sql,
             ctx: Mutex::new(None),
             sessions: Mutex::new(BTreeMap::new()),
+            fingerprints: Mutex::new(workspace_ops::FingerprintCache::default()),
         }
     }
 
