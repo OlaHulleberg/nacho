@@ -9,11 +9,11 @@ scripts/prebuild-test-wasm.sh
 NACHO_TEST_WASM_PREBUILT=1 cargo nextest run --workspace --locked --no-fail-fast
 ```
 
-Rerun the script after editing component sources. Prebuilt mode reads files directly and fails on a missing artifact. The inventory in `scripts/ci/wasm-artifacts.txt` pairs each crate directory with its library name. Keep it in sync with the test callers and the binary filter in the CI workflow. CI runs that filter and its complement on separate runners. Running `python3 -B scripts/ci/test_ci.py` checks the prebuild command, cache freshness, change classification and sharding.
+Rerun the script after editing component sources. Prebuilt mode reads files directly and fails on a missing artifact. The inventory in `scripts/ci/wasm-artifacts.txt` pairs each crate directory with its library name. Keep it in sync with the test callers.
 
 ## What changed in the tests
 
-No tests were deleted, merged or newly ignored. All nine architecture guardrails stay in the fast group.
+All nine architecture guardrails run as part of the kernel tests or the full workspace suite.
 
 - The full-app harness, durable agent, external turn and other host tests use one builder. The durable agent and external turn share their four-component bundle. Both still exercise their own persistence, recovery and turn behavior.
 - Startup slot, UI streaming, UI sync and progress use the same stripped debug components as the other tests. Their assertions cover behavior, concurrency and deadlines. None asserts a release-specific property. The real shell still runs in both native and compiled combinations.
@@ -21,8 +21,19 @@ No tests were deleted, merged or newly ignored. All nine architecture guardrails
 - The cloud hot-swap scenario holds the stream open through both reloads. The registry sync test releases the HTTP response only after the selection and read assertions. The stalled-slot test advances Tokio time while preserving its lower and upper bounds. The CPU-spin test still enforces a real CPU deadline.
 - The questionnaire test checks for removed controls and headings even when the assistant quotes the answers. Lease, questionnaire and UI fixtures cancel the background updater. Three SQLite pagination tests use independent on-disk databases and still reopen each one.
 
-## CI selection and caches
+## CI selection
 
-The PR classifier compares the merge tree to its first parent. Root lockfile changes always run the workspace. Changes to sourced packages also run every native plugin, the proxy, GPUI and workers. Web checks have independent inputs. The worker manifest determines which plugins it embeds, including UI sidebar and thread titles.
+Every PR runs one required job, `workspace-and-guardrails`. It compares the merge commit with its first parent, so later pushes still check the whole PR. A failed command fails the job. CI doesn't repeat on merge. Publishing, deployment and release workflows have their own triggers.
 
-Main populates the shared component cache. On a new CI checkout, unchanged source contents recover their prior timestamps for Cargo freshness checks. Cargo still checks each locked manifest. Only main writes the large Rust and WASM caches. A failed or cancelled job fails the required `workspace-and-guardrails` check. Job timeouts bound runner execution and do not bound queue time.
+- Even docs-only PRs run strict kernel Clippy and the kernel tests, including the architecture guardrails.
+- Plugin changes run Clippy and tests for the changed crates, with `native` where available. Nested services such as the ACP proxy have their own manifests. Worker checks target WASM; the deployment workflow owns release packaging and verification.
+- Host, workspace lockfile and WASM inventory/build changes run workspace Clippy, prebuild the components once and run the entire workspace with nextest. Shared Rust APIs, root manifest and toolchain/lint changes also check all plugins, services and GPUI.
+- GPUI and host source changes check GPUI. TUI, web, site and docs changes select their corresponding checks.
+
+For cross-cutting changes, use **Actions → CI → Run workflow** on the branch to run everything. From the repo root, with the Rust toolchain, cargo-nextest, Node and Linux GUI development packages installed:
+
+```bash
+python3 -B scripts/ci/test_ci.py          # selection and prebuild tests
+python3 -B scripts/ci/check.py origin/main # committed diff against a local ref
+python3 -B scripts/ci/check.py --all       # full check
+```
