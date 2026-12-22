@@ -23,17 +23,17 @@ All nine architecture guardrails run as part of the kernel tests or the full wor
 
 ## CI selection
 
-Every PR runs one required job, `workspace-and-guardrails`. It compares the merge commit with its first parent, so later pushes still check the whole PR. A failed command fails the job. CI doesn't repeat on merge. Publishing, deployment and release workflows have their own triggers.
+The required `workspace-and-guardrails` PR job has a **one-minute runner timeout**. Queue time is separate. A failed command or timeout blocks the PR. CI doesn't repeat on merge.
 
-- Even docs-only PRs run strict kernel Clippy and the kernel tests, including the architecture guardrails.
-- Plugin changes run Clippy and tests for the changed crates, with `native` where available. Nested services such as the ACP proxy have their own manifests. Worker checks target WASM; the deployment workflow owns release packaging and verification.
-- Host, workspace lockfile and WASM inventory/build changes run workspace Clippy, prebuild the components once and run the entire workspace with nextest. Shared Rust APIs, root manifest and toolchain/lint changes also check all plugins, services and GPUI.
-- GPUI and host source changes check GPUI. TUI, web, site and docs changes select their corresponding checks.
+- Every PR runs the CI script tests, strict kernel Clippy and kernel tests (including the nine guardrails). Site, web and worker attachment tests run for their respective changes.
+- For affected standalone crates, the PR job checks Cargo manifests offline, not Rust builds. CI configuration changes exercise all manifests, including native plugins, both workers and GPUI, plus the worker attachment tests. The WASM prebuild test checks the script against the inventory using a stub compiler.
+- Use **Actions → CI → Run workflow** to opt into the longer builds. This runs the workspace and WASM suite, native plugins, standalone services, GPUI and web checks. Both workers get WASM Clippy **and** host Rust tests. Only manual runs on `main` save the Rust cache; PRs neither restore the large build cache nor upload their own.
 
-For cross-cutting changes, use **Actions → CI → Run workflow** on the branch to run everything. From the repo root, with the Rust toolchain, cargo-nextest, Node and Linux GUI development packages installed:
+From the repo root, with the Rust toolchain, cargo-nextest, Node and Linux GUI development packages installed:
 
 ```bash
-python3 -B scripts/ci/test_ci.py          # selection and prebuild tests
-python3 -B scripts/ci/check.py origin/main # committed diff against a local ref
+python3 -B scripts/ci/test_ci.py           # selection and prebuild tests
+python3 -B scripts/ci/check.py --pr       # quick checks against HEAD^1 (PR merge commit)
+python3 -B scripts/ci/check.py origin/main # affected builds and tests against a local ref
 python3 -B scripts/ci/check.py --all       # full check
 ```

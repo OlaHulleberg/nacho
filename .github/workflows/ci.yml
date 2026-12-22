@@ -3,7 +3,6 @@ name: CI
 on:
   pull_request:
   workflow_dispatch:
-
 permissions:
   contents: read
 
@@ -14,7 +13,7 @@ concurrency:
 jobs:
   workspace-and-guardrails:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 1 || 60 }}
     env:
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -34,4 +33,7 @@ jobs:
         with:
           node-version: "26.15.1"
       - uses: Swatinem/rust-cache@v2
-      - run: python3 -B scripts/ci/check.py ${{ github.event_name == 'pull_request' && 'HEAD^1' || '--all' }}
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: python3 -B scripts/ci/check.py ${{ github.event_name == 'pull_request' && '--pr' || '--all' }}

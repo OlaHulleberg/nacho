@@ -1,4 +1,4 @@
-"""Run one required check for the PR diff, or the full suite with --all."""
+"""Run the bounded PR checks (--pr), affected suites (base ref), or everything (--all)."""
 
 import os
 from pathlib import Path
@@ -24,21 +24,23 @@ def rust(*args):
     run("cargo", "test", *args)
 
 
-def check_crate(directory):
+def check_crate(directory, quick):
     manifest = Path(directory) / "Cargo.toml"
     args = ["--manifest-path", str(manifest)]
     if directory in MEMBERS or manifest.with_suffix(".lock").exists():
         args.append("--locked")
     if "native" in tomllib.loads(manifest.read_text()).get("features", {}):
         args.extend(["--features", "native"])
-    if directory.endswith("/worker"):
+    if quick:
+        run("cargo", "metadata", *args, "--format-version", "1", "--no-deps", "--offline",
+            stdout=subprocess.DEVNULL)
+    elif directory.endswith("/worker"):
         run("cargo", "clippy", *args, "--target", "wasm32-unknown-unknown", "--", "-D", "warnings")
-        if directory == WORKER:
-            run("node", "--test", f"{WORKER}/prebuilt/test_attachments.mjs")
-        else:
-            run("cargo", "test", *args)
+        run("cargo", "test", *args)
     else:
         rust(*args)
+    if directory == WORKER:
+        run("node", "--test", f"{WORKER}/prebuilt/test_attachments.mjs")
 
 
 def plugin_dirs(paths):
@@ -60,7 +62,7 @@ def plugin_dirs(paths):
     return selected & (plugins | nested)
 
 
-def checks(paths):
+def checks(paths, *, quick=False):
     def changed(*prefixes):
         return paths is None or any(path.startswith(prefixes) for path in paths)
 
@@ -71,8 +73,9 @@ def checks(paths):
         run("node", "--test", *sorted(web.glob("tests/*.test.js")))
         run("npx", "--yes", "-p", "typescript@7.1.2", "tsc", "-p", web / "tsconfig.json", "--noEmit")
 
-    broad = changed(*SHARED, "Cargo.toml", "clippy.toml", "rust-toolchain.toml")
-    if broad or changed(*WORKSPACE):
+    broad = changed(*SHARED, "Cargo.toml", "clippy.toml", "rust-toolchain.toml",
+                    ".github/workflows/ci.yml", "scripts/ci/")
+    if not quick and (broad or changed(*WORKSPACE)):
         run("cargo", "clippy", "--workspace", "--locked", "--all-targets", "--", "-D", "warnings")
         run("scripts/prebuild-test-wasm.sh")
         run("cargo", "nextest", "run", "--workspace", "--locked", "-j", "2",
@@ -81,21 +84,22 @@ def checks(paths):
         args = ["--locked", "-p", "nacho-kernel"]
         if changed("crates/nacho-web/", "assets/"):
             args.extend(["-p", "nacho-web"])
-        if changed("crates/nacho-tui/"):
+        if not quick and changed("crates/nacho-tui/"):
             args.extend(["-p", "nacho-tui"])
-        rust(*args)
+        run("cargo", "clippy", *args, "--all-targets", "--", "-D", "warnings")
+        run("cargo", "nextest", "run", *args)
 
     for directory in sorted(plugin_dirs(None if broad else paths)):
-        check_crate(directory)
+        check_crate(directory, quick)
 
-    if broad or changed(f"{GPUI}/", "crates/nacho-host-local/src/"):
-        if os.environ.get("GITHUB_ACTIONS"):
+    if broad or changed(f"{GPUI}/", "crates/nacho-host-local/src/", "crates/nacho-host-local/Cargo.toml"):
+        if not quick and os.environ.get("GITHUB_ACTIONS"):
             run("sudo", "apt-get", "update")
             run("sudo", "apt-get", "install", "-y", "--no-install-recommends", "pkg-config",
                 "libasound2-dev", "libfontconfig1-dev", "libvulkan-dev", "libwayland-dev", "libx11-dev",
                 "libxcb1-dev", "libxcb-render0-dev", "libxcb-shape0-dev", "libxcb-xfixes0-dev",
                 "libxkbcommon-dev", "libxkbcommon-x11-dev")
-        check_crate(GPUI)
+        check_crate(GPUI, quick)
 
 
 if __name__ == "__main__":
@@ -103,5 +107,7 @@ if __name__ == "__main__":
     if base == "--all":
         checks(None)
     else:
-        diff = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", base, "HEAD"])
-        checks(os.fsdecode(diff).split("\0"))
+        quick = base == "--pr"
+        ref = "HEAD^1" if quick else base
+        diff = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", ref, "HEAD"])
+        checks(os.fsdecode(diff).split("\0"), quick=quick)

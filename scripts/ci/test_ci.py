@@ -13,9 +13,9 @@ from check import checks, plugin_dirs
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def commands(paths):
+def commands(paths, *, quick=False):
     with patch("check.run") as run:
-        checks(paths)
+        checks(paths, quick=quick)
     return [" ".join(map(str, call.args)) for call in run.call_args_list]
 
 
@@ -24,7 +24,7 @@ class Selection(unittest.TestCase):
         self.assertEqual(commands(["docs/index.md"]), [
             "node site/build.mjs",
             "cargo clippy --locked -p nacho-kernel --all-targets -- -D warnings",
-            "cargo test --locked -p nacho-kernel",
+            "cargo nextest run --locked -p nacho-kernel",
         ])
 
     def test_proxy_only(self):
@@ -42,6 +42,26 @@ class Selection(unittest.TestCase):
         self.assertEqual(len(plan), 4)
         self.assertIn("plugins/ui-sidebar/Cargo.toml --locked --features native", plan[-1])
 
+    def test_worker_tests_include_host_and_attachments(self):
+        worker = "plugins/runtime-cloudflare/worker"
+        plan = commands([f"{worker}/src/alarm/schedule.rs"])
+        self.assertIn(f"cargo test --manifest-path {worker}/Cargo.toml --locked", plan)
+        self.assertIn(f"node --test {worker}/prebuilt/test_attachments.mjs", plan)
+        self.assertIn("--target wasm32-unknown-unknown", " ".join(plan))
+
+    def test_ci_edits_smoke_test_all_manifests(self):
+        for path in (".github/workflows/ci.yml", "scripts/ci/check.py"):
+            plan = commands([path], quick=True)
+            self.assertIn("cargo nextest run --locked -p nacho-kernel", plan)
+            self.assertEqual(sum(cmd.startswith("cargo metadata ") for cmd in plan),
+                             len(plugin_dirs(None)) + 1)
+            self.assertIn("node --test plugins/runtime-cloudflare/worker/prebuilt/test_attachments.mjs", plan)
+            self.assertFalse(any("--workspace" in cmd or cmd.startswith("sudo ") for cmd in plan))
+
+    def test_host_manifest_selects_gpui(self):
+        plan = commands(["crates/nacho-host-local/Cargo.toml"])
+        self.assertIn("cargo test --manifest-path crates/nacho-gpui/Cargo.toml --locked", plan)
+
     def test_workspace_builds_wasm_once_and_runs_all_tests(self):
         for path in ("Cargo.lock", "crates/nacho-host-local/tests/full_app_e2e.rs"):
             plan = commands([path])
@@ -50,7 +70,7 @@ class Selection(unittest.TestCase):
             self.assertFalse(any("--manifest-path" in cmd for cmd in plan))
 
     def test_shared_contracts_and_manual_run(self):
-        for paths in (["crates/nacho-contracts/src/lib.rs"], None):
+        for paths in (["crates/nacho-contracts/src/lib.rs"], [".github/workflows/ci.yml"], None):
             plan = "\n".join(commands(paths))
             for expected in ("--workspace", "nacho-gpui/", "acp-remote/proxy/", "ui-sidebar/",
                              "plugin-repos/worker/", "runtime-cloudflare/worker/", "wasm32-unknown-unknown"):
