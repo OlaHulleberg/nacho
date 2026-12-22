@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-host-cf"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "base64",
  "futures-channel",
@@ -988,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-boat"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "nacho-boat-client",
  "nacho-contracts",

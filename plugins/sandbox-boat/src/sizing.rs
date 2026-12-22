@@ -11,6 +11,9 @@ use crate::lease::{self, LeasePolicy};
 use crate::manifest::{CONFIG_KEY, NAMESPACE, SESSIONS_NAMESPACE};
 use crate::store;
 
+const HOT_SESSION_TRUST_MS: u64 = 25_000;
+const HOT_LEASE_SAFETY_MARGIN_MS: u64 = 30_000;
+
 pub(crate) struct SessionReadyReq<'a> {
     pub session_id: &'a str,
     pub compute_tier: Option<ComputeTier>,
@@ -21,12 +24,65 @@ pub(crate) struct SessionReadyReq<'a> {
 pub(crate) struct ReadySession {
     pub state: BoatSessionState,
     pub record: BoatSandboxRecord,
-    pub reused: bool,
 }
 
 struct TierIntent {
     requested: Option<ComputeTier>,
     candidates: Vec<String>,
+}
+
+pub(crate) async fn try_hot_session<H: Host>(
+    host: &H,
+    cfg: &BoatConfig,
+    req: &SessionReadyReq<'_>,
+) -> Result<Option<BoatSessionState>, HostError> {
+    let Some(existing) =
+        store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, req.session_id).await?
+    else {
+        return Ok(None);
+    };
+    if existing.generation != cfg.generation || existing.sandbox_id.is_empty() {
+        return Ok(None);
+    }
+    let Some(deadline_ms) = existing.archive_after_ms else {
+        return Ok(None);
+    };
+    let now_ms = lease::now_epoch_ms();
+    let trust_window = HOT_SESSION_TRUST_MS.min(req.policy.renew_interval_ms);
+    if existing.verified_at_ms == 0 || now_ms.saturating_sub(existing.verified_at_ms) >= trust_window
+    {
+        return Ok(None);
+    }
+    let min_remaining = (req.op_ttl_secs.saturating_mul(1_000).saturating_mul(3) / 4)
+        .max(req.policy.renew_interval_ms.saturating_add(HOT_LEASE_SAFETY_MARGIN_MS));
+    if deadline_ms <= now_ms || deadline_ms.saturating_sub(now_ms) < min_remaining {
+        return Ok(None);
+    }
+    let desired = tier_to_machine(req.compute_tier, &cfg.machine_type);
+    let candidates = candidate_machines(desired, &cfg.available_machine_types);
+    let target = candidates.first().map_or("small", String::as_str);
+    let current = active_machine_type(&existing, cfg);
+    if req.compute_tier.is_some() && machine_rank(target) > machine_rank(current) {
+        return Ok(None);
+    }
+    Ok(Some(existing))
+}
+
+pub(crate) async fn invalidate_hot_session<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<(), HostError> {
+    let Some(mut existing) =
+        store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, session_id).await?
+    else {
+        return Ok(());
+    };
+    if existing.verified_at_ms == 0 && existing.archive_after_ms.is_none() {
+        return Ok(());
+    }
+    existing.verified_at_ms = 0;
+    existing.archive_after_ms = None;
+    store::put(host, SESSIONS_NAMESPACE, session_id, &existing).await
 }
 
 pub(crate) async fn ensure_session_ready<H: Host>(
@@ -153,7 +209,6 @@ async fn reuse_or_resize_session<H: Host>(
         return Ok(ReadySession {
             state: existing,
             record: ready,
-            reused: true,
         });
     }
     if lease::is_stopped_state(&record.state) {
@@ -208,11 +263,12 @@ async fn resume_and_save_session<H: Host>(
     existing.machine_type = resolved;
     existing.helper_signature.clear();
     existing.gh_bridge_revision.clear();
+    existing.verified_at_ms = 0;
+    existing.archive_after_ms = None;
     store::put(host, SESSIONS_NAMESPACE, req.session_id, &existing).await?;
     Ok(ReadySession {
         state: existing,
         record: ready,
-        reused: false,
     })
 }
 

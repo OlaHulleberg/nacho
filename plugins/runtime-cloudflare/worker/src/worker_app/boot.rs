@@ -159,6 +159,7 @@ impl NachoSessionDo {
                 self.env.clone(),
                 self.hub.clone(),
                 crate::output_ticket::Tickets::new(&self.state, self.origin.clone()),
+                self.state.storage().sql(),
             )),
             Arc::new(CfStreamBridgePlugin::new(kernel.clone(), self.hub.clone())),
             Arc::new(SessionLogNativePlugin::new()),

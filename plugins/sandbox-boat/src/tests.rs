@@ -33,6 +33,8 @@ struct FakeHost {
     idem_keys: Mutex<Vec<String>>,
     http_status_override: Mutex<Option<(String, u16, String)>>,
     method_status_override: Mutex<Option<(String, String, u16, String)>>,
+    once_method_override: Mutex<Option<(String, String, u16, String)>>,
+    workspace_files: Mutex<BTreeMap<String, String>>,
     reject_machine_type: Mutex<Option<(String, u16, String)>>,
     sandbox_type: Mutex<Option<String>>,
     sandbox_state_sequence: Mutex<Vec<String>>,
@@ -49,6 +51,15 @@ impl FakeHost {
 
     fn override_method_http(&self, method: &str, path_suffix: &str, status: u16, body: &str) {
         *self.method_status_override.lock().unwrap() = Some((
+            method.to_owned(),
+            path_suffix.to_owned(),
+            status,
+            body.to_owned(),
+        ));
+    }
+
+    fn override_method_once(&self, method: &str, path_suffix: &str, status: u16, body: &str) {
+        *self.once_method_override.lock().unwrap() = Some((
             method.to_owned(),
             path_suffix.to_owned(),
             status,
@@ -151,6 +162,20 @@ impl FakeHost {
     }
 
     fn matched_override(&self, req: &HttpRequest, body: Option<&Value>) -> Option<HttpResponse> {
+        let mut once = self.once_method_override.lock().unwrap();
+        if let Some((method, suffix, status, resp_body)) = once.as_ref()
+            && req.method == *method
+            && req.url.ends_with(suffix.as_str())
+        {
+            let resp = HttpResponse {
+                status: *status,
+                headers: BTreeMap::new(),
+                body: resp_body.clone(),
+            };
+            *once = None;
+            return Some(resp);
+        }
+        drop(once);
         let method_ov = self.method_status_override.lock().unwrap().clone();
         if let Some((method, suffix, status, resp_body)) = method_ov
             && req.method == method
@@ -264,6 +289,35 @@ impl Host for FakeHost {
             }
             (services::WORKSPACE_GIT, "finish_git") => {
                 encode(&nacho_contracts::workspace_git::WorkspaceGitAccessRes::default())
+            }
+            (services::WORKSPACE, "fingerprints") => {
+                let files = self
+                    .workspace_files
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(path, content)| {
+                        (
+                            path.clone(),
+                            nacho_contracts::workspace::FileFingerprint {
+                                sha256: nacho_boat_client::ownership::digest(content.as_bytes()),
+                                size: content.len(),
+                            },
+                        )
+                    })
+                    .collect();
+                encode(&nacho_contracts::workspace::FileFingerprintsRes { files })
+            }
+            (services::WORKSPACE, "read_files") => {
+                let req: nacho_contracts::workspace::ReadFilesReq =
+                    serde_json::from_value(input).unwrap();
+                let store = self.workspace_files.lock().unwrap();
+                let files = req
+                    .paths
+                    .into_iter()
+                    .filter_map(|path| store.get(&path).map(|content| (path, content.clone())))
+                    .collect();
+                encode(&nacho_contracts::workspace::ReadFilesRes { files })
             }
             _ => Err(HostError::new(
                 "unknown_method",
@@ -955,37 +1009,53 @@ fn posted_commands(bodies: &[(String, String, Option<Value>)]) -> Vec<String> {
         .collect()
 }
 
-fn assert_helper_files(files: &BTreeMap<String, String>, base: &str) {
-    let wrapper = files.get(&format!("{base}/bin/git")).unwrap();
+fn bootstrap_files(commands: &[String]) -> BTreeMap<String, (u32, String)> {
+    let mut files = BTreeMap::new();
+    for command in commands {
+        let Some((_, rest)) = command.split_once("<<'NACHO_BOOTSTRAP_EOF'\n") else {
+            continue;
+        };
+        let Some((json_line, _)) = rest.split_once("\nNACHO_BOOTSTRAP_EOF") else {
+            continue;
+        };
+        let payload: Value = serde_json::from_str(json_line).unwrap();
+        for entry in payload["files"].as_array().unwrap() {
+            let path = entry[0].as_str().unwrap().to_owned();
+            let mode = entry[1].as_u64().unwrap() as u32;
+            let content = entry[2].as_str().unwrap().to_owned();
+            files.insert(path, (mode, content));
+        }
+    }
+    files
+}
+
+fn assert_helper_files(files: &BTreeMap<String, (u32, String)>, base: &str) {
+    let (wrapper_mode, wrapper) = files.get(&format!("{base}/bin/git")).unwrap();
+    assert_eq!(*wrapper_mode, 0o700);
     assert!(wrapper.contains("core.hooksPath"), "{wrapper}");
     assert!(wrapper.contains("git-remote"), "{wrapper}");
-    let hook = files.get(&format!("{base}/hooks/pre-push")).unwrap();
+    let (hook_mode, hook) = files.get(&format!("{base}/hooks/pre-push")).unwrap();
+    assert_eq!(*hook_mode, 0o700);
     assert!(hook.contains("local_hooks"), "{hook}");
     assert!(hook.contains("NACHO_GIT_SKIP_INTENT"), "{hook}");
     assert!(files.contains_key(&format!("{base}/bin/git-remote")));
-    let gitconfig = files.get(&format!("{base}/gitconfig")).unwrap();
+    let (_, gitconfig) = files.get(&format!("{base}/gitconfig")).unwrap();
     assert!(gitconfig.contains("Cloud User"), "{gitconfig}");
     assert!(gitconfig.contains("autoSetupRemote = true"), "{gitconfig}");
-    let globalconfig = files.get(&format!("{base}/globalconfig")).unwrap();
+    let (_, globalconfig) = files.get(&format!("{base}/globalconfig")).unwrap();
     assert!(globalconfig.contains("cloud@example.com"), "{globalconfig}");
-    assert!(files.contains_key("/tmp/nacho-gh/config/config.yml"));
-    assert!(files.contains_key("/tmp/nacho-gh/bridge.mjs"));
-    assert!(files.contains_key("/tmp/nacho-gh/start.py"));
-    assert!(files.contains_key("/tmp/nacho-gh/bin/gh"));
+    assert_eq!(files.get("/tmp/nacho-gh/config/config.yml").unwrap().0, 0o600);
+    assert_eq!(files.get("/tmp/nacho-gh/bridge.mjs").unwrap().0, 0o600);
+    assert_eq!(files.get("/tmp/nacho-gh/start.py").unwrap().0, 0o600);
+    assert_eq!(files.get("/tmp/nacho-gh/bin/gh").unwrap().0, 0o700);
 }
 
 fn assert_helper_commands(commands: &[String], base: &str) {
-    assert!(
-        commands
-            .iter()
-            .any(|command| command.contains("git-remote") && command.contains("chmod 700"))
-    );
-    assert!(
-        commands
-            .iter()
-            .any(|command| command.contains("/tmp/nacho-gh/bin/gh")
-                && command.contains("chmod"))
-    );
+    let bootstrap_count = commands
+        .iter()
+        .filter(|command| command.contains("NACHO_BOOTSTRAP_EOF"))
+        .count();
+    assert_eq!(bootstrap_count, 1);
     let user_command = commands
         .iter()
         .find(|command| command.contains("git push -u origin feature"))
@@ -1033,8 +1103,77 @@ fn boat_exec_installs_push_wrapper_chained_hook_and_gh_bridge() {
     .unwrap();
     assert_eq!(res.result.exit_code, 0);
     let bodies = host.http_bodies.lock().unwrap().clone();
-    let files = uploaded_files(&bodies);
-    assert_helper_files(&files, &base);
+    let uploaded = uploaded_files(&bodies);
+    assert!(uploaded.keys().all(|path| !path.starts_with("/tmp/nacho-git/") && !path.starts_with("/tmp/nacho-gh/")));
     let commands = posted_commands(&bodies);
+    let files = bootstrap_files(&commands);
+    assert_helper_files(&files, &base);
     assert_helper_commands(&commands, &base);
+}
+
+#[test]
+fn hot_session_exec_skips_get_and_patch_and_recovers_on_stale_404() {
+    let host = FakeHost::default();
+    let _ = block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "set_api_key",
+        json!({ "api_key": "boat_secret_123" }),
+    ))
+    .unwrap();
+    *host.sandbox_archive_after.lock().unwrap() = Some("2099-01-01T00:00:00Z".to_owned());
+    let first = run_tier_exec(&host, "sess-hot", None);
+    assert_eq!(first.result.exit_code, 0);
+
+    host.http_log.lock().unwrap().clear();
+    let second = run_tier_exec(&host, "sess-hot", None);
+    assert_eq!(second.result.exit_code, 0);
+    let hot_log = host.http_log.lock().unwrap().clone();
+    assert_eq!(hot_log.len(), 1, "expected only POST /commands, got {hot_log:?}");
+    assert_eq!(hot_log[0].0, "POST");
+    assert!(hot_log[0].1.ends_with("/commands"));
+
+    host.http_log.lock().unwrap().clear();
+    host.override_method_once("POST", "/commands", 404, "sandbox archived");
+    let recovered = run_tier_exec(&host, "sess-hot", None);
+    assert_eq!(recovered.result.exit_code, 0);
+    let recovery_log = host.http_log.lock().unwrap().clone();
+    assert!(recovery_log.iter().any(|(m, u)| m == "GET" && u.ends_with("/sandboxes/bx_test_1")));
+    assert_eq!(
+        recovery_log
+            .iter()
+            .filter(|(m, u)| m == "POST" && u.ends_with("/commands"))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn deferred_small_sync_inlines_files_without_chunk_upload() {
+    let host = FakeHost::default();
+    let _ = block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "set_api_key",
+        json!({ "api_key": "boat_secret_123" }),
+    ))
+    .unwrap();
+    *host.sandbox_archive_after.lock().unwrap() = Some("2099-01-01T00:00:00Z".to_owned());
+    host.workspace_files
+        .lock()
+        .unwrap()
+        .insert("src/main.rs".to_owned(), "fn main() {}\n".to_owned());
+    let mut req = tier_exec_req("sess-inline", None);
+    req.exec.workspace_deferred = true;
+    let res: SandboxExecRes = serde_json::from_value(
+        block_on(api::dispatch(&host, SERVICE, "exec", encode(&req).unwrap())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(res.result.exit_code, 0);
+    let bodies = host.http_bodies.lock().unwrap().clone();
+    let files = uploaded_files(&bodies);
+    assert_eq!(files.len(), 1, "expected single inline manifest upload, got {:?}", files.keys());
+    let manifest: Value = serde_json::from_str(files.values().next().unwrap()).unwrap();
+    assert_eq!(manifest["files"]["src/main.rs"], json!("fn main() {}\n"));
+    assert_eq!(manifest["chunks"], json!([]));
 }
