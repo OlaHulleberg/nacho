@@ -62,8 +62,7 @@ pub(crate) fn read_file_response(
     let Some(content) = content else {
         return Ok(ExecWorkspaceRes::default());
     };
-    let total_lines = content.lines().count() as u32;
-    let sliced = slice_lines(content, start_line, end_line);
+    let (sliced, total_lines) = slice_lines(content, start_line, end_line);
     Ok(ExecWorkspaceRes {
         content: Some(sliced),
         total_lines: Some(total_lines),
@@ -189,24 +188,24 @@ pub(crate) fn validate_commit_paths(
     })
 }
 
-fn slice_lines(content: &str, start: Option<u32>, end: Option<u32>) -> String {
-    let lines: Vec<&str> = content.lines().collect();
-    let total = lines.len() as u32;
+fn slice_lines(content: &str, start: Option<u32>, end: Option<u32>) -> (String, u32) {
     let first = start.unwrap_or(1).max(1);
-    let last = end.unwrap_or(total).min(total);
-    if first > total || last < first {
-        return String::new();
+    let last = end.unwrap_or(u32::MAX);
+    let mut out = String::new();
+    let mut total = 0u32;
+    for line in content.lines() {
+        total = total.saturating_add(1);
+        if total >= first && total <= last {
+            if !out.is_empty() || total > first {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
     }
-    lines
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| {
-            let number = *index as u32 + 1;
-            number >= first && number <= last
-        })
-        .map(|(_, line)| *line)
-        .collect::<Vec<&str>>()
-        .join("\n")
+    if first > total || last < first {
+        out.clear();
+    }
+    (out, total)
 }
 
 fn diff_counts(old_text: &str, new_text: &str) -> (u32, u32) {
@@ -215,17 +214,25 @@ fn diff_counts(old_text: &str, new_text: &str) -> (u32, u32) {
     if old_lines.len() > 1200 || new_lines.len() > 1200 {
         return (new_lines.len() as u32, old_lines.len() as u32);
     }
-    let mut table = vec![vec![0u32; new_lines.len() + 1]; old_lines.len() + 1];
-    for (old_index, old_line) in old_lines.iter().enumerate() {
-        for (new_index, new_line) in new_lines.iter().enumerate() {
-            table[old_index + 1][new_index + 1] = if old_line == new_line {
-                table[old_index][new_index] + 1
+    let (rows, cols) = if old_lines.len() >= new_lines.len() {
+        (&old_lines, &new_lines)
+    } else {
+        (&new_lines, &old_lines)
+    };
+    let mut prev = vec![0u32; cols.len() + 1];
+    let mut curr = vec![0u32; cols.len() + 1];
+    for row_line in rows {
+        curr[0] = 0;
+        for (col_index, col_line) in cols.iter().enumerate() {
+            curr[col_index + 1] = if row_line == col_line {
+                prev[col_index] + 1
             } else {
-                table[old_index][new_index + 1].max(table[old_index + 1][new_index])
+                prev[col_index + 1].max(curr[col_index])
             };
         }
+        std::mem::swap(&mut prev, &mut curr);
     }
-    let common = table[old_lines.len()][new_lines.len()];
+    let common = prev[cols.len()];
     (
         new_lines.len() as u32 - common,
         old_lines.len() as u32 - common,
@@ -270,7 +277,7 @@ mod tests {
     }
 
     #[test]
-    fn read_write_edit_and_list_behave_identically_in_process() {
+    fn read_file_slices_lines_in_a_single_pass() {
         let missing = read_file_response("a.txt", None, None, None).unwrap();
         assert_eq!(missing.content, None);
         assert_eq!(missing.total_lines, None);
@@ -279,9 +286,26 @@ mod tests {
         assert_eq!(read.content.as_deref(), Some("two\nthree"));
         assert_eq!(read.total_lines, Some(3));
 
+        let blank_edges =
+            read_file_response("a.txt", Some("\n\ntwo\n"), Some(1), Some(3)).unwrap();
+        assert_eq!(blank_edges.content.as_deref(), Some("\n\ntwo"));
+        assert_eq!(blank_edges.total_lines, Some(3));
+
+        let out_of_range =
+            read_file_response("a.txt", Some("one\ntwo"), Some(5), Some(10)).unwrap();
+        assert_eq!(out_of_range.content.as_deref(), Some(""));
+        assert_eq!(out_of_range.total_lines, Some(2));
+    }
+
+    #[test]
+    fn write_edit_and_list_behave_identically_in_process() {
         let written = write_file_response("a.txt", "one\ntwo", "one\nTWO\nthree").unwrap();
         assert_eq!(written.additions, 2);
         assert_eq!(written.deletions, 1);
+
+        let shrunk = write_file_response("a.txt", "one\ntwo\nthree\nfour", "one\nfour").unwrap();
+        assert_eq!(shrunk.additions, 0);
+        assert_eq!(shrunk.deletions, 2);
 
         let edited = edit_file_response("a.txt", "alpha beta", "beta", "gamma").unwrap();
         assert_eq!(edited.content.as_deref(), Some("alpha gamma"));

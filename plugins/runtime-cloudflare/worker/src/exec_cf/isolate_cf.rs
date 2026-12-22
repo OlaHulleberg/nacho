@@ -600,6 +600,7 @@ async fn workspace_write_file(
     workspace_ops::validate_workspace_path(path)?;
     let previous = read_vfs_file(ctx, session, path).await?.unwrap_or_default();
     let response = workspace_ops::write_file_response(path, &previous, &content)?;
+    drop(previous);
     write_vfs_file(ctx, session, path, content).await?;
     Ok(response)
 }
@@ -620,6 +621,7 @@ async fn workspace_edit_file(
     let old_text = request.old_text.as_deref().unwrap_or_default();
     let new_text = request.new_text.as_deref().unwrap_or_default();
     let response = workspace_ops::edit_file_response(path, &current, old_text, new_text)?;
+    drop(current);
     if let Some(updated) = response.content.clone() {
         write_vfs_file(ctx, session, path, updated).await?;
     }
