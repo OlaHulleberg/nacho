@@ -37,7 +37,7 @@ fn harness(protocol: AcpProtocol, script: &str) -> AcpProxyTurnReq {
     req
 }
 
-async fn exercise(req: AcpProxyTurnReq, delivered: Option<bool>) {
+async fn exercise(req: AcpProxyTurnReq, delivered: Option<bool>) -> Vec<Value> {
     let state = ProxyState::try_new(None, 300, false).unwrap();
     let (cancel, rx) = oneshot::channel();
     let _reader = state.register_turn(&req, cancel).await;
@@ -87,6 +87,7 @@ async fn exercise(req: AcpProxyTurnReq, delivered: Option<bool>) {
         })
         .collect();
     assert_eq!(receipts, expected);
+    events
 }
 
 #[tokio::test]
@@ -177,10 +178,17 @@ for event in ["item/started","item/completed"]:
     .await;
 }
 
+fn claude(script: &str) -> AcpProxyTurnReq {
+    let mut req = harness(AcpProtocol::CliJsonStream, script);
+    req.harness.launch.persistent_stdin_turns = true;
+    req.harness.launch.persistent_stdin_args = vec!["--replay-user-messages".into()];
+    req.harness.launch.jsonl_dialect = AcpJsonlDialect::AssistantContentStream;
+    req
+}
+
 #[tokio::test]
 async fn claude_waits_past_replay_and_original_result_for_steered_reply() {
-    let mut req = harness(
-        AcpProtocol::CliJsonStream,
+    let req = claude(
         r#"
 initial = get(None)
 m = get(None)
@@ -192,10 +200,48 @@ send(type="command_lifecycle",state="started",command_uuid=m["uuid"])
 send(type="result",result="answer",user_message_uuids=[m["uuid"]])
 "#,
     );
-    req.harness.launch.persistent_stdin_turns = true;
-    req.harness.launch.persistent_stdin_args = vec!["--replay-user-messages".into()];
-    req.harness.launch.jsonl_dialect = AcpJsonlDialect::AssistantContentStream;
     exercise(req, Some(true)).await;
+}
+
+#[tokio::test]
+async fn claude_late_result_echo_preserves_the_new_text_and_message_usage() {
+    let req = claude(
+        r#"
+get(None)
+m = get(None)
+send(type="result",result="original",user_message_uuid="different")
+send(type="stream_event",event={"type":"message_start","message":{"usage":{"input_tokens":42}}})
+send(type="stream_event",event={"type":"content_block_delta","delta":{"type":"text_delta","text":"answer"}})
+send(type="assistant",message={"content":[{"type":"text","text":"answer"}]})
+send(type="result",result="",user_message_uuids=[m["uuid"]],usage={"input_tokens":900})
+"#,
+    );
+    let events = exercise(req, Some(true)).await;
+    let usage = events
+        .iter()
+        .find(|frame| frame["type"] == "usage")
+        .unwrap();
+    assert_eq!(usage["context_used"], 42);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|frame| frame["type"] == "delta")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn claude_refusal_preserves_the_original_answer() {
+    let req = claude(
+        r#"
+get(None)
+m = get(None)
+send(type="result",result="answer",user_message_uuid="different")
+send(type="command_lifecycle",state="refused",command_uuid=m["uuid"])
+"#,
+    );
+    exercise(req, Some(false)).await;
 }
 
 #[tokio::test]
@@ -248,6 +294,44 @@ notify("history/entryAdded",sessionId="native",entry={"turnId":"active","id":"e"
 notify("history/entryUpdated",sessionId="native",entryId="e",patch=[{"op":"append","path":"/content/0/text","value":"answer"}])
 notify("turn/completed",sessionId="native",turn={"id":"active","status":"completed"})
 "#;
+    session_server(script, None, true).await;
+}
+
+#[tokio::test]
+async fn session_server_replies_during_resume_and_steer_and_requeues_declined_input() {
+    let script = r#"
+reply("initialize",protocolVersion=1)
+get("initialized")
+resume = get("session/resume")
+assert resume["params"]["sessionId"] == "pruned"
+send(method="session/request_permission",id=resume["id"],params={
+    "toolCall":{"kind":"execute"},
+    "options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]
+})
+permission = get(None)
+assert permission["id"] == resume["id"]
+assert permission["result"]["outcome"]["optionId"] == "no"
+send(id=resume["id"],error={"code":"not_found","data":{"harnessCode":"session_not_found"}})
+fresh = reply("session/start",state={"session":{"id":"new"}})
+assert fresh["agentConfig"] == resume["params"]["agentConfig"]
+assert reply("turn/start",turn={"id":"active"})["sessionId"] == "new"
+steer = get("turn/steer")
+assert steer["params"]["sessionId"] == "new"
+send(method="callback/call",id=steer["id"],params={"callback":{"callbackId":"approval"}})
+ack = get(None)
+assert ack["id"] == steer["id"]
+assert ack["result"] == {"callbackId":"approval","accepted":False}
+send(method="unknown",id="request",params={})
+unsupported = get(None)
+assert unsupported["id"] == "request" and "error" in unsupported
+send(id=steer["id"],result={"accepted":False})
+notify("history/entryAdded",sessionId="new",entry={"turnId":"active","id":"e","role":"assistant","content":[{"type":"text","text":"answer"}]})
+notify("turn/completed",sessionId="new",turn={"id":"active","status":"completed"})
+"#;
+    session_server(script, Some("pruned"), false).await;
+}
+
+async fn session_server(script: &str, resume: Option<&str>, delivered: bool) {
     let path = std::env::temp_dir().join(crate::state::random_hex_secret().unwrap());
     std::fs::write(&path, format!("{PRELUDE}{script}")).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -255,10 +339,10 @@ notify("turn/completed",sessionId="native",turn={"id":"active","status":"complet
         session_server_command: Some(path.to_string_lossy().to_string()),
         ..Default::default()
     };
-    exercise(
-        sample_req("unused", AcpProtocol::AcpStdio, launch),
-        Some(true),
-    )
-    .await;
+    let mut req = sample_req("unused", AcpProtocol::AcpStdio, launch);
+    req.permission_mode = nacho_contracts::llm::PermissionMode::Supervised;
+    req.fresh = resume.is_none();
+    req.external_session_id = resume.map(str::to_owned);
+    exercise(req, Some(delivered)).await;
     std::fs::remove_file(path).unwrap();
 }

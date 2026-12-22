@@ -1,11 +1,12 @@
 use nacho_contracts::acp_remote::AcpProxyTurnReq;
 use nacho_contracts::agent::ExternalSteerReq;
-use nacho_contracts::llm::ImageAttachment;
+use nacho_contracts::llm::{ImageAttachment, PermissionMode};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::acp_stdio::{
-    acp_match_key, compose_prompt, resolve_resume_id, send_json_line, send_rpc, spawn_acp_process,
+    acp_match_key, build_agent_request_reply, compose_prompt, resolve_resume_id, send_json_line,
+    send_rpc, spawn_acp_process,
 };
 use crate::state::{ProxyState, WarmAcpProcess};
 use crate::steering::Steering;
@@ -36,7 +37,7 @@ async fn run_turn(
     state.set_external_id(&req.session_id, sid.clone()).await;
     let message = blocks(&compose_prompt(req), &req.images);
     let params = json!({"sessionId":sid,"message":message});
-    let started = call(&mut proc, "turn/start", params).await?;
+    let started = call(&mut proc, req.permission_mode, "turn/start", params).await?;
     let turn = started["turn"]["id"].as_str().ok_or("missing turn ID")?;
     let mut steering = Steering::open(state, req, tx, proc.supports_steering).await;
     let mut output = Output::default();
@@ -47,7 +48,10 @@ async fn run_turn(
             }
             next = read(&mut proc) => {
                 let frame = next?;
-                if steering.rpc_reply(&frame,false) || frame["params"]["sessionId"] != sid {
+                if answer_request(&mut proc, req.permission_mode, &frame).await?
+                    || steering.rpc_reply(&frame, false)
+                    || frame["params"]["sessionId"] != sid
+                {
                     continue;
                 }
                 if output.observe(tx, &frame, turn, &mut steering)? {
@@ -85,13 +89,14 @@ async fn acquire(
         proc.kill_and_reap().await;
     }
     let mut proc = spawn_acp_process(req, &[], &key).await?;
-    initialize(&mut proc).await?;
+    initialize(&mut proc, req.permission_mode).await?;
     open(state, req, proc, resume).await
 }
 
-async fn initialize(proc: &mut WarmAcpProcess) -> Result<(), String> {
+async fn initialize(proc: &mut WarmAcpProcess, mode: PermissionMode) -> Result<(), String> {
     let init = call(
         proc,
+        mode,
         "initialize",
         json!({
             "clientInfo":{"name":"nacho","version":env!("CARGO_PKG_VERSION")},
@@ -114,34 +119,56 @@ async fn open(
     resume: Option<String>,
 ) -> Result<(WarmAcpProcess, String), String> {
     let config = agent_config(state, req).await;
-    let opened = match resume {
-        Some(id) => {
-            let params = json!({"sessionId":id,"agentConfig":config});
-            let result = call(&mut proc, "session/resume", params).await?;
-            if req.model.is_some() || req.reasoning_effort_value.is_some() {
-                call(&mut proc, "config/model/write", json!({
-                    "sessionId":id, "modelAlias":req.model, "reasoningEffort":req.reasoning_effort_value,
-                    "sessionOnly":true
-                })).await?;
-            }
-            result
-        }
-        None => call(
-            &mut proc,
-            "session/start",
-            json!({
-                "agentConfig":config,"model":req.model,"reasoningEffort":req.reasoning_effort_value,
-                "sessionOnly":true
-            }),
-        )
-        .await?,
-    };
+    let opened = open_session(&mut proc, req, &config, resume.as_deref()).await?;
     let sid = opened["state"]["session"]["id"]
         .as_str()
         .ok_or("missing session ID")?
         .to_owned();
     proc.open_session_id = Some(sid.clone());
     Ok((proc, sid))
+}
+
+async fn open_session(
+    proc: &mut WarmAcpProcess,
+    req: &AcpProxyTurnReq,
+    config: &Value,
+    resume: Option<&str>,
+) -> Result<Value, String> {
+    let mode = req.permission_mode;
+    if let Some(id) = resume {
+        let params = json!({"sessionId":id,"agentConfig":config});
+        let reply = exchange(proc, mode, "session/resume", params).await?;
+        if !missing_session(&reply["error"]) {
+            let opened = result("session/resume", reply)?;
+            if req.model.is_some() || req.reasoning_effort_value.is_some() {
+                call(proc, mode, "config/model/write", json!({
+                    "sessionId":id, "modelAlias":req.model, "reasoningEffort":req.reasoning_effort_value,
+                    "sessionOnly":true
+                })).await?;
+            }
+            return Ok(opened);
+        }
+    }
+    call(
+        proc,
+        mode,
+        "session/start",
+        json!({
+            "agentConfig":config,"model":req.model,"reasoningEffort":req.reasoning_effort_value,
+            "sessionOnly":true
+        }),
+    )
+    .await
+}
+
+fn missing_session(error: &Value) -> bool {
+    let reason = error["data"]["harnessCode"].as_str();
+    reason == Some("session_not_found")
+        || (error["code"] == "not_found" && reason.is_none())
+        || (error["code"] == "invalid_params"
+            && error["data"]["issues"].as_array().is_some_and(|issues| {
+                !issues.is_empty() && issues.iter().all(|issue| issue["path"][0] == "sessionId")
+            }))
 }
 
 async fn agent_config(state: &ProxyState, req: &AcpProxyTurnReq) -> Value {
@@ -182,19 +209,61 @@ async fn read(proc: &mut WarmAcpProcess) -> Result<Value, String> {
     serde_json::from_str(&line).map_err(|e| e.to_string())
 }
 
-async fn call(proc: &mut WarmAcpProcess, method: &str, params: Value) -> Result<Value, String> {
+async fn answer_request(
+    proc: &mut WarmAcpProcess,
+    mode: PermissionMode,
+    frame: &Value,
+) -> Result<bool, String> {
+    let (Some(method), Some(id)) = (frame["method"].as_str(), frame.get("id")) else {
+        return Ok(false);
+    };
+    let reply = match method {
+        "session/request_permission" => {
+            build_agent_request_reply(id, method, frame.get("params"), mode)
+        }
+        "callback/call" => json!({
+            "jsonrpc":"2.0", "id":id,
+            "result":{"callbackId":frame["params"]["callback"]["callbackId"],"accepted":false}
+        }),
+        _ => json!({
+            "jsonrpc":"2.0", "id":id,
+            "error":{"code":"method_not_found","message":"Unsupported client method"}
+        }),
+    };
+    send_json_line(&mut proc.stdin, &reply).await?;
+    Ok(true)
+}
+
+async fn exchange(
+    proc: &mut WarmAcpProcess,
+    mode: PermissionMode,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
     let id = proc.next_id();
     send_rpc(&mut proc.stdin, id, method, params).await?;
     loop {
         let reply = read(proc).await?;
-        if reply["id"] != id {
-            continue;
+        if !answer_request(proc, mode, &reply).await? && reply["id"] == id {
+            return Ok(reply);
         }
-        if let Some(err) = reply.get("error") {
-            return Err(format!("{method}: {}", err["message"]));
-        }
-        return Ok(reply["result"].clone());
     }
+}
+
+fn result(method: &str, mut reply: Value) -> Result<Value, String> {
+    if let Some(err) = reply.get("error") {
+        return Err(format!("{method}: {}", err["message"]));
+    }
+    Ok(reply["result"].take())
+}
+
+async fn call(
+    proc: &mut WarmAcpProcess,
+    mode: PermissionMode,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    result(method, exchange(proc, mode, method, params).await?)
 }
 
 fn blocks(prompt: &str, images: &[ImageAttachment]) -> Vec<Value> {
@@ -328,4 +397,20 @@ impl Output {
             let _ = tx.send(json!({"type":"delta","text":text}));
         }
     }
+}
+
+#[test]
+fn resume_fallback_is_limited_to_missing_or_invalid_session_ids() {
+    assert!(missing_session(&json!({"code":"not_found"})));
+    assert!(missing_session(&json!({
+        "code":"invalid_params","data":{"issues":[{"path":["sessionId"]}]}
+    })));
+    assert!(!missing_session(&json!({
+        "code":"invalid_params","data":{"issues":[{"path":["sessionId"]},{"path":["agentConfig"]}]}
+    })));
+    assert!(!missing_session(&json!({
+        "code":"not_found","data":{"harnessCode":"model_not_found"}
+    })));
+    assert!(!missing_session(&json!({"code":"forbidden"})));
+    assert!(!missing_session(&json!({"code":"internal_error"})));
 }

@@ -186,7 +186,9 @@ fn observe_steer(
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return true;
     };
-    if steering.claude_update(&value) && collector.lifecycle == TurnLifecycle::Completed {
+    let delivered = steering.claude_update(&value);
+    let new_reply = matches!(value["type"].as_str(), Some("assistant" | "stream_event"));
+    if collector.lifecycle == TurnLifecycle::Completed && (new_reply || delivered) {
         *collector = StreamCollector::default();
     }
     value["type"] != "result"

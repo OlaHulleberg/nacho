@@ -88,7 +88,7 @@ impl Steering {
         let Some(wire) = self.requests.remove(&id) else {
             return false;
         };
-        if value.get("error").is_some() {
+        if value.get("error").is_some() || value["result"]["accepted"] == false {
             self.receipt(&wire, false);
         } else if acp {
             match value["result"]["outcome"].as_str() {
