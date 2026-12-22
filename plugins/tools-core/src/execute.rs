@@ -101,6 +101,18 @@ async fn read_file_tool<H: Host>(
     request: &InvokeToolReq,
 ) -> Result<InvokeToolRes, HostError> {
     let args: ReadArgs = decode_args(&request.arguments)?;
+    let mime = outputs::mime(&args.path);
+    if mime.starts_with("image/") {
+        return read_image(host, &request.session_id, &args.path, mime).await;
+    }
+    read_text(host, request, args).await
+}
+
+async fn read_text(
+    host: &impl Host,
+    request: &InvokeToolReq,
+    args: ReadArgs,
+) -> Result<InvokeToolRes, HostError> {
     if let Some(project) = project_info(host, &request.session_id).await {
         let local = LocalFsReadReq {
             root: project.root_path,
@@ -156,6 +168,37 @@ async fn read_file_tool<H: Host>(
             total_lines,
         },
     ))
+}
+
+async fn read_image(
+    host: &impl Host,
+    session_id: &str,
+    path: &str,
+    mime: &str,
+) -> Result<InvokeToolRes, HostError> {
+    let path = path.strip_prefix("./").unwrap_or(path);
+    let name = outputs::filename(path)?;
+    let req = ReadFileReq {
+        session_id: session_id.to_owned(),
+        path: path.to_owned(),
+    };
+    let data = match outputs::local_bytes(host, &req).await? {
+        Some(data) => data,
+        None => call_json(host, services::EXEC, "read_container_file", &req).await?,
+    };
+    let image = crate::images::file_image(name, mime, data)?;
+    Ok(InvokeToolRes {
+        ok: true,
+        summary: format!("Read image {path} ({mime}, {} bytes)", image.size_bytes),
+        output: String::new(),
+        file_path: Some(path.to_owned()),
+        additions: 0,
+        deletions: 0,
+        backend_used: None,
+        exit_code: None,
+        images: vec![image],
+        pending: None,
+    })
 }
 
 fn read_result(path: &str, response: LocalFsReadRes) -> InvokeToolRes {

@@ -86,7 +86,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
 fn read_definition() -> ToolDef {
     ToolDef {
         name: READ_FILE.to_owned(),
-        description: "Read a text file from the active project or session workspace.".to_owned(),
+        description: "Read text (optionally by line range) or view a PNG, JPEG, GIF or WebP image up to 2 MiB from the active project or sandbox.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
