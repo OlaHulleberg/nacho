@@ -100,6 +100,23 @@ async fn event_returns_before_completion_and_concurrent_manual_title_wins() {
 }
 
 #[tokio::test]
+async fn title_request_event_generates_immediately() {
+    let (kernel, services) = mount().await;
+    let wait = Duration::from_secs(3);
+    let request = Payload::json(&json!({"session_id":"s","content":"Prompt"})).unwrap();
+    timeout(wait, kernel.emit(topics::THREAD_TITLE_REQUEST, request))
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(wait, services.started.notified()).await.unwrap();
+    services.release.notify_one();
+    timeout(wait, services.committed.notified()).await.unwrap();
+    let fixture = services.fixture.lock().unwrap();
+    assert_eq!(fixture.session["title"], "Fresh thread name");
+    assert_eq!(fixture.calls[0]["messages"][1]["content"], "Prompt");
+}
+
+#[tokio::test]
 async fn disabling_and_unloading_remove_section_and_service() {
     let (kernel, services) = mount().await;
     let providers = || kernel.providers_for_services(&[services::THREAD_TITLES.into()]);

@@ -48,7 +48,7 @@ pub(crate) async fn dispatch(
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| HostError::new("invalid_input", "Missing thread"))?;
-            rename(host, id, None).await
+            rename(host, id, Origin::Explicit).await
         }
         (UI_SERVICE, "render_ui") => {
             let prefs = settings::load(host).await?;
@@ -69,6 +69,30 @@ pub(crate) struct Trigger {
     seq: u64,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct Request {
+    session_id: String,
+    content: String,
+}
+
+enum Origin {
+    Explicit,
+    Event { seq: u64 },
+    Request { content: String },
+}
+
+impl Origin {
+    fn automatic(&self) -> bool {
+        !matches!(self, Self::Explicit)
+    }
+}
+
+pub(crate) fn parse_request(body: &[u8]) -> Option<Request> {
+    serde_json::from_slice::<Request>(body)
+        .ok()
+        .filter(|request| !request.session_id.trim().is_empty())
+}
+
 pub(crate) fn trigger(body: &[u8]) -> Option<Trigger> {
     #[derive(Deserialize)]
     struct Event<'a> {
@@ -86,12 +110,29 @@ pub(crate) fn trigger(body: &[u8]) -> Option<Trigger> {
 }
 
 pub(crate) async fn automatic(host: &impl Host, trigger: Trigger) -> Result<Value, HostError> {
-    rename(host, &trigger.session_id, Some(trigger.seq)).await
+    rename(
+        host,
+        &trigger.session_id,
+        Origin::Event { seq: trigger.seq },
+    )
+    .await
 }
 
-async fn rename(host: &impl Host, id: &str, seq: Option<u64>) -> Result<Value, HostError> {
+pub(crate) async fn request(host: &impl Host, request: Request) -> Result<Value, HostError> {
+    rename(
+        host,
+        &request.session_id,
+        Origin::Request {
+            content: request.content,
+        },
+    )
+    .await
+}
+
+async fn rename(host: &impl Host, id: &str, origin: Origin) -> Result<Value, HostError> {
+    let automatic = origin.automatic();
     let prefs = settings::load(host).await?;
-    if seq.is_some() && prefs.mode == settings::Mode::Off {
+    if automatic && prefs.mode == settings::Mode::Off {
         return Ok(Value::Null);
     }
     let res: GetSessionRes =
@@ -100,32 +141,57 @@ async fn rename(host: &impl Host, id: &str, seq: Option<u64>) -> Result<Value, H
         .session
         .filter(|s| !s.is_subagent())
         .ok_or_else(|| HostError::new("missing_thread", "Thread unavailable"))?;
-    if seq.is_some() && session.title_source != TitleSource::Seed {
+    if automatic && session.title_source != TitleSource::Seed {
         return Ok(Value::Null);
     }
-    let first = first_message(host, id).await?;
-    if seq.is_some() && first.as_ref().map(|event| event.seq) != seq {
+    let Some(content) = prompt_content(host, &session, &origin).await? else {
         return Ok(Value::Null);
-    }
-    let content = first
-        .as_ref()
-        .and_then(|event| event.payload["content"].as_str())
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| HostError::new("empty_thread", "No first message"))?;
+    };
     let Some(guard) = activity::begin(host, id, &session.title).await else {
         return Ok(Value::Null);
     };
     let result = async {
-        let title = generate::title(host, &prefs, content).await?;
+        let title = generate::title(host, &prefs, &content).await?;
         guard.candidate(&title).await?;
-        commit(host, &session, seq.is_some(), title).await
+        commit(host, &session, automatic, title).await
     }
     .await;
     guard
         .finish(result.as_ref().is_ok_and(|(_, changed)| *changed))
         .await;
     result.map(|(output, _)| output)
+}
+
+async fn prompt_content(
+    host: &impl Host,
+    session: &nacho_contracts::session::SessionMeta,
+    origin: &Origin,
+) -> Result<Option<String>, HostError> {
+    if let Origin::Request { content } = origin {
+        return nonempty(content)
+            .or_else(|| nonempty(&session.title))
+            .map(str::to_owned)
+            .map(Some)
+            .ok_or_else(|| HostError::new("empty_thread", "No first message"));
+    }
+    let first = first_message(host, &session.id).await?;
+    if let Origin::Event { seq } = origin
+        && first.as_ref().map(|event| event.seq) != Some(*seq)
+    {
+        return Ok(None);
+    }
+    let event = first.ok_or_else(|| HostError::new("empty_thread", "No first message"))?;
+    let text = event.payload["content"]
+        .as_str()
+        .and_then(nonempty)
+        .or_else(|| nonempty(&session.title))
+        .ok_or_else(|| HostError::new("empty_thread", "No first message"))?;
+    Ok(Some(text.to_owned()))
+}
+
+fn nonempty(text: &str) -> Option<&str> {
+    let text = text.trim();
+    (!text.is_empty()).then_some(text)
 }
 
 async fn commit(
