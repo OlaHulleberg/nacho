@@ -102,3 +102,73 @@ async fn attachment_survives_restart_without_a_workspace_and_never_overwrites() 
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn only_the_last_thread_releases_the_snapshot_even_after_restart() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("nacho-fork-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let db = dir.join("session.sqlite");
+    std::fs::write(dir.join("plot.png"), b"original")?;
+    let request = {
+        let (kernel, _rpc) = boot_full_kernel(Some(&db)).await?;
+        let req = publish(&kernel, &dir).await?;
+        call(
+            &kernel,
+            services::SESSION,
+            "fork_session",
+            json!({
+                "source_session_id":"thread","new_session_id":"copy"
+            }),
+        )
+        .await?;
+        call(
+            &kernel,
+            services::SESSION,
+            "delete_session",
+            json!({"id":"thread"}),
+        )
+        .await?;
+        kernel.drain_events().await;
+        req
+    };
+    let (kernel, _rpc) = boot_full_kernel(Some(&db)).await?;
+    let read = || {
+        call(
+            &kernel,
+            services::TOOLS,
+            "read_attachment",
+            request.payload.clone(),
+        )
+    };
+    assert_eq!(read().await?["bytes_base64"], "b3JpZ2luYWw=");
+    call(
+        &kernel,
+        services::SESSION,
+        "delete_session",
+        json!({"id":"copy"}),
+    )
+    .await?;
+    kernel.drain_events().await;
+    assert!(read().await.is_err());
+    assert_cleanup(&kernel).await?;
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+async fn assert_cleanup(kernel: &Kernel) -> Result<()> {
+    for ns in [
+        "tool_output_due",
+        "tool_outputs_v1",
+        "session_output_changes",
+    ] {
+        let res = call(
+            kernel,
+            services::STORAGE,
+            "kv_list_keys",
+            json!({"namespace":ns}),
+        )
+        .await?;
+        assert_eq!(res["keys"], json!([]), "{ns}");
+    }
+    Ok(())
+}

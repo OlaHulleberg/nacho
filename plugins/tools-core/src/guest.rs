@@ -1,8 +1,10 @@
+use nacho_contracts::file_store::OUTPUT_CHANGES;
 use nacho_contracts::services;
 use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once};
 use serde_json::Value;
 
 use crate::api;
+use crate::execute::outputs::retention;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 
@@ -52,6 +54,16 @@ impl NachoPlugin for ToolsCorePlugin {
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(services::TOOLS)?;
+        ctx.subscribe(OUTPUT_CHANGES)?;
+        ctx.subscribe(retention::TICK)?;
+        poll_once(retention::arm(&WasmHost { ctx }))?;
+        Ok(())
+    }
+
+    fn on_event(&self, ctx: PluginCtx, topic: &str, _: Payload) -> Result<(), PluginError> {
+        if matches!(topic, retention::TICK | OUTPUT_CHANGES) {
+            poll_once(retention::run(&WasmHost { ctx }))?;
+        }
         Ok(())
     }
 

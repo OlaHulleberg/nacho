@@ -78,7 +78,10 @@ try {
   await mf.dispose();
 }
 
-if (!config.env.NACHO_STORAGE) {
+if (config.env.NACHO_STORAGE) {
+  const { exerciseRetention } = await import("./retention.mjs");
+  await exerciseRetention(config);
+} else {
   const { exercisePool } = await import("./pool.mjs");
   await exercisePool(structuredClone(config));
   const { exerciseOwnership } = await import("./ownership.mjs");
@@ -134,6 +137,10 @@ async function exerciseWorkspace(headers) {
   const {events} = await request("events");
   const file = events.find(event => event.kind === "assistant_attachment")?.payload;
   assert.equal(file?.name, "b");
+  assert.ok(Math.abs(file.expires_at_ms - Date.now() - 30 * 86400000) < 60000);
+  const copies = events.filter(event => event.kind === "assistant_attachment");
+  assert.equal(copies.length, 2);
+  assert.deepEqual(copies[1].payload, file);
   assert.equal(file.size_bytes, 2);
   assert.ok(!JSON.stringify(events).includes("bytes_base64"));
   const second = manifest({a:stamp("abc")}, first.revision, ["b"]);
@@ -173,4 +180,27 @@ async function exerciseWorkspace(headers) {
   assert.deepEqual(await snapshot(), {a:"remote"});
   assert.deepEqual((await request("changes")).files, {a:"remote"});
   assert.deepEqual((await request("workspace/manifest")).committed, second);
+  await request("service/service.session/fork_session", {
+    source_session_id: session, new_session_id: "copy", up_to_seq: copies[0].seq,
+  });
+  await request("service/service.session/delete_session", {id: session});
+  const retained = await request("service/service.tools/read_attachment", {
+    session_id: session, id: file.id,
+  });
+  if (config.env.NACHO_STORAGE) {
+    assert.equal(await (await mf.dispatchFetch(retained.download_url)).text(), "ü");
+  } else {
+    assert.equal(retained.bytes_base64, download.bytes_base64);
+  }
+  await request("service/service.session/delete_session", {id: "copy"});
+  if (config.env.NACHO_STORAGE) {
+    const bucket = await mf.getR2Bucket("NACHO_STORAGE");
+    assert.equal((await bucket.list({prefix: "nacho/outputs/v1/"})).objects.length, 0);
+    assert.equal((await mf.dispatchFetch(retained.download_url)).status, 404);
+  }
+  const gone = await mf.dispatchFetch("http://localhost/sessions/manifest/service/service.tools/read_attachment", {
+    headers, method: "POST", body: JSON.stringify({session_id: session, id:file.id}),
+  });
+  assert.equal(gone.status, 404);
+  console.log("Attachment deadline, fork, final deletion and access revocation passed");
 }

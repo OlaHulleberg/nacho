@@ -767,6 +767,7 @@ impl PluginInstance for CfExecRouterPlugin {
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         if caller.plugin_id() == Some("nacho.tools.core") {
             match method {
+                "output_retention" => return Box::pin(outputs::retention(self)),
                 "snapshot_output" => return Box::pin(outputs::snapshot(self, input)),
                 "open_output" => return Box::pin(outputs::open(self, input)),
                 "discard_output" => return Box::pin(outputs::discard(self, input)),

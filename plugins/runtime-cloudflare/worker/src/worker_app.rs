@@ -390,6 +390,8 @@ pub(crate) fn json_response<T: Serialize>(value: &T, status: u16) -> Result<Resp
 fn error_response(error: &KernelError, pool_env: Option<&Env>) -> worker::Result<Response> {
     let status = match error {
         KernelError::ServiceNotFound(_) | KernelError::PluginNotFound(_) => 404,
+        KernelError::Plugin { code, .. } if code == "file_expired" => 410,
+        KernelError::Plugin { code, .. } if code == "file_unavailable" => 404,
         _ => 500,
     };
     let body = match pool_env {

@@ -934,7 +934,7 @@ async fn read_attachment(
     req: nacho_contracts::file_store::ReadOutputFileReq,
 ) -> Result<Value, HostError> {
     let config = load_config(host).await?;
-    let root = profile_sync::root_session_id(host, &req.session_id).await?;
+    let root = profile_sync::outputs::root(host, &req.session_id).await?;
     if !crate::decisions::safe_session_id(&root) || !crate::decisions::safe_session_id(&req.session_id) {
         return Err(HostError::new("invalid_request", "Invalid attachment session"));
     }

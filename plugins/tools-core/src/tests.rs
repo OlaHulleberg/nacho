@@ -31,6 +31,9 @@ struct FakeHost {
     emitted: Mutex<Vec<String>>,
     last_codemode: Mutex<Option<Value>>,
     outputs: Mutex<Vec<Value>>,
+    deletes: Mutex<Vec<Value>>,
+    fail_delete: Mutex<bool>,
+    schedules: Mutex<Vec<Value>>,
     project: Option<ProjectInfo>,
     fs: bool,
     shell: bool,
@@ -47,6 +50,9 @@ impl FakeHost {
             emitted: Mutex::new(Vec::new()),
             last_codemode: Mutex::new(None),
             outputs: Mutex::new(Vec::new()),
+            deletes: Mutex::new(Vec::new()),
+            fail_delete: Mutex::new(false),
+            schedules: Mutex::new(Vec::new()),
             project: Some(project()),
             fs: true,
             shell: true,
@@ -73,14 +79,18 @@ impl FakeHost {
 
     fn handle(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
         match (service, method) {
-            (services::STORAGE, "kv_get") => self.get(input),
-            (services::STORAGE, "kv_put") => self.put(input),
-            (services::STORAGE, "kv_compare_put") => {
-                self.put(input)?;
-                Ok(json!(true))
+            (services::STORAGE, _) => self.storage_call(method, input),
+            (services::TIMER, "schedule") => {
+                self.schedules.lock().unwrap().push(input);
+                Ok(Value::Null)
             }
-            (services::STORAGE, "kv_delete") => self.delete(input),
-            (services::STORAGE, "kv_list") => self.list(input),
+            (services::EXEC, "discard_output") => {
+                if *self.fail_delete.lock().unwrap() {
+                    return Err(HostError::new("network", "offline"));
+                }
+                self.deletes.lock().unwrap().push(input);
+                Ok(Value::Null)
+            }
             (services::PROJECTS, "get_session_project") => self.session_project(input),
             (services::SESSION, "append_event") => {
                 self.outputs.lock().unwrap().push(input);
@@ -115,6 +125,34 @@ impl FakeHost {
             }
             ("service.custom", "invoke_tool") => Ok(external_tool_result(&input)),
             _ => Err(HostError::new("unknown", "unknown call")),
+        }
+    }
+
+    fn storage_call(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        match method {
+            "kv_get" => self.get(input),
+            "kv_put" => self.put(input),
+            "kv_compare_put" => {
+                if self.get(input.clone())?["value"] != input["expected"] {
+                    return Ok(json!(false));
+                }
+                self.put(input)?;
+                Ok(json!(true))
+            }
+            "kv_list_page" => self.list(input),
+            "kv_list_keys" => {
+                let rows = self.list(input)?;
+                let keys: Vec<_> = rows["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|e| &e["key"])
+                    .collect();
+                Ok(json!({"keys":keys}))
+            }
+            "kv_delete" => self.delete(input),
+            "kv_list" => self.list(input),
+            _ => Err(HostError::new("unknown", "unknown storage call")),
         }
     }
 
@@ -497,7 +535,8 @@ fn object_outputs_keep_bytes_keys_and_tickets_out_of_history() {
     assert_eq!(file["size_bytes"], 524288000);
     assert!(!file.to_string().contains("private-key"));
     assert!(!file.to_string().contains("download_url"));
-    assert_eq!(host.storage.lock().unwrap().len(), 1);
+    assert_eq!(host.storage.lock().unwrap().len(), 2);
+    assert!(file["expires_at_ms"].is_u64());
     let req = json!({"session_id":"s1", "id":file["id"]});
     let download = call(&host, "read_attachment", req).unwrap();
     assert_eq!(download["download_url"], "https://example.test/ticket");
@@ -764,4 +803,108 @@ fn unknown_method_is_rejected() {
     let host = FakeHost::new();
     let error = call(&host, "missing", Value::Null).expect_err("error");
     assert_eq!(error.code, "unknown_method");
+}
+
+mod retention {
+    use super::*;
+    use crate::execute::outputs::retention::run;
+
+    fn attach(host: &FakeHost, remote: bool) -> Value {
+        let path = if remote {
+            json!({"path":"dist/large.bin","source":"container"})
+        } else {
+            json!({"path":"docs/readme.md"})
+        };
+        assert!(invoke(host, "attach_file", path).ok);
+        host.outputs.lock().unwrap().last().unwrap()["payload"].clone()
+    }
+
+    fn expire(host: &FakeHost, file: &Value) {
+        let key = format!("s1:{}", file["id"].as_str().unwrap());
+        let mut rows = host.storage.lock().unwrap();
+        rows.get_mut(&("tool_outputs_v1".into(), key.clone()))
+            .unwrap()["expires_at_ms"] = json!(1);
+        rows.retain(|(namespace, _), _| namespace != "tool_output_due");
+        rows.insert(
+            ("tool_output_due".into(), format!("{:020}:{key}", 1)),
+            json!(1),
+        );
+    }
+
+    #[test]
+    fn inline_expiry_is_enforced_before_the_sweep_and_removes_chunks() {
+        let host = FakeHost::without_project();
+        let file = attach(&host, false);
+        assert!(
+            host.schedules
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["delay_ms"] == 86_400_000)
+        );
+        expire(&host, &file);
+        assert_eq!(
+            call(&host, "read_attachment", file).unwrap_err().code,
+            "file_expired"
+        );
+        block_on(run(&host));
+        assert!(host.storage.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_object_cleanup_is_retried_without_reopening_the_file() {
+        let host = FakeHost::without_project();
+        let file = attach(&host, true);
+        expire(&host, &file);
+        *host.fail_delete.lock().unwrap() = true;
+        block_on(run(&host));
+        assert_eq!(
+            call(&host, "read_attachment", file).unwrap_err().code,
+            "file_expired"
+        );
+        assert_eq!(
+            host.schedules.lock().unwrap().last().unwrap()["delay_ms"],
+            60_000
+        );
+        *host.fail_delete.lock().unwrap() = false;
+        block_on(run(&host));
+        assert_eq!(host.deletes.lock().unwrap()[0]["key"], "private-key");
+        assert!(host.storage.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn policy_applies_to_new_snapshots_and_duplicate_holds_are_idempotent() {
+        let host = FakeHost::without_project();
+        host.put(
+            json!({"namespace":"ui_state","key":"studio","value":{"attachment_retention_days":7}}),
+        )
+        .unwrap();
+        let file = attach(&host, true);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        assert!(
+            file["expires_at_ms"]
+                .as_u64()
+                .unwrap()
+                .abs_diff(now + 7 * 86_400_000)
+                < 10_000
+        );
+        assert_eq!(attach(&host, true), file);
+        let change = |holder: &str, release: bool| {
+            let req = json!({"session_id":"s1","root":"s1","holder":holder,"release":release,"ids":[file["id"]]});
+            call(&host, "change_attachment_refs", req).unwrap()
+        };
+        change("fork", false);
+        change("fork", false);
+        change("s1", true);
+        change("s1", true);
+        assert!(host.deletes.lock().unwrap().is_empty());
+        assert!(call(&host, "read_attachment", file.clone()).is_ok());
+        change("fork", true);
+        change("fork", true);
+        assert_eq!(host.deletes.lock().unwrap().len(), 1);
+        assert!(call(&host, "read_attachment", file).is_err());
+    }
 }

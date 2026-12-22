@@ -18,6 +18,7 @@ struct Snapshot {
 
 #[derive(Deserialize)]
 struct Open {
+    expires_at_ms: Option<u64>,
     name: String,
     object: OutputObject,
 }
@@ -52,15 +53,33 @@ pub(super) async fn open(
     plugin: &CfExecRouterPlugin,
     input: Payload,
 ) -> Result<Payload, KernelError> {
-    let Open { name, object } = input.parse_json()?;
+    let Open {
+        name,
+        object,
+        expires_at_ms,
+    } = input.parse_json()?;
     if !object.key.starts_with(&plugin.tickets.prefix())
         || object.size_bytes > MAX_OUTPUT_FILE_BYTES
         || plugin.env.bucket("NACHO_STORAGE").is_err()
     {
         return Err(failed());
     }
-    let (url, token) = plugin.tickets.issue(json!({"read":object,"name":name}))?;
+    let (url, token) = plugin
+        .tickets
+        .issue(json!({"read":object,"name":name,"expires_at_ms":expires_at_ms}))?;
     Payload::json(&format!("{url}/file/{token}"))
+}
+
+pub(super) async fn retention(plugin: &CfExecRouterPlugin) -> Result<Payload, KernelError> {
+    let policy = crate::account::edge::internal(
+        &plugin.env,
+        "/internal/output-retention",
+        None,
+        &Value::Null,
+    )
+    .await
+    .map_err(|_| failed())?;
+    Payload::json(policy.get("days").ok_or_else(failed)?)
 }
 
 pub(super) async fn snapshot(

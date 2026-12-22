@@ -52,6 +52,16 @@ impl Tickets {
         })?;
         let token = nonce()?;
         let now = js_sys::Date::now();
+        let expires = grant["expires_at_ms"]
+            .as_f64()
+            .unwrap_or(f64::MAX)
+            .min(now + TTL_MS);
+        if expires <= now {
+            return Err(KernelError::plugin(
+                "file_expired",
+                "Attachment has expired",
+            ));
+        }
         self.sql.exec(SCHEMA, vec![]).map_err(worker_failure)?;
         self.sql
             .exec(
@@ -64,7 +74,7 @@ impl Tickets {
                 "INSERT INTO output_tickets(digest,expires,grant_json) VALUES(?,?,?)",
                 vec![
                     digest(&token).into(),
-                    (now + TTL_MS).into(),
+                    expires.into(),
                     grant.to_string().into(),
                 ],
             )

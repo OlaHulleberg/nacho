@@ -134,7 +134,14 @@ fn namespace_allowed(caller: &Caller, namespace: &str) -> bool {
         );
     }
     match caller.plugin_id() {
-        Some("nacho.tools.core") => lower == "tool_outputs_v1",
+        Some("nacho.tools.core") => matches!(
+            lower.as_str(),
+            "tool_outputs_v1" | "tool_output_due" | "session_output_changes"
+        ),
+        Some("nacho.session-log") => matches!(
+            lower.as_str(),
+            "session_output_changes" | "session_output_copies" | "session_output_origins"
+        ),
         Some("nacho.github") => lower == "github",
         Some("nacho.decisions") => lower == "decisions" || lower == "decision_projections",
         Some("nacho.cf.github-authority") => {

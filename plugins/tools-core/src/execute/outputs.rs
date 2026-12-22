@@ -1,3 +1,5 @@
+pub(crate) mod retention;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use nacho_contracts::exec::ExecWorkspaceReq;
 use nacho_contracts::file_store::{
@@ -126,7 +128,14 @@ async fn workspace(host: &impl Host, req: &ReadFileReq) -> Result<Vec<u8>, HostE
     Ok(content.into_bytes())
 }
 
-fn file_id(session: &str, name: &str, bytes: &[u8]) -> String {
+fn file_id(session: &str, name: &str, bytes: &[u8], expires: Option<u64>) -> String {
+    let salted;
+    let name = if let Some(ms) = expires {
+        salted = format!("{}\0{name}", ms / retention::DAY);
+        &salted
+    } else {
+        name
+    };
     let digest = Sha256::new()
         .chain_update((session.len() as u64).to_be_bytes())
         .chain_update(session)
@@ -165,12 +174,13 @@ async fn save(
     session: &str,
     name: &str,
     bytes: &[u8],
-) -> Result<AttachmentRef, HostError> {
+    expires: u64,
+) -> Result<(AttachmentRef, u64), HostError> {
     if bytes.len() as u64 > MAX_INLINE_OUTPUT_BYTES {
         return Err(too_large());
     }
     let file = AttachmentRef {
-        id: file_id(session, name, bytes),
+        id: file_id(session, name, bytes, Some(expires)),
         name: name.into(),
         mime_type: mime(name).into(),
         size_bytes: bytes.len() as u64,
@@ -184,19 +194,21 @@ async fn save(
         )
         .await?;
     }
-    put(host, key, encode(&file)?).await?;
-    Ok(file)
+    publish(host, session, file, None, expires).await
 }
 
-async fn publish_object(
+async fn publish(
     host: &impl Host,
     session: &str,
-    file: &AttachmentRef,
-    object: &OutputObject,
-) -> Result<(), HostError> {
+    file: AttachmentRef,
+    object: Option<OutputObject>,
+    expires: u64,
+) -> Result<(AttachmentRef, u64), HostError> {
     let key = format!("{session}:{}", file.id);
-    let mut metadata = encode(file)?;
-    metadata["object"] = encode(object)?;
+    let mut metadata = encode(&file)?;
+    metadata["object"] = encode(&object)?;
+    metadata["expires_at_ms"] = json!(expires);
+    metadata["holders"] = json!([session]);
     let request = KvComparePutReq {
         expected: None,
         write: KvPutReq {
@@ -206,17 +218,23 @@ async fn publish_object(
         },
     };
     let stored: bool = call_json(host, services::STORAGE, "kv_compare_put", &request).await?;
-    if !stored {
-        let mut existing = get(host, key).await?;
-        let original: OutputObject = decode(existing["object"].take())?;
-        if original.key != object.key {
-            call_void(host, services::EXEC, "discard_output", object).await?;
+    let deadline = if stored {
+        expires
+    } else {
+        let mut existing = get(host, key.clone()).await?;
+        if let Some(object) = object {
+            let original: OutputObject = decode(existing["object"].take())?;
+            if original.key != object.key {
+                call_void(host, services::EXEC, "discard_output", &object).await?;
+            }
+            if original.size_bytes != object.size_bytes || original.etag != object.etag {
+                return Err(unavailable());
+            }
         }
-        if original.size_bytes != object.size_bytes || original.etag != object.etag {
-            return Err(unavailable());
-        }
-    }
-    Ok(())
+        retention::check(&existing)?.ok_or_else(unavailable)?
+    };
+    retention::track(host, &key, deadline).await?;
+    Ok((file, deadline))
 }
 
 async fn snapshot(
@@ -224,11 +242,12 @@ async fn snapshot(
     req: &ReadFileReq,
     name: &str,
     source: Source,
-) -> Result<AttachmentRef, HostError> {
+) -> Result<(AttachmentRef, u64), HostError> {
     let input = json!({
         "session_id": req.session_id, "path": req.path,
         "container": matches!(source, Source::Container)
     });
+    let days = retention::days(host).await?;
     let remote = match call_json::<_, _, Option<OutputObject>>(
         host,
         services::EXEC,
@@ -241,6 +260,7 @@ async fn snapshot(
         Err(err) if super::exec_workspace_unavailable(&err) => None,
         Err(err) => return Err(err),
     };
+    let expires = retention::now() + days * retention::DAY;
     if let Some(object) = remote {
         if object.size_bytes > MAX_OUTPUT_FILE_BYTES
             || object.etag.is_empty()
@@ -253,13 +273,13 @@ async fn snapshot(
                 &req.session_id,
                 &format!("\0{name}"),
                 object.etag.as_bytes(),
+                Some(expires),
             ),
             name: name.into(),
             mime_type: mime(name).into(),
             size_bytes: object.size_bytes,
         };
-        publish_object(host, &req.session_id, &file, &object).await?;
-        return Ok(file);
+        return publish(host, &req.session_id, file, Some(object), expires).await;
     }
     let bytes = match source {
         Source::Workspace => workspace(host, req).await?,
@@ -267,7 +287,7 @@ async fn snapshot(
             checked_bytes(call_json(host, services::EXEC, "read_container_file", req).await?)?
         }
     };
-    save(host, &req.session_id, name, &bytes).await
+    save(host, &req.session_id, name, &bytes, expires).await
 }
 
 pub(crate) async fn attach(
@@ -281,8 +301,9 @@ pub(crate) async fn attach(
         session_id: request.session_id.clone(),
         path: path.into(),
     };
-    let file = snapshot(host, &req, name, args.source).await?;
+    let (file, expires) = snapshot(host, &req, name, args.source).await?;
     let mut payload = encode(&file)?;
+    payload["expires_at_ms"] = json!(expires);
     payload["session_id"] = json!(req.session_id);
     let event = AppendEventReq {
         session_id: req.session_id,
@@ -310,6 +331,7 @@ pub(crate) async fn download(host: &impl Host, req: ReadOutputFileReq) -> Result
     }
     let key = format!("{}:{}", req.session_id, req.id);
     let mut metadata = get(host, key.clone()).await?;
+    let expires = retention::check(&metadata)?;
     let object = metadata["object"].take();
     let file: AttachmentRef = decode(metadata)?;
     if file.size_bytes > MAX_OUTPUT_FILE_BYTES
@@ -323,7 +345,7 @@ pub(crate) async fn download(host: &impl Host, req: ReadOutputFileReq) -> Result
         if object.size_bytes != file.size_bytes {
             return Err(unavailable());
         }
-        let input = json!({"object":object, "name":file.name});
+        let input = json!({"object":object, "name":file.name,"expires_at_ms":expires});
         let url: String = call_json(host, services::EXEC, "open_output", &input).await?;
         return encode(&FileDownload {
             file,
@@ -343,7 +365,7 @@ pub(crate) async fn download(host: &impl Host, req: ReadOutputFileReq) -> Result
         })?;
         bytes.extend(chunk);
     }
-    if file_id(&req.session_id, &file.name, &bytes) != file.id {
+    if file_id(&req.session_id, &file.name, &bytes, expires) != file.id {
         return Err(unavailable());
     }
     encode(&FileDownload {

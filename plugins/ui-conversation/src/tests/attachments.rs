@@ -209,3 +209,36 @@ fn send_prompt_during_running_turn_forwards_attachments_on_steer() {
     let calls = host.calls.lock().expect("calls");
     assert!(!calls.iter().any(|c| c.starts_with(services::FILE_STORE)));
 }
+
+#[test]
+fn dates_and_retention_setting_apply_only_to_assistant_outputs() {
+    use super::{render, tool_event};
+    let host = FakeHost {
+        runtimes: Mutex::new(runtimes(true)),
+        providers: Mutex::new(provider_state(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({"active_view":"settings","settings_tab":"attachments"}));
+    assert!(render(&host).contains("attachment-retention-30"));
+    assert!(!action(&host, "set_attachment_retention", json!({"days":0})).ok);
+    assert!(action(&host, "set_attachment_retention", json!({"days":90})).ok);
+    assert_eq!(host.studio()["attachment_retention_days"], 90);
+    host.seed_studio(json!({"selected_session_id":"sess-tools"}));
+    let file = |id: &str, ms: u64| json!({"name":"output.txt","mime_type":"text/plain","size_bytes":1,"id":id.repeat(64),"session_id":"sess-tools","expires_at_ms":ms});
+    let expired = file("a", 1);
+    host.events.lock().expect("events").insert(
+        "sess-tools".into(),
+        vec![
+            tool_event(1, "user_message", json!({"content":"Make two files"})),
+            tool_event(2, "assistant_attachment", expired.clone()),
+            tool_event(3, "assistant_attachment", file("b", 4102444800000)),
+            tool_event(4, "assistant_message", json!({"content":"Done"})),
+        ],
+    );
+    let tree = render(&host);
+    assert!(tree.contains("Expired 1970-01-01 00:00 UTC"));
+    assert!(tree.contains("Expires 2100-01-01 00:00 UTC"));
+    assert_eq!(tree.matches("download_file").count(), 1);
+    assert!(!action(&host, "download_file", expired).ok);
+}
