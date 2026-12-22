@@ -99,6 +99,26 @@ fn rail_and_stage_keep_geometry_and_identity_across_layout_changes() {
 }
 
 #[test]
+fn stage_preserves_composer_dictation_from_slot_provider() {
+    let host = FakeHost::default();
+    let target = json!({"service":"test.voice", "action_id":"transcribe"});
+    add(
+        &host,
+        "center_stage",
+        "main",
+        0,
+        json!({
+            "type":"composer", "field_id":"prompt", "action_id":"send",
+            "dictation":{"transcribe":target}
+        }),
+    );
+    let stage = &children(&host).unwrap()[0];
+    let action = &stage["children"][0]["dictation"]["transcribe"];
+    assert_eq!(action["service"], target["service"]);
+    assert_eq!(action["action_id"], target["action_id"]);
+}
+
+#[test]
 fn expanded_rail_restores_bounded_width_across_collapse_and_focus() {
     let host = FakeHost::default();
     add(
