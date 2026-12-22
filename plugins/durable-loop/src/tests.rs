@@ -401,25 +401,7 @@ impl FakeHost {
             (services::TOOLS, "invoke") => self.invoke_tool(input),
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_list") => self.kv_list(input),
-            (services::STORAGE, "kv_compare_put") => {
-                let req: nacho_contracts::storage::KvComparePutReq = decode(input)?;
-                if req.write.namespace == "loop_followups" {
-                    let key = (req.write.namespace, req.write.key);
-                    let mut storage = self.storage.lock().unwrap();
-                    if storage.get(&key) != req.expected.as_ref() {
-                        return Ok(Value::Bool(false));
-                    }
-                    storage.insert(key, req.write.value);
-                    return Ok(Value::Bool(true));
-                }
-                assert!(req.write.value["model_config"].get("api_key").is_none());
-                let mut saved = self.checkpoint.lock().unwrap_or_else(|err| err.into_inner());
-                if saved.as_ref().map(encode).transpose()? != req.expected {
-                    return Ok(Value::Bool(false));
-                }
-                *saved = Some(decode(req.write.value)?);
-                Ok(Value::Bool(true))
-            }
+            (services::STORAGE, "kv_compare_put") => self.kv_compare_put(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
             (services::COMMANDS, _) => self.record_command(method, input),
@@ -700,6 +682,26 @@ impl FakeHost {
             .unwrap_or_else(|error| error.into_inner())
             .remove(&(request.namespace, request.key));
         Ok(Value::Null)
+    }
+
+    fn kv_compare_put(&self, input: Value) -> Result<Value, HostError> {
+        let req: nacho_contracts::storage::KvComparePutReq = decode(input)?;
+        if req.write.namespace == "loop_followups" {
+            let key = (req.write.namespace, req.write.key);
+            let mut storage = self.storage.lock().unwrap_or_else(|err| err.into_inner());
+            if storage.get(&key) != req.expected.as_ref() {
+                return Ok(Value::Bool(false));
+            }
+            storage.insert(key, req.write.value);
+            return Ok(Value::Bool(true));
+        }
+        assert!(req.write.value["model_config"].get("api_key").is_none());
+        let mut saved = self.checkpoint.lock().unwrap_or_else(|err| err.into_inner());
+        if saved.as_ref().map(encode).transpose()? != req.expected {
+            return Ok(Value::Bool(false));
+        }
+        *saved = Some(decode(req.write.value)?);
+        Ok(Value::Bool(true))
     }
 
     fn kv_put(&self, input: Value) -> Result<Value, HostError> {
