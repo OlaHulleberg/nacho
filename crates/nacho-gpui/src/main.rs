@@ -16,6 +16,7 @@ mod render_dnd;
 mod render_layout;
 mod suggest;
 mod theme;
+mod titlebar;
 mod transport;
 mod ui_renderer;
 

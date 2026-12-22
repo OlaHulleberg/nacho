@@ -86,7 +86,7 @@ Every `UiNode` uses `#[serde(tag = "type", rename_all = "snake_case")]`:
 - `clickable`: `{ "type": "clickable", "id": "...", "style": NodeStyle, "active": false, "service": "...", "plugin_id": "...", "action_id": "...", "payload": {}, "children": [UiNode] }`
 - `spacer`: `{ "type": "spacer" }`
 - `divider`: `{ "type": "divider" }`
-- `window_controls`: `{ "type": "window_controls" }`
+- `window_controls`: `{ "type": "window_controls" }`. Include once inside a top-row `box` with `"window_region": "drag"`. GPUI places the controls at the desktop’s preferred window edges, reserving space across adjacent draggable headers. Web and terminal renderers omit this marker.
 
 ### Content
 

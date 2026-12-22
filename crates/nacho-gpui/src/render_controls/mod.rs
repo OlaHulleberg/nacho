@@ -7,8 +7,8 @@ mod dropdown_list_tests;
 mod inputs;
 
 use gpui::{
-    AnyElement, App, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+    AnyElement, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use gpui_component::switch::Switch;
 use gpui_component::tooltip::Tooltip;
@@ -41,90 +41,15 @@ pub fn render_control_node(
         UiNode::Collapsible { .. } => render_collapsible(rctx, node, path),
         UiNode::TextInput { .. } => render_text_input(rctx, node, None),
         UiNode::Composer { .. } => crate::render_composer::render_composer(rctx, node, path),
-        UiNode::WindowControls => render_window_controls(rctx),
+        UiNode::WindowControls if rctx.titlebar.inline() => h_flex()
+            .children(
+                rctx.titlebar
+                    .controls(rctx.palette, rctx.window.is_maximized()),
+            )
+            .into_any_element(),
         _ => div().into_any_element(),
     }
 }
-
-fn render_window_controls(rctx: &mut RenderCtx<'_, '_>) -> AnyElement {
-    if rctx.app.ui.layout.use_system_titlebar.unwrap_or(false) {
-        return div().into_any_element();
-    }
-    let group = SharedString::from("window-traffic-lights");
-    let close = traffic_dot(
-        "win-close",
-        gpui::rgb(0xFF5F56).into(),
-        "×",
-        group.clone(),
-        rctx.cx.listener(|_, _, window, cx| {
-            cx.stop_propagation();
-            window.remove_window();
-        }),
-    );
-    let minimize = traffic_dot(
-        "win-minimize",
-        gpui::rgb(0xFFBD2E).into(),
-        "−",
-        group.clone(),
-        rctx.cx.listener(|_, _, window, cx| {
-            cx.stop_propagation();
-            window.minimize_window();
-        }),
-    );
-    let zoom = traffic_dot(
-        "win-zoom",
-        gpui::rgb(0x27C93F).into(),
-        "+",
-        group.clone(),
-        rctx.cx.listener(|_, _, window, cx| {
-            cx.stop_propagation();
-            window.zoom_window();
-        }),
-    );
-    h_flex()
-        .group(group)
-        .items_center()
-        .gap(px(7.))
-        .pr_1()
-        .flex_shrink_0()
-        .children([close, minimize, zoom])
-        .into_any_element()
-}
-
-fn traffic_dot(
-    id: &'static str,
-    color: Hsla,
-    glyph: &'static str,
-    group: SharedString,
-    handler: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
-) -> AnyElement {
-    let glyph_color: Hsla = gpui::rgba(0x000000A8).into();
-    div()
-        .id(id)
-        .size(px(12.))
-        .rounded(px(99.))
-        .bg(color)
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, |_, window, _| {
-            window.prevent_default();
-        })
-        .on_click(handler)
-        .child(
-            div()
-                .text_size(px(9.))
-                .line_height(px(9.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(glyph_color)
-                .opacity(0.0)
-                .group_hover(group, |s| s.opacity(1.0))
-                .child(glyph),
-        )
-        .into_any_element()
-}
-
 
 fn list_item_shell(
     id: SharedString,

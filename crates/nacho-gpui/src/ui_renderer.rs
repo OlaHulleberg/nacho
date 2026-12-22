@@ -12,6 +12,7 @@ pub struct RenderCtx<'a, 'b> {
     pub window: &'a mut Window,
     pub cx: &'a mut Context<'b, NachoApp>,
     pub palette: NachoPalette,
+    pub titlebar: crate::titlebar::Titlebar<'a>,
     pub keys: Vec<String>,
     pub virtual_row: Option<(gpui::ListState, usize)>,
     pub overlays: Option<Vec<AnyElement>>,
@@ -24,7 +25,14 @@ pub fn render_ui_root(
     window: &mut Window,
     cx: &mut Context<'_, NachoApp>,
 ) -> (AnyElement, Vec<AnyElement>) {
+    let titlebar = crate::titlebar::Titlebar::new(
+        root,
+        app.button_layout,
+        app.ui.layout.use_system_titlebar.unwrap_or(false),
+        window,
+    );
     let mut rctx = RenderCtx {
+        titlebar,
         app,
         window,
         cx,
@@ -33,14 +41,17 @@ pub fn render_ui_root(
         virtual_row: None,
         overlays: Some(Vec::new()),
     };
-    let content = div()
+    let mut content = div()
+        .relative()
         .size_full()
         .overflow_hidden()
         .bg(palette.canvas)
         .text_color(palette.text)
-        .child(render_node(&mut rctx, root, "root"))
-        .into_any_element();
-    (content, rctx.overlays.unwrap_or_default())
+        .child(render_node(&mut rctx, root, "root"));
+    if !rctx.titlebar.inline() {
+        content = content.children(rctx.titlebar.controls(palette, rctx.window.is_maximized()));
+    }
+    (content.into_any_element(), rctx.overlays.unwrap_or_default())
 }
 
 pub fn render_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
@@ -123,6 +134,9 @@ pub fn render_children(
                 let ret_path = format!("{path}-{tag}k:{ret_key}");
                 rendered.push(render_node(rctx, &ret_node, &ret_path));
             }
+        }
+        if matches!(child, UiNode::WindowControls) && !rctx.titlebar.inline() {
+            continue;
         }
         let child_path = crate::app::exits::child_segment(child, path, tag, idx);
         rendered.push(render_node(rctx, child, &child_path));

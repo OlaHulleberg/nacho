@@ -614,6 +614,7 @@ fn render_virtual_row(
         window,
         cx,
         palette: spec.palette,
+        titlebar: Default::default(),
         keys: vec![spec.list_id.to_owned()],
         virtual_row: Some((spec.state.clone(), spec.ix)),
         overlays: None,
