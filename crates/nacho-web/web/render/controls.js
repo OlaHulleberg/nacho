@@ -1,5 +1,5 @@
 import { cx, h } from "./h.js";
-import { renderChildren } from "./index.js";
+import { hoverTitle, renderChildren } from "./index.js";
 import { icon } from "../icons.js";
 import { toneFg } from "../theme.js";
 import { takeDrafts, clearMaskedFields, collectFields, collectImages, composersAcceptImages, fieldState } from "../state.js";
@@ -246,7 +246,7 @@ function renderCollapsible(node, ctx) {
       {
         type: "button",
         class: "n-coll-head",
-        title: label,
+        title: hoverTitle(ctx, label),
         "aria-label": name || undefined,
         "aria-expanded": String(open),
         on: {

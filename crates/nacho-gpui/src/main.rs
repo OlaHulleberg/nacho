@@ -14,6 +14,7 @@ mod render_content;
 mod render_controls;
 mod render_dnd;
 mod render_layout;
+mod render_timestamp;
 mod suggest;
 mod theme;
 mod titlebar;

@@ -39,6 +39,7 @@ pub(super) fn tool_call(event: &SessionEvent, tools: &ToolIndex) -> UiNode {
         live: result.is_none(),
         children,
     };
+    let collapsible = super::stamp(event, collapsible);
     let links = spawned_thread_links(name, result, &id);
     if links.is_empty() {
         return collapsible;

@@ -616,6 +616,7 @@ fn render_virtual_row(
         palette: spec.palette,
         titlebar: Default::default(),
         keys: vec![spec.list_id.to_owned()],
+        hover_timestamp_ms: None,
         virtual_row: Some((spec.state.clone(), spec.ix)),
         overlays: None,
     };
@@ -692,6 +693,7 @@ fn is_flattenable_turn_box(style: &NodeStyle) -> bool {
         && style.bg.is_none()
         && style.border.is_none()
         && style.hover_group.is_none()
+        && style.hover_timestamp_ms.is_none()
         && style.reveal_on_hover_group.is_none()
         && style.animation.is_none()
         && style.padding_x.is_none()

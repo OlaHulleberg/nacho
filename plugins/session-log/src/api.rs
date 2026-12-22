@@ -118,8 +118,16 @@ async fn delete_session<S: Store + Sync>(
 
 async fn append_event<S: Store + Sync>(
     store: &S,
-    request: AppendEventReq,
+    mut request: AppendEventReq,
 ) -> Result<Value, Fault> {
+    if matches!(
+        request.kind.as_str(),
+        "user_message" | "assistant_message" | "reasoning_summary" | "tool_call" | "tool_result"
+            | "assistant_attachment" | "cancelled" | "error" | "empty_response"
+    ) && let Some(payload) = request.payload.as_object_mut()
+    {
+        payload.entry("timestamp_ms").or_insert_with(|| codec::wall_clock_ms().into());
+    }
     let event = push_event(store, &request).await?;
     touch_session(store, &request.session_id).await?;
     store.emit(topics::SESSION_EVENT, codec::encode(&event)?).await?;

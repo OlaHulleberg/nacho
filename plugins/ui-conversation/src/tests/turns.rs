@@ -59,10 +59,76 @@ fn work_keeps_summaries_and_commentary_in_order_but_not_the_reply() {
     assert_eq!(rows[1]["children"][0]["content"], "Checking");
     assert_eq!(rows[2]["children"][0]["title"], "lib.rs");
     assert_thought(&rows[3], 6, "Second");
-    assert_thought(&rows[4], 7, "Last");
+    assert_eq!(rows[4]["style"]["hover_timestamp_ms"], 181500);
+    assert_thought(&rows[4]["children"][0], 7, "Last");
     assert!(!work.to_string().contains("msg-fork"));
     assert_eq!(items[1]["children"][0]["content"], "Done");
     assert!(items[1].to_string().contains("msg-fork-7"));
+}
+
+#[test]
+fn hover_times_follow_individual_blocks_through_nested_groups() {
+    let timed = |seq, kind, mut payload: Value| {
+        payload["timestamp_ms"] = json!(1_709_251_200_000_u64 + seq * 1000);
+        tool_event(seq, kind, payload)
+    };
+    let tree = history(&[
+        timed(1, "user_message", json!({"content":"Check"})),
+        timed(2, "reasoning_summary", json!({"content":"First"})),
+        timed(3, "assistant_message", json!({"content":"Checking"})),
+        timed(4, "tool_call", json!({"call_id":"a", "name":"read_file"})),
+        timed(5, "tool_call", json!({"call_id":"b", "name":"read_file"})),
+        timed(6, "tool_result", json!({"call_id":"a","result":{"ok":true}})),
+        timed(7, "tool_result", json!({"call_id":"b","result":{"ok":true}})),
+        timed(8, "assistant_message", json!({"content":"Done"})),
+    ]);
+    let check = |node: &Value, seq: u64| {
+        assert_eq!(node["style"]["hover_timestamp_ms"], 1_709_251_200_000_u64 + seq * 1000);
+    };
+    check(&tree[0], 1);
+    let work = &tree[1]["children"][0];
+    check(work, 1);
+    let rows = &work["children"][0]["children"];
+    check(&rows[0], 2);
+    assert_thought(&rows[0]["children"][0], 2, "First");
+    check(&rows[1], 3);
+    let group = &rows[2]["children"][0];
+    check(group, 4);
+    let files = &group["children"][0]["children"];
+    check(&files[0], 4);
+    check(&files[1], 5);
+    check(&tree[1]["children"][1], 8);
+    assert!(tree.to_string().contains("msg-fork-8"));
+    assert!(tree.to_string().contains("msg-link-1"));
+}
+
+#[test]
+fn a_mixed_history_does_not_pass_group_times_to_untimed_calls() {
+    let events = [
+        tool_event(1, "user_message", json!({"content":"Check", "timestamp_ms":1000})),
+        tool_event(2, "tool_call", json!({"name":"read_file", "call_id":"a", "timestamp_ms":2000})),
+        tool_event(3, "tool_call", json!({"name":"read_file", "call_id":"b"})),
+        tool_event(4, "cancelled", json!({"timestamp_ms":4000})),
+    ];
+    let tree = history(&events);
+    let work = &tree[1]["children"][0];
+    assert_eq!(work["title"], "Worked for 3s");
+    let group = &work["children"][0]["children"][0];
+    assert_eq!(group["title"], "Read 2 files");
+    assert_eq!(group["children"][0]["style"]["hover_timestamp_ms"], 2000);
+    assert_eq!(group["children"][1]["id"], "tool-b");
+    assert_eq!(tree[1]["children"][1]["style"]["hover_timestamp_ms"], 4000);
+}
+
+#[test]
+fn no_hover_time_is_invented_for_legacy_or_invalid_events() {
+    let tree = history(&[
+        tool_event(1, "user_message", json!({"content":"Old"})),
+        tool_event(2, "reasoning_summary", json!({"content":"First", "timestamp_ms":0})),
+        tool_event(3, "tool_call", json!({"name":"run_command","timestamp_ms":"unknown"})),
+        tool_event(4, "cancelled", json!({"timestamp_ms":u64::MAX})),
+    ]);
+    assert!(!tree.to_string().contains("hover_timestamp_ms"));
 }
 
 #[test]

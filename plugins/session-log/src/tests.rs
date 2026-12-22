@@ -280,6 +280,30 @@ fn appends_emits_and_reads_events() {
 }
 
 #[test]
+fn chat_events_keep_their_original_time_on_emit_and_replay() {
+    let store = FakeStore::default();
+    call(&store, "create_session", &session("s1", "Session"));
+    let append = |kind, payload| {
+        call(
+            &store,
+            "append_event",
+            &json!({"session_id":"s1", "kind":kind, "payload":payload}),
+        )
+    };
+    for kind in ["tool_call", "reasoning_summary", "assistant_message", "tool_result"] {
+        let event = append(kind, json!({"content":"test"}));
+        assert!(event["payload"]["timestamp_ms"].as_u64().unwrap() > 0);
+        store.with(|state| assert_eq!(state.emitted.last().unwrap().1, event));
+        let history = call(&store, "get_events", &json!({"session_id":"s1"}));
+        assert_eq!(history["events"].as_array().unwrap().last(), Some(&event));
+    }
+    let recorded = json!({"content":"hi", "timestamp_ms":12345});
+    assert_eq!(append("user_message", recorded.clone())["payload"], recorded);
+    assert_eq!(append("context_updated", json!({}))["payload"], json!({}));
+    assert_eq!(append("error", json!("oops"))["payload"], "oops");
+}
+
+#[test]
 fn get_events_reads_all_pages_when_limit_is_omitted() {
     let store = FakeStore::default();
     call(&store, "create_session", &session("s1", "Session"));

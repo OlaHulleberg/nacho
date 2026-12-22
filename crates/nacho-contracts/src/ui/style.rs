@@ -491,6 +491,8 @@ pub struct NodeStyle {
     pub full_height: bool,
     #[serde(default)]
     pub hover_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hover_timestamp_ms: Option<u64>,
     #[serde(default)]
     pub reveal_on_hover_group: Option<String>,
     #[serde(default)]

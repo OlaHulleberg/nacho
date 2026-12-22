@@ -49,7 +49,7 @@ pub fn event_from_record(seq: u64, session_id: &str, record: &Value) -> SessionE
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn wall_clock_ms() -> u64 {
+pub(crate) fn wall_clock_ms() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -59,8 +59,8 @@ fn wall_clock_ms() -> u64 {
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-fn wall_clock_ms() -> u64 {
-    0
+pub(crate) fn wall_clock_ms() -> u64 {
+    js_sys::Date::now().max(0.0) as u64
 }
 
 #[cfg(not(target_os = "wasi"))]

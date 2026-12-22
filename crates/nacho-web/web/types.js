@@ -44,6 +44,7 @@
  *   border?: BorderSide | null, radius?: number | null, align?: Align | null,
  *   justify?: Justify | null, animation?: AnimationSpec | null, exit?: ExitMotion | null, text_motion?: TextMotion | null, center_x?: boolean,
  *   full_height?: boolean, hover_group?: string | null, reveal_on_hover_group?: string | null,
+ *   hover_timestamp_ms?: number,
  *   window_region?: "none" | "drag", colors?: NodeColors, position?: PositionSpec,
  *   overflow?: OverflowMode, z_index?: number, opacity?: number, shadow?: ShadowSize,
  *   drag?: DragSpec, drop?: DropSpec, resize_width?: WidthResize,
