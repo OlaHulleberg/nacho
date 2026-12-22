@@ -175,6 +175,27 @@ async fn write_turn_line(proc: &mut WarmCliProcess, payload: &str) -> Result<(),
         .map_err(|e| format!("failed flushing persistent stdin: {e}"))
 }
 
+fn observe_steer(
+    steering: &mut crate::steering::Steering,
+    collector: &mut StreamCollector,
+    line: &str,
+) -> bool {
+    if !steering.has_pending() {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return true;
+    };
+    if steering.claude_update(&value) && collector.lifecycle == TurnLifecycle::Completed {
+        *collector = StreamCollector::default();
+    }
+    value["type"] != "result"
+        || value["user_message_uuid"].is_string()
+        || value["user_message_uuids"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty())
+}
+
 async fn read_turn_until_result(
     state: &ProxyState,
     req: &AcpProxyTurnReq,
@@ -183,16 +204,40 @@ async fn read_turn_until_result(
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> Result<String, String> {
     let mut collector = StreamCollector::default();
+    let replay = req
+        .harness
+        .launch
+        .persistent_stdin_args
+        .iter()
+        .any(|arg| arg == "--replay-user-messages");
+    let mut steering = crate::steering::Steering::open(state, req, tx, replay).await;
     loop {
         let next = tokio::select! {
             _ = &mut *cancel_rx => return Err("turn cancelled".to_owned()),
             line = proc.reader.next_line() => line,
+            Some(input) = steering.rx.recv() => {
+                let wire = crate::steering::uuid()?;
+                let mut user: Value = serde_json::from_str(&build_stdin_user_message(&input.images, &input.prompt))
+                    .map_err(|error| error.to_string())?;
+                user["uuid"] = json!(wire);
+                user["priority"] = json!("next");
+                steering.track(&input, wire, None);
+                write_turn_line(proc, &format!("{user}\n")).await?;
+                continue;
+            }
         };
         match next {
             Ok(Some(line)) => {
+                let can_wait = observe_steer(&mut steering, &mut collector, &line);
                 process_stream_line(state, req, &line, tx, &mut collector).await;
                 if collector.lifecycle == TurnLifecycle::Completed {
-                    break;
+                    if !steering.has_pending() {
+                        break;
+                    }
+                    if !can_wait || collector.last_error.is_some() {
+                        let _ = proc.child.kill().await;
+                        break;
+                    }
                 }
             }
             Ok(None) => {

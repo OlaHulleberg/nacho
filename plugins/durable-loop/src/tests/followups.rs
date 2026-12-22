@@ -72,6 +72,44 @@ fn followup_queue_reorders_changes_mode_and_removes() {
 }
 
 #[test]
+fn steer_is_consumed_at_the_next_model_boundary_without_draining_tab() {
+    let host = FakeHost::default();
+    let mut cp = checkpoint(4);
+    cp.phase = LoopPhase::PendingModel;
+    block_on(store::save(&host, &cp)).unwrap();
+    block_on(store::start_turn(&host, "session"));
+    apply(
+        &host,
+        json!({"op":"add","mode":"queue","content":"afterwards"}),
+    );
+    apply(&host, json!({"op":"add","mode":"steer","content":"now"}));
+    let take = || block_on(crate::followups::steering::take_local(&host, "session")).unwrap();
+    assert_eq!(take()[0].content, "now");
+    assert!(take().is_empty());
+    assert_eq!(list(&host).items[0].content, "afterwards");
+    assert!(!block_on(store::is_cancelled(&host, "session")));
+}
+
+#[test]
+fn unsupported_steer_queues_in_place_and_never_cancels() {
+    let host = FakeHost::default();
+    let mut cp = checkpoint(4);
+    cp.phase = LoopPhase::PendingExternal {
+        service: "test.unsupported".to_owned(),
+    };
+    block_on(store::save(&host, &cp)).unwrap();
+    block_on(store::start_turn(&host, "session"));
+    apply(&host, json!({"op":"add","mode":"queue","content":"first"}));
+    let result = apply(&host, json!({"op":"add","mode":"steer","content":"second"}));
+    assert_eq!(result.items[0].content, "first");
+    assert_eq!(
+        result.items[1].mode,
+        nacho_contracts::agent::FollowUpMode::Queue
+    );
+    assert!(!block_on(store::is_cancelled(&host, "session")));
+}
+
+#[test]
 fn interrupt_promotes_item_to_front_and_unpauses_queue() {
     let host = FakeHost::default();
     let first = apply(

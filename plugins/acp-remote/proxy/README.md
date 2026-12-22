@@ -11,6 +11,15 @@ Data-driven HTTP/SSE daemon that runs local or containerized CLI/ACP harnesses w
 - **Native image attachments:** Supports ACP `image` content blocks (`vibe-acp`), temp image flags (`codex -i`), and `stream-json` base64 stdin payloads (`claude`).
 - **Clean session & temp lifecycle:** Sweeps its own temporary MCP/image files automatically, supports `POST /v1/sessions/{id}/delete` via official ACP `session/delete` or declarative CLI delete args (e.g. `codex delete <id>`), and leaves CLI-internal transcript retention to each CLI's own settings (e.g. set `"cleanupPeriodDays": 7` in `~/.claude/settings.json` for headless boxes).
 
+## Steering an active turn
+
+Send an authenticated `POST /v1/sessions/{id}/steer` with `{session_id, turn_id, id, prompt, images}`. Use the Nacho turn number and a unique input ID. This never starts a prompt or cancels an active turn. `accepted: true` only admits input to the live driver. The existing turn SSE stream reports `{"type":"input_delivery","id":"…","turn_id":1,"delivered":true}` for a matching receipt. A negative receipt means the input was not consumed; missing evidence is **not** an instruction to resend.
+
+- Codex: `turn/steer` with the native thread and expected turn; correlate the recorded user item by client ID.
+- Claude Code: send a UUID-tagged, next-priority message on persistent stream-json stdin; wait for command start or a matching prompt UUID, not a replay.
+- OpenCode: use `_session/steering` only when advertised by ACP. `injected` confirms injection; `promptRequired` leaves the follow-up to Nacho. Plain ACP has no equivalent.
+- Mistral Vibe: interactive sessions use `vibe-app-server` when installed, with `turn/steered` delivery notifications. Older ACP-only installations retain standard prompts without concurrent injection.
+
 ## Turn recovery
 
 Authenticated health responses advertise `operations_supported`. API 16 still accepts turns without an ID. To enable recovery, send a unique `operation_id` (1–128 letters, digits, underscores or hyphens) with `POST /v1/turns/stream`. Nacho hashes the deployment, session and turn number and saves the ID before dispatch. The daemon durably claims that ID before launching a harness. A duplicate submission waits for the original terminal frame. Reusing an ID for another session, turn or harness returns HTTP 409.

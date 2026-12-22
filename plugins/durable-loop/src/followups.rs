@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::host::{Host, HostError, call_json, encode};
 use crate::store;
 
+pub(crate) mod steering;
+
 const NAMESPACE: &str = "loop_followups";
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -24,6 +26,10 @@ struct StoredState {
     paused: bool,
     #[serde(default)]
     items: Vec<FollowUpItem>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    in_flight: std::collections::BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recorded: Vec<(u64, FollowUpItem)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -110,22 +116,37 @@ pub(crate) async fn apply<H: Host>(
     host: &H,
     request: FollowUpApplyReq,
 ) -> Result<FollowUpApplyRes, HostError> {
+    let target = steering::target(host, &request).await?;
     for _ in 0..MAX_ATTEMPTS {
         let mut snapshot = load(host, &request.session_id).await?;
         let state = &mut snapshot.state;
         let item_id = apply_op(state, request.op.clone())?;
+        if let Some(id) = &item_id {
+            target.reserve(state, id)?;
+        }
         if state.items.is_empty() {
             state.paused = false;
         }
         let result = response(&request.session_id, state, item_id);
         if commit(host, &request.session_id, snapshot).await? {
-            return Ok(result);
+            return target.dispatch(host, result).await;
         }
     }
     Err(conflict())
 }
 
 fn apply_op(state: &mut StoredState, op: FollowUpOp) -> Result<Option<String>, HostError> {
+    if let FollowUpOp::Edit { id, .. }
+    | FollowUpOp::Remove { id }
+    | FollowUpOp::SetMode { id, .. }
+    | FollowUpOp::Move { id, .. } = &op
+        && state.in_flight.contains_key(id)
+    {
+        return Err(HostError::new(
+            "already_sent",
+            "This message has already been sent.",
+        ));
+    }
     match op {
         FollowUpOp::Add {
             id,
@@ -161,7 +182,9 @@ fn apply_op(state: &mut StoredState, op: FollowUpOp) -> Result<Option<String>, H
         FollowUpOp::Move { id, before_id } => move_item(state, id, before_id),
         FollowUpOp::Remove { id } => remove_item(state, id),
         FollowUpOp::Clear => {
-            state.items.clear();
+            state
+                .items
+                .retain(|item| state.in_flight.contains_key(&item.id));
             state.paused = false;
             Ok(None)
         }
@@ -293,11 +316,9 @@ pub(crate) async fn take_next(
         if state.paused {
             return Ok(None);
         }
-        let Some(index) = state
-            .items
-            .iter()
-            .position(|item| item.mode != FollowUpMode::Hold)
-        else {
+        let Some(index) = state.items.iter().position(|item| {
+            item.mode != FollowUpMode::Hold && !state.in_flight.contains_key(&item.id)
+        }) else {
             return Ok(None);
         };
         store::require_local(host, session_id).await?;

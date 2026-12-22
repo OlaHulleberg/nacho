@@ -350,6 +350,16 @@ async fn flush_proxy_status(ctx: &Context, session_id: &str, state: &mut ProxySt
     }
 }
 
+async fn emit_delivery(ctx: &Context, session_id: &str, value: &Value) {
+    let event = json!({
+        "session_id":session_id, "id":value["id"],
+        "turn_id":value["turn_id"], "delivered":value["delivered"]
+    });
+    if let Ok(payload) = Payload::json(&event) {
+        let _ = ctx.emit(topics::AGENT_INPUT_DELIVERY, payload).await;
+    }
+}
+
 async fn process_sse_line(
     ctx: &Context,
     spec: &SseLineSpec<'_>,
@@ -376,6 +386,10 @@ async fn process_sse_line(
     let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
         return;
     };
+    if value["type"] == "input_delivery" {
+        emit_delivery(ctx, spec.session_id, &value).await;
+        return;
+    }
     let buffered_first = !state.pending_text.is_empty();
     let boundary = matches!(
         value["type"].as_str(),

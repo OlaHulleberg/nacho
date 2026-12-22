@@ -177,6 +177,7 @@ pub struct SteerRes {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FollowUpMode {
+    Steer,
     Queue,
     Hold,
     Interrupt,
@@ -319,6 +320,24 @@ pub struct PreTurnPayload {
     pub external_loop_service: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abort_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalSteerReq {
+    pub session_id: String,
+    pub turn_id: u64,
+    pub id: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub images: Vec<crate::llm::ImageAttachment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InputDelivery {
+    pub session_id: String,
+    pub turn_id: u64,
+    pub id: String,
+    pub delivered: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

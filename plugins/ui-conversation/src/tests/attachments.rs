@@ -354,7 +354,7 @@ fn send_prompt_during_running_turn_forwards_attachments_on_steer() {
 
     let calls = host.runtime_followups.lock().unwrap();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0]["op"]["mode"], "interrupt");
+    assert_eq!(calls[0]["op"]["mode"], "steer");
     assert_eq!(calls[0]["op"]["content"], "also check this");
     assert_eq!(calls[0]["op"]["attachments"][0]["id"], "att_9");
     let calls = host.calls.lock().expect("calls");

@@ -321,7 +321,7 @@ fn composer_enter_and_tab_bindings_dispatch_their_targets() {
             bottom_right: Vec::new(),
             suggest: Vec::new(),
             submit_bindings: Some(vec![
-                binding("Enter", "interrupt"),
+                binding("Enter", "steer"),
                 binding("Tab", "queue"),
             ]),
         }),
@@ -346,10 +346,10 @@ fn composer_enter_and_tab_bindings_dispatch_their_targets() {
     }
     match handle_key(press(KeyCode::Enter, KeyModifiers::NONE), &snapshot, &mut state) {
         EventOutcome::Dispatch(req) => {
-            assert_eq!(req.payload["followup_mode"], "interrupt");
+            assert_eq!(req.payload["followup_mode"], "steer");
             assert_eq!(req.payload["fields"]["prompt"], "second");
         }
-        other => panic!("expected interrupt dispatch, got {other:?}"),
+        other => panic!("expected steer dispatch, got {other:?}"),
     }
 }
 

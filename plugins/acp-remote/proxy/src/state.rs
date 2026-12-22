@@ -28,6 +28,7 @@ pub(crate) struct WarmAcpProcess {
     pub stderr_task: Option<tokio::task::JoinHandle<()>>,
     pub next_rpc_id: u64,
     pub open_session_id: Option<String>,
+    pub supports_steering: bool,
     pub applied_mode: Option<String>,
     pub applied_model: Option<String>,
     pub applied_effort: Option<String>,
@@ -178,6 +179,8 @@ fn evict_excess_warm(sessions: &mut HashMap<String, SessionRecord>, keep_session
 pub(crate) struct ActiveTurn {
     turn_id: u64,
     pub cancel_tx: Option<oneshot::Sender<()>>,
+    steering: crate::steering::Sender,
+    inbox: Option<crate::steering::Inbox>,
 }
 
 pub(crate) struct SessionRecord {
@@ -431,9 +434,12 @@ impl ProxyState {
         }
         entry.last_activity = Instant::now();
         entry.active_mcp = req.mcp.clone();
+        let (steering, inbox) = tokio::sync::mpsc::channel(16);
         entry.active_turn = Some(ActiveTurn {
             turn_id: req.turn_id,
             cancel_tx: Some(cancel_tx),
+            steering,
+            inbox: Some(inbox),
         });
         access
     }
@@ -495,6 +501,28 @@ impl ProxyState {
             entry.active_mcp = None;
             entry.last_activity = Instant::now();
         }
+    }
+
+    pub(crate) async fn take_inbox(&self, req: &AcpProxyTurnReq) -> Option<crate::steering::Inbox> {
+        let mut sessions = self.sessions.lock().await;
+        let turn = sessions.get_mut(&req.session_id)?.active_turn.as_mut()?;
+        if turn.turn_id != req.turn_id || req.ephemeral {
+            return None;
+        }
+        turn.inbox.take()
+    }
+
+    pub(crate) async fn steer(&self, req: nacho_contracts::agent::ExternalSteerReq) -> bool {
+        let sessions = self.sessions.lock().await;
+        let Some(active) = sessions
+            .get(&req.session_id)
+            .and_then(|s| s.active_turn.as_ref())
+        else {
+            return false;
+        };
+        active.turn_id == req.turn_id
+            && active.cancel_tx.is_some()
+            && active.steering.try_send(req).is_ok()
     }
 
     pub(crate) async fn cancel_session(&self, session_id: &str, turn_id: Option<u64>) -> bool {

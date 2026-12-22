@@ -132,6 +132,35 @@ struct ExternalFinish<'a> {
     allow_recovery: bool,
 }
 
+async fn finish_cancelled<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+    service: &str,
+) -> Result<(), HostError> {
+    cancel_recovery(host, &checkpoint.session_id).await;
+    store::save_external_receipt(
+        host,
+        &checkpoint.session_id,
+        &ExternalReceipt {
+            service: service.to_owned(),
+            turn_id: checkpoint.turn_id,
+        },
+    )
+    .await;
+    cancelled(host, checkpoint).await
+}
+
+async fn defer_failure<H: Host>(
+    host: &H,
+    checkpoint: &LoopCheckpoint,
+    ctx: &ExternalFinish<'_>,
+    error: &HostError,
+) -> bool {
+    ctx.allow_recovery
+        && is_recoverable_external_error(error)
+        && try_schedule_recovery(host, checkpoint, error).await
+}
+
 async fn finish<H: Host>(
     host: &H,
     checkpoint: &mut LoopCheckpoint,
@@ -139,23 +168,14 @@ async fn finish<H: Host>(
     result: Result<ExternalTurnRes, HostError>,
 ) -> Result<TurnRes, HostError> {
     if store::is_cancelled(host, &checkpoint.session_id).await {
-        cancel_recovery(host, &checkpoint.session_id).await;
-        store::save_external_receipt(
-            host,
-            &checkpoint.session_id,
-            &ExternalReceipt {
-                service: ctx.service.to_owned(),
-                turn_id: checkpoint.turn_id,
-            },
-        )
-        .await;
-        cancelled(host, checkpoint).await?;
+        finish_cancelled(host, checkpoint, ctx.service).await?;
         return Ok(machine::turn_response(checkpoint, ctx.steps));
     }
     let previous = checkpoint.clone();
     checkpoint.step += ctx.steps;
     match result {
         Ok(res) => {
+            crate::followups::steering::finish(host, checkpoint).await?;
             cancel_recovery(host, &checkpoint.session_id).await;
             if !complete(host, checkpoint, &previous, ctx.service, res).await? {
                 return stale_response(host, checkpoint).await;
@@ -165,12 +185,10 @@ async fn finish<H: Host>(
             return stale_response(host, checkpoint).await;
         }
         Err(error) => {
-            if ctx.allow_recovery
-                && is_recoverable_external_error(&error)
-                && try_schedule_recovery(host, checkpoint, &error).await
-            {
+            if defer_failure(host, checkpoint, &ctx, &error).await {
                 return Ok(machine::turn_response(checkpoint, ctx.steps));
             }
+            crate::followups::steering::finish(host, checkpoint).await?;
             cancel_recovery(host, &checkpoint.session_id).await;
             machine::set_failed(checkpoint, &error.message);
             if !store::commit_external(host, &previous, checkpoint).await? {

@@ -1703,6 +1703,8 @@ mod probe_cache;
 mod probe_pool;
 pub(crate) mod safety;
 mod standby_pool;
+#[cfg(unix)]
+mod steering;
 
 #[tokio::test(start_paused = true)]
 async fn operation_idle_timeout_resets_while_activity_continues() {

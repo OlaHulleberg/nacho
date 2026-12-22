@@ -252,6 +252,7 @@ pub(crate) async fn dispatch<H: Host>(
             | "complete"
             | "run_external_turn"
             | "resume_external_turn"
+            | "steer_external_turn"
             | "delete_session"
     ) && let Some(runtime) = cloud::runtime(host).await?
     {
@@ -303,6 +304,7 @@ async fn dispatch_remote<H: Host>(
     input: Value,
 ) -> Result<Value, HostError> {
     match method {
+        "steer_external_turn" => steer_external_turn(host, decode(input)?).await,
         "complete" => complete::complete(host, decode(input)?).await,
         "register_host" | "unregister_host" | "set_host_enabled" | "register_harness"
         | "unregister_harness" | "list" | "set_config" | "set_mcp_base_url" => {
@@ -1320,6 +1322,50 @@ fn acp_delta_extractor() -> SseDeltaExtractor {
 struct CancelSession {
     session_id: String,
     turn_id: Option<u64>,
+}
+
+async fn steer_external_turn(
+    host: &impl Host,
+    input: nacho_contracts::agent::ExternalSteerReq,
+) -> Result<Value, HostError> {
+    let sid = &input.session_id;
+    if crate::operation::active_turn(host, sid).await != Some(input.turn_id) {
+        return Ok(json!({"accepted":false}));
+    }
+    let Ok(grant) = crate::grant::acquire(host, sid, None).await else {
+        return Ok(json!({"accepted":false}));
+    };
+    let result = post_steer(host, &grant.endpoint, input).await;
+    crate::grant::release(host, grant.ticket).await;
+    result.map_err(|err| crate::grant::redact(&grant.endpoint, err))
+}
+
+async fn post_steer(
+    host: &impl Host,
+    endpoint: &AcpHostEndpoint,
+    input: nacho_contracts::agent::ExternalSteerReq,
+) -> Result<Value, HostError> {
+    let sid = &input.session_id;
+    let mut headers = endpoint.headers.clone();
+    headers.insert("content-type".into(), "application/json".into());
+    let request = HttpRequest {
+        method: "POST".into(),
+        url: append_url_path(&endpoint.endpoint_url, &format!("/v1/sessions/{sid}/steer")),
+        headers,
+        body: Some(encode(&input)?.to_string()),
+        timeout_ms: Some(15_000),
+    };
+    let res: HttpResponse = call_json(host, services::HTTP, "request", &request).await?;
+    if matches!(res.status, 404 | 405) {
+        return Ok(json!({"accepted":false}));
+    }
+    if res.status != 200 {
+        return Err(HostError::new(
+            "steering",
+            format!("Steering returned HTTP {}", res.status),
+        ));
+    }
+    serde_json::from_str(&res.body).map_err(|e| HostError::new("steering", e.to_string()))
 }
 
 async fn cancel_session<H: Host>(host: &H, req: CancelSession) -> Result<Value, HostError> {

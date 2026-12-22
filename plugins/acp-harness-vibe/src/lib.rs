@@ -30,7 +30,7 @@ pub fn profile() -> AcpHarnessProfile {
         plugin_id: Some(ID.to_owned()),
         label: "Mistral Vibe".to_owned(),
         icon: Some(ICON_SVG.to_owned()),
-        description: "Runs vibe-acp over standard ACP stdio with Nacho MCP tools only.".to_owned(),
+        description: "Runs Vibe with Nacho MCP tools only, preferring the app server for interactive turns.".to_owned(),
         command: "vibe-acp".to_owned(),
         args: Vec::new(),
         protocol: AcpProtocol::AcpStdio,
@@ -38,6 +38,7 @@ pub fn profile() -> AcpHarnessProfile {
         disable_default_tools: true,
         enabled: true,
         launch: AcpHarnessLaunchSpec {
+            session_server_command: Some("vibe-app-server".to_owned()),
             ephemeral_env: BTreeMap::from([
                 ("VIBE_SESSION_LOGGING__ENABLED".into(), "false".into()),
                 ("VIBE_SESSION_LOGGING__GENERATE_TITLES".into(), "false".into()),

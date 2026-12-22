@@ -218,7 +218,9 @@ async fn run_acp_attempt(
             return Err(err);
         }
     };
-    let result = prompt_session(req, &ext_id, &live_modes, &mut io).await;
+    let mut steering =
+        crate::steering::Steering::open(state, req, tx, io.proc.supports_steering).await;
+    let result = prompt_session(req, &ext_id, &live_modes, &mut io, &mut steering).await;
     finish_acp_turn(state, req, io.proc, ext_id, &result).await;
     result
 }
@@ -242,9 +244,10 @@ async fn ensure_acp_initialized(
         let detail = exit_detail(&mut io.proc).await.unwrap_or(err);
         return Err(AttemptErr::Retryable(detail));
     }
-    let _ = read_until_id(io, init_id, "ACP initialize")
+    let init = read_until_id(io, init_id, "ACP initialize")
         .await
         .map_err(AcpReplyErr::into_attempt_err)?;
+    io.proc.supports_steering = init["_meta"]["steering"]["supported"] == true;
     if origin == AcpProcessOrigin::Cold
         && let Some(spec) = standby_spec
     {
@@ -324,6 +327,7 @@ async fn prompt_session(
     ext_id: &str,
     live_modes: &AcpDiscoveredCatalog,
     io: &mut TurnIo<'_>,
+    steering: &mut crate::steering::Steering,
 ) -> Result<String, AttemptErr> {
     apply_acp_session_options(req, ext_id, live_modes, io).await?;
     let _ = io.tx.send(json!({ "type": "status", "detail": "Thinking..." }));
@@ -332,10 +336,15 @@ async fn prompt_session(
         "sessionId": ext_id,
         "prompt": build_prompt_blocks(req),
     });
-    send_rpc(&mut io.proc.stdin, prompt_id, "session/prompt", prompt_params)
-        .await
-        .map_err(AttemptErr::Final)?;
-    read_prompt_stream(io, prompt_id).await
+    send_rpc(
+        &mut io.proc.stdin,
+        prompt_id,
+        "session/prompt",
+        prompt_params,
+    )
+    .await
+    .map_err(AttemptErr::Final)?;
+    read_prompt_stream(io, prompt_id, ext_id, steering).await
 }
 
 async fn acquire_acp_process(
@@ -525,6 +534,7 @@ async fn wait_standby_init(
                 if let Some(err) = val.get("error") {
                     return Err(format!("ACP standby initialize error: {err}"));
                 }
+                proc.supports_steering = val["result"]["_meta"]["steering"]["supported"] == true;
                 return Ok(());
             }
         }
@@ -562,10 +572,15 @@ pub(crate) async fn delete_acp_session(
     }
     if proc.open_session_id.as_deref() == Some(ext_id) {
         let close_id = proc.next_id();
+        let close = if harness.launch.session_server_command.as_ref() == Some(&proc.command) {
+            "session/stop"
+        } else {
+            "session/close"
+        };
         let _ = send_rpc(
             &mut proc.stdin,
             close_id,
-            "session/close",
+            close,
             json!({ "sessionId": ext_id }),
         )
         .await;
@@ -582,7 +597,7 @@ pub(crate) async fn delete_acp_session(
     let _ = wait_simple_reply(&mut proc, del_id).await;
 }
 
-async fn spawn_acp_process(
+pub(crate) async fn spawn_acp_process(
     req: &AcpProxyTurnReq,
     args: &[String],
     match_key: &str,
@@ -648,6 +663,7 @@ fn finish_spawn(
         stderr_task,
         next_rpc_id: 1,
         open_session_id: None,
+        supports_steering: false,
         applied_mode: None,
         applied_model: None,
         applied_effort: None,
@@ -1014,7 +1030,7 @@ fn effort_wire_str(effort: nacho_contracts::llm::ReasoningEffort) -> &'static st
     }
 }
 
-async fn resolve_resume_id(state: &ProxyState, req: &AcpProxyTurnReq) -> Option<String> {
+pub(crate) async fn resolve_resume_id(state: &ProxyState, req: &AcpProxyTurnReq) -> Option<String> {
     if req.fresh || req.ephemeral {
         return None;
     }
@@ -1134,14 +1150,18 @@ pub(crate) fn build_prompt_blocks(req: &AcpProxyTurnReq) -> Vec<Value> {
     blocks
 }
 
-fn compose_prompt(req: &AcpProxyTurnReq) -> String {
-    match req.system_prompt.as_deref().filter(|s| !s.trim().is_empty()) {
+pub(crate) fn compose_prompt(req: &AcpProxyTurnReq) -> String {
+    match req
+        .system_prompt
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         Some(sys) if req.fresh => format!("{sys}\n\n{}", req.prompt),
         _ => req.prompt.clone(),
     }
 }
 
-async fn send_rpc(
+pub(crate) async fn send_rpc(
     stdin: &mut ChildStdin,
     id: u64,
     method: &str,
@@ -1154,7 +1174,7 @@ async fn send_rpc(
     .await
 }
 
-async fn send_json_line(stdin: &mut ChildStdin, msg: &Value) -> Result<(), String> {
+pub(crate) async fn send_json_line(stdin: &mut ChildStdin, msg: &Value) -> Result<(), String> {
     let line = format!("{msg}\n");
     stdin
         .write_all(line.as_bytes())
@@ -1228,11 +1248,45 @@ impl AcpStreamAcc {
     }
 }
 
-async fn read_prompt_stream(io: &mut TurnIo<'_>, target_id: u64) -> Result<String, AttemptErr> {
+async fn steer_session(
+    io: &mut TurnIo<'_>,
+    ext_id: &str,
+    steering: &mut crate::steering::Steering,
+    input: nacho_contracts::agent::ExternalSteerReq,
+) -> Result<(), AttemptErr> {
+    let mut prompt = Vec::new();
+    for img in &input.images {
+        prompt.push(json!({"type":"image","mimeType":img.mime_type,"data":img.data_base64}));
+    }
+    prompt.push(json!({"type":"text","text":input.prompt}));
+    let params = json!({
+        "sessionId":ext_id, "prompt":prompt,
+        "_meta":{"steering":{"idleBehavior":"promptRequired"}}
+    });
+    let id = io.proc.next_id();
+    steering.track(&input, input.id.clone(), Some(id));
+    send_rpc(&mut io.proc.stdin, id, "_session/steering", params)
+        .await
+        .map_err(AttemptErr::Final)
+}
+
+async fn read_prompt_stream(
+    io: &mut TurnIo<'_>,
+    target_id: u64,
+    ext_id: &str,
+    steering: &mut crate::steering::Steering,
+) -> Result<String, AttemptErr> {
     let mut acc = AcpStreamAcc::default();
     let timeout = io.prompt_idle_timeout;
     loop {
-        let line = match next_line_or_cancel(io, timeout, "ACP session/prompt").await {
+        let next = tokio::select! {
+            line = next_line_or_cancel(io, timeout, "ACP session/prompt") => line,
+            Some(input) = steering.rx.recv() => {
+                steer_session(io, ext_id, steering, input).await?;
+                continue;
+            }
+        };
+        let line = match next {
             Ok(line) => line,
             Err(AcpReplyErr::Cancelled) => return Err(AttemptErr::Cancelled),
             Err(AcpReplyErr::Fatal(msg) | AcpReplyErr::Server(msg)) => {
@@ -1246,6 +1300,9 @@ async fn read_prompt_stream(io: &mut TurnIo<'_>, target_id: u64) -> Result<Strin
             .await
             .map_err(AttemptErr::Final)?
         {
+            continue;
+        }
+        if steering.rpc_reply(&val, true) {
             continue;
         }
         if val.get("id").and_then(Value::as_u64) == Some(target_id) {

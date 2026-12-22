@@ -938,6 +938,7 @@ pub(crate) async fn cancelled<H: Host>(
 ) -> Result<(), HostError> {
     if matches!(checkpoint.phase, LoopPhase::PendingExternal { .. }) {
         let previous = checkpoint.clone();
+        crate::followups::steering::finish(host, checkpoint).await?;
         machine::set_completed(checkpoint, "Stopped.");
         if !store::commit_external(host, &previous, checkpoint).await? {
             return Ok(());

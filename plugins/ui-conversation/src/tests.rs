@@ -1593,12 +1593,12 @@ fn running_turn_renders_single_stop_button_and_enter_still_steers() {
     let calls = host.runtime_followups.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0]["session_id"], "sess-run");
-    assert_eq!(calls[0]["op"]["mode"], "interrupt");
+    assert_eq!(calls[0]["op"]["mode"], "steer");
     assert_eq!(calls[0]["op"]["content"], "also check tests");
 }
 
 #[test]
-fn running_turn_bindings_default_to_enter_interrupt_and_tab_queue() {
+fn running_turn_bindings_default_to_enter_steer_and_tab_queue() {
     let host = FakeHost {
         providers: Mutex::new(provider_state(true)),
         runtimes: Mutex::new(runtimes(true)),
@@ -1617,7 +1617,7 @@ fn running_turn_bindings_default_to_enter_interrupt_and_tab_queue() {
     let tree = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).unwrap();
     let composer = find_node(&tree, "type", "composer").unwrap();
     let bindings = composer["submit_bindings"].as_array().unwrap();
-    for (key, mode) in [("Enter", "interrupt"), ("Tab", "queue")] {
+    for (key, mode) in [("Enter", "steer"), ("Tab", "queue")] {
         let binding = bindings.iter().find(|item| item["chord"] == key).unwrap();
         let target = &binding["target"];
         assert_eq!(target["action_id"], "send_prompt");
@@ -1627,8 +1627,8 @@ fn running_turn_bindings_default_to_enter_interrupt_and_tab_queue() {
 }
 
 #[test]
-fn running_turn_routes_explicit_queue_and_interrupt_modes() {
-    for mode in ["queue", "interrupt"] {
+fn running_turn_routes_explicit_queue_and_steer_modes() {
+    for mode in ["queue", "steer"] {
         let host = FakeHost {
             providers: Mutex::new(provider_state(true)),
             runtimes: Mutex::new(runtimes(true)),
@@ -1668,22 +1668,29 @@ fn running_turn_routes_explicit_queue_and_interrupt_modes() {
 fn explicit_followups_survive_an_idle_status_and_reject_stale_thread_actions() {
     let host = FakeHost::default();
     host.seed_studio(json!({"selected_session_id":"first"}));
-    for mode in ["queue", "interrupt"] {
+    for mode in ["queue", "steer"] {
         let input = json!({"session_id":"first", "text":"next", "followup_mode":mode});
         assert!(action(&host, "send_prompt", input).ok);
     }
     assert!(host.runtime_turns.lock().unwrap().is_empty());
     host.seed_studio(json!({"selected_session_id":"second"}));
     *host.running.lock().unwrap() = true;
-    assert!(!action(&host, "send_prompt", json!({"session_id":"first","text":"old"})).ok);
-    let stale = json!({"session_id":"first","text":"old","followup_mode":"interrupt"});
+    assert!(
+        !action(
+            &host,
+            "send_prompt",
+            json!({"session_id":"first","text":"old"})
+        )
+        .ok
+    );
+    let stale = json!({"session_id":"first","text":"old","followup_mode":"steer"});
     for id in ["send_prompt", "stop_turn", "followup_clear"] {
         assert!(!action(&host, id, stale.clone()).ok);
     }
     let ops = host.runtime_followups.lock().unwrap();
     assert_eq!(ops.len(), 2);
     assert_eq!(ops[0]["op"]["mode"], "queue");
-    assert_eq!(ops[1]["op"]["mode"], "interrupt");
+    assert_eq!(ops[1]["op"]["mode"], "steer");
     assert_eq!(host.studio()["selected_session_id"], "second");
 }
 
@@ -1703,7 +1710,7 @@ fn pending_followups_are_visible_until_acknowledged_and_never_duplicated() {
         api::dispatch(&host, SERVICE, "ui_action", request)
     };
     let mut queued = std::pin::pin!(submit("queue", "after lunch"));
-    let mut steer = std::pin::pin!(submit("interrupt", "change course"));
+    let mut steer = std::pin::pin!(submit("steer", "change course"));
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(queued.as_mut().poll(&mut cx).is_pending());
     assert!(steer.as_mut().poll(&mut cx).is_pending());
@@ -1717,7 +1724,7 @@ fn pending_followups_are_visible_until_acknowledged_and_never_duplicated() {
     *host.followups_list.lock().unwrap() = json!({"items":[item]});
     let tree = render(&host);
     assert_eq!(tree.matches("change course").count(), 1);
-    assert!(!tree.contains("Steering…"));
+    assert_eq!(tree.matches("Steering…").count(), 1);
     assert_eq!(block_on(steer).unwrap()["ok"], true);
     assert!(render(&host).contains("Queuing…"));
     assert_eq!(block_on(queued).unwrap()["ok"], true);
@@ -1769,7 +1776,7 @@ fn followup_tray_renders_items_and_management_actions() {
     let changed = action(
         &host,
         "followup_set_mode",
-        json!({ "id": "fu-1", "mode": "interrupt" }),
+        json!({ "id": "fu-1", "mode": "steer" }),
     );
     assert!(changed.ok);
     let resumed = action(&host, "followup_set_paused", json!({ "paused": false }));
@@ -1781,7 +1788,7 @@ fn followup_tray_renders_items_and_management_actions() {
         .collect();
     assert_eq!(ops, ["move", "remove", "set_mode", "set_paused"]);
     assert_eq!(calls[0]["op"]["before_id"], Value::Null);
-    assert_eq!(calls[2]["op"]["mode"], "interrupt");
+    assert_eq!(calls[2]["op"]["mode"], "steer");
     assert_eq!(calls[3]["op"]["paused"], false);
 }
 
@@ -1817,7 +1824,7 @@ fn running_remote_turn_routes_steer_through_runtimes() {
     let calls = host.runtime_followups.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0]["session_id"], "sess-remote");
-    assert_eq!(calls[0]["op"]["mode"], "interrupt");
+    assert_eq!(calls[0]["op"]["mode"], "steer");
     assert_eq!(calls[0]["op"]["content"], "check remote");
 }
 

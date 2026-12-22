@@ -1,5 +1,7 @@
 use nacho_contracts::services;
-use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once};
+use nacho_sdk::{
+    InterceptOutcome, Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once,
+};
 use serde_json::Value;
 
 use crate::api;
@@ -54,11 +56,29 @@ impl NachoPlugin for DurableLoopPlugin {
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let host = WasmHost { ctx };
         poll_once(store::reset_stale_running(&host))?;
+        let _ = ctx.intercept(nacho_contracts::topics::AGENT_INPUT_DELIVERY, 0)?;
         let _ = ctx.subscribe(api::APPROVAL_RESUME_TOPIC);
         let _ = ctx.subscribe(api::FOLLOWUP_RESUME_TOPIC);
         let _ = ctx.provide_service(services::LOOP)?;
         poll_once(api::mount(&host))?.map_err(plugin_error)?;
         Ok(())
+    }
+
+    fn on_intercept(
+        &self,
+        ctx: PluginCtx,
+        topic: &str,
+        data: Payload,
+    ) -> Result<InterceptOutcome, PluginError> {
+        if topic == nacho_contracts::topics::AGENT_INPUT_DELIVERY {
+            let input = data.parse_json()?;
+            poll_once(crate::followups::steering::receive(
+                &WasmHost { ctx },
+                input,
+            ))?
+            .map_err(plugin_error)?;
+        }
+        Ok(InterceptOutcome::Pass(data))
     }
 
     fn on_event(
