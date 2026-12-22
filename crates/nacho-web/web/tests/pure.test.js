@@ -98,6 +98,13 @@ test("theme: hex parsing, alpha and lightness shifts", () => {
   assert.equal(shiftLightness("#1C1E24", 0.04).length, 7);
 });
 
+test("stop ink contrasts with its own fill even when the accent is inverted", () => {
+  const palette = applyThemePatch({ accent: "#000000", danger: "#FFFFFF" });
+  const vars = paletteToCssVars(palette);
+  assert.equal(vars["--nacho-danger-ink"], "#171619");
+  assert.equal(vars["--nacho-accent-ink"], "#FFFFFF");
+});
+
 test("theme: patches derive dependent colors like the desktop renderer", () => {
   const light = applyThemePatch({ mode: "light", border: "#DDDDDD", hover: "#EEEEEE", accent: "#112233", danger: "#FF0000", radius: 6 });
   assert.equal(light.mode, "light");

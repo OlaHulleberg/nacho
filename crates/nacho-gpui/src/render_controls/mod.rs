@@ -20,7 +20,7 @@ use crate::render_anim::Surface;
 use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, render_children, tone_badge_colors, tone_fg};
 
-pub(crate) use self::buttons::render_ui_icon;
+pub(crate) use self::buttons::{BUTTON_SIZE, connection_button, render_ui_icon};
 use self::buttons::{hover_icon, render_action_button};
 use self::dropdown::render_dropdown;
 pub(crate) use self::dropdown::{dropdown_menu_shell, render_dropdown_anchor};

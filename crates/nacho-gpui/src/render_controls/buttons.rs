@@ -9,110 +9,87 @@ use serde_json::Value;
 
 use crate::app::NachoApp;
 use crate::assets::{resolve_color_svg, resolve_icon_path};
+use crate::render_anim::ButtonPress;
 use crate::theme::{NachoPalette, hsla_to_hex};
 use crate::ui_renderer::RenderCtx;
 
-struct ButtonStyle {
-    bg: Hsla,
-    hover_bg: Hsla,
-    pressed_bg: Hsla,
-    border: Option<Hsla>,
-    hover_border: Option<Hsla>,
-    fg: Hsla,
-    icon_fg: Hsla,
-    hover_fg: Hsla,
-}
+mod style;
 
-fn button_style(variant: ButtonVariant, palette: NachoPalette) -> ButtonStyle {
-    match variant {
-        ButtonVariant::Primary
-        | ButtonVariant::SplitPrimary
-        | ButtonVariant::SplitMenu
-        | ButtonVariant::CircleSend => ButtonStyle {
-            bg: palette.accent,
-            hover_bg: palette.accent_hover,
-            pressed_bg: palette.accent_pressed,
-            border: None,
-            hover_border: None,
-            fg: palette.accent_ink,
-            icon_fg: palette.accent_ink,
-            hover_fg: palette.accent_ink,
-        },
-        ButtonVariant::Secondary => ButtonStyle {
-            bg: palette.control,
-            hover_bg: palette.hover,
-            pressed_bg: palette.pressed,
-            border: None,
-            hover_border: None,
-            fg: palette.text,
-            icon_fg: palette.muted,
-            hover_fg: palette.text,
-        },
-        ButtonVariant::Ghost | ButtonVariant::Icon => ButtonStyle {
-            bg: gpui::transparent_black(),
-            hover_bg: palette.hover,
-            pressed_bg: palette.pressed,
-            border: None,
-            hover_border: None,
-            fg: palette.muted,
-            icon_fg: palette.muted,
-            hover_fg: palette.text,
-        },
-        ButtonVariant::CompactIcon => ButtonStyle {
-            bg: gpui::transparent_black(),
-            hover_bg: palette.hover,
-            pressed_bg: palette.pressed,
-            border: None,
-            hover_border: None,
-            fg: palette.muted,
-            icon_fg: palette.muted,
-            hover_fg: palette.text,
-        },
-        ButtonVariant::Danger | ButtonVariant::CircleStop => danger_button_style(palette),
-    }
-}
+pub(crate) use style::BUTTON_SIZE;
+pub(super) use style::ButtonStyle;
 
-fn danger_button_style(palette: NachoPalette) -> ButtonStyle {
-    ButtonStyle {
-        bg: palette.failed_bg,
-        hover_bg: Hsla {
-            a: 0.24,
-            ..palette.failed_fg
-        },
-        pressed_bg: Hsla {
-            a: 0.34,
-            ..palette.failed_fg
-        },
-        border: None,
-        hover_border: None,
-        fg: palette.failed_fg,
-        icon_fg: palette.failed_fg,
-        hover_fg: palette.failed_fg,
-    }
-}
-
-fn apply_button_interactions(
-    el: gpui::Stateful<gpui::Div>,
+struct ButtonFace<'a> {
+    variant: ButtonVariant,
     style: ButtonStyle,
-) -> gpui::Stateful<gpui::Div> {
-    el.cursor_pointer()
-        .hover(move |s| {
-            let s = s.text_color(style.hover_fg);
-            if let Some(border) = style.hover_border {
-                s.border_color(border)
-            } else {
-                s
-            }
-        })
-        .active(move |s| s.bg(style.pressed_bg))
+    scale: f32,
+    label: Option<&'a str>,
+    icon: Option<&'a str>,
+    tooltip: Option<&'a str>,
+    name: &'a str,
 }
 
-pub(super) fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
+impl ButtonFace<'_> {
+    fn shell(&self, key: &str) -> gpui::Stateful<gpui::Div> {
+        let shell = styled_action_shell(
+            key.to_owned().into(),
+            self.variant,
+            self.label.is_none(),
+            self.style,
+            self.scale,
+        );
+        let Some(tip) = self.tooltip else {
+            return shell;
+        };
+        let tip = tip.to_owned();
+        shell.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+    }
+}
+
+fn button_face(node: &UiNode, palette: NachoPalette) -> Option<ButtonFace<'_>> {
     let UiNode::ActionButton {
-        id,
+        variant,
         label,
         icon,
         tooltip,
+        action_id,
+        ..
+    } = node
+    else {
+        return None;
+    };
+    let label = label.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let tooltip = tooltip.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let (caption, glyph, fallback) = match variant {
+        ButtonVariant::CircleSend => (None, Some("arrow-up"), "Send"),
+        ButtonVariant::CircleStop => (None, Some("square"), "Stop"),
+        _ => (
+            label,
+            None,
+            match icon.as_deref() {
+                Some("x") => "Close",
+                Some(name) if !name.contains("<svg") => name,
+                _ => action_id.as_str(),
+            },
+        ),
+    };
+    Some(ButtonFace {
+        variant: *variant,
+        style: ButtonStyle::new(*variant, palette),
+        scale: 1.,
+        label: caption,
+        icon: icon.as_deref().or(glyph),
+        tooltip: tooltip.or(label),
+        name: label.or(tooltip).unwrap_or(fallback),
+    })
+}
+
+pub(super) fn render_action_button(
+    rctx: &mut RenderCtx<'_, '_>,
+    node: &UiNode,
+    path: &str,
+) -> AnyElement {
+    let UiNode::ActionButton {
+        id,
         variant,
         service,
         plugin_id,
@@ -121,109 +98,169 @@ pub(super) fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, 
         field_ids,
         disabled,
         loading,
+        ..
     } = node
     else {
         return div().into_any_element();
     };
-    let base_req = UiActionReq {
+    let Some(mut face) = button_face(node, rctx.palette) else {
+        return div().into_any_element();
+    };
+    let send = *variant == ButtonVariant::CircleSend;
+    let circle = send || *variant == ButtonVariant::CircleStop;
+    let (pending, spinning) = pending_state(rctx, id, if send { field_ids } else { &[] }, *loading);
+    let inactive = *disabled || pending || (send && rctx.app.send_disabled(field_ids, rctx.cx));
+    let style = face.style;
+    let key = format!("act-{id}-{path}");
+    let press = (!inactive).then(|| ButtonPress::new(key.clone().into(), rctx.window, rctx.cx));
+    face.scale = press.as_ref().map_or(1., |p| p.scale);
+    let el = render_face(rctx, face.shell(&key), &face, &key, (spinning, inactive));
+    let Some(press) = press else {
+        let el = el.role(gpui::Role::Button).aria_label(face.name.to_owned());
+        if circle {
+            return el.bg(rctx.palette.hover).into_any_element();
+        }
+        let opacity = if spinning {
+            0.72
+        } else if *disabled {
+            0.45
+        } else {
+            1.0
+        };
+        return el.opacity(opacity).into_any_element();
+    };
+    let req = UiActionReq {
         surface_id: id.clone(),
         plugin_id: plugin_id.clone(),
         service: service.clone(),
         action_id: action_id.clone(),
         payload: payload.clone(),
     };
-    if matches!(*variant, ButtonVariant::CircleSend | ButtonVariant::CircleStop) {
-        return render_circle_action(rctx, node, path, base_req, *variant);
-    }
-    let style = button_style(*variant, rctx.palette);
-    let hover_group = SharedString::from(format!("act-grp-{id}-{path}"));
-    let mut el = styled_action_shell(
-        SharedString::from(format!("act-{id}-{path}")),
-        *variant,
-        label.is_none(),
-        &style,
-    )
-    .group(hover_group.clone());
-    let pending = *loading || rctx.app.pending_actions.contains(id.as_str());
-    let spinning = *loading || rctx.app.shows_pending_spinner(id.as_str(), std::time::Instant::now());
-    let px_size = if *variant == ButtonVariant::CompactIcon { 12. } else { 14. };
+    let el = crate::render_anim::hover_fill(el, style.bg, style.hover_bg, key, rctx);
+    let el = style
+        .interactive(el.hover(move |s| s.text_color(style.hover_fg)), press)
+        .flex_shrink_0()
+        .role(gpui::Role::Button)
+        .aria_label(face.name.to_owned());
+    bind_action_click(rctx, el, *variant, req, field_ids.clone())
+}
+
+fn render_face(
+    rctx: &mut RenderCtx<'_, '_>,
+    mut el: gpui::Stateful<gpui::Div>,
+    face: &ButtonFace<'_>,
+    key: &str,
+    (spinning, inactive): (bool, bool),
+) -> gpui::Stateful<gpui::Div> {
+    let style = face.style;
+    let circle = matches!(
+        face.variant,
+        ButtonVariant::CircleSend | ButtonVariant::CircleStop
+    );
+    let color = if inactive && circle {
+        rctx.palette.muted
+    } else {
+        style.icon_fg
+    };
+    let size = match face.variant {
+        ButtonVariant::CompactIcon | ButtonVariant::CircleStop => 12.,
+        ButtonVariant::CircleSend => 16.,
+        _ => 14.,
+    } * face.scale;
+    let overlay = spinning && face.icon.is_none() && face.label.is_some();
     if spinning {
-        let key = SharedString::from(format!("act-spin-{id}-{path}"));
-        el = el.child(crate::render_anim::mount_spinner_leaf(rctx, key, px(px_size), None, style.icon_fg));
-    } else if let Some(icon_name) = icon {
-        el = el.child(action_button_icon(icon_name, px_size, style.icon_fg, style.hover_fg, hover_group));
+        let spinner = crate::render_anim::mount_spinner_leaf(
+            rctx,
+            format!("{key}-spin").into(),
+            px(size),
+            None,
+            color,
+        );
+        el = if overlay {
+            el.child(
+                h_flex()
+                    .absolute()
+                    .inset_0()
+                    .items_center()
+                    .justify_center()
+                    .child(spinner),
+            )
+        } else {
+            el.child(spinner)
+        };
+    } else if let Some(icon) = face.icon {
+        if inactive || color == style.hover_fg {
+            el = el.child(render_ui_icon(icon, size, color));
+        } else {
+            let group = SharedString::from(format!("{key}-group"));
+            el =
+                el.group(group.clone())
+                    .child(hover_icon(icon, size, color, style.hover_fg, group));
+        }
     }
-    if let Some(text) = label {
-        el = el.child(div().truncate().child(text.clone()));
+    if let Some(text) = face.label {
+        let label = div().min_w_0().truncate().child(text.to_owned());
+        el = el.child(if overlay { label.opacity(0.) } else { label });
     }
-    el = apply_action_tooltip(el, tooltip.as_deref());
-    if spinning || pending || *disabled {
-        let opacity = if spinning { 0.72 } else if *disabled { 0.45 } else { 1.0 };
-        return el.opacity(opacity).into_any_element();
-    }
-    let el = crate::render_anim::hover_fill(el, style.bg, style.hover_bg, path.to_owned(), rctx);
-    bind_action_click(rctx, el, style, base_req, field_ids.clone())
+    el
 }
 
 fn bind_action_click(
     rctx: &mut RenderCtx<'_, '_>,
     el: gpui::Stateful<gpui::Div>,
-    style: ButtonStyle,
+    variant: ButtonVariant,
     base_req: UiActionReq,
     field_ids: Vec<String>,
 ) -> AnyElement {
-    let ring = rctx.palette.ring();
-    apply_button_interactions(el, style)
-        .focusable()
-        .tab_stop(true)
-        .focus_visible(move |s| s.shadow(vec![ring]))
-        .on_click(rctx.cx.listener(move |this, _, window, cx| {
-            cx.stop_propagation();
-            let mut req = base_req.clone();
-            if req.service == "client.input" && req.action_id == "insert" {
-                if let (Some(id), Some(text)) = (
-                    req.payload["field_id"].as_str(),
-                    req.payload["text"].as_str(),
-                ) && let Some(field) = this
-                    .drafts
-                    .active
-                    .get(id)
-                    .and_then(|k| this.composers.get(k))
-                {
-                    field.update(cx, |state, cx| {
-                        let current = state.value();
-                        let next = if current.is_empty() {
-                            text.to_owned()
-                        } else {
-                            format!("{current} {text}")
-                        };
-                        state.set_value(next, window, cx);
-                        state.focus(window, cx);
-                    });
-                }
-                return;
-            }
-            if !field_ids.is_empty() {
-                req.payload = inject_fields(this, &req.payload, &field_ids, cx);
-                this.clear_masked_fields(&field_ids, window, cx);
-            }
-            this.dispatch_ui_action(req, cx);
-        }))
-        .into_any_element()
-}
-
-fn apply_action_tooltip(
-    el: gpui::Stateful<gpui::Div>,
-    tooltip: Option<&str>,
-) -> gpui::Stateful<gpui::Div> {
-    match tooltip.filter(|t| !t.trim().is_empty()) {
-        Some(tip) => {
-            let tip_text = tip.to_owned();
-            el.aria_label(tip_text.clone())
-                .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
+    let circle = matches!(
+        variant,
+        ButtonVariant::CircleSend | ButtonVariant::CircleStop
+    );
+    let el = if circle {
+        el.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+    } else {
+        el
+    };
+    el.on_click(rctx.cx.listener(move |this, _, window, cx| {
+        cx.stop_propagation();
+        if this.pending_actions.contains(&base_req.surface_id) {
+            return;
         }
-        None => el,
-    }
+        let mut req = base_req.clone();
+        if circle {
+            let is_stop = variant == ButtonVariant::CircleStop;
+            return dispatch_circle_action(this, req, (&field_ids, is_stop), window, cx);
+        }
+        if req.service == "client.input" && req.action_id == "insert" {
+            if let (Some(id), Some(text)) = (
+                req.payload["field_id"].as_str(),
+                req.payload["text"].as_str(),
+            ) && let Some(field) = this
+                .drafts
+                .active
+                .get(id)
+                .and_then(|k| this.composers.get(k))
+            {
+                field.update(cx, |state, cx| {
+                    let current = state.value();
+                    let next = if current.is_empty() {
+                        text.to_owned()
+                    } else {
+                        format!("{current} {text}")
+                    };
+                    state.set_value(next, window, cx);
+                    state.focus(window, cx);
+                });
+            }
+            return;
+        }
+        if !field_ids.is_empty() {
+            req.payload = inject_fields(this, &req.payload, &field_ids, cx);
+            this.clear_masked_fields(&field_ids, window, cx);
+        }
+        this.dispatch_ui_action(req, cx);
+    }))
+    .into_any_element()
 }
 
 pub(crate) fn render_ui_icon(name: &str, size_px: f32, color: Hsla) -> AnyElement {
@@ -278,165 +315,94 @@ pub(super) fn hover_icon(
     hover_icon_path(resolve_icon_path(name), size_px, color, hover_color, group)
 }
 
-fn action_button_icon(
-    name: &str,
-    size_px: f32,
-    color: Hsla,
-    hover_color: Hsla,
-    group: SharedString,
-) -> AnyElement {
-    hover_icon(name, size_px, color, hover_color, group)
-}
-
-fn styled_action_shell(
+pub(super) fn styled_action_shell(
     id: SharedString,
     variant: ButtonVariant,
     icon_only: bool,
-    style: &ButtonStyle,
+    style: ButtonStyle,
+    scale: f32,
 ) -> gpui::Stateful<gpui::Div> {
-    let mut el = h_flex()
+    let el = h_flex()
         .id(id)
+        .relative()
         .flex_shrink_0()
+        .min_w(px(if variant == ButtonVariant::CompactIcon {
+            22.
+        } else {
+            BUTTON_SIZE
+        }))
+        .max_w_full()
         .items_center()
         .justify_center()
-        .gap_1p5()
+        .gap(px(4. * scale))
         .bg(style.bg)
-        .text_xs()
+        .text_size(px(13. * scale))
+        .line_height(px(18.))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(style.fg);
-    el = if variant == ButtonVariant::CompactIcon {
-        el.size(px(22.)).rounded(px(6.))
-    } else if variant == ButtonVariant::SplitPrimary {
-        el.h(px(30.)).px_2p5().rounded_l(px(8.))
-    } else if icon_only {
-        el.size(px(28.)).rounded(px(7.))
-    } else if matches!(variant, ButtonVariant::Ghost | ButtonVariant::Icon) {
-        el.h(px(28.)).px_2().rounded(px(7.))
+        .text_color(style.fg)
+        .h(px(BUTTON_SIZE));
+    match variant {
+        ButtonVariant::CircleSend | ButtonVariant::CircleStop => {
+            el.w(px(BUTTON_SIZE)).rounded_full()
+        }
+        ButtonVariant::CompactIcon if icon_only => el.size(px(22.)).rounded(px(6.)),
+        ButtonVariant::CompactIcon => el.h(px(22.)).px(px(6. * scale)).rounded(px(6.)),
+        ButtonVariant::SplitPrimary if icon_only => el.w(px(BUTTON_SIZE)).rounded_l(px(8.)),
+        ButtonVariant::SplitPrimary => el.px(px(12. * scale)).rounded_l(px(8.)),
+        ButtonVariant::SplitMenu => el
+            .w(px(BUTTON_SIZE))
+            .rounded_r(px(8.))
+            .border_l_1()
+            .border_color(style.fg.opacity(0.24)),
+        _ if icon_only => el.w(px(BUTTON_SIZE)).rounded(px(8.)),
+        ButtonVariant::Ghost | ButtonVariant::Icon => el.px(px(8. * scale)).rounded(px(8.)),
+        _ => el.px(px(12. * scale)).rounded(px(8.)),
+    }
+}
+
+pub(crate) fn connection_button(
+    id: &'static str,
+    (label, disabled): (&'static str, bool),
+    palette: NachoPalette,
+    window: &mut gpui::Window,
+    cx: &mut App,
+) -> gpui::Stateful<gpui::Div> {
+    let press = (!disabled).then(|| ButtonPress::new(id.into(), window, cx));
+    let scale = press.as_ref().map_or(1., |p| p.scale);
+    let style = ButtonStyle::new(ButtonVariant::Primary, palette);
+    let face =
+        styled_action_shell(id.into(), ButtonVariant::Primary, false, style, scale).child(label);
+    let Some(press) = press else {
+        return face
+            .opacity(0.45)
+            .role(gpui::Role::Button)
+            .aria_label(label);
+    };
+    let face = if press.held {
+        face
     } else {
-        el.h(px(30.)).px_2p5().rounded(px(8.))
+        face.hover(move |s| s.bg(style.hover_bg))
     };
-    if let Some(border) = style.border {
-        el = el.border_1().border_color(border);
-    }
-    el
-}
-
-fn circle_action_colors(is_stop: bool, disabled: bool, palette: NachoPalette) -> (Hsla, Hsla, Hsla) {
-    if disabled {
-        return (palette.hover, palette.hover, palette.muted);
-    }
-    if is_stop {
-        let hover = Hsla {
-            a: 0.86,
-            ..palette.failed_fg
-        };
-        return (palette.failed_fg, hover, palette.accent_ink);
-    }
-    (palette.accent, palette.accent_hover, palette.accent_ink)
-}
-
-fn circle_glyph(
-    rctx: &mut RenderCtx<'_, '_>,
-    spin_id: SharedString,
-    icon_name: &str,
-    size_px: f32,
-    icon_color: Option<Hsla>,
-) -> AnyElement {
-    match icon_color {
-        None => crate::render_anim::mount_spinner_leaf(
-            rctx,
-            spin_id,
-            px(size_px),
-            None,
-            rctx.palette.muted,
-        ),
-        Some(color) => render_ui_icon(icon_name, size_px, color),
-    }
-}
-
-fn render_circle_action(
-    rctx: &mut RenderCtx<'_, '_>,
-    node: &UiNode,
-    path: &str,
-    base_req: UiActionReq,
-    variant: ButtonVariant,
-) -> AnyElement {
-    let UiNode::ActionButton {
-        id,
-        icon,
-        tooltip,
-        field_ids,
-        disabled,
-        loading,
-        ..
-    } = node
-    else {
-        return div().into_any_element();
-    };
-    let is_stop = variant == ButtonVariant::CircleStop;
-    let (pending, spinning) = circle_pending_state(rctx, id, field_ids, *loading, is_stop);
-    let disabled = *disabled || pending || (!is_stop && rctx.app.send_disabled(field_ids, rctx.cx));
-    let icon_name = icon
-        .as_deref()
-        .unwrap_or(if is_stop { "square" } else { "arrow-up" });
-    let (bg, hover_bg, icon_color) = circle_action_colors(is_stop, disabled, rctx.palette);
-    let glyph = circle_glyph(
-        rctx,
-        SharedString::from(format!("send-spin-{id}-{path}")),
-        icon_name,
-        if is_stop && !spinning { 12. } else { 15. },
-        (!spinning).then_some(icon_color),
-    );
-    let mut el = div()
-        .id(SharedString::from(format!("send-{id}-{path}")))
-        .aria_label(tooltip.clone().unwrap_or_else(|| icon_name.to_owned()))
-        .size(px(32.))
-        .rounded(px(99.))
-        .flex()
-        .items_center()
-        .justify_center()
+    style
+        .interactive(face, press)
         .flex_shrink_0()
-        .bg(bg)
-        .child(glyph);
-    el = apply_action_tooltip(el, tooltip.as_deref());
-    if !disabled {
-        let field_ids = field_ids.clone();
-        let ring = gpui::BoxShadow::new(px(0.), px(0.), rctx.palette.text).spread_radius(px(2.));
-        el = crate::render_anim::hover_fill(el, bg, hover_bg, path.to_owned(), rctx)
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(move |s| s.shadow(vec![ring]))
-            .cursor_pointer()
-            .active(move |s| s.bg(bg.blend(icon_color.opacity(0.24))))
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-            .on_click(rctx.cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                dispatch_circle_action(this, base_req.clone(), (&field_ids, is_stop), window, cx);
-            }));
-    }
-    el.into_any_element()
+        .role(gpui::Role::Button)
+        .aria_label(label)
 }
 
-fn circle_pending_state(
+fn pending_state(
     rctx: &RenderCtx<'_, '_>,
     id: &str,
     field_ids: &[String],
     loading: bool,
-    is_stop: bool,
 ) -> (bool, bool) {
     let now = std::time::Instant::now();
+    let mut ids = std::iter::once(id).chain(field_ids.iter().map(String::as_str));
     let pending = loading
-        || rctx.app.pending_actions.contains(id)
-        || (!is_stop
-            && field_ids
-                .iter()
-                .any(|f| rctx.app.pending_actions.contains(f.as_str())));
-    let spinning = loading
-        || rctx.app.shows_pending_spinner(id, now)
-        || (!is_stop
-            && field_ids
-                .iter()
-                .any(|f| rctx.app.shows_pending_spinner(f.as_str(), now)));
+        || ids
+            .clone()
+            .any(|key| rctx.app.pending_actions.contains(key));
+    let spinning = loading || ids.any(|key| rctx.app.shows_pending_spinner(key, now));
     (pending, spinning)
 }
 
@@ -459,12 +425,7 @@ fn dispatch_circle_action(
     app.dispatch_ui_action(req, cx);
 }
 
-fn inject_fields(
-    app: &NachoApp,
-    base_payload: &Value,
-    field_ids: &[String],
-    cx: &App,
-) -> Value {
+fn inject_fields(app: &NachoApp, base_payload: &Value, field_ids: &[String], cx: &App) -> Value {
     let fields = app.collect_field_values(field_ids, cx);
     let local = app.local_fields(field_ids);
     let images = app.collect_composer_images(&local);
@@ -486,4 +447,3 @@ fn inject_fields(
     }
     Value::Object(merged)
 }
-

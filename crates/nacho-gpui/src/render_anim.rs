@@ -1,6 +1,9 @@
 mod leaf;
 mod offset;
+mod press;
 mod text;
+
+pub(crate) use press::ButtonPress;
 
 pub use text::{TextPlayback, mount_text};
 
@@ -105,17 +108,21 @@ pub fn hover_fill(
     if delta != f32::from(*over) {
         rctx.window.request_animation_frame();
     }
-    let fill = if base.a == 0. {
-        hover.opacity(delta)
-    } else {
-        base.blend(hover.opacity(delta))
-    };
+    let fill = hover_color(base, hover, delta);
     el.bg(fill).on_hover(move |hovered, _, cx| {
         state.update(cx, |state, cx| {
             state.0 = *hovered;
             cx.notify();
         })
     })
+}
+
+fn hover_color(base: gpui::Hsla, hover: gpui::Hsla, delta: f32) -> gpui::Hsla {
+    if base.a == 0. {
+        return hover.opacity(delta);
+    }
+    base.blend(hover.alpha(delta))
+        .alpha(base.a + (hover.a - base.a) * delta)
 }
 
 pub enum Surface {
@@ -304,6 +311,17 @@ mod tests {
 #[cfg(test)]
 mod reveal_tests {
     use super::*;
+
+    #[test]
+    fn button_hover_interpolates_translucent_fills() {
+        let color = gpui::red();
+        let base = color.opacity(0.14);
+        let hover = color.opacity(0.24);
+        for (t, alpha) in [(0., 0.14), (0.5, 0.19), (1., 0.24)] {
+            assert!((hover_color(base, hover, t).a - alpha).abs() < 0.001);
+        }
+        assert_eq!(hover_color(gpui::transparent_black(), hover, 0.5), hover.opacity(0.5));
+    }
 
     #[test]
     fn reversing_a_reveal_continues_at_last_paint() {

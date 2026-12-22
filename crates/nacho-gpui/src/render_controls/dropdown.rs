@@ -13,11 +13,11 @@ use nacho_contracts::ui::{
 };
 
 use crate::app::{DropdownOpenOpts, NachoApp};
-use crate::render_anim::{Surface, reveal};
+use crate::render_anim::{ButtonPress, Surface, reveal};
 use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, tone_dot_color};
 
-use super::buttons::{hover_icon, hover_icon_path, render_ui_icon};
+use super::buttons::{BUTTON_SIZE, ButtonStyle, hover_icon, hover_icon_path, render_ui_icon, styled_action_shell};
 use super::dropdown_list::{
     DropdownMainCol, DropdownRailData, apply_dropdown_menu_width, collect_dropdown_groups,
     dropdown_item_colors, dropdown_item_req, dropdown_menu_width, filter_dropdown_items,
@@ -193,40 +193,22 @@ fn render_standard_trigger(
 ) -> AnyElement {
     let palette = rctx.palette;
     let (id, path, is_open) = (data.id, data.path, data.is_open);
-    let is_secondary = matches!(data.variant, ButtonVariant::Secondary);
-    let group_id = SharedString::from(format!("dd-trig-grp-{id}-{path}"));
-    let shell = h_flex()
-        .id(SharedString::from(format!("dd-trigger-{id}-{path}")))
-        .group(group_id.clone());
-    let trigger = if data.variant == ButtonVariant::SplitMenu {
-        shell
-            .size(px(30.))
-            .flex_shrink_0()
-            .justify_center()
-            .rounded_r(px(8.))
-            .border_l_1()
-            .border_color(palette.accent_ink.opacity(0.24))
-            .bg(if is_open {
-                palette.accent_pressed
-            } else {
-                palette.accent
-            })
-            .cursor_pointer()
-            .hover(move |s| s.bg(palette.accent_hover))
-            .active(move |s| s.bg(palette.accent_pressed))
-            .child(render_ui_icon("chevron-down", 14., palette.accent_ink))
+    let trigger_id = SharedString::from(format!("dd-trigger-{id}-{path}"));
+    let variant = match data.variant {
+        ButtonVariant::SplitMenu | ButtonVariant::Secondary => data.variant,
+        _ => ButtonVariant::Ghost,
+    };
+    let style = ButtonStyle::new(variant, palette);
+    let press = ButtonPress::new(trigger_id.clone(), rctx.window, rctx.cx);
+    let scale = press.scale;
+    let trigger = if variant == ButtonVariant::SplitMenu {
+        styled_action_shell(trigger_id, variant, true, style, scale).child(render_ui_icon(
+            "chevron-down",
+            14. * scale,
+            style.fg,
+        ))
     } else {
-        let left = render_dropdown_trigger_left(&data, is_secondary, palette, group_id.clone());
-        let chevron = hover_icon_path(
-            "icons/chevron-down.svg",
-            12.,
-            palette.muted,
-            palette.text,
-            group_id,
-        );
-        style_dropdown_trigger(shell, is_secondary, is_open, palette)
-            .child(left)
-            .child(chevron)
+        render_labeled_trigger(trigger_id, &data, palette, scale)
     };
     let dropdown_id = id.to_owned();
     let opts = data.open_opts;
@@ -234,11 +216,20 @@ fn render_standard_trigger(
         Some(subtitle) => format!("{} {subtitle}", data.label),
         None => data.label.to_owned(),
     };
-    trigger
+    let trigger = if is_open || press.held {
+        trigger.bg(style.pressed_bg)
+    } else {
+        trigger.bg(style.bg).hover(move |s| s.bg(style.hover_bg))
+    };
+    style
+        .interactive(trigger, press)
+        .when(variant == ButtonVariant::Secondary, |el| el.w_full())
+        .role(gpui::Role::Button)
+        .aria_expanded(is_open)
         .aria_label(full.clone())
-        .focusable()
-        .tab_stop(true)
-        .focus_visible(move |s| s.shadow(vec![palette.ring()]).text_color(palette.text))
+        .text_color(if is_open { palette.text } else { palette.muted })
+        .hover(move |s| s.text_color(palette.text))
+        .focus_visible(move |s| s.text_color(palette.text))
         .tooltip(move |window, cx| {
             gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx)
         })
@@ -409,40 +400,41 @@ fn render_profile_text(
     col.into_any_element()
 }
 
-fn style_dropdown_trigger(
-    base: gpui::Stateful<gpui::Div>,
-    is_secondary: bool,
-    is_open: bool,
+fn render_labeled_trigger(
+    trigger_id: SharedString,
+    data: &StandardTriggerData<'_>,
     palette: NachoPalette,
+    scale: f32,
 ) -> gpui::Stateful<gpui::Div> {
-    let trigger = base
+    let is_secondary = data.variant == ButtonVariant::Secondary;
+    let group_id = SharedString::from(format!("dd-trig-grp-{}-{}", data.id, data.path));
+    let left = render_dropdown_trigger_left(data, is_secondary, palette, group_id.clone(), scale);
+    let chevron = hover_icon_path(
+        "icons/chevron-down.svg",
+        12. * scale,
+        palette.muted,
+        palette.text,
+        group_id.clone(),
+    );
+    let padding = if is_secondary { 12. } else { 8. };
+    let trigger = h_flex()
+        .id(trigger_id)
+        .group(group_id)
         .min_w_0()
         .max_w_full()
+        .h(px(BUTTON_SIZE))
+        .px(px((padding * scale).floor()))
         .overflow_hidden()
         .items_center()
         .justify_between()
-        .gap_2()
+        .gap(px(8. * scale))
         .rounded(px(8.))
-        .cursor_pointer()
-        .text_color(if is_open { palette.text } else { palette.muted })
-        .hover(move |s| s.bg(palette.hover).text_color(palette.text))
-        .active(move |s| s.bg(palette.pressed));
+        .child(left)
+        .child(chevron);
     if is_secondary {
-        trigger
-            .w_full()
-            .px_3()
-            .py_2()
-            .bg(if is_open { palette.hover } else { palette.control })
+        trigger.w_full()
     } else {
-        trigger
-            .max_w(px(260.))
-            .px_2()
-            .py_1()
-            .bg(if is_open {
-                palette.hover
-            } else {
-                gpui::transparent_black()
-            })
+        trigger.max_w(px(260.))
     }
 }
 
@@ -451,13 +443,15 @@ fn render_dropdown_trigger_left(
     is_secondary: bool,
     palette: NachoPalette,
     group_id: SharedString,
+    scale: f32,
 ) -> AnyElement {
     let mut left = h_flex()
         .items_center()
-        .gap_1p5()
+        .gap(px(4. * scale))
         .min_w_0()
         .overflow_hidden()
-        .text_xs()
+        .text_size(px(13. * scale))
+        .line_height(px(18.))
         .font_weight(FontWeight::MEDIUM);
     if let Some(icon_name) = data.icon {
         let base_color = if is_secondary {
@@ -472,7 +466,7 @@ fn render_dropdown_trigger_left(
         };
         left = left.child(hover_icon(
             icon_name,
-            13.,
+            13. * scale,
             base_color,
             hover_color,
             group_id,
@@ -489,7 +483,7 @@ fn render_dropdown_trigger_left(
         left.child(
             div()
                 .flex_shrink_0()
-                .max_w(px(96.))
+                .max_w(px(96. * scale))
                 .truncate()
                 .child(subtitle.to_owned()),
         )

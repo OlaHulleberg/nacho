@@ -12,7 +12,7 @@ import { RefreshGate } from "./transport.js";
 import { DARK, applyTheme, applyThemePatch } from "./theme.js";
 import { createClientState, fieldState, markInvalidField } from "./state.js";
 import { isTextEntry, matchKeybinding } from "./keybindings.js";
-import { readViewport, trackViewport } from "./mobile.js";
+import { readViewport, trackButtonTouches, trackViewport } from "./mobile.js";
 import { icon } from "./icons.js";
 
 /**
@@ -684,6 +684,7 @@ export function boot(transport, options = {}) {
   };
 
   win.addEventListener("keydown", onKeyDown);
+  const stopButtonTouches = trackButtonTouches(mount);
   const stopViewport = trackViewport(win, (viewport) => {
     ctx.viewport = viewport;
     doc.documentElement.dataset.pointer = viewport.coarse ? "coarse" : "fine";
@@ -719,6 +720,7 @@ export function boot(transport, options = {}) {
       reduced.removeEventListener("change", settleMotion);
       unsubscribe();
       stopViewport();
+      stopButtonTouches();
       win.removeEventListener("keydown", onKeyDown);
       hoverStyle.remove();
     },

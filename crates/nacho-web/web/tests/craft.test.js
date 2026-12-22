@@ -37,6 +37,26 @@ function edit(el, text) {
   el.dispatchEvent(new FakeEvent("input"));
 }
 
+test("touch feedback tracks the held button without firing or trapping a cancelled tap", async () => {
+  const { app, root, transport } = await mount({ root: composer });
+  const button = root.querySelector(".n-attach");
+  const target = button.children[0];
+  const touch = (type, pointerType = "touch") =>
+    target.dispatchEvent(new FakeEvent(type, { bubbles: true, pointerType, isPrimary: true }));
+  touch("pointerdown", "mouse");
+  assert.equal(button.hasAttribute("data-touch-press"), false);
+  for (const end of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    touch("pointerdown");
+    assert.equal(button.hasAttribute("data-touch-press"), true);
+    touch(end);
+    assert.equal(button.hasAttribute("data-touch-press"), false);
+  }
+  assert.equal(transport.actions.length, 0);
+  app.destroy();
+  touch("pointerdown");
+  assert.equal(button.hasAttribute("data-touch-press"), false);
+});
+
 test("a reused composer isolates text, caret and pending images by list identity", async () => {
   const snapshot = { root: conversation("one") };
   const { app, root, paint, transport } = await mount(snapshot);
@@ -88,6 +108,62 @@ for (const button of [true, false]) {
     app.destroy();
   });
 }
+
+test("send and stop block repeat clicks, including before the pending render", async () => {
+  const stop = { type: "action_button", id: "stop", variant: "circle_stop", field_ids: ["body"], action_id: "stop" };
+  const snapshot = { root: { ...composer, bottom_right: [...composer.bottom_right, stop] } };
+  const { app, root, paint, transport, win } = await mount(snapshot);
+  const area = root.querySelector("textarea");
+  const send = root.querySelector(".n-btn-circle-send");
+  assert.equal(send.getAttribute("aria-label"), "Send");
+  assert.equal(send.getAttribute("aria-disabled"), "true");
+  send.click();
+  assert.equal(transport.actions.length, 0);
+  for (const button of [send, root.querySelector(".n-btn-circle-stop")]) {
+    const request = Promise.withResolvers();
+    let calls = 0;
+    transport.dispatchAction = () => { calls++; return request.promise; };
+    edit(area, "hello");
+    button.click();
+    button.click();
+    win.flushFrames();
+    assert.equal(button.getAttribute("disabled"), "");
+    assert.equal(button.getAttribute("aria-busy"), "true");
+    assert.equal(button.classList.contains("is-spinning"), false);
+    assert.equal(area.value, button === send ? "" : "hello");
+    edit(area, "next message");
+    button.click();
+    assert.equal(calls, 1);
+    request.resolve({ ok: true });
+    await paint();
+    assert.equal(button.hasAttribute("disabled"), false);
+    assert.equal(area.value, "next message");
+  }
+  app.destroy();
+});
+
+test("explicit loading blocks every variant and preserves its accessible name", async () => {
+  const variants = ["primary", "secondary", "ghost", "danger", "icon", "compact_icon",
+    "split_primary", "split_menu", "circle_send", "circle_stop"];
+  const children = variants.map((variant) => ({
+    type: "action_button", variant, id: variant, action_id: variant, loading: true,
+    ...(variant.includes("icon") ? { icon: "plus", tooltip: "Add" }
+      : variant.startsWith("circle") ? {} : { label: "Save", tooltip: "Save changes" }),
+  }));
+  const { app, root, transport } = await mount({ root: { type: "column", children } });
+  for (const child of children) {
+    const button = root.querySelector(`[data-surface-id="${child.id}"]`);
+    const name = child.label ?? child.tooltip ?? (child.variant === "circle_send" ? "Send" : "Stop");
+    assert.equal(button.getAttribute("aria-label"), name);
+    assert.equal(button.getAttribute("aria-busy"), "true");
+    assert.equal(button.getAttribute("disabled"), "");
+    assert.ok(button.classList.contains("is-spinning"));
+    assert.ok(button.querySelector(".n-btn-glyph"));
+    button.click();
+  }
+  assert.equal(transport.actions.length, 0);
+  app.destroy();
+});
 
 test("failed dispatch retains image ownership and never resurrects superseded text", () => {
   const state = createClientState();

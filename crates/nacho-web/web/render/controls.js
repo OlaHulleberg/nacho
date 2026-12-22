@@ -69,23 +69,20 @@ function renderActionButton(node, ctx) {
   const fieldIds = node.field_ids ?? [];
   const keys = fieldIds.map((id) => ctx.state.draftKeys.get(id) ?? id);
   const tooltip = node.tooltip?.trim() || undefined;
-  const label = node.label ?? null;
+  const label = node.label?.trim() || null;
   const close = node.icon === "x" && !label && !tooltip;
-  const pending =
-    Boolean(node.loading) ||
-    ctx.state.pendingActions.has(node.id) ||
-    (variant === "circle_send" && fieldIds.some((id) => ctx.state.pendingActions.has(id)));
-  const spinning =
-    Boolean(node.loading) ||
-    ctx.state.pendingSpinners.has(node.id) ||
-    (variant === "circle_send" && fieldIds.some((id) => ctx.state.pendingSpinners.has(id)));
-  const disabled = Boolean(node.disabled) || (!circle && pending);
+  const send = variant === "circle_send";
+  const busy = (/** @type {Set<string>} */ actions) =>
+    actions.has(node.id) || (send && fieldIds.some((id) => actions.has(id)));
+  const pending = Boolean(node.loading) || busy(ctx.state.pendingActions);
+  const spinning = Boolean(node.loading) || busy(ctx.state.pendingSpinners);
+  const disabled = Boolean(node.disabled) || pending;
   const inDrawer = ctx.inDrawer;
-  const empty = () => variant === "circle_send" && fieldIds.length > 0 &&
+  const empty = () => send && fieldIds.length > 0 &&
     !Object.values(collectFields(ctx.state, keys)).some((value) => value.trim()) && !collectImages(ctx.state, keys).length;
   const fire = async (/** @type {MouseEvent} */ event) => {
     event.stopPropagation();
-    if (disabled || empty()) return;
+    if (disabled || busy(ctx.state.pendingActions) || empty()) return;
     if (inDrawer) ctx.closeDrawers();
     let settle;
     let payload = node.payload ?? null;
@@ -96,10 +93,10 @@ function renderActionButton(node, ctx) {
       const images = collectImages(ctx.state, keys);
       if (images.length > 0) merged.images = images;
       payload = merged;
-      if (circle) {
+      if (send) {
         if (images.length === 0 || composersAcceptImages(ctx.state, keys)) settle = takeDrafts(ctx.state, keys);
         ctx.armTailFollow();
-      } else {
+      } else if (!circle) {
         clearMaskedFields(ctx.state, fieldIds);
       }
       ctx.requestRender();
@@ -112,17 +109,23 @@ function renderActionButton(node, ctx) {
   };
   const baseIcon = circle ? node.icon ?? (variant === "circle_stop" ? "square" : "arrow-up") : node.icon;
   const iconName = spinning ? (baseIcon === "refresh-cw" ? "refresh-cw" : "loader-circle") : baseIcon;
-  const iconSize = circle ? (variant === "circle_stop" ? 12 : 15) : variant === "compact_icon" ? 12 : 14;
+  const iconSize = variant === "circle_stop" || variant === "compact_icon" ? 12 : send ? 16 : 14;
+  const iconLabel = node.icon === "x" ? "Close" : node.icon?.includes("<svg") ? undefined : node.icon;
+  const name = label ?? tooltip ?? (send ? "Send" : circle ? "Stop" : iconLabel) ?? node.action_id;
   return h(
     "button",
     {
       type: "button",
-      class: cx("n-btn", close && "n-modal-close", `n-btn-${variant.replace("_", "-")}`, empty() && "is-empty", !circle && label === null && "is-icon-only", pending && "is-pending", spinning && "is-spinning"),
+      class: cx(
+        "n-btn", close && "n-modal-close", `n-btn-${variant.replace("_", "-")}`,
+        empty() && "is-empty", !circle && !label && "is-icon-only",
+        !baseIcon && label && "is-label-only", pending && "is-pending", spinning && "is-spinning",
+      ),
       "data-surface-id": node.id,
-      title: tooltip,
-      "aria-label": tooltip ?? label ?? (node.icon === "x" ? "Close" : node.icon) ?? undefined,
+      title: tooltip ?? label ?? undefined,
+      "aria-label": name,
       "aria-busy": pending ? "true" : undefined,
-      "aria-disabled": empty() ? "true" : undefined,
+      "aria-disabled": disabled || empty() ? "true" : undefined,
       disabled,
       on: { click: fire, mousedown: keepFocus },
     },

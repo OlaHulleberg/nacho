@@ -135,11 +135,23 @@ impl Palette {
     }
 
     pub fn contrast_on_accent(&self) -> Color {
-        if self.is_light {
-            Color::Rgb(255, 255, 255)
-        } else {
-            Color::Rgb(14, 15, 19)
-        }
+        contrast_ink(self.accent)
+    }
+}
+
+pub fn contrast_ink(fill: Color) -> Color {
+    let Color::Rgb(r, g, b) = fill else {
+        return Color::Reset;
+    };
+    let linear = |byte: u8| {
+        let c = f64::from(byte) / 255.;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    let luma = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+    if (luma + 0.05) / 0.05 >= 1.05 / (luma + 0.05) {
+        Color::Rgb(0, 0, 0)
+    } else {
+        Color::Rgb(255, 255, 255)
     }
 }
 

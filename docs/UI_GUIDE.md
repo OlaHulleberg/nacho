@@ -109,8 +109,11 @@ Use Unicode emoji directly in text and Markdown (e.g. `Ready 👍🏽`), not ico
 - `image_gallery`: `{ "type": "image_gallery", "id": "...", "images": [...], "thumb_size": 72 }`
 
 ### Controls & Inputs
-- `action_button`: `{ "type": "action_button", "id": "my-btn", "label": "Run", "icon": "zap", "tooltip": "Click me", "variant": "secondary", "service": "service.my_plugin", "plugin_id": "community.my-plugin", "action_id": "click", "payload": {}, "field_ids": [] }`
-  - `variant`: `primary`, `secondary`, `ghost`, `icon`, `compact_icon`, `circle_send`, `circle_stop`, `danger`
+- `action_button`: `{ "type": "action_button", "id": "my-btn", "label": "Run", "icon": "zap", "tooltip": "Run selected task", "variant": "secondary", "service": "service.my_plugin", "plugin_id": "community.my-plugin", "action_id": "click", "payload": {}, "field_ids": [] }`
+  - Use `primary` for the main action, `secondary` (default) for alternatives, `ghost` for quiet actions and `danger` for destructive ones. Give `icon` and `compact_icon` an action-oriented `tooltip`. Reserve the 22 px compact variant for constrained slots such as row actions.
+  - Pair a `split_primary` action with a `split_menu` dropdown in a horizontal box with zero gap. Give each half a distinct ID and label so they can be activated independently.
+  - For a composer, bind `circle_send` to its `field_ids`. An empty draft cannot be sent. `circle_stop` interrupts without consuming the draft. Both provide default icons.
+  - Set `disabled: true` to make an action unavailable, or `loading: true` to show a spinner and block activation. Keep the same ID, label and icon while work is pending.
 - `toggle_switch`: `{ "type": "toggle_switch", "id": "...", "label": "Enabled", "checked": true, "service": "...", "plugin_id": "...", "action_id": "...", "payload": {} }`
 - `list_item`: `{ "type": "list_item", "id": "...", "icon": "sparkles", "title": "Row", "subtitle": "Sub", "badge": "New", "active": false, "service": "...", "plugin_id": "...", "action_id": "...", "payload": {} }`
 - `collapsible`: `{ "type": "collapsible", "id": "...", "title": "Details", "subtitle": null, "trailing": "ok", "icon": "terminal", "tone": "default", "default_open": false, "children": [] }`
@@ -280,12 +283,14 @@ Align title baselines, use tabular figures for numeric comparisons and preserve 
 
 | Interaction | Enter / exit or completion target (ms) |
 |---|---|
-| Press fill, hover | 60, 100 |
+| Button press, release / hover | 60, 100 |
 | Menu | 140 / 100, travel ≤4 px |
 | Disclosure | 160 / 120 |
 | Sheet | 180 / 140, travel ≤8 px |
 | Drawer and keyed row relocation | 200–220, drawer reveal offset ≤8 px |
 | Submit preview to dock | about 320, full composer distance |
+
+Press enabled action buttons and dropdown triggers to **0.97** of their resting size, centered inside the original hit target. Restore full size on release or cancellation, even when a menu stays open. Keep the pressed fill without scaling for reduced motion and fixed terminal cells.
 
 Use `AnimationSpec` with ease-out and compare painted progress at 25%, 50% and 75% across clients. Check the actual transform and opacity. Use a stable `NodeStyle.key` and `LayoutTransition` for moving siblings, `SubmitPreview` for local acknowledgement. Retarget from current painted positions. Maintain one keyed message through acknowledgement and stream updates, preserve scroll anchors and render received text immediately. Keyboard focus and activation never wait for motion.
 

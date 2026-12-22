@@ -270,18 +270,11 @@ fn activate_hit(state: &mut TuiState, action: HitAction) -> EventOutcome {
     match action {
         HitAction::Dispatch(spec) => {
             state.open_dropdown = None;
-            let clear_multiline = spec.field_ids.len() == 1
-                && state.hit_regions.iter().any(|r| {
-                    matches!(
-                        &r.action,
-                        HitAction::FocusInput {
-                            field_id,
-                            multiline: true,
-                            ..
-                        } if field_id == &spec.field_ids[0]
-                    )
-                });
-            dispatch_spec(state, &spec, clear_multiline)
+            dispatch_spec(state, &spec, false)
+        }
+        HitAction::Submit(spec) => {
+            state.open_dropdown = None;
+            dispatch_spec(state, &spec, true)
         }
         HitAction::FocusInput { .. } => {
             state.open_dropdown = None;
@@ -565,7 +558,10 @@ fn dispatch_spec(state: &mut TuiState, spec: &ActionSpec, clear_inputs: bool) ->
     let req = spec.into_request(fields);
     if clear_inputs {
         for id in &spec.field_ids {
-            if let Some(buf) = state.inputs.get_mut(id) {
+            let composer = state.hit_regions.iter().any(|r| {
+                matches!(&r.action, HitAction::FocusInput { field_id, multiline: true, .. } if field_id == id)
+            });
+            if composer && let Some(buf) = state.inputs.get_mut(id) {
                 buf.clear();
             }
         }

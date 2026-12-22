@@ -401,7 +401,7 @@ fn contrast_ratio(a: Hsla, b: Hsla) -> f64 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
-fn best_contrast_ink(bg: Hsla) -> Hsla {
+pub(crate) fn best_contrast_ink(bg: Hsla) -> Hsla {
     let dark_ink: Hsla = rgb(0x171619).into();
     let light_ink: Hsla = rgb(0xFFFFFF).into();
     if contrast_ratio(dark_ink, bg) >= contrast_ratio(light_ink, bg) {
