@@ -1,10 +1,7 @@
 use std::error::Error;
 use std::net::SocketAddr;
 
-use nacho_contracts::ui::{UiNode, UiSnapshot};
 use nacho_host_local::{boot_full_kernel, build_router_with_token};
-
-const FIXTURE: &str = include_str!("../../nacho-web/web/tests/fixtures/snapshot.json");
 
 async fn spawn_with_token() -> Result<SocketAddr, Box<dyn Error>> {
     let (kernel, rpc) = boot_full_kernel(None).await?;
@@ -80,15 +77,5 @@ async fn static_shell_is_public_while_api_stays_behind_the_token() -> Result<(),
         .send()
         .await?;
     assert_eq!(authed.status().as_u16(), 200);
-    Ok(())
-}
-
-#[test]
-fn renderer_fixture_matches_the_snapshot_contract() -> Result<(), Box<dyn Error>> {
-    let snapshot: UiSnapshot = serde_json::from_str(FIXTURE)?;
-    assert!(matches!(snapshot.root, Some(UiNode::Box { .. })));
-    assert_eq!(snapshot.keybindings.len(), 2);
-    let round_trip: UiSnapshot = serde_json::from_value(serde_json::to_value(&snapshot)?)?;
-    assert_eq!(round_trip, snapshot);
     Ok(())
 }

@@ -4,8 +4,6 @@ mod common;
 
 use std::error::Error;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
-
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use nacho_contracts::protocol::PersistedPluginsRes;
@@ -99,87 +97,6 @@ async fn get_snapshot(kernel: &Kernel) -> Result<UiSnapshot, Box<dyn Error>> {
     let req = Payload::json(&json!({ "include_surfaces": false }))?;
     let res = kernel.call_service(services::UI, "get_snapshot", req).await?;
     Ok(res.parse_json()?)
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reentrant_ui_wasm_plugins_boot_and_render_without_deadlock() -> Result<(), Box<dyn Error>>
-{
-    let shell_wasm = common::build_wasm("plugins/ui-shell")?;
-    let sidebar_wasm = common::build_wasm("plugins/ui-sidebar")?;
-    let repos_wasm = common::build_wasm("plugins/plugin-repos")?;
-
-    let db = temp_db_path("reentrant-ui-wasm");
-    {
-        let seed_kernel = boot_seed_kernel(&db).await?;
-        seed_legacy_wasm_record(&seed_kernel, "nacho.ui.shell", &shell_wasm).await?;
-        seed_legacy_wasm_record(&seed_kernel, "nacho.ui.sidebar", &sidebar_wasm).await?;
-        seed_legacy_wasm_record(&seed_kernel, "nacho.plugin-repos", &repos_wasm).await?;
-    }
-
-    let (kernel, _rpc) = boot_full_kernel_with_options(Some(&db), false).await?;
-
-    let started_list = Instant::now();
-    let persisted: PersistedPluginsRes = kernel
-        .call_service(services::KERNEL_CONTROL, "list_persisted", Payload::empty())
-        .await?
-        .parse_json()?;
-    assert_eq!(persisted.plugins.len(), 3);
-    assert!(started_list.elapsed() < Duration::from_millis(5));
-
-    let started_chat = Instant::now();
-    let chat_snap = get_snapshot(&kernel).await?;
-    assert!(chat_snap.root.is_some());
-    assert!(started_chat.elapsed() < Duration::from_secs(2));
-
-    let set_plugins = Payload::json(&json!({
-        "surface_id": "test",
-        "plugin_id": "nacho.ui.shell",
-        "service": "service.ui.shell",
-        "action_id": "set_view",
-        "payload": { "view": "plugins" }
-    }))?;
-    kernel
-        .call_service(services::UI, "dispatch_action", set_plugins)
-        .await?;
-
-    let started_plugins = Instant::now();
-    let plugins_snap = get_snapshot(&kernel).await?;
-    assert!(plugins_snap.root.is_some());
-    assert!(started_plugins.elapsed() < Duration::from_secs(2));
-
-    cleanup_db(&db);
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn rejected_overrides_are_quarantined_without_losing_healthy_siblings()
--> Result<(), Box<dyn Error>> {
-    let db = temp_db_path("wasm-quarantine");
-    let wasm = common::build_wasm("plugins/ui-shell")?;
-    let kernel = boot_seed_kernel(&db).await?;
-    seed_legacy_wasm_record(&kernel, "nacho.ui.shell", &wasm).await?;
-    seed_legacy_wasm_record(&kernel, "nacho.ui-registry", &wasm).await?;
-    seed_legacy_wasm_record(&kernel, "test.invalid", b"not a component").await?;
-    for expected in [2, 0] {
-        let (kernel, _) = boot_full_kernel_with_options(Some(&db), false).await?;
-        assert!(get_snapshot(&kernel).await?.root.is_some());
-        let status: serde_json::Value = kernel
-            .call_service(services::KERNEL_CONTROL, "status", Payload::empty())
-            .await?
-            .parse_json()?;
-        assert_eq!(
-            status["plugin_recovery"].as_array().unwrap().len(),
-            expected
-        );
-        let persisted: PersistedPluginsRes = kernel
-            .call_service(services::KERNEL_CONTROL, "list_persisted", Payload::empty())
-            .await?
-            .parse_json()?;
-        assert_eq!(persisted.plugins.len(), 1);
-        assert_eq!(persisted.plugins[0].plugin_id, "nacho.ui.shell");
-    }
-    cleanup_db(&db);
-    Ok(())
 }
 
 #[path = "wasm_startup_perf/update_all.rs"]

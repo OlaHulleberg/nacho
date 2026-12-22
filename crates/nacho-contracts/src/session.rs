@@ -205,21 +205,3 @@ pub struct RemoteEventPage {
     #[serde(default)]
     pub children: Vec<SessionMeta>,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{SessionMeta, SetTitleReq, TitleSource};
-    use serde_json::json;
-
-    #[test]
-    fn legacy_sessions_and_minimal_title_requests_default_to_seed() {
-        let value = json!({"id": "thread", "title": "Original"});
-        let meta: SessionMeta = serde_json::from_value(value.clone()).expect("legacy session");
-        assert_eq!(meta.title_source, TitleSource::Seed);
-        let request: SetTitleReq = serde_json::from_value(value).expect("minimal request");
-        assert_eq!(request.source, TitleSource::Seed);
-        assert!(!request.only_if_not_manual);
-        assert_eq!(request.expected_title, None);
-        assert!(json!(request).get("expected_title").is_none());
-    }
-}

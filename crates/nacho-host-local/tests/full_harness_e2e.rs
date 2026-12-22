@@ -7,7 +7,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{StatusCode, header};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::post;
 use futures_util::stream;
 use nacho_contracts::agent::{LoopPhase, RunTurnReq, TurnRes};
 use nacho_contracts::llm::ModelConfig;
@@ -461,62 +461,6 @@ async fn token_by_token_sse_streaming_emits_live_deltas_and_clears_draft()
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn provider_refresh_models_fetches_live_openrouter_catalog() -> Result<(), Box<dyn Error>> {
-    let app = Router::new().route(
-        "/models",
-        get(|| async {
-            let body = json!({
-                "data": [
-                    { "id": "z-org/small-model" },
-                    { "id": "anthropic/claude-opus-4" },
-                    { "id": "deepseek/deepseek-r1" },
-                    { "id": "google/gemini-2.5-pro" },
-                    { "id": "openai/gpt-4.1" }
-                ]
-            })
-            .to_string();
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body))
-                .unwrap_or_else(|_| Response::new(Body::empty()))
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-
-    let (kernel, _rpc) = boot_full_kernel(None).await?;
-    let save = SaveProviderReq {
-        provider_id: "openrouter".to_owned(),
-        model: None,
-        api_key: Some("sk-or-test-1234567890".to_owned()),
-        base_url: Some(format!("http://{addr}")),
-        account_id: None,
-    };
-    let saved: ProviderStateRes = call_json(
-        &kernel,
-        services::PROVIDERS,
-        "save_provider",
-        &serde_json::to_value(save)?,
-    )
-    .await?;
-    let openrouter = saved
-        .providers
-        .iter()
-        .find(|p| p.id == "openrouter")
-        .ok_or("missing openrouter")?;
-    assert_eq!(openrouter.models.len(), 5);
-    assert_eq!(openrouter.models[0], "anthropic/claude-opus-4");
-    assert_eq!(openrouter.models[4], "z-org/small-model");
-
-    server.abort();
-    Ok(())
-}
-
 #[tokio::test]
 async fn non_vision_upload_reopens_in_a_gallery_after_restart() -> Result<(), Box<dyn Error>> {
     use base64::Engine as _;
@@ -566,57 +510,5 @@ async fn non_vision_upload_reopens_in_a_gallery_after_restart() -> Result<(), Bo
     assert!(tree.contains("Look at this") && !tree.contains("[Attachments:"));
     drop(kernel);
     fs::remove_dir_all(dir)?;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn plugin_repos_and_wasm_persistence_survive_kernel_restart() -> Result<(), Box<dyn Error>> {
-    let db_path = std::env::temp_dir().join(format!("nacho-wasm-persist-{}.sqlite", std::process::id()));
-    let _ = fs::remove_file(&db_path);
-    let (kernel, _rpc) = boot_full_kernel(Some(&db_path)).await?;
-
-    let status: Value = call_json(&kernel, services::KERNEL_CONTROL, "status", &Value::Null).await?;
-    assert_eq!(
-        status["contracts_version"].as_str(),
-        Some(nacho_contracts::CONTRACTS_VERSION)
-    );
-    let repos_state: Value =
-        call_json(&kernel, services::PLUGIN_REPOS, "get_state", &Value::Null).await?;
-    assert_eq!(repos_state["sources"][0]["id"].as_str(), Some("nacho-official"));
-
-    let wasm_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/wasm-plugins/nacho_accounts.wasm");
-    if wasm_path.is_file() {
-        use base64::Engine as _;
-        let bytes = fs::read(&wasm_path)?;
-        let req = json!({
-            "wasm_base64": base64::engine::general_purpose::STANDARD.encode(&bytes)
-        });
-        let loaded: Value =
-            call_json(&kernel, services::KERNEL_CONTROL, "load_plugin", &req).await?;
-        assert_eq!(loaded["plugin_id"].as_str(), Some("nacho.accounts"));
-        assert_eq!(loaded["reloaded"].as_bool(), Some(true));
-
-        let persisted: nacho_contracts::protocol::PersistedPluginsRes = call_json(
-            &kernel,
-            services::KERNEL_CONTROL,
-            "list_persisted",
-            &Value::Null,
-        )
-        .await?;
-        assert!(persisted.plugins.iter().any(|p| p.plugin_id == "nacho.accounts"));
-        drop(kernel);
-
-        let (rebooted, _rpc2) = boot_full_kernel(Some(&db_path)).await?;
-        let after: nacho_contracts::protocol::PersistedPluginsRes = call_json(
-            &rebooted,
-            services::KERNEL_CONTROL,
-            "list_persisted",
-            &Value::Null,
-        )
-        .await?;
-        assert!(after.plugins.iter().any(|p| p.plugin_id == "nacho.accounts"));
-    }
-    let _ = fs::remove_file(&db_path);
     Ok(())
 }

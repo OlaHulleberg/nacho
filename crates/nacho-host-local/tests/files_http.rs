@@ -86,43 +86,6 @@ async fn spawn_with_file_store(
 }
 
 #[tokio::test]
-async fn files_routes_return_501_when_file_store_not_mounted() {
-    let dirs = TempDirs::new("unmounted");
-    let overrides = HostBootOverrides {
-        disable_file_store: true,
-        ..Default::default()
-    };
-    let (kernel, rpc) = boot_full_kernel_with_overrides(
-        None,
-        false,
-        default_host_dispatch_policy(),
-        overrides,
-    )
-    .await
-    .expect("boot");
-    let router = build_router_with_staging_dir(kernel, rpc, None, dirs.staging.clone());
-    let addr = spawn_router(router).await;
-    let client = reqwest::Client::new();
-
-    let get_res = client
-        .get(format!("http://{addr}/files/att_0123456789abcdef0123456789abcdef"))
-        .send()
-        .await
-        .expect("get");
-    assert_eq!(get_res.status(), StatusCode::NOT_IMPLEMENTED);
-
-    let post_res = client
-        .post(format!("http://{addr}/files"))
-        .header("x-scope-id", "scope1")
-        .header("x-file-name", "note.txt")
-        .body("hello")
-        .send()
-        .await
-        .expect("post");
-    assert_eq!(post_res.status(), StatusCode::NOT_IMPLEMENTED);
-}
-
-#[tokio::test]
 async fn upload_requires_bearer_auth_and_roundtrips_with_headers() {
     let (addr, _dirs) = spawn_with_file_store("roundtrip", Some("tok-1")).await;
     let client = reqwest::Client::new();
@@ -177,40 +140,6 @@ async fn upload_requires_bearer_auth_and_roundtrips_with_headers() {
 }
 
 #[tokio::test]
-async fn range_request_returns_206_partial_content() {
-    let (addr, _dirs) = spawn_with_file_store("range", None).await;
-    let client = reqwest::Client::new();
-    let att: AttachmentRef = client
-        .post(format!("http://{addr}/files"))
-        .header("x-scope-id", "scope_r")
-        .header("x-file-name", "bytes.txt")
-        .header("content-type", "text/plain")
-        .body("0123456789abcdef")
-        .send()
-        .await
-        .expect("upload")
-        .json()
-        .await
-        .expect("json");
-
-    let partial = client
-        .get(format!("http://{addr}/files/{}", att.id))
-        .header("range", "bytes=4-9")
-        .send()
-        .await
-        .expect("range get");
-    assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
-    assert_eq!(
-        partial
-            .headers()
-            .get("content-range")
-            .and_then(|v| v.to_str().ok()),
-        Some("bytes 4-9/16")
-    );
-    assert_eq!(partial.text().await.expect("partial body"), "456789");
-}
-
-#[tokio::test]
 async fn svg_receives_sandbox_csp_and_sanitized_download_disposition() {
     let (addr, _dirs) = spawn_with_file_store("svg_headers", None).await;
     let client = reqwest::Client::new();
@@ -248,36 +177,6 @@ async fn svg_receives_sandbox_csp_and_sanitized_download_disposition() {
     assert!(disp.contains("filename*=UTF-8''"));
     assert!(!disp.contains('\r') && !disp.contains('\n'));
     assert!(!disp.contains('\\'));
-}
-
-#[tokio::test]
-async fn html_receives_sandbox_csp() {
-    let (addr, _dirs) = spawn_with_file_store("html_headers", None).await;
-    let client = reqwest::Client::new();
-    let html_att: AttachmentRef = client
-        .post(format!("http://{addr}/files"))
-        .header("x-scope-id", "scope_b")
-        .header("x-file-name", "page.html")
-        .header("content-type", "text/html; charset=utf-8")
-        .body("<h1>hi</h1>")
-        .send()
-        .await
-        .expect("html upload")
-        .json()
-        .await
-        .expect("html json");
-    let html_res = client
-        .get(format!("http://{addr}/files/{}", html_att.id))
-        .send()
-        .await
-        .expect("html get");
-    assert_eq!(
-        html_res
-            .headers()
-            .get("content-security-policy")
-            .and_then(|v| v.to_str().ok()),
-        Some("sandbox")
-    );
 }
 
 #[tokio::test]

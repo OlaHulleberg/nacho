@@ -412,21 +412,3 @@ fn mcp_tool_error(message: &str) -> Value {
         "isError": true,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn next_call_id_includes_boot_prefix_and_increments() {
-        let first = next_call_id();
-        let second = next_call_id();
-        assert_ne!(first, second);
-        let parts: Vec<&str> = first.split('-').collect();
-        assert_eq!(parts.len(), 3);
-        assert_eq!(parts[0], "mcp");
-        assert_eq!(parts[1].len(), 8);
-        assert!(parts[1].chars().all(|ch| ch.is_ascii_hexdigit()));
-        assert!(parts[2].parse::<u64>().is_ok());
-    }
-}

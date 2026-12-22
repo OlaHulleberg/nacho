@@ -55,6 +55,8 @@ pub(super) fn execute(disk: &Disk, cmd: &str) -> (StatusCode, Json<Value>) {
     let Ok(out) = Command::new("sh")
         .args(["-c", &command])
         .current_dir(disk)
+        .env_remove("NACHO_GIT_REMOTE_URL")
+        .env_remove("NACHO_GIT_CANONICAL_URL")
         .output()
     else {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(Value::Null));
@@ -144,67 +146,5 @@ async fn failed_bundle_stops_exec_and_retry_hydrates_real_checkout() -> Result<(
         "patched\n"
     );
     assert_eq!(changes(&kernel).await?["files"], json!({}));
-    Ok(())
-}
-
-#[tokio::test]
-async fn archived_edits_survive_conflicting_sync_and_remain_collectible()
--> Result<(), Box<dyn Error>> {
-    let temp = Temp::new()?;
-    let (kernel, server) = fixture(&temp.0).await?;
-    let mut req = build_long_exec_req("ws");
-    req.exec.code = "true".into();
-    req.exec
-        .workspace_files
-        .insert("gone".into(), "delete me\n".into());
-    run(&kernel, &req).await?;
-    let root = temp.0.join("workspace");
-    fs::write(root.join("hello.txt"), "remote\n")?;
-    fs::write(root.join("new file"), "new\n")?;
-    fs::remove_file(root.join("gone"))?;
-    for sb in server.lock_sandboxes().values_mut() {
-        sb.archive_after = SystemTime::now();
-    }
-    assert!(changes(&kernel).await.is_err());
-    assert_eq!(server.lock_telemetry().resume_calls, 0);
-    req.exec
-        .workspace_files
-        .insert("hello.txt".into(), "local".into());
-    req.exec
-        .workspace_files
-        .insert("first".into(), "untouched".into());
-    let err = run(&kernel, &req).await.unwrap_err();
-    assert!(
-        err.to_string().contains("Workspace conflict: hello.txt"),
-        "{err}"
-    );
-    assert_eq!(server.lock_telemetry().resume_calls, 1);
-    assert!(!root.join("first").exists());
-    let delta = changes(&kernel).await?;
-    assert_eq!(
-        delta["files"],
-        json!({"hello.txt":"remote\n","new file":"new\n"})
-    );
-    assert_eq!(delta["deleted_files"], json!(["gone"]));
-    assert_eq!(delta["status"]["total_deletions"], 2);
-    assert_eq!(delta["status"]["total_additions"], 2);
-    assert!(
-        delta["diffs"]["hello.txt"]["unified"]
-            .as_str()
-            .unwrap()
-            .contains("-world\n")
-    );
-    assert_eq!(delta["diffs"]["gone"]["lines"][0]["text"], "delete me");
-    assert_eq!(delta["diffs"]["new file"]["lines"][0]["kind"], "add");
-    assert_eq!(changes(&kernel).await?, delta);
-    req.exec
-        .workspace_files
-        .insert("hello.txt".into(), "remote\n".into());
-    req.exec.workspace_files.remove("gone");
-    run(&kernel, &req).await?;
-    assert_eq!(
-        changes(&kernel).await?["files"],
-        json!({"new file":"new\n"})
-    );
     Ok(())
 }

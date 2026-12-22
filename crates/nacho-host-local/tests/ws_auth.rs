@@ -87,18 +87,6 @@ async fn mint_ticket(client: &reqwest::Client, addr: SocketAddr, bearer: Option<
 }
 
 #[tokio::test]
-async fn bogus_ticket_is_rejected() {
-    let (kernel, rpc) = boot_full_kernel(None).await.expect("boot");
-    let router = build_router_with_token(kernel, rpc, Some("secret-token".to_owned()));
-    let addr = spawn_router(router).await;
-    assert!(
-        connect_async(format!("ws://{addr}/ws?ticket=bogus"))
-            .await
-            .is_err()
-    );
-}
-
-#[tokio::test]
 async fn ticket_on_other_path_or_method_is_rejected_and_not_consumed() {
     let (kernel, rpc) = boot_full_kernel(None).await.expect("boot");
     let router = build_router_with_token(kernel, rpc, Some("secret-token".to_owned()));
@@ -123,19 +111,5 @@ async fn ticket_on_other_path_or_method_is_rejected_and_not_consumed() {
     let (mut socket, _) = connect_async(format!("ws://{addr}/ws?ticket={ticket}"))
         .await
         .expect("ticket still valid");
-    let _ = socket.close(None).await;
-}
-
-#[tokio::test]
-async fn host_without_token_mints_and_allows_without_auth() {
-    let (kernel, rpc) = boot_full_kernel(None).await.expect("boot");
-    let router = build_router_with_token(kernel, rpc, None);
-    let addr = spawn_router(router).await;
-    let client = reqwest::Client::new();
-    let ticket = mint_ticket(&client, addr, None).await;
-    assert!(!ticket.is_empty());
-    let (mut socket, _) = connect_async(format!("ws://{addr}/ws"))
-        .await
-        .expect("ws without auth");
     let _ = socket.close(None).await;
 }

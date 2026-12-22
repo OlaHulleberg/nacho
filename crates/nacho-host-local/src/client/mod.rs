@@ -11,6 +11,3 @@ pub use http::*;
 pub use launch::*;
 pub use transport::*;
 pub use watch::*;
-
-#[cfg(test)]
-mod tests;

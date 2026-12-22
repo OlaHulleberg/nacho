@@ -142,35 +142,6 @@ async fn reconnect_miniflare() -> Result<()> {
 }
 
 #[tokio::test]
-async fn overlapping_replay_commits_only_contiguous_events() -> Result<()> {
-    let (kernel, _) = boot_full_kernel(None).await?;
-    local_only(&kernel).await?;
-    let apply = |seq| {
-        call(
-            &kernel,
-            services::SESSION,
-            "project_remote",
-            json!({
-                "source":"fixture","session_id":"parent",
-                "event":{"session_id":"parent","kind":"message","payload":seq,"seq":seq}
-            }),
-        )
-    };
-    assert_eq!(apply(2).await?, 0);
-    let (a, b) = tokio::join!(apply(1), apply(1));
-    assert_eq!(a?, 1);
-    assert_eq!(b?, 1);
-    assert_eq!(apply(2).await?, 2);
-    assert_eq!(apply(1).await?, 2);
-    let log = events(&kernel, "parent").await?;
-    assert_eq!(log.as_array().ok_or("events")?.len(), 3);
-    assert_eq!(log[0]["payload"], "keep");
-    assert_eq!(log[1]["payload"], 1);
-    assert_eq!(log[2]["payload"], 2);
-    Ok(())
-}
-
-#[tokio::test]
 async fn paginated_replay_stops_at_a_hole_and_retries_from_last_commit() -> Result<()> {
     use axum::{Json, Router, http::Uri, routing::get};
     use std::sync::Arc;

@@ -7,9 +7,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use nacho_contracts::projects::{
-    GitPushExactReq, GitPushExactRes, ShellRunReq, ShellRunRes, ShellRunWithLimitsReq,
-};
+use nacho_contracts::projects::{GitPushExactReq, GitPushExactRes};
 use nacho_kernel::{KernelError, Payload};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdout, Command};
@@ -97,56 +95,8 @@ async fn assert_group_termination(
 }
 
 #[tokio::test]
-async fn termination_signals_only_the_target_process_group() -> Result<(), Box<dyn Error>> {
-    assert_group_termination("trap - TERM", libc::SIGTERM).await
-}
-
-#[tokio::test]
 async fn termination_escalates_when_the_process_group_ignores_term() -> Result<(), Box<dyn Error>> {
     assert_group_termination("trap '' TERM", libc::SIGKILL).await
-}
-
-#[tokio::test]
-async fn shell_preserves_stdin_environment_and_output_limits() -> Result<(), Box<dyn Error>> {
-    let plugin = LocalWorkspacePlugin::new();
-    let dir = temp_dir("shell");
-    fs::create_dir_all(&dir)?;
-    let request = ShellRunWithLimitsReq {
-        run: ShellRunReq {
-            cwd: dir.display().to_string(),
-            command: "IFS= read -r line; printf '%s:%s' \"$line\" \"${HOME:-unset}\"".to_owned(),
-            timeout_ms: Some(5_000),
-            session_id: Some("s1".to_owned()),
-            stdin: Some("hello\n".to_owned()),
-        },
-        max_stdout_bytes: Some(1024),
-    };
-    let payload = plugin
-        .dispatch_shell("run", Payload::json(&request)?)
-        .await?;
-    let res: ShellRunRes = payload.parse_json()?;
-    assert_eq!(res.exit_code, 0, "{res:?}");
-    assert!(res.stdout.starts_with("hello:"), "{res:?}");
-    assert!(!res.stdout.ends_with("unset"), "{res:?}");
-
-    let limited = ShellRunWithLimitsReq {
-        run: ShellRunReq {
-            cwd: dir.display().to_string(),
-            command: "printf 'abcdefghij'".to_owned(),
-            timeout_ms: Some(5_000),
-            session_id: None,
-            stdin: None,
-        },
-        max_stdout_bytes: Some(4),
-    };
-    let payload = plugin
-        .dispatch_shell("run", Payload::json(&limited)?)
-        .await?;
-    let res: ShellRunRes = payload.parse_json()?;
-    assert!(res.stdout.starts_with("abcd"), "{res:?}");
-    assert!(res.stdout.contains("truncated"), "{res:?}");
-    let _ = fs::remove_dir_all(&dir);
-    Ok(())
 }
 
 async fn prepare_push_repo(

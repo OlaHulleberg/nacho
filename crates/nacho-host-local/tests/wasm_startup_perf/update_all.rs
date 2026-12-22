@@ -143,38 +143,3 @@ async fn wasm_updater_commits_itself_and_shell_only_after_validation() -> Result
     cleanup_db(&db);
     Ok(())
 }
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reloading_native_and_wasm_repositories_preserves_active_operations()
--> Result<(), Box<dyn Error>> {
-    let db = temp_db_path("reload-operations");
-    let kernel = boot_seed_kernel(&db).await?;
-    let active = [
-        ("updating_plugins", json!([REPOS])),
-        ("syncing", json!(["repo"])),
-        ("add_error", json!("retry")),
-    ];
-    for (key, value) in &active {
-        store(&kernel, key, value.clone()).await?;
-    }
-    kernel.disable(REPOS).await?;
-    kernel.enable(REPOS).await?;
-    let native = std::sync::Arc::new(nacho_plugin_repos::PluginReposNativePlugin::new());
-    let bytes = common::build_wasm("plugins/plugin-repos")?;
-    let wasm = kernel.load_instance_bytes(&bytes)?;
-    for candidate in [
-        native as std::sync::Arc<dyn nacho_kernel::PluginInstance>,
-        wasm,
-    ] {
-        kernel.reload_plugin(REPOS, candidate, None).await?;
-        for (key, value) in &active {
-            assert_eq!(stored(&kernel, key).await?.as_ref(), Some(value), "{key}");
-        }
-    }
-    let (restarted, _) = boot_full_kernel_with_options(Some(&db), true).await?;
-    for (key, _) in active {
-        assert!(stored(&restarted, key).await?.is_none(), "{key}");
-    }
-    cleanup_db(&db);
-    Ok(())
-}

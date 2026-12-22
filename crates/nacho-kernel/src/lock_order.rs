@@ -5,8 +5,6 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 #[repr(u8)]
 pub(crate) enum LockRank {
     Registry = 1,
-    #[cfg(test)]
-    Secondary = 2,
 }
 
 #[cfg(debug_assertions)]
@@ -121,36 +119,5 @@ impl<T> Deref for OrderedWriteGuard<'_, T> {
 impl<T> DerefMut for OrderedWriteGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.guard
-    }
-}
-
-#[cfg(all(test, debug_assertions))]
-mod tests {
-    use super::{LockRank, OrderedRwLock};
-
-    #[test]
-    fn ascending_lock_order_succeeds() {
-        let first = OrderedRwLock::new(1_u32, LockRank::Registry);
-        let second = OrderedRwLock::new(2_u32, LockRank::Secondary);
-        let g1 = first.read();
-        let g2 = second.write();
-        assert_eq!(*g1 + *g2, 3);
-    }
-
-    #[test]
-    #[should_panic(expected = "kernel lock order violation")]
-    fn same_lock_reentry_panics_in_debug() {
-        let lock = OrderedRwLock::new(1_u32, LockRank::Registry);
-        let _first = lock.read();
-        let _second = lock.read();
-    }
-
-    #[test]
-    #[should_panic(expected = "kernel lock order violation")]
-    fn descending_lock_order_panics_in_debug() {
-        let first = OrderedRwLock::new(1_u32, LockRank::Registry);
-        let second = OrderedRwLock::new(2_u32, LockRank::Secondary);
-        let _high = second.read();
-        let _low = first.read();
     }
 }

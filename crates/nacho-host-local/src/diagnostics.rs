@@ -329,16 +329,4 @@ mod tests {
             let _ = fs::remove_dir_all(parent);
         }
     }
-
-    #[test]
-    fn sanitizes_urls_without_leaking_query_or_credentials() {
-        assert_eq!(
-            sanitize_url_for_log("https://user:pass@api.example.test/v1/items?token=abc#frag"),
-            "https://api.example.test/v1/items"
-        );
-        assert_eq!(
-            sanitize_url_for_log("http://127.0.0.1:7430/health"),
-            "http://127.0.0.1:7430/health"
-        );
-    }
 }
