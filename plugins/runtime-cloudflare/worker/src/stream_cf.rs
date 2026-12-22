@@ -95,7 +95,7 @@ impl Channel {
         }
         if !matches!(
             event["kind"].as_str(),
-            Some("usage_recorded" | "context_updated")
+            Some("usage_recorded" | "context_updated" | "reasoning_summary")
         ) {
             self.drafts.remove(sid);
             if matches!(event["kind"].as_str(), Some("tool_call" | "tool_result"))

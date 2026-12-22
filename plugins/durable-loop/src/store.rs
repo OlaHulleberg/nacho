@@ -113,8 +113,14 @@ pub(crate) async fn append<H: Host>(
     host: &H,
     session_id: &str,
     kind: &str,
-    payload: Value,
+    mut payload: Value,
 ) -> Result<(), HostError> {
+    if matches!(
+        kind,
+        "user_message" | "assistant_message" | "cancelled" | "error" | "empty_response"
+    ) {
+        payload["timestamp_ms"] = json!(crate::driver::now_ms());
+    }
     let request = AppendEventReq {
         session_id: session_id.to_owned(),
         kind: kind.to_owned(),

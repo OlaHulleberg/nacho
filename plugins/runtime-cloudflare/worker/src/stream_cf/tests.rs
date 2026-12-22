@@ -84,6 +84,17 @@ fn snapshot_precedes_fifo_updates_and_tracks_each_session_independently() {
 }
 
 #[test]
+fn reasoning_updates_keep_the_current_draft_for_reconnects() {
+    let hub = StreamHub::default();
+    let _guard = hub.try_begin_turn("s", 0).unwrap();
+    hub.broadcast_delta("s", "Answer");
+    hub.broadcast_event("s", &json!({"kind":"reasoning_summary","seq":1}));
+    let snapshot = next(&mut hub.attach("s").unwrap());
+    assert_eq!(snapshot["seq"], 1);
+    assert_eq!(snapshot["drafts"]["s"], "Answer");
+}
+
+#[test]
 fn full_subscriber_is_dropped_without_stalling_live_subscriber() {
     let hub = StreamHub::default();
     let _guard = hub.try_begin_turn("s", 0).unwrap();

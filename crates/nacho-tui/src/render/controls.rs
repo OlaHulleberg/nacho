@@ -327,24 +327,25 @@ fn render_collapsible<'a>(
     let open = ctx.state.is_collapsible_open(id, *default_open);
     let focused = ctx.is_focused(id);
     let arrow = if open { "▾" } else { "▸" };
-    let bg = if focused {
-        ctx.palette.hover
-    } else {
-        ctx.parent_bg
-    };
+    let bg = if focused { ctx.palette.hover } else { ctx.parent_bg };
     let icon_s = icon
         .as_deref()
         .map(|name| format!("{} ", icons::glyph(name)))
         .unwrap_or_default();
-    let mut label = format!("{arrow} {icon_s}{title}");
-    if let Some(sub) = subtitle.as_deref().filter(|s| !s.is_empty()) {
-        label.push_str(&format!(" · {sub}"));
-    }
-    let suffix = trailing
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(|trail| format!(" ({trail})"))
-        .unwrap_or_default();
+    let (label, suffix) = if icon.is_none() && subtitle.is_none() && trailing.is_none() {
+        (title.clone(), format!(" {arrow}"))
+    } else {
+        let mut label = format!("{arrow} {icon_s}{title}");
+        if let Some(sub) = subtitle.as_deref().filter(|s| !s.is_empty()) {
+            label.push_str(&format!(" · {sub}"));
+        }
+        let suffix = trailing
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|trail| format!(" ({trail})"))
+            .unwrap_or_default();
+        (label, suffix)
+    };
     let available = area.width.saturating_sub(crate::measure::str_cols(&suffix));
     let label = markdown::truncate(&label, usize::from(available.max(5).min(area.width)));
     let header_rect = Rect::new(area.x, area.y, area.width, 1);

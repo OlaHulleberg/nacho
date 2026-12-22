@@ -5,6 +5,7 @@ mod patch;
 pub(crate) mod subagents;
 mod tool_icons;
 mod tools;
+mod turns;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -106,7 +107,7 @@ pub(crate) fn build_with_subagents(
     providers: &ProvidersView,
     sub: SubagentsInput<'_>,
 ) -> Vec<UiNode> {
-    build_history(events, files, providers, sub).nodes
+    build_history(events, files, providers, sub, false).nodes
 }
 
 #[derive(Debug, Clone, Default)]
@@ -120,10 +121,17 @@ pub(crate) fn build_history(
     files: &BTreeMap<String, usize>,
     providers: &ProvidersView,
     sub: SubagentsInput<'_>,
+    running: bool,
 ) -> History {
     let tools = collect_tools(events);
     let plan = subagents::GroupPlan::build(events, sub.tasks, &tools, sub.expanded);
-    let mut nodes = render_events(events, &tools, &plan, providers, sub.now_ms);
+    let ctx = ToolRunCtx {
+        tools: &tools,
+        plan: &plan,
+        providers,
+        now_ms: sub.now_ms,
+    };
+    let mut nodes = render_events(events, ctx, running);
     if !files.is_empty() {
         nodes.push(changed_files(files));
     }
@@ -139,18 +147,9 @@ pub(crate) fn build_history(
     }
 }
 
-fn render_events(
-    events: &[SessionEvent],
-    tools: &ToolIndex,
-    plan: &subagents::GroupPlan,
-    providers: &ProvidersView,
-    now_ms: u64,
-) -> Vec<UiNode> {
+fn render_events(events: &[SessionEvent], ctx: ToolRunCtx<'_>, running: bool) -> Vec<UiNode> {
     let mut state = EventRenderState {
-        tools,
-        plan,
-        providers,
-        now_ms,
+        ctx,
         emitted_groups: BTreeSet::new(),
         nodes: Vec::new(),
         turn_items: Vec::new(),
@@ -158,37 +157,16 @@ fn render_events(
         attachments: attachments::Outputs::default(),
         last_model: None,
     };
-    for (idx, event) in events.iter().enumerate() {
-        if matches!(
-            event.kind.as_str(),
-            "delegated_task_updated" | "context_updated"
-        ) {
-            continue;
-        }
-        if event.kind == "tool_call" {
-            state.record_call(event);
-            continue;
-        }
-        if event.kind == "assistant_attachment" {
-            state.attachments.record(event);
-            continue;
-        }
-        if event.kind == "tool_result" {
-            continue;
-        }
-        state.flush_tools();
-        state.apply_event(idx, events, event);
+    let mut turns = events.chunk_by(|_, next| next.kind != "user_message").peekable();
+    while let Some(turn) = turns.next() {
+        let settled = !running || turns.peek().is_some();
+        state.render_turn(turn, events, settled);
     }
-    state.flush_tools();
-    state.flush_reply();
     state.nodes
 }
 
 struct EventRenderState<'a> {
-    tools: &'a ToolIndex<'a>,
-    plan: &'a subagents::GroupPlan,
-    providers: &'a ProvidersView,
-    now_ms: u64,
+    ctx: ToolRunCtx<'a>,
     emitted_groups: BTreeSet<usize>,
     nodes: Vec<UiNode>,
     turn_items: Vec<UiNode>,
@@ -198,8 +176,42 @@ struct EventRenderState<'a> {
 }
 
 impl<'a> EventRenderState<'a> {
+    fn render_turn(&mut self, turn: &'a [SessionEvent], events: &[SessionEvent], settled: bool) {
+        let terminal = turns::terminal(turn);
+        for event in turn {
+            match event.kind.as_str() {
+                "user_message" => self.apply_user_message(event),
+                "tool_call" => self.record_call(event),
+                "assistant_attachment" => self.attachments.record(event),
+                "assistant_message" | "reasoning_summary" => {
+                    self.flush_tools();
+                    self.turn_items.extend(turns::summary(event));
+                    if event.kind == "assistant_message" {
+                        let last = terminal.is_some_and(|end| end.seq == event.seq);
+                        self.turn_items.push(assistant_message(event, last, &self.attachments));
+                    }
+                }
+                "cancelled" | "empty_response" | "error" => {
+                    self.flush_tools();
+                    self.turn_items.push(match event.kind.as_str() {
+                        "cancelled" => cancelled_note(),
+                        "empty_response" => empty_response_note(event),
+                        _ => error_note(event, retry_source(events, event.seq).is_some()),
+                    });
+                }
+                _ => {}
+            }
+        }
+        self.flush_tools();
+        if settled && let Some(end) = terminal {
+            turns::fold(&mut self.turn_items, &turn[0], end);
+        }
+        self.attachments = attachments::Outputs::default();
+        flush_assistant_turn(&mut self.turn_items, &mut self.nodes);
+    }
+
     fn record_call(&mut self, event: &'a SessionEvent) {
-        if !self.tools.duplicate_calls.contains(&event.seq) {
+        if !self.ctx.tools.duplicate_calls.contains(&event.seq) {
             self.pending_tools.push(event);
         }
     }
@@ -208,44 +220,15 @@ impl<'a> EventRenderState<'a> {
         if self.pending_tools.is_empty() {
             return;
         }
-        let ctx = ToolRunCtx {
-            tools: self.tools,
-            plan: self.plan,
-            providers: self.providers,
-            now_ms: self.now_ms,
-        };
         flush_tool_run(
             &mut self.pending_tools,
-            &ctx,
+            &self.ctx,
             &mut self.emitted_groups,
             &mut self.turn_items,
         );
     }
 
-    fn flush_reply(&mut self) {
-        self.attachments = attachments::Outputs::default();
-        flush_assistant_turn(&mut self.turn_items, &mut self.nodes);
-    }
-
-    fn apply_event(&mut self, idx: usize, events: &[SessionEvent], event: &SessionEvent) {
-        match event.kind.as_str() {
-            "user_message" => self.apply_user_message(event),
-            "assistant_message" => {
-                let show_actions = !next_in_same_turn(&events[idx + 1..]);
-                self.turn_items.push(assistant_message(event, show_actions, &self.attachments));
-            }
-            "cancelled" => self.turn_items.push(cancelled_note()),
-            "empty_response" => self.turn_items.push(empty_response_note(event)),
-            "error" => self.turn_items.push(error_note(
-                event,
-                retry_source(events, event.seq).is_some(),
-            )),
-            _ => {}
-        }
-    }
-
     fn apply_user_message(&mut self, event: &SessionEvent) {
-        self.flush_reply();
         if is_internal_wakeup(event) {
             return;
         }
@@ -254,26 +237,12 @@ impl<'a> EventRenderState<'a> {
                 && prev != &current
             {
                 self.nodes
-                    .push(model_switch::render_switch(prev, &current, self.providers));
+                    .push(model_switch::render_switch(prev, &current, self.ctx.providers));
             }
             self.last_model = Some(current);
         }
         self.nodes.push(user_message(event));
     }
-}
-
-fn next_in_same_turn(rest: &[SessionEvent]) -> bool {
-    for event in rest {
-        match event.kind.as_str() {
-            "tool_result" => continue,
-            "user_message" => return false,
-            "tool_call" | "assistant_message" | "cancelled" | "empty_response" | "error" => {
-                return true;
-            }
-            _ => continue,
-        }
-    }
-    false
 }
 
 fn flush_assistant_turn(turn_items: &mut Vec<UiNode>, out: &mut Vec<UiNode>) {
@@ -844,22 +813,6 @@ fn assistant_message(event: &SessionEvent, show_actions: bool, files: &attachmen
         stream_smooth: false,
     };
     let mut children = Vec::new();
-    if let Some(summary) = event.payload["reasoning_summary"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-    {
-        children.push(UiNode::Collapsible {
-            id: format!("thought-{}", event.seq),
-            title: "Thinking".into(),
-            subtitle: None,
-            trailing: None,
-            icon: Some("sparkles".into()),
-            tone: UiTone::Muted,
-            default_open: false,
-            live: false,
-            children: vec![nodes::text(summary, TextSize::Sm, UiTone::Muted)],
-        });
-    }
     children.push(markdown);
     if show_actions {
         children.extend(files.section(event));

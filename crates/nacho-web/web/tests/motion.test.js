@@ -278,11 +278,15 @@ test("collapsible renders single rotating chevron and animated grid body wrapper
   const coll = root.querySelector(".n-coll");
   assert.ok(coll);
   assert.ok(!coll.classList.contains("is-open"));
-  assert.ok(coll.querySelector(".n-coll-chevron"));
+  const chevron = coll.querySelector(".n-coll-chevron");
+  assert.ok(chevron);
+  assert.equal(coll.querySelector(".n-coll-left").children[1], chevron);
   assert.equal(coll.querySelector(".n-coll-body-wrap"), null);
   coll.querySelector(".n-coll-head").click();
   win.flushFrames();
   assert.ok(coll.classList.contains("is-open"));
+  assert.equal(coll.querySelector(".n-coll-chevron"), chevron);
+  assert.equal(coll.querySelector(".n-coll-head").getAttribute("aria-expanded"), "true");
   assert.ok(coll.querySelector(".n-coll-body-wrap"));
   app.destroy();
 });
@@ -305,6 +309,7 @@ test("collapsible exposes the icon meaning and status without duplicating visibl
   await tick();
   win.flushFrames();
   const button = root.querySelector(".n-coll-head");
+  assert.equal(button.querySelector(".n-coll-left").children[0], button.querySelector(".n-coll-chevron"));
   assert.equal(button.getAttribute("aria-label"), "Move, Page 3, Up, ok");
   assert.equal(button.getAttribute("title"), "Move");
   assert.equal(button.getAttribute("aria-expanded"), "false");

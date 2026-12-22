@@ -484,6 +484,7 @@ fn render_collapsible_left(
     let UiNode::Collapsible {
         title,
         subtitle,
+        trailing,
         icon,
         tone,
         ..
@@ -499,7 +500,17 @@ fn render_collapsible_left(
         .group_hover(group_id.clone(), move |s| s.text_color(palette.text))
         .with_transformation(gpui::Transformation::rotate(angle))
         .flex_shrink_0();
-    let mut left = h_flex().items_center().gap_2().min_w_0().child(chevron);
+    let label = div()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(tone_fg(*tone, palette))
+        .truncate()
+        .child(title.clone());
+    let mut left = h_flex().items_center().gap_2().min_w_0();
+    if icon.is_none() && subtitle.is_none() && trailing.is_none() {
+        return left.child(label).child(chevron).into_any_element();
+    }
+    left = left.child(chevron);
     if let Some(icon_name) = icon {
         let base_color = if *tone == UiTone::Default {
             palette.muted
@@ -519,14 +530,7 @@ fn render_collapsible_left(
             group_id,
         ));
     }
-    left = left.child(
-        div()
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(tone_fg(*tone, palette))
-            .truncate()
-            .child(title.clone()),
-    );
+    left = left.child(label);
     if let Some(sub) = subtitle.as_deref().filter(|s| !s.trim().is_empty()) {
         left = left.child(
             div()

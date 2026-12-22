@@ -1,0 +1,82 @@
+use nacho_contracts::session::SessionEvent;
+use nacho_contracts::ui::{TextSize, UiNode, UiTone};
+
+use crate::nodes;
+
+pub(super) fn terminal(turn: &[SessionEvent]) -> Option<&SessionEvent> {
+    for event in turn.iter().rev() {
+        match event.kind.as_str() {
+            "assistant_message" | "cancelled" | "empty_response" | "error" => return Some(event),
+            "tool_call" | "reasoning_summary" => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+pub(super) fn summary(event: &SessionEvent) -> Option<UiNode> {
+    let field = if event.kind == "reasoning_summary" {
+        "content"
+    } else {
+        "reasoning_summary"
+    };
+    let text = event.payload[field].as_str()?.trim();
+    (!text.is_empty()).then(|| nodes::text(text, TextSize::Sm, UiTone::Muted))
+}
+
+pub(super) fn fold(items: &mut Vec<UiNode>, start: &SessionEvent, end: &SessionEvent) {
+    if start.kind != "user_message" || items.len() < 2 || super::has_active_tool(items) {
+        return;
+    }
+    let Some(reply) = items.pop() else {
+        return;
+    };
+    let work = UiNode::Collapsible {
+        id: format!("turn-work-{}-{}", start.session_id, start.seq),
+        title: elapsed(start, end).map_or_else(
+            || "Worked".into(),
+            |ms| format!("Worked for {}", duration(ms)),
+        ),
+        subtitle: None,
+        trailing: None,
+        icon: None,
+        tone: UiTone::Muted,
+        default_open: false,
+        live: false,
+        children: std::mem::take(items),
+    };
+    items.extend([work, reply]);
+}
+
+fn elapsed(start: &SessionEvent, end: &SessionEvent) -> Option<u64> {
+    let start = start.payload["timestamp_ms"]
+        .as_u64()
+        .filter(|ms| *ms > 0)?;
+    end.payload["timestamp_ms"].as_u64()?.checked_sub(start)
+}
+
+fn duration(ms: u64) -> String {
+    if ms < 1000 {
+        return format!("{}ms", ms.max(1));
+    }
+    if ms < 10_000 {
+        let tenths = (ms + 50) / 100;
+        return format!("{}s", tenths as f64 / 10.0);
+    }
+    let total = ms.saturating_add(500) / 1000;
+    match (total / 3600, total / 60 % 60, total % 60) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, s) => format!("{m}m {s}s"),
+        (h, 0, 0) => format!("{h}h"),
+        (h, 0, s) => format!("{h}h {s}s"),
+        (h, m, s) => format!("{h}h {m}m {s}s"),
+    }
+}
+
+#[test]
+fn work_time_rounds_before_choosing_units() {
+    assert_eq!(duration(410), "410ms");
+    assert_eq!(duration(2520), "2.5s");
+    assert_eq!(duration(59_500), "1m 0s");
+    assert_eq!(duration(3_661_000), "1h 1m 1s");
+}

@@ -218,6 +218,8 @@ function renderCollapsible(node, ctx) {
     class: cx("n-coll-icon", tone !== "default" && "is-toned"),
     color: tone === "default" ? undefined : toneFg(tone),
   }) : null;
+  const titleOnly = !node.icon && !subtitle && !node.trailing;
+  const chevron = icon("chevron-right", 14, { class: "n-coll-chevron" });
   const label = mark?.attrs["aria-label"];
   const name = [label !== node.title && label, node.title, subtitle, node.trailing].filter(Boolean).join(", ");
   const toggle = () => {
@@ -256,10 +258,11 @@ function renderCollapsible(node, ctx) {
       },
       [
         h("span", { class: "n-coll-left" }, [
-          icon("chevron-right", 14, { class: "n-coll-chevron" }),
+          titleOnly ? null : chevron,
           mark,
           h("span", { class: "n-coll-title", style: { color: toneFg(tone) } }, node.title),
           subtitle ? h("span", { class: "n-coll-sub" }, subtitle) : null,
+          titleOnly ? chevron : null,
         ]),
         trailing(node.trailing),
       ],

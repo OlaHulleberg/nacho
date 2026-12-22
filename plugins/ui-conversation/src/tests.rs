@@ -21,6 +21,7 @@ use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::SERVICE;
 
 mod remote;
+mod turns;
 
 #[derive(Default)]
 struct FakeHost {

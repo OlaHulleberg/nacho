@@ -16,7 +16,7 @@ use nacho_contracts::http::{
     HttpMultipartPart, HttpMultipartRequest, HttpRequest, HttpResponse, HttpStreamReq,
     HttpWatchReq, SseDeltaExtractor,
 };
-use nacho_contracts::session::SessionEvent;
+use nacho_contracts::session::{AppendEventReq, SessionEvent};
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvMutation, KvPutReq};
 use nacho_contracts::tools::TurnStatusRes;
 use nacho_contracts::{services, topics};
@@ -365,7 +365,7 @@ struct StreamTracker {
     terminal: Option<(&'static str, Option<String>)>,
     caught_up: bool,
     pending_status: Option<KvPutReq>,
-    pending_segments: Vec<(String, String)>,
+    pending_segments: Vec<AppendEventReq>,
     last_proxy_status: String,
     proxy_status: ProxyStatusState,
     last_flush: Instant,
@@ -427,12 +427,16 @@ impl StreamTracker {
             return;
         }
         if let Some(delta) = spec.extractor.and_then(|ext| ext.extract_line(line)) {
+            self.capture_summary(spec.session_id);
             self.push_delta(spec.session_id.to_owned(), &delta);
             return;
         }
-        if spec.protocol == "acp-proxy" {
-            self.capture_proxy_segment(line, spec.session_id);
-            if let Some(detail) = self.proxy_status.apply_line(line)
+        if spec.protocol == "acp-proxy"
+            && let Some(data) = line.trim().strip_prefix("data:")
+            && let Ok(value) = serde_json::from_str::<Value>(data)
+        {
+            self.capture_proxy_segment(&value, spec.session_id);
+            if let Some(detail) = self.proxy_status.apply(&value)
                 && self.last_proxy_status != detail
             {
                 self.last_proxy_status = detail.clone();
@@ -450,14 +454,24 @@ impl StreamTracker {
         }
     }
 
-    fn capture_proxy_segment(&mut self, line: &str, sid: &str) {
-        let Some(data) = line.trim().strip_prefix("data:") else {
-            return;
-        };
-        let Ok(val) = serde_json::from_str::<Value>(data.trim()) else {
-            return;
-        };
+    fn capture_summary(&mut self, sid: &str) {
+        let summary = std::mem::take(&mut self.proxy_status.reasoning);
+        if !summary.trim().is_empty() {
+            self.pending_segments.push(AppendEventReq {
+                session_id: sid.to_owned(),
+                kind: "reasoning_summary".to_owned(),
+                payload: json!({ "content": summary }),
+            });
+        }
+    }
+
+    fn capture_proxy_segment(&mut self, val: &Value, sid: &str) {
         let kind = val.get("type").and_then(Value::as_str);
+        if matches!(kind, Some("tool_result" | "status" | "done" | "error")) {
+            self.capture_summary(sid);
+            return;
+        }
+        let buffered_first = self.drafts.contains_key(sid);
         let segment = match kind {
             Some("assistant_segment") => {
                 let buffered = self.drafts.remove(sid).unwrap_or_default();
@@ -475,8 +489,18 @@ impl StreamTracker {
             }
             _ => return,
         };
+        if !buffered_first {
+            self.capture_summary(sid);
+        }
         if !segment.trim().is_empty() {
-            self.pending_segments.push((sid.to_owned(), segment));
+            self.pending_segments.push(AppendEventReq {
+                session_id: sid.to_owned(),
+                kind: "assistant_message".to_owned(),
+                payload: json!({ "role": "assistant", "content": segment }),
+            });
+        }
+        if buffered_first {
+            self.capture_summary(sid);
         }
     }
 
@@ -532,12 +556,16 @@ struct ProxyStatusState {
 }
 
 impl ProxyStatusState {
+    #[cfg(test)]
     fn apply_line(&mut self, line: &str) -> Option<String> {
         let data = line.trim().strip_prefix("data:")?.trim();
-        let val: Value = serde_json::from_str(data).ok()?;
+        self.apply(&serde_json::from_str(data).ok()?)
+    }
+
+    fn apply(&mut self, val: &Value) -> Option<String> {
         match val.get("type").and_then(Value::as_str)? {
-            "status" => self.apply_status(&val),
-            "thinking" => self.apply_thinking(&val),
+            "status" => self.apply_status(val),
+            "thinking" => self.apply_thinking(val),
             "tool_call" => {
                 self.reasoning.clear();
                 let tool = val
@@ -754,6 +782,8 @@ async fn stream_body(
         }
     }
     if let Some(ref ctx) = ctx {
+        tracker.capture_summary(spec.session_id);
+        flush_segments(ctx, &mut tracker).await?;
         flush_pending(ctx, &mut tracker).await;
     }
     Ok(tracker)
@@ -797,16 +827,13 @@ async fn flush_segments(
     ctx: &Context,
     tracker: &mut StreamTracker,
 ) -> Result<(), KernelError> {
-    for (sid, text) in std::mem::take(&mut tracker.pending_segments) {
-        let req = nacho_contracts::session::AppendEventReq {
-            session_id: sid.clone(),
-            kind: "assistant_message".to_owned(),
-            payload: json!({ "role": "assistant", "content": text }),
-        };
+    for req in std::mem::take(&mut tracker.pending_segments) {
         let _ = ctx
             .call_service(services::SESSION, "append_event", Payload::json(&req)?)
             .await;
-        clear_draft(ctx, tracker, &sid).await?;
+        if req.kind == "assistant_message" && !tracker.drafts.contains_key(&req.session_id) {
+            clear_draft(ctx, tracker, &req.session_id).await?;
+        }
     }
     Ok(())
 }
@@ -851,8 +878,10 @@ async fn flush_frames(
             }
             TurnFrame::Event { event } => {
                 let sid = event.session_id.clone();
-                let keep_draft =
-                    matches!(event.kind.as_str(), "usage_recorded" | "context_updated");
+                let keep_draft = matches!(
+                    event.kind.as_str(),
+                    "usage_recorded" | "context_updated" | "reasoning_summary"
+                );
                 if replay.live(ctx, &mut tracker.cursors, &event, live).await? && !keep_draft {
                     exec::clear(ctx, tracker, &event).await?;
                     clear_draft(ctx, tracker, &sid).await?;
@@ -1234,6 +1263,54 @@ mod tests {
             apply(r#"data: {"type":"status","detail":"Starting..."}"#).as_deref(),
             Some("Starting...")
         );
+    }
+
+    #[test]
+    fn proxy_commits_ordered_summary_blocks_without_raw_reasoning_or_draft_loss() {
+        let extractor = SseDeltaExtractor::Pointer {
+            matches: vec![nacho_contracts::http::SseMatchClause {
+                pointer: "/type".into(),
+                equals: "delta".into(),
+            }],
+            pointer: "/text".into(),
+        };
+        let spec = StreamSpec {
+            session_id: "s",
+            protocol: "acp-proxy",
+            extractor: Some(&extractor),
+            replay: None,
+            passive: false,
+        };
+        let mut tracker = StreamTracker::new();
+        let data = br#"data: {"type":"thinking","detail":"Look","kind":"summary"}
+data: {"type":"thinking","detail":"Looking","kind":"summary"}
+data: {"type":"thinking","detail":" here","kind":"summary"}
+data: {"type":"thinking","detail":"hidden","kind":"raw"}
+data: {"type":"tool_call","tool":"read_file"}
+data: {"type":"tool_result"}
+data: {"type":"thinking","detail":"Found it"}
+data: {"type":"delta","text":"Checking"}
+data: {"type":"thinking","detail":"Next","kind":"summary"}
+data: {"type":"assistant_segment","text":"Checking"}
+data: {"type":"thinking","detail":"Final check","kind":"summary"}
+data: {"type":"delta","text":"Answer"}
+data: {"type":"done"}
+"#;
+        for chunk in data.chunks(37) {
+            tracker.push_chunk(chunk, &spec);
+        }
+        let segments: Vec<_> = tracker.pending_segments.iter().map(|req| {
+            assert_eq!(req.session_id, "s");
+            (req.kind.as_str(), req.payload["content"].as_str().unwrap())
+        }).collect();
+        assert_eq!(segments, [
+            ("reasoning_summary", "Looking here"),
+            ("reasoning_summary", "Found it"),
+            ("assistant_message", "Checking"),
+            ("reasoning_summary", "Next"),
+            ("reasoning_summary", "Final check"),
+        ]);
+        assert_eq!(tracker.drafts["s"], "Answer");
     }
 
     #[test]

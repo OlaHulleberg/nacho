@@ -54,10 +54,12 @@ struct CachedEventUi {
     latest_context: Option<(u64, Option<u64>)>,
     files: BTreeMap<String, usize>,
     history: events::History,
+    running: bool,
     events: Arc<[SessionEvent]>,
 }
 
 struct EventsRenderInputs<'a> {
+    running: bool,
     files: &'a BTreeMap<String, usize>,
     providers: &'a providers::ProvidersView,
     tasks: &'a [TaskView],
@@ -89,6 +91,7 @@ fn build_and_store(
             expanded: input.expanded,
             now_ms: input.now_ms,
         },
+        input.running,
     );
     store_events_cache(CachedEventUi {
         session_id: chunk.session_id,
@@ -100,6 +103,7 @@ fn build_and_store(
         latest_context: chunk.latest_context,
         files: input.files.clone(),
         history: built.clone(),
+        running: input.running,
         events: chunk.events,
     });
     built
@@ -117,6 +121,7 @@ enum LoadedEvents {
         latest_context: Option<(u64, Option<u64>)>,
         files: BTreeMap<String, usize>,
         history: events::History,
+        running: bool,
         events: Arc<[SessionEvent]>,
     },
     Fresh {
@@ -185,9 +190,11 @@ impl LoadedEvents {
                 latest_context,
                 files: cached_files,
                 history,
+                running,
                 events,
             } => {
-                if &cached_files == input.files
+                if running == input.running
+                    && &cached_files == input.files
                     && providers_fp == pfp
                     && subagents_fp == input.subagents_fp
                 {
@@ -809,6 +816,7 @@ fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
         return (root, frame);
     }
     let mut history = ctx.inputs.loaded_events.into_history(&EventsRenderInputs {
+        running: ctx.inputs.running && ctx.inputs.pending.is_none(),
         files: &ctx.files,
         providers: &ctx.inputs.providers,
         tasks: &ctx.inputs.task_views,
@@ -1122,6 +1130,7 @@ fn cached_events_by_tail(session_id: &str, tail_fp: Option<(usize, u64)>) -> Opt
         session_id: session_id.to_owned(),
         fingerprint: cached.fingerprint,
         tail_fp: cached.tail_fp,
+        running: cached.running,
         providers_fp: cached.providers_fp,
         subagents_fp: cached.subagents_fp,
         has_events: cached.has_events,
@@ -1146,6 +1155,7 @@ fn cached_events_by_raw(
         session_id: session_id.to_owned(),
         fingerprint,
         tail_fp,
+        running: cached.running,
         providers_fp: cached.providers_fp,
         subagents_fp: cached.subagents_fp,
         has_events: cached.has_events,
