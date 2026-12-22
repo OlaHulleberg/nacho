@@ -129,17 +129,16 @@ async fn prebuilt_deploy_from_empty_checkout() -> Result<()> {
     if let Some(root) = std::env::var_os(FIXTURE) {
         return exercise(Path::new(&root)).await;
     }
+    let component = common::build_wasm("plugins/runtime-cloudflare")?;
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| common::repo_root().join("target/wasm-test-builds/shared/cache"));
     for mode in [
         "login", "headless", "invalid", "missing", "tamper", "wasm", "plugin",
     ] {
         let Fixture(ref root) = fixture()?;
         if matches!(mode, "wasm" | "plugin") {
-            let component = common::build_wasm_plugin(
-                "plugins/runtime-cloudflare",
-                "nacho_runtime_cloudflare",
-                "runtime-cloudflare",
-            )?;
-            fs::write(root.join("plugin.wasm"), component)?;
+            fs::write(root.join("plugin.wasm"), &component)?;
         }
         let url = release_server(root.clone()).await?;
         let mut child = tokio::process::Command::new(std::env::current_exe()?);
@@ -153,6 +152,7 @@ async fn prebuilt_deploy_from_empty_checkout() -> Result<()> {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", root)
+            .env("XDG_CACHE_HOME", &cache)
             .env(FIXTURE, root)
             .env("NACHO_CF_WORKER_BUNDLE_URL", url)
             .env("MODE", mode)

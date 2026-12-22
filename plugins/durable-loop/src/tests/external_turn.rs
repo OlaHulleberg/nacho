@@ -196,6 +196,35 @@ fn dispatch_clear(host: &ExternalHost) -> ClearRes {
 }
 
 #[test]
+fn external_turn_only_forwards_inline_bytes_to_vision_models() {
+    let host = ExternalHost::default();
+    host.set_answer("reply");
+    for vision in [true, false] {
+        let mut req = request(4, None);
+        req.supports_vision = Some(vision);
+        req.images.push(nacho_contracts::llm::ImageAttachment {
+            id: "att_1".into(),
+            name: "shot.png".into(),
+            mime_type: "image/png".into(),
+            size_bytes: 8,
+            data_base64: "iVBORw0KGgo=".into(),
+        });
+        block_on(driver::run_turn(&host, req)).expect("turn");
+    }
+    let requests = host.ext_requests.lock().unwrap();
+    assert_eq!(requests[0].prompt, "hello");
+    assert_eq!(requests[0].images[0].data_base64, "iVBORw0KGgo=");
+    assert_eq!(requests[1].prompt, "hello\n[image omitted]");
+    assert!(requests[1].images.is_empty());
+    let events = host.fake.events.lock().unwrap();
+    let previews = events
+        .iter()
+        .filter(|(kind, payload)| kind == "user_message" && payload["images"][0]["id"] == "att_1")
+        .count();
+    assert_eq!(previews, 2);
+}
+
+#[test]
 fn external_turn_sets_fresh_flag_across_turns_and_clear() {
     let host = ExternalHost::default();
     host.set_answer("reply");
@@ -402,6 +431,29 @@ fn user_messages(host: &ExternalHost) -> Vec<String> {
         .filter(|(kind, _)| kind == "user_message")
         .filter_map(|(_, payload)| payload["content"].as_str().map(str::to_owned))
         .collect()
+}
+
+#[test]
+fn queued_automation_keeps_attribution_when_an_external_turn_drains_it() {
+    let host = ExternalHost {
+        hold_external: AtomicBool::new(true),
+        ..Default::default()
+    };
+    host.set_answer("done");
+    let mut turn = std::pin::pin!(driver::run_turn(&host, request(4, None)));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(turn.as_mut().poll(&mut context), Poll::Pending));
+    let source = json!({"id":"a","kind":"listener","name":"Review","event":"pull_request"});
+    let input = json!({"session_id":"session","content":"Review #9","automation":source});
+    block_on(api::dispatch(&host, services::LOOP, "steer", input)).unwrap();
+    host.hold_external.store(false, Ordering::Relaxed);
+    host.release.notify_one();
+    assert_eq!(block_on(turn).unwrap().turn_id, 2);
+    let events = host.fake.events.lock().unwrap();
+    let prompts: Vec<_> = events.iter().filter(|(kind, _)| kind == "user_message").collect();
+    assert!(prompts[0].1.get("automation").is_none());
+    assert_eq!(prompts[1].1["automation"], source);
+    assert_eq!(host.ext_requests.lock().unwrap()[1].prompt, "Review #9");
 }
 
 #[test]

@@ -1,8 +1,9 @@
 mod composer;
+mod images;
 mod suggest;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use nacho_contracts::agent::{
     FollowUpItem, FollowUpListReq, FollowUpListRes, FollowUpMode,
@@ -53,7 +54,7 @@ struct CachedEventUi {
     latest_context: Option<(u64, Option<u64>)>,
     files: BTreeMap<String, usize>,
     history: events::History,
-    raw: Vec<u8>,
+    events: Arc<[SessionEvent]>,
 }
 
 struct EventsRenderInputs<'a> {
@@ -71,17 +72,16 @@ struct CacheChunk {
     tail_fp: Option<(usize, u64)>,
     has_events: bool,
     latest_context: Option<(u64, Option<u64>)>,
-    raw: Vec<u8>,
+    events: Arc<[SessionEvent]>,
 }
 
 fn build_and_store(
     chunk: CacheChunk,
     input: &EventsRenderInputs<'_>,
     providers_fp: u64,
-    events: &[SessionEvent],
 ) -> events::History {
     let built = events::build_history(
-        events,
+        &chunk.events,
         input.files,
         input.providers,
         events::SubagentsInput {
@@ -100,7 +100,7 @@ fn build_and_store(
         latest_context: chunk.latest_context,
         files: input.files.clone(),
         history: built.clone(),
-        raw: chunk.raw,
+        events: chunk.events,
     });
     built
 }
@@ -117,14 +117,13 @@ enum LoadedEvents {
         latest_context: Option<(u64, Option<u64>)>,
         files: BTreeMap<String, usize>,
         history: events::History,
-        raw: Vec<u8>,
+        events: Arc<[SessionEvent]>,
     },
     Fresh {
         session_id: String,
         fingerprint: (usize, u64),
         tail_fp: Option<(usize, u64)>,
-        raw: Vec<u8>,
-        events: Vec<SessionEvent>,
+        events: Arc<[SessionEvent]>,
     },
 }
 
@@ -135,8 +134,7 @@ impl LoadedEvents {
         };
         match self {
             Self::Empty => false,
-            Self::Cached { raw, .. } => parse_events_bytes(raw).iter().any(recorded),
-            Self::Fresh { events, .. } => events.iter().any(recorded),
+            Self::Cached { events, .. } | Self::Fresh { events, .. } => events.iter().any(recorded),
         }
     }
 
@@ -187,7 +185,7 @@ impl LoadedEvents {
                 latest_context,
                 files: cached_files,
                 history,
-                raw,
+                events,
             } => {
                 if &cached_files == input.files
                     && providers_fp == pfp
@@ -195,7 +193,6 @@ impl LoadedEvents {
                 {
                     return history;
                 }
-                let events = parse_events_bytes(&raw);
                 build_and_store(
                     CacheChunk {
                         session_id,
@@ -203,18 +200,16 @@ impl LoadedEvents {
                         tail_fp,
                         has_events,
                         latest_context,
-                        raw,
+                        events,
                     },
                     input,
                     pfp,
-                    &events,
                 )
             }
             Self::Fresh {
                 session_id,
                 fingerprint,
                 tail_fp,
-                raw,
                 events,
             } => {
                 let has_events = !events.is_empty();
@@ -226,11 +221,10 @@ impl LoadedEvents {
                         tail_fp,
                         has_events,
                         latest_context,
-                        raw,
+                        events,
                     },
                     input,
                     pfp,
-                    &events,
                 )
             }
         }
@@ -1099,16 +1093,22 @@ async fn load_events<H: Host>(
         return Ok(LoadedEvents::Empty);
     };
     let fingerprint = (raw.len(), fnv1a_64(&raw));
-    if let Some(cached) = cached_events_by_raw(&session_id, fingerprint, tail_fp, &raw) {
+    if let Some(cached) = cached_events_by_raw(&session_id, fingerprint, tail_fp) {
         return Ok(cached);
     }
-    let events = parse_events_bytes(&raw);
+    let mut events = parse_events_bytes(&raw);
+    let previous = events_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|cached| cached.session_id == session_id)
+        .map(|cached| Arc::clone(&cached.events));
+    images::restore(host, &mut events, previous.as_deref().unwrap_or_default()).await;
     Ok(LoadedEvents::Fresh {
         session_id,
         fingerprint,
         tail_fp,
-        raw,
-        events,
+        events: events.into(),
     })
 }
 
@@ -1128,7 +1128,7 @@ fn cached_events_by_tail(session_id: &str, tail_fp: Option<(usize, u64)>) -> Opt
         latest_context: cached.latest_context,
         files: cached.files.clone(),
         history: cached.history.clone(),
-        raw: cached.raw.clone(),
+        events: Arc::clone(&cached.events),
     })
 }
 
@@ -1136,7 +1136,6 @@ fn cached_events_by_raw(
     session_id: &str,
     fingerprint: (usize, u64),
     tail_fp: Option<(usize, u64)>,
-    raw: &[u8],
 ) -> Option<LoadedEvents> {
     let guard = events_cache().lock().unwrap_or_else(|e| e.into_inner());
     let cached = guard.as_ref()?;
@@ -1153,7 +1152,7 @@ fn cached_events_by_raw(
         latest_context: cached.latest_context,
         files: cached.files.clone(),
         history: cached.history.clone(),
-        raw: raw.to_vec(),
+        events: Arc::clone(&cached.events),
     })
 }
 

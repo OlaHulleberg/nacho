@@ -8,6 +8,7 @@ use crate::compact;
 
 fn refresh() -> PreModelMessage {
     PreModelMessage {
+        automation: None,
         content: "updated context".to_owned(),
         images: Vec::new(),
         attachments: Vec::new(),
@@ -111,6 +112,7 @@ fn hidden_steer_still_continues_alone_or_with_a_context_refresh() {
 #[test]
 fn visible_input_always_requests_an_answer_even_if_marked_context_only() {
     let visible = PreModelMessage {
+        automation: None,
         content: "one more question".to_owned(),
         visible: true,
         ..refresh()

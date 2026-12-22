@@ -1214,10 +1214,14 @@ pub(crate) fn authorize_proxy(
 ) -> Result<(), HostError> {
     if method == "integration_settings"
         && input["action"].as_str().is_some_and(|action| {
-            action
-                .trim()
-                .replace('_', "-")
-                .eq_ignore_ascii_case("api-request")
+            matches!(
+                action
+                    .trim()
+                    .replace('_', "-")
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "api-request" | "sync-hook" | "pull-hook"
+            )
         })
         && caller != Some("nacho.github")
     {
@@ -1299,7 +1303,12 @@ async fn integration_settings<H: Host>(
             data: Some(parsed),
         });
     }
-    if !status_action && req.action != "api-request" {
+    if !status_action
+        && !matches!(
+            req.action.as_str(),
+            "api-request" | "sync-hook" | "pull-hook"
+        )
+    {
         let _ = emit_updated(host).await;
     }
     encode(&IntegrationSettingsRes {

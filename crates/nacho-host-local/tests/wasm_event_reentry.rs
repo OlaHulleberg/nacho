@@ -137,11 +137,7 @@ async fn storage(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
 #[tokio::test(flavor = "multi_thread")]
 async fn wasm_plugin_that_emits_to_itself_while_mounting_does_not_deadlock()
 -> Result<(), Box<dyn Error>> {
-    let wasm = common::build_wasm_plugin(
-        "crates/nacho-host-local/tests/fixtures/emit-on-mount",
-        "nacho_test_emit_on_mount",
-        "emit-on-mount",
-    )?;
+    let wasm = common::build_wasm("crates/nacho-host-local/tests/fixtures/emit-on-mount")?;
     let loader = Arc::new(WasmtimeLoader::new(tokio::runtime::Handle::current())?);
     let kernel = Kernel::with_loader(loader);
     storage(&kernel).await?;
@@ -161,11 +157,7 @@ async fn wasm_plugin_that_emits_to_itself_while_mounting_does_not_deadlock()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wasm_plugin_calling_service_that_emits_subscribed_topic_does_not_deadlock()
 -> Result<(), Box<dyn Error>> {
-    let wasm = common::build_wasm_plugin(
-        "crates/nacho-host-local/tests/fixtures/emit-on-mount",
-        "nacho_test_emit_on_mount",
-        "emit-on-mount",
-    )?;
+    let wasm = common::build_wasm("crates/nacho-host-local/tests/fixtures/emit-on-mount")?;
     let policy = DispatchPolicy::default()
         .with_class_timeout(CallClass::Standard, Some(Duration::from_millis(300)));
     let loader = Arc::new(WasmtimeLoader::new(tokio::runtime::Handle::current())?);
@@ -257,11 +249,7 @@ impl PluginInstance for GateService {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn event_emitted_from_another_task_while_wasm_plugin_is_busy_queues_without_blocking()
 -> Result<(), Box<dyn Error>> {
-    let wasm = common::build_wasm_plugin(
-        "crates/nacho-host-local/tests/fixtures/emit-on-mount",
-        "nacho_test_emit_on_mount",
-        "emit-on-mount",
-    )?;
+    let wasm = common::build_wasm("crates/nacho-host-local/tests/fixtures/emit-on-mount")?;
     let loader = Arc::new(WasmtimeLoader::new(tokio::runtime::Handle::current())?);
     let kernel = Arc::new(Kernel::with_loader(loader));
     storage(&kernel).await?;
@@ -315,15 +303,8 @@ async fn pooled_self_emit_survives_nested_and_independent_wasm_roots() -> Result
     let loader = Arc::new(WasmtimeLoader::new(tokio::runtime::Handle::current())?);
     let kernel = Kernel::with_loader(loader);
     storage(&kernel).await?;
-    for (path, name) in [
-        ("emit-on-mount", "nacho_test_emit_on_mount"),
-        ("caller-identity", "nacho_test_caller_identity"),
-    ] {
-        let bytes = common::build_wasm_plugin(
-            &format!("crates/nacho-host-local/tests/fixtures/{path}"),
-            name,
-            path,
-        )?;
+    for path in ["emit-on-mount", "caller-identity"] {
+        let bytes = common::build_wasm(&format!("crates/nacho-host-local/tests/fixtures/{path}"))?;
         kernel.load_bytes(&bytes, Payload::empty()).await?;
     }
     assert_eq!(received(&kernel).await?, 1);

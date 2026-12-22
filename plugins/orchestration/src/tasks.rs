@@ -265,8 +265,8 @@ pub(crate) async fn execute_task<H: Host>(
         host,
         &task.child_session_id,
         prompt,
-        resolved.config,
-        resolved.context_window,
+        resolved,
+        None,
     )
     .await;
     let _ = store::set_task_executing(host, task_id, false).await;
@@ -423,6 +423,7 @@ async fn try_wake_parent_attempt<H: Host>(
         .unwrap_or(0);
     let message = format_completion_notice(&prepared, remaining);
     let request = ExecuteThreadTurnReq {
+        automation: None,
         thread_id: parent_session_id.to_owned(),
         message,
         caller_session_id: Some(parent_session_id.to_owned()),

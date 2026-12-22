@@ -18,8 +18,7 @@ async fn list_accounts(kernel: &Kernel) -> Result<ListAccountsRes, Box<dyn Error
 
 #[tokio::test(flavor = "multi_thread")]
 async fn wasm_reactive_di_hotswap_toggle_and_zero_leak() -> Result<(), Box<dyn Error>> {
-    let accounts_wasm =
-        common::build_wasm_plugin("plugins/accounts", "nacho_accounts", "accounts")?;
+    let accounts_wasm = common::build_wasm("plugins/accounts")?;
 
     let loader = Arc::new(WasmtimeLoader::new(tokio::runtime::Handle::current())?);
     let kernel = Kernel::with_loader(loader);

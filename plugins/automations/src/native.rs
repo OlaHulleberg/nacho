@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use nacho_contracts::services;
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
@@ -10,12 +10,33 @@ use crate::manifest::{ID, PROVIDES, REQUIRES, TICK_TOPIC, VERSION};
 
 pub struct AutomationsNativePlugin {
     ctx: Mutex<Option<Context>>,
+    origin: Arc<OnceLock<String>>,
 }
 
 impl AutomationsNativePlugin {
     pub fn new() -> Self {
         Self {
             ctx: Mutex::new(None),
+            origin: Arc::default(),
+        }
+    }
+
+    pub fn with_origin(mut self, origin: Arc<OnceLock<String>>) -> Self {
+        self.origin = origin;
+        self
+    }
+
+    pub async fn receive_verified(&self, req: crate::webhook::Request) -> u16 {
+        let Ok(ctx) = self.context() else { return 503 };
+        crate::listener::receive(&self.host(ctx), req)
+            .await
+            .unwrap_or(503)
+    }
+
+    fn host(&self, ctx: Context) -> ContextHost {
+        ContextHost {
+            ctx,
+            origin: self.origin.clone(),
         }
     }
 
@@ -36,9 +57,14 @@ impl Default for AutomationsNativePlugin {
 
 struct ContextHost {
     ctx: Context,
+    origin: Arc<OnceLock<String>>,
 }
 
 impl Host for ContextHost {
+    fn public_origin(&self) -> &str {
+        self.origin.get().map_or("", String::as_str)
+    }
+
     fn call<'a>(
         &'a self,
         service: &'a str,
@@ -102,8 +128,10 @@ impl PluginInstance for AutomationsNativePlugin {
         Box::pin(async move {
             let _ = ctx.provide_service(services::AUTOMATIONS)?;
             ctx.subscribe(TICK_TOPIC)?;
+            ctx.subscribe(crate::listener::TOPIC)?;
+            ctx.subscribe(crate::listener::POLL)?;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx.clone());
-            let host = ContextHost { ctx };
+            let host = self.host(ctx);
             api::mount(&host).await.map_err(kernel_error)?;
             Ok(())
         })
@@ -117,23 +145,36 @@ impl PluginInstance for AutomationsNativePlugin {
                 .unwrap_or_else(|error| error.into_inner())
                 .take();
             if let Some(ctx) = ctx {
-                let host = ContextHost { ctx };
+                let host = self.host(ctx);
                 let _ = api::unmount(&host).await;
             }
             Ok(())
         })
     }
 
-    fn invoke_service<'a>(
+    fn invoke_service_with_caller<'a>(
         &'a self,
+        caller: &'a nacho_kernel::Caller,
         service: &'a str,
         method: &'a str,
         input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             let ctx = self.context()?;
-            let host = ContextHost { ctx };
+            let host = self.host(ctx);
             let value = request_json(&input)?;
+            if service == services::AUTOMATIONS && method == "apply_listener" {
+                if caller.plugin_id() != Some("nacho.github") {
+                    return Err(KernelError::plugin(
+                        "forbidden_caller",
+                        "GitHub approval required",
+                    ));
+                }
+                let output = crate::listener::apply(&host, value)
+                    .await
+                    .map_err(kernel_error)?;
+                return Payload::json(&output);
+            }
             let output = api::dispatch(&host, service, method, value)
                 .await
                 .map_err(kernel_error)?;
@@ -144,17 +185,30 @@ impl PluginInstance for AutomationsNativePlugin {
     fn on_event<'a>(
         &'a self,
         topic: &'a str,
-        _data: Payload,
+        data: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
-            if topic != TICK_TOPIC {
-                return Ok(());
-            }
             let Ok(ctx) = self.context() else {
                 return Ok(());
             };
-            let host = ContextHost { ctx };
-            api::tick(&host).await;
+            let host = self.host(ctx);
+            if topic == crate::listener::POLL {
+                let payload = request_json(&data)?;
+                if let Some(id) = payload["id"].as_str() {
+                    crate::listener::poll(&host, id)
+                        .await
+                        .map_err(kernel_error)?;
+                }
+            } else if topic == crate::listener::TOPIC {
+                let payload = request_json(&data)?;
+                if let Some(id) = payload["id"].as_str() {
+                    crate::listener::tick(&host, id)
+                        .await
+                        .map_err(kernel_error)?;
+                }
+            } else if topic == TICK_TOPIC {
+                api::tick(&host).await;
+            }
             Ok(())
         })
     }
@@ -175,7 +229,12 @@ fn response_json(payload: &Payload) -> Result<Value, HostError> {
 }
 
 fn host_error(error: KernelError) -> HostError {
-    HostError::new("kernel", error.to_string())
+    let code = match error {
+        KernelError::Plugin { code, message } => return HostError::new(code, message),
+        KernelError::ServiceNotFound(_) => "service_not_found",
+        _ => "kernel",
+    };
+    HostError::new(code, error.to_string())
 }
 
 fn kernel_error(error: HostError) -> KernelError {

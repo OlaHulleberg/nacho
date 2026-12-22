@@ -573,44 +573,47 @@ fn render_composer_toolbar<'a>(
 
 fn dropdown_label(
     ctx: &RenderCtx<'_>,
-    label: &str,
-    icon: Option<&str>,
+    node: &UiNode,
     area: Rect,
-    (focused, is_open, split): (bool, bool, bool),
+    focused: bool,
+    is_open: bool,
 ) -> Paragraph<'static> {
+    let UiNode::Dropdown {
+        label, icon, variant, ..
+    } = node
+    else {
+        return Paragraph::default();
+    };
     let arrow = if is_open { "▴" } else { "▾" };
-    if split {
+    let active = focused || is_open;
+    if *variant == ButtonVariant::SplitMenu {
         let mut style = Style::default()
             .fg(ctx.palette.contrast_on_accent())
             .bg(ctx.palette.accent);
-        if focused || is_open {
+        if active {
             style = style.add_modifier(Modifier::UNDERLINED);
         }
         return Paragraph::new(format!("│{arrow} ")).style(style);
     }
-    let bg = if focused || is_open {
-        ctx.palette.hover
+    let (fg, subtitle_fg, bg) = if active {
+        (ctx.palette.accent, ctx.palette.accent, ctx.palette.hover)
     } else {
-        ctx.parent_bg
-    };
-    let fg = if focused || is_open {
-        ctx.palette.accent
-    } else {
-        ctx.palette.text
+        (ctx.palette.text, ctx.palette.muted, ctx.parent_bg)
     };
     let icon_s = icon
+        .as_deref()
         .map(|name| format!("{} ", icons::glyph(name)))
         .unwrap_or_default();
-    Paragraph::new(dropdown_caption(&icon_s, label, arrow, area.width))
-        .style(Style::default().fg(fg).bg(bg))
+    let subtitle = crate::measure::dropdown_subtitle(node)
+        .map(|text| Span::styled(format!(" {text}"), Style::default().fg(subtitle_fg)))
+        .unwrap_or_default();
+    let caption = dropdown_caption(&icon_s, label, subtitle, arrow, area.width);
+    Paragraph::new(caption).style(Style::default().fg(fg).bg(bg))
 }
 
 fn render_dropdown_trigger(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, buf: &mut Buffer) {
     let UiNode::Dropdown {
         id,
-        label,
-        icon,
-        variant,
         placement,
         items,
         side_panel,
@@ -639,8 +642,7 @@ fn render_dropdown_trigger(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, b
         .open_dropdown
         .as_ref()
         .is_some_and(|dd| dd.spec.id == *id);
-    let split = *variant == ButtonVariant::SplitMenu;
-    dropdown_label(ctx, label, icon.as_deref(), area, (focused, is_open, split)).render(area, buf);
+    dropdown_label(ctx, node, area, focused, is_open).render(area, buf);
     ctx.record_hit(HitRegion {
         id: id.clone(),
         rect: area,
@@ -649,18 +651,30 @@ fn render_dropdown_trigger(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, b
     });
 }
 
-fn dropdown_caption(icon: &str, label: &str, arrow: &str, width: u16) -> String {
-    let full = format!(" {icon}{label} {arrow} ");
-    if crate::measure::str_cols(&full) <= width {
-        return full;
+fn dropdown_caption(
+    icon: &str,
+    label: &str,
+    subtitle: Span<'static>,
+    arrow: &str,
+    width: u16,
+) -> Line<'static> {
+    let width = usize::from(width);
+    let caption_w = label.width() + subtitle.width();
+    if icon.width() + caption_w + 4 <= width {
+        return Line::from(vec![
+            Span::raw(format!(" {icon}{label}")),
+            subtitle,
+            Span::raw(format!(" {arrow} ")),
+        ]);
     }
-    if crate::measure::str_cols(label) <= width {
-        if crate::measure::str_cols(label).saturating_add(2) <= width {
-            return format!("{label} {arrow}");
-        }
-        return label.to_owned();
+    let mut line = Line::from(markdown::truncate(label, width));
+    if caption_w <= width {
+        line.push_span(subtitle);
     }
-    markdown::truncate(label, usize::from(width))
+    if line.width() + 2 <= width {
+        line.push_span(format!(" {arrow}"));
+    }
+    line
 }
 
 fn order_pinned_items(items: &[DropdownItem]) -> Vec<DropdownItem> {

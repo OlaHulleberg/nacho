@@ -181,7 +181,7 @@ fn sizes_page(
 }
 
 fn open_paged_fixture() -> (SqliteStoragePlugin, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!("nacho-storage-page-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("nacho-storage-page-{}", getrandom::u64().unwrap()));
     let path = dir.join("store.sqlite");
     std::fs::create_dir_all(&dir).unwrap();
     let _ = std::fs::remove_file(&path);

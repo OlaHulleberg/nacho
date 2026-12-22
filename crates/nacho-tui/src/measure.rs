@@ -110,7 +110,9 @@ pub fn measure_width(node: &UiNode, state: &TuiState) -> u16 {
             variant: nacho_contracts::ui::ButtonVariant::SplitMenu,
             ..
         } => 3,
-        UiNode::Dropdown { label, icon, .. } => measure_dropdown_w(label, icon.as_deref()),
+        UiNode::Dropdown { label, icon, .. } => {
+            measure_dropdown_w(label, dropdown_subtitle(node), icon.as_deref())
+        }
         UiNode::ToggleSwitch { label, .. } => label
             .as_deref()
             .map_or(5, |text| str_cols(text).saturating_add(6)),
@@ -138,9 +140,24 @@ fn measure_action_btn_w(label: Option<&str>, icon: Option<&str>) -> u16 {
     icon_w.saturating_add(sep).saturating_add(label_w).saturating_add(2)
 }
 
-fn measure_dropdown_w(label: &str, icon: Option<&str>) -> u16 {
+pub fn dropdown_subtitle(node: &UiNode) -> Option<&str> {
+    match node {
+        UiNode::Dropdown {
+            trigger_style: nacho_contracts::ui::DropdownTriggerStyle::Default,
+            subtitle,
+            ..
+        } => subtitle.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        _ => None,
+    }
+}
+
+fn measure_dropdown_w(label: &str, subtitle: Option<&str>, icon: Option<&str>) -> u16 {
     let icon_w = icon.map_or(0, |name| str_cols(icons::glyph(name)).saturating_add(1));
-    icon_w.saturating_add(str_cols(label)).saturating_add(4)
+    let subtitle_w = subtitle.map_or(0, |s| str_cols(s).saturating_add(1));
+    icon_w
+        .saturating_add(str_cols(label))
+        .saturating_add(subtitle_w)
+        .saturating_add(4)
 }
 
 fn measure_box_w(style: &NodeStyle, children: &[UiNode], state: &TuiState) -> u16 {

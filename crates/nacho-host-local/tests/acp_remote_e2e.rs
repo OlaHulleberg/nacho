@@ -529,6 +529,7 @@ async fn run_e2e_loop_turn(
         services::LOOP,
         "run_turn",
         &RunTurnReq {
+            automation: None,
             session_id: session_id.to_owned(),
             prompt: prompt.to_owned(),
             images: Vec::new(),
@@ -939,8 +940,12 @@ async fn pr4_restart_and_hot_swap_preserves_session_clears_updater_and_skips_rei
 #[path = "acp_remote_e2e/images.rs"]
 mod images;
 
+#[cfg(unix)]
 #[path = "acp_remote_e2e/reattach.rs"]
 mod reattach;
+
+#[path = "acp_remote_e2e/uploads.rs"]
+mod uploads;
 
 #[path = "acp_remote_e2e/managed.rs"]
 mod managed;
