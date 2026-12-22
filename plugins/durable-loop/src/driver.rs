@@ -1004,7 +1004,7 @@ async fn emit_model_usage<H: Host>(
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1014,7 +1014,7 @@ fn now_ms() -> u64 {
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     js_sys::Date::now().max(0.0) as u64
 }
 

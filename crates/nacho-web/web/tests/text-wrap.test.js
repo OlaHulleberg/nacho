@@ -75,6 +75,10 @@ test("text-wrap: horizontal justify between boxes get the n-h-between class", ()
   assert.ok(!renderBoxNode({ axis: "horizontal", justify: "center" }).cls.split(" ").includes("n-h-between"));
 });
 
+test("a bounded vertical scroll keeps the full Markdown height", () => {
+  assert.match(allDeclarations(".n-scroll.n-v > .n-markdown"), /flex-shrink: 0;/);
+});
+
 test("text-wrap: styles wrap text at word boundaries, cap narrow padding, and grow leading row columns", () => {
   for (const selector of [".n-text", ".n-selectable", ".n-rich", ".n-markdown", ".n-link"]) {
     const rule = allDeclarations(selector);

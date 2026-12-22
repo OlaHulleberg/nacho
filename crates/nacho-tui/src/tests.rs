@@ -201,6 +201,27 @@ fn input_buffer_and_keybinding_scoping_work() {
 }
 
 #[test]
+fn plain_disclosure_keeps_its_arrow_after_the_title() {
+    let snapshot = UiSnapshot {
+        root: Some(UiNode::Collapsible {
+            id: "details".into(),
+            title: "Long details".into(),
+            subtitle: None,
+            trailing: None,
+            icon: None,
+            tone: UiTone::Muted,
+            default_open: false,
+            live: false,
+            children: Vec::new(),
+        }),
+        ..UiSnapshot::default()
+    };
+    let mut state = TuiState::default();
+    assert!(render_to_string(&snapshot, &mut state, 20, 2).contains("Long details ▸"));
+    assert!(render_to_string(&snapshot, &mut state, 10, 2).contains("… ▸"));
+}
+
+#[test]
 fn narrow_disclosure_keeps_svg_glyph_and_status() {
     let snapshot = UiSnapshot {
         root: Some(UiNode::Collapsible {

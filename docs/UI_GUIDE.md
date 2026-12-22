@@ -117,6 +117,7 @@ Use Unicode emoji directly in text and Markdown (e.g. `Ready 👍🏽`), not ico
 - `toggle_switch`: `{ "type": "toggle_switch", "id": "...", "label": "Enabled", "checked": true, "service": "...", "plugin_id": "...", "action_id": "...", "payload": {} }`
 - `list_item`: `{ "type": "list_item", "id": "...", "icon": "sparkles", "title": "Row", "subtitle": "Sub", "badge": "New", "active": false, "service": "...", "plugin_id": "...", "action_id": "...", "payload": {} }`
 - `collapsible`: `{ "type": "collapsible", "id": "...", "title": "Details", "subtitle": null, "trailing": "ok", "icon": "terminal", "tone": "default", "default_open": false, "children": [] }`
+  - With just a title, the chevron follows the label. With an icon, subtitle or trailing status it leads the row. Use a stable, unique ID so expanding one disclosure never opens another.
 - `text_input`: `{ "type": "text_input", "field_id": "my_field", "placeholder": "Type...", "value": "", "masked": false, "service": "...", "plugin_id": "...", "submit_action": "submit" }`
 - `dropdown`: `{ "type": "dropdown", "id": "...", "label": "Pick", "variant": "secondary", "placement": "bottom", "items": [...] }`
   - Add `"detail": {}` to a main list item to reveal its full label on hover or keyboard highlight. An optional `description` adds a muted hint. The search field also matches `identifier` and `tags`, so `"detail": { "identifier": "archive/2026", "tags": ["Read only"] }` makes the item searchable without repeating metadata in the preview.

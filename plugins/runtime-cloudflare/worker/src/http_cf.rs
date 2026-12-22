@@ -313,6 +313,9 @@ async fn read_sse_stream(
             flush_proxy_status(ctx, spec.session_id, &mut state).await;
         }
     }
+    if let Some(ctx) = &ctx {
+        flush_summary(ctx, spec.session_id, &mut state).await;
+    }
     Ok(raw_body)
 }
 
@@ -355,6 +358,7 @@ async fn process_sse_line(
 ) {
     if let Some(delta) = spec.extractor.and_then(|ext| ext.extract_line(line)) {
         if spec.protocol == "acp-proxy" {
+            flush_summary(ctx, spec.session_id, state).await;
             state.pending_text.push_str(&delta);
         }
         let event = json!({ "session_id": spec.session_id, "delta": delta });
@@ -366,17 +370,33 @@ async fn process_sse_line(
     if spec.protocol != "acp-proxy" {
         return;
     }
-    if let Some(segment) = take_proxy_segment(line, &mut state.pending_text) {
-        append_assistant_segment(ctx, spec.session_id, segment).await;
+    let Some(data) = line.trim().strip_prefix("data:") else {
+        return;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
+        return;
+    };
+    let buffered_first = !state.pending_text.is_empty();
+    let boundary = matches!(
+        value["type"].as_str(),
+        Some("assistant_segment" | "tool_call" | "tool_result" | "status" | "done" | "error")
+    );
+    if boundary && !buffered_first {
+        flush_summary(ctx, spec.session_id, state).await;
     }
-    if let Some(detail) = state.status.apply_line(line) {
+    if let Some(segment) = take_proxy_segment(&value, &mut state.pending_text) {
+        let payload = json!({ "role": "assistant", "content": segment });
+        append_segment(ctx, spec.session_id, "assistant_message", payload).await;
+    }
+    if boundary && buffered_first {
+        flush_summary(ctx, spec.session_id, state).await;
+    }
+    if let Some(detail) = state.status.apply(&value) {
         state.pending_detail = Some(detail);
     }
 }
 
-fn take_proxy_segment(line: &str, pending_text: &mut String) -> Option<String> {
-    let data = line.trim().strip_prefix("data:")?.trim();
-    let val: Value = serde_json::from_str(data).ok()?;
+fn take_proxy_segment(val: &Value, pending_text: &mut String) -> Option<String> {
     match val.get("type").and_then(Value::as_str)? {
         "assistant_segment" => {
             let buffered = std::mem::take(pending_text);
@@ -396,11 +416,19 @@ fn take_proxy_segment(line: &str, pending_text: &mut String) -> Option<String> {
     }
 }
 
-async fn append_assistant_segment(ctx: &Context, session_id: &str, text: String) {
+async fn flush_summary(ctx: &Context, session_id: &str, state: &mut ProxyStreamState) {
+    let summary = std::mem::take(&mut state.status.reasoning);
+    if !summary.trim().is_empty() {
+        let payload = json!({ "content": summary });
+        append_segment(ctx, session_id, "reasoning_summary", payload).await;
+    }
+}
+
+async fn append_segment(ctx: &Context, session_id: &str, kind: &str, payload: Value) {
     let req = nacho_contracts::session::AppendEventReq {
         session_id: session_id.to_owned(),
-        kind: "assistant_message".to_owned(),
-        payload: json!({ "role": "assistant", "content": text }),
+        kind: kind.to_owned(),
+        payload,
     };
     if let Ok(payload) = Payload::json(&req) {
         let _ = ctx
@@ -417,12 +445,10 @@ struct ProxyStatusState {
 }
 
 impl ProxyStatusState {
-    fn apply_line(&mut self, line: &str) -> Option<String> {
-        let data = line.trim().strip_prefix("data:")?.trim();
-        let val: Value = serde_json::from_str(data).ok()?;
+    fn apply(&mut self, val: &Value) -> Option<String> {
         match val.get("type").and_then(Value::as_str)? {
-            "status" => self.apply_status(&val),
-            "thinking" => self.apply_thinking(&val),
+            "status" => self.apply_status(val),
+            "thinking" => self.apply_thinking(val),
             "tool_call" => {
                 self.reasoning.clear();
                 let tool = val

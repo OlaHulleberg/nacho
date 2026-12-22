@@ -15,10 +15,11 @@ fn blank_answer_completes_with_a_system_note() {
         );
         assert_eq!(stored_checkpoint(&host).phase, turn.phase);
         assert_eq!(event_kinds(&host), ["user_message", "empty_response"]);
-        assert_eq!(
-            host.events.lock().unwrap()[1].1,
-            json!({"role": "system", "content": "Model finished without returning a response."})
-        );
+        let events = host.events.lock().unwrap();
+        let note = &events[1].1;
+        assert_eq!(note["role"], "system");
+        assert_eq!(note["content"], "Model finished without returning a response.");
+        assert!(note["timestamp_ms"].is_u64());
         let done = host.done_events.lock().unwrap();
         assert_eq!(done.len(), 1);
         assert_eq!(done[0]["answer"], answer);

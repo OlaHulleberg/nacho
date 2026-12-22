@@ -18,6 +18,11 @@ const fn icon(label: &'static str, glyph: char, path: &'static str) -> Icon {
     Icon { label, glyph, path }
 }
 
+pub(super) const THOUGHT: Icon = icon(
+    "Thought",
+    '◌',
+    "M4 10a3 3 0 0 1-.7-5.9 3.2 3.2 0 0 1 5.8-1.3 2.7 2.7 0 0 1 4.1 2.1A2.8 2.8 0 0 1 12 10a3 3 0 0 1-4.9.3A2.6 2.6 0 0 1 4 10ZM4.5 13h.1M2 14.5h.1",
+);
 pub(super) const SHELL: Icon = icon(
     "Shell command",
     '$',

@@ -952,6 +952,19 @@ fn run_turn_completes_after_tool_call() {
 }
 
 #[test]
+fn turn_boundaries_carry_wall_clock_times_for_history() {
+    let host = scripted_host();
+    block_on(driver::run_turn(&host, request(4, None))).unwrap();
+    let events = host.events.lock().unwrap();
+    let time = |kind: &str| {
+        let (_, payload) = events.iter().find(|(name, _)| name == kind).unwrap();
+        payload["timestamp_ms"].as_u64().unwrap()
+    };
+    assert!(time("user_message") > 0);
+    assert!(time("assistant_message") >= time("user_message"));
+}
+
+#[test]
 fn assistant_prelude_is_preserved_before_tool_call() {
     let host = FakeHost::default();
     host.completions
