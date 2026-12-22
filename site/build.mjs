@@ -3,7 +3,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { renderMarkdown } from "./src/markdown.mjs";
-import { DOC_NAV, renderPage } from "./src/layout.mjs";
+import { DOC_NAV } from "./src/links.mjs";
+import { renderPage } from "./src/layout.mjs";
 import { renderHomePage } from "./src/pages/home.mjs";
 import { renderDownloadPage } from "./src/pages/download.mjs";
 import { renderDocPage, renderDocsIndex, renderNotFoundPage } from "./src/pages/docs.mjs";
@@ -27,10 +28,12 @@ function copyFile(src, destRel) {
 fs.rmSync(distDir, { recursive: true, force: true });
 fs.mkdirSync(distDir, { recursive: true });
 
-copyFile(path.join(__dirname, "public", "styles.css"), "styles.css");
-copyFile(path.join(__dirname, "public", "home.css"), "home.css");
-copyFile(path.join(__dirname, "public", "app.js"), "app.js");
-copyFile(path.join(__dirname, "public", "cloud-nap.webp"), "assets/cloud-nap.webp");
+for (const file of ["styles.css", "home.css", "docs.css", "download.css", "app.js"]) {
+  copyFile(path.join(__dirname, "public", file), file);
+}
+for (const file of ["cloud-nap.webp", "docs.webp", "download.webp", "lost.webp"]) {
+  copyFile(path.join(__dirname, "public", file), `assets/${file}`);
+}
 copyFile(path.join(repoRoot, "assets", "nacho-logo.png"), "assets/nacho-logo.png");
 copyFile(path.join(repoRoot, "assets", "nacho-spinner.webp"), "assets/nacho-spinner.webp");
 copyFile(path.join(repoRoot, "docs", "screenshots", "workspace.webp"), "assets/workspace.webp");
@@ -53,6 +56,7 @@ writeOut(
     title: "Download",
     description: "Download Nacho for macOS, Linux, and Windows from GitHub Releases.",
     activeNav: "download",
+    bodyClass: "download",
     canonicalPath: "/download/",
     content: renderDownloadPage(),
   })
@@ -65,6 +69,7 @@ writeOut(
     description:
       "Documentation for Nacho: Cordis microkernel architecture, wasm32-wasip2 plugin authoring, and live UI editing.",
     activeNav: "docs",
+    bodyClass: "docs",
     canonicalPath: "/docs/",
     content: renderDocsIndex(),
   })
@@ -91,7 +96,7 @@ const llmsLines = [
 for (let idx = 0; idx < docItems.length; idx++) {
   const item = docItems[idx];
   const rawMd = fs.readFileSync(path.join(repoRoot, item.source), "utf8");
-  const parsed = renderMarkdown(rawMd);
+  const parsed = renderMarkdown(rawMd, { separateTitle: true });
 
   writeOut(item.raw.replace(/^\//, ""), rawMd);
   llmsLines.push(`- [${item.title}](https://nachobot.dev${item.raw}): ${item.description}`);
@@ -104,10 +109,12 @@ for (let idx = 0; idx < docItems.length; idx++) {
     renderPage({
       title: item.title,
       description: item.description,
-      activeNav: item.slug === "architecture" ? "docs" : item.slug,
+      activeNav: ["plugins", "ui-guide"].includes(item.slug) ? item.slug : "docs",
+      bodyClass: "docs",
       canonicalPath: item.href,
       content: renderDocPage({
         item,
+        titleId: parsed.titleId,
         html: parsed.html,
         toc: parsed.toc,
         prev,

@@ -1,4 +1,5 @@
-import { GITHUB_ICON, REPO_URL } from "../layout.mjs";
+import { GITHUB_ICON } from "../layout.mjs";
+import { REPO_URL } from "../links.mjs";
 
 export function renderHomePage() {
   return `

@@ -1,0 +1,274 @@
+.download [hidden] {
+  display: none;
+}
+
+.download-meta {
+  color: #c6c1dc;
+  font-size: 13px;
+  min-height: 22px;
+  margin-top: 16px;
+  overflow-wrap: anywhere;
+}
+
+.platforms {
+  padding-block: 48px;
+}
+
+.platforms-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 24px;
+}
+
+.platforms-title h2 {
+  margin: 0;
+  font-size: clamp(1.65rem, 3vw, 2.1rem);
+  line-height: 1.2;
+  letter-spacing: -.045em;
+}
+
+.platforms-title a {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.all-assets-list, .source-grid {
+  display: grid;
+  gap: 20px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.platform-grid {
+  display: grid;
+  gap: 14px;
+}
+
+.platform-card {
+  display: grid;
+  grid-template-columns: minmax(210px, 1fr) 3fr;
+  align-items: center;
+  gap: 20px;
+  padding: 20px 24px;
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+}
+
+.platform-card.is-detected {
+  border-color: var(--orange);
+}
+
+.platform-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.platform-head > span {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+[data-platform-card="linux"] .platform-head > span {
+  background: var(--orange-soft);
+  color: var(--orange);
+}
+
+[data-platform-card="windows"] .platform-head > span {
+  background: color-mix(in srgb, var(--success) 10%, transparent);
+  color: var(--success);
+}
+
+.platform-head h3, .source h2 {
+  font-size: 20px;
+  letter-spacing: -.03em;
+  line-height: 1.3;
+  margin: 0;
+}
+
+.platform-head p {
+  margin: 3px 0 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.is-detected .platform-head::after {
+  content: "Detected";
+  color: var(--orange);
+  font: 500 11px "JetBrains Mono", monospace;
+}
+
+.dl-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 14px 0;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.platform-files {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+.platform-files .dl-row {
+  border-radius: 9px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+}
+
+.platform-files .dl-row:hover {
+  border-color: var(--accent);
+}
+
+.platform-files svg {
+  width: 15px;
+}
+
+.dl-row strong {
+  font-weight: 500;
+  font-size: 14px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.dl-row:hover {
+  text-decoration: none;
+}
+
+.dl-row:hover strong {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.dl-row svg, .dl-action {
+  flex: none;
+  margin-left: auto;
+  color: var(--accent);
+  line-height: 1;
+}
+
+.dl-row svg {
+  display: block;
+}
+
+.all-files {
+  margin-top: 24px;
+  border-block: 1px solid var(--border);
+}
+
+.all-files summary {
+  font-weight: 600;
+  padding-block: 18px;
+  cursor: pointer;
+}
+
+.all-files summary span {
+  margin-left: 6px;
+  font: 13px "JetBrains Mono", monospace;
+  color: var(--muted);
+}
+
+.all-assets-list {
+  gap: 0 36px;
+  padding-bottom: 18px;
+}
+
+.all-assets-list .dl-row span {
+  flex: none;
+  margin-left: auto;
+}
+
+.all-assets-list .dl-row svg {
+  margin-left: 4px;
+}
+
+.source-grid {
+  gap: 36px;
+  padding-bottom: 68px;
+}
+
+.source p {
+  color: var(--muted);
+  font-size: 14px;
+}
+
+@media (min-width: 901px) and (max-width: 1120px) {
+  .platform-card {
+    padding: 16px;
+  }
+  .platform-head {
+    gap: 12px;
+  }
+  .is-detected .platform-head::after {
+    font-size: 10px;
+  }
+  .download .sky .btn-lg {
+    padding-inline: 12px;
+    font-size: 14px;
+  }
+}
+
+@media (max-width: 900px) {
+  .platform-card, .all-assets-list, .source-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .platform-card {
+    display: block;
+  }
+  .platform-files {
+    display: grid;
+    justify-content: stretch;
+    margin-top: 16px;
+  }
+  .platform-card.is-detected {
+    order: -1;
+  }
+  .is-detected .platform-head::after {
+    margin-left: auto;
+  }
+  .platforms, .source {
+    max-width: 680px;
+  }
+  .download-meta:empty {
+    min-height: 0;
+  }
+}
+
+@media (max-width: 520px) {
+  .platforms {
+    padding-block: 32px;
+  }
+  .platforms-title a {
+    font-size: 12px;
+  }
+  .platform-card {
+    padding: 18px;
+  }
+  .platform-head {
+    gap: 10px;
+  }
+  .is-detected .platform-head::after {
+    font-size: 11px;
+  }
+  .dl-row {
+    flex-wrap: wrap;
+  }
+  .download .sky .hero-actions {
+    flex-direction: column;
+  }
+}

@@ -1,3 +1,5 @@
+import { DOC_NAV, REPO_URL } from "./links.mjs";
+
 export function escapeHtml(str) {
   return String(str)
     .replace(/&/g, "&amp;")
@@ -70,24 +72,12 @@ function highlightCode(code, lang) {
 }
 
 function rewriteDocLink(href) {
-  if (!href) return href;
-  const map = {
-    "./PLUGINS.md": "/docs/plugins/",
-    "PLUGINS.md": "/docs/plugins/",
-    "./UI_GUIDE.md": "/docs/ui-guide/",
-    "UI_GUIDE.md": "/docs/ui-guide/",
-    "./ARCHITECTURE.md": "/docs/architecture/",
-    "ARCHITECTURE.md": "/docs/architecture/",
-    "./docs/ARCHITECTURE.md": "/docs/architecture/",
-    "./docs/PLUGINS.md": "/docs/plugins/",
-    "./docs/UI_GUIDE.md": "/docs/ui-guide/",
-    "./PLATFORM_PRIMITIVES.md": "/docs/primitives/",
-    "PLATFORM_PRIMITIVES.md": "/docs/primitives/",
-    "./docs/PLATFORM_PRIMITIVES.md": "/docs/primitives/",
-  };
   const [base, hash] = href.split("#");
-  if (map[base]) {
-    return hash ? `${map[base]}#${hash}` : map[base];
+  const source = base.replace(/^(\.\/)?(docs\/)?/, "docs/");
+  const guide = DOC_NAV.find((item) => item.source === source);
+  if (guide) return hash ? `${guide.href}#${hash}` : guide.href;
+  if (href.startsWith("./") || href.startsWith("../")) {
+    return new URL(href, `${REPO_URL}/blob/main/docs/`).href;
   }
   return href;
 }
@@ -163,7 +153,7 @@ function isTableSeparator(line) {
   return /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(line);
 }
 
-export function renderMarkdown(md) {
+export function renderMarkdown(md, { separateTitle = false } = {}) {
   const lines = md.replace(/\r\n/g, "\n").split("\n");
   const out = [];
   const toc = [];
@@ -172,6 +162,7 @@ export function renderMarkdown(md) {
 
   let currentSection = { heading: "", id: "", excerpt: [] };
   let title = "";
+  let titleId = "";
   let i = 0;
 
   const flushSection = () => {
@@ -204,7 +195,7 @@ export function renderMarkdown(md) {
           `<button class="copy-btn" type="button" data-copy-code aria-label="Copy code">` +
           `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>` +
           `<span>Copy</span></button></div>` +
-          `<pre><code class="lang-${escapeHtml(label)}">${highlightCode(raw, lang)}</code></pre>` +
+          `<pre tabindex="0"><code class="lang-${escapeHtml(label)}">${highlightCode(raw, lang)}</code></pre>` +
         `</div>`
       );
       continue;
@@ -215,13 +206,19 @@ export function renderMarkdown(md) {
       const level = headingMatch[1].length;
       const rawText = headingMatch[2].trim();
       const plainText = rawText.replace(/`([^`]+)`/g, "$1").replace(/\*\*([^*]+)\*\*/g, "$1");
-      if (level === 1 && !title) {
-        title = plainText;
-      }
       let slug = slugify(plainText) || `section-${i}`;
       const count = usedSlugs.get(slug) || 0;
       usedSlugs.set(slug, count + 1);
       if (count > 0) slug = `${slug}-${count + 1}`;
+
+      if (level === 1 && !title) {
+        title = plainText;
+        titleId = slug;
+        if (separateTitle) {
+          i++;
+          continue;
+        }
+      }
 
       if (level === 2 || level === 3) {
         toc.push({ level, text: plainText, id: slug });
@@ -253,7 +250,7 @@ export function renderMarkdown(md) {
       const tbody = `<tbody>${rows
         .map((r) => `<tr>${r.map((c) => `<td>${renderInline(c)}</td>`).join("")}</tr>`)
         .join("")}</tbody>`;
-      out.push(`<div class="table-wrap"><table>${thead}${tbody}</table></div>`);
+      out.push(`<div class="table-wrap" tabindex="0"><table>${thead}${tbody}</table></div>`);
       continue;
     }
 
@@ -337,6 +334,7 @@ export function renderMarkdown(md) {
 
   return {
     title,
+    titleId,
     html: out.join("\n"),
     toc,
     sections,
