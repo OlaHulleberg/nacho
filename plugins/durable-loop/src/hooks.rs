@@ -171,11 +171,14 @@ pub(crate) async fn commit_pre_model<H: Host>(
         } else {
             "context_message"
         };
-        let payload = if msg.images.is_empty() {
+        let mut payload = if msg.images.is_empty() {
             json!({"role": "user", "content": &msg.content})
         } else {
             json!({"role": "user", "content": &msg.content, "images": &msg.images})
         };
+        if let Some(source) = &msg.automation {
+            payload["automation"] = json!(source);
+        }
         store::append(host, &checkpoint.session_id, kind, payload).await?;
         if !msg.visible && msg.expire_on_compact {
             checkpoint

@@ -47,6 +47,7 @@ struct ApprovalHost {
     loop_resolutions: Mutex<Vec<Value>>,
     sent_threads: Mutex<Vec<String>>,
     decisions: Mutex<Vec<Value>>,
+    listeners: Mutex<Vec<Value>>,
 }
 
 impl Default for ApprovalHost {
@@ -68,6 +69,7 @@ impl Default for ApprovalHost {
             loop_resolutions: Mutex::new(Vec::new()),
             sent_threads: Mutex::new(Vec::new()),
             decisions: Mutex::new(Vec::new()),
+            listeners: Mutex::default(),
         }
     }
 }
@@ -397,6 +399,10 @@ impl ApprovalHost {
             "test.runtime" if method == "integration_settings" => self
                 .runtime
                 .call(input, |request| self.handle_http(request)),
+            services::AUTOMATIONS if method == "apply_listener" => {
+                self.listeners.lock().unwrap().push(input);
+                Ok(json!({"hook_id":42}))
+            }
             services::ACCOUNTS => Ok(Value::Null),
             "service.ui.shell" if method == "get_state" => {
                 Ok(json!({"selected_session_id": self.selected.lock().unwrap().clone()}))
@@ -436,21 +442,23 @@ impl ApprovalHost {
                 self.loop_resolutions.lock().unwrap().push(input);
                 Ok(json!({}))
             }
-            services::DECISIONS if method == "create" => {
-                let id = input["id"].as_str().unwrap_or("dec").to_owned();
-                let request = input["request"].clone();
-                self.decisions.lock().unwrap().push(request.clone());
-                Ok(json!({
-                    "id": id,
-                    "request": request,
-                    "status": "pending",
-                    "step": 0,
-                    "answers": [],
-                    "created_at_ms": 1
-                }))
-            }
+            services::DECISIONS if method == "create" => self.record_decision(input),
             _ => Err(HostError::new("service_not_found", service)),
         }
+    }
+
+    fn record_decision(&self, input: Value) -> Result<Value, HostError> {
+        let id = input["id"].as_str().unwrap_or("dec").to_owned();
+        let request = input["request"].clone();
+        self.decisions.lock().unwrap().push(request.clone());
+        Ok(json!({
+            "id": id,
+            "request": request,
+            "status": "pending",
+            "step": 0,
+            "answers": [],
+            "created_at_ms": 1
+        }))
     }
 
     fn handle_git(&self, method: &str, input: Value) -> Result<Value, HostError> {
@@ -1253,3 +1261,56 @@ fn pending_write_requests_dedup_by_call_id_and_new_call_creates_new_request() {
 
 #[path = "repository_tests.rs"]
 mod repository_tests;
+
+#[test]
+fn managed_listener_requires_approval_with_matching_session_and_policy() {
+    let host = ApprovalHost::configured_ask();
+    let submit = |session: &str| {
+        let request = json!({
+            "session_id":session, "tool_name":"listener_create",
+            "arguments":{
+                "session":session, "action":"listener_create",
+                "config":{"name":"Reviewer","repository":"octocat/demo",
+                    "events":["pull_request.opened"],"prompt":"Review this PR"}
+            }
+        });
+        run(api::dispatch_with_caller(
+            &host,
+            Some("nacho.automations"),
+            services::GITHUB,
+            "submit_listener",
+            request,
+        ))
+    };
+    assert_eq!(submit("child").unwrap_err().code, "invalid_listener");
+    let pending = || {
+        let response = serde_json::from_value(submit("s1").unwrap()).unwrap();
+        pending_request_id(&response)
+    };
+    let id = pending();
+    assert_eq!(id, pending());
+    assert_eq!(host.decisions.lock().unwrap().len(), 1);
+    let decision = host.decisions.lock().unwrap()[0].clone();
+    assert!(
+        decision["detail"]
+            .as_str()
+            .unwrap()
+            .contains("pull_request.opened")
+    );
+    assert!(decision["review"].to_string().contains("Review this PR"));
+    host.resolve(&id, "reject");
+    assert!(host.listeners.lock().unwrap().is_empty());
+    let id = pending();
+    assert_eq!(host.resolve(&id, "accept")["ok"], true);
+    assert_eq!(host.resolve(&id, "accept")["ok"], false);
+    let applied = host.listeners.lock().unwrap().clone();
+    assert_eq!(applied.len(), 1);
+    assert_eq!(applied[0]["plan"]["session"], "s1");
+    assert!(applied[0]["expected_generation"].is_number());
+    assert!(applied[0]["expected_policy_revision"].is_number());
+    assert_eq!(
+        host.ui_action("set_write_policy", json!({"policy":"read_only"}))["ok"],
+        true
+    );
+    assert_eq!(submit("s1").unwrap_err().code, "github_read_only");
+}

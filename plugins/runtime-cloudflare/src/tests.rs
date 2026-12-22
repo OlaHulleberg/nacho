@@ -1335,7 +1335,13 @@ fn github_proxy_forwards_the_versioned_request_using_device_auth() {
 
 #[test]
 fn github_proxy_is_restricted_to_the_github_plugin() {
-    for action in ["api-request", " API_REQUEST "] {
+    for action in [
+        "api-request",
+        " API_REQUEST ",
+        "sync-hook",
+        "pull-hook",
+        " Sync_Hook ",
+    ] {
         let req = json!({"action": action});
         for caller in [None, Some("other.plugin")] {
             let err =

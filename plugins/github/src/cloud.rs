@@ -86,6 +86,13 @@ pub(crate) async fn call<H: Host>(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
+    if matches!(method, "sync_hook" | "pull_hook") {
+        return if host.cloud() {
+            host.call(services::GITHUB_AUTHORITY, method, input).await
+        } else {
+            cloud_settings(host, &method.replace('_', "-"), input).await
+        };
+    }
     if host.cloud() {
         host.call(services::GITHUB_AUTHORITY, method, input)
             .await

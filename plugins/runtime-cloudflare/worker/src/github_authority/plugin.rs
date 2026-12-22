@@ -128,6 +128,7 @@ async fn forward_session(env: &worker::Env, method: &str, input: Value) -> Resul
         "set_coauthor" => "/internal/github/set-coauthor",
         "runtime_auth" => "/internal/github/runtime-auth",
         "api_request" => "/internal/github/api-request",
+        "sync_hook" => "/internal/github/sync-hook",
         _ => {
             return Err(AuthorityError::new(
                 404,

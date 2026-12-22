@@ -197,6 +197,7 @@ async fn durable_loop_survives_full_kernel_restart_and_hot_swap() -> Result<(), 
         services::LOOP,
         "run_turn",
         &RunTurnReq {
+            automation: None,
             session_id: "s1".into(),
             prompt: "Create hello.txt".into(),
             images: Vec::new(),

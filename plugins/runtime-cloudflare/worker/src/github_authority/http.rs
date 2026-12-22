@@ -134,7 +134,13 @@ pub(crate) async fn dispatch_settings(
             Ok(value) => value,
             Err(error) => return json_error(error),
         };
-        service::settings_request(&host, &db, input).await
+        if matches!(input["action"].as_str(), Some("sync-hook" | "pull-hook")) {
+            desktop_hook(&host, &db, req, input)
+                .await
+                .map(|value| (value, false))
+        } else {
+            service::settings_request(&host, &db, input).await
+        }
     } else {
         Err(AuthorityError::new(
             405,
@@ -260,6 +266,7 @@ async fn dispatch_internal_action(
             emit_encoded_view(host, service::set_coauthor(db, decode(input)?)?).await
         }
         "/internal/github/runtime-auth" => encode(service::runtime_auth(db)?),
+        "/internal/github/sync-hook" => super::hooks::sync(host, db, input, None).await,
         "/internal/github/api-request" => {
             let req: GithubAuthorityApiReq = decode(input)?;
             encode(service::api_request(host, db, req).await?)
@@ -315,4 +322,41 @@ async fn emit_view(host: &KernelHost, _view: &GithubCloudAccountView) {
     let payload = json!({ "kind": "github_cloud_account" });
     let _ = host.emit(topics::GITHUB_UPDATED, payload.clone()).await;
     let _ = host.emit(topics::UI_UPDATED, payload).await;
+}
+
+async fn desktop_hook(
+    host: &KernelHost,
+    db: &Db,
+    req: &Request,
+    input: Value,
+) -> Result<Value, AuthorityError> {
+    let device = req
+        .headers()
+        .get(crate::account::edge::DEVICE)
+        .ok()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AuthorityError::new(
+                403,
+                "device_required",
+                "Connect your Nacho desktop to the Worker.",
+            )
+        })?;
+    let mut payload = input["payload"].clone();
+    if input["action"] == "pull-hook" {
+        return super::hooks::pull(db, payload, &device);
+    }
+    let url = req
+        .url()
+        .map_err(|_| AuthorityError::new(400, "invalid_url", "Missing Worker origin."))?;
+    if !payload.is_object() {
+        return Err(AuthorityError::new(
+            400,
+            "invalid_hook",
+            "Missing listener.",
+        ));
+    }
+    payload["origin"] = json!(url.origin().ascii_serialization());
+    super::hooks::sync(host, db, payload, Some(device)).await
 }

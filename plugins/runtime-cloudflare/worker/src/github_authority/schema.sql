@@ -35,4 +35,21 @@ CREATE TABLE IF NOT EXISTS github_cloud_device_flow (
     interval_secs INTEGER NOT NULL DEFAULT 5,
     last_poll_ms INTEGER NOT NULL DEFAULT 0,
     created_at_ms INTEGER NOT NULL DEFAULT 0
-)
+);
+
+CREATE TABLE IF NOT EXISTS github_managed_hooks (
+    id TEXT PRIMARY KEY,
+    route TEXT NOT NULL UNIQUE,
+    record TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS github_hook_inbox (
+    receipt INTEGER PRIMARY KEY AUTOINCREMENT,
+    hook TEXT NOT NULL,
+    delivery TEXT NOT NULL,
+    event TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    UNIQUE (hook, delivery)
+);
+CREATE INDEX IF NOT EXISTS github_hook_inbox_expiry ON github_hook_inbox(created_ms);

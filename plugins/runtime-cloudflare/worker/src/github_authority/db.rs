@@ -272,14 +272,14 @@ impl Db {
         self.migrate()
     }
 
-    fn rows(&self, sql: &str, params: Vec<Param>) -> Result<Vec<Value>> {
+    pub(super) fn rows(&self, sql: &str, params: Vec<Param>) -> Result<Vec<Value>> {
         self.0
             .exec(sql, params)
             .and_then(|cursor| cursor.to_array())
             .map_err(|_| storage_failure())
     }
 
-    fn exec(&self, sql: &str, params: Vec<Param>) -> Result<()> {
+    pub(super) fn exec(&self, sql: &str, params: Vec<Param>) -> Result<()> {
         self.0.exec(sql, params).map_err(|_| storage_failure())?;
         Ok(())
     }
@@ -328,7 +328,7 @@ impl Db {
         Ok(out)
     }
 
-    fn exec(&self, sql: &str, params: Vec<Value>) -> Result<()> {
+    pub(super) fn exec(&self, sql: &str, params: Vec<Value>) -> Result<()> {
         use rusqlite::{params_from_iter, types::Value as Bound};
         let values = params.into_iter().map(|param| match param {
             Value::Null => Bound::Null,

@@ -15,17 +15,11 @@ pub struct GithubNativePlugin {
 
 impl GithubNativePlugin {
     pub fn new() -> Self {
-        Self {
-            ctx: Mutex::new(None),
-            cloud: false,
-        }
+        Self::with_cloud(false)
     }
 
     pub fn cloud() -> Self {
-        Self {
-            ctx: Mutex::new(None),
-            cloud: true,
-        }
+        Self::with_cloud(true)
     }
 
     pub fn with_cloud(cloud: bool) -> Self {

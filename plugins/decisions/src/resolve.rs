@@ -952,6 +952,7 @@ pub(crate) async fn resolve_tool_binding<H: Host>(
         result.summary, result.output
     );
     let request = SendThreadReq {
+        automation: None,
         thread_id: binding.session_id.clone(),
         message: body,
         mode: ThreadSendMode::Auto,

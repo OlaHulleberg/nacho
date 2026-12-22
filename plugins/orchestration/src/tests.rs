@@ -750,6 +750,7 @@ fn top_level_thread_launch_send_read_and_wait_work_end_to_end() {
         &host,
         "send_to_thread",
         serde_json::to_value(SendThreadReq {
+            automation: None,
             thread_id: launched.session.id.clone(),
             message: "Proceed to step 2".to_owned(),
             mode: ThreadSendMode::Auto,
@@ -893,6 +894,7 @@ fn send_to_finished_subagent_refreshes_task_status_and_list_threads_hides_subage
         &host,
         "send_to_thread",
         serde_json::to_value(SendThreadReq {
+            automation: None,
             thread_id: del.task.child_session_id.clone(),
             message: "Follow-up summary".to_owned(),
             mode: ThreadSendMode::Auto,

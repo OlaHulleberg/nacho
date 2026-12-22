@@ -150,6 +150,7 @@ impl PluginInstance for LoopHooksPlugin {
                 && payload.step <= 1
             {
                 payload.messages.push(PreModelMessage {
+                    automation: None,
                     content: match payload.step {
                         0 => "Runtime reminder.",
                         _ => "Updated reminder.",
@@ -347,6 +348,7 @@ async fn durable_loop_hooks_and_steer_work_end_to_end() -> Result<(), Box<dyn Er
         services::LOOP,
         "steer",
         &serde_json::to_value(&SteerReq {
+            automation: None,
             session_id: "sess-hooks".to_owned(),
             content: "Focus on tests.".to_owned(),
             images: Vec::new(),
@@ -420,6 +422,7 @@ async fn bind_test_project(kernel: &Kernel, session_id: &str) -> Result<(), Box<
 
 fn test_turn_req(base_url: String) -> RunTurnReq {
     RunTurnReq {
+        automation: None,
         session_id: "sess-hooks".to_owned(),
         prompt: "hello".to_owned(),
         images: Vec::new(),

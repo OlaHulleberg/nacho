@@ -15,6 +15,7 @@ pub(super) fn facts(request: &WriteRequest) -> Vec<DecisionFact> {
 
 fn operation(op: &WriteOp) -> Vec<DecisionFact> {
     match op {
+        WriteOp::Listener { owner, repo, plan } => listener_facts(owner, repo, plan),
         WriteOp::CreateRepo(args) => vec![
             fact(
                 "Visibility",
@@ -67,6 +68,16 @@ fn operation(op: &WriteOp) -> Vec<DecisionFact> {
     }
 }
 
+fn listener_facts(owner: &str, repo: &str, plan: &serde_json::Value) -> Vec<DecisionFact> {
+    let field = |key: &str| truncate_text(plan["config"][key].as_str().unwrap_or_default(), PREVIEW_CHARS);
+    vec![
+        fact("Repository", format!("{owner}/{repo}")),
+        fact("Listener", field("name")),
+        fact("Prompt", field("prompt")),
+        fact("Filter", field("code")),
+    ]
+}
+
 fn revision(label: &str, name: &str, sha: &str) -> DecisionFact {
     let short: String = sha.chars().take(12).collect();
     fact(label, format!("{name}  ·  {short}"))
@@ -85,7 +96,7 @@ pub(super) fn icon(op: &WriteOp) -> &'static str {
         WriteOp::MergePr { .. } => "git-merge",
         WriteOp::PutFile { .. } | WriteOp::CommitFiles(_) => "file-pen",
         WriteOp::CreateIssue(_) | WriteOp::CommentIssue(_) => "message-square",
-        WriteOp::CreateRepo(_) => "github",
+        WriteOp::CreateRepo(_) | WriteOp::Listener { .. } => "github",
         WriteOp::CreateBranch { .. } | WriteOp::PushBranch(_) => "git-branch",
     }
 }
@@ -140,6 +151,7 @@ fn changed_paths(args: &crate::commit::CommitFilesArgs) -> String {
 
 pub(super) fn inbox_label(op: &WriteOp) -> String {
     match op {
+        WriteOp::Listener { repo, .. } => format!("Manage webhook on {repo}"),
         WriteOp::CreateRepo(args) => format!("Create {}", args.name),
         WriteOp::CreateBranch { args, .. } => format!("Create branch {}", args.branch),
         WriteOp::PutFile { args, existing_sha } => {

@@ -25,6 +25,8 @@ const POLL_INTERVAL_MS: u64 = 50;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ExecuteThreadTurnReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation: Option<nacho_contracts::agent::AutomationSource>,
     pub thread_id: String,
     pub message: String,
     #[serde(default)]
@@ -201,6 +203,7 @@ async fn launch_local_thread<H: Host>(
         });
     };
     let turn_req = ExecuteThreadTurnReq {
+        automation: None,
         thread_id: plan.id,
         message,
         caller_session_id: request.caller_session_id,
@@ -236,8 +239,8 @@ pub(crate) async fn execute_thread_turn<H: Host>(
         host,
         &request.thread_id,
         request.message,
-        resolved.config,
-        resolved.context_window,
+        resolved,
+        request.automation,
     )
     .await;
     let turn = settle_thread_turn(host, &request.thread_id, task_id.as_deref(), outcome).await?;
@@ -385,6 +388,7 @@ pub(crate) async fn send_to_thread<H: Host>(
         .await
         .ok();
         let peer_req = PeerSendReq {
+            automation: request.automation,
             thread_id: request.thread_id,
             message: body,
             mode: request.mode,
@@ -424,6 +428,7 @@ async fn send_to_local_thread<H: Host>(
     }
     let caller_for_delivery = caller_session_id.clone();
     let turn_req = ExecuteThreadTurnReq {
+        automation: request.automation,
         thread_id: request.thread_id.clone(),
         message: body,
         caller_session_id,
@@ -525,6 +530,7 @@ async fn dispatch_thread_message<H: Host>(
             json!({
                 "thread_id": turn.thread_id,
                 "message": turn.message,
+                "automation": turn.automation,
                 "caller_session_id": turn.caller_session_id,
                 "provider_id": turn.provider_id,
                 "model": turn.model,
