@@ -1209,14 +1209,21 @@ async fn recover_on_stream_err<H: Host>(
 ) -> Result<stream::SseTurnOutcome, HostError> {
     match result {
         Err(err) if err.code != "acp_remote_turn" => {
-            match recover_with_refresh(host, turn).await {
+            match turn
+                .receipt
+                .recover(host, &turn.grant.endpoint, turn.proxy_req)
+                .await
+            {
                 Err(recovery)
-                    if recovery.code != "acp_remote_turn"
-                        && recovery.code != "acp_host_interrupted" =>
+                    if recovery.code == "acp_remote_turn"
+                        || recovery.code == "acp_host_interrupted"
+                        || (err.code == "acp_stream_incomplete"
+                            && is_recoverable_infra_error(&recovery)) =>
                 {
-                    Err(err)
+                    Err(recovery)
                 }
-                recovered => recovered,
+                Err(_) => Err(err),
+                Ok(recovered) => Ok(recovered),
             }
         }
         other => other,

@@ -259,17 +259,29 @@ impl FakeHost {
         slot.lock().unwrap().clone().map(|resp| encode(&resp))
     }
 
+    fn queued_operation_response(&self, url: &str) -> Option<Result<Value, HostError>> {
+        if !url.contains("/v1/operations/") {
+            return None;
+        }
+        let mut queued = self.operation_responses.lock().unwrap();
+        if queued.is_empty() {
+            return None;
+        }
+        let op_id = url.rsplit('/').next().unwrap_or_default();
+        Some(match queued.remove(0) {
+            Ok(mut resp) => {
+                resp.body = resp.body.replace("{{operation_id}}", op_id);
+                encode(&resp)
+            }
+            Err(err) => Err(err),
+        })
+    }
+
     fn handle_http_request(&self, input: Value) -> Result<Value, HostError> {
         let req: nacho_contracts::http::HttpRequest = serde_json::from_value(input).unwrap();
         self.record_http_request(&req);
-        if req.url.contains("/v1/operations/") {
-            let mut queued = self.operation_responses.lock().unwrap();
-            if !queued.is_empty() {
-                return match queued.remove(0) {
-                    Ok(resp) => encode(&resp),
-                    Err(err) => Err(err),
-                };
-            }
+        if let Some(res) = self.queued_operation_response(&req.url) {
+            return res;
         }
         if *self.recover_terminal.lock().unwrap() && req.url.contains("/v1/operations/") {
             return Self::operation_response(req);
@@ -2597,9 +2609,14 @@ fn host_restart_interrupted_operation_continues_on_persisted_external_session() 
     *host.operation_responses.lock().unwrap() = vec![
         Err(HostError::new("network", "host rebooting")),
         Ok(HttpResponse {
-            status: 404,
+            status: 200,
             headers: BTreeMap::new(),
-            body: "not found".to_owned(),
+            body: serde_json::json!({
+                "operation_id": "{{operation_id}}",
+                "phase": "terminal",
+                "receipt": {"type": "error", "message": "Proxy operation interrupted"}
+            })
+            .to_string(),
         }),
     ];
     let first_err = block_on(api::dispatch(
@@ -2630,23 +2647,36 @@ fn host_restart_interrupted_operation_continues_on_persisted_external_session() 
 }
 
 #[test]
-fn mid_stream_recovery_refreshes_stale_ephemeral_endpoint_without_replaying_turn() {
+fn resume_recovery_refreshes_stale_ephemeral_endpoint_without_replaying_turn() {
     let host = setup_ephemeral_host();
     *host.stream_error.lock().unwrap() = Some(HostError::new(
         "http_timeout",
         "SSE stream stalled after 45s without data",
     ));
-    *host.operation_responses.lock().unwrap() = vec![Ok(HttpResponse {
-        status: 503,
-        headers: BTreeMap::new(),
-        body: "stale route".to_owned(),
-    })];
+    *host.operation_responses.lock().unwrap() = vec![
+        Err(HostError::new("network", "initial probe timeout")),
+        Ok(HttpResponse {
+            status: 503,
+            headers: BTreeMap::new(),
+            body: "stale route".to_owned(),
+        }),
+    ];
     *host.recover_terminal.lock().unwrap() = true;
+
+    let first_err = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "run_external_turn",
+        encode(&sample_turn()).unwrap(),
+    ))
+    .unwrap_err();
+    assert_eq!(first_err.code, "http_timeout");
+    assert_eq!(*host.ensure_refresh_flags.lock().unwrap(), vec![false]);
 
     let res = block_on(api::dispatch(
         &host,
         services::ACP_REMOTE,
-        "run_external_turn",
+        "resume_external_turn",
         encode(&sample_turn()).unwrap(),
     ))
     .unwrap();
@@ -2654,7 +2684,7 @@ fn mid_stream_recovery_refreshes_stale_ephemeral_endpoint_without_replaying_turn
     assert_eq!(*host.stream_calls.lock().unwrap(), 1);
     assert_eq!(
         *host.ensure_refresh_flags.lock().unwrap(),
-        vec![false, true]
+        vec![false, false, true]
     );
     assert_eq!(mcp_token_count(&host), 0);
 }
@@ -2677,9 +2707,14 @@ fn continuation_receipt_can_be_recovered_on_subsequent_retry() {
     *host.operation_responses.lock().unwrap() = vec![
         Err(HostError::new("network", "rebooting after initial")),
         Ok(HttpResponse {
-            status: 404,
+            status: 200,
             headers: BTreeMap::new(),
-            body: "not found".to_owned(),
+            body: serde_json::json!({
+                "operation_id": "{{operation_id}}",
+                "phase": "terminal",
+                "receipt": {"type": "error", "message": "Proxy operation interrupted"}
+            })
+            .to_string(),
         }),
         Err(HostError::new("network", "transient probe failure")),
     ];

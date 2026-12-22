@@ -67,10 +67,6 @@ async fn deployment<H: Host>(host: &H, grant: &Grant) -> Result<String, HostErro
         .ok_or_else(interrupted)
 }
 
-fn host_interrupted(message: impl Into<String>) -> HostError {
-    HostError::new("acp_host_interrupted", message)
-}
-
 fn continuation_identity(deployment: &str, session: &str, turn: u64, epoch: u64) -> String {
     let key = json!([deployment, session, turn, "recovery", epoch]).to_string();
     hex_lower(Sha256::digest(key.as_bytes()))
@@ -263,9 +259,7 @@ impl Receipt {
         };
         let resp: HttpResponse = call_json(host, services::HTTP, "request", &lookup).await?;
         if matches!(resp.status, 404 | 410) {
-            return Err(host_interrupted(
-                "Remote operation no longer exists on ACP host",
-            ));
+            return Err(interrupted());
         }
         if resp.status != 200 {
             let snippet: String = resp.body.trim().chars().take(240).collect();

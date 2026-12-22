@@ -195,9 +195,7 @@ pub(crate) fn is_recoverable_external_error(error: &HostError) -> bool {
             | "network"
             | "network_error"
             | "transport"
-            | "acp_stream_incomplete"
             | "acp_host_interrupted"
-            | "external_turn_interrupted"
             | "sandbox_unavailable"
             | "sandbox_rate_limited"
     ) || error.code.ends_with("_ready_timeout")
@@ -222,7 +220,6 @@ pub(crate) fn is_recoverable_external_error(error: &HostError) -> bool {
         "sse stream stalled",
         "did not finish stopping",
         "proxy operation interrupted",
-        "stream closed before completion",
         "connection reset",
         "temporarily unavailable",
     ]
