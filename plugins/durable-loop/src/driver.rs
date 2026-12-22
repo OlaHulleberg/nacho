@@ -143,7 +143,6 @@ async fn admit_turn(
     previous: Option<LoopCheckpoint>,
     pending: &mut Option<FollowUpItem>,
 ) -> Result<TurnRes, HostError> {
-    resolve_turn_attachments(host, &mut request).await;
     let turn_id = machine::next_turn_id(previous.as_ref());
     let external_service = match hooks::emit_pre_turn(host, &request, turn_id).await? {
         TurnAdmission::Admit {
@@ -188,6 +187,16 @@ async fn start_admitted_turn(
         let payload = json!({ "session_id": &request.session_id, "turn_id": cp.turn_id });
         let _ = host.emit(topics::AGENT_CANCEL_REQUESTED, payload).await;
     }
+    let suffix = attachments::resolve(
+        host,
+        &request.session_id,
+        &request.attachments,
+        request.supports_vision.unwrap_or(true),
+        &mut request.images,
+    )
+    .await;
+    let original_prompt = request.prompt;
+    request.prompt = attachments::append_attachment_suffix(&original_prompt, &suffix);
     let mut checkpoint = machine::new_turn(previous, &request);
     if let Some(service) = external_service {
         checkpoint.phase = LoopPhase::PendingExternal { service };
@@ -200,7 +209,7 @@ async fn start_admitted_turn(
     if is_external {
         store::resume_external(host, &checkpoint.session_id).await?;
     }
-    run_admitted_turn(host, checkpoint, &request, external_fresh).await
+    run_admitted_turn(host, checkpoint, &request, external_fresh, &original_prompt).await
 }
 
 async fn external_is_fresh<H: Host>(
@@ -233,8 +242,9 @@ async fn run_admitted_turn<H: Host>(
     checkpoint: LoopCheckpoint,
     request: &RunTurnReq,
     external_fresh: bool,
+    original_prompt: &str,
 ) -> Result<TurnRes, HostError> {
-    append_user_turn(host, &checkpoint.session_id, request).await?;
+    append_user_turn(host, request, original_prompt).await?;
     emit_ui(host, &checkpoint).await;
     execute_turn(host, checkpoint, request, external_fresh).await
 }
@@ -271,54 +281,29 @@ async fn deny_turn<H: Host>(
     let checkpoint = machine::denied_turn(previous, &request.session_id, turn_id, &reason);
     store::save(host, &checkpoint).await?;
     *pending = None;
-    append_user_turn(host, &checkpoint.session_id, request).await?;
+    append_user_turn(host, request, &request.prompt).await?;
     on_failure(host, &checkpoint, &reason, Some("turn_aborted")).await?;
     Ok(machine::turn_response(&checkpoint, 0))
 }
 
-async fn resolve_turn_attachments<H: Host>(host: &H, request: &mut RunTurnReq) {
-    if request.attachments.is_empty() {
-        return;
-    }
-    let taken = std::mem::take(&mut request.attachments);
-    let (suffix, extra_images) = attachments::resolve(
-        host,
-        &request.session_id,
-        taken,
-        request.supports_vision.unwrap_or(true),
-        request.images.len(),
-    )
-    .await;
-    attachments::append(&mut request.prompt, &suffix);
-    request.images.extend(extra_images);
-}
-
 async fn append_user_turn<H: Host>(
     host: &H,
-    session_id: &str,
     request: &RunTurnReq,
+    prompt: &str,
 ) -> Result<(), HostError> {
-    let mut payload = serde_json::Map::new();
-    payload.insert("role".to_owned(), json!("user"));
-    payload.insert("content".to_owned(), json!(request.prompt));
+    let mut payload = attachments::user_payload(prompt, &request.images, &request.attachments);
     if let Some(source) = &request.automation {
-        payload.insert("automation".to_owned(), json!(source));
-    }
-    if !request.images.is_empty() {
-        payload.insert("images".to_owned(), json!(request.images));
+        payload["automation"] = json!(source);
     }
     if !request.model_config.model.trim().is_empty() {
-        payload.insert(
-            "model".to_owned(),
-            json!({
-                "provider": request.model_config.provider,
-                "model": request.model_config.model,
-                "reasoning_effort": request.model_config.reasoning_effort,
-                "reasoning_effort_value": request.model_config.reasoning_effort_value,
-            }),
-        );
+        payload["model"] = json!({
+            "provider": request.model_config.provider,
+            "model": request.model_config.model,
+            "reasoning_effort": request.model_config.reasoning_effort,
+            "reasoning_effort_value": request.model_config.reasoning_effort_value,
+        });
     }
-    store::append(host, session_id, "user_message", Value::Object(payload)).await
+    store::append(host, &request.session_id, "user_message", payload).await
 }
 
 pub(crate) async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<TurnRes, HostError> {

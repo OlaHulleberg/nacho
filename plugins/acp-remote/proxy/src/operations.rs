@@ -307,8 +307,7 @@ mod tests {
             operation_id: Some(id.clone()),
             request,
         };
-        let response =
-            crate::run_turn_stream(State(state.clone()), HeaderMap::new(), Json(submission)).await;
+        let response = crate::run_turn_stream(state.clone(), submission).await;
         assert_eq!(response.status(), 200);
         let sessions = state.sessions.lock().await;
         let (release, wait) = std::sync::mpsc::channel();

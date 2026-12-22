@@ -205,6 +205,44 @@ test("cached dimensions, wheel, navigation, stale loads and cleanup through the 
   assert.equal(win.listeners.get("blur").size, 0);
 });
 
+test("history gallery thumbnails open the selected upload with zoom, pan and navigation", async () => {
+  const { win, doc } = installFakeDom();
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const images = ["first.png", "second.png"].map((name, i) => ({
+    id: `att_${i}`, name, mime_type: "image/png", size_bytes: 4, data_base64: "YWJjZA==",
+  }));
+  const snapshot = { root: { type: "image_gallery", id: "gallery", images, thumb_size: 72 } };
+  const app = boot(fakeTransport(snapshot), { root, window: win });
+  await tick();
+  win.flushFrames();
+  const thumbs = root.querySelectorAll(".n-thumb");
+  assert.equal(thumbs.length, 2);
+  assert.equal(thumbs[1].getAttribute("aria-label"), "Open second.png");
+  thumbs[1].click();
+  win.flushFrames();
+  const box = app.state.lightbox;
+  assert.equal(box.index, 1);
+  assert.equal(box.entries[1].src, "data:image/png;base64,YWJjZA==");
+  const stage = root.querySelector(".n-lightbox-stage");
+  Object.assign(stage, { clientWidth: 1000, clientHeight: 750 });
+  const image = stage.querySelector("img");
+  Object.assign(image, { naturalWidth: 4000, naturalHeight: 3000 });
+  image.dispatchEvent(new FakeEvent("load"));
+  win.flushFrames();
+  win.dispatchEvent(new FakeEvent("keydown", { key: "1" }));
+  win.flushFrames();
+  assert.equal(box.view.scale, 1);
+  box.view.press(1, center, false);
+  box.view.move(1, { x: 80, y: 30 });
+  assert.deepEqual(box.view.pan, { x: 80, y: 30 });
+  win.dispatchEvent(new FakeEvent("keydown", { key: "ArrowLeft" }));
+  win.flushFrames();
+  assert.equal(box.index, 0);
+  assert.deepEqual(box.view.pan, center);
+  app.destroy();
+});
+
 test("opening from an image traps keyboard focus and Escape restores the opener", async () => {
   const { win, doc } = installFakeDom();
   const root = doc.createElement("div");
