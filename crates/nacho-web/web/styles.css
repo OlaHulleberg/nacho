@@ -2272,6 +2272,7 @@ button {
   }
 
   .n-dd-trigger:hover .n-dd-chevron,
+  .n-dd-trigger:hover .n-dd-trigger-sub,
   .n-dd-profile:hover .n-dd-chevron {
     color: var(--nacho-text);
   }
@@ -2306,9 +2307,19 @@ button {
   color: var(--nacho-accent);
 }
 
+.n-dd-trigger-sub {
+  flex-shrink: 0;
+  max-width: 96px;
+}
+
+.n-dd-trigger-sub,
 .n-dd-chevron {
   color: var(--nacho-muted);
   transition: color 100ms var(--n-ease);
+}
+
+.n-dd-trigger:is(.is-open, :focus-visible) .n-dd-trigger-sub {
+  color: var(--nacho-text);
 }
 
 .n-dd-profile {
