@@ -56,3 +56,5 @@ pub use worker_app::*;
 mod workspace;
 #[cfg(target_arch = "wasm32")]
 mod workspace_commit;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod workspace_ops;

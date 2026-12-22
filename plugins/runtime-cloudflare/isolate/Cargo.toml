@@ -3,7 +3,7 @@ name = "nacho-cf-isolate"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Dynamic Worker isolate wasm runtime for Nacho shell and workspace operations."
+description = "Dynamic Worker isolate wasm runtime for Nacho shell operations."
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -12,7 +12,6 @@ crate-type = ["cdylib", "rlib"]
 nacho-contracts = { path = "../../../crates/nacho-contracts" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sha2 = "0.11"
 
 [lints.clippy]
 cognitive_complexity = "deny"
