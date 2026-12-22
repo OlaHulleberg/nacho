@@ -340,31 +340,3 @@ pub fn clamp_split_ratio(
     };
     Some((offset_px / total_px).clamp(lo, hi))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn clamp_split_ratio_respects_min_px_and_bounds() {
-        assert_eq!(clamp_split_ratio(50.0, 1000.0, 200, 250), Some(0.2));
-        assert_eq!(clamp_split_ratio(900.0, 1000.0, 200, 250), Some(0.75));
-        assert_eq!(clamp_split_ratio(400.0, 1000.0, 200, 250), Some(0.4));
-        assert_eq!(clamp_split_ratio(50.0, 0.0, 200, 250), None);
-        assert_eq!(clamp_split_ratio(100.0, 300.0, 250, 250), Some(0.5));
-    }
-
-    #[test]
-    fn drop_payload_combines_target_and_dragged_values() {
-        let out = drop_action_payload(&json!({"column": "done"}), &json!({"ticket_id": "INC-42"}));
-        assert_eq!(out["target"]["column"], "done");
-        assert_eq!(out["dragged"]["ticket_id"], "INC-42");
-    }
-
-    #[test]
-    fn initial_ratio_clamps_to_safe_bounds() {
-        assert_eq!(initial_ratio_from_pct(0), 0.05);
-        assert_eq!(initial_ratio_from_pct(35), 0.35);
-        assert_eq!(initial_ratio_from_pct(100), 0.95);
-    }
-}

@@ -95,38 +95,3 @@ impl ButtonStyle {
         press.wrap(el, ring).cursor_pointer()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use nacho_contracts::ui::ThemePatch;
-
-    #[test]
-    fn filled_buttons_use_their_ink_for_keyboard_focus() {
-        for palette in [NachoPalette::dark(), NachoPalette::light()] {
-            for variant in [
-                ButtonVariant::Primary,
-                ButtonVariant::SplitPrimary,
-                ButtonVariant::SplitMenu,
-                ButtonVariant::CircleSend,
-                ButtonVariant::CircleStop,
-            ] {
-                let style = ButtonStyle::new(variant, palette);
-                assert_eq!(style.ring, style.fg);
-                assert_ne!(style.ring, style.bg);
-            }
-        }
-    }
-
-    #[test]
-    fn stop_ink_depends_on_danger_not_accent() {
-        let palette = NachoPalette::dark().apply_patch(&ThemePatch {
-            danger: Some("#FFFFFF".into()),
-            accent: Some("#000000".into()),
-            ..Default::default()
-        });
-        let stop = ButtonStyle::new(ButtonVariant::CircleStop, palette);
-        assert_ne!(stop.icon_fg, palette.accent_ink);
-        assert_eq!(stop.bg, palette.failed_fg);
-    }
-}

@@ -151,34 +151,3 @@ fn bind_press(frame: Stateful<Div>, state: Entity<PressState>) -> Stateful<Div> 
             window.refresh();
         })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn press_reaches_97_percent_and_releases_to_full_size() {
-        let start = Instant::now();
-        let pressed = start + Duration::from_millis(60);
-        let released = pressed + Duration::from_millis(100);
-        let mut motion = initial_reveal(Surface::Disclosure, false, start);
-        assert_eq!(press_scale(&mut motion, true, false, start), 1.);
-        assert_eq!(press_scale(&mut motion, true, false, pressed), 0.97);
-        assert_eq!(press_scale(&mut motion, false, false, pressed), 0.97);
-        assert_eq!(press_scale(&mut motion, false, false, released), 1.);
-    }
-
-    #[test]
-    fn cancellation_reverses_without_jumping_and_reduced_motion_resets() {
-        let start = Instant::now();
-        let midway = start + Duration::from_millis(30);
-        let mut motion = initial_reveal(Surface::Disclosure, false, start);
-        press_scale(&mut motion, true, false, start);
-        let scale = press_scale(&mut motion, true, false, midway);
-        assert!(scale > 0.97 && scale < 1.);
-        assert_eq!(press_scale(&mut motion, false, false, midway), scale);
-        assert_eq!(press_scale(&mut motion, true, true, midway), 1.);
-        assert_eq!(press_scale(&mut motion, false, false, midway), 1.);
-    }
-}

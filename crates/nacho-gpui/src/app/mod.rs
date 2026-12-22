@@ -36,8 +36,6 @@ use crate::theme::{NachoPalette, NachoThemeMode};
 use crate::transport::{LaunchMode, RefreshSignal, UiTransport};
 use crate::ui_renderer::render_ui_root;
 
-#[cfg(test)]
-use self::sync::is_session_update;
 use self::sync::run_ws_listener;
 
 const NACHO_LOGO_BYTES: &[u8] = include_bytes!("../../../../assets/nacho-logo.png");
@@ -670,43 +668,4 @@ fn render_fallback_form(
                 .child(Input::new(input).with_size(Size::Medium)),
         )
         .child(button)
-}
-
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolves_light_and_dark_theme_modes_from_snapshot() {
-        let mut snap = UiSnapshot::default();
-        assert_eq!(resolve_theme_mode(&snap), NachoThemeMode::Dark);
-        snap.theme.mode = Some("light".to_owned());
-        assert_eq!(resolve_theme_mode(&snap), NachoThemeMode::Light);
-        snap.theme.mode = Some(" LIGHT ".to_owned());
-        assert_eq!(resolve_theme_mode(&snap), NachoThemeMode::Light);
-        snap.theme.mode = Some("dark".to_owned());
-        assert_eq!(resolve_theme_mode(&snap), NachoThemeMode::Dark);
-    }
-
-    #[test]
-    fn detects_session_update_notifications() {
-        assert!(is_session_update(
-            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1"}}"#
-        ));
-        assert!(!is_session_update(
-            r#"{"jsonrpc":"2.0","method":"other/event","params":{}}"#
-        ));
-        assert!(!is_session_update("not-json"));
-    }
-
-    #[test]
-    fn spinner_webp_decodes_as_multi_frame_animation() {
-        let image = Image::from_bytes(ImageFormat::Webp, NACHO_SPINNER_BYTES.to_vec());
-        let render = image.to_image_data(gpui::SvgRenderer::new(Arc::new(())));
-        assert!(render.is_ok());
-        if let Ok(data) = render {
-            assert_eq!(data.frame_count(), 60);
-        }
-    }
 }

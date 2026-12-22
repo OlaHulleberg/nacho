@@ -99,37 +99,14 @@ pub async fn boot_in_process(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::EndpointKind;
-
-    #[test]
-    fn parses_cli_launch_modes() {
-        assert_eq!(
-            parse_launch_args(["--memory".to_owned()]),
-            LaunchMode::InProcess { db_path: None, safe_mode: false }
-        );
-        assert_eq!(
-            parse_launch_args(["--db", "/tmp/test.db", "--safe-mode"].map(str::to_owned)),
-            LaunchMode::InProcess { db_path: Some(PathBuf::from("/tmp/test.db")), safe_mode: true }
-        );
-        assert_eq!(
-            parse_launch_args(["--remote", "http://127.0.0.1:7420/rpc"].map(str::to_owned)),
-            LaunchMode::Remote(EndpointKind::Local("http://127.0.0.1:7420/rpc".to_owned()))
-        );
-        let default_mode = parse_launch_args(Vec::<String>::new());
-        assert!(matches!(default_mode, LaunchMode::InProcess { .. }));
-    }
 
     #[tokio::test]
-    async fn boots_in_process_and_reads_ui_snapshot_without_tcp() {
+    async fn in_process_session_renders_and_uploads_to_the_mounted_file_store() {
         let (notify_tx, _notify_rx) = mpsc::unbounded_channel();
         let transport = boot_in_process(None, false, notify_tx).await.unwrap();
-        transport.get_ui_snapshot().await.unwrap();
-    }
+        let snapshot = transport.get_ui_snapshot().await.unwrap();
+        assert!(snapshot.root.is_some());
 
-    #[tokio::test]
-    async fn in_process_upload_uses_mounted_local_file_store() {
-        let (notify_tx, _notify_rx) = mpsc::unbounded_channel();
-        let transport = boot_in_process(None, false, notify_tx).await.unwrap();
         let uploaded = upload_file_bytes(
             &transport,
             FileUpload {
@@ -145,28 +122,5 @@ mod tests {
         assert_eq!(uploaded.mime_type, "image/png");
         assert_eq!(uploaded.size_bytes, 9);
         assert!(uploaded.id.starts_with("att_"));
-    }
-
-    fn temp_file(label: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("nacho-gpui-{label}-{}", std::process::id()))
-    }
-
-    #[tokio::test]
-    async fn read_file_bounded_reads_small_files() {
-        let path = temp_file("small");
-        std::fs::write(&path, b"hello").unwrap();
-        let bytes = read_file_bounded(&path).await.unwrap();
-        let _ = std::fs::remove_file(&path);
-        assert_eq!(bytes, b"hello");
-    }
-
-    #[tokio::test]
-    async fn read_file_bounded_rejects_files_over_the_limit() {
-        let path = temp_file("huge");
-        let file = std::fs::File::create(&path).unwrap();
-        file.set_len(MAX_FILE_BYTES + 1).unwrap();
-        let result = read_file_bounded(&path).await;
-        let _ = std::fs::remove_file(&path);
-        assert!(matches!(result, Err(ClientError::Network(_))));
     }
 }

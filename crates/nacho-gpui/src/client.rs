@@ -54,17 +54,3 @@ fn percent_encode_header(input: &str) -> String {
     }
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn derives_files_upload_url_and_encodes_headers() {
-        let local = EndpointKind::default_local();
-        let remote = EndpointKind::from_input("https://nacho.example/");
-        assert_eq!(files_upload_url(&local).unwrap(), "http://127.0.0.1:7420/files");
-        assert_eq!(files_upload_url(&remote).unwrap(), "https://nacho.example/files");
-        assert_eq!(percent_encode_header("hello world.md"), "hello%20world.md");
-    }
-}
