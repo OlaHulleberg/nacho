@@ -29,7 +29,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -42,6 +42,7 @@ use nacho_contracts::acp_remote::{
     AcpProxyIntegrationsListReq, AcpProxyModelsReq, AcpProxyTurnReq, AcpProxyUpdateReq,
     AcpProxyUsageLimitsReq, AcpProxyVersionsCheckReq,
 };
+use nacho_contracts::file_store::{MAX_INLINE_IMAGE_BYTES, MAX_INLINE_IMAGES};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -54,6 +55,8 @@ const BUILD_ID: &str = match option_env!("NACHO_ACP_BUILD_ID") {
     None => concat!("local-", env!("CARGO_PKG_VERSION")),
 };
 const SSE_KEEPALIVE_SECS: u64 = 15;
+const MAX_TURN_BYTES: usize =
+    2 * 1024 * 1024 + MAX_INLINE_IMAGES * (MAX_INLINE_IMAGE_BYTES as usize).div_ceil(3) * 4;
 const OPERATION_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 
 struct CliArgs {
@@ -139,7 +142,10 @@ pub(crate) fn validate_bind_auth(
 pub(crate) fn router(state: ProxyState) -> Router {
     Router::new()
         .route("/v1/complete", post(complete::handle))
-        .route("/v1/turns/stream", post(run_turn_stream))
+        .route(
+            "/v1/turns/stream",
+            post(submit_turn).layer(DefaultBodyLimit::max(MAX_TURN_BYTES)),
+        )
         .route("/v1/operations/{id}", get(operations::lookup))
         .route("/v1/operations/{id}/stream", get(operations::attach))
         .route("/v1/sessions/{session_id}/cancel", post(cancel_session))
@@ -198,14 +204,17 @@ async fn health(State(state): State<ProxyState>, headers: HeaderMap, uri: Uri) -
     }))
 }
 
-async fn run_turn_stream(
-    State(state): State<ProxyState>,
-    headers: HeaderMap,
-    Json(submission): Json<operations::Submission>,
-) -> Response {
-    if !is_authorized(&state, &headers) {
+async fn submit_turn(State(state): State<ProxyState>, request: Request) -> Response {
+    if !is_authorized(&state, request.headers()) {
         return unauthorized();
     }
+    match Json::from_request(request, &state).await {
+        Ok(Json(submission)) => run_turn_stream(state, submission).await,
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn run_turn_stream(state: ProxyState, submission: operations::Submission) -> Response {
     state.touch_global().await;
     let req = submission.request;
     if req.ephemeral {

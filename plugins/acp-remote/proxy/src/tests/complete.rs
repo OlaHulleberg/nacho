@@ -76,8 +76,7 @@ time.sleep(30)
         operation_id: Some("invalid/id".into()),
         request: req,
     };
-    let res =
-        crate::run_turn_stream(State(state.clone()), HeaderMap::new(), Json(submission)).await;
+    let res = crate::run_turn_stream(state.clone(), submission).await;
     assert_eq!(res.status(), StatusCode::OK);
     let bytes = to_bytes(res.into_body(), 4096).await.unwrap();
     let answer: CompleteRes = serde_json::from_slice(&bytes).unwrap();

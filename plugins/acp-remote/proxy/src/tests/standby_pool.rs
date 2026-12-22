@@ -473,6 +473,56 @@ async fn standby_binary_mtime_invalidates_and_replenish_deduplicates() {
 }
 
 #[tokio::test]
+async fn authenticated_large_image_is_readable_during_rpc_turn() {
+    use base64::Engine as _;
+
+    let script = r#"
+import json, pathlib, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg["method"]
+    if method == "initialize":
+        print(json.dumps({"id":msg["id"],"result":{}}), flush=True)
+    elif method == "thread/start":
+        print(json.dumps({"id":msg["id"],"result":{"thread":{"id":"img"}}}), flush=True)
+    elif method == "turn/start":
+        image, text = msg["params"]["input"]
+        assert image["type"] == "localImage" and text["text"] == "inspect tests"
+        assert pathlib.Path(image["path"]).read_bytes() == b"x" * (2 * 1024 * 1024)
+        print(json.dumps({"method":"item/agentMessage/delta","params":{"delta":"image read"}}), flush=True)
+        print(json.dumps({"method":"turn/completed"}), flush=True)
+"#;
+    let mut req = rpc_turn_req("rpc", "image-test", script.into());
+    let mut image = super::sample_image();
+    image.size_bytes = 2 * 1024 * 1024;
+    image.data_base64 = base64::engine::general_purpose::STANDARD
+        .encode(vec![b'x'; image.size_bytes as usize]);
+    req.images.push(image);
+    let state = ProxyState::try_new(Some("token".into()), 300, false).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/turns/stream", listener.local_addr().unwrap());
+    let app = crate::router(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let client = reqwest::Client::new();
+    let denied = client.post(&url).body("bad json").send().await.unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    let response = client
+        .post(url)
+        .bearer_auth("token")
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&req).unwrap())
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let stream = response.text().await.unwrap();
+    assert!(stream.contains("image read"), "{stream}");
+    server.abort();
+    state.shutdown().await;
+}
+
+#[tokio::test]
 async fn jsonrpc_standby_skips_initialize_and_replenishes_cleanly() {
     let log_path = temp_file("nacho-rpc-standby", "log");
     let script = rpc_logging_script(&log_path);
