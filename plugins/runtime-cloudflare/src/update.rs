@@ -75,6 +75,7 @@ pub(crate) async fn mark_updating<H: Host>(host: &H) {
         ..Default::default()
     };
     let _ = save_update_state(host, &state).await;
+    refresh_registered_inventory(host, None).await;
     schedule_clear_notice(host, UPDATE_TIMEOUT_MS).await;
     emit_sidebar_slots_updated(host).await;
 }
@@ -234,7 +235,7 @@ pub(crate) async fn run_update_worker<H: Host>(
         }),
         Err(err) if err.code == crate::rollout::BUSY => {
             mark_deferred(host, &err.message).await;
-            let _ = persist_ready(host, &config).await;
+            refresh_registered_inventory(host, Some(&config)).await;
             emit_sidebar_slots_updated(host).await;
             Ok(UiActionRes {
                 ok: true,
@@ -244,8 +245,8 @@ pub(crate) async fn run_update_worker<H: Host>(
         }
         Err(err) if !interactive && lacks_local_deploy_cli(&err.code) => {
             clear_update_state(host).await;
+            refresh_registered_inventory(host, Some(&config)).await;
             emit_sidebar_slots_updated(host).await;
-            let _ = emit_updated(host).await;
             Ok(UiActionRes {
                 ok: false,
                 message: Some(err.message),
@@ -280,14 +281,33 @@ async fn deploy_and_persist<H: Host>(
     interactive: bool,
 ) -> Result<provision::Deployment, HostError> {
     let deployment = provision::update_existing(host, config, interactive).await?;
-    persist_ready(host, &deployment.config).await?;
+    if !still_selected(host, &deployment.config).await {
+        return Err(HostError::new(
+            "cloudflare_config",
+            "The selected Worker changed.",
+        ));
+    }
     if deployment.changed {
         mark_succeeded(host).await;
     } else {
         clear_update_state(host).await;
         emit_sidebar_slots_updated(host).await;
     }
+    persist_ready(host, &deployment.config).await?;
     Ok(deployment)
+}
+
+async fn refresh_registered_inventory<H: Host>(host: &H, expected: Option<&CloudflareConfig>) {
+    let Ok(saved) = load_config(host).await else {
+        return;
+    };
+    if expected.is_some_and(|config| !same_deployment(config, &saved)) {
+        return;
+    }
+    let inv = api::cached_inventory(host, &saved).await;
+    let _ = store::put(host, NAMESPACE, INVENTORY_KEY, &inv).await;
+    let _ = register_ready_inventory(host, &saved, inv).await;
+    let _ = emit_updated(host).await;
 }
 
 async fn persist_ready<H: Host>(host: &H, config: &CloudflareConfig) -> Result<(), HostError> {
@@ -316,6 +336,7 @@ async fn restore_after_failed_update<H: Host>(host: &H, config: &CloudflareConfi
     if config.available.take().is_some() {
         let _ = store::put(host, NAMESPACE, CONFIG_KEY, &config).await;
     }
+    mark_failed(host, error).await;
     let mut inv = api::cached_inventory(host, &config).await;
     let _ = store::put(host, NAMESPACE, INVENTORY_KEY, &inv).await;
     inv.note = Some(format!("Worker update failed: {error}"));
@@ -327,7 +348,6 @@ async fn restore_after_failed_update<H: Host>(host: &H, config: &CloudflareConfi
         Some(inv),
     )
     .await;
-    mark_failed(host, error).await;
     let _ = emit_updated(host).await;
 }
 

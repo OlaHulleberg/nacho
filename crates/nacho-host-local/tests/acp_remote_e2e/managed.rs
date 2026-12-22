@@ -52,7 +52,7 @@ async fn open_settings(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
 }
 
 #[tokio::test]
-async fn settings_hides_managed_components_and_updates_cli_automatically()
+async fn settings_shows_active_managed_components_read_only_and_updates_cli_automatically()
 -> Result<(), Box<dyn Error>> {
     let (addr, checks, updates) = spawn_pr4_version_server("1.5.0").await?;
     let (kernel, _) = boot_full_kernel(None).await?;
@@ -60,14 +60,18 @@ async fn settings_hides_managed_components_and_updates_cli_automatically()
     seed_pr4_acp_and_updater(&kernel, &format!("http://{addr}")).await?;
     open_settings(&kernel).await?;
     let initial = settings(&kernel).await?;
+    assert!(initial.contains("Runtime & tools"));
+    assert!(initial.contains("PR4 CLI"));
     for name in [
         "Managed components",
-        "PR4 CLI",
         "Cloudflare Worker",
         "ACP proxy",
         WORKER,
         HARNESSES,
         PROXY,
+        "managed_apply",
+        "managed_check",
+        "app-updater-auto-component:",
     ] {
         assert!(!initial.contains(name), "unexpected managed UI {name}");
     }
@@ -89,6 +93,7 @@ async fn settings_hides_managed_components_and_updates_cli_automatically()
     assert!(checks.load(Ordering::SeqCst) > 0);
     assert_eq!(updates.load(Ordering::SeqCst), 1);
     let updated_settings = settings(&kernel).await?;
+    assert!(!updated_settings.contains("Runtime & tools"));
     assert!(!updated_settings.contains("Managed components"));
     assert!(!updated_settings.contains("managed-apply"));
     assert!(!updated_settings.contains("managed_check"));
