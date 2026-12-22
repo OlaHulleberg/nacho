@@ -108,7 +108,10 @@ async fn sync_registered_preset_state<H: Host>(
             && (cfg.fetched_models != preset.models
                 || cfg.fetched_labels != preset.model_labels
                 || cfg.fetched_reasoning != preset.model_reasoning_levels
-                || cfg.fetched_reasoning_options != preset.model_reasoning_options)
+                || cfg.fetched_reasoning_options != preset.model_reasoning_options
+                || preset.model_audio.iter().any(|(model, supported)| {
+                    cfg.fetched_audio.get(model).is_some_and(|old| old != supported)
+                }))
         {
             sync::clear_fetched_models(&mut cfg);
             let _ = store::save_config(host, &preset.id, None, &cfg).await;
