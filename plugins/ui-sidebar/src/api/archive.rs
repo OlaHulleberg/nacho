@@ -42,6 +42,7 @@ async fn on_archive<H: Host>(
     let undo = state::ArchiveUndo {
         session_id: id.to_owned(),
         reopen,
+        pin_index: ui.unpin(id),
         expires_at_ms: host.now_ms().saturating_add(UNDO_WINDOW_MS),
     };
     ui.undo = schedule_expiry(host, undo.expires_at_ms)
@@ -75,6 +76,10 @@ pub(super) async fn change<H: Host>(
     if archived {
         on_archive(host, &mut ui, &id).await?;
     } else if let Some(previous) = current {
+        if undo && let Some(index) = previous.pin_index {
+            let pins = &mut ui.pinned_threads;
+            pins.insert(index.min(pins.len()), id.clone());
+        }
         if undo && previous.reopen {
             let mut studio = state::load(host).await?;
             if studio.selected_session_id.is_none() && studio.active_view == state::CHAT {

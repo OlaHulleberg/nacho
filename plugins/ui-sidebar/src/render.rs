@@ -1,6 +1,7 @@
 mod footer;
 mod icons;
 pub(crate) mod navigation;
+mod pins;
 mod profile;
 pub(crate) mod search;
 use icons::ThreadIcons;
@@ -423,32 +424,11 @@ impl ThreadListInput<'_> {
 }
 
 fn threads(input: &ThreadListInput<'_>) -> UiNode {
-    let query = input.query();
-    let matched: Vec<&SessionMeta> = input
-        .sessions
-        .iter()
-        .filter(|session| {
-            !session.is_subagent()
-                && !session.archived
-                && matches_thread(
-                    session,
-                    input.projects.project_name_for(&session.id),
-                    &query,
-                )
-        })
-        .collect();
     let by_id = index_sessions(input.sessions);
     let child_counts = count_running_subagents(input.sessions, &by_id, input.running_ids);
     let effective_running = expand_running_to_roots(&by_id, input.running_ids);
     let meta = build_thread_meta(input, &by_id, &child_counts, &effective_running);
-    let children = if matched.is_empty() {
-        empty_threads(&query)
-    } else {
-        matched
-            .into_iter()
-            .map(|session| thread_card(&meta, session))
-            .collect()
-    };
+    let children = pins::cards(&meta, input);
     UiNode::Scroll {
         id: "sidebar-threads".to_owned(),
         style: NodeStyle {
@@ -641,7 +621,7 @@ fn archived_thread_list(input: &ThreadListInput<'_>, archived: Vec<&SessionMeta>
     };
     let items: Vec<UiNode> = archived
         .into_iter()
-        .map(|session| thread_card(&meta, session))
+        .map(|session| thread_card(&meta, session, false))
         .collect();
     UiNode::Scroll {
         id: "sidebar-archived-list".to_owned(),
@@ -694,7 +674,7 @@ pub(crate) fn matches_thread(
         || project_name.is_some_and(|name| name.to_lowercase().contains(query))
 }
 
-fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
+fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta, pinned: bool) -> UiNode {
     let selected = meta.studio.active_view == "chat"
         && (meta.studio.selected_session_id.as_deref() == Some(session.id.as_str())
             || meta.active_root_id == Some(session.id.as_str()));
@@ -703,6 +683,7 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
         session,
         &group_id,
         selected,
+        pinned,
         meta.activity.sessions.get(&session.id),
     );
     let bottom_row = thread_card_bottom(meta, session);
@@ -731,7 +712,7 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
                 gap: Some(2),
                 bg: selected.then_some(SurfaceBg::Card),
                 radius: Some(9),
-                ..NodeStyle::default()
+                ..pins::drag_style(session, pinned)
             },
             active: selected,
             service: "service.ui.shell".to_owned(),
@@ -739,7 +720,7 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
             action_id: "select_session".to_owned(),
             payload: json!({ "session_id": &session.id }),
             children: vec![top_row, bottom_row],
-            context_menu: thread_context_menu(session, meta.can_regenerate_title),
+            context_menu: thread_context_menu(session, meta.can_regenerate_title, pinned),
         }],
     )
 }
@@ -779,6 +760,7 @@ fn thread_card_top(
     session: &SessionMeta,
     group_id: &str,
     selected: bool,
+    pinned: bool,
     activity: Option<&TitleActivity>,
 ) -> UiNode {
     let (label, text_motion) = title_presentation(session, activity, UiTone::Accent);
@@ -798,13 +780,20 @@ fn thread_card_top(
         },
         vec![
             navigation::thread_heading(&session.id, title, text_motion),
-            archive_trigger(session, group_id),
+            thread_actions(session, group_id, pinned),
         ],
     )
 }
 
-fn thread_context_menu(session: &SessionMeta, can_regenerate_title: bool) -> Vec<DropdownItem> {
+fn thread_context_menu(
+    session: &SessionMeta,
+    can_regenerate_title: bool,
+    pinned: bool,
+) -> Vec<DropdownItem> {
     let mut items = vec![copy_id(session)];
+    if !session.archived {
+        items.push(pins::menu_item(session, pinned));
+    }
     items.push(menu_action_item(ThreadMenuSpec {
         id: format!("ctx-rename-{}", session.id),
         label: "Rename thread",
@@ -902,7 +891,19 @@ fn child_badge(title: &str) -> (&'static str, &'static str) {
     }
 }
 
-fn archive_trigger(session: &SessionMeta, group_id: &str) -> UiNode {
+fn thread_actions(session: &SessionMeta, group_id: &str, pinned: bool) -> UiNode {
+    let mut buttons = Vec::new();
+    if !session.archived {
+        let (action, label) = pins::action(pinned);
+        buttons.push(
+            Action::new(&format!("thread-pin-{}", session.id), SERVICE, action)
+                .icon("pin")
+                .tooltip(label)
+                .variant(ButtonVariant::CompactIcon)
+                .payload(json!({ "session_id": &session.id }))
+                .build(),
+        );
+    }
     let (id, action_id, icon, tooltip) = if session.archived {
         (
             format!("thread-restore-{}", session.id),
@@ -918,16 +919,18 @@ fn archive_trigger(session: &SessionMeta, group_id: &str) -> UiNode {
             "Archive thread",
         )
     };
-    let button = Action::new(&id, SERVICE, action_id)
-        .icon(icon)
-        .tooltip(tooltip)
-        .variant(ButtonVariant::CompactIcon)
-        .payload(json!({ "session_id": &session.id }))
-        .build();
+    buttons.push(
+        Action::new(&id, SERVICE, action_id)
+            .icon(icon)
+            .tooltip(tooltip)
+            .variant(ButtonVariant::CompactIcon)
+            .payload(json!({ "session_id": &session.id }))
+            .build(),
+    );
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
-            width: Some(22),
+            width: Some(if session.archived { 22 } else { 44 }),
             height: Some(22),
             align: Some(Align::Center),
             justify: Some(Justify::Center),
@@ -935,7 +938,7 @@ fn archive_trigger(session: &SessionMeta, group_id: &str) -> UiNode {
             overflow: Some(OverflowMode::Visible),
             ..NodeStyle::default()
         },
-        vec![button],
+        buttons,
     )
 }
 

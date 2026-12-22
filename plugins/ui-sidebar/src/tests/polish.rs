@@ -1,19 +1,5 @@
 use super::*;
 
-fn tree(host: &FakeHost) -> Value {
-    serde_json::from_str::<Value>(&render(host)).unwrap_or_default()["root"].take()
-}
-
-fn find<'a>(root: &'a Value, id: &str) -> Option<&'a Value> {
-    if root["id"] == id {
-        return Some(root);
-    }
-    root["children"]
-        .as_array()?
-        .iter()
-        .find_map(|child| find(child, id))
-}
-
 fn providers(active: &str) -> Value {
     let presets = ["a", "b"].map(|id| {
         json!({

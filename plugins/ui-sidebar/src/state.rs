@@ -14,6 +14,7 @@ pub(crate) const CHAT: &str = "chat";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SidebarUiState {
+    pub pinned_threads: Vec<String>,
     pub archived_open: bool,
     pub search_open: bool,
     pub rename: Option<String>,
@@ -40,12 +41,20 @@ pub(crate) struct ArchiveUndo {
     pub session_id: String,
     pub reopen: bool,
     #[serde(default)]
+    pub pin_index: Option<usize>,
+    #[serde(default)]
     pub expires_at_ms: u64,
 }
 
 pub(crate) const UNDO_MOTION_MS: u32 = 160;
 
 impl SidebarUiState {
+    pub(crate) fn unpin(&mut self, id: &str) -> Option<usize> {
+        let index = self.pinned_threads.iter().position(|pin| pin == id)?;
+        self.pinned_threads.retain(|pin| pin != id);
+        Some(index)
+    }
+
     pub(crate) fn title_field(&self, id: &str) -> String {
         if self.search_epoch == 0 {
             format!("title-{id}")

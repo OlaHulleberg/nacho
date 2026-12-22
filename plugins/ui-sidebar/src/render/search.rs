@@ -7,6 +7,22 @@ pub(crate) enum Match<'a> {
     Workspace(&'a nacho_contracts::projects::ProjectInfo),
 }
 
+pub(crate) fn inline_hit<'a>(
+    sessions: &'a [SessionMeta],
+    projects: &ProjectView,
+    query: &str,
+    pins: &[String],
+) -> Vec<Match<'a>> {
+    let (pinned, recent) =
+        super::pins::active_threads(sessions, projects, &query.trim().to_lowercase(), pins);
+    pinned
+        .into_iter()
+        .chain(recent)
+        .take(1)
+        .map(|s| Match::Thread(s, None))
+        .collect()
+}
+
 pub(crate) fn index<'a>(
     sessions: &'a [SessionMeta],
     projects: &'a ProjectView,
