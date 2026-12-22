@@ -65,6 +65,7 @@ impl FakeHost {
             (services::THREAD_TITLES, "activity") => Ok(self.title_activity()),
             (services::STORAGE, "kv_compare_put") => self.kv_compare_put(input),
             (services::STORAGE, "kv_get") => self.kv_get(input),
+            (services::STORAGE, "kv_list") => self.kv_list(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
             (services::SESSION, "list_sessions") => Ok(json!({ "sessions": self.sessions() })),
@@ -343,6 +344,17 @@ impl FakeHost {
         Ok(json!({ "value": value }))
     }
 
+    fn kv_list(&self, input: Value) -> Result<Value, HostError> {
+        let request: nacho_contracts::storage::KvListReq = decode(input)?;
+        let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let entries: Vec<_> = store
+            .iter()
+            .filter(|((ns, key), _)| ns == &request.namespace && key.starts_with(&request.prefix))
+            .map(|((_, key), value)| json!({"key":key, "value":value}))
+            .collect();
+        Ok(json!({"entries":entries}))
+    }
+
     fn kv_put(&self, input: Value) -> Result<Value, HostError> {
         let request: KvPutReq = decode(input)?;
         self.store
@@ -555,7 +567,21 @@ impl Host for FakeHost {
         } else {
             self.handle(service, method, input)
         };
-        Box::pin(async move { result })
+        Box::pin(async move {
+            if method == "followups_apply" {
+                let mut first = true;
+                std::future::poll_fn(|cx| {
+                    if std::mem::take(&mut first) {
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    } else {
+                        std::task::Poll::Ready(())
+                    }
+                })
+                .await;
+            }
+            result
+        })
     }
 
     fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
@@ -1001,19 +1027,23 @@ fn chat_header_shows_real_git_totals_only_in_active_threads() {
 }
 
 fn find_node_by_id<'a>(value: &'a Value, id: &str) -> Option<&'a Value> {
-    if value.get("id").and_then(Value::as_str) == Some(id) {
+    find_node(value, "id", id)
+}
+
+fn find_node<'a>(value: &'a Value, field: &str, id: &str) -> Option<&'a Value> {
+    if value.get(field).and_then(Value::as_str) == Some(id) {
         return Some(value);
     }
     if let Some(map) = value.as_object() {
         for child in map.values() {
-            if let Some(found) = find_node_by_id(child, id) {
+            if let Some(found) = find_node(child, field, id) {
                 return Some(found);
             }
         }
     }
     if let Some(items) = value.as_array() {
         for item in items {
-            if let Some(found) = find_node_by_id(item, id) {
+            if let Some(found) = find_node(item, field, id) {
                 return Some(found);
             }
         }
@@ -1550,7 +1580,7 @@ fn running_turn_renders_single_stop_button_and_enter_still_steers() {
     assert!(!tree.contains("\"id\":\"conv-interrupt\""));
     assert!(!tree.contains("\"id\":\"conv-queue\""));
     assert!(tree.contains("Stop generating"));
-    assert!(tree.contains("Enter interrupts · Tab queues…"));
+    assert!(tree.contains("Enter steers · Tab queues…"));
 
     let res = action(
         &host,
@@ -1559,10 +1589,12 @@ fn running_turn_renders_single_stop_button_and_enter_still_steers() {
     );
     assert!(res.ok);
     assert!(host.runtime_turns.lock().expect("turns").is_empty());
-    let steers = host.steers.lock().expect("steers");
-    assert_eq!(steers.len(), 1);
-    assert_eq!(steers[0]["session_id"], "sess-run");
-    assert_eq!(steers[0]["content"], "also check tests");
+    assert!(host.steers.lock().unwrap().is_empty());
+    let calls = host.runtime_followups.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["session_id"], "sess-run");
+    assert_eq!(calls[0]["op"]["mode"], "interrupt");
+    assert_eq!(calls[0]["op"]["content"], "also check tests");
 }
 
 #[test]
@@ -1582,11 +1614,16 @@ fn running_turn_bindings_default_to_enter_interrupt_and_tab_queue() {
             "sess-run".to_owned(),
             vec![tool_event(1, "user_message", json!({ "content": "start" }))],
         );
-    let tree = render(&host);
-    assert!(tree.contains("\"chord\":\"Enter\""));
-    assert!(tree.contains("\"followup_mode\":\"interrupt\""));
-    assert!(tree.contains("\"chord\":\"Tab\""));
-    assert!(tree.contains("\"followup_mode\":\"queue\""));
+    let tree = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).unwrap();
+    let composer = find_node(&tree, "type", "composer").unwrap();
+    let bindings = composer["submit_bindings"].as_array().unwrap();
+    for (key, mode) in [("Enter", "interrupt"), ("Tab", "queue")] {
+        let binding = bindings.iter().find(|item| item["chord"] == key).unwrap();
+        let target = &binding["target"];
+        assert_eq!(target["action_id"], "send_prompt");
+        assert_eq!(target["payload"]["session_id"], "sess-run");
+        assert_eq!(target["payload"]["followup_mode"], mode);
+    }
 }
 
 #[test]
@@ -1637,6 +1674,8 @@ fn explicit_followups_survive_an_idle_status_and_reject_stale_thread_actions() {
     }
     assert!(host.runtime_turns.lock().unwrap().is_empty());
     host.seed_studio(json!({"selected_session_id":"second"}));
+    *host.running.lock().unwrap() = true;
+    assert!(!action(&host, "send_prompt", json!({"session_id":"first","text":"old"})).ok);
     let stale = json!({"session_id":"first","text":"old","followup_mode":"interrupt"});
     for id in ["send_prompt", "stop_turn", "followup_clear"] {
         assert!(!action(&host, id, stale.clone()).ok);
@@ -1646,6 +1685,45 @@ fn explicit_followups_survive_an_idle_status_and_reject_stale_thread_actions() {
     assert_eq!(ops[0]["op"]["mode"], "queue");
     assert_eq!(ops[1]["op"]["mode"], "interrupt");
     assert_eq!(host.studio()["selected_session_id"], "second");
+}
+
+#[test]
+fn pending_followups_are_visible_until_acknowledged_and_never_duplicated() {
+    let host = FakeHost {
+        running: Mutex::new(true),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({"selected_session_id":"first"}));
+    let submit = |mode: &str, text: &str| {
+        let request = json!({
+            "surface_id":"prompt", "plugin_id":"nacho.ui.conversation",
+            "service":SERVICE, "action_id":"send_prompt",
+            "payload":{"session_id":"first","followup_mode":mode,"text":text}
+        });
+        api::dispatch(&host, SERVICE, "ui_action", request)
+    };
+    let mut queued = std::pin::pin!(submit("queue", "after lunch"));
+    let mut steer = std::pin::pin!(submit("interrupt", "change course"));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(queued.as_mut().poll(&mut cx).is_pending());
+    assert!(steer.as_mut().poll(&mut cx).is_pending());
+    let tree = render(&host);
+    assert!(tree.contains("Queuing…") && tree.contains("after lunch"));
+    assert!(tree.contains("Steering…") && tree.contains("change course"));
+    host.seed_studio(json!({"selected_session_id":"second"}));
+    assert!(!render(&host).contains("change course"));
+    host.seed_studio(json!({"selected_session_id":"first"}));
+    let item = host.runtime_followups.lock().unwrap()[1]["op"].clone();
+    *host.followups_list.lock().unwrap() = json!({"items":[item]});
+    let tree = render(&host);
+    assert_eq!(tree.matches("change course").count(), 1);
+    assert!(!tree.contains("Steering…"));
+    assert_eq!(block_on(steer).unwrap()["ok"], true);
+    assert!(render(&host).contains("Queuing…"));
+    assert_eq!(block_on(queued).unwrap()["ok"], true);
+    *host.followups_list.lock().unwrap() = Value::Null;
+    let tree = render(&host);
+    assert!(!tree.contains("after lunch") && !tree.contains("change course"));
 }
 
 #[test]
@@ -1735,10 +1813,12 @@ fn running_remote_turn_routes_steer_through_runtimes() {
     );
     assert!(res.ok);
     assert!(host.steers.lock().expect("loop steers").is_empty());
-    let steers = host.runtime_steers.lock().expect("runtime steers");
-    assert_eq!(steers.len(), 1);
-    assert_eq!(steers[0]["session_id"], "sess-remote");
-    assert_eq!(steers[0]["content"], "check remote");
+    assert!(host.runtime_steers.lock().unwrap().is_empty());
+    let calls = host.runtime_followups.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["session_id"], "sess-remote");
+    assert_eq!(calls[0]["op"]["mode"], "interrupt");
+    assert_eq!(calls[0]["op"]["content"], "check remote");
 }
 
 fn subagent_host(orchestration_missing: bool) -> FakeHost {
@@ -2559,7 +2639,7 @@ fn mentions_follow_file_sources_and_running_turn_keeps_context() {
     host.seed_studio(json!({"selected_session_id":"active"}));
     *host.running.lock().expect("running") = true;
     let tree = render(&host);
-    assert!(tree.contains("Enter interrupts · Tab queues…"));
+    assert!(tree.contains("Enter steers · Tab queues…"));
     assert!(tree.contains("conv-stop"));
     assert!(tree.contains("0% context"));
     assert!(!tree.contains("Enter to send"));
@@ -2665,8 +2745,8 @@ fn header_holds_candidate_until_confirmed_and_yields_to_manual_changes() {
 }
 
 #[test]
-fn title_event_invalidates_other_wasm_instances_stream_keys() {
-    use crate::generation::{load_action_gen, title_updated};
+fn title_and_followup_events_invalidate_other_wasm_instances_stream_keys() {
+    use crate::generation::{frame_updated, load_action_gen};
     let host = FakeHost::default();
     let mut cache = seeded_conversation_cache();
     let (version, _, frame) = cache.cached_tail_plan().unwrap();
@@ -2678,19 +2758,19 @@ fn title_event_invalidates_other_wasm_instances_stream_keys() {
         subagents_fp: 0,
     };
     cache.store_fast_frame(version, Some(frame), Some(key()));
-    assert!(!block_on(title_updated(&host, br#"{"kind":"stream"}"#)));
+    assert!(!block_on(frame_updated(&host, br#"{"kind":"stream"}"#)));
     assert!(
         cache
             .matching_fast_frame(Some("sess-active"), key())
             .is_some()
     );
-    assert!(block_on(title_updated(
-        &host,
-        br#"{"kind":"session_title","session_id":"sess-active"}"#
-    )));
-    assert!(
-        cache
-            .matching_fast_frame(Some("sess-active"), key())
-            .is_none()
-    );
+    for event in [
+        json!({"kind":"session_title","session_id":"sess-active"}),
+        json!({"action":"followups","session_id":"sess-active"}),
+    ] {
+        let before = key();
+        assert!(block_on(frame_updated(&host, event.to_string().as_bytes())));
+        assert_ne!(before, key());
+        assert!(cache.matching_fast_frame(Some("sess-active"), key()).is_none());
+    }
 }

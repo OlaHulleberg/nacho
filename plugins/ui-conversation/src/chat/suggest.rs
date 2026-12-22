@@ -66,7 +66,7 @@ pub(super) async fn workspace_files<H: Host>(
 
 pub(super) fn placeholder(running: bool, groups: &[SuggestGroup]) -> &'static str {
     if running {
-        return "Enter interrupts · Tab queues…";
+        return "Enter steers · Tab queues…";
     }
     let has = |trigger| {
         groups

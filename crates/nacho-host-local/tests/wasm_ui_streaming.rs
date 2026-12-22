@@ -31,7 +31,16 @@ async fn call(kernel: &Kernel, service: &str, method: &str, input: Value) -> Res
     Ok(out.parse_json()?)
 }
 
-async fn serve() -> Result<(String, mpsc::Sender<Value>)> {
+type FollowUp = (Value, tokio::sync::oneshot::Sender<()>);
+
+async fn serve() -> Result<(String, mpsc::Sender<Value>, mpsc::Receiver<FollowUp>)> {
+    let (submit, pending) = mpsc::channel::<FollowUp>(1);
+    let apply = move |Json(request): Json<Value>| async move {
+        let (ack, wait) = tokio::sync::oneshot::channel();
+        let _ = submit.send((request, ack)).await;
+        let _ = wait.await;
+        Json(json!({"session_id":SID,"items":[],"paused":false}))
+    };
     let (tx, rx) = mpsc::channel::<Value>(1);
     let rx = Arc::new(Mutex::new(Some(rx)));
     let stream = move || async move {
@@ -49,13 +58,17 @@ async fn serve() -> Result<(String, mpsc::Sender<Value>)> {
     let app = Router::new()
         .route("/sessions/streaming/turn/stream", post(stream))
         .route(
+            "/sessions/streaming/service/service.loop/followups_apply",
+            post(apply),
+        )
+        .route(
             "/sessions/streaming/events",
             get(async || Json(json!({"events":[]}))),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
     tokio::spawn(async move { axum::serve(listener, app).await });
-    Ok((url, tx))
+    Ok((url, tx, pending))
 }
 
 async fn remount_thread_runtime(kernel: &Kernel) -> Result<()> {
@@ -205,6 +218,7 @@ async fn exercise(
     kernel: &Kernel,
     rx: &mut broadcast::Receiver<RpcNotification>,
     tx: mpsc::Sender<Value>,
+    followups: mpsc::Receiver<FollowUp>,
 ) -> Result<()> {
     let mut version = 0;
     let initial = update(kernel, &mut version).await?;
@@ -216,7 +230,7 @@ async fn exercise(
     verify_fast_pin(kernel, &turn).await?;
     verify_user(kernel, rx, &tx, &mut version).await?;
     assert!(!turn.is_finished());
-    verify_stream(kernel, rx, &tx, &mut version).await?;
+    verify_stream(kernel, rx, &tx, &mut version, followups).await?;
     assert!(!turn.is_finished());
     tx.send(event(4, "assistant_message", "gold sky")).await?;
     tx.send(
@@ -227,6 +241,24 @@ async fn exercise(
     drop(tx);
     assert!(timeout(Duration::from_secs(5), turn).await???.ok);
     verify_finish(kernel, &mut version).await
+}
+
+async fn verify_steer(
+    kernel: &Kernel,
+    version: &mut u64,
+    mut followups: mpsc::Receiver<FollowUp>,
+) -> Result<()> {
+    let steer = tokio::spawn(send(kernel.clone(), "change direction"));
+    let (request, ack) = followups.recv().await.ok_or("missing follow-up")?;
+    assert_eq!(request["op"]["mode"], "interrupt");
+    let pending = update(kernel, version).await?;
+    assert!(pending.contains("Steering…") && pending.contains("change direction"));
+    assert!(pending.contains("assistant-live-stream"));
+    ack.send(()).map_err(|_| "follow-up disconnected")?;
+    assert!(steer.await??.ok);
+    let consumed = update(kernel, version).await?;
+    assert!(!consumed.contains("change direction"));
+    Ok(())
 }
 
 async fn verify_fast_pin<T>(kernel: &Kernel, turn: &tokio::task::JoinHandle<T>) -> Result<()> {
@@ -304,6 +336,7 @@ async fn verify_stream(
     rx: &mut broadcast::Receiver<RpcNotification>,
     tx: &mpsc::Sender<Value>,
     version: &mut u64,
+    followups: mpsc::Receiver<FollowUp>,
 ) -> Result<()> {
     for (delta, text) in [("gold", "gold"), (" sky", "gold sky")] {
         tx.send(json!({"type":"delta","delta":delta})).await?;
@@ -314,6 +347,7 @@ async fn verify_stream(
         assert!(live.contains("\"key\":\"reply-0\""));
         assert!(live.contains(&format!("\"content\":\"{text}\"")));
     }
+    verify_steer(kernel, version, followups).await?;
     verify_stream_title(kernel, rx, version).await?;
     verify_command(kernel, rx, tx, version).await
 }
@@ -440,10 +474,11 @@ async fn verify_finish(kernel: &Kernel, version: &mut u64) -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_conversation_streams_during_send() -> Result<()> {
     let (kernel, rpc) = boot_full_kernel(None).await?;
-    let (url, tx) = serve().await?;
+    let (url, tx, followups) = serve().await?;
     configure(&kernel, &url).await?;
     let mut rx = rpc.subscribe_notifications();
-    timeout(Duration::from_secs(20), exercise(&kernel, &mut rx, tx)).await??;
+    let streaming = exercise(&kernel, &mut rx, tx, followups);
+    timeout(Duration::from_secs(20), streaming).await??;
     Ok(())
 }
 
@@ -462,10 +497,11 @@ async fn compiled_conversation_streams_during_send_with_native_and_compiled_shel
         kernel
             .replace_batch(instances, Arc::new(()), async { Ok(()) }, || Ok(()))
             .await?;
-        let (url, tx) = serve().await?;
+        let (url, tx, followups) = serve().await?;
         configure(&kernel, &url).await?;
         let mut rx = rpc.subscribe_notifications();
-        timeout(Duration::from_secs(20), exercise(&kernel, &mut rx, tx)).await??;
+        let streaming = exercise(&kernel, &mut rx, tx, followups);
+        timeout(Duration::from_secs(20), streaming).await??;
     }
     Ok(())
 }

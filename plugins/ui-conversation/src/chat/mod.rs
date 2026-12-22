@@ -597,7 +597,8 @@ async fn load_stage_extras<H: Host>(
         )
         .await
         .unwrap_or_default();
-        if let Some(tray) = followup_tray(session_id, &list) {
+        let sending = pending::followups::load(host, session_id, &list).await;
+        if let Some(tray) = followup_tray(session_id, &list, sending) {
             composer_top.push(tray);
         }
     }
@@ -612,13 +613,34 @@ async fn load_stage_extras<H: Host>(
     })
 }
 
-fn followup_tray(session_id: &str, list: &FollowUpListRes) -> Option<UiNode> {
-    if list.items.is_empty() {
+fn followup_tray(
+    session_id: &str,
+    list: &FollowUpListRes,
+    sending: Vec<pending::followups::Preview>,
+) -> Option<UiNode> {
+    if list.items.is_empty() && sending.is_empty() {
         return None;
     }
-    let mut rows = vec![followup_tray_header(session_id, list)];
+    let mut rows = Vec::new();
+    if !list.items.is_empty() {
+        rows.push(followup_tray_header(session_id, list));
+    }
     for (index, item) in list.items.iter().enumerate() {
         rows.push(followup_row(session_id, item, index, list.items.len()));
+    }
+    for preview in sending {
+        let label = match preview.mode {
+            FollowUpMode::Interrupt => "Steering…",
+            FollowUpMode::Queue => "Queuing…",
+            FollowUpMode::Hold => "Holding…",
+        };
+        rows.push(nodes::row(
+            8,
+            vec![
+                nodes::bold(label, TextSize::Xs, UiTone::Muted),
+                nodes::text(preview.text, TextSize::Sm, UiTone::Default),
+            ],
+        ));
     }
     Some(nodes::boxed(
         NodeStyle {
@@ -672,14 +694,8 @@ fn followup_tray_header(session_id: &str, list: &FollowUpListRes) -> UiNode {
 }
 
 fn followup_row(session_id: &str, item: &FollowUpItem, index: usize, len: usize) -> UiNode {
-    let preview: String = item.content.split_whitespace().collect::<Vec<_>>().join(" ");
-    let preview = if preview.chars().count() > 80 {
-        format!("{}…", preview.chars().take(79).collect::<String>())
-    } else if preview.is_empty() {
-        format!("{} attachment(s)", item.images.len() + item.attachments.len())
-    } else {
-        preview
-    };
+    let preview =
+        pending::followups::preview(&item.content, item.images.len() + item.attachments.len());
     let controls = vec![
         Action::new(&format!("followup-up-{}", item.id), SERVICE, "followup_move_up")
             .icon("arrow-up")
@@ -719,7 +735,7 @@ fn followup_mode_dropdown(session_id: &str, item: &FollowUpItem) -> UiNode {
     let items = [
         (FollowUpMode::Queue, "queue", "Queue"),
         (FollowUpMode::Hold, "hold", "Hold"),
-        (FollowUpMode::Interrupt, "interrupt", "Interrupt"),
+        (FollowUpMode::Interrupt, "interrupt", "Steer"),
     ]
     .into_iter()
     .map(|(mode, id, label)| DropdownItem {
@@ -747,7 +763,7 @@ fn followup_mode_dropdown(session_id: &str, item: &FollowUpItem) -> UiNode {
     let label = match item.mode {
         FollowUpMode::Queue => "Queue",
         FollowUpMode::Hold => "Hold",
-        FollowUpMode::Interrupt => "Interrupt",
+        FollowUpMode::Interrupt => "Steer",
     };
     Dropdown::new(&format!("followup-mode-{}", item.id), label)
         .placement(MenuPlacement::Top)

@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use crate::events::subagents;
-use crate::generation::{bump_action_gen, load_action_gen, title_updated};
+use crate::generation::{bump_action_gen, frame_updated, load_action_gen};
 use nacho_contracts::topics;
 use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once};
 use serde_json::Value;
@@ -177,7 +177,7 @@ impl NachoPlugin for ConversationPlugin {
     }
 
     fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
-        if topic == topics::UI_UPDATED && poll_once(title_updated(&WasmHost { ctx }, &data.body))? {
+        if topic == topics::UI_UPDATED && poll_once(frame_updated(&WasmHost { ctx }, &data.body))? {
             self.lock_cache().invalidate_full();
         }
         Ok(())
