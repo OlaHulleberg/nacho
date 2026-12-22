@@ -21,6 +21,8 @@ pub(crate) struct Receipt {
     generation: u64,
     lease: Option<u64>,
     owner_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continuation_epoch: Option<u64>,
     phase: String,
     result_ref: Option<String>,
 }
@@ -93,12 +95,15 @@ pub(crate) async fn claim_continuation<H: Host>(
         generation: ticket["generation"].as_u64().unwrap_or(0),
         lease: ticket["operation_id"].as_u64(),
         owner_epoch: next_epoch,
+        continuation_epoch: Some(next_epoch),
         phase: "dispatching".to_owned(),
         result_ref: None,
     };
     store::put(host, NAMESPACE, &key, &receipt).await?;
     previous.revoke(host).await;
-    previous.release(host).await;
+    if !previous.same_lease(&receipt) {
+        previous.release(host).await;
+    }
     Ok(receipt)
 }
 
@@ -149,7 +154,7 @@ pub(crate) async fn claim<H: Host>(
         let Some(mut old) = previous.clone().filter(|r| r.turn_id == req.turn_id) else {
             return Err(interrupted());
         };
-        if old.operation_id != id || old.resource != resource {
+        if !old.matches_claim(&deployment, &req.session_id, resource) {
             old.finish(host, &req.session_id, false).await;
             old.release(host).await;
             return Err(interrupted());
@@ -167,6 +172,7 @@ pub(crate) async fn claim<H: Host>(
             generation: ticket["generation"].as_u64().unwrap_or(0),
             lease: ticket["operation_id"].as_u64(),
             owner_epoch: 1,
+            continuation_epoch: None,
             phase: "dispatching".to_owned(),
             result_ref: None,
         }
@@ -187,6 +193,20 @@ pub(crate) async fn claim<H: Host>(
 }
 
 impl Receipt {
+    fn same_lease(&self, other: &Self) -> bool {
+        self.lease == other.lease
+            && self.resource == other.resource
+            && self.generation == other.generation
+    }
+
+    fn matches_claim(&self, deployment: &str, session: &str, resource: &str) -> bool {
+        let expected_id = match self.continuation_epoch {
+            Some(epoch) => continuation_identity(deployment, session, self.turn_id, epoch),
+            None => identity(deployment, session, self.turn_id),
+        };
+        self.operation_id == expected_id && self.resource == resource
+    }
+
     pub async fn revoke<H: Host>(&self, host: &H) {
         let prefix = format!("nmcp_{}_", self.operation_id);
         if let Ok(tokens) = store::list::<String, _>(host, MCP_TOKENS_NAMESPACE, &prefix).await {
