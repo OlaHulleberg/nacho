@@ -149,20 +149,38 @@ pub(crate) fn file_sizes_response(
     })
 }
 
+const MAX_CACHED_FINGERPRINT_SESSIONS: usize = 4;
+
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub(crate) fn append_fingerprints(
-    target: &mut BTreeMap<String, FileFingerprint>,
-    files: &BTreeMap<String, String>,
-) {
-    for (path, content) in files {
-        let sha256 = hex_lower(Sha256::digest(content.as_bytes()));
-        target.insert(
-            path.clone(),
-            FileFingerprint {
-                sha256,
-                size: content.len(),
-            },
-        );
+#[derive(Default)]
+pub(crate) struct FingerprintCache {
+    entries: BTreeMap<String, (i64, BTreeMap<String, FileFingerprint>)>,
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+impl FingerprintCache {
+    pub(crate) fn get(
+        &self,
+        session_id: &str,
+        version: i64,
+    ) -> Option<BTreeMap<String, FileFingerprint>> {
+        let (cached_version, files) = self.entries.get(session_id)?;
+        (*cached_version == version).then(|| files.clone())
+    }
+
+    pub(crate) fn put(
+        &mut self,
+        session_id: String,
+        version: i64,
+        files: BTreeMap<String, FileFingerprint>,
+    ) {
+        if !self.entries.contains_key(&session_id)
+            && self.entries.len() >= MAX_CACHED_FINGERPRINT_SESSIONS
+            && let Some(first) = self.entries.keys().next().cloned()
+        {
+            self.entries.remove(&first);
+        }
+        self.entries.insert(session_id, (version, files));
     }
 }
 
@@ -239,18 +257,23 @@ fn diff_counts(old_text: &str, new_text: &str) -> (u32, u32) {
     )
 }
 
-fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
-    let bytes = bytes.as_ref();
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dynamic_worker_id_is_deterministic_and_content_addressed() {
+        let a = dynamic_worker_id("nacho-isolate", &[b"2026-11-01", b"js", b"wasm"]);
+        let b = dynamic_worker_id("nacho-isolate", &[b"2026-11-01", b"js", b"wasm"]);
+        let c = dynamic_worker_id("nacho-isolate", &[b"2026-11-01", b"js2", b"wasm"]);
+        let split_a = dynamic_worker_id("nacho-js", &[b"ab", b"c"]);
+        let split_b = dynamic_worker_id("nacho-js", &[b"a", b"bc"]);
+        assert_eq!(a, b);
+        assert!(a.starts_with("nacho-isolate-"));
+        assert_eq!(a.len(), "nacho-isolate-".len() + 24);
+        assert_ne!(a, c);
+        assert_ne!(split_a, split_b);
+    }
 
     #[test]
     fn workspace_path_validation_rejects_traversal_and_absolute_paths() {
@@ -260,5 +283,26 @@ mod tests {
         assert!(validate_workspace_path("\\windows\\system32").is_err());
         assert!(validate_workspace_path("../secret").is_err());
         assert!(validate_workspace_path("a/../b").is_err());
+    }
+
+    #[test]
+    fn fingerprint_cache_hits_on_matching_version_and_invalidates_on_bump() {
+        let mut cache = FingerprintCache::default();
+        let files = BTreeMap::from([(
+            "src/lib.rs".to_owned(),
+            FileFingerprint {
+                sha256: "abc".to_owned(),
+                size: 3,
+            },
+        )]);
+        cache.put("sess-1".to_owned(), 7, files.clone());
+        let hit = cache.get("sess-1", 7).unwrap();
+        assert_eq!(hit["src/lib.rs"].sha256, "abc");
+        assert_eq!(hit["src/lib.rs"].size, 3);
+        assert!(cache.get("sess-1", 8).is_none());
+        for idx in 2..=6 {
+            cache.put(format!("sess-{idx}"), 1, files.clone());
+        }
+        assert!(cache.entries.len() <= MAX_CACHED_FINGERPRINT_SESSIONS);
     }
 }

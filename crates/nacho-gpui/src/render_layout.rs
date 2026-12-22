@@ -134,19 +134,21 @@ fn render_box(
     if exit_frame.is_some_and(|f| f.phase == crate::app::exits::ExitPhase::Hidden) {
         return div().into_any_element();
     }
-    let rendered = box_children(rctx, style, children, path);
+    let (rendered, tooltip_ms) = crate::render_timestamp::box_content(rctx, style, children, |ctx| {
+        box_children(ctx, style, children, path)
+    });
     let resize = resize::handle(rctx, style);
     let el = styled_box(style, rctx.palette, resize.is_some());
+    let el = rctx.titlebar.inset(el, style);
     let has_scroll = matches!(
         style.overflow,
         Some(OverflowMode::ScrollX | OverflowMode::ScrollY)
     );
     let has_dnd = style.drag.is_some() || style.drop.is_some();
     let out = if style.window_region == WindowRegion::Drag {
-        let el = rctx.titlebar.inset(el, style);
         let drag_el = wrap_drag_region(rctx, el, path, rendered);
         maybe_animate_box(drag_el, style, path, rctx.virtual_row.is_some())
-    } else if has_scroll || has_dnd || style.hover_timestamp_ms.is_some() {
+    } else if has_scroll || has_dnd || tooltip_ms.is_some() {
         let mut stateful = el.id(SharedString::from(format!("box-state-{path}")));
         if style.overflow == Some(OverflowMode::ScrollX) {
             stateful = stateful.overflow_x_scroll();
@@ -157,7 +159,7 @@ fn render_box(
             stateful = crate::render_dnd::attach_drag_and_drop(rctx, stateful, style, path);
         }
         stateful = crate::render_timestamp::with_tooltip(
-            stateful, style.hover_timestamp_ms, None, rctx.palette.muted,
+            stateful, tooltip_ms, None, rctx.palette.muted,
         );
         maybe_animate_box(
             stateful.children(rendered),

@@ -251,9 +251,10 @@ fn install_vfs_tracker(sql: &SqlStorage) -> bool {
         "CREATE TRIGGER IF NOT EXISTS vfs_dirty_on_update AFTER UPDATE ON kv WHEN NEW.namespace LIKE 'vfs:%' BEGIN DELETE FROM vfs_clean_state WHERE session_id = substr(NEW.namespace, 5); END",
         "CREATE TRIGGER IF NOT EXISTS vfs_dirty_on_delete AFTER DELETE ON kv WHEN OLD.namespace LIKE 'vfs:%' BEGIN DELETE FROM vfs_clean_state WHERE session_id = substr(OLD.namespace, 5); END",
     ];
-    statements
+    let clean_ok = statements
         .iter()
-        .all(|stmt| sql.exec(stmt, Vec::new()).is_ok())
+        .all(|stmt| sql.exec(stmt, Vec::new()).is_ok());
+    clean_ok && storage_do::ensure_vfs_version_triggers(sql).is_ok()
 }
 
 #[cfg(target_arch = "wasm32")]

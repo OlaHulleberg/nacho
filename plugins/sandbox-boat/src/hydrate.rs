@@ -9,6 +9,7 @@ use nacho_contracts::workspace_git::WorkspaceGitAccessRes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::bootstrap::BootstrapFile;
 use crate::client::{self, BoatCommandRes, BoatConfig};
 use crate::host::{Host, HostError, call_json};
 use crate::manifest::WORKSPACE_ROOT;
@@ -34,6 +35,10 @@ pub(crate) struct BoatSessionState {
     pub gh_bridge_revision: String,
     #[serde(default)]
     pub hydration_signature: Option<String>,
+    #[serde(default)]
+    pub verified_at_ms: u64,
+    #[serde(default)]
+    pub archive_after_ms: Option<u64>,
 }
 
 pub(crate) struct WorkspaceSync<'a> {
@@ -52,8 +57,10 @@ fn hydration_digest(hydration: &nacho_contracts::exec::RepoHydration) -> String 
     digest(metadata.to_string().as_bytes())
 }
 
-const SYNC_CHUNK_BYTES: usize = 256 * 1024;
-const SYNC_CHUNK_FILES: usize = 32;
+const INLINE_SYNC_BYTES: usize = 256 * 1024;
+const INLINE_SYNC_FILES: usize = 32;
+const SYNC_CHUNK_BYTES: usize = 1024 * 1024;
+const SYNC_CHUNK_FILES: usize = 128;
 
 pub(crate) const GIT_WRAPPER: &str = r#"#!/bin/sh
 if [ "${1:-}" = "remote" ] && [ -n "${NACHO_GIT_PROXY_BASE:-}" ]; then
@@ -339,6 +346,38 @@ async fn upload_deferred_chunks<H: Host>(
     Ok(chunks)
 }
 
+fn fits_inline_deferred(plan: &DeferredPlan) -> bool {
+    if plan.changed.len() > INLINE_SYNC_FILES {
+        return false;
+    }
+    let total_bytes: usize = plan
+        .changed
+        .iter()
+        .map(|path| plan.current.get(path).map_or(0, |item| item.size))
+        .fold(0usize, usize::saturating_add);
+    total_bytes <= INLINE_SYNC_BYTES
+}
+
+async fn load_deferred_payload<H: Host>(
+    io: &DeferredSyncIo<'_, H>,
+    plan: &DeferredPlan,
+) -> Result<(BTreeMap<String, String>, Vec<String>), HostError> {
+    if plan.changed.is_empty() {
+        return Ok((BTreeMap::new(), Vec::new()));
+    }
+    if fits_inline_deferred(plan) {
+        let request = ReadFilesReq {
+            session_id: io.session_id.to_owned(),
+            paths: plan.changed.clone(),
+        };
+        let response: ReadFilesRes =
+            call_json(io.host, services::WORKSPACE, "read_files", &request).await?;
+        return Ok((response.files, Vec::new()));
+    }
+    let chunks = upload_deferred_chunks(io, plan).await?;
+    Ok((BTreeMap::new(), chunks))
+}
+
 async fn ensure_deferred_synced<H: Host>(
     host: &H,
     cfg: &BoatConfig,
@@ -358,13 +397,13 @@ async fn ensure_deferred_synced<H: Host>(
         sandbox_id: &sandbox_id,
         prefix: &prefix,
     };
-    let chunks = upload_deferred_chunks(&io, &plan).await?;
+    let (files, chunks) = load_deferred_payload(&io, &plan).await?;
     let request = json!({
         "initial": !session.hydrated,
         "previous": &session.revision,
         "hydration": &req.hydration,
         "rehydrate": plan.rehydrate,
-        "files": {},
+        "files": files,
         "chunks": chunks,
         "deleted": &plan.deleted,
     });
@@ -543,21 +582,25 @@ fn helper_signature(
     )
 }
 
-pub(crate) async fn install_helper<H: Host>(
-    host: &H,
-    cfg: &BoatConfig,
-    sandbox_id: &str,
+pub(crate) struct PendingHelperInstall {
+    pub version: String,
+    pub signature: String,
+    pub dirs: Vec<(String, u32)>,
+    pub files: Vec<BootstrapFile>,
+}
+
+pub(crate) fn pending_helper_install(
     access: &WorkspaceGitAccessRes,
-    session: &mut BoatSessionState,
-) -> Result<(), HostError> {
+    session: &BoatSessionState,
+) -> Result<Option<PendingHelperInstall>, HostError> {
     let version = access.helper_version.trim();
     if version.is_empty() || access.helper_source.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let (system_config, global_config) = helper_configs(&access.env);
     let signature = helper_signature(version, &access.helper_source, &system_config, &global_config);
     if session.helper_signature == signature {
-        return Ok(());
+        return Ok(None);
     }
     if !version
         .bytes()
@@ -567,32 +610,47 @@ pub(crate) async fn install_helper<H: Host>(
         return Err(HostError::new("boat_workspace", "Invalid Git helper version"));
     }
     let base = format!("/tmp/nacho-git/{version}");
-    let helper = format!("{base}/git_access.py");
-    let hook = format!("{base}/hooks/pre-push");
-    let config = format!("{base}/gitconfig");
-    let global = format!("{base}/globalconfig");
-    let wrapper = format!("{base}/bin/git");
-    let remote_wrapper = format!("{base}/bin/git-remote");
-    client::write_file(host, cfg, sandbox_id, &helper, &access.helper_source).await?;
-    client::write_file(host, cfg, sandbox_id, &hook, PRE_PUSH_HOOK).await?;
-    client::write_file(host, cfg, sandbox_id, &config, &system_config).await?;
-    client::write_file(host, cfg, sandbox_id, &global, &global_config).await?;
-    client::write_file(host, cfg, sandbox_id, &wrapper, GIT_WRAPPER).await?;
-    client::write_file(host, cfg, sandbox_id, &remote_wrapper, GIT_REMOTE_WRAPPER).await?;
-    let command = format!(
-        "chmod 700 '{helper}' '{hook}' '{wrapper}' '{remote_wrapper}' '{config}' '{global}'"
-    );
-    let output = client::run_command(
-        host,
-        cfg,
-        sandbox_id,
-        json!({ "command": command, "timeoutSeconds": 30 }),
-    )
-    .await?;
-    checked_output(output)?;
-    session.helper_version = version.to_owned();
-    session.helper_signature = signature;
-    Ok(())
+    Ok(Some(PendingHelperInstall {
+        version: version.to_owned(),
+        signature,
+        dirs: vec![
+            (base.clone(), 0o700),
+            (format!("{base}/bin"), 0o700),
+            (format!("{base}/hooks"), 0o700),
+        ],
+        files: vec![
+            BootstrapFile {
+                path: format!("{base}/git_access.py"),
+                mode: 0o700,
+                content: access.helper_source.clone(),
+            },
+            BootstrapFile {
+                path: format!("{base}/hooks/pre-push"),
+                mode: 0o700,
+                content: PRE_PUSH_HOOK.to_owned(),
+            },
+            BootstrapFile {
+                path: format!("{base}/gitconfig"),
+                mode: 0o700,
+                content: system_config,
+            },
+            BootstrapFile {
+                path: format!("{base}/globalconfig"),
+                mode: 0o700,
+                content: global_config,
+            },
+            BootstrapFile {
+                path: format!("{base}/bin/git"),
+                mode: 0o700,
+                content: GIT_WRAPPER.to_owned(),
+            },
+            BootstrapFile {
+                path: format!("{base}/bin/git-remote"),
+                mode: 0o700,
+                content: GIT_REMOTE_WRAPPER.to_owned(),
+            },
+        ],
+    }))
 }
 
 pub(crate) fn checked_output(output: BoatCommandRes) -> Result<String, HostError> {

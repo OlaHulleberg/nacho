@@ -1,4 +1,5 @@
 mod api;
+mod bootstrap;
 mod cli;
 mod client;
 mod gh_bridge;
@@ -18,5 +19,7 @@ mod native;
 #[cfg(feature = "native")]
 pub use native::SandboxBoatNativePlugin;
 
+#[cfg(test)]
+mod tests;
 #[cfg(test)]
 mod workspace_tests;

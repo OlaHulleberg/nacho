@@ -169,6 +169,29 @@ fn provider_caller(caller: &Caller) -> bool {
     )
 }
 
+pub(crate) fn ensure_vfs_version_triggers(sql: &SqlStorage) -> Result<(), KernelError> {
+    for stmt in [
+        "CREATE TABLE IF NOT EXISTS vfs_versions (session_id TEXT PRIMARY KEY, version INTEGER NOT NULL)",
+        "CREATE TRIGGER IF NOT EXISTS vfs_ver_on_insert AFTER INSERT ON kv WHEN NEW.namespace LIKE 'vfs:%' BEGIN INSERT INTO vfs_versions (session_id, version) VALUES (substr(NEW.namespace, 5), 1) ON CONFLICT (session_id) DO UPDATE SET version = version + 1; END",
+        "CREATE TRIGGER IF NOT EXISTS vfs_ver_on_update AFTER UPDATE ON kv WHEN NEW.namespace LIKE 'vfs:%' BEGIN INSERT INTO vfs_versions (session_id, version) VALUES (substr(NEW.namespace, 5), 1) ON CONFLICT (session_id) DO UPDATE SET version = version + 1; END",
+        "CREATE TRIGGER IF NOT EXISTS vfs_ver_on_delete AFTER DELETE ON kv WHEN OLD.namespace LIKE 'vfs:%' BEGIN INSERT INTO vfs_versions (session_id, version) VALUES (substr(OLD.namespace, 5), 1) ON CONFLICT (session_id) DO UPDATE SET version = version + 1; END",
+    ] {
+        sql.exec(stmt, Vec::new()).map_err(storage_failure)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn vfs_version(sql: &SqlStorage, session_id: &str) -> Result<i64, KernelError> {
+    let rows: Vec<SeqRow> = sql
+        .exec(
+            "SELECT version AS seq FROM vfs_versions WHERE session_id = ? LIMIT 1",
+            vec![session_id.into()],
+        )
+        .and_then(|cursor| cursor.to_array())
+        .map_err(storage_failure)?;
+    Ok(rows.first().map_or(0, |row| row.seq))
+}
+
 pub(crate) fn ensure_tables(sql: &SqlStorage) -> Result<(), KernelError> {
     sql.exec(CREATE_KV, Vec::new()).map_err(storage_failure)?;
     sql.exec(CREATE_LOGS, Vec::new()).map_err(storage_failure)?;
@@ -260,6 +283,7 @@ impl DoSqliteStoragePlugin {
         self.exec(CREATE_KV, Vec::new())?;
         self.exec(CREATE_LOGS, Vec::new())?;
         if !self.pool {
+            ensure_vfs_version_triggers(&self.sql)?;
             self.exec(
                 "DELETE FROM kv WHERE namespace='acp_host_boat' OR (namespace='acp_remote' AND key IN ('config','hosts'))",
                 Vec::new(),

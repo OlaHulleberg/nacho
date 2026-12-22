@@ -1,0 +1,118 @@
+use std::collections::BTreeMap;
+
+use nacho_contracts::workspace_git::WorkspaceGitAccessRes;
+use serde_json::json;
+
+use crate::client::{self, BoatConfig};
+use crate::gh_bridge;
+use crate::host::{Host, HostError};
+use crate::hydrate::{self, BoatSessionState, checked_output};
+
+const BOOTSTRAP_SCRIPT: &str = concat!(
+    "python3 -I -c 'import json,os,sys\n",
+    "os.umask(0o077)\n",
+    "data=json.load(sys.stdin)\n",
+    "for d,m in data[\"dirs\"]:\n",
+    " os.makedirs(d,exist_ok=True)\n",
+    " os.chmod(d,m)\n",
+    "for p,m,c in data[\"files\"]:\n",
+    " os.makedirs(os.path.dirname(p),exist_ok=True)\n",
+    " t=p+\".tmp.\"+str(os.getpid())\n",
+    " with open(t,\"w\",encoding=\"utf-8\") as f:\n",
+    "  f.write(c)\n",
+    " os.chmod(t,m)\n",
+    " os.replace(t,p)\n",
+    "' <<'NACHO_BOOTSTRAP_EOF'\n",
+);
+
+pub(crate) struct BootstrapFile {
+    pub path: String,
+    pub mode: u32,
+    pub content: String,
+}
+
+pub(crate) struct BootstrapBundle {
+    pub dirs: Vec<(String, u32)>,
+    pub files: Vec<BootstrapFile>,
+}
+
+pub(crate) struct BootstrapInputs<'a> {
+    pub sandbox_id: &'a str,
+    pub access: Option<&'a WorkspaceGitAccessRes>,
+    pub env: &'a BTreeMap<String, String>,
+}
+
+pub(crate) fn build_command(bundle: &BootstrapBundle) -> Result<String, HostError> {
+    let dirs: Vec<_> = bundle
+        .dirs
+        .iter()
+        .map(|(path, mode)| json!([path, mode]))
+        .collect();
+    let files: Vec<_> = bundle
+        .files
+        .iter()
+        .map(|file| json!([file.path, file.mode, file.content]))
+        .collect();
+    let payload = serde_json::to_string(&json!({ "dirs": dirs, "files": files }))
+        .map_err(|error| HostError::new("serialize", error.to_string()))?;
+    Ok(format!(
+        "{BOOTSTRAP_SCRIPT}{payload}\nNACHO_BOOTSTRAP_EOF\n"
+    ))
+}
+
+pub(crate) async fn install_if_needed<H: Host>(
+    host: &H,
+    cfg: &BoatConfig,
+    inputs: &BootstrapInputs<'_>,
+    session: &mut BoatSessionState,
+) -> Result<(), HostError> {
+    let helper = match inputs.access {
+        Some(access) => hydrate::pending_helper_install(access, session)?,
+        None => None,
+    };
+    let gh = if gh_bridge::endpoint(inputs.env).is_some() {
+        gh_bridge::pending_install(session)
+    } else {
+        None
+    };
+    if helper.is_none() && gh.is_none() {
+        return Ok(());
+    }
+    let mut bundle = BootstrapBundle {
+        dirs: Vec::new(),
+        files: Vec::new(),
+    };
+    if let Some(ref item) = helper {
+        bundle.dirs.extend(item.dirs.iter().cloned());
+        bundle.files.extend(item.files.iter().map(|file| BootstrapFile {
+            path: file.path.clone(),
+            mode: file.mode,
+            content: file.content.clone(),
+        }));
+    }
+    if let Some(ref item) = gh {
+        bundle.dirs.extend(item.dirs.iter().cloned());
+        bundle.files.extend(item.files.iter().map(|file| BootstrapFile {
+            path: file.path.clone(),
+            mode: file.mode,
+            content: file.content.clone(),
+        }));
+    }
+    let command = build_command(&bundle)?;
+    let output = client::run_command(
+        host,
+        cfg,
+        inputs.sandbox_id,
+        json!({ "command": command, "timeoutSeconds": 30 }),
+    )
+    .await?;
+    checked_output(output)?;
+    if let Some(item) = helper {
+        session.helper_version = item.version;
+        session.helper_signature = item.signature;
+    }
+    if let Some(item) = gh {
+        session.gh_bridge_revision = item.revision;
+    }
+    Ok(())
+}

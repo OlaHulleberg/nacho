@@ -617,6 +617,7 @@ fn render_virtual_row(
         titlebar: Default::default(),
         keys: vec![spec.list_id.to_owned()],
         hover_timestamp_ms: None,
+        inline_timestamp: None,
         virtual_row: Some((spec.state.clone(), spec.ix)),
         overlays: None,
     };

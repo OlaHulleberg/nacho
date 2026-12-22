@@ -78,7 +78,7 @@ pub(super) fn composer_surface(data: ComposerData<'_>) -> UiNode {
         plugin_id: ID.to_owned(),
         action_id: "send_prompt".to_owned(),
         supports_audio: native,
-        dictation: voice.dictation.clone().filter(|_| state.ready && !native).map(Box::new),
+        dictation: voice.dictation.as_ref().filter(|_| !native).cloned().map(Box::new),
         supports_attachments,
         attachment_scope,
         attachment_hint: Some(attachment_hint.into()),

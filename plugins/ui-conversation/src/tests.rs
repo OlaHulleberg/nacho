@@ -734,6 +734,38 @@ fn tool_event(seq: u64, kind: &str, payload: Value) -> SessionEvent {
 }
 
 #[test]
+fn voice_selection_uses_native_only_for_audio_in_auto_mode() {
+    let mut state = provider_state(true);
+    state["active_supports_audio"] = json!(true);
+    let mut host = FakeHost {
+        providers: Mutex::new(state),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    let local = json!({"transcribe":{
+        "plugin_id":"test", "service":services::VOICE, "action_id":"transcribe", "payload":null
+    }});
+    host.voice = Some(json!({"mode":"auto","dictation":local}));
+    let auto = render(&host);
+    assert!(auto.contains("\"supports_audio\":true"));
+    assert!(!auto.contains("\"transcribe\""));
+    host.voice = Some(json!({"mode":"local","dictation":local}));
+    let forced = render(&host);
+    assert!(!forced.contains("\"supports_audio\":true"));
+    assert!(forced.contains("\"transcribe\""));
+    host.providers.lock().unwrap()["active_supports_audio"] = json!(false);
+    host.voice = Some(json!({"mode":"auto","dictation":local}));
+    assert!(render(&host).contains("\"transcribe\""));
+    *host.providers.lock().unwrap() = provider_state(false);
+    let disconnected = render(&host);
+    assert!(disconnected.contains("\"transcribe\""));
+    assert!(!disconnected.contains("\"supports_audio\":true"));
+    host.voice = Some(json!({"mode":"interactive","dictation":null}));
+    assert!(!render(&host).contains("\"transcribe\""));
+}
+
+#[test]
 fn sends_images_to_vision_models_and_rejects_text_only_models() {
     let image = json!({
         "id": "img_1",
