@@ -862,7 +862,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-orchestration"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "getrandom",
  "nacho-contracts",
@@ -1081,7 +1081,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.62"
+version = "0.1.63"
 dependencies = [
  "getrandom",
  "nacho-contracts",
