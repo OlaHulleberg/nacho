@@ -71,15 +71,13 @@ fn extract_top_row_trigger(top_row: &UiNode) -> Option<TopRowTrigger> {
     else {
         return None;
     };
-    let [
-        UiNode::ActionButton {
-            id,
-            action_id,
-            icon,
-            variant,
-            ..
-        },
-    ] = trigger_children.as_slice()
+    let UiNode::ActionButton {
+        id,
+        action_id,
+        icon,
+        variant,
+        ..
+    } = trigger_children.last()?
     else {
         return None;
     };
@@ -111,7 +109,11 @@ fn expected_trigger(
         heading_grow: Some(1),
         heading_overflow: Some(OverflowMode::Hidden),
         reveal_group: Some(reveal_group.to_owned()),
-        trigger_width: Some(22),
+        trigger_width: Some(if action_id == "archive_session" {
+            44
+        } else {
+            22
+        }),
         button_id: button_id.to_owned(),
         action_id: action_id.to_owned(),
         icon: Some(icon.to_owned()),

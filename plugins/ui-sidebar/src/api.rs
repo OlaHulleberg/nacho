@@ -1,4 +1,5 @@
 mod archive;
+mod pins;
 mod search;
 mod titles;
 
@@ -86,6 +87,9 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         }
         "archive_session" | "unarchive_session" | "undo_archive" => {
             archive::change(host, &request).await?
+        }
+        "pin_thread" | "unpin_thread" | "reorder_pinned_thread" => {
+            pins::change(host, &request).await?
         }
         "regenerate_title" => titles::regenerate(host, &request.payload).await,
         "toggle_archived" => toggle_archived(host).await?,
@@ -203,8 +207,11 @@ async fn delete_session<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
     let request = DeleteSessionReq { id: id.clone() };
     call_void(host, services::SESSION, "delete_session", &request).await?;
     let mut ui = state::load_sidebar_ui(host).await;
-    if ui.undo.as_ref().is_some_and(|undo| undo.session_id == id) {
+    let clear_undo = ui.undo.as_ref().is_some_and(|undo| undo.session_id == id);
+    if clear_undo {
         ui.undo = None;
+    }
+    if ui.unpin(&id).is_some() || clear_undo {
         state::save_sidebar_ui(host, &ui).await?;
     }
     let mut studio = state::load(host).await?;

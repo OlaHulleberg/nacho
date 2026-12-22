@@ -21,6 +21,7 @@ use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::SERVICE;
 
+mod pins;
 mod polish;
 mod profile;
 mod remote;
@@ -60,12 +61,8 @@ impl FakeHost {
             (services::THREAD_TITLES, "activity") => Ok(self.activity.clone()),
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
-            (services::SESSION, "list_sessions") => self.list_sessions(),
-            (services::SESSION, "create_session") => self.create_session(input),
-            (services::SESSION, "delete_session") => self.delete_session(input),
-            (services::SESSION, "set_archived") => self.set_archived(input),
+            (services::SESSION, _) => self.session(method, input),
             (services::TIMER, "schedule") => self.schedule_timer(input),
-            (services::SESSION, "set_title") => self.set_title(input),
             (services::KERNEL_CONTROL, "status") => self.status(),
             (services::THREAD_TITLES, "regenerate") => self.regenerate(input),
             (services::PROVIDERS, "get_state") => self.provider_state(),
@@ -189,6 +186,22 @@ impl FakeHost {
             .unwrap_or_else(|error| error.into_inner())
             .insert((request.namespace, request.key), request.value);
         Ok(Value::Null)
+    }
+
+    fn session(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        match method {
+            "list_sessions" => self.list_sessions(),
+            "get_session" => {
+                let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                let session = sessions.iter().find(|s| input["id"] == s.id);
+                Ok(json!({"session": session}))
+            }
+            "create_session" => self.create_session(input),
+            "delete_session" => self.delete_session(input),
+            "set_archived" => self.set_archived(input),
+            "set_title" => self.set_title(input),
+            _ => Err(HostError::new("unknown", "unknown session call")),
+        }
     }
 
     fn list_sessions(&self) -> Result<Value, HostError> {
@@ -535,6 +548,20 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, HostError> 
 fn render(host: &FakeHost) -> String {
     let value = block_on(api::dispatch(host, SERVICE, "render_ui", Value::Null)).unwrap();
     value.to_string()
+}
+
+fn tree(host: &FakeHost) -> Value {
+    serde_json::from_str::<Value>(&render(host)).unwrap_or_default()["root"].take()
+}
+
+fn find<'a>(root: &'a Value, id: &str) -> Option<&'a Value> {
+    if root["id"] == id {
+        return Some(root);
+    }
+    root["children"]
+        .as_array()?
+        .iter()
+        .find_map(|child| find(child, id))
 }
 
 #[allow(clippy::unwrap_used)]

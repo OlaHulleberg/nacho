@@ -25,10 +25,11 @@ pub(super) async fn navigate<H: Host>(
     let query = extract_search_text(&req.payload).unwrap_or_else(|| studio.search_query.clone());
     let (sessions, projects) =
         join2(render::load_sessions(host), crate::projects::load(host)).await;
-    let mut hits = index(&sessions, &projects, &query);
-    if !ui.search_open {
-        hits.retain(|hit| matches!(hit, Match::Thread(s,_) if !s.archived));
-    }
+    let hits = if ui.search_open {
+        index(&sessions, &projects, &query)
+    } else {
+        render::search::inline_hit(&sessions, &projects, &query, &ui.pinned_threads)
+    };
     if hits.is_empty() {
         if query != studio.search_query {
             return update(host, req).await;
