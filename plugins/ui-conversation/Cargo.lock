@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "getrandom",
  "nacho-contracts",
