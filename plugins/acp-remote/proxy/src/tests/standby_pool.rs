@@ -500,7 +500,8 @@ for line in sys.stdin:
     req.images.push(image);
     let state = ProxyState::try_new(Some("token".into()), 300, false).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/v1/turns/stream", listener.local_addr().unwrap());
+    let port = listener.local_addr().unwrap().port();
+    let url = format!("http://localhost:{port}/v1/turns/stream");
     let app = crate::router(state.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let client = reqwest::Client::new();
