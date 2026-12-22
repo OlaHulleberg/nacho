@@ -5032,6 +5032,7 @@ name = "nacho-tools-core"
 version = "0.1.8"
 dependencies = [
  "base64 0.23.1",
+ "js-sys",
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",

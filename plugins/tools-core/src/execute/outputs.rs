@@ -1,11 +1,14 @@
+pub(crate) mod retention;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use nacho_contracts::exec::ExecWorkspaceReq;
 use nacho_contracts::file_store::{
-    AttachmentRef, FileDownload, MAX_OUTPUT_FILE_BYTES, ReadBytesRes, ReadOutputFileReq,
+    AttachmentRef, DownloadContent, FileDownload, MAX_INLINE_OUTPUT_BYTES, MAX_OUTPUT_FILE_BYTES,
+    OutputObject, ReadBytesRes, ReadOutputFileReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::session::AppendEventReq;
-use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::storage::{KvComparePutReq, KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
 use nacho_contracts::workspace::ReadFileReq;
 use serde::Deserialize;
@@ -73,7 +76,10 @@ fn mime(name: &str) -> &'static str {
 }
 
 fn too_large() -> HostError {
-    HostError::new("file_too_large", "Attachments must be 4 MiB or smaller")
+    HostError::new(
+        "file_too_large",
+        "Inline attachments must be 4 MiB or smaller. Use a cloud sandbox with object storage for larger files.",
+    )
 }
 
 fn unavailable() -> HostError {
@@ -81,8 +87,8 @@ fn unavailable() -> HostError {
 }
 
 fn checked_bytes(data: ReadBytesRes) -> Result<Vec<u8>, HostError> {
-    if data.size_bytes > MAX_OUTPUT_FILE_BYTES
-        || data.bytes_base64.len() > 4 * (MAX_OUTPUT_FILE_BYTES as usize).div_ceil(3)
+    if data.size_bytes > MAX_INLINE_OUTPUT_BYTES
+        || data.bytes_base64.len() > 4 * (MAX_INLINE_OUTPUT_BYTES as usize).div_ceil(3)
     {
         return Err(too_large());
     }
@@ -122,7 +128,14 @@ async fn workspace(host: &impl Host, req: &ReadFileReq) -> Result<Vec<u8>, HostE
     Ok(content.into_bytes())
 }
 
-fn file_id(session: &str, name: &str, bytes: &[u8]) -> String {
+fn file_id(session: &str, name: &str, bytes: &[u8], expires: Option<u64>) -> String {
+    let salted;
+    let name = if let Some(ms) = expires {
+        salted = format!("{}\0{name}", ms / retention::DAY);
+        &salted
+    } else {
+        name
+    };
     let digest = Sha256::new()
         .chain_update((session.len() as u64).to_be_bytes())
         .chain_update(session)
@@ -161,12 +174,13 @@ async fn save(
     session: &str,
     name: &str,
     bytes: &[u8],
-) -> Result<AttachmentRef, HostError> {
-    if bytes.len() as u64 > MAX_OUTPUT_FILE_BYTES {
+    expires: u64,
+) -> Result<(AttachmentRef, u64), HostError> {
+    if bytes.len() as u64 > MAX_INLINE_OUTPUT_BYTES {
         return Err(too_large());
     }
     let file = AttachmentRef {
-        id: file_id(session, name, bytes),
+        id: file_id(session, name, bytes, Some(expires)),
         name: name.into(),
         mime_type: mime(name).into(),
         size_bytes: bytes.len() as u64,
@@ -180,8 +194,100 @@ async fn save(
         )
         .await?;
     }
-    put(host, key, encode(&file)?).await?;
-    Ok(file)
+    publish(host, session, file, None, expires).await
+}
+
+async fn publish(
+    host: &impl Host,
+    session: &str,
+    file: AttachmentRef,
+    object: Option<OutputObject>,
+    expires: u64,
+) -> Result<(AttachmentRef, u64), HostError> {
+    let key = format!("{session}:{}", file.id);
+    let mut metadata = encode(&file)?;
+    metadata["object"] = encode(&object)?;
+    metadata["expires_at_ms"] = json!(expires);
+    metadata["holders"] = json!([session]);
+    let request = KvComparePutReq {
+        expected: None,
+        write: KvPutReq {
+            namespace: NAMESPACE.into(),
+            key: key.clone(),
+            value: metadata,
+        },
+    };
+    let stored: bool = call_json(host, services::STORAGE, "kv_compare_put", &request).await?;
+    let deadline = if stored {
+        expires
+    } else {
+        let mut existing = get(host, key.clone()).await?;
+        if let Some(object) = object {
+            let original: OutputObject = decode(existing["object"].take())?;
+            if original.key != object.key {
+                call_void(host, services::EXEC, "discard_output", &object).await?;
+            }
+            if original.size_bytes != object.size_bytes || original.etag != object.etag {
+                return Err(unavailable());
+            }
+        }
+        retention::check(&existing)?.ok_or_else(unavailable)?
+    };
+    retention::track(host, &key, deadline).await?;
+    Ok((file, deadline))
+}
+
+async fn snapshot(
+    host: &impl Host,
+    req: &ReadFileReq,
+    name: &str,
+    source: Source,
+) -> Result<(AttachmentRef, u64), HostError> {
+    let input = json!({
+        "session_id": req.session_id, "path": req.path,
+        "container": matches!(source, Source::Container)
+    });
+    let days = retention::days(host).await?;
+    let remote = match call_json::<_, _, Option<OutputObject>>(
+        host,
+        services::EXEC,
+        "snapshot_output",
+        &input,
+    )
+    .await
+    {
+        Ok(object) => object,
+        Err(err) if super::exec_workspace_unavailable(&err) => None,
+        Err(err) => return Err(err),
+    };
+    let expires = retention::now() + days * retention::DAY;
+    if let Some(object) = remote {
+        if object.size_bytes > MAX_OUTPUT_FILE_BYTES
+            || object.etag.is_empty()
+            || object.key.is_empty()
+        {
+            return Err(unavailable());
+        }
+        let file = AttachmentRef {
+            id: file_id(
+                &req.session_id,
+                &format!("\0{name}"),
+                object.etag.as_bytes(),
+                Some(expires),
+            ),
+            name: name.into(),
+            mime_type: mime(name).into(),
+            size_bytes: object.size_bytes,
+        };
+        return publish(host, &req.session_id, file, Some(object), expires).await;
+    }
+    let bytes = match source {
+        Source::Workspace => workspace(host, req).await?,
+        Source::Container => {
+            checked_bytes(call_json(host, services::EXEC, "read_container_file", req).await?)?
+        }
+    };
+    save(host, &req.session_id, name, &bytes, expires).await
 }
 
 pub(crate) async fn attach(
@@ -195,14 +301,9 @@ pub(crate) async fn attach(
         session_id: request.session_id.clone(),
         path: path.into(),
     };
-    let bytes = match args.source {
-        Source::Workspace => workspace(host, &req).await?,
-        Source::Container => {
-            checked_bytes(call_json(host, services::EXEC, "read_container_file", &req).await?)?
-        }
-    };
-    let file = save(host, &req.session_id, name, &bytes).await?;
+    let (file, expires) = snapshot(host, &req, name, args.source).await?;
     let mut payload = encode(&file)?;
+    payload["expires_at_ms"] = json!(expires);
     payload["session_id"] = json!(req.session_id);
     let event = AppendEventReq {
         session_id: req.session_id,
@@ -229,11 +330,29 @@ pub(crate) async fn download(host: &impl Host, req: ReadOutputFileReq) -> Result
         return Err(unavailable());
     }
     let key = format!("{}:{}", req.session_id, req.id);
-    let file: AttachmentRef = decode(get(host, key.clone()).await?)?;
+    let mut metadata = get(host, key.clone()).await?;
+    let expires = retention::check(&metadata)?;
+    let object = metadata["object"].take();
+    let file: AttachmentRef = decode(metadata)?;
     if file.size_bytes > MAX_OUTPUT_FILE_BYTES
         || file.id != req.id
         || filename(&file.name)? != file.name
     {
+        return Err(unavailable());
+    }
+    if !object.is_null() {
+        let object: OutputObject = decode(object)?;
+        if object.size_bytes != file.size_bytes {
+            return Err(unavailable());
+        }
+        let input = json!({"object":object, "name":file.name,"expires_at_ms":expires});
+        let url: String = call_json(host, services::EXEC, "open_output", &input).await?;
+        return encode(&FileDownload {
+            file,
+            content: DownloadContent::DownloadUrl(url),
+        });
+    }
+    if file.size_bytes > MAX_INLINE_OUTPUT_BYTES {
         return Err(unavailable());
     }
     let mut bytes = Vec::with_capacity(file.size_bytes as usize);
@@ -246,11 +365,11 @@ pub(crate) async fn download(host: &impl Host, req: ReadOutputFileReq) -> Result
         })?;
         bytes.extend(chunk);
     }
-    if file_id(&req.session_id, &file.name, &bytes) != file.id {
+    if file_id(&req.session_id, &file.name, &bytes, expires) != file.id {
         return Err(unavailable());
     }
     encode(&FileDownload {
         file,
-        bytes_base64: STANDARD.encode(bytes),
+        content: DownloadContent::BytesBase64(STANDARD.encode(bytes)),
     })
 }

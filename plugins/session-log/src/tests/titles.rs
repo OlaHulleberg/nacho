@@ -83,7 +83,20 @@ fn retry_rechecks_title_and_does_not_resurrect_deleted_sessions() {
     let result = call(&store, "set_title", &session("s", "Late"));
     assert_eq!(result, json!({"updated":false, "session":null}));
     assert!(current(&store).is_null());
-    assert_eq!(store.with(|state| state.emitted.len()), 1);
+    let topics = store.with(|state| {
+        state
+            .emitted
+            .iter()
+            .map(|(topic, _)| topic.clone())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        topics,
+        [
+            topics::UI_UPDATED,
+            nacho_contracts::file_store::OUTPUT_CHANGES
+        ]
+    );
 }
 
 #[test]

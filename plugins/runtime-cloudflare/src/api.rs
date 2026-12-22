@@ -934,12 +934,19 @@ async fn read_attachment(
     req: nacho_contracts::file_store::ReadOutputFileReq,
 ) -> Result<Value, HostError> {
     let config = load_config(host).await?;
-    let root = profile_sync::root_session_id(host, &req.session_id).await?;
+    let root = profile_sync::outputs::root(host, &req.session_id).await?;
     if !crate::decisions::safe_session_id(&root) || !crate::decisions::safe_session_id(&req.session_id) {
         return Err(HostError::new("invalid_request", "Invalid attachment session"));
     }
     let method = format!("service/{}/read_attachment", services::TOOLS);
-    post_json(host, &config, &worker_endpoint(&config, &root, &method), &req).await
+    let value: Value = post_json(host, &config, &worker_endpoint(&config, &root, &method), &req).await?;
+    if let Some(url) = value["download_url"].as_str() {
+        let prefix = format!("{}/attachments/v1/", config.worker_url.trim_end_matches('/'));
+        if !url.starts_with(&prefix) || !url.starts_with("https://") {
+            return Err(HostError::new("invalid_response", "Unexpected attachment origin"));
+        }
+    }
+    Ok(value)
 }
 
 async fn followups_call<H: Host>(

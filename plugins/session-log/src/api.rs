@@ -1,4 +1,5 @@
 mod metadata;
+mod outputs;
 
 pub(crate) use metadata::touch_session;
 
@@ -108,7 +109,9 @@ async fn delete_session<S: Store + Sync>(
     store: &S,
     request: DeleteSessionReq,
 ) -> Result<Value, Fault> {
+    let releases = outputs::releases(store, &request.id).await?;
     store.kv_delete(SESSIONS, &request.id).await?;
+    outputs::release(store, &request.id, releases).await?;
     store.kv_delete(CHECKPOINTS, &request.id).await?;
     Ok(Value::Null)
 }
@@ -154,6 +157,7 @@ async fn fork_session<S: Store + Sync>(
         created_at_ms: now,
         updated_at_ms: now,
     };
+    outputs::fork(store, &request.new_session_id, &entries).await?;
     save_meta(store, &meta).await?;
     copy_events(store, &request.new_session_id, entries).await?;
     codec::encode(&meta)

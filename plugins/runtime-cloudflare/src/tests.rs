@@ -491,6 +491,17 @@ fn attachment_reads_use_the_owner_object_and_keep_logical_session_scope() {
 }
 
 #[test]
+fn attachment_links_are_bound_to_the_configured_origin() {
+    let path = "/attachments/v1/owner/file/token";
+    let url = format!("{}{path}", worker_url());
+    let host = with_http(json!({"download_url":url}));
+    let req = json!({"session_id":"sess","id":"id"});
+    assert_eq!(dispatch(&host, "read_attachment", req.clone()).unwrap()["download_url"], url);
+    let host = with_http(json!({"download_url":format!("https://other.invalid{path}")}));
+    assert!(dispatch(&host, "read_attachment", req).is_err());
+}
+
+#[test]
 fn unsafe_attachment_routes_never_send_device_credentials() {
     let host = with_config();
     for session in ["../other", "x/y", "ui", "sandbox-pool", "x?y"] {
@@ -1335,4 +1346,39 @@ fn github_proxy_is_restricted_to_the_github_plugin() {
             crate::api::authorize_proxy(Some("nacho.github"), "integration_settings", &req).is_ok()
         );
     }
+}
+
+#[test]
+fn disconnected_output_changes_retry_pins_before_deletions() {
+    use crate::profile_sync::outputs;
+    let host = with_config();
+    let namespace = "session_output_changes:cloudflare";
+    for (key, holder, release) in [("false", "copy", false), ("true", "child", true)] {
+        let job = json!({"root":"parent","session_id":"child","ids":["a".repeat(64)],"holder":holder,"release":release});
+        host.store
+            .lock()
+            .unwrap()
+            .insert((namespace.into(), key.into()), job);
+    }
+    assert!(block_on(outputs::flush(&host, &config())).is_err());
+    assert!(host.stored(namespace, "false").is_some());
+    assert!(host.stored(namespace, "true").is_some());
+    let ok = json!({"status":200,"headers":{},"body":json!({"ok":true}).to_string()});
+    *host.http_responses.lock().unwrap() = [ok.clone(), ok].into();
+    block_on(outputs::flush(&host, &config())).unwrap();
+    let requests = host.http_requests();
+    assert_eq!(requests.len(), 3);
+    for (index, req) in requests.iter().enumerate() {
+        assert_eq!(
+            req["url"],
+            format!(
+                "{}/sessions/parent/service/service.tools/change_attachment_refs",
+                worker_url()
+            )
+        );
+        let body: Value = serde_json::from_str(req["body"].as_str().unwrap()).unwrap();
+        assert_eq!(body["release"], index == 2);
+    }
+    assert!(host.stored(namespace, "false").is_none());
+    assert!(host.stored(namespace, "true").is_none());
 }

@@ -390,6 +390,8 @@ pub(crate) fn json_response<T: Serialize>(value: &T, status: u16) -> Result<Resp
 fn error_response(error: &KernelError, pool_env: Option<&Env>) -> worker::Result<Response> {
     let status = match error {
         KernelError::ServiceNotFound(_) | KernelError::PluginNotFound(_) => 404,
+        KernelError::Plugin { code, .. } if code == "file_expired" => 410,
+        KernelError::Plugin { code, .. } if code == "file_unavailable" => 404,
         _ => 500,
     };
     let body = match pool_env {
@@ -1154,6 +1156,9 @@ impl NachoSessionDo {
 
     async fn dispatch(&self, req: &mut Request) -> Result<Response, KernelError> {
         let path = req.path();
+        if path == "/internal/output-ticket" && self.role == Role::Session {
+            return crate::output_ticket::resolve(&self.state, req);
+        }
         if path.starts_with("/internal/orchestration/") {
             return self.dispatch_orchestration_internal(&path, req).await;
         }

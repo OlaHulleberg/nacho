@@ -516,6 +516,18 @@ mod wasm {
         Ok(status(env, session_id).await)
     }
 
+    pub async fn snapshot_output(env: &Env, session_id: &str, path: &str, key: &str) -> Result<(), String> {
+        let stub = container_stub(env, session_id)?;
+        let body = serde_json::json!({"key":key, "path":path}).to_string();
+        let request = build_request(session_id, Method::Post, "/__sandbox/attachment", Some(body))?;
+        let response = stub_fetch(&stub, request).await?;
+        match response.status_code() {
+            200 => Ok(()),
+            413 => Err("Expected a regular file up to 512 MiB".into()),
+            _ => Err("Container file unavailable; check the path and active workspace".into()),
+        }
+    }
+
     pub async fn read_bytes(env: &Env, req: &nacho_contracts::workspace::ReadFileReq) -> Result<Value, String> {
         if status(env, &req.session_id).await.state != ComputeState::Awake {
             return Err("Workspace is not awake; generate the file again before attaching".into());

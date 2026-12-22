@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import workerDefault, { NachoSessionDo } from "./build/index.js";
+import { handleAttachment, storeContainerFile } from "./attachments.mjs";
 import { handleGhProxy } from "./gh_proxy.mjs";
 import { handleGitProxy } from "./git_proxy.mjs";
 
@@ -312,7 +313,9 @@ export class SandboxContainer extends DurableObject {
       await this.ctx.storage.deleteAlarm();
       return Response.json({ ok: true, state: "sleeping" });
     }
-    const container = await this.ensureRunning();
+    const attachment = url.pathname === "/__sandbox/attachment";
+    if (attachment && !this.ctx.container?.running) return new Response(null, {status: 409});
+    const container = attachment ? this.ctx.container : await this.ensureRunning();
     const port = container.getTcpPort(SANDBOX_PORT);
     const targetUrl = `http://sandbox.internal${url.pathname}${url.search}`;
     const proxied = new Request(targetUrl, request);
@@ -321,7 +324,9 @@ export class SandboxContainer extends DurableObject {
       void this.renewTimeout(container);
     }, RENEW_INTERVAL_MS);
     try {
-      const response = await port.fetch(proxied);
+      const response = attachment
+        ? await storeContainerFile(port, this.r2Bucket(), proxied)
+        : await port.fetch(proxied);
       if (url.pathname === "/hydrate" && response.ok) {
         this.hydrated = true;
       } else if (url.pathname === "/reset" && response.ok) {
@@ -371,6 +376,9 @@ class NachoWorkerEntrypoint extends workerDefault {
         status: 404,
         headers: { "content-type": "application/json", "cache-control": "no-store" },
       });
+    }
+    if (url.pathname.startsWith("/attachments/v1/")) {
+      return handleAttachment(request, bindings);
     }
     if (url.pathname.startsWith("/git/v1/")) {
       return handleGitProxy(request, bindings);
