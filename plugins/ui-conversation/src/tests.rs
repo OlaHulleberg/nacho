@@ -1463,6 +1463,10 @@ fn voice_selection_uses_native_only_for_audio_in_auto_mode() {
     host.providers.lock().unwrap()["active_supports_audio"] = json!(false);
     host.voice = Some(json!({"mode":"auto","dictation":local}));
     assert!(render(&host).contains("\"transcribe\""));
+    *host.providers.lock().unwrap() = provider_state(false);
+    let disconnected = render(&host);
+    assert!(disconnected.contains("\"transcribe\""));
+    assert!(!disconnected.contains("\"supports_audio\":true"));
     host.voice = Some(json!({"mode":"interactive","dictation":null}));
     assert!(!render(&host).contains("\"transcribe\""));
 }

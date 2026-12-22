@@ -247,6 +247,37 @@ fn render(host: &FakeHost, service: &str, surface: &UiSurface) {
         .insert(service.to_owned(), encode(surface));
 }
 
+#[test]
+fn snapshot_preserves_resize_and_dictation_actions_from_window_provider() {
+    let host = FakeHost::default();
+    provider(&host, "window", "test.shell", 1);
+    let mut window = encode(&surface("window", "shell", 1));
+    window["root"] = json!({
+        "type":"box",
+        "style":{"width":252,"key":"pane","resize_width":{
+            "min_px":200,"max_px":480,"min_remaining_px":400,"default_px":252,
+            "on_resize":{"service":"test.shell","action_id":"resize"}
+        }},
+        "children":[{
+            "type":"composer","field_id":"prompt","action_id":"send",
+            "dictation":{"transcribe":{"service":"test.voice","action_id":"transcribe"}}
+        }]
+    });
+    host.renders
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert("test.shell".into(), window);
+    let root = &call(&host, "get_snapshot", json!({"include_surfaces":false}))["root"];
+    assert_eq!(
+        root["style"]["resize_width"]["on_resize"]["action_id"],
+        "resize"
+    );
+    assert_eq!(
+        root["children"][0]["dictation"]["transcribe"]["action_id"],
+        "transcribe"
+    );
+}
+
 fn theme(host: &FakeHost, plugin_id: &str, priority: i32, patch: ThemePatch) {
     let request = SetThemePatchReq {
         plugin_id: plugin_id.to_owned(),
