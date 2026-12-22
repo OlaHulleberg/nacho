@@ -1674,6 +1674,42 @@ fn configure_stale_sync_responses(host: &FakeHost) {
 }
 
 #[test]
+fn warm_sync_refreshes_jsonrpc_modalities_for_an_existing_signed_in_catalog() {
+    use nacho_contracts::acp_remote::{AcpHarnessAuthSpec, AcpModelDiscovery};
+    use serde_json::json;
+
+    let host = seed_signed_in_updatable_host();
+    let mut harness = sample_harness();
+    harness.auth = Some(AcpHarnessAuthSpec::default());
+    harness.protocol = AcpProtocol::JsonRpcThreadStream;
+    harness.launch.model_discovery = AcpModelDiscovery::JsonRpcModelList { args: Vec::new() };
+    block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "register_harness",
+        encode(&RegisterAcpHarnessReq { harness }).unwrap(),
+    ))
+    .unwrap();
+    let mut catalog = single_model_catalog("same-id", "Same model");
+    block_on(crate::models::save_cached_catalog(&host, "http", "demo-cli", &catalog)).unwrap();
+    let mut status = block_on(crate::auth::load_cached_status(&host, "http", "demo-cli")).unwrap();
+    status.checked_at_ms = None;
+    block_on(crate::auth::save_cached_status(&host, &status)).unwrap();
+    set_json_resp(&host.auth_response, serde_json::to_string(&status).unwrap());
+    catalog.models[0].supports_audio = true;
+    set_json_resp(&host.models_response, serde_json::to_string(&catalog).unwrap());
+
+    block_on(crate::sync::handle_auto_check_event(&host, json!({}))).unwrap();
+
+    let presets = host.registered_presets.lock().unwrap();
+    assert!(presets["acp_demo-cli"].model_audio["same-id"]);
+    assert_eq!(
+        block_on(crate::models::load_cached_catalog(&host, "http", "demo-cli")),
+        Some(catalog)
+    );
+}
+
+#[test]
 fn sync_stale_status_deduplicates_and_refreshes_warm_auth_and_versions() {
     use nacho_contracts::acp_remote::{AcpAuthState, AcpAuthStatus, ListAcpRemoteRes};
 
