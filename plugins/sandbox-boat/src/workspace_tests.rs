@@ -614,6 +614,28 @@ fn bootstrap_bundle_executes_atomically_with_expected_modes() {
     assert_eq!(std::fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777, 0o600);
 }
 
+#[test]
+fn workspace_script_falls_back_from_missing_branch_clone_with_shutil() {
+    if !python_available() || !git_available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (repo, main, _feature) = fixture_repo(temp.path());
+    let remote = repo.to_string_lossy().into_owned();
+    let root = temp.path().join("workspace");
+    let result = run_workspace(
+        &root,
+        &initial_payload(
+            json!({"remote_url": remote, "branch": "local-only-branch", "commit": main}),
+            json!({}),
+        ),
+        &[],
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(git(&root, &["branch", "--show-current"]), "local-only-branch");
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), main);
+}
+
 fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
     use std::fmt::Write as _;
     let bytes = bytes.as_ref();

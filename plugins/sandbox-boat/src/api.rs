@@ -637,6 +637,7 @@ async fn collect<H: Host>(
         return Ok((value, Outcome::Clean));
     }
     let _ = client::stop_sandbox(host, cfg, vm).await?;
+    let _ = sizing::invalidate_hot_session(host, session).await;
     let version = lifecycle::stopped_version(host, cfg, session, vm).await?;
     Ok((json!({"released":vm}), Outcome::Released(version)))
 }

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -170,8 +171,11 @@ def hydrate(directory, repo):
             )
             cloned = clone_try.returncode == 0
         if not cloned:
-            if (directory / ".git").exists():
-                shutil.rmtree(directory / ".git", ignore_errors=True)
+            for entry in directory.iterdir():
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
             git_run(
                 directory,
                 ["clone", "--depth", "1", "--no-tags", "--", clone_remote, "."],

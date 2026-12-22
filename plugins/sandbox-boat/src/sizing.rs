@@ -187,7 +187,7 @@ async fn reuse_or_resize_session<H: Host>(
     let target = intent.candidates.first().map_or("small", String::as_str);
     if client::is_active_state(&record.state) || client::is_waking_state(&record.state) {
         if intent.requested.is_some() && machine_rank(target) > machine_rank(&current) {
-            stop_before_resize(host, cfg, record, req.policy).await?;
+            stop_before_resize(host, cfg, req.session_id, record, req.policy).await?;
             return resume_and_save_session(
                 host,
                 cfg,
@@ -231,12 +231,13 @@ async fn reuse_or_resize_session<H: Host>(
 async fn stop_before_resize<H: Host>(
     host: &H,
     cfg: &BoatConfig,
+    session_id: &str,
     record: &BoatSandboxRecord,
     policy: &LeasePolicy,
 ) -> Result<(), HostError> {
-    if let Some(stopped) = client::stop_sandbox(host, cfg, &record.id).await?
-        && lease::is_stopping_state(&stopped.state)
-    {
+    let stopped = client::stop_sandbox(host, cfg, &record.id).await?;
+    let _ = invalidate_hot_session(host, session_id).await;
+    if stopped.is_some_and(|rec| lease::is_stopping_state(&rec.state)) {
         let _ = lease::wait_for_vm_stopped(host, cfg, record, policy).await?;
     }
     Ok(())
