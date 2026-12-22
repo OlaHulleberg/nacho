@@ -201,14 +201,26 @@ async fn handle_sse_value<H: Host>(
         }
         Some("error") => {
             remember_error_session(host, ctx, value).await;
-            let msg = value
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("Remote ACP turn failed");
-            Err(HostError::new("acp_remote_turn", msg))
+            Err(sse_error(value))
         }
         _ => Ok(None),
     }
+}
+
+fn sse_error(value: &Value) -> HostError {
+    let msg = value
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("Remote ACP turn failed");
+    let code = if msg
+        .to_ascii_lowercase()
+        .contains("proxy operation interrupted")
+    {
+        "acp_host_interrupted"
+    } else {
+        "acp_remote_turn"
+    };
+    HostError::new(code, msg)
 }
 
 async fn remember_error_session<H: Host>(host: &H, ctx: &SseContext<'_>, value: &Value) {

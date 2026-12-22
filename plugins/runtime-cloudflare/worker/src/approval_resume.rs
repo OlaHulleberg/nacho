@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 pub(crate) const TOPIC: &str = "loop.approval.resume";
 pub(crate) const FOLLOWUP_TOPIC: &str = "loop.followup.resume";
+pub(crate) const EXTERNAL_RECOVERY_TOPIC: &str = "loop.external.recovery";
 pub(crate) const OWNER: &str = "nacho.durable-loop";
 const RECOVERY_KEY: &str = "nacho_recovery";
 const METHOD_KEY: &str = "nacho_method";
@@ -12,7 +13,7 @@ const WATCHDOG_DELAY_MS: u64 = 15_000;
 const BUSY_RETRY_MS: u64 = 1_000;
 
 pub(crate) fn is_resume_timer(topic: &str) -> bool {
-    topic == TOPIC || topic == FOLLOWUP_TOPIC
+    topic == TOPIC || topic == FOLLOWUP_TOPIC || topic == EXTERNAL_RECOVERY_TOPIC
 }
 
 pub(crate) fn is_recovery(payload: &Value) -> bool {
@@ -229,7 +230,18 @@ mod recovery_tests {
         assert_eq!(sanitized["nacho_recovery"], json!(null));
         assert!(is_resume_timer(TOPIC));
         assert!(is_resume_timer(FOLLOWUP_TOPIC));
+        assert!(is_resume_timer(EXTERNAL_RECOVERY_TOPIC));
         assert!(!is_resume_timer("other"));
+        let recovery_intent = intent_for_timer(
+            EXTERNAL_RECOVERY_TOPIC,
+            &json!({"session_id": "session-rec"}),
+        )
+        .unwrap();
+        assert_eq!(resume_method(&recovery_intent), "resume");
+        assert_eq!(
+            turn_payload(&recovery_intent),
+            json!({"session_id": "session-rec"})
+        );
     }
 
     #[test]

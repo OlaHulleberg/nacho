@@ -17,7 +17,7 @@ const VERSION: &str = "0.1.0";
 const LOOP_STATUS_NS: &str = "loop_status";
 const ACP_STREAM_HEADER_TIMEOUT_MS: u64 = 20_000;
 const GENERIC_STREAM_HEADER_TIMEOUT_MS: u64 = 45_000;
-const ACP_STREAM_IDLE_TIMEOUT_MS: u64 = 90_000;
+const ACP_STREAM_IDLE_TIMEOUT_MS: u64 = 45_000;
 const GENERIC_STREAM_IDLE_TIMEOUT_MS: u64 = 180_000;
 
 pub struct CfHttpPlugin {

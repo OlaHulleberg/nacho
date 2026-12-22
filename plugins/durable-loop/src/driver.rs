@@ -29,6 +29,7 @@ pub(crate) async fn run_turn<H: Host>(
 ) -> Result<TurnRes, HostError> {
     let session_id = request.session_id.clone();
     store::require_local(host, &session_id).await?;
+    external::cancel_recovery(host, &session_id).await;
     let previous = store::load(host, &session_id).await?;
     store::start_turn(host, &session_id).await;
     let response = run_started_turn(host, request, previous, None).await?;
@@ -335,7 +336,7 @@ async fn resume_once<H: Host>(host: &H, request: ResumeReq) -> Result<TurnRes, H
     }
     crate::credentials::resolve(host, &mut checkpoint.model_config).await;
     if let LoopPhase::PendingExternal { service } = checkpoint.phase.clone() {
-        if store::status(host, &request.session_id).await?.running {
+        if store::is_actively_running(host, &request.session_id).await? {
             return Err(compact::busy(&request.session_id));
         }
         store::resume_external(host, &checkpoint.session_id).await?;
@@ -351,14 +352,17 @@ async fn resume_once<H: Host>(host: &H, request: ResumeReq) -> Result<TurnRes, H
 }
 
 pub(crate) async fn request_cancel(host: &impl Host, session_id: &str) -> Result<(), HostError> {
+    let recovering = store::is_recovering(host, session_id).await;
+    external::cancel_recovery(host, session_id).await;
     store::cancel(host, session_id).await?;
     let checkpoint = store::load(host, session_id).await?;
     let turn_id = checkpoint.as_ref().map_or(0, |cp| cp.turn_id);
     if let Some(mut checkpoint) = checkpoint
-        && matches!(checkpoint.phase, LoopPhase::PendingApproval { .. })
+        && (matches!(checkpoint.phase, LoopPhase::PendingApproval { .. })
+            || (recovering && matches!(checkpoint.phase, LoopPhase::PendingExternal { .. })))
     {
         cancelled(host, &mut checkpoint).await?;
-        store::finish_turn(host, session_id).await;
+        store::finish_turn_force(host, session_id).await;
     }
     let payload = json!({ "session_id": session_id, "turn_id": turn_id });
     let _ = host.emit(topics::AGENT_CANCEL_REQUESTED, payload).await;

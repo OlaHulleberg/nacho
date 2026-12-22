@@ -53,6 +53,7 @@ struct FakeHost {
     stream_error: Mutex<Option<HostError>>,
     stream_queue: Mutex<Vec<Result<HttpResponse, HostError>>>,
     recover_terminal: Mutex<bool>,
+    operation_responses: Mutex<Vec<Result<HttpResponse, HostError>>>,
     http_requests: Mutex<Vec<(String, Option<Value>)>>,
     models_response: Mutex<Option<HttpResponse>>,
     models_batch_response: Mutex<Option<HttpResponse>>,
@@ -261,6 +262,15 @@ impl FakeHost {
     fn handle_http_request(&self, input: Value) -> Result<Value, HostError> {
         let req: nacho_contracts::http::HttpRequest = serde_json::from_value(input).unwrap();
         self.record_http_request(&req);
+        if req.url.contains("/v1/operations/") {
+            let mut queued = self.operation_responses.lock().unwrap();
+            if !queued.is_empty() {
+                return match queued.remove(0) {
+                    Ok(resp) => encode(&resp),
+                    Err(err) => Err(err),
+                };
+            }
+        }
         if *self.recover_terminal.lock().unwrap() && req.url.contains("/v1/operations/") {
             return Self::operation_response(req);
         }
@@ -2563,4 +2573,88 @@ fn cancellation_during_endpoint_startup_skips_the_proxy_and_settles_receipt() {
     assert_eq!(err.code, "cancelled");
     assert_eq!(*host.stream_calls.lock().unwrap(), 0);
     assert!(block_on(crate::operation::active_turn(&host, "sess-42")).is_none());
+}
+
+#[test]
+fn host_restart_interrupted_operation_continues_on_persisted_external_session() {
+    let host = setup_configured_host();
+    block_on(api::remember_external_session_id(
+        &host,
+        "sess-42",
+        "demo-cli",
+        "ext-persisted",
+    ));
+    let mut initial = sample_turn();
+    initial.fresh = false;
+    *host.stream_queue.lock().unwrap() = vec![
+        Err(HostError::new("http_timeout", "SSE stream stalled after 45s without data")),
+        Ok(HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: "data: {\"type\":\"done\",\"answer\":\"continued cleanly\",\"external_session_id\":\"ext-persisted\"}\n\n".to_owned(),
+        }),
+    ];
+    *host.operation_responses.lock().unwrap() = vec![
+        Err(HostError::new("network", "host rebooting")),
+        Ok(HttpResponse {
+            status: 404,
+            headers: BTreeMap::new(),
+            body: "not found".to_owned(),
+        }),
+    ];
+    let first_err = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "run_external_turn",
+        encode(&initial).unwrap(),
+    ))
+    .unwrap_err();
+    assert_eq!(first_err.code, "http_timeout");
+    assert_eq!(mcp_token_count(&host), 0);
+
+    let mut resume_req = initial.clone();
+    resume_req.prompt = "Continue finishing the task.".to_owned();
+    let res = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "resume_external_turn",
+        encode(&resume_req).unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(res["answer"], "continued cleanly");
+    assert_eq!(*host.stream_calls.lock().unwrap(), 2);
+    assert_eq!(mcp_token_count(&host), 0);
+    let last = host.last_proxy_req.lock().unwrap().clone().unwrap();
+    assert_eq!(last.external_session_id.as_deref(), Some("ext-persisted"));
+    assert_eq!(last.prompt, "Continue finishing the task.");
+}
+
+#[test]
+fn mid_stream_recovery_refreshes_stale_ephemeral_endpoint_without_replaying_turn() {
+    let host = setup_ephemeral_host();
+    *host.stream_error.lock().unwrap() = Some(HostError::new(
+        "http_timeout",
+        "SSE stream stalled after 45s without data",
+    ));
+    *host.operation_responses.lock().unwrap() = vec![Ok(HttpResponse {
+        status: 503,
+        headers: BTreeMap::new(),
+        body: "stale route".to_owned(),
+    })];
+    *host.recover_terminal.lock().unwrap() = true;
+
+    let res = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "run_external_turn",
+        encode(&sample_turn()).unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(res["answer"], "recovered");
+    assert_eq!(*host.stream_calls.lock().unwrap(), 1);
+    assert_eq!(
+        *host.ensure_refresh_flags.lock().unwrap(),
+        vec![false, true]
+    );
+    assert_eq!(mcp_token_count(&host), 0);
 }
