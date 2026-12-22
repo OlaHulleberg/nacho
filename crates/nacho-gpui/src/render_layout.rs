@@ -150,6 +150,7 @@ fn render_box(
     );
     let has_dnd = style.drag.is_some() || style.drop.is_some();
     let out = if style.window_region == WindowRegion::Drag {
+        let el = rctx.titlebar.inset(el, style);
         let drag_el = wrap_drag_region(rctx, el, path, rendered);
         maybe_animate_box(drag_el, style, path, rctx.virtual_row.is_some())
     } else if has_scroll || has_dnd {

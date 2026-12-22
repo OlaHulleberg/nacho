@@ -175,6 +175,7 @@ pub struct NachoApp {
     pub open_context_menu: Option<ContextMenuState>,
     last_system_titlebar: Option<bool>,
     pub window_drag: DragState,
+    pub button_layout: gpui::WindowButtonLayout,
     pub focus_handle: FocusHandle,
     pub fallback_endpoint_input: Option<Entity<InputState>>,
     ws_target_tx: Option<watch::Sender<EndpointKind>>,
@@ -203,8 +204,12 @@ impl NachoApp {
         let listener = cx.listener(Self::capture_key);
         let keys = cx.intercept_keystrokes(listener);
         cx.on_release(move |_, _| drop(keys)).detach();
+        cx.observe_button_layout_changed(window, |this, _, cx| this.refresh_button_layout(cx))
+            .detach();
         cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() {
+            if window.is_window_active() {
+                this.refresh_button_layout(cx);
+            } else {
                 this.cancel_lightbox_gesture(cx);
             }
         })
@@ -212,6 +217,14 @@ impl NachoApp {
         app.spawn_refresh_loop(notify_rx, cx);
         app.begin_initial_sync(launch_mode, cx);
         app
+    }
+
+    fn refresh_button_layout(&mut self, cx: &mut Context<Self>) {
+        let layout = crate::titlebar::desktop_layout(cx);
+        if layout != self.button_layout {
+            self.button_layout = layout;
+            cx.notify();
+        }
     }
 
     fn build_initial(
@@ -248,6 +261,7 @@ impl NachoApp {
             collapsing_disclosures: HashMap::new(), dropdown: DropdownState::default(),
             dropdown_group: HashMap::new(), open_context_menu: None,
             last_system_titlebar: None, window_drag: DragState::Idle,
+            button_layout: crate::titlebar::desktop_layout(cx),
             focus_handle, fallback_endpoint_input, ws_target_tx,
             notify_tx: notify_tx.clone(), snapshot_gen: Arc::new(AtomicU64::new(0)),
             applied_gen: 0, synced_version: Arc::new(AtomicU64::new(0)),
