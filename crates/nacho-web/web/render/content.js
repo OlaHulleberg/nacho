@@ -89,8 +89,16 @@ const IMAGE_EVENTS = {
 export function renderImage(node, ctx, atlas) {
   const src = imageSourceUrl(node.source, ctx);
   const name = node.alt?.trim() || "Image";
-  const zoom = node.lightbox && src !== null;
+  const request = node.source.kind === "download" ? {
+    surface_id: node.id, action_id: "open_download", service: node.source.service,
+    plugin_id: node.source.plugin_id, payload: node.source.payload,
+  } : null;
+  const zoom = node.lightbox && (src !== null || request !== null);
   const open = () => {
+    if (request) {
+      void ctx.dispatch(request);
+      return;
+    }
     if (!src) return;
     const data = node.source.kind === "base64" ? node.source.data_base64.trim().replace(/=+$/, "") : null;
     const sizeBytes = data === null ? undefined : Math.floor(data.length * 3 / 4);
@@ -120,10 +128,12 @@ export function renderImage(node, ctx, atlas) {
         : {},
     },
     [
-      src === null
+      src === null && !request
         ? null
         : h("img", {
-            key: src,
+            key: src ?? JSON.stringify(request),
+            hooks: request ? { create: (image) => ctx.loadThumbnail(image, request) } : undefined,
+            referrerpolicy: request ? "no-referrer" : undefined,
             class: "n-img-el",
             src,
             alt: node.alt ?? "",
@@ -136,7 +146,7 @@ export function renderImage(node, ctx, atlas) {
             on: IMAGE_EVENTS,
           }),
       src && atlas ? patchCanvas(src, atlas) : null,
-      h("span", { class: cx("n-img-fallback", src === null && "is-shown") }, icon("image-off", 16)),
+      h("span", { class: cx("n-img-fallback", src === null && !request && "is-shown") }, icon("image-off", 16)),
     ],
   );
 }

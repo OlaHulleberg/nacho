@@ -49,13 +49,48 @@ fn outputs_are_deduplicated_below_the_final_reply_only() {
     let tree = render(&host);
     assert_eq!(tree.matches("download_file").count(), 2);
     assert_eq!(tree.matches("attachments-7").count(), 1);
-    assert_eq!(tree.matches("original-session").count(), 2);
+    assert_eq!(tree.matches("open_download").count(), 2);
+    assert_eq!(tree.matches("original-session").count(), 4);
+    assert!(!tree.contains("preview-7-"));
     assert!(!tree.contains("attachments-3") && !tree.contains("attachments-9"));
     assert!(tree.contains("PDF · 2 KB") && tree.contains("plot.png"));
     assert!(tree.contains("PNG · 500.0 MB"));
     assert!(tree.find("Here you go").expect("reply") < tree.find("report.pdf").expect("output"));
     assert!(tree.find("plot.png").expect("output") < tree.find("Next question").expect("user"));
     assert!(!tree.contains("malformed"));
+}
+
+#[test]
+fn image_cards_offer_a_lightbox_thumbnail_and_separate_download_without_reading_files() {
+    use super::{render, tool_event};
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({"selected_session_id":"sess-tools"}));
+    let image = json!({"session_id":"source","name":"plot.png","mime_type":"image/png",
+        "size_bytes":2048,"id":"a".repeat(64)});
+    let mut expired = image.clone();
+    expired["id"] = json!("b".repeat(64));
+    expired["expires_at_ms"] = json!(1);
+    host.events.lock().expect("events").insert("sess-tools".into(), vec![
+        tool_event(1, "user_message", json!({"content":"Draw"})),
+        tool_event(2, "assistant_attachment", image),
+        tool_event(3, "assistant_attachment", expired),
+        tool_event(4, "assistant_message", json!({"content":"Here"})),
+    ]);
+    let tree = render(&host);
+    assert_eq!(tree.matches("preview-4-").count(), 1);
+    assert!(tree.contains(r#""kind":"download""#));
+    assert!(tree.contains(r#""lightbox":true"#));
+    assert_eq!(tree.matches("open_download").count(), 1);
+    assert_eq!(tree.matches("download_file").count(), 1);
+    assert!(tree.contains(r#""variant":"split_primary""#));
+    assert!(tree.contains(r#""variant":"split_menu""#));
+    assert!(!tree.contains("bytes_base64") && !tree.contains("download_url"));
+    assert!(!host.calls.lock().expect("calls").iter().any(|call| call.ends_with(".read_attachment")));
 }
 
 #[test]
@@ -70,6 +105,9 @@ fn downloads_follow_the_original_thread_not_the_current_selection() {
     let res = action(&host, "download_file", payload.clone());
     assert!(res.ok);
     assert_eq!(res.data["download"]["bytes_base64"], "YQ==");
+    let opened = action(&host, "open_download", payload.clone());
+    assert!(opened.ok);
+    assert_eq!(opened.data, res.data);
     let large = json!({"session_id":"source", "id":"b".repeat(64), "name":"video.mp4"});
     let link = action(&host, "download_file", large);
     assert!(link.ok);
@@ -240,5 +278,6 @@ fn dates_and_retention_setting_apply_only_to_assistant_outputs() {
     assert!(tree.contains("Expired 1970-01-01 00:00 UTC"));
     assert!(tree.contains("Expires 2100-01-01 00:00 UTC"));
     assert_eq!(tree.matches("download_file").count(), 1);
+    assert!(!action(&host, "open_download", expired.clone()).ok);
     assert!(!action(&host, "download_file", expired).ok);
 }

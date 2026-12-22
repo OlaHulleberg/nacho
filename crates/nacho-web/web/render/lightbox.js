@@ -228,7 +228,7 @@ export function lightbox(box, ctx) {
   }, [
     h("div", { class: "n-lightbox-stage" }, [
       h("div", { key: index, class: "n-lightbox-frame" },
-        h("img", { src: entry.src, alt: entry.name, draggable: "false" })),
+        h("img", { src: entry.src, alt: entry.name, draggable: "false", referrerpolicy: "no-referrer" })),
       h("span", { class: "n-lightbox-error" }, "Image unavailable"),
     ]),
     h("div", { class: "n-lightbox-chrome n-lightbox-caption" }, [
