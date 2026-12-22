@@ -715,6 +715,11 @@ function renderBox(node, ctx) {
   } else {
     rendered = renderChildren(children, ctx);
   }
+  if (ctx.inlineTimestampRow === node && ctx.hoverTimestamp) {
+    const label = h("span", { class: "n-hover-time" }, ctx.hoverTimestamp);
+    if (style.justify === "end") rendered.unshift(label);
+    else rendered.push(label);
+  }
   if (role === "stage") styled.classes.push("n-stage");
   const compactHeader = ctx.viewport.width < DRAWER_BREAKPOINT && style.window_region === "drag"
     && style.axis === "horizontal" && style.height && style.height <= TOPBAR_MAX_HEIGHT;

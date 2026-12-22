@@ -143,7 +143,7 @@ For a rejected input, an action may return `ok: false` with a `message` and `dat
 
 ### `NodeStyle` & Enum Values
 - `axis`: `"vertical"` (default) | `"horizontal"`
-- `hover_timestamp_ms`: optional Unix milliseconds on a box or clickable. Desktop and web show a small tooltip with the viewer's local date and time. Nested blocks can supply their own time; disclosure headers keep their icon labels and action buttons keep their tooltips.
+- `hover_timestamp_ms`: optional Unix milliseconds on a box or clickable. Desktop and web show the viewer's local date and time alongside controls when a box has a direct horizontal child with a matching `reveal_on_hover_group`. Other timed blocks use a tooltip. Nested blocks can supply their own time; disclosure headers keep their icon labels and action buttons keep their tooltips.
 - `bg`: `"transparent"`, `"canvas"`, `"panel"`, `"card"`, `"hover"`, `"code"`, `"accent"`, `"accent_soft"`, `"success_soft"`, `"warning_soft"`, `"danger_soft"`, `"user_bubble"`
 - `border`: `"all"`, `"top"`, `"bottom"`, `"left"`, `"right"`
 - `align`: `"start"`, `"center"`, `"end"`, `"stretch"`
