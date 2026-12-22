@@ -125,18 +125,13 @@ pub(crate) async fn append_context<H: Host>(host: &H, checkpoint: &LoopCheckpoin
     let _ = append(host, &checkpoint.session_id, "context_updated", event).await;
 }
 
-#[cfg(all(test, feature = "native"))]
 pub(crate) async fn start_turn<H: Host>(host: &H, session_id: &str) {
-    start_turn_with(host, session_id, false).await;
-}
-
-pub(crate) async fn start_turn_with<H: Host>(host: &H, session_id: &str, external: bool) {
     clear_cancel(host, session_id).await;
     let status = LoopStatus {
         running: true,
-        external,
+        external: false,
         step: 0,
-        detail: (!external).then(|| "Thinking...".to_owned()),
+        detail: Some("Thinking...".to_owned()),
         owner: Some("loop".to_owned()),
     };
     let _ = put_status(host, session_id, &status).await;
@@ -155,6 +150,7 @@ pub(crate) async fn resume_external<H: Host>(host: &H, session: &str) -> Result<
     let mut status = load_status(host, session).await;
     status.running = true;
     status.external = true;
+    status.detail = None;
     status.owner = Some("loop".to_owned());
     put_status(host, session, &status).await
 }

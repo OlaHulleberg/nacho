@@ -403,6 +403,15 @@ impl FakeHost {
             (services::STORAGE, "kv_list") => self.kv_list(input),
             (services::STORAGE, "kv_compare_put") => {
                 let req: nacho_contracts::storage::KvComparePutReq = decode(input)?;
+                if req.write.namespace == "loop_followups" {
+                    let key = (req.write.namespace, req.write.key);
+                    let mut storage = self.storage.lock().unwrap();
+                    if storage.get(&key) != req.expected.as_ref() {
+                        return Ok(Value::Bool(false));
+                    }
+                    storage.insert(key, req.write.value);
+                    return Ok(Value::Bool(true));
+                }
                 assert!(req.write.value["model_config"].get("api_key").is_none());
                 let mut saved = self.checkpoint.lock().unwrap_or_else(|err| err.into_inner());
                 if saved.as_ref().map(encode).transpose()? != req.expected {

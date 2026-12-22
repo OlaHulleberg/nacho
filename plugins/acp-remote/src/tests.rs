@@ -2501,7 +2501,7 @@ fn cancel_requested_cancels_only_active_acp_operations() {
     host.kv
         .lock()
         .unwrap()
-        .insert(key, json!({ "phase": "dispatching" }));
+        .insert(key, json!({ "phase": "dispatching", "turn_id": 3 }));
     block_on(api::handle_event(
         &host,
         topics::AGENT_CANCEL_REQUESTED,
@@ -2515,4 +2515,52 @@ fn cancel_requested_cancels_only_active_acp_operations() {
         "https://acp.example.com/v1/sessions/sess-42/cancel"
     );
     assert_eq!(requests[0].1, Some(json!({})));
+}
+
+#[test]
+fn cancel_requested_routes_to_the_pool_that_owns_the_turn() {
+    use serde_json::json;
+
+    let host = setup_configured_host();
+    block_on(crate::store::put(&host, "runtimes", "default", &"pool")).unwrap();
+    host.kv.lock().unwrap().insert(
+        (
+            crate::manifest::NAMESPACE.into(),
+            "operation:sess-42".into(),
+        ),
+        json!({"phase":"running","turn_id":3}),
+    );
+    for turn_id in [2, 3] {
+        block_on(api::handle_event(
+            &host,
+            topics::AGENT_CANCEL_REQUESTED,
+            json!({"session_id":"sess-42","turn_id":turn_id}),
+        ))
+        .unwrap();
+    }
+    assert!(host.http_requests.lock().unwrap().is_empty());
+    let calls = host.pool_inputs.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["method"], "cancel_session");
+    assert_eq!(
+        calls[0]["input"],
+        json!({"session_id":"sess-42","turn_id":3})
+    );
+    assert_eq!(calls[0]["include_acp_projection"], false);
+}
+
+#[test]
+fn cancellation_during_endpoint_startup_skips_the_proxy_and_settles_receipt() {
+    let host = setup_configured_host();
+    block_on(crate::store::put(&host, "loop_cancel", "sess-42", &true)).unwrap();
+    let err = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "run_external_turn",
+        encode(&sample_turn()).unwrap(),
+    ))
+    .unwrap_err();
+    assert_eq!(err.code, "cancelled");
+    assert_eq!(*host.stream_calls.lock().unwrap(), 0);
+    assert!(block_on(crate::operation::active_turn(&host, "sess-42")).is_none());
 }

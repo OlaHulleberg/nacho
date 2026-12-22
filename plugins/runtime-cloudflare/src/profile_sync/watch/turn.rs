@@ -39,7 +39,7 @@ async fn update(host: &impl Host, id: &str, old: Value, running: bool) -> Result
             store::delete(host, ns, id).await;
         }
         if was_running {
-            crate::followups_cache::clear(host, id).await;
+            crate::followups_cache::schedule_refresh(host, id).await;
         }
     }
     Ok(changed)

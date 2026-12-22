@@ -152,7 +152,7 @@ async fn stop_foreground_shell(project: &Path) -> Result<(), Box<dyn Error>> {
             .lock()
             .map_err(|_| "cancel request recorder poisoned")?
             .as_slice(),
-        [json!({ "session_id": SESSION_ID })]
+        [json!({ "session_id": SESSION_ID, "turn_id": 1 })]
     );
     Ok(())
 }

@@ -70,19 +70,13 @@ fn identity(deployment: &str, session: &str, turn: u64) -> String {
     hex_lower(Sha256::digest(key.as_bytes()))
 }
 
-pub(crate) async fn active<H: Host>(host: &H, session_id: &str) -> bool {
+pub(crate) async fn active_turn<H: Host>(host: &H, session_id: &str) -> Option<u64> {
     let key = format!("operation:{session_id}");
-    store::get::<Value, _>(host, NAMESPACE, &key)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|receipt| {
-            receipt
-                .get("phase")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .is_some_and(|phase| matches!(phase.as_str(), "dispatching" | "reattaching" | "running"))
+    let receipt = store::get::<Value, _>(host, NAMESPACE, &key).await.ok()??;
+    match receipt["phase"].as_str()? {
+        "dispatching" | "reattaching" | "running" => receipt["turn_id"].as_u64(),
+        _ => None,
+    }
 }
 
 pub(crate) async fn pending<H: Host>(

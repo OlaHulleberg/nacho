@@ -17,6 +17,8 @@ mod exec_cf;
 #[cfg(target_arch = "wasm32")]
 mod http_cf;
 #[cfg(any(test, target_arch = "wasm32"))]
+mod stream_cancel;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod git_cf;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod github_authority;

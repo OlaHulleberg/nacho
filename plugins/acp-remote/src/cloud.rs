@@ -250,6 +250,7 @@ fn needs_projection(service: &str, method: &str) -> bool {
             method,
             "list"
                 | "complete"
+                | "cancel_session"
                 | "read_usage_limits"
                 | "list_models"
                 | "list_models_batch"

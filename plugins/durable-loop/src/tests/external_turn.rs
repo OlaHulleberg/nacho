@@ -263,7 +263,7 @@ fn cancel_turn_mid_turn_emits_cancel_requested_and_stops_external_turn() {
     .expect("cancel");
     assert_eq!(
         host.cancel_events.lock().unwrap().as_slice(),
-        &[json!({ "session_id": "session" })]
+        &[json!({ "session_id": "session", "turn_id": 1 })]
     );
     host.release.notify_one();
 
@@ -500,7 +500,7 @@ fn interrupt_while_external_turn_runs_replaces_and_keeps_session() {
     assert_eq!(applied["items"][0]["content"], "replace now");
     assert_eq!(
         host.cancel_events.lock().unwrap().as_slice(),
-        &[json!({ "session_id": "session" })]
+        &[json!({ "session_id": "session", "turn_id": 1 })]
     );
     host.hold_external.store(false, Ordering::Relaxed);
     host.release.notify_one();
@@ -1152,4 +1152,56 @@ fn steer_queued_during_resumed_external_turn_runs_follow_up() {
         }
     );
     assert_eq!(user_messages(&host), ["hello", "after resume"]);
+}
+
+#[test]
+fn interrupt_during_admission_skips_dispatch_then_drains_fifo_once() {
+    let host = ExternalHost::default();
+    *host.hold_topic.lock().unwrap() = Some(topics::AGENT_PRE_TURN);
+    let mut turn = std::pin::pin!(driver::run_turn(&host, request(4, None)));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(turn.as_mut().poll(&mut context).is_pending());
+    assert!(block_on(store::status(&host, "session")).unwrap().running);
+    for (mode, content) in [
+        ("queue", "A"),
+        ("hold", "later"),
+        ("queue", "B"),
+        ("interrupt", "now"),
+    ] {
+        apply_followup(&host, json!({"op":"add","mode":mode,"content":content}));
+    }
+    host.release.notify_one();
+    assert_eq!(block_on(turn).unwrap().turn_id, 4);
+    let calls = host.ext_requests.lock().unwrap();
+    let prompts: Vec<_> = calls.iter().map(|req| req.prompt.as_str()).collect();
+    assert_eq!(prompts, ["now", "A", "B"]);
+    assert_eq!(host.cancel_events.lock().unwrap().len(), 1);
+    assert_eq!(user_messages(&host), ["hello", "now", "A", "B"]);
+    let list = apply_followup(&host, json!({"op":"set_paused","paused":true}));
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(list["items"][0]["content"], "later");
+}
+
+#[test]
+fn concurrent_worker_enqueues_retry_a_conflicting_snapshot() {
+    let host = ExternalHost::default();
+    *host.hold_call.lock().unwrap() = Some((services::STORAGE, "kv_compare_put"));
+    let enqueue = |content: &str| {
+        crate::followups::apply(
+            &host,
+            decode(json!({
+                "session_id":"session", "op":{"op":"add","mode":"queue","content":content}
+            }))
+            .unwrap(),
+        )
+    };
+    let mut first = std::pin::pin!(enqueue("one"));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(first.as_mut().poll(&mut context).is_pending());
+    let second = block_on(enqueue("two")).unwrap();
+    host.release.notify_one();
+    let result = block_on(first).unwrap();
+    assert_ne!(second.item_id, result.item_id);
+    assert_eq!(result.items[0].content, "two");
+    assert_eq!(result.items[1].content, "one");
 }

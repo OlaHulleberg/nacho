@@ -142,22 +142,18 @@ async fn followups_apply<H: Host>(host: &H, request: FollowUpApplyReq) -> Result
             ..
         }
     );
+    #[cfg(not(target_arch = "wasm32"))]
+    let _guard = followups::session_lock(&session_id).lock_owned().await;
     let result = followups::apply(host, request).await?;
-    let running = store::status(host, &session_id).await?.running;
-    if interrupt && running {
-        store::cancel(host, &session_id).await?;
-        driver::cancel_suspended(host, &session_id).await?;
-        let payload = encode(&CancelTurnReq {
-            session_id: session_id.clone(),
-        })?;
-        let _ = host.emit(topics::AGENT_CANCEL_REQUESTED, payload).await;
+    if interrupt && store::status(host, &session_id).await?.running {
+        driver::request_cancel(host, &session_id).await?;
     }
     let ready = !result.paused
         && result
             .items
             .iter()
             .any(|item| item.mode != FollowUpMode::Hold);
-    if ready && !running {
+    if ready && !store::status(host, &session_id).await?.running {
         schedule_followup_resume(host, &session_id).await;
     }
     let payload = json!({
@@ -194,11 +190,12 @@ async fn schedule_followup_resume<H: Host>(host: &H, session_id: &str) {
 
 async fn cancel_turn<H: Host>(host: &H, request: CancelTurnReq) -> Result<Value, HostError> {
     store::require_local(host, &request.session_id).await?;
-    followups::set_paused(host, &request.session_id, true).await?;
-    store::cancel(host, &request.session_id).await?;
-    driver::cancel_suspended(host, &request.session_id).await?;
-    let payload = encode(&request)?;
-    let _ = host.emit(topics::AGENT_CANCEL_REQUESTED, payload).await;
+    #[cfg(not(target_arch = "wasm32"))]
+    let _guard = followups::session_lock(&request.session_id)
+        .lock_owned()
+        .await;
+    followups::pause_pending(host, &request.session_id).await?;
+    driver::request_cancel(host, &request.session_id).await?;
     let payload = json!({
         "session_id": request.session_id,
         "action": "cancel"

@@ -35,10 +35,32 @@ pub(super) async fn send_prompt<H: Host>(
     if prompt.is_empty() && images.is_empty() && files.is_empty() {
         return Ok(failed("empty prompt".to_owned()));
     }
-    let followup_mode = payload
-        .get("followup_mode")
-        .and_then(|value| serde_json::from_value::<FollowUpMode>(value.clone()).ok());
-    run_prompt(host, &prompt, images, files, followup_mode).await
+    let Some(mode) = payload.get("followup_mode") else {
+        return run_prompt(host, &prompt, images, files).await;
+    };
+    let Ok(mode) = serde_json::from_value::<FollowUpMode>(mode.clone()) else {
+        return Ok(failed("Unknown follow-up mode.".into()));
+    };
+    let Some(session_id) = action_session(host, payload).await? else {
+        return Ok(failed(
+            "Return to the original thread to send this message.".into(),
+        ));
+    };
+    if !images.is_empty()
+        && !providers::resolve_for_session(host, Some(&session_id))
+            .await
+            .supports_vision
+    {
+        return Ok(failed("Choose a vision model to send images.".into()));
+    }
+    let op = FollowUpOp::Add {
+        id: None,
+        mode,
+        content: prompt,
+        images,
+        attachments: files,
+    };
+    apply_followup(host, &session_id, op).await
 }
 
 pub(super) async fn quick_prompt<H: Host>(
@@ -51,7 +73,7 @@ pub(super) async fn quick_prompt<H: Host>(
     let Some(prompt) = state::payload_string(payload, "prompt") else {
         return Ok(failed("missing prompt".to_owned()));
     };
-    run_prompt(host, &prompt, Vec::new(), Vec::new(), None).await
+    run_prompt(host, &prompt, Vec::new(), Vec::new()).await
 }
 
 async fn retry<H: Host>(host: &H, payload: &Value, seq: u64) -> Result<UiActionRes, HostError> {
@@ -116,7 +138,6 @@ async fn run_prompt<H: Host>(
     prompt: &str,
     images: Vec<ImageAttachment>,
     files: Vec<AttachmentRef>,
-    followup_mode: Option<FollowUpMode>,
 ) -> Result<UiActionRes, HostError> {
     let mut studio = state::load(host).await?;
     let selected = studio.selected_session_id.clone();
@@ -137,21 +158,6 @@ async fn run_prompt<H: Host>(
         return report_prompt_error(host, &mut studio, msg).await;
     }
     if steering && let Some(session_id) = selected.as_deref() {
-        if let Some(mode) = followup_mode {
-            return apply_followup(
-                host,
-                &mut studio,
-                session_id,
-                FollowUpOp::Add {
-                    id: None,
-                    mode,
-                    content: prompt.to_owned(),
-                    images,
-                    attachments: files,
-                },
-            )
-            .await;
-        }
         let req = SteerReq {
             session_id: session_id.to_owned(),
             content: prompt.to_owned(),
@@ -363,11 +369,12 @@ pub(super) async fn followup_action<H: Host>(
     host: &H,
     request: &nacho_contracts::ui::UiActionReq,
 ) -> Result<UiActionRes, HostError> {
-    let mut studio = state::load(host).await?;
-    let Some(session_id) = studio.selected_session_id.clone() else {
-        return Ok(failed("no session selected".to_owned()));
-    };
     let payload = &request.payload;
+    let Some(session_id) = action_session(host, payload).await? else {
+        return Ok(failed(
+            "Return to the original thread to update this queue.".into(),
+        ));
+    };
     let op = match request.action_id.as_str() {
         "followup_remove" => FollowUpOp::Remove {
             id: required_field(payload, "id")?,
@@ -388,16 +395,21 @@ pub(super) async fn followup_action<H: Host>(
         },
         "followup_move_up" => {
             let id = required_field(payload, "id")?;
-            return move_followup(host, &mut studio, &session_id, &id, true).await;
+            return move_followup(host, &session_id, &id, true).await;
         }
         "followup_move_down" => {
             let id = required_field(payload, "id")?;
-            return move_followup(host, &mut studio, &session_id, &id, false).await;
+            return move_followup(host, &session_id, &id, false).await;
         }
         _ => return Ok(failed("unsupported follow-up action".to_owned())),
     };
-    let result = apply_followup(host, &mut studio, &session_id, op).await?;
-    Ok(result)
+    apply_followup(host, &session_id, op).await
+}
+
+async fn action_session(host: &impl Host, payload: &Value) -> Result<Option<String>, HostError> {
+    let selected = state::load(host).await?.selected_session_id;
+    let target = payload["session_id"].as_str();
+    Ok(selected.filter(|id| target.is_none_or(|target| id == target)))
 }
 
 fn required_field(payload: &Value, key: &str) -> Result<String, HostError> {
@@ -408,7 +420,6 @@ fn required_field(payload: &Value, key: &str) -> Result<String, HostError> {
 
 async fn move_followup<H: Host>(
     host: &H,
-    studio: &mut StudioState,
     session_id: &str,
     id: &str,
     up: bool,
@@ -435,7 +446,6 @@ async fn move_followup<H: Host>(
     };
     apply_followup(
         host,
-        studio,
         session_id,
         FollowUpOp::Move {
             id: id.to_owned(),
@@ -447,7 +457,6 @@ async fn move_followup<H: Host>(
 
 async fn apply_followup<H: Host>(
     host: &H,
-    studio: &mut StudioState,
     session_id: &str,
     op: FollowUpOp,
 ) -> Result<UiActionRes, HostError> {
@@ -455,29 +464,21 @@ async fn apply_followup<H: Host>(
         session_id: session_id.to_owned(),
         op,
     };
-    let result = match runtime::turn_call::<FollowUpApplyRes>(
-        host,
-        session_id,
-        "followups_apply",
-        &request,
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(error) => {
-            let response = failure(error);
-            studio.status_banner = response.message.clone();
-            state::save(host, studio).await?;
-            state::emit_updated(host).await?;
-            return Ok(response);
-        }
+    let result =
+        runtime::turn_call::<FollowUpApplyRes>(host, session_id, "followups_apply", &request).await;
+    let response = match result {
+        Ok(result) => done(encode(&result)?),
+        Err(error) => failure(error),
     };
-    studio.status_banner = None;
-    state::save(host, studio).await?;
+    let mut studio = state::load(host).await?;
+    if studio.selected_session_id.as_deref() == Some(session_id)
+        && studio.status_banner != response.message
+    {
+        studio.status_banner.clone_from(&response.message);
+        state::save(host, &studio).await?;
+    }
     state::emit_updated(host).await?;
-    Ok(done(serde_json::to_value(result).map_err(|error| {
-        HostError::new("serialize", error.to_string())
-    })?))
+    Ok(response)
 }
 
 async fn prepare_session<H: Host>(
@@ -559,10 +560,12 @@ async fn needs_provider<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     })
 }
 
-pub(super) async fn stop_turn<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    let studio = state::load(host).await?;
-    let Some(session_id) = studio.selected_session_id.clone() else {
-        return Ok(failed("no session selected".to_owned()));
+pub(super) async fn stop_turn<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let Some(session_id) = action_session(host, payload).await? else {
+        return Ok(failed("Return to the original thread to stop it.".into()));
     };
     let request = CancelTurnReq { session_id };
     let result =

@@ -1592,6 +1592,27 @@ fn running_turn_routes_explicit_queue_and_interrupt_modes() {
 }
 
 #[test]
+fn explicit_followups_survive_an_idle_status_and_reject_stale_thread_actions() {
+    let host = FakeHost::default();
+    host.seed_studio(json!({"selected_session_id":"first"}));
+    for mode in ["queue", "interrupt"] {
+        let input = json!({"session_id":"first", "text":"next", "followup_mode":mode});
+        assert!(action(&host, "send_prompt", input).ok);
+    }
+    assert!(host.runtime_turns.lock().unwrap().is_empty());
+    host.seed_studio(json!({"selected_session_id":"second"}));
+    let stale = json!({"session_id":"first","text":"old","followup_mode":"interrupt"});
+    for id in ["send_prompt", "stop_turn", "followup_clear"] {
+        assert!(!action(&host, id, stale.clone()).ok);
+    }
+    let ops = host.runtime_followups.lock().unwrap();
+    assert_eq!(ops.len(), 2);
+    assert_eq!(ops[0]["op"]["mode"], "queue");
+    assert_eq!(ops[1]["op"]["mode"], "interrupt");
+    assert_eq!(host.studio()["selected_session_id"], "second");
+}
+
+#[test]
 fn followup_tray_renders_items_and_management_actions() {
     let host = FakeHost {
         providers: Mutex::new(provider_state(true)),

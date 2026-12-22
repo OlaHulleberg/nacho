@@ -6,7 +6,8 @@ pub(super) const PULL: &str = "runtime_cloudflare.profile_sync_pull";
 pub(super) const RECONCILE: &str = "runtime_cloudflare.profile_sync_reconcile";
 pub(super) const ACCOUNT_RETRY: &str = "runtime_cloudflare.account_retry";
 pub(super) const TURN_RETRY: &str = "runtime_cloudflare.turn_retry";
-pub(crate) const TOPICS: [&str; 7] = [
+pub(crate) const TOPICS: [&str; 8] = [
+    crate::followups_cache::REFRESH,
     topics::UI_UPDATED,
     topics::GITHUB_UPDATED,
     PUSH,

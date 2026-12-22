@@ -10,6 +10,7 @@ use crate::manifest::{NAMESPACE, RUNTIME_ID};
 use crate::store;
 
 const PREFIX: &str = "followups:";
+pub(crate) const REFRESH: &str = "runtime_cloudflare.followups_refresh";
 
 fn key(session_id: &str) -> String {
     format!("{PREFIX}{session_id}")
@@ -49,8 +50,18 @@ pub(crate) async fn store_apply<H: Host>(host: &H, result: &FollowUpApplyRes) {
     save(host, &list).await;
 }
 
-pub(crate) async fn clear<H: Host>(host: &H, session_id: &str) {
-    store::delete(host, NAMESPACE, &key(session_id)).await;
+pub(crate) async fn schedule_refresh(host: &impl Host, session_id: &str) {
+    if read(host, session_id).await.items.is_empty() {
+        return;
+    }
+    let timer = json!({
+        "timer_id": format!("{REFRESH}:{session_id}"),
+        "owner_plugin_id": crate::manifest::ID,
+        "topic": REFRESH,
+        "delay_ms": 250,
+        "payload": { "session_id": session_id }
+    });
+    let _ = host.call(services::TIMER, "schedule", timer).await;
 }
 
 async fn cached_sessions<H: Host>(host: &H) -> Result<Vec<String>, HostError> {
@@ -96,6 +107,40 @@ async fn fetch<H: Host>(
     decode(value)
 }
 
+async fn refresh(host: &impl Host, config: &CloudflareConfig, session_id: &str) -> bool {
+    let previous = read(host, session_id).await;
+    let Ok(list) = fetch(host, config, session_id).await else {
+        return false;
+    };
+    if list.session_id != session_id
+        || same(&previous, &list)
+        || !same(&previous, &read(host, session_id).await)
+    {
+        return false;
+    }
+    save(host, &list).await;
+    true
+}
+
+fn same(a: &FollowUpListRes, b: &FollowUpListRes) -> bool {
+    a.paused == b.paused && a.items == b.items
+}
+
+pub(crate) async fn refresh_one(host: &impl Host, session_id: &str) {
+    if let Ok(config) = api::load_config(host).await
+        && refresh(host, &config, session_id).await
+    {
+        let _ = host
+            .emit(
+                topics::UI_UPDATED,
+                json!({
+                    "kind": "sync_pull", "id": RUNTIME_ID, "session_id": session_id
+                }),
+            )
+            .await;
+    }
+}
+
 pub(crate) async fn refresh_cached<H: Host>(host: &H, config: &CloudflareConfig) {
     let Ok(mut sessions) = cached_sessions(host).await else {
         return;
@@ -107,15 +152,7 @@ pub(crate) async fn refresh_cached<H: Host>(host: &H, config: &CloudflareConfig)
     }
     let mut changed = false;
     for session_id in sessions {
-        let Ok(list) = fetch(host, config, &session_id).await else {
-            continue;
-        };
-        let previous = read(host, &session_id).await;
-        if encode(&previous).ok() == encode(&list).ok() {
-            continue;
-        }
-        save(host, &list).await;
-        changed = true;
+        changed |= refresh(host, config, &session_id).await;
     }
     if changed {
         let _ = host
