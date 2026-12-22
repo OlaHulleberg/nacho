@@ -405,6 +405,29 @@ fn user_messages(host: &ExternalHost) -> Vec<String> {
 }
 
 #[test]
+fn queued_automation_keeps_attribution_when_an_external_turn_drains_it() {
+    let host = ExternalHost {
+        hold_external: AtomicBool::new(true),
+        ..Default::default()
+    };
+    host.set_answer("done");
+    let mut turn = std::pin::pin!(driver::run_turn(&host, request(4, None)));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(turn.as_mut().poll(&mut context), Poll::Pending));
+    let source = json!({"id":"a","kind":"listener","name":"Review","event":"pull_request"});
+    let input = json!({"session_id":"session","content":"Review #9","automation":source});
+    block_on(api::dispatch(&host, services::LOOP, "steer", input)).unwrap();
+    host.hold_external.store(false, Ordering::Relaxed);
+    host.release.notify_one();
+    assert_eq!(block_on(turn).unwrap().turn_id, 2);
+    let events = host.fake.events.lock().unwrap();
+    let prompts: Vec<_> = events.iter().filter(|(kind, _)| kind == "user_message").collect();
+    assert!(prompts[0].1.get("automation").is_none());
+    assert_eq!(prompts[1].1["automation"], source);
+    assert_eq!(host.ext_requests.lock().unwrap()[1].prompt, "Review #9");
+}
+
+#[test]
 fn steer_while_external_turn_runs_is_queued_and_delivered_as_follow_up() {
     let host = ExternalHost {
         hold_external: AtomicBool::new(true),
