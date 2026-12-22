@@ -68,12 +68,17 @@ pub(super) fn composer_surface(data: ComposerData<'_>) -> UiNode {
         (false, false) => "Choose a vision model to attach images",
     };
     let placeholder = super::suggest::placeholder(data.running, data.suggest);
+    let voice = &data.providers.voice;
+    let native = state.ready && state.active_supports_audio == Some(true)
+        && voice.mode == nacho_contracts::voice::VoiceMode::Auto;
     let card = UiNode::Composer {
         field_id: "prompt".to_owned(),
         placeholder: placeholder.to_owned(),
         service: SERVICE.to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "send_prompt".to_owned(),
+        supports_audio: native,
+        dictation: voice.dictation.clone().filter(|_| state.ready && !native).map(Box::new),
         supports_attachments,
         attachment_scope,
         attachment_hint: Some(attachment_hint.into()),

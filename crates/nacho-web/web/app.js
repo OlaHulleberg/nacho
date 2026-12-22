@@ -145,6 +145,7 @@ export function boot(transport, options = {}) {
     inDrawer: false,
     portalDropdown: null,
     dispatch: (req, opts) => dispatch(req, opts),
+    invoke: (req) => transport.dispatchAction(req),
     assetUrl: (path) => transport.assetUrl(path),
     loadThumbnail: (image, req) => loadThumbnail(image, req, transport),
     requestRender: () => schedule(true),
@@ -563,6 +564,7 @@ export function boot(transport, options = {}) {
     const animate = capturePositions(appEl, frameAction, win);
     frameAction = undefined;
     patchChildren(appEl, [root ? renderNode(root, ctx) : statusView()]);
+    if (state.voice && !Array.from(state.draftKeys.values()).includes(state.voice.key)) state.voice.stop(false);
     animate?.();
     if (state.dropdown && ctx.portalDropdown === null) state.dropdown = null;
     patchChildren(overlayEl, renderOverlayLayer(ctx, mode === "ready" ? status : null));
@@ -660,6 +662,7 @@ export function boot(transport, options = {}) {
       for (const timer of spinnerTimers.values()) clearTimeout(timer);
       spinnerTimers.clear();
       settledExits.clear();
+      state.voice?.stop(false);
       for (const toast of state.toasts) toast.pause();
       for (const images of state.attachments.values()) {
         for (const item of images) URL.revokeObjectURL(item.url);

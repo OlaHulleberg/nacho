@@ -60,21 +60,54 @@ async fn discover_acp_session(
     state
         .probe_pool
         .run(spec, |proc, _reused| {
-            Box::pin(discover_acp_catalog_on_process(proc))
+            Box::pin(discover_acp_catalog_on_process(proc, harness.clone()))
         })
         .await
 }
 
 async fn discover_acp_catalog_on_process(
     proc: &mut WarmProbeProcess,
+    harness: AcpHarnessProfile,
 ) -> Result<AcpDiscoveredCatalog, ProbeError> {
     let result = create_discovery_session(proc).await?;
-    let mut catalog = parse_acp_session_catalog(&result);
+    let mut catalog = probe_catalog(&harness, proc.init_payload.as_ref(), &result);
     if let Some(session_id) = result.get("sessionId").and_then(Value::as_str) {
         probe_model_thought_levels(proc, session_id, &result, &mut catalog).await;
         proc.fire_and_forget_acp_cleanup(session_id).await;
     }
     Ok(catalog)
+}
+
+pub(crate) fn probe_catalog(
+    harness: &AcpHarnessProfile,
+    initialize: Option<&Value>,
+    result: &Value,
+) -> AcpDiscoveredCatalog {
+    let mut catalog = parse_acp_session_catalog(result);
+    if !initialize.is_some_and(|v| crate::acp_stdio::supports_audio(&v["result"])) {
+        return catalog;
+    }
+    if catalog.models.is_empty() {
+        let ids = if harness.models.is_empty() {
+            std::slice::from_ref(&harness.id)
+        } else {
+            &harness.models
+        };
+        for id in ids {
+            let default = if id == &harness.id { &harness.label } else { id };
+            catalog.models.push(AcpDiscoveredModel {
+                id: id.clone(),
+                label: harness.model_labels.get(id).unwrap_or(default).clone(),
+                reasoning_levels: harness.model_reasoning_levels.get(id).cloned().unwrap_or_default(),
+                reasoning_options: Vec::new(),
+                supports_audio: true,
+            });
+        }
+    }
+    for model in &mut catalog.models {
+        model.supports_audio = true;
+    }
+    catalog
 }
 
 async fn create_discovery_session(
@@ -501,6 +534,7 @@ fn extract_model_option(
             }
         });
         catalog.models.push(AcpDiscoveredModel {
+            supports_audio: false,
             id: id.to_owned(),
             label,
             reasoning_levels: levels,
@@ -608,6 +642,7 @@ fn extract_legacy_acp_models(
             }
         });
         catalog.models.push(AcpDiscoveredModel {
+            supports_audio: false,
             id: id.to_owned(),
             label,
             reasoning_levels: levels,
@@ -696,6 +731,7 @@ pub(crate) fn parse_control_initialize_catalog(resp: &Value) -> AcpDiscoveredCat
             })
             .unwrap_or_default();
         models.push(AcpDiscoveredModel {
+            supports_audio: false,
             id: id.to_owned(),
             label,
             reasoning_levels: parse_effort_list(&raw_levels),
@@ -895,6 +931,9 @@ fn parse_jsonrpc_model_item(
         })
         .unwrap_or_default();
     Some(AcpDiscoveredModel {
+        supports_audio: item["inputModalities"].as_array().is_some_and(|inputs| {
+            inputs.iter().any(|kind| kind == "audio")
+        }),
         id: id.to_owned(),
         label,
         reasoning_levels: parse_effort_list(&raw_levels),

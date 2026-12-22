@@ -434,6 +434,7 @@ fn inject_fields(app: &NachoApp, base_payload: &Value, field_ids: &[String], cx:
         Value::Object(map) => map.clone(),
         _ => serde_json::Map::new(),
     };
+    app.voice.inject(&local, &mut merged);
     merged.insert("fields".to_owned(), Value::Object(fields));
     if !images.is_empty()
         && let Ok(val) = serde_json::to_value(&images)

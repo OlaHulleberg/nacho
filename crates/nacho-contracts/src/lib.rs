@@ -1,6 +1,10 @@
 pub const CONTRACTS_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod voice;
+
 pub mod services {
+    pub const VOICE: &str = "service.voice";
+    pub const VOICE_INTERACTIVE: &str = "service.voice.interactive";
     pub const STORAGE: &str = "service.storage";
     pub const HTTP: &str = "service.http";
     pub const SESSION: &str = "service.session";

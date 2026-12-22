@@ -24,6 +24,9 @@ pub fn tool_result_text(message: &ChatMessage) -> String {
 }
 
 pub fn parts(message: &ChatMessage) -> Vec<MessagePart<'_>> {
+    if message.content.is_empty() && message.images.is_empty() && !message.audio.is_empty() {
+        return Vec::new();
+    }
     if message.images.is_empty() {
         return vec![MessagePart::Text(&message.content)];
     }

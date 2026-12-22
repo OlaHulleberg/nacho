@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::convert::Infallible;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -21,14 +21,16 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::server::AppState;
 
+pub(crate) const MAX_ACTION_BYTES: usize = 12 * 1024 * 1024;
+
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/ui", get(ui_snapshot))
         .route("/ui/update", get(ui_update))
-        .route("/ui/action", post(ui_action))
+        .route("/ui/action", post(ui_action).layer(DefaultBodyLimit::max(MAX_ACTION_BYTES)))
         .route("/sessions/{session_id}/status", get(session_status))
-        .route("/sessions/{session_id}/turn", post(run_turn))
-        .route("/sessions/{session_id}/turn/stream", post(run_turn_stream))
+        .route("/sessions/{session_id}/turn", post(run_turn).layer(DefaultBodyLimit::max(MAX_ACTION_BYTES)))
+        .route("/sessions/{session_id}/turn/stream", post(run_turn_stream).layer(DefaultBodyLimit::max(MAX_ACTION_BYTES)))
         .route("/sessions/{session_id}/resume", post(resume_turn))
         .route("/sessions/{session_id}/events", get(get_events))
         .route(

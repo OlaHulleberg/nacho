@@ -151,7 +151,7 @@ fn sample_catalog_json() -> String {
                 "deepseek-v4.1-flash-1017": {
                     "attachment": true,
                     "reasoning": true,
-                    "modalities": { "input": ["text", "image"], "output": ["text"] }
+                    "modalities": { "input": ["text", "image", "audio"], "output": ["text"] }
                 },
                 "qwen3.7-max": {
                     "attachment": false,
@@ -212,6 +212,7 @@ fn refresh_caches_and_lookup_resolves_vision_and_reasoning() {
 
     let flash = lookup_caps(&host, "alibaba-token-plan", "deepseek-v4.1-flash-1017");
     assert_eq!(flash.capabilities.as_ref().and_then(|c| c.vision), Some(true));
+    assert_eq!(flash.capabilities.as_ref().and_then(|c| c.supports_audio), Some(true));
     assert_eq!(
         flash.capabilities.as_ref().and_then(|c| c.reasoning),
         Some(true)

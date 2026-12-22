@@ -3,7 +3,7 @@ use nacho_contracts::agent::{
     RunTurnReq, TurnRes,
 };
 use nacho_contracts::file_store::AttachmentRef;
-use nacho_contracts::llm::ImageAttachment;
+use nacho_contracts::llm::{AudioAttachment, ImageAttachment};
 use nacho_contracts::runtime::SetThreadRuntimeReq;
 use nacho_contracts::services;
 use nacho_contracts::topics;
@@ -32,11 +32,20 @@ pub(super) async fn send_prompt<H: Host>(
 ) -> Result<UiActionRes, HostError> {
     let prompt = prompt_text(payload).unwrap_or_default();
     let images = prompt_images(payload);
+    let Some(audio) = prompt_audio(payload) else {
+        return Ok(failed("Invalid voice recording.".into()));
+    };
     let files = attachments::prompt_attachments(payload);
-    if prompt.is_empty() && images.is_empty() && files.is_empty() {
+    if prompt.is_empty() && audio.is_empty() && images.is_empty() && files.is_empty() {
         return Ok(failed("empty prompt".to_owned()));
     }
-    run_prompt(host, payload, prompt, images, files).await
+    let input = Prompt {
+        text: &prompt,
+        audio,
+        images,
+        files,
+    };
+    run_prompt(host, payload, input).await
 }
 
 pub(super) async fn quick_prompt<H: Host>(
@@ -49,7 +58,13 @@ pub(super) async fn quick_prompt<H: Host>(
     let Some(prompt) = state::payload_string(payload, "prompt") else {
         return Ok(failed("missing prompt".to_owned()));
     };
-    run_prompt(host, payload, prompt, Vec::new(), Vec::new()).await
+    let input = Prompt {
+        text: &prompt,
+        audio: Vec::new(),
+        images: Vec::new(),
+        files: Vec::new(),
+    };
+    run_prompt(host, payload, input).await
 }
 
 async fn retry<H: Host>(host: &H, payload: &Value, seq: u64) -> Result<UiActionRes, HostError> {
@@ -75,6 +90,7 @@ async fn retry<H: Host>(host: &H, payload: &Value, seq: u64) -> Result<UiActionR
     };
     let input = Prompt {
         text: event.payload["content"].as_str().unwrap_or_default(),
+        audio: prompt_audio(&event.payload).unwrap_or_default(),
         images: prompt_images(&event.payload),
         files: attachments::prompt_attachments(&event.payload),
     };
@@ -82,12 +98,33 @@ async fn retry<H: Host>(host: &H, payload: &Value, seq: u64) -> Result<UiActionR
     if !resolved.ready || resolved.config.model.trim().is_empty() {
         return needs_provider(host).await;
     }
+    if !input.audio.is_empty() && resolved.supports_audio != Some(true) {
+        return Ok(failed(AUDIO_UNSUPPORTED.into()));
+    }
     if !input.images.is_empty() && !resolved.supports_vision {
         return Ok(failed(
             "Choose a vision model to retry this message.".into(),
         ));
     }
     dispatch_prompt(host, &mut studio, input, resolved).await
+}
+
+const AUDIO_UNSUPPORTED: &str = "Choose an audio-capable model or remove the recording.";
+
+fn prompt_audio(payload: &Value) -> Option<Vec<AudioAttachment>> {
+    let Some(value) = payload.get("audio") else {
+        return Some(Vec::new());
+    };
+    let clips: Vec<AudioAttachment> = serde::Deserialize::deserialize(value).ok()?;
+    let valid = clips.len() <= 4 && clips.iter().all(|clip| {
+        clip.mime_type == "audio/wav"
+            && clip.size_bytes > 44
+            && clip.size_bytes <= 1_920_044
+            && clip.duration_ms <= 60_000
+            && clip.data_base64.starts_with("UklGR")
+            && clip.data_base64.len() as u64 == clip.size_bytes.div_ceil(3) * 4
+    });
+    valid.then_some(clips)
 }
 
 fn prompt_images(payload: &Value) -> Vec<ImageAttachment> {
@@ -112,9 +149,7 @@ fn prompt_text(payload: &Value) -> Option<String> {
 async fn run_prompt<H: Host>(
     host: &H,
     payload: &Value,
-    prompt: String,
-    images: Vec<ImageAttachment>,
-    files: Vec<AttachmentRef>,
+    input: Prompt<'_>,
 ) -> Result<UiActionRes, HostError> {
     let mut studio = state::load(host).await?;
     let selected_ref = studio.selected_session_id.as_deref();
@@ -138,27 +173,25 @@ async fn run_prompt<H: Host>(
     if let Some(session_id) = selected_ref
         && (mode.is_some() || crate::chat::turn_running(host, selected_ref).await)
     {
-        if !images.is_empty()
-            && !providers::resolve_for_session(host, selected_ref)
-                .await
-                .supports_vision
-        {
-            return Ok(failed("Choose a vision model to send images.".into()));
+        if !input.images.is_empty() || !input.audio.is_empty() {
+            let model = providers::resolve_for_session(host, selected_ref).await;
+            if !input.audio.is_empty() && model.supports_audio != Some(true) {
+                return Ok(failed(AUDIO_UNSUPPORTED.into()));
+            }
+            if !input.images.is_empty() && !model.supports_vision {
+                return Ok(failed("Choose a vision model to send images.".into()));
+            }
         }
         let op = FollowUpOp::Add {
             id: Some(random_id("fu")?),
             mode: mode.unwrap_or(FollowUpMode::Steer),
-            content: prompt,
-            images,
-            attachments: files,
+            content: input.text.into(),
+            audio: input.audio,
+            images: input.images,
+            attachments: input.files,
         };
         return apply_followup(host, session_id, op).await;
     }
-    let input = Prompt {
-        text: &prompt,
-        images,
-        files,
-    };
     run_idle_prompt(host, &mut studio, input).await
 }
 
@@ -175,6 +208,9 @@ async fn run_idle_prompt(
     if !resolved.ready || resolved.config.model.trim().is_empty() {
         return needs_provider(host).await;
     }
+    if !input.audio.is_empty() && resolved.supports_audio != Some(true) {
+        return Ok(failed(AUDIO_UNSUPPORTED.into()));
+    }
     if !input.images.is_empty() && !resolved.supports_vision {
         let model = providers::split_model_display(&resolved.config.model).0;
         let msg = format!(
@@ -187,8 +223,19 @@ async fn run_idle_prompt(
 
 struct Prompt<'a> {
     text: &'a str,
+    audio: Vec<AudioAttachment>,
     images: Vec<ImageAttachment>,
     files: Vec<AttachmentRef>,
+}
+
+impl Prompt<'_> {
+    fn preview(&self) -> &str {
+        if self.text.is_empty() && !self.audio.is_empty() {
+            "Voice message"
+        } else {
+            self.text
+        }
+    }
 }
 
 async fn start_turn<H: Host>(
@@ -202,10 +249,11 @@ async fn start_turn<H: Host>(
     }
     let Prompt {
         text: prompt,
+        audio,
         images,
         files,
     } = input;
-    let seed = title_seed(prompt, &images, &files);
+    let seed = title_seed(prompt, &images, &files, &audio);
     let content = if prompt.trim().is_empty() {
         seed.as_str()
     } else {
@@ -223,6 +271,7 @@ async fn start_turn<H: Host>(
     };
     let input = Prompt {
         text: &effective_prompt,
+        audio,
         images,
         files,
     };
@@ -240,7 +289,7 @@ async fn dispatch_prompt<H: Host>(
         pending::save(
             host,
             pending::NEW_THREAD,
-            input.text,
+            input.preview(),
             &input.images,
             &input.files,
         )
@@ -255,11 +304,13 @@ async fn dispatch_prompt<H: Host>(
         automation: None,
         session_id,
         prompt: input.text.into(),
+        audio: input.audio,
         images: input.images,
         attachments: input.files,
         model_config: resolved.config,
         max_steps: 200,
         step_budget: None,
+        supports_audio: Some(resolved.supports_audio == Some(true)),
         supports_vision: Some(resolved.supports_vision),
         context_window: resolved.context_window,
     };
@@ -275,7 +326,7 @@ async fn publish_prompt<H: Host>(
     input: &Prompt<'_>,
     resolved: &providers::Resolved,
 ) -> Result<(String, u64), HostError> {
-    let seed = title_seed(input.text, &input.images, &input.files);
+    let seed = title_seed(input.text, &input.images, &input.files, &input.audio);
     let content = if input.text.trim().is_empty() {
         seed.as_str()
     } else {
@@ -283,7 +334,7 @@ async fn publish_prompt<H: Host>(
     };
     let session_id = prepare_session(host, studio, &seed, Some(content), resolved).await?;
     let after_seq =
-        pending::save(host, &session_id, input.text, &input.images, &input.files).await?;
+        pending::save(host, &session_id, input.preview(), &input.images, &input.files).await?;
     studio.status_banner = None;
     let published = async {
         state::save(host, studio).await?;
@@ -297,10 +348,13 @@ async fn publish_prompt<H: Host>(
     Ok((session_id, after_seq))
 }
 
-fn title_seed(prompt: &str, images: &[ImageAttachment], files: &[AttachmentRef]) -> String {
+fn title_seed(prompt: &str, images: &[ImageAttachment], files: &[AttachmentRef], audio: &[AudioAttachment]) -> String {
     let title = crate::events::display_title(prompt);
     if !title.is_empty() {
         return title;
+    }
+    if !audio.is_empty() {
+        return "Voice message".to_owned();
     }
     if let Some(img) = images.first() {
         return format!("Image: {}", img.name);
@@ -825,7 +879,7 @@ mod tests {
         let host = Fixture::default();
         *host.model.lock().unwrap() = "one".into();
         let text = "[Image: sample.png; ref=img_2] Check colors";
-        assert_eq!(title_seed(text, &[], &[]), "Check colors");
+        assert_eq!(title_seed(text, &[], &[], &[]), "Check colors");
         assert!(run(send_prompt(&host, &json!({"text":text}))).unwrap().ok);
         let studio = run(state::load(&host)).unwrap();
         assert_eq!(studio.drawer, "closed");

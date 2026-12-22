@@ -573,11 +573,13 @@ fn build_turn_req(
         automation: None,
         session_id: session_id.to_owned(),
         prompt,
+        audio: Vec::new(),
         images: Vec::new(),
         attachments: Vec::new(),
         model_config,
         max_steps: 128,
         step_budget: None,
+        supports_audio: None,
         supports_vision: None,
         context_window,
     }

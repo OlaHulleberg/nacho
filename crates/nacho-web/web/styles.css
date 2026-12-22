@@ -3938,3 +3938,92 @@ button:enabled:not(.n-btn, .n-dd-trigger):active,
   filter: brightness(1.25);
   outline: none;
 }
+
+.n-voice-tray {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.n-voice-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 3px 2px 11px;
+  border-radius: 999px;
+  color: var(--nacho-text);
+  background: color-mix(in srgb, var(--nacho-text) 5%, var(--nacho-card));
+  box-shadow: inset 0 0 0 1px var(--nacho-hairline), 0 2px 8px #0001;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.n-voice-pill.is-live {
+  margin-inline: auto;
+  max-width: 100%;
+}
+.n-voice-pill .n-voice-button {
+  --n-btn-size: 26px;
+  border-radius: 50%;
+}
+.n-voice-dot {
+  background: var(--nacho-danger);
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.n-wave {
+  height: 22px;
+  display: flex;
+  gap: 2px;
+  align-items: center;
+  overflow: hidden;
+  mask-image: linear-gradient(90deg, transparent, black 15%, black 85%, transparent);
+}
+.n-wave i {
+  background: currentColor;
+  border-radius: 2px;
+  flex: none;
+  width: 2px;
+  height: 2px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .n-wave i { transition: height 90ms ease-out, opacity 90ms ease-out; }
+  .n-voice-pill { animation: n-voice-in 240ms ease-out; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .n-wave i { height: 7px !important; }
+}
+@keyframes n-voice-in {
+  from { opacity: 0; transform: translateY(3px) scale(.94); }
+}
+.n-voice-notice {
+  min-width: 0;
+  overflow: hidden;
+}
+.n-voice-status {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.n-voice-notice progress {
+  appearance: none;
+  border: none;
+  width: 58px;
+  height: 4px;
+  border-radius: 2px;
+  overflow: hidden;
+  background: var(--nacho-hairline);
+  accent-color: var(--nacho-accent);
+}
+.n-voice-notice progress::-webkit-progress-bar { background: transparent; }
+.n-voice-notice progress::-webkit-progress-value { background: var(--nacho-accent); }
+.n-voice-notice.is-error { color: var(--nacho-danger); }
+.n-voice-retry {
+  border-radius: 1em;
+  padding: 3px 9px;
+  background: var(--nacho-hairline);
+  border: 0;
+  color: var(--nacho-text);
+  cursor: pointer;
+  font: inherit;
+}

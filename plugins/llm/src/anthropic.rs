@@ -514,6 +514,7 @@ mod tests {
                 ChatMessage {
                     role: "system".to_owned(),
                     content: "be terse".to_owned(),
+                    audio: Vec::new(),
                     images: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
@@ -521,6 +522,7 @@ mod tests {
                 ChatMessage {
                     role: "user".to_owned(),
                     content: "hello".to_owned(),
+                    audio: Vec::new(),
                     images: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
@@ -577,6 +579,7 @@ mod tests {
         request.messages.push(ChatMessage {
             role: "assistant".to_owned(),
             content: String::new(),
+            audio: Vec::new(),
             images: Vec::new(),
             tool_calls: vec![ToolCall {
                 id: "call_1".to_owned(),
@@ -588,6 +591,7 @@ mod tests {
         request.messages.push(ChatMessage {
             role: "tool".to_owned(),
             content: "a.txt".to_owned(),
+            audio: Vec::new(),
             images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: Some("call_1".to_owned()),
@@ -615,6 +619,7 @@ mod tests {
         request.messages.push(ChatMessage {
             role: "assistant".to_owned(),
             content: String::new(),
+            audio: Vec::new(),
             images: Vec::new(),
             tool_calls: vec![ToolCall {
                 id: "call_1".to_owned(),
@@ -626,6 +631,7 @@ mod tests {
         request.messages.push(ChatMessage {
             role: "tool".to_owned(),
             content: "[Image: shot ref=img-1]".to_owned(),
+            audio: Vec::new(),
             images: vec![ImageAttachment {
                 id: "img-1".to_owned(),
                 name: "shot.png".to_owned(),

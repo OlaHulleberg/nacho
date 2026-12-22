@@ -25,6 +25,7 @@ mod turns;
 
 #[derive(Default)]
 struct FakeHost {
+    voice: Option<Value>,
     activity: Mutex<Value>,
     store: Mutex<BTreeMap<(String, String), Value>>,
     sessions: Mutex<Vec<SessionMeta>>,
@@ -439,6 +440,7 @@ impl FakeHost {
                 "max_tokens": null
             },
             "provider_label": "Anthropic",
+            "supports_audio": state["active_supports_audio"],
             "supports_vision": state["active_supports_vision"].as_bool().unwrap_or(false),
             "ready": state["ready"]
         })
@@ -554,7 +556,9 @@ impl Host for FakeHost {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(format!("{service}.{method}"));
-        let result = if service == services::RUNTIMES && self.registry_missing {
+        let result = if service == services::VOICE && method == "status" {
+            self.voice.clone().ok_or_else(|| HostError::new("missing", "No voice plugin"))
+        } else if service == services::RUNTIMES && self.registry_missing {
             Err(HostError::new(
                 "kernel",
                 "service 'service.runtimes' not found",
@@ -1433,6 +1437,60 @@ fn model_without_native_reasoning_exposes_no_reasoning_items() {
     assert_model_trigger(&tree, "claude-sonnet-4-5", None);
     assert!(!tree.contains("\"action_id\":\"set_reasoning\""));
     assert!(!tree.contains("\"id\":\"reasoning-level-auto\""));
+}
+
+#[test]
+fn voice_selection_uses_native_only_for_audio_in_auto_mode() {
+    let mut state = provider_state(true);
+    state["active_supports_audio"] = json!(true);
+    let mut host = FakeHost {
+        providers: Mutex::new(state),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    let local = json!({"transcribe":{
+        "plugin_id":"test", "service":services::VOICE, "action_id":"transcribe", "payload":null
+    }});
+    host.voice = Some(json!({"mode":"auto","dictation":local}));
+    let auto = render(&host);
+    assert!(auto.contains("\"supports_audio\":true"));
+    assert!(!auto.contains("\"transcribe\""));
+    host.voice = Some(json!({"mode":"local","dictation":local}));
+    let forced = render(&host);
+    assert!(!forced.contains("\"supports_audio\":true"));
+    assert!(forced.contains("\"transcribe\""));
+    host.providers.lock().unwrap()["active_supports_audio"] = json!(false);
+    host.voice = Some(json!({"mode":"auto","dictation":local}));
+    assert!(render(&host).contains("\"transcribe\""));
+    host.voice = Some(json!({"mode":"interactive","dictation":null}));
+    assert!(!render(&host).contains("\"transcribe\""));
+}
+
+#[test]
+fn audio_only_turn_is_gated_on_selected_target_and_not_vision() {
+    let clip = json!({
+        "id":"voice", "name":"Voice message", "mime_type":"audio/wav",
+        "size_bytes":46, "duration_ms":1,
+        "data_base64":"UklGRiYAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQIAAAAAAA=="
+    });
+    let mut state = provider_state(true);
+    state["active_supports_vision"] = json!(false);
+    let host = FakeHost {
+        providers: Mutex::new(state),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    let payload = json!({"audio":[clip]});
+    assert!(!action(&host, "send_prompt", payload.clone()).ok);
+    host.providers.lock().unwrap()["active_supports_audio"] = json!(true);
+    assert!(render(&host).contains("\"supports_audio\":true"));
+    assert!(action(&host, "send_prompt", payload).ok);
+    let turns = host.runtime_turns.lock().unwrap();
+    assert_eq!(turns.len(), 1);
+    assert!(turns[0].prompt.is_empty());
+    assert_eq!(turns[0].audio[0].id, "voice");
 }
 
 #[test]

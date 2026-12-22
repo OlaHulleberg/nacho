@@ -305,6 +305,18 @@ fn selected_option_value(
         .map(|option| option.value.clone())
 }
 
+pub(crate) fn supports_audio(
+    preset: &ProviderPreset,
+    config: Option<&ProviderConfig>,
+    catalog: Option<&ModelCapabilities>,
+    model: &str,
+) -> Option<bool> {
+    config.and_then(|cfg| cfg.fetched_audio.get(model))
+        .or_else(|| preset.model_audio.get(model))
+        .copied()
+        .or_else(|| catalog.and_then(|caps| caps.supports_audio))
+}
+
 pub(crate) fn build(loaded: &LoadedState) -> ProviderStateRes {
     let mut providers = loaded.presets.clone();
     let active_model = active_model(loaded);
@@ -350,6 +362,9 @@ pub(crate) fn build(loaded: &LoadedState) -> ProviderStateRes {
     ProviderStateRes {
         providers,
         active_provider_id: loaded.active.provider_id.clone(),
+        active_supports_audio: active_preset.filter(|_| ready).and_then(|preset| {
+            supports_audio(preset, cfg, loaded.active_caps.as_ref(), &active_model)
+        }),
         active_model,
         active_account_id: loaded.active.account_id.clone(),
         active_reasoning_effort,

@@ -78,8 +78,11 @@ function renderActionButton(node, ctx) {
   const spinning = Boolean(node.loading) || busy(ctx.state.pendingSpinners);
   const disabled = Boolean(node.disabled) || pending;
   const inDrawer = ctx.inDrawer;
-  const empty = () => send && fieldIds.length > 0 &&
-    !Object.values(collectFields(ctx.state, keys)).some((value) => value.trim()) && !collectImages(ctx.state, keys).length;
+  const audio = keys.flatMap((id) => ctx.state.audio.get(id) ?? []);
+  const empty = () => send && fieldIds.length > 0 && (
+    keys.some((id) => ctx.state.voice?.key === id) ||
+    (!audio.length && !Object.values(collectFields(ctx.state, keys)).some((value) => value.trim()) && !collectImages(ctx.state, keys).length)
+  );
   const fire = async (/** @type {MouseEvent} */ event) => {
     event.stopPropagation();
     if (disabled || busy(ctx.state.pendingActions) || empty()) return;
@@ -91,6 +94,7 @@ function renderActionButton(node, ctx) {
       const values = collectFields(ctx.state, keys);
       merged.fields = Object.fromEntries(fieldIds.flatMap((id, i) => Object.hasOwn(values, keys[i]) ? [[id, values[keys[i]]]] : []));
       const images = collectImages(ctx.state, keys);
+      if (send && audio.length > 0) merged.audio = audio;
       if (images.length > 0) merged.images = images;
       payload = merged;
       if (send) {

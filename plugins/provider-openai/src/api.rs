@@ -96,14 +96,19 @@ fn parse_openai_models(body: &str) -> Value {
     ids.sort();
     ids.dedup();
     let mut reasoning_levels = BTreeMap::new();
+    let mut audio = BTreeMap::new();
     let mut vision = BTreeMap::new();
     for id in &ids {
         reasoning_levels.insert(id.clone(), preset::reasoning_levels_for(id));
+        if id.contains("audio") {
+            audio.insert(id.clone(), true);
+        }
         vision.insert(id.clone(), preset::supports_vision_for(id));
     }
     json!({
         "models": ids,
         "reasoning_levels": reasoning_levels,
+        "audio": audio,
         "vision": vision
     })
 }

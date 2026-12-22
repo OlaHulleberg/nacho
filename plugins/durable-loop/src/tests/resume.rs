@@ -13,6 +13,7 @@ fn pending_state(call_id: &str, arguments: &str) -> nacho_contracts::agent::Loop
     state.messages.push(ChatMessage {
         role: "assistant".to_owned(),
         content: String::new(),
+        audio: Vec::new(),
         images: Vec::new(),
         tool_calls: vec![tool_call("c1", arguments)],
         tool_call_id: None,

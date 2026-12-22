@@ -73,7 +73,7 @@ async fn run_next(
     let guard = crate::followups::session_lock(session_id)
         .lock_owned()
         .await;
-    let (previous, pending, content, images, attachments, automation) =
+    let (previous, pending, content, images, audio, attachments, automation) =
         if let Some((item, checkpoint)) = crate::followups::take_next(host, session_id).await? {
             let pending = Some(item.clone());
             (
@@ -81,6 +81,7 @@ async fn run_next(
                 pending,
                 item.content,
                 item.images,
+                item.audio,
                 item.attachments,
                 None,
             )
@@ -96,6 +97,7 @@ async fn run_next(
                 None,
                 message.content,
                 message.images,
+                message.audio,
                 message.attachments,
                 message.automation,
             )
@@ -106,11 +108,13 @@ async fn run_next(
         automation,
         session_id: session_id.to_owned(),
         prompt: content,
+        audio,
         images,
         attachments,
         model_config: previous.model_config.clone(),
         max_steps: previous.max_steps,
         step_budget: None,
+        supports_audio: previous.supports_audio,
         supports_vision: previous.supports_vision,
         context_window: previous.context_window,
     };
@@ -166,6 +170,9 @@ async fn start_admitted_turn(
     external_service: Option<String>,
     pending: &mut Option<FollowUpItem>,
 ) -> Result<TurnRes, HostError> {
+    if !request.audio.is_empty() && request.supports_audio == Some(false) {
+        return Err(HostError::new("unsupported_audio", "This model cannot accept audio."));
+    }
     if external_service.is_some() && request.step_budget == Some(0) {
         return Err(HostError::new(
             "unsupported_step_budget",
@@ -291,7 +298,7 @@ async fn append_user_turn<H: Host>(
     request: &RunTurnReq,
     prompt: &str,
 ) -> Result<(), HostError> {
-    let mut payload = attachments::user_payload(prompt, &request.images, &request.attachments);
+    let mut payload = attachments::user_payload(prompt, &request.images, &request.audio, &request.attachments);
     if let Some(source) = &request.automation {
         payload["automation"] = json!(source);
     }

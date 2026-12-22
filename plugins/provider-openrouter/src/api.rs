@@ -83,6 +83,7 @@ fn parse_openrouter_models(body: &str) -> Value {
         return json!({ "models": [] });
     };
     let mut ids = Vec::new();
+    let mut audio = BTreeMap::new();
     let mut vision = BTreeMap::new();
     for entry in items {
         let Some(id) = entry
@@ -93,7 +94,10 @@ fn parse_openrouter_models(body: &str) -> Value {
         else {
             continue;
         };
-        if let Some(has_image) = extract_vision(entry) {
+        if let Some(value) = extract_input(entry, "audio") {
+            audio.insert(id.to_owned(), value);
+        }
+        if let Some(has_image) = extract_input(entry, "image") {
             vision.insert(id.to_owned(), has_image);
         }
         ids.push(id.to_owned());
@@ -106,18 +110,19 @@ fn parse_openrouter_models(body: &str) -> Value {
     ids.dedup();
     json!({
         "models": ids,
+        "audio": audio,
         "vision": vision
     })
 }
 
-fn extract_vision(entry: &Value) -> Option<bool> {
+fn extract_input(entry: &Value, kind: &str) -> Option<bool> {
     let arch = entry.get("architecture")?;
     if let Some(mods) = arch.get("input_modalities").and_then(Value::as_array) {
-        return Some(mods.iter().any(|m| m.as_str() == Some("image")));
+        return Some(mods.iter().any(|m| m.as_str() == Some(kind)));
     }
     let mod_str = arch.get("modality").and_then(Value::as_str)?;
     let input_part = mod_str.split("->").next().unwrap_or(mod_str);
-    Some(input_part.contains("image"))
+    Some(input_part.contains(kind))
 }
 
 fn family_rank(id: &str) -> u8 {

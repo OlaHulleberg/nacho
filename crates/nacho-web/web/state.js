@@ -31,6 +31,8 @@
  *   suggest: SuggestPopup | null,
  *   lightbox: LightboxState | null,
  *   drawer: DrawerSlot | null,
+ *   voice: import("./render/voice.js").VoiceSession | null,
+ *   audio: Map<string, import("./types.js").AudioAttachment[]>,
  *   attachments: Map<string, PendingImage[]>,
  *   composerSupports: Map<string, boolean>,
  *   pendingToggles: Map<string, boolean>,
@@ -61,6 +63,8 @@ export function createClientState() {
     suggest: null,
     lightbox: null,
     drawer: null,
+    audio: new Map(),
+    voice: null,
     attachments: new Map(),
     composerSupports: new Map(),
     pendingToggles: new Map(),
@@ -141,23 +145,25 @@ export function composersAcceptImages(state, fieldIds) {
  * @param {string[]} fieldIds
  */
 export function takeDrafts(state, fieldIds) {
-  /** @type {{id: string, entry: FieldState, saved: FieldState, images: PendingImage[]}[]} */
+  /** @type {{id: string, entry: FieldState, saved: FieldState, images: PendingImage[], audio: import("./types.js").AudioAttachment[]}[]} */
   const drafts = [];
   for (const id of fieldIds) {
     if (!state.composerSupports.has(id)) continue;
     const entry = fieldState(state, id);
     const images = state.attachments.get(id) ?? [];
-    drafts.push({ id, entry, saved: { ...entry }, images });
+    drafts.push({ id, entry, saved: { ...entry }, images, audio: state.audio.get(id) ?? [] });
+    state.audio.delete(id);
     Object.assign(entry, { value: "", dirty: false, selection: undefined, revision: (entry.revision ?? 0) + 1 });
     state.attachments.delete(id);
     if (state.suggest?.fieldId === id) state.suggest = null;
   }
   return (/** @type {boolean} */ accepted) => {
-    for (const { id, entry, saved, images } of drafts) {
+    for (const { id, entry, saved, images, audio } of drafts) {
       if (accepted) {
         for (const item of images) URL.revokeObjectURL(item.url);
       } else {
         if (!entry.dirty && entry.revision === (saved.revision ?? 0) + 1) Object.assign(entry, saved);
+        if (audio.length) state.audio.set(id, [...audio, ...(state.audio.get(id) ?? [])]);
         if (images.length) state.attachments.set(id, [...images, ...(state.attachments.get(id) ?? [])]);
       }
     }

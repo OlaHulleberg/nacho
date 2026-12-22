@@ -60,6 +60,7 @@ fn catalog(models: &[(&str, &str)]) -> AcpDiscoveredCatalog {
         models: models
             .iter()
             .map(|(id, label)| AcpDiscoveredModel {
+                supports_audio: false,
                 id: (*id).to_owned(),
                 label: (*label).to_owned(),
                 reasoning_levels: vec![

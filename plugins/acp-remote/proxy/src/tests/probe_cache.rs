@@ -304,6 +304,7 @@ async fn opportunistic_models_does_not_overwrite_fresher_entry() {
 
     let fresher = AcpDiscoveredCatalog {
         models: vec![AcpDiscoveredModel {
+            supports_audio: false,
             id: "new-model".to_owned(),
             label: "New".to_owned(),
             reasoning_levels: Vec::new(),
@@ -324,6 +325,7 @@ async fn opportunistic_models_does_not_overwrite_fresher_entry() {
         .await;
     let older = AcpDiscoveredCatalog {
         models: vec![AcpDiscoveredModel {
+            supports_audio: false,
             id: "old-model".to_owned(),
             label: "Old".to_owned(),
             reasoning_levels: Vec::new(),

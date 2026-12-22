@@ -52,6 +52,8 @@ pub struct LoopCheckpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_vision: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_usage: Option<PromptUsage>,
@@ -81,6 +83,8 @@ pub struct RunTurnReq {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<crate::llm::ImageAttachment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio: Vec<crate::llm::AudioAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<crate::file_store::AttachmentRef>,
     pub model_config: ModelConfig,
     #[serde(default = "default_max_steps")]
@@ -89,6 +93,8 @@ pub struct RunTurnReq {
     pub step_budget: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_vision: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_audio: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
 }
@@ -137,6 +143,8 @@ pub struct PreModelMessage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<crate::llm::ImageAttachment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio: Vec<crate::llm::AudioAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<crate::file_store::AttachmentRef>,
     #[serde(default = "default_true")]
     pub visible: bool,
@@ -163,6 +171,8 @@ pub struct SteerReq {
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<crate::llm::ImageAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio: Vec<crate::llm::AudioAttachment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<crate::file_store::AttachmentRef>,
     #[serde(default = "default_true")]
@@ -191,6 +201,8 @@ pub struct FollowUpItem {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<crate::llm::ImageAttachment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio: Vec<crate::llm::AudioAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<crate::file_store::AttachmentRef>,
 }
 
@@ -218,6 +230,8 @@ pub enum FollowUpOp {
         content: String,
         #[serde(default)]
         images: Vec<crate::llm::ImageAttachment>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        audio: Vec<crate::llm::AudioAttachment>,
         #[serde(default)]
         attachments: Vec<crate::file_store::AttachmentRef>,
     },
@@ -226,6 +240,8 @@ pub enum FollowUpOp {
         content: String,
         #[serde(default)]
         images: Vec<crate::llm::ImageAttachment>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        audio: Vec<crate::llm::AudioAttachment>,
         #[serde(default)]
         attachments: Vec<crate::file_store::AttachmentRef>,
     },
@@ -347,6 +363,8 @@ pub struct ExternalTurnReq {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<crate::llm::ImageAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio: Vec<crate::llm::AudioAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
     #[serde(default)]

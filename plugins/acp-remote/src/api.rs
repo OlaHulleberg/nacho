@@ -846,7 +846,7 @@ async fn resume_attached_turn<H: Host>(
     let Err(err) = recovered else {
         return (receipt, recovered);
     };
-    if err.code != "acp_host_interrupted" || proxy_req.prompt.trim().is_empty() {
+    if err.code != "acp_host_interrupted" || (proxy_req.prompt.trim().is_empty() && proxy_req.audio.is_empty()) {
         return (receipt, Err(err));
     }
     if let Err(cancel_err) = check_cancelled(host, &proxy_req.session_id).await {
@@ -1026,6 +1026,7 @@ fn build_proxy_turn_req(
         session_id: req.session_id,
         turn_id: req.turn_id,
         prompt: req.prompt,
+        audio: req.audio,
         images: req.images,
         system_prompt,
         fresh: req.fresh,
@@ -1916,6 +1917,11 @@ pub(crate) fn preset_for_harness(
 ) -> ProviderPreset {
     let (models, model_labels, model_reasoning_levels, model_reasoning_options) =
         resolve_harness_models(harness, catalog);
+    let model_audio = models.iter().map(|id| {
+        let supported = catalog.and_then(|c| c.models.iter().find(|m| &m.id == id))
+            .is_some_and(|m| m.supports_audio);
+        (id.clone(), supported)
+    }).collect();
     let model_vision = models.iter().map(|m| (m.clone(), true)).collect();
     ProviderPreset {
         id: harness_provider_id(&harness.id),
@@ -1940,6 +1946,7 @@ pub(crate) fn preset_for_harness(
         masked_key: None,
         model_reasoning_levels,
         model_reasoning_options,
+        model_audio,
         model_vision,
         supported_permission_modes: resolve_harness_permission_modes(harness, catalog),
     }

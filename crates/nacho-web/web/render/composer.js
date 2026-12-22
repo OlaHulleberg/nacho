@@ -1,3 +1,4 @@
+import { voiceControl, voiceTray } from "./voice.js";
 import { cx, h } from "./h.js";
 import { renderChildren } from "./index.js";
 import { icon } from "../icons.js";
@@ -104,6 +105,7 @@ export function renderComposer(node, ctx) {
   const supports = Boolean(node.supports_attachments);
   ctx.state.composerSupports.set(fieldId, supports);
   const pending = ctx.state.attachments.get(fieldId) ?? [];
+  const audio = ctx.state.audio.get(fieldId) ?? [];
   const hint = node.attachment_hint?.trim() || undefined;
   const groups = node.suggest ?? [];
   const suggesting = groups.length > 0;
@@ -112,11 +114,13 @@ export function renderComposer(node, ctx) {
   const submit = async (binding = null) => {
     const text = entry.value.trim();
     const images = pending.map((item) => item.attachment);
-    if (text === "" && images.length === 0) return;
+    if (ctx.state.voice?.key === fieldId) return;
+    if (text === "" && audio.length === 0 && images.length === 0) return;
     const settle = images.length === 0 || supports ? takeDrafts(ctx.state, [fieldId]) : null;
     const target = binding?.target;
     /** @type {Record<string, unknown>} */
     const payload = { ...(target?.payload && typeof target.payload === "object" ? target.payload : {}), text };
+    if (audio.length > 0) payload.audio = audio;
     if (images.length > 0) payload.images = images;
     ctx.armTailFollow();
     ctx.requestRender();
@@ -136,7 +140,7 @@ export function renderComposer(node, ctx) {
     if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return null;
     const chord = event.key === "Enter" ? "Enter" : event.key === "Tab" ? "Tab" : null;
     if (!chord) return null;
-    if (chord === "Tab" && entry.value.trim() === "" && pending.length === 0) return null;
+    if (chord === "Tab" && entry.value.trim() === "" && audio.length === 0 && pending.length === 0) return null;
     return bindings.find((binding) => binding && binding.chord === chord) ?? null;
   };
   /** @param {HTMLTextAreaElement} el */
@@ -153,7 +157,7 @@ export function renderComposer(node, ctx) {
   const syncSend = (el) => {
     const send = el.closest(".n-composer")?.querySelector(".n-btn-circle-send");
     if (!send) return;
-    const empty = !el.value.trim() && !pending.length;
+    const empty = ctx.state.voice?.key === fieldId || (!el.value.trim() && !pending.length && !audio.length);
     send.classList.toggle("is-empty", empty);
     send.setAttribute("aria-disabled", String(empty || send.hasAttribute("disabled")));
   };
@@ -162,6 +166,9 @@ export function renderComposer(node, ctx) {
     if (entry.value === el.value) entry.selection = [el.selectionStart, el.selectionEnd, el.selectionDirection];
   };
   const lightboxEntries = pending.map((item) => ({ src: item.url, name: item.attachment.name, sizeBytes: item.attachment.size_bytes }));
+  const right = renderChildren(node.bottom_right, ctx);
+  const control = voiceControl(node, ctx, fieldId);
+  if (control) right.splice(Math.max(0, right.length - 1), 0, control);
   return h(
     "div",
     {
@@ -232,6 +239,7 @@ export function renderComposer(node, ctx) {
       pending.length > 0 && !supports
         ? h("div", { class: "n-vision-warning", role: "status" }, [icon("triangle-alert", 12), h("span", null, hint ?? "Selected model does not support images")])
         : null,
+      voiceTray(ctx, fieldId),
       h("textarea", {
         key: "editor",
         class: "n-composer-input",
@@ -255,6 +263,12 @@ export function renderComposer(node, ctx) {
           },
           keydown: (/** @type {KeyboardEvent} */ event) => {
             if (event.isComposing) return;
+            if (event.key === "Escape" && ctx.state.voice?.key === fieldId && ctx.state.voice.phase !== "dictating") {
+              event.preventDefault();
+              event.stopPropagation();
+              ctx.state.voice.stop(false);
+              return;
+            }
             if (suggesting && handleSuggestKey(event, fieldId, groups, ctx)) return;
             const binding = bindingFor(event);
             if (binding) {
@@ -325,7 +339,7 @@ export function renderComposer(node, ctx) {
           ),
           renderChildren(node.bottom_left, ctx),
         ]),
-        h("div", { class: "n-composer-right" }, renderChildren(node.bottom_right, ctx)),
+        h("div", { class: "n-composer-right" }, right),
       ]),
       suggesting ? renderSuggestMenu(fieldId, groups, ctx) : null,
     ],

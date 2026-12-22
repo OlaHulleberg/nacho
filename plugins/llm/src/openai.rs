@@ -146,7 +146,7 @@ fn message_content(message: &ChatMessage) -> Value {
     if message.role == "tool" {
         return Value::from(multimodal::tool_result_text(message));
     }
-    if message.images.is_empty() {
+    if message.images.is_empty() && message.audio.is_empty() {
         return Value::from(message.content.clone());
     }
     let parts = multimodal::parts(message)
@@ -160,6 +160,13 @@ fn message_content(message: &ChatMessage) -> Value {
                 }
             }),
         })
+        .chain(message.audio.iter().map(|clip| json!({
+            "type": "input_audio",
+            "input_audio": {
+                "data": clip.data_base64,
+                "format": if clip.mime_type == "audio/mpeg" { "mp3" } else { "wav" },
+            }
+        })))
         .collect();
     Value::Array(parts)
 }
@@ -381,6 +388,7 @@ mod tests {
                 ChatMessage {
                     role: "user".to_owned(),
                     content: "hello".to_owned(),
+                    audio: Vec::new(),
                     images: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
@@ -388,6 +396,7 @@ mod tests {
                 ChatMessage {
                     role: "assistant".to_owned(),
                     content: String::new(),
+                    audio: Vec::new(),
                     images: Vec::new(),
                     tool_calls: vec![ToolCall {
                         id: "call_1".to_owned(),
@@ -407,6 +416,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sends_native_audio_content() {
+        let mut req = request();
+        req.messages[0].content.clear();
+        req.messages[0].audio.push(nacho_contracts::llm::AudioAttachment {
+            id: "voice".into(),
+            name: "Voice message".into(),
+            mime_type: "audio/wav".into(),
+            size_bytes: 4,
+            data_base64: "UklGRg==".into(),
+            duration_ms: 10,
+        });
+        let value = super::body(&req);
+        assert_eq!(value["messages"][0]["content"], json!([{
+            "type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}
+        }]));
+    }
+
     fn body(raw: &str) -> Value {
         serde_json::from_str(raw).unwrap_or(Value::Null)
     }
@@ -417,6 +444,7 @@ mod tests {
         request.messages.push(ChatMessage {
             role: "tool".to_owned(),
             content: "a.txt".to_owned(),
+            audio: Vec::new(),
             images: vec![ImageAttachment {
                 id: "img-1".to_owned(),
                 name: "shot.png".to_owned(),

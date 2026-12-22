@@ -352,6 +352,7 @@ async fn steer_session<H: Host>(
         automation: Some(source),
         session_id: session_id.to_owned(),
         content: prompt.to_owned(),
+        audio: Vec::new(),
         images: Vec::new(),
         attachments: Vec::new(),
         visible: true,

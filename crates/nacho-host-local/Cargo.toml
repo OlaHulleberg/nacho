@@ -13,6 +13,8 @@ cargo-packager-updater = "0.2"
 futures-util = "0.3"
 getrandom = "0.4"
 llm = { path = "../../plugins/llm", features = ["native"] }
+nacho-voice-superwhisper = { path = "../../plugins/voice-superwhisper", features = ["native"] }
+nacho-voice-local = { path = "../../plugins/voice-local", features = ["native"] }
 nacho-accounts = { path = "../../plugins/accounts", features = ["native"] }
 nacho-app-updater = { path = "../../plugins/app-updater", features = ["native"] }
 nacho-automations = { path = "../../plugins/automations", features = ["native"] }

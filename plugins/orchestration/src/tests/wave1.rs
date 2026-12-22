@@ -36,6 +36,7 @@ fn set_checkpoint(host: &FakeHost, session_id: &str, spec: CheckpointSpec<'_>) {
         },
         messages: Vec::new(),
         drop_on_compaction_indices: Vec::new(),
+        supports_audio: None,
         supports_vision: None,
         context_window: None,
         prompt_usage: None,
@@ -66,6 +67,7 @@ fn set_phase_checkpoint(host: &FakeHost, session_id: &str, phase: LoopPhase) {
         },
         messages: Vec::new(),
         drop_on_compaction_indices: Vec::new(),
+        supports_audio: None,
         supports_vision: None,
         context_window: None,
         prompt_usage: None,
@@ -129,6 +131,7 @@ fn wave_provider_state() -> ProviderStateRes {
         ],
         active_permission_mode: PermissionMode::Auto,
         active_permission_modes: PermissionMode::ALL.to_vec(),
+        active_supports_audio: Some(false),
         active_supports_vision: false,
         ready: true,
     }

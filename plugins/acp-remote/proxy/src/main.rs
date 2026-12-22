@@ -348,6 +348,7 @@ async fn run_harness(
     }
     match req.harness.protocol {
         AcpProtocol::AcpStdio => acp_stdio::run_acp_stdio(state, req, tx, cancel).await,
+        AcpProtocol::CliJsonStream if !req.audio.is_empty() => Err("Audio is not supported by this CLI".into()),
         AcpProtocol::CliJsonStream => cli_stream::run_cli_stream(state, req, tx, cancel).await,
         AcpProtocol::JsonRpcThreadStream => {
             thread_rpc::run_thread_rpc(state, req, tx, cancel).await

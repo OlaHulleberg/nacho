@@ -109,6 +109,7 @@ jobs:
       - name: Build nacho-gpui (${{ inputs.platform }})
         shell: bash
         env:
+          GGML_NATIVE: "OFF"
           TARGET: ${{ inputs.target }}
           NACHO_APP_VERSION: ${{ inputs.version }}
           NACHO_UPDATER_PUBKEY: ${{ secrets.NACHO_UPDATER_PUBKEY }}

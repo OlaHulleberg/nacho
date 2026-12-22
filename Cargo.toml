@@ -31,6 +31,8 @@ exclude = [
     "plugins/usage",
     "plugins/accounts",
     "plugins/app-updater",
+    "plugins/voice-superwhisper",
+    "plugins/voice-local",
     "plugins/runtime-registry",
     "plugins/runtime-local",
     "plugins/runtime-cloudflare",

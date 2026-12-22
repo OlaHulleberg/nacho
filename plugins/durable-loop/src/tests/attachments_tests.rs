@@ -294,6 +294,7 @@ fn steer_queues_refs_and_pre_model_resolves_and_consumes_them() {
     host.pre_model_inject.lock().unwrap().push_back(vec![PreModelMessage {
         automation: None,
         content: "check this".to_owned(),
+        audio: Vec::new(),
         images: Vec::new(),
         attachments: vec![hook_att],
         visible: true,

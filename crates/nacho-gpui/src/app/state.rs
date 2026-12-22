@@ -964,37 +964,26 @@ impl NachoApp {
         ids: &[String],
         text: String,
     ) -> Option<Value> {
-        let scoped = ids
-            .first()
-            .is_some_and(|id| self.composer_scopes.contains_key(id));
-        if scoped {
-            if self.composer_has_uploading_files(ids) {
-                return None;
-            }
-            let attachments = self.collect_composer_files(ids);
-            if text.is_empty() && attachments.is_empty() {
-                return None;
-            }
-            let mut payload = Map::new();
-            payload.insert("text".to_owned(), Value::String(text));
-            if !attachments.is_empty()
-                && let Ok(val) = serde_json::to_value(&attachments)
-            {
-                payload.insert("attachments".to_owned(), val);
-            }
-            return Some(Value::Object(payload));
-        }
-        let images = self.collect_composer_images(ids);
-        if text.is_empty() && images.is_empty() {
+        if self.composer_has_uploading_files(ids) || ids.iter().any(|k| self.voice.busy(k)) {
             return None;
         }
         let mut payload = Map::new();
-        payload.insert("text".to_owned(), Value::String(text));
-        if !images.is_empty()
-            && let Ok(val) = serde_json::to_value(&images)
-        {
-            payload.insert("images".to_owned(), val);
+        self.voice.inject(ids, &mut payload);
+        if ids.first().is_some_and(|id| self.composer_scopes.contains_key(id)) {
+            let files = self.collect_composer_files(ids);
+            if !files.is_empty() {
+                payload.insert("attachments".into(), serde_json::to_value(files).ok()?);
+            }
+        } else {
+            let images = self.collect_composer_images(ids);
+            if !images.is_empty() {
+                payload.insert("images".into(), serde_json::to_value(images).ok()?);
+            }
         }
+        if text.is_empty() && payload.is_empty() {
+            return None;
+        }
+        payload.insert("text".into(), Value::String(text));
         Some(Value::Object(payload))
     }
 

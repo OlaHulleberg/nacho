@@ -19,6 +19,7 @@ const COLD_SPAWN_CONCURRENCY: usize = 2;
 const MIN_DAEMON_IDLE_SECS: u64 = 360;
 
 pub(crate) struct WarmAcpProcess {
+    pub supports_audio: bool,
     pub command: String,
     pub match_key: String,
     pub child: Child,

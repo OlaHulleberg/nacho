@@ -627,7 +627,7 @@ fn followup_tray(
             return true;
         }
         let preview =
-            pending::followups::preview(&item.content, item.images.len() + item.attachments.len());
+            pending::followups::preview(&item.content, item.images.len() + item.audio.len() + item.attachments.len());
         rows.push(nodes::row(
             8,
             vec![
@@ -711,7 +711,7 @@ fn followup_tray_header(session_id: &str, list: &FollowUpListRes) -> UiNode {
 
 fn followup_row(session_id: &str, item: &FollowUpItem, index: usize, len: usize) -> UiNode {
     let preview =
-        pending::followups::preview(&item.content, item.images.len() + item.attachments.len());
+        pending::followups::preview(&item.content, item.images.len() + item.audio.len() + item.attachments.len());
     let controls = vec![
         Action::new(&format!("followup-up-{}", item.id), SERVICE, "followup_move_up")
             .icon("arrow-up")

@@ -111,6 +111,7 @@ async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError>
     store::require_local(host, &request.session_id).await?;
     if request.content.trim().is_empty()
         && request.images.is_empty()
+        && request.audio.is_empty()
         && request.attachments.is_empty()
     {
         return Err(HostError::new("empty_steer", "steer message is empty"));

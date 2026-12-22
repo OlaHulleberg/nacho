@@ -26,7 +26,7 @@ fn prompts(messages: Vec<ChatMessage>) -> Result<(Option<String>, String), HostE
     let mut system = Vec::new();
     let mut conversation = Vec::new();
     for msg in messages {
-        if !msg.images.is_empty() || !msg.tool_calls.is_empty() || msg.tool_call_id.is_some() {
+        if !msg.audio.is_empty() || !msg.images.is_empty() || !msg.tool_calls.is_empty() || msg.tool_call_id.is_some() {
             return Err(HostError::new("invalid_input", "Expected text messages"));
         }
         match msg.role.as_str() {
@@ -83,6 +83,7 @@ async fn submit<H: Host>(
         harness,
         system_prompt,
         prompt,
+        audio: Vec::new(),
         images: Vec::new(),
         idle_timeout_secs: grant.config().idle_timeout_secs,
     };

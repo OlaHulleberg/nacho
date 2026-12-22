@@ -168,6 +168,7 @@ fn sample_batch_models_response() -> AcpProxyModelsBatchRes {
                 harness_id: "alpha".to_owned(),
                 result: Some(AcpDiscoveredCatalog {
                     models: vec![AcpDiscoveredModel {
+                        supports_audio: false,
                         id: "alpha-1".to_owned(),
                         label: "Alpha One".to_owned(),
                         reasoning_levels: vec![ReasoningEffort::High],

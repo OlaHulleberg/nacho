@@ -198,7 +198,7 @@ fn contents(messages: &[ChatMessage]) -> Vec<Value> {
 }
 
 fn user_parts(message: &ChatMessage) -> Vec<Value> {
-    if message.images.is_empty() {
+    if message.images.is_empty() && message.audio.is_empty() {
         return vec![json!({ "text": message.content })];
     }
     multimodal::parts(message)
@@ -212,6 +212,9 @@ fn user_parts(message: &ChatMessage) -> Vec<Value> {
                 }
             }),
         })
+        .chain(message.audio.iter().map(|clip| json!({
+            "inlineData": {"mimeType": clip.mime_type, "data": clip.data_base64}
+        })))
         .collect()
 }
 
@@ -459,6 +462,7 @@ mod tests {
                 ChatMessage {
                     role: "system".to_owned(),
                     content: "be terse".to_owned(),
+                    audio: Vec::new(),
                     images: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
@@ -466,6 +470,7 @@ mod tests {
                 ChatMessage {
                     role: "user".to_owned(),
                     content: "hello".to_owned(),
+                    audio: Vec::new(),
                     images: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
@@ -479,6 +484,23 @@ mod tests {
             stream_session_id: None,
             headers: Default::default(),
         }
+    }
+
+    #[test]
+    fn sends_native_audio_content() {
+        let mut req = request(None);
+        req.messages[1].audio.push(nacho_contracts::llm::AudioAttachment {
+            id: "voice".into(),
+            name: "Voice message".into(),
+            mime_type: "audio/wav".into(),
+            size_bytes: 4,
+            data_base64: "UklGRg==".into(),
+            duration_ms: 10,
+        });
+        let value = super::body(&req);
+        assert_eq!(value["contents"][0]["parts"], json!([
+            {"text":"hello"}, {"inlineData":{"mimeType":"audio/wav","data":"UklGRg=="}}
+        ]));
     }
 
     fn body(raw: &str) -> Value {
@@ -511,6 +533,7 @@ mod tests {
         request.messages.push(ChatMessage {
             role: "assistant".to_owned(),
             content: String::new(),
+            audio: Vec::new(),
             images: Vec::new(),
             tool_calls: vec![ToolCall {
                 id: "call_2".to_owned(),
@@ -522,6 +545,7 @@ mod tests {
         request.messages.push(ChatMessage {
             role: "tool".to_owned(),
             content: "a.txt".to_owned(),
+            audio: Vec::new(),
             images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: Some("call_2".to_owned()),
@@ -555,6 +579,7 @@ mod tests {
         request.messages.push(ChatMessage {
             role: "assistant".to_owned(),
             content: String::new(),
+            audio: Vec::new(),
             images: Vec::new(),
             tool_calls: vec![ToolCall {
                 id: "call_2".to_owned(),
@@ -566,6 +591,7 @@ mod tests {
         request.messages.push(ChatMessage {
             role: "tool".to_owned(),
             content: "a.txt".to_owned(),
+            audio: Vec::new(),
             images: vec![ImageAttachment {
                 id: "img-1".to_owned(),
                 name: "shot.png".to_owned(),

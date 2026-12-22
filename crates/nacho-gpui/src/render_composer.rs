@@ -27,6 +27,8 @@ pub fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) 
         plugin_id,
         action_id,
         supports_attachments,
+        supports_audio,
+        dictation,
         attachment_scope,
         attachment_hint,
         bottom_left,
@@ -59,23 +61,16 @@ pub fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) 
         attachment_hint.as_deref(),
     )];
     left_nodes.extend(render_children(rctx, bottom_left, path, "cl"));
-    let right_nodes = render_children(rctx, bottom_right, path, "cr");
+    let mut right_nodes = render_children(rctx, bottom_right, path, "cr");
+    if let Some(mic) = crate::voice::control(rctx, field_id, *supports_audio, dictation.as_deref()) {
+        right_nodes.insert(right_nodes.len().saturating_sub(1), mic);
+    }
 
     let shell = composer_shell(focused, field_id, palette, rctx.cx);
-    let box_el = attach_composer_tray(
-        rctx,
-        shell,
-        field_id,
-        scope.is_some(),
-        (*supports_attachments, attachment_hint.as_deref(), &pending),
-    )
-    .child(render_composer_textarea(
-        rctx,
-        &state,
-        field_id,
-        &pending,
-        placeholder,
-    ));
+    let legacy = (*supports_attachments, attachment_hint.as_deref(), pending.as_slice());
+    let box_el = attach_composer_tray(rctx, shell, field_id, scope.is_some(), legacy)
+        .children(crate::voice::tray(rctx, field_id))
+        .child(render_composer_textarea(rctx, &state, field_id, &pending, placeholder));
     let box_el = box_el.child(render_composer_footer(left_nodes, right_nodes));
     crate::suggest::wrap_composer(rctx, field_id, box_el)
 }

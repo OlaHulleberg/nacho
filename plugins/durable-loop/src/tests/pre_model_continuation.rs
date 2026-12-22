@@ -10,6 +10,7 @@ fn refresh() -> PreModelMessage {
     PreModelMessage {
         automation: None,
         content: "updated context".to_owned(),
+        audio: Vec::new(),
         images: Vec::new(),
         attachments: Vec::new(),
         visible: false,

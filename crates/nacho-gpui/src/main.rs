@@ -5,6 +5,7 @@ mod client;
 mod keybindings;
 mod lightbox;
 mod media;
+mod microphone;
 mod remote_image;
 mod render_anim;
 mod render_canvas;
@@ -20,6 +21,7 @@ mod theme;
 mod titlebar;
 mod transport;
 mod ui_renderer;
+mod voice;
 
 use std::sync::Arc;
 

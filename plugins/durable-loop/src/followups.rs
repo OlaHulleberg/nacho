@@ -135,11 +135,11 @@ pub(crate) async fn apply<H: Host>(
     Err(conflict())
 }
 
-fn apply_op(state: &mut StoredState, op: FollowUpOp) -> Result<Option<String>, HostError> {
+fn ensure_editable(state: &StoredState, op: &FollowUpOp) -> Result<(), HostError> {
     if let FollowUpOp::Edit { id, .. }
     | FollowUpOp::Remove { id }
     | FollowUpOp::SetMode { id, .. }
-    | FollowUpOp::Move { id, .. } = &op
+    | FollowUpOp::Move { id, .. } = op
         && state.in_flight.contains_key(id)
     {
         return Err(HostError::new(
@@ -147,11 +147,17 @@ fn apply_op(state: &mut StoredState, op: FollowUpOp) -> Result<Option<String>, H
             "This message has already been sent.",
         ));
     }
+    Ok(())
+}
+
+fn apply_op(state: &mut StoredState, op: FollowUpOp) -> Result<Option<String>, HostError> {
+    ensure_editable(state, &op)?;
     match op {
         FollowUpOp::Add {
             id,
             mode,
             content,
+            audio,
             images,
             attachments,
         } => add_item(
@@ -160,6 +166,7 @@ fn apply_op(state: &mut StoredState, op: FollowUpOp) -> Result<Option<String>, H
             mode,
             FollowUpBody {
                 content,
+                audio,
                 images,
                 attachments,
             },
@@ -167,6 +174,7 @@ fn apply_op(state: &mut StoredState, op: FollowUpOp) -> Result<Option<String>, H
         FollowUpOp::Edit {
             id,
             content,
+            audio,
             images,
             attachments,
         } => edit_item(
@@ -174,6 +182,7 @@ fn apply_op(state: &mut StoredState, op: FollowUpOp) -> Result<Option<String>, H
             id,
             FollowUpBody {
                 content,
+                audio,
                 images,
                 attachments,
             },
@@ -197,6 +206,7 @@ fn apply_op(state: &mut StoredState, op: FollowUpOp) -> Result<Option<String>, H
 
 struct FollowUpBody {
     content: String,
+    audio: Vec<nacho_contracts::llm::AudioAttachment>,
     images: Vec<nacho_contracts::llm::ImageAttachment>,
     attachments: Vec<nacho_contracts::file_store::AttachmentRef>,
 }
@@ -219,6 +229,7 @@ fn add_item(
         id: id.clone(),
         mode,
         content: body.content,
+        audio: body.audio,
         images: body.images,
         attachments: body.attachments,
     };
@@ -240,6 +251,7 @@ fn edit_item(
     let item = find_mut(state, &id)?;
     item.content = body.content;
     item.images = body.images;
+    item.audio = body.audio;
     item.attachments = body.attachments;
     Ok(Some(id))
 }
@@ -284,7 +296,7 @@ fn remove_item(state: &mut StoredState, id: String) -> Result<Option<String>, Ho
 }
 
 fn validate_body(body: &FollowUpBody, code: &str) -> Result<(), HostError> {
-    if body.content.trim().is_empty() && body.images.is_empty() && body.attachments.is_empty() {
+    if body.content.trim().is_empty() && body.images.is_empty() && body.audio.is_empty() && body.attachments.is_empty() {
         return Err(HostError::new(code, "follow-up message is empty"));
     }
     Ok(())

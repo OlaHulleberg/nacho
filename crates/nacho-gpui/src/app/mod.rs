@@ -155,6 +155,7 @@ pub struct NachoApp {
     pub text_playback: crate::render_anim::TextPlayback,
     pub layers: focus::Layers,
     pub drafts: drafts::Drafts,
+    pub voice: crate::voice::Voice,
     pub composers: HashMap<String, Entity<TextareaState>>,
     pub composer_attachments: HashMap<String, Vec<PendingImage>>,
     pub composer_files: HashMap<String, Vec<PendingFile>>,
@@ -254,7 +255,7 @@ impl NachoApp {
             logo_image, spinner_image, spinner_frames,
             text_inputs: HashMap::new(), masked_text_inputs: HashSet::new(),
             activity: Default::default(), text_playback: Default::default(),
-            layers: Default::default(), drafts: Default::default(),
+            layers: Default::default(), drafts: Default::default(), voice: Default::default(),
             composers: HashMap::new(), composer_attachments: HashMap::new(),
             composer_files: HashMap::new(), composer_supports_attachments: HashMap::new(),
             composer_scopes: HashMap::new(), composer_submits: HashSet::new(),
@@ -371,6 +372,7 @@ impl Render for NachoApp {
             };
             (fallback, Vec::new())
         };
+        self.sync_voice(cx);
         let has_overlays = !overlays.is_empty();
         self.frame_action = None;
         let mut root = div()

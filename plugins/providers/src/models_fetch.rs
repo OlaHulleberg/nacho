@@ -15,6 +15,7 @@ pub(crate) struct FetchedModels {
     pub labels: BTreeMap<String, String>,
     pub reasoning: BTreeMap<String, Vec<ReasoningEffort>>,
     pub reasoning_options: BTreeMap<String, Vec<ReasoningOption>>,
+    pub audio: BTreeMap<String, bool>,
     pub vision: BTreeMap<String, bool>,
 }
 
@@ -190,6 +191,7 @@ fn parse_list_models_value(val: &Value) -> Option<FetchedModels> {
         labels,
         reasoning,
         reasoning_options,
+        audio: val.get("audio").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(),
         vision,
     })
 }
@@ -230,6 +232,7 @@ async fn fetch_generic_models<H: Host>(
             labels: BTreeMap::new(),
             reasoning: BTreeMap::new(),
             reasoning_options: BTreeMap::new(),
+            audio: BTreeMap::new(),
             vision: BTreeMap::new(),
         })
     }
