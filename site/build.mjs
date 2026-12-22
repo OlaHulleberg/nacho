@@ -28,7 +28,9 @@ fs.rmSync(distDir, { recursive: true, force: true });
 fs.mkdirSync(distDir, { recursive: true });
 
 copyFile(path.join(__dirname, "public", "styles.css"), "styles.css");
+copyFile(path.join(__dirname, "public", "home.css"), "home.css");
 copyFile(path.join(__dirname, "public", "app.js"), "app.js");
+copyFile(path.join(__dirname, "public", "cloud-nap.webp"), "assets/cloud-nap.webp");
 copyFile(path.join(repoRoot, "assets", "nacho-logo.png"), "assets/nacho-logo.png");
 copyFile(path.join(repoRoot, "assets", "nacho-spinner.webp"), "assets/nacho-spinner.webp");
 copyFile(path.join(repoRoot, "docs", "screenshots", "workspace.webp"), "assets/workspace.webp");
@@ -37,7 +39,9 @@ writeOut(
   "index.html",
   renderPage({
     title: "Nacho",
+    description: "Nacho is a 100% cloud-native AI coding workspace. Compute scales to zero when idle, and you can swap models, tools and UI panels without restarting.",
     activeNav: "home",
+    bodyClass: "home",
     canonicalPath: "/",
     content: renderHomePage(),
   })
@@ -79,7 +83,7 @@ const searchIndex = [
 const llmsLines = [
   "# Nacho",
   "",
-  "> A 100% Rust, microkernel-first AI coding workspace built on Cordis principles, hot-swappable wasm32-wasip2 plugins, and GPUI.",
+  "> Nacho is a cloud-native AI coding workspace with on-demand compute that scales to zero when idle and hot-swappable WASM plugins.",
   "",
   "## Documentation (Raw Markdown)",
 ];
