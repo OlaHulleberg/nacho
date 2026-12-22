@@ -40,6 +40,15 @@ function allDeclarations(selector) {
   return blocks.join("\n");
 }
 
+test("default, code and explicit font families retain the color emoji fallback", () => {
+  assert.match(css, /--n-font: [^;]*var\(--n-emoji\)/);
+  assert.match(css, /--n-mono: [^;]*var\(--n-emoji\)/);
+  for (const font_family of ["sans", "mono", "serif"]) {
+    const box = renderBoxNode({ font_family });
+    assert.match(box.style["font-family"], /var\(--n-emoji\)/);
+  }
+});
+
 test("text-wrap: wide horizontal padding uses --n-px and n-pad-x while <= 16 stays inline", () => {
   const wide = renderBoxNode({ padding_x: 32 });
   assert.ok(wide.cls.split(" ").includes("n-pad-x"));

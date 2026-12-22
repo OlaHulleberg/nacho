@@ -125,6 +125,44 @@ fn theme_and_markdown_render_cleanly() {
 }
 
 #[test]
+fn emoji_editing_and_wrapping_preserve_graphemes() {
+    for emoji in ["👍🏽", "👩‍💻", "🇳🇴", "❤️", "1️⃣"] {
+        let mut buf = InputBuffer::from_initial(&format!("a{emoji}b"));
+        buf.move_left();
+        assert_eq!(buf.cursor_line_col(), (0, 3));
+        assert_eq!(buf.masked_text(), "•••");
+        assert_eq!(buf.masked_cursor_col(), 2);
+        buf.move_left();
+        assert_eq!(buf.cursor_line_col(), (0, 1));
+        buf.delete();
+        assert_eq!(buf.text(), "ab");
+        buf.insert_str(emoji);
+        buf.move_left();
+        buf.move_right();
+        buf.backspace();
+        assert_eq!(buf.text(), "ab");
+        assert_eq!(
+            markdown::wrap_plain(&format!("a{emoji}b"), 2),
+            ["a", emoji, "b"]
+        );
+        assert_eq!(
+            markdown::truncate(&format!("{emoji}ab"), 3),
+            format!("{emoji}…")
+        );
+    }
+}
+
+#[test]
+fn inserting_a_joiner_keeps_the_caret_after_the_new_emoji() {
+    let mut buf = InputBuffer::from_initial("👩💻");
+    buf.move_left();
+    buf.insert_char('\u{200d}');
+    assert_eq!(buf.text(), "👩‍💻");
+    buf.backspace();
+    assert!(buf.is_empty());
+}
+
+#[test]
 fn input_buffer_and_keybinding_scoping_work() {
     let mut buf = InputBuffer::default();
     buf.insert_str("hello world");

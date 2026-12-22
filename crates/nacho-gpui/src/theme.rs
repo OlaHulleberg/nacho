@@ -1,3 +1,5 @@
+pub(crate) mod emoji;
+
 use gpui::{App, Hsla, rgb, rgba};
 use gpui_component::{Theme, ThemeMode};
 use nacho_contracts::ui::ThemePatch;
@@ -240,9 +242,9 @@ fn sans_family(names: &[String]) -> &'static str {
 fn mono_family(names: &[String]) -> &'static str {
     [
         "JetBrains Mono",
-        "DejaVu Sans Mono",
         "Noto Sans Mono",
         "Liberation Mono",
+        "DejaVu Sans Mono",
         "Ubuntu Mono",
         "Fira Code",
         "IBM Plex Mono",

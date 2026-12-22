@@ -5,6 +5,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget, Wrap};
 
+use unicode_width::UnicodeWidthStr;
+
 use crate::icons;
 use crate::markdown;
 use crate::render::layout::{VerticalLayout, render_horizontal_children, render_vertical_children};
@@ -199,7 +201,7 @@ fn list_item_header(
         .unwrap_or_default();
     let suffix = list_item_suffix(badge, trailing);
     let title_w = usize::from(width)
-        .saturating_sub(2 + suffix.chars().count())
+        .saturating_sub(2 + suffix.width())
         .max(1);
     let left_text = markdown::truncate(&format!("{icon_str}{title}"), title_w);
     let title_fg = if active || focused {
@@ -440,7 +442,13 @@ fn draw_input_value(
         .style(Style::default().fg(fg).bg(ctx.palette.surface))
         .render(padded, buf);
     if focused && padded.width > 0 && padded.height > 0 {
-        let (_, col) = entry.map_or((0, 0), |b| b.cursor_line_col());
+        let col = entry.map_or(0, |b| {
+            if masked {
+                b.masked_cursor_col()
+            } else {
+                b.cursor_line_col().1
+            }
+        });
         let cx = padded.x + (col as u16).min(padded.width.saturating_sub(1));
         ctx.state.cursor_pos = Some((cx, padded.y));
     }

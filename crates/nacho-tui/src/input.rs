@@ -1,3 +1,4 @@
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -42,15 +43,13 @@ impl InputBuffer {
     pub fn insert_char(&mut self, ch: char) {
         let idx = self.clamp_cursor();
         self.text.insert(idx, ch);
-        self.cursor = idx + ch.len_utf8();
-        self.dirty = true;
+        self.finish_edit(idx + ch.len_utf8());
     }
 
     pub fn insert_str(&mut self, value: &str) {
         let idx = self.clamp_cursor();
         self.text.insert_str(idx, value);
-        self.cursor = idx + value.len();
-        self.dirty = true;
+        self.finish_edit(idx + value.len());
     }
 
     pub fn backspace(&mut self) {
@@ -58,10 +57,9 @@ impl InputBuffer {
         if idx == 0 {
             return;
         }
-        if let Some(prev) = prev_char_boundary(&self.text, idx) {
+        if let Some(prev) = prev_grapheme_boundary(&self.text, idx) {
             self.text.drain(prev..idx);
-            self.cursor = prev;
-            self.dirty = true;
+            self.finish_edit(prev);
         }
     }
 
@@ -70,9 +68,9 @@ impl InputBuffer {
         if idx >= self.text.len() {
             return;
         }
-        if let Some(next) = next_char_boundary(&self.text, idx) {
+        if let Some(next) = next_grapheme_boundary(&self.text, idx) {
             self.text.drain(idx..next);
-            self.dirty = true;
+            self.finish_edit(idx);
         }
     }
 
@@ -83,12 +81,9 @@ impl InputBuffer {
         }
         let prefix = &self.text[..idx];
         let trimmed = prefix.trim_end();
-        let start = trimmed
-            .rfind(char::is_whitespace)
-            .map_or(0, |pos| pos + 1);
+        let start = trimmed.trim_end_matches(|c: char| !c.is_whitespace()).len();
         self.text.drain(start..idx);
-        self.cursor = start;
-        self.dirty = true;
+        self.finish_edit(start);
     }
 
     pub fn clear_to_start(&mut self) {
@@ -103,14 +98,14 @@ impl InputBuffer {
 
     pub fn move_left(&mut self) {
         let idx = self.clamp_cursor();
-        if let Some(prev) = prev_char_boundary(&self.text, idx) {
+        if let Some(prev) = prev_grapheme_boundary(&self.text, idx) {
             self.cursor = prev;
         }
     }
 
     pub fn move_right(&mut self) {
         let idx = self.clamp_cursor();
-        if let Some(next) = next_char_boundary(&self.text, idx) {
+        if let Some(next) = next_grapheme_boundary(&self.text, idx) {
             self.cursor = next;
         }
     }
@@ -133,7 +128,25 @@ impl InputBuffer {
     }
 
     pub fn masked_text(&self) -> String {
-        "•".repeat(self.text.chars().count())
+        "•".repeat(self.text.graphemes(true).count())
+    }
+
+    pub fn masked_cursor_col(&self) -> usize {
+        self.text[..self.cursor].graphemes(true).count()
+    }
+
+    fn finish_edit(&mut self, pos: usize) {
+        let mut cursor = GraphemeCursor::new(pos, self.text.len(), true);
+        self.cursor = if cursor.is_boundary(&self.text, 0) == Ok(true) {
+            pos
+        } else {
+            cursor
+                .next_boundary(&self.text, 0)
+                .ok()
+                .flatten()
+                .unwrap_or(self.text.len())
+        };
+        self.dirty = true;
     }
 
     fn clamp_cursor(&mut self) -> usize {
@@ -144,11 +157,13 @@ impl InputBuffer {
     }
 }
 
-fn prev_char_boundary(text: &str, idx: usize) -> Option<usize> {
-    text[..idx].char_indices().next_back().map(|(pos, _)| pos)
+fn prev_grapheme_boundary(text: &str, idx: usize) -> Option<usize> {
+    text[..idx]
+        .grapheme_indices(true)
+        .next_back()
+        .map(|(pos, _)| pos)
 }
 
-fn next_char_boundary(text: &str, idx: usize) -> Option<usize> {
-    let ch = text[idx..].chars().next()?;
-    Some(idx + ch.len_utf8())
+fn next_grapheme_boundary(text: &str, idx: usize) -> Option<usize> {
+    Some(idx + text[idx..].graphemes(true).next()?.len())
 }

@@ -5,6 +5,7 @@ const JS: &str = "text/javascript; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 const PNG: &str = "image/png";
 const WEBP: &str = "image/webp";
+const TTF: &str = "font/ttf";
 
 pub struct WebAsset {
     pub path: &'static str,
@@ -23,7 +24,7 @@ macro_rules! embed {
     };
 }
 
-const FILES: [(&str, &str, &[u8]); 26] = [
+const FILES: [(&str, &str, &[u8]); 27] = [
     embed!("index.html", HTML),
     embed!("styles.css", CSS),
     embed!("app.js", JS),
@@ -48,6 +49,11 @@ const FILES: [(&str, &str, &[u8]); 26] = [
     embed!("render/suggest.js", JS),
     embed!("render/overlays.js", JS),
     embed!("render/canvas.js", JS),
+    (
+        "assets/NachoColorEmoji.ttf",
+        TTF,
+        include_bytes!("../../../assets/fonts/NachoColorEmoji.ttf").as_slice(),
+    ),
     (
         "assets/nacho-logo.png",
         PNG,
@@ -105,13 +111,17 @@ mod tests {
     }
 
     #[test]
-    fn modules_and_bundled_images_resolve_with_types() {
+    fn modules_and_bundled_assets_resolve_with_types() {
         assert_eq!(asset("lightbox.js").unwrap().content_type, JS);
         assert_eq!(asset("render/lightbox.js").unwrap().content_type, JS);
         assert_eq!(asset("app.js").unwrap().content_type, JS);
         assert_eq!(asset("/render/layout.js").unwrap().content_type, JS);
         assert_eq!(asset("styles.css").unwrap().content_type, CSS);
         assert_eq!(asset("assets/nacho-logo.png").unwrap().content_type, PNG);
+        assert_eq!(
+            asset("assets/NachoColorEmoji.ttf").unwrap().content_type,
+            TTF
+        );
         assert_eq!(
             asset("assets/nacho-spinner.webp").unwrap().content_type,
             WEBP

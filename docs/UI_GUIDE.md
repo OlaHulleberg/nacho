@@ -89,6 +89,9 @@ Every `UiNode` uses `#[serde(tag = "type", rename_all = "snake_case")]`:
 - `window_controls`: `{ "type": "window_controls" }`
 
 ### Content
+
+Use Unicode emoji directly in text and Markdown (e.g. `Ready 👍🏽`), not icon names or image URLs. Desktop uses the system color emoji font on macOS and Windows. Linux desktop and the browser have a bundled [Noto Color Emoji](https://github.com/googlefonts/noto-emoji/tree/v2.051) fallback ([license](../assets/fonts/OFL.txt), [rebuild script](../scripts/build-emoji-font.py)). The TUI keeps emoji sequences together when editing and wrapping; appearance depends on the terminal and its fonts.
+
 - `text`: `{ "type": "text", "value": "Hello", "tone": "default", "bold": false }`
 - `rich_text`: `{ "type": "rich_text", "value": "Title", "size": "sm", "tone": "default", "bold": true, "mono": false, "color": "#1d9bf0", "size_px": 15, "weight": "semibold" }` (`size`: `xs`, `sm`, `base`, `lg`, `xl`; optional `weight`: `normal`, `medium`, `semibold`, `bold`)
 - `selectable_text`: `{ "type": "selectable_text", "id": "...", "value": "...", "size": "sm", "tone": "default" }`

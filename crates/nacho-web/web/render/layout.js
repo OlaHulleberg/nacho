@@ -347,9 +347,9 @@ export function boxStyle(input, options) {
   const attrs = {};
   if (style.font_family === "serif") classes.push("n-serif");
   if (style.font_family) css["font-family"] = {
-    serif: 'Georgia, "Liberation Serif", "Times New Roman", serif',
-    sans: 'Inter, system-ui, sans-serif',
-    mono: 'ui-monospace, monospace',
+    serif: 'Georgia, "Liberation Serif", "Times New Roman", var(--n-emoji), serif',
+    sans: 'Inter, system-ui, var(--n-emoji), sans-serif',
+    mono: 'ui-monospace, var(--n-emoji), monospace',
   }[style.font_family];
   if (style.italic !== undefined) css["font-style"] = style.italic ? "italic" : "normal";
   const grow = style.flex_grow ?? 0;
