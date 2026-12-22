@@ -17,13 +17,7 @@ use tokio::time::timeout;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 async fn load_registry() -> Result<Kernel> {
-    let wasm = common::build_wasm(
-        "plugins/providers",
-        "nacho_providers",
-        "ui-streaming",
-        "release",
-        &["--release", "--locked"],
-    )?;
+    let wasm = common::build_wasm("plugins/providers")?;
     let loader = Arc::new(WasmtimeLoader::new(tokio::runtime::Handle::current())?);
     let kernel = Kernel::with_loader_and_policy(loader, default_host_dispatch_policy());
     kernel
@@ -46,14 +40,16 @@ async fn call(kernel: &Kernel, method: &str, input: Value) -> Result<Value> {
         .parse_json()?)
 }
 
-async fn register_delayed_source(kernel: &Kernel, entered: Arc<Notify>) -> Result<()> {
+async fn register_delayed_source(kernel: &Kernel, entered: Arc<Notify>) -> Result<Arc<Notify>> {
+    let release = Arc::new(Notify::new());
+    let gate = release.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}", listener.local_addr()?);
     let app = Router::new().route(
         "/models",
         get(move || async move {
             entered.notify_one();
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            gate.notified().await;
             Json(json!({"data":[{"id":"remote"}]}))
         }),
     );
@@ -63,14 +59,14 @@ async fn register_delayed_source(kernel: &Kernel, entered: Arc<Notify>) -> Resul
         "models":["initial", "chosen"], "key_source":"not_required"
     });
     call(kernel, "register_provider", json!({"preset":preset})).await?;
-    Ok(())
+    Ok(release)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compiled_registry_serves_selection_and_reads_during_stale_sync() -> Result<()> {
     let kernel = load_registry().await?;
     let entered = Arc::new(Notify::new());
-    register_delayed_source(&kernel, entered.clone()).await?;
+    let release = register_delayed_source(&kernel, entered.clone()).await?;
     let start_sync = || {
         let background = kernel.clone();
         tokio::spawn(async move {
@@ -92,10 +88,11 @@ async fn compiled_registry_serves_selection_and_reads_during_stale_sync() -> Res
     assert_eq!(state["active_model"], "chosen");
     assert!(start.elapsed() < Duration::from_millis(150));
     assert!(!sync.is_finished());
-    let result: Value = sync.await??.parse_json()?;
+    release.notify_one();
+    let result: Value = timeout(Duration::from_secs(5), sync).await???.parse_json()?;
     assert_eq!(result["changed"], true);
     assert_eq!(result["active_model"], "chosen");
-    let next: Value = queued.await??.parse_json()?;
+    let next: Value = timeout(Duration::from_secs(5), queued).await???.parse_json()?;
     assert_eq!(next["changed"], false);
     Ok(())
 }

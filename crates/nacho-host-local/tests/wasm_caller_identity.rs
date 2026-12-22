@@ -106,11 +106,7 @@ async fn forward_via(
 }
 
 async fn setup_kernel() -> Result<Kernel, Box<dyn Error>> {
-    let wasm = common::build_wasm_plugin(
-        "crates/nacho-host-local/tests/fixtures/caller-identity",
-        "nacho_test_caller_identity",
-        "caller-identity",
-    )?;
+    let wasm = common::build_wasm("crates/nacho-host-local/tests/fixtures/caller-identity")?;
     let loader = Arc::new(WasmtimeLoader::new(tokio::runtime::Handle::current())?);
     let kernel = Kernel::with_loader(loader);
     kernel

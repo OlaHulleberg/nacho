@@ -287,11 +287,7 @@ async fn assert_healthy_pings(kernel: &Kernel, count: usize) -> Result<(), Box<d
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spinning_wasm_plugin_times_out_without_starving_healthy_plugin()
 -> Result<(), Box<dyn Error>> {
-    let wasm = common::build_wasm_plugin(
-        "crates/nacho-host-local/tests/fixtures/spin-service",
-        "nacho_test_spin_service",
-        "spin-service",
-    )?;
+    let wasm = common::build_wasm("crates/nacho-host-local/tests/fixtures/spin-service")?;
     let policy = DispatchPolicy::default()
         .with_class_timeout(CallClass::Standard, Some(Duration::from_millis(120)));
     let loader = Arc::new(WasmtimeLoader::new(tokio::runtime::Handle::current())?);
@@ -630,11 +626,7 @@ async fn remote_http_maps_timeout_and_overloaded_status_codes() -> Result<(), Bo
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn wasm_interactive_calls_survive_background_contention_and_traps()
 -> Result<(), Box<dyn Error>> {
-    let wasm = common::build_wasm_plugin(
-        "crates/nacho-host-local/tests/fixtures/spin-service",
-        "nacho_test_spin_service",
-        "spin-service",
-    )?;
+    let wasm = common::build_wasm("crates/nacho-host-local/tests/fixtures/spin-service")?;
     let loader = Arc::new(WasmtimeLoader::new(tokio::runtime::Handle::current())?);
     let kernel = Kernel::with_loader_and_policy(loader, default_host_dispatch_policy());
     kernel.load_bytes(&wasm, Payload::empty()).await?;
@@ -755,6 +747,7 @@ async fn stalled_slot_preserves_only_its_own_last_good_surface() -> Result<(), B
             .register_plugin(Arc::new(probe), Payload::empty())
             .await?;
     }
+    tokio::time::pause();
     for (fast, slow) in [0, 0, 0, 3].into_iter().enumerate() {
         kernel
             .emit(
@@ -763,7 +756,7 @@ async fn stalled_slot_preserves_only_its_own_last_good_surface() -> Result<(), B
             )
             .await?;
         kernel.drain_events().await;
-        let start = Instant::now();
+        let start = tokio::time::Instant::now();
         let req = Payload::json(&json!({"slot":"test"}))?;
         let call = kernel.call_service("service.ui.shell", "render_slot", req);
         let response = tokio::time::timeout(Duration::from_secs(12), call).await??;

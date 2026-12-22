@@ -18,7 +18,7 @@ use futures_util::{SinkExt, StreamExt};
 use nacho_contracts::agent::{LoopPhase, TurnRes};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use self::account::AccountStore;
 use self::pool::{PoolSpec, handle_pool_manage};
@@ -31,6 +31,7 @@ pub struct MockCloudInner {
     pub account: AccountStore,
     pub pool: PoolSpec,
     pub turns: TurnStore,
+    turn_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     pub repo_index: Option<Value>,
     pub repo_artifacts: BTreeMap<String, Vec<u8>>,
     pub requests: Vec<String>,
@@ -54,6 +55,7 @@ impl MockCloudServer {
             account: AccountStore::default(),
             pool: PoolSpec::default(),
             turns: TurnStore::with_defaults(),
+            turn_gate: None,
             repo_index: None,
             repo_artifacts: BTreeMap::new(),
             requests: Vec::new(),
@@ -89,6 +91,14 @@ impl MockCloudServer {
         if let Ok(mut guard) = self.state.lock() {
             guard.pool.delay_ms = ms;
         }
+    }
+
+    pub fn hold_next_turn(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (started, ready) = oneshot::channel();
+        let (resume, release) = oneshot::channel();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.turn_gate = Some((started, release));
+        (ready, resume)
     }
 
     pub fn set_turn_chunk_delay_ms(&self, ms: u64) {
@@ -443,6 +453,11 @@ async fn run_mock_turn_stream(task: MockTurnTask) {
     let ev_frame = json!({ "type": "event", "event": task.user_ev });
     let _ = task.out_tx.send(Ok(sse_line(&ev_frame))).await;
     let _ = task.live_tx.send(ev_frame);
+    let gate = task.ctx.state.lock().unwrap_or_else(|e| e.into_inner()).turn_gate.take();
+    if let Some((started, release)) = gate {
+        let _ = started.send(());
+        let _ = release.await;
+    }
     let mut full = String::new();
     for chunk in &task.chunks {
         if task.delay_ms > 0 {

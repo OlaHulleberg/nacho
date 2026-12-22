@@ -21,16 +21,12 @@ fn artifact(id: &str, version: String, bytes: Vec<u8>) -> PluginArtifact {
 fn providers(kernel: &Kernel) -> Result<Vec<PluginArtifact>, Box<dyn Error>> {
     let plugins = kernel.status().plugins;
     let mut artifacts = Vec::new();
-    for (id, directory, name) in [
-        (HOST, "plugins/acp-host-boat", "nacho_acp_host_boat"),
-        (
-            RUNTIME,
-            "plugins/runtime-cloudflare",
-            "nacho_runtime_cloudflare",
-        ),
+    for (id, directory) in [
+        (HOST, "plugins/acp-host-boat"),
+        (RUNTIME, "plugins/runtime-cloudflare"),
     ] {
         let plugin = plugins.iter().find(|p| p.id == id).unwrap();
-        let bytes = common::build_wasm_plugin(directory, name, "providers")?;
+        let bytes = common::build_wasm(directory)?;
         artifacts.push(artifact(id, plugin.version.clone(), bytes));
     }
     Ok(artifacts)
@@ -52,11 +48,7 @@ async fn setup(kernel: &Kernel) -> Result<PluginArtifact, Box<dyn Error>> {
     kernel
         .call_service("service.ui.shell", "register_slot_provider", slot)
         .await?;
-    let bytes = common::build_wasm_plugin(
-        "crates/nacho-host-local/tests/fixtures/spin-service",
-        "nacho_test_spin_service",
-        "spin-service",
-    )?;
+    let bytes = common::build_wasm("crates/nacho-host-local/tests/fixtures/spin-service")?;
     Ok(artifact(INVALID, "0.1.0".into(), bytes))
 }
 
@@ -85,18 +77,6 @@ async fn persisted(kernel: &Kernel) -> Result<PersistedPluginsRes, KernelError> 
         .call_service(services::KERNEL_CONTROL, "list_persisted", Payload::empty())
         .await?
         .parse_json()
-}
-
-async fn cancel_background_timers(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
-    for owner in ["nacho.app-updater", "nacho.acp-remote", "nacho.github"] {
-        let input = Payload::json(&json!({ "owner_plugin_id": owner }))?;
-        let _: Value = kernel
-            .call_service(services::TIMER, "cancel_owner", input)
-            .await?
-            .parse_json()?;
-    }
-    kernel.drain_events().await;
-    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -110,3 +110,15 @@ wit-bindgen = "0.64"
 
 [profile.release]
 strip = "symbols"
+
+[profile.test]
+debug = 0
+
+[profile.test.package.cranelift-codegen]
+opt-level = 2
+
+[profile.test.package.regalloc2]
+opt-level = 2
+
+[profile.test.package.wasmtime-internal-cranelift]
+opt-level = 2
