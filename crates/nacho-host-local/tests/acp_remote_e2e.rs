@@ -936,6 +936,9 @@ async fn pr4_restart_and_hot_swap_preserves_session_clears_updater_and_skips_rei
 }
 
 #[cfg(unix)]
+#[path = "acp_remote_e2e/images.rs"]
+mod images;
+
 #[path = "acp_remote_e2e/reattach.rs"]
 mod reattach;
 

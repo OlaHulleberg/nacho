@@ -1,6 +1,11 @@
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use nacho_contracts::file_store::ReadBytesRes;
 use nacho_contracts::llm::ImageAttachment;
+use sha2::{Digest, Sha256};
 
 use crate::host::HostError;
 
@@ -19,11 +24,7 @@ pub(crate) fn validate_tool_images(
     let mut checked = Vec::with_capacity(images.len());
     let mut total: usize = 0;
     for (index, image) in images.iter().enumerate() {
-        let decoded = decode_image(image, index)?;
-        let mime = sniffed_mime(&decoded).ok_or_else(|| invalid("unsupported image data"))?;
-        if normalized_mime(&image.mime_type) != mime {
-            return Err(invalid("image mime type does not match its contents"));
-        }
+        let (decoded, mime) = checked_image(image, index)?;
         total = total.saturating_add(decoded.len());
         if total > MAX_TOOL_IMAGES_TOTAL_BYTES {
             return Err(invalid("tool result images exceed the total size limit"));
@@ -39,7 +40,31 @@ pub(crate) fn validate_tool_images(
     Ok(checked)
 }
 
-fn decode_image(image: &ImageAttachment, index: usize) -> Result<Vec<u8>, HostError> {
+pub(crate) fn file_image(
+    name: &str,
+    mime: &str,
+    data: ReadBytesRes,
+) -> Result<ImageAttachment, HostError> {
+    let mut image = ImageAttachment {
+        id: String::new(),
+        name: name.to_owned(),
+        mime_type: mime.to_owned(),
+        size_bytes: data.size_bytes,
+        data_base64: data.bytes_base64,
+    };
+    let (decoded, _) = checked_image(&image, 0)?;
+    if decoded.len() as u64 != image.size_bytes {
+        return Err(invalid("image size does not match its contents"));
+    }
+    let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(&decoded));
+    image.id = format!("file-{digest}");
+    Ok(image)
+}
+
+fn checked_image(
+    image: &ImageAttachment,
+    index: usize,
+) -> Result<(Vec<u8>, &'static str), HostError> {
     if image.data_base64.len() > MAX_ENCODED_LEN {
         return Err(invalid("image exceeds the per-image size limit"));
     }
@@ -52,7 +77,11 @@ fn decode_image(image: &ImageAttachment, index: usize) -> Result<Vec<u8>, HostEr
     if decoded.is_empty() {
         return Err(invalid(&format!("image {index} is empty")));
     }
-    Ok(decoded)
+    let mime = sniffed_mime(&decoded).ok_or_else(|| invalid("unsupported image data"))?;
+    if normalized_mime(&image.mime_type) != mime {
+        return Err(invalid("image mime type does not match its contents"));
+    }
+    Ok((decoded, mime))
 }
 
 fn sniffed_mime(bytes: &[u8]) -> Option<&'static str> {
@@ -114,6 +143,18 @@ mod tests {
         assert_eq!(checked.len(), 1);
         assert_eq!(checked[0].mime_type, "image/png");
         assert_eq!(checked[0].size_bytes, 68);
+    }
+
+    #[test]
+    fn file_image_checks_the_byte_count_and_keys_previews_by_content() {
+        let read = |bytes_base64: String, size_bytes| {
+            file_image("plot.png", "image/png", ReadBytesRes { bytes_base64, size_bytes })
+        };
+        assert!(read(PNG_1X1.into(), 67).is_err());
+        let original = read(PNG_1X1.into(), 68).unwrap();
+        let changed = read(STANDARD.encode(png_bytes()), 64).unwrap();
+        assert_ne!(original.id, changed.id);
+        assert_eq!(original.id, read(PNG_1X1.into(), 68).unwrap().id);
     }
 
     #[test]
