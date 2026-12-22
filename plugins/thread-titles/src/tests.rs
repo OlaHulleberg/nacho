@@ -1,8 +1,12 @@
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use nacho_contracts::{providers::ProviderStateRes, services};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
+use tokio::time::timeout;
 
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, SHELL, UI_SERVICE};
@@ -485,4 +489,76 @@ async fn empty_first_message_falls_back_to_seed_title() {
     assert_eq!(f.calls.len(), 1);
     assert_eq!(f.calls[0]["messages"][1]["content"], "Image: shot.png");
     assert_eq!(f.session["title"], "Fresh thread name");
+}
+
+struct GatedHost {
+    inner: Mock,
+    gate_events: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+
+impl Default for GatedHost {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(Fixture::default()),
+            gate_events: AtomicBool::new(false),
+            entered: Notify::new(),
+            release: Notify::new(),
+        }
+    }
+}
+
+impl Host for GatedHost {
+    fn call<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Value,
+    ) -> HostFuture<'a, Result<Value, HostError>> {
+        Box::pin(async move {
+            if service == services::SESSION
+                && method == "get_events"
+                && self.gate_events.load(Ordering::Acquire)
+            {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.lock().unwrap().handle(service, method, input)
+        })
+    }
+
+    fn emit<'a>(&'a self, _: &'a str, _: Value) -> HostFuture<'a, Result<(), HostError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn stale_first_message_event_cannot_generate_a_second_title() {
+    let host = Arc::new(GatedHost::default());
+    host.gate_events.store(true, Ordering::Release);
+    let event_host = Arc::clone(&host);
+    let pending = tokio::spawn(async move {
+        let trigger = api::trigger(event(2).to_string().as_bytes()).expect("trigger");
+        api::automatic(event_host.as_ref(), trigger).await
+    });
+    timeout(Duration::from_secs(3), host.entered.notified())
+        .await
+        .expect("automatic trigger reads the first message");
+    let request = api::parse_request(br#"{"session_id":"s","content":"Immediate title"}"#)
+        .expect("title request");
+    api::request(host.as_ref(), request).await.unwrap();
+    assert_eq!(host.inner.lock().unwrap().calls.len(), 1);
+    host.release.notify_one();
+    let result = timeout(Duration::from_secs(3), pending)
+        .await
+        .expect("stale trigger finishes")
+        .unwrap()
+        .unwrap();
+    assert!(result.is_null());
+    let f = host.inner.lock().unwrap();
+    assert_eq!(f.calls.len(), 1);
+    assert_eq!(f.session["title"], "Fresh thread name");
+    assert_eq!(f.session["title_source"], "auto");
+    assert_eq!(f.activity["sessions"], json!({}));
 }

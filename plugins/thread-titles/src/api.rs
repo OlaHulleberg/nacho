@@ -151,6 +151,9 @@ async fn rename(host: &impl Host, id: &str, origin: Origin) -> Result<Value, Hos
         return Ok(Value::Null);
     };
     let result = async {
+        if automatic && !still_seed(host, id).await? {
+            return Ok((Value::Null, false));
+        }
         let title = generate::title(host, &prefs, &content).await?;
         guard.candidate(&title).await?;
         commit(host, &session, automatic, title).await
@@ -192,6 +195,14 @@ async fn prompt_content(
 fn nonempty(text: &str) -> Option<&str> {
     let text = text.trim();
     (!text.is_empty()).then_some(text)
+}
+
+async fn still_seed(host: &impl Host, id: &str) -> Result<bool, HostError> {
+    let res: GetSessionRes =
+        call_json(host, services::SESSION, "get_session", &json!({"id":id})).await?;
+    Ok(res
+        .session
+        .is_some_and(|session| session.title_source == TitleSource::Seed))
 }
 
 async fn commit(
