@@ -25,6 +25,7 @@ import { renderComposer } from "./composer.js";
  *   state: ClientState,
  *   textPlayback?: import("./motion.js").TextPlayback,
  *   draftScope?: string[],
+ *   hoverTimestamp?: string,
  *   submission?: UiActionReq | null,
  *   viewport: Viewport,
  *   layout: LayoutPlan,
@@ -43,6 +44,13 @@ import { renderComposer } from "./composer.js";
  *   toast: (message: string, tone?: "default" | "danger") => void,
  * }} RenderCtx
  */
+
+const hoverDate = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
+
+/** @param {RenderCtx} ctx @param {string | undefined} label */
+export function hoverTitle(ctx, label) {
+  return [label, ctx.hoverTimestamp].filter(Boolean).join(" · ") || undefined;
+}
 
 /** @type {WeakMap<Node, VChild>} */
 const vnodes = new WeakMap();
@@ -340,7 +348,11 @@ export function renderNode(node, ctx) {
       }
     }
   }
-  const out = renderVariant(node, ctx);
+  const ms = node.type === "box" || node.type === "clickable" ? node.style?.hover_timestamp_ms : undefined;
+  const stamp = ms != null && Number.isSafeInteger(ms) && ms > 0 && ms <= 253_402_300_799_999
+    ? hoverDate.format(ms) : undefined;
+  const out = renderVariant(node, stamp ? { ...ctx, hoverTimestamp: stamp } : ctx);
+  if (stamp && typeof out !== "string" && out.kind === "el") out.attrs.title = stamp;
   ctx.draftScope = previous;
   if (typeof out !== "string" && key !== undefined && out.key === undefined) out.key = key;
   return out;

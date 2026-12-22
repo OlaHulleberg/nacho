@@ -4672,6 +4672,7 @@ name = "nacho-gpui"
 version = "0.1.33"
 dependencies = [
  "base64 0.23.1",
+ "chrono",
  "futures-util",
  "gpui",
  "gpui-base",
@@ -7413,6 +7414,7 @@ dependencies = [
 name = "session-log"
 version = "0.1.13"
 dependencies = [
+ "js-sys",
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",

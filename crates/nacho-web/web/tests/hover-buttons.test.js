@@ -111,6 +111,42 @@ test("absolute boxes get n-abs-passthrough only when non-interactive", async () 
   app.destroy();
 });
 
+test("hover times use local dates without overriding actions or adjacent disclosures", async () => {
+  const { win, doc } = installFakeDom({ width: 1280 });
+  const first = 1709251200000;
+  const second = first + 7000;
+  const format = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
+  const icon = '<svg aria-label="Move" viewBox="0 0 16 16"><path d="M4 5 8 1 12 5"/></svg>';
+  const snapshot = {
+    root: { type: "column", children: [
+      { type: "box", style: { hover_timestamp_ms: first }, children: [
+        { type: "text", value: "Hello" },
+        { type: "action_button", id: "copy", icon: "copy", variant: "compact_icon", tooltip: "Copy" },
+        { type: "box", style: { hover_timestamp_ms: second }, children: [
+          { type: "collapsible", id: "nested", title: "Page 1", icon },
+        ] },
+      ] },
+      { type: "collapsible", id: "plain", title: "Page 2", icon },
+      { type: "box", style: { hover_timestamp_ms: 1e30 }, children: [] },
+    ] },
+  };
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const app = boot(dynamicTransport(() => snapshot), { root, window: win });
+  await tick();
+  win.flushFrames();
+  const boxes = root.querySelectorAll(".n-box");
+  const headers = root.querySelectorAll(".n-coll-head");
+  assert.equal(boxes[0].getAttribute("title"), format.format(first));
+  assert.equal(boxes[1].getAttribute("title"), format.format(second));
+  assert.equal(boxes[2].getAttribute("title"), null);
+  assert.equal(headers[0].getAttribute("title"), `Move · ${format.format(second)}`);
+  assert.equal(headers[1].getAttribute("title"), "Move");
+  assert.equal(root.querySelector("button").getAttribute("title"), "Copy");
+  assert.ok(!root.textContent.includes(format.format(first)));
+  app.destroy();
+});
+
 test("virtualized_tail scroll rows keep hover_group CSS rules across memoized snapshots", async () => {
   const { win, doc } = installFakeDom({ width: 1280 });
   const row = (id, group) => ({

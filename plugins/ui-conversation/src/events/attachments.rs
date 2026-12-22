@@ -19,15 +19,18 @@ pub(super) struct Outputs(Vec<Output>);
 struct Output {
     session_id: String,
     expires_at_ms: Option<u64>,
+    #[serde(skip)]
+    timestamp_ms: Option<u64>,
     #[serde(flatten)]
     file: AttachmentRef,
 }
 
 impl Outputs {
     pub(super) fn record(&mut self, event: &SessionEvent) {
-        let Ok(output) = Output::deserialize(&event.payload) else {
+        let Ok(mut output) = Output::deserialize(&event.payload) else {
             return;
         };
+        output.timestamp_ms = super::timestamps::time(event);
         let file = &output.file;
         if !output.session_id.is_empty()
             && !file.id.is_empty()
@@ -97,6 +100,7 @@ fn card(reply: &SessionEvent, output: &Output) -> UiNode {
             axis: Axis::Horizontal,
             align: Some(Align::Center),
             bg: Some(SurfaceBg::Card),
+            hover_timestamp_ms: output.timestamp_ms,
             border: Some(BorderSide::All),
             gap: Some(10),
             radius: Some(10),

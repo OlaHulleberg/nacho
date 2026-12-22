@@ -1,7 +1,7 @@
 use nacho_contracts::session::SessionEvent;
 use nacho_contracts::ui::{NodeStyle, UiNode, UiTone};
 
-use super::{tool_icons, tools};
+use super::{timestamps, tool_icons, tools};
 
 pub(super) fn terminal(turn: &[SessionEvent]) -> Option<&SessionEvent> {
     for event in turn.iter().rev() {
@@ -72,7 +72,10 @@ fn thought_preview(text: &str) -> String {
     tools::compact_snippet(&plain, 160)
 }
 
-pub(super) fn fold(items: &mut Vec<UiNode>, start: &SessionEvent, end: &SessionEvent) {
+pub(super) fn fold(items: &mut Vec<UiNode>, turn: &[SessionEvent], end: &SessionEvent) {
+    let Some(start) = turn.first() else {
+        return;
+    };
     if start.kind != "user_message" || items.len() < 2 || super::has_active_tool(items) {
         return;
     }
@@ -93,14 +96,14 @@ pub(super) fn fold(items: &mut Vec<UiNode>, start: &SessionEvent, end: &SessionE
         live: false,
         children: std::mem::take(items),
     };
-    items.extend([work, reply]);
+    let activity = turn.iter().filter(|e| {
+        matches!(e.kind.as_str(), "tool_call" | "reasoning_summary" | "assistant_message")
+    });
+    items.extend([timestamps::group(start, activity, work), reply]);
 }
 
 fn elapsed(start: &SessionEvent, end: &SessionEvent) -> Option<u64> {
-    let start = start.payload["timestamp_ms"]
-        .as_u64()
-        .filter(|ms| *ms > 0)?;
-    end.payload["timestamp_ms"].as_u64()?.checked_sub(start)
+    timestamps::time(end)?.checked_sub(timestamps::time(start)?)
 }
 
 fn duration(ms: u64) -> String {

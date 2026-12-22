@@ -23,11 +23,13 @@ pub fn render_layout_node(
     path: &str,
 ) -> AnyElement {
     let depth = rctx.keys.len();
+    let parent_time = rctx.hover_timestamp_ms;
     if let UiNode::Box { style, .. }
     | UiNode::Clickable { style, .. }
     | UiNode::Scroll { style, .. } = node
     {
         rctx.keys.extend(style.key.iter().cloned());
+        rctx.hover_timestamp_ms = style.hover_timestamp_ms.or(parent_time);
     }
     let element = match node {
         UiNode::Box { style, children } => render_box(rctx, style, children, path),
@@ -77,6 +79,7 @@ pub fn render_layout_node(
         _ => div().into_any_element(),
     };
     rctx.keys.truncate(depth);
+    rctx.hover_timestamp_ms = parent_time;
     element
 }
 
@@ -153,16 +156,8 @@ fn render_box(
         let el = rctx.titlebar.inset(el, style);
         let drag_el = wrap_drag_region(rctx, el, path, rendered);
         maybe_animate_box(drag_el, style, path, rctx.virtual_row.is_some())
-    } else if has_scroll || has_dnd {
-        let mut stateful = el.id(SharedString::from(format!("box-state-{path}")));
-        if style.overflow == Some(OverflowMode::ScrollX) {
-            stateful = stateful.overflow_x_scroll();
-        } else if style.overflow == Some(OverflowMode::ScrollY) {
-            stateful = stateful.overflow_y_scroll();
-        }
-        if has_dnd {
-            stateful = crate::render_dnd::attach_drag_and_drop(rctx, stateful, style, path);
-        }
+    } else if has_scroll || has_dnd || style.hover_timestamp_ms.is_some() {
+        let stateful = interactive_box(rctx, el, style, path);
         maybe_animate_box(
             stateful.children(rendered),
             style,
@@ -185,6 +180,22 @@ fn render_box(
         return crate::render_anim::wrap_exit(out, key, frame, rctx.window);
     }
     out
+}
+
+fn interactive_box(
+    rctx: &mut RenderCtx<'_, '_>,
+    el: Div,
+    style: &NodeStyle,
+    path: &str,
+) -> Stateful<Div> {
+    let el = el.id(SharedString::from(format!("box-state-{path}")));
+    let el = match style.overflow {
+        Some(OverflowMode::ScrollX) => el.overflow_x_scroll(),
+        Some(OverflowMode::ScrollY) => el.overflow_y_scroll(),
+        _ => el,
+    };
+    let el = crate::render_dnd::attach_drag_and_drop(rctx, el, style, path);
+    crate::render_timestamp::with_tooltip(el, style.hover_timestamp_ms, None, rctx.palette.muted)
 }
 
 fn wrap_z_index(el: AnyElement, z_index: Option<u16>) -> AnyElement {
@@ -455,6 +466,7 @@ fn render_clickable(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
             this.dispatch_ui_action(req.clone(), cx);
         },
     ));
+    let el = crate::render_timestamp::with_tooltip(el, style.hover_timestamp_ms, None, palette.muted);
     let el = bind_context_menu(rctx, el, id, context_menu);
     let el = crate::render_dnd::attach_drag_and_drop(rctx, el, style, id).children(rendered);
     let anim = style.animation.as_ref().filter(|a| rctx.virtual_row.is_none() || a.repeat);

@@ -1,5 +1,5 @@
 import { cx, h, memo, px } from "./h.js";
-import { deepEqual } from "./index.js";
+import { deepEqual, hoverTitle } from "./index.js";
 import { icon } from "../icons.js";
 import { codeBlock, renderMarkdown } from "../markdown.js";
 import { parseHexColor, toneBadge, toneDot, toneFg } from "../theme.js";
@@ -219,7 +219,7 @@ export function renderContentNode(node, ctx) {
         "div",
         {
           class: cx("n-rich", node.mono && "is-mono", node.truncate && "n-truncate"),
-          title: node.truncate ? node.value : undefined,
+          title: node.truncate ? hoverTitle(ctx, node.value) : undefined,
           style: { color: parseHexColor(node.color) ?? toneFg(node.tone), "font-size": px(size), "line-height": px(line), "font-weight": weight },
         },
         node.value,
@@ -310,7 +310,7 @@ export function renderContentNode(node, ctx) {
               type: "button",
               class: "n-thumb",
               style: { width: px(size), height: px(size) },
-              title: entry.name,
+              title: hoverTitle(ctx, entry.name),
               "aria-label": `Open ${entry.name}`,
               on: {
                 click: (/** @type {MouseEvent} */ event) => {

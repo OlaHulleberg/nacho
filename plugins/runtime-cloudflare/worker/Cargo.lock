@@ -1425,6 +1425,7 @@ dependencies = [
 name = "session-log"
 version = "0.1.13"
 dependencies = [
+ "js-sys",
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",

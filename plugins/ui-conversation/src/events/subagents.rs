@@ -519,6 +519,7 @@ fn subagent_row(task: &TaskView, providers: &ProvidersView, now_ms: u64) -> UiNo
             padding_y: Some(8),
             radius: Some(8),
             key: Some(format!("subagent-row-key-{}", task.task_id)),
+            hover_timestamp_ms: task.started_at_ms,
             ..NodeStyle::default()
         },
         active: false,

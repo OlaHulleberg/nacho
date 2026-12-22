@@ -11,7 +11,6 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use gpui_component::switch::Switch;
-use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, Sizable as _, Size, h_flex, v_flex};
 use nacho_contracts::ui::{UiActionReq, UiNode, UiTone};
 use serde_json::{Value, json};
@@ -335,9 +334,8 @@ fn render_collapsible_header(
         .on_click(rctx.cx.listener(move |this, _, _, cx| {
             this.toggle_disclosure(&toggle_id, default_val, cx);
         }));
-    if let Some(label) = icon.as_deref().and_then(crate::assets::icon_label) {
-        header = header.tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx));
-    }
+    let label = icon.as_deref().and_then(crate::assets::icon_label);
+    header = crate::render_timestamp::with_tooltip(header, rctx.hover_timestamp_ms, label, palette.muted);
     if let Some(meta) = trailing.as_deref().filter(|t| !t.trim().is_empty()) {
         header = header.child(render_collapsible_trailing(meta, palette));
     }

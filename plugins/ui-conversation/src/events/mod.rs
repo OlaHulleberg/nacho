@@ -3,6 +3,7 @@ mod execution;
 mod model_switch;
 mod patch;
 pub(crate) mod subagents;
+mod timestamps;
 mod tool_icons;
 mod tools;
 mod turns;
@@ -22,6 +23,7 @@ use crate::manifest::SERVICE;
 use crate::nodes::{self, Action};
 use crate::providers::ProvidersView;
 
+use self::timestamps::stamp;
 use self::tools::{arg_str, is_ok, tool_call, tool_name};
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -54,7 +56,7 @@ pub(super) struct ToolResult {
 
 #[derive(Debug, Default)]
 pub(super) struct ToolIndex<'a> {
-    image_results: BTreeMap<u64, &'a Value>,
+    image_results: BTreeMap<u64, &'a SessionEvent>,
     pub(super) results: BTreeMap<u64, ToolResult>,
     pub(super) duplicate_calls: BTreeSet<u64>,
     pub(super) duplicate_ids: BTreeSet<u64>,
@@ -185,7 +187,9 @@ impl<'a> EventRenderState<'a> {
                 "assistant_attachment" => self.attachments.record(event),
                 "assistant_message" | "reasoning_summary" => {
                     self.flush_tools();
-                    self.turn_items.extend(turns::summary(event));
+                    if let Some(summary) = turns::summary(event) {
+                        self.turn_items.push(stamp(event, summary));
+                    }
                     if event.kind == "assistant_message" {
                         let last = terminal.is_some_and(|end| end.seq == event.seq);
                         self.turn_items.push(assistant_message(event, last, &self.attachments));
@@ -193,18 +197,19 @@ impl<'a> EventRenderState<'a> {
                 }
                 "cancelled" | "empty_response" | "error" => {
                     self.flush_tools();
-                    self.turn_items.push(match event.kind.as_str() {
+                    let note = match event.kind.as_str() {
                         "cancelled" => cancelled_note(),
                         "empty_response" => empty_response_note(event),
                         _ => error_note(event, retry_source(events, event.seq).is_some()),
-                    });
+                    };
+                    self.turn_items.push(stamp(event, note));
                 }
                 _ => {}
             }
         }
         self.flush_tools();
         if settled && let Some(end) = terminal {
-            turns::fold(&mut self.turn_items, &turn[0], end);
+            turns::fold(&mut self.turn_items, turn, end);
         }
         self.attachments = attachments::Outputs::default();
         flush_assistant_turn(&mut self.turn_items, &mut self.nodes);
@@ -236,12 +241,12 @@ impl<'a> EventRenderState<'a> {
             if let Some(prev) = &self.last_model
                 && prev != &current
             {
-                self.nodes
-                    .push(model_switch::render_switch(prev, &current, self.ctx.providers));
+                let switch = model_switch::render_switch(prev, &current, self.ctx.providers);
+                self.nodes.push(stamp(event, switch));
             }
             self.last_model = Some(current);
         }
-        self.nodes.push(user_message(event));
+        self.nodes.push(stamp(event, user_message(event)));
     }
 }
 
@@ -335,7 +340,8 @@ fn push_group_card(
     }
     if let Some(group) = ctx.plan.groups.get(index) {
         let expanded = ctx.plan.expanded.contains(&group.key);
-        rows.push(subagents::card(group, ctx.providers, ctx.now_ms, expanded));
+        let card = subagents::card(group, ctx.providers, ctx.now_ms, expanded);
+        rows.push(stamp(event, card));
     }
 }
 
@@ -371,17 +377,23 @@ impl FileKind {
 }
 
 fn push_tool_images(calls: &[&SessionEvent], tools: &ToolIndex, rows: &mut Vec<UiNode>) {
-    let images: Vec<_> = calls
+    let mut results = calls
         .iter()
-        .filter_map(|call| tools.image_results.get(&call.seq))
-        .flat_map(|payload| payload_images(payload))
+        .filter_map(|call| tools.image_results.get(&call.seq).copied())
+        .peekable();
+    let Some(&first) = results.peek() else {
+        return;
+    };
+    let images: Vec<_> = results
+        .flat_map(|event| payload_images(&event.payload["result"]))
         .collect();
     if !images.is_empty() {
-        rows.push(UiNode::ImageGallery {
+        let gallery = UiNode::ImageGallery {
             id: tools.ui_id(calls[0], "tool-imgs"),
             images,
             thumb_size: Some(112),
-        });
+        };
+        rows.push(stamp(first, gallery));
     }
 }
 
@@ -398,10 +410,13 @@ fn push_file_rows(
             !ctx.plan.hidden_seqs.contains(&event.seq) && FileKind::of(event) == Some(kind)
         })
         .collect();
-    if group.len() == 1 {
-        rows.push(tool_call(group[0], ctx.tools));
-    } else {
-        rows.push(file_group(&group, ctx.tools, kind));
+    match group.as_slice() {
+        [] => return,
+        [call] => rows.push(tool_call(call, ctx.tools)),
+        [first, ..] => {
+            let card = file_group(&group, ctx.tools, kind);
+            rows.push(timestamps::group(first, group.iter().copied(), card));
+        }
     }
     push_tool_images(&group, ctx.tools, rows);
 }
@@ -538,7 +553,7 @@ fn collect_tools(events: &[SessionEvent]) -> ToolIndex<'_> {
                     result.ok = result.ok.or_else(|| event.payload["ok"].as_bool());
                     let payload = &event.payload["result"];
                     if is_ok(&result) && payload["images"].is_array() {
-                        index.image_results.insert(call_seq, payload);
+                        index.image_results.insert(call_seq, event);
                     }
                     index.results.insert(call_seq, result);
                 }
@@ -823,6 +838,7 @@ fn assistant_message(event: &SessionEvent, show_actions: bool, files: &attachmen
             axis: Axis::Vertical,
             gap: Some(6),
             key: Some("reply".to_owned()),
+            hover_timestamp_ms: timestamps::time(event),
             hover_group: Some(group_id),
             animation: Some(nodes::slide_up()),
             ..NodeStyle::default()
