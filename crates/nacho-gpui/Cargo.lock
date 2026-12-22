@@ -4466,7 +4466,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-harness-claude"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -4494,7 +4494,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-harness-vibe"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -4517,7 +4517,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.47"
+version = "0.1.48"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
@@ -4627,7 +4627,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-durable-loop"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "js-sys",
  "nacho-contracts",
@@ -4669,7 +4669,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-gpui"
-version = "0.1.33"
+version = "0.1.34"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -4950,7 +4950,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.62"
+version = "0.1.63"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -5083,7 +5083,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.60"
+version = "0.1.61"
 dependencies = [
  "getrandom 0.4.4",
  "nacho-contracts",
@@ -5117,7 +5117,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-shell"
-version = "0.1.24"
+version = "0.1.25"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -7412,7 +7412,7 @@ dependencies = [
 
 [[package]]
 name = "session-log"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "js-sys",
  "nacho-contracts",
