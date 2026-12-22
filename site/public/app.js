@@ -122,6 +122,10 @@
   };
 
   const wireDirectDownloads = async () => {
+    const mobile = /android|iphone|ipad|ipod/i.test(navigator.userAgent)
+      || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    if (mobile && document.body.classList.contains("home")) return;
+
     const platform = await detectPlatform();
 
     document.querySelectorAll("[data-detected-platform-chip]").forEach((el) => {
@@ -276,9 +280,34 @@
     const btn = document.querySelector("[data-toggle-mobile-nav]");
     const nav = document.querySelector("[data-mobile-nav]");
     if (!btn || !nav) return;
-    btn.addEventListener("click", () => {
-      nav.hidden = !nav.hidden;
-    });
+    const toggle = (open) => {
+      nav.hidden = !open;
+      btn.setAttribute("aria-expanded", String(open));
+      btn.setAttribute("aria-label", open ? "Close menu" : "Open menu");
+    };
+    btn.addEventListener("click", () => toggle(nav.hidden));
+    nav.addEventListener("click", () => toggle(false));
+  };
+
+  const initRuntimeExample = () => {
+    const example = document.querySelector("[data-runtime-example]");
+    if (!example) return;
+    const slider = example.querySelector("input");
+    const runtime = example.querySelector("[data-runtime]");
+    const savings = example.querySelector("[data-savings]");
+    const update = () => {
+      const hours = slider.valueAsNumber;
+      const saved = slider.max - hours;
+      example.style.setProperty("--runtime", `${100 * hours / slider.max}%`);
+      slider.setAttribute("aria-valuetext", `${hours} hour${hours === 1 ? "" : "s"}`);
+      runtime.textContent = `${hours} h`;
+      savings.textContent = saved === 0
+        ? "Same runtime as an always-on VM"
+        : `${saved} fewer hour${saved === 1 ? "" : "s"} of runtime`;
+    };
+    slider.addEventListener("input", update);
+    update();
+    slider.hidden = false;
   };
 
   const initTabs = () => {
@@ -341,7 +370,10 @@
         const key = btn.dataset.pgTheme;
         const t = themes[key];
         if (!t || !preview) return;
-        root.querySelectorAll("[data-pg-theme]").forEach((b) => b.classList.toggle("is-active", b === btn));
+        root.querySelectorAll("[data-pg-theme]").forEach((b) => {
+          b.classList.toggle("is-active", b === btn);
+          b.setAttribute("aria-pressed", String(b === btn));
+        });
         preview.style.setProperty("--pg-accent", t.accent);
         preview.style.setProperty("--pg-bg", t.bg);
         preview.style.setProperty("--pg-panel", t.panel);
@@ -361,6 +393,7 @@
         const slot = btn.dataset.pgSlot;
         const active = !btn.classList.contains("is-active");
         btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-pressed", String(active));
         const target = preview && preview.querySelector(`[data-pg-target="${slot}"]`);
         if (target) target.hidden = !active;
         if (codeEl) {
@@ -476,6 +509,7 @@
 
   initThemeToggle();
   initMobileNav();
+  initRuntimeExample();
   initTabs();
   initCopyButtons();
   initPlayground();

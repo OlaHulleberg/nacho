@@ -5,8 +5,8 @@
 <h1 align="center">Nacho</h1>
 
 <p align="center">
-  <strong>A native AI coding workspace you can reshape while it's running.</strong><br/>
-  Swap models, sandboxes, tools, themes, or entire UI panels live — with zero restarts.
+  <strong>A 100% cloud-native AI coding workspace you can reshape while it runs.</strong><br/>
+  Compute spins up on demand and scales to zero when idle. You pay only for the compute you use.
 </p>
 
 <p align="center">
@@ -25,10 +25,11 @@
 
 ---
 
-### Highlights
+### Why Nacho?
 
-- **Malleable at runtime** — Every capability (agent loop, providers, sandboxes, accounts, themes, and the Studio UI itself) is a hot-swappable plugin with atomic rollback.
-- **Native GPU desktop, Ratatui terminal & browser renderers** — Run the frameless GPUI desktop app, the full-featured `ratatui` TUI, or the browser renderer served by any host (phone-friendly, with side panels as drawers) against the exact same live plugin tree (`service.ui`), with smooth streaming, true-color theming, mouse & keyboard navigation, and zero domain logic in any renderer.
+- **No always-on VM** — Lightweight commands run in isolates. Builds and tests wake a Linux container that shuts down automatically after an idle timeout. Your files and thread are still there when you come back.
+- **Change the harness live** — Swap models, sandboxes, tools, themes, or entire UI panels without restarting. Even the agent loop is a plugin, with automatic rollback if a swap fails.
+- **Desktop, terminal & browser** — The native GPUI app, Ratatui terminal, and phone-friendly browser UI render the same live plugin tree.
 - **Bring any model or runtime** — Switch across Anthropic, OpenRouter, OpenAI, DeepSeek, Google Gemini, and local Ollama from the split model picker, and run threads locally or in isolated Cloudflare Worker sandboxes.
 - **Downloadable replies** — Ask the agent to attach a finished report, chart, archive, or other file. Cloud sandboxes with R2 support up to 512 MiB per file; local and non-R2 storage support 4 MiB. The attachment is a snapshot, so editing the original or putting a cloud sandbox to sleep won't change it. New files expire after 30 days by default. Change the retention period in **Settings → Attachments**.
 - **[Thread automations](./docs/github-listeners.md)** — Wake a reviewer on a schedule or from a signed GitHub webhook that Nacho sets up for you. Filter events and build prompts with code, then expand the Automation bubble to see what ran.
