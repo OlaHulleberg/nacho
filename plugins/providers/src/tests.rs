@@ -1,4 +1,5 @@
 mod account_tests;
+mod sync_tests;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Mutex;
@@ -286,6 +287,20 @@ fn dispatch(host: &FakeHost, method: &str, input: Value) -> Value {
 
 fn register(host: &FakeHost, preset: ProviderPreset) {
     let _ = dispatch(host, "register_provider", json!({ "preset": preset }));
+}
+
+#[allow(clippy::expect_used)]
+fn state(host: &FakeHost) -> ProviderStateRes {
+    serde_json::from_value(dispatch(host, "get_state", Value::Null)).expect("state")
+}
+
+#[allow(clippy::expect_used)]
+fn find<'a>(state: &'a ProviderStateRes, id: &str) -> &'a ProviderPreset {
+    state
+        .providers
+        .iter()
+        .find(|preset| preset.id == id)
+        .expect("preset")
 }
 
 #[allow(clippy::expect_used)]

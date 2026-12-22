@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::acp_remote::{
     AcpAuthState, AcpAuthStatus, AcpHarnessIntegrations, AcpHarnessProfile, AcpHostEndpoint,
+    AcpModelDiscovery,
 };
 use nacho_contracts::services;
 use nacho_contracts::timer::ScheduleTimerReq;
@@ -242,17 +243,14 @@ async fn finalize_standard_probe<H: Host>(
         .get(&harness.id)
         .is_some_and(|prev| prev.state == AcpAuthState::SignedIn);
     if status.state == AcpAuthState::SignedIn {
-        let has_catalog = ctx
-            .cached_catalogs
-            .get(&harness.id)
-            .is_some_and(|cat| !cat.models.is_empty());
-        let model_note = if !was_signed_in || !has_catalog {
-            auth::refresh_models_on_sign_in(host, ctx.endpoint, harness, !was_signed_in).await
+        let model_note = if was_signed_in
+            && !matches!(harness.launch.model_discovery, AcpModelDiscovery::JsonRpcModelList { .. })
+            && let Some(cached) = ctx.cached_catalogs.get(&harness.id)
+            && !cached.models.is_empty()
+        {
+            Ok(cached.models.len())
         } else {
-            Ok(ctx
-                .cached_catalogs
-                .get(&harness.id)
-                .map_or(0, |cat| cat.models.len()))
+            auth::refresh_models_on_sign_in(host, ctx.endpoint, harness, !was_signed_in).await
         };
         status.detail = Some(auth::format_auth_summary(&harness.label, status, &model_note));
     } else if status.state == AcpAuthState::SignedOut {

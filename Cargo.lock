@@ -2451,7 +2451,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
@@ -2852,7 +2852,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-providers"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
