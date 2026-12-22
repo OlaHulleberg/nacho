@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -44,9 +44,8 @@ impl Drop for Fixture {
 
 fn install(dir: &Path) {
     fs::create_dir_all(dir).unwrap();
-    let binary = dir.join("codex");
-    fs::write(&binary, "#!/bin/sh\nprintf '%s' \"$0\"\n").unwrap();
-    fs::set_permissions(binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/print-path.sh");
+    symlink(script, dir.join("codex")).unwrap();
 }
 
 #[test]
