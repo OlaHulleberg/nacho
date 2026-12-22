@@ -285,6 +285,16 @@ impl FakeHost {
         })
     }
 
+    fn steer_response(req: &nacho_contracts::http::HttpRequest) -> Result<Value, HostError> {
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.headers["authorization"], "Bearer proxy-secret");
+        encode(&HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: r#"{"accepted":true}"#.into(),
+        })
+    }
+
     fn handle_http_request(&self, input: Value) -> Result<Value, HostError> {
         let req: nacho_contracts::http::HttpRequest = serde_json::from_value(input).unwrap();
         self.record_http_request(&req);
@@ -306,12 +316,7 @@ impl FakeHost {
             }
         }
         if req.url.ends_with("/steer") {
-            assert_eq!(req.headers["authorization"], "Bearer proxy-secret");
-            return encode(&HttpResponse {
-                status: 200,
-                headers: BTreeMap::new(),
-                body: r#"{"accepted":true}"#.into(),
-            });
+            return Self::steer_response(&req);
         }
         if req.url.ends_with("/v1/complete") {
             return self.handle_complete(req);
@@ -2590,7 +2595,7 @@ fn steering_uses_a_session_grant_only_for_the_active_turn() {
     }
     assert_eq!(
         *host.remote_calls.lock().unwrap(),
-        ["acp_grant", "acp_release"]
+        ["acp_grant", "request", "acp_release"]
     );
 }
 

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -180,6 +180,7 @@ pub(crate) struct ActiveTurn {
     turn_id: u64,
     pub cancel_tx: Option<oneshot::Sender<()>>,
     steering: crate::steering::Sender,
+    admitted: HashSet<String>,
     inbox: Option<crate::steering::Inbox>,
 }
 
@@ -439,6 +440,7 @@ impl ProxyState {
             turn_id: req.turn_id,
             cancel_tx: Some(cancel_tx),
             steering,
+            admitted: HashSet::new(),
             inbox: Some(inbox),
         });
         access
@@ -513,16 +515,25 @@ impl ProxyState {
     }
 
     pub(crate) async fn steer(&self, req: nacho_contracts::agent::ExternalSteerReq) -> bool {
-        let sessions = self.sessions.lock().await;
+        let mut sessions = self.sessions.lock().await;
         let Some(active) = sessions
-            .get(&req.session_id)
-            .and_then(|s| s.active_turn.as_ref())
+            .get_mut(&req.session_id)
+            .and_then(|s| s.active_turn.as_mut())
         else {
             return false;
         };
-        active.turn_id == req.turn_id
-            && active.cancel_tx.is_some()
-            && active.steering.try_send(req).is_ok()
+        if active.turn_id != req.turn_id || active.cancel_tx.is_none() {
+            return false;
+        }
+        if active.admitted.contains(&req.id) {
+            return true;
+        }
+        let id = req.id.clone();
+        if active.steering.try_send(req).is_err() {
+            return false;
+        }
+        active.admitted.insert(id);
+        true
     }
 
     pub(crate) async fn cancel_session(&self, session_id: &str, turn_id: Option<u64>) -> bool {

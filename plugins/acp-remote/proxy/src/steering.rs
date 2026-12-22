@@ -25,6 +25,7 @@ pub(crate) async fn submit(
     }
     if req.session_id != session_id
         || req.id.trim().is_empty()
+        || req.id.len() > 128
         || (req.prompt.trim().is_empty() && req.images.is_empty())
     {
         return StatusCode::BAD_REQUEST.into_response();
