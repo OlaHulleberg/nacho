@@ -87,14 +87,3 @@ pub(super) fn acquire_in_flight(
     }
     (acquired, InFlightGuard { keys })
 }
-
-#[cfg(test)]
-pub(crate) fn lock_in_flight_for_test(key: &str) -> InFlightGuard {
-    let mut set = in_flight_set()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    set.insert(key.to_owned());
-    InFlightGuard {
-        keys: vec![key.to_owned()],
-    }
-}

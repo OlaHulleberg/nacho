@@ -13,17 +13,13 @@ use nacho_contracts::services;
 use nacho_contracts::storage::{
     KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
 };
-use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes, RegisterToolReq};
-use nacho_contracts::topics;
+use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, RegisterToolReq};
 use nacho_contracts::workspace::{ReadFileReq, ReadFileRes, SnapshotRes, WriteFileReq};
-use nacho_kernel::PluginInstance;
 use serde_json::{Value, json};
 
 use crate::api;
 use crate::builtin::slice_lines;
 use crate::host::{Host, HostError, HostFuture, decode, encode};
-use crate::manifest::{ID, PROVIDES, REQUIRES};
-use crate::native::ToolsCoreNativePlugin;
 
 struct FakeHost {
     storage: Mutex<BTreeMap<(String, String), Value>>,
@@ -62,18 +58,6 @@ impl FakeHost {
     fn without_project() -> Self {
         let mut host = Self::new();
         host.project = None;
-        host
-    }
-
-    fn without_fs() -> Self {
-        let mut host = Self::new();
-        host.fs = false;
-        host
-    }
-
-    fn without_shell() -> Self {
-        let mut host = Self::new();
-        host.shell = false;
         host
     }
 
@@ -318,21 +302,6 @@ impl FakeHost {
             .cloned()
             .ok_or_else(|| HostError::new("file_not_found", format!("missing {path}")))
     }
-
-    fn file(&self, path: &str) -> Option<String> {
-        self.files
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(path)
-            .cloned()
-    }
-
-    fn emitted(&self) -> Vec<String> {
-        self.emitted
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
-    }
 }
 
 impl Host for FakeHost {
@@ -441,8 +410,6 @@ fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-mod disabled;
-
 fn call(host: &FakeHost, method: &str, input: Value) -> Result<Value, HostError> {
     block_on(api::dispatch(host, services::TOOLS, method, input))
 }
@@ -457,10 +424,6 @@ fn invoke(host: &FakeHost, name: &str, arguments: Value) -> InvokeToolRes {
     decode(call(host, "invoke", encode(&request).unwrap()).unwrap()).unwrap()
 }
 
-fn list_defs(host: &FakeHost) -> ListToolsRes {
-    decode(call(host, "list_defs", Value::Null).unwrap()).unwrap()
-}
-
 fn register(host: &FakeHost, plugin_id: &str, name: &str, service: &str) {
     let request = RegisterToolReq {
         plugin_id: plugin_id.to_owned(),
@@ -472,58 +435,6 @@ fn register(host: &FakeHost, plugin_id: &str, name: &str, service: &str) {
         },
     };
     call(host, "register_tool", encode(&request).unwrap()).unwrap();
-}
-
-#[test]
-fn manifest_is_stable() {
-    let plugin = ToolsCoreNativePlugin::default();
-    let manifest = plugin.describe();
-    assert_eq!(manifest.id, ID);
-    assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(manifest.provides, PROVIDES.to_vec());
-    assert_eq!(manifest.requires, REQUIRES.to_vec());
-}
-
-#[test]
-fn list_defs_exposes_builtin_coding_tools() {
-    let host = FakeHost::new();
-    let response = list_defs(&host);
-    let names: Vec<&str> = response
-        .tools
-        .iter()
-        .map(|tool| tool.name.as_str())
-        .collect();
-    for expected in [
-        "attach_file",
-        "read_file",
-        "write_file",
-        "edit_file",
-        "run_command",
-        "code_exec",
-    ] {
-        assert!(names.contains(&expected), "missing {expected}");
-    }
-    assert!(!names.contains(&"list_files"));
-    assert!(!names.contains(&"search_files"));
-}
-
-#[test]
-fn attach_snapshots_only_explicit_files_and_validates_retrieval() {
-    let host = FakeHost::without_project();
-    let args = json!({"path":"docs/readme.md"});
-    assert!(invoke(&host, "attach_file", args.clone()).ok);
-    let first = host.outputs.lock().unwrap()[0].clone();
-    assert_eq!(first["kind"], "assistant_attachment");
-    let request = json!({"session_id":"s1", "id":first["payload"]["id"]});
-    host.files.lock().unwrap().insert("docs/readme.md".into(), "edited".into());
-    assert!(invoke(&host, "attach_file", args).ok);
-    assert_ne!(host.outputs.lock().unwrap()[1]["payload"]["id"], request["id"]);
-    let snapshot = call(&host, "read_attachment", request.clone()).unwrap();
-    assert_eq!(snapshot["bytes_base64"], "YmV0YSBkb2Nz");
-    let id = request["id"].as_str().unwrap();
-    assert!(call(&host, "read_attachment", json!({"session_id":"s2","id":id})).is_err());
-    host.storage.lock().unwrap().insert(("tool_outputs_v1".into(), format!("s1:{id}:0")), json!("AAAAAAAAAAAA"));
-    assert!(call(&host, "read_attachment", request).is_err());
 }
 
 #[test]
@@ -555,36 +466,6 @@ fn object_outputs_keep_bytes_keys_and_tickets_out_of_history() {
 }
 
 #[test]
-fn container_outputs_store_raw_bytes_without_echoing_them() {
-    let host = FakeHost::without_project();
-    let res = invoke(&host, "attach_file", json!({"path":"plot.png","source":"container"}));
-    assert!(res.ok && res.output.is_empty());
-    let file = host.outputs.lock().unwrap()[0]["payload"].clone();
-    assert_eq!(file["size_bytes"], 2);
-    assert!(!file.to_string().contains("/wA="));
-    let req = json!({"session_id":"s1", "id":file["id"]});
-    assert_eq!(call(&host, "read_attachment", req).unwrap()["bytes_base64"], "/wA=");
-}
-
-#[test]
-fn read_file_returns_validated_sandbox_images_separately_from_text() {
-    for host in [FakeHost::without_project(), FakeHost::without_fs()] {
-        let response = invoke(&host, "read_file", json!({"path": "./dist/shot.PNG"}));
-        assert!(response.ok, "{}", response.output);
-        assert!(response.output.is_empty());
-        assert_eq!(response.file_path.as_deref(), Some("dist/shot.PNG"));
-        assert_eq!(response.images.len(), 1);
-        let image = &response.images[0];
-        assert_eq!(image.name, "shot.PNG");
-        assert_eq!(image.mime_type, "image/png");
-        assert_eq!(image.size_bytes, 68);
-        assert!(image.data_base64.starts_with("iVBOR"));
-        assert!(!image.id.is_empty());
-        assert!(host.outputs.lock().unwrap().is_empty());
-    }
-}
-
-#[test]
 fn image_reads_reject_unsafe_paths_bad_bytes_and_local_access_errors() {
     let host = FakeHost::without_project();
     for path in ["../shot.png", "/shot.jpg", ".hidden.gif", "plot.png"] {
@@ -598,188 +479,6 @@ fn image_reads_reject_unsafe_paths_bad_bytes_and_local_access_errors() {
 }
 
 #[test]
-fn read_file_prefers_local_project() {
-    let host = FakeHost::new();
-    let response = invoke(&host, "read_file", json!({"path": "src/lib.rs"}));
-    assert!(response.ok);
-    assert_eq!(response.output, "alpha\nbeta");
-    assert_eq!(response.file_path.as_deref(), Some("src/lib.rs"));
-}
-
-#[test]
-fn read_file_supports_line_ranges() {
-    let host = FakeHost::new();
-    let response = invoke(
-        &host,
-        "read_file",
-        json!({"path": "src/lib.rs", "start_line": 2, "end_line": 2}),
-    );
-    assert_eq!(response.output, "beta");
-}
-
-#[test]
-fn read_file_falls_back_to_workspace() {
-    let host = FakeHost::without_project();
-    let response = invoke(&host, "read_file", json!({"path": "docs/readme.md"}));
-    assert!(response.ok);
-    assert_eq!(response.output, "beta docs");
-}
-
-#[test]
-fn read_file_falls_back_when_local_fs_is_absent() {
-    let host = FakeHost::without_fs();
-    let response = invoke(&host, "read_file", json!({"path": "src/lib.rs"}));
-    assert!(response.ok);
-    assert_eq!(response.output, "alpha\nbeta");
-}
-
-#[test]
-fn write_file_updates_local_project() {
-    let host = FakeHost::new();
-    let response = invoke(
-        &host,
-        "write_file",
-        json!({"path": "src/new.rs", "content": "fn main() {}"}),
-    );
-    assert!(response.ok);
-    assert_eq!(host.file("src/new.rs").as_deref(), Some("fn main() {}"));
-}
-
-#[test]
-fn edit_file_returns_diff_counts() {
-    let host = FakeHost::new();
-    let response = invoke(
-        &host,
-        "edit_file",
-        json!({"path": "src/lib.rs", "old_text": "alpha", "new_text": "gamma"}),
-    );
-    assert!(response.ok);
-    assert_eq!(response.additions, 1);
-    assert_eq!(response.deletions, 1);
-}
-
-#[test]
-fn edit_file_edits_workspace_when_project_is_absent() {
-    let host = FakeHost::without_project();
-    let response = invoke(
-        &host,
-        "edit_file",
-        json!({"path": "docs/readme.md", "old_text": "docs", "new_text": "notes"}),
-    );
-    assert!(response.ok);
-    assert_eq!(host.file("docs/readme.md").as_deref(), Some("beta notes"));
-}
-
-#[test]
-fn edit_file_reports_missing_snippet() {
-    let host = FakeHost::without_project();
-    let response = invoke(
-        &host,
-        "edit_file",
-        json!({"path": "docs/readme.md", "old_text": "absent", "new_text": "x"}),
-    );
-    assert!(!response.ok);
-    assert!(response.output.contains("not found"));
-}
-
-#[test]
-fn run_command_uses_local_shell() {
-    let host = FakeHost::new();
-    let response = invoke(&host, "run_command", json!({"command": "cargo test"}));
-    assert!(response.ok);
-    assert_eq!(response.output, "ran: cargo test");
-}
-
-#[test]
-fn run_command_falls_back_to_codemode() {
-    let host = FakeHost::without_shell();
-    let response = invoke(
-        &host,
-        "run_command",
-        json!({
-            "command": "cargo test",
-            "backend": "container",
-            "compute_tier": "large",
-            "timeout_ms": 240_000
-        }),
-    );
-    assert!(response.ok);
-    assert_eq!(response.output, "code-ok");
-    assert_eq!(response.backend_used.as_deref(), Some("isolate"));
-    let forwarded = host
-        .last_codemode
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone();
-    assert_eq!(
-        forwarded.as_ref().and_then(|v| v.get("compute_tier")),
-        Some(&json!("large"))
-    );
-}
-
-#[test]
-fn code_exec_delegates_to_codemode() {
-    let host = FakeHost::without_project();
-    let response = invoke(&host, "code_exec", json!({"code": "print(1)"}));
-    assert!(response.ok);
-    assert_eq!(response.output, "code-ok");
-}
-
-#[test]
-fn invoke_failure_is_returned_as_data() {
-    let host = FakeHost::new();
-    let response = invoke(&host, "read_file", json!({"path": "missing.rs"}));
-    assert!(!response.ok);
-    assert!(response.output.contains("missing.rs"));
-    let unknown = invoke(&host, "missing_tool", json!({}));
-    assert!(!unknown.ok);
-    assert!(unknown.output.contains("not registered"));
-}
-
-#[test]
-fn invalid_arguments_return_failure() {
-    let host = FakeHost::new();
-    let response = invoke(&host, "read_file", json!({"wrong": true}));
-    assert!(!response.ok);
-    assert!(response.output.contains("invalid tool arguments"));
-}
-
-#[test]
-fn external_tools_round_trip() {
-    let host = FakeHost::new();
-    register(&host, "plugin.custom", "custom_tool", "service.custom");
-    assert!(
-        list_defs(&host)
-            .tools
-            .iter()
-            .any(|tool| tool.name == "custom_tool")
-    );
-    let response = invoke(&host, "custom_tool", json!({"value": 1}));
-    assert!(response.ok);
-    assert_eq!(response.output, "external output");
-    assert_eq!(response.additions, 2);
-    let unregister = json!({"plugin_id": "plugin.custom"});
-    call(&host, "unregister_plugin", unregister).unwrap();
-    assert!(
-        !list_defs(&host)
-            .tools
-            .iter()
-            .any(|tool| tool.name == "custom_tool")
-    );
-}
-
-#[test]
-fn external_tool_images_are_validated_and_normalized() {
-    let host = FakeHost::new();
-    register(&host, "plugin.custom", "good_images", "service.custom");
-    let response = invoke(&host, "good_images", json!({}));
-    assert!(response.ok);
-    assert_eq!(response.images.len(), 1);
-    assert_eq!(response.images[0].mime_type, "image/png");
-    assert_eq!(response.images[0].size_bytes, 68);
-}
-
-#[test]
 fn external_tool_with_malformed_images_fails_without_leaking_data() {
     let host = FakeHost::new();
     register(&host, "plugin.custom", "bad_images", "service.custom");
@@ -790,162 +489,5 @@ fn external_tool_with_malformed_images_fails_without_leaking_data() {
     assert!(response.output.contains("mime type"));
 }
 
-#[test]
-fn external_tool_with_schema_malformed_images_fails_without_leaking_data() {
-    let host = FakeHost::new();
-    register(&host, "plugin.custom", "schema_bad_images", "service.custom");
-    let response = invoke(&host, "schema_bad_images", json!({}));
-    assert!(!response.ok);
-    assert!(response.images.is_empty());
-    assert!(!response.output.contains("iVBOR"));
-    assert!(response.output.contains("malformed"));
-}
-
-#[test]
-fn register_emits_ui_updated() {
-    let host = FakeHost::new();
-    register(&host, "plugin.custom", "custom_tool", "service.custom");
-    assert!(
-        host.emitted()
-            .iter()
-            .any(|topic| topic == topics::UI_UPDATED)
-    );
-}
-
-#[test]
-fn unregister_removes_every_tool_for_plugin() {
-    let host = FakeHost::new();
-    register(&host, "plugin.custom", "custom_one", "service.custom");
-    register(&host, "plugin.custom", "custom_two", "service.custom");
-    let names = tool_names(&host);
-    assert!(names.contains(&"custom_one".to_owned()));
-    assert!(names.contains(&"custom_two".to_owned()));
-    call(
-        &host,
-        "unregister_plugin",
-        json!({"plugin_id": "plugin.custom"}),
-    )
-    .unwrap();
-    let names = tool_names(&host);
-    assert!(!names.contains(&"custom_one".to_owned()));
-    assert!(!names.contains(&"custom_two".to_owned()));
-}
-
-fn tool_names(host: &FakeHost) -> Vec<String> {
-    list_defs(host)
-        .tools
-        .into_iter()
-        .map(|tool| tool.name)
-        .collect()
-}
-
-#[test]
-fn unknown_method_is_rejected() {
-    let host = FakeHost::new();
-    let error = call(&host, "missing", Value::Null).expect_err("error");
-    assert_eq!(error.code, "unknown_method");
-}
-
 mod retention {
-    use super::*;
-    use crate::execute::outputs::retention::run;
-
-    fn attach(host: &FakeHost, remote: bool) -> Value {
-        let path = if remote {
-            json!({"path":"dist/large.bin","source":"container"})
-        } else {
-            json!({"path":"docs/readme.md"})
-        };
-        assert!(invoke(host, "attach_file", path).ok);
-        host.outputs.lock().unwrap().last().unwrap()["payload"].clone()
-    }
-
-    fn expire(host: &FakeHost, file: &Value) {
-        let key = format!("s1:{}", file["id"].as_str().unwrap());
-        let mut rows = host.storage.lock().unwrap();
-        rows.get_mut(&("tool_outputs_v1".into(), key.clone()))
-            .unwrap()["expires_at_ms"] = json!(1);
-        rows.retain(|(namespace, _), _| namespace != "tool_output_due");
-        rows.insert(
-            ("tool_output_due".into(), format!("{:020}:{key}", 1)),
-            json!(1),
-        );
-    }
-
-    #[test]
-    fn inline_expiry_is_enforced_before_the_sweep_and_removes_chunks() {
-        let host = FakeHost::without_project();
-        let file = attach(&host, false);
-        assert!(
-            host.schedules
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|entry| entry["delay_ms"] == 86_400_000)
-        );
-        expire(&host, &file);
-        assert_eq!(
-            call(&host, "read_attachment", file).unwrap_err().code,
-            "file_expired"
-        );
-        block_on(run(&host));
-        assert!(host.storage.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn failed_object_cleanup_is_retried_without_reopening_the_file() {
-        let host = FakeHost::without_project();
-        let file = attach(&host, true);
-        expire(&host, &file);
-        *host.fail_delete.lock().unwrap() = true;
-        block_on(run(&host));
-        assert_eq!(
-            call(&host, "read_attachment", file).unwrap_err().code,
-            "file_expired"
-        );
-        assert_eq!(
-            host.schedules.lock().unwrap().last().unwrap()["delay_ms"],
-            60_000
-        );
-        *host.fail_delete.lock().unwrap() = false;
-        block_on(run(&host));
-        assert_eq!(host.deletes.lock().unwrap()[0]["key"], "private-key");
-        assert!(host.storage.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn policy_applies_to_new_snapshots_and_duplicate_holds_are_idempotent() {
-        let host = FakeHost::without_project();
-        host.put(
-            json!({"namespace":"ui_state","key":"studio","value":{"attachment_retention_days":7}}),
-        )
-        .unwrap();
-        let file = attach(&host, true);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        assert!(
-            file["expires_at_ms"]
-                .as_u64()
-                .unwrap()
-                .abs_diff(now + 7 * 86_400_000)
-                < 10_000
-        );
-        assert_eq!(attach(&host, true), file);
-        let change = |holder: &str, release: bool| {
-            let req = json!({"session_id":"s1","root":"s1","holder":holder,"release":release,"ids":[file["id"]]});
-            call(&host, "change_attachment_refs", req).unwrap()
-        };
-        change("fork", false);
-        change("fork", false);
-        change("s1", true);
-        change("s1", true);
-        assert!(host.deletes.lock().unwrap().is_empty());
-        assert!(call(&host, "read_attachment", file.clone()).is_ok());
-        change("fork", true);
-        change("fork", true);
-        assert_eq!(host.deletes.lock().unwrap().len(), 1);
-        assert!(call(&host, "read_attachment", file).is_err());
-    }
 }

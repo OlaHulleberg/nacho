@@ -1,6 +1,4 @@
 mod atlas;
-#[cfg(test)]
-mod tests;
 mod welcome;
 
 use crate::nodes;

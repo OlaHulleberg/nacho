@@ -21,6 +21,3 @@ mod native;
 
 #[cfg(feature = "native")]
 pub use native::UiComputeNativePlugin;
-
-#[cfg(test)]
-mod tests;

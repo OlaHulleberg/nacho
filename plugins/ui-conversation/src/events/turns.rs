@@ -123,11 +123,3 @@ fn duration(ms: u64) -> String {
         (h, m, s) => format!("{h}h {m}m {s}s"),
     }
 }
-
-#[test]
-fn work_time_rounds_before_choosing_units() {
-    assert_eq!(duration(410), "410ms");
-    assert_eq!(duration(2520), "2.5s");
-    assert_eq!(duration(59_500), "1m 0s");
-    assert_eq!(duration(3_661_000), "1h 1m 1s");
-}

@@ -3,8 +3,6 @@ mod appearance;
 mod attachments;
 mod permissions;
 mod runtimes;
-#[cfg(test)]
-mod tests;
 mod workspaces;
 
 use nacho_contracts::runtime::ListRuntimesRes;

@@ -1,8 +1,6 @@
 use std::collections::HashSet;
 
 use nacho_contracts::agent::{LoopCheckpoint, LoopPhase, RunTurnReq, TurnRes};
-#[cfg(all(test, feature = "native"))]
-use nacho_contracts::exec::CodeModeRunRes;
 use nacho_contracts::exec::{ComputeTier, ExecBackendHint};
 use nacho_contracts::llm::{ChatMessage, CompleteRes, ImageAttachment, ModelConfig, ToolCall};
 use serde::Deserialize;
@@ -184,16 +182,6 @@ pub(crate) fn accept_tool_result(
         None => checkpoint.phase = LoopPhase::PendingModel,
     }
     checkpoint.phase.clone()
-}
-
-#[cfg(all(test, feature = "native"))]
-pub(crate) fn accept_exec(
-    checkpoint: &mut LoopCheckpoint,
-    call_id: &str,
-    result: &CodeModeRunRes,
-) -> LoopPhase {
-    let output = serde_json::to_string(result).unwrap_or_default();
-    accept_tool_result(checkpoint, call_id, &output, Vec::new())
 }
 
 pub(crate) fn exec_call(call: &ToolCall) -> Result<ExecCall, String> {

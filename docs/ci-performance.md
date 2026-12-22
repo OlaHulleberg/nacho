@@ -11,15 +11,13 @@ NACHO_TEST_WASM_PREBUILT=1 cargo nextest run --workspace --locked --no-fail-fast
 
 Rerun the script after editing component sources. Prebuilt mode reads files directly and fails on a missing artifact. The inventory in `scripts/ci/wasm-artifacts.txt` pairs each crate directory with its library name. Keep it in sync with the test callers.
 
-## What changed in the tests
+## What to test
 
-All nine architecture guardrails run as part of the kernel tests or the full workspace suite.
+Start with a behavior a user or plugin can observe. For example, after a dropped connection, check that the tool did not run twice and the session did not record a successful answer. Prefer extending an existing scenario over adding another mock of the same call chain.
 
-- The full-app harness, durable agent, external turn and other host tests use one builder. The durable agent and external turn share their four-component bundle. Both still exercise their own persistence, recovery and turn behavior.
-- Startup slot, UI streaming, UI sync and progress use the same stripped debug components as the other tests. Their assertions cover behavior, concurrency and deadlines. None asserts a release-specific property. The real shell still runs in both native and compiled combinations.
-- Deployment modes keep separate homes and credentials. They share compiled Wasmtime code and the same component bytes. Startup fixtures suppress unrelated automatic installations. The update test explicitly enables updates against its local server and checks rollback, commit and restart. Staged-provider tests still load the production providers.
-- The cloud hot-swap scenario holds the stream open through both reloads. The registry sync test releases the HTTP response only after the selection and read assertions. The stalled-slot test advances Tokio time while preserving its lower and upper bounds. The CPU-spin test still enforces a real CPU deadline.
-- The questionnaire test checks for removed controls and headings even when the assistant quotes the answers. Lease, questionnaire and UI fixtures cancel the background updater. Three SQLite pagination tests use independent on-disk databases and still reopen each one.
+- Run the [full-app harness](e2e-harness.md) for onboarding, cloud turns, hot-swap, restart, and multi-device sync. Host integration tests also exercise real HTTP and WebSocket connections, SQLite, local Git repositories, and compiled WASM plugins.
+- Use focused tests for boundaries the happy path cannot exercise, such as denied access, conflicting writes, invalid signatures, and unsafe file paths. Use a table for multiple inputs to the same contract.
+- Avoid tests that only restate a manifest, label, styling constant, or the exact calls made to a mock. The nine core architecture guardrails remain mandatory.
 
 ## CI selection
 
