@@ -31,7 +31,7 @@ struct FakeHost {
     providers_unready: Mutex<bool>,
     registered_tools: Mutex<Vec<String>>,
     registered_commands: Mutex<Vec<String>>,
-    turns_run: Mutex<Vec<String>>,
+    turns_run: Mutex<Vec<RunTurnReq>>,
     running_sessions: Mutex<Vec<String>>,
     mid_turn_posts: Mutex<Vec<(String, String, String)>>,
     remote_running: Mutex<Option<Vec<String>>>,
@@ -150,7 +150,7 @@ impl FakeHost {
         match method {
             "run_turn" => {
                 let req: RunTurnReq = serde_json::from_value(input).unwrap();
-                self.turns_run.lock().unwrap().push(req.session_id.clone());
+                self.turns_run.lock().unwrap().push(req.clone());
                 let pending = {
                     let mut queue = self.mid_turn_posts.lock().unwrap();
                     queue
@@ -315,6 +315,28 @@ fn setup_sharded_board(host: &FakeHost) -> SwarmAddRes {
 }
 
 #[test]
+fn only_agent_mentions_attribute_swarm_turns() {
+    let host = FakeHost::default();
+    let added = setup_sharded_board(&host);
+    for author in ["dev-2", "user"] {
+        let _: SwarmPostRes = call_swarm(
+            &host,
+            "post",
+            serde_json::json!({
+                "board_id": added.board_id, "author": author, "body": "@dev-1 update?"
+            }),
+        );
+    }
+    let turns = host.turns_run.lock().unwrap();
+    assert_eq!(turns.len(), 4);
+    assert_eq!(turns[0].agent.as_ref().unwrap().session_id, "coord-1");
+    let sender = turns[2].agent.as_ref().unwrap();
+    assert_eq!(sender.session_id, added.spawned[1].session_id);
+    assert_eq!(sender.title.as_deref(), Some("@dev-2 · Build Auth"));
+    assert!(turns[3].agent.is_none());
+}
+
+#[test]
 fn swarm_sharded_add_group_mentions_and_explicit_posting_only() {
     let host = FakeHost::default();
     let added = setup_sharded_board(&host);
@@ -396,7 +418,7 @@ fn advance_cursor_updates_member_read_seq_and_mid_turn_mentions_rewake() {
     let turns = host.turns_run.lock().unwrap().clone();
     let dev1_extra = turns[initial_turns..]
         .iter()
-        .filter(|sid| **sid == dev1_sid)
+        .filter(|turn| turn.session_id == dev1_sid)
         .count();
     assert_eq!(dev1_extra, 2);
     assert_eq!(read_coord_member(&host, false).last_read_seq, 3);

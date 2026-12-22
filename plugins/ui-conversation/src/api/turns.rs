@@ -302,6 +302,7 @@ async fn dispatch_prompt<H: Host>(
     let (session_id, after_seq) = published?;
     let request = RunTurnReq {
         automation: None,
+        agent: None,
         session_id,
         prompt: input.text.into(),
         audio: input.audio,

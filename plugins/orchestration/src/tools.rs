@@ -199,9 +199,7 @@ async fn run_launch<H: Host>(
     arguments: Value,
 ) -> Result<InvokeToolRes, HostError> {
     let mut req: LaunchThreadReq = decode(arguments)?;
-    if req.caller_session_id.is_none() {
-        req.caller_session_id = Some(caller_session_id.to_owned());
-    }
+    req.caller_session_id = Some(caller_session_id.to_owned());
     let res = threads::launch_thread(host, req).await?;
     let summary = format!("Launched thread {} ({})", res.session.title, res.session.id);
     Ok(ok_json(summary, &res))

@@ -785,6 +785,7 @@ fn top_level_thread_launch_send_read_and_wait_work_end_to_end() {
     );
     assert!(waited.settled);
     assert!(waited.summary.unwrap().contains("Proceed to step 2"));
+    assert!(host.run_turns.lock().unwrap().iter().all(|turn| turn.agent.is_none()));
 }
 
 #[test]
@@ -1148,6 +1149,27 @@ fn peer_threads_routes_top_level_launches_and_remote_calls() {
     assert!(waited.settled);
     assert_eq!(waited.summary.as_deref(), Some("Peer finished"));
     assert_eq!(host.waited_ids.lock().unwrap().as_slice(), &[launched.session.id]);
+}
+
+#[test]
+fn peer_tools_attribute_messages_to_the_invoking_session() {
+    let host = PeerHost::default();
+    let invoke = |tool, arguments| {
+        let result: Value = call_orch(&host, "invoke_tool", json!({
+            "session_id": "sender",
+            "tool_name": tool,
+            "arguments": arguments,
+        }));
+        assert_eq!(result["ok"], true);
+    };
+    invoke("launch_thread", json!({
+        "title": "New thread", "message": "Start", "caller_session_id": "other"
+    }));
+    invoke("send_to_thread", json!({"thread_id": "target", "message": "Next"}));
+    let launch = host.launched.lock().unwrap();
+    let send = host.sent.lock().unwrap();
+    assert_eq!(launch[0].agent.as_ref().unwrap().session_id, "sender");
+    assert_eq!(send[0].agent, launch[0].agent);
 }
 
 #[test]

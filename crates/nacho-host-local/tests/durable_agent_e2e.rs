@@ -147,6 +147,7 @@ async fn durable_loop_survives_full_kernel_restart_and_hot_swap() -> Result<(), 
         "run_turn",
         &RunTurnReq {
             automation: None,
+            agent: None,
             session_id: "s1".into(),
             prompt: "Create hello.txt".into(),
             audio: Vec::new(),

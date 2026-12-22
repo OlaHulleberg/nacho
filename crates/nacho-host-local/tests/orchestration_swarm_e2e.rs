@@ -127,7 +127,14 @@ async fn verify_threads(kernel: &Kernel) {
     )
     .await;
     let read: ReadThreadRes = serde_json::from_str(&read_tool.output).unwrap();
-    assert!(read.events.len() >= 2);
+    let prompts: Vec<_> = read.events.iter().filter(|e| e.kind == "user_message").collect();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[0].payload["content"], "Hello from coordinator");
+    assert_eq!(prompts[1].payload["content"], "Follow-up question");
+    for prompt in prompts {
+        assert_eq!(prompt.payload["agent"], json!({"session_id":"root-e2e","title":"Root E2E"}));
+        assert!(prompt.payload.get("automation").is_none());
+    }
     let wait_tool = invoke_tool(
         kernel,
         "root-e2e",
@@ -255,6 +262,7 @@ async fn seed_remote_checkpoint(kernel: &Kernel, session_id: &str, model: &str) 
         .unwrap();
     let turn_req = nacho_contracts::agent::RunTurnReq {
         automation: None,
+        agent: None,
         session_id: session_id.to_owned(),
         prompt: "Bootstrap checkpoint".to_owned(),
         audio: Vec::new(),
@@ -436,8 +444,9 @@ async fn async_followup_to_completed_subagent_appends_turn_and_wakes_parent_agai
     let initial_status_tool = invoke_tool(&kernel, "root-follow", "task_status", json!({ "task_id": &task_id })).await;
     let initial_status: TaskStatusRes = serde_json::from_str(&initial_status_tool.output).unwrap();
     let initial_revision = initial_status.task.updated_seq;
-    let parent_notices_before = session_events(&kernel, "root-follow")
-        .await
+    let parent_events = session_events(&kernel, "root-follow").await;
+    assert!(parent_events.iter().all(|e| e.payload.get("agent").is_none()));
+    let parent_notices_before = parent_events
         .iter()
         .filter(|event| {
             event.kind == "user_message"
@@ -446,7 +455,10 @@ async fn async_followup_to_completed_subagent_appends_turn_and_wakes_parent_agai
                     .is_some_and(|content| content.contains("[Delegated Subagent Results]"))
         })
         .count();
-    let child_before = session_events(&kernel, &child_id).await.len();
+    let initial_events = session_events(&kernel, &child_id).await;
+    let assignment = initial_events.iter().find(|e| e.kind == "user_message").unwrap();
+    assert_eq!(assignment.payload["agent"]["session_id"], "root-follow");
+    let child_before = initial_events.len();
     let sent_tool = invoke_tool(
         &kernel,
         "root-follow",
@@ -474,9 +486,8 @@ async fn async_followup_to_completed_subagent_appends_turn_and_wakes_parent_agai
     assert!(child_events.len() > child_before);
     assert!(child_events.iter().any(|event| {
         event.kind == "user_message"
-            && event.payload["content"]
-                .as_str()
-                .is_some_and(|content| content.contains("Follow-up revision"))
+            && event.payload["agent"]["session_id"] == "root-follow"
+            && event.payload["content"] == "Follow-up revision"
     }));
     wait_for_condition(|| async {
         session_events(&kernel, "root-follow")

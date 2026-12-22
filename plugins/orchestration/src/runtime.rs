@@ -1,4 +1,6 @@
-use nacho_contracts::agent::{LoopCheckpoint, LoopPhase, RunTurnReq, TurnRes};
+use nacho_contracts::agent::{
+    AgentSource, AutomationSource, LoopCheckpoint, LoopPhase, RunTurnReq, TurnRes,
+};
 use nacho_contracts::llm::{ModelConfig, PermissionMode, ReasoningEffort};
 use nacho_contracts::orchestration::WorkspaceIsolation;
 use nacho_contracts::projects::{
@@ -1040,15 +1042,21 @@ pub(crate) async fn parent_runtime_id<H: Host>(
     (!res.runtime_id.is_empty()).then_some(res.runtime_id)
 }
 
+pub(crate) struct TurnSource {
+    pub automation: Option<AutomationSource>,
+    pub agent: Option<AgentSource>,
+}
+
 pub(crate) async fn run_session_turn<H: Host>(
     host: &H,
     session_id: &str,
     prompt: String,
     target: ResolvedTarget,
-    automation: Option<nacho_contracts::agent::AutomationSource>,
+    source: TurnSource,
 ) -> Result<TurnRes, HostError> {
     let request = RunTurnReq {
-        automation,
+        automation: source.automation,
+        agent: source.agent,
         session_id: session_id.to_owned(),
         prompt,
         audio: Vec::new(),

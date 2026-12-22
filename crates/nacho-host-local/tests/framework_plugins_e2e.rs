@@ -428,6 +428,7 @@ async fn bind_test_project(kernel: &Kernel, session_id: &str) -> Result<(), Box<
 fn test_turn_req(base_url: String) -> RunTurnReq {
     RunTurnReq {
         automation: None,
+        agent: None,
         session_id: "sess-hooks".to_owned(),
         prompt: "hello".to_owned(),
         audio: Vec::new(),

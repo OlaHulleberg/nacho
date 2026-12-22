@@ -164,9 +164,11 @@ pub(crate) async fn run_session_turn<H: Host>(
     session_id: &str,
     prompt: String,
     model_config: ModelConfig,
+    agent: Option<nacho_contracts::agent::AgentSource>,
 ) -> Result<TurnRes, HostError> {
     let request = RunTurnReq {
         automation: None,
+        agent,
         session_id: session_id.to_owned(),
         prompt,
         audio: Vec::new(),

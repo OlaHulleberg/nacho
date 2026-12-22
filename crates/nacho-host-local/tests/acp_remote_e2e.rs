@@ -531,6 +531,7 @@ async fn run_e2e_loop_turn(
         "run_turn",
         &RunTurnReq {
             automation: None,
+            agent: None,
             session_id: session_id.to_owned(),
             prompt: prompt.to_owned(),
             audio: Vec::new(),

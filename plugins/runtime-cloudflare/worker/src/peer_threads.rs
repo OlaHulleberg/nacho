@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use nacho_contracts::agent::AgentSource;
 use nacho_contracts::exec::RepoHydration;
 use nacho_contracts::llm::ModelConfig;
 use nacho_contracts::orchestration::ThreadSendMode;
@@ -63,6 +64,8 @@ pub(crate) struct PeerBootstrap {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PeerLaunchBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentSource>,
     pub thread_id: String,
     pub title: String,
     #[serde(default)]
@@ -83,6 +86,8 @@ pub(crate) struct PeerLaunchBody {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PeerSendBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation: Option<nacho_contracts::agent::AutomationSource>,
     pub thread_id: String,
@@ -363,6 +368,7 @@ impl PeerThreads for CfPeerThreads {
             let model_json =
                 build_thread_model_json(req.provider_id.as_deref(), req.model_config.as_ref());
             let body = PeerLaunchBody {
+                agent: req.agent,
                 thread_id: req.thread_id.clone(),
                 title: req.title,
                 project_id,
@@ -428,6 +434,7 @@ impl PeerThreads for CfPeerThreads {
                 ));
             }
             let body = PeerSendBody {
+                agent: req.agent,
                 automation: req.automation,
                 thread_id: req.thread_id.clone(),
                 message: req.message,
@@ -568,9 +575,11 @@ fn build_turn_req(
     prompt: String,
     model_config: ModelConfig,
     context_window: Option<u32>,
+    agent: Option<AgentSource>,
 ) -> RunTurnReq {
     RunTurnReq {
         automation: None,
+        agent,
         session_id: session_id.to_owned(),
         prompt,
         audio: Vec::new(),
@@ -643,7 +652,13 @@ async fn handle_launch(
     let model_config = body.model_config.ok_or_else(|| {
         KernelError::plugin("provider_not_ready", "No ready model provider is configured.")
     })?;
-    let turn_req = build_turn_req(&body.thread_id, message, model_config, body.context_window);
+    let turn_req = build_turn_req(
+        &body.thread_id,
+        message,
+        model_config,
+        body.context_window,
+        body.agent,
+    );
     let summary = run_peer_turn(ctx, turn_req, body.wait).await?;
     Ok(json!(LaunchThreadRes {
         session,
@@ -773,7 +788,13 @@ async fn handle_send(
     }
     let sql = ctx.state.storage().sql();
     let (model_config, context_window) = resolve_send_model(&sql, ctx.kernel, &body).await?;
-    let mut turn_req = build_turn_req(&body.thread_id, body.message, model_config, context_window);
+    let mut turn_req = build_turn_req(
+        &body.thread_id,
+        body.message,
+        model_config,
+        context_window,
+        body.agent,
+    );
     turn_req.automation = body.automation;
     let summary = run_peer_turn(ctx, turn_req, body.wait).await?;
     Ok(json!(SendThreadRes {
@@ -986,6 +1007,10 @@ mod tests {
     #[test]
     fn peer_launch_and_send_payloads_round_trip_cleanly() {
         let launch = PeerLaunchBody {
+            agent: Some(AgentSource {
+                session_id: "thread-parent".into(),
+                title: Some("Coordinator".into()),
+            }),
             thread_id: "thread-0123456789abcdef0123456789abcdef".into(),
             title: "Fix PR flow".into(),
             project_id: Some("project-1".into()),
@@ -1008,10 +1033,12 @@ mod tests {
         };
         let decoded_launch: PeerLaunchBody =
             serde_json::from_value(serde_json::to_value(&launch).unwrap()).unwrap();
+        assert_eq!(decoded_launch.agent, launch.agent);
         assert_eq!(decoded_launch.thread_id, launch.thread_id);
         assert_eq!(decoded_launch.bootstrap.git_binding, launch.bootstrap.git_binding);
 
         let send = PeerSendBody {
+            agent: launch.agent,
             automation: None,
             thread_id: launch.thread_id.clone(),
             message: "Follow up".into(),
@@ -1022,6 +1049,7 @@ mod tests {
         };
         let decoded_send: PeerSendBody =
             serde_json::from_value(serde_json::to_value(&send).unwrap()).unwrap();
+        assert_eq!(decoded_send.agent, send.agent);
         assert_eq!(decoded_send.thread_id, send.thread_id);
         assert!(decoded_send.wait);
     }

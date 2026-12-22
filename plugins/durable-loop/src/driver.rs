@@ -106,6 +106,7 @@ async fn run_next(
         };
     let request = RunTurnReq {
         automation,
+        agent: None,
         session_id: session_id.to_owned(),
         prompt: content,
         audio,
@@ -301,6 +302,8 @@ async fn append_user_turn<H: Host>(
     let mut payload = attachments::user_payload(prompt, &request.images, &request.audio, &request.attachments);
     if let Some(source) = &request.automation {
         payload["automation"] = json!(source);
+    } else if let Some(source) = &request.agent {
+        payload["agent"] = json!(source);
     }
     if !request.model_config.model.trim().is_empty() {
         payload["model"] = json!({
