@@ -1,3 +1,5 @@
+pub(crate) mod followups;
+
 use nacho_contracts::file_store::AttachmentRef;
 use nacho_contracts::llm::ImageAttachment;
 use nacho_contracts::services;

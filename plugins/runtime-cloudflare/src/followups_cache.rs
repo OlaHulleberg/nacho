@@ -134,7 +134,8 @@ pub(crate) async fn refresh_one(host: &impl Host, session_id: &str) {
             .emit(
                 topics::UI_UPDATED,
                 json!({
-                    "kind": "sync_pull", "id": RUNTIME_ID, "session_id": session_id
+                    "kind": "sync_pull", "id": RUNTIME_ID, "session_id": session_id,
+                    "action": "followups"
                 }),
             )
             .await;
@@ -158,7 +159,7 @@ pub(crate) async fn refresh_cached<H: Host>(host: &H, config: &CloudflareConfig)
         let _ = host
             .emit(
                 topics::UI_UPDATED,
-                json!({ "kind": "sync_pull", "id": RUNTIME_ID }),
+                json!({ "kind": "sync_pull", "id": RUNTIME_ID, "action": "followups" }),
             )
             .await;
     }

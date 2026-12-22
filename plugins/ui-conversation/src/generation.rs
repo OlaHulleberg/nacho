@@ -54,8 +54,10 @@ pub(crate) async fn bump_action_gen(host: &impl Host) {
     }
 }
 
-pub(crate) async fn title_updated(host: &impl Host, body: &[u8]) -> bool {
-    if serde_json::from_slice::<Value>(body).is_ok_and(|v| v["kind"] == "session_title") {
+pub(crate) async fn frame_updated(host: &impl Host, body: &[u8]) -> bool {
+    if serde_json::from_slice::<Value>(body)
+        .is_ok_and(|v| v["kind"] == "session_title" || v["action"] == "followups")
+    {
         bump_action_gen(host).await;
         true
     } else {

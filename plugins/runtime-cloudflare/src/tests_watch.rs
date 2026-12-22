@@ -414,6 +414,9 @@ fn followups_apply_caches_queue_and_read_never_posts() {
     let retained = dispatch(&host, "followups_read", json!({"session_id": "s"})).unwrap();
     assert_eq!(retained, list);
     assert_eq!(host.http_requests().len(), 2);
+    assert!(host.trace.lock().unwrap().iter().any(|(topic, data)| {
+        topic == topics::UI_UPDATED && data["action"] == "followups" && data["session_id"] == "s"
+    }));
 }
 
 #[test]
@@ -437,6 +440,9 @@ fn sync_refreshes_cached_followups_in_background() {
     }));
     let config = host.config().unwrap();
     block_on(crate::followups_cache::refresh_cached(&host, &config));
+    assert!(host.trace.lock().unwrap().iter().any(|(topic, data)| {
+        topic == topics::UI_UPDATED && data["action"] == "followups"
+    }));
     let read = dispatch(&host, "followups_read", json!({"session_id": "s"})).unwrap();
     assert_eq!(read["items"], json!([]));
     let requests = host.http_requests();

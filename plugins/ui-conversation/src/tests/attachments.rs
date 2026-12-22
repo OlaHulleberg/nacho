@@ -352,10 +352,11 @@ fn send_prompt_during_running_turn_forwards_attachments_on_steer() {
     );
     assert!(res.ok);
 
-    let steers = host.steers.lock().expect("steers");
-    assert_eq!(steers.len(), 1);
-    assert_eq!(steers[0]["content"], "also check this");
-    assert_eq!(steers[0]["attachments"][0]["id"], "att_9");
+    let calls = host.runtime_followups.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["op"]["mode"], "interrupt");
+    assert_eq!(calls[0]["op"]["content"], "also check this");
+    assert_eq!(calls[0]["op"]["attachments"][0]["id"], "att_9");
     let calls = host.calls.lock().expect("calls");
     assert!(!calls.iter().any(|c| c.starts_with(services::FILE_STORE)));
 }

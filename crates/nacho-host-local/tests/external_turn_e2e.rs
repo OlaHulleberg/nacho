@@ -39,6 +39,7 @@ struct FakeExternalLoop {
     hold: AtomicBool,
     started: Notify,
     cancelled: Notify,
+    release_after_cancel: Option<Notify>,
 }
 
 impl FakeExternalLoop {
@@ -51,6 +52,7 @@ impl FakeExternalLoop {
             hold: AtomicBool::new(false),
             started: Notify::new(),
             cancelled: Notify::new(),
+            release_after_cancel: None,
         }
     }
 
@@ -116,6 +118,9 @@ impl PluginInstance for FakeExternalLoop {
             if self.hold.load(Ordering::Relaxed) {
                 self.started.notify_one();
                 self.cancelled.notified().await;
+                if let Some(release) = &self.release_after_cancel {
+                    release.notified().await;
+                }
             }
             let reply = self
                 .reply
@@ -529,11 +534,60 @@ async fn native_external_turn_stop_and_queued_steer_cleared() -> Result<(), Box<
     Ok(())
 }
 
+async fn send_composer_input(kernel: &Kernel, payload: Value) -> Result<(), Box<dyn Error>> {
+    let request = json!({
+        "service":"service.ui.conversation", "plugin_id":"nacho.ui.conversation",
+        "surface_id":"prompt", "action_id":"send_prompt", "payload":payload
+    });
+    let result: Value = call_json(kernel, "service.ui.conversation", "ui_action", &request).await?;
+    assert_eq!(result["ok"], true, "{result}");
+    Ok(())
+}
+
+async fn queue_then_steer(
+    kernel: &Kernel,
+    ext: &FakeExternalLoop,
+    session_id: &str,
+) -> Result<(), Box<dyn Error>> {
+    ext.started.notified().await;
+    ext.hold.store(false, Ordering::Relaxed);
+    let selection = json!({
+        "namespace":"ui_state","key":"studio","value":{"selected_session_id":session_id}
+    });
+    kernel
+        .call_service(services::STORAGE, "kv_put", Payload::json(&selection)?)
+        .await?;
+    for text in ["one", "two"] {
+        let input = json!({"session_id":session_id, "text":text, "followup_mode":"queue"});
+        send_composer_input(kernel, input).await?;
+    }
+    assert!(
+        ext.cancel_events
+            .lock()
+            .map_err(|_| "cancel events")?
+            .is_empty()
+    );
+    send_composer_input(kernel, json!({"text":"instead"})).await?;
+    let tree: Value =
+        call_json(kernel, "service.ui.conversation", "render_ui", &Value::Null).await?;
+    let tree = tree.to_string();
+    assert!(tree.contains("Up next · 3"));
+    assert!(tree.contains("instead"));
+    ext.release_after_cancel
+        .as_ref()
+        .ok_or("release")?
+        .notify_one();
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn interrupt_replaces_active_turn_then_runs_queued_prompts_once() -> Result<(), Box<dyn Error>>
 {
     let (kernel, _) = boot_full_kernel_with_options(None, true).await?;
-    let ext = Arc::new(FakeExternalLoop::holding("answer"));
+    let ext = Arc::new(FakeExternalLoop {
+        release_after_cancel: Some(Notify::new()),
+        ..FakeExternalLoop::holding("answer")
+    });
     kernel
         .register_plugin(ext.clone(), Payload::empty())
         .await?;
@@ -541,24 +595,19 @@ async fn interrupt_replaces_active_turn_then_runs_queued_prompts_once() -> Resul
     create_session(&kernel, session_id).await?;
     let req = turn_req(session_id, "original");
     let run = call_json::<_, TurnRes>(&kernel, services::RUNTIMES, "run_turn", &req);
-    let controls = async {
-        ext.started.notified().await;
-        ext.hold.store(false, Ordering::Relaxed);
-        for (mode, content) in [("queue", "one"), ("queue", "two"), ("interrupt", "instead")] {
-            let input = json!({
-                "session_id": session_id,
-                "op": {"op":"add", "mode":mode, "content":content}
-            });
-            call_json::<_, Value>(&kernel, services::RUNTIMES, "followups_apply", &input).await?;
-        }
-        Ok::<(), Box<dyn Error>>(())
-    };
-    let (turn, applied) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        tokio::join!(run, controls)
+    let controls = queue_then_steer(&kernel, &ext, session_id);
+    let (turn, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::try_join!(run, controls)
     })
-    .await?;
-    applied?;
-    assert_eq!(turn?.turn_id, 4);
+    .await??;
+    assert_eq!(turn.turn_id, 4);
+    assert_eq!(
+        ext.cancel_events
+            .lock()
+            .map_err(|_| "cancel events")?
+            .as_slice(),
+        &[json!({"session_id": session_id, "turn_id": 1})]
+    );
     let requests = ext.take_requests();
     let prompts: Vec<_> = requests.iter().map(|req| req.prompt.as_str()).collect();
     assert_eq!(prompts, ["original", "instead", "one", "two"]);

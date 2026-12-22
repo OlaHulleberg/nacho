@@ -108,7 +108,7 @@ fn running_bindings(running: bool, session_id: Option<&str>) -> Option<Vec<Compo
                     action_id: "send_prompt".to_owned(),
                     payload: json!({ "session_id": session_id, "followup_mode": "interrupt" }),
                 },
-                label: "Interrupt & send".to_owned(),
+                label: "Steer current turn".to_owned(),
             },
             ComposerBinding {
                 chord: "Tab".to_owned(),
