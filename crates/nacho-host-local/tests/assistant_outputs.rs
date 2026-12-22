@@ -90,6 +90,16 @@ async fn attachment_survives_restart_without_a_workspace_and_never_overwrites() 
     std::fs::remove_file(source)?;
     let (kernel, _rpc) = boot_full_kernel(Some(&db)).await?;
     let client = UiTransport::InProcess { kernel };
+    let mut preview = req.clone();
+    preview.action_id = "open_download".into();
+    preview.payload["mime_type"] = json!("image/png");
+    preview.payload["size_bytes"] = json!(original.len());
+    assert_eq!(client.download_image(&preview).await?, original);
+    preview.payload["size_bytes"] = json!(original.len() - 1);
+    assert!(client.download_image(&preview).await.is_err());
+    preview.payload["size_bytes"] = json!(original.len());
+    preview.payload["mime_type"] = json!("image/jpeg");
+    assert!(client.download_image(&preview).await.is_err());
     let saved = dir.join("saved.png");
     client.save_download(&req, &saved).await?;
     assert_eq!(std::fs::read(&saved)?, original);

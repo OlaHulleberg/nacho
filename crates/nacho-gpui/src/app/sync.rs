@@ -1,3 +1,5 @@
+mod downloads;
+
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
@@ -487,6 +489,10 @@ impl NachoApp {
     }
 
     fn try_handle_client_action(&mut self, req: &UiActionReq, cx: &mut Context<Self>) -> bool {
+        if req.action_id == "open_download" {
+            self.open_download(req.clone(), cx);
+            return true;
+        }
         if req.action_id == "download_file" {
             self.download_file(req.clone(), cx);
             return true;

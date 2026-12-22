@@ -10,7 +10,7 @@ use gpui::{
     StyledImage as _, div, img, px,
 };
 use gpui_component::Icon;
-use nacho_contracts::ui::{ImageFit, ImageSourceSpec, UiNode};
+use nacho_contracts::ui::{ImageFit, ImageSourceSpec, UiActionReq, UiNode};
 
 use crate::assets::resolve_icon_path;
 use crate::media::{LightboxEntry, image_format_from_mime};
@@ -187,6 +187,20 @@ struct ImageRenderSpec<'a> {
     fit: ImageFit,
     alt: Option<&'a str>,
     lightbox: bool,
+    download: Option<UiActionReq>,
+}
+
+fn download_request(id: &str, source: &ImageSourceSpec) -> Option<UiActionReq> {
+    let ImageSourceSpec::Download { service, plugin_id, payload } = source else {
+        return None;
+    };
+    Some(UiActionReq {
+        surface_id: id.to_owned(),
+        service: service.clone(),
+        plugin_id: plugin_id.clone(),
+        action_id: "download_file".into(),
+        payload: payload.clone(),
+    })
 }
 
 pub fn render_image_node(
@@ -216,6 +230,7 @@ pub fn render_image_node(
         fit: *fit,
         alt: alt.as_deref(),
         lightbox: *lightbox,
+        download: download_request(id, source),
     };
     if let Some(atlas) = hint
         && let RemoteImageState::Ready(image) = unscaled_source(rctx, &spec, source, path)
@@ -327,6 +342,10 @@ fn resolve_image_source(
             RemoteImageState::Ready(image)
         }
         ImageSourceSpec::Url { url } => resolve_remote_url(rctx, url),
+        ImageSourceSpec::Download { .. } => spec.download.clone().map_or(
+            RemoteImageState::Failed,
+            |req| rctx.app.download_preview(req, rctx.cx),
+        ),
     }
 }
 
@@ -435,6 +454,7 @@ fn wrap_image(
     if !spec.lightbox {
         return el;
     }
+    let download = spec.download.clone();
     let name = spec.alt.unwrap_or(spec.id).to_owned();
     let size_bytes = image.bytes().len() as u64;
     let entry = LightboxEntry {
@@ -447,7 +467,12 @@ fn wrap_image(
         .cursor_pointer()
         .flex_shrink_0()
         .on_click(rctx.cx.listener(move |this, _, _, cx| {
-            this.open_lightbox(vec![entry.clone()], 0, cx);
+            if let Some(mut req) = download.clone() {
+                req.action_id = "open_download".into();
+                this.dispatch_ui_action(req, cx);
+            } else {
+                this.open_lightbox(vec![entry.clone()], 0, cx);
+            }
         }))
         .child(el)
         .into_any_element()

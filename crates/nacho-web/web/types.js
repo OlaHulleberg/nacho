@@ -14,7 +14,7 @@
  * @typedef {{ kind: AnimationKind, duration_ms: number, easing?: AnimationEasing, repeat?: boolean, live?: boolean }} AnimationSpec
  * @typedef {"normal" | "medium" | "semibold" | "bold"} FontWeightSpec
  * @typedef {{ bg?: string, border?: string, hover_bg?: string, hover_border?: string, text?: string, hover_text?: string }} NodeColors
- * @typedef {{ kind: "url", url: string } | { kind: "asset", name: string } | { kind: "base64", mime_type: string, data_base64: string }} ImageSourceSpec
+ * @typedef {{ kind: "url", url: string } | { kind: "asset", name: string } | { kind: "base64", mime_type: string, data_base64: string } | { kind: "download", service: string, plugin_id: string, payload: unknown }} ImageSourceSpec
  * @typedef {"contain" | "cover" | "fill" | "scale_down"} ImageFit
  * @typedef {{ atlas_x: number, atlas_y: number, x: number, y: number, width: number, height: number }} ImagePatchFrame
  * @typedef {{ frame?: number | null, hold_ms: number }} ImagePatchHold

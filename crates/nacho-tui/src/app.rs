@@ -269,7 +269,7 @@ fn spawn_action(
     toast_tx: mpsc::UnboundedSender<String>,
 ) {
     tokio::spawn(async move {
-        if req.action_id == "download_file" {
+        if matches!(req.action_id.as_str(), "download_file" | "open_download") {
             let _ = toast_tx.send(download_file(&transport, &req).await);
             return;
         }
@@ -288,20 +288,20 @@ fn spawn_action(
 }
 
 async fn download_file(transport: &UiTransport, req: &UiActionReq) -> String {
-    let Some(name) = nacho_host_local::client::suggested_download_name(req) else {
-        return "Invalid download name".into();
+    let path = match transport.save_in_downloads(req).await {
+        Ok(path) => path,
+        Err(err) => return err.to_string(),
     };
-    let Some(dir) = std::env::home_dir().map(|home| home.join("Downloads")) else {
-        return "No downloads directory".into();
-    };
-    if let Err(err) = tokio::fs::create_dir_all(&dir).await {
-        return format!("Cannot create Downloads: {err}");
+    if req.action_id == "open_download" && nacho_host_local::client::can_open_with_system(&path) {
+        let target = path.clone();
+        if !matches!(
+            tokio::task::spawn_blocking(move || open::that_detached(target)).await,
+            Ok(Ok(()))
+        ) {
+            return format!("No viewer available. Saved {}", path.display());
+        }
     }
-    let path = dir.join(name);
-    match transport.save_download(req, &path).await {
-        Ok(()) => format!("Saved {}", path.display()),
-        Err(err) => err.to_string(),
-    }
+    format!("Saved {}", path.display())
 }
 
 fn has_spinner(node: Option<&UiNode>) -> bool {

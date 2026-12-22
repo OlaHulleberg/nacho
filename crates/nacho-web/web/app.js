@@ -14,6 +14,7 @@ import { createClientState, fieldState, markInvalidField } from "./state.js";
 import { isTextEntry, matchKeybinding } from "./keybindings.js";
 import { readViewport, trackButtonTouches, trackViewport } from "./mobile.js";
 import { icon } from "./icons.js";
+import { loadThumbnail, openDownload, saveDownload } from "./downloads.js";
 
 /**
  * @typedef {import("./transport.js").HostTransport} HostTransport
@@ -29,59 +30,7 @@ import { icon } from "./icons.js";
 
 const TOAST_MS = 2600;
 
-/**
- * @param {Document} doc
- * @param {unknown} request
- * @param {unknown} data
- */
-export function saveDownload(doc, request, data) {
-  const expected = /** @type {{ id?: string, name?: string } | null} */ (request);
-  const result = /** @type {{ download?: { file?: { name: string, id: string, size_bytes: number }, bytes_base64?: string, download_url?: string } } | null} */ (data);
-  const file = result?.download?.file;
-  const encoded = result?.download?.bytes_base64;
-  if (!file || !file.id || file.id !== expected?.id || file.name !== expected.name ||
-      typeof file.name !== "string" || !file.name.trim() || file.name.trimStart().startsWith(".") ||
-      /[\\/:\x00-\x1f\x7f]/.test(file.name) ||
-      !Number.isSafeInteger(file.size_bytes) || file.size_bytes < 0 || file.size_bytes > 512 * 1024 * 1024) {
-    throw new Error("Invalid download");
-  }
-  const remote = result?.download?.download_url;
-  if (remote !== undefined) {
-    if (typeof remote !== "string" || encoded !== undefined) throw new Error("Invalid download");
-    const url = new URL(remote);
-    if (url.protocol !== "https:" || url.username || url.password) throw new Error("Unsafe download");
-    clickDownload(doc, url.href, file.name, true);
-    return;
-  }
-  if (typeof encoded !== "string" || file.size_bytes > 4 * 1024 * 1024 ||
-      encoded.length !== 4 * Math.ceil(file.size_bytes / 3)) throw new Error("Invalid download");
-  const raw = atob(encoded);
-  if (raw.length !== file.size_bytes) throw new Error("Incomplete download");
-  const bytes = Uint8Array.from(raw, (ch) => ch.charCodeAt(0));
-  const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
-  try {
-    clickDownload(doc, url, file.name, false);
-  } finally {
-    setTimeout(() => URL.revokeObjectURL(url), 30000);
-  }
-}
-
-/** @param {Document} doc @param {string} url @param {string} name @param {boolean} remote */
-function clickDownload(doc, url, name, remote) {
-  const link = doc.createElement("a");
-  link.href = url;
-  link.download = name;
-  if (remote) {
-    link.rel = "noopener noreferrer";
-    link.target = "_blank";
-  }
-  doc.body.appendChild(link);
-  try {
-    link.click();
-  } finally {
-    link.remove();
-  }
-}
+export { saveDownload } from "./downloads.js";
 
 /**
  * @param {string} text
@@ -197,6 +146,7 @@ export function boot(transport, options = {}) {
     portalDropdown: null,
     dispatch: (req, opts) => dispatch(req, opts),
     assetUrl: (path) => transport.assetUrl(path),
+    loadThumbnail: (image, req) => loadThumbnail(image, req, transport),
     requestRender: () => schedule(true),
     copyText: (text) => {
       return writeClipboard(text, doc).then(
@@ -517,12 +467,13 @@ export function boot(transport, options = {}) {
         typeof outcome.res.data === "object" &&
         outcome.res.data !== null &&
         /** @type {{ changed?: unknown }} */ (outcome.res.data).changed === false;
-      if (req.action_id === "download_file" && outcome.res?.ok) {
+      if ((req.action_id === "download_file" || req.action_id === "open_download") && outcome.res?.ok) {
         try {
-          saveDownload(doc, req.payload, outcome.res.data);
+          if (req.action_id === "open_download") await openDownload(doc, req, outcome.res.data, ctx);
+          else saveDownload(doc, req.payload, outcome.res.data);
           return true;
         } catch {
-          toast("Couldn't save this file. Please try again.", "danger");
+          toast("Couldn't retrieve this file. Please try again.", "danger");
           return false;
         }
       }

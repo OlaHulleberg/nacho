@@ -222,6 +222,7 @@ pub enum ImageSourceSpec {
     Url { url: String },
     Asset { name: String },
     Base64 { mime_type: String, data_base64: String },
+    Download { service: String, plugin_id: String, payload: serde_json::Value },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

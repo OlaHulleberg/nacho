@@ -34,6 +34,7 @@ import { renderComposer } from "./composer.js";
  *   portalDropdown: DropdownNode | null,
  *   dispatch: (req: UiActionReq, opts?: { background?: boolean }) => Promise<boolean | void>,
  *   assetUrl: (path: string) => string,
+ *   loadThumbnail: (image: HTMLImageElement, req: UiActionReq) => void,
  *   requestRender: () => void,
  *   copyText: (text: string) => Promise<boolean>,
  *   openLightbox: (entries: LightboxEntry[], index: number) => void,

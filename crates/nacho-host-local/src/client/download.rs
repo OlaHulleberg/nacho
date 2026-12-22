@@ -1,11 +1,12 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use nacho_contracts::file_store::{
-    DownloadContent, FileDownload, MAX_INLINE_OUTPUT_BYTES, MAX_OUTPUT_FILE_BYTES,
+    DownloadContent, FileDownload, INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES,
+    MAX_INLINE_OUTPUT_BYTES, MAX_OUTPUT_FILE_BYTES,
 };
 use nacho_contracts::ui::UiActionReq;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use super::{ClientError, UiTransport};
 
@@ -17,6 +18,51 @@ pub fn suggested_download_name(req: &UiActionReq) -> Option<&str> {
         && !name.chars().any(char::is_control)
         && name.len() <= 200)
         .then_some(name)
+}
+
+pub fn is_image_download(req: &UiActionReq) -> bool {
+    req.payload["mime_type"]
+        .as_str()
+        .is_some_and(|mime| INLINE_IMAGE_MIMES.contains(&mime))
+        && matches!(
+            req.payload["size_bytes"].as_u64(),
+            Some(1..=MAX_INLINE_IMAGE_BYTES)
+        )
+}
+
+pub fn can_open_with_system(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "pdf"
+            | "txt"
+            | "md"
+            | "csv"
+            | "json"
+            | "zip"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "tiff"
+            | "avif"
+            | "heic"
+            | "mp3"
+            | "wav"
+            | "mp4"
+            | "mov"
+            | "webm"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "odp"
+    )
 }
 
 fn invalid() -> ClientError {
@@ -34,7 +80,7 @@ fn network_error(_: reqwest::Error) -> ClientError {
 async fn stream(
     mut response: reqwest::Response,
     size: u64,
-    file: &mut tokio::fs::File,
+    file: &mut (impl AsyncWrite + Unpin),
 ) -> Result<(), ClientError> {
     if response.status() != reqwest::StatusCode::OK
         || response
@@ -56,7 +102,10 @@ async fn stream(
     Ok(())
 }
 
-async fn write(file: &mut tokio::fs::File, download: FileDownload) -> Result<(), ClientError> {
+async fn write(
+    file: &mut (impl AsyncWrite + Unpin),
+    download: FileDownload,
+) -> Result<(), ClientError> {
     let size = download.file.size_bytes;
     match download.content {
         DownloadContent::BytesBase64(encoded) => {
@@ -70,6 +119,10 @@ async fn write(file: &mut tokio::fs::File, download: FileDownload) -> Result<(),
             file.write_all(&bytes).await.map_err(io_error)?;
         }
         DownloadContent::DownloadUrl(url) => {
+            let url = reqwest::Url::parse(&url).map_err(|_| invalid())?;
+            if !url.username().is_empty() || url.password().is_some() {
+                return Err(invalid());
+            }
             let client = reqwest::Client::builder()
                 .https_only(true)
                 .redirect(reqwest::redirect::Policy::none())
@@ -84,12 +137,19 @@ async fn write(file: &mut tokio::fs::File, download: FileDownload) -> Result<(),
     file.flush().await.map_err(io_error)
 }
 
-async fn save(path: &Path, download: FileDownload) -> Result<(), ClientError> {
+async fn create(path: &Path) -> std::io::Result<tokio::fs::File> {
     let mut options = tokio::fs::OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
     options.mode(0o600);
-    let mut file = options.open(path).await.map_err(io_error)?;
+    options.open(path).await
+}
+
+async fn save(
+    path: &Path,
+    mut file: tokio::fs::File,
+    download: FileDownload,
+) -> Result<(), ClientError> {
     let result = write(&mut file, download).await;
     if result.is_err() {
         drop(file);
@@ -98,8 +158,29 @@ async fn save(path: &Path, download: FileDownload) -> Result<(), ClientError> {
     result
 }
 
+async fn save_unique(dir: &Path, download: FileDownload) -> Result<PathBuf, ClientError> {
+    let name = &download.file.name;
+    let (stem, suffix) = name.split_at(name.rfind('.').unwrap_or(name.len()));
+    let mut path = dir.join(name);
+    for index in 1..=1000 {
+        match create(&path).await {
+            Ok(file) => {
+                save(&path, file, download).await?;
+                return Ok(path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                path = dir.join(format!("{stem} ({index}){suffix}"));
+            }
+            Err(err) => return Err(io_error(err)),
+        }
+    }
+    Err(ClientError::Kernel(
+        "Choose a different download name.".into(),
+    ))
+}
+
 impl UiTransport {
-    pub async fn save_download(&self, req: &UiActionReq, path: &Path) -> Result<(), ClientError> {
+    async fn request_download(&self, req: &UiActionReq) -> Result<FileDownload, ClientError> {
         let mut res = self.dispatch_ui_action(req).await?;
         if !res.ok {
             return Err(ClientError::Kernel(
@@ -111,9 +192,91 @@ impl UiTransport {
         if Some(download.file.name.as_str()) != suggested_download_name(req)
             || req.payload["id"] != download.file.id
             || download.file.size_bytes > MAX_OUTPUT_FILE_BYTES
+            || req
+                .payload
+                .get("size_bytes")
+                .is_some_and(|v| *v != download.file.size_bytes)
+            || req
+                .payload
+                .get("mime_type")
+                .is_some_and(|v| *v != download.file.mime_type)
         {
             return Err(invalid());
         }
-        save(path, download).await
+        Ok(download)
+    }
+
+    pub async fn download_image(&self, req: &UiActionReq) -> Result<Vec<u8>, ClientError> {
+        if !is_image_download(req) {
+            return Err(invalid());
+        }
+        let download = self.request_download(req).await?;
+        let mut bytes = Vec::with_capacity(download.file.size_bytes as usize);
+        write(&mut bytes, download).await?;
+        Ok(bytes)
+    }
+
+    pub async fn save_download(&self, req: &UiActionReq, path: &Path) -> Result<(), ClientError> {
+        let download = self.request_download(req).await?;
+        save(path, create(path).await.map_err(io_error)?, download).await
+    }
+
+    pub async fn save_in_downloads(&self, req: &UiActionReq) -> Result<PathBuf, ClientError> {
+        let dir = std::env::home_dir()
+            .ok_or_else(|| ClientError::Kernel("No downloads directory".into()))?
+            .join("Downloads");
+        let download = self.request_download(req).await?;
+        tokio::fs::create_dir_all(&dir).await.map_err(io_error)?;
+        save_unique(&dir, download).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nacho_contracts::file_store::AttachmentRef;
+
+    #[test]
+    fn only_known_viewer_formats_can_be_launched() {
+        for name in ["plot.PNG", "document.pdf", "notes.txt", "clip.mp4"] {
+            assert!(can_open_with_system(Path::new(name)));
+        }
+        for name in [
+            "report.pdf.exe",
+            "script.cmd",
+            "run.sh",
+            "link.lnk",
+            "page.html",
+            "unknown",
+        ] {
+            assert!(!can_open_with_system(Path::new(name)));
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_opens_keep_both_copies_and_remove_partial_files() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("nacho-open-{}", std::process::id()));
+        tokio::fs::create_dir(&dir).await?;
+        let original = dir.join("notes.txt");
+        tokio::fs::write(&original, b"preserve").await?;
+        let mut download = FileDownload {
+            file: AttachmentRef {
+                id: "output".into(),
+                name: "notes.txt".into(),
+                mime_type: "text/plain".into(),
+                size_bytes: 1,
+            },
+            content: DownloadContent::BytesBase64("YQ==".into()),
+        };
+        let saved = save_unique(&dir, download.clone())
+            .await
+            .map_err(std::io::Error::other)?;
+        assert_eq!(saved, dir.join("notes (1).txt"));
+        assert_eq!(tokio::fs::read(original).await?, b"preserve");
+        assert_eq!(tokio::fs::read(saved).await?, b"a");
+        download.file.size_bytes = 2;
+        assert!(save_unique(&dir, download).await.is_err());
+        assert!(!dir.join("notes (2).txt").exists());
+        tokio::fs::remove_dir_all(dir).await
     }
 }

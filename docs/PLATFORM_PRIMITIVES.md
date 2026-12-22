@@ -88,7 +88,7 @@ All contract changes in `crates/nacho-contracts/src/lib.rs` MUST be additive wit
 ### P4. Generic `UiNode::Image` with Bounded LRU Remote Cache
 - **Location:** `crates/nacho-contracts` (`UiNode::Image`, `ImageSourceSpec`, `ImageFit`) + `crates/nacho-gpui/src/media.rs`
 - **Contract:**
-  - `ImageSourceSpec`: `Url { url: String }` | `Asset { name: String }` | `Base64 { mime_type: String, data_base64: String }`.
+  - `ImageSourceSpec`: `Url { url: String }` | `Asset { name: String }` | `Base64 { mime_type: String, data_base64: String }` | `Download { service: String, plugin_id: String, payload: Value }`.
   - `ImageFit`: `Contain` (default) | `Cover` | `Fill` | `ScaleDown`.
   - `UiNode::Image { id, source, width: Option<u16>, height: Option<u16>, radius: Option<u16>, fit: ImageFit, alt: Option<String>, lightbox: bool }`.
 - **Renderer behavior (`nacho-gpui`):**

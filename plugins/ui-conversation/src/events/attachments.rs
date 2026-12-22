@@ -1,13 +1,16 @@
-use nacho_contracts::file_store::{AttachmentRef, MAX_OUTPUT_FILE_BYTES};
+use nacho_contracts::file_store::{
+    AttachmentRef, INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, MAX_OUTPUT_FILE_BYTES,
+};
 use nacho_contracts::session::SessionEvent;
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
+    Align, Axis, BorderSide, ButtonVariant, DropdownItem, ImageFit, ImageSourceSpec, MenuDivider,
+    NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::manifest::SERVICE;
-use crate::nodes::{self, Action};
+use crate::manifest::{ID, SERVICE};
+use crate::nodes::{self, Action, Dropdown};
 
 #[derive(Default)]
 pub(super) struct Outputs(Vec<Output>);
@@ -75,47 +78,19 @@ pub(crate) fn size(bytes: u64) -> String {
 
 fn card(reply: &SessionEvent, output: &Output) -> UiNode {
     let file = &output.file;
-    let icon = if file.mime_type.starts_with("image/") {
-        "image"
-    } else {
-        "file-text"
-    };
-    let mut name = nodes::bold(&file.name, TextSize::Sm, UiTone::Default);
-    if let UiNode::RichText { truncate, .. } = &mut name {
-        *truncate = true;
-    }
-    let kind = file
-        .name
-        .rsplit_once('.')
-        .map(|(_, ext)| ext)
-        .filter(|ext| !ext.is_empty() && ext.len() <= 8)
-        .unwrap_or("file")
-        .to_ascii_uppercase();
-    let detail = format!("{kind} · {}", size(file.size_bytes));
-    let mut lines = vec![name, nodes::text(detail, TextSize::Xs, UiTone::Muted)];
     let expired = output
         .expires_at_ms
         .is_some_and(|ms| ms <= super::subagents::now_ms());
-    if let Some(ms) = output.expires_at_ms {
-        let verb = if expired { "Expired" } else { "Expires" };
-        lines.push(nodes::text(
-            format!("{verb} {}", utc_date(ms)),
-            TextSize::Xs,
-            UiTone::Muted,
-        ));
-    }
-    let label = nodes::boxed(
-        NodeStyle {
-            flex_grow: Some(1),
-            gap: Some(2),
-            ..Default::default()
-        },
-        lines,
-    );
-    let download = if expired {
+    let payload = json!({
+        "session_id": output.session_id, "id": file.id, "name": file.name,
+        "size_bytes": file.size_bytes, "mime_type": file.mime_type,
+        "expires_at_ms": output.expires_at_ms
+    });
+    let preview = thumbnail(reply.seq, file, expired, &payload);
+    let controls = if expired {
         nodes::icon("clock", 16, UiTone::Muted)
     } else {
-        action(reply.seq, output)
+        actions(reply.seq, file, payload)
     };
     nodes::boxed(
         NodeStyle {
@@ -129,7 +104,68 @@ fn card(reply: &SessionEvent, output: &Output) -> UiNode {
             padding_y: Some(9),
             ..Default::default()
         },
-        vec![nodes::icon(icon, 20, UiTone::Muted), label, download],
+        vec![preview, label(output, expired), controls],
+    )
+}
+
+fn thumbnail(seq: u64, file: &AttachmentRef, expired: bool, payload: &Value) -> UiNode {
+    if !expired
+        && INLINE_IMAGE_MIMES.contains(&file.mime_type.as_str())
+        && (1..=MAX_INLINE_IMAGE_BYTES).contains(&file.size_bytes)
+    {
+        return UiNode::Image {
+            id: format!("preview-{seq}-{}", file.id),
+            source: ImageSourceSpec::Download {
+                service: SERVICE.into(),
+                plugin_id: ID.into(),
+                payload: payload.clone(),
+            },
+            width: Some(44),
+            height: Some(44),
+            radius: Some(6),
+            fit: ImageFit::Cover,
+            alt: Some(file.name.clone()),
+            lightbox: true,
+        };
+    }
+    let icon = if file.mime_type.starts_with("image/") {
+        "image"
+    } else {
+        "file-text"
+    };
+    nodes::icon(icon, 20, UiTone::Muted)
+}
+
+fn label(output: &Output, expired: bool) -> UiNode {
+    let file = &output.file;
+    let mut name = nodes::bold(&file.name, TextSize::Sm, UiTone::Default);
+    if let UiNode::RichText { truncate, .. } = &mut name {
+        *truncate = true;
+    }
+    let kind = file
+        .name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext)
+        .filter(|ext| !ext.is_empty() && ext.len() <= 8)
+        .unwrap_or("file")
+        .to_ascii_uppercase();
+    let detail = format!("{kind} · {}", size(file.size_bytes));
+    let mut lines = vec![name, nodes::text(detail, TextSize::Xs, UiTone::Muted)];
+    if let Some(ms) = output.expires_at_ms {
+        let verb = if expired { "Expired" } else { "Expires" };
+        lines.push(nodes::text(
+            format!("{verb} {}", utc_date(ms)),
+            TextSize::Xs,
+            UiTone::Muted,
+        ));
+    }
+    nodes::boxed(
+        NodeStyle {
+            flex_grow: Some(1),
+            gap: Some(2),
+            ..Default::default()
+        },
+        lines,
     )
 }
 
@@ -151,18 +187,49 @@ fn utc_date(timestamp_ms: u64) -> String {
     )
 }
 
-fn action(seq: u64, output: &Output) -> UiNode {
-    let file = &output.file;
-    let payload = json!({"session_id":output.session_id,"id":file.id,"name":file.name,
-        "expires_at_ms":output.expires_at_ms});
-    Action::new(
-        &format!("download-{seq}-{}", file.id),
-        SERVICE,
-        "download_file",
+fn actions(seq: u64, file: &AttachmentRef, payload: Value) -> UiNode {
+    let key = format!("{seq}-{}", file.id);
+    let open = Action::new(&format!("open-{key}"), SERVICE, "open_download")
+        .variant(ButtonVariant::SplitPrimary)
+        .label("Open")
+        .tooltip(&format!("Open {}", file.name))
+        .payload(payload.clone())
+        .build();
+    let download = DropdownItem {
+        id: format!("download-{key}"),
+        label: "Download".into(),
+        icon: Some("download".into()),
+        service: SERVICE.into(),
+        plugin_id: ID.into(),
+        action_id: "download_file".into(),
+        payload,
+        subtitle: None,
+        badge: None,
+        group: None,
+        group_icon: None,
+        subgroup: None,
+        subgroup_icon: None,
+        detail: None,
+        divider: MenuDivider::None,
+        active: false,
+        disabled: false,
+        tone: UiTone::Default,
+        pin: None,
+    };
+    let menu = Dropdown::new(
+        &format!("options-{key}"),
+        &format!("More options for {}", file.name),
     )
-    .icon("download")
-    .label("Download")
-    .tooltip(&format!("Download {}", file.name))
-    .payload(payload)
-    .build()
+    .variant(ButtonVariant::SplitMenu)
+    .items(vec![download])
+    .build();
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            gap: Some(0),
+            ..Default::default()
+        },
+        vec![open, menu],
+    )
 }
