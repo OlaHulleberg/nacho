@@ -221,10 +221,13 @@ pub fn handle_mouse(mouse: MouseEvent, state: &mut TuiState) -> EventOutcome {
             hover_dropdown(mouse.column, mouse.row, state)
         }
         MouseEventKind::Down(MouseButton::Left) => handle_left_click(mouse.column, mouse.row, state),
+        MouseEventKind::Drag(MouseButton::Left) if state.dragging_width.is_some() => {
+            resize_width(state, mouse.column, false)
+        }
         MouseEventKind::Drag(MouseButton::Left) => handle_split_drag(mouse.column, mouse.row, state),
         MouseEventKind::Up(MouseButton::Left) => {
             state.dragging_split = None;
-            EventOutcome::None
+            resize_width(state, mouse.column, true)
         }
         MouseEventKind::ScrollUp => scroll_at_point(state, mouse.column, mouse.row, -3),
         MouseEventKind::ScrollDown => scroll_at_point(state, mouse.column, mouse.row, 3),
@@ -296,6 +299,10 @@ fn activate_hit(state: &mut TuiState, action: HitAction) -> EventOutcome {
             EventOutcome::Redraw
         }
         HitAction::DismissOverlay(target) => target.map_or(EventOutcome::None, dispatch_target),
+        HitAction::DragWidth(drag) => {
+            state.dragging_width = Some(drag);
+            EventOutcome::None
+        }
         HitAction::DragSplit { id, axis, area } => {
             state.dragging_split = Some(DragSplitState { id, axis, area });
             EventOutcome::None
@@ -455,6 +462,29 @@ fn trigger_dropdown_action(state: &mut TuiState, action: DropdownAction) -> Even
         action_id: action.action_id,
         payload: action.payload,
     })
+}
+
+fn resize_width(state: &mut TuiState, column: u16, release: bool) -> EventOutcome {
+    let Some(mut drag) = state.dragging_width.take() else {
+        return EventOutcome::None;
+    };
+    let (min, max) = drag.limits;
+    drag.width = column
+        .saturating_sub(drag.x)
+        .saturating_add(1)
+        .clamp(min, max);
+    if !release {
+        state.dragging_width = Some(drag);
+        return EventOutcome::Redraw;
+    }
+    if drag.width == drag.start {
+        return EventOutcome::Redraw;
+    }
+    state.pending_width = Some((drag.id, drag.width));
+    let mut payload = drag.target.payload.as_object().cloned().unwrap_or_default();
+    payload.insert("width".into(), drag.width.saturating_mul(8).into());
+    drag.target.payload = payload.into();
+    dispatch_target(drag.target)
 }
 
 fn handle_split_drag(col: u16, row: u16, state: &mut TuiState) -> EventOutcome {

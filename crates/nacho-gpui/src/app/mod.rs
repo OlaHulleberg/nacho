@@ -144,6 +144,8 @@ pub struct NachoApp {
     text_view_tick: u64,
     pub virtual_scrolls: HashMap<String, VirtualScrollEntry>,
     pub split_ratios: HashMap<String, f32>,
+    pub width_drag: Option<crate::render_layout::resize::WidthDrag>,
+    pub pending_widths: HashMap<String, u16>,
     pub logo_image: Arc<Image>,
     pub spinner_image: Arc<Image>,
     pub spinner_frames: Option<Arc<RenderImage>>,
@@ -210,6 +212,9 @@ impl NachoApp {
             if window.is_window_active() {
                 this.refresh_button_layout(cx);
             } else {
+                if this.width_drag.take().is_some() {
+                    cx.notify();
+                }
                 this.cancel_lightbox_gesture(cx);
             }
         })
@@ -245,6 +250,7 @@ impl NachoApp {
             markdown_style: build_markdown_style(palette),
             text_view_states: HashMap::new(), text_view_tick: 0,
             virtual_scrolls: HashMap::new(), split_ratios: HashMap::new(),
+            width_drag: None, pending_widths: HashMap::new(),
             logo_image, spinner_image, spinner_frames,
             text_inputs: HashMap::new(), masked_text_inputs: HashSet::new(),
             activity: Default::default(), text_playback: Default::default(),
@@ -374,6 +380,9 @@ impl Render for NachoApp {
             .on_key_down(cx.listener(Self::on_root_key_down))
             .child(content)
             .children(overlays);
+        if self.width_drag.is_some() {
+            root = root.child(crate::render_layout::resize::drag_layer(cx));
+        }
         root.text_style().font_fallbacks = Some(crate::theme::emoji::fallbacks());
         if let Some(menu) = self.open_context_menu.clone() {
             root = root.child(crate::render_layout::render_context_menu_overlay(

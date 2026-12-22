@@ -381,6 +381,15 @@ pub enum ShadowSize {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WidthResize {
+    pub min_px: u16,
+    pub max_px: u16,
+    pub min_remaining_px: u16,
+    pub default_px: u16,
+    pub on_resize: super::UiActionTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DragSpec {
     pub channel: String,
     #[serde(default)]
@@ -444,6 +453,8 @@ pub struct NodeStyle {
     pub gap: Option<u16>,
     #[serde(default)]
     pub width: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resize_width: Option<Box<WidthResize>>,
     #[serde(default)]
     pub max_width: Option<u16>,
     #[serde(default)]

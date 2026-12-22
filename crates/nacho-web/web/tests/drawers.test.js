@@ -72,6 +72,61 @@ function click(el, selector) {
 /** @param {any} el */
 const openDrawers = (el) => el.querySelectorAll(".n-drawer").filter((/** @type {any} */ d) => d.classList.contains("is-open"));
 
+function resizablePanel(width = 252) {
+  return box({
+    key: "panel", width, full_height: true,
+    resize_width: {
+      min_px: 200, max_px: 480, default_px: 252, min_remaining_px: 400,
+      on_resize: { service: "test.ui", action_id: "resize", payload: { panel: "a" } },
+    },
+  });
+}
+
+test("panel width previews locally, survives a render and commits only on release", async () => {
+  const { root } = shell(resizablePanel(), box({}));
+  const { app, el, transport } = await mount(root, 800);
+  const grip = el.querySelector(".n-width-grip");
+  const width = () => grip.parentElement.style.getPropertyValue("width");
+  const pointer = (type, clientX) => grip.dispatchEvent(new FakeEvent(type, {
+    button: 0, isPrimary: true, pointerId: 7, clientX,
+  }));
+  assert.equal(width(), "252px");
+  pointer("pointerdown", 255);
+  pointer("pointermove", 319);
+  app.render();
+  assert.equal(width(), "316px");
+  pointer("pointermove", 36);
+  assert.equal(width(), "200px");
+  pointer("pointercancel", 36);
+  assert.equal(width(), "252px");
+  pointer("pointerdown", 251);
+  pointer("pointermove", 700);
+  assert.equal(width(), "400px");
+  assert.equal(transport.actions.length, 0);
+  pointer("pointerup", 330);
+  pointer("lostpointercapture", 330);
+  assert.equal(transport.actions.length, 1);
+  assert.deepEqual(transport.actions[0].payload, { panel: "a", width: 331 });
+  await tick();
+  app.destroy();
+});
+
+test("resizing supports keyboard steps and reset, but does not replace drawer gestures", async () => {
+  const { root } = shell(resizablePanel(340), box({}));
+  const desktop = await mount(root, 1200);
+  const grip = desktop.el.querySelector(".n-width-grip");
+  grip.dispatchEvent(new FakeEvent("keydown", { key: "ArrowRight" }));
+  assert.equal(desktop.transport.actions[0].payload.width, 348);
+  grip.dispatchEvent(new FakeEvent("dblclick"));
+  assert.equal(desktop.transport.actions[1].payload.width, 252);
+  await tick();
+  desktop.app.destroy();
+  const phone = await mount(root, 390);
+  assert.ok(phone.el.querySelector(".n-drawer-left"));
+  assert.equal(phone.el.querySelector(".n-width-grip"), null);
+  phone.app.destroy();
+});
+
 test("drawers: an inner nav beside a narrow rail takes the left drawer on a phone", () => {
   const view = pageView();
   const { stage, root } = shell(rail(), view.page);

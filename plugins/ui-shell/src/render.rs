@@ -151,7 +151,7 @@ fn assemble_surface(
     nodes::lift_overlays(&mut left, &mut layers);
     let mut children = Vec::new();
     if !studio.focused() || !has_content(&main) {
-        children.extend(nodes::rail(left, studio.sidebar_open));
+        children.extend(nodes::rail(left, studio));
     }
     children.push(nodes::stage(&studio.active_view, main, bar));
     children.extend(nodes::overlay_stack(layers));

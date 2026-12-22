@@ -1,3 +1,5 @@
+pub(crate) mod resize;
+
 use gpui::{
     AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, ParentElement as _, SharedString, Stateful,
@@ -133,20 +135,8 @@ fn render_box(
         return div().into_any_element();
     }
     let rendered = box_children(rctx, style, children, path);
-    let mut el = apply_node_style(div().flex().min_w_0(), style, rctx.palette);
-    el = apply_custom_hover(el, style.colors.as_ref());
-    el = apply_overflow_mode(
-        el,
-        style.overflow.unwrap_or(OverflowMode::Auto),
-        style.width.is_some() || style.border.is_some() || style.radius.is_some(),
-    );
-    if style.width.is_none()
-        && style.flex_grow.is_none()
-        && style.justify == Some(Justify::Between)
-    {
-        el = el.w_full();
-    }
-    el = apply_hover_groups(el, style);
+    let resize = resize::handle(rctx, style);
+    let el = styled_box(style, rctx.palette, resize.is_some());
     let has_scroll = matches!(
         style.overflow,
         Some(OverflowMode::ScrollX | OverflowMode::ScrollY)
@@ -157,7 +147,18 @@ fn render_box(
         let drag_el = wrap_drag_region(rctx, el, path, rendered);
         maybe_animate_box(drag_el, style, path, rctx.virtual_row.is_some())
     } else if has_scroll || has_dnd || style.hover_timestamp_ms.is_some() {
-        let stateful = interactive_box(rctx, el, style, path);
+        let mut stateful = el.id(SharedString::from(format!("box-state-{path}")));
+        if style.overflow == Some(OverflowMode::ScrollX) {
+            stateful = stateful.overflow_x_scroll();
+        } else if style.overflow == Some(OverflowMode::ScrollY) {
+            stateful = stateful.overflow_y_scroll();
+        }
+        if has_dnd {
+            stateful = crate::render_dnd::attach_drag_and_drop(rctx, stateful, style, path);
+        }
+        stateful = crate::render_timestamp::with_tooltip(
+            stateful, style.hover_timestamp_ms, None, rctx.palette.muted,
+        );
         maybe_animate_box(
             stateful.children(rendered),
             style,
@@ -172,6 +173,10 @@ fn render_box(
             rctx.virtual_row.is_some(),
         )
     };
+    let out = match resize {
+        Some((frame, handle)) => frame.child(out).child(handle).into_any_element(),
+        None => out,
+    };
     let out = wrap_z_index(
         crate::render_anim::transition(out, style, children, rctx),
         style.z_index,
@@ -182,20 +187,22 @@ fn render_box(
     out
 }
 
-fn interactive_box(
-    rctx: &mut RenderCtx<'_, '_>,
-    el: Div,
-    style: &NodeStyle,
-    path: &str,
-) -> Stateful<Div> {
-    let el = el.id(SharedString::from(format!("box-state-{path}")));
-    let el = match style.overflow {
-        Some(OverflowMode::ScrollX) => el.overflow_x_scroll(),
-        Some(OverflowMode::ScrollY) => el.overflow_y_scroll(),
-        _ => el,
-    };
-    let el = crate::render_dnd::attach_drag_and_drop(rctx, el, style, path);
-    crate::render_timestamp::with_tooltip(el, style.hover_timestamp_ms, None, rctx.palette.muted)
+fn styled_box(style: &NodeStyle, palette: NachoPalette, fill_frame: bool) -> Div {
+    let mut el = apply_node_style(div().flex().min_w_0(), style, palette);
+    el = apply_custom_hover(el, style.colors.as_ref());
+    el = apply_overflow_mode(
+        el,
+        style.overflow.unwrap_or(OverflowMode::Auto),
+        style.width.is_some() || style.border.is_some() || style.radius.is_some(),
+    );
+    if fill_frame
+        || (style.width.is_none()
+            && style.flex_grow.is_none()
+            && style.justify == Some(Justify::Between))
+    {
+        el = el.w_full();
+    }
+    apply_hover_groups(el, style)
 }
 
 fn wrap_z_index(el: AnyElement, z_index: Option<u16>) -> AnyElement {

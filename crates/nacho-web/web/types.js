@@ -22,6 +22,7 @@
  * @typedef {{ kind: "relative" } | { kind: "absolute", top?: number, right?: number, bottom?: number, left?: number }} PositionSpec
  * @typedef {"auto" | "visible" | "hidden" | "scroll_x" | "scroll_y"} OverflowMode
  * @typedef {"none" | "sm" | "md" | "lg"} ShadowSize
+ * @typedef {{ min_px: number, max_px: number, min_remaining_px: number, default_px: number, on_resize: UiActionTarget }} WidthResize
  * @typedef {{ channel: string, payload?: unknown, preview_label?: string }} DragSpec
  * @typedef {{ channel: string, service: string, plugin_id?: string, action_id: string, payload?: unknown }} DropSpec
  * @typedef {"standard" | "virtualized_top" | "virtualized_tail"} ScrollMode
@@ -46,7 +47,7 @@
  *   hover_timestamp_ms?: number,
  *   window_region?: "none" | "drag", colors?: NodeColors, position?: PositionSpec,
  *   overflow?: OverflowMode, z_index?: number, opacity?: number, shadow?: ShadowSize,
- *   drag?: DragSpec, drop?: DropSpec,
+ *   drag?: DragSpec, drop?: DropSpec, resize_width?: WidthResize,
  *   font_family?: "sans" | "serif" | "mono", italic?: boolean, change_action?: string,
  * }} NodeStyle
  *
