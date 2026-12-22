@@ -769,7 +769,7 @@ fn search_filters_threads_and_clear_resets_inline_input() {
 }
 
 #[test]
-fn new_thread_clears_selection_and_defaults_to_no_workspace() {
+fn new_thread_clears_selection_and_remembers_last_workspace() {
     let host = FakeHost::default();
     host.seed_project("main");
     host.seed_runtimes(runtime_list(RuntimeReadiness::Ready, "local"));
@@ -783,8 +783,9 @@ fn new_thread_clears_selection_and_defaults_to_no_workspace() {
         host.projects
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .active_project_id,
-        None
+            .active_project_id
+            .as_deref(),
+        Some("nacho")
     );
     let sessions = host
         .sessions
@@ -807,14 +808,37 @@ fn new_thread_clears_selection_and_defaults_to_no_workspace() {
 }
 
 #[test]
+fn new_thread_without_previous_workspace_stays_on_no_workspace() {
+    let host = FakeHost::default();
+    let response = action(&host, "new_thread", Value::Null);
+    assert!(response.ok);
+    assert_eq!(
+        host.projects
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .active_project_id,
+        None
+    );
+}
+
+#[test]
 fn delete_session_removes_thread_and_clears_selection() {
     let host = FakeHost::default();
+    host.seed_project("main");
     host.seed_session("sess-1", "First", None);
     host.seed_session("sess-2", "Second", None);
     host.select("sess-1");
     let res = action(&host, "delete_session", json!({ "session_id": "sess-1" }));
     assert!(res.ok);
     assert!(host.studio()["selected_session_id"].is_null());
+    assert_eq!(
+        host.projects
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .active_project_id
+            .as_deref(),
+        Some("nacho")
+    );
     let tree = render(&host);
     assert!(!tree.contains("First"));
     assert!(tree.contains("Second"));
@@ -824,12 +848,21 @@ fn delete_session_removes_thread_and_clears_selection() {
 #[test]
 fn archive_and_restore_thread_updates_archived_dock() {
     let host = FakeHost::default();
+    host.seed_project("main");
     host.seed_session("sess-1", "First", None);
     host.seed_session("sess-2", "Second", None);
     host.select("sess-1");
     let res = action(&host, "archive_session", json!({ "session_id": "sess-1" }));
     assert!(res.ok);
     assert!(host.studio()["selected_session_id"].is_null());
+    assert_eq!(
+        host.projects
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .active_project_id
+            .as_deref(),
+        Some("nacho")
+    );
     let collapsed = render(&host);
     assert!(!collapsed.contains("First"));
     assert!(collapsed.contains("Second"));

@@ -158,11 +158,10 @@ async fn navigation<H: Host>(host: &H, req: &UiActionReq) -> Result<UiActionRes,
 
 async fn new_thread<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
     let project = state::payload_string(payload, "project_id").unwrap_or_default();
-    let result = host
-        .call(services::PROJECTS, "select", json!({"project_id": project}))
-        .await;
-    if let Err(error) = result
-        && !project.is_empty()
+    if !project.is_empty()
+        && let Err(error) = host
+            .call(services::PROJECTS, "select", json!({"project_id": project}))
+            .await
     {
         return Ok(failed(error.message));
     }
@@ -212,9 +211,6 @@ async fn delete_session<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
     if studio.selected_session_id.as_deref() == Some(id.as_str()) {
         studio.selected_session_id = None;
         state::save(host, &studio).await?;
-        let _ = host
-            .call(services::PROJECTS, "select", json!({"project_id": ""}))
-            .await;
     }
     state::emit_updated(host).await?;
     Ok(done(json!({ "deleted": id })))
