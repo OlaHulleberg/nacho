@@ -1,16 +1,15 @@
 #![allow(clippy::unwrap_used)]
 
-use std::sync::Arc;
+use axum::{Json, Router, extract::State, routing::get};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nacho_contracts::services;
-use nacho_host_local::{boot_full_kernel, build_router_with_token};
+use nacho_host_local::boot_full_kernel;
 use nacho_kernel::{Kernel, Payload};
 use serde_json::{Value, json};
 
 const BODY: &str = r#"{"repository":{"full_name":"octo/review"},"action":"opened","number":42}"#;
-const SIGNATURE: &str = "sha256=bcb26042f5280646ed2df9cf1618d58bfb63aaa10a4e1da875ab08999e4c85b1";
-
 async fn call(kernel: &Kernel, service: &str, method: &str, input: Value) -> Value {
     kernel
         .call_service(service, method, Payload::json(&input).unwrap())
@@ -55,30 +54,65 @@ async fn setup(kernel: &Kernel) -> Value {
         }
     })).await;
     assert_eq!(result["ok"], true, "{result}");
-    let listener: Value = serde_json::from_str(result["output"].as_str().unwrap()).unwrap();
-    let binding = listener["secret_binding"].clone();
-    let plugin = nacho_github::GithubNativePlugin::new().with_webhook_secrets(move |name| {
-        (binding == name).then(|| "test-hook-signing-key-only".into())
-    });
-    kernel
-        .reload_plugin("nacho.github", Arc::new(plugin), None)
-        .await
-        .unwrap();
-    listener
+    serde_json::from_str(result["output"].as_str().unwrap()).unwrap()
 }
 
-async fn post(url: &str, body: &str) -> u16 {
-    reqwest::Client::new()
-        .post(url)
-        .header("X-GitHub-Event", "pull_request")
-        .header("X-GitHub-Delivery", "test-delivery")
-        .header("X-Hub-Signature-256", SIGNATURE)
-        .body(body.to_owned())
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .as_u16()
+type Calls = Arc<Mutex<Vec<Value>>>;
+
+async fn account() -> Json<Value> {
+    Json(
+        json!({"connected":true,"account":"octocat","credential_generation":1,
+        "policy_revision":7,"policy":"full_access"}),
+    )
+}
+
+async fn integration(State(calls): State<Calls>, Json(input): Json<Value>) -> Json<Value> {
+    let payload = &input["payload"];
+    let mut calls = calls.lock().unwrap();
+    calls.push(input.clone());
+    if input["action"] == "sync-hook" {
+        return Json(json!({"hook_id":123,"local":true,"deleted":payload["delete"]}));
+    }
+    assert_eq!(input["action"], "pull-hook");
+    if payload["ack"].is_string() || calls.iter().any(|c| c["payload"]["ack"] == "1") {
+        return Json(json!({"request":null}));
+    }
+    Json(json!({"receipt":"1","request":{
+        "session":"review","id":payload["id"],"delivery":"test-1","event":"pull_request","body":BODY
+    }}))
+}
+
+async fn configure(kernel: &Kernel) -> Calls {
+    let calls = Calls::default();
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", socket.local_addr().unwrap());
+    let router = Router::new()
+        .route("/ui/integrations/github", get(account).post(integration))
+        .with_state(calls.clone());
+    tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+    call(
+        kernel,
+        services::STORAGE,
+        "kv_put",
+        json!({
+            "namespace":"runtime_cf","key":"config","value":{
+                "worker_url":base,"account":"test","device_id":"test","api_token":"ndev_test"
+            }
+        }),
+    )
+    .await;
+    call(
+        kernel,
+        services::RUNTIMES,
+        "register",
+        json!({"target":{
+            "id":"cloudflare","label":"Cloud","plugin_id":"nacho.runtime.cloudflare",
+            "service":"service.runtime.cloudflare","icon":"cloud","description":"",
+            "readiness":"ready","capabilities":["integration_settings_v1"]
+        }}),
+    )
+    .await;
+    calls
 }
 
 async fn wait_for_wake(kernel: &Kernel, id: &Value) -> Result<(), String> {
@@ -119,22 +153,53 @@ async fn wait_for_wake(kernel: &Kernel, id: &Value) -> Result<(), String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn signed_post_only_wakes_target_once_and_normal_routes_stay_private() {
-    let (kernel, rpc) = boot_full_kernel(None).await.unwrap();
+async fn managed_hook_roundtrip_through_tools_and_desktop_worker_bridge() {
+    let (kernel, _rpc) = boot_full_kernel(None).await.unwrap();
+    let calls = configure(&kernel).await;
     let listener = setup(&kernel).await;
-    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", socket.local_addr().unwrap());
-    let router = build_router_with_token(kernel.clone(), rpc, Some("private".into()));
-    tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
-    let url = format!("{base}{}", listener["webhook_url"].as_str().unwrap());
-    assert_eq!(
-        post(&format!("{base}/sessions/review/turn"), BODY).await,
-        401
-    );
-    assert_eq!(post(&url, &"x".repeat(1_048_577)).await, 413);
-    assert_eq!(post(&url, &format!("{BODY} ")).await, 401);
-    assert_eq!(post(&url.replace("/review/", "/other/"), BODY).await, 401);
-    assert_eq!(post(&url, BODY).await, 202);
-    assert_eq!(post(&url, BODY).await, 204);
+    assert_eq!(listener["hook_id"], 123);
+    assert_eq!(listener["delivery"], "desktop");
+    assert_eq!(listener["status"], "active");
+    assert!(!listener.to_string().contains("secret"));
     wait_for_wake(&kernel, &listener["id"]).await.unwrap();
+    let recorded = calls.lock().unwrap().clone();
+    assert_eq!(recorded[0]["action"], "sync-hook");
+    let payload = &recorded[0]["payload"];
+    assert_eq!(payload["expected_generation"], 1);
+    assert_eq!(payload["expected_policy_revision"], 7);
+    assert_eq!(payload["repository"], "octo/review");
+    assert_eq!(payload["events"], json!(["pull_request"]));
+    assert_eq!(payload["active"], true);
+    assert!(recorded.iter().any(|c| c["payload"]["ack"] == "1"));
+    for (service, method) in [
+        (services::GITHUB, "sync_hook"),
+        (services::GITHUB, "submit_listener"),
+        (services::AUTOMATIONS, "apply_listener"),
+        (services::AUTOMATIONS, "receive_webhook"),
+        (services::GITHUB, "pull_hook"),
+    ] {
+        assert!(
+            kernel
+                .call_service(service, method, Payload::json(payload).unwrap())
+                .await
+                .is_err()
+        );
+    }
+    let removed = call(
+        &kernel,
+        services::TOOLS,
+        "invoke",
+        json!({
+            "session_id":"review","tool_name":"listener_delete","arguments":{"id":listener["id"]}
+        }),
+    )
+    .await;
+    assert_eq!(removed["ok"], true, "{removed}");
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c["payload"]["delete"] == true)
+    );
 }

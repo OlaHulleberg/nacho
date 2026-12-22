@@ -105,7 +105,7 @@ pub(crate) struct RepoIdentity {
     pub full_name: String,
 }
 
-fn now_ms() -> i64 {
+pub(super) fn now_ms() -> i64 {
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
         js_sys::Date::now().max(0.0) as i64

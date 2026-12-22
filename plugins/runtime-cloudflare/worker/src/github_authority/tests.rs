@@ -20,6 +20,8 @@ use super::db::Db;
 use super::host::{AuthorityHost, HostError, HostFuture};
 use super::service;
 
+mod hooks;
+
 struct FakeHost {
     requests: Mutex<Vec<Value>>,
     responses: Mutex<VecDeque<HttpResponse>>,
@@ -47,8 +49,12 @@ impl FakeHost {
         if service_name != services::HTTP || method != "request_no_redirect" {
             return Err(HostError::new("unexpected", format!("{service_name}.{method}")));
         }
+        let hook_url = input["body"]
+            .as_str()
+            .and_then(|body| serde_json::from_str::<Value>(body).ok())
+            .map(|body| body["config"]["url"].clone());
         self.requests.lock().unwrap().push(input);
-        let response = self
+        let mut response = self
             .responses
             .lock()
             .unwrap()
@@ -58,6 +64,9 @@ impl FakeHost {
                 headers: BTreeMap::new(),
                 body: "{}".to_owned(),
             });
+        if response.body == r#""echo-hook""# {
+            response.body = json!({"id":123,"config":{"url":hook_url}}).to_string();
+        }
         serde_json::to_value(response).map_err(|_| HostError::new("encode", "encode"))
     }
 }

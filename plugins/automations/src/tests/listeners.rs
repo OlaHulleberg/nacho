@@ -38,7 +38,6 @@ fn request(id: &str, number: u64) -> webhook::Request {
         event: "pull_request".into(),
         delivery: format!("test-{number}"),
         body: payload(number).to_string(),
-        signature: "s".repeat(71),
     }
 }
 
@@ -47,19 +46,13 @@ fn deliver(host: &FakeHost, req: webhook::Request) -> u16 {
 }
 
 #[test]
-fn authenticates_and_filters_before_scheduling_delivery() {
+fn scopes_and_filters_before_scheduling_delivery() {
     let host = FakeHost::default();
     let item = tool(&host, "create", config()).unwrap();
     let id = item["id"].as_str().unwrap();
-    assert!(item["webhook_url"].as_str().unwrap().ends_with(id));
-    assert_ne!(
-        webhook::binding("review", id),
-        webhook::binding("other", id)
-    );
-    assert!(webhook::binding("review", &format!("{id}/extra")).is_none());
-    let mut invalid = request(id, 1);
-    invalid.signature.clear();
-    assert_eq!(deliver(&host, invalid), 401);
+    assert_eq!(item["hook_id"], 42);
+    assert!(item.get("webhook_url").is_none());
+    assert!(item.get("secret_binding").is_none());
     let mut wrong = request(id, 1);
     wrong.session = "elsewhere".into();
     assert_eq!(deliver(&host, wrong), 404);
@@ -239,4 +232,51 @@ fn expired_or_paused_inbox_does_not_send_and_overflow_is_explicit() {
     run(listener::tick(&host, id)).unwrap();
     assert!(host.sent.lock().unwrap().is_empty());
     assert_eq!(deliver(&host, request(id, 17)), 410);
+}
+
+#[test]
+fn failed_setup_can_be_resumed_without_changing_identity_or_leaking_prompts() {
+    let host = FakeHost::default();
+    host.fail_sync
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let error = tool(&host, "create", config()).unwrap_err();
+    assert!(error.message.contains("Webhooks: write required"));
+    let items = tool(&host, "list", json!({})).unwrap();
+    let item = &items["listeners"][0];
+    assert_eq!(item["status"], "setup_failed");
+    let id = item["id"].as_str().unwrap();
+    assert_eq!(deliver(&host, request(id, 1)), 410);
+    assert!(host.timers.lock().unwrap().is_empty());
+    let first = host.syncs.lock().unwrap()[0].clone();
+    assert_eq!(first["events"], json!(["pull_request", "push"]));
+    assert!(first.get("code").is_none());
+    assert!(first.get("prompt").is_none());
+    host.fail_sync
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let resumed = tool(&host, "resume", json!({"id":id})).unwrap();
+    assert_eq!(resumed["id"], id);
+    assert_eq!(resumed["status"], "active");
+    assert_eq!(deliver(&host, request(id, 1)), 202);
+    host.fail_sync
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(tool(&host, "delete", json!({"id":id})).is_err());
+    let items = tool(&host, "list", json!({})).unwrap();
+    assert_eq!(items["listeners"][0]["pending_count"], 1);
+    assert_eq!(items["listeners"][0]["last_status"], "sync_failed");
+}
+
+#[test]
+fn delayed_approval_cannot_override_newer_listener_changes() {
+    let host = FakeHost::default();
+    let item = tool(&host, "create", config()).unwrap();
+    let id = item["id"].as_str().unwrap();
+    let stale = json!({"plan":{"id":id, "session":"review", "action":"listener_delete",
+        "config":config(), "revision":1}});
+    tool(&host, "update", json!({"id":id, "events":["push"]})).unwrap();
+    assert_eq!(
+        run(listener::apply(&host, stale)).unwrap_err().code,
+        "conflict"
+    );
+    assert_eq!(host.syncs.lock().unwrap().len(), 2);
+    assert_eq!(host.syncs.lock().unwrap()[1]["events"], json!(["push"]));
 }

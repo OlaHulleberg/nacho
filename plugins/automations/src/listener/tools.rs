@@ -1,9 +1,7 @@
 use nacho_contracts::llm::ToolDef;
-use nacho_contracts::storage::KvDeleteReq;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
 
 use super::*;
-use crate::host::call_void;
 use crate::tools::ok_json;
 use filter::invalid;
 
@@ -18,6 +16,9 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         "expires_at_ms": {"type":"integer","minimum":1}
     });
     let mut update = properties.clone();
+    if let Some(fields) = update.as_object_mut() {
+        fields.remove("repository");
+    }
     update["id"] = json!({"type":"string"});
     for field in ["prompt", "code", "max_runs", "expires_at_ms"] {
         update[field]["type"] = json!([properties[field]["type"], "null"]);
@@ -25,17 +26,17 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
     let mut defs = vec![
         ToolDef {
             name: "listener_create".into(),
-            description: "Wake this thread on signed GitHub webhooks. Provide prompt and/or code. Return webhook_url and secret_binding to user for setup; never ask for or print a secret.".into(),
+            description: "Wake this top-level thread on signed GitHub events. Provide prompt and/or code. Nacho registers the webhook automatically using the connected Worker and Settings → GitHub (Webhooks: write). Never ask for secrets or manual hook setup.".into(),
             parameters: json!({"type":"object","properties":properties,"required":["name","repository","events"]}),
         },
         ToolDef {
             name: "listener_update".into(),
-            description: "Change this thread's listener. Omitted fields stay unchanged; null removes optional fields.".into(),
+            description: "Update this listener and sync event subscriptions. To change repository create a new listener. Omitted fields stay unchanged; null removes optional fields.".into(),
             parameters: json!({"type":"object","properties":update,"required":["id"]}),
         },
         ToolDef {
             name: "listener_list".into(),
-            description: "List this thread's GitHub listeners, configuration, URLs, pending counts and last results.".into(),
+            description: "List this thread's GitHub listeners, configuration, managed hook IDs, pending counts and last results.".into(),
             parameters: json!({"type":"object","properties":{}}),
         },
         ToolDef {
@@ -66,7 +67,7 @@ pub(crate) async fn invoke(
     if !webhook::valid_session(session) {
         return Err(invalid("Create listeners from the target thread"));
     }
-    let args = request.arguments;
+    let args = &request.arguments;
     let action = request.tool_name.as_str();
     if action == "listener_list" {
         let items: Vec<_> = list(host)
@@ -81,11 +82,9 @@ pub(crate) async fn invoke(
         ));
     }
     if action == "listener_create" {
-        let item = create(host, session, decode(args)?).await?;
-        return Ok(ok_json(
-            format!("Created listener {}", item.id),
-            &item.view(host),
-        ));
+        let config: filter::Config = decode(args.clone())?;
+        config.validate()?;
+        return managed::submit(host, request, config, None).await;
     }
     let id = args["id"].as_str().ok_or_else(|| invalid("id required"))?;
     let item = load(host, id)
@@ -104,21 +103,15 @@ pub(crate) async fn invoke(
                 &json!({"matches":preview.is_some(),"prompt":preview}),
             ))
         }
-        "listener_delete" => {
-            let req = KvDeleteReq {
-                namespace: NS.into(),
-                key: id.into(),
-            };
-            call_void(host, services::STORAGE, "kv_delete", &req).await?;
-            let result = json!({"deleted":true, "id":id});
-            let _ = host.emit(crate::manifest::UI_TOPIC, result.clone()).await;
-            Ok(ok_json(format!("Deleted listener {id}"), &result))
+        "listener_update" | "listener_pause" | "listener_resume" | "listener_delete" => {
+            let config = updated(&item, action, args)?;
+            managed::submit(host, request, config, Some(item)).await
         }
-        _ => update(host, item, action, args).await,
+        _ => Err(invalid("Unknown listener action")),
     }
 }
 
-async fn create(
+pub(super) fn create(
     host: &impl Host,
     session: &str,
     config: filter::Config,
@@ -131,7 +124,11 @@ async fn create(
         target_session_id: session.into(),
         config,
         created_at_ms: host.now_ms(),
-        enabled: true,
+        enabled: false,
+        local: false,
+        hook_id: None,
+        revision: 0,
+        changing_until: 0,
         run_count: 0,
         last_event: None,
         last_run_at_ms: None,
@@ -140,47 +137,26 @@ async fn create(
         receipts: VecDeque::new(),
         pending: VecDeque::new(),
     };
-    if !save(host, None, &item).await? {
-        return Err(conflict());
-    }
-    changed(host, &item).await;
     Ok(item)
 }
 
-async fn update(
-    host: &impl Host,
-    item: Listener,
-    action: &str,
-    args: Value,
-) -> Result<InvokeToolRes, HostError> {
-    let mut next = item.clone();
-    match action {
-        "listener_pause" => next.enabled = false,
-        "listener_resume" => next.enabled = true,
-        "listener_update" => {
-            let mut config = encode(&item.config)?;
-            for (key, value) in args
-                .as_object()
-                .ok_or_else(|| invalid("Invalid arguments"))?
-            {
-                if key != "id" {
-                    config[key] = value.clone();
-                }
-            }
-            next.config = decode(config)?;
-            next.config.validate()?;
+fn updated(item: &Listener, action: &str, args: &Value) -> Result<filter::Config, HostError> {
+    if action != "listener_update" {
+        return Ok(item.config.clone());
+    }
+    let mut config = encode(&item.config)?;
+    for (key, value) in args
+        .as_object()
+        .ok_or_else(|| invalid("Invalid arguments"))?
+    {
+        if key != "id" {
+            config[key] = value.clone();
         }
-        _ => return Err(invalid("Unknown listener action")),
     }
-    if !save(host, Some(&item), &next).await? {
-        return Err(conflict());
+    let next: filter::Config = decode(config)?;
+    if next.repository != item.config.repository {
+        return Err(invalid("Create a new listener to change repositories"));
     }
-    if next.enabled && !next.pending.is_empty() {
-        delivery::arm(host, &item.id, 100).await?;
-    }
-    changed(host, &next).await;
-    Ok(ok_json(
-        format!("Updated listener {}", item.id),
-        &next.view(host),
-    ))
+    next.validate()?;
+    Ok(next)
 }

@@ -1,6 +1,11 @@
 # Wake a Nacho thread from GitHub
 
-Create the listener **in the top-level reviewer thread**. That thread owns the URL, filters and queue. A cloud thread can receive events with the desktop closed. Local listeners need the host running and an HTTPS reverse proxy forwarding only the individual hook path. This is a direct GitHub webhook, not polling or a T3 Connect dependency.
+Ask a top-level thread to **listen for new PRs on OlaHulleberg/nacho, ignore drafts and bots, and review each new head**. Nacho creates and manages a signed webhook for you. There is no repository Webhooks page to visit, URL to paste, signing secret to copy, tunnel or T3 Connect account to set up.
+
+Use **Settings → GitHub** to connect GitHub to your updated Nacho Worker. The Worker needs a public HTTPS address. The connected account needs access to the repository and permission to manage its webhooks. For a GitHub App or fine-grained token this is [Webhooks: read and write](https://docs.github.com/en/rest/repos/webhooks#create-a-repository-webhook). If an installation lacks that permission, the app owner must request it and the installation owner may need to approve it. A token with the required permission is another option. Never put a token in the chat.
+
+- **Cloud thread:** GitHub sends events to the Worker. It verifies the signature and forwards directly to the owning thread, even with the desktop closed.
+- **Desktop thread:** the same Worker holds signed deliveries for the creating device. The running desktop checks its authenticated inbox about every 15 seconds, drains backlogs faster and retries connection failures after a minute. It does not poll GitHub or expose a local server. Use a cloud thread for an always-on reviewer.
 
 ## Example: a reviewer
 
@@ -26,16 +31,17 @@ For just new issues, no script is necessary:
 {"name":"Triage","repository":"OlaHulleberg/nacho","events":["issues.opened"],"prompt":"Triage {{repository}}#{{number}}."}
 ```
 
-## Connect the hook
+## Approve and preview
 
-1. Deploy the updated Worker (or restart the updated local host). The listener result includes `webhook_url` and `secret_binding`. If the URL is relative, prepend the public HTTPS origin of that host. Check the hostname yourself. Never expose the local RPC, service or session APIs through the public proxy.
-2. Generate a **different high-entropy secret per listener**, e.g. 32 random bytes encoded as hex in a password manager. Set it as a Worker **secret** named exactly like the returned `NACHO_HOOK_…` binding on the owning Worker. For local, set that environment variable before starting the host with the same database. Only use a trusted host: local subprocesses can inherit its environment. Do not send the value to the agent, put it in a tool call, or add it to the URL.
-3. In [GitHub repository settings → Webhooks](https://docs.github.com/en/webhooks/using-webhooks/creating-webhooks), add the URL, select **application/json**, enter the same secret and keep SSL verification enabled. Select the corresponding event families (not actions). For the reviewer above: Pull requests, Issue comments, Pull request review comments, Issues, Pushes. PR conversation comments are issue comments; inline comments are review comments. New commits to an existing PR use `pull_request.synchronize`; use `push` for direct branch updates.
-4. Check the ping in Recent Deliveries (204, no turn). Test the script with `listener_test` in the same thread, e.g.:
-   ```json
-   {"id":"listener-…","event":"pull_request","payload":{"repository":{"full_name":"OlaHulleberg/nacho"},"action":"opened","number":42,"sender":{"type":"User"},"pull_request":{"draft":false,"head":{"sha":"abc123"}}}}
-   ```
-   Preview runs only the filters and rendering, not signature checks or delivery. A real match returns 202 and queues the rendered prompt. Expand **Automation** in the transcript to read it. If the thread is busy, the prompt is steered into its inbox.
+Listener changes follow Nacho's GitHub write policy for that repository. With **Ask before writing**, review the request in **For you** and accept once (unless already approved for this thread). Full access runs immediately. Read-only blocks changes. Nacho registers one hook per listener with the needed event families, JSON delivery, TLS verification and a new random secret stored by the Worker. Only the hook ID and listener state are returned. Existing hooks, including T3 Connect hooks, are separate and untouched.
+
+Use `listener_list` to check for `active`, then `listener_test` in the same thread to preview a sample without dispatching a turn:
+
+```json
+{"id":"listener-…","event":"pull_request","payload":{"repository":{"full_name":"OlaHulleberg/nacho"},"action":"opened","number":42,"sender":{"type":"User"},"pull_request":{"draft":false,"head":{"sha":"abc123"}}}}
+```
+
+Preview tests filtering and rendering only. GitHub's initial ping never wakes the thread. When a real event matches, expand **Automation** in the transcript to read the prompt. If the thread is busy, the prompt is steered into its inbox. During migration, avoid having both reviewers post on the same events.
 
 ## Filters and prompts
 
@@ -59,10 +65,17 @@ if event == "issue_comment" && action == "created"
 
 ## Operations
 
-`listener_list` shows configuration, status, last result/error and pending count. `listener_update` takes the id plus changed fields; null clears optional fields. Update the GitHub subscription too if you add event families. `listener_pause` stops intake and holds queued work; `listener_resume` resumes it. Already dispatched work is not cancelled. `listener_delete` drops the listener and pending work; remove the corresponding GitHub webhook and Worker secret separately. To rotate, pause, replace both secrets, resume, and redeliver missed events. The URL and binding name are not credentials.
+Use these tools in the owning thread:
+
+- `listener_list` shows the ID, configuration, delivery mode, hook ID, status, last result/error and pending prompt count.
+- `listener_update` takes the ID and changed fields. Null clears optional fields. Changes to events update the GitHub subscription too. Create a new listener to change repositories.
+- `listener_pause` deactivates the hook and holds queued work. `listener_resume` resynchronizes and enables it. Already dispatched work is not cancelled.
+- `listener_delete` removes the managed GitHub webhook, signing key, inbox and pending work. Delete before discarding a thread or disconnecting GitHub. If a change fails, check `last_error`, correct permissions or connectivity, then retry it. For `setup_failed`, use `listener_resume` with the original ID rather than creating a duplicate. Reconnecting GitHub changes the credential generation; resume listeners to bind them again.
 
 Optional `max_runs` limits dispatched wakes, not filtered events. `expires_at_ms` is an absolute Unix time in milliseconds. Use `schedule_create` separately for periodic sweeps (e.g. `{"name":"Daily sweep","cron":"0 9 * * 1-5","prompt":"Review outstanding PRs."}`, UTC). Schedule and monitor wakes also use folded messages.
 
-Only signed POSTs to `/sessions/{session_id}/hooks/{listener_id}` are processed. Invalid signatures return 401, malformed deliveries 400, large bodies (>1 MiB) 413, missing listeners 404, inactive listeners 410, script errors 422, full queues 429 and unavailable services 503. Check the binding if you see 401. Filtered, duplicate and ping deliveries return 204. Use GitHub's manual redelivery after fixing failures.
+## Delivery limits
 
-The plugin remembers the latest 256 delivery IDs and body digests per listener and stores up to 16 pending prompts, not whole webhook bodies. Compare-and-set protects concurrent intake. Timer wakes resume pending work after restart. Delivery errors retry up to three attempts, then release the replay key for manual redelivery. A dispatch means the thread accepted the message, not that the model finished successfully. A crash between dispatch and acknowledgement can cause a repeat; make reviewer actions idempotent.
+The Worker accepts only signed GitHub POSTs at its generated callback. Bodies over 1 MiB are rejected. Desktop inboxes hold up to 32 raw deliveries per listener until acknowledged; entries older than 24 hours are discarded on inbox activity. Desktop HTTP 202 means queued for pickup, not yet filtered. Cloud HTTP 202 means the prompt was queued. A bad signature returns 401, a full queue 429, and an unavailable listener or service may return 404, 410 or 503. Check `listener_list` for script errors. After correcting failures, use GitHub redelivery if needed.
+
+The automations plugin remembers the latest 256 delivery IDs and body digests per listener and stores up to 16 pending prompts. Compare-and-set protects concurrent intake. Timer wakes resume pending work after restart. Delivery errors retry up to three attempts, then release the replay key for redelivery. A dispatch means the thread accepted the message, not that the model finished successfully. A crash between dispatch and acknowledgement can cause a repeat; make reviewer actions idempotent. Limits stop wakes, not the repository subscription. Delete finished listeners to reclaim their hooks.

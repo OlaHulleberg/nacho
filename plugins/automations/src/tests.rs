@@ -25,6 +25,8 @@ struct FakeHost {
     timers: Mutex<Vec<Value>>,
     time_offset: std::sync::atomic::AtomicU64,
     fail_dispatch: bool,
+    fail_sync: std::sync::atomic::AtomicBool,
+    syncs: Mutex<Vec<Value>>,
     running: bool,
     steer: Mutex<Vec<Value>>,
     cancelled: Mutex<Vec<Value>>,
@@ -127,8 +129,20 @@ impl Host for FakeHost {
                     "backend_used": "isolate"
                 }))
             }
-            services::GITHUB if method == "verify_webhook" => {
-                Ok(json!(input["signature"] == "s".repeat(71)))
+            services::GITHUB if method == "submit_listener" => {
+                return Box::pin(async move {
+                    let result =
+                        crate::listener::apply(self, json!({"plan":input["arguments"]})).await?;
+                    Ok(json!(crate::tools::ok_json("Synced".into(), &result)))
+                });
+            }
+            services::GITHUB if method == "sync_hook" => {
+                self.syncs.lock().unwrap().push(input.clone());
+                if self.fail_sync.load(std::sync::atomic::Ordering::Relaxed) {
+                    Err(HostError::new("github_webhook", "Webhooks: write required"))
+                } else {
+                    Ok(json!({"hook_id":42,"deleted":input["delete"]}))
+                }
             }
             services::RUNTIMES if method == "steer" => {
                 self.steer.lock().unwrap().push(input);

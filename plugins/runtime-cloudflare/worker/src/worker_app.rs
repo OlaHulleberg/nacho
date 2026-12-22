@@ -550,9 +550,16 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
         return not_found_response();
     }
     req.headers_mut()?.delete(PUBLIC_ORIGIN_HEADER)?;
-    if webhooks::public_route(&req, &env, &path) {
+    if webhooks::route(&req).is_some() {
         req.headers_mut()?.delete(account::edge::DEVICE)?;
-    } else if let Some(denied) = account::edge::authorize(&mut req, &env, &path).await? {
+        let namespace = env.durable_object(SESSION_BINDING)?;
+        return namespace
+            .id_from_name(UI_OBJECT)?
+            .get_stub()?
+            .fetch_with_request(req)
+            .await;
+    }
+    if let Some(denied) = account::edge::authorize(&mut req, &env, &path).await? {
         return Ok(denied);
     }
     attach_public_origin(&mut req, &path)?;
@@ -592,6 +599,7 @@ pub struct NachoSessionDo {
     turn_heartbeat: Arc<AtomicU64>,
     vfs_tracker_ready: std::cell::Cell<bool>,
     origin: Arc<std::sync::OnceLock<String>>,
+    automations: Arc<nacho_automations::AutomationsNativePlugin>,
     kernel: std::cell::OnceCell<Kernel>,
     boot: LeaseLock,
     alarms: Arc<alarm::Owner>,
@@ -1160,6 +1168,9 @@ impl NachoSessionDo {
 
     async fn dispatch(&self, req: &mut Request) -> Result<Response, KernelError> {
         let path = req.path();
+        if let Some(response) = webhooks::dispatch(self, req).await {
+            return response;
+        }
         if path == "/internal/output-ticket" && self.role == Role::Session {
             return crate::output_ticket::resolve(&self.state, req);
         }
@@ -1334,9 +1345,6 @@ impl NachoSessionDo {
             }
             "compute/sleep" => self.compute_sleep(kernel, session_id).await,
             "mcp" => self.handle_mcp(kernel, session_id, req).await,
-            route if route.starts_with("hooks/") && self.role == Role::Session => {
-                webhooks::receive(kernel, session_id, &route[6..], req).await.map_err(worker_failure)
-            }
             "ui/action" => self.ui_action(kernel, req).await,
             service_path if service_path.starts_with("service/") => {
                 self.call_service(kernel, service_path, req).await
@@ -1360,6 +1368,10 @@ impl DurableObject for NachoSessionDo {
         let turns = turns::TurnHost::new(state.clone(), env.clone(), hub.clone());
         let last_turn = Rc::new(std::cell::Cell::new(None));
         let turn_heartbeat = Arc::new(AtomicU64::new(0));
+        let origin = Arc::default();
+        let automations = Arc::new(
+            nacho_automations::AutomationsNativePlugin::new().with_origin(Arc::clone(&origin)),
+        );
         Self {
             role,
             account_ready: Default::default(),
@@ -1367,7 +1379,8 @@ impl DurableObject for NachoSessionDo {
             last_turn: last_turn.clone(),
             turn_heartbeat: turn_heartbeat.clone(),
             vfs_tracker_ready: std::cell::Cell::new(false),
-            origin: Arc::default(),
+            origin,
+            automations,
             kernel: std::cell::OnceCell::new(),
             boot: LeaseLock::default(),
             alarms: Arc::new(alarm::Owner::new(

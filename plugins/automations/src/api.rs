@@ -55,7 +55,6 @@ pub(crate) async fn dispatch<H: Host>(
     match method {
         "invoke_tool" => encode(&tools::invoke_tool(host, decode(input)?).await?),
         "list" => encode(&list_all(host).await?),
-        "receive_webhook" => encode(&crate::listener::receive(host, decode(input)?).await?),
         "tick" => {
             tick(host).await;
             Ok(Value::Null)

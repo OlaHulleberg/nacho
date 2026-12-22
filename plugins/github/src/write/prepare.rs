@@ -24,6 +24,7 @@ pub(crate) async fn prepare<H: Host>(
     arguments: Value,
 ) -> Result<PreparedWrite, HostError> {
     match tool_name {
+        "github_listener" => prepare_listener(session_id, arguments),
         "github_create_repo" => prepare_create_repo(cfg, decode(arguments)?),
         "github_create_branch" => prepare_create_branch(host, cfg, decode(arguments)?).await,
         "github_put_file" => prepare_put_file(host, cfg, decode(arguments)?).await,
@@ -369,4 +370,43 @@ fn permission_warning(cfg: &GithubConfig, owner: &str, repo: &str) -> String {
         "GitHub account {} cannot write to {owner}/{repo}. Connect a write-capable account in Settings → GitHub, then retry.",
         client::account_label(cfg)
     )
+}
+
+fn prepare_listener(session: &str, plan: Value) -> Result<PreparedWrite, HostError> {
+    let bad = || HostError::new("invalid_listener", "Invalid listener change");
+    let (owner, repo) = plan["config"]["repository"]
+        .as_str()
+        .and_then(|s| s.split_once('/'))
+        .ok_or_else(bad)?;
+    validate_repo(owner, repo)?;
+    if plan["session"] != session {
+        return Err(bad());
+    }
+    let verb = match plan["action"].as_str() {
+        Some("listener_create") => "Create",
+        Some("listener_pause") => "Pause",
+        Some("listener_resume") => "Enable",
+        Some("listener_update") => "Update",
+        Some("listener_delete") => "Remove",
+        _ => return Err(bad()),
+    };
+    let events = plan["config"]["events"]
+        .as_array()
+        .ok_or_else(bad)?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(PreparedWrite {
+        summary: format!("{verb} GitHub webhook on {owner}/{repo}"),
+        detail: format!(
+            "GitHub sends event payloads to your Nacho Worker for this thread. Events: {events}"
+        ),
+        warning: None,
+        op: WriteOp::Listener {
+            owner: owner.to_owned(),
+            repo: repo.to_owned(),
+            plan,
+        },
+    })
 }

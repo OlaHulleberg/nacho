@@ -27,12 +27,7 @@ pub(super) fn invalid(message: impl Into<String>) -> HostError {
     HostError::new("invalid_listener", message)
 }
 
-pub(super) fn valid_event(event: &str) -> bool {
-    (1..=80).contains(&event.len())
-        && event
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b == b'_' || b.is_ascii_digit())
-}
+pub(super) use crate::webhook::valid_event;
 
 fn valid_selector(selector: &str) -> bool {
     let (event, action) = selector.split_once('.').unwrap_or((selector, "any"));
@@ -43,6 +38,7 @@ fn valid_repo(repo: &str) -> bool {
     repo.split_once('/').is_some_and(|(owner, name)| {
         [owner, name].iter().all(|part| {
             (1..=100).contains(&part.len())
+                && !matches!(*part, "." | "..")
                 && part
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))

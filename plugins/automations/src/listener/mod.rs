@@ -1,6 +1,10 @@
 mod delivery;
 mod filter;
+mod managed;
+mod relay;
 mod tools;
+pub(crate) use managed::apply;
+pub(crate) use relay::{POLL, poll};
 
 use std::collections::VecDeque;
 
@@ -41,6 +45,14 @@ struct Listener {
     target_session_id: String,
     config: filter::Config,
     enabled: bool,
+    #[serde(default)]
+    revision: u64,
+    #[serde(default)]
+    changing_until: u64,
+    #[serde(default)]
+    local: bool,
+    #[serde(default)]
+    hook_id: Option<u64>,
     created_at_ms: u64,
     run_count: u64,
     last_event: Option<String>,
@@ -62,15 +74,20 @@ impl Listener {
 
     fn view(&self, host: &impl Host) -> Value {
         let session = &self.target_session_id;
-        let path = format!("/sessions/{session}/hooks/{}", self.id);
         let mut view = json!(&self.config);
         view["id"] = json!(self.id);
         view["kind"] = json!("listener");
         view["target_session_id"] = json!(session);
-        view["webhook_url"] = json!(format!("{}{path}", host.public_origin()));
-        view["secret_binding"] = json!(webhook::binding(session, &self.id));
+        view["hook_id"] = json!(self.hook_id);
+        if self.hook_id.is_some() {
+            view["delivery"] = json!(if self.local { "desktop" } else { "cloud" });
+        }
         view["created_at_ms"] = json!(self.created_at_ms);
-        view["status"] = json!(if self.exhausted(host.now_ms()) {
+        view["status"] = json!(if self.changing_until > host.now_ms() {
+            "syncing"
+        } else if self.hook_id.is_none() {
+            "setup_failed"
+        } else if self.exhausted(host.now_ms()) {
             "done"
         } else if self.enabled {
             "active"

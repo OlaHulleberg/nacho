@@ -26,7 +26,7 @@ mod manifest;
 #[cfg(feature = "native")]
 mod native;
 #[cfg(feature = "native")]
-mod webhook;
+pub mod webhook;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod ops;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]

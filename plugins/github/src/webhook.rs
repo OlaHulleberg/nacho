@@ -1,34 +1,7 @@
 use hmac::{Hmac, KeyInit, Mac};
-use nacho_kernel::{KernelError, Payload};
-use serde::Deserialize;
 use sha2::Sha256;
 
-pub(crate) type Lookup = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
-
-#[derive(Deserialize)]
-struct Verification {
-    binding: String,
-    signature: String,
-    body: String,
-}
-
-pub(crate) fn verify(input: Payload, lookup: &Lookup) -> Result<Payload, KernelError> {
-    let request: Verification = input.parse_json()?;
-    let Some(suffix) = request.binding.strip_prefix("NACHO_HOOK_") else {
-        return Payload::json(&false);
-    };
-    if suffix.len() != 32 || !suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Payload::json(&false);
-    }
-    let valid = lookup(&request.binding)
-        .filter(|secret| secret.trim().len() >= 16)
-        .is_some_and(|secret| {
-            matches_signature(&secret, &request.signature, request.body.as_bytes())
-        });
-    Payload::json(&valid)
-}
-
-fn matches_signature(secret: &str, signature: &str, body: &[u8]) -> bool {
+pub fn matches_signature(secret: &str, signature: &str, body: &[u8]) -> bool {
     let Some(hex) = signature.strip_prefix("sha256=") else {
         return false;
     };

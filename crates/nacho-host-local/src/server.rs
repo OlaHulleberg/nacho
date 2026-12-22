@@ -432,29 +432,8 @@ pub fn build_router_with_staging_dir(
             state.clone(),
             crate::auth::require_auth,
         ))
-        .route(
-            "/sessions/{session_id}/hooks/{id}",
-            post(webhook).layer(axum::extract::DefaultBodyLimit::max(
-                nacho_automations::webhook::MAX_BYTES,
-            )),
-        )
         .merge(crate::web::routes())
         .with_state(state)
-}
-
-async fn webhook(
-    State(state): State<AppState>,
-    axum::extract::Path((session, id)): axum::extract::Path<(String, String)>,
-    headers: axum::http::HeaderMap,
-    body: axum::body::Bytes,
-) -> axum::http::StatusCode {
-    let header = |name: &str| headers.get(name)?.to_str().ok().map(str::to_owned);
-    let status = nacho_automations::webhook::receive(
-        &state.kernel, &session, &id, header, body.to_vec(),
-    )
-    .await;
-    axum::http::StatusCode::from_u16(status)
-        .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 pub async fn serve(

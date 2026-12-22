@@ -26,8 +26,18 @@ impl AutomationsNativePlugin {
         self
     }
 
+    pub async fn receive_verified(&self, req: crate::webhook::Request) -> u16 {
+        let Ok(ctx) = self.context() else { return 503 };
+        crate::listener::receive(&self.host(ctx), req)
+            .await
+            .unwrap_or(503)
+    }
+
     fn host(&self, ctx: Context) -> ContextHost {
-        ContextHost { ctx, origin: self.origin.clone() }
+        ContextHost {
+            ctx,
+            origin: self.origin.clone(),
+        }
     }
 
     fn context(&self) -> Result<Context, KernelError> {
@@ -119,6 +129,7 @@ impl PluginInstance for AutomationsNativePlugin {
             let _ = ctx.provide_service(services::AUTOMATIONS)?;
             ctx.subscribe(TICK_TOPIC)?;
             ctx.subscribe(crate::listener::TOPIC)?;
+            ctx.subscribe(crate::listener::POLL)?;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx.clone());
             let host = self.host(ctx);
             api::mount(&host).await.map_err(kernel_error)?;
@@ -141,8 +152,9 @@ impl PluginInstance for AutomationsNativePlugin {
         })
     }
 
-    fn invoke_service<'a>(
+    fn invoke_service_with_caller<'a>(
         &'a self,
+        caller: &'a nacho_kernel::Caller,
         service: &'a str,
         method: &'a str,
         input: Payload,
@@ -151,6 +163,18 @@ impl PluginInstance for AutomationsNativePlugin {
             let ctx = self.context()?;
             let host = self.host(ctx);
             let value = request_json(&input)?;
+            if service == services::AUTOMATIONS && method == "apply_listener" {
+                if caller.plugin_id() != Some("nacho.github") {
+                    return Err(KernelError::plugin(
+                        "forbidden_caller",
+                        "GitHub approval required",
+                    ));
+                }
+                let output = crate::listener::apply(&host, value)
+                    .await
+                    .map_err(kernel_error)?;
+                return Payload::json(&output);
+            }
             let output = api::dispatch(&host, service, method, value)
                 .await
                 .map_err(kernel_error)?;
@@ -168,10 +192,19 @@ impl PluginInstance for AutomationsNativePlugin {
                 return Ok(());
             };
             let host = self.host(ctx);
-            if topic == crate::listener::TOPIC {
+            if topic == crate::listener::POLL {
                 let payload = request_json(&data)?;
                 if let Some(id) = payload["id"].as_str() {
-                    crate::listener::tick(&host, id).await.map_err(kernel_error)?;
+                    crate::listener::poll(&host, id)
+                        .await
+                        .map_err(kernel_error)?;
+                }
+            } else if topic == crate::listener::TOPIC {
+                let payload = request_json(&data)?;
+                if let Some(id) = payload["id"].as_str() {
+                    crate::listener::tick(&host, id)
+                        .await
+                        .map_err(kernel_error)?;
                 }
             } else if topic == TICK_TOPIC {
                 api::tick(&host).await;
@@ -197,6 +230,7 @@ fn response_json(payload: &Payload) -> Result<Value, HostError> {
 
 fn host_error(error: KernelError) -> HostError {
     let code = match error {
+        KernelError::Plugin { code, message } => return HostError::new(code, message),
         KernelError::ServiceNotFound(_) => "service_not_found",
         _ => "kernel",
     };

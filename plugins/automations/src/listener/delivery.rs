@@ -12,16 +12,10 @@ const MAX_PENDING: usize = 16;
 const MAX_RECEIPTS: usize = 256;
 
 pub(crate) async fn receive(host: &impl Host, req: Request) -> Result<u16, HostError> {
-    if !webhook::authenticated(host, &req).await? {
-        return Ok(401);
+    if req.body.len() > webhook::MAX_BYTES {
+        return Ok(413);
     }
-    if !filter::valid_event(&req.event)
-        || !(1..=100).contains(&req.delivery.len())
-        || !req
-            .delivery
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    {
+    if !filter::valid_event(&req.event) || !webhook::valid_delivery(&req.delivery) {
         return Ok(400);
     }
     let Ok(payload @ Value::Object(_)) = serde_json::from_str(&req.body) else {
@@ -35,6 +29,9 @@ pub(crate) async fn receive(host: &impl Host, req: Request) -> Result<u16, HostE
         else {
             return Ok(404);
         };
+        if item.changing_until > host.now_ms() {
+            return Ok(503);
+        }
         if !item.enabled || item.exhausted(host.now_ms()) {
             return Ok(410);
         }
@@ -120,6 +117,7 @@ pub(super) async fn arm(host: &impl Host, id: &str, delay_ms: u64) -> Result<(),
 
 pub(crate) async fn restore(host: &impl Host) -> Result<(), HostError> {
     for item in list(host).await? {
+        relay::schedule(host, &item, 500).await?;
         if item.enabled && !item.pending.is_empty() {
             arm(host, &item.id, 100).await?;
         }
@@ -136,6 +134,9 @@ pub(crate) async fn tick(host: &impl Host, id: &str) -> Result<(), HostError> {
             return Ok(());
         }
         let now = host.now_ms();
+        if item.changing_until > now {
+            return arm(host, id, item.changing_until - now).await;
+        }
         let mut claimed = item.clone();
         if item.exhausted(now) {
             claimed.pending.clear();
