@@ -4,7 +4,6 @@ use nacho_contracts::agent::{
 };
 use nacho_contracts::llm::{ChatMessage, ModelConfig};
 use nacho_contracts::topics;
-use serde_json::json;
 
 use crate::attachments;
 use crate::host::{Host, HostError, decode, encode};
@@ -153,28 +152,21 @@ pub(crate) async fn commit_pre_model<H: Host>(
         return Ok(());
     }
     for mut msg in messages {
-        if !msg.attachments.is_empty() {
-            let taken = std::mem::take(&mut msg.attachments);
-            let (suffix, extra_images) = attachments::resolve(
-                host,
-                &checkpoint.session_id,
-                taken,
-                checkpoint.supports_vision.unwrap_or(true),
-                msg.images.len(),
-            )
-            .await;
-            attachments::append(&mut msg.content, &suffix);
-            msg.images.extend(extra_images);
-        }
-        let kind = if msg.visible {
-            "user_message"
+        let suffix = attachments::resolve(
+            host,
+            &checkpoint.session_id,
+            &msg.attachments,
+            checkpoint.supports_vision.unwrap_or(true),
+            &mut msg.images,
+        )
+        .await;
+        let content = attachments::append_attachment_suffix(&msg.content, &suffix);
+        let (kind, payload) = if msg.visible {
+            let user = attachments::user_payload(&msg.content, &msg.images, &msg.attachments);
+            ("user_message", user)
         } else {
-            "context_message"
-        };
-        let payload = if msg.images.is_empty() {
-            json!({"role": "user", "content": &msg.content})
-        } else {
-            json!({"role": "user", "content": &msg.content, "images": &msg.images})
+            let context = attachments::user_payload(&content, &msg.images, &[]);
+            ("context_message", context)
         };
         store::append(host, &checkpoint.session_id, kind, payload).await?;
         if !msg.visible && msg.expire_on_compact {
@@ -184,7 +176,7 @@ pub(crate) async fn commit_pre_model<H: Host>(
         }
         checkpoint.messages.push(ChatMessage {
             role: "user".to_owned(),
-            content: msg.content,
+            content,
             images: msg.images,
             tool_calls: Vec::new(),
             tool_call_id: None,

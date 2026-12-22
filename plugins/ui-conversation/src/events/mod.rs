@@ -1,4 +1,4 @@
-mod attachments;
+pub(crate) mod attachments;
 mod execution;
 mod model_switch;
 mod patch;
@@ -600,10 +600,13 @@ fn content(payload: &Value) -> String {
 }
 
 fn user_images(payload: &Value) -> Vec<ImageAttachment> {
-    payload
-        .get("images")
-        .and_then(|value| Vec::<ImageAttachment>::deserialize(value).ok())
-        .unwrap_or_default()
+    payload["images"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|image| ImageAttachment::deserialize(image).ok())
+        .filter(|image| !image.data_base64.is_empty())
+        .collect()
 }
 
 pub(crate) fn display_title(text: &str) -> String {
@@ -655,19 +658,31 @@ fn mention_display_name(token: &str) -> Option<&str> {
 }
 
 fn user_message(event: &SessionEvent) -> UiNode {
-    let text = format_user_display_text(&content(&event.payload));
-    user_row(&text, user_images(&event.payload), Some(event))
+    let images = user_images(&event.payload);
+    let names = event.payload["attachments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|file| !images.iter().any(|img| img.id == file["id"]))
+        .filter_map(|file| file["name"].as_str());
+    let text = message_text(&content(&event.payload), names);
+    user_row(&text, images, Some(event))
 }
 
 pub(crate) fn pending_message(draft: crate::pending::PendingUser) -> UiNode {
-    let mut text = format_user_display_text(&draft.prompt);
-    for name in draft.attachments {
+    let text = message_text(&draft.prompt, draft.attachments.iter().map(String::as_str));
+    user_row(&text, Vec::new(), None)
+}
+
+fn message_text<'a>(prompt: &str, names: impl Iterator<Item = &'a str>) -> String {
+    let mut text = format_user_display_text(prompt);
+    for name in names {
         if !text.is_empty() {
             text.push('\n');
         }
         text.push_str(&format!("[{name}]"));
     }
-    user_row(&text, Vec::new(), None)
+    text
 }
 
 pub(crate) fn preview_message() -> UiNode {

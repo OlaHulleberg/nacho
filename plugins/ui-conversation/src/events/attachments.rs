@@ -63,7 +63,7 @@ impl Outputs {
     }
 }
 
-fn size(bytes: u64) -> String {
+pub(crate) fn size(bytes: u64) -> String {
     if bytes >= 1024 * 1024 {
         format!("{:.1} MB", bytes as f64 / 1048576.0)
     } else if bytes >= 1024 {

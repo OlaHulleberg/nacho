@@ -134,17 +134,14 @@ fn inline_image(
 pub(crate) async fn resolve<H: Host>(
     host: &H,
     session_id: &str,
-    attachments: Vec<AttachmentRef>,
+    attachments: &[AttachmentRef],
     supports_vision: bool,
-    existing_images: usize,
-) -> (String, Vec<ImageAttachment>) {
-    if attachments.is_empty() {
-        return (String::new(), Vec::new());
-    }
+    images: &mut Vec<ImageAttachment>,
+) -> String {
     let mut items = Vec::with_capacity(attachments.len());
-    let mut planned_images = existing_images;
+    let mut planned_images = images.len();
     for attachment in attachments {
-        let bytes = if needs_inline_image_bytes(&attachment, supports_vision, planned_images) {
+        let bytes = if needs_inline_image_bytes(attachment, supports_vision, planned_images) {
             read_one(host, &attachment.id).await.filter(|b| {
                 b.size_bytes > 0
                     && b.size_bytes <= MAX_INLINE_IMAGE_BYTES
@@ -160,19 +157,36 @@ pub(crate) async fn resolve<H: Host>(
             resolve_one(host, session_id, &attachment.id).await
         };
         items.push(ResolvedAttachmentInput {
-            attachment,
+            attachment: attachment.clone(),
             resolved,
             bytes,
         });
     }
-    resolve_turn_attachments(&items, supports_vision, existing_images)
+    let (suffix, inline) = resolve_turn_attachments(&items, supports_vision, images.len());
+    images.extend(inline);
+    suffix
 }
 
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
-pub(crate) fn append(text: &mut String, suffix: &str) {
-    if !suffix.is_empty() {
-        *text = append_attachment_suffix(text, suffix);
+pub(crate) fn user_payload(
+    content: &str,
+    images: &[ImageAttachment],
+    attachments: &[AttachmentRef],
+) -> serde_json::Value {
+    use serde_json::json;
+
+    let mut payload = json!({"role": "user", "content": content});
+    if !images.is_empty() {
+        payload["images"] = json!(images);
     }
+    let files: Vec<_> = attachments
+        .iter()
+        .filter(|file| !images.iter().any(|image| image.id == file.id))
+        .collect();
+    if !files.is_empty() {
+        payload["attachments"] = json!(files);
+    }
+    payload
 }
 
 #[cfg(any(target_arch = "wasm32", feature = "native"))]

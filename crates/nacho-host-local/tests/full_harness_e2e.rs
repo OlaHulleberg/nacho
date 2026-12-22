@@ -513,6 +513,58 @@ async fn provider_refresh_models_fetches_live_openrouter_catalog() -> Result<(),
     Ok(())
 }
 
+#[tokio::test]
+async fn non_vision_upload_reopens_in_a_gallery_after_restart() -> Result<(), Box<dyn Error>> {
+    use base64::Engine as _;
+    let dir = std::env::temp_dir().join(format!("nacho-gallery-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let db = dir.join("session.sqlite");
+    let png = base64::engine::general_purpose::STANDARD
+        .encode(include_bytes!("../../../assets/nacho-logo.png"));
+    {
+        let (kernel, _rpc) = boot_full_kernel(Some(&db)).await?;
+        let _: Value =
+            call_json(&kernel, services::SESSION, "create_session", &json!({"id":"gallery"}))
+                .await?;
+        let file: Value = call_json(
+            &kernel, services::FILE_STORE, "put",
+            &json!({"scope_id":"gallery","name":"logo.png","mime_type":"image/png","bytes_base64":png}),
+        ).await?;
+        let _: TurnRes = call_json(
+            &kernel,
+            services::LOOP,
+            "run_turn",
+            &json!({
+                "session_id":"gallery", "prompt":"Look at this", "attachments":[file],
+                "model_config":{"provider":"mock","model":"test"},
+                "supports_vision":false, "step_budget":0
+            }),
+        )
+        .await?;
+    }
+    let (kernel, _rpc) = boot_full_kernel(Some(&db)).await?;
+    kernel
+        .call_service(
+            services::STORAGE,
+            "kv_put",
+            Payload::json(&json!({"namespace":"ui_state","key":"studio",
+            "value":{"selected_session_id":"gallery"}}))?,
+        )
+        .await?;
+    let history: Value =
+        call_json(&kernel, services::SESSION, "get_events", &json!({"session_id":"gallery"}))
+            .await?;
+    assert!(!history.to_string().contains("data_base64"));
+    let surface: Value =
+        call_json(&kernel, "service.ui.conversation", "render_ui", &Value::Null).await?;
+    let tree = surface.to_string();
+    assert!(tree.contains("image_gallery") && tree.contains(&png));
+    assert!(tree.contains("Look at this") && !tree.contains("[Attachments:"));
+    drop(kernel);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn plugin_repos_and_wasm_persistence_survive_kernel_restart() -> Result<(), Box<dyn Error>> {
     let db_path = std::env::temp_dir().join(format!("nacho-wasm-persist-{}.sqlite", std::process::id()));

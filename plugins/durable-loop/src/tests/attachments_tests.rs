@@ -155,6 +155,11 @@ fn run_turn_inlines_vision_image_and_formats_non_image_and_missing_files() {
     assert_eq!(sent.images[0].id, "att_img");
     assert_eq!(sent.images[0].mime_type, "image/png");
     assert_eq!(sent.images[0].data_base64, "iVBORw==");
+    let history = &host.events.lock().unwrap()[0].1;
+    assert_eq!(history["content"], "hello");
+    assert_eq!(history["images"][0]["id"], "att_img");
+    assert_eq!(history["attachments"].as_array().unwrap().len(), 2);
+    assert_eq!(history["attachments"][0]["id"], "att_pdf");
     assert_eq!(
         sent.content,
         "hello\n\n[Attachments: /files/report.pdf (2 KB, application/pdf), gone.txt (id: att_missing, 42 B, text/plain)]"
@@ -243,6 +248,27 @@ fn run_turn_respects_non_vision_size_cap_and_image_count_cap() {
 }
 
 #[test]
+fn unresolved_images_survive_in_history_without_changing_model_input() {
+    let host = FakeHost::default();
+    let image = att("att_unavailable", "screen.png", "image/png", 42);
+    host.completions.lock().unwrap().push_back(response("ok", Vec::new()));
+    let mut req = request(4, None);
+    req.prompt.clear();
+    req.attachments = vec![image.clone()];
+    block_on(driver::run_turn(&host, req)).unwrap();
+
+    let user = requests(&host)[0].messages.last().unwrap().clone();
+    assert!(user.images.is_empty());
+    assert_eq!(user.content, "[Attachments: screen.png (id: att_unavailable, 42 B, image/png)]");
+    let events = host.events.lock().unwrap();
+    let (kind, payload) = &events[0];
+    assert_eq!(kind, "user_message");
+    assert_eq!(payload["content"], "");
+    assert_eq!(payload["attachments"], json!([image]));
+    assert!(payload.get("images").is_none());
+}
+
+#[test]
 fn steer_queues_refs_and_pre_model_resolves_and_consumes_them() {
     let host = FakeHost::default();
     let steer_att = att("att_steer", "s.png", "image/png", 4);
@@ -282,6 +308,12 @@ fn steer_queues_refs_and_pre_model_resolves_and_consumes_them() {
     assert!(block_on(store::drain_steer(&host, "session")).unwrap().is_empty());
     let msgs = &requests(&host)[0].messages;
     assert!(msgs.iter().any(|m| m.images.len() == 1 && m.images[0].id == "att_steer"));
+    let events = host.events.lock().unwrap();
+    assert!(events.iter().any(|(kind, payload)| {
+        kind == "user_message"
+            && payload["content"] == "check this"
+            && payload["attachments"][0]["id"] == "att_hook"
+    }));
     assert!(msgs.iter().any(|m| {
         m.content == "check this\n\n[Attachments: /files/h.txt (12 B, text/plain)]"
     }));
