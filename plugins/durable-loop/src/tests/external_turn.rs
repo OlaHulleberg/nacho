@@ -196,6 +196,35 @@ fn dispatch_clear(host: &ExternalHost) -> ClearRes {
 }
 
 #[test]
+fn external_turn_only_forwards_inline_bytes_to_vision_models() {
+    let host = ExternalHost::default();
+    host.set_answer("reply");
+    for vision in [true, false] {
+        let mut req = request(4, None);
+        req.supports_vision = Some(vision);
+        req.images.push(nacho_contracts::llm::ImageAttachment {
+            id: "att_1".into(),
+            name: "shot.png".into(),
+            mime_type: "image/png".into(),
+            size_bytes: 8,
+            data_base64: "iVBORw0KGgo=".into(),
+        });
+        block_on(driver::run_turn(&host, req)).expect("turn");
+    }
+    let requests = host.ext_requests.lock().unwrap();
+    assert_eq!(requests[0].prompt, "hello");
+    assert_eq!(requests[0].images[0].data_base64, "iVBORw0KGgo=");
+    assert_eq!(requests[1].prompt, "hello\n[image omitted]");
+    assert!(requests[1].images.is_empty());
+    let events = host.fake.events.lock().unwrap();
+    let previews = events
+        .iter()
+        .filter(|(kind, payload)| kind == "user_message" && payload["images"][0]["id"] == "att_1")
+        .count();
+    assert_eq!(previews, 2);
+}
+
+#[test]
 fn external_turn_sets_fresh_flag_across_turns_and_clear() {
     let host = ExternalHost::default();
     host.set_answer("reply");

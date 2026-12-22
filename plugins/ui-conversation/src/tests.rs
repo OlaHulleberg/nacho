@@ -70,6 +70,7 @@ impl FakeHost {
             (services::SESSION, "create_session") => self.create_session(input),
             (services::SESSION, "fork_session") => self.fork_session(input),
             (services::SESSION, "get_events") => self.get_events(input),
+            (services::FILE_STORE, method) => attachments::stored_image(method, input),
             (services::WORKSPACE, "snapshot") => Ok(json!({ "files": {} })),
             (services::KERNEL_CONTROL, "status") => Ok(self.kernel()),
             (services::KERNEL_CONTROL, "enable_plugin") => Ok(json!({ "enabled": true })),

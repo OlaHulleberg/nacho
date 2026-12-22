@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use nacho_contracts::file_store::{
-    DownloadContent, FileDownload, IMAGE_PREVIEW_TYPES, MAX_IMAGE_PREVIEW_BYTES,
+    DownloadContent, FileDownload, INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES,
     MAX_INLINE_OUTPUT_BYTES, MAX_OUTPUT_FILE_BYTES,
 };
 use nacho_contracts::ui::UiActionReq;
@@ -23,10 +23,10 @@ pub fn suggested_download_name(req: &UiActionReq) -> Option<&str> {
 pub fn is_image_download(req: &UiActionReq) -> bool {
     req.payload["mime_type"]
         .as_str()
-        .is_some_and(|mime| IMAGE_PREVIEW_TYPES.contains(&mime))
+        .is_some_and(|mime| INLINE_IMAGE_MIMES.contains(&mime))
         && matches!(
             req.payload["size_bytes"].as_u64(),
-            Some(1..=MAX_IMAGE_PREVIEW_BYTES)
+            Some(1..=MAX_INLINE_IMAGE_BYTES)
         )
 }
 

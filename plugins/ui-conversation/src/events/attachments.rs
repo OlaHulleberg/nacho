@@ -1,5 +1,5 @@
 use nacho_contracts::file_store::{
-    AttachmentRef, IMAGE_PREVIEW_TYPES, MAX_IMAGE_PREVIEW_BYTES, MAX_OUTPUT_FILE_BYTES,
+    AttachmentRef, INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, MAX_OUTPUT_FILE_BYTES,
 };
 use nacho_contracts::session::SessionEvent;
 use nacho_contracts::ui::{
@@ -66,7 +66,7 @@ impl Outputs {
     }
 }
 
-fn size(bytes: u64) -> String {
+pub(crate) fn size(bytes: u64) -> String {
     if bytes >= 1024 * 1024 {
         format!("{:.1} MB", bytes as f64 / 1048576.0)
     } else if bytes >= 1024 {
@@ -110,8 +110,8 @@ fn card(reply: &SessionEvent, output: &Output) -> UiNode {
 
 fn thumbnail(seq: u64, file: &AttachmentRef, expired: bool, payload: &Value) -> UiNode {
     if !expired
-        && IMAGE_PREVIEW_TYPES.contains(&file.mime_type.as_str())
-        && (1..=MAX_IMAGE_PREVIEW_BYTES).contains(&file.size_bytes)
+        && INLINE_IMAGE_MIMES.contains(&file.mime_type.as_str())
+        && (1..=MAX_INLINE_IMAGE_BYTES).contains(&file.size_bytes)
     {
         return UiNode::Image {
             id: format!("preview-{seq}-{}", file.id),

@@ -5,7 +5,7 @@
  * @typedef {{ file: FileInfo, bytes_base64?: string, download_url?: string }} Download
  */
 
-const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"]);
 
 /** @param {unknown} request @returns {boolean} */
 function canPreview(request) {

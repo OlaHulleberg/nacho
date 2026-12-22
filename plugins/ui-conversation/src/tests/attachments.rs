@@ -119,6 +119,118 @@ fn downloads_follow_the_original_thread_not_the_current_selection() {
     assert!(!host.calls.lock().expect("calls").iter().any(|call| call == "service.tools.read_attachment"));
 }
 
+const IMAGE_ID: &str = "att_0123456789abcdef0123456789abcdef";
+const PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+
+fn image_ref(id: &str) -> Value {
+    json!({"id":id, "name":"image.png", "mime_type":"image/png", "size_bytes":68})
+}
+
+pub(super) fn stored_image(method: &str, input: Value) -> Result<Value, super::HostError> {
+    let id = input["id"].as_str().unwrap_or_default();
+    if !matches!(id, IMAGE_ID | "att_other") {
+        return Err(super::HostError::new("not_found", "unavailable"));
+    }
+    match method {
+        "get_meta" => {
+            let mut meta = image_ref(id);
+            meta["created_at_ms"] = json!(1);
+            meta["scope_id"] = json!(if id == IMAGE_ID { "default" } else { "another-session" });
+            Ok(meta)
+        }
+        "read_bytes" => {
+            assert_eq!(id, IMAGE_ID);
+            assert_eq!(input["max_bytes"], 68);
+            Ok(json!({"bytes_base64": PNG, "size_bytes":68}))
+        }
+        _ => Err(super::HostError::new("unknown", method)),
+    }
+}
+
+fn history_host(session: &str, messages: Vec<Value>) -> FakeHost {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        kernel: Mutex::new(file_store_kernel_status(true)),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({"selected_session_id":session}));
+    let events = messages
+        .into_iter()
+        .enumerate()
+        .map(|(i, payload)| nacho_contracts::session::SessionEvent {
+            session_id: session.into(),
+            seq: i as u64 + 1,
+            kind: "user_message".into(),
+            payload,
+        })
+        .collect();
+    host.events.lock().expect("events").insert(session.into(), events);
+    host
+}
+
+#[test]
+fn stored_uploads_join_inline_images_in_one_history_gallery() {
+    let mut inline = image_ref("img_inline");
+    inline["data_base64"] = json!(PNG);
+    let doc = json!({"id":"notes","name":"notes.txt","mime_type":"text/plain","size_bytes":8});
+    let host = history_host(
+        "gallery-mixed",
+        vec![json!({
+            "content":"Compare", "images":[inline],
+            "attachments":[image_ref("img_inline"), image_ref(IMAGE_ID), doc, image_ref(IMAGE_ID)]
+        })],
+    );
+    let tree = super::render(&host);
+    assert_eq!(tree.matches("image_gallery").count(), 1);
+    assert_eq!(tree.matches(PNG).count(), 2);
+    assert!(tree.contains("Compare\\n[notes.txt]"));
+    assert!(!tree.contains("[image.png]"));
+    let calls = host.calls.lock().expect("calls");
+    assert_eq!(calls.iter().filter(|c| c.ends_with(".read_bytes")).count(), 1);
+}
+
+#[test]
+fn legacy_image_only_and_mixed_uploads_reopen_by_id_without_reading_paths() {
+    let marker = format!("image.png (id: {IMAGE_ID}, 68 B, image/png)");
+    let path = format!("/uploads/default/{IMAGE_ID}/image.png (68 B, image/png)");
+    let host = history_host(
+        "gallery-legacy",
+        vec![
+            json!({"content":format!("[Attachments: {marker}]")}),
+            json!({"content":format!("Check this\n\n[Attachments: {path}, notes.txt (id: att_2, 1 KB, text/plain)]")}),
+        ],
+    );
+    let tree = super::render(&host);
+    assert_eq!(tree.matches("image_gallery").count(), 2);
+    assert_eq!(tree.matches(PNG).count(), 2);
+    assert!(!tree.contains("/uploads") && !tree.contains(&marker));
+    assert!(tree.contains("Check this") && tree.contains("notes.txt"));
+    assert!(!tree.contains("\"id\":\"user-1\""));
+}
+
+#[test]
+fn missing_oversized_or_out_of_scope_uploads_keep_filenames_without_reading_bytes() {
+    let mut large = image_ref(IMAGE_ID);
+    large["size_bytes"] = json!(11 * 1024 * 1024);
+    large["name"] = json!("large.png");
+    let host = history_host(
+        "gallery-unavailable",
+        vec![
+            json!({"content":"Check", "attachments":[image_ref("att_other"), image_ref("missing"), large]}),
+            json!({"content":format!("[Attachments: different.png (id: {IMAGE_ID}, 68 B, image/png)]")}),
+            json!({"content":"[Attachments: /arbitrary/photo.png (68 B, image/png)]"}),
+        ],
+    );
+    let tree = super::render(&host);
+    assert!(!tree.contains("image_gallery"));
+    assert!(tree.contains("[image.png]") && tree.contains("[large.png]"));
+    assert!(tree.contains("different.png") && tree.contains("/arbitrary/photo.png"));
+    assert!(!host.calls.lock().expect("calls").iter().any(|c| c.ends_with(".read_bytes")));
+}
+
 fn file_store_kernel_status(active: bool) -> Value {
     let state = if active { "Active" } else { "Disabled" };
     json!({

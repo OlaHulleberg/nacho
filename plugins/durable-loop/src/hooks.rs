@@ -153,28 +153,21 @@ pub(crate) async fn commit_pre_model<H: Host>(
         return Ok(());
     }
     for mut msg in messages {
-        if !msg.attachments.is_empty() {
-            let taken = std::mem::take(&mut msg.attachments);
-            let (suffix, extra_images) = attachments::resolve(
-                host,
-                &checkpoint.session_id,
-                taken,
-                checkpoint.supports_vision.unwrap_or(true),
-                msg.images.len(),
-            )
-            .await;
-            attachments::append(&mut msg.content, &suffix);
-            msg.images.extend(extra_images);
-        }
-        let kind = if msg.visible {
-            "user_message"
+        let suffix = attachments::resolve(
+            host,
+            &checkpoint.session_id,
+            &msg.attachments,
+            checkpoint.supports_vision.unwrap_or(true),
+            &mut msg.images,
+        )
+        .await;
+        let content = attachments::append_attachment_suffix(&msg.content, &suffix);
+        let (kind, mut payload) = if msg.visible {
+            let user = attachments::user_payload(&msg.content, &msg.images, &msg.attachments);
+            ("user_message", user)
         } else {
-            "context_message"
-        };
-        let mut payload = if msg.images.is_empty() {
-            json!({"role": "user", "content": &msg.content})
-        } else {
-            json!({"role": "user", "content": &msg.content, "images": &msg.images})
+            let context = attachments::user_payload(&content, &msg.images, &[]);
+            ("context_message", context)
         };
         if let Some(source) = &msg.automation {
             payload["automation"] = json!(source);
@@ -187,7 +180,7 @@ pub(crate) async fn commit_pre_model<H: Host>(
         }
         checkpoint.messages.push(ChatMessage {
             role: "user".to_owned(),
-            content: msg.content,
+            content,
             images: msg.images,
             tool_calls: Vec::new(),
             tool_call_id: None,
@@ -207,23 +200,23 @@ pub(crate) fn messages_for_model(checkpoint: &LoopCheckpoint) -> Vec<ChatMessage
         .collect()
 }
 
-fn strip_message_images(message: &ChatMessage) -> ChatMessage {
-    if message.images.is_empty() {
-        return message.clone();
-    }
-    let marker = if message.images.len() == 1 {
-        "[image omitted]"
-    } else {
-        "[images omitted]"
+pub(crate) fn text_without_images(text: &str, count: usize) -> String {
+    let marker = match count {
+        0 => return text.to_owned(),
+        1 => "[image omitted]",
+        _ => "[images omitted]",
     };
-    let content = if message.content.trim().is_empty() {
+    if text.trim().is_empty() {
         marker.to_owned()
     } else {
-        format!("{}\n{marker}", message.content)
-    };
+        format!("{text}\n{marker}")
+    }
+}
+
+fn strip_message_images(message: &ChatMessage) -> ChatMessage {
     ChatMessage {
         role: message.role.clone(),
-        content,
+        content: text_without_images(&message.content, message.images.len()),
         images: Vec::new(),
         tool_calls: message.tool_calls.clone(),
         tool_call_id: message.tool_call_id.clone(),
