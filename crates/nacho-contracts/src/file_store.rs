@@ -1,6 +1,15 @@
 use serde::{Deserialize, Serialize};
 
 pub const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
+pub const MAX_INLINE_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+pub const MAX_INLINE_IMAGES: usize = 10;
+pub const INLINE_IMAGE_MIMES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/jpg",
+    "image/webp",
+    "image/gif",
+];
 pub const MAX_INLINE_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_OUTPUT_FILE_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_RETENTION_DAYS: u64 = 30;

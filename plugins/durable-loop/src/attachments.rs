@@ -9,8 +9,7 @@ use nacho_contracts::services;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 use crate::host::{Host, call_json};
 
-pub const MAX_INLINE_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
-pub const MAX_INLINE_IMAGES: usize = 10;
+pub use nacho_contracts::file_store::{MAX_INLINE_IMAGE_BYTES, MAX_INLINE_IMAGES};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedAttachmentInput {
@@ -46,10 +45,9 @@ pub fn normalized_mime(mime: &str) -> &str {
 }
 
 pub fn is_inline_image_mime(mime: &str) -> bool {
-    matches!(
-        normalized_mime(mime).to_ascii_lowercase().as_str(),
-        "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
-    )
+    nacho_contracts::file_store::INLINE_IMAGE_MIMES
+        .iter()
+        .any(|kind| normalized_mime(mime).eq_ignore_ascii_case(kind))
 }
 
 pub fn needs_inline_image_bytes(

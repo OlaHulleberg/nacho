@@ -1,5 +1,6 @@
 use nacho_contracts::file_store::{
-    AttachmentMeta, AttachmentRef, GetMetaReq, ReadBytesReq, ReadBytesRes,
+    AttachmentMeta, AttachmentRef, GetMetaReq, INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES,
+    MAX_INLINE_IMAGES, ReadBytesReq, ReadBytesRes,
 };
 use nacho_contracts::services::FILE_STORE;
 use nacho_contracts::session::SessionEvent;
@@ -9,9 +10,7 @@ use serde_json::{Value, json};
 use crate::events;
 use crate::host::{Host, call_json};
 
-const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_HISTORY_BYTES: u64 = 24 * 1024 * 1024;
-const MAX_IMAGES: usize = 10;
 
 pub(super) async fn restore(
     host: &impl Host,
@@ -35,7 +34,7 @@ pub(super) async fn restore(
         };
         let payload = &mut event.payload;
         if let Some(files) = payload["attachments"].as_array() {
-            for file in files.iter().take(MAX_IMAGES) {
+            for file in files.iter().take(MAX_INLINE_IMAGES) {
                 if let Ok(mut file) = AttachmentRef::deserialize(file) {
                     file.mime_type = mime(&file.mime_type);
                     if supported(&file.mime_type) && gallery.fits(file.size_bytes) {
@@ -69,7 +68,7 @@ struct Gallery<'a> {
 
 impl Gallery<'_> {
     fn fits(&self, bytes: u64) -> bool {
-        (1..=MAX_IMAGE_BYTES.min(*self.budget)).contains(&bytes)
+        (1..=MAX_INLINE_IMAGE_BYTES.min(*self.budget)).contains(&bytes)
     }
 
     async fn add(
@@ -83,7 +82,7 @@ impl Gallery<'_> {
         if inline.iter().chain(&self.images).any(|img| img["id"] == id) {
             return true;
         }
-        if inline.len() + self.images.len() >= MAX_IMAGES {
+        if inline.len() + self.images.len() >= MAX_INLINE_IMAGES {
             return false;
         }
         let cached = self.cached.iter().find(|img| img["id"] == id);
@@ -111,7 +110,7 @@ impl Gallery<'_> {
     async fn legacy(&mut self, host: &impl Host, payload: &Value, text: &str) -> Option<String> {
         let (prompt, suffix) = text.rsplit_once("\n\n").unwrap_or(("", text));
         let list = suffix.strip_prefix("[Attachments: ")?.strip_suffix(")]")?;
-        if list.split("), ").count() > MAX_IMAGES {
+        if list.split("), ").count() > MAX_INLINE_IMAGES {
             return None;
         }
         let mut remaining = Vec::new();
@@ -172,10 +171,7 @@ fn mime(raw: &str) -> String {
 }
 
 fn supported(mime: &str) -> bool {
-    matches!(
-        mime,
-        "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
-    )
+    INLINE_IMAGE_MIMES.contains(&mime)
 }
 
 async fn metadata(host: &impl Host, session: &str, id: &str) -> Option<AttachmentRef> {

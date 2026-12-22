@@ -18,6 +18,7 @@ use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::ID;
 use crate::native::RuntimeRegistryNativePlugin;
 
+mod images;
 mod lifecycle;
 
 #[derive(Default)]
@@ -38,6 +39,8 @@ impl FakeHost {
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
             (services::STORAGE, "kv_list") => self.kv_list(input),
             (services::KERNEL_CONTROL, "status") => self.kernel_status(),
+            (services::FILE_STORE, _) => images::file_store(method, input),
+            ("service.runtime.echo", _) => Ok(input),
             ("service.runtime.remote", "pool_operation") => Ok(input),
             ("service.runtime.remote", "run_turn" | "resume") => {
                 let override_error = self

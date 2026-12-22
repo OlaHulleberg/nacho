@@ -196,23 +196,23 @@ pub(crate) fn messages_for_model(checkpoint: &LoopCheckpoint) -> Vec<ChatMessage
         .collect()
 }
 
-fn strip_message_images(message: &ChatMessage) -> ChatMessage {
-    if message.images.is_empty() {
-        return message.clone();
-    }
-    let marker = if message.images.len() == 1 {
-        "[image omitted]"
-    } else {
-        "[images omitted]"
+pub(crate) fn text_without_images(text: &str, count: usize) -> String {
+    let marker = match count {
+        0 => return text.to_owned(),
+        1 => "[image omitted]",
+        _ => "[images omitted]",
     };
-    let content = if message.content.trim().is_empty() {
+    if text.trim().is_empty() {
         marker.to_owned()
     } else {
-        format!("{}\n{marker}", message.content)
-    };
+        format!("{text}\n{marker}")
+    }
+}
+
+fn strip_message_images(message: &ChatMessage) -> ChatMessage {
     ChatMessage {
         role: message.role.clone(),
-        content,
+        content: text_without_images(&message.content, message.images.len()),
         images: Vec::new(),
         tool_calls: message.tool_calls.clone(),
         tool_call_id: message.tool_call_id.clone(),
