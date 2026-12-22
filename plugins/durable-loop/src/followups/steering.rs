@@ -115,9 +115,30 @@ impl Target {
             )
             .await?;
         }
-        let current = load(host, sid).await?;
+        let current = after_dispatch(host, sid, id, *turn_id).await?;
         Ok(response(sid, &current.state, result.item_id))
     }
+}
+
+async fn after_dispatch(
+    host: &impl Host,
+    sid: &str,
+    id: &str,
+    turn_id: u64,
+) -> Result<Snapshot, HostError> {
+    let current = load(host, sid).await?;
+    if current.state.in_flight.get(id) != Some(&turn_id) {
+        return Ok(current);
+    }
+    if store::status(host, sid).await?.running
+        && store::load(host, sid).await?.is_some_and(|cp| {
+            cp.turn_id == turn_id && matches!(cp.phase, LoopPhase::PendingExternal { .. })
+        })
+    {
+        return Ok(current);
+    }
+    settle(host, sid, turn_id, Settlement::ExternalOnly).await?;
+    load(host, sid).await
 }
 
 async fn notify(host: &impl Host, sid: &str) {
@@ -161,23 +182,56 @@ pub(crate) async fn receive(host: &impl Host, receipt: InputDelivery) -> Result<
     Err(conflict())
 }
 
+enum Settlement {
+    ExternalOnly,
+    Release,
+    Finish,
+}
+
+pub(crate) async fn release(host: &impl Host, sid: &str, through: u64) -> Result<(), HostError> {
+    settle(host, sid, through, Settlement::Release).await?;
+    Ok(())
+}
+
 pub(crate) async fn finish(host: &impl Host, cp: &mut LoopCheckpoint) -> Result<(), HostError> {
-    let sid = &cp.session_id;
+    let messages = settle(host, &cp.session_id, cp.turn_id, Settlement::Finish).await?;
+    cp.messages.extend(messages);
+    Ok(())
+}
+
+fn unlock(state: &mut StoredState, through: u64, mode: &Settlement) -> bool {
+    let mut changed = false;
+    for item in &mut state.items {
+        if item.mode != FollowUpMode::Steer {
+            continue;
+        }
+        match state.in_flight.get(&item.id) {
+            Some(turn) if *turn > through => continue,
+            Some(_) => item.mode = FollowUpMode::Hold,
+            None if matches!(mode, Settlement::ExternalOnly) => continue,
+            None if state.paused => item.mode = FollowUpMode::Queue,
+            None => item.mode = FollowUpMode::Hold,
+        }
+        changed = true;
+    }
+    let before = state.in_flight.len();
+    state.in_flight.retain(|_, turn| *turn > through);
+    changed || before != state.in_flight.len()
+}
+
+async fn settle(
+    host: &impl Host,
+    sid: &str,
+    through: u64,
+    mode: Settlement,
+) -> Result<Vec<ChatMessage>, HostError> {
     for _ in 0..MAX_ATTEMPTS {
         let mut snapshot = load(host, sid).await?;
         let state = &mut snapshot.state;
-        if state.in_flight.is_empty() && state.recorded.is_empty() {
-            return Ok(());
-        }
-        for item in &mut state.items {
-            if state.in_flight.get(&item.id) == Some(&cp.turn_id) {
-                state.in_flight.remove(&item.id);
-                item.mode = FollowUpMode::Hold;
-            }
-        }
+        let changed = unlock(state, through, &mode);
         let mut messages = Vec::new();
         state.recorded.retain(|(turn, item)| {
-            if *turn != cp.turn_id {
+            if !matches!(mode, Settlement::Finish) || *turn != through {
                 return true;
             }
             messages.push(ChatMessage {
@@ -189,10 +243,12 @@ pub(crate) async fn finish(host: &impl Host, cp: &mut LoopCheckpoint) -> Result<
             });
             false
         });
+        if !changed && messages.is_empty() {
+            return Ok(messages);
+        }
         if commit(host, sid, snapshot).await? {
-            cp.messages.extend(messages);
             notify(host, sid).await;
-            return Ok(());
+            return Ok(messages);
         }
     }
     Err(conflict())
