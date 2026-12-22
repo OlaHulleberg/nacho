@@ -12,7 +12,6 @@ use crate::store;
 
 const STATUS_PROBE_TIMEOUT_MS: u64 = 4_000;
 const STATUS_PROBE_INTERVAL_MS: u64 = 3_000;
-const CANCEL_TIMEOUT_MS: u64 = 5_000;
 
 #[cfg(not(target_os = "wasi"))]
 #[path = "local_turns.rs"]
@@ -32,31 +31,12 @@ pub(crate) async fn cancel_turn<H: Host>(
     let action = format!("service/{}/cancel_turn", services::LOOP);
     let url = logical_endpoint(host, &config, &request.session_id, &action).await?;
     let remote = post_json::<_, _, Value>(host, &config, &url, &request).await;
-    cancel_remote_acp(host, &config, &request.session_id).await;
     if !is_local_turn_active(&request.session_id) {
         finish_turn_local(host, &request.session_id).await;
         let _ = emit_updated(host).await;
     }
     remote?;
     Ok(Value::Null)
-}
-
-async fn cancel_remote_acp<H: Host>(host: &H, config: &CloudflareConfig, session_id: &str) {
-    let action = format!("service/{}/cancel_session", services::ACP_REMOTE);
-    let Ok(url) = logical_endpoint(host, config, session_id, &action).await else {
-        return;
-    };
-    let body = json!({ "session_id": session_id }).to_string();
-    let mut headers = auth_headers(config);
-    headers.insert("content-type".to_owned(), "application/json".to_owned());
-    let req = HttpRequest {
-        method: "POST".to_owned(),
-        url,
-        headers,
-        body: Some(body),
-        timeout_ms: Some(CANCEL_TIMEOUT_MS),
-    };
-    let _ = call_json::<_, _, HttpResponse>(host, services::HTTP, "request", &req).await;
 }
 
 pub(crate) async fn is_locally_cancelled<H: Host>(host: &H, session_id: &str) -> bool {

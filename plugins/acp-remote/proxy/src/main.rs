@@ -308,6 +308,7 @@ async fn finish_turn(
             "external_session_id": ext_id,
         }),
     };
+    state.clear_turn(req).await;
     let frame = if let Some((id, sender)) = operation {
         let frame = state.operations.finish(id, final_frame).await;
         let _ = sender.send(Some(frame.clone()));
@@ -316,7 +317,6 @@ async fn finish_turn(
         final_frame
     };
     let _ = tx.send(frame);
-    state.clear_turn(&req.session_id).await;
 }
 
 async fn run_harness(
@@ -372,7 +372,14 @@ async fn cancel_session(
     if !is_authorized(&state, &headers) {
         return unauthorized();
     }
-    let cancelled = state.cancel_session(&session_id).await;
+    let turn_id = match headers.get("x-nacho-turn-id") {
+        Some(value) => match value.to_str().ok().and_then(|id| id.parse().ok()) {
+            Some(id) => Some(id),
+            None => return StatusCode::BAD_REQUEST.into_response(),
+        },
+        None => None,
+    };
+    let cancelled = state.cancel_session(&session_id, turn_id).await;
     Json(json!({ "ok": true, "cancelled": cancelled })).into_response()
 }
 

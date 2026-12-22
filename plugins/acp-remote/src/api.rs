@@ -137,12 +137,11 @@ pub(crate) async fn handle_event<H: Host>(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|id| !id.is_empty())
-            && crate::operation::active(host, session_id).await
+            && let Some(turn_id) = crate::operation::active_turn(host, session_id).await
+            && payload["turn_id"].as_u64().is_none_or(|id| id == turn_id)
         {
-            let request = AcpSessionReq {
-                session_id: session_id.to_owned(),
-            };
-            let _ = cancel_session(host, request).await;
+            let input = json!({ "session_id": session_id, "turn_id": turn_id });
+            let _ = dispatch(host, services::ACP_REMOTE, "cancel_session", input).await;
         }
         return Ok(());
     }
@@ -943,6 +942,16 @@ fn is_pre_first_byte_transport_error(err: &HostError) -> bool {
     }
 }
 
+async fn check_cancelled(host: &impl Host, session_id: &str) -> Result<(), HostError> {
+    if store::get::<bool, _>(host, "loop_cancel", session_id).await? == Some(true) {
+        return Err(HostError::new(
+            "cancelled",
+            "Turn cancelled before dispatch",
+        ));
+    }
+    Ok(())
+}
+
 async fn invoke_proxy_turn_with_refresh<H: Host>(
     host: &H,
     grant: &mut crate::grant::Grant,
@@ -950,6 +959,7 @@ async fn invoke_proxy_turn_with_refresh<H: Host>(
     proxy_req: &AcpProxyTurnReq,
     receipt: &crate::operation::Receipt,
 ) -> Result<stream::SseTurnOutcome, HostError> {
+    check_cancelled(host, &proxy_req.session_id).await?;
     let mut payload = encode(proxy_req)?;
     payload["operation_id"] = json!(receipt.operation_id);
     let body = payload.to_string();
@@ -996,6 +1006,7 @@ async fn invoke_proxy_turn_once<H: Host>(
     receipt: &crate::operation::Receipt,
     body: String,
 ) -> Result<stream::SseTurnOutcome, HostError> {
+    check_cancelled(host, &proxy_req.session_id).await?;
     let response = proxy_stream_detail(
         host,
         endpoint,
@@ -1116,17 +1127,27 @@ fn acp_delta_extractor() -> SseDeltaExtractor {
     }
 }
 
-async fn cancel_session<H: Host>(host: &H, req: AcpSessionReq) -> Result<Value, HostError> {
+#[derive(Deserialize)]
+struct CancelSession {
+    session_id: String,
+    turn_id: Option<u64>,
+}
+
+async fn cancel_session<H: Host>(host: &H, req: CancelSession) -> Result<Value, HostError> {
     let cfg = load_config(host).await?;
     let endpoint = resolve_active_endpoint(host, &cfg, Some(&req.session_id)).await?;
     let url = append_url_path(
         &endpoint.endpoint_url,
         &format!("/v1/sessions/{}/cancel", req.session_id),
     );
+    let mut headers = endpoint.headers;
+    if let Some(turn_id) = req.turn_id {
+        headers.insert("x-nacho-turn-id".to_owned(), turn_id.to_string());
+    }
     let http_req = HttpRequest {
         method: "POST".to_owned(),
         url,
-        headers: endpoint.headers,
+        headers,
         body: Some("{}".to_owned()),
         timeout_ms: Some(15_000),
     };

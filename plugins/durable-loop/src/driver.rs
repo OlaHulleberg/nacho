@@ -1,5 +1,6 @@
 use nacho_contracts::agent::{
-    LoopCheckpoint, LoopPhase, PreModelContinuation, PromptUsage, ResumeReq, RunTurnReq, TurnRes,
+    FollowUpItem, LoopCheckpoint, LoopPhase, PreModelContinuation, PromptUsage, ResumeReq,
+    RunTurnReq, TurnRes,
 };
 use nacho_contracts::exec::{CodeModeRunReq, CodeModeRunRes};
 use nacho_contracts::llm::{CompleteReq, CompleteRes, ImageAttachment, ToolDef};
@@ -27,7 +28,10 @@ pub(crate) async fn run_turn<H: Host>(
     request: RunTurnReq,
 ) -> Result<TurnRes, HostError> {
     let session_id = request.session_id.clone();
-    let response = run_turn_once(host, request).await?;
+    store::require_local(host, &session_id).await?;
+    let previous = store::load(host, &session_id).await?;
+    store::start_turn(host, &session_id).await;
+    let response = run_started_turn(host, request, previous, None).await?;
     drain_follow_ups(host, &session_id, response).await
 }
 
@@ -37,14 +41,10 @@ async fn drain_follow_ups<H: Host>(
     mut response: TurnRes,
 ) -> Result<TurnRes, HostError> {
     while machine::terminal(&response.phase) {
-        let next = match stored_follow_up(host, session_id).await? {
-            Some(request) => Some(request),
-            None => queued_follow_up(host, session_id).await?,
-        };
-        let Some(follow_up) = next else {
+        let Some(next) = run_next(host, session_id, true).await? else {
             break;
         };
-        response = run_turn_once(host, follow_up).await?;
+        response = next;
     }
     Ok(response)
 }
@@ -57,76 +57,89 @@ pub(crate) async fn run_followups<H: Host>(
     if store::status(host, session_id).await?.running {
         return Ok(None);
     }
-    let Some(request) = stored_follow_up(host, session_id).await? else {
+    let Some(response) = run_next(host, session_id, false).await? else {
         return Ok(None);
     };
-    Ok(Some(run_turn(host, request).await?))
+    Ok(Some(drain_follow_ups(host, session_id, response).await?))
 }
 
-async fn stored_follow_up<H: Host>(
-    host: &H,
+async fn run_next(
+    host: &impl Host,
     session_id: &str,
-) -> Result<Option<RunTurnReq>, HostError> {
-    let Some(item) = crate::followups::take_next(host, session_id).await? else {
-        return Ok(None);
-    };
-    build_follow_up_request(
-        host,
-        session_id,
-        item.content,
-        item.images,
-        item.attachments,
-    )
-    .await
-}
-
-async fn queued_follow_up<H: Host>(
-    host: &H,
-    session_id: &str,
-) -> Result<Option<RunTurnReq>, HostError> {
-    let Some(message) = store::take_next_steer(host, session_id).await? else {
-        return Ok(None);
-    };
-    build_follow_up_request(
-        host,
-        session_id,
-        message.content,
-        message.images,
-        message.attachments,
-    )
-    .await
-}
-
-async fn build_follow_up_request<H: Host>(
-    host: &H,
-    session_id: &str,
-    content: String,
-    images: Vec<ImageAttachment>,
-    attachments: Vec<nacho_contracts::file_store::AttachmentRef>,
-) -> Result<Option<RunTurnReq>, HostError> {
-    let Some(checkpoint) = store::load(host, session_id).await? else {
-        return Ok(None);
-    };
-    Ok(Some(RunTurnReq {
+    include_steers: bool,
+) -> Result<Option<TurnRes>, HostError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let guard = crate::followups::session_lock(session_id)
+        .lock_owned()
+        .await;
+    let (previous, pending, content, images, attachments) =
+        if let Some((item, checkpoint)) = crate::followups::take_next(host, session_id).await? {
+            let pending = Some(item.clone());
+            (
+                checkpoint,
+                pending,
+                item.content,
+                item.images,
+                item.attachments,
+            )
+        } else if include_steers {
+            let Some(message) = store::take_next_steer(host, session_id).await? else {
+                return Ok(None);
+            };
+            let Some(checkpoint) = store::load(host, session_id).await? else {
+                return Ok(None);
+            };
+            (
+                checkpoint,
+                None,
+                message.content,
+                message.images,
+                message.attachments,
+            )
+        } else {
+            return Ok(None);
+        };
+    let request = RunTurnReq {
         session_id: session_id.to_owned(),
         prompt: content,
         images,
         attachments,
-        model_config: checkpoint.model_config,
-        max_steps: checkpoint.max_steps,
+        model_config: previous.model_config.clone(),
+        max_steps: previous.max_steps,
         step_budget: None,
-        supports_vision: checkpoint.supports_vision,
-        context_window: checkpoint.context_window,
-    }))
+        supports_vision: previous.supports_vision,
+        context_window: previous.context_window,
+    };
+    store::start_turn(host, session_id).await;
+    #[cfg(not(target_arch = "wasm32"))]
+    drop(guard);
+    run_started_turn(host, request, Some(previous), pending)
+        .await
+        .map(Some)
 }
 
-async fn run_turn_once<H: Host>(
-    host: &H,
-    mut request: RunTurnReq,
+async fn run_started_turn(
+    host: &impl Host,
+    request: RunTurnReq,
+    previous: Option<LoopCheckpoint>,
+    mut pending: Option<FollowUpItem>,
 ) -> Result<TurnRes, HostError> {
-    store::require_local(host, &request.session_id).await?;
+    let session_id = request.session_id.clone();
+    let result = admit_turn(host, request, previous, &mut pending).await;
+    store::finish_turn(host, &session_id).await;
+    if let Some(item) = pending {
+        crate::followups::restore(host, &session_id, item).await?;
+    }
+    result
+}
+
+async fn admit_turn(
+    host: &impl Host,
+    mut request: RunTurnReq,
+    previous: Option<LoopCheckpoint>,
+    pending: &mut Option<FollowUpItem>,
+) -> Result<TurnRes, HostError> {
     resolve_turn_attachments(host, &mut request).await;
-    let previous = store::load(host, &request.session_id).await?;
     let turn_id = machine::next_turn_id(previous.as_ref());
     let external_service = match hooks::emit_pre_turn(host, &request, turn_id).await? {
         TurnAdmission::Admit {
@@ -137,10 +150,10 @@ async fn run_turn_once<H: Host>(
             external_service
         }
         TurnAdmission::Deny(reason) => {
-            return deny_turn(host, previous, &request, turn_id, reason).await;
+            return deny_turn(host, previous, &request, reason, pending).await;
         }
     };
-    start_admitted_turn(host, request, previous, external_service).await
+    start_admitted_turn(host, request, previous, external_service, pending).await
 }
 
 async fn start_admitted_turn(
@@ -148,6 +161,7 @@ async fn start_admitted_turn(
     mut request: RunTurnReq,
     previous: Option<LoopCheckpoint>,
     external_service: Option<String>,
+    pending: &mut Option<FollowUpItem>,
 ) -> Result<TurnRes, HostError> {
     if external_service.is_some() && request.step_budget == Some(0) {
         return Err(HostError::new(
@@ -164,11 +178,10 @@ async fn start_admitted_turn(
         None => false,
     };
     let is_external = external_service.is_some();
-    if previous
-        .as_ref()
-        .is_some_and(|checkpoint| matches!(checkpoint.phase, LoopPhase::PendingApproval { .. }))
+    if let Some(cp) = previous.as_ref()
+        && matches!(cp.phase, LoopPhase::PendingApproval { .. })
     {
-        let payload = json!({ "session_id": &request.session_id });
+        let payload = json!({ "session_id": &request.session_id, "turn_id": cp.turn_id });
         let _ = host.emit(topics::AGENT_CANCEL_REQUESTED, payload).await;
     }
     let mut checkpoint = machine::new_turn(previous, &request);
@@ -179,10 +192,11 @@ async fn start_admitted_turn(
         hooks::inject_system_prompt(host, &mut checkpoint).await?;
     }
     store::save(host, &checkpoint).await?;
-    store::start_turn_with(host, &checkpoint.session_id, is_external).await;
-    let result = run_admitted_turn(host, checkpoint, &request, external_fresh).await;
-    finish_owned(host, &request.session_id, &result).await;
-    result
+    *pending = None;
+    if is_external {
+        store::resume_external(host, &checkpoint.session_id).await?;
+    }
+    run_admitted_turn(host, checkpoint, &request, external_fresh).await
 }
 
 async fn external_is_fresh<H: Host>(
@@ -246,11 +260,13 @@ async fn deny_turn<H: Host>(
     host: &H,
     previous: Option<LoopCheckpoint>,
     request: &RunTurnReq,
-    turn_id: u64,
     reason: String,
+    pending: &mut Option<FollowUpItem>,
 ) -> Result<TurnRes, HostError> {
+    let turn_id = machine::next_turn_id(previous.as_ref());
     let checkpoint = machine::denied_turn(previous, &request.session_id, turn_id, &reason);
     store::save(host, &checkpoint).await?;
+    *pending = None;
     append_user_turn(host, &checkpoint.session_id, request).await?;
     on_failure(host, &checkpoint, &reason, Some("turn_aborted")).await?;
     Ok(machine::turn_response(&checkpoint, 0))
@@ -324,7 +340,7 @@ async fn resume_once<H: Host>(host: &H, request: ResumeReq) -> Result<TurnRes, H
         }
         store::resume_external(host, &checkpoint.session_id).await?;
         let result = external::resume(host, &mut checkpoint, &service).await;
-        finish_owned(host, &request.session_id, &result).await;
+        store::finish_turn(host, &request.session_id).await;
         return result;
     }
     store::resume_turn(host, &checkpoint.session_id, checkpoint.step).await;
@@ -334,23 +350,19 @@ async fn resume_once<H: Host>(host: &H, request: ResumeReq) -> Result<TurnRes, H
     result
 }
 
-pub(crate) async fn cancel_suspended<H: Host>(
-    host: &H,
-    session_id: &str,
-) -> Result<(), HostError> {
-    let Some(mut checkpoint) = store::load(host, session_id).await? else {
-        return Ok(());
-    };
-    if !matches!(checkpoint.phase, LoopPhase::PendingApproval { .. }) {
-        return Ok(());
+pub(crate) async fn request_cancel(host: &impl Host, session_id: &str) -> Result<(), HostError> {
+    store::cancel(host, session_id).await?;
+    let checkpoint = store::load(host, session_id).await?;
+    let turn_id = checkpoint.as_ref().map_or(0, |cp| cp.turn_id);
+    if let Some(mut checkpoint) = checkpoint
+        && matches!(checkpoint.phase, LoopPhase::PendingApproval { .. })
+    {
+        cancelled(host, &mut checkpoint).await?;
+        store::finish_turn(host, session_id).await;
     }
-    cancelled(host, &mut checkpoint).await?;
-    store::finish_turn(host, session_id).await;
+    let payload = json!({ "session_id": session_id, "turn_id": turn_id });
+    let _ = host.emit(topics::AGENT_CANCEL_REQUESTED, payload).await;
     Ok(())
-}
-
-async fn finish_owned<H: Host>(host: &H, session: &str, _result: &Result<TurnRes, HostError>) {
-    store::finish_turn(host, session).await;
 }
 
 async fn drive<H: Host>(
@@ -773,8 +785,8 @@ pub(crate) async fn resolve_pending_tool<H: Host>(
         return Ok(machine::turn_response(&checkpoint, 0));
     }
     let result = drive(host, checkpoint, None).await;
-    finish_owned(host, &request.session_id, &result).await;
-    result
+    store::finish_turn(host, &request.session_id).await;
+    drain_follow_ups(host, &request.session_id, result?).await
 }
 
 async fn schedule_approval_resume<H: Host>(host: &H, session_id: &str) -> bool {

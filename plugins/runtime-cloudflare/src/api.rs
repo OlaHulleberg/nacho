@@ -142,6 +142,20 @@ pub(crate) async fn handle_event<H: Host>(
     topic: &str,
     data: Value,
 ) -> Result<(), HostError> {
+    if topic == crate::followups_cache::REFRESH {
+        if let Some(id) = data["session_id"].as_str() {
+            crate::followups_cache::refresh_one(host, id).await;
+        }
+        return Ok(());
+    }
+    if topic == topics::UI_UPDATED
+        && data["kind"] == "status"
+        && let Some(id) = data["session_id"].as_str()
+        && let Ok(Some(status)) = store::get::<Value, _>(host, "loop_status", id).await
+        && status["running"] == false
+    {
+        crate::followups_cache::schedule_refresh(host, id).await;
+    }
     profile_sync::event(host, topic, &data).await;
     if topic == CLEAR_UPDATE_NOTICE_TOPIC {
         update::handle_clear_notice(host).await?;
@@ -620,6 +634,9 @@ async fn run_turn_synced<H: Host>(
     request: &RunTurnReq,
 ) -> Result<(TurnRes, bool), HostError> {
     let _ = sync::sync_project_workspace(host, config, &request.session_id).await;
+    if cancel::is_locally_cancelled(host, &request.session_id).await {
+        return Err(HostError::new("cancelled", "Stopped before cloud dispatch"));
+    }
     execute_turn_with_recovery(host, config, request).await
 }
 
@@ -637,7 +654,7 @@ async fn begin_turn_local<H: Host>(host: &H, request: &RunTurnReq) -> Result<(),
 
 pub(crate) async fn finish_turn_local<H: Host>(host: &H, session_id: &str) {
     cancel::clear_local_cancel(host, session_id).await;
-    crate::followups_cache::clear(host, session_id).await;
+    crate::followups_cache::schedule_refresh(host, session_id).await;
     store::delete(host, "loop_pending_user", session_id).await;
     store::delete(host, "loop_stream", session_id).await;
     store::delete(host, "exec_stream", session_id).await;
@@ -969,9 +986,15 @@ async fn followups_call<H: Host>(
     let action = format!("service/{}/{method}", services::LOOP);
     let url = logical_endpoint(host, &config, &session_id, &action).await?;
     let value = post_json::<_, _, Value>(host, &config, &url, &input).await?;
-    if let Ok(applied) = decode::<FollowUpApplyRes>(value.clone()) {
-        crate::followups_cache::store_apply(host, &applied).await;
+    let applied = decode::<FollowUpApplyRes>(value.clone())?;
+    if applied.session_id != session_id {
+        return Err(HostError::new(
+            "invalid_response",
+            "Queue belongs to a different thread",
+        ));
     }
+    crate::followups_cache::store_apply(host, &applied).await;
+    crate::followups_cache::schedule_refresh(host, &session_id).await;
     Ok(value)
 }
 

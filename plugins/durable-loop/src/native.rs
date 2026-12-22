@@ -54,7 +54,9 @@ impl DurableLoopNativePlugin {
         };
         let lock = self.session_lock(session_id);
         match method {
-            "run_turn" | "resume" | "resolve_tool_approval" => Ok(Some(lock.lock_owned().await)),
+            "run_turn" | "resume" | "run_followups" | "resolve_tool_approval" => {
+                Ok(Some(lock.lock_owned().await))
+            }
             "compact" | "clear" | "run_command" => lock
                 .try_lock_owned()
                 .map(Some)

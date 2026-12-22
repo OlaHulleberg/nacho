@@ -107,6 +107,7 @@ fn interrupt_promotes_item_to_front_and_unpauses_queue() {
 #[test]
 fn paused_queue_skips_held_items_and_resumes_in_order() {
     let host = FakeHost::default();
+    block_on(store::save(&host, &checkpoint(4))).unwrap();
     let held = apply(
         &host,
         json!({ "op": "add", "mode": "hold", "content": "later" }),
@@ -122,7 +123,7 @@ fn paused_queue_skips_held_items_and_resumes_in_order() {
             .is_none()
     );
     apply(&host, json!({ "op": "set_paused", "paused": false }));
-    let next = block_on(crate::followups::take_next(&host, "session"))
+    let (next, _) = block_on(crate::followups::take_next(&host, "session"))
         .unwrap()
         .unwrap();
     assert_eq!(next.id, queued.item_id.unwrap());
@@ -165,4 +166,111 @@ fn scheduled_resume_runs_idle_followup_in_the_same_thread() {
     let requests = host.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert!(requests[0].messages.iter().any(|message| message.content == "queued prompt"));
+}
+
+fn stop(host: &FakeHost) {
+    block_on(api::dispatch(
+        host,
+        services::LOOP,
+        "cancel_turn",
+        json!({"session_id":"session"}),
+    ))
+    .unwrap();
+}
+
+#[test]
+fn stop_pauses_only_existing_items_and_removing_the_last_one_resets_pause() {
+    let host = FakeHost::default();
+    let queue = || apply(&host, json!({"op":"add","mode":"queue","content":"next"}));
+    stop(&host);
+    assert!(!queue().paused);
+    stop(&host);
+    let list = list(&host);
+    assert!(list.paused);
+    assert_eq!(list.items.len(), 1);
+    apply(&host, json!({"op":"remove","id":list.items[0].id}));
+    assert!(!queue().paused);
+}
+
+#[test]
+fn idle_wakeup_without_checkpoint_does_not_consume_a_message() {
+    let host = FakeHost::default();
+    apply(&host, json!({"op":"add","mode":"queue","content":"next"}));
+    assert!(
+        block_on(driver::run_followups(&host, "session"))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(list(&host).items[0].content, "next");
+}
+
+#[test]
+fn failed_admission_keeps_the_message_for_explicit_retry() {
+    let host = FakeHost::default();
+    block_on(store::save(&host, &checkpoint(4))).unwrap();
+    let queued = apply(&host, json!({"op":"add","mode":"queue","content":"next"}));
+    *host.checkpoint_save_fails.lock().unwrap() = true;
+    let err = block_on(driver::run_followups(&host, "session")).unwrap_err();
+    assert_eq!(err.code, "save_failed");
+    let retained = list(&host);
+    assert!(retained.paused);
+    assert_eq!(retained.items, queued.items);
+    assert!(!block_on(store::status(&host, "session")).unwrap().running);
+    *host.checkpoint_save_fails.lock().unwrap() = false;
+    host.completions
+        .lock()
+        .unwrap()
+        .push_back(response("done", vec![]));
+    apply(&host, json!({"op":"set_paused","paused":false}));
+    block_on(driver::run_followups(&host, "session"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(requests(&host).len(), 1);
+    assert!(list(&host).items.is_empty());
+}
+
+#[test]
+fn queue_waits_for_tool_approval_but_interrupt_supersedes_it() {
+    let host = pending_approval_host();
+    let turn = block_on(driver::run_turn(&host, request(4, None))).unwrap();
+    assert!(matches!(turn.phase, LoopPhase::PendingApproval { .. }));
+    apply(&host, json!({"op":"add","mode":"queue","content":"later"}));
+    assert!(
+        block_on(driver::run_followups(&host, "session"))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(requests(&host).len(), 1);
+    apply(
+        &host,
+        json!({"op":"add","mode":"interrupt","content":"now"}),
+    );
+    host.completions
+        .lock()
+        .unwrap()
+        .push_back(response("done", vec![]));
+    let end = block_on(driver::run_followups(&host, "session"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(end.turn_id, 3);
+    assert!(list(&host).items.is_empty());
+    let messages = requests(&host);
+    assert_eq!(messages[1].messages.last().unwrap().content, "now");
+    assert_eq!(messages[2].messages.last().unwrap().content, "later");
+}
+
+#[test]
+fn queued_turn_does_not_replace_a_suspended_model_step() {
+    let host = FakeHost::default();
+    let mut suspended = checkpoint(4);
+    suspended.phase = LoopPhase::PendingModel;
+    block_on(store::save(&host, &suspended)).unwrap();
+    let queued = apply(&host, json!({"op":"add","mode":"queue","content":"later"}));
+    assert!(
+        block_on(driver::run_followups(&host, "session"))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(list(&host).items, queued.items);
+    assert!(requests(&host).is_empty());
 }

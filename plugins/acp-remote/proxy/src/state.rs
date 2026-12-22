@@ -176,6 +176,7 @@ fn evict_excess_warm(sessions: &mut HashMap<String, SessionRecord>, keep_session
 }
 
 pub(crate) struct ActiveTurn {
+    turn_id: u64,
     pub cancel_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -431,6 +432,7 @@ impl ProxyState {
         entry.last_activity = Instant::now();
         entry.active_mcp = req.mcp.clone();
         entry.active_turn = Some(ActiveTurn {
+            turn_id: req.turn_id,
             cancel_tx: Some(cancel_tx),
         });
         access
@@ -481,19 +483,25 @@ impl ProxyState {
         victims
     }
 
-    pub(crate) async fn clear_turn(&self, session_id: &str) {
+    pub(crate) async fn clear_turn(&self, req: &AcpProxyTurnReq) {
         let mut guard = self.sessions.lock().await;
-        if let Some(entry) = guard.get_mut(session_id) {
+        if let Some(entry) = guard.get_mut(&req.session_id)
+            && entry
+                .active_turn
+                .as_ref()
+                .is_some_and(|turn| turn.turn_id == req.turn_id)
+        {
             entry.active_turn = None;
             entry.active_mcp = None;
             entry.last_activity = Instant::now();
         }
     }
 
-    pub(crate) async fn cancel_session(&self, session_id: &str) -> bool {
+    pub(crate) async fn cancel_session(&self, session_id: &str, turn_id: Option<u64>) -> bool {
         let mut guard = self.sessions.lock().await;
         if let Some(entry) = guard.get_mut(session_id)
             && let Some(active) = entry.active_turn.as_mut()
+            && turn_id.is_none_or(|id| id == active.turn_id)
             && let Some(tx) = active.cancel_tx.take()
         {
             let _ = tx.send(());

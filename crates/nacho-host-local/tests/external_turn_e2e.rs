@@ -554,7 +554,7 @@ async fn native_external_turn_stop_and_queued_steer_cleared() -> Result<(), Box<
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .as_slice(),
-        &[json!({ "session_id": "ext-stop" })]
+        &[json!({ "session_id": "ext-stop", "turn_id": 1 })]
     );
     let events: GetEventsRes = call_json(
         &kernel,
@@ -574,5 +574,50 @@ async fn native_external_turn_stop_and_queued_steer_cleared() -> Result<(), Box<
             .iter()
             .all(|ev| ev.payload["content"] != json!("nope"))
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupt_replaces_active_turn_then_runs_queued_prompts_once() -> Result<(), Box<dyn Error>>
+{
+    let (kernel, _) = boot_full_kernel_with_options(None, true).await?;
+    let ext = Arc::new(FakeExternalLoop::holding("answer"));
+    kernel
+        .register_plugin(ext.clone(), Payload::empty())
+        .await?;
+    let session_id = "ext-queue";
+    create_session(&kernel, session_id).await?;
+    let req = turn_req(session_id, "original");
+    let run = call_json::<_, TurnRes>(&kernel, services::RUNTIMES, "run_turn", &req);
+    let controls = async {
+        ext.started.notified().await;
+        ext.hold.store(false, Ordering::Relaxed);
+        for (mode, content) in [("queue", "one"), ("queue", "two"), ("interrupt", "instead")] {
+            let input = json!({
+                "session_id": session_id,
+                "op": {"op":"add", "mode":mode, "content":content}
+            });
+            call_json::<_, Value>(&kernel, services::RUNTIMES, "followups_apply", &input).await?;
+        }
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let (turn, applied) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(run, controls)
+    })
+    .await?;
+    applied?;
+    assert_eq!(turn?.turn_id, 4);
+    let requests = ext.take_requests();
+    let prompts: Vec<_> = requests.iter().map(|req| req.prompt.as_str()).collect();
+    assert_eq!(prompts, ["original", "instead", "one", "two"]);
+    assert!(requests[1..].iter().all(|req| !req.fresh));
+    let queue: Value = call_json(
+        &kernel,
+        services::RUNTIMES,
+        "followups_read",
+        &json!({"session_id": session_id}),
+    )
+    .await?;
+    assert_eq!(queue["items"], json!([]));
     Ok(())
 }

@@ -368,16 +368,9 @@ impl TurnHost {
         let req = CancelTurnReq {
             session_id: session_id.to_owned(),
         };
-        let result = kernel
+        let payload = kernel
             .call_service(services::LOOP, "cancel_turn", Payload::json(&req)?)
-            .await;
-        let acp_req = json!({ "session_id": session_id });
-        if let Ok(payload) = Payload::json(&acp_req) {
-            let _ = kernel
-                .call_service(services::ACP_REMOTE, "cancel_session", payload)
-                .await;
-        }
-        let payload = result?;
+            .await?;
         Ok(payload.parse_json::<Value>().unwrap_or(Value::Null))
     }
 }

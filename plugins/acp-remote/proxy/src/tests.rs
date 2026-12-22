@@ -1273,7 +1273,7 @@ async fn proxy_version_check_and_update_with_temp_shim_cli() {
         .await
         .unwrap_err();
     assert!(matches!(err, crate::version::UpdateError::Busy));
-    state.clear_turn(&busy_req.session_id).await;
+    state.clear_turn(&busy_req).await;
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -1595,7 +1595,7 @@ async fn authenticated_drain_waits_for_turn_and_excludes_new_work() {
     let drain = || crate::drain::begin(axum::extract::State(state.clone()), headers.clone());
     assert_eq!(drain().await.status(), 409);
     assert!(state.admission.try_read().is_ok());
-    state.clear_turn(&req.session_id).await;
+    state.clear_turn(&req).await;
     drop(reader);
     let in_flight = state.admission.read().await;
     assert_eq!(drain().await.status(), 409);
@@ -1738,4 +1738,26 @@ async fn operation_idle_timeout_stops_when_activity_stalls() {
     .await;
     let error = outcome.unwrap_err();
     assert!(error.contains("idle timeout"));
+}
+
+#[tokio::test]
+async fn stale_cleanup_and_cancel_leave_the_replacement_cancellable() {
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let mut req = sample_req("demo", AcpProtocol::CliJsonStream, Default::default());
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let _reader = state.register_turn(&req, tx).await;
+    let current = req.turn_id;
+    req.turn_id -= 1;
+    state.clear_turn(&req).await;
+    assert!(
+        !state
+            .cancel_session(&req.session_id, Some(req.turn_id))
+            .await
+    );
+    assert_eq!(
+        rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    );
+    assert!(state.cancel_session(&req.session_id, Some(current)).await);
+    assert!(rx.await.is_ok());
 }
