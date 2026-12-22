@@ -1,7 +1,8 @@
 use std::sync::{Arc, Mutex};
 
 use nacho_contracts::orchestration::{
-    LaunchThreadRes, ReadThreadReq, ReadThreadRes, SendThreadRes, WaitThreadReq, WaitThreadRes,
+    LaunchThreadRes, ReadThreadReq, ReadThreadRes, SendThreadRes, SetThreadArchivedReq,
+    SetThreadArchivedRes, WaitThreadReq, WaitThreadRes,
 };
 use nacho_contracts::{services, topics};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
@@ -23,6 +24,10 @@ pub trait PeerThreads: Send + Sync + 'static {
     fn launch_thread(&self, req: PeerLaunchReq) -> BoxFuture<'static, Result<LaunchThreadRes, KernelError>>;
     fn list_threads(&self, req: ListThreadsReq) -> BoxFuture<'static, Result<ListThreadsRes, KernelError>>;
     fn read_thread(&self, req: ReadThreadReq) -> BoxFuture<'static, Result<ReadThreadRes, KernelError>>;
+    fn set_thread_archived(
+        &self,
+        req: SetThreadArchivedReq,
+    ) -> BoxFuture<'static, Result<SetThreadArchivedRes, KernelError>>;
     fn send_to_thread(&self, req: PeerSendReq) -> BoxFuture<'static, Result<SendThreadRes, KernelError>>;
     fn wait_thread(&self, req: WaitThreadReq) -> BoxFuture<'static, Result<WaitThreadRes, KernelError>>;
 }
@@ -231,6 +236,17 @@ impl Host for ContextHost {
         Box::pin(async move {
             let peers = peers?;
             Some(peers.read_thread(req).await.map_err(host_error))
+        })
+    }
+
+    fn peer_set_thread_archived<'a>(
+        &'a self,
+        req: SetThreadArchivedReq,
+    ) -> HostFuture<'a, Option<Result<SetThreadArchivedRes, HostError>>> {
+        let peers = self.peers.clone();
+        Box::pin(async move {
+            let peers = peers?;
+            Some(peers.set_thread_archived(req).await.map_err(host_error))
         })
     }
 

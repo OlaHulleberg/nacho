@@ -144,6 +144,37 @@ async fn verify_threads(kernel: &Kernel) {
     .await;
     let waited: WaitThreadRes = serde_json::from_str(&wait_tool.output).unwrap();
     assert!(waited.settled);
+    verify_thread_archive(kernel, &launched.session.id, &read).await;
+}
+
+async fn assert_sidebar_archive(kernel: &Kernel, id: &str, archived: bool) {
+    kernel.drain_events().await;
+    let snapshot: Value = call_json(kernel, services::UI, "get_snapshot", Value::Null).await;
+    let tree = snapshot.to_string();
+    assert_eq!(tree.contains(&format!("thread-archive-{id}")), !archived);
+    assert_eq!(tree.contains("sidebar-archived-toggle"), archived);
+}
+
+async fn verify_thread_archive(kernel: &Kernel, id: &str, before: &ReadThreadRes) {
+    assert_sidebar_archive(kernel, id, false).await;
+    for archived in [true, true, false, false] {
+        let args = json!({ "thread_id": id, "archived": archived });
+        let result = invoke_tool(kernel, "root-e2e", "set_thread_archived", args.clone()).await;
+        assert!(result.ok, "{}", result.output);
+        assert_eq!(serde_json::from_str::<Value>(&result.output).unwrap(), args);
+
+        let read = invoke_tool(kernel, "root-e2e", "read_thread", json!({ "thread_id": id })).await;
+        let after: ReadThreadRes = serde_json::from_str(&read.output).unwrap();
+        assert_eq!(after.session.unwrap().archived, archived);
+        assert!(!after.running);
+        assert_eq!(json!(after.events), json!(before.events));
+
+        let listed = invoke_tool(kernel, "root-e2e", "list_threads", json!({ "query": id })).await;
+        let list: Value = serde_json::from_str(&listed.output).unwrap();
+        assert_eq!(list["threads"][0]["session"]["archived"], archived);
+
+        assert_sidebar_archive(kernel, id, archived).await;
+    }
 }
 
 async fn verify_swarm(kernel: &Kernel) {

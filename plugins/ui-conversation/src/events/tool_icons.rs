@@ -172,6 +172,14 @@ const ICONS: &[(&str, Icon)] = &[
         ),
     ),
     (
+        "set_thread_archived",
+        icon(
+            "Archive or restore thread",
+            'H',
+            "M1.5 2h13v3h-13ZM2.5 5v8.5h11V5M6 8h4",
+        ),
+    ),
+    (
         "send_to_thread",
         icon(
             "Send to thread",

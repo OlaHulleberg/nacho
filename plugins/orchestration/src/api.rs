@@ -44,6 +44,7 @@ pub(crate) async fn dispatch<H: Host>(
         | "_execute_thread_turn"
         | "list_threads"
         | "read_thread"
+        | "set_thread_archived"
         | "send_to_thread"
         | "wait_thread" => dispatch_threads(host, method, input).await,
         "invoke_tool" => encode(&tools::invoke_tool(host, decode(input)?).await?),
@@ -104,6 +105,7 @@ async fn dispatch_threads<H: Host>(
             encode(&threads::list_threads(host, req).await?)
         }
         "read_thread" => encode(&threads::read_thread(host, decode(input)?).await?),
+        "set_thread_archived" => encode(&threads::set_thread_archived(host, decode(input)?).await?),
         "send_to_thread" => encode(&threads::send_to_thread(host, decode(input)?, None).await?),
         "wait_thread" => encode(&threads::wait_thread(host, decode(input)?).await?),
         _ => Err(unknown(services::ORCHESTRATION, method)),

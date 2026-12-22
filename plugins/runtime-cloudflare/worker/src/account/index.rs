@@ -230,9 +230,21 @@ pub(crate) async fn publish(
     id: String,
     publication: Publication,
 ) {
-    let Ok(mut update) = Db(sql).snapshot(&id, publication.deleted, super::edge::now()) else {
-        return;
-    };
+    let _ = try_publish(env, sql, id, publication).await;
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn try_publish(
+    env: worker::Env,
+    sql: worker::SqlStorage,
+    id: String,
+    publication: Publication,
+) -> std::result::Result<(), nacho_kernel::KernelError> {
+    use nacho_kernel::KernelError;
+
+    let mut update = Db(sql)
+        .snapshot(&id, publication.deleted, super::edge::now())
+        .map_err(|_| KernelError::plugin("account", "Cannot read thread snapshot"))?;
     let timeout = if publication.running == Some(true) {
         500
     } else {
@@ -241,5 +253,12 @@ pub(crate) async fn publish(
     update.prepare(publication);
     let body = serde_json::json!(update);
     let send = super::edge::internal(&env, "/internal/threads/upsert", None, &body);
-    let _ = crate::deadline::within(timeout, send).await;
+    let result = crate::deadline::within(timeout, send)
+        .await
+        .ok_or_else(|| KernelError::plugin("timeout", "Account thread update timed out"))?
+        .map_err(|err| KernelError::plugin("account", err.to_string()))?;
+    if result["applied"] != true {
+        return Err(KernelError::plugin("account", "Account thread update was not applied"));
+    }
+    Ok(())
 }

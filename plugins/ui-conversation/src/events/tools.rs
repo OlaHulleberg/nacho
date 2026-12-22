@@ -244,7 +244,9 @@ fn header(event: &SessionEvent, name: &str, result: Option<&ToolResult>) -> (Ico
         "delegate_task" => arg_str(event, "title").or_else(|| arg_str(event, "task")),
         "orchestrator_capabilities" => arg_str(event, "search"),
         "task_status" | "task_cancel" => arg_str(event, "task_id"),
-        "read_thread" | "wait_thread" | "send_to_thread" => arg_str(event, "thread_id"),
+        "read_thread" | "wait_thread" | "send_to_thread" | "set_thread_archived" => {
+            arg_str(event, "thread_id")
+        }
         "swarm_post" => arg_str(event, "body"),
         "swarm_add" | "swarm_kill" => {
             let worker = arg_str(event, "name").map(|worker| format!("@{worker}"));

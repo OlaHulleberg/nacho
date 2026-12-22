@@ -241,6 +241,18 @@ pub struct ReadThreadRes {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetThreadArchivedReq {
+    pub thread_id: String,
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetThreadArchivedRes {
+    pub thread_id: String,
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendThreadReq {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation: Option<crate::agent::AutomationSource>,

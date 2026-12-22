@@ -1091,18 +1091,23 @@ pub(crate) async fn cancel_session_turn<H: Host>(host: &H, session_id: &str) {
 }
 
 pub(crate) async fn is_session_running<H: Host>(host: &H, session_id: &str) -> bool {
+    try_is_session_running(host, session_id).await.unwrap_or(false)
+}
+
+pub(crate) async fn try_is_session_running<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<bool, HostError> {
     let req = TurnStatusReq {
         session_id: session_id.to_owned(),
     };
     match call_json::<_, _, TurnStatusRes>(host, services::RUNTIMES, "turn_status", &req).await {
-        Ok(res) => res.running,
         Err(error) if service_unavailable(&error) => {
-            call_json::<_, _, TurnStatusRes>(host, services::LOOP, "turn_status", &req)
-                .await
-                .is_ok_and(|res| res.running)
+            call_json::<_, _, TurnStatusRes>(host, services::LOOP, "turn_status", &req).await
         }
-        Err(_) => false,
+        result => result,
     }
+    .map(|res| res.running)
 }
 
 pub(crate) async fn latest_summary<H: Host>(host: &H, session_id: &str) -> Option<String> {
