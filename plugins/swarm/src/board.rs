@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use nacho_contracts::agent::AgentSource;
 use nacho_contracts::session::{CreateChildSessionReq, SessionMeta};
 use nacho_contracts::swarm::{
     ListSwarmsRes, SwarmAddReq, SwarmAddRes, SwarmBoard, SwarmKillReq, SwarmKillRes, SwarmMember,
@@ -326,8 +327,7 @@ pub(crate) async fn wake_member<H: Host>(
     emit_updated(host, &board).await;
     let unread = store::read_messages(host, &board.board_id, member.last_read_seq, Some(50)).await?;
     let seq_delivered = unread.last().map_or(member.last_read_seq, |msg| msg.seq);
-    let prompt = format_wake_prompt(&board, &member, &unread);
-    run_member_turn(host, &board.coordinator_session_id, &member, prompt).await;
+    run_member_turn(host, &board, &member, &unread).await;
     finalize_member_wake(
         host,
         &board.board_id,
@@ -340,13 +340,13 @@ pub(crate) async fn wake_member<H: Host>(
 
 async fn run_member_turn<H: Host>(
     host: &H,
-    coordinator_session_id: &str,
+    board: &SwarmBoard,
     member: &SwarmMember,
-    prompt: String,
+    unread: &[SwarmMessage],
 ) {
     let Ok(config) = runtime::resolve_model(
         host,
-        Some(coordinator_session_id),
+        Some(&board.coordinator_session_id),
         member.provider_id.as_deref(),
         member.model.as_deref(),
     )
@@ -354,7 +354,9 @@ async fn run_member_turn<H: Host>(
     else {
         return;
     };
-    let _ = runtime::run_session_turn(host, &member.session_id, prompt, config).await;
+    let prompt = format_wake_prompt(board, member, unread);
+    let agent = wake_source(board, member, unread);
+    let _ = runtime::run_session_turn(host, &member.session_id, prompt, config, agent).await;
 }
 
 async fn finalize_member_wake<H: Host>(
@@ -394,13 +396,29 @@ async fn has_unread_mention<H: Host>(
     member: &SwarmMember,
 ) -> Result<bool, HostError> {
     let unread = store::read_messages(host, &board.board_id, member.last_read_seq, Some(50)).await?;
-    Ok(unread.iter().any(|msg| {
-        msg.author != member.name
-            && msg
-                .mentions
-                .iter()
-                .any(|mention| mention_targets_member(mention, &member.name))
-    }))
+    Ok(unread.iter().any(|msg| mentions_member(msg, member)))
+}
+
+fn mentions_member(msg: &SwarmMessage, member: &SwarmMember) -> bool {
+    msg.author != member.name
+        && msg.mentions.iter().any(|mention| mention_targets_member(mention, &member.name))
+}
+
+fn wake_source(
+    board: &SwarmBoard,
+    member: &SwarmMember,
+    unread: &[SwarmMessage],
+) -> Option<AgentSource> {
+    let mut mentions = unread.iter().filter(|msg| mentions_member(msg, member));
+    let author = &mentions.next()?.author;
+    if matches!(author.as_str(), "user" | "system") || mentions.any(|msg| msg.author != *author) {
+        return None;
+    }
+    let sender = board.members.iter().find(|item| item.name == *author)?;
+    Some(AgentSource {
+        session_id: sender.session_id.clone(),
+        title: Some(format!("@{author} · {}", board.title)),
+    })
 }
 
 async fn ensure_board<H: Host>(

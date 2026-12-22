@@ -72,10 +72,19 @@ pub struct AutomationSource {
     pub event: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSource {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunTurnReq {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation: Option<AutomationSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentSource>,
     pub session_id: String,
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

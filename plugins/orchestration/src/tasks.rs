@@ -261,14 +261,13 @@ pub(crate) async fn execute_task<H: Host>(
     };
     let prompt = format_subagent_prompt(task.role, &task.task, task.worktree_path.as_deref());
     let _ = store::set_task_executing(host, task_id, true).await;
-    let outcome = runtime::run_session_turn(
-        host,
-        &task.child_session_id,
-        prompt,
-        resolved,
-        None,
-    )
-    .await;
+    let source = runtime::TurnSource {
+        automation: None,
+        agent: threads::agent_source(host, Some(&task.parent_session_id), &task.child_session_id)
+            .await,
+    };
+    let outcome =
+        runtime::run_session_turn(host, &task.child_session_id, prompt, resolved, source).await;
     let _ = store::set_task_executing(host, task_id, false).await;
     let latest = store::load_task(host, task_id).await?.unwrap_or(task);
     if latest.work_state == WorkState::Cancelled {

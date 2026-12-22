@@ -26,6 +26,8 @@ pub struct ListThreadsRes {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerLaunchReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<nacho_contracts::agent::AgentSource>,
     pub thread_id: String,
     pub title: String,
     #[serde(default)]
@@ -48,6 +50,8 @@ pub struct PeerLaunchReq {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerSendReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<nacho_contracts::agent::AgentSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation: Option<nacho_contracts::agent::AutomationSource>,
     pub thread_id: String,

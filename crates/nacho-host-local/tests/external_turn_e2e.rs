@@ -256,6 +256,7 @@ fn external_model() -> ModelConfig {
 fn turn_req(session_id: &str, prompt: &str) -> RunTurnReq {
     RunTurnReq {
         automation: None,
+        agent: None,
         session_id: session_id.into(),
         prompt: prompt.into(),
         images: Vec::new(),

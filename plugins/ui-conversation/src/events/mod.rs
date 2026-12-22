@@ -10,6 +10,7 @@ mod turns;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use nacho_contracts::agent::{AgentSource, AutomationSource};
 use nacho_contracts::llm::ImageAttachment;
 use nacho_contracts::orchestration::TaskView;
 use nacho_contracts::session::SessionEvent;
@@ -601,9 +602,10 @@ pub(crate) fn is_internal_wakeup(event: &SessionEvent) -> bool {
         return true;
     }
     event.payload.get("automation").is_none()
+        && event.payload.get("agent").is_none()
         && content(&event.payload)
-        .trim_start()
-        .starts_with("[Delegated Subagent Results]")
+            .trim_start()
+            .starts_with("[Delegated Subagent Results]")
 }
 
 fn content(payload: &Value) -> String {
@@ -672,19 +674,22 @@ fn mention_display_name(token: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
-fn automation_bubble(
+fn attributed_bubble(
     event: &SessionEvent,
-    source: nacho_contracts::agent::AutomationSource,
+    title: &str,
+    icon: &str,
+    sender: &str,
+    trailing: Option<String>,
 ) -> UiNode {
-    let summary = source.name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let summary = sender.split_whitespace().collect::<Vec<_>>().join(" ");
     let text = content(&event.payload);
-    let id = format!("automation-{}-{}", event.session_id, event.seq);
+    let id = format!("{}-{}-{}", title.to_ascii_lowercase(), event.session_id, event.seq);
     let fold = UiNode::Collapsible {
         id: id.clone(),
-        title: "Automation".into(),
+        title: title.into(),
         subtitle: Some(summary.chars().take(80).collect()),
-        trailing: source.event,
-        icon: Some("clock".into()),
+        trailing,
+        icon: Some(icon.into()),
         tone: UiTone::Default,
         default_open: false,
         live: false,
@@ -724,9 +729,16 @@ fn automation_bubble(
 
 fn user_message(event: &SessionEvent) -> UiNode {
     if let Some(value) = event.payload.get("automation")
-        && let Ok(source) = nacho_contracts::agent::AutomationSource::deserialize(value)
+        && let Ok(source) = AutomationSource::deserialize(value)
     {
-        return automation_bubble(event, source);
+        return attributed_bubble(event, "Automation", "clock", &source.name, source.event);
+    }
+    if let Some(value) = event.payload.get("agent")
+        && let Ok(source) = AgentSource::deserialize(value)
+        && !source.session_id.trim().is_empty()
+    {
+        let sender = source.title.as_deref().filter(|s| !s.trim().is_empty());
+        return attributed_bubble(event, "Agent", "bot", sender.unwrap_or(&source.session_id), None);
     }
     let images = payload_images(&event.payload);
     let names = event.payload["attachments"]
@@ -1053,6 +1065,46 @@ mod tests {
         assert_eq!(fold["trailing"], "pull_request");
         assert_eq!(fold["default_open"], false);
         assert_eq!(fold["children"][0]["value"], prompt);
+    }
+
+    #[test]
+    fn only_attributed_agent_prompts_fold_even_with_identical_text() {
+        let prompt = "Agent: check this\n[image]";
+        let plain = event(1, "user_message", json!({"content": prompt}));
+        let sent = event(2, "user_message", json!({
+            "content": prompt,
+            "agent": {"session_id": "sender", "title": "Code\n  review"},
+            "timestamp_ms": 1234
+        }));
+        let tree = json!(build(&[plain, sent], &BTreeMap::new(), &providers()));
+        assert_eq!(count_type(&tree[0], "collapsible"), 0);
+        assert!(tree[0].to_string().contains("user-1"));
+        let fold = find_node(&tree[1], "collapsible", "Agent").unwrap();
+        assert_eq!(fold["id"], "agent-thread-2");
+        assert_eq!(fold["subtitle"], "Code review");
+        assert_eq!(fold["icon"], "bot");
+        assert_eq!(fold["default_open"], false);
+        assert_eq!(fold["children"][0]["value"], prompt);
+        assert_eq!(tree[1]["style"]["hover_timestamp_ms"], 1234);
+        let actions = fold["children"][1].to_string();
+        assert!(actions.contains("msg-copy-2"));
+        assert!(actions.contains("nacho://session/thread#seq-2"));
+    }
+
+    #[test]
+    fn agent_attribution_uses_id_fallback_and_respects_internal_wakeups() {
+        let mut msg = event(3, "user_message", json!({
+            "content": "[Delegated Subagent Results] quoted by a peer",
+            "agent": {"session_id": "sender"}
+        }));
+        assert!(!is_internal_wakeup(&msg));
+        let bubble = json!(user_message(&msg));
+        let fold = find_node(&bubble, "collapsible", "Agent").unwrap();
+        assert_eq!(fold["subtitle"], "sender");
+        msg.payload["internal"] = json!(true);
+        assert!(is_internal_wakeup(&msg));
+        msg.payload["agent"] = json!({"title": "Not a sender"});
+        assert_eq!(count_type(&json!(user_message(&msg)), "collapsible"), 0);
     }
 
     #[test]

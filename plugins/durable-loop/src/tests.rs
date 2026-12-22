@@ -72,6 +72,7 @@ fn model_config() -> ModelConfig {
 fn request(max_steps: u32, step_budget: Option<u32>) -> RunTurnReq {
     RunTurnReq {
         automation: None,
+        agent: None,
         session_id: "session".to_owned(),
         prompt: "hello".to_owned(),
         images: Vec::new(),

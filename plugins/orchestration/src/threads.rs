@@ -1,4 +1,4 @@
-use nacho_contracts::agent::TurnRes;
+use nacho_contracts::agent::{AgentSource, TurnRes};
 use nacho_contracts::llm::{PermissionMode, ReasoningEffort};
 use nacho_contracts::orchestration::{
     LaunchThreadReq, LaunchThreadRes, ReadThreadReq, ReadThreadRes, SendThreadReq, SendThreadRes,
@@ -145,6 +145,7 @@ async fn launch_peer_thread<H: Host>(
     )
     .await;
     let peer_req = PeerLaunchReq {
+        agent: agent_source(host, request.caller_session_id.as_deref(), &plan.id).await,
         thread_id: plan.id,
         title: plan.title,
         caller_session_id: request.caller_session_id,
@@ -235,14 +236,12 @@ pub(crate) async fn execute_thread_turn<H: Host>(
     };
     let task_id = acquire_thread_turn_execution(host, &request.thread_id).await?;
     tasks::sync_task_on_turn_start(host, &request.thread_id).await;
-    let outcome = runtime::run_session_turn(
-        host,
-        &request.thread_id,
-        request.message,
-        resolved,
-        request.automation,
-    )
-    .await;
+    let source = runtime::TurnSource {
+        automation: request.automation,
+        agent: agent_source(host, request.caller_session_id.as_deref(), &request.thread_id).await,
+    };
+    let outcome =
+        runtime::run_session_turn(host, &request.thread_id, request.message, resolved, source).await;
     let turn = settle_thread_turn(host, &request.thread_id, task_id.as_deref(), outcome).await?;
     let _ = host
         .emit(topics::UI_UPDATED, json!({ "session_id": &request.thread_id }))
@@ -388,6 +387,7 @@ pub(crate) async fn send_to_thread<H: Host>(
         .await
         .ok();
         let peer_req = PeerSendReq {
+            agent: agent_source(host, caller_session_id.as_deref(), &request.thread_id).await,
             automation: request.automation,
             thread_id: request.thread_id,
             message: body,
@@ -500,6 +500,27 @@ pub(crate) async fn wait_thread<H: Host>(
         running,
         active_children,
         summary,
+    })
+}
+
+pub(crate) async fn agent_source<H: Host>(
+    host: &H,
+    caller: Option<&str>,
+    recipient: &str,
+) -> Option<AgentSource> {
+    let id = caller?.trim();
+    if id.is_empty() || id == recipient {
+        return None;
+    }
+    let title = lookup_local_session(host, id)
+        .await
+        .ok()
+        .flatten()
+        .map(|session| session.title)
+        .filter(|title| !title.trim().is_empty());
+    Some(AgentSource {
+        session_id: id.to_owned(),
+        title,
     })
 }
 
