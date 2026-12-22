@@ -5,13 +5,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use nacho_contracts::agent::{
     FollowUpApplyReq, FollowUpApplyRes, FollowUpItem, FollowUpListReq, FollowUpListRes,
-    FollowUpMode, FollowUpOp,
+    FollowUpMode, FollowUpOp, LoopCheckpoint, LoopPhase,
 };
 use nacho_contracts::services;
-use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::storage::{KvComparePutReq, KvGetReq, KvGetRes, KvPutReq};
 use serde::{Deserialize, Serialize};
 
-use crate::host::{Host, HostError, call_json, call_void};
+use crate::host::{Host, HostError, call_json, encode};
+use crate::store;
 
 const NAMESPACE: &str = "loop_followups";
 
@@ -26,7 +27,7 @@ struct StoredState {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn session_lock(session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn session_lock(session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|error| error.into_inner());
@@ -37,32 +38,51 @@ fn session_lock(session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     )
 }
 
-async fn load<H: Host>(host: &H, session_id: &str) -> Result<StoredState, HostError> {
+const MAX_ATTEMPTS: usize = 16;
+
+struct Snapshot {
+    expected: Option<serde_json::Value>,
+    state: StoredState,
+}
+
+async fn load(host: &impl Host, session_id: &str) -> Result<Snapshot, HostError> {
     let request = KvGetReq {
         namespace: NAMESPACE.to_owned(),
         key: session_id.to_owned(),
     };
     let response: KvGetRes = call_json(host, services::STORAGE, "kv_get", &request).await?;
-    match response.value {
-        Some(value) => serde_json::from_value(value)
-            .map_err(|error| HostError::new("followups_decode", error.to_string())),
-        None => Ok(StoredState::default()),
+    let mut state = match &response.value {
+        Some(value) => StoredState::deserialize(value)
+            .map_err(|error| HostError::new("followups_decode", error.to_string()))?,
+        None => StoredState::default(),
+    };
+    if state.items.is_empty() {
+        state.paused = false;
     }
+    Ok(Snapshot {
+        expected: response.value,
+        state,
+    })
 }
 
-async fn save<H: Host>(
-    host: &H,
+async fn commit(
+    host: &impl Host,
     session_id: &str,
-    state: &StoredState,
-) -> Result<(), HostError> {
-    let value = serde_json::to_value(state)
-        .map_err(|error| HostError::new("followups_encode", error.to_string()))?;
-    let request = KvPutReq {
-        namespace: NAMESPACE.to_owned(),
-        key: session_id.to_owned(),
-        value,
+    snapshot: Snapshot,
+) -> Result<bool, HostError> {
+    let request = KvComparePutReq {
+        expected: snapshot.expected,
+        write: KvPutReq {
+            namespace: NAMESPACE.to_owned(),
+            key: session_id.to_owned(),
+            value: encode(&snapshot.state)?,
+        },
     };
-    call_void(host, services::STORAGE, "kv_put", &request).await
+    call_json(host, services::STORAGE, "kv_compare_put", &request).await
+}
+
+fn conflict() -> HostError {
+    HostError::new("queue_busy", "The follow-up queue changed. Please retry.")
 }
 
 fn response(session_id: &str, state: &StoredState, item_id: Option<String>) -> FollowUpApplyRes {
@@ -78,7 +98,7 @@ pub(crate) async fn list<H: Host>(
     host: &H,
     request: FollowUpListReq,
 ) -> Result<FollowUpListRes, HostError> {
-    let state = load(host, &request.session_id).await?;
+    let state = load(host, &request.session_id).await?.state;
     Ok(FollowUpListRes {
         session_id: request.session_id,
         items: state.items,
@@ -90,12 +110,19 @@ pub(crate) async fn apply<H: Host>(
     host: &H,
     request: FollowUpApplyReq,
 ) -> Result<FollowUpApplyRes, HostError> {
-    #[cfg(not(target_arch = "wasm32"))]
-    let _guard = session_lock(&request.session_id).lock_owned().await;
-    let mut state = load(host, &request.session_id).await?;
-    let item_id = apply_op(&mut state, request.op)?;
-    save(host, &request.session_id, &state).await?;
-    Ok(response(&request.session_id, &state, item_id))
+    for _ in 0..MAX_ATTEMPTS {
+        let mut snapshot = load(host, &request.session_id).await?;
+        let state = &mut snapshot.state;
+        let item_id = apply_op(state, request.op.clone())?;
+        if state.items.is_empty() {
+            state.paused = false;
+        }
+        let result = response(&request.session_id, state, item_id);
+        if commit(host, &request.session_id, snapshot).await? {
+            return Ok(result);
+        }
+    }
+    Err(conflict())
 }
 
 fn apply_op(state: &mut StoredState, op: FollowUpOp) -> Result<Option<String>, HostError> {
@@ -256,39 +283,71 @@ fn find_mut<'a>(state: &'a mut StoredState, id: &str) -> Result<&'a mut FollowUp
         .ok_or_else(|| HostError::new("not_found", format!("follow-up {id} not found")))
 }
 
-pub(crate) async fn take_next<H: Host>(
-    host: &H,
+pub(crate) async fn take_next(
+    host: &impl Host,
     session_id: &str,
-) -> Result<Option<FollowUpItem>, HostError> {
-    #[cfg(not(target_arch = "wasm32"))]
-    let _guard = session_lock(session_id).lock_owned().await;
-    let mut state = load(host, session_id).await?;
-    if state.paused {
-        return Ok(None);
+) -> Result<Option<(FollowUpItem, LoopCheckpoint)>, HostError> {
+    for _ in 0..MAX_ATTEMPTS {
+        let mut snapshot = load(host, session_id).await?;
+        let state = &mut snapshot.state;
+        if state.paused {
+            return Ok(None);
+        }
+        let Some(index) = state
+            .items
+            .iter()
+            .position(|item| item.mode != FollowUpMode::Hold)
+        else {
+            return Ok(None);
+        };
+        store::require_local(host, session_id).await?;
+        let Some(checkpoint) = store::load(host, session_id).await? else {
+            return Ok(None);
+        };
+        let item = state.items.remove(index);
+        if item.mode != FollowUpMode::Interrupt
+            && !matches!(checkpoint.phase, LoopPhase::Idle)
+            && !crate::machine::terminal(&checkpoint.phase)
+        {
+            return Ok(None);
+        }
+        if commit(host, session_id, snapshot).await? {
+            return Ok(Some((item, checkpoint)));
+        }
     }
-    let Some(index) = state
-        .items
-        .iter()
-        .position(|item| item.mode != FollowUpMode::Hold)
-    else {
-        return Ok(None);
-    };
-    let item = state.items.remove(index);
-    save(host, session_id, &state).await?;
-    Ok(Some(item))
+    Err(conflict())
 }
 
-pub(crate) async fn set_paused<H: Host>(
-    host: &H,
+pub(crate) async fn restore(
+    host: &impl Host,
     session_id: &str,
-    paused: bool,
+    item: FollowUpItem,
 ) -> Result<(), HostError> {
-    #[cfg(not(target_arch = "wasm32"))]
-    let _guard = session_lock(session_id).lock_owned().await;
-    let mut state = load(host, session_id).await?;
-    if state.paused == paused {
-        return Ok(());
+    for _ in 0..MAX_ATTEMPTS {
+        let mut snapshot = load(host, session_id).await?;
+        let state = &mut snapshot.state;
+        if state.items.iter().any(|other| other.id == item.id) {
+            return Err(conflict());
+        }
+        state.items.insert(0, item.clone());
+        state.paused = true;
+        if commit(host, session_id, snapshot).await? {
+            return Ok(());
+        }
     }
-    state.paused = paused;
-    save(host, session_id, &state).await
+    Err(conflict())
+}
+
+pub(crate) async fn pause_pending(host: &impl Host, session_id: &str) -> Result<(), HostError> {
+    for _ in 0..MAX_ATTEMPTS {
+        let mut snapshot = load(host, session_id).await?;
+        if snapshot.state.items.is_empty() || snapshot.state.paused {
+            return Ok(());
+        }
+        snapshot.state.paused = true;
+        if commit(host, session_id, snapshot).await? {
+            return Ok(());
+        }
+    }
+    Err(conflict())
 }

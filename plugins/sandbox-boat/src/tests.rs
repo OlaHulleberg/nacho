@@ -747,7 +747,7 @@ fn exec_waits_for_readiness_sizes_active_grant_and_surfaces_patch_errors() {
         },
     };
     let policy = LeasePolicy::from_config(&cfg);
-    assert_eq!(policy.active_ttl_secs(60), 300);
+    assert_eq!(policy.active_ttl_secs(60), 900);
     assert_eq!(policy.renew_interval_ms, 60_000);
     host.kv.lock().unwrap().insert(
         (
@@ -769,13 +769,13 @@ fn exec_waits_for_readiness_sizes_active_grant_and_surfaces_patch_errors() {
         .find(|(m, u, _)| m == "POST" && u.ends_with("/sandboxes"))
         .and_then(|(_, _, b)| b.as_ref())
         .unwrap();
-    assert_eq!(create_body["ttlSeconds"], json!(300));
+    assert_eq!(create_body["ttlSeconds"], json!(900));
     let patch_body = bodies
         .iter()
         .find(|(m, u, _)| m == "PATCH" && u.ends_with("/sandboxes/bx_test_1"))
         .and_then(|(_, _, b)| b.as_ref())
         .unwrap();
-    assert_eq!(patch_body["ttlSeconds"], json!(300));
+    assert_eq!(patch_body["ttlSeconds"], json!(900));
     assert_eq!(patch_body["extendOnly"], json!(true));
     assert!(bodies.iter().all(|(_, u, _)| !u.ends_with("/extend")));
 

@@ -1,3 +1,5 @@
+#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+
 use std::collections::BTreeMap;
 
 use nacho_contracts::timer::ScheduleTimerReq;
@@ -67,8 +69,14 @@ impl Schedule {
             .min()
     }
 
-    pub fn acquire(&mut self, vm: String, scope: String, deadline: u64, grant: Grant) -> Ticket {
-        let now = super::now();
+    pub fn acquire_at(
+        &mut self,
+        target: (String, String),
+        deadline: u64,
+        grant: Grant,
+        now: u64,
+    ) -> Ticket {
+        let (vm, scope) = target;
         let operation_id = self.next_epoch();
         let lease = self.leases.entry(vm.clone()).or_insert_with(|| Lease {
             generation: operation_id,
@@ -95,6 +103,11 @@ impl Schedule {
             generation: lease.generation,
             operation_id,
         }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn acquire(&mut self, vm: String, scope: String, deadline: u64, grant: Grant) -> Ticket {
+        self.acquire_at((vm, scope), deadline, grant, super::now())
     }
 
     pub fn finish(
@@ -138,21 +151,27 @@ impl Lease {
     }
 
     pub fn next_alarm(&self) -> u64 {
-        self.idle_at.unwrap_or_else(|| {
-            self.holders
-                .values()
-                .map(|holder| holder.deadline)
-                .fold(self.renew_at, u64::min)
-        })
+        let active = self
+            .holders
+            .values()
+            .map(|holder| holder.deadline)
+            .fold(self.renew_at, u64::min);
+        self.idle_at.map_or(active, |idle| idle.min(self.renew_at))
     }
 
-    pub fn hold_active(&mut self, deadline: u64) {
+    pub fn keep_alive(&mut self, deadline: u64, now: u64) {
         for holder in self.holders.values_mut() {
             holder.deadline = holder.deadline.max(deadline);
         }
+        self.idle_at = None;
+        self.last_seen = self.last_seen.max(now);
     }
 
     pub fn expire(&mut self, now: u64) {
+        self.expire_with_activity(now, false);
+    }
+
+    pub fn expire_with_activity(&mut self, now: u64, active_turn: bool) {
         let mut last_expiry = None;
         self.holders.retain(|_, holder| {
             if holder.deadline > now {
@@ -161,6 +180,10 @@ impl Lease {
             last_expiry = last_expiry.max(Some(holder.deadline));
             false
         });
+        if active_turn {
+            self.idle_at = None;
+            return;
+        }
         if self.holders.is_empty() && self.idle_at.is_none() {
             self.idle_at = Some(last_expiry.unwrap_or(now).max(self.last_seen) + MINUTE);
         }
@@ -176,5 +199,46 @@ impl Lease {
 impl Grant {
     fn next_renewal(&self, now: u64) -> u64 {
         now + (self.expires.saturating_sub(now) / 2).clamp(1, MINUTE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_schedule() -> (Schedule, Ticket) {
+        let mut schedule = Schedule::default();
+        let grant = Grant {
+            archive_after: "2099-01-01T00:00:00Z".into(),
+            expires: 901_000,
+        };
+        let ticket = schedule.acquire_at(("vm-1".into(), "scope".into()), 61_000, grant, 1_000);
+        (schedule, ticket)
+    }
+
+    #[test]
+    fn next_alarm_respects_renew_at_even_when_idle_deferred() {
+        let (mut schedule, ticket) = sample_schedule();
+        assert!(schedule.finish(&ticket, None, None, 2_000));
+        let lease = schedule.leases.get_mut("vm-1").unwrap();
+        lease.idle_at = Some(120_000);
+        lease.renew_at = 70_000;
+        assert_eq!(lease.next_alarm(), 70_000);
+        lease.idle_at = Some(65_000);
+        assert_eq!(lease.next_alarm(), 65_000);
+    }
+
+    #[test]
+    fn active_turn_keeps_lease_alive_even_when_holders_empty() {
+        let (mut schedule, ticket) = sample_schedule();
+        assert!(schedule.finish(&ticket, None, None, 2_000));
+        let lease = schedule.leases.get_mut("vm-1").unwrap();
+        assert!(lease.idle_at.is_some());
+        lease.keep_alive(3_602_000, 3_000);
+        lease.expire_with_activity(3_000, true);
+        assert!(lease.idle_at.is_none());
+        assert_eq!(lease.last_seen, 3_000);
+        lease.expire_with_activity(4_000, false);
+        assert_eq!(lease.idle_at, Some(4_000 + MINUTE));
     }
 }

@@ -1,6 +1,9 @@
+#[path = "common/agent.rs"]
+mod agent;
+mod common;
+
 use std::error::Error;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -27,13 +30,6 @@ use tokio::sync::Notify;
 const EXT_PLUGIN_ID: &str = "test.external-loop";
 const EXT_SERVICE: &str = "service.test.external_loop";
 const EXT_ACCOUNT: &str = "ext-acct";
-
-struct WasmPlugins {
-    session_log: Vec<u8>,
-    llm: Vec<u8>,
-    codemode: Vec<u8>,
-    durable_loop: Vec<u8>,
-}
 
 struct FakeExternalLoop {
     reply: Mutex<Result<String, (String, String)>>,
@@ -179,53 +175,9 @@ impl PluginInstance for FakeExternalLoop {
     }
 }
 
-fn repo_root() -> Result<PathBuf, Box<dyn Error>> {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .ok_or_else(|| "cannot resolve repo root".into())
-}
-
-fn build_wasip2(plugin_dir: &str, artifact_name: &str) -> Result<Vec<u8>, Box<dyn Error>> {
-    let root = repo_root()?;
-    let manifest = root.join("plugins").join(plugin_dir).join("Cargo.toml");
-    let target_dir = root.join("target").join("wasm-test-builds").join("shared");
-    let output = Command::new("cargo")
-        .arg("build")
-        .arg("--manifest-path")
-        .arg(&manifest)
-        .arg("--target")
-        .arg("wasm32-wasip2")
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "failed to build {plugin_dir}:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .into());
-    }
-    let wasm_path = target_dir
-        .join("wasm32-wasip2")
-        .join("debug")
-        .join(format!("{artifact_name}.wasm"));
-    Ok(std::fs::read(&wasm_path)?)
-}
-
-fn build_wasm_plugins() -> Result<WasmPlugins, Box<dyn Error>> {
-    Ok(WasmPlugins {
-        session_log: build_wasip2("session-log", "session_log")?,
-        llm: build_wasip2("llm", "llm")?,
-        codemode: build_wasip2("codemode", "nacho_codemode")?,
-        durable_loop: build_wasip2("durable-loop", "nacho_durable_loop")?,
-    })
-}
-
 async fn boot_wasm_kernel(
     db_path: &Path,
-    plugins: &WasmPlugins,
+    plugins: &agent::WasmPlugins,
     external: Arc<FakeExternalLoop>,
 ) -> Result<Kernel, Box<dyn Error>> {
     let loader = Arc::new(WasmtimeLoader::new(tokio::runtime::Handle::current())?);
@@ -289,6 +241,7 @@ fn external_model() -> ModelConfig {
 
 fn turn_req(session_id: &str, prompt: &str) -> RunTurnReq {
     RunTurnReq {
+        automation: None,
         session_id: session_id.into(),
         prompt: prompt.into(),
         images: Vec::new(),
@@ -493,9 +446,8 @@ async fn verify_restart_resume_and_recovery(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn wasm_external_turn_lifecycle_failure_restart_and_clear() -> Result<(), Box<dyn Error>> {
-    let plugins = build_wasm_plugins()?;
-    let db_path =
-        std::env::temp_dir().join(format!("nacho_ext_e2e_{}.sqlite", std::process::id()));
+    let plugins = agent::build_plugins()?;
+    let db_path = std::env::temp_dir().join(format!("nacho_ext_e2e_{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&db_path);
 
     let ext_a = Arc::new(FakeExternalLoop::answering("external ok"));
@@ -554,7 +506,7 @@ async fn native_external_turn_stop_and_queued_steer_cleared() -> Result<(), Box<
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .as_slice(),
-        &[json!({ "session_id": "ext-stop" })]
+        &[json!({ "session_id": "ext-stop", "turn_id": 1 })]
     );
     let events: GetEventsRes = call_json(
         &kernel,
@@ -574,5 +526,50 @@ async fn native_external_turn_stop_and_queued_steer_cleared() -> Result<(), Box<
             .iter()
             .all(|ev| ev.payload["content"] != json!("nope"))
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupt_replaces_active_turn_then_runs_queued_prompts_once() -> Result<(), Box<dyn Error>>
+{
+    let (kernel, _) = boot_full_kernel_with_options(None, true).await?;
+    let ext = Arc::new(FakeExternalLoop::holding("answer"));
+    kernel
+        .register_plugin(ext.clone(), Payload::empty())
+        .await?;
+    let session_id = "ext-queue";
+    create_session(&kernel, session_id).await?;
+    let req = turn_req(session_id, "original");
+    let run = call_json::<_, TurnRes>(&kernel, services::RUNTIMES, "run_turn", &req);
+    let controls = async {
+        ext.started.notified().await;
+        ext.hold.store(false, Ordering::Relaxed);
+        for (mode, content) in [("queue", "one"), ("queue", "two"), ("interrupt", "instead")] {
+            let input = json!({
+                "session_id": session_id,
+                "op": {"op":"add", "mode":mode, "content":content}
+            });
+            call_json::<_, Value>(&kernel, services::RUNTIMES, "followups_apply", &input).await?;
+        }
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let (turn, applied) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(run, controls)
+    })
+    .await?;
+    applied?;
+    assert_eq!(turn?.turn_id, 4);
+    let requests = ext.take_requests();
+    let prompts: Vec<_> = requests.iter().map(|req| req.prompt.as_str()).collect();
+    assert_eq!(prompts, ["original", "instead", "one", "two"]);
+    assert!(requests[1..].iter().all(|req| !req.fresh));
+    let queue: Value = call_json(
+        &kernel,
+        services::RUNTIMES,
+        "followups_read",
+        &json!({"session_id": session_id}),
+    )
+    .await?;
+    assert_eq!(queue["items"], json!([]));
     Ok(())
 }

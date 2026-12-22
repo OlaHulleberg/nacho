@@ -165,12 +165,11 @@ async fn failed_upgrade_blocks_legacy_use_and_backs_off() {
     let mut turn = sample_req("fixture", f.harness.protocol, Default::default());
     turn.harness = f.harness.clone();
     let response = crate::run_turn_stream(
-        axum::extract::State(f.state.clone()),
-        axum::http::HeaderMap::new(),
-        axum::Json(crate::operations::Submission {
+        f.state.clone(),
+        crate::operations::Submission {
             operation_id: None,
             request: turn,
-        }),
+        },
     )
     .await;
     let body = axum::body::to_bytes(response.into_body(), 4096)

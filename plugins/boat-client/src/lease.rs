@@ -8,7 +8,7 @@ use crate::host::{Host, HostError};
 use crate::{Connection, http::boat_json, ownership::get_verified};
 
 pub const DEFAULT_IDLE_TTL_SECS: u64 = 60;
-pub const DEFAULT_ACTIVE_OP_TTL_SECS: u64 = 300;
+pub const DEFAULT_ACTIVE_OP_TTL_SECS: u64 = 900;
 pub const DEFAULT_RENEW_INTERVAL_MS: u64 = 60_000;
 pub const DEFAULT_MIN_RENEW_INTERVAL_MS: u64 = 1_000;
 pub const DEFAULT_READY_POLL_INTERVAL_MS: u64 = 200;

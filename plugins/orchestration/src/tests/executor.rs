@@ -295,6 +295,7 @@ fn async_followup_to_completed_subagent_runs_turn_and_wakes_parent_again() {
     let before_parent_turns = services.parent_turns.load(Ordering::SeqCst);
     let before_child_turns = *services.child_turns.lock().unwrap();
     let request = SendThreadReq {
+        automation: None,
         thread_id: target.child_session_id.clone(),
         message: "Please revise the result".to_owned(),
         mode: ThreadSendMode::Auto,

@@ -8,6 +8,7 @@ use nacho_contracts::runtime::{
     SetThreadRuntimeReq, ThreadRuntimeRes,
 };
 use nacho_contracts::services;
+use nacho_contracts::topics;
 use nacho_contracts::session::{
     CreateSessionReq, ForkSessionReq, SessionEvent, SessionKind, SessionMeta,
 };
@@ -44,6 +45,7 @@ struct FakeHost {
     bindings: Mutex<Vec<Value>>,
     runtime_sets: Mutex<Vec<SetThreadRuntimeReq>>,
     calls: Mutex<Vec<String>>,
+    emitted: Mutex<Vec<(String, Value)>>,
     running: Mutex<bool>,
     steers: Mutex<Vec<Value>>,
     runtime_steers: Mutex<Vec<Value>>,
@@ -68,6 +70,7 @@ impl FakeHost {
             (services::SESSION, "create_session") => self.create_session(input),
             (services::SESSION, "fork_session") => self.fork_session(input),
             (services::SESSION, "get_events") => self.get_events(input),
+            (services::FILE_STORE, method) => attachments::stored_image(method, input),
             (services::WORKSPACE, "snapshot") => Ok(json!({ "files": {} })),
             (services::KERNEL_CONTROL, "status") => Ok(self.kernel()),
             (services::KERNEL_CONTROL, "enable_plugin") => Ok(json!({ "enabled": true })),
@@ -554,7 +557,11 @@ impl Host for FakeHost {
         Box::pin(async move { result })
     }
 
-    fn emit<'a>(&'a self, _topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        self.emitted
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push((topic.to_owned(), data));
         Box::pin(async { Ok(()) })
     }
 }
@@ -1079,6 +1086,17 @@ fn prompt_with_ready_provider_binds_and_dispatches() {
     assert_eq!(host.bindings.lock().expect("bindings").len(), 1);
     assert_eq!(host.runtime_sets.lock().expect("sets").len(), 1);
     assert_eq!(host.studio()["active_view"], "chat");
+    let emitted = host.emitted.lock().expect("emitted");
+    let title = emitted
+        .iter()
+        .find(|(topic, _)| topic == topics::THREAD_TITLE_REQUEST)
+        .expect("title request");
+    assert_eq!(title.1["content"], "review the code");
+    assert!(
+        title.1["session_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
 }
 
 #[test]
@@ -1234,6 +1252,22 @@ fn repositories_tab_renders_dynamic_auth_states_and_actions() {
     );
 }
 
+fn assert_model_trigger(tree: &str, model: &str, effort: Option<&str>) {
+    use nacho_contracts::ui::UiNode;
+
+    let surface = serde_json::from_str::<UiSurface>(tree).ok();
+    let trigger = surface
+        .as_ref()
+        .and_then(|s| find_dropdown(&s.root, "composer-model-dd"));
+    let labels = match trigger {
+        Some(UiNode::Dropdown {
+            label, subtitle, ..
+        }) => Some((label.as_str(), subtitle.as_deref())),
+        _ => None,
+    };
+    assert_eq!(labels, Some((model, effort)));
+}
+
 #[test]
 fn model_dropdown_filters_reasoning_levels_and_hosts_workbench_below_header() {
     let mut state = provider_state(true);
@@ -1254,8 +1288,8 @@ fn model_dropdown_filters_reasoning_levels_and_hosts_workbench_below_header() {
             vec![tool_event(1, "user_message", json!({ "content": "hi" }))],
         );
     let tree = render(&host);
+    assert_model_trigger(&tree, "claude-sonnet-4-5", Some("High"));
     for needle in [
-        "claude-sonnet-4-5 High",
         "\"title\":\"Current model\"",
         "\"subtitle\":\"claude-sonnet-4-5\"",
         "\"id\":\"reasoning-level-low\"",
@@ -1319,8 +1353,8 @@ fn model_dropdown_shows_native_harness_reasoning_efforts() {
             vec![tool_event(1, "user_message", json!({ "content": "hi" }))],
         );
     let tree = render(&host);
+    assert_model_trigger(&tree, "claude-sonnet-4-5", Some("Max Harness"));
     for needle in [
-        "claude-sonnet-4-5 Max Harness",
         "\"label\":\"Max Harness\"",
         "\"label\":\"Low\"",
         "\"id\":\"reasoning-level-native-1\"",
@@ -1365,6 +1399,7 @@ fn model_without_native_reasoning_exposes_no_reasoning_items() {
             vec![tool_event(1, "user_message", json!({ "content": "hi" }))],
         );
     let tree = render(&host);
+    assert_model_trigger(&tree, "claude-sonnet-4-5", None);
     assert!(!tree.contains("\"action_id\":\"set_reasoning\""));
     assert!(!tree.contains("\"id\":\"reasoning-level-auto\""));
 }
@@ -1589,6 +1624,27 @@ fn running_turn_routes_explicit_queue_and_interrupt_modes() {
         assert_eq!(calls[0]["op"]["mode"], mode);
         assert_eq!(calls[0]["op"]["content"], "next step");
     }
+}
+
+#[test]
+fn explicit_followups_survive_an_idle_status_and_reject_stale_thread_actions() {
+    let host = FakeHost::default();
+    host.seed_studio(json!({"selected_session_id":"first"}));
+    for mode in ["queue", "interrupt"] {
+        let input = json!({"session_id":"first", "text":"next", "followup_mode":mode});
+        assert!(action(&host, "send_prompt", input).ok);
+    }
+    assert!(host.runtime_turns.lock().unwrap().is_empty());
+    host.seed_studio(json!({"selected_session_id":"second"}));
+    let stale = json!({"session_id":"first","text":"old","followup_mode":"interrupt"});
+    for id in ["send_prompt", "stop_turn", "followup_clear"] {
+        assert!(!action(&host, id, stale.clone()).ok);
+    }
+    let ops = host.runtime_followups.lock().unwrap();
+    assert_eq!(ops.len(), 2);
+    assert_eq!(ops[0]["op"]["mode"], "queue");
+    assert_eq!(ops[1]["op"]["mode"], "interrupt");
+    assert_eq!(host.studio()["selected_session_id"], "second");
 }
 
 #[test]
@@ -1879,7 +1935,7 @@ fn subagent_composer_displays_task_view_model_and_do_context_readout() {
             ],
         );
     let tree = render(&host);
-    assert!(tree.contains("Mistral Large 4 Low"));
+    assert_model_trigger(&tree, "Mistral Large 4", Some("Low"));
     assert!(tree.contains("33% context"));
     assert!(!tree.contains("context_updated"));
 }
@@ -2239,6 +2295,8 @@ fn composer_model_dropdown_hides_refresh_when_unready_but_keeps_configure_in_rai
         block_on(api::dispatch(&unready_host, SERVICE, "render_ui", Value::Null)).expect("render");
     let unready_surface: UiSurface = serde_json::from_value(unready_value).expect("surface");
     let Some(UiNode::Dropdown {
+        label,
+        subtitle,
         header_action,
         rail_actions,
         on_open_action,
@@ -2247,6 +2305,8 @@ fn composer_model_dropdown_hides_refresh_when_unready_but_keeps_configure_in_rai
     else {
         panic!("missing unready composer-model-dd");
     };
+    assert_eq!(label, "Select model");
+    assert!(subtitle.is_none());
     assert!(header_action.is_none());
     assert!(on_open_action.is_none());
     assert_eq!(rail_actions.len(), 1);
@@ -2371,7 +2431,7 @@ fn model_and_reasoning_are_bound_to_the_original_thread_and_new_default() {
     );
     assert_eq!(host.providers()["active_model"], "second");
     let tree = render(&host);
-    assert!(tree.contains("First High"));
+    assert_model_trigger(&tree, "First", Some("High"));
     assert!(tree.contains("composer-thread-a"));
     assert!(tree.contains("reasoning-level-high"));
     assert!(!tree.contains("reasoning-level-low"));
@@ -2410,7 +2470,7 @@ fn native_reasoning_value_is_bound_to_the_thread_and_resolved() {
     );
     let stored = host.store.lock().expect("store")[&("thread_model".into(), "a".into())].clone();
     assert_eq!(stored["reasoning_effort_value"], "turbo");
-    assert!(render(&host).contains("First Max Harness"));
+    assert_model_trigger(&render(&host), "First", Some("Max Harness"));
     let resolved = block_on(crate::providers::resolve(&host));
     assert_eq!(resolved.config.reasoning_effort_value.as_deref(), Some("turbo"));
 }
@@ -2441,7 +2501,7 @@ fn auto_clears_the_last_default_without_rewriting_other_threads() {
     assert_eq!(host.providers()["active_model"], "first");
     assert!(host.providers()["active_reasoning_effort"].is_null());
     host.seed_studio(json!({"selected_session_id":"b"}));
-    assert!(render(&host).contains("Second Low"));
+    assert_model_trigger(&render(&host), "Second", Some("Low"));
     assert_eq!(
         host.store.lock().expect("store")[&("thread_model".into(), "a".into())],
         json!({"provider_id":"fixture","model":"first","reasoning_effort":null})

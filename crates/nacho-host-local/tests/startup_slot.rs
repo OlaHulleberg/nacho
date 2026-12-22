@@ -1,6 +1,9 @@
 pub mod common;
 
-use nacho_host_local::boot_full_kernel;
+#[path = "common/boot.rs"]
+mod boot;
+
+use boot::boot_full_kernel;
 use nacho_kernel::{Kernel, Payload};
 use serde_json::{Value, json};
 use std::error::Error;
@@ -18,13 +21,7 @@ async fn render(kernel: &Kernel) -> Result<String, Box<dyn Error>> {
 
 async fn load_components(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
     for name in ["shell", "onboarding"] {
-        let bytes = common::build_wasm(
-            &format!("plugins/ui-{name}"),
-            &format!("nacho_ui_{name}"),
-            "ui-streaming",
-            "release",
-            &["--release", "--locked"],
-        )?;
+        let bytes = common::build_wasm(&format!("plugins/ui-{name}"))?;
         let instance = kernel.load_instance_bytes(&bytes)?;
         kernel
             .replace_batch(vec![instance], Arc::new(()), async { Ok(()) }, || Ok(()))

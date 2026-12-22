@@ -17,11 +17,12 @@ const VERSION: &str = "0.1.0";
 const LOOP_STATUS_NS: &str = "loop_status";
 const ACP_STREAM_HEADER_TIMEOUT_MS: u64 = 20_000;
 const GENERIC_STREAM_HEADER_TIMEOUT_MS: u64 = 45_000;
-const ACP_STREAM_IDLE_TIMEOUT_MS: u64 = 90_000;
+const ACP_STREAM_IDLE_TIMEOUT_MS: u64 = 45_000;
 const GENERIC_STREAM_IDLE_TIMEOUT_MS: u64 = 180_000;
 
 pub struct CfHttpPlugin {
     owner: Arc<Owner>,
+    streams: crate::stream_cancel::Streams,
     ctx: Mutex<Option<Context>>,
 }
 
@@ -86,6 +87,7 @@ impl CfHttpPlugin {
     pub(crate) fn new(owner: Arc<Owner>) -> Self {
         Self {
             owner,
+            streams: Default::default(),
             ctx: Mutex::default(),
         }
     }
@@ -164,9 +166,26 @@ impl CfHttpPlugin {
         &self,
         req: http::HttpStreamReq,
     ) -> Result<http::HttpResponse, KernelError> {
-        let header_ms = stream_header_timeout_ms(&req.protocol);
         let controller = AbortController::default();
         let signal = controller.signal();
+        let work = self.fetch_stream(&req, &signal);
+        let result = if req.protocol == "acp-proxy" || req.session_id.is_empty() {
+            work.await
+        } else {
+            self.streams.run(&req.session_id, work).await
+        };
+        if result.is_err() {
+            controller.abort();
+        }
+        result
+    }
+
+    async fn fetch_stream(
+        &self,
+        req: &http::HttpStreamReq,
+        signal: &worker::AbortSignal,
+    ) -> Result<http::HttpResponse, KernelError> {
+        let header_ms = stream_header_timeout_ms(&req.protocol);
         let spec = RawFetchSpec {
             method: &req.method,
             url: &req.url,
@@ -174,20 +193,16 @@ impl CfHttpPlugin {
             body: req.body.as_deref(),
             manual_redirect: false,
         };
-        let Some(response) = deadline::within(header_ms, Self::fetch_raw(&spec, &signal)).await
-        else {
-            return Err(abort_timeout(controller, header_ms));
-        };
-        let mut response = response?;
+        let mut response = deadline::within(header_ms, Self::fetch_raw(&spec, signal))
+            .await
+            .ok_or_else(|| KernelError::plugin("http_timeout", "Stream headers timed out"))??;
         let status = response.status_code();
         let headers = collect_headers(response.headers());
         if !(200..300).contains(&status) {
-            let body = race_timeout(
-                async { response.text().await.map_err(request_failure) },
-                deadline::DEFAULT_MS,
-                controller,
-            )
-            .await?;
+            let body = deadline::within(deadline::DEFAULT_MS, response.text())
+                .await
+                .ok_or_else(|| KernelError::plugin("http_timeout", "Stream body timed out"))?
+                .map_err(request_failure)?;
             return Ok(http::HttpResponse {
                 status,
                 headers,
@@ -199,13 +214,7 @@ impl CfHttpPlugin {
             protocol: &req.protocol,
             extractor: req.delta_extractor.as_ref(),
         };
-        let body = match read_sse_stream(&mut response, self.context(), &line_spec).await {
-            Ok(body) => body,
-            Err(error) => {
-                controller.abort();
-                return Err(error);
-            }
-        };
+        let body = read_sse_stream(&mut response, self.context(), &line_spec).await?;
         Ok(http::HttpResponse {
             status,
             headers,
@@ -572,6 +581,7 @@ impl PluginInstance for CfHttpPlugin {
         _config: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
+            ctx.subscribe(topics::AGENT_CANCEL_REQUESTED)?;
             ctx.provide_service(services::HTTP)?;
             *self
                 .ctx
@@ -587,6 +597,20 @@ impl PluginInstance for CfHttpPlugin {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take();
+            Ok(())
+        })
+    }
+
+    fn on_event<'a>(
+        &'a self,
+        topic: &'a str,
+        data: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            if topic == topics::AGENT_CANCEL_REQUESTED {
+                let req = data.parse_json::<nacho_contracts::tools::CancelTurnReq>()?;
+                self.streams.cancel(&req.session_id);
+            }
             Ok(())
         })
     }

@@ -196,6 +196,35 @@ fn dispatch_clear(host: &ExternalHost) -> ClearRes {
 }
 
 #[test]
+fn external_turn_only_forwards_inline_bytes_to_vision_models() {
+    let host = ExternalHost::default();
+    host.set_answer("reply");
+    for vision in [true, false] {
+        let mut req = request(4, None);
+        req.supports_vision = Some(vision);
+        req.images.push(nacho_contracts::llm::ImageAttachment {
+            id: "att_1".into(),
+            name: "shot.png".into(),
+            mime_type: "image/png".into(),
+            size_bytes: 8,
+            data_base64: "iVBORw0KGgo=".into(),
+        });
+        block_on(driver::run_turn(&host, req)).expect("turn");
+    }
+    let requests = host.ext_requests.lock().unwrap();
+    assert_eq!(requests[0].prompt, "hello");
+    assert_eq!(requests[0].images[0].data_base64, "iVBORw0KGgo=");
+    assert_eq!(requests[1].prompt, "hello\n[image omitted]");
+    assert!(requests[1].images.is_empty());
+    let events = host.fake.events.lock().unwrap();
+    let previews = events
+        .iter()
+        .filter(|(kind, payload)| kind == "user_message" && payload["images"][0]["id"] == "att_1")
+        .count();
+    assert_eq!(previews, 2);
+}
+
+#[test]
 fn external_turn_sets_fresh_flag_across_turns_and_clear() {
     let host = ExternalHost::default();
     host.set_answer("reply");
@@ -263,7 +292,7 @@ fn cancel_turn_mid_turn_emits_cancel_requested_and_stops_external_turn() {
     .expect("cancel");
     assert_eq!(
         host.cancel_events.lock().unwrap().as_slice(),
-        &[json!({ "session_id": "session" })]
+        &[json!({ "session_id": "session", "turn_id": 1 })]
     );
     host.release.notify_one();
 
@@ -405,6 +434,29 @@ fn user_messages(host: &ExternalHost) -> Vec<String> {
 }
 
 #[test]
+fn queued_automation_keeps_attribution_when_an_external_turn_drains_it() {
+    let host = ExternalHost {
+        hold_external: AtomicBool::new(true),
+        ..Default::default()
+    };
+    host.set_answer("done");
+    let mut turn = std::pin::pin!(driver::run_turn(&host, request(4, None)));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(turn.as_mut().poll(&mut context), Poll::Pending));
+    let source = json!({"id":"a","kind":"listener","name":"Review","event":"pull_request"});
+    let input = json!({"session_id":"session","content":"Review #9","automation":source});
+    block_on(api::dispatch(&host, services::LOOP, "steer", input)).unwrap();
+    host.hold_external.store(false, Ordering::Relaxed);
+    host.release.notify_one();
+    assert_eq!(block_on(turn).unwrap().turn_id, 2);
+    let events = host.fake.events.lock().unwrap();
+    let prompts: Vec<_> = events.iter().filter(|(kind, _)| kind == "user_message").collect();
+    assert!(prompts[0].1.get("automation").is_none());
+    assert_eq!(prompts[1].1["automation"], source);
+    assert_eq!(host.ext_requests.lock().unwrap()[1].prompt, "Review #9");
+}
+
+#[test]
 fn steer_while_external_turn_runs_is_queued_and_delivered_as_follow_up() {
     let host = ExternalHost {
         hold_external: AtomicBool::new(true),
@@ -500,7 +552,7 @@ fn interrupt_while_external_turn_runs_replaces_and_keeps_session() {
     assert_eq!(applied["items"][0]["content"], "replace now");
     assert_eq!(
         host.cancel_events.lock().unwrap().as_slice(),
-        &[json!({ "session_id": "session" })]
+        &[json!({ "session_id": "session", "turn_id": 1 })]
     );
     host.hold_external.store(false, Ordering::Relaxed);
     host.release.notify_one();
@@ -1152,4 +1204,250 @@ fn steer_queued_during_resumed_external_turn_runs_follow_up() {
         }
     );
     assert_eq!(user_messages(&host), ["hello", "after resume"]);
+}
+
+#[test]
+fn interrupt_during_admission_skips_dispatch_then_drains_fifo_once() {
+    let host = ExternalHost::default();
+    *host.hold_topic.lock().unwrap() = Some(topics::AGENT_PRE_TURN);
+    let mut turn = std::pin::pin!(driver::run_turn(&host, request(4, None)));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(turn.as_mut().poll(&mut context).is_pending());
+    assert!(block_on(store::status(&host, "session")).unwrap().running);
+    for (mode, content) in [
+        ("queue", "A"),
+        ("hold", "later"),
+        ("queue", "B"),
+        ("interrupt", "now"),
+    ] {
+        apply_followup(&host, json!({"op":"add","mode":mode,"content":content}));
+    }
+    host.release.notify_one();
+    assert_eq!(block_on(turn).unwrap().turn_id, 4);
+    let calls = host.ext_requests.lock().unwrap();
+    let prompts: Vec<_> = calls.iter().map(|req| req.prompt.as_str()).collect();
+    assert_eq!(prompts, ["now", "A", "B"]);
+    assert_eq!(host.cancel_events.lock().unwrap().len(), 1);
+    assert_eq!(user_messages(&host), ["hello", "now", "A", "B"]);
+    let list = apply_followup(&host, json!({"op":"set_paused","paused":true}));
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(list["items"][0]["content"], "later");
+}
+
+#[test]
+fn concurrent_worker_enqueues_retry_a_conflicting_snapshot() {
+    let host = ExternalHost::default();
+    *host.hold_call.lock().unwrap() = Some((services::STORAGE, "kv_compare_put"));
+    let enqueue = |content: &str| {
+        crate::followups::apply(
+            &host,
+            decode(json!({
+                "session_id":"session", "op":{"op":"add","mode":"queue","content":content}
+            }))
+            .unwrap(),
+        )
+    };
+    let mut first = std::pin::pin!(enqueue("one"));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(first.as_mut().poll(&mut context).is_pending());
+    let second = block_on(enqueue("two")).unwrap();
+    host.release.notify_one();
+    let result = block_on(first).unwrap();
+    assert_ne!(second.item_id, result.item_id);
+    assert_eq!(result.items[0].content, "two");
+    assert_eq!(result.items[1].content, "one");
+}
+
+#[derive(Default)]
+struct RecoveryHost {
+    inner: ExternalHost,
+    timers: Mutex<Vec<nacho_contracts::timer::ScheduleTimerReq>>,
+    cancelled_timers: Mutex<Vec<String>>,
+    resume_requests: Mutex<Vec<ExternalTurnReq>>,
+    resume_replies: Mutex<Vec<Result<ExternalTurnRes, HostError>>>,
+}
+
+impl Host for RecoveryHost {
+    fn call<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Value,
+    ) -> HostFuture<'a, Result<Value, HostError>> {
+        Box::pin(async move {
+            if service == services::TIMER && method == "schedule" {
+                let req: nacho_contracts::timer::ScheduleTimerReq = decode(input)?;
+                let timer_id = req.timer_id.clone().unwrap_or_else(|| "timer".into());
+                let delay_ms = req.delay_ms;
+                self.timers.lock().unwrap().push(req);
+                return encode(&nacho_contracts::timer::ScheduleTimerRes { timer_id, delay_ms });
+            }
+            if service == services::TIMER && method == "cancel" {
+                let req: nacho_contracts::timer::CancelTimerReq = decode(input)?;
+                self.cancelled_timers.lock().unwrap().push(req.timer_id);
+                return encode(&nacho_contracts::timer::CancelTimerRes { cancelled: true });
+            }
+            if service == EXT_SERVICE && method == "resume_external_turn" {
+                self.resume_requests.lock().unwrap().push(decode(input)?);
+                let reply = self
+                    .resume_replies
+                    .lock()
+                    .unwrap()
+                    .remove(0);
+                return encode(&reply?);
+            }
+            self.inner.call(service, method, input).await
+        })
+    }
+
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<Value, HostError>> {
+        self.inner.emit(topic, data)
+    }
+}
+
+fn recovery_request(session_id: &str) -> nacho_contracts::agent::RunTurnReq {
+    let mut req = request(4, None);
+    req.session_id = session_id.to_owned();
+    req
+}
+
+fn recovery_checkpoint(host: &RecoveryHost, session_id: &str) -> nacho_contracts::agent::LoopCheckpoint {
+    block_on(store::load(host, session_id))
+        .unwrap()
+        .expect("checkpoint")
+}
+
+#[test]
+fn recoverable_external_stall_schedules_alarm_and_recovers_without_duplicate_user_message() {
+    let sid = "recovery-ok";
+    let host = RecoveryHost::default();
+    host.inner
+        .set_error("http_timeout", "SSE stream stalled after 45s without data");
+    host.resume_replies.lock().unwrap().push(Ok(ExternalTurnRes {
+        answer: "finished after reconnect".to_owned(),
+        prompt_tokens: None,
+        context_window: None,
+    }));
+
+    let first = block_on(driver::run_turn(&host, recovery_request(sid))).expect("scheduled");
+    assert_eq!(
+        first.phase,
+        LoopPhase::PendingExternal {
+            service: EXT_SERVICE.to_owned()
+        }
+    );
+    assert!(
+        !event_kinds(&host.inner.fake).iter().any(|k| k == "error"),
+        "recoverable stall must not emit a permanent error event"
+    );
+    let status = block_on(store::status(&host, sid)).unwrap();
+    assert!(status.running);
+    assert_eq!(
+        status.detail.as_deref(),
+        Some("Reconnecting to agent (retry 1/4)...")
+    );
+    block_on(store::reset_stale_running(&host));
+    assert!(block_on(store::status(&host, sid)).unwrap().running);
+
+    let scheduled = host.timers.lock().unwrap().clone();
+    assert_eq!(scheduled.len(), 1);
+    assert_eq!(scheduled[0].topic, api::EXTERNAL_RECOVERY_TOPIC);
+    assert_eq!(
+        scheduled[0].timer_id.as_deref(),
+        Some("external-recovery:recovery-ok")
+    );
+
+    block_on(api::handle_event(
+        &host,
+        &scheduled[0].topic,
+        scheduled[0].payload.clone(),
+    ))
+    .expect("recovery resume");
+
+    let resume_reqs = host.resume_requests.lock().unwrap();
+    assert_eq!(resume_reqs.len(), 1);
+    assert!(resume_reqs[0].prompt.contains("hello"));
+    assert_eq!(
+        recovery_checkpoint(&host, sid).phase,
+        LoopPhase::Completed {
+            answer: "finished after reconnect".to_owned()
+        }
+    );
+    assert!(!block_on(store::status(&host, sid)).unwrap().running);
+    assert_eq!(user_messages(&host.inner), ["hello"]);
+}
+
+#[test]
+fn recoverable_external_error_fails_cleanly_after_retry_budget_exhausted() {
+    let sid = "recovery-exhausted";
+    let host = RecoveryHost::default();
+    host.inner.set_error(
+        "boat_vm_ready_timeout",
+        "Boat VM bx_1 did not finish stopping within 90000ms (last state: `archiving`)",
+    );
+    for _ in 0..4 {
+        host.resume_replies
+            .lock()
+            .unwrap()
+            .push(Err(HostError::new(
+                "boat_vm_ready_timeout",
+                "Boat VM bx_1 did not finish stopping within 90000ms (last state: `archiving`)",
+            )));
+    }
+
+    let first = block_on(driver::run_turn(&host, recovery_request(sid))).expect("attempt 1");
+    assert!(matches!(first.phase, LoopPhase::PendingExternal { .. }));
+
+    for attempt in 1..=4 {
+        let timer = host.timers.lock().unwrap().last().cloned().unwrap();
+        block_on(api::handle_event(&host, &timer.topic, timer.payload)).expect("retry");
+        if attempt < 4 {
+            assert!(matches!(
+                recovery_checkpoint(&host, sid).phase,
+                LoopPhase::PendingExternal { .. }
+            ));
+        }
+    }
+
+    assert!(matches!(
+        recovery_checkpoint(&host, sid).phase,
+        LoopPhase::Failed { .. }
+    ));
+    assert!(!block_on(store::status(&host, sid)).unwrap().running);
+    assert!(event_kinds(&host.inner.fake).iter().any(|k| k == "error"));
+}
+
+#[test]
+fn cancelling_during_pending_external_recovery_stops_immediately() {
+    let sid = "recovery-cancel";
+    let host = RecoveryHost::default();
+    host.inner
+        .set_error("http_timeout", "SSE stream stalled after 45s without data");
+
+    let first = block_on(driver::run_turn(&host, recovery_request(sid))).expect("scheduled");
+    assert!(matches!(first.phase, LoopPhase::PendingExternal { .. }));
+    assert!(block_on(store::status(&host, sid)).unwrap().running);
+
+    block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "cancel_turn",
+        json!({ "session_id": sid }),
+    ))
+    .expect("cancel");
+
+    assert_eq!(
+        recovery_checkpoint(&host, sid).phase,
+        LoopPhase::Completed {
+            answer: "Stopped.".to_owned()
+        }
+    );
+    assert!(!block_on(store::status(&host, sid)).unwrap().running);
+    assert!(
+        host.cancelled_timers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| id == "external-recovery:recovery-cancel")
+    );
 }

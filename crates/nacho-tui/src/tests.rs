@@ -406,6 +406,33 @@ fn sample_dropdown_snapshot() -> UiSnapshot {
 }
 
 #[test]
+fn dropdown_subtitle_is_muted_and_yields_to_the_label_in_narrow_layouts() {
+    use ratatui::{buffer::Buffer, layout::Rect};
+
+    let mut snapshot = sample_dropdown_snapshot();
+    if let Some(UiNode::Dropdown { icon, subtitle, .. }) = &mut snapshot.root {
+        *icon = None;
+        *subtitle = Some("High".into());
+    }
+    let mut state = TuiState::default();
+    let width = crate::measure::measure_width(snapshot.root.as_ref().unwrap(), &state);
+    assert_eq!(width, 14);
+    let area = Rect::new(0, 0, width, 1);
+    let mut buf = Buffer::empty(area);
+    let palette = Palette::from_patch(&snapshot.theme);
+    render_snapshot(&snapshot, area, &mut buf, &mut state);
+    assert_eq!(buf[(1, 0)].fg, palette.text);
+    assert_eq!(buf[(7, 0)].symbol(), "H");
+    assert_eq!(buf[(7, 0)].fg, palette.muted);
+    assert_eq!(buf[(12, 0)].symbol(), "▾");
+
+    state.focused_id = Some("model-dd".into());
+    render_snapshot(&snapshot, area, &mut buf, &mut state);
+    assert_eq!(buf[(7, 0)].fg, palette.accent);
+    assert_eq!(render_to_string(&snapshot, &mut state, 7, 1), "Model ▾");
+}
+
+#[test]
 fn dropdown_opens_navigates_side_panel_and_dispatches() {
     let snapshot = sample_dropdown_snapshot();
     let mut state = TuiState::default();

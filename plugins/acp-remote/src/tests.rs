@@ -53,6 +53,7 @@ struct FakeHost {
     stream_error: Mutex<Option<HostError>>,
     stream_queue: Mutex<Vec<Result<HttpResponse, HostError>>>,
     recover_terminal: Mutex<bool>,
+    operation_responses: Mutex<Vec<Result<HttpResponse, HostError>>>,
     http_requests: Mutex<Vec<(String, Option<Value>)>>,
     models_response: Mutex<Option<HttpResponse>>,
     models_batch_response: Mutex<Option<HttpResponse>>,
@@ -258,9 +259,30 @@ impl FakeHost {
         slot.lock().unwrap().clone().map(|resp| encode(&resp))
     }
 
+    fn queued_operation_response(&self, url: &str) -> Option<Result<Value, HostError>> {
+        if !url.contains("/v1/operations/") {
+            return None;
+        }
+        let mut queued = self.operation_responses.lock().unwrap();
+        if queued.is_empty() {
+            return None;
+        }
+        let op_id = url.rsplit('/').next().unwrap_or_default();
+        Some(match queued.remove(0) {
+            Ok(mut resp) => {
+                resp.body = resp.body.replace("{{operation_id}}", op_id);
+                encode(&resp)
+            }
+            Err(err) => Err(err),
+        })
+    }
+
     fn handle_http_request(&self, input: Value) -> Result<Value, HostError> {
         let req: nacho_contracts::http::HttpRequest = serde_json::from_value(input).unwrap();
         self.record_http_request(&req);
+        if let Some(res) = self.queued_operation_response(&req.url) {
+            return res;
+        }
         if *self.recover_terminal.lock().unwrap() && req.url.contains("/v1/operations/") {
             return Self::operation_response(req);
         }
@@ -2501,7 +2523,7 @@ fn cancel_requested_cancels_only_active_acp_operations() {
     host.kv
         .lock()
         .unwrap()
-        .insert(key, json!({ "phase": "dispatching" }));
+        .insert(key, json!({ "phase": "dispatching", "turn_id": 3 }));
     block_on(api::handle_event(
         &host,
         topics::AGENT_CANCEL_REQUESTED,
@@ -2515,4 +2537,263 @@ fn cancel_requested_cancels_only_active_acp_operations() {
         "https://acp.example.com/v1/sessions/sess-42/cancel"
     );
     assert_eq!(requests[0].1, Some(json!({})));
+}
+
+#[test]
+fn cancel_requested_routes_to_the_pool_that_owns_the_turn() {
+    use serde_json::json;
+
+    let host = setup_configured_host();
+    block_on(crate::store::put(&host, "runtimes", "default", &"pool")).unwrap();
+    host.kv.lock().unwrap().insert(
+        (
+            crate::manifest::NAMESPACE.into(),
+            "operation:sess-42".into(),
+        ),
+        json!({"phase":"running","turn_id":3}),
+    );
+    for turn_id in [2, 3] {
+        block_on(api::handle_event(
+            &host,
+            topics::AGENT_CANCEL_REQUESTED,
+            json!({"session_id":"sess-42","turn_id":turn_id}),
+        ))
+        .unwrap();
+    }
+    assert!(host.http_requests.lock().unwrap().is_empty());
+    let calls = host.pool_inputs.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["method"], "cancel_session");
+    assert_eq!(
+        calls[0]["input"],
+        json!({"session_id":"sess-42","turn_id":3})
+    );
+    assert_eq!(calls[0]["include_acp_projection"], false);
+}
+
+#[test]
+fn cancellation_during_endpoint_startup_skips_the_proxy_and_settles_receipt() {
+    let host = setup_configured_host();
+    block_on(crate::store::put(&host, "loop_cancel", "sess-42", &true)).unwrap();
+    let err = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "run_external_turn",
+        encode(&sample_turn()).unwrap(),
+    ))
+    .unwrap_err();
+    assert_eq!(err.code, "cancelled");
+    assert_eq!(*host.stream_calls.lock().unwrap(), 0);
+    assert!(block_on(crate::operation::active_turn(&host, "sess-42")).is_none());
+}
+
+#[test]
+fn host_restart_interrupted_operation_continues_on_persisted_external_session() {
+    let host = setup_configured_host();
+    block_on(api::remember_external_session_id(
+        &host,
+        "sess-42",
+        "demo-cli",
+        "ext-persisted",
+    ));
+    let mut initial = sample_turn();
+    initial.fresh = false;
+    *host.stream_queue.lock().unwrap() = vec![
+        Err(HostError::new("http_timeout", "SSE stream stalled after 45s without data")),
+        Ok(HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: "data: {\"type\":\"done\",\"answer\":\"continued cleanly\",\"external_session_id\":\"ext-persisted\"}\n\n".to_owned(),
+        }),
+    ];
+    *host.operation_responses.lock().unwrap() = vec![
+        Err(HostError::new("network", "host rebooting")),
+        Ok(HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: serde_json::json!({
+                "operation_id": "{{operation_id}}",
+                "phase": "terminal",
+                "receipt": {"type": "error", "message": "Proxy operation interrupted"}
+            })
+            .to_string(),
+        }),
+    ];
+    let first_err = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "run_external_turn",
+        encode(&initial).unwrap(),
+    ))
+    .unwrap_err();
+    assert_eq!(first_err.code, "http_timeout");
+    assert_eq!(mcp_token_count(&host), 0);
+
+    let mut resume_req = initial.clone();
+    resume_req.prompt = "Continue finishing the task.".to_owned();
+    let res = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "resume_external_turn",
+        encode(&resume_req).unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(res["answer"], "continued cleanly");
+    assert_eq!(*host.stream_calls.lock().unwrap(), 2);
+    assert_eq!(mcp_token_count(&host), 0);
+    let last = host.last_proxy_req.lock().unwrap().clone().unwrap();
+    assert_eq!(last.external_session_id.as_deref(), Some("ext-persisted"));
+    assert_eq!(last.prompt, "Continue finishing the task.");
+}
+
+#[test]
+fn resume_recovery_refreshes_stale_ephemeral_endpoint_without_replaying_turn() {
+    let host = setup_ephemeral_host();
+    *host.stream_error.lock().unwrap() = Some(HostError::new(
+        "http_timeout",
+        "SSE stream stalled after 45s without data",
+    ));
+    *host.operation_responses.lock().unwrap() = vec![
+        Err(HostError::new("network", "initial probe timeout")),
+        Ok(HttpResponse {
+            status: 503,
+            headers: BTreeMap::new(),
+            body: "stale route".to_owned(),
+        }),
+    ];
+    *host.recover_terminal.lock().unwrap() = true;
+
+    let first_err = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "run_external_turn",
+        encode(&sample_turn()).unwrap(),
+    ))
+    .unwrap_err();
+    assert_eq!(first_err.code, "http_timeout");
+    assert_eq!(*host.ensure_refresh_flags.lock().unwrap(), vec![false]);
+
+    let res = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "resume_external_turn",
+        encode(&sample_turn()).unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(res["answer"], "recovered");
+    assert_eq!(*host.stream_calls.lock().unwrap(), 1);
+    assert_eq!(
+        *host.ensure_refresh_flags.lock().unwrap(),
+        vec![false, false, true]
+    );
+    assert_eq!(mcp_token_count(&host), 0);
+}
+
+#[test]
+fn continuation_receipt_can_be_recovered_on_subsequent_retry() {
+    let host = setup_configured_host();
+    block_on(api::remember_external_session_id(
+        &host,
+        "sess-42",
+        "demo-cli",
+        "ext-persisted",
+    ));
+    let mut initial = sample_turn();
+    initial.fresh = false;
+    *host.stream_queue.lock().unwrap() = vec![
+        Err(HostError::new("http_timeout", "initial stall")),
+        Err(HostError::new("http_timeout", "continuation stall")),
+    ];
+    *host.operation_responses.lock().unwrap() = vec![
+        Err(HostError::new("network", "rebooting after initial")),
+        Ok(HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: serde_json::json!({
+                "operation_id": "{{operation_id}}",
+                "phase": "terminal",
+                "receipt": {"type": "error", "message": "Proxy operation interrupted"}
+            })
+            .to_string(),
+        }),
+        Err(HostError::new("network", "transient probe failure")),
+    ];
+    *host.recover_terminal.lock().unwrap() = true;
+
+    let first_err = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "run_external_turn",
+        encode(&initial).unwrap(),
+    ))
+    .unwrap_err();
+    assert_eq!(first_err.code, "http_timeout");
+
+    let mut resume_req = initial.clone();
+    resume_req.prompt = "Continue finishing the task.".to_owned();
+    let second_err = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "resume_external_turn",
+        encode(&resume_req).unwrap(),
+    ))
+    .unwrap_err();
+    assert_eq!(second_err.code, "http_timeout");
+
+    let recovered = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "resume_external_turn",
+        encode(&resume_req).unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(recovered["answer"], "recovered");
+    assert_eq!(*host.stream_calls.lock().unwrap(), 2);
+}
+
+#[test]
+fn claim_continuation_keeps_live_grant_lease_when_ticket_is_unchanged() {
+    let host = setup_configured_host();
+    let req = sample_turn();
+    let grant: crate::grant::Grant = serde_json::from_value(serde_json::json!({
+        "deployment_id": "pool-1",
+        "endpoint": {
+            "host_id": "boat",
+            "endpoint_url": "https://acp.example.com",
+            "headers": {},
+            "ephemeral": true
+        },
+        "ticket": {
+            "vm": "bx_1",
+            "generation": 1,
+            "operation_id": 42
+        },
+        "harness": sample_harness(),
+        "idle_timeout_secs": 60,
+        "mcp_public_base_url": null
+    }))
+    .unwrap();
+    let (initial, attach) = block_on(crate::operation::claim(&host, &req, &grant, None)).unwrap();
+    assert!(!attach);
+    let proxy_req: AcpProxyTurnReq = serde_json::from_value(serde_json::json!({
+        "session_id": req.session_id,
+        "turn_id": req.turn_id,
+        "prompt": "Continue",
+        "harness": sample_harness()
+    }))
+    .unwrap();
+    let next = block_on(crate::operation::claim_continuation(
+        &host, &proxy_req, &grant, &initial,
+    ))
+    .unwrap();
+    assert_ne!(next.operation_id, initial.operation_id);
+    assert!(
+        !host
+            .remote_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call == "acp_release"),
+        "claim_continuation must not release the active grant lease"
+    );
 }

@@ -166,6 +166,7 @@ pub(crate) async fn run_session_turn<H: Host>(
     model_config: ModelConfig,
 ) -> Result<TurnRes, HostError> {
     let request = RunTurnReq {
+        automation: None,
         session_id: session_id.to_owned(),
         prompt,
         images: Vec::new(),

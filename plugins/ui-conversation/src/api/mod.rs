@@ -138,7 +138,7 @@ async fn thread_action<H: Host>(
             send_prompt(host, &request.payload).await
         }
         "send_quick_prompt" => quick_prompt(host, &request.payload).await,
-        "stop_turn" => stop_turn(host).await,
+        "stop_turn" => stop_turn(host, &request.payload).await,
         "fork_session" => fork_session(host, &request.payload).await,
         "followup_remove" | "followup_clear" | "followup_set_mode"
         | "followup_set_paused" | "followup_move_up" | "followup_move_down" => {

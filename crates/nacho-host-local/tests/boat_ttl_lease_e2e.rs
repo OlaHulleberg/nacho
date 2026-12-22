@@ -1,3 +1,6 @@
+#[path = "common/boot.rs"]
+mod boot;
+
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::net::SocketAddr;
@@ -14,7 +17,7 @@ use nacho_contracts::runtime::{ComputeState, ComputeStatus};
 use nacho_contracts::sandbox::{SandboxExecReq, SandboxExecRes, SandboxSessionReq};
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
-use nacho_host_local::boot_full_kernel;
+use boot::boot_full_kernel;
 use nacho_kernel::{Kernel, Payload};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -940,7 +943,7 @@ async fn acp_host_boat_real_http_default_policy_grants_300s_with_60s_idle_settin
     .await?;
     let tel = server.lock_telemetry();
     assert_eq!(tel.create_bodies.len(), 1);
-    assert_eq!(tel.create_bodies[0]["ttlSeconds"], json!(300));
+    assert_eq!(tel.create_bodies[0]["ttlSeconds"], json!(900));
     assert_eq!(tel.legacy_extend_calls, 0);
     Ok(())
 }

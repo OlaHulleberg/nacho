@@ -123,6 +123,10 @@ pub(crate) fn idle_turn_status(
         .as_ref()
         .and_then(|v| v["running"].as_bool())
         .unwrap_or_default();
+    let recovering = raw
+        .as_ref()
+        .and_then(|v| v["recovery_attempt"].as_u64())
+        .is_some();
     let step = raw
         .as_ref()
         .and_then(|v| v["step"].as_u64())
@@ -131,6 +135,20 @@ pub(crate) fn idle_turn_status(
         .as_ref()
         .and_then(|v| v["detail"].as_str())
         .map(str::to_owned);
+    let cancelled = sql.read_kv_json("loop_cancel", session_id)?.is_some();
+    if running && recovering {
+        let detail = if cancelled {
+            Some("Stopping...".to_owned())
+        } else {
+            stored_detail
+        };
+        return Ok(TurnStatusRes {
+            session_id: session_id.to_owned(),
+            running: true,
+            step,
+            detail,
+        });
+    }
     if running {
         sql.write_kv_json(
             "loop_status",
@@ -144,7 +162,6 @@ pub(crate) fn idle_turn_status(
             detail: None,
         });
     }
-    let cancelled = sql.read_kv_json("loop_cancel", session_id)?.is_some();
     let detail = if cancelled {
         Some("Stopping...".to_owned())
     } else {
@@ -469,5 +486,38 @@ mod tests {
         let stopping = idle_turn_status(&db, "s1").unwrap();
         assert!(!stopping.running);
         assert_eq!(stopping.detail.as_deref(), Some("Stopping..."));
+    }
+
+    #[test]
+    fn fast_sql_idle_turn_status_preserves_recovering_session() {
+        let db = open_db();
+        db.write_kv_json(
+            "loop_status",
+            "s2",
+            &json!({
+                "running": true,
+                "external": true,
+                "recovery_attempt": 2,
+                "step": 1,
+                "detail": "Reconnecting to agent (retry 2/4)..."
+            }),
+        )
+        .unwrap();
+        let recovering = idle_turn_status(&db, "s2").unwrap();
+        assert!(recovering.running);
+        assert_eq!(recovering.step, 1);
+        assert_eq!(
+            recovering.detail.as_deref(),
+            Some("Reconnecting to agent (retry 2/4)...")
+        );
+        assert_eq!(
+            db.read_kv_json("loop_status", "s2").unwrap().unwrap()["running"],
+            true
+        );
+
+        db.write_kv_json("loop_cancel", "s2", &json!(true)).unwrap();
+        let cancelling_recovery = idle_turn_status(&db, "s2").unwrap();
+        assert!(cancelling_recovery.running);
+        assert_eq!(cancelling_recovery.detail.as_deref(), Some("Stopping..."));
     }
 }

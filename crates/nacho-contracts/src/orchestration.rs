@@ -242,6 +242,8 @@ pub struct ReadThreadRes {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendThreadReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation: Option<crate::agent::AutomationSource>,
     pub thread_id: String,
     pub message: String,
     #[serde(default)]

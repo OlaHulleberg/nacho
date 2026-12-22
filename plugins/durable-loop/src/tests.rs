@@ -71,6 +71,7 @@ fn model_config() -> ModelConfig {
 
 fn request(max_steps: u32, step_budget: Option<u32>) -> RunTurnReq {
     RunTurnReq {
+        automation: None,
         session_id: "session".to_owned(),
         prompt: "hello".to_owned(),
         images: Vec::new(),
@@ -401,16 +402,7 @@ impl FakeHost {
             (services::TOOLS, "invoke") => self.invoke_tool(input),
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_list") => self.kv_list(input),
-            (services::STORAGE, "kv_compare_put") => {
-                let req: nacho_contracts::storage::KvComparePutReq = decode(input)?;
-                assert!(req.write.value["model_config"].get("api_key").is_none());
-                let mut saved = self.checkpoint.lock().unwrap_or_else(|err| err.into_inner());
-                if saved.as_ref().map(encode).transpose()? != req.expected {
-                    return Ok(Value::Bool(false));
-                }
-                *saved = Some(decode(req.write.value)?);
-                Ok(Value::Bool(true))
-            }
+            (services::STORAGE, "kv_compare_put") => self.kv_compare_put(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
             (services::COMMANDS, _) => self.record_command(method, input),
@@ -693,6 +685,26 @@ impl FakeHost {
         Ok(Value::Null)
     }
 
+    fn kv_compare_put(&self, input: Value) -> Result<Value, HostError> {
+        let req: nacho_contracts::storage::KvComparePutReq = decode(input)?;
+        if req.write.namespace == "loop_followups" {
+            let key = (req.write.namespace, req.write.key);
+            let mut storage = self.storage.lock().unwrap_or_else(|err| err.into_inner());
+            if storage.get(&key) != req.expected.as_ref() {
+                return Ok(Value::Bool(false));
+            }
+            storage.insert(key, req.write.value);
+            return Ok(Value::Bool(true));
+        }
+        assert!(req.write.value["model_config"].get("api_key").is_none());
+        let mut saved = self.checkpoint.lock().unwrap_or_else(|err| err.into_inner());
+        if saved.as_ref().map(encode).transpose()? != req.expected {
+            return Ok(Value::Bool(false));
+        }
+        *saved = Some(decode(req.write.value)?);
+        Ok(Value::Bool(true))
+    }
+
     fn kv_put(&self, input: Value) -> Result<Value, HostError> {
         let request: KvPutReq = decode(input)?;
         self.storage
@@ -867,6 +879,21 @@ fn emitted_topics(host: &FakeHost) -> Vec<String> {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clone()
+}
+
+#[test]
+fn steer_source_survives_inbox_and_pre_model_without_changing_content() {
+    let host = scripted_host();
+    let source = json!({"id":"a","kind":"schedule","name":"Morning"});
+    let input = json!({"session_id":"session","content":"Check CI","automation":source});
+    let result = block_on(api::dispatch(&host, services::LOOP, "steer", input));
+    assert!(result.is_ok());
+    let messages = block_on(store::drain_steer(&host, "session")).unwrap_or_default();
+    let mut state = checkpoint(5);
+    assert!(block_on(crate::hooks::commit_pre_model(&host, &mut state, messages)).is_ok());
+    let events = host.events.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(events[0].1["automation"], source);
+    assert_eq!(state.messages[0].content, "Check CI");
 }
 
 #[test]
@@ -1381,6 +1408,7 @@ fn steer_queues_and_drains_into_pre_model_and_pre_done_continues_turn() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push_back(vec![PreModelMessage {
+            automation: None,
             content: "internal note".to_owned(),
             images: Vec::new(),
             attachments: Vec::new(),
@@ -1392,6 +1420,7 @@ fn steer_queues_and_drains_into_pre_model_and_pre_done_continues_turn() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push_back(vec![PreModelMessage {
+            automation: None,
             content: "one more thing".to_owned(),
             images: Vec::new(),
             attachments: Vec::new(),

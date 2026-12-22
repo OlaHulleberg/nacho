@@ -46,6 +46,11 @@ pub(crate) struct CredentialIssue {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum WriteOp {
+    Listener {
+        owner: String,
+        repo: String,
+        plan: Value,
+    },
     CreateRepo(CreateRepoArgs),
     CreateBranch {
         args: CreateBranchArgs,
@@ -140,6 +145,12 @@ pub(crate) async fn submit_tool<H: Host>(
     let prepared = prepare::prepare(host, &cfg, session_id, tool_name, arguments).await?;
     let access = policy::for_op(host, &cfg, &prepared.op).await?;
     let (root_session_id, thread_title) = session_display(host, session_id).await;
+    if matches!(prepared.op, WriteOp::Listener { .. }) && root_session_id != session_id {
+        return Err(HostError::new(
+            "invalid_listener",
+            "Create listeners in the top-level thread.",
+        ));
+    }
     let authorization = access.authorization(host, &cfg, &root_session_id).await?;
     if authorization.is_some()
         && let Some(warning) = prepared.warning
@@ -598,6 +609,7 @@ pub(crate) async fn migrate_cloud<H: Host>(host: &H) -> Result<(), HostError> {
 
 fn op_scope(op: &WriteOp) -> (Option<(&str, &str)>, Option<&str>) {
     match op {
+        WriteOp::Listener { owner, repo, .. } => (Some((owner, repo)), None),
         WriteOp::CreateRepo(_) => (None, None),
         WriteOp::CreateBranch { args, .. } => {
             (Some((&args.owner, &args.repo)), Some(args.branch.as_str()))

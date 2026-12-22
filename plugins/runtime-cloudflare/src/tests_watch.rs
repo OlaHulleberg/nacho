@@ -399,9 +399,21 @@ fn followups_apply_caches_queue_and_read_never_posts() {
     assert_eq!(host.http_requests().len(), 1);
 
     block_on(api::finish_turn_local(&host, "s"));
-    let cleared = dispatch(&host, "followups_read", json!({"session_id": "s"})).unwrap();
-    assert_eq!(cleared["items"], json!([]));
+    let refresh = timer(&host);
+    assert_eq!(refresh["topic"], crate::followups_cache::REFRESH);
     assert_eq!(host.http_requests().len(), 1);
+    let list = json!({"session_id":"s","paused":true,"items":read["items"]});
+    *host.http.lock().unwrap() = Some(json!({
+        "status": 200, "headers": {}, "body": list.to_string()
+    }));
+    event(
+        &host,
+        crate::followups_cache::REFRESH,
+        refresh["payload"].clone(),
+    );
+    let retained = dispatch(&host, "followups_read", json!({"session_id": "s"})).unwrap();
+    assert_eq!(retained, list);
+    assert_eq!(host.http_requests().len(), 2);
 }
 
 #[test]
@@ -939,7 +951,7 @@ fn child_status_probes_root_session_with_child_query() {
 }
 
 #[test]
-fn child_cancel_uses_root_session_urls() {
+fn child_cancel_routes_once_through_the_root_session_loop() {
     let host = with_http(Value::Null);
     install_child_family(&host);
     dispatch(&host, "cancel_turn", json!({"session_id":"child"})).unwrap();
@@ -951,11 +963,5 @@ fn child_cancel_uses_root_session_urls() {
                 worker_url()
             ))
     );
-    assert!(
-        requests.iter().any(|req| req["url"]
-            == format!(
-                "{}/sessions/root/service/service.acp_remote/cancel_session",
-                worker_url()
-            ))
-    );
+    assert_eq!(requests.len(), 1);
 }

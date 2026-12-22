@@ -137,12 +137,11 @@ pub(crate) async fn handle_event<H: Host>(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|id| !id.is_empty())
-            && crate::operation::active(host, session_id).await
+            && let Some(turn_id) = crate::operation::active_turn(host, session_id).await
+            && payload["turn_id"].as_u64().is_none_or(|id| id == turn_id)
         {
-            let request = AcpSessionReq {
-                session_id: session_id.to_owned(),
-            };
-            let _ = cancel_session(host, request).await;
+            let input = json!({ "session_id": session_id, "turn_id": turn_id });
+            let _ = dispatch(host, services::ACP_REMOTE, "cancel_session", input).await;
         }
         return Ok(());
     }
@@ -630,7 +629,7 @@ pub(crate) async fn remember_external_session_id<H: Host>(
     let _ = store::put(host, NAMESPACE, &ext_session_key(session_id), &rec).await;
 }
 
-async fn set_turn_detail<H: Host>(host: &H, session_id: &str, detail: Option<&str>) {
+pub(crate) async fn set_turn_detail<H: Host>(host: &H, session_id: &str, detail: Option<&str>) {
     if session_id.trim().is_empty() {
         return;
     }
@@ -699,6 +698,55 @@ async fn run_external_turn<H: Host>(
     })
 }
 
+async fn prepare_turn_inputs<H: Host>(
+    host: &H,
+    req: &ExternalTurnReq,
+    harness: &AcpHarnessProfile,
+    cfg: &AcpRemoteConfig,
+    meta: (&str, Option<&str>, &str),
+) -> (Option<String>, Option<nacho_contracts::acp_remote::AcpMcpBinding>) {
+    let (key, root_session_id, operation_id) = meta;
+    let label = format!("Starting {}...", harness.label);
+    let (_, ext_id, binding) = crate::host::join3(
+        set_turn_detail(host, &req.session_id, Some(&label)),
+        load_stored_ext_session(host, key, &harness.id, req.fresh),
+        stream::mint_mcp_binding(
+            host,
+            cfg.mcp_public_base_url.as_deref(),
+            &req.session_id,
+            root_session_id,
+            operation_id,
+        ),
+    )
+    .await;
+    (ext_id, binding)
+}
+
+async fn execute_granted_turn<H: Host>(
+    host: &H,
+    attach: bool,
+    ctx: AttachResumeCtx<'_>,
+    proxy_req: &mut AcpProxyTurnReq,
+    receipt: crate::operation::Receipt,
+) -> Result<stream::SseTurnOutcome, HostError> {
+    let (active_receipt, turn_result) = if attach {
+        resume_attached_turn(host, ctx, proxy_req, receipt).await
+    } else {
+        let mut turn = ProxyTurnExec {
+            grant: ctx.grant,
+            harness_key: ctx.harness_key,
+            proxy_req,
+            receipt: &receipt,
+        };
+        let outcome = invoke_proxy_turn_with_refresh(host, &mut turn).await;
+        (receipt, outcome)
+    };
+    active_receipt
+        .finish(host, &proxy_req.session_id, turn_result.is_ok())
+        .await;
+    turn_result
+}
+
 async fn run_granted_turn<H: Host>(
     host: &H,
     req: ExternalTurnReq,
@@ -718,23 +766,17 @@ async fn run_granted_turn<H: Host>(
     let (stored_ext_id, mcp) = if attach {
         (None, None)
     } else {
-        let label = format!("Starting {}...", harness.label);
-        let (_, ext_id, binding) = crate::host::join3(
-            set_turn_detail(host, &req.session_id, Some(&label)),
-            load_stored_ext_session(host, &key, &harness.id, req.fresh),
-            stream::mint_mcp_binding(
-                host,
-                cfg.mcp_public_base_url.as_deref(),
-                &req.session_id,
-                root_session_id.as_deref(),
-                &receipt.operation_id,
-            ),
+        prepare_turn_inputs(
+            host,
+            &req,
+            &harness,
+            &cfg,
+            (&key, root_session_id.as_deref(), &receipt.operation_id),
         )
-        .await;
-        (ext_id, binding)
+        .await
     };
     let harness_id = harness.id.clone();
-    let proxy_req = build_proxy_turn_req(
+    let mut proxy_req = build_proxy_turn_req(
         req,
         harness,
         &cfg,
@@ -745,14 +787,14 @@ async fn run_granted_turn<H: Host>(
             catalog: grant.catalog.clone(),
         },
     );
-    let turn_result = if attach {
-        receipt.recover(host, &grant.endpoint, &proxy_req).await
-    } else {
-        invoke_proxy_turn_with_refresh(host, grant, harness_key, &proxy_req, &receipt).await
+    let ctx = AttachResumeCtx {
+        grant,
+        cfg: &cfg,
+        harness_key,
+        session_key: &key,
+        root_session_id: root_session_id.as_deref(),
     };
-    receipt
-        .finish(host, &proxy_req.session_id, turn_result.is_ok())
-        .await;
+    let turn_result = execute_granted_turn(host, attach, ctx, &mut proxy_req, receipt).await;
     finalize_external_turn(
         host,
         &cfg,
@@ -764,6 +806,156 @@ async fn run_granted_turn<H: Host>(
         turn_result,
     )
     .await
+}
+
+struct AttachResumeCtx<'a> {
+    grant: &'a mut crate::grant::Grant,
+    cfg: &'a AcpRemoteConfig,
+    harness_key: &'a str,
+    session_key: &'a str,
+    root_session_id: Option<&'a str>,
+}
+
+struct ProxyTurnExec<'a> {
+    grant: &'a mut crate::grant::Grant,
+    harness_key: &'a str,
+    proxy_req: &'a AcpProxyTurnReq,
+    receipt: &'a crate::operation::Receipt,
+}
+
+async fn resume_attached_turn<H: Host>(
+    host: &H,
+    ctx: AttachResumeCtx<'_>,
+    proxy_req: &mut AcpProxyTurnReq,
+    receipt: crate::operation::Receipt,
+) -> (
+    crate::operation::Receipt,
+    Result<stream::SseTurnOutcome, HostError>,
+) {
+    let recovered = {
+        let mut turn = ProxyTurnExec {
+            grant: ctx.grant,
+            harness_key: ctx.harness_key,
+            proxy_req,
+            receipt: &receipt,
+        };
+        recover_with_refresh(host, &mut turn).await
+    };
+    let Err(err) = recovered else {
+        return (receipt, recovered);
+    };
+    if err.code != "acp_host_interrupted" || proxy_req.prompt.trim().is_empty() {
+        return (receipt, Err(err));
+    }
+    if let Err(cancel_err) = check_cancelled(host, &proxy_req.session_id).await {
+        return (receipt, Err(cancel_err));
+    }
+    let ext_id =
+        load_stored_ext_session(host, ctx.session_key, &proxy_req.harness.id, false).await;
+    let next_receipt =
+        match crate::operation::claim_continuation(host, proxy_req, ctx.grant, &receipt).await {
+            Ok(next) => next,
+            Err(claim_err) => return (receipt, Err(claim_err)),
+        };
+    let mcp = stream::mint_mcp_binding(
+        host,
+        ctx.cfg.mcp_public_base_url.as_deref(),
+        &proxy_req.session_id,
+        ctx.root_session_id,
+        &next_receipt.operation_id,
+    )
+    .await;
+    proxy_req.external_session_id = ext_id;
+    proxy_req.mcp = mcp;
+    set_turn_detail(host, &proxy_req.session_id, Some("Resuming agent session...")).await;
+    let mut turn = ProxyTurnExec {
+        grant: ctx.grant,
+        harness_key: ctx.harness_key,
+        proxy_req,
+        receipt: &next_receipt,
+    };
+    let outcome = invoke_proxy_turn_with_refresh(host, &mut turn).await;
+    (next_receipt, outcome)
+}
+
+fn is_recoverable_infra_error(err: &HostError) -> bool {
+    if matches!(
+        err.code.as_str(),
+        "acp_remote_turn" | "cancelled" | "acp_harness" | "operation_superseded"
+    ) {
+        return false;
+    }
+    if matches!(
+        err.code.as_str(),
+        "http_timeout"
+            | "http"
+            | "network"
+            | "network_error"
+            | "transport"
+            | "acp_stream_incomplete"
+            | "acp_host_interrupted"
+            | "sandbox_unavailable"
+            | "sandbox_rate_limited"
+    ) || err.code.ends_with("_ready_timeout")
+        || err.code.ends_with("_unresponsive")
+        || err.code.ends_with("_not_ready")
+        || err.code.ends_with("_stopping")
+    {
+        return true;
+    }
+    err.code == "acp_proxy_http"
+        && [
+            "HTTP 429", "HTTP 502", "HTTP 503", "HTTP 504", "HTTP 520", "HTTP 522", "HTTP 524",
+        ]
+        .iter()
+        .any(|needle| err.message.contains(needle))
+}
+
+async fn refresh_grant_endpoint<H: Host>(
+    host: &H,
+    grant: &mut crate::grant::Grant,
+    session_id: &str,
+    harness_key: &str,
+) -> Result<(), HostError> {
+    let old_ticket = grant.ticket.take();
+    crate::grant::release(host, old_ticket).await;
+    let refreshed = crate::grant::acquire_refreshed(host, session_id, Some(harness_key)).await?;
+    grant.ticket = refreshed.ticket;
+    grant.endpoint = refreshed.endpoint;
+    Ok(())
+}
+
+async fn recover_with_refresh<H: Host>(
+    host: &H,
+    turn: &mut ProxyTurnExec<'_>,
+) -> Result<stream::SseTurnOutcome, HostError> {
+    match turn
+        .receipt
+        .recover(host, &turn.grant.endpoint, turn.proxy_req)
+        .await
+    {
+        Err(err)
+            if turn.grant.endpoint.ephemeral
+                && is_recoverable_infra_error(&err)
+                && err.code != "acp_host_interrupted" =>
+        {
+            if refresh_grant_endpoint(
+                host,
+                turn.grant,
+                &turn.proxy_req.session_id,
+                turn.harness_key,
+            )
+            .await
+            .is_err()
+            {
+                return Err(err);
+            }
+            turn.receipt
+                .recover(host, &turn.grant.endpoint, turn.proxy_req)
+                .await
+        }
+        other => other,
+    }
 }
 
 struct TurnFinalizeCtx<'a> {
@@ -943,87 +1135,95 @@ fn is_pre_first_byte_transport_error(err: &HostError) -> bool {
     }
 }
 
+async fn check_cancelled(host: &impl Host, session_id: &str) -> Result<(), HostError> {
+    if store::get::<bool, _>(host, "loop_cancel", session_id).await? == Some(true) {
+        return Err(HostError::new(
+            "cancelled",
+            "Turn cancelled before dispatch",
+        ));
+    }
+    Ok(())
+}
+
 async fn invoke_proxy_turn_with_refresh<H: Host>(
     host: &H,
-    grant: &mut crate::grant::Grant,
-    harness_key: &str,
-    proxy_req: &AcpProxyTurnReq,
-    receipt: &crate::operation::Receipt,
+    turn: &mut ProxyTurnExec<'_>,
 ) -> Result<stream::SseTurnOutcome, HostError> {
-    let mut payload = encode(proxy_req)?;
-    payload["operation_id"] = json!(receipt.operation_id);
+    check_cancelled(host, &turn.proxy_req.session_id).await?;
+    let mut payload = encode(turn.proxy_req)?;
+    payload["operation_id"] = json!(turn.receipt.operation_id);
     let body = payload.to_string();
     let response = proxy_stream_detail(
         host,
-        &grant.endpoint,
-        &proxy_req.session_id,
+        &turn.grant.endpoint,
+        &turn.proxy_req.session_id,
         "/v1/turns/stream",
         Some(body.clone()),
     )
     .await;
     match response {
         Ok(resp_body) => {
-            let parsed = parse_turn(host, &grant.endpoint, proxy_req, &resp_body).await;
-            recover_on_stream_err(host, &grant.endpoint, proxy_req, receipt, parsed).await
+            let parsed = parse_turn(host, &turn.grant.endpoint, turn.proxy_req, &resp_body).await;
+            recover_on_stream_err(host, turn, parsed).await
         }
-        Err(ProxyStreamError::PreFirstByte(_)) if grant.endpoint.ephemeral => {
-            let old_ticket = grant.ticket.take();
-            crate::grant::release(host, old_ticket).await;
-            let refreshed =
-                crate::grant::acquire_refreshed(host, &proxy_req.session_id, Some(harness_key))
-                    .await?;
-            grant.ticket = refreshed.ticket;
-            grant.endpoint = refreshed.endpoint;
-            invoke_proxy_turn_once(host, &grant.endpoint, proxy_req, receipt, body).await
-        }
-        Err(err) => {
-            recover_on_stream_err(
+        Err(ProxyStreamError::PreFirstByte(_)) if turn.grant.endpoint.ephemeral => {
+            refresh_grant_endpoint(
                 host,
-                &grant.endpoint,
-                proxy_req,
-                receipt,
-                Err(err.into_host_error()),
+                turn.grant,
+                &turn.proxy_req.session_id,
+                turn.harness_key,
             )
-            .await
+            .await?;
+            invoke_proxy_turn_once(host, turn, body).await
         }
+        Err(err) => recover_on_stream_err(host, turn, Err(err.into_host_error())).await,
     }
 }
 
 async fn invoke_proxy_turn_once<H: Host>(
     host: &H,
-    endpoint: &AcpHostEndpoint,
-    proxy_req: &AcpProxyTurnReq,
-    receipt: &crate::operation::Receipt,
+    turn: &mut ProxyTurnExec<'_>,
     body: String,
 ) -> Result<stream::SseTurnOutcome, HostError> {
+    check_cancelled(host, &turn.proxy_req.session_id).await?;
     let response = proxy_stream_detail(
         host,
-        endpoint,
-        &proxy_req.session_id,
+        &turn.grant.endpoint,
+        &turn.proxy_req.session_id,
         "/v1/turns/stream",
         Some(body),
     )
     .await
     .map_err(ProxyStreamError::into_host_error);
     let result = match response {
-        Ok(resp_body) => parse_turn(host, endpoint, proxy_req, &resp_body).await,
+        Ok(resp_body) => parse_turn(host, &turn.grant.endpoint, turn.proxy_req, &resp_body).await,
         Err(err) => Err(err),
     };
-    recover_on_stream_err(host, endpoint, proxy_req, receipt, result).await
+    recover_on_stream_err(host, turn, result).await
 }
 
 async fn recover_on_stream_err<H: Host>(
     host: &H,
-    endpoint: &AcpHostEndpoint,
-    proxy_req: &AcpProxyTurnReq,
-    receipt: &crate::operation::Receipt,
+    turn: &mut ProxyTurnExec<'_>,
     result: Result<stream::SseTurnOutcome, HostError>,
 ) -> Result<stream::SseTurnOutcome, HostError> {
     match result {
         Err(err) if err.code != "acp_remote_turn" => {
-            match receipt.recover(host, endpoint, proxy_req).await {
-                Err(recovery) if recovery.code != "acp_remote_turn" => Err(err),
-                recovered => recovered,
+            match turn
+                .receipt
+                .recover(host, &turn.grant.endpoint, turn.proxy_req)
+                .await
+            {
+                Err(recovery)
+                    if recovery.code == "acp_remote_turn"
+                        || recovery.code == "acp_host_interrupted"
+                        || (err.code == "acp_stream_incomplete"
+                            && is_recoverable_infra_error(&recovery)) =>
+                {
+                    Err(recovery)
+                }
+                Err(_) => Err(err),
+                Ok(recovered) => Ok(recovered),
             }
         }
         other => other,
@@ -1116,17 +1316,27 @@ fn acp_delta_extractor() -> SseDeltaExtractor {
     }
 }
 
-async fn cancel_session<H: Host>(host: &H, req: AcpSessionReq) -> Result<Value, HostError> {
+#[derive(Deserialize)]
+struct CancelSession {
+    session_id: String,
+    turn_id: Option<u64>,
+}
+
+async fn cancel_session<H: Host>(host: &H, req: CancelSession) -> Result<Value, HostError> {
     let cfg = load_config(host).await?;
     let endpoint = resolve_active_endpoint(host, &cfg, Some(&req.session_id)).await?;
     let url = append_url_path(
         &endpoint.endpoint_url,
         &format!("/v1/sessions/{}/cancel", req.session_id),
     );
+    let mut headers = endpoint.headers;
+    if let Some(turn_id) = req.turn_id {
+        headers.insert("x-nacho-turn-id".to_owned(), turn_id.to_string());
+    }
     let http_req = HttpRequest {
         method: "POST".to_owned(),
         url,
-        headers: endpoint.headers,
+        headers,
         body: Some("{}".to_owned()),
         timeout_ms: Some(15_000),
     };

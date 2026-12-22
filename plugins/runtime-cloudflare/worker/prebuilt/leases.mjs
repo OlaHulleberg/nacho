@@ -102,7 +102,7 @@ export async function exerciseLeases(config, token) {
       return Response.json(shared);
     }
     if (url.href === "https://boat.test/sandboxes/shared" && req.method === "PATCH") {
-      assert.deepEqual(await req.json(), { ttlSeconds: 300, extendOnly: true });
+      assert.deepEqual(await req.json(), { ttlSeconds: 900, extendOnly: true });
       assert.ok(!expires || now < expires);
       renewals.push(now);
       expires = now + 5 * minute;

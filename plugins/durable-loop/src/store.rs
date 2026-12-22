@@ -20,6 +20,7 @@ const CANCEL_NS: &str = "loop_cancel";
 const STREAM_NS: &str = "loop_stream";
 const INBOX_NS: &str = "loop_inbox";
 const EXTERNAL_CONV_NS: &str = "loop_external_conv";
+const EXTERNAL_RECOVERY_NS: &str = "loop_external_recovery";
 const RUNTIME_THREADS_NS: &str = "runtime_threads";
 const CHECKPOINTS_NS: &str = "checkpoints";
 
@@ -35,6 +36,16 @@ pub(crate) struct LoopStatus {
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_attempt: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExternalRecoveryState {
+    pub turn_id: u64,
+    pub attempts: u32,
+    pub last_error_code: String,
+    pub last_error_message: String,
 }
 
 pub(crate) async fn load<H: Host>(
@@ -125,19 +136,16 @@ pub(crate) async fn append_context<H: Host>(host: &H, checkpoint: &LoopCheckpoin
     let _ = append(host, &checkpoint.session_id, "context_updated", event).await;
 }
 
-#[cfg(all(test, feature = "native"))]
 pub(crate) async fn start_turn<H: Host>(host: &H, session_id: &str) {
-    start_turn_with(host, session_id, false).await;
-}
-
-pub(crate) async fn start_turn_with<H: Host>(host: &H, session_id: &str, external: bool) {
     clear_cancel(host, session_id).await;
+    clear_external_recovery(host, session_id).await;
     let status = LoopStatus {
         running: true,
-        external,
+        external: false,
         step: 0,
-        detail: (!external).then(|| "Thinking...".to_owned()),
+        detail: Some("Thinking...".to_owned()),
         owner: Some("loop".to_owned()),
+        recovery_attempt: None,
     };
     let _ = put_status(host, session_id, &status).await;
 }
@@ -155,8 +163,37 @@ pub(crate) async fn resume_external<H: Host>(host: &H, session: &str) -> Result<
     let mut status = load_status(host, session).await;
     status.running = true;
     status.external = true;
+    status.detail = None;
     status.owner = Some("loop".to_owned());
+    status.recovery_attempt = None;
     put_status(host, session, &status).await
+}
+
+pub(crate) async fn mark_external_recovering<H: Host>(
+    host: &H,
+    session_id: &str,
+    attempt: u32,
+    detail: &str,
+) {
+    let mut status = load_status(host, session_id).await;
+    status.running = true;
+    status.external = true;
+    status.detail = Some(detail.to_owned());
+    status.owner = Some("loop".to_owned());
+    status.recovery_attempt = Some(attempt);
+    let _ = put_status(host, session_id, &status).await;
+}
+
+pub(crate) async fn is_actively_running<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<bool, HostError> {
+    let status = get_status(host, session_id).await?.unwrap_or_default();
+    Ok(status.running && status.recovery_attempt.is_none())
+}
+
+pub(crate) async fn is_recovering<H: Host>(host: &H, session_id: &str) -> bool {
+    load_status(host, session_id).await.recovery_attempt.is_some()
 }
 
 pub(crate) async fn commit_external<H: Host>(
@@ -198,13 +235,64 @@ pub(crate) async fn touch<H: Host>(host: &H, checkpoint: &LoopCheckpoint) {
 }
 
 pub(crate) async fn finish_turn<H: Host>(host: &H, session_id: &str) {
+    let mut status = load_status(host, session_id).await;
+    if status.recovery_attempt.is_some() {
+        return;
+    }
+    clear_stream(host, session_id).await;
+    clear_cancel(host, session_id).await;
+    status.running = false;
+    status.external = false;
+    status.detail = None;
+    status.recovery_attempt = None;
+    let _ = put_status(host, session_id, &status).await;
+}
+
+pub(crate) async fn finish_turn_force<H: Host>(host: &H, session_id: &str) {
+    clear_external_recovery(host, session_id).await;
     clear_stream(host, session_id).await;
     clear_cancel(host, session_id).await;
     let mut status = load_status(host, session_id).await;
     status.running = false;
     status.external = false;
     status.detail = None;
+    status.recovery_attempt = None;
     let _ = put_status(host, session_id, &status).await;
+}
+
+pub(crate) async fn external_recovery<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Option<ExternalRecoveryState> {
+    let request = KvGetReq {
+        namespace: EXTERNAL_RECOVERY_NS.to_owned(),
+        key: session_id.to_owned(),
+    };
+    call_json::<_, _, KvGetRes>(host, services::STORAGE, "kv_get", &request)
+        .await
+        .ok()
+        .and_then(|response| response.value)
+        .and_then(|value| serde_json::from_value(value).ok())
+}
+
+pub(crate) async fn save_external_recovery<H: Host>(
+    host: &H,
+    session_id: &str,
+    state: &ExternalRecoveryState,
+) {
+    let Ok(value) = serde_json::to_value(state) else {
+        return;
+    };
+    let request = KvPutReq {
+        namespace: EXTERNAL_RECOVERY_NS.to_owned(),
+        key: session_id.to_owned(),
+        value,
+    };
+    let _ = call_void(host, services::STORAGE, "kv_put", &request).await;
+}
+
+pub(crate) async fn clear_external_recovery<H: Host>(host: &H, session_id: &str) {
+    delete_key(host, EXTERNAL_RECOVERY_NS, session_id).await;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,17 +440,30 @@ pub(crate) async fn reset_stale_running<H: Host>(host: &H) {
         let has_inline_claim = status_has_inline_claim(&entry.value);
         if let Ok(mut status) = serde_json::from_value::<LoopStatus>(entry.value)
             && status.running
-            && (status.owner.as_deref() == Some("loop")
-                || (status.detail.is_none() && !has_inline_claim)
-                || (status.external && !has_inline_claim && status.owner.is_none()
-                    && load(host, &entry.key).await.ok().flatten().is_some_and(|cp| {
-                        matches!(cp.phase, nacho_contracts::agent::LoopPhase::PendingExternal { .. })
-                    })))
         {
-            status.running = false;
-            status.external = false;
-            status.detail = None;
-            let _ = put_status(host, &entry.key, &status).await;
+            if status.recovery_attempt.is_some()
+                && external_recovery(host, &entry.key).await.is_some()
+            {
+                continue;
+            }
+            if status.owner.as_deref() == Some("loop")
+                || (status.detail.is_none() && !has_inline_claim)
+                || (status.external
+                    && !has_inline_claim
+                    && status.owner.is_none()
+                    && load(host, &entry.key).await.ok().flatten().is_some_and(|cp| {
+                        matches!(
+                            cp.phase,
+                            nacho_contracts::agent::LoopPhase::PendingExternal { .. }
+                        )
+                    }))
+            {
+                status.running = false;
+                status.external = false;
+                status.detail = None;
+                status.recovery_attempt = None;
+                let _ = put_status(host, &entry.key, &status).await;
+            }
         }
     }
 }
@@ -402,6 +503,7 @@ pub(crate) async fn enqueue_steer<H: Host>(
     let _guard = inbox_lock(&request.session_id).lock_owned().await;
     let mut items = load_inbox(host, &request.session_id).await?;
     items.push(PreModelMessage {
+        automation: request.automation.clone(),
         content: request.content.clone(),
         images: request.images.clone(),
         attachments: request.attachments.clone(),

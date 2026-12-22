@@ -1,5 +1,8 @@
 pub mod common;
 
+#[path = "common/boot.rs"]
+mod boot;
+
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,7 +13,8 @@ use axum::{Json, Router};
 use nacho_contracts::protocol::RpcNotification;
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use nacho_contracts::{services, topics};
-use nacho_host_local::{boot_full_kernel, dispatch_ui_action};
+use boot::boot_full_kernel;
+use nacho_host_local::dispatch_ui_action;
 use nacho_kernel::{Kernel, Payload};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, broadcast, mpsc};
@@ -445,17 +449,8 @@ async fn native_conversation_streams_during_send() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compiled_conversation_streams_during_send_with_native_and_compiled_shell() -> Result<()> {
-    let build = |dir, name| {
-        common::build_wasm(
-            dir,
-            name,
-            "ui-streaming",
-            "release",
-            &["--release", "--locked"],
-        )
-    };
-    let shell = build("plugins/ui-shell", "nacho_ui_shell")?;
-    let conversation = build("plugins/ui-conversation", "nacho_ui_conversation")?;
+    let shell = common::build_wasm("plugins/ui-shell")?;
+    let conversation = common::build_wasm("plugins/ui-conversation")?;
     for wasm_shell in [false, true] {
         eprintln!("Compiled conversation with WASM shell = {wasm_shell}");
         let (kernel, rpc) = boot_full_kernel(None).await?;

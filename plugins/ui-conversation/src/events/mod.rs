@@ -1,4 +1,4 @@
-mod attachments;
+pub(crate) mod attachments;
 mod execution;
 mod model_switch;
 mod patch;
@@ -52,13 +52,14 @@ pub(super) struct ToolResult {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct ToolIndex {
+pub(super) struct ToolIndex<'a> {
+    image_results: BTreeMap<u64, &'a Value>,
     pub(super) results: BTreeMap<u64, ToolResult>,
     pub(super) duplicate_calls: BTreeSet<u64>,
     pub(super) duplicate_ids: BTreeSet<u64>,
 }
 
-impl ToolIndex {
+impl ToolIndex<'_> {
     pub(super) fn result(&self, event: &SessionEvent) -> Option<&ToolResult> {
         self.results.get(&event.seq)
     }
@@ -184,7 +185,7 @@ fn render_events(
 }
 
 struct EventRenderState<'a> {
-    tools: &'a ToolIndex,
+    tools: &'a ToolIndex<'a>,
     plan: &'a subagents::GroupPlan,
     providers: &'a ProvidersView,
     now_ms: u64,
@@ -291,7 +292,7 @@ fn flush_assistant_turn(turn_items: &mut Vec<UiNode>, out: &mut Vec<UiNode>) {
 }
 
 struct ToolRunCtx<'a> {
-    tools: &'a ToolIndex,
+    tools: &'a ToolIndex<'a>,
     plan: &'a subagents::GroupPlan,
     providers: &'a ProvidersView,
     now_ms: u64,
@@ -339,10 +340,13 @@ fn build_tool_rows(
         }
         match FileKind::of(event) {
             Some(kind) if emitted_files.insert(kind) => {
-                rows.push(file_kind_row(batch, ctx, kind));
+                push_file_rows(batch, ctx, kind, &mut rows);
             }
             Some(_) => {}
-            None => rows.push(tool_call(event, ctx.tools)),
+            None => {
+                rows.push(tool_call(event, ctx.tools));
+                push_tool_images(&[event], ctx.tools, &mut rows);
+            }
         }
     }
     rows
@@ -397,7 +401,27 @@ impl FileKind {
     }
 }
 
-fn file_kind_row(batch: &[&SessionEvent], ctx: &ToolRunCtx<'_>, kind: FileKind) -> UiNode {
+fn push_tool_images(calls: &[&SessionEvent], tools: &ToolIndex, rows: &mut Vec<UiNode>) {
+    let images: Vec<_> = calls
+        .iter()
+        .filter_map(|call| tools.image_results.get(&call.seq))
+        .flat_map(|payload| payload_images(payload))
+        .collect();
+    if !images.is_empty() {
+        rows.push(UiNode::ImageGallery {
+            id: tools.ui_id(calls[0], "tool-imgs"),
+            images,
+            thumb_size: Some(112),
+        });
+    }
+}
+
+fn push_file_rows(
+    batch: &[&SessionEvent],
+    ctx: &ToolRunCtx<'_>,
+    kind: FileKind,
+    rows: &mut Vec<UiNode>,
+) {
     let group: Vec<_> = batch
         .iter()
         .copied()
@@ -406,9 +430,11 @@ fn file_kind_row(batch: &[&SessionEvent], ctx: &ToolRunCtx<'_>, kind: FileKind) 
         })
         .collect();
     if group.len() == 1 {
-        return tool_call(group[0], ctx.tools);
+        rows.push(tool_call(group[0], ctx.tools));
+    } else {
+        rows.push(file_group(&group, ctx.tools, kind));
     }
-    file_group(&group, ctx.tools, kind)
+    push_tool_images(&group, ctx.tools, rows);
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -519,7 +545,7 @@ fn file_group_trailing(kind: FileKind, stats: &FileGroupStats) -> String {
     }
 }
 
-fn collect_tools(events: &[SessionEvent]) -> ToolIndex {
+fn collect_tools(events: &[SessionEvent]) -> ToolIndex<'_> {
     let mut index = ToolIndex::default();
     let mut pending: BTreeMap<&str, u64> = BTreeMap::new();
     let mut used_ids: BTreeSet<&str> = BTreeSet::new();
@@ -541,6 +567,10 @@ fn collect_tools(events: &[SessionEvent]) -> ToolIndex {
                     && let Ok(mut result) = ToolResult::deserialize(&event.payload["result"])
                 {
                     result.ok = result.ok.or_else(|| event.payload["ok"].as_bool());
+                    let payload = &event.payload["result"];
+                    if is_ok(&result) && payload["images"].is_array() {
+                        index.image_results.insert(call_seq, payload);
+                    }
                     index.results.insert(call_seq, result);
                 }
             }
@@ -586,7 +616,8 @@ pub(crate) fn is_internal_wakeup(event: &SessionEvent) -> bool {
     {
         return true;
     }
-    content(&event.payload)
+    event.payload.get("automation").is_none()
+        && content(&event.payload)
         .trim_start()
         .starts_with("[Delegated Subagent Results]")
 }
@@ -599,11 +630,14 @@ fn content(payload: &Value) -> String {
         .to_owned()
 }
 
-fn user_images(payload: &Value) -> Vec<ImageAttachment> {
-    payload
-        .get("images")
-        .and_then(|value| Vec::<ImageAttachment>::deserialize(value).ok())
-        .unwrap_or_default()
+fn payload_images(payload: &Value) -> Vec<ImageAttachment> {
+    payload["images"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|image| ImageAttachment::deserialize(image).ok())
+        .filter(|image| !image.data_base64.is_empty())
+        .collect()
 }
 
 pub(crate) fn display_title(text: &str) -> String {
@@ -654,20 +688,87 @@ fn mention_display_name(token: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
+fn automation_bubble(
+    event: &SessionEvent,
+    source: nacho_contracts::agent::AutomationSource,
+) -> UiNode {
+    let summary = source.name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = content(&event.payload);
+    let id = format!("automation-{}-{}", event.session_id, event.seq);
+    let fold = UiNode::Collapsible {
+        id: id.clone(),
+        title: "Automation".into(),
+        subtitle: Some(summary.chars().take(80).collect()),
+        trailing: source.event,
+        icon: Some("clock".into()),
+        tone: UiTone::Default,
+        default_open: false,
+        live: false,
+        children: vec![
+            UiNode::SelectableText {
+                id: format!("{id}-prompt"),
+                value: text.clone(),
+                size: TextSize::Sm,
+                tone: UiTone::Default,
+            },
+            user_hover_actions(Some(event), &text, &id),
+        ],
+    };
+    let bubble = nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            hover_group: Some(id),
+            max_width: Some(560),
+            padding_x: Some(14),
+            padding_y: Some(10),
+            radius: Some(16),
+            bg: Some(SurfaceBg::UserBubble),
+            ..NodeStyle::default()
+        },
+        vec![fold],
+    );
+    nodes::boxed(
+        NodeStyle {
+            key: Some("user-turn".to_owned()),
+            axis: Axis::Horizontal,
+            justify: Some(Justify::End),
+            ..NodeStyle::default()
+        },
+        vec![bubble],
+    )
+}
+
 fn user_message(event: &SessionEvent) -> UiNode {
-    let text = format_user_display_text(&content(&event.payload));
-    user_row(&text, user_images(&event.payload), Some(event))
+    if let Some(value) = event.payload.get("automation")
+        && let Ok(source) = nacho_contracts::agent::AutomationSource::deserialize(value)
+    {
+        return automation_bubble(event, source);
+    }
+    let images = payload_images(&event.payload);
+    let names = event.payload["attachments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|file| !images.iter().any(|img| img.id == file["id"]))
+        .filter_map(|file| file["name"].as_str());
+    let text = message_text(&content(&event.payload), names);
+    user_row(&text, images, Some(event))
 }
 
 pub(crate) fn pending_message(draft: crate::pending::PendingUser) -> UiNode {
-    let mut text = format_user_display_text(&draft.prompt);
-    for name in draft.attachments {
+    let text = message_text(&draft.prompt, draft.attachments.iter().map(String::as_str));
+    user_row(&text, Vec::new(), None)
+}
+
+fn message_text<'a>(prompt: &str, names: impl Iterator<Item = &'a str>) -> String {
+    let mut text = format_user_display_text(prompt);
+    for name in names {
         if !text.is_empty() {
             text.push('\n');
         }
         text.push_str(&format!("[{name}]"));
     }
-    user_row(&text, Vec::new(), None)
+    text
 }
 
 pub(crate) fn preview_message() -> UiNode {
@@ -968,6 +1069,24 @@ mod tests {
     }
 
     #[test]
+    fn only_attributed_prompts_render_as_folded_automation_bubbles() {
+        let prompt = "Automation: Review #1";
+        let mut wake = event(42, "user_message", json!({"content":prompt}));
+        assert!(!json!(user_message(&wake)).to_string().contains("automation-thread-42"));
+        wake.payload["automation"] = json!({
+            "name":"New PRs", "id":"a", "kind":"listener", "event":"pull_request"
+        });
+        let bubble = json!(user_message(&wake));
+        let fold = &bubble["children"][0]["children"][0];
+        assert_eq!(fold["id"], "automation-thread-42");
+        assert_eq!(fold["title"], "Automation");
+        assert_eq!(fold["subtitle"], "New PRs");
+        assert_eq!(fold["trailing"], "pull_request");
+        assert_eq!(fold["default_open"], false);
+        assert_eq!(fold["children"][0]["value"], prompt);
+    }
+
+    #[test]
     fn image_tokens_leave_titles_but_plain_brackets_stay() {
         let text = "Compare [Image: one.png; ref=img_1] and [Image: two.png; ref=img_2] [draft]";
         assert_eq!(display_title(text), "Compare and [draft]");
@@ -996,7 +1115,8 @@ mod tests {
             value["children"][0]["children"][0]["value"],
             "$ echo sample"
         );
-        let stopped = collect_tools(&[call.clone(), event(2, "cancelled", Value::Null)]);
+        let events = [call.clone(), event(2, "cancelled", Value::Null)];
+        let stopped = collect_tools(&events);
         assert_eq!(json!(tool_call(&call, &stopped))["trailing"], "stopped");
         let failure = event(
             2,
@@ -1005,7 +1125,8 @@ mod tests {
                 "call_id":"command","ok":false,"result":{"summary":"Could not start"}
             }),
         );
-        let failed = collect_tools(&[call.clone(), failure]);
+        let events = [call.clone(), failure];
+        let failed = collect_tools(&events);
         let row = json!(tool_call(&call, &failed));
         assert_eq!(row["trailing"], "failed");
         assert_eq!(row["tone"], "danger");
@@ -1177,6 +1298,53 @@ mod tests {
             pinned: Vec::new(),
             engine: None,
         }
+    }
+
+    fn image_result(seq: u64, id: &str) -> SessionEvent {
+        event(seq, "tool_result", json!({
+            "call_id": id, "ok": true,
+            "result": {"output": "metadata", "images": [{
+                "id": id, "name": format!("{id}.png"), "mime_type": "image/png",
+                "size_bytes": 8, "data_base64": "iVBORw0KGgo="
+            }]}
+        }))
+    }
+
+    #[test]
+    fn grouped_image_reads_show_one_gallery_outside_the_collapsed_cards_in_call_order() {
+        let history = [
+            event(1, "tool_call", json!({"call_id":"a", "name":"mcp__nacho__read_file"})),
+            event(2, "tool_call", json!({"call_id":"b", "name":"read_file"})),
+            image_result(3, "b"),
+            image_result(4, "a"),
+        ];
+        let tree = json!(build(&history, &BTreeMap::new(), &providers()));
+        let group = find_node(&tree, "collapsible", "Read 2 files").unwrap();
+        assert_eq!(group["default_open"], false);
+        assert_eq!(count_type(group, "image_gallery"), 0);
+        assert_eq!(count_type(&tree, "image_gallery"), 1);
+        let gallery = &tree[0]["children"][0]["children"][1];
+        assert_eq!(gallery["type"], "image_gallery");
+        assert_eq!(gallery["images"][0]["name"], "a.png");
+        assert_eq!(gallery["images"][1]["name"], "b.png");
+        assert_eq!(tree.to_string().matches("iVBORw0KGgo=").count(), 2);
+    }
+
+    #[test]
+    fn single_tool_images_keep_text_and_ignore_failed_or_malformed_results() {
+        let call = event(1, "tool_call", json!({"call_id":"a", "name":"inspect"}));
+        let render = |result| json!(build(&[call.clone(), result], &BTreeMap::new(), &providers()));
+        let mut result = image_result(2, "a");
+        let tree = render(result.clone());
+        assert_eq!(count_type(&tree, "image_gallery"), 1);
+        assert!(tree.to_string().contains("metadata"));
+        result.payload["ok"] = json!(false);
+        assert_eq!(count_type(&render(result.clone()), "image_gallery"), 0);
+        result.payload["ok"] = json!(true);
+        result.payload["result"]["images"] = json!([{}]);
+        let tree = render(result);
+        assert_eq!(count_type(&tree, "image_gallery"), 0);
+        assert!(tree.to_string().contains("metadata"));
     }
 
     fn edit_events(seq: u64, id: &str, path: &str) -> Vec<SessionEvent> {

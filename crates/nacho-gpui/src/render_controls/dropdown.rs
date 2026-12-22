@@ -163,29 +163,42 @@ fn render_dropdown_trigger(
     }
     render_standard_trigger(
         rctx,
-        (id, path, label),
-        (*variant, icon.as_deref()),
-        is_open,
-        opts,
+        StandardTriggerData {
+            id,
+            path,
+            label,
+            subtitle: subtitle.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            icon: icon.as_deref(),
+            variant: *variant,
+            is_open,
+            open_opts: opts,
+        },
     )
+}
+
+struct StandardTriggerData<'a> {
+    id: &'a str,
+    path: &'a str,
+    label: &'a str,
+    subtitle: Option<&'a str>,
+    icon: Option<&'a str>,
+    variant: ButtonVariant,
+    is_open: bool,
+    open_opts: DropdownOpenOpts,
 }
 
 fn render_standard_trigger(
     rctx: &mut RenderCtx<'_, '_>,
-    (id, path, label): (&str, &str, &str),
-    (variant, icon): (ButtonVariant, Option<&str>),
-    is_open: bool,
-    opts: DropdownOpenOpts,
+    data: StandardTriggerData<'_>,
 ) -> AnyElement {
     let palette = rctx.palette;
-    let is_secondary = matches!(variant, ButtonVariant::Secondary);
-    let group_id = SharedString::from(format!("dd-trig-grp-{id}-{path}"));
+    let (id, path, is_open) = (data.id, data.path, data.is_open);
     let trigger_id = SharedString::from(format!("dd-trigger-{id}-{path}"));
-    let trigger_variant = match variant {
-        ButtonVariant::SplitMenu | ButtonVariant::Secondary => variant,
+    let variant = match data.variant {
+        ButtonVariant::SplitMenu | ButtonVariant::Secondary => data.variant,
         _ => ButtonVariant::Ghost,
     };
-    let style = ButtonStyle::new(trigger_variant, palette);
+    let style = ButtonStyle::new(variant, palette);
     let press = ButtonPress::new(trigger_id.clone(), rctx.window, rctx.cx);
     let scale = press.scale;
     let trigger = if variant == ButtonVariant::SplitMenu {
@@ -195,27 +208,14 @@ fn render_standard_trigger(
             style.fg,
         ))
     } else {
-        let shell = h_flex().id(trigger_id).group(group_id.clone());
-        let left = render_dropdown_trigger_left(
-            (label, icon),
-            is_secondary,
-            palette,
-            group_id.clone(),
-            scale,
-        );
-        let chevron = hover_icon_path(
-            "icons/chevron-down.svg",
-            12. * scale,
-            palette.muted,
-            palette.text,
-            group_id,
-        );
-        style_dropdown_trigger(shell, is_secondary, scale)
-            .child(left)
-            .child(chevron)
+        render_labeled_trigger(trigger_id, &data, palette, scale)
     };
     let dropdown_id = id.to_owned();
-    let full = label.to_owned();
+    let opts = data.open_opts;
+    let full = match data.subtitle {
+        Some(subtitle) => format!("{} {subtitle}", data.label),
+        None => data.label.to_owned(),
+    };
     let trigger = if is_open || press.held {
         trigger.bg(style.pressed_bg)
     } else {
@@ -223,10 +223,13 @@ fn render_standard_trigger(
     };
     style
         .interactive(trigger, press)
-        .when(is_secondary, |el| el.w_full())
+        .when(variant == ButtonVariant::Secondary, |el| el.w_full())
         .role(gpui::Role::Button)
         .aria_expanded(is_open)
-        .aria_label(label.to_owned())
+        .aria_label(full.clone())
+        .text_color(if is_open { palette.text } else { palette.muted })
+        .hover(move |s| s.text_color(palette.text))
+        .focus_visible(move |s| s.text_color(palette.text))
         .tooltip(move |window, cx| {
             gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx)
         })
@@ -397,29 +400,46 @@ fn render_profile_text(
     col.into_any_element()
 }
 
-fn style_dropdown_trigger(
-    base: gpui::Stateful<gpui::Div>,
-    is_secondary: bool,
+fn render_labeled_trigger(
+    trigger_id: SharedString,
+    data: &StandardTriggerData<'_>,
+    palette: NachoPalette,
     scale: f32,
 ) -> gpui::Stateful<gpui::Div> {
-    let trigger = base
+    let is_secondary = data.variant == ButtonVariant::Secondary;
+    let group_id = SharedString::from(format!("dd-trig-grp-{}-{}", data.id, data.path));
+    let left = render_dropdown_trigger_left(data, is_secondary, palette, group_id.clone(), scale);
+    let chevron = hover_icon_path(
+        "icons/chevron-down.svg",
+        12. * scale,
+        palette.muted,
+        palette.text,
+        group_id.clone(),
+    );
+    let padding = if is_secondary { 12. } else { 8. };
+    let trigger = h_flex()
+        .id(trigger_id)
+        .group(group_id)
         .min_w_0()
         .max_w_full()
         .h(px(BUTTON_SIZE))
+        .px(px((padding * scale).floor()))
         .overflow_hidden()
         .items_center()
         .justify_between()
         .gap(px(8. * scale))
-        .rounded(px(8.));
+        .rounded(px(8.))
+        .child(left)
+        .child(chevron);
     if is_secondary {
-        trigger.w_full().px(px(12. * scale))
+        trigger.w_full()
     } else {
-        trigger.max_w(px(260.)).px(px(8. * scale))
+        trigger.max_w(px(260.))
     }
 }
 
 fn render_dropdown_trigger_left(
-    (label, icon): (&str, Option<&str>),
+    data: &StandardTriggerData<'_>,
     is_secondary: bool,
     palette: NachoPalette,
     group_id: SharedString,
@@ -427,10 +447,13 @@ fn render_dropdown_trigger_left(
 ) -> AnyElement {
     let mut left = h_flex()
         .items_center()
-        .gap(px(4.))
+        .gap(px(4. * scale))
         .min_w_0()
-        .overflow_hidden();
-    if let Some(icon_name) = icon {
+        .overflow_hidden()
+        .text_size(px(13. * scale))
+        .line_height(px(18.))
+        .font_weight(FontWeight::MEDIUM);
+    if let Some(icon_name) = data.icon {
         let base_color = if is_secondary {
             palette.accent
         } else {
@@ -452,13 +475,19 @@ fn render_dropdown_trigger_left(
     left.child(
         div()
             .min_w_0()
-            .text_size(px(13. * scale))
-            .line_height(px(18.))
-            .font_weight(FontWeight::MEDIUM)
             .text_color(palette.text)
             .truncate()
-            .child(label.to_owned()),
+            .child(data.label.to_owned()),
     )
+    .when_some(data.subtitle, |left, subtitle| {
+        left.child(
+            div()
+                .flex_shrink_0()
+                .max_w(px(96. * scale))
+                .truncate()
+                .child(subtitle.to_owned()),
+        )
+    })
     .into_any_element()
 }
 

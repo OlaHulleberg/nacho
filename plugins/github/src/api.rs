@@ -63,6 +63,9 @@ pub(crate) async fn dispatch_with_caller<H: Host>(
     if service != services::GITHUB {
         return Err(unknown(service, method));
     }
+    if matches!(method, "submit_listener" | "sync_hook" | "pull_hook") {
+        return listener(host, caller_plugin, method, input).await;
+    }
     if matches!(
         method,
         "cloud_push_intent" | "cloud_git_finish" | "cloud_git_account"
@@ -503,4 +506,32 @@ async fn dispatch_cloud_internal<H: Host>(
         return encode(&crate::cloud::runtime_auth_from_view(&view));
     }
     encode(&write::cloud_git_finish(host, decode::<CloudGitFinishReq>(input)?).await?)
+}
+
+async fn listener(
+    host: &impl Host,
+    caller: Option<&str>,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    if caller != Some("nacho.automations") {
+        return Err(HostError::new(
+            "forbidden_caller",
+            "Managed listeners require the automations plugin",
+        ));
+    }
+    if method == "submit_listener" {
+        let req: InvokeToolReq = decode(input)?;
+        return encode(
+            &write::submit_tool(
+                host,
+                &req.session_id,
+                "github_listener",
+                req.invocation,
+                req.arguments,
+            )
+            .await?,
+        );
+    }
+    crate::cloud::call(host, method, input).await
 }

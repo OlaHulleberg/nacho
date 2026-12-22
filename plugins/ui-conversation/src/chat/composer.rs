@@ -80,7 +80,7 @@ pub(super) fn composer_surface(data: ComposerData<'_>) -> UiNode {
         bottom_left: composer_left(data.providers),
         bottom_right: composer_right(data.running, data.providers),
         suggest: data.suggest.to_vec(),
-        submit_bindings: running_bindings(data.running),
+        submit_bindings: running_bindings(data.running, data.providers.session_id.as_deref()),
     };
     let strip = context_strip(data.runtimes, data.projects, data.context);
     nodes::boxed(
@@ -97,7 +97,7 @@ pub(super) fn composer_surface(data: ComposerData<'_>) -> UiNode {
     )
 }
 
-fn running_bindings(running: bool) -> Option<Vec<ComposerBinding>> {
+fn running_bindings(running: bool, session_id: Option<&str>) -> Option<Vec<ComposerBinding>> {
     running.then(|| {
         vec![
             ComposerBinding {
@@ -106,7 +106,7 @@ fn running_bindings(running: bool) -> Option<Vec<ComposerBinding>> {
                     service: SERVICE.to_owned(),
                     plugin_id: ID.to_owned(),
                     action_id: "send_prompt".to_owned(),
-                    payload: json!({ "followup_mode": "interrupt" }),
+                    payload: json!({ "session_id": session_id, "followup_mode": "interrupt" }),
                 },
                 label: "Interrupt & send".to_owned(),
             },
@@ -116,7 +116,7 @@ fn running_bindings(running: bool) -> Option<Vec<ComposerBinding>> {
                     service: SERVICE.to_owned(),
                     plugin_id: ID.to_owned(),
                     action_id: "send_prompt".to_owned(),
-                    payload: json!({ "followup_mode": "queue" }),
+                    payload: json!({ "session_id": session_id, "followup_mode": "queue" }),
                 },
                 label: "Queue follow-up".to_owned(),
             },
@@ -129,9 +129,10 @@ fn composer_left(providers: &ProvidersView) -> Vec<UiNode> {
     if items.is_empty() {
         return Vec::new();
     }
-    let label = providers::model_label(&providers.state);
+    let (label, effort) = providers::model_trigger_labels(&providers.state);
     let icon = providers::active_provider_icon(&providers.state);
     let model = Dropdown::new("composer-model-dd", label.as_str())
+        .subtitle(effort)
         .icon(icon.as_deref().unwrap_or("sparkles"))
         .placement(MenuPlacement::Top)
         .search("Search models…")
@@ -161,6 +162,7 @@ fn composer_right(running: bool, providers: &ProvidersView) -> Vec<UiNode> {
             Action::new("conv-stop", SERVICE, "stop_turn")
                 .icon("square")
                 .tooltip("Stop generating")
+                .payload(json!({ "session_id": providers.session_id }))
                 .variant(ButtonVariant::CircleStop)
                 .build(),
         );

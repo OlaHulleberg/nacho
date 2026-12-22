@@ -324,8 +324,9 @@ impl TurnHost {
         drop(guard);
         drop(heartbeat);
         let _ = notify.send(output);
+        let still_running = is_recovering_status(&sql, &session_id);
         let end = account::Publication {
-            running: Some(false),
+            running: Some(still_running),
             kind,
             parent_session_id,
             ..Default::default()
@@ -350,7 +351,10 @@ impl TurnHost {
                 session_id: session_id.to_owned(),
                 ..TurnStatusRes::default()
             });
-        if status.running && !self.hub.is_root_session(session_id) {
+        if status.running
+            && !self.hub.is_root_session(session_id)
+            && !is_recovering_status(&self.sql(), session_id)
+        {
             clear_stale_loop_status(kernel, session_id).await;
             status.running = false;
             status.detail = None;
@@ -365,21 +369,36 @@ impl TurnHost {
         kernel: &Kernel,
         session_id: &str,
     ) -> Result<Value, KernelError> {
+        let sql = self.sql();
+        crate::approval_resume::remove_intent(&sql, session_id);
         let req = CancelTurnReq {
             session_id: session_id.to_owned(),
         };
-        let result = kernel
+        let payload = kernel
             .call_service(services::LOOP, "cancel_turn", Payload::json(&req)?)
-            .await;
-        let acp_req = json!({ "session_id": session_id });
-        if let Ok(payload) = Payload::json(&acp_req) {
-            let _ = kernel
-                .call_service(services::ACP_REMOTE, "cancel_session", payload)
-                .await;
+            .await?;
+        if !self.hub.is_root_session(session_id) {
+            let meta = session_meta(&sql, session_id);
+            let end = account::Publication {
+                running: Some(false),
+                kind: meta.as_ref().map(|item| item.kind),
+                parent_session_id: meta.and_then(|item| item.parent_session_id),
+                ..Default::default()
+            };
+            account::publish(self.env.clone(), sql, session_id.to_owned(), end).await;
         }
-        let payload = result?;
         Ok(payload.parse_json::<Value>().unwrap_or(Value::Null))
     }
+}
+
+fn is_recovering_status(sql: &SqlStorage, session_id: &str) -> bool {
+    crate::storage_do::read_kv::<Value>(sql, "loop_status", session_id)
+        .ok()
+        .flatten()
+        .is_some_and(|status| {
+            status["running"].as_bool() == Some(true)
+                && status["recovery_attempt"].as_u64().is_some()
+        })
 }
 
 async fn ensure_session_meta(kernel: &Kernel, session_id: &str, title: Option<&str>) {

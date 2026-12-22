@@ -118,6 +118,7 @@ impl PluginInstance for ThreadTitlesNativePlugin {
                 ctx.provide_service(service)?;
             }
             ctx.subscribe(topics::SESSION_EVENT)?;
+            ctx.subscribe(topics::THREAD_TITLE_REQUEST)?;
             ctx.subscribe(activity::EXPIRE)?;
             let ctx = Arc::new(ctx);
             let host = ContextHost::new(&ctx);
@@ -163,6 +164,12 @@ impl PluginInstance for ThreadTitlesNativePlugin {
                 && let Ok(host) = self.host()
             {
                 let _ = api::automatic(&host, trigger).await;
+            }
+            if topic == topics::THREAD_TITLE_REQUEST
+                && let Some(request) = api::parse_request(&data.body)
+                && let Ok(host) = self.host()
+            {
+                let _ = api::request(&host, request).await;
             }
             Ok(())
         })

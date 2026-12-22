@@ -16,6 +16,23 @@ pub(crate) async fn execute<H: Host>(
     context: &ExecutionContext,
 ) -> Result<ExecutedWrite, HostError> {
     match op {
+        WriteOp::Listener { plan, .. } => {
+            let input = serde_json::json!({
+                "plan":plan, "expected_generation":cfg.credential_generation,
+                "expected_policy_revision":cfg.policy_revision
+            });
+            let value = host
+                .call(
+                    nacho_contracts::services::AUTOMATIONS,
+                    "apply_listener",
+                    input,
+                )
+                .await?;
+            Ok(ExecutedWrite {
+                summary: "Synchronized GitHub listener".into(),
+                value,
+            })
+        }
         WriteOp::CreateRepo(args) => create_repo(host, cfg, args.clone()).await,
         WriteOp::CreateBranch { args, base_sha } => {
             create_branch(host, cfg, args.clone(), base_sha).await

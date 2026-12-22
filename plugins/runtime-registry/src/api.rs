@@ -219,7 +219,11 @@ async fn forward_turn(
     method: &str,
     request: &impl Serialize,
 ) -> Result<Value, HostError> {
-    match forward(host, &target.service, method, request).await {
+    let mut input = encode(request)?;
+    if target.id != LOCAL {
+        crate::images::prepare(host, method, &mut input).await?;
+    }
+    match host.call(&target.service, method, input).await {
         Err(error) if target.id != LOCAL && runtime_missing(&error) => {
             Err(unavailable(&target.id, &error.message))
         }
