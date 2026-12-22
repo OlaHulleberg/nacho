@@ -95,3 +95,32 @@ fn cloud_forwarding_uses_signed_bytes_and_stored_thread_only() {
         Delivery::Complete(410)
     ));
 }
+
+#[test]
+fn offline_delivery_is_bound_to_device_and_acknowledged_after_processing() {
+    let (host, db, input) = setup();
+    let route = provision(&host, &db, input.clone(), Some("desktop".into()));
+    sign_fixture(&db);
+    assert!(matches!(
+        receive(&db, &route, BODY),
+        Delivery::Complete(202)
+    ));
+    assert!(matches!(
+        receive(&db, &route, BODY),
+        Delivery::Complete(204)
+    ));
+    let query = json!({"id":ID,"session":"review"});
+    assert!(hooks::pull(&db, query.clone(), "other").is_err());
+    assert!(hooks::pull(&db, json!({"id":ID,"session":"elsewhere"}), "desktop").is_err());
+    assert!(block_on(hooks::sync(&host, &db, input, None)).is_err());
+    let first = hooks::pull(&db, query.clone(), "desktop").unwrap();
+    assert_eq!(first["request"]["body"], BODY);
+    assert_eq!(first, hooks::pull(&db, query.clone(), "desktop").unwrap());
+    hooks::pull(
+        &db,
+        json!({"id":ID,"session":"review","ack":first["receipt"]}),
+        "desktop",
+    )
+    .unwrap();
+    assert!(hooks::pull(&db, query, "desktop").unwrap()["request"].is_null());
+}

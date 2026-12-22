@@ -341,9 +341,6 @@ pub(super) async fn dispatch(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::collections::BTreeMap;
-
     use super::*;
 
     fn context<'a>(build_id: &'a str, sequence: u64, now: u64, device: &'a str) -> DeployContext<'a> {
