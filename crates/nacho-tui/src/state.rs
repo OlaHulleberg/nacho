@@ -52,6 +52,7 @@ fn merge_fields(mut base: Value, fields: Value) -> Value {
 #[derive(Debug, Clone)]
 pub enum HitAction {
     Dispatch(ActionSpec),
+    Submit(ActionSpec),
     FocusInput {
         field_id: String,
         submit: Option<ActionSpec>,

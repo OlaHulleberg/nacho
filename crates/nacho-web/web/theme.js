@@ -279,6 +279,7 @@ export function paletteToCssVars(palette) {
     "--nacho-warning": palette.warningFg,
     "--nacho-warning-bg": palette.warningBg,
     "--nacho-danger": palette.dangerFg,
+    "--nacho-danger-ink": bestContrastInk(palette.dangerFg),
     "--nacho-danger-bg": palette.dangerBg,
     "--nacho-radius": `${palette.radius}px`,
   };

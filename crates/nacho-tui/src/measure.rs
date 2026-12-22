@@ -103,8 +103,8 @@ pub fn measure_width(node: &UiNode, state: &TuiState) -> u16 {
         UiNode::Spinner { label, .. } => label
             .as_deref()
             .map_or(2, |text| str_cols(text).saturating_add(2)),
-        UiNode::ActionButton { label, icon, .. } => {
-            measure_action_btn_w(label.as_deref(), icon.as_deref())
+        UiNode::ActionButton { variant, label, icon, .. } => {
+            measure_action_btn_w(label.as_deref(), icons::button_glyph(*variant, icon.as_deref()))
         }
         UiNode::Dropdown {
             variant: nacho_contracts::ui::ButtonVariant::SplitMenu,
@@ -132,7 +132,7 @@ pub fn measure_width(node: &UiNode, state: &TuiState) -> u16 {
 }
 
 fn measure_action_btn_w(label: Option<&str>, icon: Option<&str>) -> u16 {
-    let icon_w = icon.map_or(0, |name| str_cols(icons::glyph(name)));
+    let icon_w = icon.map_or(0, str_cols);
     let label_w = label.map_or(0, str_cols);
     let sep = u16::from(icon_w > 0 && label_w > 0);
     icon_w.saturating_add(sep).saturating_add(label_w).saturating_add(2)

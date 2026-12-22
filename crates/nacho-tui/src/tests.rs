@@ -901,6 +901,57 @@ fn tiny_form_keeps_both_the_label_and_the_selected_value_visible() {
 }
 
 #[test]
+fn circle_controls_have_default_glyphs_and_only_send_consumes_a_draft() {
+    let action = |variant: &str| {
+        serde_json::from_value::<UiNode>(json!({
+            "type": "action_button", "variant": variant, "action_id": variant,
+            "id": variant, "field_ids": ["draft", "other"],
+        })).unwrap()
+    };
+    let mut state = TuiState::default();
+    let send = action("circle_send");
+    let stop = action("circle_stop");
+    assert_eq!(crate::measure::measure_width(&send, &state), 3);
+    assert_eq!(crate::measure::measure_width(&stop, &state), 3);
+    let snapshot = UiSnapshot {
+        root: Some(serde_json::from_value(json!({
+            "type": "composer", "field_id": "draft", "action_id": "send",
+            "bottom_right": [send, stop],
+        })).unwrap()),
+        ..Default::default()
+    };
+    let screen = render_to_string(&snapshot, &mut state, 32, 6);
+    assert!(screen.contains(" ^ ") && screen.contains(" ■ "), "{screen}");
+    assert!(!state.hit_regions.iter().any(|r| r.id == "circle_send"));
+    state.ensure_input("draft", "").insert_str("hello");
+    state.ensure_input("other", "retain");
+    render_to_string(&snapshot, &mut state, 32, 6);
+    let click_button = |state: &mut TuiState, name: &str| {
+        let rect = state.hit_regions.iter().find(|r| r.id == name).unwrap().rect;
+        let output = handle_mouse(click(rect.x, rect.y), state);
+        assert!(matches!(output, EventOutcome::Dispatch(req) if req.payload["fields"]["draft"] == "hello"));
+    };
+    click_button(&mut state, "circle_stop");
+    assert_eq!(state.input_text("draft"), "hello");
+    click_button(&mut state, "circle_send");
+    assert!(state.input_text("draft").is_empty());
+    assert_eq!(state.input_text("other"), "retain");
+}
+
+#[test]
+fn loading_label_fits_its_idle_width_without_an_action_target() {
+    let action = serde_json::from_value::<UiNode>(json!({
+        "type": "action_button", "id": "save", "label": "Save", "action_id": "save", "loading": true,
+    })).unwrap();
+    let mut state = TuiState::default();
+    let width = crate::measure::measure_width(&action, &state);
+    let snapshot = UiSnapshot { root: Some(action), ..Default::default() };
+    let screen = render_to_string(&snapshot, &mut state, width, 1);
+    assert!(screen.contains("Save"), "{screen}");
+    assert!(state.hit_regions.is_empty());
+}
+
+#[test]
 fn split_button_has_adjacent_independent_hit_targets() {
     let mut snapshot = sample_dropdown_snapshot();
     let mut menu = snapshot.root.take().unwrap();

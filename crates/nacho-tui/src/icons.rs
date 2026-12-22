@@ -4,6 +4,19 @@ pub fn spinner_glyph(frame: usize) -> &'static str {
     SPINNER_FRAMES[frame % SPINNER_FRAMES.len()]
 }
 
+pub fn button_glyph(
+    variant: nacho_contracts::ui::ButtonVariant,
+    icon: Option<&str>,
+) -> Option<&str> {
+    use nacho_contracts::ui::ButtonVariant;
+    icon.or(match variant {
+        ButtonVariant::CircleSend => Some("arrow-up"),
+        ButtonVariant::CircleStop => Some("square"),
+        _ => None,
+    })
+    .map(glyph)
+}
+
 fn svg_glyph(name: &str) -> Option<&str> {
     let svg = name.strip_prefix("svg:").unwrap_or(name).trim();
     if !svg.starts_with("<svg") || !svg.contains("data-glyph") {

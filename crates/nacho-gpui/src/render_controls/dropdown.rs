@@ -17,7 +17,7 @@ use crate::render_anim::{Surface, reveal};
 use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, tone_dot_color};
 
-use super::buttons::{hover_icon, hover_icon_path, render_ui_icon};
+use super::buttons::{BUTTON_SIZE, ButtonStyle, hover_icon, hover_icon_path, render_ui_icon, styled_action_shell};
 use super::dropdown_list::{
     DropdownMainCol, DropdownRailData, apply_dropdown_menu_width, collect_dropdown_groups,
     dropdown_item_colors, dropdown_item_req, dropdown_menu_width, filter_dropdown_items,
@@ -180,27 +180,17 @@ fn render_standard_trigger(
     let palette = rctx.palette;
     let is_secondary = matches!(variant, ButtonVariant::Secondary);
     let group_id = SharedString::from(format!("dd-trig-grp-{id}-{path}"));
-    let shell = h_flex()
-        .id(SharedString::from(format!("dd-trigger-{id}-{path}")))
-        .group(group_id.clone());
+    let trigger_id = SharedString::from(format!("dd-trigger-{id}-{path}"));
+    let trigger_variant = match variant {
+        ButtonVariant::SplitMenu | ButtonVariant::Secondary => variant,
+        _ => ButtonVariant::Ghost,
+    };
+    let style = ButtonStyle::new(trigger_variant, palette);
     let trigger = if variant == ButtonVariant::SplitMenu {
-        shell
-            .size(px(30.))
-            .flex_shrink_0()
-            .justify_center()
-            .rounded_r(px(8.))
-            .border_l_1()
-            .border_color(palette.accent_ink.opacity(0.24))
-            .bg(if is_open {
-                palette.accent_pressed
-            } else {
-                palette.accent
-            })
-            .cursor_pointer()
-            .hover(move |s| s.bg(palette.accent_hover))
-            .active(move |s| s.bg(palette.accent_pressed))
-            .child(render_ui_icon("chevron-down", 14., palette.accent_ink))
+        styled_action_shell(trigger_id, variant, true, style)
+            .child(render_ui_icon("chevron-down", 14., style.fg))
     } else {
+        let shell = h_flex().id(trigger_id).group(group_id.clone());
         let left =
             render_dropdown_trigger_left(label, icon, is_secondary, palette, group_id.clone());
         let chevron = hover_icon_path(
@@ -210,17 +200,21 @@ fn render_standard_trigger(
             palette.text,
             group_id,
         );
-        style_dropdown_trigger(shell, is_secondary, is_open, palette)
+        style_dropdown_trigger(shell, is_secondary)
             .child(left)
             .child(chevron)
     };
     let dropdown_id = id.to_owned();
     let full = label.to_owned();
-    trigger
+    let trigger = if is_open {
+        trigger.bg(style.pressed_bg)
+    } else {
+        trigger.bg(style.bg).hover(move |s| s.bg(style.hover_bg))
+    };
+    style.interactive(trigger)
+        .role(gpui::Role::Button)
+        .aria_expanded(is_open)
         .aria_label(label.to_owned())
-        .focusable()
-        .tab_stop(true)
-        .focus_visible(move |s| s.shadow(vec![palette.ring()]))
         .tooltip(move |window, cx| {
             gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx)
         })
@@ -394,37 +388,20 @@ fn render_profile_text(
 fn style_dropdown_trigger(
     base: gpui::Stateful<gpui::Div>,
     is_secondary: bool,
-    is_open: bool,
-    palette: NachoPalette,
 ) -> gpui::Stateful<gpui::Div> {
     let trigger = base
         .min_w_0()
         .max_w_full()
+        .h(px(BUTTON_SIZE))
         .overflow_hidden()
         .items_center()
         .justify_between()
-        .gap_2()
-        .rounded(px(8.))
-        .cursor_pointer()
-        .active(move |s| s.bg(palette.pressed));
+        .gap(px(8.))
+        .rounded(px(8.));
     if is_secondary {
-        trigger
-            .w_full()
-            .px_3()
-            .py_2()
-            .bg(if is_open { palette.hover } else { palette.control })
-            .hover(move |s| s.bg(palette.hover))
+        trigger.w_full().px(px(12.))
     } else {
-        trigger
-            .max_w(px(260.))
-            .px_2()
-            .py_1()
-            .bg(if is_open {
-                palette.hover
-            } else {
-                gpui::transparent_black()
-            })
-            .hover(move |s| s.bg(palette.hover))
+        trigger.max_w(px(260.)).px(px(8.))
     }
 }
 
@@ -437,7 +414,7 @@ fn render_dropdown_trigger_left(
 ) -> AnyElement {
     let mut left = h_flex()
         .items_center()
-        .gap_1p5()
+        .gap(px(4.))
         .min_w_0()
         .overflow_hidden();
     if let Some(icon_name) = icon {
@@ -462,7 +439,8 @@ fn render_dropdown_trigger_left(
     left.child(
         div()
             .min_w_0()
-            .text_xs()
+            .text_size(px(13.))
+            .line_height(px(18.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette.text)
             .truncate()

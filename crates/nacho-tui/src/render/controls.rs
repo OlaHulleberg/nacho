@@ -44,35 +44,46 @@ fn render_action_button(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, buf:
     else {
         return;
     };
-    let inactive = *disabled || *loading;
-    let focused = ctx.is_focused(id);
-    let mut parts = Vec::new();
-    if *loading {
-        parts.push(icons::spinner_glyph(ctx.state.spinner_frame).to_owned());
-    } else if let Some(icon_name) = icon.as_deref() {
-        parts.push(icons::glyph(icon_name).to_owned());
-    }
-    if let Some(text) = label.as_deref().filter(|s| !s.is_empty()) {
-        parts.push(text.to_owned());
-    }
-    let body = format!(" {} ", parts.join(" "));
+    let empty = *variant == ButtonVariant::CircleSend
+        && !field_ids.is_empty()
+        && field_ids.iter().all(|id| ctx.state.inputs.get(id).is_none_or(|b| b.text().trim().is_empty()));
+    let inactive = *disabled || *loading || empty;
+    let focused = !inactive && ctx.is_focused(id);
+    let glyph = icons::button_glyph(*variant, icon.as_deref());
+    let label = label.as_deref().unwrap_or_default();
+    let body = button_caption(glyph, label, *loading, ctx.state.spinner_frame);
     let text = markdown::truncate(&body, usize::from(area.width));
     let style = button_style(ctx, *variant, inactive, focused);
     Paragraph::new(text).style(style).render(area, buf);
     if !inactive {
+        let spec = ActionSpec {
+            surface_id: id.clone(),
+            service: service.clone(),
+            plugin_id: plugin_id.clone(),
+            action_id: action_id.clone(),
+            payload: payload.clone(),
+            field_ids: field_ids.clone(),
+        };
         ctx.record_hit(HitRegion {
             id: id.clone(),
             rect: area,
-            action: HitAction::Dispatch(ActionSpec {
-                surface_id: id.clone(),
-                service: service.clone(),
-                plugin_id: plugin_id.clone(),
-                action_id: action_id.clone(),
-                payload: payload.clone(),
-                field_ids: field_ids.clone(),
-            }),
+            action: if *variant == ButtonVariant::CircleSend {
+                HitAction::Submit(spec)
+            } else {
+                HitAction::Dispatch(spec)
+            },
             focusable: true,
         });
+    }
+}
+
+fn button_caption(icon: Option<&str>, label: &str, loading: bool, frame: usize) -> String {
+    let glyph = if loading { Some(icons::spinner_glyph(frame)) } else { icon };
+    match glyph {
+        Some(mark) if label.is_empty() => format!(" {mark} "),
+        Some(mark) if icon.is_none() => format!("{mark} {label}"),
+        Some(mark) => format!(" {mark} {label} "),
+        None => format!(" {label} "),
     }
 }
 
@@ -115,7 +126,8 @@ fn button_colors(
         | ButtonVariant::SplitPrimary
         | ButtonVariant::SplitMenu
         | ButtonVariant::CircleSend => (ctx.palette.contrast_on_accent(), ctx.palette.accent),
-        ButtonVariant::CircleStop | ButtonVariant::Danger => {
+        ButtonVariant::CircleStop => (crate::theme::contrast_ink(ctx.palette.danger), ctx.palette.danger),
+        ButtonVariant::Danger => {
             (ctx.palette.danger, ctx.palette.danger_soft)
         }
         ButtonVariant::Secondary => (
@@ -123,7 +135,7 @@ fn button_colors(
             ctx.palette.hover,
         ),
         ButtonVariant::Ghost | ButtonVariant::Icon | ButtonVariant::CompactIcon => (
-            if focused { ctx.palette.accent } else { ctx.palette.text },
+            if focused { ctx.palette.text } else { ctx.palette.muted },
             if focused { ctx.palette.hover } else { ctx.parent_bg },
         ),
     }

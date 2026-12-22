@@ -517,7 +517,7 @@ fn render_in_process_splash(
             .child(
                 Button::new("in-process-retry")
                     .primary()
-                    .with_size(Size::Small)
+                    .with_size(Size::Medium)
                     .label("Retry")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.refresh_snapshot(cx);
@@ -631,12 +631,12 @@ fn render_fallback_form(
             div()
                 .flex_1()
                 .min_w_0()
-                .child(Input::new(input).with_size(Size::Small)),
+                .child(Input::new(input).with_size(Size::Medium)),
         )
         .child(
             Button::new("fallback-connect")
                 .primary()
-                .with_size(Size::Small)
+                .with_size(Size::Medium)
                 .disabled(is_connecting)
                 .label(if is_connecting {
                     "Connecting"

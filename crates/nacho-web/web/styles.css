@@ -32,6 +32,7 @@
   --nacho-warning: #fbbf24;
   --nacho-warning-bg: rgba(245, 158, 11, 0.118);
   --nacho-danger: #f87171;
+  --nacho-danger-ink: #171619;
   --nacho-danger-bg: rgba(239, 68, 68, 0.133);
   --nacho-radius: 10px;
   --n-emoji: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Nacho Color Emoji";
@@ -1401,24 +1402,45 @@ button {
 
 /* controls */
 
-.n-btn {
+.n-btn,
+.n-dd-trigger {
+  --n-btn-size: 32px;
+  --n-btn-bg: transparent;
+  --n-btn-fg: var(--nacho-muted);
+  --n-btn-hover: var(--nacho-hover);
+  --n-btn-hover-fg: var(--nacho-text);
+  --n-btn-pressed: var(--nacho-pressed);
+  --n-btn-ring: var(--nacho-accent);
+  --n-btn-lift: none;
   display: inline-flex;
-  flex-shrink: 0;
+  position: relative;
   align-items: center;
-  justify-content: center;
-  gap: 6px;
+  min-width: 0;
   max-width: 100%;
-  height: 30px;
-  padding: 0 10px;
-  border: 1px solid transparent;
+  height: var(--n-btn-size);
+  padding: 0 12px;
+  border: 0;
   border-radius: 8px;
-  background: transparent;
-  font: 500 12px/16px var(--n-font);
-  white-space: nowrap;
+  background: var(--n-btn-bg);
+  color: var(--n-btn-fg);
+  box-shadow: var(--n-btn-lift);
+  font: 500 13px/18px var(--n-font);
   cursor: pointer;
   user-select: none;
   -webkit-tap-highlight-color: transparent;
-  transition: background-color 100ms var(--n-ease), border-color 100ms var(--n-ease), color 100ms var(--n-ease), opacity 100ms var(--n-ease);
+  transition: background-color 100ms var(--n-ease), box-shadow 100ms var(--n-ease), color 100ms var(--n-ease), opacity 100ms var(--n-ease);
+}
+
+.n-btn {
+  flex-shrink: 0;
+  min-width: var(--n-btn-size);
+  white-space: nowrap;
+  justify-content: center;
+  gap: 4px;
+}
+
+.n-btn > * {
+  pointer-events: none;
 }
 
 .n-btn-label {
@@ -1429,40 +1451,48 @@ button {
 
 .n-btn-ghost,
 .n-btn-icon {
-  height: 28px;
   padding: 0 8px;
-  border-radius: 7px;
 }
 
-.n-btn.is-icon-only {
-  width: 28px;
-  height: 28px;
+.n-btn.is-icon-only,
+.n-btn-circle-send,
+.n-btn-circle-stop,
+.n-btn-split-menu {
+  width: var(--n-btn-size);
   padding: 0;
-  border-radius: 7px;
 }
 
-.n-btn.n-btn-compact-icon {
-  width: 22px;
-  height: 22px;
-  padding: 0;
+.n-btn-compact-icon {
+  --n-btn-size: 22px;
+  padding: 0 6px;
   border-radius: 6px;
 }
 
 .n-btn-circle-send,
 .n-btn-circle-stop {
-  width: 30px;
-  height: 30px;
-  padding: 0;
-  border: 0;
-  border-radius: 99px;
+  border-radius: 50%;
+}
+
+.n-btn-primary,
+.n-btn-split-primary,
+.n-btn-split-menu,
+.n-btn-circle-send,
+.n-btn-circle-stop,
+.n-btn-secondary,
+.n-dd-trigger.is-secondary {
+  --n-btn-lift: inset 0 1px 0 rgb(255 255 255 / 10%), 0 1px 2px rgb(0 0 0 / 12%);
+  --n-btn-hover-fg: var(--n-btn-fg);
 }
 
 .n-btn-primary,
 .n-btn-split-primary,
 .n-btn-split-menu,
 .n-btn-circle-send {
-  background: var(--nacho-accent);
-  color: var(--nacho-accent-ink);
+  --n-btn-bg: var(--nacho-accent);
+  --n-btn-fg: var(--nacho-accent-ink);
+  --n-btn-hover: var(--nacho-accent-hover);
+  --n-btn-pressed: var(--nacho-accent-pressed);
+  --n-btn-ring: var(--nacho-accent-ink);
 }
 
 .n-btn-split-primary {
@@ -1470,109 +1500,64 @@ button {
 }
 
 .n-btn-split-menu {
-  width: 30px;
-  padding: 0;
   border-radius: 0 8px 8px 0;
   border-left: 1px solid color-mix(in srgb, var(--nacho-accent-ink) 24%, transparent);
 }
 
-.n-btn-split-menu[aria-expanded="true"] {
-  background: var(--nacho-accent-pressed);
-}
-
-.n-btn-secondary {
-  background: var(--nacho-control);
-  color: var(--nacho-text);
+.n-btn-secondary,
+.n-dd-trigger.is-secondary {
+  --n-btn-bg: var(--nacho-control);
+  --n-btn-fg: var(--nacho-text);
+  --n-btn-hover: color-mix(in srgb, var(--nacho-control), var(--nacho-text) 6%);
+  --n-btn-pressed: color-mix(in srgb, var(--nacho-control), var(--nacho-text) 11%);
 }
 
 .n-btn-secondary .n-btn-glyph {
   color: var(--nacho-muted);
 }
 
-.n-btn-ghost,
-.n-btn-icon,
-.n-btn-compact-icon {
-  color: var(--nacho-muted);
-}
-
 .n-btn-danger {
-  background: var(--nacho-danger-bg);
-  color: var(--nacho-danger);
+  --n-btn-bg: var(--nacho-danger-bg);
+  --n-btn-fg: var(--nacho-danger);
+  --n-btn-hover: color-mix(in srgb, var(--nacho-danger) 24%, transparent);
+  --n-btn-hover-fg: var(--nacho-danger);
+  --n-btn-pressed: color-mix(in srgb, var(--nacho-danger) 34%, transparent);
 }
 
 .n-btn-circle-stop {
-  background: var(--nacho-danger);
-  color: var(--nacho-accent-ink);
+  --n-btn-bg: var(--nacho-danger);
+  --n-btn-fg: var(--nacho-danger-ink);
+  --n-btn-hover: color-mix(in srgb, var(--nacho-danger), var(--nacho-text) 8%);
+  --n-btn-pressed: color-mix(in srgb, var(--nacho-danger), var(--nacho-text) 14%);
+  --n-btn-ring: var(--nacho-danger-ink);
 }
 
 @media (any-hover: hover), not all and (pointer: coarse) {
-  .n-btn-primary:hover,
-  .n-btn-split-primary:hover,
-  .n-btn-split-menu:hover,
-  .n-btn-circle-send:hover {
-    background: var(--nacho-accent-hover);
+  :is(.n-btn, .n-dd-trigger):enabled:not(.is-empty):hover {
+    background: var(--n-btn-hover);
+    color: var(--n-btn-hover-fg);
   }
 
-  .n-btn-secondary:hover {
-    background: var(--nacho-hover);
-  }
-
-  .n-btn-secondary:hover .n-btn-glyph,
-  .n-btn-ghost:hover,
-  .n-btn-icon:hover {
+  .n-btn-secondary:enabled:hover .n-btn-glyph {
     color: var(--nacho-text);
   }
-
-  .n-btn-ghost:hover,
-  .n-btn-icon:hover {
-    background: var(--nacho-hover);
-  }
-
-  .n-btn-compact-icon:hover {
-    background: var(--nacho-hover);
-    color: var(--nacho-text);
-  }
-
-  .n-btn-danger:hover {
-    background: color-mix(in srgb, var(--nacho-danger) 24%, transparent);
-  }
-
-  .n-btn-circle-stop:hover {
-    background: color-mix(in srgb, var(--nacho-danger) 86%, transparent);
-  }
 }
 
-.n-btn-primary:active,
-.n-btn-split-primary:active,
-.n-btn-split-menu:active,
-.n-btn-circle-send:active {
-  background: var(--nacho-accent-pressed);
-}
-
-.n-btn-secondary:active,
-.n-btn-ghost:active,
-.n-btn-icon:active,
-.n-btn-compact-icon:active {
-  background: var(--nacho-pressed);
-}
-
-.n-btn-danger:active {
-  background: color-mix(in srgb, var(--nacho-danger) 34%, transparent);
-}
-
-.n-btn-circle-send:active,
-.n-btn-circle-stop:active {
-  opacity: 0.88;
+:is(.n-btn, .n-dd-trigger):enabled:not(.is-empty):active,
+:is(.n-btn, .n-dd-trigger):enabled:not(.is-empty)[aria-expanded="true"] {
+  background: var(--n-btn-pressed);
+  box-shadow: none;
+  transition-duration: 60ms;
 }
 
 .n-btn:disabled {
   opacity: 0.45;
   cursor: default;
-  pointer-events: none;
+  box-shadow: none;
 }
 
-.n-btn.is-pending {
-  cursor: default;
+.n-btn.is-pending:not(.is-spinning) {
+  opacity: 1;
 }
 
 .n-btn.is-spinning {
@@ -1584,15 +1569,31 @@ button {
   animation: n-spin 0.8s linear infinite;
 }
 
+.n-btn.is-label-only.is-spinning .n-btn-glyph {
+  position: absolute;
+}
+
+.n-btn.is-label-only.is-spinning .n-btn-label {
+  opacity: 0;
+}
+
 .n-btn-circle-send:disabled,
-.n-btn-circle-stop:disabled {
+.n-btn-circle-stop:disabled,
+.n-btn-circle-send.is-empty {
+  --n-btn-ring: var(--nacho-accent);
   opacity: 1;
   background: var(--nacho-hover);
   color: var(--nacho-muted);
+  cursor: default;
+  box-shadow: none;
 }
 
 @media (pointer: coarse) {
-  .n-btn,
+  .n-btn:not(.n-btn-compact-icon),
+  .n-dd-trigger {
+    --n-btn-size: 44px;
+  }
+
   .n-input-reveal,
   .n-menu-pin,
   .n-code-copy,
@@ -1600,10 +1601,7 @@ button {
     position: relative;
   }
 
-  .n-btn.is-icon-only::after,
   .n-btn-compact-icon::after,
-  .n-btn-circle-send::after,
-  .n-btn-circle-stop::after,
   .n-input-reveal::after,
   .n-menu-pin::after,
   .n-code-copy::after,
@@ -1611,10 +1609,6 @@ button {
     content: "";
     position: absolute;
     inset: -7px;
-  }
-
-  .n-btn:not(.is-icon-only):not(.n-btn-compact-icon):not(.n-btn-circle-send):not(.n-btn-circle-stop) {
-    min-height: 36px;
   }
 
   .n-code-copy {
@@ -2228,49 +2222,24 @@ button {
 /* dropdowns */
 
 .n-dd-trigger {
-  display: flex;
-  align-items: center;
+  height: auto;
+  min-height: var(--n-btn-size);
   justify-content: space-between;
   gap: 8px;
-  min-width: 0;
-  max-width: 100%;
   overflow: hidden;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  cursor: pointer;
-  -webkit-tap-highlight-color: transparent;
-  transition: background-color 100ms var(--n-ease);
+  --n-btn-fg: var(--nacho-text);
 }
 
 .n-dd-trigger.is-secondary {
   width: 100%;
-  padding: 7px 12px;
-  background: var(--nacho-control);
-}
-
-.n-dd-trigger.is-secondary.is-open {
-  background: var(--nacho-hover);
 }
 
 .n-dd-trigger.is-ghost {
   max-width: 260px;
-  padding: 3px 8px;
-}
-
-.n-dd-trigger.is-ghost.is-open {
-  background: var(--nacho-hover);
+  padding: 0 8px;
 }
 
 @media (any-hover: hover), not all and (pointer: coarse) {
-  .n-dd-trigger.is-secondary:hover {
-    background: var(--nacho-hover);
-  }
-
-  .n-dd-trigger.is-ghost:hover {
-    background: var(--nacho-hover);
-  }
-
   .n-dd-trigger:hover .n-dd-chevron,
   .n-dd-profile:hover .n-dd-chevron {
     color: var(--nacho-text);
@@ -2281,7 +2250,6 @@ button {
   }
 }
 
-.n-dd-trigger:active,
 .n-dd-profile:active,
 .n-dd-profile-compact:active {
   background: var(--nacho-pressed);
@@ -2290,12 +2258,8 @@ button {
 .n-dd-trigger-left {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
-  font-size: 12px;
-  line-height: 16px;
-  font-weight: 500;
-  color: var(--nacho-text);
 }
 
 .n-dd-trigger-icon {
@@ -3643,7 +3607,7 @@ button {
 
 .n-auth-submit {
   width: 100%;
-  height: 36px;
+  min-height: 36px;
   margin-top: 4px;
 }
 
@@ -3803,17 +3767,11 @@ button {
   }
 }
 
-button:enabled:active,
+button:enabled:not(.n-btn, .n-dd-trigger):active,
 .n-click:active,
 .n-menu-item:not(.is-disabled):active {
   box-shadow: inset 0 0 0 100vmax color-mix(in srgb, currentColor 13%, transparent);
   transition-duration: 50ms;
-}
-
-.n-btn.n-btn-circle-send.is-empty {
-  background: var(--nacho-hover);
-  color: var(--nacho-muted);
-  cursor: default;
 }
 
 .n-composer-footer button {
@@ -3829,7 +3787,7 @@ button:enabled:active,
 }
 
 :is(button, [tabindex], input, textarea, a):focus-visible {
-  outline: 2px solid var(--nacho-accent);
+  outline: 2px solid var(--n-btn-ring, var(--nacho-accent));
   outline-offset: -2px;
 }
 
