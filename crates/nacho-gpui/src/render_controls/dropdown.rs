@@ -13,7 +13,7 @@ use nacho_contracts::ui::{
 };
 
 use crate::app::{DropdownOpenOpts, NachoApp};
-use crate::render_anim::{Surface, reveal};
+use crate::render_anim::{ButtonPress, Surface, reveal};
 use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, tone_dot_color};
 
@@ -186,32 +186,44 @@ fn render_standard_trigger(
         _ => ButtonVariant::Ghost,
     };
     let style = ButtonStyle::new(trigger_variant, palette);
+    let press = ButtonPress::new(trigger_id.clone(), rctx.window, rctx.cx);
+    let scale = press.scale;
     let trigger = if variant == ButtonVariant::SplitMenu {
-        styled_action_shell(trigger_id, variant, true, style)
-            .child(render_ui_icon("chevron-down", 14., style.fg))
+        styled_action_shell(trigger_id, variant, true, style, scale).child(render_ui_icon(
+            "chevron-down",
+            14. * scale,
+            style.fg,
+        ))
     } else {
         let shell = h_flex().id(trigger_id).group(group_id.clone());
-        let left =
-            render_dropdown_trigger_left(label, icon, is_secondary, palette, group_id.clone());
+        let left = render_dropdown_trigger_left(
+            (label, icon),
+            is_secondary,
+            palette,
+            group_id.clone(),
+            scale,
+        );
         let chevron = hover_icon_path(
             "icons/chevron-down.svg",
-            12.,
+            12. * scale,
             palette.muted,
             palette.text,
             group_id,
         );
-        style_dropdown_trigger(shell, is_secondary)
+        style_dropdown_trigger(shell, is_secondary, scale)
             .child(left)
             .child(chevron)
     };
     let dropdown_id = id.to_owned();
     let full = label.to_owned();
-    let trigger = if is_open {
+    let trigger = if is_open || press.held {
         trigger.bg(style.pressed_bg)
     } else {
         trigger.bg(style.bg).hover(move |s| s.bg(style.hover_bg))
     };
-    style.interactive(trigger)
+    style
+        .interactive(trigger, press)
+        .when(is_secondary, |el| el.w_full())
         .role(gpui::Role::Button)
         .aria_expanded(is_open)
         .aria_label(label.to_owned())
@@ -388,6 +400,7 @@ fn render_profile_text(
 fn style_dropdown_trigger(
     base: gpui::Stateful<gpui::Div>,
     is_secondary: bool,
+    scale: f32,
 ) -> gpui::Stateful<gpui::Div> {
     let trigger = base
         .min_w_0()
@@ -396,21 +409,21 @@ fn style_dropdown_trigger(
         .overflow_hidden()
         .items_center()
         .justify_between()
-        .gap(px(8.))
+        .gap(px(8. * scale))
         .rounded(px(8.));
     if is_secondary {
-        trigger.w_full().px(px(12.))
+        trigger.w_full().px(px(12. * scale))
     } else {
-        trigger.max_w(px(260.)).px(px(8.))
+        trigger.max_w(px(260.)).px(px(8. * scale))
     }
 }
 
 fn render_dropdown_trigger_left(
-    label: &str,
-    icon: Option<&str>,
+    (label, icon): (&str, Option<&str>),
     is_secondary: bool,
     palette: NachoPalette,
     group_id: SharedString,
+    scale: f32,
 ) -> AnyElement {
     let mut left = h_flex()
         .items_center()
@@ -430,7 +443,7 @@ fn render_dropdown_trigger_left(
         };
         left = left.child(hover_icon(
             icon_name,
-            13.,
+            13. * scale,
             base_color,
             hover_color,
             group_id,
@@ -439,7 +452,7 @@ fn render_dropdown_trigger_left(
     left.child(
         div()
             .min_w_0()
-            .text_size(px(13.))
+            .text_size(px(13. * scale))
             .line_height(px(18.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette.text)

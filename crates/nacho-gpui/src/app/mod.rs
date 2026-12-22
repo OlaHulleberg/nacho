@@ -16,12 +16,11 @@ use std::time::Instant;
 use gpui::{
     AppContext as _, Context, Entity, FocusHandle, FontWeight, Image, ImageFormat,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, RenderImage,
-    Styled as _, Window, WindowDecorations, div, img, px,
+    StatefulInteractiveElement as _, Styled as _, Window, WindowDecorations, div, img, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState, TextareaState};
 use gpui_component::text::{TextViewState, TextViewStyle};
-use gpui_component::{Disableable as _, Icon, Sizable as _, Size, h_flex, v_flex};
+use gpui_component::{Icon, Sizable as _, Size, h_flex, v_flex};
 use nacho_contracts::ui::{ComposerBinding, DropdownItem, SuggestGroup, UiNode, UiSnapshot};
 use tokio::sync::{mpsc, watch};
 
@@ -31,6 +30,7 @@ use crate::lightbox::LightboxState;
 use crate::media::{PendingFile, PendingImage};
 use crate::render_chat_list::VirtualScrollEntry;
 use crate::render_content::{build_markdown_style, escape_plain_html};
+use crate::render_controls::connection_button;
 use crate::suggest::SuggestPopup;
 use crate::theme::{NachoPalette, NachoThemeMode};
 use crate::transport::{LaunchMode, RefreshSignal, UiTransport};
@@ -343,10 +343,10 @@ impl Render for NachoApp {
         } else {
             let fallback = match &self.launch_mode {
                 LaunchMode::InProcess { .. } => {
-                    render_in_process_splash(self, palette, cx).into_any_element()
+                    render_in_process_splash(self, palette, window, cx).into_any_element()
                 }
                 LaunchMode::Remote(endpoint) => {
-                    render_fallback_connect(self, endpoint, palette, cx).into_any_element()
+                    render_fallback_connect(self, endpoint, palette, window, cx).into_any_element()
                 }
             };
             (fallback, Vec::new())
@@ -496,6 +496,7 @@ fn render_startup_error_banner(err: &str, palette: NachoPalette) -> impl IntoEle
 fn render_in_process_splash(
     app: &NachoApp,
     palette: NachoPalette,
+    window: &mut Window,
     cx: &mut Context<NachoApp>,
 ) -> impl IntoElement {
     let mut card = v_flex()
@@ -515,10 +516,7 @@ fn render_in_process_splash(
         card = card
             .child(render_startup_error_banner(err, palette))
             .child(
-                Button::new("in-process-retry")
-                    .primary()
-                    .with_size(Size::Medium)
-                    .label("Retry")
+                connection_button("in-process-retry", ("Retry", false), palette, window, cx)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.refresh_snapshot(cx);
                     })),
@@ -541,6 +539,7 @@ fn render_fallback_connect(
     app: &NachoApp,
     endpoint: &EndpointKind,
     palette: NachoPalette,
+    window: &mut Window,
     cx: &mut Context<NachoApp>,
 ) -> impl IntoElement {
     let mut panel = v_flex()
@@ -557,7 +556,7 @@ fn render_fallback_connect(
                 .child(format!("Endpoint ({})", endpoint.display_url())),
         );
     if let Some(input) = app.fallback_endpoint_input.as_ref() {
-        panel = panel.child(render_fallback_form(app, input, cx));
+        panel = panel.child(render_fallback_form(app, input, window, cx));
     }
 
     v_flex()
@@ -621,9 +620,21 @@ fn render_fallback_header(app: &NachoApp, palette: NachoPalette) -> impl IntoEle
 fn render_fallback_form(
     app: &NachoApp,
     input: &Entity<InputState>,
+    window: &mut Window,
     cx: &mut Context<NachoApp>,
 ) -> impl IntoElement {
-    let is_connecting = matches!(app.connection, ConnectionStatus::Connecting);
+    let connecting = matches!(app.connection, ConnectionStatus::Connecting);
+    let label = if connecting { "Connecting" } else { "Connect" };
+    let mut button = connection_button(
+        "fallback-connect",
+        (label, connecting),
+        app.palette,
+        window,
+        cx,
+    );
+    if !connecting {
+        button = button.on_click(cx.listener(|this, _, _, cx| this.connect_from_fallback(cx)));
+    }
     h_flex()
         .items_center()
         .gap_2()
@@ -633,20 +644,7 @@ fn render_fallback_form(
                 .min_w_0()
                 .child(Input::new(input).with_size(Size::Medium)),
         )
-        .child(
-            Button::new("fallback-connect")
-                .primary()
-                .with_size(Size::Medium)
-                .disabled(is_connecting)
-                .label(if is_connecting {
-                    "Connecting"
-                } else {
-                    "Connect"
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.connect_from_fallback(cx);
-                })),
-        )
+        .child(button)
 }
 
 

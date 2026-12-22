@@ -37,6 +37,26 @@ function edit(el, text) {
   el.dispatchEvent(new FakeEvent("input"));
 }
 
+test("touch feedback tracks the held button without firing or trapping a cancelled tap", async () => {
+  const { app, root, transport } = await mount({ root: composer });
+  const button = root.querySelector(".n-attach");
+  const target = button.children[0];
+  const touch = (type, pointerType = "touch") =>
+    target.dispatchEvent(new FakeEvent(type, { bubbles: true, pointerType, isPrimary: true }));
+  touch("pointerdown", "mouse");
+  assert.equal(button.hasAttribute("data-touch-press"), false);
+  for (const end of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    touch("pointerdown");
+    assert.equal(button.hasAttribute("data-touch-press"), true);
+    touch(end);
+    assert.equal(button.hasAttribute("data-touch-press"), false);
+  }
+  assert.equal(transport.actions.length, 0);
+  app.destroy();
+  touch("pointerdown");
+  assert.equal(button.hasAttribute("data-touch-press"), false);
+});
+
 test("a reused composer isolates text, caret and pending images by list identity", async () => {
   const snapshot = { root: conversation("one") };
   const { app, root, paint, transport } = await mount(snapshot);

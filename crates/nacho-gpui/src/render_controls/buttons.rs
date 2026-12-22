@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::app::NachoApp;
 use crate::assets::{resolve_color_svg, resolve_icon_path};
+use crate::render_anim::ButtonPress;
 use crate::theme::{NachoPalette, hsla_to_hex};
 use crate::ui_renderer::RenderCtx;
 
@@ -20,10 +21,28 @@ pub(super) use style::ButtonStyle;
 struct ButtonFace<'a> {
     variant: ButtonVariant,
     style: ButtonStyle,
+    scale: f32,
     label: Option<&'a str>,
     icon: Option<&'a str>,
     tooltip: Option<&'a str>,
     name: &'a str,
+}
+
+impl ButtonFace<'_> {
+    fn shell(&self, key: &str) -> gpui::Stateful<gpui::Div> {
+        let shell = styled_action_shell(
+            key.to_owned().into(),
+            self.variant,
+            self.label.is_none(),
+            self.style,
+            self.scale,
+        );
+        let Some(tip) = self.tooltip else {
+            return shell;
+        };
+        let tip = tip.to_owned();
+        shell.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+    }
 }
 
 fn button_face(node: &UiNode, palette: NachoPalette) -> Option<ButtonFace<'_>> {
@@ -56,6 +75,7 @@ fn button_face(node: &UiNode, palette: NachoPalette) -> Option<ButtonFace<'_>> {
     Some(ButtonFace {
         variant: *variant,
         style: ButtonStyle::new(*variant, palette),
+        scale: 1.,
         label: caption,
         icon: icon.as_deref().or(glyph),
         tooltip: tooltip.or(label),
@@ -83,7 +103,7 @@ pub(super) fn render_action_button(
     else {
         return div().into_any_element();
     };
-    let Some(face) = button_face(node, rctx.palette) else {
+    let Some(mut face) = button_face(node, rctx.palette) else {
         return div().into_any_element();
     };
     let send = *variant == ButtonVariant::CircleSend;
@@ -92,15 +112,11 @@ pub(super) fn render_action_button(
     let inactive = *disabled || pending || (send && rctx.app.send_disabled(field_ids, rctx.cx));
     let style = face.style;
     let key = format!("act-{id}-{path}");
-    let mut el = styled_action_shell(key.clone().into(), *variant, face.label.is_none(), style)
-        .role(gpui::Role::Button)
-        .aria_label(face.name.to_owned());
-    if let Some(tip) = face.tooltip {
-        let tip = tip.to_owned();
-        el = el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
-    }
-    let el = render_face(rctx, el, &face, &key, (spinning, inactive));
-    if inactive {
+    let press = (!inactive).then(|| ButtonPress::new(key.clone().into(), rctx.window, rctx.cx));
+    face.scale = press.as_ref().map_or(1., |p| p.scale);
+    let el = render_face(rctx, face.shell(&key), &face, &key, (spinning, inactive));
+    let Some(press) = press else {
+        let el = el.role(gpui::Role::Button).aria_label(face.name.to_owned());
         if circle {
             return el.bg(rctx.palette.hover).into_any_element();
         }
@@ -112,7 +128,7 @@ pub(super) fn render_action_button(
             1.0
         };
         return el.opacity(opacity).into_any_element();
-    }
+    };
     let req = UiActionReq {
         surface_id: id.clone(),
         plugin_id: plugin_id.clone(),
@@ -122,8 +138,10 @@ pub(super) fn render_action_button(
     };
     let el = crate::render_anim::hover_fill(el, style.bg, style.hover_bg, key, rctx);
     let el = style
-        .interactive(el)
-        .hover(move |s| s.text_color(style.hover_fg));
+        .interactive(el.hover(move |s| s.text_color(style.hover_fg)), press)
+        .flex_shrink_0()
+        .role(gpui::Role::Button)
+        .aria_label(face.name.to_owned());
     bind_action_click(rctx, el, *variant, req, field_ids.clone())
 }
 
@@ -148,7 +166,7 @@ fn render_face(
         ButtonVariant::CompactIcon | ButtonVariant::CircleStop => 12.,
         ButtonVariant::CircleSend => 16.,
         _ => 14.,
-    };
+    } * face.scale;
     let overlay = spinning && face.icon.is_none() && face.label.is_some();
     if spinning {
         let spinner = crate::render_anim::mount_spinner_leaf(
@@ -302,6 +320,7 @@ pub(super) fn styled_action_shell(
     variant: ButtonVariant,
     icon_only: bool,
     style: ButtonStyle,
+    scale: f32,
 ) -> gpui::Stateful<gpui::Div> {
     let el = h_flex()
         .id(id)
@@ -315,9 +334,9 @@ pub(super) fn styled_action_shell(
         .max_w_full()
         .items_center()
         .justify_center()
-        .gap(px(4.))
+        .gap(px(4. * scale))
         .bg(style.bg)
-        .text_size(px(13.))
+        .text_size(px(13. * scale))
         .line_height(px(18.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(style.fg)
@@ -327,18 +346,48 @@ pub(super) fn styled_action_shell(
             el.w(px(BUTTON_SIZE)).rounded_full()
         }
         ButtonVariant::CompactIcon if icon_only => el.size(px(22.)).rounded(px(6.)),
-        ButtonVariant::CompactIcon => el.h(px(22.)).px(px(6.)).rounded(px(6.)),
+        ButtonVariant::CompactIcon => el.h(px(22.)).px(px(6. * scale)).rounded(px(6.)),
         ButtonVariant::SplitPrimary if icon_only => el.w(px(BUTTON_SIZE)).rounded_l(px(8.)),
-        ButtonVariant::SplitPrimary => el.px(px(12.)).rounded_l(px(8.)),
+        ButtonVariant::SplitPrimary => el.px(px(12. * scale)).rounded_l(px(8.)),
         ButtonVariant::SplitMenu => el
             .w(px(BUTTON_SIZE))
             .rounded_r(px(8.))
             .border_l_1()
             .border_color(style.fg.opacity(0.24)),
         _ if icon_only => el.w(px(BUTTON_SIZE)).rounded(px(8.)),
-        ButtonVariant::Ghost | ButtonVariant::Icon => el.px(px(8.)).rounded(px(8.)),
-        _ => el.px(px(12.)).rounded(px(8.)),
+        ButtonVariant::Ghost | ButtonVariant::Icon => el.px(px(8. * scale)).rounded(px(8.)),
+        _ => el.px(px(12. * scale)).rounded(px(8.)),
     }
+}
+
+pub(crate) fn connection_button(
+    id: &'static str,
+    (label, disabled): (&'static str, bool),
+    palette: NachoPalette,
+    window: &mut gpui::Window,
+    cx: &mut App,
+) -> gpui::Stateful<gpui::Div> {
+    let press = (!disabled).then(|| ButtonPress::new(id.into(), window, cx));
+    let scale = press.as_ref().map_or(1., |p| p.scale);
+    let style = ButtonStyle::new(ButtonVariant::Primary, palette);
+    let face =
+        styled_action_shell(id.into(), ButtonVariant::Primary, false, style, scale).child(label);
+    let Some(press) = press else {
+        return face
+            .opacity(0.45)
+            .role(gpui::Role::Button)
+            .aria_label(label);
+    };
+    let face = if press.held {
+        face
+    } else {
+        face.hover(move |s| s.bg(style.hover_bg))
+    };
+    style
+        .interactive(face, press)
+        .flex_shrink_0()
+        .role(gpui::Role::Button)
+        .aria_label(label)
 }
 
 fn pending_state(

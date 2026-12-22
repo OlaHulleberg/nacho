@@ -1428,7 +1428,8 @@ button {
   cursor: pointer;
   user-select: none;
   -webkit-tap-highlight-color: transparent;
-  transition: background-color 100ms var(--n-ease), box-shadow 100ms var(--n-ease), color 100ms var(--n-ease), opacity 100ms var(--n-ease);
+  transition: background-color 100ms var(--n-ease), box-shadow 100ms var(--n-ease), color 100ms var(--n-ease), opacity 100ms var(--n-ease),
+    scale 100ms var(--n-ease);
 }
 
 .n-btn {
@@ -1543,11 +1544,24 @@ button {
   }
 }
 
-:is(.n-btn, .n-dd-trigger):enabled:not(.is-empty):active,
-:is(.n-btn, .n-dd-trigger):enabled:not(.is-empty)[aria-expanded="true"] {
+:is(.n-btn, .n-dd-trigger):enabled:not(.is-empty, [aria-disabled="true"]):is(:active, [data-touch-press], [aria-expanded="true"]) {
   background: var(--n-btn-pressed);
   box-shadow: none;
   transition-duration: 60ms;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :is(.n-btn, .n-dd-trigger):enabled:not(.is-empty, [aria-disabled="true"]):is(:active, [data-touch-press]) {
+    scale: 0.97;
+    overflow: visible;
+  }
+
+  /* Keep the original edges clickable as the face moves inward. */
+  :is(.n-btn, .n-dd-trigger):enabled:not(.is-empty, [aria-disabled="true"]):is(:active, [data-touch-press])::before {
+    content: "";
+    position: absolute;
+    inset: -1.55%;
+  }
 }
 
 .n-btn:disabled {

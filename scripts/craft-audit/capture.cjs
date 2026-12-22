@@ -53,6 +53,23 @@ async function resize(page, [width, height]) {
   await page.setViewport({ width, height });
 }
 
+async function checkButtonPress(page) {
+  const button = await page.waitForSelector(".n-btn-circle-send:enabled:not(.is-empty)");
+  await button.hover();
+  const bounds = await button.boundingBox();
+  await page.mouse.down();
+  await page.waitForFunction(el => getComputedStyle(el).scale === "0.97", {}, button);
+  const pressed = await button.boundingBox();
+  for (const axis of ["width", "height"]) {
+    if (Math.abs(pressed[axis] - bounds[axis] * 0.97) > 0.01) {
+      throw new Error(`Send changed layout instead of scaling its ${axis}`);
+    }
+  }
+  await page.mouse.move(0, 0);
+  await page.mouse.up();
+  await page.waitForFunction(el => getComputedStyle(el).scale === "none", {}, button);
+}
+
 async function journey(page, mode) {
   await post("/ui/action", {
     service: "service.ui.theme", plugin_id: "", surface_id: "audit", action_id: "set_mode", payload: { mode },
@@ -66,6 +83,7 @@ async function journey(page, mode) {
   }
   await resize(page, sizes[0]);
   await page.type("textarea.n-composer-input", "Describe the sample.");
+  await checkButtonPress(page);
   await page.keyboard.press("Enter");
   await page.waitForFunction(text => document.body.innerText.includes(text), {}, answer);
   for (const size of sizes) {
@@ -73,7 +91,7 @@ async function journey(page, mode) {
     await capture(page, `${mode}-submit-${size.join("x")}`);
   }
   await resize(page, sizes[0]);
-  const archive = await page.waitForSelector('button[aria-label="Archive thread"]', { visible: true });
+  const archive = page.locator('button[aria-label="Archive thread"]');
   await archive.hover();
   await archive.click();
   await page.waitForFunction(() => document.body.innerText.includes("What should we"));

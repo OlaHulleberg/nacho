@@ -255,6 +255,21 @@ fn fit_placeholder(text: &str, width: gpui::Pixels, window: &gpui::Window) -> St
     format!("{}…", text.get(..end).unwrap_or_default().trim_end())
 }
 
+fn attachment_icon(palette: NachoPalette, group: SharedString, scale: f32) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .text_color(palette.muted)
+        .group_hover(group, move |s| s.text_color(palette.text))
+        .child(
+            Icon::empty()
+                .path(resolve_icon_path("paperclip"))
+                .size(px(14. * scale)),
+        )
+}
+
 fn render_attach_button(
     rctx: &mut RenderCtx<'_, '_>,
     field_id: &str,
@@ -266,19 +281,13 @@ fn render_attach_button(
     let fid = field_id.to_owned();
     let scope_owned = scope.map(str::to_owned);
     let hover_group = SharedString::from(format!("attach-btn-{field_id}"));
-    let icon = div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .text_color(palette.muted)
-        .group_hover(hover_group.clone(), move |s| s.text_color(palette.text))
-        .child(Icon::empty().path(resolve_icon_path("paperclip")).size(px(14.)));
+    let press = enabled
+        .then(|| crate::render_anim::ButtonPress::new(hover_group.clone(), rctx.window, rctx.cx));
+    let scale = press.as_ref().map_or(1., |p| p.scale);
+    let icon = attachment_icon(palette, hover_group.clone(), scale);
     let mut btn = h_flex()
         .id(SharedString::from(format!("composer-attach-{field_id}")))
         .group(hover_group)
-        .role(gpui::Role::Button)
-        .aria_label(if scope.is_some() { "Attach files" } else { "Attach images" })
         .size(px(crate::render_controls::BUTTON_SIZE))
         .rounded(px(8.))
         .items_center()
@@ -292,15 +301,30 @@ fn render_attach_button(
         let tip_text = tip.to_owned();
         btn = btn.tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx));
     }
-    if !enabled {
-        return btn.opacity(0.45).into_any_element();
-    }
-    btn.focusable()
-        .tab_stop(true)
-        .focus_visible(move |s| s.shadow(vec![palette.ring()]))
+    let label = if scope.is_some() {
+        "Attach files"
+    } else {
+        "Attach images"
+    };
+    let Some(press) = press else {
+        return btn
+            .role(gpui::Role::Button)
+            .aria_label(label)
+            .opacity(0.45)
+            .into_any_element();
+    };
+    let btn = if press.held {
+        btn.bg(palette.pressed)
+    } else {
+        btn.hover(move |s| s.bg(palette.hover))
+    };
+    press
+        .wrap(btn, palette.ring())
+        .flex_shrink_0()
+        .rounded(px(8.))
+        .role(gpui::Role::Button)
+        .aria_label(label)
         .cursor_pointer()
-        .hover(move |s| s.bg(palette.hover))
-        .active(move |s| s.bg(palette.pressed))
         .on_mouse_down(MouseButton::Left, |_, window, _| {
             window.prevent_default();
         })

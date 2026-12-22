@@ -281,12 +281,14 @@ Align title baselines, use tabular figures for numeric comparisons and preserve 
 
 | Interaction | Enter / exit or completion target (ms) |
 |---|---|
-| Press fill, hover | 60, 100 |
+| Button press, release / hover | 60, 100 |
 | Menu | 140 / 100, travel ≤4 px |
 | Disclosure | 160 / 120 |
 | Sheet | 180 / 140, travel ≤8 px |
 | Drawer and keyed row relocation | 200–220, drawer reveal offset ≤8 px |
 | Submit preview to dock | about 320, full composer distance |
+
+Press enabled action buttons and dropdown triggers to **0.97** of their resting size, centered inside the original hit target. Restore full size on release or cancellation, even when a menu stays open. Keep the pressed fill without scaling for reduced motion and fixed terminal cells.
 
 Use `AnimationSpec` with ease-out and compare painted progress at 25%, 50% and 75% across clients. Check the actual transform and opacity. Use a stable `NodeStyle.key` and `LayoutTransition` for moving siblings, `SubmitPreview` for local acknowledgement. Retarget from current painted positions. Maintain one keyed message through acknowledgement and stream updates, preserve scroll anchors and render received text immediately. Keyboard focus and activation never wait for motion.
 

@@ -1,9 +1,7 @@
-use gpui::{
-    BoxShadow, Div, Hsla, InteractiveElement as _, Stateful, StatefulInteractiveElement as _,
-    Styled as _, px,
-};
+use gpui::{BoxShadow, Div, Hsla, Stateful, Styled as _, px};
 use nacho_contracts::ui::ButtonVariant;
 
+use crate::render_anim::ButtonPress;
 use crate::theme::{NachoPalette, best_contrast_ink};
 
 pub(crate) const BUTTON_SIZE: f32 = 32.;
@@ -82,8 +80,10 @@ impl ButtonStyle {
         }
     }
 
-    pub fn interactive(self, mut el: Stateful<Div>) -> Stateful<Div> {
-        if self.raised {
+    pub fn interactive(self, mut el: Stateful<Div>, press: ButtonPress) -> Stateful<Div> {
+        if press.held {
+            el = el.bg(self.pressed_bg);
+        } else if self.raised {
             el = el.shadow(vec![
                 BoxShadow::new(px(0.), px(1.), gpui::white().opacity(0.10)).inset(),
                 BoxShadow::new(px(0.), px(1.), gpui::black().opacity(0.12)).blur_radius(px(2.)),
@@ -92,11 +92,7 @@ impl ButtonStyle {
         let ring = BoxShadow::new(px(0.), px(0.), self.ring)
             .spread_radius(px(2.))
             .inset();
-        el.cursor_pointer()
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(move |s| s.shadow(vec![ring]))
-            .active(move |s| s.bg(self.pressed_bg).shadow(Vec::new()))
+        press.wrap(el, ring).cursor_pointer()
     }
 }
 

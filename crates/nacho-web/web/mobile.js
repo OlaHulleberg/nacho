@@ -61,6 +61,23 @@ export function trackViewport(win, onChange) {
   };
 }
 
+/** @param {HTMLElement} root */
+export function trackButtonTouches(root) {
+  // Mobile browsers may defer :active until the tap is complete.
+  /** @param {PointerEvent} event */
+  const update = (event) => {
+    if (event.pointerType !== "touch" || !event.isPrimary || !(event.target instanceof Element)) return;
+    const button = event.target.closest(".n-btn, .n-dd-trigger");
+    if (event.type === "pointerdown") button?.setAttribute("data-touch-press", "");
+    else button?.removeAttribute("data-touch-press");
+  };
+  const events = /** @type {const} */ (["pointerdown", "pointerup", "pointercancel", "lostpointercapture"]);
+  for (const type of events) root.addEventListener(type, update, true);
+  return () => {
+    for (const type of events) root.removeEventListener(type, update, true);
+  };
+}
+
 /**
  * @typedef {{ timer: ReturnType<typeof setTimeout> | null, x: number, y: number, fired: boolean }} PressState
  */
