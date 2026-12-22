@@ -90,7 +90,13 @@ mod tests {
         };
         let bounds = engine.glyph_raster_bounds(&params)?;
         let (_, pixels) = engine.rasterize_glyph(&params, bounds)?;
-        assert!(pixels.chunks_exact(4).any(|p| p[3] != 0 && p[0] != p[2]));
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[3] != 0 && p[0] != p[2])
+        );
         Ok(())
     }
 }
