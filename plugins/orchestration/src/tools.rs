@@ -50,6 +50,7 @@ pub(crate) async fn invoke_tool<H: Host>(
         "launch_thread" => run_launch(host, &request.session_id, request.arguments).await,
         "list_threads" => run_list_threads(host, request.arguments).await,
         "read_thread" => run_read_thread(host, request.arguments).await,
+        "set_thread_archived" => run_set_thread_archived(host, request.arguments).await,
         "send_to_thread" => run_send_thread(host, &request.session_id, request.arguments).await,
         "wait_thread" => run_wait_thread(host, request.arguments).await,
         other => Err(HostError::new(
@@ -221,6 +222,15 @@ async fn run_read_thread<H: Host>(host: &H, arguments: Value) -> Result<InvokeTo
     Ok(ok_json(summary, &res))
 }
 
+async fn run_set_thread_archived<H: Host>(
+    host: &H,
+    arguments: Value,
+) -> Result<InvokeToolRes, HostError> {
+    let res = threads::set_thread_archived(host, decode(arguments)?).await?;
+    let action = if res.archived { "Archived" } else { "Restored" };
+    Ok(ok_json(format!("{action} thread {}", res.thread_id), &res))
+}
+
 #[derive(Debug, Deserialize)]
 struct SendToolArgs {
     thread_id: String,
@@ -289,6 +299,7 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
         launch_thread_def(),
         list_threads_def(),
         read_thread_def(),
+        set_thread_archived_def(),
         send_thread_def(),
         wait_thread_def(),
     ]
@@ -409,6 +420,21 @@ fn read_thread_def() -> ToolDef {
                 "limit": { "type": "integer" }
             },
             "required": ["thread_id"]
+        }),
+    }
+}
+
+fn set_thread_archived_def() -> ToolDef {
+    ToolDef {
+        name: "set_thread_archived".to_owned(),
+        description: "Archive an idle top-level thread or restore it by exact ID without waking it or changing its history.".to_owned(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "thread_id": { "type": "string" },
+                "archived": { "type": "boolean", "description": "True to archive, false to restore." }
+            },
+            "required": ["thread_id", "archived"]
         }),
     }
 }

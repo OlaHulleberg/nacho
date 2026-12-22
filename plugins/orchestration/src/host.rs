@@ -2,7 +2,8 @@ use std::future::Future;
 use std::pin::Pin;
 
 use nacho_contracts::orchestration::{
-    LaunchThreadRes, ReadThreadReq, ReadThreadRes, SendThreadRes, WaitThreadReq, WaitThreadRes,
+    LaunchThreadRes, ReadThreadReq, ReadThreadRes, SendThreadRes, SetThreadArchivedReq,
+    SetThreadArchivedRes, WaitThreadReq, WaitThreadRes,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -89,6 +90,13 @@ pub(crate) trait Host: Sync {
         &'a self,
         _req: ReadThreadReq,
     ) -> HostFuture<'a, Option<Result<ReadThreadRes, HostError>>> {
+        Box::pin(async { None })
+    }
+
+    fn peer_set_thread_archived<'a>(
+        &'a self,
+        _req: SetThreadArchivedReq,
+    ) -> HostFuture<'a, Option<Result<SetThreadArchivedRes, HostError>>> {
         Box::pin(async { None })
     }
 

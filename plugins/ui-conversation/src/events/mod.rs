@@ -1113,6 +1113,7 @@ mod tests {
             ("search_files", json!({"query":"needle"}), "needle", "Search files"),
             ("web_fetch", json!({"url":"https://user@example.com/@docs?key=hidden"}), "example.com/@docs", "Fetch page"),
             ("mcp__bridge__send_to_thread", json!({"thread_id":"one"}), "one", "Send to thread"),
+            ("set_thread_archived", json!({"thread_id":"two","archived":true}), "two", "Archive or restore thread"),
             ("bridge:swarm_add", json!({"name":"scout"}), "@scout", "Add worker"),
             ("mcp__bridge__lookup", json!({}), "mcp__bridge__lookup", "Connected tool"),
             ("custom_action", json!({}), "custom_action", "Tool"),

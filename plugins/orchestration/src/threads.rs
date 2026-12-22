@@ -2,11 +2,12 @@ use nacho_contracts::agent::TurnRes;
 use nacho_contracts::llm::{PermissionMode, ReasoningEffort};
 use nacho_contracts::orchestration::{
     LaunchThreadReq, LaunchThreadRes, ReadThreadReq, ReadThreadRes, SendThreadReq, SendThreadRes,
-    TaskMode, ThreadSendMode, WaitThreadReq, WaitThreadRes,
+    SetThreadArchivedReq, SetThreadArchivedRes, TaskMode, ThreadSendMode, WaitThreadReq,
+    WaitThreadRes,
 };
 use nacho_contracts::session::{
     CreateSessionReq, GetEventsReq, GetEventsRes, GetSessionReq, GetSessionRes, ListSessionsRes,
-    SessionMeta,
+    SessionMeta, SetArchivedReq,
 };
 use nacho_contracts::{services, topics};
 use serde::Deserialize;
@@ -366,6 +367,68 @@ pub(crate) async fn read_thread<H: Host>(
         session: session_res.session,
         events: events_res.events,
         running,
+    })
+}
+
+pub(crate) async fn set_thread_archived<H: Host>(
+    host: &H,
+    request: SetThreadArchivedReq,
+) -> Result<SetThreadArchivedRes, HostError> {
+    let id = &request.thread_id;
+    if id.is_empty() || id.trim() != id {
+        return Err(HostError::new(
+            "invalid_request",
+            "Expected an exact thread_id",
+        ));
+    }
+    let result = if let Some(session) = lookup_local_session(host, id).await? {
+        set_local_archived(host, session, &request).await?
+    } else if let Some(result) = host.peer_set_thread_archived(request.clone()).await {
+        result?
+    } else {
+        return Err(HostError::new(
+            "thread_not_found",
+            format!("thread {id} not found"),
+        ));
+    };
+    if result.thread_id != *id || result.archived != request.archived {
+        return Err(HostError::new(
+            "archive_conflict",
+            format!("Could not update archive state for thread {id}"),
+        ));
+    }
+    host.emit(
+        topics::UI_UPDATED,
+        json!({ "kind": "state", "slot": "left_rail", "session_id": id }),
+    )
+    .await?;
+    Ok(result)
+}
+
+async fn set_local_archived<H: Host>(
+    host: &H,
+    mut session: SessionMeta,
+    request: &SetThreadArchivedReq,
+) -> Result<SetThreadArchivedRes, HostError> {
+    if session.id != request.thread_id || session.is_subagent() {
+        return Err(HostError::new(
+            "invalid_request",
+            "Only top-level threads can be archived or restored",
+        ));
+    }
+    if session.archived != request.archived {
+        if request.archived && runtime::try_is_session_running(host, &session.id).await? {
+            return Err(tasks::turn_busy_error(&session.id));
+        }
+        let change = SetArchivedReq {
+            id: session.id,
+            archived: request.archived,
+        };
+        session = call_json(host, services::SESSION, "set_archived", &change).await?;
+    }
+    Ok(SetThreadArchivedRes {
+        thread_id: session.id,
+        archived: session.archived,
     })
 }
 

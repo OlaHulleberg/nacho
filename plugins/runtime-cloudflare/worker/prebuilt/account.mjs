@@ -33,6 +33,21 @@ async function exerciseIndex(call, token) {
   await session("set_title", { id, title: "Soda", source: "manual" });
   await session("set_archived", { id, archived: true });
   await search(items => items[0]?.title === "Soda" && items[0].archived);
+
+  const peer = (method, input) => call("/sessions/test/service/service.orchestration/" + method, token, input);
+  const target = { thread_id: id };
+  const before = await peer("read_thread", target);
+  assert.equal(before.events[0].payload.content, "Lemonade");
+  for (const archived of [false, true, true, false]) {
+    const change = { ...target, archived };
+    assert.deepEqual(await peer("set_thread_archived", change), change);
+    const after = await peer("read_thread", target);
+    assert.equal(after.session.archived, archived);
+    assert.equal(after.running, false);
+    assert.deepEqual(after.events, before.events);
+    const { threads } = await peer("list_threads", { query: id });
+    assert.equal(threads[0].session.archived, archived);
+  }
   await session("delete_session", { id });
   await search(items => !items.length);
 }

@@ -6,8 +6,9 @@ use std::sync::Mutex;
 use nacho_contracts::agent::{LoopPhase, RunTurnReq, TurnRes};
 use nacho_contracts::llm::{ModelConfig, PermissionMode, ReasoningEffort};
 use nacho_contracts::orchestration::{
-    DelegateTaskReq, LaunchThreadReq, ReadThreadReq, SendThreadReq, TaskCancelReq, TaskMode,
-    TaskRole, TaskStatusReq, ThreadSendMode, WaitThreadReq, WorkState, WorkspaceIsolation,
+    DelegateTaskReq, LaunchThreadReq, ReadThreadReq, SendThreadReq, SetThreadArchivedReq,
+    SetThreadArchivedRes, TaskCancelReq, TaskMode, TaskRole, TaskStatusReq, ThreadSendMode,
+    WaitThreadReq, WorkState, WorkspaceIsolation,
 };
 use nacho_contracts::providers::{
     KeySource, ProviderPreset, ProviderStateRes, ResolveModelReq, ResolveModelRes,
@@ -613,11 +614,12 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
 }
 
 #[test]
-fn mount_registers_all_eight_tools_and_unmount_clears_them() {
+fn mount_registers_orchestration_tools_and_unmount_clears_them() {
     let host = FakeHost::default();
     run(api::mount(&host)).unwrap();
     let tools = host.registered_tools.lock().unwrap().clone();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 10);
+    assert!(tools.contains(&"set_thread_archived".to_owned()));
     assert!(tools.contains(&"orchestrator_capabilities".to_owned()));
     assert!(tools.contains(&"delegate_task".to_owned()));
     assert!(tools.contains(&"launch_thread".to_owned()));
@@ -1066,6 +1068,22 @@ impl Host for PeerHost {
         })
     }
 
+    fn peer_set_thread_archived<'a>(
+        &'a self,
+        req: SetThreadArchivedReq,
+    ) -> HostFuture<'a, Option<Result<SetThreadArchivedRes, HostError>>> {
+        let known = self.launched.lock().unwrap().iter().any(|p| p.thread_id == req.thread_id);
+        Box::pin(async move {
+            if !known {
+                return Some(Err(HostError::new("forbidden", "Unauthorized thread")));
+            }
+            Some(Ok(SetThreadArchivedRes {
+                thread_id: req.thread_id,
+                archived: req.archived,
+            }))
+        })
+    }
+
     fn peer_send_to_thread<'a>(
         &'a self,
         req: crate::peer::PeerSendReq,
@@ -1148,6 +1166,55 @@ fn peer_threads_routes_top_level_launches_and_remote_calls() {
     assert!(waited.settled);
     assert_eq!(waited.summary.as_deref(), Some("Peer finished"));
     assert_eq!(host.waited_ids.lock().unwrap().as_slice(), &[launched.session.id]);
+}
+
+fn archive_error(host: &impl Host, id: &str) -> String {
+    run(api::dispatch(
+        host,
+        services::ORCHESTRATION,
+        "set_thread_archived",
+        json!({ "thread_id": id, "archived": true }),
+    ))
+    .unwrap_err()
+    .code
+}
+
+#[test]
+fn archive_rejects_missing_child_and_busy_threads_without_cancelling() {
+    let host = FakeHost::default();
+    host.handle_session("create_session", json!({"id":"helper"})).unwrap();
+    host.handle_session(
+        "create_child_session",
+        json!({"id":"child","parent_session_id":"helper"}),
+    )
+    .unwrap();
+    assert_eq!(archive_error(&host, ""), "invalid_request");
+    assert_eq!(archive_error(&host, "help"), "thread_not_found");
+    assert_eq!(archive_error(&host, "child"), "invalid_request");
+    host.running_sessions.lock().unwrap().push("helper".into());
+    assert_eq!(archive_error(&host, "helper"), "turn_busy");
+    assert!(!host.sessions.lock().unwrap()["helper"].archived);
+    assert!(host.cancelled.lock().unwrap().is_empty());
+    assert!(host.emitted.lock().unwrap().is_empty());
+}
+
+#[test]
+fn archive_routes_to_the_peer_and_propagates_denials() {
+    let host = PeerHost::default();
+    let launch: nacho_contracts::orchestration::LaunchThreadRes =
+        call_orch(&host, "launch_thread", json!({"title":"Helper"}));
+    for archived in [true, false] {
+        let result: SetThreadArchivedRes = call_orch(
+            &host,
+            "set_thread_archived",
+            json!({"thread_id": launch.session.id, "archived": archived}),
+        );
+        assert_eq!(result.thread_id, launch.session.id);
+        assert_eq!(result.archived, archived);
+    }
+    assert_eq!(archive_error(&host, "other"), "forbidden");
+    assert!(host.sent.lock().unwrap().is_empty());
+    assert!(host.inner.sessions.lock().unwrap().is_empty());
 }
 
 #[test]

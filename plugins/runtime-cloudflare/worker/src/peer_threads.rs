@@ -14,7 +14,8 @@ use std::sync::{Arc, OnceLock};
 use nacho_contracts::agent::{LoopCheckpoint, LoopPhase, RunTurnReq, TurnRes};
 #[cfg(target_arch = "wasm32")]
 use nacho_contracts::orchestration::{
-    LaunchThreadRes, ReadThreadReq, ReadThreadRes, SendThreadRes, WaitThreadReq, WaitThreadRes,
+    LaunchThreadRes, ReadThreadReq, ReadThreadRes, SendThreadRes, SetThreadArchivedReq,
+    SetThreadArchivedRes, WaitThreadReq, WaitThreadRes,
 };
 #[cfg(target_arch = "wasm32")]
 use nacho_contracts::providers::ResolveModelRes;
@@ -195,6 +196,22 @@ pub(crate) fn parse_peer_error(status: u16, body: &str) -> KernelError {
         return KernelError::plugin(code, message);
     }
     KernelError::plugin("peer_error", format!("Peer thread returned HTTP {status}"))
+}
+
+fn check_archive_target(id: &str, thread: Option<&Value>) -> Result<(), KernelError> {
+    let Some(thread) = thread.filter(|row| row["session_id"] == id && row["deleted"] == false) else {
+        return Err(KernelError::plugin(
+            "thread_not_found",
+            format!("Thread {id} not found in this account"),
+        ));
+    };
+    if thread["runtime_id"] != "cloudflare" || thread["kind"] == "subagent" {
+        return Err(KernelError::plugin(
+            "invalid_request",
+            format!("Thread {id} is not a top-level thread in this runtime"),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -412,6 +429,29 @@ impl PeerThreads for CfPeerThreads {
         })
     }
 
+    fn set_thread_archived(
+        &self,
+        req: SetThreadArchivedReq,
+    ) -> BoxFuture<'static, Result<SetThreadArchivedRes, KernelError>> {
+        let state = self.state.clone();
+        let env = self.env.clone();
+        let origin = self.origin.clone();
+        Box::pin(async move {
+            let client = CfPeerThreads { state, env, origin };
+            if client.is_self_object(&req.thread_id)? {
+                return Err(KernelError::plugin(
+                    "thread_not_found",
+                    format!("thread {} not found", req.thread_id),
+                ));
+            }
+            let target = account::get_thread(&client.env, &req.thread_id).await;
+            check_archive_target(&req.thread_id, target.as_ref())?;
+            client
+                .post_session(&req.thread_id, "/internal/orchestration/archive", &json!(req))
+                .await
+        })
+    }
+
     fn send_to_thread(
         &self,
         req: PeerSendReq,
@@ -493,6 +533,11 @@ pub(crate) async fn dispatch_internal(
                 .map_err(|err| KernelError::Serialization(err.to_string()))?;
             handle_read(ctx.kernel, ctx.turns, body).await
         }
+        "/internal/orchestration/archive" => {
+            let body: SetThreadArchivedReq = serde_json::from_str(&text)
+                .map_err(|err| KernelError::Serialization(err.to_string()))?;
+            handle_archive(ctx, body).await
+        }
         "/internal/orchestration/send" => {
             let body: PeerSendBody = serde_json::from_str(&text)
                 .map_err(|err| KernelError::Serialization(err.to_string()))?;
@@ -517,7 +562,7 @@ fn error_json(error: KernelError) -> Result<Response, KernelError> {
         KernelError::Plugin { code, message } => {
             let status = match code.as_str() {
                 "thread_not_found" => 404,
-                "turn_busy" | "session_busy" => 409,
+                "turn_busy" | "session_busy" | "archive_conflict" => 409,
                 "invalid_title" | "invalid_message" | "invalid_request" => 400,
                 _ => 500,
             };
@@ -690,6 +735,29 @@ async fn handle_read(
         events: events_res.events,
         running,
     }))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn handle_archive(
+    ctx: &InternalContext<'_>,
+    req: SetThreadArchivedReq,
+) -> Result<Value, KernelError> {
+    let output = ctx
+        .kernel
+        .call_service(
+            services::ORCHESTRATION,
+            "set_thread_archived",
+            Payload::json(&req)?,
+        )
+        .await?;
+    account::try_publish(
+        ctx.env.clone(),
+        ctx.state.storage().sql(),
+        req.thread_id,
+        account::Publication::default(),
+    )
+    .await?;
+    output.parse_json()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -969,6 +1037,24 @@ mod tests {
         assert_eq!(value["model"], "deepseek-v4");
         assert_eq!(value["reasoning_effort"], "high");
         assert_eq!(value["reasoning_effort_value"], "high");
+    }
+
+    #[test]
+    fn archive_requires_an_exact_live_top_level_account_thread() {
+        let mut row = json!({
+            "session_id": "helper", "kind": "thread", "runtime_id": "cloudflare", "deleted": false
+        });
+        assert!(check_archive_target("helper", Some(&row)).is_ok());
+        assert!(check_archive_target("helper", None).is_err());
+        assert!(check_archive_target("help", Some(&row)).is_err());
+        row["deleted"] = json!(true);
+        assert!(check_archive_target("helper", Some(&row)).is_err());
+        row["deleted"] = json!(false);
+        row["kind"] = json!("subagent");
+        assert!(check_archive_target("helper", Some(&row)).is_err());
+        row["kind"] = json!("thread");
+        row["runtime_id"] = json!("other");
+        assert!(check_archive_target("helper", Some(&row)).is_err());
     }
 
     #[test]
