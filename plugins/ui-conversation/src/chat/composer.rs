@@ -129,9 +129,10 @@ fn composer_left(providers: &ProvidersView) -> Vec<UiNode> {
     if items.is_empty() {
         return Vec::new();
     }
-    let label = providers::model_label(&providers.state);
+    let (label, effort) = providers::model_trigger_labels(&providers.state);
     let icon = providers::active_provider_icon(&providers.state);
     let model = Dropdown::new("composer-model-dd", label.as_str())
+        .subtitle(effort)
         .icon(icon.as_deref().unwrap_or("sparkles"))
         .placement(MenuPlacement::Top)
         .search("Search models…")

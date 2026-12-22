@@ -352,8 +352,19 @@ export function renderDropdown(node, ctx) {
     ]);
   }
   const secondary = (node.variant ?? "secondary") === "secondary";
-  return h("button", { ...common, class: cx("n-dd-trigger", secondary ? "is-secondary" : "is-ghost", open && "is-open") }, [
-    h("span", { class: "n-dd-trigger-left" }, [node.icon ? icon(node.icon, 13, { class: "n-dd-trigger-icon" }) : null, h("span", { class: "n-truncate" }, node.label)]),
+  const subtitle = node.subtitle?.trim();
+  const caption = subtitle ? `${label} ${subtitle}` : label;
+  return h("button", {
+    ...common,
+    class: cx("n-dd-trigger", secondary ? "is-secondary" : "is-ghost", open && "is-open"),
+    title: caption || undefined,
+    "aria-label": subtitle ? caption : undefined,
+  }, [
+    h("span", { class: "n-dd-trigger-left" }, [
+      node.icon ? icon(node.icon, 13, { class: "n-dd-trigger-icon" }) : null,
+      h("span", { class: "n-truncate" }, node.label),
+      subtitle ? h("span", { class: "n-dd-trigger-sub n-truncate" }, subtitle) : null,
+    ]),
     icon("chevron-down", 12, { class: "n-dd-chevron" }),
   ]);
 }
