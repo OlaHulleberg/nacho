@@ -8,6 +8,7 @@ use nacho_contracts::runtime::{
     SetThreadRuntimeReq, ThreadRuntimeRes,
 };
 use nacho_contracts::services;
+use nacho_contracts::topics;
 use nacho_contracts::session::{
     CreateSessionReq, ForkSessionReq, SessionEvent, SessionKind, SessionMeta,
 };
@@ -44,6 +45,7 @@ struct FakeHost {
     bindings: Mutex<Vec<Value>>,
     runtime_sets: Mutex<Vec<SetThreadRuntimeReq>>,
     calls: Mutex<Vec<String>>,
+    emitted: Mutex<Vec<(String, Value)>>,
     running: Mutex<bool>,
     steers: Mutex<Vec<Value>>,
     runtime_steers: Mutex<Vec<Value>>,
@@ -554,7 +556,11 @@ impl Host for FakeHost {
         Box::pin(async move { result })
     }
 
-    fn emit<'a>(&'a self, _topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        self.emitted
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push((topic.to_owned(), data));
         Box::pin(async { Ok(()) })
     }
 }
@@ -1079,6 +1085,17 @@ fn prompt_with_ready_provider_binds_and_dispatches() {
     assert_eq!(host.bindings.lock().expect("bindings").len(), 1);
     assert_eq!(host.runtime_sets.lock().expect("sets").len(), 1);
     assert_eq!(host.studio()["active_view"], "chat");
+    let emitted = host.emitted.lock().expect("emitted");
+    let title = emitted
+        .iter()
+        .find(|(topic, _)| topic == topics::THREAD_TITLE_REQUEST)
+        .expect("title request");
+    assert_eq!(title.1["content"], "review the code");
+    assert!(
+        title.1["session_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
 }
 
 #[test]

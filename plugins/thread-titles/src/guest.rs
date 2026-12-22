@@ -55,6 +55,7 @@ impl NachoPlugin for ThreadTitlesPlugin {
             ctx.provide_service(service)?;
         }
         ctx.subscribe(topics::SESSION_EVENT)?;
+        ctx.subscribe(topics::THREAD_TITLE_REQUEST)?;
         ctx.subscribe(activity::EXPIRE)?;
         let host = WasmHost { ctx };
         poll_once(activity::reset(&host, None))?;
@@ -77,6 +78,10 @@ impl NachoPlugin for ThreadTitlesPlugin {
             && let Some(trigger) = api::trigger(&data.body)
         {
             let _ = poll_once(api::automatic(&host, trigger))?;
+        } else if topic == topics::THREAD_TITLE_REQUEST
+            && let Some(request) = api::parse_request(&data.body)
+        {
+            let _ = poll_once(api::request(&host, request))?;
         }
         Ok(())
     }

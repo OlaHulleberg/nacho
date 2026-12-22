@@ -1,8 +1,12 @@
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use nacho_contracts::{providers::ProviderStateRes, services};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
+use tokio::time::timeout;
 
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, SHELL, UI_SERVICE};
@@ -187,6 +191,7 @@ struct Fixture {
     settings: Value,
     session: Value,
     providers: Value,
+    events: Value,
     errors: VecDeque<&'static str>,
     calls: Vec<Value>,
     writes: Vec<Value>,
@@ -201,6 +206,9 @@ impl Default for Fixture {
             settings: Value::Null,
             session: json!({"id":"s","title":"Original"}),
             providers: json!(state()),
+            events: json!({"events":[
+                {"session_id":"s","kind":"context_message","seq":1,"payload":{}},event(2),event(3)
+            ]}),
             errors: VecDeque::new(),
             calls: vec![],
             writes: vec![],
@@ -231,11 +239,7 @@ impl Fixture {
             (services::STORAGE, "kv_get") => return Ok(json!({"value":self.settings})),
             (services::STORAGE, "kv_put") => self.settings = input["value"].clone(),
             (services::SESSION, "get_session") => return Ok(json!({"session":self.session})),
-            (services::SESSION, "get_events") => {
-                return Ok(json!({"events":[
-                    {"session_id":"s","kind":"context_message","seq":1,"payload":{}},event(2),event(3)
-                ]}));
-            }
+            (services::SESSION, "get_events") => return Ok(self.events.clone()),
             (services::SESSION, "set_title") => {
                 let updated = (!input["only_if_not_manual"].as_bool().unwrap()
                     || self.session["title_source"] != "manual")
@@ -444,4 +448,117 @@ async fn replay_does_not_schedule_naming_but_live_and_explicit_requests_work() {
         .await
         .unwrap();
     assert_eq!(host.lock().unwrap().calls.len(), 2);
+}
+
+#[tokio::test]
+async fn title_request_generates_from_supplied_prompt_immediately() {
+    let host = Mock::default();
+    let request =
+        api::parse_request(br#"{"session_id":"s","content":"Explain the cloud title flow"}"#)
+            .expect("title request");
+    api::request(&host, request).await.unwrap();
+    let f = host.lock().unwrap();
+    assert_eq!(f.calls.len(), 1);
+    assert_eq!(
+        f.calls[0]["messages"][1]["content"],
+        "Explain the cloud title flow"
+    );
+    assert_eq!(
+        f.writes,
+        [json!({
+            "id":"s","title":"Fresh thread name","source":"auto",
+            "only_if_not_manual":true,"expected_title":"Original"
+        })]
+    );
+    assert_eq!(f.session["title_source"], "auto");
+}
+
+#[tokio::test]
+async fn empty_first_message_falls_back_to_seed_title() {
+    let host = Mock::default();
+    {
+        let mut f = host.lock().unwrap();
+        f.session = json!({"id":"s","title":"Image: shot.png"});
+        f.events = json!({"events":[{
+            "session_id":"s","kind":"user_message","seq":1,
+            "payload":{"content":"  ","images":[{"name":"shot.png"}]}
+        }]});
+    }
+    auto(&host, 1).await.unwrap();
+    let f = host.lock().unwrap();
+    assert_eq!(f.calls.len(), 1);
+    assert_eq!(f.calls[0]["messages"][1]["content"], "Image: shot.png");
+    assert_eq!(f.session["title"], "Fresh thread name");
+}
+
+struct GatedHost {
+    inner: Mock,
+    gate_events: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+
+impl Default for GatedHost {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(Fixture::default()),
+            gate_events: AtomicBool::new(false),
+            entered: Notify::new(),
+            release: Notify::new(),
+        }
+    }
+}
+
+impl Host for GatedHost {
+    fn call<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Value,
+    ) -> HostFuture<'a, Result<Value, HostError>> {
+        Box::pin(async move {
+            if service == services::SESSION
+                && method == "get_events"
+                && self.gate_events.load(Ordering::Acquire)
+            {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.lock().unwrap().handle(service, method, input)
+        })
+    }
+
+    fn emit<'a>(&'a self, _: &'a str, _: Value) -> HostFuture<'a, Result<(), HostError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn stale_first_message_event_cannot_generate_a_second_title() {
+    let host = Arc::new(GatedHost::default());
+    host.gate_events.store(true, Ordering::Release);
+    let event_host = Arc::clone(&host);
+    let pending = tokio::spawn(async move {
+        let trigger = api::trigger(event(2).to_string().as_bytes()).expect("trigger");
+        api::automatic(event_host.as_ref(), trigger).await
+    });
+    timeout(Duration::from_secs(3), host.entered.notified())
+        .await
+        .expect("automatic trigger reads the first message");
+    let request = api::parse_request(br#"{"session_id":"s","content":"Immediate title"}"#)
+        .expect("title request");
+    api::request(host.as_ref(), request).await.unwrap();
+    assert_eq!(host.inner.lock().unwrap().calls.len(), 1);
+    host.release.notify_one();
+    let result = timeout(Duration::from_secs(3), pending)
+        .await
+        .expect("stale trigger finishes")
+        .unwrap()
+        .unwrap();
+    assert!(result.is_null());
+    let f = host.inner.lock().unwrap();
+    assert_eq!(f.calls.len(), 1);
+    assert_eq!(f.session["title"], "Fresh thread name");
+    assert_eq!(f.session["title_source"], "auto");
+    assert_eq!(f.activity["sessions"], json!({}));
 }

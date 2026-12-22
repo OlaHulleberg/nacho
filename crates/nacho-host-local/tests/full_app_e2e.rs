@@ -155,10 +155,21 @@ async fn scenario_2_wasm_plugin_hotswap_under_active_cloud_turn() {
     init_test_result(res);
 }
 
+async fn disable_thread_titles(driver: &AppDriver) -> Result<(), String> {
+    let disabled = driver
+        .act("service.ui.thread_titles", "set_mode", json!("off"))
+        .await?;
+    if disabled["ok"] != true {
+        return Err(format!("failed to disable thread titles: {disabled}"));
+    }
+    Ok(())
+}
+
 async fn run_scenario_2() -> Result<(), String> {
     let driver = AppDriver::start_hermetic(HermeticConfig::default()).await?;
     driver.complete_cloud_onboarding().await?;
     ensure_cloud_acp_ready(&driver).await?;
+    disable_thread_titles(&driver).await?;
 
     let acp_remote_bytes = build_wasm_bytes(&ACP_REMOTE_WASM)?;
     let codex_bytes = build_wasm_bytes(&ACP_HARNESS_CODEX_WASM)?;

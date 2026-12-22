@@ -6,6 +6,7 @@ use nacho_contracts::file_store::AttachmentRef;
 use nacho_contracts::llm::ImageAttachment;
 use nacho_contracts::runtime::SetThreadRuntimeReq;
 use nacho_contracts::services;
+use nacho_contracts::topics;
 use nacho_contracts::session::{
     AppendEventReq, CreateSessionReq, ForkSessionReq, GetEventsReq, GetEventsRes, ListSessionsRes,
     SessionMeta,
@@ -197,7 +198,12 @@ async fn start_turn<H: Host>(
         files,
     } = input;
     let seed = title_seed(prompt, &images, &files);
-    let session_id = prepare_session(host, studio, &seed, &resolved).await?;
+    let content = if prompt.trim().is_empty() {
+        seed.as_str()
+    } else {
+        prompt
+    };
+    let session_id = prepare_session(host, studio, &seed, Some(content), &resolved).await?;
     let effective_prompt = match commands::run(host, &session_id, prompt).await {
         SlashOutcome::Send(text) => text,
         SlashOutcome::Failed(message) => {
@@ -262,7 +268,12 @@ async fn publish_prompt<H: Host>(
     resolved: &providers::Resolved,
 ) -> Result<(String, u64), HostError> {
     let seed = title_seed(input.text, &input.images, &input.files);
-    let session_id = prepare_session(host, studio, &seed, resolved).await?;
+    let content = if input.text.trim().is_empty() {
+        seed.as_str()
+    } else {
+        input.text
+    };
+    let session_id = prepare_session(host, studio, &seed, Some(content), resolved).await?;
     let after_seq =
         pending::save(host, &session_id, input.text, &input.images, &input.files).await?;
     studio.status_banner = None;
@@ -487,6 +498,7 @@ async fn prepare_session<H: Host>(
     host: &H,
     studio: &mut StudioState,
     prompt: &str,
+    title_request: Option<&str>,
     resolved: &providers::Resolved,
 ) -> Result<String, HostError> {
     if let Some(id) = &studio.selected_session_id {
@@ -503,6 +515,14 @@ async fn prepare_session<H: Host>(
         ));
     }
     let session_id = create_session(host, prompt).await?;
+    if let Some(content) = title_request {
+        let _ = host
+            .emit(
+                topics::THREAD_TITLE_REQUEST,
+                json!({"session_id": &session_id, "content": content}),
+            )
+            .await;
+    }
     let thread_model = providers::ThreadModel {
         provider_id: state.active_provider_id.clone(),
         model: resolved.config.model.clone(),
