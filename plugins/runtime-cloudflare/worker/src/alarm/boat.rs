@@ -26,6 +26,51 @@ pub(super) fn read(storage: &Storage, namespace: &str, key: &str) -> Result<Valu
     Ok(crate::storage_do::read_kv(&storage.sql(), namespace, key)?.unwrap_or(Value::Null))
 }
 
+const ACTIVE_RENEW_TTL_SECS: u64 = 900;
+const RENEW_RETRY_DELAY_MS: u64 = 350;
+
+fn is_retryable_renew_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 520..=524)
+}
+
+fn parse_grant(vm: &str, response: &HttpResponse) -> Result<Grant, KernelError> {
+    if !(200..300).contains(&response.status) {
+        return Err(failure(&format!(
+            "VM renewal denied (HTTP {})",
+            response.status
+        )));
+    }
+    let value: Value =
+        serde_json::from_str(&response.body).map_err(|_| failure("Invalid VM grant"))?;
+    let record = value.get("sandbox").unwrap_or(&value);
+    let state = record["state"].as_str().unwrap_or_default();
+    if record["id"].as_str().is_some_and(|id| id != vm)
+        || (!state.is_empty() && !is_active_state(state) && !is_waking_state(state))
+    {
+        return Err(failure("VM identity or state changed"));
+    }
+    let archive_field = record
+        .get("archiveAfter")
+        .or_else(|| value.get("archiveAfter"));
+    match archive_field {
+        Some(Value::String(raw)) if !raw.trim().is_empty() => {
+            let expires = js_sys::Date::parse(raw) as u64;
+            if expires <= now() {
+                return Err(failure("Expired VM grant"));
+            }
+            Ok(Grant {
+                archive_after: raw.to_owned(),
+                expires,
+            })
+        }
+        Some(Value::Null) | None => Ok(Grant {
+            archive_after: String::new(),
+            expires: now().saturating_add(ACTIVE_RENEW_TTL_SECS * 1_000),
+        }),
+        _ => Err(failure("Invalid VM archive deadline")),
+    }
+}
+
 impl Connection {
     pub fn load(storage: &Storage, env: &worker::Env, shared: bool) -> Result<Self, KernelError> {
         let mut cfg = if shared {
@@ -85,34 +130,16 @@ impl Connection {
     }
 
     pub async fn renew(&self, vm: &str) -> Result<Grant, KernelError> {
-        let response = self
-            .send("PATCH", vm, json!({"ttlSeconds": 300, "extendOnly": true}))
-            .await?;
-        if !(200..300).contains(&response.status) {
-            return Err(failure("VM renewal denied"));
-        }
-        let value: Value =
-            serde_json::from_str(&response.body).map_err(|_| failure("Invalid VM grant"))?;
-        let record = value.get("sandbox").unwrap_or(&value);
-        let state = record["state"].as_str().unwrap_or_default();
-        if record["id"].as_str().is_some_and(|id| id != vm)
-            || (!state.is_empty() && !is_active_state(state) && !is_waking_state(state))
-        {
-            return Err(failure("VM identity or state changed"));
-        }
-        let archive_after = record
-            .get("archiveAfter")
-            .or_else(|| value.get("archiveAfter"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| failure("Missing VM archive deadline"))?;
-        let expires = js_sys::Date::parse(archive_after) as u64;
-        if expires <= now() {
-            return Err(failure("Expired VM grant"));
-        }
-        Ok(Grant {
-            archive_after: archive_after.to_owned(),
-            expires,
-        })
+        let body = json!({"ttlSeconds": ACTIVE_RENEW_TTL_SECS, "extendOnly": true});
+        let first = self.send("PATCH", vm, body.clone()).await;
+        let response = match first {
+            Ok(resp) if !is_retryable_renew_status(resp.status) => resp,
+            Ok(_) | Err(_) => {
+                worker::Delay::from(std::time::Duration::from_millis(RENEW_RETRY_DELAY_MS)).await;
+                self.send("PATCH", vm, body).await?
+            }
+        };
+        parse_grant(vm, &response)
     }
 }
 

@@ -52,13 +52,14 @@ pub(super) struct ToolResult {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct ToolIndex {
+pub(super) struct ToolIndex<'a> {
+    image_results: BTreeMap<u64, &'a Value>,
     pub(super) results: BTreeMap<u64, ToolResult>,
     pub(super) duplicate_calls: BTreeSet<u64>,
     pub(super) duplicate_ids: BTreeSet<u64>,
 }
 
-impl ToolIndex {
+impl ToolIndex<'_> {
     pub(super) fn result(&self, event: &SessionEvent) -> Option<&ToolResult> {
         self.results.get(&event.seq)
     }
@@ -184,7 +185,7 @@ fn render_events(
 }
 
 struct EventRenderState<'a> {
-    tools: &'a ToolIndex,
+    tools: &'a ToolIndex<'a>,
     plan: &'a subagents::GroupPlan,
     providers: &'a ProvidersView,
     now_ms: u64,
@@ -291,7 +292,7 @@ fn flush_assistant_turn(turn_items: &mut Vec<UiNode>, out: &mut Vec<UiNode>) {
 }
 
 struct ToolRunCtx<'a> {
-    tools: &'a ToolIndex,
+    tools: &'a ToolIndex<'a>,
     plan: &'a subagents::GroupPlan,
     providers: &'a ProvidersView,
     now_ms: u64,
@@ -339,10 +340,13 @@ fn build_tool_rows(
         }
         match FileKind::of(event) {
             Some(kind) if emitted_files.insert(kind) => {
-                rows.push(file_kind_row(batch, ctx, kind));
+                push_file_rows(batch, ctx, kind, &mut rows);
             }
             Some(_) => {}
-            None => rows.push(tool_call(event, ctx.tools)),
+            None => {
+                rows.push(tool_call(event, ctx.tools));
+                push_tool_images(&[event], ctx.tools, &mut rows);
+            }
         }
     }
     rows
@@ -397,7 +401,27 @@ impl FileKind {
     }
 }
 
-fn file_kind_row(batch: &[&SessionEvent], ctx: &ToolRunCtx<'_>, kind: FileKind) -> UiNode {
+fn push_tool_images(calls: &[&SessionEvent], tools: &ToolIndex, rows: &mut Vec<UiNode>) {
+    let images: Vec<_> = calls
+        .iter()
+        .filter_map(|call| tools.image_results.get(&call.seq))
+        .flat_map(|payload| payload_images(payload))
+        .collect();
+    if !images.is_empty() {
+        rows.push(UiNode::ImageGallery {
+            id: tools.ui_id(calls[0], "tool-imgs"),
+            images,
+            thumb_size: Some(112),
+        });
+    }
+}
+
+fn push_file_rows(
+    batch: &[&SessionEvent],
+    ctx: &ToolRunCtx<'_>,
+    kind: FileKind,
+    rows: &mut Vec<UiNode>,
+) {
     let group: Vec<_> = batch
         .iter()
         .copied()
@@ -406,9 +430,11 @@ fn file_kind_row(batch: &[&SessionEvent], ctx: &ToolRunCtx<'_>, kind: FileKind) 
         })
         .collect();
     if group.len() == 1 {
-        return tool_call(group[0], ctx.tools);
+        rows.push(tool_call(group[0], ctx.tools));
+    } else {
+        rows.push(file_group(&group, ctx.tools, kind));
     }
-    file_group(&group, ctx.tools, kind)
+    push_tool_images(&group, ctx.tools, rows);
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -519,7 +545,7 @@ fn file_group_trailing(kind: FileKind, stats: &FileGroupStats) -> String {
     }
 }
 
-fn collect_tools(events: &[SessionEvent]) -> ToolIndex {
+fn collect_tools(events: &[SessionEvent]) -> ToolIndex<'_> {
     let mut index = ToolIndex::default();
     let mut pending: BTreeMap<&str, u64> = BTreeMap::new();
     let mut used_ids: BTreeSet<&str> = BTreeSet::new();
@@ -541,6 +567,10 @@ fn collect_tools(events: &[SessionEvent]) -> ToolIndex {
                     && let Ok(mut result) = ToolResult::deserialize(&event.payload["result"])
                 {
                     result.ok = result.ok.or_else(|| event.payload["ok"].as_bool());
+                    let payload = &event.payload["result"];
+                    if is_ok(&result) && payload["images"].is_array() {
+                        index.image_results.insert(call_seq, payload);
+                    }
                     index.results.insert(call_seq, result);
                 }
             }
@@ -599,7 +629,7 @@ fn content(payload: &Value) -> String {
         .to_owned()
 }
 
-fn user_images(payload: &Value) -> Vec<ImageAttachment> {
+fn payload_images(payload: &Value) -> Vec<ImageAttachment> {
     payload["images"]
         .as_array()
         .into_iter()
@@ -658,7 +688,7 @@ fn mention_display_name(token: &str) -> Option<&str> {
 }
 
 fn user_message(event: &SessionEvent) -> UiNode {
-    let images = user_images(&event.payload);
+    let images = payload_images(&event.payload);
     let names = event.payload["attachments"]
         .as_array()
         .into_iter()
@@ -1011,7 +1041,8 @@ mod tests {
             value["children"][0]["children"][0]["value"],
             "$ echo sample"
         );
-        let stopped = collect_tools(&[call.clone(), event(2, "cancelled", Value::Null)]);
+        let events = [call.clone(), event(2, "cancelled", Value::Null)];
+        let stopped = collect_tools(&events);
         assert_eq!(json!(tool_call(&call, &stopped))["trailing"], "stopped");
         let failure = event(
             2,
@@ -1020,7 +1051,8 @@ mod tests {
                 "call_id":"command","ok":false,"result":{"summary":"Could not start"}
             }),
         );
-        let failed = collect_tools(&[call.clone(), failure]);
+        let events = [call.clone(), failure];
+        let failed = collect_tools(&events);
         let row = json!(tool_call(&call, &failed));
         assert_eq!(row["trailing"], "failed");
         assert_eq!(row["tone"], "danger");
@@ -1192,6 +1224,53 @@ mod tests {
             pinned: Vec::new(),
             engine: None,
         }
+    }
+
+    fn image_result(seq: u64, id: &str) -> SessionEvent {
+        event(seq, "tool_result", json!({
+            "call_id": id, "ok": true,
+            "result": {"output": "metadata", "images": [{
+                "id": id, "name": format!("{id}.png"), "mime_type": "image/png",
+                "size_bytes": 8, "data_base64": "iVBORw0KGgo="
+            }]}
+        }))
+    }
+
+    #[test]
+    fn grouped_image_reads_show_one_gallery_outside_the_collapsed_cards_in_call_order() {
+        let history = [
+            event(1, "tool_call", json!({"call_id":"a", "name":"mcp__nacho__read_file"})),
+            event(2, "tool_call", json!({"call_id":"b", "name":"read_file"})),
+            image_result(3, "b"),
+            image_result(4, "a"),
+        ];
+        let tree = json!(build(&history, &BTreeMap::new(), &providers()));
+        let group = find_node(&tree, "collapsible", "Read 2 files").unwrap();
+        assert_eq!(group["default_open"], false);
+        assert_eq!(count_type(group, "image_gallery"), 0);
+        assert_eq!(count_type(&tree, "image_gallery"), 1);
+        let gallery = &tree[0]["children"][0]["children"][1];
+        assert_eq!(gallery["type"], "image_gallery");
+        assert_eq!(gallery["images"][0]["name"], "a.png");
+        assert_eq!(gallery["images"][1]["name"], "b.png");
+        assert_eq!(tree.to_string().matches("iVBORw0KGgo=").count(), 2);
+    }
+
+    #[test]
+    fn single_tool_images_keep_text_and_ignore_failed_or_malformed_results() {
+        let call = event(1, "tool_call", json!({"call_id":"a", "name":"inspect"}));
+        let render = |result| json!(build(&[call.clone(), result], &BTreeMap::new(), &providers()));
+        let mut result = image_result(2, "a");
+        let tree = render(result.clone());
+        assert_eq!(count_type(&tree, "image_gallery"), 1);
+        assert!(tree.to_string().contains("metadata"));
+        result.payload["ok"] = json!(false);
+        assert_eq!(count_type(&render(result.clone()), "image_gallery"), 0);
+        result.payload["ok"] = json!(true);
+        result.payload["result"]["images"] = json!([{}]);
+        let tree = render(result);
+        assert_eq!(count_type(&tree, "image_gallery"), 0);
+        assert!(tree.to_string().contains("metadata"));
     }
 
     fn edit_events(seq: u64, id: &str, path: &str) -> Vec<SessionEvent> {

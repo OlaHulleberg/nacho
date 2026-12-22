@@ -64,13 +64,14 @@ pub(crate) async fn dispatch<H: Host>(
 pub(crate) const ENGINE_ICON_SVG: &str = include_str!("../icon.svg");
 pub(crate) const APPROVAL_RESUME_TOPIC: &str = "loop.approval.resume";
 pub(crate) const FOLLOWUP_RESUME_TOPIC: &str = "loop.followup.resume";
+pub(crate) const EXTERNAL_RECOVERY_TOPIC: &str = "loop.external.recovery";
 
 pub(crate) async fn handle_event<H: Host>(
     host: &H,
     topic: &str,
     payload: Value,
 ) -> Result<(), HostError> {
-    if topic == APPROVAL_RESUME_TOPIC {
+    if topic == APPROVAL_RESUME_TOPIC || topic == EXTERNAL_RECOVERY_TOPIC {
         let request: ResumeReq = decode(payload)?;
         let _ = driver::resume(host, request).await?;
         return Ok(());

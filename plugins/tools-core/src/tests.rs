@@ -106,8 +106,18 @@ impl FakeHost {
             }
             (services::EXEC, "read_container_file") => {
                 assert_eq!(input["session_id"], "s1");
-                assert_eq!(input["path"], "plot.png");
-                Ok(json!({"size_bytes":2,"bytes_base64":"/wA="}))
+                match input["path"].as_str() {
+                    Some("plot.png") => Ok(json!({"size_bytes":2,"bytes_base64":"/wA="})),
+                    Some("dist/shot.PNG") => Ok(json!({
+                        "size_bytes":68,
+                        "bytes_base64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII="
+                    })),
+                    _ => panic!("unexpected binary read: {input}"),
+                }
+            }
+            (services::FS_LOCAL, "read_bytes") => {
+                self.fs_ready()?;
+                Err(HostError::new("fs", "local read denied"))
             }
             (services::FS_LOCAL, "read") => self.fs_read(input),
             (services::FS_LOCAL, "write") => self.fs_write(input),
@@ -554,6 +564,37 @@ fn container_outputs_store_raw_bytes_without_echoing_them() {
     assert!(!file.to_string().contains("/wA="));
     let req = json!({"session_id":"s1", "id":file["id"]});
     assert_eq!(call(&host, "read_attachment", req).unwrap()["bytes_base64"], "/wA=");
+}
+
+#[test]
+fn read_file_returns_validated_sandbox_images_separately_from_text() {
+    for host in [FakeHost::without_project(), FakeHost::without_fs()] {
+        let response = invoke(&host, "read_file", json!({"path": "./dist/shot.PNG"}));
+        assert!(response.ok, "{}", response.output);
+        assert!(response.output.is_empty());
+        assert_eq!(response.file_path.as_deref(), Some("dist/shot.PNG"));
+        assert_eq!(response.images.len(), 1);
+        let image = &response.images[0];
+        assert_eq!(image.name, "shot.PNG");
+        assert_eq!(image.mime_type, "image/png");
+        assert_eq!(image.size_bytes, 68);
+        assert!(image.data_base64.starts_with("iVBOR"));
+        assert!(!image.id.is_empty());
+        assert!(host.outputs.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn image_reads_reject_unsafe_paths_bad_bytes_and_local_access_errors() {
+    let host = FakeHost::without_project();
+    for path in ["../shot.png", "/shot.jpg", ".hidden.gif", "plot.png"] {
+        let response = invoke(&host, "read_file", json!({"path": path}));
+        assert!(!response.ok);
+        assert!(response.images.is_empty());
+    }
+    let response = invoke(&FakeHost::new(), "read_file", json!({"path":"dist/shot.PNG"}));
+    assert!(!response.ok);
+    assert!(response.output.contains("local read denied"));
 }
 
 #[test]

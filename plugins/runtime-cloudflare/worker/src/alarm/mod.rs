@@ -8,7 +8,7 @@ use nacho_kernel::KernelError;
 mod boat;
 #[cfg(target_arch = "wasm32")]
 mod bridge;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(test, target_arch = "wasm32"))]
 mod schedule;
 #[cfg(target_arch = "wasm32")]
 mod timer;
@@ -44,6 +44,10 @@ pub(crate) const ALARM_RESCHEDULE_MS: u64 = 1_000;
 const TRANSITION_LEASE_MS: u64 = 25_000;
 #[cfg(target_arch = "wasm32")]
 const KEY: &str = "alarm-schedule-v1";
+#[cfg(target_arch = "wasm32")]
+const HEARTBEAT_KEY: &str = "last-turn-heartbeat-v1";
+#[cfg(target_arch = "wasm32")]
+const HEARTBEAT_PERSIST_INTERVAL_MS: u64 = 25_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AlarmBudget {
@@ -183,6 +187,7 @@ pub(crate) struct Owner {
     env: Env,
     pool: bool,
     last_turn: Arc<AtomicU64>,
+    last_persisted_turn: AtomicU64,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -292,7 +297,30 @@ impl Owner {
             env: env.clone(),
             pool,
             last_turn,
+            last_persisted_turn: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) async fn note_turn_heartbeat(&self, at: u64) {
+        self.last_turn.store(at, Ordering::Relaxed);
+        let prev = self.last_persisted_turn.load(Ordering::Relaxed);
+        if at.saturating_sub(prev) < HEARTBEAT_PERSIST_INTERVAL_MS {
+            return;
+        }
+        self.last_persisted_turn.store(at, Ordering::Relaxed);
+        let _ = self.storage.put(HEARTBEAT_KEY, at).await;
+    }
+
+    async fn is_turn_active(&self, at: u64) -> bool {
+        let mut last = self.last_turn.load(Ordering::Relaxed);
+        if last == 0
+            && let Ok(Some(saved)) = self.storage.get::<u64>(HEARTBEAT_KEY).await
+        {
+            self.last_turn.store(saved, Ordering::Relaxed);
+            self.last_persisted_turn.store(saved, Ordering::Relaxed);
+            last = saved;
+        }
+        last != 0 && crate::busy::recent(Some(last), at)
     }
 
     pub(crate) async fn schedule_detached(
@@ -615,6 +643,39 @@ impl Owner {
         Ok(LeaseCheck::ok())
     }
 
+    async fn renew_due_lease(
+        &self,
+        schedule: &mut Schedule,
+        vm: &str,
+        scope: &str,
+        now: u64,
+    ) -> Result<Option<u64>, KernelError> {
+        let cfg = self.connection(vm, scope);
+        if let Some(lease) = schedule.leases.get_mut(vm) {
+            lease.renew_at = now + 10_000;
+        }
+        self.save(schedule).await?;
+        match cfg {
+            Ok(cfg) => match cfg.renew(vm).await {
+                Ok(grant) => {
+                    let expires = grant.expires;
+                    if let Some(lease) = schedule.leases.get_mut(vm) {
+                        lease.renewed(grant, now);
+                    }
+                    Ok(Some(expires))
+                }
+                Err(err) => {
+                    worker::console_warn!("VM renewal failed for {}: {}; retry scheduled", vm, err);
+                    Ok(None)
+                }
+            },
+            Err(err) => {
+                worker::console_warn!("VM renewal skipped for {}: {}; retry scheduled", vm, err);
+                Ok(None)
+            }
+        }
+    }
+
     async fn check(
         &self,
         vm: &str,
@@ -624,22 +685,21 @@ impl Owner {
         let mut schedule = self.load().await?;
         let next = schedule.next_epoch();
         let now = now();
+        let active_turn = self.is_turn_active(now).await;
         let Some(lease) = schedule.leases.get_mut(vm) else {
             return Ok(LeaseCheck::ok());
         };
         if lease.owner_epoch != epoch || lease.next_alarm() > now {
             return Ok(LeaseCheck::ok());
         }
-        let last_turn = self.last_turn.load(Ordering::Relaxed);
-        let active_turn = last_turn != 0 && crate::busy::recent(Some(last_turn), now);
         if active_turn {
-            lease.hold_active(now.saturating_add(MAX_OPERATION));
+            lease.keep_alive(now.saturating_add(MAX_OPERATION), now);
         }
-        lease.expire(now);
+        lease.expire_with_activity(now, active_turn);
         lease.owner_epoch = next;
         let scope = lease.scope.clone();
         let mut idle_maintenance = false;
-        if lease.idle_at.is_some_and(|idle| idle <= now) {
+        if !active_turn && lease.idle_at.is_some_and(|idle| idle <= now) {
             match idle_action {
                 IdleAction::Stop => return self.stop_idle(&mut schedule, vm, &scope).await,
                 IdleAction::Hold => lease.idle_at = Some(now + 60_000),
@@ -649,21 +709,12 @@ impl Owner {
                 }
             }
         }
-        let cfg = self.connection(vm, &scope);
-        let mut renewed_expiry = None;
-        if lease.renew_at <= now {
-            lease.renew_at = now + 10_000;
-            self.save(&mut schedule).await?;
-            if let Ok(cfg) = cfg
-                && let Ok(grant) = cfg.renew(vm).await
-                && let Some(lease) = schedule.leases.get_mut(vm)
-            {
-                renewed_expiry = Some(grant.expires);
-                lease.renewed(grant, now);
-            } else {
-                worker::console_warn!("VM renewal failed, retry scheduled");
-            }
-        }
+        let renew_due = lease.renew_at <= now;
+        let renewed_expiry = if renew_due {
+            self.renew_due_lease(&mut schedule, vm, &scope, now).await?
+        } else {
+            None
+        };
         self.save(&mut schedule).await?;
         if let Some(expires) = renewed_expiry {
             self.record_vm_expiry(vm, Some(expires));

@@ -35,7 +35,7 @@ struct Args {
     source: Source,
 }
 
-fn filename(path: &str) -> Result<&str, HostError> {
+pub(super) fn filename(path: &str) -> Result<&str, HostError> {
     let name = path.rsplit('/').next().unwrap_or_default();
     if path.len() > 1024
         || name.len() > 200
@@ -53,11 +53,10 @@ fn filename(path: &str) -> Result<&str, HostError> {
     Ok(name)
 }
 
-fn mime(name: &str) -> &'static str {
+pub(super) fn mime(name: &str) -> &'static str {
     match name
-        .rsplit('.')
-        .next()
-        .unwrap_or_default()
+        .rsplit_once('.')
+        .map_or("", |(_, extension)| extension)
         .to_ascii_lowercase()
         .as_str()
     {
@@ -101,14 +100,24 @@ fn checked_bytes(data: ReadBytesRes) -> Result<Vec<u8>, HostError> {
     Ok(bytes)
 }
 
+pub(super) async fn local_bytes(
+    host: &impl Host,
+    req: &ReadFileReq,
+) -> Result<Option<ReadBytesRes>, HostError> {
+    let Some(project) = super::project_info(host, &req.session_id).await else {
+        return Ok(None);
+    };
+    let local = json!({"root": project.root_path, "path": req.path});
+    match call_json(host, services::FS_LOCAL, "read_bytes", &local).await {
+        Ok(data) => Ok(Some(data)),
+        Err(err) if super::service_unavailable(&err, services::FS_LOCAL) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 async fn workspace(host: &impl Host, req: &ReadFileReq) -> Result<Vec<u8>, HostError> {
-    if let Some(project) = super::project_info(host, &req.session_id).await {
-        let local = json!({"root": project.root_path, "path": req.path});
-        match call_json(host, services::FS_LOCAL, "read_bytes", &local).await {
-            Ok(data) => return checked_bytes(data),
-            Err(err) if super::service_unavailable(&err, services::FS_LOCAL) => {}
-            Err(err) => return Err(err),
-        }
+    if let Some(data) = local_bytes(host, req).await? {
+        return checked_bytes(data);
     }
     let request = ExecWorkspaceReq {
         session_id: req.session_id.clone(),

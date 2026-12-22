@@ -8,7 +8,7 @@ use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
 use std::sync::Arc;
 #[cfg(target_arch = "wasm32")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
 #[cfg(target_arch = "wasm32")]
 use crate::{
@@ -585,7 +585,6 @@ pub struct NachoSessionDo {
     account_ready: std::cell::Cell<bool>,
     fast_tables_ready: std::cell::Cell<bool>,
     last_turn: Rc<std::cell::Cell<Option<u64>>>,
-    turn_heartbeat: Arc<AtomicU64>,
     vfs_tracker_ready: std::cell::Cell<bool>,
     origin: Arc<std::sync::OnceLock<String>>,
     kernel: std::cell::OnceCell<Kernel>,
@@ -1094,7 +1093,7 @@ impl NachoSessionDo {
             ("POST", "/internal/turn-heartbeat") => {
                 let now = js_sys::Date::now() as u64;
                 self.last_turn.set(Some(now));
-                self.turn_heartbeat.store(now, Ordering::Relaxed);
+                self.alarms.note_turn_heartbeat(now).await;
                 return json_response(&true, 200).map(Some);
             }
             ("GET", "/pool/busy") => {
@@ -1358,7 +1357,6 @@ impl DurableObject for NachoSessionDo {
             account_ready: Default::default(),
             fast_tables_ready: Default::default(),
             last_turn: last_turn.clone(),
-            turn_heartbeat: turn_heartbeat.clone(),
             vfs_tracker_ready: std::cell::Cell::new(false),
             origin: Arc::default(),
             kernel: std::cell::OnceCell::new(),

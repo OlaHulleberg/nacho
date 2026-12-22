@@ -1234,3 +1234,197 @@ fn concurrent_worker_enqueues_retry_a_conflicting_snapshot() {
     assert_eq!(result.items[0].content, "two");
     assert_eq!(result.items[1].content, "one");
 }
+
+#[derive(Default)]
+struct RecoveryHost {
+    inner: ExternalHost,
+    timers: Mutex<Vec<nacho_contracts::timer::ScheduleTimerReq>>,
+    cancelled_timers: Mutex<Vec<String>>,
+    resume_requests: Mutex<Vec<ExternalTurnReq>>,
+    resume_replies: Mutex<Vec<Result<ExternalTurnRes, HostError>>>,
+}
+
+impl Host for RecoveryHost {
+    fn call<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Value,
+    ) -> HostFuture<'a, Result<Value, HostError>> {
+        Box::pin(async move {
+            if service == services::TIMER && method == "schedule" {
+                let req: nacho_contracts::timer::ScheduleTimerReq = decode(input)?;
+                let timer_id = req.timer_id.clone().unwrap_or_else(|| "timer".into());
+                let delay_ms = req.delay_ms;
+                self.timers.lock().unwrap().push(req);
+                return encode(&nacho_contracts::timer::ScheduleTimerRes { timer_id, delay_ms });
+            }
+            if service == services::TIMER && method == "cancel" {
+                let req: nacho_contracts::timer::CancelTimerReq = decode(input)?;
+                self.cancelled_timers.lock().unwrap().push(req.timer_id);
+                return encode(&nacho_contracts::timer::CancelTimerRes { cancelled: true });
+            }
+            if service == EXT_SERVICE && method == "resume_external_turn" {
+                self.resume_requests.lock().unwrap().push(decode(input)?);
+                let reply = self
+                    .resume_replies
+                    .lock()
+                    .unwrap()
+                    .remove(0);
+                return encode(&reply?);
+            }
+            self.inner.call(service, method, input).await
+        })
+    }
+
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<Value, HostError>> {
+        self.inner.emit(topic, data)
+    }
+}
+
+fn recovery_request(session_id: &str) -> nacho_contracts::agent::RunTurnReq {
+    let mut req = request(4, None);
+    req.session_id = session_id.to_owned();
+    req
+}
+
+fn recovery_checkpoint(host: &RecoveryHost, session_id: &str) -> nacho_contracts::agent::LoopCheckpoint {
+    block_on(store::load(host, session_id))
+        .unwrap()
+        .expect("checkpoint")
+}
+
+#[test]
+fn recoverable_external_stall_schedules_alarm_and_recovers_without_duplicate_user_message() {
+    let sid = "recovery-ok";
+    let host = RecoveryHost::default();
+    host.inner
+        .set_error("http_timeout", "SSE stream stalled after 45s without data");
+    host.resume_replies.lock().unwrap().push(Ok(ExternalTurnRes {
+        answer: "finished after reconnect".to_owned(),
+        prompt_tokens: None,
+        context_window: None,
+    }));
+
+    let first = block_on(driver::run_turn(&host, recovery_request(sid))).expect("scheduled");
+    assert_eq!(
+        first.phase,
+        LoopPhase::PendingExternal {
+            service: EXT_SERVICE.to_owned()
+        }
+    );
+    assert!(
+        !event_kinds(&host.inner.fake).iter().any(|k| k == "error"),
+        "recoverable stall must not emit a permanent error event"
+    );
+    let status = block_on(store::status(&host, sid)).unwrap();
+    assert!(status.running);
+    assert_eq!(
+        status.detail.as_deref(),
+        Some("Reconnecting to agent (retry 1/4)...")
+    );
+    block_on(store::reset_stale_running(&host));
+    assert!(block_on(store::status(&host, sid)).unwrap().running);
+
+    let scheduled = host.timers.lock().unwrap().clone();
+    assert_eq!(scheduled.len(), 1);
+    assert_eq!(scheduled[0].topic, api::EXTERNAL_RECOVERY_TOPIC);
+    assert_eq!(
+        scheduled[0].timer_id.as_deref(),
+        Some("external-recovery:recovery-ok")
+    );
+
+    block_on(api::handle_event(
+        &host,
+        &scheduled[0].topic,
+        scheduled[0].payload.clone(),
+    ))
+    .expect("recovery resume");
+
+    let resume_reqs = host.resume_requests.lock().unwrap();
+    assert_eq!(resume_reqs.len(), 1);
+    assert!(resume_reqs[0].prompt.contains("hello"));
+    assert_eq!(
+        recovery_checkpoint(&host, sid).phase,
+        LoopPhase::Completed {
+            answer: "finished after reconnect".to_owned()
+        }
+    );
+    assert!(!block_on(store::status(&host, sid)).unwrap().running);
+    assert_eq!(user_messages(&host.inner), ["hello"]);
+}
+
+#[test]
+fn recoverable_external_error_fails_cleanly_after_retry_budget_exhausted() {
+    let sid = "recovery-exhausted";
+    let host = RecoveryHost::default();
+    host.inner.set_error(
+        "boat_vm_ready_timeout",
+        "Boat VM bx_1 did not finish stopping within 90000ms (last state: `archiving`)",
+    );
+    for _ in 0..4 {
+        host.resume_replies
+            .lock()
+            .unwrap()
+            .push(Err(HostError::new(
+                "boat_vm_ready_timeout",
+                "Boat VM bx_1 did not finish stopping within 90000ms (last state: `archiving`)",
+            )));
+    }
+
+    let first = block_on(driver::run_turn(&host, recovery_request(sid))).expect("attempt 1");
+    assert!(matches!(first.phase, LoopPhase::PendingExternal { .. }));
+
+    for attempt in 1..=4 {
+        let timer = host.timers.lock().unwrap().last().cloned().unwrap();
+        block_on(api::handle_event(&host, &timer.topic, timer.payload)).expect("retry");
+        if attempt < 4 {
+            assert!(matches!(
+                recovery_checkpoint(&host, sid).phase,
+                LoopPhase::PendingExternal { .. }
+            ));
+        }
+    }
+
+    assert!(matches!(
+        recovery_checkpoint(&host, sid).phase,
+        LoopPhase::Failed { .. }
+    ));
+    assert!(!block_on(store::status(&host, sid)).unwrap().running);
+    assert!(event_kinds(&host.inner.fake).iter().any(|k| k == "error"));
+}
+
+#[test]
+fn cancelling_during_pending_external_recovery_stops_immediately() {
+    let sid = "recovery-cancel";
+    let host = RecoveryHost::default();
+    host.inner
+        .set_error("http_timeout", "SSE stream stalled after 45s without data");
+
+    let first = block_on(driver::run_turn(&host, recovery_request(sid))).expect("scheduled");
+    assert!(matches!(first.phase, LoopPhase::PendingExternal { .. }));
+    assert!(block_on(store::status(&host, sid)).unwrap().running);
+
+    block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "cancel_turn",
+        json!({ "session_id": sid }),
+    ))
+    .expect("cancel");
+
+    assert_eq!(
+        recovery_checkpoint(&host, sid).phase,
+        LoopPhase::Completed {
+            answer: "Stopped.".to_owned()
+        }
+    );
+    assert!(!block_on(store::status(&host, sid)).unwrap().running);
+    assert!(
+        host.cancelled_timers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| id == "external-recovery:recovery-cancel")
+    );
+}

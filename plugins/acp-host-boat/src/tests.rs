@@ -734,7 +734,7 @@ fn iso_timestamp_and_shorter_grant_renewal_schedule() {
 
     let cfg = api::BoatAcpConfig::default();
     let policy = LeasePolicy::from_config(&cfg);
-    assert_eq!(policy.active_ttl_secs(60), 300);
+    assert_eq!(policy.active_ttl_secs(60), 900);
     assert_eq!(policy.renew_interval_ms, 60_000);
     assert_eq!(policy.ready_poll_interval_ms, 200);
     assert_eq!(policy.ready_timeout_ms, 90_000);
@@ -813,13 +813,13 @@ fn ensure_endpoint_uses_patch_extend_only_waits_ready_and_surfaces_renewal_error
         .find(|(m, u, _)| m == "POST" && u.ends_with("/sandboxes"))
         .and_then(|(_, _, b)| b.as_ref())
         .unwrap();
-    assert_eq!(create_body["ttlSeconds"], json!(300));
+    assert_eq!(create_body["ttlSeconds"], json!(900));
     let patch_body = log
         .iter()
         .find(|(m, u, _)| m == "PATCH" && u.ends_with("/sandboxes/bx_acp_1"))
         .and_then(|(_, _, b)| b.as_ref())
         .unwrap();
-    assert_eq!(patch_body["ttlSeconds"], json!(300));
+    assert_eq!(patch_body["ttlSeconds"], json!(900));
     assert_eq!(patch_body["extendOnly"], json!(true));
 
     *host.fail_patch_status.lock().unwrap() = Some(500);
@@ -1134,7 +1134,7 @@ fn proxy_idle_secs_is_aligned_to_at_least_360_in_deploy_payload_and_script() {
         "expected idle >= 360, got {}",
         deploy_spec["idle"]
     );
-    assert_eq!(deploy_spec["idle"], json!(360));
+    assert_eq!(deploy_spec["idle"], json!(900));
     assert_eq!(api::proxy_idle_secs(600, 600), 600);
     assert!(crate::provision::DEPLOY_COMMAND.contains("max(int(spec[\"idle\"]), 360)"));
 }

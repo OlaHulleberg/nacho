@@ -21,6 +21,8 @@ pub(crate) struct Receipt {
     generation: u64,
     lease: Option<u64>,
     owner_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continuation_epoch: Option<u64>,
     phase: String,
     result_ref: Option<String>,
 }
@@ -63,6 +65,42 @@ async fn deployment<H: Host>(host: &H, grant: &Grant) -> Result<String, HostErro
     store::get(host, NAMESPACE, key)
         .await?
         .ok_or_else(interrupted)
+}
+
+fn continuation_identity(deployment: &str, session: &str, turn: u64, epoch: u64) -> String {
+    let key = json!([deployment, session, turn, "recovery", epoch]).to_string();
+    hex_lower(Sha256::digest(key.as_bytes()))
+}
+
+pub(crate) async fn claim_continuation<H: Host>(
+    host: &H,
+    req: &AcpProxyTurnReq,
+    grant: &Grant,
+    previous: &Receipt,
+) -> Result<Receipt, HostError> {
+    let key = format!("operation:{}", req.session_id);
+    let deployment = deployment(host, grant).await?;
+    let next_epoch = previous.owner_epoch.saturating_add(1);
+    let id = continuation_identity(&deployment, &req.session_id, req.turn_id, next_epoch);
+    let ticket = grant.ticket.as_ref().unwrap_or(&Value::Null);
+    let resource = ticket["vm"].as_str().unwrap_or(&grant.endpoint.host_id);
+    let receipt = Receipt {
+        operation_id: id,
+        turn_id: req.turn_id,
+        resource: resource.to_owned(),
+        generation: ticket["generation"].as_u64().unwrap_or(0),
+        lease: ticket["operation_id"].as_u64(),
+        owner_epoch: next_epoch,
+        continuation_epoch: Some(next_epoch),
+        phase: "dispatching".to_owned(),
+        result_ref: None,
+    };
+    store::put(host, NAMESPACE, &key, &receipt).await?;
+    previous.revoke(host).await;
+    if !previous.same_lease(&receipt) {
+        previous.release(host).await;
+    }
+    Ok(receipt)
 }
 
 fn identity(deployment: &str, session: &str, turn: u64) -> String {
@@ -112,7 +150,7 @@ pub(crate) async fn claim<H: Host>(
         let Some(mut old) = previous.clone().filter(|r| r.turn_id == req.turn_id) else {
             return Err(interrupted());
         };
-        if old.operation_id != id || old.resource != resource {
+        if !old.matches_claim(&deployment, &req.session_id, resource) {
             old.finish(host, &req.session_id, false).await;
             old.release(host).await;
             return Err(interrupted());
@@ -130,6 +168,7 @@ pub(crate) async fn claim<H: Host>(
             generation: ticket["generation"].as_u64().unwrap_or(0),
             lease: ticket["operation_id"].as_u64(),
             owner_epoch: 1,
+            continuation_epoch: None,
             phase: "dispatching".to_owned(),
             result_ref: None,
         }
@@ -150,6 +189,20 @@ pub(crate) async fn claim<H: Host>(
 }
 
 impl Receipt {
+    fn same_lease(&self, other: &Self) -> bool {
+        self.lease == other.lease
+            && self.resource == other.resource
+            && self.generation == other.generation
+    }
+
+    fn matches_claim(&self, deployment: &str, session: &str, resource: &str) -> bool {
+        let expected_id = match self.continuation_epoch {
+            Some(epoch) => continuation_identity(deployment, session, self.turn_id, epoch),
+            None => identity(deployment, session, self.turn_id),
+        };
+        self.operation_id == expected_id && self.resource == resource
+    }
+
     pub async fn revoke<H: Host>(&self, host: &H) {
         let prefix = format!("nmcp_{}_", self.operation_id);
         if let Ok(tokens) = store::list::<String, _>(host, MCP_TOKENS_NAMESPACE, &prefix).await {
@@ -191,38 +244,70 @@ impl Receipt {
         self.revoke(host).await;
     }
 
+    async fn fetch_operation_state<H: Host>(
+        &self,
+        host: &H,
+        endpoint: &AcpHostEndpoint,
+        path: &str,
+    ) -> Result<Value, HostError> {
+        let lookup = HttpRequest {
+            method: "GET".to_owned(),
+            url: append_url_path(&endpoint.endpoint_url, path),
+            headers: endpoint.headers.clone(),
+            body: None,
+            timeout_ms: Some(15000),
+        };
+        let resp: HttpResponse = call_json(host, services::HTTP, "request", &lookup).await?;
+        if matches!(resp.status, 404 | 410) {
+            return Err(interrupted());
+        }
+        if resp.status != 200 {
+            let snippet: String = resp.body.trim().chars().take(240).collect();
+            return Err(HostError::new(
+                "acp_proxy_http",
+                format!("ACP proxy returned HTTP {}: {snippet}", resp.status),
+            ));
+        }
+        let state: Value = serde_json::from_str(&resp.body).map_err(|_| interrupted())?;
+        if state["operation_id"] != self.operation_id {
+            return Err(interrupted());
+        }
+        Ok(state)
+    }
+
     pub async fn recover<H: Host>(
         &self,
         host: &H,
         endpoint: &AcpHostEndpoint,
         req: &AcpProxyTurnReq,
     ) -> Result<SseTurnOutcome, HostError> {
+        crate::api::set_turn_detail(host, &req.session_id, Some("Reconnecting to Cloud agent..."))
+            .await;
         let path = format!("/v1/operations/{}", self.operation_id);
-        let lookup = HttpRequest {
-            method: "GET".to_owned(),
-            url: append_url_path(&endpoint.endpoint_url, &path),
-            headers: endpoint.headers.clone(),
-            body: None,
-            timeout_ms: Some(15000),
-        };
-        let resp: HttpResponse = call_json(host, services::HTTP, "request", &lookup).await?;
-        if resp.status != 200 {
-            return Err(interrupted());
-        }
-        let state: Value = serde_json::from_str(&resp.body).map_err(|_| interrupted())?;
-        if state["operation_id"] != self.operation_id {
-            return Err(interrupted());
-        }
+        let state = self.fetch_operation_state(host, endpoint, &path).await?;
         let body = match state["phase"].as_str() {
             Some("running") => {
-                crate::api::proxy_stream(
+                match crate::api::proxy_stream(
                     host,
                     endpoint,
                     &req.session_id,
                     &format!("{path}/stream"),
                     None,
                 )
-                .await?
+                .await
+                {
+                    Ok(body) => body,
+                    Err(err) if err.code != "acp_remote_turn" => {
+                        let recheck = self.fetch_operation_state(host, endpoint, &path).await;
+                        match recheck {
+                            Ok(ref latest) if latest["phase"].as_str() == Some("terminal") => {
+                                format!("data: {}\n\n", latest["receipt"])
+                            }
+                            _ => return Err(err),
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             Some("terminal") => format!("data: {}\n\n", state["receipt"]),
             _ => return Err(interrupted()),
