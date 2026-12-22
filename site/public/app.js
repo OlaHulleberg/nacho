@@ -12,7 +12,7 @@
   const detectPlatform = async () => {
     const ua = navigator.userAgent || "";
     const plat = (navigator.platform || "").toLowerCase();
-    let os = "linux";
+    let os = "";
     let arch = "x64";
 
     if (/win/i.test(plat) || /windows/i.test(ua)) {
@@ -113,6 +113,8 @@
       ]),
       "linux-arm64": pick([
         (n) => n.endsWith(".appimage") && (n.includes("arm64") || n.includes("aarch64")),
+      ]),
+      "linux-arm64-deb": pick([
         (n) => n.endsWith(".deb") && (n.includes("arm64") || n.includes("aarch64")),
       ]),
       "windows-x64": pick([
@@ -124,27 +126,10 @@
   const wireDirectDownloads = async () => {
     const mobile = /android|iphone|ipad|ipod/i.test(navigator.userAgent)
       || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-    if (mobile && document.body.classList.contains("home")) return;
-
-    const platform = await detectPlatform();
-
-    document.querySelectorAll("[data-detected-platform-chip]").forEach((el) => {
-      el.textContent = `Detected: ${platform.label}`;
-    });
-    document.querySelectorAll("[data-detected-os-text]").forEach((el) => {
-      el.textContent = `Recommended for ${platform.label}`;
-    });
-    document.querySelectorAll("[data-platform-card]").forEach((card) => {
-      if (card.dataset.platformCard === platform.os) {
-        card.classList.add("is-detected");
-      }
-    });
-
-    const primaryLinks = document.querySelectorAll("[data-primary-download]");
-    const primaryLabels = document.querySelectorAll("[data-primary-download-label]");
-    primaryLabels.forEach((el) => {
-      el.textContent = `Download for ${platform.label}`;
-    });
+    const primary = document.querySelector("[data-primary-download]");
+    if (!primary || (mobile && document.body.classList.contains("home"))) return;
+    const platform = mobile ? null : await detectPlatform();
+    const meta = document.querySelector("[data-release-meta-text]");
 
     let release = null;
     try {
@@ -173,94 +158,63 @@
     } catch (_) {}
 
     if (!release) {
-      const spotlightMeta = document.querySelector("[data-spotlight-meta]");
-      if (spotlightMeta) {
-        spotlightMeta.textContent =
-          "No prebuilt desktop release is published yet. Build from source below or check GitHub Releases.";
-      }
+      if (meta) meta.textContent = "Check GitHub Releases for the latest installers.";
       return;
     }
 
     const version = (release.tag_name || "").replace(/^desktop-/, "");
-    document.querySelectorAll("[data-release-badge]").forEach((el) => {
-      el.textContent = version;
-    });
-    document.querySelectorAll("[data-release-version-tag]").forEach((el) => {
-      el.textContent = version;
-    });
-    document.querySelectorAll("[data-release-notes-link]").forEach((el) => {
-      el.href = release.html_url || RELEASES_URL;
-    });
+    const versionTag = document.querySelector("[data-release-version-tag]");
+    if (versionTag) versionTag.textContent = version;
+    const releaseLink = document.querySelector("[data-release-notes-link]");
+    if (releaseLink) releaseLink.href = release.html_url || RELEASES_URL;
 
     const slots = matchSlotAssets(release.assets);
     const primaryOrder = {
-      "macos-arm64": ["macos-arm64", "macos-x64"],
-      "macos-x64": ["macos-x64", "macos-arm64"],
+      "macos-arm64": ["macos-arm64"],
+      "macos-x64": ["macos-x64"],
       "linux-x64": ["linux-x64-appimage", "linux-x64-deb", "linux-x64-flatpak"],
-      "linux-arm64": ["linux-arm64", "linux-x64-appimage"],
+      "linux-arm64": ["linux-arm64", "linux-arm64-deb"],
       "windows-x64": ["windows-x64"],
-      "windows-arm64": ["windows-x64"],
-    }[platform.key] || ["linux-x64-appimage", "macos-arm64", "windows-x64"];
+    }[platform?.key] || [];
 
-    const bestAsset = primaryOrder.map((k) => slots[k]).find(Boolean) || release.assets.find((a) => isDesktopAsset(a.name));
-
+    const bestAsset = primaryOrder.map((k) => slots[k]).find(Boolean);
     if (bestAsset) {
-      const sizeStr = formatBytes(bestAsset.size);
-      primaryLinks.forEach((a) => {
-        a.href = bestAsset.browser_download_url;
-        a.setAttribute("download", bestAsset.name);
-      });
-      document.querySelectorAll("[data-release-meta-text]").forEach((el) => {
-        el.textContent = `${version} · ${bestAsset.name}${sizeStr ? ` (${sizeStr})` : ""}`;
-      });
-      const heading = document.querySelector("[data-spotlight-heading]");
-      if (heading) heading.textContent = `Nacho ${version} for ${platform.label}`;
-      const meta = document.querySelector("[data-spotlight-meta]");
-      if (meta) {
-        meta.textContent = `${bestAsset.name}${sizeStr ? ` · ${sizeStr}` : ""}`;
-      }
+      primary.href = bestAsset.browser_download_url;
+      primary.download = bestAsset.name;
+      const label = primary.querySelector("[data-primary-download-label]");
+      if (label) label.textContent = `Download for ${platform.label}`;
+      if (meta) meta.textContent = [bestAsset.name, formatBytes(bestAsset.size)].filter(Boolean).join(" · ");
+      document.querySelector(`[data-platform-card="${platform.os}"]`)?.classList.add("is-detected");
     }
-
-    Object.entries(slots).forEach(([slotKey, asset]) => {
-      const link = document.querySelector(`[data-asset-slot="${slotKey}"]`);
-      const meta = document.querySelector(`[data-asset-meta="${slotKey}"]`);
-      if (!link) return;
-      if (asset) {
-        link.hidden = false;
-        link.href = asset.browser_download_url;
-        link.setAttribute("download", asset.name);
-        if (meta) {
-          const sz = formatBytes(asset.size);
-          meta.textContent = `${asset.name}${sz ? ` · ${sz}` : ""}`;
-        }
-      } else if (link.hasAttribute("data-optional-slot")) {
-        link.hidden = true;
-      } else {
-        link.href = release.html_url || RELEASES_URL;
-        const action = link.querySelector(".dl-row-action");
-        if (action) action.textContent = "Releases";
-      }
-    });
 
     const extraBox = document.querySelector("[data-extra-assets-box]");
-    const extraTag = document.querySelector("[data-extra-assets-tag]");
-    const extraList = document.querySelector("[data-extra-assets-list]");
-    const visibleAssets = release.assets.filter(
-      (a) => a.name !== "latest.json" && !a.name.endsWith(".sig")
-    );
-    if (extraBox && extraList && visibleAssets.length > 0) {
-      extraBox.hidden = false;
-      if (extraTag) extraTag.textContent = version;
-      extraList.innerHTML = visibleAssets
-        .map((a) => {
-          const sz = formatBytes(a.size);
-          return `<a class="dl-row" href="${a.browser_download_url}" download="${a.name}">
-            <div><strong>${a.name}</strong><span>${sz || "Direct GitHub asset"}</span></div>
-            <span class="dl-row-action">Download</span>
-          </a>`;
-        })
-        .join("");
+    if (!extraBox) return;
+    const template = extraBox.querySelector("[data-asset-template]");
+    for (const link of document.querySelectorAll("[data-asset-slot]")) {
+      const asset = slots[link.dataset.assetSlot];
+      if (!asset) {
+        link.href = release.html_url || RELEASES_URL;
+        continue;
+      }
+      link.hidden = false;
+      link.href = asset.browser_download_url;
+      link.download = asset.name;
+      link.title = asset.name;
+      link.querySelector(".dl-action").replaceChildren(template.content.querySelector("svg").cloneNode(true));
     }
+
+    const list = extraBox.querySelector("[data-extra-assets-list]");
+    for (const asset of release.assets) {
+      if (asset.name === "latest.json" || asset.name.endsWith(".sig")) continue;
+      const link = template.content.firstElementChild.cloneNode(true);
+      link.href = asset.browser_download_url;
+      link.download = asset.name;
+      link.querySelector("strong").textContent = asset.name;
+      link.querySelector("span").textContent = formatBytes(asset.size);
+      list.append(link);
+    }
+    extraBox.querySelector("[data-extra-assets-tag]").textContent = version;
+    extraBox.hidden = !list.childElementCount;
   };
 
   const initThemeToggle = () => {
@@ -405,30 +359,40 @@
     });
   };
 
-  const initTocScrollSpy = () => {
+  const initReaderNav = () => {
+    const menus = document.querySelectorAll("[data-reader-nav]");
+    if (!menus.length) return;
+    const compact = matchMedia("(max-width: 1080px)");
+    const reset = () => menus.forEach((menu) => { menu.open = !compact.matches; });
+    compact.addEventListener("change", reset);
+    reset();
+
+    menus.forEach((menu) => {
+      menu.addEventListener("click", (event) => {
+        if (compact.matches && event.target.closest("a")) reset();
+      });
+    });
+
     const links = Array.from(document.querySelectorAll("[data-toc-link]"));
-    if (!links.length || !("IntersectionObserver" in window)) return;
-    const map = new Map(links.map((l) => [l.dataset.tocLink, l]));
-    const headings = Array.from(map.keys())
-      .map((id) => document.getElementById(id))
-      .filter(Boolean);
-    if (!headings.length) return;
-
-    const setActive = (id) => {
-      links.forEach((l) => l.classList.toggle("is-active", l.dataset.tocLink === id));
-    };
-
-    const obs = new IntersectionObserver(
-      (entries) => {
-        const visible = entries.filter((e) => e.isIntersecting);
-        if (visible.length) {
-          setActive(visible[0].target.id);
+    const headings = links.map((link) => document.getElementById(link.dataset.tocLink));
+    const rail = document.querySelector(".contents");
+    let active;
+    const update = () => {
+      const index = headings.findLastIndex((heading) => heading.getBoundingClientRect().top <= 125);
+      const current = links[Math.max(index, 0)];
+      if (!current || active === current) return;
+      active?.removeAttribute("aria-current");
+      active = current;
+      active.setAttribute("aria-current", "location");
+      if (!compact.matches) {
+        const top = active.offsetTop;
+        if (top < rail.scrollTop || top + active.offsetHeight > rail.scrollTop + rail.clientHeight) {
+          rail.scrollTop = top - rail.clientHeight / 3;
         }
-      },
-      { rootMargin: "-80px 0px -70% 0px", threshold: 0 }
-    );
-    headings.forEach((h) => obs.observe(h));
-    setActive(headings[0].id);
+      }
+    };
+    window.addEventListener("scroll", update, { passive: true });
+    update();
   };
 
   const initSearch = () => {
@@ -448,22 +412,25 @@
     };
 
     const render = (items, query) => {
+      results.replaceChildren();
+      results.scrollTop = 0;
       if (!items.length) {
-        results.innerHTML = `<div class="search-empty">No matches for "${query.replace(/</g, "&lt;")}".</div>`;
+        const message = document.createElement("div");
+        message.className = "search-empty";
+        message.textContent = `No matches for “${query}”.`;
+        results.append(message);
         return;
       }
-      results.innerHTML = items
-        .slice(0, 12)
-        .map(
-          (item) => `<a class="search-result" href="${item.href}">
-            <div class="search-result-top">
-              <span class="search-result-title">${item.heading}</span>
-              <span class="search-result-doc">${item.doc}</span>
-            </div>
-            ${item.text ? `<div class="search-result-excerpt">${item.text}</div>` : ""}
-          </a>`
-        )
-        .join("");
+
+      const template = modal.querySelector("template");
+      for (const item of items.slice(0, 12)) {
+        const link = template.content.firstElementChild.cloneNode(true);
+        link.href = item.href;
+        link.querySelector(".search-result-title").textContent = item.heading;
+        link.querySelector(".search-result-doc").textContent = item.doc;
+        link.querySelector(".search-result-excerpt").textContent = item.text.replace(/\*\*|`/g, "");
+        results.append(link);
+      }
     };
 
     const runQuery = async () => {
@@ -482,27 +449,31 @@
     };
 
     const open = () => {
-      modal.hidden = false;
-      input.focus();
+      modal.showModal();
       input.select();
       runQuery();
     };
 
-    const close = () => {
-      modal.hidden = true;
-    };
-
     document.querySelectorAll("[data-open-search]").forEach((btn) => btn.addEventListener("click", open));
-    document.querySelectorAll("[data-close-search]").forEach((btn) => btn.addEventListener("click", close));
+    modal.addEventListener("click", (event) => {
+      if (event.target === modal || event.target.closest("[data-close-search], a")) modal.close();
+    });
     input.addEventListener("input", runQuery);
-
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        modal.close();
+        return;
+      }
+      const first = results.querySelector("a");
+      if (event.key === "Enter") first?.click();
+      if (event.key === "ArrowDown") first?.focus();
+    });
     window.addEventListener("keydown", (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        if (modal.hidden) open();
-        else close();
-      } else if (e.key === "Escape" && !modal.hidden) {
-        close();
+        if (modal.open) modal.close();
+        else open();
       }
     });
   };
@@ -513,7 +484,7 @@
   initTabs();
   initCopyButtons();
   initPlayground();
-  initTocScrollSpy();
+  initReaderNav();
   initSearch();
   wireDirectDownloads();
 })();
