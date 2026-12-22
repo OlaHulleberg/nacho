@@ -2,8 +2,11 @@ use std::collections::BTreeSet;
 
 use nacho_contracts::ui::{
     AnimationEasing, AnimationKind, AnimationSpec, Axis, LayoutTransition, NodeStyle, ScrollMode,
-    SurfaceBg, UiNode, WindowRegion,
+    SurfaceBg, UiActionTarget, UiNode, WidthResize, WindowRegion,
 };
+
+use crate::manifest::{ID, SERVICE};
+use crate::state::{MAX_RAIL_WIDTH, MIN_RAIL_WIDTH, StudioState};
 
 pub(crate) fn root(children: Vec<UiNode>) -> UiNode {
     UiNode::Box {
@@ -29,7 +32,37 @@ fn align_chrome(panes: &mut [UiNode]) {
     }
 }
 
-pub(crate) fn rail(mut children: Vec<UiNode>, expanded: bool) -> Option<UiNode> {
+pub(crate) fn rail(children: Vec<UiNode>, studio: &StudioState) -> Option<UiNode> {
+    let mut rail = compose_rail(children, studio.sidebar_open)?;
+    if studio.sidebar_open
+        && let UiNode::Box { style, .. } = &mut rail
+        && let Some(width) = style.width
+        && width >= MIN_RAIL_WIDTH
+        && style.resize_width.is_none()
+    {
+        style.width = Some(
+            studio
+                .sidebar_width
+                .unwrap_or(width)
+                .clamp(MIN_RAIL_WIDTH, MAX_RAIL_WIDTH),
+        );
+        style.resize_width = Some(Box::new(WidthResize {
+            min_px: MIN_RAIL_WIDTH,
+            max_px: MAX_RAIL_WIDTH,
+            min_remaining_px: 400,
+            default_px: width,
+            on_resize: UiActionTarget {
+                service: SERVICE.into(),
+                plugin_id: ID.into(),
+                action_id: "resize_sidebar".into(),
+                payload: Default::default(),
+            },
+        }));
+    }
+    Some(rail)
+}
+
+fn compose_rail(mut children: Vec<UiNode>, expanded: bool) -> Option<UiNode> {
     children.retain(|node| !matches!(node, UiNode::Spacer));
     if children.is_empty() {
         return None;
@@ -45,7 +78,7 @@ pub(crate) fn rail(mut children: Vec<UiNode>, expanded: bool) -> Option<UiNode> 
         if let UiNode::Box { style, .. } = node
             && style.full_height
         {
-            width = style.width.unwrap_or(width);
+            width = style.width.take().unwrap_or(width);
             style.full_height = false;
             style.flex_grow = Some(1);
         }

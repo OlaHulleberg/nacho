@@ -84,6 +84,8 @@ fn rail_and_stage_keep_geometry_and_identity_across_layout_changes() {
     for width in [252, 48, 252] {
         let nodes = children(&host).unwrap();
         assert_eq!(nodes[0]["style"]["width"], width);
+        assert_eq!(nodes[0]["style"]["resize_width"].is_object(), width == 252);
+        assert!(nodes[0]["children"][0]["style"]["width"].is_null());
         assert_eq!(nodes[0]["children"][1]["value"], "footer");
         assert_eq!(nodes[1]["style"]["key"], "shell-stage-chat");
         assert_eq!(nodes[1]["style"]["layout_transition"]["duration_ms"], 210);
@@ -94,6 +96,36 @@ fn rail_and_stage_keep_geometry_and_identity_across_layout_changes() {
         assert_eq!(nodes[1]["children"][1]["value"], "ready");
         action(&host, "toggle_sidebar", Value::Null);
     }
+}
+
+#[test]
+fn expanded_rail_restores_bounded_width_across_collapse_and_focus() {
+    let host = FakeHost::default();
+    add(
+        &host,
+        "left_rail",
+        "rail",
+        0,
+        json!({"type":"box","style":{"width":252,"full_height":true}}),
+    );
+    add(&host, "center_stage", "main", 0, json!(text_node("main")));
+    let style = || children(&host).unwrap()[0]["style"].clone();
+    let spec = &style()["resize_width"];
+    assert_eq!(spec["default_px"], 252);
+    let resize = spec["on_resize"]["action_id"].as_str().unwrap();
+    for (input, expected) in [(0, 200), (999, 480), (312, 312)] {
+        assert!(action(&host, resize, json!({"width":input})).ok);
+        assert_eq!(style()["width"], expected);
+    }
+    assert!(!action(&host, resize, json!({"width":"bad"})).ok);
+    action(&host, "toggle_sidebar", Value::Null);
+    assert!(style()["resize_width"].is_null());
+    action(&host, "toggle_sidebar", Value::Null);
+    action(&host, "toggle_focus", Value::Null);
+    assert_eq!(style()["key"], "shell-stage-chat");
+    action(&host, "toggle_focus", Value::Null);
+    assert_eq!(style()["width"], 312);
+    assert_eq!(style()["resize_width"]["default_px"], 252);
 }
 
 #[test]

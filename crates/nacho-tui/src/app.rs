@@ -120,6 +120,7 @@ async fn poll_next(
         },
         Ok(()) = snapshots.changed() => {
             *snapshot = snapshots.borrow_and_update().clone();
+            state.pending_width = None;
             Ok(true)
         }
         Some(msg) = toast_rx.recv() => {

@@ -504,6 +504,46 @@ button {
   max-width: 100%;
 }
 
+.n-resizable {
+  position: relative;
+  flex-shrink: 0;
+  min-height: 0;
+}
+
+.n-width-grip {
+  position: absolute;
+  inset: 0 -5px 0 auto;
+  z-index: 1;
+  width: 10px;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  outline: none;
+}
+
+.n-width-grip::after {
+  content: "";
+  position: absolute;
+  inset: 0 4px;
+  background: var(--nacho-accent);
+  opacity: 0;
+  transition: opacity 100ms var(--n-ease);
+}
+
+.n-width-grip:is(:hover, :focus-visible, [data-dragging])::after {
+  opacity: 1;
+}
+
+@media (pointer: coarse) {
+  .n-width-grip {
+    width: 24px;
+    right: -12px;
+  }
+  .n-width-grip::after {
+    inset-inline: 11px;
+  }
+}
+
 .n-split {
   display: flex;
   flex: 1 1 0%;

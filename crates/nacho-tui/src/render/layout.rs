@@ -171,6 +171,32 @@ fn render_box<'a>(
     }
     ctx.italic = prev_italic;
     ctx.parent_bg = prev_bg;
+    render_width_grip(ctx, style, boxed, buf);
+}
+
+fn render_width_grip(ctx: &mut RenderCtx<'_>, style: &NodeStyle, area: Rect, buf: &mut Buffer) {
+    let (Some(spec), Some(id)) = (&style.resize_width, &style.key) else {
+        return;
+    };
+    let limits = measure::width_limits(spec, buf.area.width);
+    if limits.0 >= limits.1 || area.width == 0 {
+        return;
+    }
+    let rect = Rect::new(area.right() - 1, area.y, 1, area.height);
+    draw_split_divider(ctx, rect, Axis::Horizontal, buf);
+    ctx.record_hit(HitRegion {
+        id: format!("resize:{id}"),
+        rect,
+        action: HitAction::DragWidth(Box::new(crate::state::WidthDrag {
+            id: id.clone(),
+            start: area.width,
+            width: area.width,
+            x: area.x,
+            limits,
+            target: spec.on_resize.clone(),
+        })),
+        focusable: false,
+    });
 }
 
 fn render_horizontal_box<'a>(

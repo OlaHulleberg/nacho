@@ -64,6 +64,7 @@ enum Translation {
     Column {
         state: Entity<Cell<Option<Motion>>>,
         measure: Pixels,
+        duration: Duration,
     },
     Layout {
         state: Entity<Cell<Option<Motion>>>,
@@ -107,7 +108,7 @@ pub fn transition(
         .on_action
         .as_ref()
         .is_none_or(|action| Some(action) == rctx.app.frame_action.as_ref());
-    let duration = Duration::from_millis(u64::from(spec.duration_ms));
+    let duration = layout_duration(rctx, spec.duration_ms);
     let column =
         spec.on_action.is_some() && matches!(children, [UiNode::Box {style, ..}] if style.center_x);
     let child = if let [UiNode::Box { style: inner, .. }] = children
@@ -135,6 +136,14 @@ pub fn transition(
     .into_any_element()
 }
 
+fn layout_duration(rctx: &RenderCtx<'_, '_>, ms: u32) -> Duration {
+    if rctx.app.width_drag.is_some() {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(u64::from(ms))
+    }
+}
+
 pub fn column_transition(
     child: AnyElement,
     key: &str,
@@ -150,7 +159,11 @@ pub fn column_transition(
     let measure = px(f32::from(max_width.unwrap_or(u16::MAX)) + 2. * f32::from(padding));
     Offset {
         child,
-        translation: Translation::Column { state, measure },
+        translation: Translation::Column {
+            state,
+            measure,
+            duration: layout_duration(rctx, 210),
+        },
     }
     .into_any_element()
 }
@@ -160,10 +173,14 @@ impl Translation {
         let mut origin = bounds.origin - window.element_offset();
         let (state, duration, armed) = match self {
             Translation::Fixed(offset) => return *offset,
-            Translation::Column { state, measure } => {
+            Translation::Column {
+                state,
+                measure,
+                duration,
+            } => {
                 let inset = (bounds.size.width - *measure).max(px(0.)) * 0.5;
                 origin = point(origin.x + inset, px(0.));
-                (state, Duration::from_millis(210), true)
+                (state, *duration, true)
             }
             Translation::Layout {
                 state,
