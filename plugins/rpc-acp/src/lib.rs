@@ -187,6 +187,7 @@ impl RpcAcpPlugin {
             )
             .await;
         let turn = RunTurnReq {
+            automation: None,
             session_id: request.session_id,
             prompt: request.prompt,
             images: request.images,

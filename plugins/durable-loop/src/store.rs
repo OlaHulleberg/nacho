@@ -503,6 +503,7 @@ pub(crate) async fn enqueue_steer<H: Host>(
     let _guard = inbox_lock(&request.session_id).lock_owned().await;
     let mut items = load_inbox(host, &request.session_id).await?;
     items.push(PreModelMessage {
+        automation: request.automation.clone(),
         content: request.content.clone(),
         images: request.images.clone(),
         attachments: request.attachments.clone(),

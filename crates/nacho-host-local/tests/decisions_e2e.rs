@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/boot.rs"]
+mod boot;
+
 use std::error::Error;
 use std::time::Duration;
 
@@ -10,7 +13,7 @@ use nacho_contracts::services;
 use nacho_contracts::session::{CheckpointSaveReq, CreateSessionReq, GetEventsReq, GetEventsRes};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ToolInvocation};
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
-use nacho_host_local::boot_full_kernel;
+use boot::boot_full_kernel;
 use nacho_kernel::{Kernel, Payload};
 use serde_json::{Value, json};
 
@@ -269,6 +272,9 @@ async fn answer_targets(kernel: &Kernel, request_id: &str) -> Result<(), Box<dyn
 }
 
 async fn answer_notes(kernel: &Kernel, request_id: &str) -> Result<(), Box<dyn Error>> {
+    let rendered = snapshot_text(kernel).await?;
+    assert!(rendered.contains(&format!("decision-step-{request_id}-notes")));
+    assert!(rendered.contains(r#""value":"Release notes tone""#));
     let field_id = format!("decision-{request_id}-notes");
     let done = ui_dispatch(
         kernel,
@@ -287,8 +293,15 @@ async fn answer_notes(kernel: &Kernel, request_id: &str) -> Result<(), Box<dyn E
     kernel.drain_events().await;
     let rendered = snapshot_text(kernel).await?;
     assert!(!rendered.contains("decision-inbox"), "{rendered}");
-    assert!(!rendered.contains("Which platform should ship first?"), "{rendered}");
-    assert!(!rendered.contains("Release notes tone"), "{rendered}");
+    assert!(!rendered.contains(&format!("decision-pending-{request_id}")));
+    assert!(!rendered.contains(&format!("decision-step-{request_id}-")));
+    for title in [
+        "Which platform should ship first?",
+        "Which artifacts do you want?",
+        "Release notes tone",
+    ] {
+        assert!(!rendered.contains(&format!(r#""value":"{title}""#)), "{title}");
+    }
     Ok(())
 }
 

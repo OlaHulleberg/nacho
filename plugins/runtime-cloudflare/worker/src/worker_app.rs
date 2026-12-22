@@ -59,6 +59,8 @@ use stream_cf::{StreamHub, sse_frame};
 
 #[cfg(target_arch = "wasm32")]
 mod boot;
+#[cfg(target_arch = "wasm32")]
+mod webhooks;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod fast_sql;
 #[cfg(target_arch = "wasm32")]
@@ -548,6 +550,15 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
         return not_found_response();
     }
     req.headers_mut()?.delete(PUBLIC_ORIGIN_HEADER)?;
+    if webhooks::route(&req).is_some() {
+        req.headers_mut()?.delete(account::edge::DEVICE)?;
+        let namespace = env.durable_object(SESSION_BINDING)?;
+        return namespace
+            .id_from_name(UI_OBJECT)?
+            .get_stub()?
+            .fetch_with_request(req)
+            .await;
+    }
     if let Some(denied) = account::edge::authorize(&mut req, &env, &path).await? {
         return Ok(denied);
     }
@@ -587,6 +598,7 @@ pub struct NachoSessionDo {
     last_turn: Rc<std::cell::Cell<Option<u64>>>,
     vfs_tracker_ready: std::cell::Cell<bool>,
     origin: Arc<std::sync::OnceLock<String>>,
+    automations: Arc<nacho_automations::AutomationsNativePlugin>,
     kernel: std::cell::OnceCell<Kernel>,
     boot: LeaseLock,
     alarms: Arc<alarm::Owner>,
@@ -1155,6 +1167,9 @@ impl NachoSessionDo {
 
     async fn dispatch(&self, req: &mut Request) -> Result<Response, KernelError> {
         let path = req.path();
+        if let Some(response) = webhooks::dispatch(self, req).await {
+            return response;
+        }
         if path == "/internal/output-ticket" && self.role == Role::Session {
             return crate::output_ticket::resolve(&self.state, req);
         }
@@ -1352,13 +1367,18 @@ impl DurableObject for NachoSessionDo {
         let turns = turns::TurnHost::new(state.clone(), env.clone(), hub.clone());
         let last_turn = Rc::new(std::cell::Cell::new(None));
         let turn_heartbeat = Arc::new(AtomicU64::new(0));
+        let origin = Arc::default();
+        let automations = Arc::new(
+            nacho_automations::AutomationsNativePlugin::new().with_origin(Arc::clone(&origin)),
+        );
         Self {
             role,
             account_ready: Default::default(),
             fast_tables_ready: Default::default(),
             last_turn: last_turn.clone(),
             vfs_tracker_ready: std::cell::Cell::new(false),
-            origin: Arc::default(),
+            origin,
+            automations,
             kernel: std::cell::OnceCell::new(),
             boot: LeaseLock::default(),
             alarms: Arc::new(alarm::Owner::new(
@@ -1618,6 +1638,9 @@ async fn run_alarm_timers(
     recovering: bool,
 ) {
     let _ = crate::deadline::within(alarm::ALARM_BUDGET_MS, async {
+        if timers.iter().any(|t| t.owner_plugin_id == "nacho.automations") {
+            hydrate_session_providers(&kernel).await;
+        }
         for timer in timers {
             let active = kernel.status().plugins.into_iter().any(|plugin| {
                 plugin.id == timer.owner_plugin_id

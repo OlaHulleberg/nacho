@@ -4,6 +4,7 @@ use nacho_contracts::agent::{
 };
 use nacho_contracts::llm::{ChatMessage, ModelConfig};
 use nacho_contracts::topics;
+use serde_json::json;
 
 use crate::attachments;
 use crate::host::{Host, HostError, decode, encode};
@@ -161,13 +162,16 @@ pub(crate) async fn commit_pre_model<H: Host>(
         )
         .await;
         let content = attachments::append_attachment_suffix(&msg.content, &suffix);
-        let (kind, payload) = if msg.visible {
+        let (kind, mut payload) = if msg.visible {
             let user = attachments::user_payload(&msg.content, &msg.images, &msg.attachments);
             ("user_message", user)
         } else {
             let context = attachments::user_payload(&content, &msg.images, &[]);
             ("context_message", context)
         };
+        if let Some(source) = &msg.automation {
+            payload["automation"] = json!(source);
+        }
         store::append(host, &checkpoint.session_id, kind, payload).await?;
         if !msg.visible && msg.expire_on_compact {
             checkpoint

@@ -73,7 +73,7 @@ async fn run_next(
     let guard = crate::followups::session_lock(session_id)
         .lock_owned()
         .await;
-    let (previous, pending, content, images, attachments) =
+    let (previous, pending, content, images, attachments, automation) =
         if let Some((item, checkpoint)) = crate::followups::take_next(host, session_id).await? {
             let pending = Some(item.clone());
             (
@@ -82,6 +82,7 @@ async fn run_next(
                 item.content,
                 item.images,
                 item.attachments,
+                None,
             )
         } else if include_steers {
             let Some(message) = store::take_next_steer(host, session_id).await? else {
@@ -96,11 +97,13 @@ async fn run_next(
                 message.content,
                 message.images,
                 message.attachments,
+                message.automation,
             )
         } else {
             return Ok(None);
         };
     let request = RunTurnReq {
+        automation,
         session_id: session_id.to_owned(),
         prompt: content,
         images,
@@ -289,6 +292,9 @@ async fn append_user_turn<H: Host>(
     prompt: &str,
 ) -> Result<(), HostError> {
     let mut payload = attachments::user_payload(prompt, &request.images, &request.attachments);
+    if let Some(source) = &request.automation {
+        payload["automation"] = json!(source);
+    }
     if !request.model_config.model.trim().is_empty() {
         payload["model"] = json!({
             "provider": request.model_config.provider,

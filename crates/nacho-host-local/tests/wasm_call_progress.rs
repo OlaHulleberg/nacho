@@ -167,13 +167,8 @@ async fn operations_sees_the_live_install_while_the_installer_waits_for_a_wasm_p
             .resolve_class(services::PLUGIN_REPOS, "operations"),
         nacho_kernel::CallClass::Interactive
     );
-    let peer = common::build_wasm_plugin(
-        "crates/nacho-host-local/tests/fixtures/caller-identity",
-        "nacho_test_caller_identity",
-        "caller-identity",
-    )?;
-    let repos =
-        common::build_wasm_plugin("plugins/plugin-repos", "nacho_plugin_repos", "plugin-repos")?;
+    let peer = common::build_wasm("crates/nacho-host-local/tests/fixtures/caller-identity")?;
+    let repos = common::build_wasm("plugins/plugin-repos")?;
     kernel
         .register_plugin(loader.load_async(&peer).await?, Payload::empty())
         .await?;
@@ -204,8 +199,7 @@ async fn operations_sees_the_live_install_while_the_installer_waits_for_a_wasm_p
 #[tokio::test]
 async fn timed_out_install_releases_operations_and_allows_retry() -> TestResult {
     let (kernel, probe, loader) = setup().await?;
-    let repos =
-        common::build_wasm_plugin("plugins/plugin-repos", "nacho_plugin_repos", "plugin-repos")?;
+    let repos = common::build_wasm("plugins/plugin-repos")?;
     kernel
         .register_plugin(loader.load_async(&repos).await?, Payload::empty())
         .await?;
@@ -256,13 +250,7 @@ fn action(id: &str) -> Result<Payload, KernelError> {
 async fn cancelled_wasm_action_clears_progress_and_invalidates_the_rendered_spinner() -> TestResult
 {
     let (kernel, probe, loader) = setup().await?;
-    let bytes = common::build_wasm(
-        "plugins/ui-onboarding",
-        "nacho_ui_onboarding",
-        "ui-streaming",
-        "release",
-        &["--release", "--locked"],
-    )?;
+    let bytes = common::build_wasm("plugins/ui-onboarding")?;
     kernel
         .register_plugin(loader.load_async(&bytes).await?, Payload::empty())
         .await?;

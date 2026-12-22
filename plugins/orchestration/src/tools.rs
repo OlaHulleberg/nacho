@@ -240,6 +240,7 @@ async fn run_send_thread<H: Host>(
     let res = threads::send_to_thread(
         host,
         SendThreadReq {
+            automation: None,
             thread_id: args.thread_id,
             message: args.message,
             mode: args.mode,

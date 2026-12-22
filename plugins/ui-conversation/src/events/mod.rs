@@ -616,7 +616,8 @@ pub(crate) fn is_internal_wakeup(event: &SessionEvent) -> bool {
     {
         return true;
     }
-    content(&event.payload)
+    event.payload.get("automation").is_none()
+        && content(&event.payload)
         .trim_start()
         .starts_with("[Delegated Subagent Results]")
 }
@@ -687,7 +688,62 @@ fn mention_display_name(token: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
+fn automation_bubble(
+    event: &SessionEvent,
+    source: nacho_contracts::agent::AutomationSource,
+) -> UiNode {
+    let summary = source.name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = content(&event.payload);
+    let id = format!("automation-{}-{}", event.session_id, event.seq);
+    let fold = UiNode::Collapsible {
+        id: id.clone(),
+        title: "Automation".into(),
+        subtitle: Some(summary.chars().take(80).collect()),
+        trailing: source.event,
+        icon: Some("clock".into()),
+        tone: UiTone::Default,
+        default_open: false,
+        live: false,
+        children: vec![
+            UiNode::SelectableText {
+                id: format!("{id}-prompt"),
+                value: text.clone(),
+                size: TextSize::Sm,
+                tone: UiTone::Default,
+            },
+            user_hover_actions(Some(event), &text, &id),
+        ],
+    };
+    let bubble = nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            hover_group: Some(id),
+            max_width: Some(560),
+            padding_x: Some(14),
+            padding_y: Some(10),
+            radius: Some(16),
+            bg: Some(SurfaceBg::UserBubble),
+            ..NodeStyle::default()
+        },
+        vec![fold],
+    );
+    nodes::boxed(
+        NodeStyle {
+            key: Some("user-turn".to_owned()),
+            axis: Axis::Horizontal,
+            justify: Some(Justify::End),
+            ..NodeStyle::default()
+        },
+        vec![bubble],
+    )
+}
+
 fn user_message(event: &SessionEvent) -> UiNode {
+    if let Some(value) = event.payload.get("automation")
+        && let Ok(source) = nacho_contracts::agent::AutomationSource::deserialize(value)
+    {
+        return automation_bubble(event, source);
+    }
     let images = payload_images(&event.payload);
     let names = event.payload["attachments"]
         .as_array()
@@ -1010,6 +1066,24 @@ mod tests {
             session_id: "thread".into(),
             payload,
         }
+    }
+
+    #[test]
+    fn only_attributed_prompts_render_as_folded_automation_bubbles() {
+        let prompt = "Automation: Review #1";
+        let mut wake = event(42, "user_message", json!({"content":prompt}));
+        assert!(!json!(user_message(&wake)).to_string().contains("automation-thread-42"));
+        wake.payload["automation"] = json!({
+            "name":"New PRs", "id":"a", "kind":"listener", "event":"pull_request"
+        });
+        let bubble = json!(user_message(&wake));
+        let fold = &bubble["children"][0]["children"][0];
+        assert_eq!(fold["id"], "automation-thread-42");
+        assert_eq!(fold["title"], "Automation");
+        assert_eq!(fold["subtitle"], "New PRs");
+        assert_eq!(fold["trailing"], "pull_request");
+        assert_eq!(fold["default_open"], false);
+        assert_eq!(fold["children"][0]["value"], prompt);
     }
 
     #[test]

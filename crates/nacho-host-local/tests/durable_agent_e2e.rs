@@ -1,6 +1,9 @@
+#[path = "common/agent.rs"]
+mod agent;
+mod common;
+
 use std::error::Error;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 use std::sync::Arc;
 
 use nacho_contracts::agent::{LoopPhase, ResumeReq, RunTurnReq, TurnRes};
@@ -15,63 +18,9 @@ use nacho_host_local::{
 };
 use nacho_kernel::{Kernel, Payload, PluginState};
 
-struct Phase2Plugins {
-    session_log: Vec<u8>,
-    llm: Vec<u8>,
-    codemode: Vec<u8>,
-    durable_loop: Vec<u8>,
-}
-
-fn repo_root() -> Result<PathBuf, Box<dyn Error>> {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .ok_or_else(|| "cannot resolve repo root".into())
-}
-
-fn build_wasip2(plugin_dir: &str, artifact_name: &str) -> Result<Vec<u8>, Box<dyn Error>> {
-    let root = repo_root()?;
-    let manifest = root.join("plugins").join(plugin_dir).join("Cargo.toml");
-    let target_dir = root.join("target").join("wasm-test-builds").join("shared");
-
-    let output = Command::new("cargo")
-        .arg("build")
-        .arg("--manifest-path")
-        .arg(&manifest)
-        .arg("--target")
-        .arg("wasm32-wasip2")
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .output()?;
-
-    if !output.status.success() {
-        return Err(format!(
-            "failed to build {plugin_dir}:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .into());
-    }
-
-    let wasm_path = target_dir
-        .join("wasm32-wasip2")
-        .join("debug")
-        .join(format!("{artifact_name}.wasm"));
-    Ok(std::fs::read(&wasm_path)?)
-}
-
-fn build_all_plugins() -> Result<Phase2Plugins, Box<dyn Error>> {
-    Ok(Phase2Plugins {
-        session_log: build_wasip2("session-log", "session_log")?,
-        llm: build_wasip2("llm", "llm")?,
-        codemode: build_wasip2("codemode", "nacho_codemode")?,
-        durable_loop: build_wasip2("durable-loop", "nacho_durable_loop")?,
-    })
-}
-
 async fn boot_kernel_with_db(
     db_path: &Path,
-    plugins: &Phase2Plugins,
+    plugins: &agent::WasmPlugins,
 ) -> Result<Kernel, Box<dyn Error>> {
     let loader = Arc::new(WasmtimeLoader::new(tokio::runtime::Handle::current())?);
     let kernel = Kernel::with_loader(loader);
@@ -176,7 +125,7 @@ async fn verify_workspace_and_fork(kernel: &Kernel) -> Result<(), Box<dyn Error>
 
 #[tokio::test(flavor = "multi_thread")]
 async fn durable_loop_survives_full_kernel_restart_and_hot_swap() -> Result<(), Box<dyn Error>> {
-    let plugins = build_all_plugins()?;
+    let plugins = agent::build_plugins()?;
     let db_path = std::env::temp_dir().join(format!("nacho_e2e_{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&db_path);
 
@@ -197,6 +146,7 @@ async fn durable_loop_survives_full_kernel_restart_and_hot_swap() -> Result<(), 
         services::LOOP,
         "run_turn",
         &RunTurnReq {
+            automation: None,
             session_id: "s1".into(),
             prompt: "Create hello.txt".into(),
             images: Vec::new(),

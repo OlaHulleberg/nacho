@@ -83,6 +83,8 @@ pub(crate) struct PeerLaunchBody {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PeerSendBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation: Option<nacho_contracts::agent::AutomationSource>,
     pub thread_id: String,
     pub message: String,
     #[serde(default)]
@@ -426,6 +428,7 @@ impl PeerThreads for CfPeerThreads {
                 ));
             }
             let body = PeerSendBody {
+                automation: req.automation,
                 thread_id: req.thread_id.clone(),
                 message: req.message,
                 mode: req.mode,
@@ -567,6 +570,7 @@ fn build_turn_req(
     context_window: Option<u32>,
 ) -> RunTurnReq {
     RunTurnReq {
+        automation: None,
         session_id: session_id.to_owned(),
         prompt,
         images: Vec::new(),
@@ -767,7 +771,8 @@ async fn handle_send(
     }
     let sql = ctx.state.storage().sql();
     let (model_config, context_window) = resolve_send_model(&sql, ctx.kernel, &body).await?;
-    let turn_req = build_turn_req(&body.thread_id, body.message, model_config, context_window);
+    let mut turn_req = build_turn_req(&body.thread_id, body.message, model_config, context_window);
+    turn_req.automation = body.automation;
     let summary = run_peer_turn(ctx, turn_req, body.wait).await?;
     Ok(json!(SendThreadRes {
         thread_id: body.thread_id,
@@ -1005,6 +1010,7 @@ mod tests {
         assert_eq!(decoded_launch.bootstrap.git_binding, launch.bootstrap.git_binding);
 
         let send = PeerSendBody {
+            automation: None,
             thread_id: launch.thread_id.clone(),
             message: "Follow up".into(),
             mode: ThreadSendMode::Auto,

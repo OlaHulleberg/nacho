@@ -234,6 +234,7 @@ impl Action {
 pub(crate) struct Dropdown {
     id: String,
     label: String,
+    subtitle: Option<String>,
     icon: Option<String>,
     variant: ButtonVariant,
     placement: MenuPlacement,
@@ -250,6 +251,7 @@ impl Dropdown {
         Self {
             id: id.to_owned(),
             label: label.to_owned(),
+            subtitle: None,
             icon: None,
             variant: ButtonVariant::Ghost,
             placement: MenuPlacement::Bottom,
@@ -264,6 +266,11 @@ impl Dropdown {
 
     pub(crate) fn icon(mut self, name: &str) -> Self {
         self.icon = Some(name.to_owned());
+        self
+    }
+
+    pub(crate) fn subtitle(mut self, subtitle: Option<String>) -> Self {
+        self.subtitle = subtitle;
         self
     }
 
@@ -306,7 +313,7 @@ impl Dropdown {
         UiNode::Dropdown {
             id: self.id,
             label: self.label,
-            subtitle: None,
+            subtitle: self.subtitle,
             icon: self.icon,
             avatar: None,
             status_tone: None,

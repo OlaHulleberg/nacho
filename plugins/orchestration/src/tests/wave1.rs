@@ -1068,6 +1068,7 @@ fn followup_to_cancelled_subagent_is_rejected_without_dispatching() {
         services::ORCHESTRATION,
         "send_to_thread",
         serde_json::to_value(SendThreadReq {
+            automation: None,
             thread_id: "sub-stop".to_owned(),
             message: "Try again".to_owned(),
             mode: ThreadSendMode::Auto,
@@ -1110,6 +1111,7 @@ fn failed_followup_marks_task_failed_and_notifies_parent() {
         services::ORCHESTRATION,
         "send_to_thread",
         serde_json::to_value(SendThreadReq {
+            automation: None,
             thread_id: "sub-boom".to_owned(),
             message: "Please retry".to_owned(),
             mode: ThreadSendMode::Auto,
@@ -1152,6 +1154,7 @@ fn busy_followup_leaves_running_task_working_and_keeps_owner_guard() {
         services::ORCHESTRATION,
         "send_to_thread",
         serde_json::to_value(SendThreadReq {
+            automation: None,
             thread_id: "sub-busy".to_owned(),
             message: "Interrupt".to_owned(),
             mode: ThreadSendMode::Auto,
@@ -1239,6 +1242,7 @@ fn failed_async_preflight_resolution_leaves_settled_task_unchanged() {
         services::ORCHESTRATION,
         "send_to_thread",
         serde_json::to_value(SendThreadReq {
+            automation: None,
             thread_id: "sub-preflight".to_owned(),
             message: "Run async".to_owned(),
             mode: ThreadSendMode::Auto,

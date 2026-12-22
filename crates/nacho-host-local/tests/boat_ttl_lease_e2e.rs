@@ -1,3 +1,6 @@
+#[path = "common/boot.rs"]
+mod boot;
+
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::net::SocketAddr;
@@ -14,7 +17,7 @@ use nacho_contracts::runtime::{ComputeState, ComputeStatus};
 use nacho_contracts::sandbox::{SandboxExecReq, SandboxExecRes, SandboxSessionReq};
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
-use nacho_host_local::boot_full_kernel;
+use boot::boot_full_kernel;
 use nacho_kernel::{Kernel, Payload};
 use serde::Serialize;
 use serde::de::DeserializeOwned;

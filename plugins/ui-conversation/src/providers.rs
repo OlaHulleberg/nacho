@@ -431,19 +431,14 @@ pub(crate) fn active_model_display(state: &ProviderStateRes) -> String {
     split_model_display(&state.active_model).0.to_owned()
 }
 
-pub(crate) fn model_label(state: &ProviderStateRes) -> String {
-    if state.ready && !state.active_model.is_empty() {
-        let base = active_model_display(state);
-        if state.active_reasoning_effort.is_some()
-            || state.active_reasoning_effort_value.is_some()
-        {
-            format!("{base} {}", selected_reasoning_label(state))
-        } else {
-            base
-        }
-    } else {
-        "Select model".to_owned()
+pub(crate) fn model_trigger_labels(state: &ProviderStateRes) -> (String, Option<String>) {
+    if !state.ready || state.active_model.is_empty() {
+        return ("Select model".to_owned(), None);
     }
+    let effort = (state.active_reasoning_effort.is_some()
+        || state.active_reasoning_effort_value.is_some())
+    .then(|| selected_reasoning_label(state));
+    (active_model_display(state), effort)
 }
 
 pub(crate) fn active_provider_icon(state: &ProviderStateRes) -> Option<String> {

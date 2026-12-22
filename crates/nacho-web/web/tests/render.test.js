@@ -306,6 +306,27 @@ test("styled input delivers change and submit separately and keeps masked fields
   app.destroy();
 });
 
+test("standard dropdown keeps secondary text separate and the full caption accessible", async () => {
+  const { win, doc } = installFakeDom();
+  const picker = { type: "dropdown", id: "picker", variant: "ghost", label: "Alpha", subtitle: "Max Harness" };
+  const plain = { ...picker, id: "plain", subtitle: null };
+  const transport = fakeTransport({ root: { type: "row", children: [picker, plain] } });
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const app = boot(transport, { root, window: win });
+  await tick();
+  win.flushFrames();
+
+  const [trigger, other] = root.querySelectorAll(".n-dd-trigger");
+  assert.equal(trigger.querySelector(".n-truncate").textContent, "Alpha");
+  assert.equal(trigger.querySelector(".n-dd-trigger-sub").textContent, "Max Harness");
+  assert.equal(trigger.getAttribute("title"), "Alpha Max Harness");
+  assert.equal(trigger.getAttribute("aria-label"), "Alpha Max Harness");
+  assert.equal(other.querySelector(".n-dd-trigger-sub"), null);
+  assert.equal(other.getAttribute("title"), "Alpha");
+  app.destroy();
+});
+
 test("dropdown header_action keeps menu open while spinning and rail_actions pin to rail", async () => {
   const { win, doc } = installFakeDom({ width: 1280 });
   /** @type {(() => void) | null} */

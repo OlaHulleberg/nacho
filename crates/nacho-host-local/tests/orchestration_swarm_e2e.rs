@@ -254,6 +254,7 @@ async fn seed_remote_checkpoint(kernel: &Kernel, session_id: &str, model: &str) 
         .await
         .unwrap();
     let turn_req = nacho_contracts::agent::RunTurnReq {
+        automation: None,
         session_id: session_id.to_owned(),
         prompt: "Bootstrap checkpoint".to_owned(),
         images: Vec::new(),

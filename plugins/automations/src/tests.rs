@@ -12,6 +12,8 @@ use crate::host::{Host, HostError, HostFuture};
 use crate::model::{Action, CreateInput, Status};
 use crate::schedule::{Trigger, first_run, next_run};
 
+mod listeners;
+
 const NOW: u64 = 1_700_000_000_000;
 
 #[derive(Default)]
@@ -21,6 +23,12 @@ struct FakeHost {
     code_requests: Mutex<Vec<Value>>,
     sent: Mutex<Vec<Value>>,
     timers: Mutex<Vec<Value>>,
+    time_offset: std::sync::atomic::AtomicU64,
+    fail_dispatch: bool,
+    fail_sync: std::sync::atomic::AtomicBool,
+    syncs: Mutex<Vec<Value>>,
+    running: bool,
+    steer: Mutex<Vec<Value>>,
     cancelled: Mutex<Vec<Value>>,
     emitted: Mutex<Vec<(String, Value)>>,
 }
@@ -121,11 +129,33 @@ impl Host for FakeHost {
                     "backend_used": "isolate"
                 }))
             }
+            services::GITHUB if method == "submit_listener" => {
+                return Box::pin(async move {
+                    let result =
+                        crate::listener::apply(self, json!({"plan":input["arguments"]})).await?;
+                    Ok(json!(crate::tools::ok_json("Synced".into(), &result)))
+                });
+            }
+            services::GITHUB if method == "sync_hook" => {
+                self.syncs.lock().unwrap().push(input.clone());
+                if self.fail_sync.load(std::sync::atomic::Ordering::Relaxed) {
+                    Err(HostError::new("github_webhook", "Webhooks: write required"))
+                } else {
+                    Ok(json!({"hook_id":42,"deleted":input["delete"]}))
+                }
+            }
+            services::RUNTIMES if method == "steer" => {
+                self.steer.lock().unwrap().push(input);
+                Ok(json!({"queued": 1}))
+            }
             services::RUNTIMES if method == "turn_status" => {
-                Ok(json!({ "session_id": "thread-1", "running": false, "step": 0 }))
+                Ok(json!({ "session_id": "thread-1", "running": self.running, "step": 0 }))
             }
             services::ORCHESTRATION if method == "send_to_thread" => {
                 self.sent.lock().unwrap().push(input);
+                if self.fail_dispatch {
+                    return Box::pin(async { Err(HostError::new("offline", "Offline")) });
+                }
                 Ok(json!({ "thread_id": "thread-1", "dispatched": true }))
             }
             services::TOOLS => Ok(Value::Null),
@@ -143,7 +173,7 @@ impl Host for FakeHost {
     }
 
     fn now_ms(&self) -> u64 {
-        NOW
+        NOW + self.time_offset.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -186,6 +216,9 @@ fn code_monitor_prints_to_trigger_model_and_quiet_output_does_not() {
     let sent = host.sent.lock().unwrap().clone();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0]["thread_id"], "thread-1");
+    assert_eq!(sent[0]["automation"], json!({
+        "kind":"monitor", "name":"CI watch", "id":created.id
+    }));
     assert!(sent[0]["message"].as_str().unwrap().contains("failed check"));
     let stored = run(api::list_all(&host)).unwrap();
     assert_eq!(stored[0].last_status.as_deref(), Some("triggered"));
@@ -234,6 +267,7 @@ fn schedule_prompt_runs_once_and_pause_resume_delete_work() {
     assert_eq!(host.sent.lock().unwrap().len(), 1);
     let stored = run(api::list_all(&host)).unwrap();
     assert_eq!(stored[0].status, Status::Done);
+    assert_eq!(host.sent.lock().unwrap()[0]["automation"]["kind"], "schedule");
     assert_eq!(stored[0].run_count, 1);
     assert!(host.cancelled.lock().unwrap().iter().any(|request| {
         request["timer_id"] == json!("automations:tick")

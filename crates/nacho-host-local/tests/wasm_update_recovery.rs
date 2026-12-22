@@ -112,11 +112,7 @@ impl PluginInstance for Probe {
 }
 
 fn fixture() -> TestResult<Vec<u8>> {
-    common::build_wasm_plugin(
-        "crates/nacho-host-local/tests/fixtures/spin-service",
-        "nacho_test_spin_service",
-        "spin-service",
-    )
+    common::build_wasm("crates/nacho-host-local/tests/fixtures/spin-service")
 }
 
 async fn setup() -> TestResult<(Kernel, Arc<Probe>, WasmtimeLoader)> {
@@ -260,8 +256,7 @@ async fn wasm_manual_check_offers_desktop_and_checks_siblings_while_one_provider
     kernel
         .register_plugin(loader.load_async(&fixture()?).await?, Payload::empty())
         .await?;
-    let bytes =
-        common::build_wasm_plugin("plugins/app-updater", "nacho_app_updater", "app-updater")?;
+    let bytes = common::build_wasm("plugins/app-updater")?;
     let updater = loader.load_async(&bytes).await?;
     let service = updater.describe().provides.remove(0);
     kernel.register_plugin(updater, Payload::empty()).await?;
