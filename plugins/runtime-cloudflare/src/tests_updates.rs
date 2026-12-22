@@ -27,6 +27,20 @@ fn render_slot(host: &FakeHost, slot: &str) -> Value {
     dispatch(host, "render_ui", json!({ "slot": slot })).expect("render_ui")
 }
 
+pub(super) fn assert_worker_status(host: &FakeHost, status: &str, tone: &str) {
+    let worker = host
+        .last_registered()
+        .target
+        .inventory
+        .expect("inventory")
+        .resources
+        .into_iter()
+        .find(|row| row.kind == "Worker")
+        .expect("worker row");
+    assert_eq!(worker.status, status);
+    assert_eq!(worker.tone, tone);
+}
+
 #[test]
 fn worker_updates_never_render_in_sidebar_footer() {
     let host = FakeHost::default();
@@ -380,6 +394,7 @@ fn automatic_update_failure_keeps_worker_ready_but_initial_setup_reports_progres
     );
     let state = block_on(crate::update::load_update_state(&host));
     assert_eq!(state.phase, WorkerUpdatePhase::Failed);
+    assert_worker_status(&host, "update failed", "danger");
     assert_stayed_ready(&host);
 
     let initial = with_shell(vec![identity_response()]);
@@ -898,6 +913,7 @@ fn background_missing_cf_reports_skipped_without_failed_state() {
     ))
     .unwrap();
     assert_background_skipped(&host, &result);
+    assert_worker_status(&host, "update available", "warning");
     assert!(finish_requests(&host).is_empty());
     assert!(
         host.shell_requests()

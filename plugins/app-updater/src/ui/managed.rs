@@ -1,4 +1,5 @@
 use super::*;
+use crate::managed::Entry;
 use nacho_contracts::managed_updates::UpdateStatus;
 use serde_json::json;
 
@@ -9,6 +10,81 @@ fn section_card(title: &str, rows: Vec<UiNode>) -> UiNode {
             rich_text(title, TextSize::Base, UiTone::Default, true),
             card(rows),
         ],
+    }
+}
+
+fn component_visible(page: &Page, entry: &Entry) -> bool {
+    let key = entry.key();
+    let status = page.live.status(&key, entry.item.status);
+    page.live.deferred.contains(&key)
+        || matches!(
+            status,
+            UpdateStatus::Updating | UpdateStatus::Available | UpdateStatus::Failed
+        )
+}
+
+pub(super) fn available_components(page: &Page) -> usize {
+    page.components
+        .iter()
+        .filter(|entry| {
+            let key = entry.key();
+            let status = page.live.status(&key, entry.item.status);
+            status == UpdateStatus::Available || page.live.deferred.contains(&key)
+        })
+        .count()
+}
+
+pub(super) fn components(page: &Page) -> Option<UiNode> {
+    let visible: Vec<&Entry> = page
+        .components
+        .iter()
+        .filter(|entry| component_visible(page, entry))
+        .collect();
+    if visible.is_empty() {
+        return None;
+    }
+    let rows = visible
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let key = entry.key();
+            let status = page.live.status(&key, entry.item.status);
+            let detail = component_detail(entry);
+            line(
+                vec![details(page, &key, &entry.item.label, &detail, status)],
+                i + 1 < visible.len(),
+            )
+        })
+        .collect();
+    Some(section_card("Runtime & tools", rows))
+}
+
+fn component_detail(entry: &Entry) -> String {
+    if let Some(msg) = entry
+        .item
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return msg.to_owned();
+    }
+    let current = entry
+        .item
+        .current_version
+        .as_deref()
+        .or(entry.item.current_build_id.as_deref())
+        .unwrap_or_default();
+    let latest = entry
+        .item
+        .latest_version
+        .as_deref()
+        .or(entry.item.latest_build_id.as_deref())
+        .unwrap_or_default();
+    match (current.is_empty(), latest.is_empty()) {
+        (false, false) if current != latest => format!("{current}  →  {latest}"),
+        (true, false) => latest.to_owned(),
+        _ => entry.item.target.clone(),
     }
 }
 

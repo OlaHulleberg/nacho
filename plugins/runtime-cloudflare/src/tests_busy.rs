@@ -93,10 +93,12 @@ fn busy_deferrals_preserve_the_claim_and_allow_the_same_build_to_deploy() {
         );
         assert_eq!(host.shell_requests().len(), if local { 0 } else { 2 });
     }
+    assert_worker_status(&host, "update deferred", "warning");
     assert_heartbeat(&host);
     let result = apply(&host, false, true);
     assert_eq!(result["outcome"], "applied", "{result}");
     assert_eq!(result["data"]["changed"], true);
+    assert_worker_status(&host, "deployed", "success");
     let log = host.deployment_log.lock().unwrap();
     assert_eq!(log.len(), 2);
     assert_eq!(log[0]["data"]["outcome"], "pending");
