@@ -266,6 +266,7 @@ fn steer_queues_refs_and_pre_model_resolves_and_consumes_them() {
     assert!(host.file_store_calls.lock().unwrap().is_empty());
 
     host.pre_model_inject.lock().unwrap().push_back(vec![PreModelMessage {
+        automation: None,
         content: "check this".to_owned(),
         images: Vec::new(),
         attachments: vec![hook_att],

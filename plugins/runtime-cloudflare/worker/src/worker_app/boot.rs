@@ -253,9 +253,13 @@ impl NachoSessionDo {
                 self.state.id().to_string(),
             ),
         ));
-        plugins.push(Arc::new(GithubNativePlugin::cloud()));
+        let env = SendWrapper::new(self.env.clone());
+        let github = GithubNativePlugin::cloud().with_webhook_secrets(move |name| {
+            env.secret(name).ok().map(|secret| secret.to_string())
+        });
+        plugins.push(Arc::new(github));
         mount_timer(plugins, self.alarms.clone(), restoring);
-        plugins.push(Arc::new(AutomationsNativePlugin::new()));
+        plugins.push(Arc::new(AutomationsNativePlugin::new().with_origin(self.origin.clone())));
     }
 
     fn ui_role_plugins(&self, plugins: &mut Plugins, sql: worker::SqlStorage) {

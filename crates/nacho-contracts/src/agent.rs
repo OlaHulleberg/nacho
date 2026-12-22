@@ -63,8 +63,19 @@ pub struct PromptUsage {
     pub message_count: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationSource {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunTurnReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation: Option<AutomationSource>,
     pub session_id: String,
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -120,6 +131,8 @@ fn is_follow_up(value: &PreModelContinuation) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreModelMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation: Option<AutomationSource>,
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<crate::llm::ImageAttachment>,
@@ -144,6 +157,8 @@ pub struct PreModelPayload {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SteerReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation: Option<AutomationSource>,
     pub session_id: String,
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -42,6 +42,9 @@ pub(crate) async fn invoke_tool<H: Host>(
     request: InvokeToolReq,
 ) -> Result<InvokeToolRes, HostError> {
     let tool = request.tool_name.as_str();
+    if tool.starts_with("listener_") {
+        return crate::listener::invoke(host, request).await;
+    }
     let (family, action) = parse_tool_name(tool).ok_or_else(|| {
         HostError::new("unknown_tool", format!("automations does not provide tool {tool}"))
     })?;
@@ -407,7 +410,7 @@ fn update_trigger(args: &UpdateArgs, now: u64) -> Result<Option<Trigger>, HostEr
     trigger_from_args(&flat, now).map(Some)
 }
 
-fn ok_json<T: serde::Serialize>(summary: String, value: &T) -> InvokeToolRes {
+pub(crate) fn ok_json<T: serde::Serialize>(summary: String, value: &T) -> InvokeToolRes {
     let output = serde_json::to_string_pretty(value).unwrap_or_default();
     InvokeToolRes {
         ok: true,
@@ -434,6 +437,7 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
         defs.push(id_def(family, "resume", "Resume a paused automation."));
         defs.push(id_def(family, "run_now", "Run an active automation once now without changing its schedule."));
     }
+    defs.extend(crate::listener::definitions());
     defs
 }
 
@@ -520,7 +524,7 @@ fn update_def(family: &str) -> ToolDef {
     }
 }
 
-fn id_def(family: &str, action: &str, description: &str) -> ToolDef {
+pub(crate) fn id_def(family: &str, action: &str, description: &str) -> ToolDef {
     ToolDef {
         name: format!("{family}_{action}"),
         description: description.to_owned(),

@@ -1,4 +1,4 @@
-use nacho_contracts::agent::SteerReq;
+use nacho_contracts::agent::{AutomationSource, SteerReq};
 use nacho_contracts::exec::CodeModeRunReq;
 use nacho_contracts::orchestration::{SendThreadReq, ThreadSendMode};
 use nacho_contracts::services;
@@ -21,6 +21,7 @@ const MIN_TIMER_DELAY_MS: u64 = 50;
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     tools::register_tools(host).await;
+    let _ = crate::listener::restore(host).await;
     let _ = reschedule_timer(host).await;
     Ok(())
 }
@@ -54,6 +55,7 @@ pub(crate) async fn dispatch<H: Host>(
     match method {
         "invoke_tool" => encode(&tools::invoke_tool(host, decode(input)?).await?),
         "list" => encode(&list_all(host).await?),
+        "receive_webhook" => encode(&crate::listener::receive(host, decode(input)?).await?),
         "tick" => {
             tick(host).await;
             Ok(Value::Null)
@@ -225,7 +227,7 @@ async fn execute_action<H: Host>(
     now: u64,
 ) -> (String, String) {
     match &record.action {
-        Action::Prompt { prompt } => match deliver_prompt(host, &record.target_session_id, prompt).await {
+        Action::Prompt { prompt } => match deliver_prompt(host, &record.target_session_id, prompt, source(record)).await {
             Ok(()) => ("delivered".to_owned(), format!("Prompted {}", record.target_session_id)),
             Err(error) => ("delivery_failed".to_owned(), error.message),
         },
@@ -274,7 +276,7 @@ async fn run_code_action<H: Host>(
         return ("quiet".to_owned(), response.stderr);
     }
     let message = render_prompt(prompt.as_deref(), &record.name, output);
-    deliver_prompt(host, &record.target_session_id, &message)
+    deliver_prompt(host, &record.target_session_id, &message, source(record))
         .await
         .map_or_else(
             |error| ("delivery_failed".to_owned(), error.message),
@@ -285,11 +287,26 @@ async fn run_code_action<H: Host>(
         )
 }
 
-async fn deliver_prompt<H: Host>(host: &H, session_id: &str, prompt: &str) -> Result<(), HostError> {
+fn source(record: &Automation) -> AutomationSource {
+    AutomationSource {
+        id: record.id.clone(),
+        name: record.name.clone(),
+        kind: record.kind.clone(),
+        event: None,
+    }
+}
+
+pub(crate) async fn deliver_prompt<H: Host>(
+    host: &H,
+    session_id: &str,
+    prompt: &str,
+    source: AutomationSource,
+) -> Result<(), HostError> {
     if turn_running(host, session_id).await {
-        return steer_session(host, session_id, prompt).await;
+        return steer_session(host, session_id, prompt, source).await;
     }
     let request = SendThreadReq {
+        automation: Some(source),
         thread_id: session_id.to_owned(),
         message: prompt.to_owned(),
         mode: ThreadSendMode::Auto,
@@ -326,8 +343,14 @@ async fn turn_running<H: Host>(host: &H, session_id: &str) -> bool {
     }
 }
 
-async fn steer_session<H: Host>(host: &H, session_id: &str, prompt: &str) -> Result<(), HostError> {
+async fn steer_session<H: Host>(
+    host: &H,
+    session_id: &str,
+    prompt: &str,
+    source: AutomationSource,
+) -> Result<(), HostError> {
     let request = SteerReq {
+        automation: Some(source),
         session_id: session_id.to_owned(),
         content: prompt.to_owned(),
         images: Vec::new(),

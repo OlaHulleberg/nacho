@@ -529,6 +529,7 @@ async fn run_e2e_loop_turn(
         services::LOOP,
         "run_turn",
         &RunTurnReq {
+            automation: None,
             session_id: session_id.to_owned(),
             prompt: prompt.to_owned(),
             images: Vec::new(),

@@ -159,6 +159,7 @@ async fn run_prompt<H: Host>(
     }
     if steering && let Some(session_id) = selected.as_deref() {
         let req = SteerReq {
+            automation: None,
             session_id: session_id.to_owned(),
             content: prompt.to_owned(),
             images,
@@ -237,6 +238,7 @@ async fn dispatch_prompt<H: Host>(
     }
     let (session_id, after_seq) = published?;
     let request = RunTurnReq {
+        automation: None,
         session_id,
         prompt: input.text.into(),
         images: input.images,

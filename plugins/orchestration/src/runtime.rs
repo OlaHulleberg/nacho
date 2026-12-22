@@ -1044,19 +1044,20 @@ pub(crate) async fn run_session_turn<H: Host>(
     host: &H,
     session_id: &str,
     prompt: String,
-    model_config: ModelConfig,
-    context_window: Option<u32>,
+    target: ResolvedTarget,
+    automation: Option<nacho_contracts::agent::AutomationSource>,
 ) -> Result<TurnRes, HostError> {
     let request = RunTurnReq {
+        automation,
         session_id: session_id.to_owned(),
         prompt,
         images: Vec::new(),
         attachments: Vec::new(),
-        model_config,
+        model_config: target.config,
         max_steps: DEFAULT_MAX_STEPS,
         step_budget: None,
         supports_vision: None,
-        context_window,
+        context_window: target.context_window,
     };
     match call_json::<_, _, TurnRes>(host, services::RUNTIMES, "run_turn", &request).await {
         Ok(turn) => Ok(turn),

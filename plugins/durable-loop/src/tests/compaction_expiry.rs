@@ -8,6 +8,7 @@ use crate::{clear, compact};
 
 fn input(content: &str, visible: bool) -> PreModelMessage {
     PreModelMessage {
+        automation: None,
         content: content.to_owned(),
         images: Vec::new(),
         attachments: Vec::new(),

@@ -59,6 +59,8 @@ use stream_cf::{StreamHub, sse_frame};
 
 #[cfg(target_arch = "wasm32")]
 mod boot;
+#[cfg(target_arch = "wasm32")]
+mod webhooks;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod fast_sql;
 #[cfg(target_arch = "wasm32")]
@@ -548,7 +550,9 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
         return not_found_response();
     }
     req.headers_mut()?.delete(PUBLIC_ORIGIN_HEADER)?;
-    if let Some(denied) = account::edge::authorize(&mut req, &env, &path).await? {
+    if webhooks::public_route(&req, &env, &path) {
+        req.headers_mut()?.delete(account::edge::DEVICE)?;
+    } else if let Some(denied) = account::edge::authorize(&mut req, &env, &path).await? {
         return Ok(denied);
     }
     attach_public_origin(&mut req, &path)?;
@@ -1330,6 +1334,9 @@ impl NachoSessionDo {
             }
             "compute/sleep" => self.compute_sleep(kernel, session_id).await,
             "mcp" => self.handle_mcp(kernel, session_id, req).await,
+            route if route.starts_with("hooks/") && self.role == Role::Session => {
+                webhooks::receive(kernel, session_id, &route[6..], req).await.map_err(worker_failure)
+            }
             "ui/action" => self.ui_action(kernel, req).await,
             service_path if service_path.starts_with("service/") => {
                 self.call_service(kernel, service_path, req).await
@@ -1620,6 +1627,9 @@ async fn run_alarm_timers(
     recovering: bool,
 ) {
     let _ = crate::deadline::within(alarm::ALARM_BUDGET_MS, async {
+        if timers.iter().any(|t| t.owner_plugin_id == "nacho.automations") {
+            hydrate_session_providers(&kernel).await;
+        }
         for timer in timers {
             let active = kernel.status().plugins.into_iter().any(|plugin| {
                 plugin.id == timer.owner_plugin_id

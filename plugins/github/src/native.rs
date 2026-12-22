@@ -9,30 +9,34 @@ use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 
 pub struct GithubNativePlugin {
+    webhook_secret: crate::webhook::Lookup,
     ctx: Mutex<Option<Context>>,
     cloud: bool,
 }
 
 impl GithubNativePlugin {
     pub fn new() -> Self {
-        Self {
-            ctx: Mutex::new(None),
-            cloud: false,
-        }
+        Self::with_cloud(false)
     }
 
     pub fn cloud() -> Self {
-        Self {
-            ctx: Mutex::new(None),
-            cloud: true,
-        }
+        Self::with_cloud(true)
     }
 
     pub fn with_cloud(cloud: bool) -> Self {
         Self {
             ctx: Mutex::new(None),
             cloud,
+            webhook_secret: Box::new(|name| std::env::var(name).ok()),
         }
+    }
+
+    pub fn with_webhook_secrets(
+        mut self,
+        lookup: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.webhook_secret = Box::new(lookup);
+        self
     }
 
     fn context(&self) -> Result<Context, KernelError> {
@@ -180,6 +184,9 @@ impl PluginInstance for GithubNativePlugin {
                 ctx,
                 cloud: self.cloud,
             };
+            if service == services::GITHUB && method == "verify_webhook" {
+                return crate::webhook::verify(input, &self.webhook_secret);
+            }
             let value = request_json(&input)?;
             let output =
                 api::dispatch_with_caller(&host, caller.plugin_id(), service, method, value)
