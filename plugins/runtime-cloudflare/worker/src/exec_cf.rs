@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
-use js_sys::{Array, Object, Reflect};
+use js_sys::{Array, Object, Promise, Reflect};
 use nacho_contracts::exec::{
     ComputeTier, ExecBackendHint, ExecRequest, ExecResult, ExecWorkspaceReq, ExecWorkspaceRes,
 };
@@ -16,6 +16,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use wasm_bindgen::JsValue;
+use wasm_bindgen::closure::Closure;
 use worker::{Env, Headers, Method, Request, RequestInit};
 
 use crate::container_cf::{
@@ -24,6 +25,7 @@ use crate::container_cf::{
 };
 use crate::sandbox_cf;
 use crate::stream_cf::StreamHub;
+use crate::workspace_ops;
 
 mod isolate_cf;
 mod outputs;
@@ -153,6 +155,26 @@ fn loader_options(user: &str) -> Result<JsValue, KernelError> {
     set(&options, "mainModule", &JsValue::from_str(MAIN_MODULE))?;
     set(&options, "modules", &modules)?;
     Ok(options.into())
+}
+
+fn js_worker_id(user: &str) -> String {
+    workspace_ops::dynamic_worker_id(
+        "nacho-js",
+        &[
+            COMPATIBILITY_DATE.as_bytes(),
+            ISOLATE_MAIN_JS.as_bytes(),
+            user.as_bytes(),
+        ],
+    )
+}
+
+fn js_loader_callback(user: String) -> Closure<dyn FnMut() -> JsValue> {
+    Closure::wrap(Box::new(move || -> JsValue {
+        match loader_options(&user) {
+            Ok(options) => Promise::resolve(&options).into(),
+            Err(err) => Promise::reject(&JsValue::from_str(&err.to_string())).into(),
+        }
+    }) as Box<dyn FnMut() -> JsValue>)
 }
 
 fn isolate_post_request(files: &BTreeMap<String, String>) -> Result<Request, KernelError> {
@@ -329,13 +351,18 @@ impl CfExecRouterPlugin {
             "export default async function(fs, files, console) {{\n{}\n}}\n",
             req.code
         );
+        let worker_id = js_worker_id(&user);
         let env = JsValue::from(self.env.clone());
         let loader = lookup_binding(&env, LOADER_BINDING)
             .map_err(|e| plugin_err("binding_missing", e))?;
-        let options = loader_options(&user)?;
+        let code_cb = js_loader_callback(user);
         let worker = match await_js(
-            call_js(&loader, "load", &Array::of1(&options))
-                .map_err(|e| plugin_err("exec_javascript", e))?,
+            call_js(
+                &loader,
+                "get",
+                &Array::of2(&JsValue::from_str(&worker_id), code_cb.as_ref()),
+            )
+            .map_err(|e| plugin_err("exec_javascript", e))?,
         )
         .await
         {
@@ -359,6 +386,7 @@ impl CfExecRouterPlugin {
             Ok(resp) => resp,
             Err(err) => return Ok(error_exec_result(err, ISOLATE_BACKEND)),
         };
+        drop(code_cb);
         let text_js = await_js(
             call_js(&response, "text", &Array::new())
                 .map_err(|e| plugin_err("exec_response", e))?,

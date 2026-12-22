@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
-use js_sys::{Array, Object, Uint8Array};
+use js_sys::{Array, Object, Promise, Uint8Array};
 use nacho_contracts::exec::{ExecRequest, ExecResult, ExecWorkspaceReq, ExecWorkspaceRes};
 use nacho_contracts::services;
 use nacho_contracts::storage::{
@@ -13,9 +13,11 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wasm_bindgen::JsValue;
+use wasm_bindgen::closure::Closure;
 use worker::{Headers, Method, Request, RequestInit};
 
 use crate::container_cf::{await_js, call_js, lookup_binding};
+use crate::workspace_ops;
 
 use super::{
     CfExecRouterPlugin, EXEC_URL, LOADER_BINDING, error_exec_result, json_failure, plugin_err, set,
@@ -24,6 +26,17 @@ use super::{
 const ISOLATE_JS_MODULE: &str = "nacho-isolate.js";
 const ISOLATE_WASM_MODULE: &str = "nacho-isolate.wasm";
 const ISOLATE_WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nacho_cf_isolate.wasm"));
+
+static ISOLATE_WORKER_ID: OnceLock<String> = OnceLock::new();
+
+thread_local! {
+    static ISOLATE_CODE_CALLBACK: Closure<dyn FnMut() -> JsValue> = Closure::wrap(Box::new(|| {
+        match isolate_loader_options() {
+            Ok(options) => Promise::resolve(&options).into(),
+            Err(err) => Promise::reject(&JsValue::from_str(&err.to_string())).into(),
+        }
+    }) as Box<dyn FnMut() -> JsValue>);
+}
 
 const ISOLATE_JS: &str = r#"import wasmModule from "./nacho-isolate.wasm";
 let runtimePromise;
@@ -88,14 +101,10 @@ async function runShell(request) {
   }
   return { status: "error", needs_container: "network loop limit exceeded", network_cache: networkCache };
 }
-async function runWorkspace(request) {
-  const instance = await runtime();
-  return callWasm(instance, "run_workspace", request);
-}
 export default {
   async fetch(request) {
     const body = await request.json();
-    const result = body.kind === "shell" ? await runShell(body) : await runWorkspace(body);
+    const result = await runShell(body);
     return Response.json(result);
   },
 };
@@ -125,6 +134,21 @@ struct ShellOutcomeRpc {
     cwd: String,
     env: BTreeMap<String, String>,
     missing_command: Option<String>,
+}
+
+fn isolate_worker_id() -> &'static str {
+    ISOLATE_WORKER_ID
+        .get_or_init(|| {
+            workspace_ops::dynamic_worker_id(
+                "nacho-isolate",
+                &[
+                    super::COMPATIBILITY_DATE.as_bytes(),
+                    ISOLATE_JS.as_bytes(),
+                    ISOLATE_WASM,
+                ],
+            )
+        })
+        .as_str()
 }
 
 fn isolate_loader_options() -> Result<JsValue, KernelError> {
@@ -313,26 +337,21 @@ async fn vfs_page(
 }
 
 async fn vfs_fingerprints_op(
-    plugin: &CfExecRouterPlugin,
     ctx: &Context,
     session_id: &str,
-    entry: &JsValue,
 ) -> Result<ExecWorkspaceRes, KernelError> {
     let mut fingerprints = BTreeMap::new();
     let mut after = None;
     loop {
         let (files, next) = vfs_page(ctx, session_id, after).await?;
         if !files.is_empty() {
-            let body = json!({ "op": "fingerprints", "files": files });
-            let res = parse_workspace_response(isolate_fetch(entry, &body).await?)?;
-            fingerprints.extend(res.fingerprints);
+            workspace_ops::append_fingerprints(&mut fingerprints, &files);
         }
         match next {
             Some(next) => after = Some(next),
             None => break,
         }
     }
-    let _ = plugin;
     Ok(ExecWorkspaceRes {
         fingerprints,
         ..ExecWorkspaceRes::default()
@@ -344,13 +363,13 @@ impl CfExecRouterPlugin {
         let env = JsValue::from(self.env.clone());
         let loader =
             lookup_binding(&env, LOADER_BINDING).map_err(|e| plugin_err("binding_missing", e))?;
-        let options = isolate_loader_options()?;
-        let worker = await_js(
-            call_js(&loader, "load", &Array::of1(&options))
-                .map_err(|e| plugin_err("exec_javascript", e))?,
-        )
-        .await
-        .map_err(|e| plugin_err("exec_javascript", e))?;
+        let id = JsValue::from_str(isolate_worker_id());
+        let worker_val = ISOLATE_CODE_CALLBACK
+            .with(|cb| call_js(&loader, "get", &Array::of2(&id, cb.as_ref())))
+            .map_err(|e| plugin_err("exec_javascript", e))?;
+        let worker = await_js(worker_val)
+            .await
+            .map_err(|e| plugin_err("exec_javascript", e))?;
         await_js(
             call_js(&worker, "getEntrypoint", &Array::new())
                 .map_err(|e| plugin_err("exec_javascript", e))?,
@@ -415,23 +434,19 @@ impl CfExecRouterPlugin {
             )
         })?;
         let session = self.workspace_session_id(&request.session_id).await;
-        let entry = self.isolate_entry().await?;
-        let response = match request.op.as_str() {
-            "read_file" => workspace_read_file(&entry, &ctx, &session, &request).await?,
-            "write_file" => workspace_write_file(&entry, &ctx, &session, &request).await?,
-            "edit_file" => workspace_edit_file(&entry, &ctx, &session, &request).await?,
-            "delete_file" => workspace_delete_file(&entry, &ctx, &session, &request).await?,
-            "read_files" => workspace_read_files(&entry, &ctx, &session, &request).await?,
-            "list_files" => workspace_list_files(&entry, &ctx, &session, &request).await?,
-            "snapshot" => workspace_snapshot(&entry, &ctx, &session, &request).await?,
-            "file_sizes" | "file_sizes_uncached" => {
-                workspace_file_sizes(&entry, &ctx, &session, &request).await?
-            }
-            "fingerprints" => vfs_fingerprints_op(self, &ctx, &session, &entry).await?,
-            "commit" => workspace_commit(&entry, &ctx, &session, &request).await?,
-            other => return Err(plugin_err("unknown_method", other)),
-        };
-        Ok(response)
+        match request.op.as_str() {
+            "read_file" => workspace_read_file(&ctx, &session, &request).await,
+            "write_file" => workspace_write_file(&ctx, &session, &request).await,
+            "edit_file" => workspace_edit_file(&ctx, &session, &request).await,
+            "delete_file" => workspace_delete_file(&ctx, &session, &request).await,
+            "read_files" => workspace_read_files(&ctx, &session, &request).await,
+            "list_files" => workspace_list_files(&ctx, &session, &request).await,
+            "snapshot" => workspace_snapshot(&ctx, &session).await,
+            "file_sizes" | "file_sizes_uncached" => workspace_file_sizes(&ctx, &session).await,
+            "fingerprints" => vfs_fingerprints_op(&ctx, &session).await,
+            "commit" => workspace_commit(&ctx, &session, &request).await,
+            other => Err(plugin_err("unknown_method", other)),
+        }
     }
 }
 
@@ -525,17 +540,6 @@ impl ShellLoop {
     }
 }
 
-fn parse_workspace_response(value: Value) -> Result<ExecWorkspaceRes, KernelError> {
-    let res: ExecWorkspaceRes = serde_json::from_value(value).map_err(json_failure)?;
-    if let Some(code) = res.error_code.as_deref() {
-        return Err(KernelError::plugin(
-            code,
-            res.error.clone().unwrap_or_default(),
-        ));
-    }
-    Ok(res)
-}
-
 async fn load_missing_files(
     ctx: &Context,
     session_id: &str,
@@ -575,99 +579,72 @@ fn parse_shell_done(response: &Value) -> Result<ShellIsolateOutcome, KernelError
     }))
 }
 
-async fn call_workspace(entry: &JsValue, body: Value) -> Result<ExecWorkspaceRes, KernelError> {
-    let response = isolate_fetch(entry, &body).await?;
-    parse_workspace_response(response)
-}
-
 async fn workspace_read_file(
-    entry: &JsValue,
     ctx: &Context,
     session: &str,
     request: &ExecWorkspaceReq,
 ) -> Result<ExecWorkspaceRes, KernelError> {
-    let path = request.path.clone().unwrap_or_default();
-    let content = read_vfs_file(ctx, session, &path).await?;
-    let body = json!({
-        "op": "read_file",
-        "path": path,
-        "content": content,
-        "start_line": request.start_line,
-        "end_line": request.end_line,
-    });
-    call_workspace(entry, body).await
+    let path = request.path.as_deref().unwrap_or_default();
+    workspace_ops::validate_workspace_path(path)?;
+    let content = read_vfs_file(ctx, session, path).await?;
+    workspace_ops::read_file_response(path, content.as_deref(), request.start_line, request.end_line)
 }
 
 async fn workspace_write_file(
-    entry: &JsValue,
     ctx: &Context,
     session: &str,
     request: &ExecWorkspaceReq,
 ) -> Result<ExecWorkspaceRes, KernelError> {
-    let path = request.path.clone().unwrap_or_default();
+    let path = request.path.as_deref().unwrap_or_default();
     let content = request.content.clone().unwrap_or_default();
-    let previous = read_vfs_file(ctx, session, &path)
-        .await?
-        .unwrap_or_default();
-    let body = json!({
-        "op": "write_file",
-        "path": path,
-        "previous": previous,
-        "content": content,
-    });
-    let response = call_workspace(entry, body).await?;
-    write_vfs_file(ctx, session, &path, content).await?;
+    workspace_ops::validate_workspace_path(path)?;
+    let previous = read_vfs_file(ctx, session, path).await?.unwrap_or_default();
+    let response = workspace_ops::write_file_response(path, &previous, &content)?;
+    drop(previous);
+    write_vfs_file(ctx, session, path, content).await?;
     Ok(response)
 }
 
 async fn workspace_edit_file(
-    entry: &JsValue,
     ctx: &Context,
     session: &str,
     request: &ExecWorkspaceReq,
 ) -> Result<ExecWorkspaceRes, KernelError> {
-    let path = request.path.clone().unwrap_or_default();
-    let Some(current) = read_vfs_file(ctx, session, &path).await? else {
+    let path = request.path.as_deref().unwrap_or_default();
+    workspace_ops::validate_workspace_path(path)?;
+    let Some(current) = read_vfs_file(ctx, session, path).await? else {
         return Err(plugin_err(
             "file_not_found",
             format!("file not found: {path}"),
         ));
     };
-    let body = json!({
-        "op": "edit_file",
-        "path": path,
-        "content": current,
-        "old_text": request.old_text.clone().unwrap_or_default(),
-        "new_text": request.new_text.clone().unwrap_or_default(),
-    });
-    let response = call_workspace(entry, body).await?;
+    let old_text = request.old_text.as_deref().unwrap_or_default();
+    let new_text = request.new_text.as_deref().unwrap_or_default();
+    let response = workspace_ops::edit_file_response(path, &current, old_text, new_text)?;
+    drop(current);
     if let Some(updated) = response.content.clone() {
-        write_vfs_file(ctx, session, &path, updated).await?;
+        write_vfs_file(ctx, session, path, updated).await?;
     }
     Ok(response)
 }
 
 async fn workspace_delete_file(
-    entry: &JsValue,
     ctx: &Context,
     session: &str,
     request: &ExecWorkspaceReq,
 ) -> Result<ExecWorkspaceRes, KernelError> {
-    let path = request.path.clone().unwrap_or_default();
-    let body = json!({ "op": "validate_path", "path": path });
-    call_workspace(entry, body).await?;
-    delete_vfs_file(ctx, session, &path).await?;
+    let path = request.path.as_deref().unwrap_or_default();
+    workspace_ops::validate_workspace_path(path)?;
+    delete_vfs_file(ctx, session, path).await?;
     Ok(ExecWorkspaceRes::default())
 }
 
 async fn workspace_read_files(
-    entry: &JsValue,
     ctx: &Context,
     session: &str,
     request: &ExecWorkspaceReq,
 ) -> Result<ExecWorkspaceRes, KernelError> {
-    let body = json!({ "op": "validate_paths", "paths": request.paths });
-    call_workspace(entry, body).await?;
+    workspace_ops::validate_workspace_paths(&request.paths)?;
     let mut files = BTreeMap::new();
     for path in &request.paths {
         if let Some(content) = read_vfs_file(ctx, session, path).await? {
@@ -681,21 +658,17 @@ async fn workspace_read_files(
 }
 
 async fn workspace_list_files(
-    entry: &JsValue,
     ctx: &Context,
     session: &str,
     request: &ExecWorkspaceReq,
 ) -> Result<ExecWorkspaceRes, KernelError> {
-    let keys = vfs_keys(ctx, session, "").await?;
-    let body = json!({ "op": "list_files", "keys": keys, "prefix": request.prefix });
-    call_workspace(entry, body).await
+    let keys = vfs_keys(ctx, session, &request.prefix).await?;
+    Ok(workspace_ops::list_files_response(keys, &request.prefix))
 }
 
 async fn workspace_snapshot(
-    entry: &JsValue,
     ctx: &Context,
     session: &str,
-    _request: &ExecWorkspaceReq,
 ) -> Result<ExecWorkspaceRes, KernelError> {
     let mut files = BTreeMap::new();
     let mut after = None;
@@ -707,33 +680,23 @@ async fn workspace_snapshot(
             None => break,
         }
     }
-    let body = json!({ "op": "snapshot", "files": files });
-    call_workspace(entry, body).await
+    workspace_ops::snapshot_response(files)
 }
 
 async fn workspace_file_sizes(
-    entry: &JsValue,
     ctx: &Context,
     session: &str,
-    _request: &ExecWorkspaceReq,
 ) -> Result<ExecWorkspaceRes, KernelError> {
     let sizes = vfs_sizes(ctx, session).await?;
-    let body = json!({ "op": "file_sizes", "sizes": sizes });
-    call_workspace(entry, body).await
+    workspace_ops::file_sizes_response(sizes)
 }
 
 async fn workspace_commit(
-    entry: &JsValue,
     ctx: &Context,
     session: &str,
     request: &ExecWorkspaceReq,
 ) -> Result<ExecWorkspaceRes, KernelError> {
-    let body = json!({
-        "op": "commit",
-        "files": request.files,
-        "deleted_files": request.deleted_files,
-    });
-    let response = call_workspace(entry, body).await?;
+    let response = workspace_ops::validate_commit_paths(&request.files, &request.deleted_files)?;
     for (path, content) in &request.files {
         write_vfs_file(ctx, session, path, content.clone()).await?;
     }

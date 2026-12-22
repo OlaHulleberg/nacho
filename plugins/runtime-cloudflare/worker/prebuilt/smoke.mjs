@@ -125,6 +125,7 @@ async function exerciseWorkspace(headers) {
   assert.deepEqual(await commit(first), {committed:first});
   assert.deepEqual(await commit(first), {committed:first});
   assert.deepEqual(await snapshot(), {a:"abc",b:"ü"});
+  await exerciseIsolateReuse(request, session);
   await request("service/service.session/create_session", {id: session});
   const attached = await request("service/service.tools/invoke", {
     session_id: session, tool_name: "attach_file", arguments: {path: "b"},
@@ -203,4 +204,44 @@ async function exerciseWorkspace(headers) {
   });
   assert.equal(gone.status, 404);
   console.log("Attachment deadline, fork, final deletion and access revocation passed");
+}
+
+async function exerciseIsolateReuse(request, session) {
+  const read = await request("service/service.exec/workspace", {
+    session_id: session, op: "read_file", path: "a",
+  });
+  assert.equal(read.content, "abc");
+  assert.equal(read.total_lines, 1);
+  const listed = await request("service/service.exec/workspace", {
+    session_id: session, op: "list_files", prefix: "",
+  });
+  assert.deepEqual(listed.listed, ["a", "b"]);
+  const sizes = await request("service/service.exec/workspace", {
+    session_id: session, op: "file_sizes",
+  });
+  assert.deepEqual(sizes.file_sizes, { a: 3, b: 2 });
+
+  const shellFirst = await request("service/service.exec/exec", {
+    session_id: session, language: "shell", code: "cat a", workspace_deferred: true,
+  });
+  assert.equal(shellFirst.exit_code, 0, JSON.stringify(shellFirst));
+  assert.equal(shellFirst.stdout, "abc");
+  assert.equal(shellFirst.backend_used, "cf-shell");
+  const shellSecond = await request("service/service.exec/exec", {
+    session_id: session, language: "shell", code: "ls", workspace_deferred: true,
+  });
+  assert.equal(shellSecond.exit_code, 0, JSON.stringify(shellSecond));
+  assert.ok(shellSecond.stdout.includes("a") && shellSecond.stdout.includes("b"), JSON.stringify(shellSecond));
+  assert.equal(shellSecond.backend_used, "cf-shell");
+
+  const jsCode = "return fs.read('a') + ':' + fs.list().join(',');";
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const jsRes = await request("service/service.exec/exec", {
+      session_id: session, language: "js", code: jsCode, workspace_deferred: true,
+    });
+    assert.equal(jsRes.exit_code, 0, JSON.stringify(jsRes));
+    assert.equal(jsRes.stdout, "abc:a,b");
+    assert.equal(jsRes.backend_used, "cf-isolate");
+  }
+  console.log("In-process workspace ops and cached LOADER.get isolate reuse passed");
 }
