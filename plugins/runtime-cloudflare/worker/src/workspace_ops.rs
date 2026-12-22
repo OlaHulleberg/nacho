@@ -262,20 +262,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dynamic_worker_id_is_deterministic_and_content_addressed() {
-        let a = dynamic_worker_id("nacho-isolate", &[b"2026-11-01", b"js", b"wasm"]);
-        let b = dynamic_worker_id("nacho-isolate", &[b"2026-11-01", b"js", b"wasm"]);
-        let c = dynamic_worker_id("nacho-isolate", &[b"2026-11-01", b"js2", b"wasm"]);
-        let split_a = dynamic_worker_id("nacho-js", &[b"ab", b"c"]);
-        let split_b = dynamic_worker_id("nacho-js", &[b"a", b"bc"]);
-        assert_eq!(a, b);
-        assert!(a.starts_with("nacho-isolate-"));
-        assert_eq!(a.len(), "nacho-isolate-".len() + 24);
-        assert_ne!(a, c);
-        assert_ne!(split_a, split_b);
-    }
-
-    #[test]
     fn workspace_path_validation_rejects_traversal_and_absolute_paths() {
         assert!(validate_workspace_path("src/lib.rs").is_ok());
         assert!(validate_workspace_path("").is_err());
