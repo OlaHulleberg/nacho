@@ -40,7 +40,7 @@ async fn ensure_cloud_acp_ready(driver: &AppDriver) -> Result<(), String> {
         .await
 }
 
-async fn select_codex_and_send(driver: &AppDriver, prompt: &str) -> Result<Value, String> {
+async fn select_codex(driver: &AppDriver) -> Result<(), String> {
     let _ = driver
         .act(
             "service.ui.conversation",
@@ -48,6 +48,11 @@ async fn select_codex_and_send(driver: &AppDriver, prompt: &str) -> Result<Value
             json!({ "provider_id": "acp_codex", "model": "gpt-6-luna" }),
         )
         .await?;
+    Ok(())
+}
+
+async fn select_codex_and_send(driver: &AppDriver, prompt: &str) -> Result<Value, String> {
+    select_codex(driver).await?;
     driver
         .act(
             "service.ui.conversation",
@@ -157,16 +162,8 @@ async fn run_scenario_2() -> Result<(), String> {
 
     let acp_remote_bytes = build_wasm_bytes(&ACP_REMOTE_WASM)?;
     let codex_bytes = build_wasm_bytes(&ACP_HARNESS_CODEX_WASM)?;
-    let _ = driver
-        .act(
-            "service.ui.conversation",
-            "set_model",
-            json!({ "provider_id": "acp_codex", "model": "gpt-6-luna" }),
-        )
-        .await?;
-    if let Some(cloud) = driver.cloud() {
-        cloud.set_turn_chunk_delay_ms(120);
-    }
+    select_codex(&driver).await?;
+    let (ready, resume) = driver.cloud().ok_or("missing mock cloud")?.hold_next_turn();
 
     let kernel_clone = driver.kernel.clone();
     let turn_handle = tokio::spawn(async move {
@@ -185,7 +182,10 @@ async fn run_scenario_2() -> Result<(), String> {
         out.parse_json::<Value>().map_err(|e| e.to_string())
     });
 
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::timeout(Duration::from_secs(5), ready)
+        .await
+        .map_err(|_| "cloud turn never started")?
+        .map_err(|_| "cloud stream closed before reload")?;
     let status = driver
         .call(services::KERNEL_CONTROL, "status", json!({}))
         .await?;
@@ -201,6 +201,7 @@ async fn run_scenario_2() -> Result<(), String> {
         .reload_wasm(&ACP_HARNESS_CODEX_WASM, &codex_bytes)
         .await?;
 
+    resume.send(()).map_err(|_| "cloud stream closed during reload")?;
     let turn_res = turn_handle
         .await
         .map_err(|e| format!("join turn task: {e}"))??;

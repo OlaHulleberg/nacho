@@ -1,6 +1,9 @@
+#[path = "common/agent.rs"]
+mod agent;
+mod common;
+
 use std::error::Error;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -27,13 +30,6 @@ use tokio::sync::Notify;
 const EXT_PLUGIN_ID: &str = "test.external-loop";
 const EXT_SERVICE: &str = "service.test.external_loop";
 const EXT_ACCOUNT: &str = "ext-acct";
-
-struct WasmPlugins {
-    session_log: Vec<u8>,
-    llm: Vec<u8>,
-    codemode: Vec<u8>,
-    durable_loop: Vec<u8>,
-}
 
 struct FakeExternalLoop {
     reply: Mutex<Result<String, (String, String)>>,
@@ -179,53 +175,9 @@ impl PluginInstance for FakeExternalLoop {
     }
 }
 
-fn repo_root() -> Result<PathBuf, Box<dyn Error>> {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .ok_or_else(|| "cannot resolve repo root".into())
-}
-
-fn build_wasip2(plugin_dir: &str, artifact_name: &str) -> Result<Vec<u8>, Box<dyn Error>> {
-    let root = repo_root()?;
-    let manifest = root.join("plugins").join(plugin_dir).join("Cargo.toml");
-    let target_dir = root.join("target").join("wasm-test-builds").join("shared");
-    let output = Command::new("cargo")
-        .arg("build")
-        .arg("--manifest-path")
-        .arg(&manifest)
-        .arg("--target")
-        .arg("wasm32-wasip2")
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "failed to build {plugin_dir}:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .into());
-    }
-    let wasm_path = target_dir
-        .join("wasm32-wasip2")
-        .join("debug")
-        .join(format!("{artifact_name}.wasm"));
-    Ok(std::fs::read(&wasm_path)?)
-}
-
-fn build_wasm_plugins() -> Result<WasmPlugins, Box<dyn Error>> {
-    Ok(WasmPlugins {
-        session_log: build_wasip2("session-log", "session_log")?,
-        llm: build_wasip2("llm", "llm")?,
-        codemode: build_wasip2("codemode", "nacho_codemode")?,
-        durable_loop: build_wasip2("durable-loop", "nacho_durable_loop")?,
-    })
-}
-
 async fn boot_wasm_kernel(
     db_path: &Path,
-    plugins: &WasmPlugins,
+    plugins: &agent::WasmPlugins,
     external: Arc<FakeExternalLoop>,
 ) -> Result<Kernel, Box<dyn Error>> {
     let loader = Arc::new(WasmtimeLoader::new(tokio::runtime::Handle::current())?);
@@ -493,9 +445,8 @@ async fn verify_restart_resume_and_recovery(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn wasm_external_turn_lifecycle_failure_restart_and_clear() -> Result<(), Box<dyn Error>> {
-    let plugins = build_wasm_plugins()?;
-    let db_path =
-        std::env::temp_dir().join(format!("nacho_ext_e2e_{}.sqlite", std::process::id()));
+    let plugins = agent::build_plugins()?;
+    let db_path = std::env::temp_dir().join(format!("nacho_ext_e2e_{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&db_path);
 
     let ext_a = Arc::new(FakeExternalLoop::answering("external ok"));
