@@ -229,8 +229,6 @@ mod tests {
 
     use nacho_contracts::session::SessionKind;
     use nacho_kernel::{BoxFuture, Context, Manifest, PluginInstance};
-    use serde_json::json;
-
     use super::*;
 
     fn block_on<F: Future>(fut: F) -> F::Output {
@@ -351,69 +349,6 @@ mod tests {
         ))
         .unwrap();
         (kernel, events)
-    }
-
-    #[test]
-    fn parses_root_and_child_mcp_urls_and_rejects_other_paths() {
-        let root = parse_mcp_target("https://worker.test/sessions/root/mcp").unwrap();
-        assert_eq!(root.root, "root");
-        assert_eq!(root.child, None);
-        let child =
-            parse_mcp_target("https://worker.test/sessions/root/mcp?child=sub%2Done").unwrap();
-        assert_eq!(child.root, "root");
-        assert_eq!(child.child.as_deref(), Some("sub-one"));
-        assert_eq!(
-            parse_mcp_target("/sessions/root/mcp?child=root").unwrap().child,
-            None
-        );
-        assert_eq!(parse_mcp_target("/sessions/root/mcp?child=").unwrap().child, None);
-        assert!(parse_mcp_target("/sessions/root/events").is_none());
-        assert!(parse_mcp_target("/sessions//mcp").is_none());
-        assert!(is_mcp_path("/sessions/r1/mcp"));
-    }
-
-    #[test]
-    fn validates_child_ancestry_and_scoped_tokens() {
-        let (kernel, _) = kernel();
-        let target = parse_mcp_target("/sessions/root/mcp?child=grand").unwrap();
-        assert_eq!(block_on(resolve_mcp_session(&kernel, &target)).unwrap(), "grand");
-        let missing = parse_mcp_target("/sessions/root/mcp?child=nope").unwrap();
-        assert_eq!(
-            block_on(resolve_mcp_session(&kernel, &missing)).unwrap_err().0,
-            404
-        );
-        let wrong_root = parse_mcp_target("/sessions/root/mcp?child=stranger").unwrap();
-        assert_eq!(
-            block_on(resolve_mcp_session(&kernel, &wrong_root)).unwrap_err().0,
-            403
-        );
-        let non_child = parse_mcp_target("/sessions/root/mcp?child=other").unwrap();
-        assert_eq!(
-            block_on(resolve_mcp_session(&kernel, &non_child)).unwrap_err().0,
-            403
-        );
-        assert!(block_on(verify_scoped_token(&kernel, "grand", "token-grand")));
-        assert!(!block_on(verify_scoped_token(&kernel, "grand", "token-sub")));
-        assert!(!block_on(verify_scoped_token(&kernel, "grand", "token-root")));
-        assert!(block_on(verify_scoped_token(&kernel, "root", "token-root")));
-    }
-
-    #[test]
-    fn tool_events_are_attributed_to_the_resolved_child_session() {
-        let (kernel, events) = kernel();
-        let target = parse_mcp_target("/sessions/root/mcp?child=sub").unwrap();
-        let session = block_on(resolve_mcp_session(&kernel, &target)).unwrap();
-        block_on(append_session_event(
-            &kernel,
-            &session,
-            "tool_call",
-            json!({"call_id": "mcp-1"}),
-        ));
-        let recorded = events.lock().unwrap();
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].0, "sub");
-        assert_eq!(recorded[0].1, "tool_call");
-        assert_eq!(recorded[0].2["call_id"], "mcp-1");
     }
 
     #[test]

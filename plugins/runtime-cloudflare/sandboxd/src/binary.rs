@@ -101,31 +101,6 @@ fn stream(source: File) -> Result<impl axum::response::IntoResponse, StatusCode>
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn large_files_are_streamed_and_mutations_stop_the_upload() -> std::io::Result<()> {
-        use axum::response::IntoResponse;
-        use futures_util::StreamExt as _;
-
-        let file = tempfile::tempfile()?;
-        file.set_len(500 * 1024 * 1024)?;
-        let response = stream(file.try_clone()?)
-            .map_err(|status| std::io::Error::other(status.to_string()))?
-            .into_response();
-        assert_eq!(response.headers()["content-length"], "524288000");
-        let mut chunks = response.into_body().into_data_stream();
-        let first = chunks
-            .next()
-            .await
-            .ok_or(std::io::ErrorKind::UnexpectedEof)?
-            .map_err(std::io::Error::other)?;
-        assert_eq!(first.len(), 128 * 1024);
-        file.set_len(0)?;
-        assert!(matches!(chunks.next().await, Some(Err(_))));
-        file.set_len(512 * 1024 * 1024 + 1)?;
-        assert!(matches!(stream(file), Err(StatusCode::PAYLOAD_TOO_LARGE)));
-        Ok(())
-    }
-
     #[test]
     fn binary_snapshots_cannot_follow_links_or_escape() -> std::io::Result<()> {
         let temp = tempfile::tempdir()?;

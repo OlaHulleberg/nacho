@@ -321,25 +321,6 @@ impl ProbePool {
             }
         }
     }
-
-    #[cfg(test)]
-    pub(crate) async fn warm_pid(&self, harness_id: &str) -> Option<u32> {
-        let slots: Vec<PoolSlot> = {
-            let map = self.entries.lock().await;
-            map.iter()
-                .filter(|(k, _)| k.harness_id == harness_id)
-                .map(|(_, v)| Arc::clone(v))
-                .collect()
-        };
-        for slot in slots {
-            if let Ok(guard) = slot.try_lock()
-                && let Some(proc) = guard.as_ref()
-            {
-                return proc.child.id();
-            }
-        }
-        None
-    }
 }
 
 fn store_if_alive(slot: &mut Option<WarmProbeProcess>, mut proc: WarmProbeProcess) {

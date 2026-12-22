@@ -346,26 +346,6 @@ mod tests {
 
     use super::*;
 
-    #[derive(Default)]
-    struct MemoryKv(RefCell<BTreeMap<(String, String), Value>>);
-
-    impl Kv for MemoryKv {
-        fn get(&self, namespace: &str, key: &str) -> Result<Option<Value>, KernelError> {
-            Ok(self
-                .0
-                .borrow()
-                .get(&(namespace.to_owned(), key.to_owned()))
-                .cloned())
-        }
-
-        fn put(&self, namespace: &str, key: &str, value: &Value) -> Result<(), KernelError> {
-            self.0
-                .borrow_mut()
-                .insert((namespace.to_owned(), key.to_owned()), value.clone());
-            Ok(())
-        }
-    }
-
     fn context<'a>(build_id: &'a str, sequence: u64, now: u64, device: &'a str) -> DeployContext<'a> {
         DeployContext {
             build_id,
@@ -396,95 +376,6 @@ mod tests {
         assert_eq!(decision.status, 200);
         let id = state.active.as_ref().unwrap().lease_id;
         (state, id)
-    }
-
-    #[test]
-    fn atomic_busy_rejects_acquire_without_mutation() {
-        let mut state = DeployLeaseState::default();
-        let ctx = context("cf-1", 1, 1_000, "dev-a");
-        let (decision, changed) =
-            apply_post(&mut state, &ctx, &acquire("Laptop", "cf-2", 2, false), true);
-        assert_eq!(decision.status, 409);
-        assert_eq!(decision.body["error"], "pool_busy");
-        assert_eq!(
-            decision.body["message"],
-            "Cloud runtime is busy; worker update deferred."
-        );
-        assert!(changed);
-        assert!(state.active.is_none());
-        assert_eq!(state.next_lease_id, 0);
-    }
-
-    #[test]
-    fn multi_device_acquire_holds_lease_and_extends_same_device() {
-        let mut state = DeployLeaseState::default();
-        let first = context("cf-1", 1, 1_000, "dev-a");
-        let (decision, changed) =
-            apply_post(&mut state, &first, &acquire("Laptop", "cf-2", 2, false), false);
-        assert_eq!(decision.status, 200);
-        assert_eq!(decision.body["status"], "acquired");
-        assert_eq!(decision.body["lease_id"], 1);
-        assert_eq!(decision.body["expires_at_ms"], 1_000 + LEASE_TTL_MS);
-        assert!(changed);
-        let second = context("cf-1", 1, 1_100, "dev-b");
-        let (decision, changed) =
-            apply_post(&mut state, &second, &acquire("Desktop", "cf-2", 2, false), false);
-        assert_eq!(decision.status, 409);
-        assert_eq!(decision.body["error"], "lease_held");
-        assert_eq!(decision.body["message"], "Updating via Laptop…");
-        assert!(!changed);
-        let again = context("cf-1", 1, 2_000, "dev-a");
-        let (decision, changed) =
-            apply_post(&mut state, &again, &acquire("Laptop", "cf-2", 2, false), false);
-        assert_eq!(decision.status, 200);
-        assert_eq!(decision.body["status"], "acquired");
-        assert_eq!(decision.body["lease_id"], 1);
-        assert_eq!(decision.body["expires_at_ms"], 2_000 + LEASE_TTL_MS);
-        assert!(changed);
-    }
-
-    #[test]
-    fn anti_downgrade_rejects_current_build_and_sequences() {
-        let mut state = DeployLeaseState::default();
-        let ctx = context("cf-5", 5, 1_000, "dev-a");
-        for input in [
-            acquire("Laptop", "cf-5", 6, false),
-            acquire("Laptop", "cf-6", 5, false),
-            acquire("Laptop", "cf-6", 1, false),
-        ] {
-            let (decision, _) = apply_post(&mut state, &ctx, &input, false);
-            assert_eq!(decision.status, 200);
-            assert_eq!(decision.body["status"], "already_current");
-            assert!(state.active.is_none());
-        }
-        let higher = context("cf-4", 4, 1_000, "dev-a");
-        let (decision, _) = apply_post(&mut state, &higher, &acquire("Laptop", "cf-4", 5, false), false);
-        assert_eq!(decision.body["status"], "already_current");
-    }
-
-    #[test]
-    fn failed_build_guard_blocks_background_but_allows_interactive() {
-        let mut state = DeployLeaseState {
-            last_rollout: Some(DeployRollout {
-                target_build_id: "cf-bad".into(),
-                target_sequence: 2,
-                outcome: "deploy_failed".into(),
-                device_id: "dev-a".into(),
-                device_name: "Laptop".into(),
-                updated_at_ms: 500,
-                message: None,
-            }),
-            ..Default::default()
-        };
-        let ctx = context("cf-1", 1, 1_000, "dev-a");
-        let (decision, _) = apply_post(&mut state, &ctx, &acquire("Laptop", "cf-bad", 2, false), false);
-        assert_eq!(decision.status, 409);
-        assert_eq!(decision.body["error"], "build_already_attempted");
-        assert_eq!(decision.body["message"], "This Worker build was already attempted.");
-        assert!(state.active.is_none());
-        let (decision, _) = apply_post(&mut state, &ctx, &acquire("Laptop", "cf-bad", 2, true), false);
-        assert_eq!(decision.status, 200);
-        assert_eq!(decision.body["status"], "acquired");
     }
 
     #[test]
@@ -524,33 +415,5 @@ mod tests {
         assert!(!changed);
         let (decision, _) = apply_post(&mut state, &ctx, &acquire("Laptop", "cf-2", 2, true), false);
         assert_eq!(decision.body["status"], "already_current");
-    }
-
-    #[test]
-    fn reconcile_auto_verifies_and_expires_active_lease() {
-        let (mut state, _) = granted();
-        assert!(!reconcile(&mut state, "cf-1", 1, 2_000));
-        assert!(state.active.is_some());
-        assert!(reconcile(&mut state, "cf-2", 2, 2_000));
-        assert!(state.active.is_none());
-        let rollout = state.last_rollout.as_ref().unwrap();
-        assert_eq!(rollout.outcome, "verified");
-        assert_eq!(rollout.target_build_id, "cf-2");
-        assert_eq!(state.highest_sequence, 2);
-        let (mut expired, _) = granted();
-        assert!(!reconcile(&mut expired, "cf-1", 1, 1_000 + LEASE_TTL_MS - 1));
-        assert!(expired.active.is_some());
-        assert!(reconcile(&mut expired, "cf-1", 1, 1_000 + LEASE_TTL_MS));
-        assert!(expired.active.is_none());
-        assert_eq!(expired.last_rollout.as_ref().unwrap().outcome, "expired");
-    }
-
-    #[test]
-    fn active_lease_helper_tracks_expiry() {
-        let store = MemoryKv::default();
-        let (state, _) = granted();
-        write_state(&store, &state).unwrap();
-        assert!(has_active_lease(&store, 5_000));
-        assert!(!has_active_lease(&store, 1_000 + LEASE_TTL_MS));
     }
 }

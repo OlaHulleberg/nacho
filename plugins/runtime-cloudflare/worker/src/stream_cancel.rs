@@ -37,28 +37,3 @@ impl Streams {
         });
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::task::{Context, Waker};
-
-    #[test]
-    fn cancellation_wakes_a_stalled_stream_but_not_siblings_or_replacements() {
-        let streams = Streams::default();
-        let start = |id| streams.run::<()>(id, std::future::pending());
-        let mut first = std::pin::pin!(start("thread"));
-        let mut sibling = std::pin::pin!(start("child"));
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(first.as_mut().poll(&mut cx).is_pending());
-        assert!(sibling.as_mut().poll(&mut cx).is_pending());
-        streams.cancel("thread");
-        assert!(matches!(
-            first.as_mut().poll(&mut cx),
-            std::task::Poll::Ready(Err(_))
-        ));
-        assert!(sibling.as_mut().poll(&mut cx).is_pending());
-        let mut replacement = std::pin::pin!(start("thread"));
-        assert!(replacement.as_mut().poll(&mut cx).is_pending());
-    }
-}

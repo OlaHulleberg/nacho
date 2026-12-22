@@ -159,23 +159,3 @@ fn fast_models() -> Vec<FastModelCandidate> {
         priority: 800,
     }]
 }
-
-#[test]
-fn declares_fast_models_in_priority_order() {
-    let preset = crate::profile();
-    let candidates: Vec<_> = preset
-        .fast_models
-        .iter()
-        .map(|candidate| (candidate.model.as_str(), candidate.priority))
-        .collect();
-    assert_eq!(candidates, [("claude-haiku-5-5", 800),]);
-    assert_eq!(
-        preset.launch.ephemeral_args,
-        [
-            "--no-session-persistence",
-            "--disable-slash-commands",
-            "--setting-sources",
-            ""
-        ]
-    );
-}

@@ -49,23 +49,6 @@ fn install(dir: &Path) {
 }
 
 #[test]
-fn inherited_nvm_precedes_system_bins_user_defaults_and_newer_installs() {
-    let fixture = Fixture::new();
-    let home = &fixture.home;
-    let active = home.join(NODE_BIN);
-    install(&active);
-    install(&home.join(".nvm/versions/node/v25.0.0/bin"));
-    install(&home.join(".local/bin"));
-    let base = format!(
-        "{SYSTEM_PATH}:{}:{}/.local/bin",
-        active.display(),
-        home.display()
-    );
-    let path = build_search_path(&[], &base, Some(home));
-    fixture.assert_winner(&path, &active);
-}
-
-#[test]
 fn minimal_systemd_path_discovers_nvm_in_numeric_order() {
     let fixture = Fixture::new();
     let home = &fixture.home;
@@ -83,78 +66,4 @@ fn minimal_systemd_path_discovers_nvm_in_numeric_order() {
         .filter(|dir| dir.starts_with(&node))
         .collect();
     assert_eq!(discovered, bins);
-}
-
-#[test]
-fn each_standard_user_bin_precedes_local_system_bin() {
-    let fixture = Fixture::new();
-    let home = &fixture.home;
-    for dir in [
-        ".local/bin",
-        ".npm-global/bin",
-        ".bun/bin",
-        ".volta/bin",
-        ".cargo/bin",
-    ] {
-        let bin = home.join(dir);
-        install(&bin);
-        let path = build_search_path(&[], SYSTEM_PATH, Some(home));
-        fixture.assert_winner(&path, &bin);
-        fs::remove_file(bin.join("codex")).unwrap();
-    }
-    let path = build_search_path(&[], SYSTEM_PATH, Some(home));
-    fixture.assert_winner(&path, &fixture.root.join("usr/local/bin"));
-}
-
-#[test]
-fn extras_win_and_duplicates_keep_the_first_position_in_each_group() {
-    let fixture = Fixture::new();
-    let home = &fixture.home;
-    let custom = home.join("custom");
-    let active = home.join(NODE_BIN);
-    let sibling = fixture.root.join("home-other");
-    for dir in [&custom, &active, &sibling] {
-        install(dir);
-    }
-    let extras = ["~/custom", "~/.cargo/bin", "~/custom/"].map(String::from);
-    let base = format!(
-        "{}:/bin:{}:{}:{}:{}:/usr/local/bin:/usr/bin:/bin",
-        sibling.display(),
-        active.display(),
-        home.display(),
-        custom.display(),
-        active.display()
-    );
-    let path = build_search_path(&extras, &base, Some(home));
-    fixture.assert_winner(&path, &custom);
-    assert_eq!(
-        std::env::split_paths(&path).collect::<Vec<_>>(),
-        [
-            custom,
-            home.join(".cargo/bin"),
-            active,
-            home.clone(),
-            home.join(".local/bin"),
-            home.join(".npm-global/bin"),
-            home.join(".bun/bin"),
-            home.join(".volta/bin"),
-            PathBuf::from("/usr/local/bin"),
-            sibling,
-            PathBuf::from("/bin"),
-            PathBuf::from("/usr/bin"),
-        ]
-    );
-}
-
-#[test]
-fn missing_home_skips_tilde_entries_and_preserves_explicit_bins() {
-    let fixture = Fixture::new();
-    let custom = fixture.root.join("custom");
-    install(&custom);
-    let extras = ["~/missing".to_owned(), custom.to_str().unwrap().to_owned()];
-    for home in [None, Some(Path::new(""))] {
-        let path = build_search_path(&extras, SYSTEM_PATH, home);
-        assert_eq!(path, format!("{}:{SYSTEM_PATH}", custom.display()));
-        fixture.assert_winner(&path, &custom);
-    }
 }

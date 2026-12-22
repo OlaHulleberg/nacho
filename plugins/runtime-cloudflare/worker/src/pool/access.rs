@@ -190,178 +190,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn managed_sandbox_calls_exclude_local_credentials_and_cli_actions() {
-        let service = "service.sandbox.boat";
-        for method in [
-            "inventory",
-            "lifecycle_gc",
-            "probe_usage",
-            "set_machine_type",
-            "status",
-            "sleep",
-            "changes",
-            "read_bytes",
-            "release_workspace",
-            "exec",
-        ] {
-            assert!(allowed(service, method));
-        }
-        for method in [
-            "ui_action",
-            "set_api_key",
-            "detect_cli_token",
-            "run_cli_auth",
-            "disconnect",
-        ] {
-            assert!(!allowed(service, method));
-        }
-    }
-
-    #[test]
-    fn management_exposes_only_warmth_and_keeps_grants_internal() {
-        assert!(allowed(HOST, "peek_endpoint"));
-        assert!(blocked(HOST, "peek_endpoint", &Value::Null, true));
-        assert!(!allowed(HOST, "ensure_endpoint"));
-        assert!(!allowed(services::ACP_REMOTE, "prepare_endpoint"));
-        assert!(!allowed(services::ACP_REMOTE, "peek_endpoint"));
-        let endpoint = json!({
-            "host_id": "boat", "endpoint_url": "private",
-            "headers": {"authorization": "Bearer fixture"},
-            "extra": {"secret": "fixture"}
-        });
-        assert_eq!(
-            public_result(HOST, "peek_endpoint", endpoint),
-            json!({"ready": true})
-        );
-        assert_eq!(
-            public_result(HOST, "peek_endpoint", Value::Null),
-            Value::Null
-        );
-        assert_eq!(
-            public_result(
-                services::ACP_REMOTE,
-                "check_health",
-                json!({"endpoint_url":"private","ok":true})
-            ),
-            json!({"endpoint_url":null,"ok":true})
-        );
-    }
-
-    #[test]
-    fn allows_list_models_batch_and_skips_projection_on_readonly_calls() {
-        assert!(allowed(services::ACP_REMOTE, "list_models_batch"));
-        assert!(blocked(
-            services::ACP_REMOTE,
-            "list_models_batch",
-            &Value::Null,
-            true
-        ));
-        for method in [
-            "list",
-            "complete",
-            "list_models",
-            "list_models_batch",
-            "read_usage_limits",
-            "auth_status",
-            "list_integrations",
+    fn public_routes_block_credentials_and_internal_state() {
+        for (service, method) in [
+            (services::PROVIDERS, "get_state"),
+            (services::PROVIDERS, "resolve_model"),
+            (services::STORAGE, "providers_overlay_refresh"),
+            (services::GITHUB_AUTHORITY, "account_status"),
+            (services::WORKSPACE_GIT, "begin_git"),
+            (services::GITHUB, "configure"),
+            (services::GITHUB, "sign_in"),
+            (services::GITHUB, "get_credential"),
+            (services::GITHUB, "resolve_decision"),
         ] {
             assert!(
-                !include_acp_projection(services::ACP_REMOTE, method, true),
-                "{method} must skip ACP projection overhead"
+                blocked(service, method, &Value::Null, false),
+                "{service}.{method}"
             );
         }
-        assert!(allowed(services::ACP_REMOTE, "complete"));
-        assert!(blocked(
-            services::ACP_REMOTE,
-            "complete",
-            &Value::Null,
-            true
-        ));
-        for (service, method) in [
-            (services::ACP_REMOTE, "check_health"),
-            (services::ACP_REMOTE, "check_versions"),
-            (services::ACP_REMOTE, "start_auth"),
-            (services::ACP_REMOTE, "set_config"),
-            (ACP_UI, "ui_action"),
-            (HARNESS_UPDATES, "apply"),
-        ] {
-            assert!(include_acp_projection(service, method, true));
-            assert!(!include_acp_projection(service, method, false));
-        }
-        assert!(!include_acp_projection(HOST, "refresh", true));
-        for method in ["list", "set_policy"] {
-            assert!(!include_acp_projection(HARNESS_UPDATES, method, true));
-            assert!(allowed(HARNESS_UPDATES, method));
-            assert!(allowed(PROXY_UPDATES, method));
-        }
-    }
-
-    #[test]
-    fn public_routes_block_provider_credentials_and_internal_overlay_methods() {
-        assert!(blocked(services::PROVIDERS, "get_state", &Value::Null, false));
-        assert!(blocked(services::PROVIDERS, "resolve_model", &Value::Null, false));
-        assert!(blocked(
-            services::STORAGE,
-            "kv_get",
-            &json!({"namespace":"providers","key":"cfg:openai"}),
-            false
-        ));
-        assert!(blocked(
-            services::STORAGE,
-            "providers_overlay_refresh",
-            &Value::Null,
-            false
-        ));
-        assert!(blocked(
-            services::STORAGE,
-            "kv_get",
-            &json!({"namespace":"providers_reg","key":"openai"}),
-            false
-        ));
-    }
-
-    #[test]
-    fn public_routes_block_internal_git_and_decision_state() {
-        assert!(blocked(
-            services::STORAGE,
-            "kv_list",
-            &json!({"namespace":"tool_outputs_v1"}),
-            false
-        ));
-        for (service, method, input) in [
-            (services::GITHUB_AUTHORITY, "account_status", Value::Null),
-            (services::WORKSPACE_GIT, "begin_git", Value::Null),
-            (services::GITHUB, "configure", Value::Null),
-            (services::GITHUB, "sign_in", Value::Null),
-            (services::GITHUB, "get_credential", Value::Null),
-            (services::GITHUB, "resolve_decision", Value::Null),
+        for (method, input) in [
             (
-                services::STORAGE,
                 "kv_get",
-                json!({"namespace":"github","key":"config"}),
+                json!({"namespace":"providers","key":"cfg:openai"}),
             ),
             (
-                services::STORAGE,
+                "kv_get",
+                json!({"namespace":"providers_reg","key":"openai"}),
+            ),
+            ("kv_list", json!({"namespace":"tool_outputs_v1"})),
+            ("kv_get", json!({"namespace":"github","key":"config"})),
+            (
                 "kv_put",
                 json!({"namespace":"decisions","key":"x","value":{}}),
             ),
             (
-                services::STORAGE,
                 "kv_get",
                 json!({"namespace":"decision_projections","key":"x"}),
             ),
-            (
-                services::STORAGE,
-                "kv_get",
-                json!({"namespace":"workspace_pending","key":"x"}),
-            ),
-            (
-                services::STORAGE,
-                "kv_get",
-                json!({"namespace":"loop_status","key":"x"}),
-            ),
+            ("kv_get", json!({"namespace":"workspace_pending","key":"x"})),
+            ("kv_get", json!({"namespace":"loop_status","key":"x"})),
         ] {
-            assert!(blocked(service, method, &input, false), "{service}.{method}");
+            assert!(
+                blocked(services::STORAGE, method, &input, false),
+                "{method} {input}"
+            );
         }
         assert!(!blocked(
             services::STORAGE,

@@ -432,18 +432,6 @@ impl StandbyPool {
     }
 
     #[cfg(test)]
-    pub(crate) async fn ready_pid_for_harness(&self, harness_id: &str) -> Option<u32> {
-        self.inner
-            .state
-            .lock()
-            .await
-            .ready
-            .values()
-            .find(|e| e.harness_id == harness_id)
-            .and_then(|e| e.proc.pid())
-    }
-
-    #[cfg(test)]
     pub(crate) async fn wait_ready(&self, key: &StandbyKey, timeout: Duration) -> Option<u32> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -454,31 +442,6 @@ impl StandbyPool {
                 return None;
             }
             tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn insert_ready_for_test(
-        &self,
-        spec: &StandbyLaunchSpec,
-        proc: StandbyProcess,
-    ) {
-        let entry = StandbyEntry {
-            proc,
-            harness_id: spec.harness_id.clone(),
-            binary_path: spec.binary_path.clone(),
-            binary_sig: spec.binary_sig,
-            created_at: Instant::now(),
-        };
-        let old = self
-            .inner
-            .state
-            .lock()
-            .await
-            .ready
-            .insert(spec.key.clone(), entry);
-        if let Some(prev) = old {
-            prev.proc.kill_and_reap().await;
         }
     }
 }

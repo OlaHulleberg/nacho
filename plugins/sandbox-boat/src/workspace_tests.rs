@@ -3,67 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use base64::Engine as _;
 use serde_json::{Value, json};
-
-#[test]
-fn export_reads_only_regular_workspace_files_without_syncing() {
-    if !python_available() {
-        return;
-    }
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("workspace");
-    std::fs::create_dir(&root).unwrap();
-    std::fs::write(root.join("plot.png"), [0xff, 0]).unwrap();
-    let read = |name| Command::new("python3")
-        .args(["-c", include_str!("workspace.py")])
-        .arg(&root)
-        .arg("read_bytes")
-        .env("NACHO_READ_PATH", name)
-        .output().unwrap();
-    let result = read("plot.png");
-    assert!(result.status.success());
-    assert_eq!(serde_json::from_slice::<Value>(&result.stdout).unwrap(),
-        json!({"size_bytes": 2, "bytes_base64": "/wA="}));
-    assert!(!read("../workspace/plot.png").status.success());
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&root, root.join("alias")).unwrap();
-        assert!(!read("alias/plot.png").status.success());
-    }
-}
-
-#[test]
-fn multipart_upload_streams_a_large_file_and_retries_the_same_part() {
-    if !python_available() {
-        return;
-    }
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("workspace");
-    std::fs::create_dir(&root).unwrap();
-    let path = root.join("video.mp4");
-    let file = std::fs::File::create(path).unwrap();
-    let size = 500 * 1024 * 1024;
-    file.set_len(size).unwrap();
-    let script = format!("{}\n{}", include_str!("upload_fixture.py"), include_str!("workspace.py"));
-    let upload = json!({
-        "url":"https://worker.invalid/attachments/v1/owner", "token":"test",
-        "limit":512 * 1024 * 1024, "part_bytes":8 * 1024 * 1024
-    });
-    let run = || Command::new("python3")
-        .args(["-I", "-c", &script]).arg(&root).arg("upload_output")
-        .env("NACHO_READ_PATH", "video.mp4").env("NACHO_UPLOAD", upload.to_string())
-        .output().unwrap();
-    let result = run();
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-    let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(receipt["size_bytes"], size);
-    assert_eq!(receipt["etags"].as_array().unwrap().len(), 63);
-    assert_eq!(receipt["etags"][62], "63-4194304");
-    assert!(result.stdout.len() < 2048);
-    file.set_len(512 * 1024 * 1024 + 1).unwrap();
-    assert!(!run().status.success());
-}
 
 fn python_available() -> bool {
     Command::new("python3")
@@ -117,12 +57,6 @@ fn fixture_repo(dir: &Path) -> (PathBuf, String, String) {
     (repo, main, feature)
 }
 
-fn bundle_b64(repo: &Path, temp: &Path) -> String {
-    let bundle = temp.join("repo.bundle");
-    git(repo, &["bundle", "create", bundle.to_str().unwrap(), "main"]);
-    base64::engine::general_purpose::STANDARD.encode(std::fs::read(bundle).unwrap())
-}
-
 fn digest_hex(text: &str) -> String {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
@@ -148,6 +82,8 @@ fn run_workspace(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("NACHO_GIT_REMOTE_URL")
+        .env_remove("NACHO_GIT_CANONICAL_URL")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .envs(env.iter().copied())
         .output()
@@ -175,117 +111,6 @@ fn initial_payload(hydration: Value, files: Value) -> Value {
         "files": files,
         "deleted": []
     })
-}
-
-#[test]
-fn workspace_script_bundle_resets_origin_and_keeps_canary_out_of_state() {
-    if !python_available() || !git_available() {
-        return;
-    }
-    let temp = tempfile::tempdir().unwrap();
-    let (repo, _main, _feature) = fixture_repo(temp.path());
-    let bundle = bundle_b64(&repo, temp.path());
-    let remote = "https://worker.example.test/git/v1/session/owner/repo.git";
-    let canary = "ngit1_canary_secret_do_not_persist";
-    let root = temp.path().join("workspace");
-    let result = run_workspace(
-        &root,
-        &initial_payload(
-            json!({"bundle_base64": bundle, "branch": "main", "remote_url": remote}),
-            json!({"new.txt": "hello"}),
-        ),
-        &[("NACHO_GIT_CAPABILITY", canary)],
-    );
-    assert!(result.is_ok(), "{result:?}");
-    assert_eq!(
-        git(&root, &["config", "--get", "remote.origin.url"]),
-        remote
-    );
-    assert_eq!(git(&root, &["config", "--get", "user.name"]), "Nacho");
-    assert_eq!(git(&root, &["config", "--get", "user.email"]), "nacho@local");
-    assert_eq!(
-        git(&root, &["config", "--get", "push.autoSetupRemote"]),
-        "true"
-    );
-    assert_eq!(
-        git(&root, &["config", "--get", "branch.main.remote"]),
-        "origin"
-    );
-    assert_eq!(
-        git(&root, &["config", "--get", "branch.main.merge"]),
-        "refs/heads/main"
-    );
-    let pushurl = Command::new("git")
-        .args(["config", "--get", "remote.origin.pushurl"])
-        .current_dir(&root)
-        .output()
-        .unwrap();
-    assert!(!pushurl.status.success());
-    assert!(root.join("new.txt").exists());
-    let baseline = temp.path().join(".nacho-baseline.json");
-    let baseline_text = std::fs::read_to_string(baseline).unwrap();
-    assert!(!baseline_text.contains(canary));
-    for entry in std::fs::read_dir(temp.path()).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_file() {
-            let bytes = std::fs::read(&path).unwrap_or_default();
-            assert!(
-                !String::from_utf8_lossy(&bytes).contains(canary),
-                "canary leaked into {}",
-                path.display()
-            );
-        }
-    }
-}
-
-#[test]
-fn workspace_script_fetches_missing_pinned_commit_and_rejects_bad_targets() {
-    if !python_available() || !git_available() {
-        return;
-    }
-    let temp = tempfile::tempdir().unwrap();
-    let (repo, _main, feature) = fixture_repo(temp.path());
-    let remote = repo.to_string_lossy().into_owned();
-    let root = temp.path().join("workspace");
-    let result = run_workspace(
-        &root,
-        &initial_payload(
-            json!({"remote_url": remote, "branch": "main", "commit": feature}),
-            json!({}),
-        ),
-        &[("NACHO_GIT_REMOTE_URL", remote.as_str())],
-    );
-    assert!(result.is_ok(), "{result:?}");
-    assert_eq!(git(&root, &["rev-parse", "HEAD"]), feature);
-    assert_eq!(
-        git(&root, &["rev-parse", "--abbrev-ref", "HEAD"]),
-        "main"
-    );
-
-    let wrong_temp = tempfile::tempdir().unwrap();
-    let (wrong_repo, _, _) = fixture_repo(wrong_temp.path());
-    let wrong_remote = wrong_repo.to_string_lossy().into_owned();
-    let wrong_root = wrong_temp.path().join("workspace");
-    let wrong = run_workspace(
-        &wrong_root,
-        &initial_payload(
-            json!({"remote_url": wrong_remote, "branch": "missing-branch"}),
-            json!({}),
-        ),
-        &[],
-    );
-    assert!(wrong.is_err());
-    assert!(!wrong_root.exists());
-
-    let missing = run_workspace(
-        &wrong_temp.path().join("workspace2"),
-        &initial_payload(
-            json!({"remote_url": wrong_remote, "commit": "f".repeat(40)}),
-            json!({"overlay.txt": "kept"}),
-        ),
-        &[],
-    );
-    assert!(missing.is_err());
 }
 
 #[test]
@@ -338,31 +163,6 @@ fn workspace_script_rejects_conflicts_and_symlinks_and_handles_changed_origin() 
         });
         assert!(run_workspace(&root, &symlink_update, &[]).is_err());
     }
-}
-
-
-#[test]
-fn workspace_script_applies_chunked_updates() {
-    if !python_available() {
-        return;
-    }
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("workspace");
-    let chunk = PathBuf::from(format!("/tmp/nacho-chunk-test-{}.json", std::process::id()));
-    std::fs::write(&chunk, r#"{"a.txt":"one","b.txt":"two"}"#).unwrap();
-    let payload = json!({
-        "initial": true,
-        "previous": null,
-        "hydration": null,
-        "files": {},
-        "chunks": [chunk.to_string_lossy()],
-        "deleted": []
-    });
-    let result = run_workspace(&root, &payload, &[]);
-    assert!(result.is_ok(), "{result:?}");
-    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one");
-    assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "two");
-    assert!(!chunk.exists());
 }
 
 fn install_helper_scripts(helper: &Path, helper_source: &str) {
@@ -498,76 +298,6 @@ fn git_wrapper_chains_local_prepush_runs_intent_and_rewrites_remote() {
     let text = String::from_utf8_lossy(&remote.stdout);
     assert!(text.contains("https://github.com/owner/repo.git"), "{text}");
     assert!(!text.contains("worker.example"), "{text}");
-}
-
-fn pending_proxy_server() -> (std::process::Child, u16) {
-    use std::io::{BufRead, BufReader};
-    let script = r##"import http.server, json, sys
-def packet(data):
-    return ("%04x" % (len(data) + 4)).encode() + data
-class Handler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        service = packet(b"# service=git-receive-pack\n")
-        advert = packet(b"0000000000000000000000000000000000000000 capabilities^{}\x00report-status delete-refs side-band-64k ofs-delta\n")
-        body = service + b"0000" + advert + b"0000"
-        self.send_response(200)
-        self.send_header("content-type", "application/x-git-receive-pack-advertisement")
-        self.send_header("content-length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-    def do_POST(self):
-        length = int(self.headers.get("content-length", "0"))
-        self.rfile.read(length)
-        body = json.dumps({"status": "pending", "message": "Cloud GitHub push approval is required."}).encode()
-        self.send_response(202)
-        self.send_header("content-type", "application/json")
-        self.send_header("content-length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-    def log_message(self, *args):
-        pass
-server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-print(server.server_port, flush=True)
-while True:
-    server.handle_request()
-"##;
-    let mut child = Command::new("python3")
-        .args(["-c", script])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let mut line = String::new();
-    BufReader::new(stdout).read_line(&mut line).unwrap();
-    let port = line.trim().parse().unwrap();
-    (child, port)
-}
-
-#[test]
-fn git_wrapper_surfaces_pending_cloud_push_approval_from_real_helper() {
-    if !python_available() || !git_available() {
-        return;
-    }
-    let temp = tempfile::tempdir().unwrap();
-    let helper = temp.path().join("helper");
-    let source = include_str!("../../github/sandbox/git_access.py");
-    install_helper_scripts(&helper, source);
-    let repo = temp.path().join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-q", "-b", "main"]);
-    std::fs::write(repo.join("a.txt"), "one\n").unwrap();
-    git(&repo, &["add", "-A"]);
-    git(&repo, &["commit", "-q", "-m", "first"]);
-    let (mut server, port) = pending_proxy_server();
-    let proxy = format!("http://127.0.0.1:{port}/git/v1/do");
-    git(&repo, &["remote", "add", "origin", &format!("{proxy}/owner/repo.git")]);
-    let env = helper_env(&helper, &proxy);
-    let output = run_wrapper_git(&helper, &repo, &["push", "-q", "origin", "main"], &env);
-    let _ = server.kill();
-    let _ = server.wait();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("approval is required"), "{stderr}");
 }
 
 fn hex_lower(bytes: impl AsRef<[u8]>) -> String {

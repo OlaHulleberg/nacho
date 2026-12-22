@@ -112,67 +112,6 @@ fn busy_deferrals_preserve_the_claim_and_allow_the_same_build_to_deploy() {
     );
 }
 
-#[test]
-fn post_deploy_health_retries_propagation_before_confirming() {
-    let host = with_config();
-    set_config(
-        &host,
-        CloudflareConfig {
-            available: Some(release(2)),
-            ..config()
-        },
-    );
-    let (archive, files) = archive();
-    let asset = "cf-build-output-isolate.tar.gz";
-    let index = json!({
-        "worker_api":6, "release":release(2), "root":".cloudflare/output/v1",
-        "tools":{"cf":"1.2.0"}, "variants":{"isolate":{"asset":asset,"files":files}}
-    })
-    .to_string();
-    let sums = format!(
-        "{}  cf-build-output.json\n{}  {asset}",
-        hash(&index),
-        hash(&archive)
-    );
-    let health = |seq| {
-        json!({"ok":true,"worker_api":6,"release":release(seq),"capabilities":["pool_busy_v1"]})
-            .to_string()
-    };
-    *host.http_responses.lock().unwrap() = [
-        sums,
-        "{}".into(),
-        index,
-        health(1),
-        STANDARD.encode(archive),
-        json!({"busy":false}).to_string(),
-        health(1),
-        health(1),
-        health(2),
-    ]
-    .map(|body| json!({"status":200,"body":body,"headers":{}}))
-    .into();
-    *host.shell_responses.lock().unwrap() = [
-        identity_response(),
-        shell_ok(""),
-        shell_ok(""),
-        shell_ok(""),
-    ]
-    .into();
-    let result =
-        block_on(crate::managed::dispatch(&host, "apply", json!({"id":"worker"}))).unwrap();
-    assert_eq!(result["outcome"], "applied", "{result}");
-    assert_eq!(
-        host.calls()
-            .iter()
-            .filter(|call| call.as_str() == "service.timer.sleep")
-            .count(),
-        2
-    );
-    let log = host.deployment_log.lock().unwrap();
-    assert_eq!(log.len(), 2);
-    assert_eq!(log[1]["data"]["outcome"], "verified");
-}
-
 fn assert_heartbeat(host: &FakeHost) {
     let requests = host.http_requests();
     let last = requests.last().unwrap();

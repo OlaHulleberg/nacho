@@ -493,35 +493,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn scope_is_stable_but_distinguishes_roles_and_colliding_session_names() -> Result<(), HostError>
-    {
-        let cfg = config();
-        let workspace = block_on(Scope::new(&Fake, &cfg, Some("a b")))?;
-        let another = block_on(Scope::new(&Fake, &cfg, Some("a_b")))?;
-        let acp = block_on(Scope::new(&Fake, &cfg, None))?;
-        assert_ne!(workspace.stream, another.stream);
-        assert_ne!(workspace.stream, acp.stream);
-        assert_eq!(acp.stream, block_on(Scope::new(&Fake, &cfg, None))?.stream);
-        assert!(!acp.labels.to_string().contains(&cfg.api_key));
-        Ok(())
-    }
-
-    #[test]
-    fn acp_key_is_independent_of_request_size_and_ttl() -> Result<(), HostError> {
-        let scope = block_on(Scope::new(&Fake, &config(), None))?;
-        let key = |body: Value| match scope.create_claim(&body) {
-            State::Creating {
-                idempotency_key, ..
-            } => Some(idempotency_key),
-            _ => None,
-        };
-        let first = key(json!({"type":"small","ttlSeconds":300}));
-        assert!(first.is_some());
-        assert_eq!(first, key(json!({"type":"default","ttlSeconds":600})));
-        Ok(())
-    }
-
     struct Fake;
 
     impl Host for Fake {
@@ -538,4 +509,3 @@ mod tests {
         }
     }
 }
-

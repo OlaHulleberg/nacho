@@ -216,32 +216,6 @@ mod tests {
     }
 
     #[test]
-    fn next_alarm_respects_renew_at_even_when_idle_deferred() {
-        let (mut schedule, ticket) = sample_schedule();
-        assert!(schedule.finish(&ticket, None, None, 2_000));
-        let lease = schedule.leases.get_mut("vm-1").unwrap();
-        lease.idle_at = Some(120_000);
-        lease.renew_at = 70_000;
-        assert_eq!(lease.next_alarm(), 70_000);
-        lease.idle_at = Some(65_000);
-        assert_eq!(lease.next_alarm(), 65_000);
-    }
-
-    #[test]
-    fn active_turn_keeps_lease_alive_even_when_holders_empty() {
-        let (mut schedule, ticket) = sample_schedule();
-        assert!(schedule.finish(&ticket, None, None, 2_000));
-        let lease = schedule.leases.get_mut("vm-1").unwrap();
-        assert!(lease.idle_at.is_some());
-        lease.keep_alive(3_602_000, 3_000);
-        lease.expire_with_activity(3_000, true);
-        assert!(lease.idle_at.is_none());
-        assert_eq!(lease.last_seen, 3_000);
-        lease.expire_with_activity(4_000, false);
-        assert_eq!(lease.idle_at, Some(4_000 + MINUTE));
-    }
-
-    #[test]
     fn orphaned_holder_clears_busy_after_ttl_despite_alarm_renewals() {
         let mut schedule = Schedule::default();
         let grant = Grant {

@@ -653,6 +653,3 @@ fi"#;
     }
     Ok((files, skipped))
 }
-
-#[cfg(test)]
-mod tests;

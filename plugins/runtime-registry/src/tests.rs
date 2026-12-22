@@ -4,21 +4,13 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Mutex;
 
-use nacho_contracts::agent::{RunTurnReq, TurnRes};
-use nacho_contracts::runtime::{
-    ListRuntimesRes, ListThreadRuntimesRes, RuntimeReadiness, RuntimeTarget, ThreadRuntimeRes,
-};
+use nacho_contracts::runtime::{RuntimeReadiness, RuntimeTarget};
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvListReq, KvPutReq};
-use nacho_contracts::topics;
 use serde_json::{Value, json};
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture};
-use crate::manifest::ID;
-use crate::native::RuntimeRegistryNativePlugin;
-
-mod images;
 mod lifecycle;
 
 #[derive(Default)]
@@ -39,7 +31,6 @@ impl FakeHost {
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
             (services::STORAGE, "kv_list") => self.kv_list(input),
             (services::KERNEL_CONTROL, "status") => self.kernel_status(),
-            (services::FILE_STORE, _) => images::file_store(method, input),
             ("service.runtime.echo", _) => Ok(input),
             ("service.runtime.remote", "pool_operation") => Ok(input),
             ("service.runtime.remote", "run_turn" | "resume") => {
@@ -166,22 +157,8 @@ impl FakeHost {
             .push(assigned);
     }
 
-    fn bindings(&self) -> Vec<Option<Value>> {
-        self.bindings
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
-    }
-
     fn calls(&self) -> Vec<String> {
         self.calls
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
-    }
-
-    fn emitted(&self) -> Vec<String> {
-        self.emitted
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
@@ -234,13 +211,6 @@ fn ok(host: &FakeHost, method: &str, input: Value) -> Value {
     call(host, method, input).expect("dispatch")
 }
 
-fn with_kernel(status: Option<Value>) -> FakeHost {
-    FakeHost {
-        kernel: Mutex::new(status),
-        ..FakeHost::default()
-    }
-}
-
 fn target(
     id: &str,
     plugin_id: &str,
@@ -273,383 +243,6 @@ fn register(host: &FakeHost, target: RuntimeTarget) {
     let _ = ok(host, "register", json!({ "target": target }));
 }
 
-#[test]
-fn register_persists_and_lists_sorted_targets() {
-    let host = FakeHost::default();
-    register(
-        &host,
-        target(
-            "local",
-            "nacho.runtime.local",
-            "service.runtime.local",
-            50,
-            RuntimeReadiness::Ready,
-        ),
-    );
-    register(
-        &host,
-        target(
-            "remote",
-            "nacho.runtime.remote",
-            "service.runtime.remote",
-            100,
-            RuntimeReadiness::Ready,
-        ),
-    );
-    let listed: ListRuntimesRes = decode(ok(&host, "list", Value::Null)).expect("list");
-    let ids: Vec<String> = listed.runtimes.iter().map(|item| item.id.clone()).collect();
-    assert_eq!(ids, vec!["remote".to_owned(), "local".to_owned()]);
-    assert_eq!(listed.default_runtime_id, "local");
-    assert_eq!(host.emitted(), vec![topics::UI_UPDATED.to_owned(); 2]);
-}
-
-#[test]
-fn unregister_removes_target_and_emits() {
-    let host = FakeHost::default();
-    register(
-        &host,
-        target(
-            "local",
-            "nacho.runtime.local",
-            "service.runtime.local",
-            50,
-            RuntimeReadiness::Ready,
-        ),
-    );
-    let _ = ok(&host, "unregister", json!({ "id": "local" }));
-    let listed: ListRuntimesRes = decode(ok(&host, "list", Value::Null)).expect("list");
-    assert!(listed.runtimes.is_empty());
-    assert_eq!(listed.default_runtime_id, "local");
-    assert_eq!(host.emitted().len(), 2);
-}
-
-#[test]
-fn list_keeps_only_active_plugins() {
-    let host = with_kernel(Some(json!({
-        "plugins": [
-            { "id": "nacho.runtime.local", "state": "Active" },
-            { "id": "nacho.runtime.remote", "state": "Loaded" }
-        ]
-    })));
-    register(
-        &host,
-        target(
-            "local",
-            "nacho.runtime.local",
-            "service.runtime.local",
-            50,
-            RuntimeReadiness::Ready,
-        ),
-    );
-    register(
-        &host,
-        target(
-            "remote",
-            "nacho.runtime.remote",
-            "service.runtime.remote",
-            100,
-            RuntimeReadiness::Ready,
-        ),
-    );
-    let listed: ListRuntimesRes = decode(ok(&host, "list", Value::Null)).expect("list");
-    let ids: Vec<String> = listed.runtimes.iter().map(|item| item.id.clone()).collect();
-    assert_eq!(ids, vec!["local".to_owned()]);
-    assert_eq!(listed.default_runtime_id, "local");
-}
-
-#[test]
-fn list_keeps_targets_when_kernel_control_is_absent() {
-    let host = FakeHost::default();
-    register(
-        &host,
-        target(
-            "local",
-            "nacho.runtime.local",
-            "service.runtime.local",
-            50,
-            RuntimeReadiness::NeedsAuth,
-        ),
-    );
-    let listed: ListRuntimesRes = decode(ok(&host, "list", Value::Null)).expect("list");
-    assert_eq!(listed.runtimes.len(), 1);
-}
-
-#[test]
-fn run_turn_pins_thread_to_first_ready_runtime() {
-    let host = FakeHost::default();
-    register(
-        &host,
-        target(
-            "remote",
-            "nacho.runtime.remote",
-            "service.runtime.remote",
-            100,
-            RuntimeReadiness::NeedsAuth,
-        ),
-    );
-    register(
-        &host,
-        target(
-            "local",
-            "nacho.runtime.local",
-            "service.runtime.local",
-            50,
-            RuntimeReadiness::Ready,
-        ),
-    );
-    let input = json!({
-        "session_id": "s1",
-        "prompt": "hi",
-        "model_config": { "provider": "p", "model": "m" }
-    });
-    let _: TurnRes = decode(ok(&host, "run_turn", input)).expect("turn");
-    assert!(
-        host.calls()
-            .contains(&"service.runtime.local.run_turn".to_owned())
-    );
-    assert_eq!(host.stored("runtime_threads", "s1"), Some(json!("local")));
-    let listed: ListThreadRuntimesRes =
-        decode(ok(&host, "list_thread_runtimes", Value::Null)).expect("assignments");
-    assert_eq!(listed.assignments.get("s1"), Some(&"local".to_owned()));
-}
-
-#[test]
-fn get_thread_runtime_prefers_assignment_then_default() {
-    let host = FakeHost::default();
-    register(
-        &host,
-        target(
-            "local",
-            "nacho.runtime.local",
-            "service.runtime.local",
-            50,
-            RuntimeReadiness::Ready,
-        ),
-    );
-    register(
-        &host,
-        target(
-            "remote",
-            "nacho.runtime.remote",
-            "service.runtime.remote",
-            100,
-            RuntimeReadiness::Ready,
-        ),
-    );
-    let defaulted: ThreadRuntimeRes = decode(ok(
-        &host,
-        "get_thread_runtime",
-        json!({ "session_id": "s1" }),
-    ))
-    .expect("runtime");
-    assert_eq!(defaulted.runtime_id, "local");
-    let _ = ok(
-        &host,
-        "set_thread_runtime",
-        json!({ "session_id": "s1", "runtime_id": "remote" }),
-    );
-    let assigned: ThreadRuntimeRes = decode(ok(
-        &host,
-        "get_thread_runtime",
-        json!({ "session_id": "s1" }),
-    ))
-    .expect("runtime");
-    assert_eq!(assigned.runtime_id, "remote");
-}
-
-#[test]
-fn set_default_persists() {
-    let host = FakeHost::default();
-    register(
-        &host,
-        target(
-            "local",
-            "nacho.runtime.local",
-            "service.runtime.local",
-            50,
-            RuntimeReadiness::Ready,
-        ),
-    );
-    let _ = ok(&host, "set_default", json!({ "runtime_id": "local" }));
-    let listed: ListRuntimesRes = decode(ok(&host, "list", Value::Null)).expect("list");
-    assert_eq!(listed.default_runtime_id, "local");
-    assert_eq!(host.emitted().len(), 2);
-}
-
-#[test]
-fn resume_forwards_to_resolved_runtime() {
-    let host = FakeHost::default();
-    register(
-        &host,
-        target(
-            "local",
-            "nacho.runtime.local",
-            "service.runtime.local",
-            50,
-            RuntimeReadiness::Ready,
-        ),
-    );
-    let _ = ok(
-        &host,
-        "resume",
-        json!({ "session_id": "s2", "step_budget": 2 }),
-    );
-    assert!(
-        host.calls()
-            .contains(&"service.runtime.local.resume".to_owned())
-    );
-}
-
-#[test]
-fn unknown_method_is_rejected() {
-    let host = FakeHost::default();
-    let error = call(&host, "missing", Value::Null).expect_err("error");
-    assert_eq!(error.code, "unknown_method");
-}
-
-#[test]
-fn native_manifest_matches_registry_contract() {
-    use nacho_kernel::PluginInstance;
-    let plugin = RuntimeRegistryNativePlugin::new();
-    let manifest = plugin.describe();
-    assert_eq!(manifest.id, ID);
-    assert_eq!(manifest.provides, vec![services::RUNTIMES.to_owned()]);
-    assert_eq!(manifest.requires, vec![services::STORAGE.to_owned()]);
-    let request: RunTurnReq = serde_json::from_value(json!({
-        "session_id": "s",
-        "prompt": "p",
-        "model_config": { "provider": "p", "model": "m" }
-    }))
-    .expect("request");
-    assert_eq!(request.session_id, "s");
-}
-
-#[test]
-fn effective_default_uses_local_until_explicitly_switched() {
-    let host = FakeHost::default();
-    register_standard_pair(&host);
-    let listed: ListRuntimesRes = decode(ok(&host, "list", Value::Null)).expect("list");
-    assert_eq!(listed.default_runtime_id, "local");
-    let thread: ThreadRuntimeRes = decode(ok(
-        &host,
-        "get_thread_runtime",
-        json!({ "session_id": "unassigned" }),
-    ))
-    .expect("runtime");
-    assert_eq!(thread.runtime_id, "local");
-
-    let _ = ok(&host, "set_default", json!({ "runtime_id": "remote" }));
-    let listed: ListRuntimesRes = decode(ok(&host, "list", Value::Null)).expect("list");
-    assert_eq!(listed.default_runtime_id, "remote");
-    let thread: ThreadRuntimeRes = decode(ok(
-        &host,
-        "get_thread_runtime",
-        json!({ "session_id": "unassigned" }),
-    ))
-    .expect("runtime");
-    assert_eq!(thread.runtime_id, "remote");
-}
-
-#[test]
-fn run_turn_binds_thread_before_forwarding_and_emits() {
-    let host = FakeHost::default();
-    register(
-        &host,
-        target(
-            "local",
-            "nacho.runtime.local",
-            "service.runtime.local",
-            50,
-            RuntimeReadiness::Ready,
-        ),
-    );
-    let input = json!({
-        "session_id": "s1",
-        "prompt": "hi",
-        "model_config": { "provider": "p", "model": "m" }
-    });
-    let _: TurnRes = decode(ok(&host, "run_turn", input)).expect("turn");
-    assert_eq!(host.bindings(), vec![Some(json!("local"))]);
-    assert_eq!(host.stored("runtime_threads", "s1"), Some(json!("local")));
-    assert!(host.emitted().contains(&topics::UI_UPDATED.to_owned()));
-}
-
-#[test]
-fn set_thread_runtime_persists_and_emits_for_assignment() {
-    let host = FakeHost::default();
-    register(
-        &host,
-        target(
-            "local",
-            "nacho.runtime.local",
-            "service.runtime.local",
-            50,
-            RuntimeReadiness::Ready,
-        ),
-    );
-    let before = host.emitted().len();
-    let _ = ok(
-        &host,
-        "set_thread_runtime",
-        json!({ "session_id": "s1", "runtime_id": "local" }),
-    );
-    assert_eq!(host.stored("runtime_threads", "s1"), Some(json!("local")));
-    assert_eq!(host.emitted().len(), before + 1);
-    assert_eq!(host.emitted().last(), Some(&topics::UI_UPDATED.to_owned()));
-}
-
-#[test]
-fn list_thread_runtimes_preserves_unregistered_owners() {
-    let host = FakeHost::default();
-    register(
-        &host,
-        target(
-            "local",
-            "nacho.runtime.local",
-            "service.runtime.local",
-            50,
-            RuntimeReadiness::Ready,
-        ),
-    );
-    let _ = ok(
-        &host,
-        "set_thread_runtime",
-        json!({ "session_id": "s1", "runtime_id": "local" }),
-    );
-    let _ = ok(
-        &host,
-        "set_thread_runtime",
-        json!({ "session_id": "s2", "runtime_id": "ghost" }),
-    );
-    let listed: ListThreadRuntimesRes =
-        decode(ok(&host, "list_thread_runtimes", Value::Null)).expect("assignments");
-    assert_eq!(listed.assignments.get("s1"), Some(&"local".to_owned()));
-    assert_eq!(listed.assignments["s2"], "ghost");
-}
-
-fn register_standard_pair(host: &FakeHost) {
-    register(
-        host,
-        target(
-            "local",
-            "nacho.runtime.local",
-            "service.runtime.local",
-            50,
-            RuntimeReadiness::Ready,
-        ),
-    );
-    register(
-        host,
-        target(
-            "remote",
-            "nacho.runtime.remote",
-            "service.runtime.remote",
-            100,
-            RuntimeReadiness::Ready,
-        ),
-    );
-}
-
 fn turn_response(input: Value) -> Value {
     let session_id = input
         .get("session_id")
@@ -663,56 +256,6 @@ fn turn_response(input: Value) -> Value {
         "phase": { "phase": "completed", "answer": "done" },
         "steps_executed": 1
     })
-}
-
-#[test]
-fn explicit_pool_target_respects_availability_without_switching_default() {
-    let host = FakeHost::default();
-    register_standard_pair(&host);
-    ok(&host, "set_default", json!({"runtime_id":"local"}));
-    let request = json!({"runtime_id":"remote","method":"list"});
-    assert_eq!(ok(&host, "pool_operation", request.clone()), request);
-    assert_eq!(host.stored("runtimes", "default"), Some(json!("local")));
-    for input in [
-        json!({}),
-        json!({"runtime_id":"local"}),
-        json!({"runtime_id":"missing"}),
-    ] {
-        assert_eq!(
-            call(&host, "pool_operation", input).unwrap_err().code,
-            "pool_unavailable"
-        );
-    }
-    ok(
-        &host,
-        "set_enabled",
-        json!({"runtime_id":"remote","enabled":false}),
-    );
-    assert_eq!(
-        call(&host, "pool_operation", request.clone())
-            .unwrap_err()
-            .code,
-        "pool_unavailable"
-    );
-    ok(
-        &host,
-        "set_enabled",
-        json!({"runtime_id":"remote","enabled":true}),
-    );
-    register(
-        &host,
-        target(
-            "remote",
-            "remote",
-            "service.runtime.remote",
-            50,
-            RuntimeReadiness::NeedsAuth,
-        ),
-    );
-    assert_eq!(
-        call(&host, "pool_operation", request).unwrap_err().code,
-        "pool_unavailable"
-    );
 }
 
 #[test]

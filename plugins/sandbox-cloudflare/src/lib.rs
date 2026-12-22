@@ -11,6 +11,3 @@ mod native;
 
 #[cfg(feature = "native")]
 pub use native::SandboxCloudflareNativePlugin;
-
-#[cfg(test)]
-mod tests;

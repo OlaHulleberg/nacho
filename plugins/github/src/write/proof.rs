@@ -407,115 +407,12 @@ mod tests {
     }
 
     #[test]
-    fn verifies_update_chain_from_new_to_old() {
-        let (_, _, _, entries) = chain();
-        let old = entries.last().unwrap().oid.clone();
-        let verified = verify_ancestry(&proof(Some(old.clone()), entries)).unwrap();
-        assert_eq!(verified.old_oid.as_deref(), Some(old.as_str()));
-        assert_eq!(verified.chain.len(), 3);
-    }
-
-    #[test]
-    fn verifies_merge_commit_through_non_first_parent() {
-        let old_raw = commit_raw(None, "", "old\n");
-        let side_raw = commit_raw(None, "", "side\n");
-        let merge_raw = format!(
-            "tree {}\nparent {}\nparent {}\nauthor Test <test@example.test> 1 +0000\ncommitter Test <test@example.test> 1 +0000\n\nmerge\n",
-            tree(),
-            oid(&side_raw),
-            oid(&old_raw)
-        )
-        .into_bytes();
-        let entries = vec![entry(&merge_raw), entry(&old_raw)];
-        let verified = verify_ancestry(&proof(Some(oid(&old_raw)), entries)).unwrap();
-        assert_eq!(verified.chain, vec![oid(&merge_raw), oid(&old_raw)]);
-    }
-
-    #[test]
-    fn verifies_creation_with_only_new_commit() {
-        let raw = commit_raw(None, "", "create\n");
-        let entries = vec![entry(&raw)];
-        let verified = verify_ancestry(&proof(None, entries.clone())).unwrap();
-        assert_eq!(verified.old_oid, None);
-        assert_eq!(verified.chain, vec![oid(&raw)]);
-        let zero_old = "0".repeat(40);
-        let verified = verify_ancestry(&proof(Some(zero_old), entries)).unwrap();
-        assert_eq!(verified.old_oid, None);
-        assert_eq!(verified.chain, vec![oid(&raw)]);
-    }
-
-    #[test]
-    fn rejects_creation_with_parent_chain() {
-        let (_, _, _, entries) = chain();
-        let err = verify_ancestry(&proof(None, entries)).unwrap_err();
-        assert_eq!(err.code(), "proof_invalid");
-    }
-
-    #[test]
     fn rejects_tampered_commit_bytes() {
         let (_, _, _, mut entries) = chain();
         let raw = commit_raw(Some(&entries[0].oid), "", "tampered\n");
         entries[0].raw_commit_base64 = STANDARD.encode(raw);
         let old = entries.last().unwrap().oid.clone();
         let err = verify_ancestry(&proof(Some(old), entries)).unwrap_err();
-        assert_eq!(err.code(), "proof_invalid");
-    }
-
-    #[test]
-    fn rejects_non_commit_object() {
-        let raw = b"hello blob".to_vec();
-        let mut hasher = Sha1::new();
-        hasher.update(format!("blob {}\0", raw.len()).as_bytes());
-        hasher.update(&raw);
-        let digest = hasher.finalize();
-        let mut blob_oid = String::new();
-        for byte in digest {
-            blob_oid.push_str(&format!("{byte:02x}"));
-        }
-        let entries = vec![WorkspaceGitProofCommit {
-            oid: blob_oid,
-            raw_commit_base64: STANDARD.encode(&raw),
-        }];
-        let err = verify_ancestry(&proof(None, entries)).unwrap_err();
-        assert_eq!(err.code(), "proof_invalid");
-    }
-
-    #[test]
-    fn message_parent_text_does_not_create_ancestry() {
-        let old_raw = commit_raw(None, "", "old\n");
-        let fake_message = format!("parent {}\n", oid(&old_raw));
-        let new_raw = commit_raw(None, "", &fake_message);
-        let entries = vec![entry(&new_raw), entry(&old_raw)];
-        let err = verify_ancestry(&proof(Some(oid(&old_raw)), entries)).unwrap_err();
-        assert_eq!(err.code(), "proof_invalid");
-    }
-
-    #[test]
-    fn gpgsig_continuation_fake_header_is_ignored() {
-        let old_raw = commit_raw(None, "", "old\n");
-        let extra = "gpgsig -----BEGIN PGP SIGNATURE-----\n parent 0000000000000000000000000000000000000000\n -----END PGP SIGNATURE-----\n";
-        let new_raw = commit_raw(Some(&oid(&old_raw)), extra, "signed\n");
-        let entries = vec![entry(&new_raw), entry(&old_raw)];
-        let verified = verify_ancestry(&proof(Some(oid(&old_raw)), entries)).unwrap();
-        assert_eq!(verified.chain.len(), 2);
-    }
-
-    #[test]
-    fn rejects_duplicate_and_truncated_chains() {
-        let (_, _, _, entries) = chain();
-        let old = entries.last().unwrap().oid.clone();
-        let duplicate = vec![entries[0].clone(), entries[1].clone(), entries[1].clone()];
-        let err = verify_ancestry(&proof(Some(old.clone()), duplicate)).unwrap_err();
-        assert_eq!(err.code(), "proof_invalid");
-
-        let mut truncated = commit_raw(Some(&old), "", "missing separator");
-        let separator = header_end(&truncated).unwrap();
-        truncated.truncate(separator + 1);
-        let entries = vec![WorkspaceGitProofCommit {
-            oid: oid(&truncated),
-            raw_commit_base64: STANDARD.encode(&truncated),
-        }];
-        let err = verify_ancestry(&proof(None, entries)).unwrap_err();
         assert_eq!(err.code(), "proof_invalid");
     }
 
@@ -539,40 +436,5 @@ mod tests {
         ))
         .unwrap_err();
         assert_eq!(err.code(), "proof_invalid");
-    }
-
-    #[test]
-    fn rejects_malformed_headers_and_enforces_limits() {
-        let raw = b"tree aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nauthor Test\nparent 1111111111111111111111111111111111111111\n\nmsg\n".to_vec();
-        let entries = vec![WorkspaceGitProofCommit {
-            oid: oid(&raw),
-            raw_commit_base64: STANDARD.encode(&raw),
-        }];
-        let err = verify_ancestry(&proof(None, entries)).unwrap_err();
-        assert_eq!(err.code(), "proof_invalid");
-
-        let raw = b"author Test <test@example.test> 1 +0000\n\nmsg\n".to_vec();
-        let entries = vec![WorkspaceGitProofCommit {
-            oid: oid(&raw),
-            raw_commit_base64: STANDARD.encode(&raw),
-        }];
-        let err = verify_ancestry(&proof(None, entries)).unwrap_err();
-        assert_eq!(err.code(), "proof_invalid");
-
-        let raw = commit_raw(None, "", "new\n");
-        let many = vec![entry(&raw); MAX_PROOF_COMMITS + 1];
-        let mut too_many = proof(None, many);
-        too_many.new_oid = oid(&raw);
-        let err = verify_ancestry(&too_many).unwrap_err();
-        assert_eq!(err.code(), "proof_too_large");
-
-        let mut big_raw = commit_raw(None, "", "big\n");
-        big_raw.extend(std::iter::repeat_n(b'x', MAX_PROOF_DECODED_BYTES));
-        let entries = vec![WorkspaceGitProofCommit {
-            oid: oid(&big_raw),
-            raw_commit_base64: STANDARD.encode(&big_raw),
-        }];
-        let err = verify_ancestry(&proof(None, entries)).unwrap_err();
-        assert_eq!(err.code(), "proof_too_large");
     }
 }

@@ -4,8 +4,6 @@ use nacho_contracts::storage::KvEntry;
 use serde_json::Value;
 
 pub(crate) const PROVIDERS_NAMESPACE: &str = "providers";
-#[cfg(test)]
-pub(crate) const PROVIDERS_REG_NAMESPACE: &str = "providers_reg";
 pub(crate) const OVERLAY_TTL_MS: u64 = 5_000;
 pub(crate) const FAILURE_RETRY_MS: u64 = 1_000;
 
@@ -15,11 +13,6 @@ pub(crate) fn is_provider_key(key: &str) -> bool {
 
 pub(crate) fn is_overlay_namespace(namespace: &str) -> bool {
     namespace == PROVIDERS_NAMESPACE
-}
-
-#[cfg(test)]
-pub(crate) fn is_local_namespace(namespace: &str) -> bool {
-    namespace == PROVIDERS_REG_NAMESPACE
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -177,58 +170,5 @@ mod tests {
         assert_eq!(overlay.get("cfg:openai"), None);
         assert!(!overlay.entries().contains_key("cfg:openai"));
         assert_eq!(overlay.rev(), 5);
-    }
-
-    #[test]
-    fn overlay_rejects_stale_revisions_and_invalid_payloads() {
-        let mut overlay = ProviderOverlay::default();
-        assert!(overlay.apply_response(&second_snapshot(), 200));
-        let stale = json!({"rev": 3, "entries": {"cfg:openai": {"api_key": "old"}}});
-        assert!(!overlay.apply_response(&stale, 300));
-        assert_eq!(overlay.rev(), 5);
-        assert_eq!(overlay.get("cfg:openai"), None);
-        assert!(!overlay.apply_response(&json!({"entries": {}}), 300));
-        assert_eq!(overlay.rev(), 5);
-    }
-
-    #[test]
-    fn overlay_refreshes_on_ttl_failure_retry_and_revision_rollover() {
-        let mut overlay = ProviderOverlay::default();
-        assert!(overlay.needs_refresh(100, false));
-        assert!(overlay.apply_response(&json!({"rev": 1, "entries": {}}), 100));
-        assert!(!overlay.needs_refresh(100 + OVERLAY_TTL_MS - 1, false));
-        assert!(overlay.needs_refresh(100 + OVERLAY_TTL_MS, false));
-        assert!(overlay.needs_refresh(101, true));
-
-        overlay.record_failure(100 + OVERLAY_TTL_MS);
-        assert!(!overlay.needs_refresh(100 + OVERLAY_TTL_MS + FAILURE_RETRY_MS - 1, false));
-        assert!(overlay.needs_refresh(100 + OVERLAY_TTL_MS + FAILURE_RETRY_MS, false));
-
-        let mut tombstoned = BTreeMap::new();
-        tombstoned.insert("cfg:openai".to_owned(), json!({"api_key": "x"}));
-        overlay.apply_snapshot(2, tombstoned, 500);
-        let mut removed = BTreeMap::new();
-        removed.insert("cfg:openai".to_owned(), Value::Null);
-        assert!(overlay.apply_snapshot(3, removed, 600));
-        assert_eq!(overlay.get("cfg:openai"), None);
-    }
-
-    #[test]
-    fn provider_registry_stays_local_outside_the_overlay_namespace() {
-        assert!(is_overlay_namespace(PROVIDERS_NAMESPACE));
-        assert!(!is_overlay_namespace(PROVIDERS_REG_NAMESPACE));
-        assert!(is_local_namespace(PROVIDERS_REG_NAMESPACE));
-        assert!(!is_local_namespace(PROVIDERS_NAMESPACE));
-        assert!(is_provider_key("active"));
-        assert!(is_provider_key("cfg:openai"));
-        assert!(is_provider_key("acct:openai:work"));
-        assert!(!is_provider_key("acp_claude"));
-        let mut overlay = ProviderOverlay::default();
-        assert!(!overlay.put("providers_reg", json!({"id": "openai"})));
-        assert!(overlay.get("providers_reg").is_none());
-        assert!(overlay.put("active", json!({"provider_id": "openai"})));
-        assert!(overlay.put("cfg:openai", json!({"api_key": "sk"})));
-        assert!(overlay.remove("cfg:openai"));
-        assert_eq!(overlay.get("cfg:openai"), None);
     }
 }

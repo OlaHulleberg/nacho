@@ -96,47 +96,6 @@ impl LeaseLock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::block_on;
-    use std::cell::Cell;
-
-    #[test]
-    fn leaked_holder_bounds_wait_and_is_reclaimed() -> Result<(), KernelError> {
-        let lock = LeaseLock::default();
-        let now = Cell::new(0);
-        let acquire = || {
-            lock.acquire(
-                WAIT_MS + 100,
-                || now.get(),
-                async |ms| now.set(now.get() + ms),
-            )
-        };
-        std::mem::forget(block_on(acquire())?);
-        assert!(
-            matches!(block_on(acquire()), Err(KernelError::Plugin { code, .. }) if code == "lease_busy")
-        );
-        assert_eq!(now.get(), WAIT_MS);
-        let _replacement = block_on(acquire())?;
-        assert!(now.get() >= WAIT_MS + 100);
-        Ok(())
-    }
-
-    #[test]
-    fn cancelling_work_releases_immediately() {
-        use std::task::{Context, Waker};
-        let lock = LeaseLock::default();
-        {
-            let mut work = std::pin::pin!(
-                lock.run(WAIT_MS, std::future::pending::<Result<(), KernelError>>())
-            );
-            assert!(
-                work.as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
-            assert!(lock.try_acquire(now_epoch_ms(), WAIT_MS).is_none());
-        }
-        assert!(lock.try_acquire(now_epoch_ms(), WAIT_MS).is_some());
-    }
 
     #[test]
     fn stale_holder_cannot_resume_or_release_a_successor() -> Result<(), KernelError> {

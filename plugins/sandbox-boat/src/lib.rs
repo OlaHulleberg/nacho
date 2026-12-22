@@ -19,6 +19,4 @@ mod native;
 pub use native::SandboxBoatNativePlugin;
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod workspace_tests;

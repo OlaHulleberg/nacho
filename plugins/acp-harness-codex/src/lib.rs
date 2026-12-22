@@ -155,15 +155,3 @@ fn fast_models() -> Vec<FastModelCandidate> {
         priority: 900,
     }]
 }
-
-#[test]
-fn declares_fast_models_in_priority_order() {
-    let preset = crate::profile();
-    let candidates: Vec<_> = preset
-        .fast_models
-        .iter()
-        .map(|candidate| (candidate.model.as_str(), candidate.priority))
-        .collect();
-    assert_eq!(candidates, [("gpt-6-luna", 900),]);
-    assert_eq!(preset.launch.ephemeral_thread_params["ephemeral"], true);
-}

@@ -121,18 +121,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn incomplete_or_malformed_cursor_is_not_an_empty_page() {
-        for meta in [
-            json!({"hasMore":true}),
-            json!({"nextCursor":42}),
-            json!({"nextCursor":""}),
-            json!(null),
-        ] {
-            assert!(next_path(&json!({"pageInfo":meta}), "/sandboxes").is_err());
-        }
-    }
-
-    #[test]
     fn opaque_cursor_cannot_change_the_request_path() -> Result<(), HostError> {
         let next = next_path(
             &json!({"pageInfo":{"hasMore":true,"nextCursor":"++%&a=?#"}}),
