@@ -32,11 +32,15 @@ pub(crate) struct Page<'a> {
     pub guard: Option<&'a str>,
     pub live: &'a crate::live::View,
     pub catalog: &'a crate::inventory::Catalog,
+    pub components: &'a [crate::managed::Entry],
 }
 
 pub(crate) fn render_settings_page(page: Page<'_>) -> UiNode {
     let st = page.st;
     let mut children = vec![header(&page), card(vec![policy(st), desktop(&page)])];
+    if let Some(section) = managed::components(&page) {
+        children.push(section);
+    }
     if !page.catalog.catalog.is_empty() {
         children.push(managed::plugins(&page));
     }
@@ -104,7 +108,8 @@ fn header(page: &Page) -> UiNode {
             .catalog
             .iter()
             .filter(|p| p.status == "update_available")
-            .count();
+            .count()
+        + managed::available_components(page);
     if available > 0 {
         last.push_str(&format!("  ·  {available} available"));
     }

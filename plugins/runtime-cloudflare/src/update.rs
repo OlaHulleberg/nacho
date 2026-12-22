@@ -100,6 +100,15 @@ pub(crate) async fn mark_failed<H: Host>(host: &H, error: &str) {
     emit_sidebar_slots_updated(host).await;
 }
 
+async fn mark_deferred<H: Host>(host: &H, reason: &str) {
+    let state = WorkerUpdateState {
+        phase: WorkerUpdatePhase::Idle,
+        message: Some(truncate_error(reason)),
+        ..Default::default()
+    };
+    let _ = save_update_state(host, &state).await;
+}
+
 pub(crate) async fn dismiss_worker_update<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     let mut state = load_update_state(host).await;
     state.phase = WorkerUpdatePhase::Idle;
@@ -169,8 +178,11 @@ pub(crate) async fn check_worker<H: Host>(host: &H) -> Result<UiActionRes, HostE
     let mut config = load_config(host).await?;
     config.available = None;
     let result = check_release(host, &mut config).await;
+    let state = load_update_state(host).await;
+    if config.available.is_none() || state.phase != WorkerUpdatePhase::Idle {
+        clear_update_state(host).await;
+    }
     persist_ready(host, &config).await?;
-    clear_update_state(host).await;
     emit_sidebar_slots_updated(host).await;
     let message = match &result {
         Err(error) => error.message.clone(),
@@ -221,9 +233,9 @@ pub(crate) async fn run_update_worker<H: Host>(
             }),
         }),
         Err(err) if err.code == crate::rollout::BUSY => {
-            clear_update_state(host).await;
+            mark_deferred(host, &err.message).await;
+            let _ = persist_ready(host, &config).await;
             emit_sidebar_slots_updated(host).await;
-            let _ = emit_updated(host).await;
             Ok(UiActionRes {
                 ok: true,
                 message: Some(err.message),

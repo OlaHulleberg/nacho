@@ -288,7 +288,7 @@ async fn check_update_persists_renders_banner_emits_slot_ids_and_clears_after_up
 }
 
 #[tokio::test]
-async fn managed_components_are_not_rendered_in_settings_updates() {
+async fn active_managed_components_render_read_only_while_current_stay_hidden() {
     let host = MockHost::new(appimage_env("0.1.0"));
     api::mount(&host).await.unwrap();
     let provider = "service.update_provider.test";
@@ -315,9 +315,11 @@ async fn managed_components_are_not_rendered_in_settings_updates() {
     .await
     .unwrap()
     .to_string();
-    assert!(!settings.contains("First component"));
+    assert!(settings.contains("Runtime & tools"));
+    assert!(settings.contains("First component"));
     assert!(!settings.contains("Sibling component"));
-    assert!(!settings.contains("Managed components"));
+    assert!(!settings.contains("managed_apply"));
+    assert!(!settings.contains("app-updater-auto-component:"));
 }
 mod coordinator;
 

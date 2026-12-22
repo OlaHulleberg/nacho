@@ -182,6 +182,7 @@ async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError>
         st.last_env = state::fetch_env(host).await;
     }
     let catalog = inventory::catalog(host, false).await.unwrap_or_default();
+    let components = managed::list(host, true, None).await;
     let guard = if st.installable_update().is_some() {
         restart_guard(host).await
     } else {
@@ -196,6 +197,7 @@ async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError>
             st: &st,
             live: &live,
             catalog: &catalog,
+            components: &components,
             guard: guard.as_deref(),
         }),
     };

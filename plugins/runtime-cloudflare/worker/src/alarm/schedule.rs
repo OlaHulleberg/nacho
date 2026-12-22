@@ -190,7 +190,6 @@ impl Lease {
     }
 
     pub fn renewed(&mut self, grant: Grant, now: u64) {
-        self.last_seen = now;
         self.renew_at = grant.next_renewal(now);
         self.grant = grant;
     }
@@ -240,5 +239,40 @@ mod tests {
         assert_eq!(lease.last_seen, 3_000);
         lease.expire_with_activity(4_000, false);
         assert_eq!(lease.idle_at, Some(4_000 + MINUTE));
+    }
+
+    #[test]
+    fn orphaned_holder_clears_busy_after_ttl_despite_alarm_renewals() {
+        let mut schedule = Schedule::default();
+        let grant = Grant {
+            archive_after: "2099-01-01T00:00:00Z".into(),
+            expires: 901_000,
+        };
+        let _ticket = schedule.acquire_at(
+            ("vm-1".into(), "scope".into()),
+            1_000 + MAX_OPERATION,
+            grant.clone(),
+            1_000,
+        );
+        let lease = schedule.leases.get_mut("vm-1").unwrap();
+        assert!(lease.busy(1_000));
+        lease.renewed(
+            Grant {
+                expires: 961_000,
+                ..grant.clone()
+            },
+            61_000,
+        );
+        assert!(lease.busy(61_000));
+        lease.renewed(
+            Grant {
+                expires: 1_021_000,
+                ..grant
+            },
+            121_000,
+        );
+        assert!(!lease.busy(121_000));
+        lease.keep_alive(121_000 + MAX_OPERATION, 121_000);
+        assert!(lease.busy(121_000));
     }
 }

@@ -185,7 +185,8 @@ pub(crate) async fn cached_inventory<H: Host>(
                 && inv.account.as_ref() == Some(&config.account)
         })
         .unwrap_or_else(|| inventory::baseline_inventory(config));
-    inventory::sync_update_state(&mut cached, config);
+    let update_state = crate::update::load_update_state(host).await;
+    inventory::sync_update_state(&mut cached, config, &update_state);
     cached
 }
 
@@ -372,6 +373,8 @@ async fn refresh_deployments<H: Host>(host: &H) -> Result<UiActionRes, HostError
         emit_sidebar_slots_updated(host).await;
     }
     let mut inv = inventory::fetch_inventory(host, &config).await;
+    let update_state = crate::update::load_update_state(host).await;
+    inventory::sync_update_state(&mut inv, &config, &update_state);
     if verified {
         inventory::append_boat(host, &config, &mut inv).await;
     }

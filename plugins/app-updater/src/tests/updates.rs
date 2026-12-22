@@ -225,9 +225,10 @@ async fn managed_components_are_not_rendered_as_manual_update_controls() {
     );
     let root = render(&host, SETTINGS_SLOT).await;
     let text = root.to_string();
-    assert!(!text.contains("Managed components"));
-    assert!(!text.contains("Remote on"));
-    assert!(!text.contains("Remote off"));
+    assert!(text.contains("Runtime & tools"));
+    assert!(text.contains("Remote on"));
+    assert!(text.contains("Updating via Workstation…"));
+    assert!(text.contains("Remote off"));
     assert!(find(&root, "action_id", "managed_apply").is_none());
     assert!(find(&root, "action_id", "managed_check").is_none());
     assert!(!text.contains("app-updater-auto-component:"));

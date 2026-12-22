@@ -141,24 +141,58 @@ pub(crate) fn reconnect_plan(config: &CloudflareConfig) -> RuntimeDeployPlan {
     }
 }
 
-pub(crate) fn sync_update_state(inv: &mut RuntimeDeploymentInventory, config: &CloudflareConfig) {
+pub(crate) fn sync_update_state(
+    inv: &mut RuntimeDeploymentInventory,
+    config: &CloudflareConfig,
+    state: &crate::sidebar_ui::WorkerUpdateState,
+) {
     let outdated = config.available.is_some();
     inv.update_action = None;
     inv.update_label = None;
     inv.update_available = outdated;
     if let Some(worker) = inv.resources.iter_mut().find(|r| r.kind == "Worker") {
-        worker.status = if outdated {
-            "update available"
-        } else {
-            "deployed"
-        }
-        .to_owned();
-        worker.tone = if outdated { "warning" } else { "success" }.to_owned();
-        worker.detail = Some(if outdated {
-            format!("{} · newer Nacho runtime available", config.worker_url)
-        } else {
-            worker_detail(config)
-        });
+        let (status, tone, detail) = worker_status_fields(config, state, outdated);
+        worker.status = status.to_owned();
+        worker.tone = tone.to_owned();
+        worker.detail = Some(detail);
+    }
+}
+
+fn worker_status_fields(
+    config: &CloudflareConfig,
+    state: &crate::sidebar_ui::WorkerUpdateState,
+    outdated: bool,
+) -> (&'static str, &'static str, String) {
+    use crate::sidebar_ui::WorkerUpdatePhase;
+    let url = config.worker_url.as_str();
+    let msg = state
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match state.phase {
+        WorkerUpdatePhase::Updating => (
+            "updating…",
+            "accent",
+            format!("{url} · updating Nacho runtime…"),
+        ),
+        WorkerUpdatePhase::Failed => (
+            "update failed",
+            "danger",
+            msg.map_or_else(
+                || format!("{url} · runtime update failed"),
+                |text| format!("{url} · {text}"),
+            ),
+        ),
+        _ if outdated => match msg {
+            Some(text) => ("update deferred", "warning", format!("{url} · {text}")),
+            None => (
+                "update available",
+                "warning",
+                format!("{url} · newer Nacho runtime available"),
+            ),
+        },
+        _ => ("deployed", "success", worker_detail(config)),
     }
 }
 
