@@ -644,6 +644,7 @@ fn sample_turn() -> ExternalTurnReq {
         session_id: "sess-42".to_owned(),
         turn_id: 3,
         prompt: "inspect repo".to_owned(),
+        audio: Vec::new(),
         images: Vec::new(),
         system_prompt: Some("sys".to_owned()),
         fresh: true,
@@ -839,6 +840,7 @@ fn single_model_catalog(
     use nacho_contracts::acp_remote::{AcpDiscoveredCatalog, AcpDiscoveredModel};
     AcpDiscoveredCatalog {
         models: vec![AcpDiscoveredModel {
+            supports_audio: false,
             id: id.to_owned(),
             label: label.to_owned(),
             reasoning_levels: Vec::new(),
@@ -894,6 +896,7 @@ fn auth_transition_to_signed_in_clears_stale_cache_when_discovery_fails() {
     let host = setup_configured_host();
     let stale = AcpDiscoveredCatalog {
         models: vec![AcpDiscoveredModel {
+            supports_audio: false,
             id: "stale-old-model".to_owned(),
             label: "Stale".to_owned(),
             reasoning_levels: Vec::new(),
@@ -1088,6 +1091,7 @@ fn update_harness_refreshes_models_and_schedules_clear_timer() {
         &host.models_response,
         serde_json::to_string(&AcpDiscoveredCatalog {
             models: vec![AcpDiscoveredModel {
+                supports_audio: false,
                 id: "model-v2".to_owned(),
                 label: "Model V2".to_owned(),
                 reasoning_levels: Vec::new(),
@@ -1501,6 +1505,7 @@ fn sample_turn_req(session_id: &str) -> ExternalTurnReq {
         session_id: session_id.to_owned(),
         turn_id: 1,
         prompt: "yo".to_owned(),
+        audio: Vec::new(),
         images: Vec::new(),
         system_prompt: None,
         fresh: true,

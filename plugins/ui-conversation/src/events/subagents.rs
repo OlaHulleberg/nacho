@@ -945,6 +945,7 @@ mod tests {
 
     fn providers() -> ProvidersView {
         ProvidersView {
+            voice: Default::default(),
             state: crate::providers::fallback(),
             session_id: None,
             pinned: Vec::new(),

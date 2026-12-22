@@ -257,6 +257,7 @@ async fn seed_remote_checkpoint(kernel: &Kernel, session_id: &str, model: &str) 
         automation: None,
         session_id: session_id.to_owned(),
         prompt: "Bootstrap checkpoint".to_owned(),
+        audio: Vec::new(),
         images: Vec::new(),
         attachments: Vec::new(),
         model_config: nacho_contracts::llm::ModelConfig {
@@ -272,6 +273,7 @@ async fn seed_remote_checkpoint(kernel: &Kernel, session_id: &str, model: &str) 
         },
         max_steps: 4,
         step_budget: None,
+        supports_audio: None,
         supports_vision: None,
         context_window: None,
     };

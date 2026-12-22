@@ -156,6 +156,7 @@ impl PluginInstance for LoopHooksPlugin {
                         _ => "Updated reminder.",
                     }
                     .to_owned(),
+                    audio: Vec::new(),
                     images: Vec::new(),
                     attachments: Vec::new(),
                     visible: false,
@@ -351,6 +352,7 @@ async fn durable_loop_hooks_and_steer_work_end_to_end() -> Result<(), Box<dyn Er
             automation: None,
             session_id: "sess-hooks".to_owned(),
             content: "Focus on tests.".to_owned(),
+            audio: Vec::new(),
             images: Vec::new(),
             attachments: Vec::new(),
             visible: true,
@@ -370,9 +372,12 @@ async fn durable_loop_hooks_and_steer_work_end_to_end() -> Result<(), Box<dyn Er
     assert_eq!(turn.step, 1);
 
     assert_captured_hook_messages(&captured)?;
+    assert_reminder_event(&kernel).await
+}
 
+async fn assert_reminder_event(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
     let events: GetEventsRes = call_json(
-        &kernel,
+        kernel,
         services::SESSION,
         "get_events",
         &serde_json::to_value(&GetEventsReq {
@@ -425,6 +430,7 @@ fn test_turn_req(base_url: String) -> RunTurnReq {
         automation: None,
         session_id: "sess-hooks".to_owned(),
         prompt: "hello".to_owned(),
+        audio: Vec::new(),
         images: Vec::new(),
         attachments: Vec::new(),
         model_config: ModelConfig {
@@ -440,6 +446,7 @@ fn test_turn_req(base_url: String) -> RunTurnReq {
         },
         max_steps: 4,
         step_budget: None,
+        supports_audio: None,
         supports_vision: Some(true),
         context_window: None,
     }
@@ -460,6 +467,40 @@ fn assert_captured_hook_messages(captured: &Mutex<Vec<Value>>) -> Result<(), Box
     assert!(!system.contains("Git branch"));
     assert!(msgs.iter().any(|m| m["content"] == "Focus on tests."));
     assert!(msgs.iter().any(|m| m["content"] == "Runtime reminder."));
+    Ok(())
+}
+
+#[tokio::test]
+async fn voice_defaults_to_builtin_and_remembers_an_explicit_mode() -> Result<(), Box<dyn Error>> {
+    let (kernel, _rpc) = boot_full_kernel(None).await?;
+    let service = services::VOICE;
+    let status: Value = call_json(&kernel, service, "status", &Value::Null).await?;
+    assert_eq!(status["mode"], "auto");
+    let target = &status["dictation"]["transcribe"];
+    assert_eq!(target["service"], service);
+    let id = target["plugin_id"].as_str().ok_or("missing voice provider")?;
+    let ext: Value = call_json(&kernel, UI_SHELL, "list_extensions", &Value::Null).await?;
+    assert!(ext["settings_sections"].as_array().is_some_and(|sections| {
+        sections.iter().any(|section| section["id"] == "voice")
+    }));
+    let page: Value = call_json(&kernel, service, "render_ui", &Value::Null).await?;
+    assert!(page.to_string().contains("Local transcription"));
+    let request = json!({
+        "action_id":"set_mode", "surface_id":"voice-mode", "plugin_id":id,
+        "service":service, "payload":"local"
+    });
+    let updated: Value = call_json(&kernel, service, "ui_action", &request).await?;
+    assert_eq!(updated["ok"], true);
+    kernel.disable(id).await?;
+    kernel.enable(id).await?;
+    let saved: Value = call_json(&kernel, service, "status", &Value::Null).await?;
+    assert_eq!(saved["mode"], "local");
+    let denied = json!({
+        "service": services::VOICE_INTERACTIVE, "action_id":"start", "payload":null,
+        "surface_id":"test", "plugin_id":"test"
+    });
+    let result = call_json::<Value>(&kernel, services::VOICE_INTERACTIVE, "ui_action", &denied).await;
+    assert!(result.is_err());
     Ok(())
 }
 

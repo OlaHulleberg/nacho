@@ -179,6 +179,7 @@ impl FakeHost {
         Ok(serde_json::to_value(ResolveModelRes {
             config,
             provider_label: preset.label.clone(),
+            supports_audio: Some(false),
             supports_vision: false,
             context_window: None,
             ready,
@@ -530,6 +531,7 @@ fn unready_resolve(
             account_id: None,
         },
         provider_label: String::new(),
+        supports_audio: Some(false),
         supports_vision: false,
         context_window: None,
         ready: false,
@@ -574,6 +576,7 @@ fn provider_preset(
         masked_key: None,
         model_reasoning_levels,
         model_reasoning_options: Default::default(),
+        model_audio: Default::default(),
         model_vision: BTreeMap::new(),
         supported_permission_modes: Vec::new(),
     }
@@ -833,6 +836,7 @@ fn unready_providers_inherits_caller_checkpoint_for_delegate_and_launch() {
         },
         messages: Vec::new(),
         drop_on_compaction_indices: Vec::new(),
+        supports_audio: None,
         supports_vision: None,
         context_window: None,
         prompt_usage: None,

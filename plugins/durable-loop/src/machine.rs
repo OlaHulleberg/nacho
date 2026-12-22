@@ -74,6 +74,7 @@ pub(crate) fn new_turn(previous: Option<LoopCheckpoint>, request: &RunTurnReq) -
         messages,
         drop_on_compaction_indices,
         model_config: request.model_config.clone(),
+        supports_audio: request.supports_audio,
         supports_vision: request.supports_vision,
         context_window: request.context_window.or(prev_context_window),
         prompt_usage,
@@ -81,6 +82,7 @@ pub(crate) fn new_turn(previous: Option<LoopCheckpoint>, request: &RunTurnReq) -
     checkpoint.messages.push(ChatMessage {
         role: "user".to_owned(),
         content: request.prompt.clone(),
+        audio: request.audio.clone(),
         images: request.images.clone(),
         tool_calls: Vec::new(),
         tool_call_id: None,
@@ -119,6 +121,7 @@ pub(crate) fn denied_turn(
                 account_id: None,
                 permission_mode: None,
             },
+            supports_audio: None,
             supports_vision: None,
             context_window: None,
             prompt_usage: None,
@@ -253,6 +256,7 @@ fn tool_message(call_id: &str, content: &str, images: Vec<ImageAttachment>) -> C
     ChatMessage {
         role: "tool".to_owned(),
         content: content.to_owned(),
+        audio: Vec::new(),
         images,
         tool_calls: Vec::new(),
         tool_call_id: Some(call_id.to_owned()),
@@ -288,6 +292,7 @@ fn assistant_message(response: &CompleteRes) -> ChatMessage {
     ChatMessage {
         role: "assistant".to_owned(),
         content: response.content.clone(),
+        audio: Vec::new(),
         images: Vec::new(),
         tool_calls: response.tool_calls.clone(),
         tool_call_id: None,

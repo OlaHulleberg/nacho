@@ -96,6 +96,7 @@ impl Host for UsageFakeHost {
                         account_id: None,
                     },
                     provider_label: SOURCE_LABEL.to_owned(),
+                    supports_audio: Some(false),
                     supports_vision: false,
                     context_window: None,
                     ready,

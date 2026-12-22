@@ -1051,11 +1051,13 @@ pub(crate) async fn run_session_turn<H: Host>(
         automation,
         session_id: session_id.to_owned(),
         prompt,
+        audio: Vec::new(),
         images: Vec::new(),
         attachments: Vec::new(),
         model_config: target.config,
         max_steps: DEFAULT_MAX_STEPS,
         step_budget: None,
+        supports_audio: None,
         supports_vision: None,
         context_window: target.context_window,
     };

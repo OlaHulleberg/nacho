@@ -38,6 +38,16 @@
 
 ---
 
+### Voice input
+
+Click the microphone beside Send to record. Click the square to finish or press Escape to discard. You can keep editing while you speak. **Settings → Voice** controls what happens when you finish:
+
+- **Auto** (default) attaches a recording when the selected model accepts audio. For other models, it inserts a local transcript at the cursor.
+- **Local transcription** always inserts editable text, even for audio-capable models. The first recording downloads and verifies [Whisper Base Q5_1](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-base-q5_1.bin) (59.7 MB). The model is cached under `nacho/voice` in the OS cache. Subsequent dictation works offline. If setup or transcription fails, retry the same recording or discard it.
+- **SuperWhisper** explicitly opts into the separately installed app on macOS or Windows. Enable automatic pasting in the app. It uses its own transcription settings.
+
+Local dictation runs on the desktop or a localhost Nacho server. Only text enters the draft, and nothing is sent to the model until you press Send. Browsers require microphone permission and HTTPS or localhost. Native audio attachments send the actual recording; you can remove clips and send up to four one-minute recordings with or without text.
+
 ### Download
 
 Prebuilt desktop installers (zero Rust/devtools required, with signed in-app auto-updates):
@@ -49,7 +59,7 @@ Prebuilt desktop installers (zero Rust/devtools required, with signed in-app aut
 
 ### Quick Start (Build from Source)
 
-Requires Rust with the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`).
+Requires Rust with the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`). Native builds need CMake, a C++ compiler, and libclang. Linux desktop builds also need ALSA development headers (`libasound2-dev` on Debian/Ubuntu).
 
 ```bash
 # Launch the native desktop app (GPUI)

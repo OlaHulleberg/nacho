@@ -28,6 +28,7 @@ fn message(role: &str, content: &str) -> ChatMessage {
     ChatMessage {
         role: role.to_owned(),
         content: content.to_owned(),
+        audio: Vec::new(),
         images: Vec::new(),
         tool_calls: Vec::new(),
         tool_call_id: None,
@@ -68,6 +69,7 @@ fn marks_last_tool_system_and_last_message_block() {
             ChatMessage {
                 role: "assistant".to_owned(),
                 content: "checking".to_owned(),
+                audio: Vec::new(),
                 images: Vec::new(),
                 tool_calls: vec![ToolCall {
                     id: "call_1".to_owned(),
@@ -79,6 +81,7 @@ fn marks_last_tool_system_and_last_message_block() {
             ChatMessage {
                 role: "tool".to_owned(),
                 content: "a.txt".to_owned(),
+                audio: Vec::new(),
                 images: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: Some("call_1".to_owned()),
@@ -137,6 +140,7 @@ fn skips_trailing_empty_and_whitespace_text_blocks() {
             ChatMessage {
                 role: "assistant".to_owned(),
                 content: String::new(),
+                audio: Vec::new(),
                 images: Vec::new(),
                 tool_calls: vec![ToolCall {
                     id: "call_1".to_owned(),
@@ -148,6 +152,7 @@ fn skips_trailing_empty_and_whitespace_text_blocks() {
             ChatMessage {
                 role: "tool".to_owned(),
                 content: "a.txt".to_owned(),
+                audio: Vec::new(),
                 images: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: Some("call_1".to_owned()),
@@ -175,6 +180,7 @@ fn marks_image_block_when_trailing_text_is_whitespace() {
             ChatMessage {
                 role: "user".to_owned(),
                 content: "   ".to_owned(),
+                audio: Vec::new(),
                 images: vec![ImageAttachment {
                     id: "img_1".to_owned(),
                     name: "a.png".to_owned(),

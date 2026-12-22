@@ -49,6 +49,8 @@ pub struct SessionPromptReq {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<crate::llm::ImageAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio: Vec<crate::llm::AudioAttachment>,
     #[serde(default)]
     pub model_config: Option<ModelConfig>,
     #[serde(default)]

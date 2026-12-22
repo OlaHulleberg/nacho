@@ -329,8 +329,8 @@ async fn mount_host_capabilities(
     Ok(kernel_control)
 }
 
-async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
-    let core_plugins: Vec<Arc<dyn nacho_kernel::PluginInstance>> = vec![
+fn standard_plugins() -> Vec<Arc<dyn nacho_kernel::PluginInstance>> {
+    vec![
         Arc::new(session_log::SessionLogNativePlugin::new()),
         Arc::new(llm::LlmNativePlugin::new()),
         Arc::new(nacho_codemode::CodeModeNativePlugin::new()),
@@ -346,6 +346,7 @@ async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
         Arc::new(nacho_swarm::SwarmNativePlugin::new()),
         Arc::new(nacho_ui_registry::UiRegistryNativePlugin::new()),
         Arc::new(nacho_providers::ProvidersNativePlugin::new()),
+        Arc::new(nacho_voice_superwhisper::VoicePlugin::default()),
         Arc::new(nacho_catalog_models_dev::CatalogModelsDevNativePlugin::new()),
         Arc::new(nacho_provider_anthropic::ProviderAnthropicNativePlugin::new()),
         Arc::new(nacho_provider_deepseek::ProviderDeepseekNativePlugin::new()),
@@ -362,6 +363,7 @@ async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
         Arc::new(nacho_runtime_local::RuntimeLocalNativePlugin::new()),
         Arc::new(nacho_ui_theme_obsidian::ThemeObsidianNativePlugin::new()),
         Arc::new(nacho_ui_shell::ShellNativePlugin::new()),
+        Arc::new(nacho_voice_local::VoicePlugin::default()),
         Arc::new(nacho_decisions::DecisionsNativePlugin::new()),
         Arc::new(nacho_github::GithubNativePlugin::new()),
         Arc::new(nacho_runtime_cloudflare::RuntimeCloudflareNativePlugin::new()),
@@ -382,8 +384,11 @@ async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
         Arc::new(nacho_ui_workbench::WorkbenchNativePlugin::new()),
         Arc::new(nacho_plugin_usage::UsageNativePlugin::new()),
         Arc::new(nacho_app_updater::AppUpdaterNativePlugin::new()),
-    ];
-    for plugin in core_plugins {
+    ]
+}
+
+async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
+    for plugin in standard_plugins() {
         kernel.register_plugin(plugin, Payload::empty()).await?;
     }
     Ok(())
@@ -424,7 +429,7 @@ pub fn build_router_with_staging_dir(
     };
     Router::new()
         .route("/status", get(status))
-        .route("/rpc", post(rpc_dispatch))
+        .route("/rpc", post(rpc_dispatch).layer(axum::extract::DefaultBodyLimit::max(crate::remote_http::MAX_ACTION_BYTES)))
         .route("/ws", get(upgrade))
         .route("/auth/ws-ticket", post(crate::auth::issue_ws_ticket))
         .merge(crate::remote_http::routes())
@@ -476,7 +481,10 @@ pub async fn dispatch_ui_action(
             .await;
     }
     let output = kernel.call_service(&req.service, "ui_action", input).await?;
-    let _: UiActionRes = output.parse_json()?;
+    let response: UiActionRes = output.parse_json()?;
+    if response.data.get("changed").and_then(serde_json::Value::as_bool) == Some(false) {
+        return Ok(output);
+    }
     if let Ok(payload) = Payload::json(&serde_json::json!({
         "kind": "action",
         "plugin_id": req.plugin_id,

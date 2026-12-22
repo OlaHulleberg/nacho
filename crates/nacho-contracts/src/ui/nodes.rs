@@ -369,6 +369,10 @@ pub enum UiNode {
         action_id: String,
         #[serde(default)]
         supports_attachments: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        supports_audio: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dictation: Option<Box<crate::voice::Dictation>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attachment_scope: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

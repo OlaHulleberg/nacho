@@ -20,3 +20,6 @@ icons = [
 [[binaries]]
 path = "nacho-gpui"
 main = true
+
+[macos]
+info-plist-path = "packaging/Info.plist"

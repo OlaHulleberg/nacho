@@ -169,11 +169,15 @@ pub(crate) async fn resolve<H: Host>(
 pub(crate) fn user_payload(
     content: &str,
     images: &[ImageAttachment],
+    audio: &[nacho_contracts::llm::AudioAttachment],
     attachments: &[AttachmentRef],
 ) -> serde_json::Value {
     use serde_json::json;
 
     let mut payload = json!({"role": "user", "content": content});
+    if !audio.is_empty() {
+        payload["audio"] = json!(audio);
+    }
     if !images.is_empty() {
         payload["images"] = json!(images);
     }

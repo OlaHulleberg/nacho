@@ -420,6 +420,7 @@ async fn token_by_token_sse_streaming_emits_live_deltas_and_clears_draft()
         automation: None,
         session_id: "s-sse".to_owned(),
         prompt: "say hello".to_owned(),
+        audio: Vec::new(),
         images: Vec::new(),
         attachments: Vec::new(),
         model_config: ModelConfig {
@@ -435,6 +436,7 @@ async fn token_by_token_sse_streaming_emits_live_deltas_and_clears_draft()
         },
         max_steps: 4,
         step_budget: None,
+        supports_audio: None,
         supports_vision: None,
         context_window: None,
     };

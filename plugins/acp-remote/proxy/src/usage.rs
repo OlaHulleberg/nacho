@@ -8,7 +8,7 @@ use tokio::time::Instant;
 
 use crate::auth;
 use crate::integrations;
-use crate::models::{parse_acp_session_catalog, parse_control_initialize_catalog};
+use crate::models::{parse_control_initialize_catalog, probe_catalog};
 use crate::probe_cache::ObservedCatalog;
 use crate::probe_pool::{ProbeError, ProbeProtocol, ProbeSpec};
 use crate::state::ProxyState;
@@ -274,7 +274,7 @@ async fn open_acp_probe_session(
     }
     let observed_at = Instant::now();
     let session_result = session_resp.get("result").cloned().unwrap_or(Value::Null);
-    let catalog = parse_acp_session_catalog(&session_result);
+    let catalog = probe_catalog(harness, proc.init_payload.as_ref(), &session_result);
     state
         .probe_cache
         .populate_models_opportunistic(

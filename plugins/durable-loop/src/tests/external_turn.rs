@@ -196,6 +196,32 @@ fn dispatch_clear(host: &ExternalHost) -> ClearRes {
 }
 
 #[test]
+fn audio_only_turn_reaches_external_agent_and_history() {
+    let host = ExternalHost::default();
+    host.set_answer("reply");
+    let mut req = request(4, None);
+    req.supports_audio = Some(true);
+    req.supports_vision = Some(false);
+    req.prompt.clear();
+    req.audio.push(nacho_contracts::llm::AudioAttachment {
+            id: "voice".into(),
+            name: "Voice message".into(),
+            mime_type: "audio/wav".into(),
+            size_bytes: 4,
+            data_base64: "UklGRg==".into(),
+            duration_ms: 10,
+        });
+    block_on(driver::run_turn(&host, req.clone())).expect("turn");
+    assert_eq!(host.ext_requests.lock().unwrap()[0].audio, req.audio);
+    assert!(host.fake.events.lock().unwrap().iter().any(|(kind, payload)| {
+        kind == "user_message" && payload["audio"][0]["id"] == "voice"
+    }));
+    req.supports_audio = Some(false);
+    assert!(block_on(driver::run_turn(&host, req)).is_err());
+    assert_eq!(host.ext_requests.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn external_turn_only_forwards_inline_bytes_to_vision_models() {
     let host = ExternalHost::default();
     host.set_answer("reply");

@@ -52,7 +52,12 @@ impl Target {
         match self {
             Self::Queue => find_mut(state, id)?.mode = FollowUpMode::Queue,
             Self::External { turn_id, .. } => {
-                state.in_flight.insert(id.to_owned(), *turn_id);
+                let item = find_mut(state, id)?;
+                if item.audio.is_empty() {
+                    state.in_flight.insert(id.to_owned(), *turn_id);
+                } else {
+                    item.mode = FollowUpMode::Queue;
+                }
             }
             _ => {}
         }
@@ -79,6 +84,9 @@ impl Target {
             .iter()
             .find(|it| it.id == id)
             .ok_or_else(conflict)?;
+        if item.mode == FollowUpMode::Queue {
+            return Ok(result);
+        }
         let mut images = item.images.clone();
         let suffix = attachments::resolve(host, sid, &item.attachments, *vision, &mut images).await;
         let mut prompt = attachments::append_attachment_suffix(&item.content, &suffix);
@@ -171,7 +179,7 @@ pub(crate) async fn receive(host: &impl Host, receipt: InputDelivery) -> Result<
         }
         if receipt.delivered {
             let mut payload =
-                attachments::user_payload(&item.content, &item.images, &item.attachments);
+                attachments::user_payload(&item.content, &item.images, &item.audio, &item.attachments);
             payload["steer_id"] = json!(item.id);
             payload["turn_id"] = json!(receipt.turn_id);
             store::append(host, sid, "user_message", payload).await?;
@@ -237,6 +245,7 @@ async fn settle(
             messages.push(ChatMessage {
                 role: "user".to_owned(),
                 content: item.content.clone(),
+                audio: item.audio.clone(),
                 images: item.images.clone(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
@@ -269,6 +278,7 @@ pub(crate) async fn take_local(
             messages.push(PreModelMessage {
                 automation: None,
                 content: item.content.clone(),
+                audio: item.audio.clone(),
                 images: item.images.clone(),
                 attachments: item.attachments.clone(),
                 visible: true,

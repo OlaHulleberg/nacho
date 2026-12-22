@@ -672,7 +672,13 @@ fn build_turn_params(
         }));
         temp_files.push(path);
     }
-    input.push(json!({ "type": "text", "text": req.prompt }));
+    input.extend(req.audio.iter().map(|clip| json!({
+        "type": "audio",
+        "url": format!("data:{};base64,{}", clip.mime_type, clip.data_base64),
+    })));
+    if !req.prompt.is_empty() || input.is_empty() {
+        input.push(json!({ "type": "text", "text": req.prompt }));
+    }
     let mut obj = Map::new();
     obj.insert("threadId".to_owned(), Value::String(thread_id.to_owned()));
     obj.insert("input".to_owned(), Value::Array(input));

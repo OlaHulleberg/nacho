@@ -26,6 +26,7 @@ pub(crate) fn preset() -> ProviderPreset {
         "gpt-4.1".to_owned(),
         "gpt-4.1-mini".to_owned(),
         "o3-mini".to_owned(),
+        "gpt-audio".to_owned(),
     ];
     let mut model_reasoning_levels = BTreeMap::new();
     let mut model_vision = BTreeMap::new();
@@ -52,6 +53,7 @@ pub(crate) fn preset() -> ProviderPreset {
         masked_key: None,
         model_reasoning_levels,
         model_reasoning_options: BTreeMap::new(),
+        model_audio: BTreeMap::from([("gpt-audio".to_owned(), true)]),
         model_vision,
         supported_permission_modes: Vec::new(),
     }
@@ -64,8 +66,7 @@ pub(crate) fn is_chat_model(id: &str) -> bool {
         || lower.starts_with("o3")
         || lower.starts_with("o4")
         || lower.starts_with("chatgpt-");
-    let excluded = lower.contains("audio")
-        || lower.contains("realtime")
+    let excluded = lower.contains("realtime")
         || lower.contains("transcribe")
         || lower.contains("tts")
         || lower.contains("image")

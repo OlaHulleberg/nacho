@@ -371,6 +371,7 @@ fn acme_state() -> ProviderStateRes {
             masked_key: None,
             model_reasoning_levels: Default::default(),
             model_reasoning_options: Default::default(),
+            model_audio: Default::default(),
             model_vision: Default::default(),
             supported_permission_modes: Vec::new(),
         }],
@@ -383,6 +384,7 @@ fn acme_state() -> ProviderStateRes {
         active_reasoning_levels: Vec::new(),
         active_permission_mode: Default::default(),
         active_permission_modes: Vec::new(),
+        active_supports_audio: Some(false),
         active_supports_vision: false,
         ready: true,
     }

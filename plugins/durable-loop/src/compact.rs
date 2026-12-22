@@ -301,6 +301,7 @@ fn text_message(role: &str, content: String) -> ChatMessage {
     ChatMessage {
         role: role.to_owned(),
         content,
+        audio: Vec::new(),
         images: Vec::new(),
         tool_calls: Vec::new(),
         tool_call_id: None,

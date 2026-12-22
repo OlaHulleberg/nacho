@@ -40,6 +40,7 @@ pub(crate) async fn inject_system_prompt<H: Host>(
         ChatMessage {
             role: "system".to_owned(),
             content,
+            audio: Vec::new(),
             images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
@@ -130,7 +131,7 @@ pub(crate) async fn collect_pre_model<H: Host>(
         .messages
         .into_iter()
         .filter(|msg| {
-            !msg.content.trim().is_empty() || !msg.images.is_empty() || !msg.attachments.is_empty()
+            !msg.content.trim().is_empty() || !msg.images.is_empty() || !msg.audio.is_empty() || !msg.attachments.is_empty()
         })
         .collect())
 }
@@ -164,10 +165,10 @@ pub(crate) async fn commit_pre_model<H: Host>(
         .await;
         let content = attachments::append_attachment_suffix(&msg.content, &suffix);
         let (kind, mut payload) = if msg.visible {
-            let user = attachments::user_payload(&msg.content, &msg.images, &msg.attachments);
+            let user = attachments::user_payload(&msg.content, &msg.images, &msg.audio, &msg.attachments);
             ("user_message", user)
         } else {
-            let context = attachments::user_payload(&content, &msg.images, &[]);
+            let context = attachments::user_payload(&content, &msg.images, &msg.audio, &[]);
             ("context_message", context)
         };
         if let Some(source) = &msg.automation {
@@ -182,6 +183,7 @@ pub(crate) async fn commit_pre_model<H: Host>(
         checkpoint.messages.push(ChatMessage {
             role: "user".to_owned(),
             content,
+            audio: msg.audio,
             images: msg.images,
             tool_calls: Vec::new(),
             tool_call_id: None,
@@ -191,14 +193,18 @@ pub(crate) async fn commit_pre_model<H: Host>(
 }
 
 pub(crate) fn messages_for_model(checkpoint: &LoopCheckpoint) -> Vec<ChatMessage> {
-    if checkpoint.supports_vision != Some(false) {
-        return checkpoint.messages.clone();
+    let mut messages = checkpoint.messages.clone();
+    for message in &mut messages {
+        if checkpoint.supports_vision == Some(false) {
+            message.content = text_without_images(&message.content, message.images.len());
+            message.images.clear();
+        }
+        if checkpoint.supports_audio == Some(false) && !message.audio.is_empty() {
+            message.content = format!("{} [audio omitted]", message.content).trim().to_owned();
+            message.audio.clear();
+        }
     }
-    checkpoint
-        .messages
-        .iter()
-        .map(strip_message_images)
-        .collect()
+    messages
 }
 
 pub(crate) fn text_without_images(text: &str, count: usize) -> String {
@@ -211,15 +217,5 @@ pub(crate) fn text_without_images(text: &str, count: usize) -> String {
         marker.to_owned()
     } else {
         format!("{text}\n{marker}")
-    }
-}
-
-fn strip_message_images(message: &ChatMessage) -> ChatMessage {
-    ChatMessage {
-        role: message.role.clone(),
-        content: text_without_images(&message.content, message.images.len()),
-        images: Vec::new(),
-        tool_calls: message.tool_calls.clone(),
-        tool_call_id: message.tool_call_id.clone(),
     }
 }

@@ -468,6 +468,7 @@ fn finalize_resolved_model(
     ResolveModelRes {
         config,
         provider_label: preset.label.clone(),
+        supports_audio: state::supports_audio(preset, account_config, meta.catalog_caps, meta.model),
         supports_vision,
         context_window: meta.catalog_caps.and_then(|caps| caps.context_window),
         ready: key_src != KeySource::Missing && !meta.model.is_empty(),
@@ -519,6 +520,7 @@ fn unready_resolve(model: String, reasoning_effort: Option<ReasoningEffort>) -> 
             account_id: None,
         },
         provider_label: String::new(),
+        supports_audio: Some(false),
         supports_vision: false,
         context_window: None,
         ready: false,
@@ -754,6 +756,7 @@ async fn probe_completion<H: Host>(host: &H, config: ModelConfig) -> Result<(), 
         messages: vec![ChatMessage {
             role: "user".to_owned(),
             content: "Say OK".to_owned(),
+            audio: Vec::new(),
             images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,

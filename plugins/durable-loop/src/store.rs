@@ -512,6 +512,7 @@ pub(crate) async fn enqueue_steer<H: Host>(
     items.push(PreModelMessage {
         automation: request.automation.clone(),
         content: request.content.clone(),
+        audio: request.audio.clone(),
         images: request.images.clone(),
         attachments: request.attachments.clone(),
         visible: request.visible,

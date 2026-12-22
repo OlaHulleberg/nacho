@@ -10,6 +10,7 @@ fn input(content: &str, visible: bool) -> PreModelMessage {
     PreModelMessage {
         automation: None,
         content: content.to_owned(),
+        audio: Vec::new(),
         images: Vec::new(),
         attachments: Vec::new(),
         visible,

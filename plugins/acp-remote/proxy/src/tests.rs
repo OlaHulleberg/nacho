@@ -24,6 +24,7 @@ pub(crate) fn sample_req(
         session_id: "sess-1".to_owned(),
         turn_id: 2,
         prompt: "inspect tests".to_owned(),
+        audio: Vec::new(),
         images: Vec::new(),
         system_prompt: Some("use MCP tools only".to_owned()),
         fresh: true,
@@ -174,6 +175,45 @@ fn acp_stdio_renders_image_blocks_mcp_servers_and_env_templates() {
     assert_eq!(blocks[0]["mimeType"], "image/png");
     let env = acp_stdio::acp_child_env(&req);
     assert!(env.iter().any(|(k, v)| k == "CUSTOM_ENABLED_TOOLS" && v == "[\"nacho_*\"]"));
+}
+
+#[test]
+fn acp_audio_is_advertised_even_without_a_model_picker() {
+    use serde_json::json;
+    let harness = sample_req("agent", AcpProtocol::AcpStdio, Default::default()).harness;
+    let init = json!({"result":{"agentCapabilities":{"promptCapabilities":{"audio":true}}}});
+    let no_picker = crate::models::probe_catalog(&harness, Some(&init), &json!({}));
+    assert_eq!(no_picker.models[0].id, harness.id);
+    assert!(no_picker.models[0].supports_audio);
+    let picker = json!({"models":{"availableModels":[{"modelId":"fast","name":"Fast"}]}});
+    let catalog = crate::models::probe_catalog(&harness, Some(&init), &picker);
+    assert_eq!(catalog.models[0].id, "fast");
+    assert!(catalog.models[0].supports_audio);
+    assert!(!crate::models::probe_catalog(&harness, None, &picker).models[0].supports_audio);
+}
+
+#[test]
+fn audio_inputs_require_explicit_capability() {
+    use serde_json::json;
+    let catalog = crate::models::parse_jsonrpc_model_list_catalog(&json!({
+        "data": [{"id":"old"}, {"id":"vision", "inputModalities":["text","image"]}]
+    }));
+    assert_eq!(catalog.models.len(), 2);
+    assert!(catalog.models.iter().all(|model| !model.supports_audio));
+    assert!(!acp_stdio::supports_audio(&json!({})));
+    assert!(!acp_stdio::supports_audio(&json!({"agentCapabilities":{"promptCapabilities":{"audio":false}}})));
+    let mut req = sample_req("agent", AcpProtocol::AcpStdio, Default::default());
+    req.audio.push(nacho_contracts::llm::AudioAttachment {
+            id: "voice".into(),
+            name: "Voice message".into(),
+            mime_type: "audio/wav".into(),
+            size_bytes: 4,
+            data_base64: "UklGRg==".into(),
+            duration_ms: 10,
+        });
+    let blocks = acp_stdio::build_prompt_blocks(&req);
+    assert_eq!(blocks[0], json!({"type":"audio", "mimeType":"audio/wav", "data":"UklGRg=="}));
+    assert_eq!(blocks[1]["type"], "text");
 }
 
 #[test]
@@ -508,6 +548,7 @@ fn parses_control_initialize_and_jsonrpc_model_lists() {
                 "id": "m-1",
                 "model": "m-1",
                 "displayName": "Model One",
+                "inputModalities": ["text", "audio"],
                 "hidden": false,
                 "supportedReasoningEfforts": [
                     { "reasoningEffort": "low" },
@@ -518,6 +559,7 @@ fn parses_control_initialize_and_jsonrpc_model_lists() {
         ]
     }));
     assert_eq!(rpc.models.len(), 1);
+    assert!(rpc.models[0].supports_audio);
     assert_eq!(rpc.models[0].id, "m-1");
     assert_eq!(rpc.models[0].label, "Model One");
     assert_eq!(rpc.models[0].reasoning_levels, vec![ReasoningEffort::Low, ReasoningEffort::Extra]);
@@ -1288,6 +1330,7 @@ fn mock_acp_turn_req(
         session_id: session_id.to_owned(),
         turn_id: 1,
         prompt: "hi".to_owned(),
+        audio: Vec::new(),
         images: Vec::new(),
         system_prompt: None,
         fresh: true,

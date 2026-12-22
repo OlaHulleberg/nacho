@@ -19,6 +19,7 @@ pub(super) struct Submission {
     token: u64,
     editor: Entity<TextareaState>,
     images: Vec<PendingImage>,
+    audio: Vec<nacho_contracts::llm::AudioAttachment>,
     files: Vec<PendingFile>,
 }
 
@@ -44,11 +45,12 @@ impl NachoApp {
         let local = self.local_fields(ids);
         !local.is_empty()
             && (self.composer_has_uploading_files(&local)
-                || local.iter().any(|k| self.draft_submitting(k))
+                || local.iter().any(|k| self.draft_submitting(k) || self.voice.busy(k))
                 || local.iter().all(|k| {
                     self.composers
                         .get(k)
                         .is_none_or(|e| e.read(cx).value().trim().is_empty())
+                        && !self.voice.has_audio(k)
                         && self.composer_files.get(k).is_none_or(Vec::is_empty)
                         && self.composer_attachments.get(k).is_none_or(Vec::is_empty)
                 }))
@@ -61,7 +63,7 @@ impl NachoApp {
         window: &Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        if ids.iter().any(|id| self.draft_submitting(id)) {
+        if ids.iter().any(|id| self.draft_submitting(id) || self.voice.busy(id)) {
             return;
         }
         let mut submissions = Vec::new();
@@ -83,6 +85,7 @@ impl NachoApp {
                     key: key.clone(),
                     token,
                     editor,
+                    audio: self.voice.clips.remove(key).unwrap_or_default(),
                     images: self.composer_attachments.remove(key).unwrap_or_default(),
                     files: self.composer_files.remove(key).unwrap_or_default(),
                 });
@@ -103,6 +106,7 @@ impl NachoApp {
             token,
             editor,
             images,
+            audio,
             files,
         } = submission;
         if self.drafts.pending.get(&key) == Some(&token) {
@@ -119,6 +123,7 @@ impl NachoApp {
             .entry(key.clone())
             .or_default()
             .extend(images);
+        self.voice.clips.entry(key.clone()).or_default().extend(audio);
         self.composer_files.entry(key).or_default().extend(files);
     }
 }

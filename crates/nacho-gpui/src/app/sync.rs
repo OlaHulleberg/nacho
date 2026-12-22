@@ -312,6 +312,7 @@ impl NachoApp {
     }
 
     fn finish_dispatched_action(&mut self, done: ActionCompletion, cx: &mut Context<Self>) {
+        self.voice.action_finished(&done.surface_id, done.accepted);
         self.pending_actions.remove(&done.surface_id);
         self.pending_since.remove(&done.surface_id);
         self.live_pending_actions.remove(&done.surface_id);
@@ -748,6 +749,10 @@ impl NachoApp {
             return;
         }
         if key.eq_ignore_ascii_case("escape") {
+            if self.voice.cancel_native() {
+                cx.notify();
+                return;
+            }
             if self.open_context_menu.is_some() {
                 self.close_context_menu(cx);
                 return;

@@ -190,11 +190,13 @@ impl RpcAcpPlugin {
             automation: None,
             session_id: request.session_id,
             prompt: request.prompt,
+            audio: request.audio,
             images: request.images,
             attachments: Vec::new(),
             model_config,
             max_steps: request.max_steps.unwrap_or(DEFAULT_MAX_STEPS),
             step_budget: None,
+            supports_audio: None,
             supports_vision: None,
             context_window: None,
         };

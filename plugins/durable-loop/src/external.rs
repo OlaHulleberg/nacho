@@ -58,6 +58,7 @@ pub(crate) async fn run<H: Host>(
         session_id: checkpoint.session_id.clone(),
         turn_id: checkpoint.turn_id,
         prompt,
+        audio: request.audio.clone(),
         images,
         system_prompt: if params.fresh {
             system_prompt(checkpoint)
@@ -92,6 +93,7 @@ pub(crate) async fn resume<H: Host>(
         session_id: checkpoint.session_id.clone(),
         turn_id: checkpoint.turn_id,
         prompt: continuation_prompt(checkpoint),
+        audio: Vec::new(),
         images: Vec::new(),
         system_prompt: None,
         fresh: false,
@@ -348,6 +350,7 @@ async fn complete<H: Host>(
         checkpoint.messages.push(ChatMessage {
             role: "assistant".to_owned(),
             content: answer.clone(),
+            audio: Vec::new(),
             images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,

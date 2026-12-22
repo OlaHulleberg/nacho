@@ -164,6 +164,7 @@ fn pending_checkpoint(request_id: String) -> LoopCheckpoint {
         messages: vec![ChatMessage {
             role: "assistant".to_owned(),
             content: String::new(),
+            audio: Vec::new(),
             images: Vec::new(),
             tool_calls: vec![ToolCall {
                 id: "call-ask".to_owned(),
@@ -184,6 +185,7 @@ fn pending_checkpoint(request_id: String) -> LoopCheckpoint {
             account_id: None,
             permission_mode: None,
         },
+        supports_audio: None,
         supports_vision: None,
         context_window: None,
         prompt_usage: None,

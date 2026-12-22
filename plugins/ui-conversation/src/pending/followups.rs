@@ -33,13 +33,14 @@ pub(crate) async fn stage(host: &impl Host, request: &FollowUpApplyReq) -> Optio
         mode,
         content,
         images,
+        audio,
         attachments,
     } = &request.op
     else {
         return None;
     };
     let key = format!("{}:{id}", request.session_id);
-    let text = preview(content, images.len() + attachments.len());
+    let text = preview(content, images.len() + audio.len() + attachments.len());
     let event = json!({"action":"followups", "session_id":request.session_id});
     let mut write = KvMutation::ephemeral(KvPutReq {
         namespace: NAMESPACE.into(),

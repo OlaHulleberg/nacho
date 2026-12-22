@@ -486,7 +486,8 @@ for line in sys.stdin:
     elif method == "thread/start":
         print(json.dumps({"id":msg["id"],"result":{"thread":{"id":"img"}}}), flush=True)
     elif method == "turn/start":
-        image, text = msg["params"]["input"]
+        image, audio, text = msg["params"]["input"]
+        assert audio == {"type":"audio", "url":"data:audio/wav;base64,UklGRg=="}
         assert image["type"] == "localImage" and text["text"] == "inspect tests"
         assert pathlib.Path(image["path"]).read_bytes() == b"x" * (2 * 1024 * 1024)
         print(json.dumps({"method":"item/agentMessage/delta","params":{"delta":"image read"}}), flush=True)
@@ -498,6 +499,14 @@ for line in sys.stdin:
     image.data_base64 = base64::engine::general_purpose::STANDARD
         .encode(vec![b'x'; image.size_bytes as usize]);
     req.images.push(image);
+    req.audio.push(nacho_contracts::llm::AudioAttachment {
+            id: "voice".into(),
+            name: "Voice message".into(),
+            mime_type: "audio/wav".into(),
+            size_bytes: 4,
+            data_base64: "UklGRg==".into(),
+            duration_ms: 10,
+        });
     let state = ProxyState::try_new(Some("token".into()), 300, false).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();

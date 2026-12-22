@@ -247,6 +247,7 @@ async fn ensure_acp_initialized(
     let init = read_until_id(io, init_id, "ACP initialize")
         .await
         .map_err(AcpReplyErr::into_attempt_err)?;
+    io.proc.supports_audio = supports_audio(&init);
     io.proc.supports_steering = init["_meta"]["steering"]["supported"] == true;
     if origin == AcpProcessOrigin::Cold
         && let Some(spec) = standby_spec
@@ -329,6 +330,9 @@ async fn prompt_session(
     io: &mut TurnIo<'_>,
     steering: &mut crate::steering::Steering,
 ) -> Result<String, AttemptErr> {
+    if !req.audio.is_empty() && !io.proc.supports_audio {
+        return Err(AttemptErr::Final("This agent does not accept audio.".into()));
+    }
     apply_acp_session_options(req, ext_id, live_modes, io).await?;
     let _ = io.tx.send(json!({ "type": "status", "detail": "Thinking..." }));
     let prompt_id = io.proc.next_id();
@@ -534,6 +538,7 @@ async fn wait_standby_init(
                 if let Some(err) = val.get("error") {
                     return Err(format!("ACP standby initialize error: {err}"));
                 }
+                proc.supports_audio = supports_audio(&val["result"]);
                 proc.supports_steering = val["result"]["_meta"]["steering"]["supported"] == true;
                 return Ok(());
             }
@@ -654,6 +659,7 @@ fn finish_spawn(
     let stderr_buf = Arc::new(Mutex::new(String::new()));
     let stderr_task = child.stderr.take().map(|stderr| spawn_stderr_drain(stderr, stderr_buf.clone()));
     Ok(WarmAcpProcess {
+        supports_audio: false,
         command,
         match_key,
         child,
@@ -1137,6 +1143,10 @@ pub(crate) fn init_params() -> Value {
     })
 }
 
+pub(crate) fn supports_audio(result: &Value) -> bool {
+    result.pointer("/agentCapabilities/promptCapabilities/audio") == Some(&Value::Bool(true))
+}
+
 pub(crate) fn build_prompt_blocks(req: &AcpProxyTurnReq) -> Vec<Value> {
     let mut blocks = Vec::new();
     for img in &req.images {
@@ -1146,7 +1156,13 @@ pub(crate) fn build_prompt_blocks(req: &AcpProxyTurnReq) -> Vec<Value> {
             "data": img.data_base64,
         }));
     }
-    blocks.push(json!({ "type": "text", "text": compose_prompt(req) }));
+    blocks.extend(req.audio.iter().map(|clip| json!({
+        "type": "audio", "mimeType": clip.mime_type, "data": clip.data_base64,
+    })));
+    let prompt = compose_prompt(req);
+    if !prompt.is_empty() || blocks.is_empty() {
+        blocks.push(json!({ "type": "text", "text": prompt }));
+    }
     blocks
 }
 

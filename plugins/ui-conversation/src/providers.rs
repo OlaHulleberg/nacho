@@ -12,6 +12,7 @@ use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::state;
 
 pub(crate) struct ProvidersView {
+    pub voice: nacho_contracts::voice::VoiceStatus,
     pub state: ProviderStateRes,
     pub session_id: Option<String>,
     pub pinned: Vec<String>,
@@ -20,6 +21,7 @@ pub(crate) struct ProvidersView {
 
 pub(crate) struct Resolved {
     pub config: ModelConfig,
+    pub supports_audio: Option<bool>,
     pub supports_vision: bool,
     pub context_window: Option<u32>,
     pub ready: bool,
@@ -48,6 +50,7 @@ pub(crate) fn fallback() -> ProviderStateRes {
         active_reasoning_options: Vec::new(),
         active_permission_mode: Default::default(),
         active_permission_modes: Vec::new(),
+        active_supports_audio: Some(false),
         active_supports_vision: false,
         ready: false,
     }
@@ -201,13 +204,13 @@ fn apply_overlay_permission_modes(
 
 fn overlay_needs_resolve(
     ready: bool,
-    vision: Option<bool>,
+    modalities_known: bool,
     levels: Option<&[ReasoningEffort]>,
     options: &[ReasoningOption],
     choice: &ThreadModel,
 ) -> bool {
     ready
-        && (vision.is_none()
+        && (!modalities_known
             || levels.is_none() && choice.reasoning_effort.is_some()
             || options.is_empty() && choice.reasoning_effort_value.is_some())
 }
@@ -241,6 +244,18 @@ fn normalize_overlay_choice(
     choice
 }
 
+fn overlay_levels(options: &[ReasoningOption]) -> Vec<ReasoningEffort> {
+    let mut levels = Vec::new();
+    for option in options {
+        if let Some(effort) = option.effort
+            && !levels.contains(&effort)
+        {
+            levels.push(effort);
+        }
+    }
+    levels
+}
+
 async fn overlay_model<H: Host>(host: &H, state: &mut ProviderStateRes, choice: ThreadModel) {
     let choice = normalize_overlay_choice(state, choice);
     let same_provider = state.active_provider_id == choice.provider_id;
@@ -252,20 +267,11 @@ async fn overlay_model<H: Host>(host: &H, state: &mut ProviderStateRes, choice: 
         state.active_account_id = None;
     }
     let preset = state.providers.iter().find(|p| p.id == choice.provider_id);
+    let audio = preset.and_then(|p| p.model_audio.get(&choice.model)).copied();
     let (ready_now, modes, levels, options, vision) = match preset {
         Some(preset) => {
             let native = preset.model_reasoning_options.get(&choice.model).cloned();
-            let levels = native.as_ref().map(|options| {
-                let mut levels = Vec::new();
-                for option in options {
-                    if let Some(effort) = option.effort
-                        && !levels.contains(&effort)
-                    {
-                        levels.push(effort);
-                    }
-                }
-                levels
-            });
+            let levels = native.as_deref().map(overlay_levels);
             (
                 ready(preset) && preset.models.contains(&choice.model),
                 preset.supported_permission_modes.clone(),
@@ -278,12 +284,18 @@ async fn overlay_model<H: Host>(host: &H, state: &mut ProviderStateRes, choice: 
     };
     state.ready = ready_now;
     apply_overlay_permission_modes(state, modes);
-    let inferred = if overlay_needs_resolve(state.ready, vision, levels.as_deref(), &options, &choice)
-    {
+    let inferred = if overlay_needs_resolve(
+        state.ready,
+        vision.is_some() && audio.is_some(),
+        levels.as_deref(),
+        &options,
+        &choice,
+    ) {
         resolve_choice(host, &choice).await.filter(|res| res.ready)
     } else {
         None
     };
+    state.active_supports_audio = audio.or_else(|| inferred.as_ref()?.supports_audio);
     state.active_supports_vision = state.ready
         && vision.unwrap_or_else(|| inferred.as_ref().is_some_and(|res| res.supports_vision));
     state.active_reasoning_levels = levels.unwrap_or_else(|| {
@@ -333,7 +345,10 @@ pub(crate) async fn load_for_session<H: Host>(
         call_json::<_, _, AgentEngineDescriptor>(host, services::LOOP, "describe", &Value::Null)
             .await
             .ok();
+    let voice: nacho_contracts::voice::VoiceStatus =
+        call_json(host, services::VOICE, "status", &Value::Null).await.unwrap_or_default();
     ProvidersView {
+        voice,
         session_id,
         state,
         pinned,
@@ -478,6 +493,9 @@ fn capability_tags(
         .map(Vec::as_slice)
         .or_else(|| active.then_some(state.active_reasoning_options.as_slice()));
     let mut tags = Vec::new();
+    if provider.model_audio.get(model).copied().unwrap_or(active && state.active_supports_audio == Some(true)) {
+        tags.push("Audio".to_owned());
+    }
     if vision {
         tags.push("Vision".to_owned());
     }
@@ -558,6 +576,7 @@ pub(crate) async fn resolve_for_session<H: Host>(host: &H, session_id: Option<&s
 fn resolved(response: ResolveModelRes) -> Resolved {
     Resolved {
         config: response.config,
+        supports_audio: response.supports_audio,
         supports_vision: response.supports_vision,
         context_window: response.context_window,
         ready: response.ready,
@@ -590,6 +609,7 @@ async fn fallback_resolve<H: Host>(host: &H) -> Resolved {
             account_id: state.active_account_id,
             permission_mode: None,
         },
+        supports_audio: state.active_supports_audio,
         supports_vision: state.active_supports_vision,
         context_window: None,
         ready,
@@ -617,6 +637,7 @@ fn not_ready() -> Resolved {
             account_id: None,
             permission_mode: None,
         },
+        supports_audio: Some(false),
         supports_vision: false,
         context_window: None,
         ready: false,

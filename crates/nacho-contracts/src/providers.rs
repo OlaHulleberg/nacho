@@ -104,6 +104,8 @@ pub struct ProviderPreset {
     pub model_reasoning_options: BTreeMap<String, Vec<ReasoningOption>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_vision: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_audio: BTreeMap<String, bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supported_permission_modes: Vec<PermissionMode>,
 }
@@ -139,6 +141,8 @@ pub struct ProviderStateRes {
     pub active_permission_modes: Vec<PermissionMode>,
     #[serde(default)]
     pub active_supports_vision: bool,
+    #[serde(default)]
+    pub active_supports_audio: Option<bool>,
     pub ready: bool,
 }
 
@@ -219,6 +223,8 @@ pub struct ResolveModelRes {
     pub provider_label: String,
     #[serde(default)]
     pub supports_vision: bool,
+    #[serde(default)]
+    pub supports_audio: Option<bool>,
     #[serde(default)]
     pub context_window: Option<u32>,
     pub ready: bool,

@@ -316,6 +316,7 @@ fn preset(id: &str, requires_key: bool) -> ProviderPreset {
         masked_key: None,
         model_reasoning_levels: Default::default(),
         model_reasoning_options: Default::default(),
+        model_audio: Default::default(),
         model_vision: Default::default(),
         supported_permission_modes: Vec::new(),
     }
@@ -741,15 +742,18 @@ fn native_empty_options_override_generic_reasoning_levels() {
 fn vision_support_tracks_active_model() {
     let host = FakeHost::default();
     let mut alpha = preset("alpha", true);
+    alpha.model_audio.insert("multimodal-pro".to_owned(), true);
     alpha.model_vision.insert("multimodal-pro".to_owned(), true);
     alpha.model_vision.insert("text-only-fast".to_owned(), false);
     register(&host, alpha);
     save(&host, "alpha", Some("sk-alpha"), None, Some("multimodal-pro"));
     let vision_state = state(&host);
     assert!(vision_state.active_supports_vision);
+    assert_eq!(vision_state.active_supports_audio, Some(true));
     let resolved: ResolveModelRes =
         serde_json::from_value(dispatch(&host, "resolve_model", Value::Null)).expect("resolve");
     assert!(resolved.supports_vision);
+    assert_eq!(resolved.supports_audio, Some(true));
 
     let text_only: ProviderStateRes = serde_json::from_value(dispatch(
         &host,
@@ -761,6 +765,7 @@ fn vision_support_tracks_active_model() {
     let resolved_text: ResolveModelRes =
         serde_json::from_value(dispatch(&host, "resolve_model", Value::Null)).expect("resolve");
     assert!(!resolved_text.supports_vision);
+    assert_ne!(resolved_text.supports_audio, Some(true));
 }
 
 #[test]

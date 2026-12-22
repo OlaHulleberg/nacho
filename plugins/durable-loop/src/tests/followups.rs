@@ -187,6 +187,31 @@ fn resetting_an_orphaned_local_status_unlocks_inputs_without_replay() {
 }
 
 #[test]
+fn voice_steers_reach_local_models_and_queue_intact_for_external_turns() {
+    let host = FakeHost::default();
+    let mut cp = checkpoint(4);
+    cp.phase = LoopPhase::PendingModel;
+    block_on(store::save(&host, &cp)).unwrap();
+    block_on(store::start_turn(&host, "session"));
+    let op = json!({
+        "op":"add", "mode":"steer", "content":"",
+        "audio":[{"id":"clip", "name":"voice.wav", "mime_type":"audio/wav",
+                  "size_bytes":3, "data_base64":"AAAA"}]
+    });
+    apply(&host, op.clone());
+    let local = block_on(crate::followups::steering::take_local(&host, "session")).unwrap();
+    assert_eq!(local[0].audio[0].id, "clip");
+    cp.phase = LoopPhase::PendingExternal {
+        service: "test.ended".to_owned(),
+    };
+    block_on(store::save(&host, &cp)).unwrap();
+    let result = apply(&host, op);
+    assert_eq!(result.items[0].mode, FollowUpMode::Queue);
+    assert_eq!(list(&host).items[0].audio, local[0].audio);
+    assert!(block_on(store::status(&host, "session")).unwrap().running);
+}
+
+#[test]
 fn unsupported_steer_queues_in_place_and_never_cancels() {
     let host = FakeHost::default();
     let mut cp = checkpoint(4);

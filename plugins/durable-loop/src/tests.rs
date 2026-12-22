@@ -74,11 +74,13 @@ fn request(max_steps: u32, step_budget: Option<u32>) -> RunTurnReq {
         automation: None,
         session_id: "session".to_owned(),
         prompt: "hello".to_owned(),
+        audio: Vec::new(),
         images: Vec::new(),
         attachments: Vec::new(),
         model_config: model_config(),
         max_steps,
         step_budget,
+        supports_audio: None,
         supports_vision: None,
         context_window: None,
     }
@@ -94,6 +96,7 @@ fn checkpoint(max_steps: u32) -> LoopCheckpoint {
         messages: Vec::new(),
         drop_on_compaction_indices: Vec::new(),
         model_config: model_config(),
+        supports_audio: None,
         supports_vision: None,
         context_window: None,
         prompt_usage: None,
@@ -840,6 +843,7 @@ pub(super) fn json_message(role: &str, content: &str) -> nacho_contracts::llm::C
     nacho_contracts::llm::ChatMessage {
         role: role.to_owned(),
         content: content.to_owned(),
+        audio: Vec::new(),
         images: Vec::new(),
         tool_calls: Vec::new(),
         tool_call_id: None,
@@ -1431,6 +1435,7 @@ fn steer_queues_and_drains_into_pre_model_and_pre_done_continues_turn() {
         .push_back(vec![PreModelMessage {
             automation: None,
             content: "internal note".to_owned(),
+            audio: Vec::new(),
             images: Vec::new(),
             attachments: Vec::new(),
             visible: false,
@@ -1443,6 +1448,7 @@ fn steer_queues_and_drains_into_pre_model_and_pre_done_continues_turn() {
         .push_back(vec![PreModelMessage {
             automation: None,
             content: "one more thing".to_owned(),
+            audio: Vec::new(),
             images: Vec::new(),
             attachments: Vec::new(),
             visible: true,
@@ -1473,12 +1479,35 @@ fn steer_queues_and_drains_into_pre_model_and_pre_done_continues_turn() {
 }
 
 #[test]
+fn switching_away_from_audio_omits_clips_without_erasing_history() {
+    let mut previous = checkpoint(4);
+    let mut message = json_message("user", "");
+    message.audio.push(nacho_contracts::llm::AudioAttachment {
+        id: "voice".into(),
+        name: "Voice".into(),
+        mime_type: "audio/wav".into(),
+        size_bytes: 3,
+        data_base64: "AAAA".into(),
+        duration_ms: 1,
+    });
+    previous.messages.push(message);
+    previous.supports_audio = Some(false);
+    let stripped = crate::hooks::messages_for_model(&previous);
+    assert_eq!(stripped[0].content, "[audio omitted]");
+    assert!(stripped[0].audio.is_empty());
+    previous.supports_audio = Some(true);
+    previous.supports_vision = Some(false);
+    assert_eq!(crate::hooks::messages_for_model(&previous)[0].audio.len(), 1);
+}
+
+#[test]
 fn non_vision_model_strips_historical_images_in_request_copy() {
     let host = FakeHost::default();
     let mut prev = checkpoint(4);
     prev.messages.push(nacho_contracts::llm::ChatMessage {
         role: "user".to_owned(),
         content: "see screenshot".to_owned(),
+        audio: Vec::new(),
         images: vec![ImageAttachment {
             id: "img-1".to_owned(),
             name: "shot.png".to_owned(),

@@ -300,6 +300,9 @@ fn to_capabilities(info: &RawModel) -> ModelCapabilities {
     };
     ModelCapabilities {
         vision: Some(vision),
+        supports_audio: info.modalities.as_ref().map(|m| {
+            m.input.iter().any(|kind| kind.eq_ignore_ascii_case("audio"))
+        }),
         reasoning: info.reasoning,
         context_window: info
             .limit

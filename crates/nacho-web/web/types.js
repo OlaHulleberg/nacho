@@ -102,7 +102,10 @@
  * @typedef {{ trigger: string, items?: Suggestion[] }} SuggestGroup
  * @typedef {{ service: string, plugin_id?: string, action_id: string, payload?: Record<string, unknown> }} ComposerSubmitTarget
  * @typedef {{ chord: string, label: string, target: ComposerSubmitTarget }} ComposerSubmitBinding
- * @typedef {{ type: "composer", field_id: string, placeholder?: string, service?: string, plugin_id?: string, action_id: string, attachment_scope?: string | null, supports_attachments?: boolean, attachment_hint?: string | null, bottom_left?: UiNode[], bottom_right?: UiNode[], suggest?: SuggestGroup[], submit_bindings?: ComposerSubmitBinding[] | null }} ComposerNode
+ * @typedef {{ id: string, name: string, mime_type: string, size_bytes: number, data_base64: string, duration_ms: number }} AudioAttachment
+ * @typedef {{ label: string, start: Omit<UiActionReq, "surface_id">, stop: Omit<UiActionReq, "surface_id"> }} InteractiveDictation
+ * @typedef {InteractiveDictation | { transcribe: Omit<UiActionReq, "surface_id"> }} Dictation
+ * @typedef {{ type: "composer", supports_audio?: boolean, dictation?: Dictation, field_id: string, placeholder?: string, service?: string, plugin_id?: string, action_id: string, attachment_scope?: string | null, supports_attachments?: boolean, attachment_hint?: string | null, bottom_left?: UiNode[], bottom_right?: UiNode[], suggest?: SuggestGroup[], submit_bindings?: ComposerSubmitBinding[] | null }} ComposerNode
  * @typedef {{ type: "image_gallery", id: string, images?: ImageAttachment[], thumb_size?: number | null }} ImageGalleryNode
  * @typedef {{ type: "key_value", key: string, value: string }} KeyValueNode
  * @typedef {{ type: "progress", value: number, max: number, label?: string | null, tone?: UiTone, compact?: boolean, marker?: number | null, color?: string | null }} ProgressNode

@@ -733,6 +733,7 @@ fn user_message(event: &SessionEvent) -> UiNode {
         .as_array()
         .into_iter()
         .flatten()
+        .chain(event.payload["audio"].as_array().into_iter().flatten())
         .filter(|file| !images.iter().any(|img| img.id == file["id"]))
         .filter_map(|file| file["name"].as_str());
     let text = message_text(&content(&event.payload), names);
@@ -1211,6 +1212,7 @@ mod tests {
             event(9, "assistant_message", json!({ "content": "All done." })),
         ];
         let providers = ProvidersView {
+            voice: Default::default(),
             state: crate::providers::fallback(),
             session_id: None,
             pinned: Vec::new(),
@@ -1262,6 +1264,7 @@ mod tests {
 
     fn providers() -> ProvidersView {
         ProvidersView {
+            voice: Default::default(),
             state: crate::providers::fallback(),
             session_id: None,
             pinned: Vec::new(),

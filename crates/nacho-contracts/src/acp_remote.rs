@@ -788,6 +788,8 @@ pub struct AcpMcpBinding {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpDiscoveredModel {
+    #[serde(default)]
+    pub supports_audio: bool,
     pub id: String,
     pub label: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -889,6 +891,8 @@ pub struct AcpProxyTurnReq {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio: Vec<crate::llm::AudioAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
     #[serde(default)]

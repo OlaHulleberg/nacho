@@ -367,12 +367,14 @@ fn catalog_to_list_models_value(catalog: &AcpDiscoveredCatalog) -> Value {
     let mut labels = BTreeMap::new();
     let mut reasoning = BTreeMap::new();
     let mut reasoning_options = BTreeMap::new();
+    let mut audio = BTreeMap::new();
     let mut vision = BTreeMap::new();
     for m in &catalog.models {
         models.push(m.id.clone());
         labels.insert(m.id.clone(), m.label.clone());
         reasoning.insert(m.id.clone(), m.reasoning_levels.clone());
         reasoning_options.insert(m.id.clone(), m.reasoning_options.clone());
+        audio.insert(m.id.clone(), m.supports_audio);
         vision.insert(m.id.clone(), true);
     }
     json!({
@@ -380,6 +382,7 @@ fn catalog_to_list_models_value(catalog: &AcpDiscoveredCatalog) -> Value {
         "model_labels": labels,
         "reasoning_levels": reasoning,
         "reasoning_options": reasoning_options,
+        "audio": audio,
         "vision": vision,
     })
 }

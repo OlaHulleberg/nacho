@@ -160,7 +160,8 @@ for line in sys.stdin:
     msg = json.loads(line)
     m, i = msg.get("method"), msg.get("id")
     if m == "initialize":
-        print(json.dumps({"jsonrpc":"2.0","id":i,"result":{}}), flush=True)
+        caps = {"promptCapabilities":{"audio":True}}
+        print(json.dumps({"jsonrpc":"2.0","id":i,"result":{"agentCapabilities":caps}}), flush=True)
     elif m == "session/new":
         print(json.dumps({"jsonrpc":"2.0","id":i,"result":{
             "sessionId":"s-per-model",
@@ -194,6 +195,7 @@ async fn acp_model_discovery_probes_thought_levels_per_model() {
         .unwrap();
     use nacho_contracts::llm::ReasoningEffort;
     assert_eq!(catalog.models.len(), 2);
+    assert!(catalog.models.iter().all(|model| model.supports_audio));
     assert_eq!(
         catalog.models[0].reasoning_levels,
         vec![ReasoningEffort::Low, ReasoningEffort::High]
