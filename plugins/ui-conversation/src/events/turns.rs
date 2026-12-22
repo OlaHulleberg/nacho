@@ -1,7 +1,7 @@
 use nacho_contracts::session::SessionEvent;
-use nacho_contracts::ui::{TextSize, UiNode, UiTone};
+use nacho_contracts::ui::{NodeStyle, UiNode, UiTone};
 
-use crate::nodes;
+use super::{tool_icons, tools};
 
 pub(super) fn terminal(turn: &[SessionEvent]) -> Option<&SessionEvent> {
     for event in turn.iter().rev() {
@@ -21,7 +21,55 @@ pub(super) fn summary(event: &SessionEvent) -> Option<UiNode> {
         "reasoning_summary"
     };
     let text = event.payload[field].as_str()?.trim();
-    (!text.is_empty()).then(|| nodes::text(text, TextSize::Sm, UiTone::Muted))
+    if text.is_empty() {
+        return None;
+    }
+    let id = format!("thought-{}-{}", event.session_id, event.seq);
+    let body = UiNode::Scroll {
+        id: format!("{id}-scroll"),
+        style: NodeStyle {
+            max_height: Some(384),
+            padding_y: Some(0),
+            ..Default::default()
+        },
+        mode: Default::default(),
+        on_near_start: None,
+        on_near_end: None,
+        children: vec![UiNode::Markdown {
+            id: format!("{id}-text"),
+            content: text.to_owned(),
+            stream_smooth: false,
+        }],
+    };
+    Some(UiNode::Collapsible {
+        id,
+        title: thought_preview(text),
+        icon: Some(tool_icons::THOUGHT.svg()),
+        subtitle: None,
+        trailing: None,
+        tone: UiTone::Muted,
+        default_open: false,
+        live: false,
+        children: vec![body],
+    })
+}
+
+fn thought_preview(text: &str) -> String {
+    let source: String = text.chars().take(512).collect();
+    let plain = source
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches(['#', '>', ' '])
+        .replace("**", "")
+        .replace('`', "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if plain.is_empty() {
+        return "Thought".to_owned();
+    }
+    tools::compact_snippet(&plain, 160)
 }
 
 pub(super) fn fold(items: &mut Vec<UiNode>, start: &SessionEvent, end: &SessionEvent) {

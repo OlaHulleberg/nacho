@@ -807,6 +807,10 @@ button {
   user-select: text;
 }
 
+.n-scroll.n-v > .n-markdown {
+  flex-shrink: 0;
+}
+
 .n-markdown > :first-child {
   margin-top: 0;
 }
