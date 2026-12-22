@@ -2407,7 +2407,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-automations"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
@@ -2490,7 +2490,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-durable-loop"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "js-sys",
  "nacho-contracts",
@@ -2516,7 +2516,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-github"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.4",
@@ -2627,7 +2627,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-orchestration"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "getrandom 0.4.4",
  "nacho-contracts",
@@ -2790,7 +2790,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.61"
+version = "0.1.62"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -2819,7 +2819,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-registry"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2885,7 +2885,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-thread-titles"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2944,7 +2944,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.58"
+version = "0.1.59"
 dependencies = [
  "getrandom 0.4.4",
  "nacho-contracts",
@@ -2989,7 +2989,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-sidebar"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
