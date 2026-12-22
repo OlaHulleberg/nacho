@@ -66,6 +66,8 @@ fn main() {
     gpui_platform::application()
         .with_assets(assets::NachoAssets)
         .run(move |cx: &mut App| {
+            #[cfg(target_os = "linux")]
+            theme::emoji::install(cx.text_system());
             gpui_component::init(cx);
             if std::env::var("NACHO_REDUCE_MOTION")
                 .is_ok_and(|v| matches!(v.as_str(), "1" | "true"))

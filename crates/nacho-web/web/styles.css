@@ -1,3 +1,10 @@
+@font-face {
+  font-family: "Nacho Color Emoji";
+  src: url("assets/NachoColorEmoji.ttf") format("truetype");
+  font-display: swap;
+  unicode-range: U+200D, U+20E3, U+2300-23FF, U+2600-27BF, U+2B00-2BFF, U+FE0F, U+1F000-1FAFF, U+E0020-E007F;
+}
+
 :root {
   --nacho-canvas: #09090b;
   --nacho-panel: #0e0f12;
@@ -27,8 +34,9 @@
   --nacho-danger: #f87171;
   --nacho-danger-bg: rgba(239, 68, 68, 0.133);
   --nacho-radius: 10px;
-  --n-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Ubuntu, Cantarell, "Noto Sans", Arial, sans-serif;
-  --n-mono: ui-monospace, "SF Mono", SFMono-Regular, "JetBrains Mono", "Cascadia Code", Menlo, Consolas, "Liberation Mono", monospace;
+  --n-emoji: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Nacho Color Emoji";
+  --n-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Ubuntu, Cantarell, "Noto Sans", Arial, var(--n-emoji), sans-serif;
+  --n-mono: ui-monospace, "SF Mono", SFMono-Regular, "JetBrains Mono", "Cascadia Code", Menlo, Consolas, "Liberation Mono", var(--n-emoji), monospace;
   --n-ease: cubic-bezier(0.33, 1, 0.68, 1);
   --n-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.32);
   --n-shadow-md: 0 4px 14px -4px rgba(0, 0, 0, 0.5), 0 1px 3px rgba(0, 0, 0, 0.3);

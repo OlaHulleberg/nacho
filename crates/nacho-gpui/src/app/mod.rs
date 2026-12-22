@@ -360,6 +360,7 @@ impl Render for NachoApp {
             .on_key_down(cx.listener(Self::on_root_key_down))
             .child(content)
             .children(overlays);
+        root.text_style().font_fallbacks = Some(crate::theme::emoji::fallbacks());
         if let Some(menu) = self.open_context_menu.clone() {
             root = root.child(crate::render_layout::render_context_menu_overlay(
                 &menu, palette, cx,

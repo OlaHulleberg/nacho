@@ -1,5 +1,6 @@
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::theme::Palette;
@@ -84,13 +85,13 @@ fn push_long_word(
     word: &str,
     width: usize,
 ) {
-    for ch in word.chars() {
-        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
+    for grapheme in word.graphemes(true) {
+        let cw = grapheme.width();
         if *cur_w > 0 && *cur_w + cw > width {
             lines.push(std::mem::take(current));
             *cur_w = 0;
         }
-        current.push(ch);
+        current.push_str(grapheme);
         *cur_w += cw;
     }
 }
@@ -234,12 +235,12 @@ pub fn truncate(text: &str, max_w: usize) -> String {
     }
     let mut out = String::new();
     let mut w = 0usize;
-    for ch in text.chars() {
-        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
+    for grapheme in text.graphemes(true) {
+        let cw = grapheme.width();
         if w + cw + 1 > max_w {
             break;
         }
-        out.push(ch);
+        out.push_str(grapheme);
         w += cw;
     }
     out.push('…');

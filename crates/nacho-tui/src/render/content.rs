@@ -5,6 +5,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Gauge, Paragraph, Widget, Wrap};
 
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
 use crate::icons;
 use crate::markdown;
 use crate::render::RenderCtx;
@@ -229,22 +232,30 @@ fn render_spinner(ctx: &RenderCtx<'_>, label: Option<&str>, area: Rect, buf: &mu
     Paragraph::new(Line::from(spans)).render(area, buf);
 }
 
-fn shimmer_spans(ctx: &RenderCtx<'_>, text: &str, max_chars: usize) -> Vec<Span<'static>> {
-    let mut chars: Vec<char> = text.chars().collect();
-    if max_chars > 0 && chars.len() > max_chars {
-        chars = chars.split_off(chars.len() - max_chars);
+fn shimmer_spans(ctx: &RenderCtx<'_>, text: &str, max_width: usize) -> Vec<Span<'static>> {
+    let mut width = 0;
+    let mut tail = Vec::new();
+    for grapheme in text.graphemes(true).rev() {
+        width += grapheme.width();
+        if width > max_width {
+            break;
+        }
+        tail.push(grapheme);
     }
-    let span = chars.len().saturating_sub(1).max(1) as f32;
+    let span = tail.len().saturating_sub(1).max(1) as f32;
     let phase = (ctx.state.spinner_frame % 18) as f32 / 18.0;
     let center = -6.0 + phase * (span + 12.0);
-    chars
-        .into_iter()
+    tail.into_iter()
+        .rev()
         .enumerate()
-        .map(|(index, ch)| {
+        .map(|(index, grapheme)| {
             let distance = (index as f32 - center).abs();
             let band = (1.0 - distance / 6.0).clamp(0.0, 1.0);
             let color = mix_color(ctx.palette.muted, ctx.palette.text, band.powf(1.6));
-            Span::styled(ch.to_string(), Style::default().fg(color).bg(ctx.parent_bg))
+            Span::styled(
+                grapheme.to_owned(),
+                Style::default().fg(color).bg(ctx.parent_bg),
+            )
         })
         .collect()
 }
