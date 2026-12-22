@@ -358,6 +358,17 @@ button {
   }
 }
 
+.n-hover-time {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--nacho-muted);
+  user-select: none;
+}
+
 .n-reveal {
   opacity: 0;
   transition: opacity 100ms var(--n-ease);

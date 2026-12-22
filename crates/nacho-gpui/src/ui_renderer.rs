@@ -15,6 +15,7 @@ pub struct RenderCtx<'a, 'b> {
     pub titlebar: crate::titlebar::Titlebar<'a>,
     pub keys: Vec<String>,
     pub hover_timestamp_ms: Option<u64>,
+    pub inline_timestamp: Option<crate::render_timestamp::InlineTimestamp>,
     pub virtual_row: Option<(gpui::ListState, usize)>,
     pub overlays: Option<Vec<AnyElement>>,
 }
@@ -40,6 +41,7 @@ pub fn render_ui_root(
         palette,
         keys: Vec::new(),
         hover_timestamp_ms: None,
+        inline_timestamp: None,
         virtual_row: None,
         overlays: Some(Vec::new()),
     };

@@ -26,6 +26,7 @@ import { renderComposer } from "./composer.js";
  *   textPlayback?: import("./motion.js").TextPlayback,
  *   draftScope?: string[],
  *   hoverTimestamp?: string,
+ *   inlineTimestampRow?: UiNode,
  *   submission?: UiActionReq | null,
  *   viewport: Viewport,
  *   layout: LayoutPlan,
@@ -352,8 +353,13 @@ export function renderNode(node, ctx) {
   const ms = node.type === "box" || node.type === "clickable" ? node.style?.hover_timestamp_ms : undefined;
   const stamp = ms != null && Number.isSafeInteger(ms) && ms > 0 && ms <= 253_402_300_799_999
     ? hoverDate.format(ms) : undefined;
-  const out = renderVariant(node, stamp ? { ...ctx, hoverTimestamp: stamp } : ctx);
-  if (stamp && typeof out !== "string" && out.kind === "el") out.attrs.title = stamp;
+  const group = node.type === "box" && node.style?.hover_group;
+  const inlineTimestampRow = stamp && group && node.type === "box"
+    ? node.children?.find((child) => child.type === "box" && child.style?.axis === "horizontal"
+      && child.style.reveal_on_hover_group === group && child.style.hover_timestamp_ms == null)
+    : undefined;
+  const out = renderVariant(node, stamp ? { ...ctx, hoverTimestamp: stamp, inlineTimestampRow } : ctx);
+  if (stamp && !inlineTimestampRow && typeof out !== "string" && out.kind === "el") out.attrs.title = stamp;
   ctx.draftScope = previous;
   if (typeof out !== "string" && key !== undefined && out.key === undefined) out.key = key;
   return out;
