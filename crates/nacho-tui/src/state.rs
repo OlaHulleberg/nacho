@@ -67,6 +67,7 @@ pub enum HitAction {
     },
     TriggerDropdownAction(Box<DropdownAction>),
     DismissOverlay(Option<UiActionTarget>),
+    DragWidth(Box<WidthDrag>),
     DragSplit {
         id: String,
         axis: Axis,
@@ -149,6 +150,16 @@ impl ScrollState {
 }
 
 #[derive(Debug, Clone)]
+pub struct WidthDrag {
+    pub id: String,
+    pub start: u16,
+    pub width: u16,
+    pub x: u16,
+    pub limits: (u16, u16),
+    pub target: UiActionTarget,
+}
+
+#[derive(Debug, Clone)]
 pub struct DragSplitState {
     pub id: String,
     pub axis: Axis,
@@ -165,6 +176,8 @@ pub struct TuiState {
     pub split_ratios: BTreeMap<String, u16>,
     pub open_dropdown: Option<DropdownPopupState>,
     pub dragging_split: Option<DragSplitState>,
+    pub dragging_width: Option<Box<WidthDrag>>,
+    pub pending_width: Option<(String, u16)>,
     pub hit_regions: Vec<HitRegion>,
     pub scroll_regions: Vec<ScrollRegion>,
     pub cursor_pos: Option<(u16, u16)>,

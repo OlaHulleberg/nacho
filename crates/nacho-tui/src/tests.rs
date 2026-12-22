@@ -1000,6 +1000,45 @@ fn loading_label_fits_its_idle_width_without_an_action_target() {
 }
 
 #[test]
+fn width_drag_previews_in_columns_and_dispatches_pixels_on_release() {
+    let root = serde_json::from_value(json!({
+        "type":"box","style":{"axis":"horizontal","full_height":true},"children":[
+            {"type":"box","style":{"key":"panel","width":252,"border":"right","resize_width":{
+                "min_px":200,"max_px":480,"min_remaining_px":400,"default_px":252,
+                "on_resize":{"service":"test","action_id":"resize"}
+            }}},
+            {"type":"spacer"}
+        ]
+    }))
+    .unwrap();
+    let snapshot = UiSnapshot {
+        root: Some(root),
+        ..Default::default()
+    };
+    let mut state = TuiState::default();
+    render_to_string(&snapshot, &mut state, 120, 10);
+    assert!(matches!(
+        handle_mouse(click(31, 2), &mut state),
+        EventOutcome::None
+    ));
+    let mut event = click(39, 3);
+    event.kind = MouseEventKind::Drag(MouseButton::Left);
+    assert!(matches!(
+        handle_mouse(event, &mut state),
+        EventOutcome::Redraw
+    ));
+    render_to_string(&snapshot, &mut state, 120, 10);
+    assert_eq!(state.hit_test(39, 2).unwrap().id, "resize:panel");
+    event.kind = MouseEventKind::Up(MouseButton::Left);
+    let response = handle_mouse(event, &mut state);
+    assert!(matches!(response, EventOutcome::Dispatch(req)
+        if req.action_id == "resize" && req.payload["width"] == 320));
+    assert!(state.dragging_width.is_none());
+    render_to_string(&snapshot, &mut state, 80, 10);
+    assert_eq!(state.hit_test(29, 2).unwrap().id, "resize:panel");
+}
+
+#[test]
 fn split_button_has_adjacent_independent_hit_targets() {
     let mut snapshot = sample_dropdown_snapshot();
     let mut menu = snapshot.root.take().unwrap();

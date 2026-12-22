@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void, encode};
 
+pub(crate) const MIN_RAIL_WIDTH: u16 = 200;
+pub(crate) const MAX_RAIL_WIDTH: u16 = 480;
 pub(crate) const NAMESPACE: &str = "ui_state";
 pub(crate) const KEY: &str = "studio";
 pub(crate) const PREVIOUS_VIEW_KEY: &str = "previous_view";
@@ -17,6 +19,8 @@ pub(crate) const CHAT: &str = "chat";
 pub(crate) struct StudioState {
     pub selected_session_id: Option<String>,
     pub sidebar_open: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sidebar_width: Option<u16>,
     pub active_view: String,
     pub drawer: String,
     pub selected_file: Option<String>,
@@ -59,6 +63,7 @@ impl Default for StudioState {
         Self {
             selected_session_id: None,
             sidebar_open: true,
+            sidebar_width: None,
             active_view: CHAT.to_owned(),
             drawer: CHANGES.to_owned(),
             selected_file: None,

@@ -126,6 +126,7 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
     let response = match request.action_id.as_str() {
         "toggle_focus" => toggle_focus(host).await?,
         "toggle_sidebar" => toggle_sidebar(host).await?,
+        "resize_sidebar" => resize_sidebar(host, &request.payload).await?,
         "set_view" => set_view(host, &request.payload).await?,
         "back" => back(host).await?,
         "select_session" => select_session(host, &request.payload).await?,
@@ -159,6 +160,22 @@ async fn toggle_sidebar<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     }
     persist(host, &studio).await?;
     Ok(done(json!({ "sidebar_open": studio.sidebar_open })))
+}
+
+async fn resize_sidebar<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(width) = payload["width"].as_u64() else {
+        return Ok(failed("invalid width".to_owned()));
+    };
+    let width = width.clamp(
+        u64::from(state::MIN_RAIL_WIDTH),
+        u64::from(state::MAX_RAIL_WIDTH),
+    ) as u16;
+    let mut studio = state::load(host).await?;
+    if studio.sidebar_width != Some(width) {
+        studio.sidebar_width = Some(width);
+        persist(host, &studio).await?;
+    }
+    Ok(done(json!({ "width": width })))
 }
 
 async fn set_view<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {

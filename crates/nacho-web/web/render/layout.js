@@ -1,4 +1,5 @@
 import { cx, h, memo, px } from "./h.js";
+import { resizableBox } from "./resize.js";
 import { renderImage, validAtlas } from "./content.js";
 import { nodeKey, renderChildren, renderNode } from "./index.js";
 import { icon } from "../icons.js";
@@ -97,7 +98,7 @@ function stretchesChildren(row) {
 export function sidePanelWidth(node, stretched = false) {
   if (!isPane(node)) return 0;
   const style = node.style ?? {};
-  if (style.width) return style.full_height || (stretched && !style.height) ? style.width : 0;
+  if (style.width) return style.full_height || (stretched && !style.height) ? style.resize_width?.default_px ?? style.width : 0;
   if (!isBox(node) || style.axis !== "horizontal" || style.flex_grow) return 0;
   const children = node.children ?? [];
   if (children.length === 0) return 0;
@@ -740,11 +741,16 @@ function renderBox(node, ctx) {
     const sync = (/** @type {HTMLElement} */ el) => playback.update(el, key, spec);
     hooks = { create: sync, update: sync };
   }
-  return h(
+  const box = h(
     "div",
     { hooks, class: cx("n-box", ...styled.classes), style: styled.style, ...styled.attrs, ...dnd.attrs, on: dnd.on },
     rendered,
   );
+  if (style.resize_width && key && style.width) {
+    if (!ctx.inDrawer) return resizableBox(ctx, box, key, style.width, style.resize_width);
+    box.style.width = `${style.resize_width.default_px}px`;
+  }
+  return box;
 }
 
 /**

@@ -162,6 +162,18 @@ fn measure_dropdown_w(label: &str, subtitle: Option<&str>, icon: Option<&str>) -
 
 fn measure_box_w(style: &NodeStyle, children: &[UiNode], state: &TuiState) -> u16 {
     if let Some(w) = style.width {
+        if let (Some(_), Some(key)) = (&style.resize_width, &style.key) {
+            if let Some(drag) = &state.dragging_width
+                && drag.id == *key
+            {
+                return drag.width;
+            }
+            if let Some((id, width)) = &state.pending_width
+                && id == key
+            {
+                return *width;
+            }
+        }
         return px_to_cols(w);
     }
     let (bl, br, _, _) = border_insets(style.border);
@@ -468,7 +480,20 @@ pub fn distribute_horizontal(
     sizes
 }
 
+pub fn width_limits(spec: &nacho_contracts::ui::WidthResize, total: u16) -> (u16, u16) {
+    let min = px_to_cols(spec.min_px).min(total / 2);
+    let remaining = total.saturating_sub(px_to_cols(spec.min_remaining_px));
+    let max = px_to_cols(spec.max_px).min(remaining).min(total / 2);
+    (min, max.max(min))
+}
+
 fn clamp_horizontal_child(child: &UiNode, measured: u16, usable: u16) -> u16 {
+    if let UiNode::Box { style, .. } = child
+        && let Some(spec) = &style.resize_width
+    {
+        let (min, max) = width_limits(spec, usable);
+        return measured.clamp(min, max);
+    }
     if let UiNode::Box { style, .. } = child
         && style.width.is_some()
         && usable > 20
