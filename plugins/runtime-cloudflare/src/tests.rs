@@ -34,6 +34,7 @@ struct FakeHost {
     registered: Mutex<Vec<Value>>,
     shell_responses: Mutex<VecDeque<Value>>,
     shell_requests: Mutex<Vec<ShellRunReq>>,
+    pause_http: Mutex<bool>,
     http: Mutex<Option<Value>>,
     http_responses: Mutex<VecDeque<Value>>,
     http_requests: Mutex<Vec<Value>>,
@@ -345,6 +346,9 @@ impl Host for FakeHost {
             .push(format!("{service}.{method}"));
         if matches!(method, "kv_put" | "kv_compare_put" | "watch" | "replay_session" | "refresh_repos") {
             self.trace.lock().unwrap().push((method.into(), input.clone()));
+        }
+        if service == services::HTTP && *self.pause_http.lock().unwrap() {
+            return Box::pin(std::future::pending());
         }
         let result = self.handle(service, method, input);
         Box::pin(async move { result })

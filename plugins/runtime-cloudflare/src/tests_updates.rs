@@ -312,3 +312,6 @@ fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
     }
     out
 }
+
+#[path = "tests_update_recovery.rs"]
+mod recovery;

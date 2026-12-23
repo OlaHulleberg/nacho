@@ -136,7 +136,13 @@ node --input-type=module -e '{}' "$(command -v cf)""#,
                 _ => "Cloudflare inventory unavailable.",
             },
         };
-        HostError::new("cloudflare_cli", message)
+        let code = match self {
+            Self::Deploy(..) => "cloudflare_deploy",
+            Self::Verify(..) => "cloudflare_signature",
+            Self::Version if status == 73 => "cloudflare_version",
+            _ => "cloudflare_cli",
+        };
+        HostError::new(code, message)
     }
 }
 

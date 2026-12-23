@@ -108,6 +108,15 @@ async fn deploy_with_lease<H: Host>(
     match acquire_deploy_lease(host, &config, &deploy.target, deploy.interactive).await? {
         AcquireOutcome::AlreadyCurrent => {
             Record::observe(host, &mut config).await?;
+            if Record::negotiate(host, &mut config, &deploy.account_id, deploy.target)
+                .await?
+                .is_some()
+            {
+                return Err(HostError::new(
+                    "cloudflare_health",
+                    "Worker health did not confirm the signed release. Check deployment status before retrying.",
+                ));
+            }
             Ok(Deployment {
                 config,
                 changed: false,

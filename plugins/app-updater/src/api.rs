@@ -230,7 +230,11 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostErr
             Ok(_) => ok_res(None),
             Err(err) => failed(err.message),
         },
-        "check_updates" => action_check(host).await?,
+        "check_updates" => action_check(host, Mode::Check).await?,
+        "retry_runtime" => {
+            let key = req.payload["key"].as_str().unwrap_or_default();
+            action_check(host, Mode::RetryRuntime(key.into())).await?
+        }
         "install_update" => action_install(host, &req.payload).await?,
         "dismiss_banner" => action_dismiss(host, &req.payload).await?,
         "set_auto_update" => action_toggle_auto(host, &req.payload).await?,
@@ -241,8 +245,8 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostErr
     encode(&res)
 }
 
-async fn action_check<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    match coordinator::run(host, Mode::Check).await {
+async fn action_check<H: Host>(host: &H, mode: Mode) -> Result<UiActionRes, HostError> {
+    match coordinator::run(host, mode).await {
         Ok(_) => Ok(ok_res(None)),
         Err(err) => Ok(failed(err.message)),
     }

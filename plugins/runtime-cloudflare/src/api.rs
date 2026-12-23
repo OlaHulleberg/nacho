@@ -80,7 +80,6 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
         }
     });
     let _ = call_void(host, UI_SHELL_SERVICE, "register_slot_provider", &entry).await;
-    update::reset_stale_updating(host).await;
     let _ = sync::migrate_initialized_markers(host).await;
     match stored_config(host).await? {
         Some(config) if config.enrolled() => mount_connected(host, config).await,

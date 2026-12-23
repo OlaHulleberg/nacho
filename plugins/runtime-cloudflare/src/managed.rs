@@ -38,17 +38,6 @@ pub(crate) async fn dispatch<H: Host>(
     if !matches_worker {
         return Err(HostError::new("unknown_item", "Unknown Worker update"));
     }
-    if req.background
-        && matches!(method, "check" | "apply")
-        && update::load_update_state(host).await.phase == WorkerUpdatePhase::Updating
-    {
-        return encode(&ManagedUpdateRes {
-            ok: true,
-            outcome: Outcome::DeferredBusy,
-            message: Some("Worker update already in progress.".into()),
-            items: Vec::new(),
-        });
-    }
     if method == "apply" && crate::rollout::locally_busy(host).await {
         return encode(&ManagedUpdateRes {
             ok: true,
@@ -59,7 +48,7 @@ pub(crate) async fn dispatch<H: Host>(
     }
     let result = match method {
         "check" => update::check_worker(host).await,
-        "apply" => update::run_update_worker(host, false).await,
+        "apply" => update::run_update_worker(host, !req.background).await,
         "dismiss" => update::dismiss_worker_update(host).await,
         _ => return Err(HostError::new("unknown_method", "Unknown Worker action")),
     };
@@ -154,7 +143,6 @@ fn item(
         WorkerUpdatePhase::Updating => UpdateStatus::Updating,
         WorkerUpdatePhase::Failed => UpdateStatus::Failed,
         _ if cfg.available.is_some() => UpdateStatus::Available,
-        WorkerUpdatePhase::Succeeded => UpdateStatus::Current,
         _ if verified => UpdateStatus::Current,
         _ => UpdateStatus::Unchecked,
     };
@@ -174,9 +162,16 @@ fn item(
         message: state.message,
         ..worker
     };
-    if let Some(message) = lease.and_then(|state| {
-        crate::rollout::active_lease_message(state, crate::release::now_ms())
-    }) {
+    let reached_target = verified
+        && current
+            .zip(lease.and_then(|s| s.active.as_ref()))
+            .is_some_and(|(build, active)| {
+                build.build_id == active.target_build_id && build.sequence == active.target_sequence
+            });
+    if !reached_target
+        && let Some(state) = lease
+        && let Some(message) = crate::rollout::active_lease_message(state, crate::release::now_ms())
+    {
         update.status = UpdateStatus::Updating;
         update.can_apply = false;
         update.message = Some(message);

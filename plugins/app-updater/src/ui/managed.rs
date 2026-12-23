@@ -17,6 +17,9 @@ fn component_visible(page: &Page, entry: &Entry) -> bool {
     let key = entry.key();
     let status = page.live.status(&key, entry.item.status);
     page.live.deferred.contains(&key)
+        || (status == UpdateStatus::Current
+            && entry.item.category == "Runtime"
+            && entry.item.current_build_id.is_some())
         || matches!(
             status,
             UpdateStatus::Updating | UpdateStatus::Available | UpdateStatus::Failed
@@ -50,13 +53,38 @@ pub(super) fn components(page: &Page) -> Option<UiNode> {
             let key = entry.key();
             let status = page.live.status(&key, entry.item.status);
             let detail = component_detail(entry);
-            line(
-                vec![details(page, &key, &entry.item.label, &detail, status)],
-                i + 1 < visible.len(),
-            )
+            let mut row = vec![details(page, &key, &entry.item.label, &detail, status)];
+            if entry.retryable_runtime() && page.live.progress.is_none() {
+                row.push(UiNode::ActionButton {
+                    id: format!("app-updater-retry-{key}"),
+                    label: Some("Retry".into()),
+                    icon: Some("refresh-cw".into()),
+                    tooltip: Some(format!("Retry updating {}", entry.item.label)),
+                    variant: ButtonVariant::Secondary,
+                    service: UI_SERVICE.into(),
+                    plugin_id: ID.into(),
+                    action_id: "retry_runtime".into(),
+                    payload: json!({"key":key}),
+                    field_ids: vec![],
+                    disabled: false,
+                    loading: false,
+                });
+            }
+            line(row, i + 1 < visible.len())
         })
         .collect();
     Some(section_card("Runtime & tools", rows))
+}
+
+fn short_build(build: &str) -> &str {
+    let Some((prefix, revision)) = build.rsplit_once('-') else {
+        return build;
+    };
+    if revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+        &build[..prefix.len() + 8]
+    } else {
+        build
+    }
 }
 
 fn component_detail(entry: &Entry) -> String {
@@ -68,6 +96,24 @@ fn component_detail(entry: &Entry) -> String {
         .filter(|s| !s.is_empty())
     {
         return msg.to_owned();
+    }
+    if entry.item.category == "Runtime"
+        && let Some(build) = entry
+            .item
+            .current_build_id
+            .as_deref()
+            .or(entry.item.latest_build_id.as_deref())
+    {
+        let latest = entry.item.latest_build_id.as_deref().unwrap_or(build);
+        if latest == build {
+            return short_build(build).to_owned();
+        }
+        let (from, to) = (short_build(build), short_build(latest));
+        return if from == to {
+            format!("{build}  →  {latest}")
+        } else {
+            format!("{from}  →  {to}")
+        };
     }
     let current = entry
         .item
