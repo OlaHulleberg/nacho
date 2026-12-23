@@ -18,6 +18,9 @@ public final class NachoActivity extends GpuiInputActivity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         content = findViewById(android.R.id.content);
+        // Give focus a destination when the proxy blurs. Otherwise Back can
+        // reach both the idle IME proxy and the native GPUI window.
+        content.setFocusableInTouchMode(true);
         content.getViewTreeObserver().addOnGlobalLayoutListener(layout);
     }
 

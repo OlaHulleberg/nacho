@@ -66,28 +66,14 @@ impl Bootstrap {
         if event.keystroke.key != "escape" || (self.pairing.is_none() && self.session.is_none()) {
             return;
         }
-        if !self.confirm_logout
-            && let Some(session) = &self.session
-        {
-            let view = session.view.read(cx);
-            if view.lightbox.is_some()
-                || view.dropdown.id.is_some()
-                || view.open_context_menu.is_some()
-                || view.layers.dismissal().is_some()
-            {
-                return;
-            }
-        }
         window.prevent_default();
         cx.stop_propagation();
-        if ime::height() > 0. {
-            self.focus.focus(window, cx);
-            gpui_mobile::hide_keyboard();
-        } else if self.confirm_logout
-            || !self
-                .session
-                .as_ref()
-                .is_some_and(|session| session.view.update(cx, |view, cx| view.navigate_back(cx)))
+        if self.confirm_logout
+            || !self.session.as_ref().is_some_and(|session| {
+                session.view.update(cx, |view, cx| {
+                    view.navigate_back(ime::height() > 0., window, cx)
+                })
+            })
         {
             self.back(window, cx);
         }

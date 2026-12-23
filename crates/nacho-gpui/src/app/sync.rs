@@ -642,6 +642,24 @@ impl NachoApp {
                 .any(|state| state.read(cx).focus_handle(cx).is_focused(window))
     }
 
+    pub fn navigate_back(
+        &mut self,
+        keyboard_visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if keyboard_visible || self.any_text_input_focused(window, cx) {
+            self.focus_handle.focus(window, cx);
+            self.keyboard(false);
+            return true;
+        }
+        if self.lightbox.is_some() {
+            self.close_lightbox(cx);
+            return true;
+        }
+        self.dismiss(cx) || self.layers.dismissal().is_some() || self.return_to_primary_pane(cx)
+    }
+
     fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
         #[cfg(feature = "desktop")]
         if self.voice.cancel_native() {

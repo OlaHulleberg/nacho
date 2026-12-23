@@ -154,9 +154,17 @@ fn keyboard_tracks_inputs_composer_and_dropdown(cx: &mut TestAppContext) {
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(backend.keyboard.load(SeqCst));
-    cx.update(|_, cx| view.update(cx, |app, cx| app.close_dropdown(cx)));
+    let back = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| view.update(cx, |app, cx| app.navigate_back(false, window, cx)))
+    };
+    assert!(back(cx));
     cx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(!backend.keyboard.load(SeqCst));
+    assert!(cx.update(|_, cx| view.read(cx).dropdown.id.is_some()));
+    assert!(back(cx));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.update(|_, cx| view.read(cx).dropdown.id.is_none()));
+    assert!(!back(cx));
 }
 
 #[gpui::test]

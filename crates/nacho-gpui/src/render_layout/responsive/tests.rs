@@ -188,8 +188,9 @@ fn taps_and_resizes_reflow_nested_panes_without_mutating_widths(cx: &mut TestApp
 #[gpui::test]
 fn back_only_consumes_secondary_pane_navigation(cx: &mut TestAppContext) {
     let (app, cx) = mount(cx, layout("one"));
-    let back =
-        |cx: &mut VisualTestContext| cx.update(|_, cx| app.update(cx, NachoApp::navigate_back));
+    let back = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| app.update(cx, |app, cx| app.navigate_back(false, window, cx)))
+    };
     assert_eq!(widths(cx), [0., 360., 0.]);
     assert!(!back(cx));
     cx.simulate_click(point(px(300.), px(692.)), Default::default());

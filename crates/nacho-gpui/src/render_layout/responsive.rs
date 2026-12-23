@@ -19,7 +19,7 @@ pub(crate) struct Viewport {
 }
 
 impl NachoApp {
-    pub fn navigate_back(&mut self, cx: &mut gpui::Context<Self>) -> bool {
+    pub(crate) fn return_to_primary_pane(&mut self, cx: &mut gpui::Context<Self>) -> bool {
         let state = &mut self.pane_state;
         if !state.viewport.single_pane() || state.primary.is_none() || state.active == state.primary
         {
