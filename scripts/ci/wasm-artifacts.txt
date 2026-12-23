@@ -9,6 +9,7 @@ plugins/llm llm
 plugins/plugin-repos nacho_plugin_repos
 plugins/providers nacho_providers
 plugins/runtime-cloudflare nacho_runtime_cloudflare
+plugins/runtime-registry nacho_runtime_registry
 plugins/session-log session_log
 plugins/ui-conversation nacho_ui_conversation
 plugins/ui-onboarding nacho_ui_onboarding

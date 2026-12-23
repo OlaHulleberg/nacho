@@ -484,6 +484,50 @@ async fn wasm_external_turn_lifecycle_failure_restart_and_clear() -> Result<(), 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn wasm_registry_keeps_audio_for_history_and_external_turn() -> Result<(), Box<dyn Error>> {
+    let (kernel, _) = boot_full_kernel_with_options(None, true).await?;
+    let ext = Arc::new(FakeExternalLoop::answering("heard"));
+    kernel
+        .register_plugin(ext.clone(), Payload::empty())
+        .await?;
+    let bytes = common::build_wasm("plugins/runtime-registry")?;
+    let registry = kernel.load_instance_bytes(&bytes)?;
+    kernel
+        .reload_plugin("nacho.runtime.registry", registry, None)
+        .await?;
+
+    create_session(&kernel, "ext-voice").await?;
+    let mut req = turn_req("ext-voice", "");
+    req.supports_audio = Some(true);
+    req.supports_vision = Some(false);
+    req.audio.push(nacho_contracts::llm::AudioAttachment {
+        id: "voice".into(),
+        name: "Voice message".into(),
+        mime_type: "audio/wav".into(),
+        size_bytes: 46,
+        duration_ms: 1,
+        data_base64: "UklGRiYAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQIAAAAAAA==".into(),
+    });
+    let _: TurnRes = call_json(&kernel, services::RUNTIMES, "run_turn", &req).await?;
+    let requests = ext.take_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].prompt.is_empty());
+    assert_eq!(requests[0].audio, req.audio);
+
+    let events: GetEventsRes = call_json(
+        &kernel,
+        services::SESSION,
+        "get_events",
+        &json!({"session_id": req.session_id}),
+    )
+    .await?;
+    assert!(events.events.iter().any(|event| {
+        event.kind == "user_message" && event.payload["audio"] == json!(req.audio)
+    }));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn unconfirmed_steer_is_held_without_automatic_replay() -> Result<(), Box<dyn Error>> {
     let (kernel, _) = boot_full_kernel_with_options(None, true).await?;
     let ext = Arc::new(FakeExternalLoop {
