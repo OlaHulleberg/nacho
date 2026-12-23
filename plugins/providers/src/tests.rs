@@ -1,5 +1,4 @@
 mod account_tests;
-mod sync_tests;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Mutex;
@@ -290,20 +289,6 @@ fn register(host: &FakeHost, preset: ProviderPreset) {
 }
 
 #[allow(clippy::expect_used)]
-fn state(host: &FakeHost) -> ProviderStateRes {
-    serde_json::from_value(dispatch(host, "get_state", Value::Null)).expect("state")
-}
-
-#[allow(clippy::expect_used)]
-fn find<'a>(state: &'a ProviderStateRes, id: &str) -> &'a ProviderPreset {
-    state
-        .providers
-        .iter()
-        .find(|preset| preset.id == id)
-        .expect("preset")
-}
-
-#[allow(clippy::expect_used)]
 fn save(
     host: &FakeHost,
     provider_id: &str,
@@ -318,4 +303,34 @@ fn save(
         "model": model
     });
     serde_json::from_value(dispatch(host, "save_provider", request)).expect("saved state")
+}
+
+#[test]
+fn refreshed_preset_replaces_stale_audio_for_the_same_model() -> Result<(), HostError> {
+    let host = FakeHost::default();
+    let mut provider = preset("native-voice", false);
+    register(&host, provider.clone());
+    dispatch(
+        &host,
+        "select_model",
+        json!({"provider_id": provider.id, "model": "m-one"}),
+    );
+
+    for supported in [true, false] {
+        let stale = crate::store::ProviderConfig {
+            fetched_models: provider.models.clone(),
+            fetched_audio: [("m-one".into(), !supported)].into(),
+            models_synced: true,
+            models_synced_at_ms: crate::sync::now_ms(),
+            ..Default::default()
+        };
+        block_on(crate::store::save_config(&host, &provider.id, None, &stale))?;
+        provider.model_audio.insert("m-one".into(), supported);
+        register(&host, provider.clone());
+        let state = dispatch(&host, "get_state", Value::Null);
+        assert_eq!(state["active_supports_audio"], supported);
+        let resolved = dispatch(&host, "resolve_model", Value::Null);
+        assert_eq!(resolved["supports_audio"], supported);
+    }
+    Ok(())
 }

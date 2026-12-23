@@ -114,20 +114,22 @@ fn initial_payload(hydration: Value, files: Value) -> Value {
 }
 
 #[test]
-fn workspace_script_rejects_conflicts_and_symlinks_and_handles_changed_origin() {
+fn workspace_recovers_missing_branch_and_rejects_stale_or_unsafe_writes() {
     if !python_available() || !git_available() {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
-    let (repo, _main, _feature) = fixture_repo(temp.path());
+    let (repo, main, _) = fixture_repo(temp.path());
     let remote = repo.to_string_lossy().into_owned();
     let root = temp.path().join("workspace");
     let first = initial_payload(
-        json!({"remote_url": remote, "branch": "main"}),
+        json!({"remote_url": remote, "branch": "local-only", "commit": main}),
         json!({"a.txt": "one"}),
     );
     let initial = run_workspace(&root, &first, &[]);
     assert!(initial.is_ok(), "{initial:?}");
+    assert_eq!(git(&root, &["branch", "--show-current"]), "local-only");
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), main);
     let revision = digest_hex(&first.to_string());
     let update = json!({
         "initial": false,
@@ -167,23 +169,25 @@ fn workspace_script_rejects_conflicts_and_symlinks_and_handles_changed_origin() 
 
 fn install_helper_scripts(helper: &Path, helper_source: &str) {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(helper.join("bin")).unwrap();
-    std::fs::create_dir_all(helper.join("hooks")).unwrap();
-    for (path, content) in [
-        (helper.join("bin").join("git"), crate::hydrate::GIT_WRAPPER),
-        (
-            helper.join("bin").join("git-remote"),
-            crate::hydrate::GIT_REMOTE_WRAPPER,
-        ),
-        (
-            helper.join("hooks").join("pre-push"),
-            crate::hydrate::PRE_PUSH_HOOK,
-        ),
-        (helper.join("git_access.py"), helper_source),
-    ] {
-        std::fs::write(&path, content).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    let access = nacho_contracts::workspace_git::WorkspaceGitAccessRes {
+        helper_version: "fixture".into(),
+        helper_source: helper_source.into(),
+        ..Default::default()
+    };
+    let install = crate::hydrate::pending_helper_install(&access, &Default::default())
+        .unwrap()
+        .unwrap();
+    let bundle = crate::bootstrap::BootstrapBundle {
+        dirs: install.dirs,
+        files: install.files,
+    };
+    let script = crate::bootstrap::build_command(&bundle)
+        .unwrap()
+        .replace("/tmp/nacho-git/fixture", helper.to_str().unwrap());
+    let output = Command::new("sh").args(["-c", &script]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let mode = std::fs::metadata(helper.join("bin/git")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
 }
 
 fn helper_env(helper: &Path, proxy_base: &str) -> Vec<(String, String)> {
@@ -298,72 +302,6 @@ fn git_wrapper_chains_local_prepush_runs_intent_and_rewrites_remote() {
     let text = String::from_utf8_lossy(&remote.stdout);
     assert!(text.contains("https://github.com/owner/repo.git"), "{text}");
     assert!(!text.contains("worker.example"), "{text}");
-}
-
-#[cfg(unix)]
-#[test]
-fn bootstrap_bundle_executes_atomically_with_expected_modes() {
-    use std::os::unix::fs::PermissionsExt;
-    if !python_available() {
-        return;
-    }
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let bin = root.join("bin");
-    let cfg = root.join("config");
-    let exe_path = bin.join("tool");
-    let secret_path = cfg.join("config.yml");
-    let bundle = crate::bootstrap::BootstrapBundle {
-        dirs: vec![
-            (root.display().to_string(), 0o700),
-            (bin.display().to_string(), 0o700),
-            (cfg.display().to_string(), 0o700),
-        ],
-        files: vec![
-            crate::bootstrap::BootstrapFile {
-                path: exe_path.display().to_string(),
-                mode: 0o700,
-                content: "#!/bin/sh\necho 'quoted $HOME \"ok\"'\n".to_owned(),
-            },
-            crate::bootstrap::BootstrapFile {
-                path: secret_path.display().to_string(),
-                mode: 0o600,
-                content: "version: \"1\"\n".to_owned(),
-            },
-        ],
-    };
-    let command = crate::bootstrap::build_command(&bundle).unwrap();
-    let out = Command::new("sh").args(["-c", &command]).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(
-        std::fs::read_to_string(&exe_path).unwrap(),
-        "#!/bin/sh\necho 'quoted $HOME \"ok\"'\n"
-    );
-    assert_eq!(std::fs::read_to_string(&secret_path).unwrap(), "version: \"1\"\n");
-    assert_eq!(std::fs::metadata(&exe_path).unwrap().permissions().mode() & 0o777, 0o700);
-    assert_eq!(std::fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777, 0o600);
-}
-
-#[test]
-fn workspace_script_falls_back_from_missing_branch_clone_with_shutil() {
-    if !python_available() || !git_available() {
-        return;
-    }
-    let temp = tempfile::tempdir().unwrap();
-    let (repo, main, _feature) = fixture_repo(temp.path());
-    let remote = repo.to_string_lossy().into_owned();
-    let root = temp.path().join("workspace");
-    let result = run_workspace(
-        &root,
-        &initial_payload(
-            json!({"remote_url": remote, "branch": "local-only-branch", "commit": main}),
-            json!({}),
-        ),
-        &[],
-    );
-    assert!(result.is_ok(), "{result:?}");
-    assert_eq!(git(&root, &["branch", "--show-current"]), "local-only-branch");
-    assert_eq!(git(&root, &["rev-parse", "HEAD"]), main);
 }
 
 fn hex_lower(bytes: impl AsRef<[u8]>) -> String {

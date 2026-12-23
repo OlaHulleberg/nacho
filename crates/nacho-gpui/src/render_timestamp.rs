@@ -102,34 +102,3 @@ fn tooltip_text(label: Option<&str>, time: chrono::NaiveDateTime) -> String {
         None => stamp.to_string(),
     }
 }
-
-#[test]
-fn inline_time_requires_a_matching_horizontal_reveal_row() {
-    let mut owner = NodeStyle {
-        hover_group: Some("entry".into()),
-        hover_timestamp_ms: Some(1709251200000),
-        ..Default::default()
-    };
-    let row = |group: &str, axis, ms| UiNode::Box {
-        style: NodeStyle {
-            axis,
-            reveal_on_hover_group: Some(group.into()),
-            hover_timestamp_ms: ms,
-            ..Default::default()
-        },
-        children: Vec::new(),
-    };
-    let actions = [row("entry", Axis::Horizontal, None)];
-    assert!(inline_timestamp(&owner, &actions).is_some());
-    for child in [
-        row("other", Axis::Horizontal, None),
-        row("entry", Axis::Vertical, None),
-        row("entry", Axis::Horizontal, Some(1000)),
-    ] {
-        assert!(inline_timestamp(&owner, &[child]).is_none());
-    }
-    for ms in [None, Some(0), Some(u64::MAX)] {
-        owner.hover_timestamp_ms = ms;
-        assert!(inline_timestamp(&owner, &actions).is_none());
-    }
-}

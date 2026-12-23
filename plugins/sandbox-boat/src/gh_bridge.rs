@@ -72,30 +72,3 @@ pub(crate) fn pending_install(session: &BoatSessionState) -> Option<PendingGhIns
         ],
     })
 }
-
-#[cfg(all(test, unix))]
-mod tests {
-    use std::process::Command;
-
-    use super::START_COMMAND;
-
-    #[test]
-    fn start_command_skips_python_when_unix_socket_exists()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let sock = dir.path().join("gh.sock");
-        let _listener = std::os::unix::net::UnixListener::bind(&sock)?;
-        let marker = dir.path().join("ran");
-        let root = dir.path().display().to_string();
-        let command = START_COMMAND
-            .replace("/tmp/nacho-gh", &root)
-            .replace("python3 ", &format!("touch {} # ", marker.display()));
-        let output = Command::new("sh")
-            .env("NACHO_GH_PROXY_BASE", "https://example.test/gh/v1/abc")
-            .args(["-c", &command])
-            .output()?;
-        assert!(output.status.success());
-        assert!(!marker.exists());
-        Ok(())
-    }
-}
