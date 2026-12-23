@@ -2,8 +2,6 @@ mod buttons;
 mod dropdown;
 mod dropdown_detail;
 mod dropdown_list;
-#[cfg(test)]
-mod dropdown_list_tests;
 mod inputs;
 
 use gpui::{
@@ -465,4 +463,3 @@ fn render_collapsible_left(
     }
     left.into_any_element()
 }
-

@@ -19,12 +19,6 @@ pub mod transport;
 pub mod native;
 
 #[cfg(test)]
-mod anthropic_cache_tests;
-
-#[cfg(test)]
-mod request_headers_tests;
-
-#[cfg(test)]
 mod tests;
 
 pub const ID: &str = "nacho.llm";

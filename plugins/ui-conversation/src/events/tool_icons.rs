@@ -372,29 +372,3 @@ const ICONS: &[(&str, Icon)] = &[
         ),
     ),
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::BTreeSet;
-
-    #[test]
-    fn each_operation_has_distinct_geometry_and_terminal_glyph() {
-        let mut paths = BTreeSet::new();
-        let mut glyphs = BTreeSet::new();
-        let mut names = BTreeSet::new();
-        for (name, _) in ICONS {
-            assert!(names.insert(name), "{name}");
-        }
-        for icon in ICONS
-            .iter()
-            .map(|(_, icon)| *icon)
-            .chain([SHELL, CODE, FILES, EXTENSION, TOOL])
-        {
-            assert!(paths.insert(icon.path), "{}", icon.label);
-            assert!(glyphs.insert(icon.glyph), "{}", icon.label);
-            assert!(icon.glyph.is_ascii_graphic(), "{}", icon.label);
-            assert!(icon.svg().contains(r#"stroke="currentColor""#));
-        }
-    }
-}

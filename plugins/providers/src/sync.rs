@@ -406,7 +406,6 @@ fn cooldown_ms(failures: u32) -> u64 {
         .min(MODEL_SYNC_TTL_MS)
 }
 
-
 #[cfg(not(target_os = "wasi"))]
 #[path = "native_sync.rs"]
 mod coordination;
@@ -415,5 +414,3 @@ mod coordination;
 mod coordination;
 use coordination::{acquire_in_flight, clear_targets_backoff, in_failure_cooldown, record_failure};
 pub(crate) use coordination::clear_backoff;
-#[cfg(test)]
-pub(crate) use coordination::lock_in_flight_for_test;

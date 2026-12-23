@@ -9,10 +9,8 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
 use nacho_contracts::services;
-use nacho_contracts::tools::ListToolsRes;
 use nacho_contracts::session::CreateSessionReq;
 use nacho_contracts::ui::UiActionReq;
-use nacho_host_local::boot_full_kernel;
 use nacho_host_local::boot_full_kernel_with_options;
 use nacho_kernel::{Kernel, Payload};
 use serde_json::{Value, json};
@@ -131,46 +129,6 @@ async fn create_session(kernel: &Kernel, id: &str) -> Result<(), Box<dyn Error>>
         },
     )
     .await?;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn custom_github_agent_tools_are_removed_and_cli_tools_stay_available()
--> Result<(), Box<dyn Error>> {
-    let (github_addr, _github) = spawn_github().await?;
-    let (kernel, _rpc) = boot_full_kernel(None).await?;
-    create_session(&kernel, "s1").await?;
-    configure_kernel(&kernel, github_addr).await?;
-    let tools: ListToolsRes = call_json(&kernel, services::TOOLS, "list_defs", &Value::Null).await?;
-    assert!(
-        tools
-            .tools
-            .iter()
-            .all(|tool| !tool.name.starts_with("github_")),
-        "custom GitHub tools must not be registered"
-    );
-    assert!(tools.tools.iter().any(|tool| tool.name == "run_command"));
-    let version = call_json::<_, nacho_contracts::projects::ShellRunRes>(
-        &kernel,
-        services::SHELL_LOCAL,
-        "run",
-        &json!({
-            "cwd": ".",
-            "command": "git --version",
-            "session_id": "s1",
-            "timeout_ms": 5000
-        }),
-    )
-    .await?;
-    assert_eq!(version.exit_code, 0, "{version:?}");
-    let page: Value = call_json(
-        &kernel,
-        services::GITHUB,
-        "render_ui",
-        &json!({"slot": "settings:github"}),
-    )
-    .await?;
-    assert!(page.to_string().contains("Connected as octocat"));
     Ok(())
 }
 

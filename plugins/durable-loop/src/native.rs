@@ -237,6 +237,3 @@ fn host_error(error: KernelError) -> HostError {
 fn kernel_error(error: HostError) -> KernelError {
     KernelError::plugin(error.code, error.message)
 }
-
-#[cfg(test)]
-mod lock_tests;

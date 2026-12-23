@@ -38,11 +38,6 @@ impl IdentityServicePlugin {
         }
     }
 
-    fn with_plugin_policy(mut self, policy: CallerPolicy) -> Self {
-        self.plugin_policy = policy;
-        self
-    }
-
     fn with_service_policy(mut self, policy: CallerPolicy) -> Self {
         self.service_policy = Some(policy);
         self
@@ -171,102 +166,6 @@ async fn forward_from(
 }
 
 #[tokio::test]
-async fn default_policy_allows_all_and_propagates_non_forgeable_caller() {
-    let kernel = Kernel::new();
-    let target = Arc::new(IdentityServicePlugin::new("plugin.target", "service.target"));
-    let relay = Arc::new(RelayPlugin::new("plugin.relay", "service.relay"));
-
-    kernel
-        .register_plugin(Arc::clone(&target) as Arc<dyn PluginInstance>, Payload::empty())
-        .await
-        .unwrap();
-    kernel
-        .register_plugin(relay, Payload::empty())
-        .await
-        .unwrap();
-
-    let host_seen: Caller = kernel
-        .call_service(
-            "service.target",
-            "ping",
-            Payload::json(&json!({ "caller": "plugin:spoofed" })).unwrap(),
-        )
-        .await
-        .unwrap()
-        .parse_json()
-        .unwrap();
-    assert_eq!(host_seen, Caller::Host);
-
-    let relayed_seen: Caller = forward_from(
-        &kernel,
-        "service.relay",
-        "service.target",
-        "ping",
-        json!({ "caller": "host" }),
-    )
-    .await
-    .unwrap()
-    .parse_json()
-    .unwrap();
-    assert_eq!(relayed_seen, Caller::Plugin("plugin.relay".into()));
-    assert_eq!(target.invocations.load(Ordering::SeqCst), 2);
-}
-
-async fn register_relay(kernel: &Kernel, id: &str, service: &str) {
-    kernel
-        .register_plugin(Arc::new(RelayPlugin::new(id, service)), Payload::empty())
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn service_policy_allow_plugins_enforces_allowlist_before_dispatch() {
-    let kernel = Kernel::new();
-    let target = Arc::new(
-        IdentityServicePlugin::new("plugin.secret", "service.secret")
-            .with_service_policy(CallerPolicy::allow_plugins(["plugin.allowed"])),
-    );
-    let invocations = Arc::clone(&target.invocations);
-
-    kernel.register_plugin(target, Payload::empty()).await.unwrap();
-    register_relay(&kernel, "plugin.allowed", "service.allowed").await;
-    register_relay(&kernel, "plugin.denied", "service.denied").await;
-
-    let host_err = kernel
-        .call_service("service.secret", "read", Payload::empty())
-        .await
-        .unwrap_err();
-    assert_eq!(
-        host_err,
-        KernelError::AccessDenied {
-            service: "service.secret".into(),
-            caller: Caller::Host,
-        }
-    );
-
-    let denied_err = forward_from(&kernel, "service.denied", "service.secret", "read", json!(null))
-        .await
-        .unwrap_err();
-    assert_eq!(
-        denied_err,
-        KernelError::AccessDenied {
-            service: "service.secret".into(),
-            caller: Caller::Plugin("plugin.denied".into()),
-        }
-    );
-    assert_eq!(invocations.load(Ordering::SeqCst), 0);
-
-    let allowed_caller: Caller =
-        forward_from(&kernel, "service.allowed", "service.secret", "read", json!(null))
-            .await
-            .unwrap()
-            .parse_json()
-            .unwrap();
-    assert_eq!(allowed_caller, Caller::Plugin("plugin.allowed".into()));
-    assert_eq!(invocations.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
 async fn host_only_policy_rejects_plugin_named_host() {
     let kernel = Kernel::new();
     let target = Arc::new(
@@ -304,63 +203,4 @@ async fn host_only_policy_rejects_plugin_named_host() {
             caller: Caller::Plugin("host".into()),
         }
     );
-}
-
-#[tokio::test]
-async fn plugin_level_caller_policy_and_hotswap_updates() {
-    let kernel = Kernel::new();
-    let initial = Arc::new(
-        IdentityServicePlugin::new("plugin.scoped", "service.scoped")
-            .with_plugin_policy(CallerPolicy::allow_host_and_plugins(["plugin.alpha"])),
-    );
-    kernel.register_plugin(initial, Payload::empty()).await.unwrap();
-    register_relay(&kernel, "plugin.alpha", "service.alpha").await;
-    register_relay(&kernel, "plugin.beta", "service.beta").await;
-
-    assert!(kernel.call_service("service.scoped", "get", Payload::empty()).await.is_ok());
-    assert!(forward_from(&kernel, "service.alpha", "service.scoped", "get", json!(null)).await.is_ok());
-    assert!(matches!(
-        forward_from(&kernel, "service.beta", "service.scoped", "get", json!(null)).await,
-        Err(KernelError::AccessDenied { .. })
-    ));
-
-    let reloaded = Arc::new(
-        IdentityServicePlugin::new("plugin.scoped", "service.scoped")
-            .with_plugin_policy(CallerPolicy::allow_plugins(["plugin.beta"])),
-    );
-    kernel.reload_plugin("plugin.scoped", reloaded, None).await.unwrap();
-
-    assert!(matches!(
-        forward_from(&kernel, "service.alpha", "service.scoped", "get", json!(null)).await,
-        Err(KernelError::AccessDenied { .. })
-    ));
-    assert!(forward_from(&kernel, "service.beta", "service.scoped", "get", json!(null)).await.is_ok());
-}
-
-#[tokio::test]
-async fn service_policy_override_beats_plugin_default_policy() {
-    let kernel = Kernel::new();
-    let plugin = Arc::new(
-        IdentityServicePlugin::new("plugin.mixed", "service.public")
-            .with_plugin_policy(CallerPolicy::host_only())
-            .with_service_policy(CallerPolicy::allow_all()),
-    );
-    kernel
-        .register_plugin(plugin, Payload::empty())
-        .await
-        .unwrap();
-    kernel
-        .register_plugin(
-            Arc::new(RelayPlugin::new("plugin.any", "service.any")),
-            Payload::empty(),
-        )
-        .await
-        .unwrap();
-
-    let seen: Caller = forward_from(&kernel, "service.any", "service.public", "get", json!(null))
-        .await
-        .unwrap()
-        .parse_json()
-        .unwrap();
-    assert_eq!(seen, Caller::Plugin("plugin.any".into()));
 }

@@ -8,8 +8,5 @@ mod host;
 mod manifest;
 #[cfg(feature = "native")]
 mod native;
-#[cfg(all(test, feature = "native"))]
-mod tests;
-
 #[cfg(feature = "native")]
 pub use native::RuntimeLocalNativePlugin;

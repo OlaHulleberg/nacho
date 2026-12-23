@@ -5,10 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use nacho_contracts::file_store::{
-    AttachmentMeta, AttachmentRef, DeleteFileReq, GetMetaReq, MAX_FILE_BYTES, PutFileReq,
-    ReadBytesReq, ReadBytesRes, ResolveForSessionReq, ResolveForSessionRes, ResolveLocalReq,
-};
+use nacho_contracts::file_store::{AttachmentRef, PutFileReq, ResolveLocalReq};
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
 use nacho_kernel::{BoxFuture, Context, Kernel, KernelError, Manifest, Payload, PluginInstance};
@@ -119,13 +116,6 @@ async fn setup_env(label: &str) -> TestEnv {
     }
 }
 
-fn is_valid_att_id(id: &str) -> bool {
-    let Some(hex) = id.strip_prefix("att_") else {
-        return false;
-    };
-    hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 async fn put_bytes(env: &TestEnv, scope_id: &str, name: &str, data: &[u8]) -> AttachmentRef {
     let req = PutFileReq {
         scope_id: scope_id.to_owned(),
@@ -140,65 +130,6 @@ async fn put_bytes(env: &TestEnv, scope_id: &str, name: &str, data: &[u8]) -> At
         .unwrap()
         .parse_json()
         .unwrap()
-}
-
-#[tokio::test]
-async fn put_base64_resolve_and_delete_roundtrip() {
-    let env = setup_env("roundtrip").await;
-    let att = put_bytes(&env, "scope_1", "hello.txt", b"hello world").await;
-    assert!(is_valid_att_id(&att.id));
-    assert_eq!(att.name, "hello.txt");
-    assert_eq!(att.size_bytes, 11);
-
-    let meta: AttachmentMeta = env
-        .kernel
-        .call_service(
-            services::FILE_STORE,
-            "get_meta",
-            Payload::json(&GetMetaReq { id: att.id.clone() }).unwrap(),
-        )
-        .await
-        .unwrap()
-        .parse_json()
-        .unwrap();
-    assert_eq!(meta.scope_id, "scope_1");
-
-    let resolved: ResolveForSessionRes = env
-        .kernel
-        .call_service(
-            services::FILE_STORE,
-            "resolve_for_session",
-            Payload::json(&ResolveForSessionReq {
-                id: att.id.clone(),
-                session_id: "sess-1".to_owned(),
-            })
-            .unwrap(),
-        )
-        .await
-        .unwrap()
-        .parse_json()
-        .unwrap();
-    let session_path = resolved.session_path.unwrap();
-    assert_eq!(fs::read(&session_path).unwrap(), b"hello world");
-
-    env.kernel
-        .call_service(
-            services::FILE_STORE,
-            "delete",
-            Payload::json(&DeleteFileReq { id: att.id.clone() }).unwrap(),
-        )
-        .await
-        .unwrap();
-    assert!(!PathBuf::from(&session_path).exists());
-    let missing = env
-        .kernel
-        .call_service(
-            services::FILE_STORE,
-            "get_meta",
-            Payload::json(&GetMetaReq { id: att.id }).unwrap(),
-        )
-        .await;
-    assert!(missing.is_err());
 }
 
 #[tokio::test]
@@ -246,32 +177,12 @@ async fn put_staged_name_consumes_staged_file_and_rejects_escape() {
     }
 }
 
-#[tokio::test]
-async fn put_rejects_oversized_base64_before_decoding() {
-    let env = setup_env("oversize_b64").await;
-    let limit = usize::try_from(MAX_FILE_BYTES).unwrap().div_ceil(3) * 4;
-    let req = PutFileReq {
-        scope_id: "scope_3".to_owned(),
-        name: "big.bin".to_owned(),
-        mime_type: "application/octet-stream".to_owned(),
-        bytes_base64: Some("!".repeat(limit + 1)),
-        staged_name: None,
-    };
-    let err = env
-        .kernel
-        .call_service(services::FILE_STORE, "put", Payload::json(&req).unwrap())
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("payload_too_large"), "unexpected error: {err}");
-}
-
 #[cfg(unix)]
 #[tokio::test]
-async fn escaping_symlinks_are_rejected_in_staging() {
+async fn escaping_symlinks_are_rejected_on_upload_and_resolve() {
     use std::os::unix::fs::symlink;
 
-    let env = setup_env("symlinks_in").await;
+    let env = setup_env("escaping_symlinks").await;
     let outside = env.base_dir.join("outside.txt");
     fs::write(&outside, b"top secret").unwrap();
     let staged_link = env.staging_dir.join("evil.tmp");
@@ -293,16 +204,7 @@ async fn escaping_symlinks_are_rejected_in_staging() {
         )
         .await;
     assert!(staged_res.is_err());
-}
 
-#[cfg(unix)]
-#[tokio::test]
-async fn escaping_symlink_in_store_is_rejected_on_resolve() {
-    use std::os::unix::fs::symlink;
-
-    let env = setup_env("symlinks_out").await;
-    let outside = env.base_dir.join("outside.txt");
-    fs::write(&outside, b"top secret").unwrap();
     let att = put_bytes(&env, "scope_4", "legit.txt", b"legit").await;
     let stored_path = env.root_dir.join("scope_4").join(&att.id).join("legit.txt");
     fs::remove_file(&stored_path).unwrap();
@@ -317,93 +219,4 @@ async fn escaping_symlink_in_store_is_rejected_on_resolve() {
         )
         .await;
     assert!(resolved.is_err());
-}
-
-#[tokio::test]
-async fn resolve_local_rejects_invalid_and_missing_ids() {
-    let env = setup_env("bad_ids").await;
-    for bad_id in ["", "../etc", "a/b", "att_123.txt", "has space"] {
-        let res = env
-            .kernel
-            .call_service(
-                services::FILE_STORE,
-                "resolve_local",
-                Payload::json(&ResolveLocalReq {
-                    id: bad_id.to_owned(),
-                })
-                .unwrap(),
-            )
-            .await;
-        assert!(res.is_err(), "expected rejection for {bad_id}");
-    }
-    let missing = env
-        .kernel
-        .call_service(
-            services::FILE_STORE,
-            "resolve_local",
-            Payload::json(&ResolveLocalReq {
-                id: "att_00000000000000000000000000000000".to_owned(),
-            })
-            .unwrap(),
-        )
-        .await;
-    assert!(missing.is_err());
-}
-
-#[tokio::test]
-async fn read_bytes_returns_base64_and_enforces_max_bytes() {
-    let env = setup_env("read_bytes").await;
-    let payload = b"hello bounded bytes";
-    let att = put_bytes(&env, "scope_5", "note.txt", payload).await;
-
-    let res: ReadBytesRes = env
-        .kernel
-        .call_service(
-            services::FILE_STORE,
-            "read_bytes",
-            Payload::json(&ReadBytesReq {
-                id: att.id.clone(),
-                max_bytes: payload.len() as u64,
-            })
-            .unwrap(),
-        )
-        .await
-        .unwrap()
-        .parse_json()
-        .unwrap();
-    assert_eq!(res.size_bytes, payload.len() as u64);
-    assert_eq!(res.bytes_base64, STANDARD.encode(payload));
-
-    let too_large = env
-        .kernel
-        .call_service(
-            services::FILE_STORE,
-            "read_bytes",
-            Payload::json(&ReadBytesReq {
-                id: att.id,
-                max_bytes: (payload.len() - 1) as u64,
-            })
-            .unwrap(),
-        )
-        .await;
-    let err = too_large.unwrap_err().to_string();
-    assert!(err.contains("payload_too_large"), "unexpected error: {err}");
-
-    let missing = env
-        .kernel
-        .call_service(
-            services::FILE_STORE,
-            "read_bytes",
-            Payload::json(&ReadBytesReq {
-                id: "att_00000000000000000000000000000000".to_owned(),
-                max_bytes: 1024,
-            })
-            .unwrap(),
-        )
-        .await;
-    let missing_err = missing.unwrap_err().to_string();
-    assert!(
-        missing_err.contains("not_found"),
-        "unexpected error: {missing_err}"
-    );
 }

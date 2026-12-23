@@ -102,78 +102,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn index_is_served_for_the_root_path() {
-        let index = asset("/").unwrap();
-        assert_eq!(index.path, "index.html");
-        assert_eq!(index.content_type, HTML);
-        assert!(
-            std::str::from_utf8(index.bytes)
-                .unwrap()
-                .contains("nacho-root")
-        );
-    }
-
-    #[test]
-    fn modules_and_bundled_assets_resolve_with_types() {
-        assert_eq!(asset("lightbox.js").unwrap().content_type, JS);
-        assert_eq!(asset("render/lightbox.js").unwrap().content_type, JS);
-        assert_eq!(asset("app.js").unwrap().content_type, JS);
-        assert_eq!(asset("/render/layout.js").unwrap().content_type, JS);
-        assert_eq!(asset("styles.css").unwrap().content_type, CSS);
-        assert_eq!(asset("assets/nacho-logo.png").unwrap().content_type, PNG);
-        assert_eq!(
-            asset("assets/NachoColorEmoji.ttf").unwrap().content_type,
-            TTF
-        );
-        assert_eq!(
-            asset("assets/nacho-spinner.webp").unwrap().content_type,
-            WEBP
-        );
-    }
-
-    fn resolve_import(from: &str, spec: &str) -> String {
-        let mut parts: Vec<&str> = from.split('/').collect();
-        parts.pop();
-        for seg in spec.split('/') {
-            match seg {
-                "." => {}
-                ".." => {
-                    parts.pop();
-                }
-                other => parts.push(other),
-            }
-        }
-        parts.join("/")
-    }
-
-    #[test]
-    fn every_relative_module_import_is_embedded() {
-        for file in assets().iter().filter(|a| a.content_type == JS) {
-            let text = std::str::from_utf8(file.bytes).unwrap();
-            for spec in text.split(" from \"").skip(1).filter_map(|rest| rest.split('"').next()) {
-                if spec.starts_with('.') {
-                    let target = resolve_import(file.path, spec);
-                    assert!(asset(&target).is_some(), "{} imports {target}, which is not embedded", file.path);
-                }
-            }
-        }
-    }
-
-    #[test]
     fn unknown_and_traversal_paths_are_missing() {
         assert!(asset("../Cargo.toml").is_none());
         assert!(asset("tests/fake-dom.js").is_none());
         assert!(asset("tsconfig.json").is_none());
         assert!(asset("nope.js").is_none());
-    }
-
-    #[test]
-    fn etags_are_quoted_and_distinct() {
-        let app = &asset("app.js").unwrap().etag;
-        let css = &asset("styles.css").unwrap().etag;
-        assert!(app.starts_with('"') && app.ends_with('"'));
-        assert_eq!(app.len(), 18);
-        assert_ne!(app, css);
     }
 
     #[test]

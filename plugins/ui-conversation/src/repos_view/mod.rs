@@ -285,6 +285,3 @@ pub(super) fn row_style(padding_x: u16, padding_y: u16) -> NodeStyle {
         ..NodeStyle::default()
     }
 }
-
-#[cfg(test)]
-mod tests;

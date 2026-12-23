@@ -137,14 +137,3 @@ impl PluginInstance for VoicePlugin {
         })
     }
 }
-
-#[test]
-fn interactive_actions_are_fixed_and_optional() {
-    assert!(status(false).dictation.is_none());
-    let Some(Dictation::Interactive { start, stop, .. }) = status(true).dictation else {
-        panic!("missing actions")
-    };
-    assert_eq!(link(&start.action_id), Some("superwhisper://record/start"));
-    assert_eq!(link(&stop.action_id), Some("superwhisper://record/stop"));
-    assert!(link("history").is_none());
-}

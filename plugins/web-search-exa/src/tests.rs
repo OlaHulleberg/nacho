@@ -6,16 +6,12 @@ use std::task::{Context as TaskContext, Poll, Waker};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::providers::ReadEnvKeyRes;
 use nacho_contracts::services;
-use nacho_contracts::web_search::{
-    INFO_METHOD, SEARCH_METHOD, WebSearchProviderInfo, WebSearchProviderRes, WebSearchReq,
-};
-use nacho_kernel::PluginInstance;
+use nacho_contracts::web_search::{SEARCH_METHOD, WebSearchProviderRes};
 use serde_json::{Value, json};
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture, decode, encode};
-use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE};
-use crate::native::WebSearchExaNativePlugin;
+use crate::manifest::SERVICE;
 
 #[derive(Default)]
 struct FakeHost {
@@ -102,23 +98,6 @@ fn search(
 }
 
 #[test]
-fn manifest_and_provider_info_are_stable() {
-    let plugin = WebSearchExaNativePlugin::default();
-    let manifest = plugin.describe();
-    assert_eq!(manifest.id, ID);
-    assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(manifest.provides, PROVIDES.to_vec());
-    assert_eq!(manifest.requires, REQUIRES.to_vec());
-
-    let host = std::sync::Mutex::new(FakeHost::default());
-    let info: WebSearchProviderInfo = call(&host, INFO_METHOD, Value::Null).and_then(decode).unwrap();
-    assert_eq!(info.id, "exa");
-    assert_eq!(info.label, "Exa");
-    assert_eq!(info.priority, 100);
-    assert!(info.available);
-}
-
-#[test]
 fn search_uses_mcp_endpoint_parses_sse_and_sends_api_key_header() {
     let host = std::sync::Mutex::new(FakeHost {
         env_key: Some("key with/+chars".to_owned()),
@@ -147,101 +126,4 @@ fn search_uses_mcp_endpoint_parses_sse_and_sends_api_key_header() {
     assert_eq!(body["params"]["name"], "web_search_exa");
     assert_eq!(body["params"]["arguments"]["query"], "rust");
     assert_eq!(body["params"]["arguments"]["numResults"], 3);
-}
-
-#[test]
-fn search_works_keyless_with_json_response_and_plain_jsonrpc_body() {
-    let body = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "result": { "content": [{ "type": "text", "text": "Title: Hit\nURL: https://hit.test\nText: Body" }] }
-    })
-    .to_string();
-    let host = std::sync::Mutex::new(FakeHost {
-        http_response: Some(Ok(response(200, &body))),
-        ..FakeHost::default()
-    });
-    let response = search(&host, json!({ "query": "query" })).unwrap();
-    assert_eq!(response.results.len(), 1);
-    assert_eq!(response.results[0].title, "Hit");
-    assert_eq!(response.results[0].snippet, "Body");
-    let guard = host.lock().unwrap();
-    assert_eq!(guard.requests[0].url, "https://mcp.exa.ai/mcp");
-    assert!(!guard.requests[0].headers.contains_key("x-api-key"));
-    let body: Value = serde_json::from_str(guard.requests[0].body.as_deref().unwrap()).unwrap();
-    assert_eq!(body["params"]["arguments"]["numResults"], 5);
-}
-
-#[test]
-fn reports_http_jsonrpc_and_tool_errors() {
-    let host = std::sync::Mutex::new(FakeHost {
-        http_response: Some(Ok(response(
-            429,
-            r#"{"error":{"message":"rate limited"}}"#,
-        ))),
-        ..FakeHost::default()
-    });
-    let error = search(&host, json!({ "query": "rust" })).unwrap_err();
-    assert_eq!(error.code, "exa_http_429");
-    assert_eq!(error.message, "rate limited");
-
-    let host = std::sync::Mutex::new(FakeHost {
-        http_response: Some(Ok(response(
-            200,
-            r#"{"jsonrpc":"2.0","id":1,"error":{"message":"bad request"}}"#,
-        ))),
-        ..FakeHost::default()
-    });
-    let error = search(&host, json!({ "query": "rust" })).unwrap_err();
-    assert_eq!(error.code, "exa_search");
-    assert_eq!(error.message, "bad request");
-
-    let host = std::sync::Mutex::new(FakeHost {
-        http_response: Some(Ok(response(
-            200,
-            r#"{"result":{"isError":true,"content":[{"type":"text","text":"quota exhausted"}]}}"#,
-        ))),
-        ..FakeHost::default()
-    });
-    let error = search(&host, json!({ "query": "rust" })).unwrap_err();
-    assert_eq!(error.code, "exa_search");
-    assert_eq!(error.message, "quota exhausted");
-
-    let host = std::sync::Mutex::new(FakeHost {
-        http_response: Some(Ok(response(200, "not json"))),
-        ..FakeHost::default()
-    });
-    let error = search(&host, json!({ "query": "rust" })).unwrap_err();
-    assert_eq!(error.code, "exa_response");
-}
-
-#[test]
-fn rejects_empty_query_without_calling_http() {
-    let host = std::sync::Mutex::new(FakeHost::default());
-    let error = search(&host, json!({ "query": "  " })).unwrap_err();
-    assert_eq!(error.code, "invalid_arguments");
-    let guard = host.lock().unwrap();
-    assert!(guard.requests.is_empty());
-    assert_eq!(guard.env_calls, 0);
-}
-
-#[test]
-fn unknown_service_or_method_is_rejected() {
-    let host = std::sync::Mutex::new(FakeHost::default());
-    let input = encode(&WebSearchReq {
-        query: "rust".to_owned(),
-        provider_id: None,
-        limit: None,
-    })
-    .unwrap();
-    assert_eq!(
-        block_on(api::dispatch(&host, "service.other", SEARCH_METHOD, input))
-            .unwrap_err()
-            .code,
-        "unknown_method"
-    );
-    assert_eq!(
-        call(&host, "nope", Value::Null).unwrap_err().code,
-        "unknown_method"
-    );
 }

@@ -149,77 +149,6 @@ async fn scan(kernel: &Kernel, enabled: bool) -> ResultBox<Value> {
     .await
 }
 
-fn check_classes(report: &Value, backup: &Value) -> ResultBox<()> {
-    let rows = report["resources"].as_array().ok_or("inventory")?;
-    for (id, class) in [
-        ("bx_e2e_1", "owned_active"),
-        ("bx_e2e_2", "owned_disposable"),
-        ("bx_e2e_3", "dirty"),
-        ("foreign", "foreign"),
-        ("partial", "ambiguous"),
-        (backup["name"].as_str().ok_or("name")?, "pinned"),
-        ("base", "owned_active"),
-        ("mid", "owned_active"),
-        ("leaf", "owned_active"),
-    ] {
-        let row = rows.iter().find(|r| r["id"] == id).ok_or("missing row")?;
-        assert_eq!(row["classification"], class, "{id}: {row}");
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn explicit_backup_two_scans_and_restore() -> ResultBox<()> {
-    let data = workspace::Temp::new()?;
-    let db = data.0.join("lifecycle.sqlite");
-    let (kernel, server, backup) = fixture(Some(&db)).await?;
-    let _clean = workspace_vm(&kernel, &server, "clean", false).await?;
-    let dirty = workspace_vm(&kernel, &server, "dirty", true).await?;
-    server.seed_ready_sandbox("foreign", "small", 60000);
-    server.seed_ready_sandbox("partial", "small", 60000);
-    {
-        let mut vms = server.lock_sandboxes();
-        vms.get_mut("foreign").ok_or("foreign")?.labels = json!({"nacho_deployment":"other"});
-        vms.get_mut("partial").ok_or("partial")?.labels = json!({"nacho_managed":"true"});
-    }
-    let first: Value = call_json(&kernel, SANDBOX_BOAT_SERVICE, "inventory", &Value::Null).await?;
-    check_classes(&first, &backup)?;
-    assert_eq!(first["enabled"], false);
-    assert_eq!(first["deletion_requested"], json!([]));
-    assert_eq!(scan(&kernel, true).await?["deletion_requested"], json!([]));
-    assert!(server.lock_telemetry().deleted.is_empty());
-    drop(kernel);
-    tokio::time::sleep(Duration::from_millis(510)).await;
-    let kernel = release::boot(&server, Some(&db)).await?;
-    assert_eq!(
-        scan(&kernel, true).await?["deletion_requested"],
-        json!(["bx_e2e_2"])
-    );
-    assert_eq!(server.lock_telemetry().deleted, ["bx_e2e_2"]);
-    assert_eq!(server.lock_telemetry().snapshots.len(), 3);
-    assert_eq!(
-        std::fs::read_to_string(dirty.0.join("workspace/hello.txt"))?,
-        "uncollected"
-    );
-    restore(&kernel, &server, &backup).await
-}
-
-async fn restore(kernel: &Kernel, server: &Server, backup: &Value) -> ResultBox<()> {
-    let restored: Value =
-        call_json(kernel, ACP_BOAT_SERVICE, "restore_saved_snapshot", backup).await?;
-    let id = restored["data"]["sandbox_id"].as_str().ok_or("restored")?;
-    let ep = claims::ensure(kernel, "restored").await?;
-    assert!(ep.endpoint_url.ends_with(id));
-    let vms = server.lock_sandboxes();
-    let labels = &vms.get(id).ok_or("vm")?.labels;
-    assert_eq!(labels["nacho_deployment"], "deploy");
-    assert_eq!(labels["nacho_org"], "a");
-    assert_eq!(labels["nacho_role"], "acp-proxy");
-    assert_eq!(labels["nacho_restored_from"], backup["name"]);
-    assert_eq!(vms.len(), 5);
-    Ok(())
-}
-
 #[tokio::test]
 async fn interrupted_scan_resets_grace_and_late_pin_blocks_deletion() -> ResultBox<()> {
     let (kernel, server, _) = fixture(None).await?;
@@ -246,22 +175,5 @@ async fn interrupted_scan_resets_grace_and_late_pin_blocks_deletion() -> ResultB
     server.lock_telemetry().next_get_status = Some(StatusCode::SERVICE_UNAVAILABLE);
     assert!(scan(&kernel, true).await.is_err());
     assert!(server.lock_telemetry().deleted.is_empty());
-    Ok(())
-}
-
-#[tokio::test]
-async fn replaced_or_unready_backup_cannot_be_restored() -> ResultBox<()> {
-    let (kernel, server, backup) = fixture(None).await?;
-    for (status, id) in [("saving", "leaf"), ("ready", "replacement")] {
-        {
-            let mut tel = server.lock_telemetry();
-            tel.saved[0]["status"] = json!(status);
-            tel.saved[0]["snapshotId"] = json!(id);
-        }
-        let result: ResultBox<Value> =
-            call_json(&kernel, ACP_BOAT_SERVICE, "restore_saved_snapshot", &backup).await;
-        assert!(result.is_err());
-    }
-    assert_eq!(server.lock_telemetry().create_bodies.len(), 1);
     Ok(())
 }

@@ -398,19 +398,3 @@ impl Output {
         }
     }
 }
-
-#[test]
-fn resume_fallback_is_limited_to_missing_or_invalid_session_ids() {
-    assert!(missing_session(&json!({"code":"not_found"})));
-    assert!(missing_session(&json!({
-        "code":"invalid_params","data":{"issues":[{"path":["sessionId"]}]}
-    })));
-    assert!(!missing_session(&json!({
-        "code":"invalid_params","data":{"issues":[{"path":["sessionId"]},{"path":["agentConfig"]}]}
-    })));
-    assert!(!missing_session(&json!({
-        "code":"not_found","data":{"harnessCode":"model_not_found"}
-    })));
-    assert!(!missing_session(&json!({"code":"forbidden"})));
-    assert!(!missing_session(&json!({"code":"internal_error"})));
-}

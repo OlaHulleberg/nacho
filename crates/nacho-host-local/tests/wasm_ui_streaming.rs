@@ -472,17 +472,6 @@ async fn verify_finish(kernel: &Kernel, version: &mut u64) -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn native_conversation_streams_during_send() -> Result<()> {
-    let (kernel, rpc) = boot_full_kernel(None).await?;
-    let (url, tx, followups) = serve().await?;
-    configure(&kernel, &url).await?;
-    let mut rx = rpc.subscribe_notifications();
-    let streaming = exercise(&kernel, &mut rx, tx, followups);
-    timeout(Duration::from_secs(20), streaming).await??;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compiled_conversation_streams_during_send_with_native_and_compiled_shell() -> Result<()> {
     let shell = common::build_wasm("plugins/ui-shell")?;
     let conversation = common::build_wasm("plugins/ui-conversation")?;

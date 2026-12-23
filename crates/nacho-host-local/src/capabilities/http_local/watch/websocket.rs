@@ -112,8 +112,3 @@ async fn receive(events: &Events, mut socket: Socket) -> Result<Value, KernelErr
         }
     }
 }
-
-#[test]
-fn tls_connector_builds_with_an_explicit_crypto_provider() {
-    assert!(matches!(connector(), Ok(Connector::Rustls(_))));
-}

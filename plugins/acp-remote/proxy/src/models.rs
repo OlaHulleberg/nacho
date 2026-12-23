@@ -855,17 +855,6 @@ fn is_dotted_version(part: &str) -> bool {
         && rest.iter().all(|seg| is_version_number(seg))
 }
 
-#[cfg(test)]
-pub(crate) fn parse_jsonrpc_model_list_catalog(result: &Value) -> AcpDiscoveredCatalog {
-    let mut seen = BTreeSet::new();
-    let mut models = Vec::new();
-    let _ = append_jsonrpc_model_list_page(result, &mut seen, &mut models);
-    AcpDiscoveredCatalog {
-        models,
-        ..AcpDiscoveredCatalog::default()
-    }
-}
-
 pub(crate) fn append_jsonrpc_model_list_page(
     result: &Value,
     seen: &mut BTreeSet<String>,

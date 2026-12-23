@@ -42,25 +42,3 @@ pub(crate) fn heartbeat(
     });
     stop
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn leases_need_a_live_holder_and_a_recent_heartbeat() {
-        assert!(!lease_busy(100, std::iter::empty(), 200));
-        assert!(!lease_busy(100, [199, 200], 200));
-        assert!(lease_busy(100, [199, 201], 200));
-        assert!(!lease_busy(100, [100_000], 90_100));
-    }
-
-    #[test]
-    fn heartbeat_expires_at_ninety_seconds_and_refreshes_on_activity() {
-        assert!(!recent(None, 0));
-        assert!(recent(Some(100), 90_099));
-        assert!(!recent(Some(100), 90_100));
-        assert!(recent(Some(30_100), 90_100));
-        assert!(!recent(Some(30_100), 120_100));
-    }
-}

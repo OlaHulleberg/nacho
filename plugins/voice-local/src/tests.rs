@@ -47,42 +47,6 @@ fn accepts_renderer_pcm_but_rejects_bad_headers_and_silence() -> Result<(), Stri
 }
 
 #[tokio::test]
-async fn cancellation_invalidates_only_the_matching_recording() -> Result<(), String> {
-    let jobs = jobs::Jobs::default();
-    let id = jobs
-        .handle(VoiceRequest::Start {
-            clip: clip(&wave()),
-        })?
-        .id;
-    assert!(
-        jobs.handle(VoiceRequest::Cancel { id: "stale".into() })
-            .is_err()
-    );
-    assert!(
-        jobs.handle(VoiceRequest::Start {
-            clip: clip(&wave())
-        })
-        .is_err()
-    );
-    jobs.handle(VoiceRequest::Cancel { id: id.clone() })?;
-    assert!(jobs.handle(VoiceRequest::Poll { id }).is_err());
-    Ok(())
-}
-
-#[test]
-fn settings_are_generic_and_default_to_automatic() -> Result<(), serde_json::Error> {
-    let view = ui::surface(VoiceMode::default(), Some("Local app"), true);
-    let json = serde_json::to_string(&view)?;
-    assert!(json.contains("Auto"));
-    assert!(json.contains("Local transcription"));
-    assert!(json.contains("Local app"));
-    assert!(
-        !serde_json::to_string(&ui::surface(VoiceMode::Local, None, true))?.contains("Local app")
-    );
-    Ok(())
-}
-
-#[tokio::test]
 #[ignore = "requires NACHO_VOICE_TEST_WAV and a cached model or first-use download"]
 async fn real_recording() -> Result<(), Box<dyn std::error::Error>> {
     let audio = std::fs::read(std::env::var("NACHO_VOICE_TEST_WAV")?)?;

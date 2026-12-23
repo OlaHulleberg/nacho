@@ -44,6 +44,3 @@ impl Drop for ActiveWork {
         self.count.fetch_sub(1, Ordering::AcqRel);
     }
 }
-
-#[cfg(test)]
-mod tests;

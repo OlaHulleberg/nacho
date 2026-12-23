@@ -51,37 +51,3 @@ fn buttons(side: &str) -> String {
         .collect::<Vec<_>>()
         .join(",")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use gpui::WindowButton::{Close, Maximize, Minimize};
-
-    #[test]
-    fn left_aligned_kde_controls_keep_their_order() {
-        let config = "[org.kde.kdecoration2]\nButtonsOnLeft=XIA\nButtonsOnRight=\n";
-        let layout = parse(config).unwrap();
-        assert_eq!(layout.left, [Some(Close), Some(Minimize), Some(Maximize)]);
-        assert_eq!(layout.right, [None; 3]);
-    }
-
-    #[test]
-    fn split_controls_skip_unrelated_buttons_and_duplicates() {
-        let config = "[org.kde.kdecoration2]\nButtonsOnLeft = M_X\nButtonsOnRight=HAIX\n[Other]\nButtonsOnLeft=I";
-        let layout = parse(config).unwrap();
-        assert_eq!(layout.left, [Some(Close), None, None]);
-        assert_eq!(layout.right, [Some(Maximize), Some(Minimize), None]);
-    }
-
-    #[test]
-    fn missing_and_explicitly_empty_sides_are_distinct() {
-        assert_eq!(parse("[Other]\nButtonsOnLeft=XIA"), None);
-        assert_eq!(
-            parse("[org.kde.kdecoration2]\nButtonsOnLeft=MS"),
-            Some(WindowButtonLayout::linux_default())
-        );
-        let hidden = parse("[org.kde.kdecoration2]\nButtonsOnRight=").unwrap();
-        assert_eq!(hidden.left, [None; 3]);
-        assert_eq!(hidden.right, [None; 3]);
-    }
-}

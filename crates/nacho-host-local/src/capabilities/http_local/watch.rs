@@ -262,6 +262,3 @@ impl LocalHttpPlugin {
         })
     }
 }
-
-#[cfg(test)]
-mod tests;

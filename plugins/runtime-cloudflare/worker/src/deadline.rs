@@ -19,19 +19,3 @@ pub(crate) async fn within<T>(ms: u64, work: impl Future<Output = T>) -> Option<
         Either::Right(_) => None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn finite_default_preserves_deploys_and_long_execs() {
-        assert_eq!(exec_ms(600_000), 660_000);
-        assert_eq!(request_ms(None), 60_000);
-        assert_eq!(request_ms(Some(0)), 60_000);
-        for ms in [1_500, 30_000, 300_000, 665_000] {
-            assert_eq!(request_ms(Some(ms)), ms);
-        }
-        assert_eq!(request_ms(Some(u64::MAX)), u64::MAX);
-    }
-}

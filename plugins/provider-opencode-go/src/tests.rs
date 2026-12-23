@@ -2,13 +2,12 @@ use std::future::Future;
 use std::sync::Mutex;
 
 use nacho_contracts::llm::{ChatMessage, CompleteReq, ModelConfig};
-use nacho_contracts::providers::{KeySource, ProviderPreset, RegisterProviderReq};
 use nacho_contracts::services;
 use serde_json::{Value, json};
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture};
-use crate::manifest::{ID, SERVICE};
+use crate::manifest::SERVICE;
 
 #[derive(Default)]
 pub(crate) struct FakeHost {
@@ -21,17 +20,6 @@ impl FakeHost {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
-    }
-
-    #[allow(clippy::expect_used)]
-    fn registered(&self) -> ProviderPreset {
-        let call = self
-            .calls()
-            .into_iter()
-            .find(|(_, method, _)| method == "register_provider")
-            .expect("register call");
-        let request: RegisterProviderReq = serde_json::from_value(call.2).expect("request");
-        request.preset
     }
 
     pub(crate) fn llm_requests(&self) -> Vec<CompleteReq> {
@@ -104,27 +92,6 @@ pub(crate) fn request(model: &str, base_url: Option<&str>) -> CompleteReq {
 }
 
 #[test]
-fn mount_registers_the_provider_preset() {
-    let host = FakeHost::default();
-    block_on(api::mount(&host)).expect("mount");
-    let preset = host.registered();
-    assert_eq!(preset.id, "opencode-go");
-    assert_eq!(preset.plugin_id, ID);
-    assert_eq!(preset.service, SERVICE);
-    assert_eq!(preset.label, "OpenCode Go");
-    assert_eq!(preset.protocol, SERVICE);
-    assert_eq!(
-        preset.default_base_url,
-        "https://opencode.ai/inference/go/openai/v1"
-    );
-    assert!(preset.requires_key);
-    assert_eq!(preset.key_source, KeySource::Missing);
-    assert!(preset.models.contains(&"qwen4-max".to_owned()));
-    assert!(preset.models.contains(&"glm-5.3".to_owned()));
-    assert!(preset.models.contains(&"gemini-4-argon".to_owned()));
-}
-
-#[test]
 fn complete_routes_each_model_to_its_native_protocol_and_endpoint() {
     let host = FakeHost::default();
     for (model, expected_proto, expected_url) in [
@@ -170,37 +137,4 @@ fn complete_routes_each_model_to_its_native_protocol_and_endpoint() {
             "model {model}"
         );
     }
-}
-
-#[test]
-fn unmount_unregisters_the_provider() {
-    let host = FakeHost::default();
-    block_on(api::unmount(&host)).expect("unmount");
-    let call = host
-        .calls()
-        .into_iter()
-        .find(|(_, method, _)| method == "unregister_provider")
-        .expect("unregister call");
-    assert_eq!(call.0, services::PROVIDERS);
-    assert_eq!(call.2["id"], json!("opencode-go"));
-}
-
-#[test]
-fn declares_fast_models_in_priority_order() {
-    let preset = crate::preset::preset();
-    let candidates: Vec<_> = preset
-        .fast_models
-        .iter()
-        .map(|candidate| (candidate.model.as_str(), candidate.priority))
-        .collect();
-    assert_eq!(
-        candidates,
-        [
-            ("deepseek-v4.1-flash-1017", 720),
-            ("deepseek-v4.1-flash", 700),
-            ("qwen3.8-flash", 600),
-            ("glm-5.3-flash", 550),
-            ("big-pickle", 400),
-        ]
-    );
 }

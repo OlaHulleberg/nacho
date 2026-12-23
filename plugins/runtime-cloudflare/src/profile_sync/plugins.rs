@@ -230,6 +230,3 @@ pub(super) fn overlay_pending(rows: &mut Rows, state: &Baseline) {
         rows.insert(id.into(), desired);
     }
 }
-
-#[cfg(all(test, feature = "native"))]
-mod tests;

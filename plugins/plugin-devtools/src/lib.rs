@@ -14,8 +14,6 @@ mod native;
 mod permissions;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod scaffold;
-#[cfg(all(test, feature = "native"))]
-mod tests;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod tools;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]

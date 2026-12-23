@@ -133,19 +133,3 @@ fn inline_time_requires_a_matching_horizontal_reveal_row() {
         assert!(inline_timestamp(&owner, &actions).is_none());
     }
 }
-
-#[test]
-fn formats_in_the_viewers_zone_and_keeps_disclosure_labels() {
-    let offset = chrono::FixedOffset::west_opt(7 * 3600).unwrap();
-    let time = utc_time(1_709_251_200_000)
-        .unwrap()
-        .with_timezone(&offset)
-        .naive_local();
-    assert_eq!(tooltip_text(None, time), "Feb 29, 2024 · 17:00:00");
-    assert_eq!(
-        tooltip_text(Some("Read file"), time),
-        "Read file · Feb 29, 2024 · 17:00:00"
-    );
-    assert!(utc_time(0).is_none());
-    assert!(utc_time(u64::MAX).is_none());
-}

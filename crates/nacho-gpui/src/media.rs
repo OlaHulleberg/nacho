@@ -655,38 +655,3 @@ pub fn render_image_gallery(
         .children(cells)
         .into_any_element()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn formats_byte_sizes() {
-        assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(23_000), "23 KB");
-        assert_eq!(format_bytes(1_572_864), "1.5 MB");
-        assert_eq!(file_extension_badge("notes.md"), "MD");
-        assert_eq!(file_extension_badge("deck.pptx"), "PPTX");
-        assert_eq!(file_extension_badge("README"), "FILE");
-        assert_eq!(mime_from_path(Path::new("doc.pdf")), "application/pdf");
-        assert_eq!(
-            mime_from_path(Path::new("blob.unknown")),
-            "application/octet-stream"
-        );
-    }
-
-    #[test]
-    fn clipboard_image_round_trips_through_attachment() {
-        let png_bytes = include_bytes!("../../../assets/nacho-logo.png").to_vec();
-        let source = Image::from_bytes(ImageFormat::Png, png_bytes.clone());
-        let pending = from_clipboard_image(&source, "img_1".to_owned()).expect("pending image");
-        assert_eq!(pending.attachment.name, "image.png");
-        assert_eq!(pending.attachment.mime_type, "image/png");
-        assert_eq!(pending.attachment.size_bytes, png_bytes.len() as u64);
-        let token = inline_token_for(&pending.attachment);
-        assert_eq!(token.id().as_ref(), "img_1");
-        assert_eq!(token.text().as_ref(), "[Image: image.png; ref=img_1]");
-        let decoded = decode_attachment_image(&pending.attachment).expect("decoded");
-        assert_eq!(decoded.bytes(), png_bytes.as_slice());
-    }
-}

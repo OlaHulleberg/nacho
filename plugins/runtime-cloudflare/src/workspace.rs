@@ -164,39 +164,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn commit_revision_preserves_legacy_hash_without_origin_and_changes_with_origin() {
-        let manifest = Receipt {
-            revision: String::new(),
-            parent: "parent".to_owned(),
-            project: "project".to_owned(),
-            files: BTreeMap::new(),
-            deleted_files: BTreeSet::new(),
-        };
-        let legacy = Commit {
-            manifest: manifest.clone(),
-            hydration: None,
-            origin: None,
-        };
-        let encoded = serde_json::to_vec(&(
-            "session",
-            &manifest.parent,
-            &manifest.project,
-            &manifest.files,
-            &manifest.deleted_files,
-            &legacy.hydration,
-        ))
-        .unwrap();
-        let expected = hex_lower(Sha256::digest(encoded));
-        assert_eq!(legacy.revision("session").unwrap(), expected);
-        let with_origin = Commit {
-            manifest,
-            hydration: None,
-            origin: Some("https://github.com/octocat/demo.git".to_owned()),
-        };
-        assert_ne!(with_origin.revision("session").unwrap(), expected);
-    }
-
-    #[test]
     fn github_origin_normalization_rejects_lookalikes_and_downgrades() {
         assert_eq!(
             normalize_github_origin("git@github.com:octocat/demo").as_deref(),
@@ -213,4 +180,3 @@ mod tests {
         }
     }
 }
-

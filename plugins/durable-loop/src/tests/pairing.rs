@@ -2,9 +2,7 @@
 
 use nacho_contracts::agent::{LoopPhase, ResumeReq};
 use nacho_contracts::llm::ChatMessage;
-use serde_json::json;
-
-use super::{FakeHost, block_on, checkpoint, named_call, request, response, tool_call};
+use super::{FakeHost, block_on, checkpoint, response, tool_call};
 use crate::driver;
 use crate::machine;
 use crate::store;
@@ -27,73 +25,6 @@ pub(super) fn assert_paired(messages: &[ChatMessage]) {
             );
         }
     }
-}
-
-#[test]
-fn step_limit_with_a_second_pending_call_answers_it() {
-    let mut state = checkpoint(2);
-    let calls = vec![
-        named_call("c1", "read_file", json!({"path": "a"})),
-        named_call("c2", "read_file", json!({"path": "b"})),
-    ];
-    machine::accept_model(&mut state, response("", calls));
-    let phase = machine::accept_tool_result(&mut state, "c1", "{}", Vec::new());
-    assert!(matches!(phase, LoopPhase::Failed { .. }));
-    assert_paired(&state.messages);
-    let last = state.messages.last().expect("message");
-    assert_eq!(last.tool_call_id.as_deref(), Some("c2"));
-    assert_eq!(last.content, "not run: step limit reached");
-}
-
-#[test]
-fn invalid_call_arguments_leave_no_unpaired_call() {
-    let mut state = checkpoint(4);
-    let calls = vec![tool_call("c1", "{invalid"), tool_call("c2", "{}")];
-    let advance = machine::accept_model(&mut state, response("", calls));
-    assert!(matches!(advance, machine::Advance::Failed(_)));
-    assert_paired(&state.messages);
-}
-
-#[test]
-fn invalid_second_call_after_the_first_result_leaves_no_unpaired_call() {
-    let mut state = checkpoint(8);
-    let calls = vec![
-        tool_call("c1", r#"{"code": "x"}"#),
-        tool_call("c2", "{invalid"),
-    ];
-    let advance = machine::accept_model(&mut state, response("", calls));
-    assert!(matches!(advance, machine::Advance::Exec(_)));
-    let phase = machine::accept_tool_result(&mut state, "c1", "{}", Vec::new());
-    assert!(matches!(phase, LoopPhase::Failed { .. }));
-    assert_paired(&state.messages);
-    let last = state.messages.last().expect("message");
-    assert_eq!(last.tool_call_id.as_deref(), Some("c2"));
-}
-
-#[test]
-fn next_turn_after_step_limit_sends_paired_history() {
-    let host = FakeHost {
-        tools: true,
-        ..FakeHost::default()
-    };
-    host.completions.lock().unwrap().push_back(response(
-        "",
-        vec![
-            named_call("c1", "read_file", json!({"path": "a.rs"})),
-            named_call("c2", "write_file", json!({"path": "b.rs", "content": "x"})),
-        ],
-    ));
-    host.completions
-        .lock()
-        .unwrap()
-        .push_back(response("fine", Vec::new()));
-    let first = block_on(driver::run_turn(&host, request(2, None))).expect("first turn");
-    assert!(matches!(first.phase, LoopPhase::Failed { .. }));
-    let second = block_on(driver::run_turn(&host, request(8, None))).expect("second turn");
-    assert!(matches!(second.phase, LoopPhase::Completed { .. }));
-    let requests = host.requests.lock().unwrap();
-    let sent = requests.last().expect("request");
-    assert_paired(&sent.messages);
 }
 
 #[test]

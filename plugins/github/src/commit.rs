@@ -79,15 +79,6 @@ pub(crate) struct CommitFilesArgs {
     pub create_branch: bool,
 }
 
-#[cfg(test)]
-pub(crate) async fn commit_files<H: Host>(
-    host: &H,
-    args: CommitFilesArgs,
-) -> Result<Value, HostError> {
-    let cfg = client::require_config(host).await?;
-    commit_files_with(host, &cfg, args).await
-}
-
 pub(crate) async fn commit_files_with<H: Host>(
     host: &H,
     cfg: &GithubConfig,

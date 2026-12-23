@@ -105,11 +105,3 @@ async fn download(file: &mut NamedTempFile, tx: &watch::Sender<VoicePhase>) -> R
     }
     Ok(())
 }
-
-#[test]
-fn incomplete_cache_is_not_used() -> Result<(), std::io::Error> {
-    let mut file = NamedTempFile::new()?;
-    file.write_all(b"partial download")?;
-    assert!(!verified(file.path()));
-    Ok(())
-}

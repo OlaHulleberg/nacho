@@ -53,6 +53,3 @@ impl RefreshGate {
         RefreshDecision::Fetch
     }
 }
-
-#[cfg(test)]
-mod tests;

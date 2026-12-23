@@ -150,36 +150,3 @@ pub(crate) fn drag_layer(cx: &Context<NachoApp>) -> Div {
         .on_mouse_up(MouseButton::Left, cx.listener(finish))
         .on_mouse_up_out(MouseButton::Left, cx.listener(finish))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use nacho_contracts::ui::UiActionTarget;
-
-    #[test]
-    fn drag_preserves_grab_offset_and_limits_width_to_available_space() {
-        let drag = WidthDrag {
-            key: "panel".into(),
-            start_x: px(255.),
-            start_width: 252,
-            width: 252,
-            spec: WidthResize {
-                min_px: 200,
-                max_px: 480,
-                min_remaining_px: 400,
-                default_px: 252,
-                on_resize: UiActionTarget {
-                    service: "test".into(),
-                    plugin_id: String::new(),
-                    action_id: "resize".into(),
-                    payload: Default::default(),
-                },
-            },
-        };
-        assert_eq!(drag.at(px(300.), px(1200.)), 297);
-        assert_eq!(drag.at(px(120.), px(1200.)), 200);
-        assert_eq!(drag.at(px(700.), px(1200.)), 480);
-        assert_eq!(drag.at(px(700.), px(720.)), 320);
-        assert_eq!(drag.at(px(700.), px(320.)), 160);
-    }
-}

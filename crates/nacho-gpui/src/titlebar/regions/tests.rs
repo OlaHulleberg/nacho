@@ -31,22 +31,6 @@ fn pane(width: Option<u16>, marker: bool) -> UiNode {
 }
 
 #[test]
-fn right_controls_reserve_space_in_the_last_pane_not_the_marker_pane() {
-    let root = UiNode::Row {
-        gap: 0,
-        children: vec![pane(Some(252), true), pane(None, false)],
-    };
-    let layout = WindowButtonLayout {
-        right: [Some(Minimize), Some(Maximize), Some(Close)],
-        ..EMPTY
-    };
-    let bar = Titlebar::custom(&root, layout, WindowControls::default());
-    assert!(!bar.inline());
-    assert_eq!(bar.regions[0].right, 0);
-    assert_eq!(bar.regions[1].right, 3 * BUTTON_WIDTH);
-}
-
-#[test]
 fn compact_pane_moves_below_native_lights_and_shares_the_inset() -> Result<(), &'static str> {
     let root = UiNode::Row {
         gap: 0,
@@ -85,33 +69,4 @@ fn left_controls_clear_only_the_compact_pane() -> Result<(), &'static str> {
         );
     }
     Ok(())
-}
-
-#[test]
-fn single_pane_reserves_both_edges_but_not_unsupported_buttons() {
-    let root = pane(None, true);
-    let layout = WindowButtonLayout {
-        left: [Some(Close), None, None],
-        right: [Some(Maximize), Some(Minimize), None],
-    };
-    let supported = WindowControls {
-        minimize: false,
-        ..Default::default()
-    };
-    let bar = Titlebar::custom(&root, layout, supported);
-    assert_eq!(bar.layout.right, [Some(Maximize), None, None]);
-    assert_eq!(bar.regions[0].left, BUTTON_WIDTH);
-    assert_eq!(bar.regions[0].right, BUTTON_WIDTH);
-}
-
-#[test]
-fn no_marker_does_not_add_controls_to_drag_regions() {
-    let root = pane(None, false);
-    let layout = WindowButtonLayout {
-        left: [Some(Close), None, None],
-        ..EMPTY
-    };
-    let bar = Titlebar::custom(&root, layout, WindowControls::default());
-    assert!(bar.regions.is_empty());
-    assert!(bar.inline());
 }

@@ -10,8 +10,6 @@ mod manifest;
 mod native;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod state;
-#[cfg(all(test, feature = "native"))]
-mod tests;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod theme;
 

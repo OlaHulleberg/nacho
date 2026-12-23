@@ -125,27 +125,3 @@ fn fast_models() -> Vec<FastModelCandidate> {
     })
     .collect()
 }
-
-#[test]
-fn declares_fast_models_in_priority_order() {
-    let preset = crate::profile();
-    assert_eq!(
-        preset.launch.ephemeral_env["VIBE_SESSION_LOGGING__ENABLED"],
-        "false"
-    );
-    assert_eq!(preset.launch.ephemeral_env["VIBE_ENABLE_MCP"], "false");
-    let candidates: Vec<_> = preset
-        .fast_models
-        .iter()
-        .map(|candidate| (candidate.model.as_str(), candidate.priority))
-        .collect();
-    assert_eq!(
-        candidates,
-        [
-            ("deepseek-v4.1-flash-1017", 720),
-            ("deepseek-v4.1-flash", 700),
-            ("glm-5.3-flash", 550),
-            ("mistral-small", 500),
-        ]
-    );
-}

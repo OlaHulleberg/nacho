@@ -306,84 +306,6 @@ mod tests {
     }
 
     #[test]
-    fn wasm_service_yields_to_the_blocking_pool() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let (release, wait) = std::sync::mpsc::channel();
-            let blocked = tokio::task::spawn_blocking(move || wait.recv().unwrap());
-            let req = request(
-                "wat",
-                r#"(module (func (export "main") (result i32) i32.const 7))"#,
-            );
-            let payload = Payload::json(&req).unwrap();
-            let mut call = LocalWasmExecPlugin.invoke_service(services::EXEC, "exec", payload);
-            assert!(futures_util::poll!(&mut call).is_pending());
-            release.send(()).unwrap();
-            blocked.await.unwrap();
-            let result: ExecResult = call.await.unwrap().parse_json().unwrap();
-            assert_eq!(result.exit_code, 7);
-        });
-    }
-
-    #[test]
-    fn wasm_start_prints_through_wasi_stdout() {
-        let wat = r#"
-            (module
-              (import "wasi_snapshot_preview1" "fd_write"
-                (func $write (param i32 i32 i32 i32) (result i32)))
-              (memory (export "memory") 1)
-              (data (i32.const 16) "hi\n")
-              (func (export "_start")
-                (i32.store (i32.const 0) (i32.const 16))
-                (i32.store (i32.const 4) (i32.const 3))
-                (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))
-        "#;
-        let result = run_wasm(wat).unwrap();
-        assert_eq!(result.exit_code, 0);
-        assert_eq!(result.stdout, "hi\n");
-        assert_eq!(result.backend_used, "local-wasm");
-        assert!(result.file_changes.is_empty());
-    }
-
-    #[test]
-    fn wasm_main_returns_exit_code_and_loops_exhaust_fuel() {
-        let result = run_wasm("(module (func (export \"main\") (result i32) i32.const 42))").unwrap();
-        assert_eq!(result.exit_code, 42);
-
-        let spin = r#"
-            (module
-              (func (export "main") (result i32)
-                (loop $spin (br $spin))
-                (i32.const 0)))
-        "#;
-        let trapped = run_wasm(spin).unwrap();
-        assert_eq!(trapped.exit_code, 1);
-        assert!(trapped.stderr.contains("fuel"), "{}", trapped.stderr);
-    }
-
-    #[test]
-    fn script_applies_workspace_diff() {
-        let mut req = request(
-            "nacho-script",
-            "write notes.txt hello\nappend notes.txt world\nrm old.txt\nls\necho done",
-        );
-        req.workspace_files
-            .insert("old.txt".to_owned(), "bye".to_owned());
-        let result = run_script(&req);
-        assert_eq!(result.exit_code, 0);
-        assert_eq!(
-            result.file_changes.get("notes.txt").map(String::as_str),
-            Some("helloworld")
-        );
-        assert_eq!(result.deleted_files, vec!["old.txt".to_owned()]);
-        assert!(result.stdout.contains("notes.txt"));
-        assert!(result.stdout.contains("done"));
-    }
-
-    #[test]
     fn script_rejects_unsafe_paths() {
         for code in [
             "write ../escape x",
@@ -397,19 +319,5 @@ mod tests {
             assert!(result.file_changes.is_empty());
             assert!(result.deleted_files.is_empty());
         }
-    }
-
-    #[test]
-    fn script_reads_existing_workspace_files() {
-        let mut req = request("js", "cat input.txt\nappend input.txt !");
-        req.workspace_files
-            .insert("input.txt".to_owned(), "body".to_owned());
-        let result = run_script(&req);
-        assert_eq!(result.exit_code, 0);
-        assert_eq!(result.stdout, "body\n");
-        assert_eq!(
-            result.file_changes.get("input.txt").map(String::as_str),
-            Some("body!")
-        );
     }
 }

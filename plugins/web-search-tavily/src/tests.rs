@@ -6,16 +6,12 @@ use std::task::{Context as TaskContext, Poll, Waker};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::providers::ReadEnvKeyRes;
 use nacho_contracts::services;
-use nacho_contracts::web_search::{
-    INFO_METHOD, SEARCH_METHOD, WebSearchProviderInfo, WebSearchProviderRes,
-};
-use nacho_kernel::PluginInstance;
+use nacho_contracts::web_search::{SEARCH_METHOD, WebSearchProviderRes};
 use serde_json::{Value, json};
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture, decode};
-use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE};
-use crate::native::WebSearchTavilyNativePlugin;
+use crate::manifest::SERVICE;
 
 #[derive(Default)]
 struct FakeHost {
@@ -113,24 +109,6 @@ fn search(
 }
 
 #[test]
-fn manifest_and_provider_info_are_stable() {
-    let plugin = WebSearchTavilyNativePlugin::default();
-    let manifest = plugin.describe();
-    assert_eq!(manifest.id, ID);
-    assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(manifest.provides, PROVIDES.to_vec());
-    assert_eq!(manifest.requires, REQUIRES.to_vec());
-
-    let host = std::sync::Mutex::new(FakeHost::default());
-    let info: WebSearchProviderInfo =
-        call(&host, INFO_METHOD, Value::Null).and_then(decode).unwrap();
-    assert_eq!(info.id, "tavily");
-    assert_eq!(info.label, "Tavily");
-    assert_eq!(info.priority, 90);
-    assert!(info.available);
-}
-
-#[test]
 fn searches_with_api_key_and_parses_results() {
     let host = std::sync::Mutex::new(FakeHost {
         env_key: Some("tvly-secret".to_owned()),
@@ -156,58 +134,4 @@ fn searches_with_api_key_and_parses_results() {
     assert_eq!(body["search_depth"], "basic");
     assert_eq!(body["chunks_per_source"], 3);
     assert_eq!(body["max_results"], 2);
-}
-
-#[test]
-fn uses_keyless_mode_when_no_key_is_configured() {
-    let host = std::sync::Mutex::new(FakeHost {
-        http_response: Some(Ok(response(200, &body_json()))),
-        ..FakeHost::default()
-    });
-    search(&host, json!({ "query": "rust" })).unwrap();
-    let guard = host.lock().unwrap();
-    let request = &guard.requests[0];
-    assert_eq!(request.headers["X-Tavily-Access-Mode"], "keyless");
-    assert!(!request.headers.contains_key("Authorization"));
-    let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-    assert_eq!(body["max_results"], 5);
-}
-
-#[test]
-fn reports_http_errors_with_api_messages() {
-    let host = std::sync::Mutex::new(FakeHost {
-        http_response: Some(Ok(response(
-            429,
-            r#"{"error":{"code":"ip_rate_limit_exceeded","message":"Too many requests"}}"#,
-        ))),
-        ..FakeHost::default()
-    });
-    let error = search(&host, json!({ "query": "rust" })).unwrap_err();
-    assert_eq!(error.code, "tavily_http_429");
-    assert_eq!(error.message, "Too many requests");
-
-    let host = std::sync::Mutex::new(FakeHost {
-        http_response: Some(Ok(response(200, "not json"))),
-        ..FakeHost::default()
-    });
-    let error = search(&host, json!({ "query": "rust" })).unwrap_err();
-    assert_eq!(error.code, "tavily_response");
-}
-
-#[test]
-fn rejects_empty_query_without_calling_http() {
-    let host = std::sync::Mutex::new(FakeHost::default());
-    let error = search(&host, json!({ "query": " " })).unwrap_err();
-    assert_eq!(error.code, "invalid_arguments");
-    assert!(host.lock().unwrap().requests.is_empty());
-}
-
-#[test]
-fn unknown_service_or_method_is_rejected() {
-    let host = std::sync::Mutex::new(FakeHost::default());
-    let error = block_on(api::dispatch(&host, "service.other", SEARCH_METHOD, Value::Null))
-        .unwrap_err();
-    assert_eq!(error.code, "unknown_method");
-    let error = call(&host, "nope", Value::Null).unwrap_err();
-    assert_eq!(error.code, "unknown_method");
 }

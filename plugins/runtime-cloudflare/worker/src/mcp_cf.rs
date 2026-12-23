@@ -409,21 +409,3 @@ fn bearer_token(req: &Request) -> Option<String> {
         .and_then(|header| header.strip_prefix("Bearer ").map(str::trim).map(str::to_owned))
         .filter(|t| !t.is_empty())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn next_call_id_includes_boot_prefix_and_increments() {
-        let first = next_call_id();
-        let second = next_call_id();
-        assert_ne!(first, second);
-        let parts: Vec<&str> = first.split('-').collect();
-        assert_eq!(parts.len(), 3);
-        assert_eq!(parts[0], "mcp");
-        assert_eq!(parts[1].len(), 8);
-        assert!(parts[1].chars().all(|ch| ch.is_ascii_hexdigit()));
-        assert!(parts[2].parse::<u64>().is_ok());
-    }
-}

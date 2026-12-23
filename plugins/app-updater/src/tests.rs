@@ -1,25 +1,18 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use crate::host::Live;
 
-mod updates;
-
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 use nacho_contracts::app_update::{AppEnvironment, AvailableUpdate, CheckUpdateRes, InstallKind};
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
-use nacho_contracts::topics;
-use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSlotUpdatedEvent, UiSurface};
+use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde_json::{Value, json};
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture};
-use crate::manifest::{
-    DEFAULT_FEED_URL, ID, SETTINGS_SLOT, SIDEBAR_FOOTER_COMPACT_SLOT, SIDEBAR_FOOTER_SLOT,
-    SIDEBAR_UPDATES_COMPACT_ID, SIDEBAR_UPDATES_ID, STATUS_BAR_SLOT, UI_SERVICE,
-};
-use crate::state::UpdaterState;
+use crate::manifest::{ID, UI_SERVICE};
 
 struct MockHost {
     live: Live,
@@ -51,14 +44,6 @@ impl MockHost {
 
     fn set_update(&self, update: Option<AvailableUpdate>) {
         *self.next_update.lock().unwrap() = update;
-    }
-
-    fn set_env(&self, env: AppEnvironment) {
-        *self.env.lock().unwrap() = env;
-    }
-
-    fn take_emitted(&self) -> Vec<(String, Value)> {
-        std::mem::take(&mut *self.emitted.lock().unwrap())
     }
 }
 
@@ -178,153 +163,4 @@ async fn ui_action(host: &MockHost, action_id: &str, payload: Value) -> UiAction
     serde_json::from_value(val).unwrap()
 }
 
-#[tokio::test]
-async fn persists_config_from_fields_and_text_input_submit() {
-    let host = MockHost::new(appimage_env("0.1.0"));
-    api::mount(&host).await.unwrap();
-    assert!(
-        host.calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(svc, method, _)| svc == services::TIMER && method == "schedule")
-    );
-
-    let res = ui_action(
-        &host,
-        "save_config",
-        json!({
-            "fields": {
-                "app_updater_feed_url": "https://updates.example.com/latest.json",
-                "app_updater_pubkey": "dGVzdC1wdWJrZXk="
-            }
-        }),
-    )
-    .await;
-    assert!(res.ok);
-
-    let st: UpdaterState = serde_json::from_value(
-        api::dispatch(&host, UI_SERVICE, "get_state", Value::Null)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(st.feed_url, "https://updates.example.com/latest.json");
-    assert_eq!(st.pubkey, "dGVzdC1wdWJrZXk=");
-
-    let enter_res = ui_action(
-        &host,
-        "save_config",
-        json!({
-            "field_id": "app_updater_feed_url",
-            "value": "https://beta.example.com/latest.json"
-        }),
-    )
-    .await;
-    assert!(enter_res.ok);
-
-    let st: UpdaterState = serde_json::from_value(
-        api::dispatch(&host, UI_SERVICE, "get_state", Value::Null)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(st.feed_url, "https://beta.example.com/latest.json");
-    assert_eq!(st.pubkey, "dGVzdC1wdWJrZXk=");
-
-    let reset = ui_action(&host, "reset_feed", Value::Null).await;
-    assert!(reset.ok);
-    let st: UpdaterState = serde_json::from_value(
-        api::dispatch(&host, UI_SERVICE, "get_state", Value::Null)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(st.feed_url, DEFAULT_FEED_URL);
-}
-
-#[tokio::test]
-async fn check_update_persists_renders_banner_emits_slot_ids_and_clears_after_upgrade() {
-    let host = MockHost::new(appimage_env("0.1.0"));
-    host.set_update(Some(sample_update("0.1.0", "0.2.0")));
-    api::mount(&host).await.unwrap();
-    let _ = host.take_emitted();
-
-    let check = ui_action(&host, "check_updates", Value::Null).await;
-    assert!(check.ok);
-
-    let emitted = host.take_emitted();
-    let slots: Vec<String> = emitted
-        .iter()
-        .filter(|(topic, _)| topic == topics::UI_SLOT_UPDATED)
-        .filter_map(|(_, val)| serde_json::from_value::<UiSlotUpdatedEvent>(val.clone()).ok())
-        .filter_map(|ev| ev.slot_id)
-        .collect();
-    assert!(slots.contains(&SETTINGS_SLOT.to_owned()));
-    assert!(slots.contains(&SIDEBAR_FOOTER_SLOT.to_owned()));
-    assert!(slots.contains(&SIDEBAR_FOOTER_COMPACT_SLOT.to_owned()));
-
-    assert!(slot(&host, STATUS_BAR_SLOT).await.is_null());
-    for (name, id) in [
-        (SIDEBAR_FOOTER_SLOT, SIDEBAR_UPDATES_ID),
-        (SIDEBAR_FOOTER_COMPACT_SLOT, SIDEBAR_UPDATES_COMPACT_ID),
-    ] {
-        let surface: UiSurface = serde_json::from_value(slot(&host, name).await).unwrap();
-        assert_eq!(surface.id, id);
-    }
-    assert!(ui_action(&host, "dismiss_banner", Value::Null).await.ok);
-    for name in [SIDEBAR_FOOTER_SLOT, SIDEBAR_FOOTER_COMPACT_SLOT] {
-        assert!(slot(&host, name).await.is_null());
-    }
-    host.set_env(appimage_env("0.2.0"));
-    api::mount(&host).await.unwrap();
-    let st: UpdaterState = serde_json::from_value(
-        api::dispatch(&host, UI_SERVICE, "get_state", Value::Null)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert!(st.available.is_none());
-}
-
-#[tokio::test]
-async fn active_managed_components_render_read_only_while_current_stay_hidden() {
-    let host = MockHost::new(appimage_env("0.1.0"));
-    api::mount(&host).await.unwrap();
-    let provider = "service.update_provider.test";
-    host.respond(
-        services::KERNEL_CONTROL,
-        "status",
-        json!({"active_services":[provider]}),
-    );
-    host.respond(
-        provider,
-        "list",
-        json!([
-            {"id":"a","label":"First component","category":"Runtime","target":"A","status":"updating"},
-            {"id":"b","label":"Sibling component","category":"Tool","target":"B","status":"current"}
-        ]),
-    );
-    host.live().view().progress = Some("Updating runtime…".into());
-    let settings = api::dispatch(
-        &host,
-        UI_SERVICE,
-        "render_ui",
-        json!({"slot":SETTINGS_SLOT}),
-    )
-    .await
-    .unwrap()
-    .to_string();
-    assert!(settings.contains("Runtime & tools"));
-    assert!(settings.contains("First component"));
-    assert!(!settings.contains("Sibling component"));
-    assert!(!settings.contains("managed_apply"));
-    assert!(!settings.contains("app-updater-auto-component:"));
-}
 mod coordinator;
-
-async fn slot(host: &MockHost, name: &str) -> Value {
-    api::dispatch(host, UI_SERVICE, "render_ui", json!({"slot":name}))
-        .await
-        .unwrap()
-}

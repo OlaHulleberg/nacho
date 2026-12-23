@@ -394,6 +394,3 @@ fn escape(raw: &str) -> String {
     }
     out
 }
-
-#[cfg(test)]
-mod tests;

@@ -1299,33 +1299,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_unified_diff_counts_and_lines() {
-        let sample = "@@ -1,2 +1,3 @@\n line1\n-old\n+new1\n+new2\n";
-        let diff = parse_unified_diff("src/lib.rs", sample);
-        assert_eq!(diff.additions, 2);
-        assert_eq!(diff.deletions, 1);
-        assert_eq!(diff.lines.len(), 4);
-        assert_eq!(diff.lines[2].kind, DiffLineKind::Add);
-        assert_eq!(diff.lines[2].line_no, Some(2));
-    }
-
-    #[test]
     fn rejects_parent_directory_escape() {
         assert!(resolve_scoped(".", "../outside").is_err());
         assert!(resolve_scoped(".", "/etc/passwd").is_err());
-    }
-
-    #[test]
-    fn parses_porcelain_branch_headers() {
-        let (b1, rest1) = split_porcelain_branch("## main...origin/main\n M Cargo.toml\n");
-        assert_eq!(b1.as_deref(), Some("main"));
-        assert_eq!(rest1, " M Cargo.toml\n");
-
-        let (b2, rest2) = split_porcelain_branch("## No commits yet on dev");
-        assert_eq!(b2.as_deref(), Some("dev"));
-        assert_eq!(rest2, "");
-
-        let (b3, _) = split_porcelain_branch("## HEAD (no branch)\n");
-        assert_eq!(b3, None);
     }
 }

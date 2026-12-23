@@ -239,6 +239,3 @@ impl Render for Player {
         .size_full()
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -137,9 +137,3 @@ pub(crate) fn now_ms() -> u64 {
 pub(crate) fn now_ms() -> u64 {
     js_sys::Date::now().max(0.0) as u64
 }
-
-#[cfg(test)]
-#[allow(clippy::expect_used)]
-pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
-    nacho_sdk::poll_once(future).expect("test future should be ready")
-}

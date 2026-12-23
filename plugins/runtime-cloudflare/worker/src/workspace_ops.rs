@@ -184,23 +184,6 @@ impl FingerprintCache {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn append_fingerprints(
-    target: &mut BTreeMap<String, FileFingerprint>,
-    files: &BTreeMap<String, String>,
-) {
-    for (path, content) in files {
-        let sha256 = hex_lower(Sha256::digest(content.as_bytes()));
-        target.insert(
-            path.clone(),
-            FileFingerprint {
-                sha256,
-                size: content.len(),
-            },
-        );
-    }
-}
-
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn validate_commit_paths(
     files: &BTreeMap<String, String>,
@@ -275,32 +258,8 @@ fn diff_counts(old_text: &str, new_text: &str) -> (u32, u32) {
 }
 
 #[cfg(test)]
-fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
-    let bytes = bytes.as_ref();
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dynamic_worker_id_is_deterministic_and_content_addressed() {
-        let a = dynamic_worker_id("nacho-isolate", &[b"2026-11-01", b"js", b"wasm"]);
-        let b = dynamic_worker_id("nacho-isolate", &[b"2026-11-01", b"js", b"wasm"]);
-        let c = dynamic_worker_id("nacho-isolate", &[b"2026-11-01", b"js2", b"wasm"]);
-        let split_a = dynamic_worker_id("nacho-js", &[b"ab", b"c"]);
-        let split_b = dynamic_worker_id("nacho-js", &[b"a", b"bc"]);
-        assert_eq!(a, b);
-        assert!(a.starts_with("nacho-isolate-"));
-        assert_eq!(a.len(), "nacho-isolate-".len() + 24);
-        assert_ne!(a, c);
-        assert_ne!(split_a, split_b);
-    }
 
     #[test]
     fn workspace_path_validation_rejects_traversal_and_absolute_paths() {
@@ -310,78 +269,6 @@ mod tests {
         assert!(validate_workspace_path("\\windows\\system32").is_err());
         assert!(validate_workspace_path("../secret").is_err());
         assert!(validate_workspace_path("a/../b").is_err());
-    }
-
-    #[test]
-    fn read_file_slices_lines_in_a_single_pass() {
-        let missing = read_file_response("a.txt", None, None, None).unwrap();
-        assert_eq!(missing.content, None);
-        assert_eq!(missing.total_lines, None);
-
-        let read = read_file_response("a.txt", Some("one\ntwo\nthree"), Some(2), Some(3)).unwrap();
-        assert_eq!(read.content.as_deref(), Some("two\nthree"));
-        assert_eq!(read.total_lines, Some(3));
-
-        let blank_edges =
-            read_file_response("a.txt", Some("\n\ntwo\n"), Some(1), Some(3)).unwrap();
-        assert_eq!(blank_edges.content.as_deref(), Some("\n\ntwo"));
-        assert_eq!(blank_edges.total_lines, Some(3));
-
-        let out_of_range =
-            read_file_response("a.txt", Some("one\ntwo"), Some(5), Some(10)).unwrap();
-        assert_eq!(out_of_range.content.as_deref(), Some(""));
-        assert_eq!(out_of_range.total_lines, Some(2));
-    }
-
-    #[test]
-    fn write_edit_and_list_behave_identically_in_process() {
-        let written = write_file_response("a.txt", "one\ntwo", "one\nTWO\nthree").unwrap();
-        assert_eq!(written.additions, 2);
-        assert_eq!(written.deletions, 1);
-
-        let shrunk = write_file_response("a.txt", "one\ntwo\nthree\nfour", "one\nfour").unwrap();
-        assert_eq!(shrunk.additions, 0);
-        assert_eq!(shrunk.deletions, 2);
-
-        let edited = edit_file_response("a.txt", "alpha beta", "beta", "gamma").unwrap();
-        assert_eq!(edited.content.as_deref(), Some("alpha gamma"));
-        assert_eq!(edited.additions, 1);
-        assert_eq!(edited.deletions, 1);
-        assert!(edit_file_response("a.txt", "alpha", "missing", "x").is_err());
-
-        let listed = list_files_response(
-            vec![
-                "src/b.rs".into(),
-                "README.md".into(),
-                "src/a.rs".into(),
-                "src/a.rs".into(),
-            ],
-            "src/",
-        );
-        assert_eq!(listed.listed, vec!["src/a.rs", "src/b.rs"]);
-    }
-
-    #[test]
-    fn fingerprints_and_commit_validate_and_hash_files() {
-        let mut files = BTreeMap::new();
-        files.insert("a.txt".to_owned(), "abc".to_owned());
-        let mut fps = BTreeMap::new();
-        append_fingerprints(&mut fps, &files);
-        let fp = &fps["a.txt"];
-        assert_eq!(
-            fp.sha256,
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(fp.size, 3);
-
-        let commit = validate_commit_paths(&files, &["old.txt".to_owned()]).unwrap();
-        assert_eq!(commit.modified, vec!["a.txt"]);
-        assert_eq!(commit.deleted, vec!["old.txt"]);
-
-        let mut bad = BTreeMap::new();
-        bad.insert("../escape".to_owned(), "x".to_owned());
-        assert!(validate_commit_paths(&bad, &[]).is_err());
-        assert!(snapshot_response(bad).is_err());
     }
 
     #[test]

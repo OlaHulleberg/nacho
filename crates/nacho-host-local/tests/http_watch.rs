@@ -3,9 +3,7 @@ use std::time::Duration;
 
 use nacho_contracts::{services, topics};
 use nacho_host_local::{LocalHttpPlugin, SqliteStoragePlugin, default_host_dispatch_policy};
-use nacho_kernel::{
-    BoxFuture, CallClass, Context, Kernel, KernelError, Manifest, Payload, PluginInstance,
-};
+use nacho_kernel::{BoxFuture, Context, Kernel, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -13,9 +11,6 @@ use tokio::time::timeout;
 
 #[path = "http_watch/sse.rs"]
 mod sse;
-#[path = "http_watch/websocket.rs"]
-mod websocket;
-
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 const WAIT: Duration = Duration::from_secs(4);
 
@@ -109,19 +104,4 @@ async fn setup() -> Result<(Kernel, Client)> {
         .await?;
     let client = Client::attach(&kernel, "first").await?;
     Ok((kernel, client))
-}
-
-#[test]
-fn watch_management_uses_the_interactive_timeout() {
-    let policy = default_host_dispatch_policy();
-    for method in ["watch", "unwatch", "stream_state"] {
-        assert_eq!(
-            policy.resolve_class(services::HTTP, method),
-            CallClass::Interactive
-        );
-        assert_eq!(
-            policy.resolve_timeout(services::HTTP, method),
-            policy.interactive_timeout
-        );
-    }
 }

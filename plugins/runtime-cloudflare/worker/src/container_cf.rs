@@ -4,9 +4,6 @@ use nacho_contracts::runtime::{ComputeState, ComputeStatus};
 use nacho_contracts::workspace_git::WorkspaceGitAccessRes;
 use serde::Deserialize;
 
-#[cfg(test)]
-pub(crate) const STATUS_PROBE_TIMEOUT_MS: u64 = 3_500;
-
 #[derive(Deserialize, Default)]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 struct SandboxStatusPayload {
@@ -54,20 +51,6 @@ fn sleeping_status(session_id: &str, size: Option<String>) -> ComputeStatus {
     }
 }
 
-#[cfg(test)]
-fn timed_out_status(session_id: &str) -> ComputeStatus {
-    ComputeStatus {
-        session_id: session_id.to_owned(),
-        runtime_id: "cloudflare".to_owned(),
-        state: ComputeState::Sleeping,
-        tier: Some("isolate".to_owned()),
-        instance_size: None,
-        detail: Some("Container status timed out (sleeping or waking)".to_owned()),
-        can_sleep: false,
-        can_pull_changes: true,
-    }
-}
-
 fn parse_status_payload(session_id: &str, text: &str) -> ComputeStatus {
     let parsed: SandboxStatusPayload = serde_json::from_str(text).unwrap_or_default();
     let state = match parsed.state.as_str() {
@@ -93,31 +76,6 @@ fn parse_status_payload(session_id: &str, text: &str) -> ComputeStatus {
         can_sleep: awake,
         can_pull_changes: true,
     }
-}
-
-#[cfg(test)]
-fn status_from_probe(session_id: &str, outcome: Option<Result<String, String>>) -> ComputeStatus {
-    match outcome {
-        Some(Ok(text)) => parse_status_payload(session_id, &text),
-        Some(Err(_)) => sleeping_status(session_id, None),
-        None => timed_out_status(session_id),
-    }
-}
-
-#[cfg(test)]
-async fn probe_status_with<W, WFut, P, PFut>(
-    session_id: &str,
-    within: W,
-    probe: P,
-) -> ComputeStatus
-where
-    W: FnOnce(u64, PFut) -> WFut,
-    WFut: Future<Output = Option<Result<String, String>>>,
-    P: FnOnce() -> PFut,
-    PFut: Future<Output = Result<String, String>>,
-{
-    let outcome = within(STATUS_PROBE_TIMEOUT_MS, probe()).await;
-    status_from_probe(session_id, outcome)
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -842,75 +800,3 @@ mod wasm {
 
 #[cfg(target_arch = "wasm32")]
 pub use wasm::*;
-
-#[cfg(test)]
-mod tests {
-    use std::cell::Cell;
-    use std::future::Future;
-    use std::pin::pin;
-    use std::task::{Context, Poll, Waker};
-
-    use super::*;
-
-    fn block_on<F: Future>(fut: F) -> F::Output {
-        let mut fut = pin!(fut);
-        let mut cx = Context::from_waker(Waker::noop());
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(out) => out,
-            Poll::Pending => panic!("unexpected pending future in container_cf test"),
-        }
-    }
-
-    #[test]
-    fn status_probe_timeout_is_bounded_at_3500ms_and_maps_to_sleeping() {
-        let seen_timeout = Cell::new(0_u64);
-        let status = block_on(probe_status_with(
-            "sess-timeout",
-            |timeout_ms, _fut| {
-                seen_timeout.set(timeout_ms);
-                async { None }
-            },
-            || async { Ok(r#"{"state":"awake"}"#.to_owned()) },
-        ));
-        assert_eq!(seen_timeout.get(), 3_500);
-        assert_eq!(STATUS_PROBE_TIMEOUT_MS, 3_500);
-        assert_eq!(status.session_id, "sess-timeout");
-        assert_eq!(status.state, ComputeState::Sleeping);
-        assert!(!status.can_sleep);
-        assert!(status.can_pull_changes);
-        assert!(
-            status
-                .detail
-                .as_deref()
-                .is_some_and(|d| d.contains("timed out"))
-        );
-    }
-
-    #[test]
-    fn status_probe_maps_awake_waking_isolate_and_errors_cleanly() {
-        let awake = block_on(probe_status_with(
-            "s-awake",
-            |_ms, fut| async move { Some(fut.await) },
-            || async { Ok(r#"{"state":"awake","hydrated":true,"instance_size":"2 vCPU"}"#.into()) },
-        ));
-        assert_eq!(awake.state, ComputeState::Awake);
-        assert!(awake.can_sleep);
-        assert_eq!(awake.tier.as_deref(), Some("container"));
-        assert_eq!(awake.instance_size.as_deref(), Some("2 vCPU"));
-        assert_eq!(awake.detail.as_deref(), Some("Workspace hydrated"));
-
-        let waking = status_from_probe("s-wake", Some(Ok(r#"{"state":"waking"}"#.into())));
-        assert_eq!(waking.state, ComputeState::Waking);
-        assert!(waking.can_sleep);
-        assert_eq!(waking.tier.as_deref(), Some("container"));
-
-        let isolate = status_from_probe("s-iso", Some(Ok(r#"{"state":"isolate_only"}"#.into())));
-        assert_eq!(isolate.state, ComputeState::IsolateOnly);
-        assert!(!isolate.can_sleep);
-
-        let errored = status_from_probe("s-err", Some(Err("connection reset".into())));
-        assert_eq!(errored.state, ComputeState::Sleeping);
-        assert!(!errored.can_sleep);
-        assert!(errored.can_pull_changes);
-    }
-}

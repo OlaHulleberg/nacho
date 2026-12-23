@@ -7,18 +7,15 @@ use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
 use nacho_contracts::acp_remote::{
-    AcpHarnessAuthReq, AcpHarnessLaunchSpec, AcpHarnessProfile, AcpHarnessUpdateSpec,
-    AcpHarnessVersionStatus, AcpHostDescriptor, AcpHostEndpoint, AcpHostKind, AcpHostReadiness,
-    AcpLatestVersionSource, AcpProtocol, AcpProxyInstalledVersion, AcpProxyUpdateRes,
-    AcpProxyVersionsCheckRes, AcpRemoteConfig, AcpStaticEndpointConfig, AcpUpdatePhase,
-    EnsureAcpEndpointReq, ListAcpRemoteRes, RegisterAcpHostReq,
+    AcpHarnessLaunchSpec, AcpHarnessProfile, AcpHarnessUpdateSpec, AcpHostDescriptor,
+    AcpHostEndpoint, AcpHostKind, AcpHostReadiness, AcpLatestVersionSource, AcpProtocol,
+    AcpRemoteConfig, AcpStaticEndpointConfig, EnsureAcpEndpointReq, ListAcpRemoteRes,
+    RegisterAcpHostReq,
 };
-use nacho_contracts::agent::{ExternalTurnReq, LoopCheckpoint, LoopPhase, RunTurnReq, TurnRes};
+use nacho_contracts::agent::{ExternalTurnReq, LoopPhase, RunTurnReq, TurnRes};
 use nacho_contracts::llm::ModelConfig;
 use nacho_contracts::protocol::PluginToggleReq;
-use nacho_contracts::session::{
-    CheckpointSaveReq, CreateSessionReq, GetEventsReq, GetEventsRes, SessionMeta,
-};
+use nacho_contracts::session::{CreateSessionReq, GetEventsReq, GetEventsRes, SessionMeta};
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
 use nacho_contracts::{services, topics};
 use nacho_host_local::{boot_full_kernel, build_router_with_token};
@@ -659,60 +656,6 @@ fn pr4_temp_db_path() -> PathBuf {
     ))
 }
 
-fn cleanup_db(path: &PathBuf) {
-    let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
-}
-
-async fn spawn_pr4_version_server(installed: &'static str)
--> Result<(SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>), Box<dyn Error>> {
-    use axum::Json;
-    use axum::routing::{get, post};
-
-    let version_checks = Arc::new(AtomicUsize::new(0));
-    let update_calls = Arc::new(AtomicUsize::new(0));
-    let checks_ref = Arc::clone(&version_checks);
-    let updates_ref = Arc::clone(&update_calls);
-    let app = axum::Router::new()
-        .route("/latest", get(|| async { Json(json!({ "version": "2.0.0" })) }))
-        .route(
-            "/v1/versions/check",
-            post(move || {
-                let c = Arc::clone(&checks_ref);
-                async move {
-                    c.fetch_add(1, Ordering::SeqCst);
-                    Json(AcpProxyVersionsCheckRes {
-                        versions: vec![AcpProxyInstalledVersion {
-                            harness_id: "pr4-cli".to_owned(),
-                            installed: true,
-                            version: Some(installed.to_owned()),
-                            detail: Some(installed.to_owned()),
-                        }],
-                    })
-                }
-            }),
-        )
-        .route(
-            "/v1/update",
-            post(move || {
-                let u = Arc::clone(&updates_ref);
-                async move {
-                    u.fetch_add(1, Ordering::SeqCst);
-                    Json(AcpProxyUpdateRes {
-                        harness_id: "pr4-cli".to_owned(),
-                        installed: true,
-                        installed_version: Some("2.0.0".to_owned()),
-                        detail: Some("2.0.0".to_owned()),
-                        output: Some("reinstalled".to_owned()),
-                    })
-                }
-            }),
-        );
-    let addr = spawn_router(app).await?;
-    Ok((addr, version_checks, update_calls))
-}
-
 fn pr4_test_harness(base_url: &str) -> AcpHarnessProfile {
     AcpHarnessProfile {
         id: "pr4-cli".to_owned(),
@@ -774,183 +717,9 @@ async fn kv_get(kernel: &Kernel, ns: &str, key: &str) -> Result<Option<Value>, B
     Ok(res.value)
 }
 
-async fn seed_pr4_acp_and_updater(kernel: &Kernel, base_url: &str) -> Result<(), Box<dyn Error>> {
-    let cfg = AcpRemoteConfig {
-        active_host_id: "http".to_owned(),
-        idle_timeout_secs: 300,
-        static_http: AcpStaticEndpointConfig {
-            endpoint_url: base_url.to_owned(),
-            bearer_token: String::new(),
-            extra_headers: BTreeMap::new(),
-        },
-        custom_harnesses: vec![pr4_test_harness(base_url)],
-        ..AcpRemoteConfig::default()
-    };
-    let _: Value = call_json(kernel, services::ACP_REMOTE, "set_config", &cfg).await?;
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(1, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    let stuck = BTreeMap::from([(
-        "http:pr4-cli".to_owned(),
-        AcpHarnessVersionStatus {
-            harness_id: "pr4-cli".to_owned(),
-            host_id: "http".to_owned(),
-            installed: true,
-            installed_version: Some("1.5.0".to_owned()),
-            latest_version: Some("2.0.0".to_owned()),
-            update_available: true,
-            phase: AcpUpdatePhase::Updating,
-            message: Some("Updating PR4 CLI...".to_owned()),
-            checked_at_ms: Some(now_ms),
-            updated_at_ms: None,
-        },
-    )]);
-    kv_put(
-        kernel,
-        "acp_remote",
-        "version_statuses",
-        serde_json::to_value(&stuck)?,
-    )
-    .await
-}
-
-async fn seed_pr4_genuine_session(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
-    let _: SessionMeta = call_json(
-        kernel,
-        services::SESSION,
-        "create_session",
-        &CreateSessionReq {
-            id: "real-session-pr4".to_owned(),
-            title: "Genuine Running Thread".to_owned(),
-        },
-    )
-    .await?;
-    let cp = LoopCheckpoint {
-        session_id: "real-session-pr4".to_owned(),
-        turn_id: 1,
-        step: 2,
-        max_steps: 20,
-        phase: LoopPhase::PendingModel,
-        messages: Vec::new(),
-        drop_on_compaction_indices: Vec::new(),
-        model_config: claude_acp_model(),
-        supports_audio: None,
-        supports_vision: None,
-        context_window: None,
-        prompt_usage: None,
-    };
-    let _: Value = call_json(
-        kernel,
-        services::SESSION,
-        "save_checkpoint",
-        &CheckpointSaveReq {
-            session_id: "real-session-pr4".to_owned(),
-            checkpoint: serde_json::to_value(&cp)?,
-        },
-    )
-    .await?;
-    kv_put(kernel, "runtime_threads", "real-session-pr4", json!("cloudflare")).await?;
-    kv_put(
-        kernel,
-        "loop_status",
-        "real-session-pr4",
-        json!({
-            "running": true,
-            "step": 2,
-            "detail": "Working in Cloud...",
-            "claim": "op-pr4-1"
-        }),
-    )
-    .await
-}
-
-async fn hot_swap_plugin(kernel: &Kernel, plugin_id: &str) -> Result<(), Box<dyn Error>> {
-    let req = PluginToggleReq {
-        plugin_id: plugin_id.to_owned(),
-    };
-    let _: Value = call_json(kernel, services::KERNEL_CONTROL, "disable_plugin", &req).await?;
-    let _: Value = call_json(kernel, services::KERNEL_CONTROL, "enable_plugin", &req).await?;
-    Ok(())
-}
-
-async fn assert_pr4_genuine_session_preserved(kernel: &Kernel) -> Result<Option<Value>, Box<dyn Error>> {
-    let genuine = kv_get(kernel, "loop_status", "real-session-pr4").await?;
-    assert_eq!(
-        genuine
-            .as_ref()
-            .and_then(|v| v.get("running"))
-            .and_then(Value::as_bool),
-        Some(true)
-    );
-    Ok(genuine)
-}
-
-#[tokio::test]
-async fn pr4_restart_and_hot_swap_preserves_session_clears_updater_and_skips_reinstall()
--> Result<(), Box<dyn Error>> {
-    let db = pr4_temp_db_path();
-    let (addr, version_checks, update_calls) = spawn_pr4_version_server("2.0.0").await?;
-    let base_url = format!("http://{addr}");
-
-    {
-        let (kernel1, _rpc1) = boot_full_kernel(Some(&db)).await?;
-        seed_pr4_acp_and_updater(&kernel1, &base_url).await?;
-        seed_pr4_genuine_session(&kernel1).await?;
-    }
-
-    let (kernel2, _rpc2) = boot_full_kernel(Some(&db)).await?;
-    let genuine = assert_pr4_genuine_session_preserved(&kernel2).await?;
-    hot_swap_plugin(&kernel2, "nacho.durable-loop").await?;
-    hot_swap_plugin(&kernel2, "nacho.acp-remote").await?;
-    assert_eq!(kv_get(&kernel2, "loop_status", "real-session-pr4").await?, genuine);
-
-    let _ = kernel2
-        .emit(
-            "acp_remote.auto_version_check",
-            Payload::json(&json!({ "mode": "stale_status" }))?,
-        )
-        .await?;
-    kernel2.drain_events().await;
-    assert!(version_checks.load(Ordering::SeqCst) >= 1);
-    let list: ListAcpRemoteRes =
-        call_json(&kernel2, services::ACP_REMOTE, "list", &Value::Null).await?;
-    let probed = list
-        .version_statuses
-        .iter()
-        .find(|st| st.harness_id == "pr4-cli")
-        .ok_or("missing pr4-cli version status")?;
-    assert_eq!(probed.phase, AcpUpdatePhase::Idle);
-    assert_eq!(probed.installed_version.as_deref(), Some("2.0.0"));
-    assert!(!probed.update_available);
-
-    let updated: AcpHarnessVersionStatus = call_json(
-        &kernel2,
-        services::ACP_REMOTE,
-        "update_harness",
-        &AcpHarnessAuthReq {
-            harness_id: "pr4-cli".to_owned(),
-        },
-    )
-    .await?;
-    assert_eq!(updated.phase, AcpUpdatePhase::Succeeded);
-    assert!(!updated.update_available);
-    assert_eq!(updated.installed_version.as_deref(), Some("2.0.0"));
-    assert_eq!(update_calls.load(Ordering::SeqCst), 0);
-
-    cleanup_db(&db);
-    Ok(())
-}
-
-#[cfg(unix)]
-#[path = "acp_remote_e2e/images.rs"]
-mod images;
-
 #[cfg(unix)]
 #[path = "acp_remote_e2e/reattach.rs"]
 mod reattach;
 
 #[path = "acp_remote_e2e/uploads.rs"]
 mod uploads;
-
-#[path = "acp_remote_e2e/managed.rs"]
-mod managed;

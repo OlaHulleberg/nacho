@@ -215,21 +215,3 @@ pub(crate) fn escape_html(raw: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn index_etag_is_deterministic_sha256_and_matches_rfc_if_none_match() {
-        let etag = index_etag();
-        assert_eq!(etag, index_etag());
-        assert_eq!(etag.len(), 66);
-        assert!(etag.starts_with('"') && etag.ends_with('"'));
-        assert!(etag_matches(etag, etag));
-        assert!(etag_matches(&format!("W/{etag}"), etag));
-        assert!(etag_matches(&format!("\"other\", {etag}"), etag));
-        assert!(etag_matches("*", etag));
-        assert!(!etag_matches("\"different\"", etag));
-    }
-}

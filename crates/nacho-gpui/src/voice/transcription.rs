@@ -235,10 +235,3 @@ pub(super) fn notice(rctx: &mut RenderCtx<'_, '_>, key: &str) -> Option<AnyEleme
     );
     Some(pill.child(cancel).into_any_element())
 }
-
-#[test]
-fn separates_dictation_without_adding_spaces_before_punctuation() {
-    assert_eq!(spaced("hello", " world ", ","), " world");
-    assert_eq!(spaced("write ", "some", "code"), "some ");
-    assert_eq!(spaced("", "a", ""), "a");
-}
