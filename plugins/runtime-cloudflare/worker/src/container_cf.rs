@@ -282,7 +282,7 @@ mod wasm {
             .map_err(|e| js_message(&e))?
             .dyn_into::<Function>()
             .map_err(|_| format!("missing function: {name}"))?;
-        func.apply(target, args).map_err(|e| js_message(&e))
+        Reflect::apply(&func, target, args).map_err(|e| js_message(&e))
     }
 
     fn container_stub(env: &Env, session_id: &str) -> Result<Stub, String> {
