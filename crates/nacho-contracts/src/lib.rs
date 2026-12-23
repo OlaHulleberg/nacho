@@ -60,6 +60,7 @@ pub mod topics {
     pub const AGENT_POST_COMPACT: &str = "agent.post_compact";
     pub const AGENT_PRE_TURN: &str = "agent.pre_turn";
     pub const AGENT_PRE_MODEL: &str = "agent.pre_model";
+    pub const AGENT_MODEL_NOTICES: &str = "agent.model_notices";
     pub const AGENT_THINKING: &str = "agent.thinking";
     pub const AGENT_DELTA: &str = "agent.delta";
     pub const AGENT_TOOL_CALL: &str = "agent.tool_call";

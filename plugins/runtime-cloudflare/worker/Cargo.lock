@@ -755,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-durable-loop"
-version = "0.1.27"
+version = "0.1.28"
 dependencies = [
  "js-sys",
  "nacho-contracts",
@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-host-cf"
-version = "0.1.50"
+version = "0.1.51"
 dependencies = [
  "base64",
  "futures-channel",
@@ -862,7 +862,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-orchestration"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "getrandom",
  "nacho-contracts",

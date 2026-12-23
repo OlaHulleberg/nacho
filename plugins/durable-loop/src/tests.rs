@@ -123,6 +123,7 @@ struct FakeHost {
     tools: bool,
     extra_tools: Vec<String>,
     prompt_sections: Vec<SystemPromptSection>,
+    model_notices: Vec<String>,
     pre_model_inject: Mutex<VecDeque<Vec<PreModelMessage>>>,
     user_append_fails: Mutex<bool>,
     later_pre_turn_interceptor_fails: Mutex<bool>,
@@ -542,6 +543,9 @@ impl Host for FakeHost {
 
 impl FakeHost {
     fn intercept_event(&self, topic: &str, data: Value) -> Value {
+        if topic == topics::AGENT_MODEL_NOTICES {
+            return json!({"session_id":data["session_id"], "notices":self.model_notices});
+        }
         if topic == topics::AGENT_DONE {
             self.done_events
                 .lock()
@@ -730,4 +734,28 @@ fn pending_tool_approval_suspends_and_resumes_with_actual_result() {
         checkpoint.phase,
         LoopPhase::Completed { ref answer } if answer == "approved done"
     ));
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn model_notices_follow_the_last_message_or_tool_result_without_entering_history() {
+    let host = FakeHost {
+        tools: true,
+        model_notices: vec!["Notice".into()],
+        ..Default::default()
+    };
+    let call = ToolCall { id: "c1".into(), name: "read_file".into(), arguments: "{}".into() };
+    host.completions.lock().unwrap().extend([
+        response("", vec![call]),
+        response("done", vec![]),
+    ]);
+    block_on(driver::run_turn(&host, request(4, None))).unwrap();
+    let sent = requests(&host);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].messages.last().unwrap().content, "hello\n\nNotice");
+    let last = sent[1].messages.last().unwrap();
+    assert_eq!(last.role, "tool");
+    assert!(last.content.ends_with("\n\nNotice"));
+    let saved = compact_tests::stored_checkpoint(&host);
+    assert!(saved.messages.iter().all(|msg| !msg.content.contains("Notice")));
 }

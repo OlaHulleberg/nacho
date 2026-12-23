@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 
+mod mailbox;
 mod wave1;
 
 #[derive(Default)]

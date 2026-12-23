@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use crate::capabilities;
 use crate::host::{Host, HostError, decode, encode};
+use crate::mailbox;
 use crate::tasks;
 use crate::threads;
 use crate::tools;
@@ -47,6 +48,16 @@ pub(crate) async fn dispatch<H: Host>(
         | "set_thread_archived"
         | "send_to_thread"
         | "wait_thread" => dispatch_threads(host, method, input).await,
+        "_post_mail" => encode(&mailbox::post(host, decode(input)?).await?),
+        "_claim_mailbox_wake" => {
+            let id: String = decode(input)?;
+            encode(&mailbox::claim_wake(host, &id).await?)
+        }
+        "_rearm_mailbox_wake" => {
+            let id: String = decode(input)?;
+            mailbox::rearm_wake(host, &id).await?;
+            Ok(Value::Null)
+        }
         "invoke_tool" => encode(&tools::invoke_tool(host, decode(input)?).await?),
         "ui_action" => encode(&ui_action(host, decode(input)?).await?),
         _ => Err(unknown(service, method)),

@@ -1,9 +1,10 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use nacho_contracts::agent::ModelNotices;
 use nacho_contracts::exec::{CodeModeRunReq, CodeModeRunRes};
 use nacho_contracts::llm::ToolDef;
-use nacho_contracts::services;
+use nacho_contracts::{services, topics};
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes, ToolInvocation};
 use nacho_kernel::{Kernel, KernelError, Payload};
@@ -155,7 +156,7 @@ async fn call_tool(
     } else {
         invoke_standard_tool(kernel, session_id, name, &call_id, arguments).await
     };
-    let (mcp_reply, ok, result_val) = match outcome {
+    let (mut mcp_reply, ok, result_val) = match outcome {
         Ok(done) => done,
         Err(err) => {
             let err_val = json!({ "ok": false, "summary": "tool failed", "output": err.1 });
@@ -178,7 +179,22 @@ async fn call_tool(
     )
     .await;
     set_tool_status(kernel, session_id, "Thinking...").await;
+    append_model_notices(kernel, session_id, &mut mcp_reply).await;
     Ok(mcp_reply)
+}
+
+async fn append_model_notices(kernel: &Kernel, session_id: &str, reply: &mut Value) {
+    let Ok(payload) = Payload::json(&json!({ "session_id": session_id })) else {
+        return;
+    };
+    if let Ok(result) = kernel.emit(topics::AGENT_MODEL_NOTICES, payload).await
+        && let Ok(notices) = result.parse_json::<ModelNotices>()
+        && let Some(content) = reply["content"].as_array_mut()
+    {
+        for text in notices.notices {
+            content.push(json!({ "type": "text", "text": text }));
+        }
+    }
 }
 
 async fn invoke_standard_tool(

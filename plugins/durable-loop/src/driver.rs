@@ -483,7 +483,7 @@ async fn model_step<H: Host>(
     store::clear_stream(host, &checkpoint.session_id).await;
     let request = CompleteReq {
         config: checkpoint.model_config.clone(),
-        messages: hooks::messages_for_model(checkpoint),
+        messages: hooks::messages_for_model(host, checkpoint).await,
         tools: tool_definitions(host).await,
         stream_session_id: stream_session(checkpoint),
         headers: Default::default(),

@@ -52,6 +52,11 @@ pub(crate) async fn invoke_tool<H: Host>(
         "read_thread" => run_read_thread(host, request.arguments).await,
         "set_thread_archived" => run_set_thread_archived(host, request.arguments).await,
         "send_to_thread" => run_send_thread(host, &request.session_id, request.arguments).await,
+        "read_mailbox" => {
+            let messages = crate::mailbox::read(host, &request.session_id).await?;
+            let summary = format!("Read {} mailbox message(s)", messages.len());
+            Ok(ok_json(summary, &json!({ "messages": messages })))
+        }
         "wait_thread" => run_wait_thread(host, request.arguments).await,
         other => Err(HostError::new(
             "unknown_tool",
@@ -234,8 +239,6 @@ struct SendToolArgs {
     thread_id: String,
     message: String,
     #[serde(default)]
-    mode: ThreadSendMode,
-    #[serde(default)]
     wait: bool,
 }
 
@@ -251,13 +254,13 @@ async fn run_send_thread<H: Host>(
             automation: None,
             thread_id: args.thread_id,
             message: args.message,
-            mode: args.mode,
+            mode: ThreadSendMode::Queue,
             wait: args.wait,
         },
         Some(caller_session_id.to_owned()),
     )
     .await?;
-    let summary = format!("Sent message to thread {}", res.thread_id);
+    let summary = format!("Delivered message to thread {}'s mailbox", res.thread_id);
     Ok(ok_json(summary, &res))
 }
 
@@ -299,6 +302,11 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
         read_thread_def(),
         set_thread_archived_def(),
         send_thread_def(),
+        ToolDef {
+            name: "read_mailbox".to_owned(),
+            description: "Read all unread messages sent to this thread, oldest first, and mark them as read.".to_owned(),
+            parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        },
         wait_thread_def(),
     ]
 }
@@ -440,14 +448,13 @@ fn set_thread_archived_def() -> ToolDef {
 fn send_thread_def() -> ToolDef {
     ToolDef {
         name: "send_to_thread".to_owned(),
-        description: "Send a message to another top-level or child thread to start, continue, or restart it.".to_owned(),
+        description: "Deliver a message to another thread's mailbox without interrupting it. Idle threads wake with a reminder; running threads see the unread count on their next tool result or message.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "thread_id": { "type": "string" },
                 "message": { "type": "string" },
-                "mode": { "type": "string", "enum": ["auto", "queue", "restart"] },
-                "wait": { "type": "boolean" }
+                "wait": { "type": "boolean", "description": "Wait for an idle thread's wake-up turn only. Delivery does not guarantee the message was read." }
             },
             "required": ["thread_id", "message"]
         }),

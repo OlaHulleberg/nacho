@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void, encode};
+use crate::mailbox;
 use crate::runtime::{self, TargetSpec};
 use crate::store;
 use crate::threads::{self, ExecuteThreadTurnReq};
@@ -326,18 +327,23 @@ async fn finish_task<H: Host>(
 }
 
 pub(crate) async fn on_session_done<H: Host>(host: &H, session_id: &str) {
-    if !host.can_spawn() {
+    schedule_wakeups(host, session_id, 0);
+}
+
+fn schedule_wakeups(host: &impl Host, session_id: &str, attempt: u8) {
+    if !host.can_spawn() || attempt > MAX_BUSY_WAKE_ATTEMPTS {
         return;
     }
-    let spawned = host.spawn_call(
+    let delay = if attempt == 0 { RETRY_WAKE_DELAY_MS } else { BUSY_WAKE_DELAY_MS };
+    let _ = host.spawn_call(
         services::ORCHESTRATION.to_owned(),
         "_retry_pending_wakeups".to_owned(),
         json!({
             "parent_session_id": session_id,
-            "delay_ms": RETRY_WAKE_DELAY_MS
+            "delay_ms": delay,
+            "attempt": attempt,
         }),
     );
-    let _ = spawned;
 }
 
 pub(crate) async fn retry_pending_wakeups<H: Host>(
@@ -347,7 +353,22 @@ pub(crate) async fn retry_pending_wakeups<H: Host>(
     if request.delay_ms > 0 {
         host.sleep_ms(request.delay_ms).await;
     }
-    let _ = try_wake_parent_attempt(host, &request.parent_session_id, request.attempt).await;
+    let id = &request.parent_session_id;
+    let _ = try_wake_parent_attempt(host, id, request.attempt).await;
+    if !mailbox::wake_pending(host, id).await.unwrap_or(false) {
+        return;
+    }
+    let wake = ExecuteThreadTurnReq {
+        thread_id: id.clone(),
+        mailbox_wake: true,
+        ..Default::default()
+    };
+    let _ = threads::execute_thread_turn(host, wake).await;
+    if mailbox::wake_pending(host, id).await.unwrap_or(false)
+        && !runtime::session_waiting_approval(host, id).await
+    {
+        schedule_wakeups(host, id, request.attempt.saturating_add(1));
+    }
 }
 
 pub(crate) async fn notify_parent_of_settled<H: Host>(
@@ -423,6 +444,7 @@ async fn try_wake_parent_attempt<H: Host>(
     let message = format_completion_notice(&prepared, remaining);
     let request = ExecuteThreadTurnReq {
         automation: None,
+        mailbox_wake: false,
         thread_id: parent_session_id.to_owned(),
         message,
         caller_session_id: Some(parent_session_id.to_owned()),
@@ -432,16 +454,8 @@ async fn try_wake_parent_attempt<H: Host>(
         permission_mode: None,
     };
     if let Err(error) = Box::pin(threads::execute_thread_turn(host, request)).await {
-        if is_turn_busy(&error) && attempt < MAX_BUSY_WAKE_ATTEMPTS && host.can_spawn() {
-            let _ = host.spawn_call(
-                services::ORCHESTRATION.to_owned(),
-                "_retry_pending_wakeups".to_owned(),
-                json!({
-                    "parent_session_id": parent_session_id,
-                    "delay_ms": BUSY_WAKE_DELAY_MS,
-                    "attempt": attempt.saturating_add(1),
-                }),
-            );
+        if is_turn_busy(&error) {
+            schedule_wakeups(host, parent_session_id, attempt.saturating_add(1));
         }
         return false;
     }
@@ -967,12 +981,12 @@ pub(crate) async fn sync_task_on_turn_start<H: Host>(host: &H, session_id: &str)
     emit_updated(host, &task).await;
 }
 
-pub(crate) async fn ensure_thread_accepts_followup<H: Host>(
+pub(crate) async fn followup_task_busy<H: Host>(
     host: &H,
     session_id: &str,
-) -> Result<(), HostError> {
+) -> Result<bool, HostError> {
     let Some(task) = store::find_by_child_session(host, session_id).await? else {
-        return Ok(());
+        return Ok(false);
     };
     if task.work_state == WorkState::Cancelled {
         return Err(HostError::new(
@@ -980,23 +994,7 @@ pub(crate) async fn ensure_thread_accepts_followup<H: Host>(
             format!("thread {session_id} is cancelled and cannot accept follow-up messages"),
         ));
     }
-    Ok(())
-}
-
-pub(crate) async fn ensure_thread_idle_for_followup<H: Host>(
-    host: &H,
-    session_id: &str,
-) -> Result<(), HostError> {
-    let Some(task) = store::find_by_child_session(host, session_id).await? else {
-        return Ok(());
-    };
-    if store::is_task_executing(host, &task.task_id)
-        .await
-        .unwrap_or(false)
-    {
-        return Err(turn_busy_error(session_id));
-    }
-    Ok(())
+    Ok(task.work_state == WorkState::Working || store::is_task_executing(host, &task.task_id).await?)
 }
 
 pub(crate) enum ThreadTurnExecution {

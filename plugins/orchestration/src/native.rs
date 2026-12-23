@@ -5,7 +5,7 @@ use nacho_contracts::orchestration::{
     SetThreadArchivedRes, WaitThreadReq, WaitThreadRes,
 };
 use nacho_contracts::{services, topics};
-use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
+use nacho_kernel::{BoxFuture, Context, InterceptOutcome, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::Value;
 
 use crate::api;
@@ -294,6 +294,7 @@ impl PluginInstance for OrchestrationNativePlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let _ = ctx.provide_service(services::ORCHESTRATION)?;
+            let _ = ctx.intercept(topics::AGENT_MODEL_NOTICES, 0)?;
             let _ = ctx.subscribe(topics::AGENT_DONE)?;
             let _ = ctx.subscribe(topics::SESSION_EVENT)?;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx.clone());
@@ -328,6 +329,23 @@ impl PluginInstance for OrchestrationNativePlugin {
                 .await
                 .map_err(kernel_error)?;
             Payload::json(&output)
+        })
+    }
+
+    fn on_intercept<'a>(
+        &'a self,
+        topic: &'a str,
+        data: Payload,
+    ) -> BoxFuture<'a, Result<InterceptOutcome, KernelError>> {
+        Box::pin(async move {
+            if topic == topics::AGENT_MODEL_NOTICES
+                && let Ok(ctx) = self.context()
+                && let Ok(input) = request_json(&data)
+                && let Ok(value) = crate::mailbox::add_notice(&self.host(ctx), input).await
+            {
+                return Ok(InterceptOutcome::Pass(Payload::json(&value)?));
+            }
+            Ok(InterceptOutcome::Pass(data))
         })
     }
 
