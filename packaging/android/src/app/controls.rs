@@ -10,16 +10,6 @@ pub(super) fn col() -> Div {
     div().w_full().min_w_0().flex().flex_col().gap_3()
 }
 
-pub(super) fn row() -> Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .gap_2()
-        .flex_shrink_0()
-}
-
 pub(super) fn note(text: impl Into<SharedString>) -> Div {
     div()
         .text_color(rgb(MUTED))
@@ -45,8 +35,8 @@ pub(super) fn pane(id: &'static str) -> Stateful<Div> {
 pub(super) fn button(
     label: &'static str,
     primary: bool,
-    cx: &mut Context<Shell>,
-    action: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
+    cx: &mut Context<Bootstrap>,
+    action: impl Fn(&mut Bootstrap, &mut Window, &mut Context<Bootstrap>) + 'static,
 ) -> Stateful<Div> {
     div()
         .id(label)
@@ -71,39 +61,41 @@ pub(super) fn button(
         }))
 }
 
-impl Shell {
-    fn content(&self, cx: &mut Context<Self>) -> AnyElement {
-        match self.page {
-            Page::Welcome => self.welcome(cx).into_any_element(),
-            Page::Threads => self.threads(cx).into_any_element(),
-            Page::Chat => self.chat(cx).into_any_element(),
-            Page::Create => self.new_thread(cx).into_any_element(),
-            Page::Models => self.choose_model(cx).into_any_element(),
-            Page::SignOut => self.sign_out(cx).into_any_element(),
-            Page::Review => self.review(cx).into_any_element(),
-        }
-    }
-
+impl Bootstrap {
     fn system_back(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let root = match self.page {
-            Page::Welcome => self.pairing.is_none(),
-            Page::Threads => !self.account.archived,
-            _ => false,
-        };
-        if event.keystroke.key == "escape" && !root {
-            window.prevent_default();
-            cx.stop_propagation();
-            if ime::height() > 0. {
-                window.blur(cx);
-                gpui_mobile::hide_keyboard();
-            } else {
-                self.back(window, cx);
+        if event.keystroke.key != "escape" || (self.pairing.is_none() && self.session.is_none()) {
+            return;
+        }
+        if !self.confirm_logout
+            && let Some(session) = &self.session
+        {
+            let view = session.view.read(cx);
+            if view.lightbox.is_some()
+                || view.dropdown.id.is_some()
+                || view.open_context_menu.is_some()
+                || view.layers.dismissal().is_some()
+            {
+                return;
             }
         }
+        window.prevent_default();
+        cx.stop_propagation();
+        if ime::height() > 0. {
+            self.focus.focus(window, cx);
+            gpui_mobile::hide_keyboard();
+        } else if self.confirm_logout
+            || !self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.view.update(cx, |view, cx| view.navigate_back(cx)))
+        {
+            self.back(window, cx);
+        }
+        cx.notify();
     }
 }
 
-impl Render for Shell {
+impl Render for Bootstrap {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut root = col()
             .size_full()
@@ -111,20 +103,31 @@ impl Render for Shell {
             .bg(rgb(BG))
             .text_color(rgb(FG))
             .text_size(px(16.))
-            .on_key_down(cx.listener(Self::system_back));
-        if let Some(win) = gpui_mobile::android::jni::platform().and_then(|p| p.primary_window()) {
-            let safe = win.safe_area_insets_logical();
-            root = root
-                .pt(px(safe.top))
-                .pb(px(safe.bottom.max(ime::height())))
-                .pl(px(safe.left))
-                .pr(px(safe.right));
-        }
+            .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::system_back));
+        let insets = ime::insets();
+        root = root
+            .pt(insets.top)
+            .pb(insets.bottom)
+            .pl(insets.left)
+            .pr(insets.right);
+        let content = match &self.session {
+            Some(session) if self.confirm_logout => {
+                self.sign_out(&session.origin, cx).into_any_element()
+            }
+            Some(session) => {
+                session
+                    .view
+                    .update(cx, |view, cx| view.set_viewport_insets(insets, cx));
+                return root.child(session.view.clone());
+            }
+            None => self.welcome(cx).into_any_element(),
+        };
         root.child(
             col()
                 .size_full()
                 .p_3()
-                .child(self.content(cx))
+                .child(content)
                 .when_some(self.busy, |view, busy| {
                     view.child(note(busy).flex_shrink_0())
                 })

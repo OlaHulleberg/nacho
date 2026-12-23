@@ -1,22 +1,16 @@
-mod account;
-mod approval;
+mod backend;
 mod controls;
-mod conversation;
 mod ime;
-mod library;
 mod pairing;
-mod thread;
 
-use crate::feed::{Feed, Phase};
+use crate::device;
+use backend::DeviceBackend;
 use gpui::{prelude::*, *};
-use gpui_component::{
-    Root, Theme, ThemeMode,
-    input::{InputEvent, TextareaState},
-};
-use nacho_contracts::llm::{ImageAttachment, ModelConfig};
-use nacho_mobile_client::{Client, Credentials, Thread};
-use std::path::PathBuf;
-use tokio::{runtime::Runtime, task::AbortHandle};
+use gpui_component::{Root, Theme, ThemeMode};
+use nacho_gpui::NachoApp;
+use nacho_mobile_client::{Client, Credentials};
+use std::{path::PathBuf, sync::Arc};
+use tokio::runtime::Runtime;
 
 pub fn open(cx: &mut App, storage: Option<PathBuf>) {
     let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
@@ -30,7 +24,7 @@ pub fn open(cx: &mut App, storage: Option<PathBuf>) {
     gpui_component::init(cx);
     Theme::change(ThemeMode::Dark, None, cx);
     let opening = cx.open_window(WindowOptions::default(), move |window, cx| {
-        let view = cx.new(|cx| Shell::new(runtime, storage, window, cx));
+        let view = cx.new(|cx| Bootstrap::new(runtime, storage, window, cx));
         cx.new(|cx| Root::new(view, window, cx))
     });
     cx.spawn(async move |_| {
@@ -42,161 +36,103 @@ pub fn open(cx: &mut App, storage: Option<PathBuf>) {
     cx.activate(true);
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Page {
-    Welcome,
-    Threads,
-    Create,
-    Chat,
-    Models,
-    SignOut,
-    Review,
-}
-
-#[derive(Default)]
-struct Directory {
-    client: Option<Client>,
+struct Session {
+    view: Entity<NachoApp>,
     origin: String,
-    threads: Vec<Thread>,
-    archived: bool,
-    recover: std::collections::HashMap<String, Draft>,
 }
 
-#[derive(Default)]
-struct Conversation {
-    models: Vec<ModelConfig>,
-    selected: Option<usize>,
-    thread: Option<Thread>,
-    feed: Feed,
-    scroll: ScrollHandle,
-    photo: Option<ImageAttachment>,
-    reader: Option<AbortHandle>,
-    sending: bool,
-}
-
-struct Draft {
-    text: String,
-    photo: Option<ImageAttachment>,
-}
-
-struct Shell {
-    runtime: Runtime,
+struct Bootstrap {
+    runtime: Arc<Runtime>,
     storage: Option<PathBuf>,
-    page: Page,
     pairing: Option<(String, String)>,
-    account: Directory,
-    room: Conversation,
-    editor: Entity<TextareaState>,
-    _typing: Subscription,
+    session: Option<Session>,
+    confirm_logout: bool,
+    focus: FocusHandle,
     _insets: Task<()>,
     busy: Option<&'static str>,
     error: Option<String>,
-    jobs: Vec<AbortHandle>,
-    epoch: u64,
 }
 
-impl Shell {
+impl Bootstrap {
     fn new(
         runtime: Runtime,
         storage: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (editor, typing) = Self::input(window, cx);
-        let mut shell = Self {
-            runtime,
+        let mut app = Self {
+            runtime: Arc::new(runtime),
             storage,
-            page: Page::Welcome,
             pairing: None,
-            account: Directory::default(),
-            room: Conversation::default(),
-            editor,
-            _typing: typing,
+            session: None,
+            confirm_logout: false,
+            focus: cx.focus_handle(),
             _insets: ime::observe(cx),
             busy: None,
             error: None,
-            jobs: vec![],
-            epoch: 0,
         };
-        shell.restore(cx);
-        shell
-    }
-
-    fn input(window: &mut Window, cx: &mut Context<Self>) -> (Entity<TextareaState>, Subscription) {
-        let input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 4)
-                .placeholder("Write a message")
-        });
-        let typing = cx.subscribe_in(&input, window, |_, _, event, _, cx| match event {
-            InputEvent::Focus => gpui_mobile::show_keyboard(),
-            InputEvent::Blur => gpui_mobile::hide_keyboard(),
-            _ => cx.notify(),
-        });
-        (input, typing)
-    }
-
-    fn reset(&mut self) {
-        self.epoch += 1;
-        for job in self.jobs.drain(..) {
-            job.abort();
+        app.focus.focus(window, cx);
+        match app.storage.as_deref().map(device::load) {
+            Some(Ok(Some(credentials))) => app.mount(credentials, false, window, cx),
+            Some(Ok(None)) => {}
+            Some(Err(_)) => {
+                app.error = Some("Could not read this device’s login. Pair again.".into())
+            }
+            None => app.error = Some("Private storage unavailable. Restart Nacho to pair.".into()),
         }
-        self.room = Conversation::default();
-        self.busy = None;
-        self.error = None;
-        self.pairing = None;
+        app
     }
 
-    fn request<T: Send + 'static>(
+    fn mount(
         &mut self,
-        label: &'static str,
-        task: impl Future<Output = Result<T, nacho_mobile_client::Error>> + Send + 'static,
-        done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        credentials: Credentials,
+        save: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy.is_some() {
+        let client = match Client::new(credentials.clone()) {
+            Ok(client) => client,
+            Err(e) => {
+                self.error = Some(e.to_string());
+                return;
+            }
+        };
+        if save
+            && !self
+                .storage
+                .as_deref()
+                .is_some_and(|root| device::save(root, &credentials).is_ok())
+        {
+            self.error =
+                Some("Could not save login. Revoke this device on desktop and pair again.".into());
             return;
         }
+        let backend = Arc::new(DeviceBackend(client));
+        let view = cx.new(|cx| NachoApp::with_backend(self.runtime.clone(), backend, window, cx));
+        self.session = Some(Session {
+            view,
+            origin: credentials.origin,
+        });
+    }
+
+    fn logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(root) = &self.storage
+            && device::forget(root).is_err()
+        {
+            self.error = Some("Could not erase login. Clear storage in Android settings.".into());
+            return;
+        }
+        self.session = None;
+        self.confirm_logout = false;
         self.error = None;
-        self.busy = Some(label);
-        let epoch = self.epoch;
-        self.jobs.retain(|job| !job.is_finished());
-        let job = self.runtime.spawn(task);
-        self.jobs.push(job.abort_handle());
-        cx.spawn(async move |view, cx| {
-            let result = job.await;
-            let _ = view.update(cx, |this, cx| {
-                if this.epoch != epoch {
-                    return;
-                }
-                this.busy = None;
-                match result {
-                    Ok(Ok(data)) => done(this, data, cx),
-                    Ok(Err(e)) => this.error = Some(e.to_string()),
-                    Err(_) => {
-                        this.error = Some("Cloud request interrupted. Refresh to retry.".into())
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+        self.focus.focus(window, cx);
     }
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.blur(cx);
+        self.pairing = None;
+        self.error = None;
+        self.confirm_logout = self.session.is_some() && !self.confirm_logout;
+        self.focus.focus(window, cx);
         gpui_mobile::hide_keyboard();
-        match self.page {
-            Page::Chat | Page::Create => {
-                (self.editor, self._typing) = Self::input(window, cx);
-                self.library(cx);
-            }
-            Page::SignOut => self.page = Page::Threads,
-            Page::Models | Page::Review => self.page = Page::Chat,
-            Page::Welcome => self.pairing = None,
-            Page::Threads => self.account.archived = false,
-        }
-        cx.notify();
     }
 }

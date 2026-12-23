@@ -2,10 +2,10 @@
 mod app;
 #[cfg(any(test, target_os = "android"))]
 mod device;
-pub mod feed;
-pub mod media;
 #[cfg(any(test, target_os = "android"))]
-mod transcript;
+mod platform;
+#[cfg(any(test, target_os = "android"))]
+mod qr;
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
@@ -24,6 +24,6 @@ fn android_main(activity: android_activity::AndroidApp) {
     };
     let storage = activity.internal_data_path();
     gpui::Application::with_platform(platform.into_rc())
-        .with_assets(gpui_kit_assets::AllAssets)
+        .with_assets(nacho_gpui::NachoAssets)
         .run(move |cx| app::open(cx, storage));
 }

@@ -83,7 +83,7 @@ async fn enrollment_sends_only_the_challenge_then_authenticates_health() {
             .request("GET /health")
             .await
             .json(json!({
-                "ok":true, "worker_api":6, "capabilities":["account_sync_v1","cloud_decisions_v1"]
+                "ok":true, "worker_api":6, "capabilities":["account_sync_v1","device_ui_v1"]
             }))
             .await;
     };
@@ -111,4 +111,30 @@ async fn no_retry_or_secret_leak_on_used_or_expired_code() {
     let message = result.err().unwrap().to_string();
     assert!(message.contains("Pair again"));
     assert!(!message.contains("pair-once"));
+}
+
+#[tokio::test]
+async fn pairing_rejects_worker_without_device_ui() {
+    let worker = Worker::new().await;
+    let (_, code) = Code::parse(&valid_code().to_string()).unwrap();
+    let serve = async {
+        worker
+            .request("POST /sync/enroll")
+            .await
+            .json(json!({"device_token":token(),"device_id":"dev_1234567890abcdef"}))
+            .await;
+        worker
+            .request("GET /health")
+            .await
+            .json(json!({"ok":true, "worker_api":6, "capabilities":["account_sync_v1"]}))
+            .await;
+    };
+    let (result, ()) = tokio::join!(enroll(worker.client.origin.clone(), code), serve);
+    assert!(
+        result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("Update Nacho Cloud")
+    );
 }

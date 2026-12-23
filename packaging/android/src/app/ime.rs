@@ -17,7 +17,7 @@ pub(super) fn height() -> f32 {
     *INSET.borrow()
 }
 
-pub(super) fn observe(cx: &mut Context<Shell>) -> Task<()> {
+pub(super) fn observe(cx: &mut Context<Bootstrap>) -> Task<()> {
     let mut inset = INSET.subscribe();
     cx.spawn(async move |view, cx| {
         while inset.changed().await.is_ok() {
@@ -26,4 +26,20 @@ pub(super) fn observe(cx: &mut Context<Shell>) -> Task<()> {
             }
         }
     })
+}
+
+pub(super) fn insets() -> Edges<Pixels> {
+    let Some(win) = gpui_mobile::android::jni::platform().and_then(|p| p.primary_window()) else {
+        return Edges {
+            bottom: px(height()),
+            ..Default::default()
+        };
+    };
+    let safe = win.safe_area_insets_logical();
+    Edges {
+        top: px(safe.top),
+        bottom: px(safe.bottom.max(height())),
+        left: px(safe.left),
+        right: px(safe.right),
+    }
 }

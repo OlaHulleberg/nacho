@@ -4,7 +4,7 @@ use reqwest::{
     header::{AUTHORIZATION, HeaderMap, HeaderValue},
     redirect, retry,
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use std::time::Duration;
 
 const INVALID_ORIGIN: Error =
@@ -46,14 +46,6 @@ fn valid_label(label: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-pub(super) fn valid_thread(id: &str) -> bool {
-    (1..=256).contains(&id.len())
-        && !matches!(id, "." | ".." | "account-v1" | "ui" | "sandbox-pool")
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
 fn authorization(token: &str) -> Result<HeaderValue> {
     if !token
         .strip_prefix("ndev_")
@@ -78,7 +70,6 @@ pub(super) fn transport(token: Option<&str>) -> Result<reqwest::Client> {
         .retry(retry::never())
         .no_proxy()
         .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(60))
         .build()
         .map_err(|_| Error("Could not initialize a secure connection."))
 }
@@ -89,38 +80,9 @@ impl Client {
         url.set_path(path);
         self.http.request(method, url)
     }
-
-    pub(super) fn session(
-        &self,
-        method: Method,
-        id: &str,
-        action: &[&str],
-    ) -> Result<RequestBuilder> {
-        if !valid_thread(id) {
-            return Err(Error("Invalid thread ID."));
-        }
-        let mut url = self.origin.clone();
-        url.path_segments_mut()
-            .map_err(|_| INVALID_ORIGIN)?
-            .push("sessions")
-            .push(id)
-            .extend(action);
-        Ok(self.http.request(method, url))
-    }
-
-    pub(super) async fn service<T: DeserializeOwned>(
-        &self,
-        id: &str,
-        service: &str,
-        method: &str,
-        input: &impl Serialize,
-    ) -> Result<T> {
-        let request = self.session(Method::POST, id, &["service", service, method])?;
-        json(request.json(input)).await
-    }
 }
 
-pub(super) fn network(err: reqwest::Error) -> Error {
+fn network(err: reqwest::Error) -> Error {
     if err.is_timeout() {
         Error("Nacho Cloud timed out. Refresh to check the latest thread state.")
     } else {
@@ -128,7 +90,7 @@ pub(super) fn network(err: reqwest::Error) -> Error {
     }
 }
 
-pub(super) async fn response(request: RequestBuilder) -> Result<Response> {
+async fn response(request: RequestBuilder) -> Result<Response> {
     let response = request.send().await.map_err(network)?;
     match response.status().as_u16() {
         200..=299 => Ok(response),
@@ -136,7 +98,9 @@ pub(super) async fn response(request: RequestBuilder) -> Result<Response> {
         401 | 403 => Err(Error(
             "Access denied. Pair again with a fresh desktop code.",
         )),
-        404 => Err(Error("Cloud resource not found.")),
+        404 => Err(Error(
+            "Update Nacho Cloud on desktop to enable this device UI.",
+        )),
         409 => Err(Error(
             "Thread is busy. Refresh before sending another turn.",
         )),

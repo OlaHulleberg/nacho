@@ -82,7 +82,7 @@ async fn enroll(origin: Url, code: Code) -> Result<Credentials> {
     let health: Health = http::json(client.endpoint(Method::GET, "/health")).await?;
     if !health.ok
         || health.worker_api < 6
-        || !health.capabilities.iter().any(|c| c == "account_sync_v1")
+        || !health.capabilities.iter().any(|c| c == "device_ui_v1")
     {
         return Err(Error(
             "Update Nacho Cloud on desktop and generate a new pairing code.",

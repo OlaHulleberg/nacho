@@ -6,10 +6,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-mod account;
-mod approvals;
-mod sessions;
-mod streaming;
+mod ui;
 
 pub(crate) fn token() -> String {
     format!("ndev_{}", "ab".repeat(32))
@@ -56,8 +53,15 @@ impl Worker {
             } else {
                 assert_eq!(headers["authorization"], format!("Bearer {}", token()));
             }
-            if path.ends_with("/turn/stream") {
-                assert_eq!(headers["accept"], "text/event-stream");
+            if path.contains(" /ui/device") {
+                let header = &headers["x-nacho-ui-client"];
+                assert!(header.len() <= 512);
+                assert_eq!(
+                    serde_json::from_str::<Value>(header).unwrap(),
+                    serde_json::json!(ui::context())
+                );
+            } else {
+                assert!(!headers.contains_key("x-nacho-ui-client"));
             }
             let body = if path.starts_with("POST ") {
                 assert_eq!(headers["content-type"], "application/json");
@@ -94,11 +98,6 @@ async fn read_headers(reader: &mut BufReader<TcpStream>) -> BTreeMap<String, Str
 impl Request {
     pub async fn json(self, value: Value) {
         self.respond("200 OK", "application/json", &value.to_string())
-            .await;
-    }
-
-    async fn sse(self, frames: &str) {
-        self.respond("200 OK", "text/event-stream; charset=utf-8", frames)
             .await;
     }
 

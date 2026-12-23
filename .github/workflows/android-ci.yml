@@ -6,11 +6,13 @@ on:
       - .github/workflows/android*.yml
       - packaging/android/**
       - plugins/runtime-cloudflare/mobile/**
-      - plugins/runtime-cloudflare/worker/Cargo.toml
-      - plugins/provider-*/src/manifest.rs
-      - plugins/provider-*/src/preset.rs
+      - plugins/runtime-cloudflare/worker/**
+      - plugins/ui-*/**
+      - crates/nacho-gpui/**
       - crates/nacho-contracts/**
-      - assets/nacho-logo.png
+      - crates/nacho-host-local/**
+      - plugins/rpc-acp/**
+      - assets/**
       - rust-toolchain.toml
 
 permissions:
@@ -21,6 +23,54 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  shared-renderer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: 3
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install desktop GPUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libfontconfig1-dev \
+            libvulkan-dev libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Check the shared renderer with native plugin snapshots and actions
+        working-directory: crates/nacho-gpui
+        run: |
+          cargo clippy --locked --no-default-features --lib -- -D warnings
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --no-default-features --lib
+          cargo test --locked
+      - name: Exercise UI plugins
+        run: |
+          for plugin in ui-registry ui-shell ui-sidebar ui-conversation ui-workbench ui-theme-obsidian; do
+            cargo test --manifest-path "plugins/$plugin/Cargo.toml" --locked --features native
+          done
+
+  worker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: 3
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the Worker UI host
+        working-directory: plugins/runtime-cloudflare/worker
+        run: |
+          cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
+          cargo test --locked
+
   debug:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -55,5 +105,12 @@ jobs:
           source packaging/android/env.sh
           cargo clippy --locked --manifest-path packaging/android/Cargo.toml \
             --target aarch64-linux-android --lib -- -D warnings
+          cargo tree --locked --manifest-path packaging/android/Cargo.toml --target aarch64-linux-android \
+            --edges normal --prefix none > "$RUNNER_TEMP/android-dependencies"
+          grep -q '^nacho-gpui ' "$RUNNER_TEMP/android-dependencies"
+          if grep -E '^(nacho-host-local|nacho-kernel|wasmtime|cpal|gpui_platform) ' "$RUNNER_TEMP/android-dependencies"; then
+            echo "Desktop-only dependencies must not ship in Android." >&2
+            exit 1
+          fi
           bash packaging/android/build.sh debug
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$CARGO_TARGET_DIR/apk/debug/Nacho-debug.apk"

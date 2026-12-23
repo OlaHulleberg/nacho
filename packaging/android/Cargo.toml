@@ -14,7 +14,6 @@ crate-type = ["cdylib", "rlib"]
 nacho-mobile-client = { path = "../../plugins/runtime-cloudflare/mobile" }
 nacho-contracts = { path = "../../crates/nacho-contracts" }
 serde_json = "1"
-base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 rqrr = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
@@ -22,10 +21,12 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 [target.'cfg(target_os = "android")'.dependencies]
 gpui = { version = "=0.3.0", default-features = false }
 gpui-component = "=1.1.0"
-gpui-kit-assets = "=1.1.0"
+nacho-gpui = { path = "../../crates/nacho-gpui", default-features = false }
 gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", rev = "a6d4262a4d2b5cb75faf609b9e325e4df08f78c4", default-features = false, features = ["clipboard"] }
 android-activity = { version = "0.6.1", features = ["native-activity"] }
 android_logger = "0.15"
+# GPUI Kit must not open build-host paths for icons in debug APKs.
+rust-embed = { version = "8", features = ["debug-embed"] }
 log = "0.4"
 
 [profile.dev]

@@ -1,19 +1,9 @@
-mod account;
-mod approvals;
 mod http;
 mod pairing;
-mod stream;
 #[cfg(test)]
 mod tests;
 
-use nacho_contracts::{
-    agent::{RunTurnReq, SteerReq, SteerRes},
-    llm::{ImageAttachment, ModelConfig},
-    providers::ResolveModelReq,
-    services,
-    session::{CreateSessionReq, GetEventsRes, SessionEvent, SessionMeta, SetArchivedReq},
-    tools::{CancelTurnReq, TurnStatusRes},
-};
+use nacho_contracts::ui::{UiActionReq, UiActionRes, UiClientContext, UiSnapshot, UiUpdateRes};
 use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -28,15 +18,6 @@ pub struct Credentials {
 pub struct Client {
     origin: Url,
     http: reqwest::Client,
-}
-
-#[derive(Clone, Debug)]
-pub struct Thread {
-    pub id: String,
-    pub title: String,
-    pub archived: bool,
-    pub running: bool,
-    pub model: Option<ResolveModelReq>,
 }
 
 #[derive(Debug)]
@@ -54,27 +35,6 @@ type Result<T> = std::result::Result<T, Error>;
 
 const INVALID_RESPONSE: Error = Error("Invalid response from Nacho Cloud.");
 
-fn validate_message(text: &str, images: &[ImageAttachment]) -> Result<()> {
-    use nacho_contracts::file_store::{
-        INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, MAX_INLINE_IMAGES,
-    };
-    if text.trim().is_empty() && images.is_empty() {
-        return Err(Error("Add a message or an image."));
-    }
-    if images.len() > MAX_INLINE_IMAGES {
-        return Err(Error("Too many images in one message."));
-    }
-    for image in images {
-        if !(1..=MAX_INLINE_IMAGE_BYTES).contains(&image.size_bytes)
-            || !INLINE_IMAGE_MIMES.contains(&image.mime_type.as_str())
-            || image.data_base64.len() as u64 != image.size_bytes.div_ceil(3) * 4
-        {
-            return Err(Error("Invalid or oversized image attachment."));
-        }
-    }
-    Ok(())
-}
-
 impl Client {
     pub fn new(credentials: Credentials) -> Result<Self> {
         Ok(Self {
@@ -83,143 +43,55 @@ impl Client {
         })
     }
 
-    pub async fn threads(&self) -> Result<Vec<Thread>> {
-        account::threads(self).await
-    }
-
-    pub async fn models(&self) -> Result<Vec<ModelConfig>> {
-        account::models(self).await
-    }
-
-    pub async fn events(&self, id: &str, mut after: u64) -> Result<Vec<SessionEvent>> {
-        const LIMIT: usize = 128;
-        let mut events = Vec::new();
-        loop {
-            let req = self
-                .session(Method::GET, id, &["events"])?
-                .query(&[("after_seq", after), ("limit", LIMIT as u64)]);
-            let page: GetEventsRes = http::json(req).await?;
-            let count = page.events.len();
-            for event in page.events {
-                if event.session_id != id || event.seq <= after {
-                    return Err(INVALID_RESPONSE);
-                }
-                after = event.seq;
-                events.push(event);
-            }
-            if count < LIMIT {
-                return Ok(events);
-            }
-        }
-    }
-
-    pub async fn create(&self, title: &str) -> Result<String> {
-        let mut bytes = [0; 16];
-        getrandom::fill(&mut bytes).map_err(|_| Error("Could not generate a thread ID."))?;
-        let id = format!("thread-{:032x}", u128::from_be_bytes(bytes));
-        let input = CreateSessionReq {
-            id: id.clone(),
-            title: title.into(),
-        };
-        let meta: SessionMeta = self
-            .service(&id, services::SESSION, "create_session", &input)
-            .await?;
-        if meta.id != id {
-            return Err(INVALID_RESPONSE);
-        }
-        Ok(id)
-    }
-
-    pub async fn archive(&self, id: &str, archived: bool) -> Result<()> {
-        let input = SetArchivedReq {
-            id: id.into(),
-            archived,
-        };
-        let meta: SessionMeta = self
-            .service(id, services::SESSION, "set_archived", &input)
-            .await?;
-        if meta.id != id || meta.archived != archived {
-            return Err(INVALID_RESPONSE);
-        }
-        Ok(())
-    }
-
-    pub async fn status(&self, id: &str) -> Result<TurnStatusRes> {
-        let req = self.session(Method::GET, id, &["turn", "status"])?;
-        let status: TurnStatusRes = http::json(req).await?;
-        if status.session_id != id {
-            return Err(INVALID_RESPONSE);
-        }
-        Ok(status)
-    }
-
-    pub async fn stop(&self, id: &str) -> Result<()> {
-        let input = CancelTurnReq {
-            session_id: id.into(),
-        };
-        self.service(id, services::LOOP, "cancel_turn", &input)
-            .await
-    }
-
-    pub async fn steer(&self, id: &str, text: &str) -> Result<()> {
-        self.steer_with_images(id, text, vec![]).await
-    }
-
-    pub async fn steer_with_images(
+    fn ui_request(
         &self,
-        id: &str,
-        text: &str,
-        images: Vec<ImageAttachment>,
-    ) -> Result<()> {
-        validate_message(text, &images)?;
-        let input = SteerReq {
-            session_id: id.into(),
-            content: text.into(),
-            visible: true,
-            automation: None,
-            images,
-            audio: vec![],
-            attachments: vec![],
-        };
-        let _: SteerRes = self.service(id, services::LOOP, "steer", &input).await?;
-        Ok(())
+        method: Method,
+        path: &str,
+        client: &UiClientContext,
+    ) -> Result<reqwest::RequestBuilder> {
+        let header = serde_json::to_string(client).map_err(|_| Error("Invalid UI context."))?;
+        if header.len() > 512 || !header.is_ascii() {
+            return Err(Error("Invalid UI context."));
+        }
+        Ok(self
+            .endpoint(method, path)
+            .header("x-nacho-ui-client", header))
     }
 
-    pub async fn stream(&self, id: &str, on_delta: impl FnMut(String) + Send) -> Result<()> {
-        let req = self.session(Method::GET, id, &["turn", "stream"])?;
-        stream::read(req, id, true, on_delta).await
+    pub async fn get_ui_snapshot(&self, client: &UiClientContext) -> Result<UiSnapshot> {
+        let snapshot = http::json(self.ui_request(Method::GET, "/ui/device", client)?).await?;
+        check_snapshot(&snapshot)?;
+        Ok(snapshot)
     }
 
-    pub async fn send(
+    pub async fn get_ui_update(
         &self,
-        id: &str,
-        message: (&str, Vec<ImageAttachment>),
-        model: &ModelConfig,
-        on_delta: impl FnMut(String) + Send,
-    ) -> Result<()> {
-        let (text, images) = message;
-        validate_message(text, &images)?;
-        let turn = RunTurnReq {
-            session_id: id.into(),
-            prompt: text.into(),
-            model_config: ModelConfig {
-                api_key: None,
-                ..model.clone()
-            },
-            max_steps: 200,
-            step_budget: None,
-            supports_vision: (!images.is_empty()).then_some(true),
-            supports_audio: None,
-            context_window: None,
-            images,
-            audio: vec![],
-            attachments: vec![],
-            automation: None,
-            agent: None,
-        };
-        let req = self
-            .session(Method::POST, id, &["turn", "stream"])?
-            .json(&turn);
-        stream::read(req, id, false, on_delta).await
+        since: Option<u64>,
+        client: &UiClientContext,
+    ) -> Result<UiUpdateRes> {
+        let mut request = self.ui_request(Method::GET, "/ui/device/update", client)?;
+        if let Some(version) = since {
+            request = request.query(&[("since", version)]);
+        }
+        let update = http::json(request).await?;
+        if let UiUpdateRes::Snapshot { snapshot } = &update {
+            check_snapshot(snapshot)?;
+        }
+        Ok(update)
     }
+
+    pub async fn dispatch_ui_action(
+        &self,
+        req: &UiActionReq,
+        client: &UiClientContext,
+    ) -> Result<UiActionRes> {
+        let request = self
+            .ui_request(Method::POST, "/ui/device/action", client)?
+            .json(req);
+        http::json_with_timeout(request, std::time::Duration::from_secs(3_600)).await
+    }
+}
+
+fn check_snapshot(snapshot: &UiSnapshot) -> Result<()> {
+    snapshot.root.as_ref().map(|_| ()).ok_or(INVALID_RESPONSE)
 }
