@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 pub(crate) use timers::{TOPICS, cancel, event, schedule_pull, watch_topic};
-pub(crate) use watch::{busy, connect};
+pub(crate) use watch::{adopt_orphaned, busy, connect};
 
 #[cfg(feature = "native")]
 pub(crate) use timers::serialized;

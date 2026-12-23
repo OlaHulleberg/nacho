@@ -155,6 +155,7 @@ async fn reconcile_orphaned_status<H: Host>(
     if !remote.running {
         return heal_local_stale(host, config, &local.session_id, remote.step).await;
     }
+    crate::profile_sync::adopt_orphaned(host, config, &local.session_id).await;
     remote
 }
 
