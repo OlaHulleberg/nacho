@@ -47,14 +47,14 @@ elif args == ["auth", "login", "--browser", "--no-device", "--force", "--use-key
     subprocess.run(cipher + ["-out", credential], input=b"first", check=True)
 elif args == ["workers", "get", "--worker", "nacho-host-cf"]:
     if not (home / "health").exists():
-        sys.exit("404 Not Found")
+        sys.exit(json.dumps({"error": {"kind": "api", "status": 404, "errors": [{"code": 10007}]}}))
     print(json.dumps({"name":"nacho-host-cf","url":"https://nacho-host-cf.fixture.workers.dev"}))
 elif args == ["r2", "buckets", "list", "--name-contains", "nacho-storage"]:
     if not headless:
         sys.exit(1)
     print('{"buckets":[]}')
 elif args == ["--version"]:
-    print("1.2.0")
+    print("1.3.0" if scenario == "upgrade" else "1.2.0")
 elif args == ["deploy", "--prebuilt"]:
     assert not Path("secrets.json").exists()
     index = json.loads((home / "release/cf-build-output.json").read_text())

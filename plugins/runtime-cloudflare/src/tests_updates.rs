@@ -77,7 +77,7 @@ fn signed_bundle(seq: u64) -> (String, String) {
 
     let index = json!({
         "worker_api": 6, "release": release(seq), "root": ".cloudflare/output/v1",
-        "tools": {"cf": "1.2.0"}, "variants": {}
+        "tools": {"cf": "1.3.0"}, "variants": {}
     })
     .to_string();
     let sums = format!("{}  cf-build-output.json", hex_lower(Sha256::digest(&index)));
@@ -269,7 +269,7 @@ fn cloud_updates_acquires_lease_deploys_and_finishes_verified() {
     *host.shell_responses.lock().unwrap() = [
         identity_response(),
         shell_ok(""),
-        shell_ok(""),
+        shell_ok("1.3.0\n"),
         shell_ok(""),
     ]
     .into();

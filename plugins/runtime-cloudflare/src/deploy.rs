@@ -200,7 +200,10 @@ fn parse_verified_index(bytes: &[u8]) -> Result<(Target, BTreeMap<String, Varian
     let index: Index = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     if index.worker_api != index.release.worker_api
         || index.root != ".cloudflare/output/v1"
-        || index.tools.get("cf").map(String::as_str) != Some("1.2.0")
+        || !index
+            .tools
+            .get("cf")
+            .is_some_and(|v| cli::supported_version(v))
     {
         return Err(invalid());
     }

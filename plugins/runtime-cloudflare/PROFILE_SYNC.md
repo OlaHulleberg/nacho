@@ -24,7 +24,7 @@ Call `service.runtime.cloudflare` with JSON. The direct methods below return JSO
 
 The desktop requires Worker API 6 or later. A saved configuration without a device ID and an `ndev_` token keeps its account ID and Worker URL. Select **Reconnect & enroll** to enroll the device and start profile sync.
 
-Discovery checks that `NACHO_SESSION` binds to `NachoSessionDo`. If the CLI omits the URL or bindings, the plugin uses the pinned cf 1.2.0 API client to read the account subdomain and Worker settings. Check the bundled module path and exports in `src/cli_metadata.mjs` when upgrading cf.
+Discovery checks that `NACHO_SESSION` binds to `NachoSessionDo`. The plugin reads the workers.dev URL from `cf workers get`. If bindings are missing, it uses `cf workers deployments list` and `cf workers versions get` to check the version serving traffic, not the most recent upload. Discovery stops if traffic is split or the URL or bindings cannot be verified.
 
 Before enrollment, discovery sends an empty JSON object to `POST /sync/enroll` and requires HTTP 400 with `invalid_request`. Enrollment uses an R2 challenge or, for deployments without R2, a one-time `NACHO_BOOTSTRAP_TOKEN`. The desktop verifies `/health` with the issued device token before saving the connection.
 

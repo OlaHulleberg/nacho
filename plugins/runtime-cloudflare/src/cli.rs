@@ -45,7 +45,8 @@ pub(crate) enum Command<'a> {
     Login,
     Containers,
     GetWorker,
-    Metadata,
+    Deployments,
+    WorkerVersion(&'a str),
     Challenge(&'a str, &'a str),
     Secret(&'a str, &'a str),
     DeleteBootstrap,
@@ -68,18 +69,21 @@ impl Command<'_> {
 
     fn script(&self, input: &mut String) -> String {
         match self {
-            Self::Version => r#"[[ "$(cf --version </dev/null)" == "1.2.0" ]] || exit 73"#.into(),
+            Self::Version => "cf --version </dev/null".into(),
             Self::Whoami => "cf auth whoami --json".into(),
             Self::Login => r#"[[ -z "${CLOUDFLARE_API_TOKEN:-}" ]] || exit 74
 cf auth login --browser --no-device --force --use-keyring"#
                 .into(),
             Self::Containers => "cf containers applications list".into(),
             Self::GetWorker => "cf workers get --worker nacho-host-cf".into(),
-            Self::Metadata => format!(
-                r#"[[ "$(cf --version)" == "1.2.0" ]] || exit 73
-node --input-type=module -e '{}' "$(command -v cf)""#,
-                include_str!("cli_metadata.mjs")
-            ),
+            Self::Deployments => {
+                "cf workers deployments list --worker nacho-host-cf --per-page 1".into()
+            }
+            Self::WorkerVersion(id) => {
+                input.push_str(id);
+                input.push('\n');
+                r#"IFS= read -r id; cf workers versions get "$id" --worker nacho-host-cf"#.into()
+            }
             Self::Challenge(id, proof) => {
                 input.push_str(proof);
                 format!(
@@ -119,12 +123,14 @@ node --input-type=module -e '{}' "$(command -v cf)""#,
         let message = match status {
             71 => "Cloudflare account mismatch. Check CLOUDFLARE_ACCOUNT_ID.",
             72 => "Install GitHub CLI with attestation support to verify the Worker release.",
-            73 => "Install cf 1.2.0 to deploy this Worker release.",
             74 => "Invalid CLOUDFLARE_API_TOKEN. Replace or unset it and retry.",
-            127 => "Cloudflare CLI not found. Install cf 1.2.0 and retry.",
+            127 => "Cloudflare CLI not found. Install cf 1.x (1.2.0 or later) and retry.",
             _ => match self {
                 Self::Verify(..) => {
                     "Worker signature verification failed. Check GitHub CLI attestation support."
+                }
+                Self::Version => {
+                    "Could not check the Cloudflare CLI version. Run cf --version and retry."
                 }
                 Self::Whoami => "Could not check Cloudflare authentication with cf auth whoami.",
                 Self::Login => {
@@ -139,7 +145,7 @@ node --input-type=module -e '{}' "$(command -v cf)""#,
         let code = match self {
             Self::Deploy(..) => "cloudflare_deploy",
             Self::Verify(..) => "cloudflare_signature",
-            Self::Version if status == 73 => "cloudflare_version",
+            Self::Version if !matches!(status, 71 | 127) => "cloudflare_version",
             _ => "cloudflare_cli",
         };
         HostError::new(code, message)
@@ -177,6 +183,10 @@ pub(crate) fn build_request(account: &str, command: &Command<'_>) -> ShellRunReq
     }
 }
 
+pub(crate) fn supported_version(version: &str) -> bool {
+    semver::Version::parse(version).is_ok_and(|v| v.major == 1 && v.minor >= 2 && v.pre.is_empty())
+}
+
 pub(crate) fn finish_output(
     command: &Command<'_>,
     result: ShellRunRes,
@@ -199,6 +209,12 @@ pub(crate) fn finish_output(
     }
     if result.exit_code != 0 {
         return Err(command.failure(result.exit_code));
+    }
+    if matches!(command, Command::Version) && !supported_version(result.stdout.trim()) {
+        return Err(HostError::new(
+            "cloudflare_version",
+            "Install a stable cf 1.x release (1.2.0 or later) to deploy this Worker.",
+        ));
     }
     if matches!(command, Command::Deploy(..)) {
         return Ok(format!("{}\n{}", result.stdout, result.stderr));
@@ -223,11 +239,25 @@ async fn execute<H: Host>(
     finish_output(&command, result)
 }
 
+fn worker_status(output: &str) -> Option<u64> {
+    let last_line = output.trim_end().lines().next_back()?;
+    let value: serde_json::Value = serde_json::from_str(output)
+        .or_else(|_| serde_json::from_str(last_line))
+        .ok()?;
+    let error = &value["error"];
+    if error["kind"] == "api" {
+        let status = error["status"].as_u64()?;
+        if status == 404 && error["errors"][0]["code"] != 10007 {
+            return None;
+        }
+        return Some(status);
+    }
+    value["status"].as_u64().or(value["statuscode"].as_u64())
+}
+
 fn worker_error(output: &str) -> HostError {
     let output = output.to_ascii_lowercase();
-    let status = serde_json::from_str::<serde_json::Value>(&output)
-        .ok()
-        .and_then(|v| v["status"].as_u64().or(v["statuscode"].as_u64()));
+    let status = worker_status(&output);
     let kind = if status == Some(403)
         || ["forbidden", "permission", "access denied", "http 403"]
             .iter()
