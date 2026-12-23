@@ -9,7 +9,7 @@ use crate::host::{Host, HostError};
 use crate::hydrate::BoatSessionState;
 use crate::lease::{self, LeasePolicy};
 use crate::manifest::{CONFIG_KEY, NAMESPACE, SESSIONS_NAMESPACE};
-use crate::store;
+use crate::{session, store};
 
 const HOT_SESSION_TRUST_MS: u64 = 25_000;
 const HOT_LEASE_SAFETY_MARGIN_MS: u64 = 30_000;
@@ -68,23 +68,6 @@ pub(crate) async fn try_hot_session<H: Host>(
     Ok(Some(existing))
 }
 
-pub(crate) async fn invalidate_hot_session<H: Host>(
-    host: &H,
-    session_id: &str,
-) -> Result<(), HostError> {
-    let Some(mut existing) =
-        store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, session_id).await?
-    else {
-        return Ok(());
-    };
-    if existing.verified_at_ms == 0 && existing.archive_after_ms.is_none() {
-        return Ok(());
-    }
-    existing.verified_at_ms = 0;
-    existing.archive_after_ms = None;
-    store::put(host, SESSIONS_NAMESPACE, session_id, &existing).await
-}
-
 pub(crate) async fn ensure_session_ready<H: Host>(
     host: &H,
     cfg: &mut BoatConfig,
@@ -120,8 +103,7 @@ pub(crate) async fn ensure_session_ready<H: Host>(
             machine_type: resolved,
             ..BoatSessionState::default()
         };
-        store::put(host, SESSIONS_NAMESPACE, req.session_id, &state).await?;
-        state
+        session::initialize(host, req.session_id, state).await?
     };
     reuse_or_resize_session(host, cfg, state, req, (&record, &intent)).await
 }
@@ -187,7 +169,7 @@ async fn reuse_or_resize_session<H: Host>(
     let target = intent.candidates.first().map_or("small", String::as_str);
     if client::is_active_state(&record.state) || client::is_waking_state(&record.state) {
         if intent.requested.is_some() && machine_rank(target) > machine_rank(&current) {
-            stop_before_resize(host, cfg, req.session_id, record, req.policy).await?;
+            stop_before_resize(host, cfg, req, &existing, record).await?;
             return resume_and_save_session(
                 host,
                 cfg,
@@ -203,8 +185,10 @@ async fn reuse_or_resize_session<H: Host>(
             record.clone()
         };
         if existing.machine_type != current {
-            existing.machine_type = current;
-            store::put(host, SESSIONS_NAMESPACE, req.session_id, &existing).await?;
+            existing = session::update(host, req.session_id, &existing, |state| {
+                state.machine_type.clone_from(&current);
+                Ok(())
+            }).await?;
         }
         return Ok(ReadySession {
             state: existing,
@@ -231,14 +215,14 @@ async fn reuse_or_resize_session<H: Host>(
 async fn stop_before_resize<H: Host>(
     host: &H,
     cfg: &BoatConfig,
-    session_id: &str,
+    req: &SessionReadyReq<'_>,
+    existing: &BoatSessionState,
     record: &BoatSandboxRecord,
-    policy: &LeasePolicy,
 ) -> Result<(), HostError> {
     let stopped = client::stop_sandbox(host, cfg, &record.id).await?;
-    let _ = invalidate_hot_session(host, session_id).await;
+    let _ = session::invalidate(host, req.session_id, existing).await;
     if stopped.is_some_and(|rec| lease::is_stopping_state(&rec.state)) {
-        let _ = lease::wait_for_vm_stopped(host, cfg, record, policy).await?;
+        let _ = lease::wait_for_vm_stopped(host, cfg, record, req.policy).await?;
     }
     Ok(())
 }
@@ -246,7 +230,7 @@ async fn stop_before_resize<H: Host>(
 async fn resume_and_save_session<H: Host>(
     host: &H,
     cfg: &mut BoatConfig,
-    mut existing: BoatSessionState,
+    existing: BoatSessionState,
     req: &SessionReadyReq<'_>,
     plan: (&[String], &str, &BoatSandboxRecord),
 ) -> Result<ReadySession, HostError> {
@@ -261,12 +245,14 @@ async fn resume_and_save_session<H: Host>(
         _ => lease::wait_for_vm_ready(host, cfg, record, req.policy).await?,
     };
     record_fallback_cap(host, cfg, target, &resolved).await;
-    existing.machine_type = resolved;
-    existing.helper_signature.clear();
-    existing.gh_bridge_revision.clear();
-    existing.verified_at_ms = 0;
-    existing.archive_after_ms = None;
-    store::put(host, SESSIONS_NAMESPACE, req.session_id, &existing).await?;
+    let existing = session::update(host, req.session_id, &existing, |state| {
+        state.machine_type.clone_from(&resolved);
+        state.helper_signature.clear();
+        state.gh_bridge_revision.clear();
+        state.verified_at_ms = 0;
+        state.archive_after_ms = None;
+        Ok(())
+    }).await?;
     Ok(ReadySession {
         state: existing,
         record: ready,

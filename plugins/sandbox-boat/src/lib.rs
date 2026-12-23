@@ -8,7 +8,9 @@ use nacho_boat_client::{host, lease, store};
 mod hydrate;
 
 mod manifest;
+mod session;
 mod sizing;
+mod sync;
 
 #[cfg(not(feature = "native"))]
 mod guest;

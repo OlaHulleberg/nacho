@@ -14,7 +14,7 @@ use crate::client::{self, BoatCommandRes, BoatConfig};
 use crate::host::{Host, HostError, call_json};
 use crate::manifest::WORKSPACE_ROOT;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BoatSessionState {
     pub sandbox_id: String,
     #[serde(default)]
@@ -39,11 +39,10 @@ pub(crate) struct BoatSessionState {
     pub verified_at_ms: u64,
     #[serde(default)]
     pub archive_after_ms: Option<u64>,
-}
-
-pub(crate) struct WorkspaceSync<'a> {
-    pub pending_deletes: &'a [String],
-    pub env: &'a BTreeMap<String, String>,
+    #[serde(default)]
+    pub sync_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<crate::sync::Phase>,
 }
 
 fn hydration_digest(hydration: &nacho_contracts::exec::RepoHydration) -> String {
@@ -172,17 +171,17 @@ struct DeferredSyncIo<'a, H: Host> {
     prefix: &'a str,
 }
 
-pub(crate) async fn ensure_workspace_synced<H: Host>(
+pub(crate) async fn stage_workspace<H: Host>(
     host: &H,
     cfg: &BoatConfig,
     session: &mut BoatSessionState,
     req: &ExecRequest,
-    sync: &WorkspaceSync<'_>,
+    pending_deletes: &[String],
 ) -> Result<(), HostError> {
     if req.workspace_deferred {
-        return ensure_deferred_synced(host, cfg, session, req, sync).await;
+        return stage_deferred(host, cfg, session, req, pending_deletes).await;
     }
-    let mut deleted: BTreeSet<_> = sync.pending_deletes.iter().collect();
+    let mut deleted: BTreeSet<_> = pending_deletes.iter().collect();
     deleted.extend(
         session
             .inputs
@@ -218,9 +217,8 @@ pub(crate) async fn ensure_workspace_synced<H: Host>(
     })
     .to_string();
     let revision = digest(update.as_bytes());
-    let staged = format!("/tmp/nacho-{revision}.json");
+    let staged = format!("/tmp/nacho-{}-{revision}.json", session.sync_epoch);
     client::write_file(host, cfg, &session.sandbox_id, &staged, &update).await?;
-    workspace_command(host, cfg, &session.sandbox_id, &revision, sync.env).await?;
     session.hydrated = true;
     session.revision = Some(revision);
     session.inputs = inputs;
@@ -287,6 +285,7 @@ fn deferred_sync_prefix(session_id: &str, session: &BoatSessionState, plan: &Def
     digest(
         json!({
             "session": session_id,
+            "epoch": session.sync_epoch,
             "previous": session.revision,
             "hydrated": session.hydrated,
             "hydration": &plan.hydration_signature,
@@ -322,6 +321,31 @@ fn next_chunk_batch(
     (paths, index)
 }
 
+async fn read_batch<H: Host>(
+    io: &DeferredSyncIo<'_, H>,
+    plan: &DeferredPlan,
+    paths: Vec<String>,
+) -> Result<BTreeMap<String, String>, HostError> {
+    let request = ReadFilesReq {
+        session_id: io.session_id.to_owned(),
+        paths,
+    };
+    let response: ReadFilesRes =
+        call_json(io.host, services::WORKSPACE, "read_files", &request).await?;
+    if response.files.len() != request.paths.len()
+        || request.paths.iter().any(|path| {
+            response.files.get(path)
+                .is_none_or(|text| digest(text) != plan.current[path].sha256)
+        })
+    {
+        return Err(HostError::new(
+            "boat_busy",
+            "Workspace changed during staging; retry the command",
+        ));
+    }
+    Ok(response.files)
+}
+
 async fn upload_deferred_chunks<H: Host>(
     io: &DeferredSyncIo<'_, H>,
     plan: &DeferredPlan,
@@ -331,13 +355,8 @@ async fn upload_deferred_chunks<H: Host>(
     while cursor < plan.changed.len() {
         let (batch, next) = next_chunk_batch(&plan.changed, &plan.current, cursor);
         cursor = next;
-        let request = ReadFilesReq {
-            session_id: io.session_id.to_owned(),
-            paths: batch,
-        };
-        let response: ReadFilesRes =
-            call_json(io.host, services::WORKSPACE, "read_files", &request).await?;
-        let text = serde_json::to_string(&response.files)
+        let files = read_batch(io, plan, batch).await?;
+        let text = serde_json::to_string(&files)
             .map_err(|error| HostError::new("serialize", error.to_string()))?;
         let path = format!("/tmp/nacho-{}-{}.json", io.prefix, chunks.len());
         client::write_file(io.host, io.cfg, io.sandbox_id, &path, &text).await?;
@@ -366,26 +385,21 @@ async fn load_deferred_payload<H: Host>(
         return Ok((BTreeMap::new(), Vec::new()));
     }
     if fits_inline_deferred(plan) {
-        let request = ReadFilesReq {
-            session_id: io.session_id.to_owned(),
-            paths: plan.changed.clone(),
-        };
-        let response: ReadFilesRes =
-            call_json(io.host, services::WORKSPACE, "read_files", &request).await?;
-        return Ok((response.files, Vec::new()));
+        let files = read_batch(io, plan, plan.changed.clone()).await?;
+        return Ok((files, Vec::new()));
     }
     let chunks = upload_deferred_chunks(io, plan).await?;
     Ok((BTreeMap::new(), chunks))
 }
 
-async fn ensure_deferred_synced<H: Host>(
+async fn stage_deferred<H: Host>(
     host: &H,
     cfg: &BoatConfig,
     session: &mut BoatSessionState,
     req: &ExecRequest,
-    sync: &WorkspaceSync<'_>,
+    pending_deletes: &[String],
 ) -> Result<(), HostError> {
-    let Some(plan) = deferred_plan(host, req, session, sync.pending_deletes).await? else {
+    let Some(plan) = deferred_plan(host, req, session, pending_deletes).await? else {
         return Ok(());
     };
     let sandbox_id = session.sandbox_id.clone();
@@ -410,9 +424,8 @@ async fn ensure_deferred_synced<H: Host>(
     let text = serde_json::to_string(&request)
         .map_err(|error| HostError::new("serialize", error.to_string()))?;
     let operation = digest(text.as_bytes());
-    let staged = format!("/tmp/nacho-{operation}.json");
+    let staged = format!("/tmp/nacho-{}-{operation}.json", session.sync_epoch);
     client::write_file(host, cfg, &sandbox_id, &staged, &text).await?;
-    workspace_command(host, cfg, &sandbox_id, &operation, sync.env).await?;
     session.hydrated = true;
     session.revision = Some(operation);
     session.inputs = plan

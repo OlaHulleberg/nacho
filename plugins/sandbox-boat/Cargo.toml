@@ -1,6 +1,6 @@
 [package]
 name = "nacho-sandbox-boat"
-version = "0.1.23"
+version = "0.1.24"
 edition = "2024"
 license = "MIT"
 description = "Boat.dev Linux VM sandbox provider plugin for Nacho's budget-aware sandbox pool."

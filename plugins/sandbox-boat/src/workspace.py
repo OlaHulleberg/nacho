@@ -235,11 +235,29 @@ def staged_chunks(request):
     return updates
 
 
-def sync(request, state, temp):
-    if state and state["revision"] == operation:
-        for path in request.get("chunks", []):
-            Path(path).unlink(missing_ok=True)
-        return
+def discard_staged(key):
+    staged = Path(f"/tmp/nacho-{key}.json")
+    if staged.exists():
+        data = staged.read_bytes()
+        staged.unlink()
+        if digest(data) == key.rsplit("-", 1)[-1]:
+            for path in json.loads(data).get("chunks", []):
+                Path(path).unlink(missing_ok=True)
+
+
+def verified_successor_delta(request, state):
+    # Older controllers could lose one completed sync. Only skip inputs if the
+    # exact predecessor + matching subset hashes to the committed VM revision.
+    if not request.get("rehydrate") and not request.get("chunks") and not request.get("deleted"):
+        files = request["files"]
+        synced = {k: v for k, v in files.items() if state["files"].get(k) == v}
+        candidate = json.dumps({**request, "files": synced}, ensure_ascii=False, separators=(",", ":"))
+        if synced and digest(candidate.encode()) == state["revision"]:
+            return {k: v for k, v in files.items() if k not in synced}
+    raise ValueError("Missing or stale workspace baseline")
+
+
+def sync(request, state, temp, revision):
     repo = request["hydration"] or {}
     updates = {**repo.get("untracked_files", {}), **request.get("files", {})}
     updates.update(staged_chunks(request))
@@ -254,8 +272,10 @@ def sync(request, state, temp):
         files = snapshot(directory)
         directory.replace(root)
     else:
-        if not state or state["revision"] != request["previous"] or not root.is_dir():
+        if not state or not root.is_dir():
             raise ValueError("Missing or stale workspace baseline")
+        if state["revision"] != request["previous"]:
+            updates = verified_successor_delta(request, state)
         files = state["files"]
         for name, new in updates.items():
             current = read(target(root, name))
@@ -277,7 +297,7 @@ def sync(request, state, temp):
             checkout_repo(root, repo)
     ensure_git_defaults(root)
     saved = temp / "baseline.json"
-    saved.write_text(json.dumps({"revision": operation, "files": files}))
+    saved.write_text(json.dumps({"revision": revision, "files": files}))
     saved.replace(baseline)
 
 
@@ -421,11 +441,23 @@ with root.with_name(".nacho-lock").open("a") as lock:
     saved = json.loads(baseline.read_bytes()) if baseline.exists() else None
     if operation == "changes":
         changes(saved)
+    elif operation.startswith("reconcile-"):
+        # Removing the unique manifest under the apply lock fences a delayed submitter.
+        discard_staged(operation.removeprefix("reconcile-"))
+        if saved and not root.is_dir():
+            raise ValueError("Missing workspace")
+        print(json.dumps(saved["revision"] if saved else None))
     else:
+        revision = operation.rsplit("-", 1)[-1]
+        if saved and saved["revision"] == revision and root.is_dir():
+            discard_staged(operation)
+            sys.exit(0)
         staged = Path(f"/tmp/nacho-{operation}.json")
+        if not staged.exists():
+            raise ValueError("Workspace sync superseded or staging unavailable")
         data = staged.read_bytes()
         staged.unlink()
-        if digest(data) != operation:
+        if digest(data) != revision:
             raise ValueError("Incomplete workspace upload")
         with tempfile.TemporaryDirectory(dir=root.parent) as tmp:
-            sync(json.loads(data), saved, Path(tmp))
+            sync(json.loads(data), saved, Path(tmp), revision)
