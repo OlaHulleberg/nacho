@@ -10,8 +10,9 @@ use std::time::Instant;
 use arrivals::arrivals;
 
 use gpui::{
-    AnyElement, Context, FollowMode, IntoElement, ListAlignment, ListState, ParentElement as _,
-    Pixels, Styled as _, Window, div, list, px,
+    AnyElement, Context, EntityId, FollowMode, InteractiveElement as _, IntoElement, ListAlignment,
+    ListState, ParentElement as _, Pixels, ScrollDelta, ScrollSource, Styled as _, Window, div,
+    list, px,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use nacho_contracts::ui::{
@@ -516,7 +517,12 @@ pub fn render_virtual_scroll(
             palette,
         };
         let row = view.update(cx, |this, cx| render_virtual_row(this, &spec, window, cx));
-        record_row_height(row, Rc::clone(&heights))
+        virtual_row(
+            row,
+            Rc::clone(&heights),
+            row_state.clone(),
+            view.entity_id(),
+        )
     })
     .size_full();
 
@@ -539,9 +545,34 @@ pub fn render_virtual_scroll(
     crate::render_anim::column_transition(child, args.id, metrics.max_width, metrics.pad_x, rctx)
 }
 
-fn record_row_height(row: AnyElement, heights: Rc<Cell<RowHeights>>) -> AnyElement {
+fn virtual_row(
+    row: AnyElement,
+    heights: Rc<Cell<RowHeights>>,
+    state: ListState,
+    view: EntityId,
+) -> AnyElement {
     div()
         .w_full()
+        .on_scroll(move |event, _, cx| {
+            let ScrollDelta::Pixels(delta) = event.delta else {
+                return;
+            };
+            if event.source != ScrollSource::Pointer || delta.y == px(0.) {
+                return;
+            }
+            let max = state.max_offset_for_scrollbar().y;
+            if max <= px(0.) || state.is_scrollbar_dragging() {
+                return;
+            }
+            let top = -state.scroll_px_offset_for_scrollbar().y;
+            let visible_top = top.min(max);
+            let target = (visible_top - delta.y).clamp(px(0.), max);
+            if target != visible_top {
+                state.scroll_by(target - top);
+                cx.notify(view);
+            }
+            cx.stop_propagation();
+        })
         .on_children_prepainted(move |bounds, _, _| {
             if let Some(row) = bounds.first() {
                 heights.set(heights.get().record(f32::from(row.size.height)));
@@ -558,6 +589,9 @@ fn check_boundary_triggers(
     on_near_end: Option<&UiActionTarget>,
 ) -> Vec<UiActionReq> {
     let mut actions = Vec::new();
+    if on_near_start.is_none() && on_near_end.is_none() {
+        return actions;
+    }
     let max_y = f32::from(entry.state.max_offset_for_scrollbar().y);
     if max_y <= 0.0 {
         return actions;
@@ -739,3 +773,6 @@ fn collect_virtual_scrolls_mut(node: &mut UiNode, out: &mut HashMap<String, Virt
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod scroll_tests;
