@@ -1,0 +1,59 @@
+name: Android CI
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/android*.yml
+      - packaging/android/**
+      - plugins/runtime-cloudflare/mobile/**
+      - plugins/runtime-cloudflare/worker/Cargo.toml
+      - plugins/provider-*/src/manifest.rs
+      - plugins/provider-*/src/preset.rs
+      - crates/nacho-contracts/**
+      - assets/nacho-logo.png
+      - rust-toolchain.toml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  debug:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/packaging/android/target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the Cloud protocol
+        working-directory: plugins/runtime-cloudflare/mobile
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --lib
+      - name: Check formatting and host tests
+        working-directory: packaging/android
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --lib
+      - name: Check Android code and package with a disposable debug key
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-linux-android
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          source packaging/android/env.sh
+          cargo clippy --locked --manifest-path packaging/android/Cargo.toml \
+            --target aarch64-linux-android --lib -- -D warnings
+          bash packaging/android/build.sh debug
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$CARGO_TARGET_DIR/apk/debug/Nacho-debug.apk"

@@ -1,0 +1,259 @@
+name: Android Release
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: android-latest
+  cancel-in-progress: false
+
+env:
+  VERSION_CODE: ${{ github.run_number }}
+  VERSION_NAME: 0.1.${{ github.run_number }}
+
+jobs:
+  build:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'OlaHulleberg/nacho' && github.event.repository.private == false &&
+      github.ref == 'refs/heads/main' && github.ref_protected
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/packaging/android/target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Build unsigned arm64 APK with the repository toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-linux-android
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          bash packaging/android/build.sh release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned.apk
+          path: packaging/android/target/apk/release/unsigned.apk
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  sign:
+    needs: build
+    permissions: {}
+    environment: android-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      sha256: ${{ steps.verify.outputs.sha256 }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned.apk
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Check unsigned package before using the signing key
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager "build-tools;35.0.0"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/zipalign" -c -P 16 4 unsigned.apk
+          if "$tools/apksigner" verify unsigned.apk >/dev/null 2>&1; then
+            echo "Refusing an already signed APK" >&2
+            exit 1
+          fi
+          info=$("$tools/aapt" dump badging unsigned.apk)
+          [[ "$info" == "package: name='app.getnacho.android' versionCode='$VERSION_CODE' versionName='$VERSION_NAME'"* ]]
+          [[ "$info" != *application-debuggable* ]]
+          grep -Fxq "native-code: 'arm64-v8a'" <<< "$info"
+          unzip -Z1 unsigned.apk | grep -Fx 'lib/arm64-v8a/libnacho_android.so'
+      - name: Sign with the pinned Android key
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          : "${KEYSTORE_BASE64:?}" "${KEYSTORE_PASSWORD:?}" "${KEY_ALIAS:?}" "${KEY_PASSWORD:?}"
+          [[ "$CERT_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          umask 077
+          keystore=$(mktemp "$RUNNER_TEMP/signing.XXXXXXXX")
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          unset KEYSTORE_BASE64
+          cert=$(keytool -exportcert -keystore "$keystore" -alias "$KEY_ALIAS" \
+            -storepass:env KEYSTORE_PASSWORD | sha256sum | cut -d ' ' -f1)
+          [[ "$cert" == "$CERT_SHA256" ]]
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign \
+            --ks "$keystore" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD \
+            --v4-signing-enabled false --out Nacho-arm64.apk unsigned.apk
+      - name: Verify signer, alignment and signed package
+        id: verify
+        shell: bash
+        env:
+          CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          apk=Nacho-arm64.apk
+          signature=$("$tools/apksigner" verify --verbose --print-certs "$apk")
+          grep -Fxq 'Number of signers: 1' <<< "$signature"
+          grep -Fxq "Signer #1 certificate SHA-256 digest: $CERT_SHA256" <<< "$signature"
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          info=$("$tools/aapt" dump badging "$apk")
+          [[ "$info" == "package: name='app.getnacho.android' versionCode='$VERSION_CODE' versionName='$VERSION_NAME'"* ]]
+          grep -Fxq "native-code: 'arm64-v8a'" <<< "$info"
+          digest=$(sha256sum "$apk" | cut -d ' ' -f1)
+          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Nacho-arm64.apk
+          path: Nacho-arm64.apk
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  publish:
+    needs: sign
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Nacho-arm64.apk
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Refresh only the android-latest release
+        shell: python
+        env:
+          SIGNED_SHA256: ${{ needs.sign.outputs.sha256 }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import hashlib
+          import json
+          import os
+          import re
+          from itertools import count
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+
+          env = os.environ
+          tag = "android-latest"
+          repo = env["GITHUB_REPOSITORY"]
+          api = f"https://api.github.com/repos/{repo}/releases"
+          code = int(env["VERSION_CODE"])
+          apk = "Nacho-arm64.apk"
+          signed = Path(apk).read_bytes()
+          digest = hashlib.sha256(signed).hexdigest()
+          if not 1 <= code <= 2100000000 or digest != env["SIGNED_SHA256"]:
+              raise SystemExit("Invalid versionCode or signed APK digest")
+          files = {apk: signed, apk + ".sha256": f"{digest}  {apk}\n".encode()}
+
+          def request(method, url, data=None, content_type="application/json"):
+              if isinstance(data, dict):
+                  data = json.dumps(data).encode()
+              req = Request(url, data=data, method=method, headers={
+                  "Content-Type": content_type, "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2026-03-10",
+              })
+              req.add_unredirected_header("Authorization", "Bearer " + env["GH_TOKEN"])
+              with urlopen(req, timeout=120) as response:
+                  if response.status != 204:
+                      return json.load(response)
+
+          # Include a draft left by an interrupted first publication.
+          policy = {"make_latest": "false", "prerelease": False}
+          for page in count(1):
+              batch = request("GET", f"{api}?per_page=100&page={page}")
+              release = next((r for r in batch if r["tag_name"] == tag), None)
+              if release:
+                  break
+              if len(batch) < 100:
+                  release = request("POST", api, {
+                      **policy, "tag_name": tag, "target_commitish": env["GITHUB_SHA"],
+                      "draft": True, "name": "Nacho Android", "body": "versionCode: 0",
+                  })
+                  break
+
+          previous = re.search(r"^versionCode: ([0-9]+)\s*$", release["body"] or "", re.M)
+          if release["tag_name"] != tag or release.get("immutable") or not previous:
+              raise SystemExit("Unexpected Android channel; check release settings and versionCode")
+          if int(previous[1]) >= code:
+              raise SystemExit("Refusing a stale versionCode; start a new dispatch")
+          url = f"{api}/{release['id']}"
+          upload = f"https://uploads.github.com/repos/{repo}/releases/{release['id']}/assets"
+          assets = {a["name"]: a for a in release["assets"]}
+
+          def remove(name):
+              if name in assets:
+                  request("DELETE", f"{api}/assets/{assets[name]['id']}")
+
+          def rename(asset, name):
+              request("PATCH", f"{api}/assets/{asset['id']}", {"name": name})
+
+          def verify(asset, data):
+              expected = "sha256:" + hashlib.sha256(data).hexdigest()
+              if asset["state"] != "uploaded" or asset["digest"] != expected:
+                  raise SystemExit("Release asset failed server-side digest verification")
+
+          # Keep both live downloads in place until both replacement uploads succeed.
+          staged = {}
+          for name, data in files.items():
+              remove(name + ".next")
+              mime = "application/vnd.android.package-archive" if name == apk else "text/plain"
+              staged[name] = request("POST", f"{upload}?name={name}.next", data, mime)
+              verify(staged[name], data)
+
+          # Reserve the code before the non-atomic rename so a retry cannot downgrade.
+          if release["draft"]:
+              policy["target_commitish"] = env["GITHUB_SHA"]
+          marker = f"versionCode: {code}"
+          request("PATCH", url, {**policy, "body": f"Updating Android downloads.\n\n{marker}"})
+          backups = {}
+          promoted = {}
+          try:
+              for name, asset in staged.items():
+                  remove(name + ".previous")
+                  if name in assets:
+                      rename(assets[name], name + ".previous")
+                      backups[name] = assets[name]
+                  rename(asset, name)
+                  promoted[name] = asset
+          except Exception:
+              for name, asset in promoted.items():
+                  rename(asset, name + ".next")
+              for name, asset in backups.items():
+                  rename(asset, name)
+              raise
+
+          for asset in backups.values():
+              request("DELETE", f"{api}/assets/{asset['id']}")
+          title = f"Nacho Android {env['VERSION_NAME']} (arm64)"
+          body = f"{marker}\n\nSource: {env['GITHUB_SHA']}\n\nAPK SHA-256: {digest}"
+          result = request("PATCH", url, {**policy, "draft": False, "name": title, "body": body})
+          if result["tag_name"] != tag or result["draft"] or result["prerelease"]:
+              raise SystemExit("Unexpected Android release state")
+          live = {a["name"]: a for a in result["assets"]}
+          for name, data in files.items():
+              verify(live[name], data)
+          print(result["html_url"])
