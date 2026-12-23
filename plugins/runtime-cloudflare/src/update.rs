@@ -1,5 +1,6 @@
 use nacho_contracts::runtime::RuntimeReadiness;
 use nacho_contracts::services;
+use nacho_contracts::storage::{KvCallLease, KvComparePutReq, KvDeleteReq, KvMutation, KvPutReq};
 use nacho_contracts::timer::ScheduleTimerReq;
 use nacho_contracts::ui::UiActionRes;
 use serde_json::{Value, json};
@@ -8,7 +9,7 @@ use crate::api::{
     self, CloudflareConfig, emit_sidebar_slots_updated, emit_updated, load_config,
     register_ready_inventory,
 };
-use crate::host::{Host, HostError, call_void};
+use crate::host::{Host, HostError, call_json, call_void};
 use crate::manifest::{
     CLEAR_UPDATE_NOTICE_TOPIC, CONFIG_KEY, ID, INVENTORY_KEY, NAMESPACE, UPDATE_UI_KEY,
 };
@@ -18,6 +19,7 @@ use crate::store;
 
 pub(crate) const UPDATE_TIMEOUT_MS: u64 = 600_000;
 pub(crate) const TIMEOUT_MESSAGE: &str = "Worker update timed out. Check the deployment and retry.";
+const ACTIVE_UPDATE: &str = "active_worker_update";
 const CLEAR_NOTICE_DELAY_MS: u64 = 6_000;
 const MAX_SIDEBAR_ERROR_CHARS: usize = 96;
 pub(crate) const MISSING_CLI_MESSAGE: &str =
@@ -36,13 +38,20 @@ pub(crate) async fn load_update_state<H: Host>(host: &H) -> WorkerUpdateState {
         .ok()
         .flatten()
         .unwrap_or_default();
-    if state.phase == WorkerUpdatePhase::Updating
-        && state
+    if state.phase == WorkerUpdatePhase::Updating {
+        let expired = state
             .expires_at_ms
-            .is_some_and(|at| at <= crate::release::now_ms())
-    {
-        state.phase = WorkerUpdatePhase::Failed;
-        state.message = Some(TIMEOUT_MESSAGE.into());
+            .is_some_and(|at| at <= crate::release::now_ms());
+        let owner = store::get::<bool, _>(host, NAMESPACE, ACTIVE_UPDATE).await;
+        if expired || matches!(owner, Ok(None)) {
+            state.phase = WorkerUpdatePhase::Failed;
+            let message = if expired {
+                TIMEOUT_MESSAGE
+            } else {
+                "Worker update interrupted. Check now to verify the deployed build."
+            };
+            state.message = Some(message.into());
+        }
     }
     state
 }
@@ -58,13 +67,37 @@ pub(crate) async fn clear_update_state<H: Host>(host: &H) {
     store::delete(host, NAMESPACE, UPDATE_UI_KEY).await;
 }
 
-pub(crate) async fn reset_stale_updating<H: Host>(host: &H) {
-    let mut state = load_update_state(host).await;
-    if state.phase == WorkerUpdatePhase::Updating {
-        state.phase = WorkerUpdatePhase::Idle;
-        state.message = None;
-        let _ = save_update_state(host, &state).await;
+async fn exclusive(
+    host: &impl Host,
+    operation: impl Future<Output = Result<UiActionRes, HostError>>,
+) -> Result<UiActionRes, HostError> {
+    let mut claim = KvMutation::ephemeral(KvComparePutReq {
+        write: KvPutReq {
+            namespace: NAMESPACE.into(),
+            key: ACTIVE_UPDATE.into(),
+            value: Value::Bool(true),
+        },
+        expected: None,
+    });
+    claim.lease = Some(KvCallLease {
+        on_drop: Some(CLEAR_UPDATE_NOTICE_TOPIC.into()),
+        ..Default::default()
+    });
+    let acquired: bool = call_json(host, services::STORAGE, "kv_compare_put", &claim).await?;
+    if !acquired {
+        return Ok(UiActionRes {
+            ok: true,
+            message: Some("Worker update already in progress.".into()),
+            data: json!({"deferred_busy":true}),
+        });
     }
+    let result = operation.await;
+    let release = KvMutation::ephemeral(KvDeleteReq {
+        namespace: NAMESPACE.into(),
+        key: ACTIVE_UPDATE.into(),
+    });
+    let _ = call_void(host, services::STORAGE, "kv_delete", &release).await;
+    result
 }
 
 pub(crate) async fn mark_updating<H: Host>(host: &H) {
@@ -132,6 +165,7 @@ pub(crate) async fn dismiss_worker_update<H: Host>(host: &H) -> Result<UiActionR
 pub(crate) async fn handle_clear_notice<H: Host>(host: &H) -> Result<(), HostError> {
     let mut state = load_update_state(host).await;
     if state.phase == WorkerUpdatePhase::Failed && state.expires_at_ms.is_some() {
+        refresh_registered_inventory(host, None).await;
         emit_sidebar_slots_updated(host).await;
     }
     if state.phase == WorkerUpdatePhase::Succeeded {
@@ -176,11 +210,17 @@ async fn check_release<H: Host>(host: &H, config: &mut CloudflareConfig) -> Resu
 }
 
 pub(crate) async fn check_worker<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    exclusive(host, check(host)).await
+}
+
+async fn check<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     let mut config = load_config(host).await?;
     config.available = None;
     let result = check_release(host, &mut config).await;
     let state = load_update_state(host).await;
-    if config.available.is_none() || state.phase != WorkerUpdatePhase::Idle {
+    if let Err(error) = &result {
+        mark_failed(host, &error.message).await;
+    } else if config.available.is_none() || state.phase != WorkerUpdatePhase::Idle {
         clear_update_state(host).await;
     }
     persist_ready(host, &config).await?;
@@ -208,6 +248,22 @@ pub(crate) async fn run_update_worker<H: Host>(
     host: &H,
     interactive: bool,
 ) -> Result<UiActionRes, HostError> {
+    run_with_start(host, interactive, || {}).await
+}
+
+pub(crate) async fn run_with_start(
+    host: &impl Host,
+    interactive: bool,
+    started: impl FnOnce(),
+) -> Result<UiActionRes, HostError> {
+    exclusive(host, apply(host, interactive, started)).await
+}
+
+async fn apply(
+    host: &impl Host,
+    interactive: bool,
+    started: impl FnOnce(),
+) -> Result<UiActionRes, HostError> {
     let Ok(config) = load_config(host).await else {
         return Ok(UiActionRes {
             ok: false,
@@ -216,6 +272,7 @@ pub(crate) async fn run_update_worker<H: Host>(
         });
     };
     mark_updating(host).await;
+    started();
     match deploy_and_persist(host, config.clone(), interactive).await {
         Ok(updated) => Ok(UiActionRes {
             ok: true,
@@ -244,7 +301,7 @@ pub(crate) async fn run_update_worker<H: Host>(
             })
         }
         Err(err) if !interactive && lacks_local_deploy_cli(&err.code) => {
-            clear_update_state(host).await;
+            mark_deferred(host, MISSING_CLI_MESSAGE).await;
             refresh_registered_inventory(host, Some(&config)).await;
             emit_sidebar_slots_updated(host).await;
             Ok(UiActionRes {

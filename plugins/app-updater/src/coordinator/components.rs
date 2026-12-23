@@ -41,14 +41,17 @@ pub(super) async fn apply_available<H: Host>(host: &H, pass: &mut Pass) -> Resul
     let failed = host.live().view().failed.clone();
     for entry in &entries {
         let key = entry.key();
-        if !entry.eligible() || entry.item.status != UpdateStatus::Available {
+        if !entry.eligible()
+            || !entry.item.can_apply
+            || entry.item.status != UpdateStatus::Available
+        {
             continue;
         }
         if failed.contains(&key) || !pass.selects(&key) {
             continue;
         }
-        let result = apply_ready(host, entry).await;
-        record(host, pass, entry, result);
+        let result = apply_ready(host, entry, true).await;
+        record(host, &mut pass.report, entry, result);
     }
     Ok(())
 }
@@ -59,16 +62,11 @@ async fn process<H: Host>(host: &H, pass: &mut Pass, entry: &Entry) -> Result<()
         return Ok(());
     }
     let result = check_and_apply(host, entry).await;
-    record(host, pass, entry, result);
+    record(host, &mut pass.report, entry, result);
     Ok(())
 }
 
-fn record<H: Host>(
-    host: &H,
-    pass: &mut Pass,
-    entry: &Entry,
-    result: Result<Outcome, String>,
-) {
+fn record<H: Host>(host: &H, report: &mut Report, entry: &Entry, result: Result<Outcome, String>) {
     let key = entry.key();
     let label = entry.item.label.clone();
     let mut view = host.live().view();
@@ -76,14 +74,14 @@ fn record<H: Host>(
     view.failed.remove(&key);
     view.deferred.remove(&key);
     match result {
-        Ok(Outcome::Applied) => pass.report.updated.push(label),
+        Ok(Outcome::Applied) => report.updated.push(label),
         Ok(Outcome::DeferredBusy) => {
             view.deferred.insert(key);
-            pass.report.deferred.push(label);
+            report.deferred.push(label);
         }
         Err(error) => {
             view.failed.insert(key);
-            pass.report.failed.push(format!("{label}: {error}"));
+            report.failed.push(format!("{label}: {error}"));
         }
         _ => {}
     }
@@ -96,7 +94,7 @@ async fn check_and_apply<H: Host>(host: &H, entry: &Entry) -> Result<Outcome, St
         BTreeSet::new(),
     )
     .await;
-    let checked = managed::request(host, entry, "check").await?;
+    let checked = managed::request(host, entry, "check", false).await?;
     if checked != Outcome::Applied {
         return Ok(checked);
     }
@@ -109,17 +107,38 @@ async fn check_and_apply<H: Host>(host: &H, entry: &Entry) -> Result<Outcome, St
     if !fresh.eligible() || !fresh.item.can_apply || fresh.item.status != UpdateStatus::Available {
         return Ok(Outcome::Skipped);
     }
-    apply_ready(host, &fresh).await
+    apply_ready(host, &fresh, true).await
 }
 
-async fn apply_ready<H: Host>(host: &H, entry: &Entry) -> Result<Outcome, String> {
+pub(super) async fn retry_runtime<H: Host>(
+    host: &H,
+    key: &str,
+    report: &mut Report,
+) -> Result<Value, HostError> {
+    let entries = managed::list(host, true, None).await;
+    let entry = entries
+        .iter()
+        .find(|e| e.key() == key && e.retryable_runtime())
+        .ok_or_else(|| HostError::new("stale", "Check for updates again."))?;
+    let result = apply_ready(host, entry, false).await;
+    record(host, report, entry, result.clone());
+    result
+        .map(|_| Value::Null)
+        .map_err(|message| HostError::new("update_failed", message))
+}
+
+async fn apply_ready<H: Host>(
+    host: &H,
+    entry: &Entry,
+    background: bool,
+) -> Result<Outcome, String> {
     progress(
         host,
         format!("Updating {}…", entry.item.label),
         BTreeSet::from([entry.key()]),
     )
     .await;
-    let result = managed::request(host, entry, "apply").await?;
+    let result = managed::request(host, entry, "apply", background).await?;
     if result == Outcome::Applied {
         state::change(host, |st| {
             st.record(

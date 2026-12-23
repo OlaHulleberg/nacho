@@ -124,6 +124,12 @@ impl Entry {
     pub fn eligible(&self) -> bool {
         self.item.auto_update && self.checkable()
     }
+    pub fn retryable_runtime(&self) -> bool {
+        self.item.category == "Runtime"
+            && self.item.status == UpdateStatus::Failed
+            && self.item.can_apply
+            && self.item.remote_auto_update.is_none()
+    }
     fn checkable(&self) -> bool {
         !matches!(
             self.item.status,
@@ -134,7 +140,10 @@ impl Entry {
 
 pub(crate) fn check_groups(entries: &[Entry]) -> Vec<(String, Vec<&Entry>)> {
     let mut groups: Vec<(String, Vec<&Entry>)> = Vec::new();
-    for entry in entries.iter().filter(|entry| entry.checkable()) {
+    for entry in entries.iter().filter(|entry| {
+        entry.checkable()
+            || (entry.item.category == "Runtime" && entry.item.status == UpdateStatus::Updating)
+    }) {
         if let Some((_, items)) = groups.iter_mut().find(|(svc, _)| svc == &entry.service) {
             items.push(entry);
         } else {
@@ -268,10 +277,11 @@ pub(crate) async fn request<H: Host>(
     host: &H,
     entry: &Entry,
     method: &str,
+    background: bool,
 ) -> Result<ManagedUpdateOutcome, String> {
     let req = ManagedUpdateReq {
         id: entry.item.id.clone(),
-        background: method != "check",
+        background,
         ids: Vec::new(),
     };
     let result: ManagedUpdateRes = call_json(host, &entry.service, method, &req)

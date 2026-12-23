@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use nacho_contracts::runtime::{ComputeSessionReq, RemoteGitDiffReq};
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
@@ -15,7 +15,6 @@ pub struct RuntimeCloudflareNativePlugin {
     ctx: Mutex<Option<Context>>,
     cache: RemoteCache,
     sync_lock: tokio::sync::Mutex<()>,
-    update_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl RuntimeCloudflareNativePlugin {
@@ -24,7 +23,6 @@ impl RuntimeCloudflareNativePlugin {
             ctx: Mutex::new(None),
             cache: RemoteCache::default(),
             sync_lock: tokio::sync::Mutex::new(()),
-            update_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -162,13 +160,6 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
             } else {
                 None
             };
-            let _update = if service == crate::manifest::UPDATE_SERVICE
-                && matches!(method, "check" | "apply")
-            {
-                Some(self.update_lock.lock().await)
-            } else {
-                None
-            };
             if service == SERVICE
                 && let Some(cached) = self.try_cached(ctx.clone(), method, &value).await?
             {
@@ -239,37 +230,47 @@ impl RuntimeCloudflareNativePlugin {
         if action != "update_worker" {
             return Ok(None);
         }
-        let out = self
-            .start_background_update(ctx)
+        let out = Self::start_background_update(ctx)
             .await
             .map_err(kernel_error)?;
         Ok(Some(Payload::json(&out)?))
     }
 
-    async fn start_background_update(&self, ctx: Context) -> Result<UiActionRes, HostError> {
-        let Ok(guard) = self.update_lock.clone().try_lock_owned() else {
-            return Ok(UiActionRes {
-                ok: true,
-                message: Some("Cloudflare Worker update already in progress.".to_owned()),
-                data: json!({ "updating": true }),
+    async fn start_background_update(ctx: Context) -> Result<UiActionRes, HostError> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        tokio::spawn(nacho_kernel::dispatch::in_plugin_scope(ID, async move {
+            let host = ContextHost::new(ctx);
+            let mut reply = Some(sender);
+            let deploy = update::run_with_start(&host, true, || {
+                if let Some(sender) = reply.take() {
+                    let _ = sender.send(Ok(UiActionRes {
+                        ok: true,
+                        message: Some("Updating Cloudflare Worker...".to_owned()),
+                        data: json!({ "updating": true }),
+                    }));
+                }
             });
-        };
-        let host = ContextHost::new(ctx.clone());
-        update::mark_updating(&host).await;
-        tokio::spawn(async move {
-            let _guard = guard;
-            let bg_host = ContextHost::new(ctx);
             let limit = std::time::Duration::from_millis(update::UPDATE_TIMEOUT_MS);
-            let deploy = update::run_update_worker(&bg_host, true);
-            if tokio::time::timeout(limit, deploy).await.is_err() {
-                update::mark_failed(&bg_host, update::TIMEOUT_MESSAGE).await;
+            let result = match tokio::time::timeout(limit, deploy).await {
+                Ok(result) => result,
+                Err(_) => {
+                    update::mark_failed(&host, update::TIMEOUT_MESSAGE).await;
+                    Err(HostError::new(
+                        "cloudflare_timeout",
+                        update::TIMEOUT_MESSAGE,
+                    ))
+                }
+            };
+            if let Some(sender) = reply {
+                let _ = sender.send(result);
             }
-        });
-        Ok(UiActionRes {
-            ok: true,
-            message: Some("Updating Cloudflare Worker...".to_owned()),
-            data: json!({ "updating": true }),
-        })
+        }));
+        receiver.await.map_err(|_| {
+            HostError::new(
+                "cloudflare_update",
+                "Worker update interrupted before startup.",
+            )
+        })?
     }
 
     async fn try_cached(
