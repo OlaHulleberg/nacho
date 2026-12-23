@@ -73,12 +73,20 @@ fn run_workspace(
     let operation = digest_hex(&raw);
     let staged = PathBuf::from(format!("/tmp/nacho-{operation}.json"));
     std::fs::write(&staged, &raw).unwrap();
+    run_operation(root, &operation, env)
+}
+
+fn run_operation(
+    root: &Path,
+    operation: &str,
+    env: &[(&str, &str)],
+) -> Result<Value, String> {
     let script = include_str!("workspace.py");
     let output = Command::new("python3")
         .arg("-c")
         .arg(script)
         .arg(root)
-        .arg(&operation)
+        .arg(operation)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -165,6 +173,50 @@ fn workspace_recovers_missing_branch_and_rejects_stale_or_unsafe_writes() {
         });
         assert!(run_workspace(&root, &symlink_update, &[]).is_err());
     }
+}
+
+#[test]
+fn identical_applies_share_one_manifest_and_preserve_dirty_edits() {
+    if !python_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    let payload = initial_payload(Value::Null, json!({"file": dir.path()})).to_string();
+    let revision = digest_hex(&payload);
+    let path = format!("/tmp/nacho-{revision}.json");
+    std::fs::write(&path, payload).unwrap();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| run_operation(&root, &revision, &[]));
+        run_operation(&root, &revision, &[]).unwrap();
+        first.join().unwrap().unwrap();
+    });
+    std::fs::write(root.join("file"), "dirty").unwrap();
+    run_operation(&root, &revision, &[]).unwrap();
+    assert_eq!(std::fs::read_to_string(root.join("file")).unwrap(), "dirty");
+    assert!(!Path::new(&path).exists());
+}
+
+#[test]
+fn reconciliation_fences_an_unstarted_apply_without_resetting_the_checkout() {
+    if !python_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    let first = initial_payload(Value::Null, json!({"file": dir.path()}));
+    run_workspace(&root, &first, &[]).unwrap();
+    let previous = digest_hex(&first.to_string());
+    let payload = json!({
+        "initial": false, "previous": previous, "hydration": null, "files": {"other": "late"}
+    }).to_string();
+    let revision = digest_hex(&payload);
+    std::fs::write(format!("/tmp/nacho-{revision}.json"), payload).unwrap();
+    let observed = run_operation(&root, &format!("reconcile{revision}"), &[]).unwrap();
+    assert_eq!(observed, previous);
+    assert!(run_operation(&root, &revision, &[]).is_err());
+    assert!(!root.join("other").exists());
+    assert!(root.join("file").exists());
 }
 
 fn install_helper_scripts(helper: &Path, helper_source: &str) {
