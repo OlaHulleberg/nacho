@@ -57,6 +57,22 @@
   border-radius: 16px;
 }
 
+#android {
+  scroll-margin-top: 88px;
+  grid-template-columns: minmax(210px, 1fr) 2fr auto;
+}
+
+.platform-note, [data-android-status] {
+  margin: 0;
+  text-wrap: balance;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.platform-note span {
+  white-space: nowrap;
+}
+
 .platform-card.is-detected {
   border-color: var(--orange);
 }
@@ -229,6 +245,9 @@
   }
   .platform-card {
     display: block;
+  }
+  .platform-note {
+    margin-top: 12px;
   }
   .platform-files {
     display: grid;

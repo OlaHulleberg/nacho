@@ -54,7 +54,7 @@ writeOut(
   "download/index.html",
   renderPage({
     title: "Download",
-    description: "Download Nacho for macOS, Linux, and Windows from GitHub Releases.",
+    description: "Download Nacho for macOS, Linux, Windows, and Android from GitHub Releases.",
     activeNav: "download",
     bodyClass: "download",
     canonicalPath: "/download/",
@@ -79,9 +79,9 @@ const docItems = DOC_NAV.filter((item) => item.slug);
 const searchIndex = [
   {
     doc: "Product",
-    heading: "Download Nacho (macOS, Linux, Windows)",
+    heading: "Download Nacho (macOS, Linux, Windows, Android)",
     href: "/download/",
-    text: "Direct GitHub Releases download for macOS Apple Silicon & Intel (.dmg), Linux (.AppImage, .deb, .flatpak), Windows x64 (.exe), signed in-app auto-updates, and build from source.",
+    text: "Direct GitHub Releases download for macOS Apple Silicon & Intel (.dmg), Linux (.AppImage, .deb, .flatpak), Windows x64 (.exe), and Android 8.0+ (signed arm64-v8a APK, SHA-256 checksum, cloud threads only). Signed desktop auto-updates and build from source.",
   },
 ];
 
