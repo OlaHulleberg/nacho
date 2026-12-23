@@ -7,6 +7,10 @@
 
 Do not use `/releases/latest` for Android. Creation and updates explicitly set `make_latest: "false"` so the repository’s Latest designation stays with desktop. This workflow does not publish a desktop manifest, change another release or distribute through a store.
 
+## Compatibility gate
+
+This integration is a draft, not a release candidate. Before signing, verify the target Worker advertises `device_ui_v1` and complete the [shared renderer and paired-device acceptance checks](../packaging/android/README.md#parity-checks-and-limits). API 6 alone is insufficient. The APK workflow does not deploy the Worker. Verification of the superseded standalone Android chat client does not count toward this gate.
+
 ## Before the first release
 
 1. Protect `main` in the public `OlaHulleberg/nacho` repository. Require review of the workflow, packaging scripts and locked dependencies. Reserve `android-latest` for this workflow. The repository must permit a mutable rolling release and allow the publishing job’s `GITHUB_TOKEN` to write contents.

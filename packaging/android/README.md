@@ -1,15 +1,22 @@
-# Nacho Android · Cloud beta
+# Nacho Android · shared GPUI client (draft, not for release)
 
-This is a native Rust GPUI client, not a local Nacho runtime. The [Cloud client](../../plugins/runtime-cloudflare/mobile) speaks the Worker protocol using `nacho-contracts`; execution, tools, providers and workspaces stay remote. The Android build pins [gpui-mobile](https://github.com/itsbalamurali/gpui-mobile/tree/a6d4262a4d2b5cb75faf609b9e325e4df08f78c4) for the platform, IME, clipboard and document picker. Its optional embedded-view factories are not packaged. The local Java glue reports keyboard overlap for edge-to-edge displays and accepts lifecycle calls for an empty set of embedded views.
+After pairing, Android mounts the same [NachoApp](../../crates/nacho-gpui/src/app/mod.rs) and [primitive renderer](../../crates/nacho-gpui/src/ui_renderer.rs) used on desktop. The GPUI library's default `desktop` feature supplies local boot, desktop networking, audio and desktop integrations. Android disables it. There is no second chat view, transcript parser, per-provider picker, local kernel, Wasmtime, execution engine or WebView in the APK.
+
+- [Worker UI host](../../plugins/runtime-cloudflare/worker/src/worker_app/boot.rs): the existing UI registry, shell, sidebar, conversation, workbench and theme plugins build the tree. An authenticated device gets its own UI state. Thread data comes from the Cloud account index and the owning session objects, not the phone's storage.
+- [Client](../../plugins/runtime-cloudflare/mobile): after enrollment, use `GET /ui/device`, `GET /ui/device/update?since=<version>` and `POST /ui/device/action` with the device bearer token. The renderer applies `UiSnapshot` and `UiUpdateRes` and sends the original `UiActionReq`. A root composed by the registry is required; `include_surfaces: false` omits redundant surfaces, not the root. Neither the separate settings object at `/ui` nor a single session’s `/sessions/:id/ui` is an account-wide client.
+- [Layout](../../crates/nacho-gpui/src/render_layout/responsive.rs): the same GPUI window switches to one pane below 960 logical pixels and compact controls below 600. Plugins mark panes and supply their labels. Navigation changes which parts are visible, not the underlying thread, plugin actions, palette or draft identity.
+- [Plugin client context](../../docs/ui-client-context.md): Android reports `android`, `mobile` and `touch` even in a wide window. The coarse viewport class changes with the usable logical width; desktop uses the same breakpoints.
+- [Platform adapter](src/app/backend.rs): [gpui-mobile](https://github.com/itsbalamurali/gpui-mobile/tree/a6d4262a4d2b5cb75faf609b9e325e4df08f78c4) supplies the Android backend, IME, clipboard and document picker. Java glue reports keyboard overlap and handles lifecycle hooks; the optional embedded-view factories are not packaged.
 
 ## Connect
 
-1. Start with a working R2-backed Nacho Cloud account and sync providers or connect remote harnesses on desktop. Follow the [desktop pairing helper](../../plugins/runtime-cloudflare/mobile-pair/README.md) to issue a five-minute, single-use code. Do not paste an API key, bootstrap token or device secret.
-2. On the phone choose **Paste pairing code** with the full JSON (`origin`, `challenge_id`, `nonce`) or **Import QR image** with a local screenshot. Verify that the displayed HTTPS origin is your Worker **before** tapping **Pair device**. Clear the clipboard, terminal and any saved images afterwards.
-3. Open or create a Cloud thread. Tap the model name or **Select model** to choose a synced model/account or a ready remote harness. If a saved selection cannot be matched safely, choose explicitly. Tap **Send**, use **Steer** or **Stop** during a turn, or **Refresh** to rejoin. Read pending approvals before responding. Check history before resending a recovered draft: an interrupted request may have reached the server.
-4. **Sign out** deletes the local login, not remote history. Follow [device revocation](../../plugins/runtime-cloudflare/mobile-pair/README.md#cancel-or-revoke) separately for lost devices or exposed codes.
+1. Use a working R2-backed Nacho Cloud account. The Worker must advertise `device_ui_v1` (introduced in this branch, Worker 0.1.52, API 6). An older Worker must be updated before pairing. There is no fallback to a different Android interface. An APK installation does not update the Worker.
+2. Configure providers or remote harnesses on desktop. Use the [desktop pairing helper](../../plugins/runtime-cloudflare/mobile-pair/README.md) to issue a five-minute single-use code. Do not paste an API key, bootstrap token or device secret.
+3. Choose **Paste pairing code** with the full JSON (`origin`, `challenge_id`, `nonce`) or **Import QR image** with a saved screenshot. Verify the HTTPS origin **before** tapping **Pair device**. Clear the clipboard and remove saved images afterwards.
+4. Use the shared sidebar to switch threads. Check history before resending after an interruption: a request may have reached the server. Reconnecting does not replay the action.
+5. At the root, use Android **Back** to open device sign-out. Signing out deletes the local login, not remote history. Follow [device revocation](../../plugins/runtime-cloudflare/mobile-pair/README.md#cancel-or-revoke) separately for lost devices or exposed codes.
 
-Pairing codes are not persisted. Only the Worker origin and device token are saved as a mode-0600 file in Android private internal storage, not in external storage or the APK. Backups and transfer are disabled. This is sandbox protection, not a hardware-backed keystore. Synced provider settings may contain keys; the client uses them in memory to identify configured accounts and does not include them in turn requests. Provider defaults come from the Worker’s provider plugin metadata at build time. HTTP redirects, plaintext transport and automatic POST retries are disabled.
+Only the Worker origin and device token are saved in a mode-0600 file in private app storage. Backups and transfer are disabled. This is sandbox protection, not a hardware-backed keystore. The protocol client disallows redirects, plaintext origins and automatic POST retries.
 
 ## Build and verify locally
 
@@ -40,9 +47,18 @@ source packaging/android/env.sh
 cargo clippy --manifest-path packaging/android/Cargo.toml --locked --target aarch64-linux-android --lib -- -D warnings
 ```
 
-## Beta limits
+## Parity checks and limits
 
-- QR import uses the system file picker, not a live camera. One PNG, JPEG or WebP image up to 5 MiB can be attached per message. No arbitrary files, audio capture or downloads; historical attachments show metadata.
-- The transcript displays text, fenced code, bounded tool previews and highlighted diffs, not a full editor. It shows root history, not the full subagent tree. Only ordinary pending approval decisions are actionable, not questionnaires or plugin-specific UI actions.
-- There is no background service, notification delivery, offline queue or durable draft cache. History refreshes on open, after a stream or on demand. Interrupted streams retry status and reattach without replaying the prompt. A phone disconnect does not stop a remote turn.
-- No local agents, deployment, provider setup, workspace management or desktop plugin administration. Use desktop for these operations and to sync changed configuration.
+Run the real plugin/GPUI resize test from the repository root, with desktop GPUI build dependencies installed:
+
+```sh
+cargo test --manifest-path crates/nacho-gpui/Cargo.toml --locked --test viewport
+cargo test --manifest-path crates/nacho-gpui/Cargo.toml --locked
+cargo test --manifest-path plugins/runtime-cloudflare/worker/Cargo.toml --locked
+```
+
+The viewport test uses an in-process test host, not a deployed Worker. It selects a thread, edits the real composer, switches theme via the plugin action at both widths, checks the painted canvas and verifies the same thread and draft survive. The Android CI dependency check also rejects desktop host, kernel, Wasmtime, CPAL and desktop GPUI platform dependencies in the ARM64 graph.
+
+Before release, separately validate an enrolled Worker and a physical ARM64 device: two devices with independent selections, create/switch/archive, configured model, image, streamed response, steer/stop, approval, resume, sign-out and revocation. Check portrait and landscape with the IME open. A desktop driver alone does not establish Worker parity.
+
+QR import uses a saved image, not the camera. The portable renderer supports inline images when enabled by the plugin; desktop file upload/download and microphone capture are not available. Drafts are in memory, not a persistent offline queue. No background service, push notifications, local execution, or deployment runs on the phone.
