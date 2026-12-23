@@ -2,7 +2,7 @@ use super::*;
 use nacho_contracts::http::{HttpWatchReq, HttpWatchRes, HttpWatchTransport};
 
 mod turn;
-pub(crate) use turn::busy;
+pub(crate) use turn::{adopt_orphaned, busy};
 pub(super) use turn::{apply_active, reconcile};
 
 const ACCOUNT: &str = "account";

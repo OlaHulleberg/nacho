@@ -471,3 +471,115 @@ fn github_proxy_is_restricted_to_the_github_plugin() {
         );
     }
 }
+
+fn seed_orphaned_cloud_thread(host: &FakeHost, id: &str) {
+    let mut store = host.store.lock().unwrap();
+    store.insert(
+        ("runtime_threads".to_owned(), id.to_owned()),
+        json!("cloudflare"),
+    );
+    store.insert(
+        ("loop_status".to_owned(), id.to_owned()),
+        json!({"session_id": id, "running": true, "step": 0, "detail": "Running git status"}),
+    );
+    store.insert(
+        ("ui_state".to_owned(), "studio".to_owned()),
+        json!({"active_view": "chat", "selected_session_id": id}),
+    );
+}
+
+#[test]
+fn mount_reattaches_turn_watch_for_orphaned_cloud_turn_after_restart() {
+    let host = with_config();
+    seed_orphaned_cloud_thread(&host, "thread-orphan-restart");
+    block_on(api::mount(&host)).unwrap();
+    let turn_watch = host
+        .watches
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|watch| watch["key"] == "turn")
+        .cloned()
+        .expect("expected turn watch after restart");
+    assert_eq!(turn_watch["session_id"], "thread-orphan-restart");
+    assert_eq!(
+        turn_watch["url"],
+        format!("{}/sessions/thread-orphan-restart/turn/stream", worker_url())
+    );
+}
+
+#[test]
+fn hello_adopts_active_orphan_clears_finished_orphan_and_preserves_live_writer() {
+    let host = with_config();
+    seed_orphaned_cloud_thread(&host, "thread-active");
+    {
+        let mut store = host.store.lock().unwrap();
+        store.insert(
+            ("runtime_threads".to_owned(), "thread-finished".to_owned()),
+            json!("cloudflare"),
+        );
+        store.insert(
+            ("loop_status".to_owned(), "thread-finished".to_owned()),
+            json!({"session_id": "thread-finished", "running": true, "step": 0}),
+        );
+        store.insert(
+            ("runtime_threads".to_owned(), "thread-live".to_owned()),
+            json!("cloudflare"),
+        );
+        store.insert(
+            ("loop_status".to_owned(), "thread-live".to_owned()),
+            json!({"session_id": "thread-live", "running": true, "step": 0}),
+        );
+    }
+    *host.writer.lock().unwrap() = Some("thread-live".to_owned());
+    block_on(api::mount(&host)).unwrap();
+    let frame = json!({
+        "key": "account",
+        "generation": 1,
+        "kind": "message",
+        "data": json!({"type": "hello", "rev": 1, "active_sessions": ["thread-active"]}).to_string()
+    });
+    block_on(api::handle_event(
+        &host,
+        &crate::profile_sync::watch_topic(),
+        frame,
+    ))
+    .unwrap();
+    let active = host.stored("loop_status", "thread-active").unwrap();
+    assert_eq!(active["running"], true);
+    assert_eq!(active["owner"], "remote");
+    let finished = host.stored("loop_status", "thread-finished").unwrap();
+    assert_eq!(finished["running"], false);
+    let live = host.stored("loop_status", "thread-live").unwrap();
+    assert_eq!(live["running"], true);
+    assert!(live["owner"].is_null());
+}
+
+#[test]
+fn turn_status_probe_reattaches_when_remote_turn_is_still_running() {
+    let host = with_config();
+    seed_orphaned_cloud_thread(&host, "thread-probe-reattach");
+    *host.http.lock().unwrap() = Some(json!({
+        "status": 200,
+        "headers": {},
+        "body": json!({"session_id": "thread-probe-reattach", "running": true, "step": 2, "detail": "Thinking..."}).to_string()
+    }));
+    let res = dispatch(
+        &host,
+        "turn_status",
+        json!({"session_id": "thread-probe-reattach"}),
+    )
+    .unwrap();
+    assert_eq!(res["running"], true);
+    let status = host.stored("loop_status", "thread-probe-reattach").unwrap();
+    assert_eq!(status["owner"], "remote");
+    let turn_watch = host
+        .watches
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|watch| watch["key"] == "turn")
+        .cloned()
+        .expect("expected turn watch from probe");
+    assert_eq!(turn_watch["session_id"], "thread-probe-reattach");
+}

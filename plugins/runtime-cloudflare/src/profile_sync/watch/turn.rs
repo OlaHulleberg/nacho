@@ -45,6 +45,10 @@ async fn update(host: &impl Host, id: &str, old: Value, running: bool) -> Result
     Ok(changed)
 }
 
+fn watchable_owner(state: &Value) -> bool {
+    state["owner"] == "remote" || state["owner"].is_null()
+}
+
 pub(super) async fn hint(host: &impl Host, id: &str, running: bool) -> Result<bool, HostError> {
     if !assigned(host, id).await? {
         return Ok(false);
@@ -54,10 +58,11 @@ pub(super) async fn hint(host: &impl Host, id: &str, running: bool) -> Result<bo
         return Ok(false);
     }
     let root = crate::profile_sync::root_session_id(host, id).await?;
-    if old["owner"] != "remote"
-        && (old["running"] == true || !running)
-        && Watch::read(host, TURN).await?.session.as_deref() != Some(root.as_str())
-    {
+    let watched = Watch::read(host, TURN).await?.session.as_deref() == Some(root.as_str());
+    if old["owner"] == "local" && !watched {
+        return Ok(false);
+    }
+    if !running && old["running"] != true && old["owner"] != "remote" && !watched {
         return Ok(false);
     }
     update(host, id, old, running).await
@@ -74,7 +79,8 @@ pub(in crate::profile_sync) async fn apply_active(
     let watched = Watch::read(host, TURN).await?.session;
     let mut changed = false;
     for (id, state) in collections::list(host, "loop_status").await? {
-        if (state["owner"] == "remote" || watched.as_ref() == Some(&id))
+        let orphan_running = state["running"] == true && state["owner"].is_null();
+        if (state["owner"] == "remote" || watched.as_ref() == Some(&id) || orphan_running)
             && !active.contains(id.as_str())
         {
             changed |= hint(host, &id, false).await?;
@@ -112,12 +118,11 @@ async fn selected(host: &impl Host) -> Result<Option<String>, HostError> {
     Ok(Some(id))
 }
 
-async fn remote_running(host: &impl Host, id: &str, watch: Option<&Watch>) -> Result<bool, HostError> {
+async fn remote_running(host: &impl Host, id: &str) -> Result<bool, HostError> {
     let state = status(host, id).await?;
-    let remote = state["owner"] == "remote"
-        || state["owner"].is_null()
-            && watch.is_some_and(|watch| watch.session.as_deref() == Some(id));
-    Ok(state["running"] == true && remote && !local_writer(host, id, &state).await)
+    Ok(state["running"] == true
+        && watchable_owner(&state)
+        && !local_writer(host, id, &state).await)
 }
 
 async fn descendants_running(host: &impl Host, root: &str) -> Result<bool, HostError> {
@@ -128,7 +133,7 @@ async fn descendants_running(host: &impl Host, root: &str) -> Result<bool, HostE
         let resolved = crate::profile_sync::root_session_id(host, &id).await?;
         if resolved != root
             || state["running"] != true
-            || state["owner"] != "remote"
+            || !watchable_owner(&state)
             || local_writer(host, &id, &state).await
         {
             continue;
@@ -138,14 +143,14 @@ async fn descendants_running(host: &impl Host, root: &str) -> Result<bool, HostE
     Ok(false)
 }
 
-async fn desired(host: &impl Host, watch: &Watch) -> Result<Option<String>, HostError> {
+async fn desired(host: &impl Host) -> Result<Option<String>, HostError> {
     let Some(id) = selected(host).await? else {
         return Ok(None);
     };
     if !assigned(host, &id).await? {
         return Ok(None);
     }
-    if remote_running(host, &id, Some(watch)).await? || descendants_running(host, &id).await? {
+    if remote_running(host, &id).await? || descendants_running(host, &id).await? {
         return Ok(Some(id));
     }
     Ok(None)
@@ -176,7 +181,7 @@ pub(super) async fn attach(
     mut watch: Watch,
     retry: bool,
 ) -> Result<(), HostError> {
-    let next = desired(host, &watch).await?;
+    let next = desired(host).await?;
     if next == watch.session {
         if !retry {
             return Ok(());
@@ -237,7 +242,7 @@ pub(super) async fn closed(
     }
     if matches!(data["terminal"].as_str(), Some("done" | "error" | "idle")) {
         finish_terminal(host, c, &watch, id, data["caught_up"] == true).await?;
-    } else if desired(host, &watch).await? == watch.session {
+    } else if desired(host).await? == watch.session {
         watch.backoff(host, TURN).await?;
     } else {
         remember(host, id).await?;
@@ -245,6 +250,11 @@ pub(super) async fn closed(
         reconcile(host, c).await?;
     }
     Ok(())
+}
+
+pub(crate) async fn adopt_orphaned(host: &impl Host, c: &CloudflareConfig, id: &str) {
+    let _ = hint(host, id, true).await;
+    let _ = reconcile(host, c).await;
 }
 
 pub(crate) async fn busy(host: &impl Host, c: &CloudflareConfig, id: &str) {
