@@ -5,7 +5,7 @@ use nacho_contracts::file_store::{
     DownloadContent, FileDownload, INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES,
     MAX_INLINE_OUTPUT_BYTES, MAX_OUTPUT_FILE_BYTES,
 };
-use nacho_contracts::ui::UiActionReq;
+use nacho_contracts::ui::{UiActionReq, UiClientContext};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use super::{ClientError, UiTransport};
@@ -180,8 +180,12 @@ async fn save_unique(dir: &Path, download: FileDownload) -> Result<PathBuf, Clie
 }
 
 impl UiTransport {
-    async fn request_download(&self, req: &UiActionReq) -> Result<FileDownload, ClientError> {
-        let mut res = self.dispatch_ui_action(req).await?;
+    async fn request_download(
+        &self,
+        req: &UiActionReq,
+        context: Option<&UiClientContext>,
+    ) -> Result<FileDownload, ClientError> {
+        let mut res = self.action(req, context).await?;
         if !res.ok {
             return Err(ClientError::Kernel(
                 res.message.unwrap_or_else(|| "Download failed".into()),
@@ -207,25 +211,75 @@ impl UiTransport {
     }
 
     pub async fn download_image(&self, req: &UiActionReq) -> Result<Vec<u8>, ClientError> {
+        self.image(req, None).await
+    }
+
+    pub async fn download_image_with_context(
+        &self,
+        req: &UiActionReq,
+        client: &UiClientContext,
+    ) -> Result<Vec<u8>, ClientError> {
+        self.image(req, Some(client)).await
+    }
+
+    async fn image(
+        &self,
+        req: &UiActionReq,
+        context: Option<&UiClientContext>,
+    ) -> Result<Vec<u8>, ClientError> {
         if !is_image_download(req) {
             return Err(invalid());
         }
-        let download = self.request_download(req).await?;
+        let download = self.request_download(req, context).await?;
         let mut bytes = Vec::with_capacity(download.file.size_bytes as usize);
         write(&mut bytes, download).await?;
         Ok(bytes)
     }
 
     pub async fn save_download(&self, req: &UiActionReq, path: &Path) -> Result<(), ClientError> {
-        let download = self.request_download(req).await?;
+        self.save_to_path(req, path, None).await
+    }
+
+    pub async fn save_download_with_context(
+        &self,
+        req: &UiActionReq,
+        path: &Path,
+        client: &UiClientContext,
+    ) -> Result<(), ClientError> {
+        self.save_to_path(req, path, Some(client)).await
+    }
+
+    async fn save_to_path(
+        &self,
+        req: &UiActionReq,
+        path: &Path,
+        context: Option<&UiClientContext>,
+    ) -> Result<(), ClientError> {
+        let download = self.request_download(req, context).await?;
         save(path, create(path).await.map_err(io_error)?, download).await
     }
 
     pub async fn save_in_downloads(&self, req: &UiActionReq) -> Result<PathBuf, ClientError> {
+        self.save_to_downloads(req, None).await
+    }
+
+    pub async fn save_in_downloads_with_context(
+        &self,
+        req: &UiActionReq,
+        client: &UiClientContext,
+    ) -> Result<PathBuf, ClientError> {
+        self.save_to_downloads(req, Some(client)).await
+    }
+
+    async fn save_to_downloads(
+        &self,
+        req: &UiActionReq,
+        context: Option<&UiClientContext>,
+    ) -> Result<PathBuf, ClientError> {
         let dir = std::env::home_dir()
             .ok_or_else(|| ClientError::Kernel("No downloads directory".into()))?
             .join("Downloads");
-        let download = self.request_download(req).await?;
+        let download = self.request_download(req, context).await?;
         tokio::fs::create_dir_all(&dir).await.map_err(io_error)?;
         save_unique(&dir, download).await
     }

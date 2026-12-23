@@ -7,6 +7,7 @@ pub mod files;
 mod mcp_http;
 pub mod remote_http;
 pub mod server;
+mod ui_client;
 pub mod wasm;
 mod web;
 

@@ -2,6 +2,7 @@ mod download;
 mod endpoint;
 mod http;
 mod launch;
+mod remote_ui;
 mod transport;
 mod watch;
 
