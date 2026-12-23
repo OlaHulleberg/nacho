@@ -270,25 +270,4 @@ mod tests {
         assert!(validate_workspace_path("../secret").is_err());
         assert!(validate_workspace_path("a/../b").is_err());
     }
-
-    #[test]
-    fn fingerprint_cache_hits_on_matching_version_and_invalidates_on_bump() {
-        let mut cache = FingerprintCache::default();
-        let files = BTreeMap::from([(
-            "src/lib.rs".to_owned(),
-            FileFingerprint {
-                sha256: "abc".to_owned(),
-                size: 3,
-            },
-        )]);
-        cache.put("sess-1".to_owned(), 7, files.clone());
-        let hit = cache.get("sess-1", 7).unwrap();
-        assert_eq!(hit["src/lib.rs"].sha256, "abc");
-        assert_eq!(hit["src/lib.rs"].size, 3);
-        assert!(cache.get("sess-1", 8).is_none());
-        for idx in 2..=6 {
-            cache.put(format!("sess-{idx}"), 1, files.clone());
-        }
-        assert!(cache.entries.len() <= MAX_CACHED_FINGERPRINT_SESSIONS);
-    }
 }

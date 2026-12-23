@@ -57,9 +57,11 @@ async fn ui_action(
     call_json(kernel, services::UI, "dispatch_action", &serde_json::to_value(req)?).await
 }
 
-fn find_dropdown<'a>(node: &'a UiNode, target_id: &str) -> Option<&'a UiNode> {
+fn any_node(node: &UiNode, check: impl Fn(&UiNode) -> bool + Copy) -> bool {
+    if check(node) {
+        return true;
+    }
     match node {
-        UiNode::Dropdown { id, .. } if id == target_id => Some(node),
         UiNode::Box { children, .. }
         | UiNode::Clickable { children, .. }
         | UiNode::Scroll { children, .. }
@@ -68,7 +70,7 @@ fn find_dropdown<'a>(node: &'a UiNode, target_id: &str) -> Option<&'a UiNode> {
         | UiNode::Grid { children, .. }
         | UiNode::Card { children, .. }
         | UiNode::Collapsible { children, .. } => {
-            children.iter().find_map(|child| find_dropdown(child, target_id))
+            children.iter().any(|child| any_node(child, check))
         }
         UiNode::Composer {
             bottom_left,
@@ -77,8 +79,8 @@ fn find_dropdown<'a>(node: &'a UiNode, target_id: &str) -> Option<&'a UiNode> {
         } => bottom_left
             .iter()
             .chain(bottom_right.iter())
-            .find_map(|child| find_dropdown(child, target_id)),
-        _ => None,
+            .any(|child| any_node(child, check)),
+        _ => false,
     }
 }
 
@@ -139,14 +141,38 @@ async fn verify_providers_are_pluggable(kernel: &Kernel) -> Result<(), Box<dyn E
     Ok(())
 }
 
-async fn verify_dropdowns(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
+async fn verify_chat_controls(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
+    use nacho_contracts::voice::Dictation;
+
+    let resized = ui_action(
+        kernel,
+        "service.ui.shell",
+        "resize_sidebar",
+        json!({"width": 317}),
+    )
+    .await?;
+    assert!(resized.ok, "{resized:?}");
+    kernel.drain_events().await;
     let snap: UiSnapshot = call_json(kernel, services::UI, "get_snapshot", &Value::Null).await?;
     let root = snap.root.as_ref().ok_or("missing root")?;
     assert!(!serde_json::to_string(&snap)?.contains("mock-v1"));
-    let rt_dd = find_dropdown(root, "composer-runtime-dd").ok_or("missing runtime dropdown")?;
-    assert!(matches!(rt_dd, UiNode::Dropdown { menu_animation: Some(_), items, .. } if items.len() >= 2));
-    let model_dd = find_dropdown(root, "composer-model-dd").ok_or("missing model dropdown")?;
-    assert!(matches!(model_dd, UiNode::Dropdown { menu_animation: Some(_), .. }));
+    assert!(any_node(root, |n| matches!(n, UiNode::Box { style, .. }
+        if style.resize_width.is_some() && style.width == Some(317))));
+    assert!(any_node(
+        root,
+        |n| matches!(n, UiNode::Composer { dictation, .. }
+        if matches!(dictation.as_deref(), Some(Dictation::Local { transcribe }) if transcribe.action_id == "transcribe"))
+    ));
+    assert!(any_node(
+        root,
+        |n| matches!(n, UiNode::Dropdown { id, items, menu_animation: Some(_), .. }
+        if id == "composer-runtime-dd" && items.len() >= 2)
+    ));
+    assert!(any_node(
+        root,
+        |n| matches!(n, UiNode::Dropdown { id, menu_animation: Some(_), .. }
+        if id == "composer-model-dd")
+    ));
     Ok(())
 }
 
@@ -330,7 +356,7 @@ async fn full_harness_providers_plugins_dropdowns_and_real_tools() -> Result<(),
     let (kernel, _rpc) = boot_full_kernel(None).await?;
     cancel_background_timers(&kernel).await?;
     verify_providers_are_pluggable(&kernel).await?;
-    verify_dropdowns(&kernel).await?;
+    verify_chat_controls(&kernel).await?;
     verify_plugins_uniform_toggle(&kernel).await?;
     verify_real_workspace_tools_and_git(&kernel).await?;
     Ok(())

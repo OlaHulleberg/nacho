@@ -588,16 +588,13 @@ fn sample_harness() -> AcpHarnessProfile {
     }
 }
 
-fn setup_configured_host() -> FakeHost {
+fn setup_configured_host(harness: AcpHarnessProfile) -> FakeHost {
     let host = FakeHost::default();
     block_on(api::dispatch(
         &host,
         services::ACP_REMOTE,
         "register_harness",
-        encode(&RegisterAcpHarnessReq {
-            harness: sample_harness(),
-        })
-        .unwrap(),
+        encode(&RegisterAcpHarnessReq { harness }).unwrap(),
     ))
     .unwrap();
     block_on(api::dispatch(
@@ -638,7 +635,7 @@ fn setup_ephemeral_host() -> FakeHost {
         AcpHostDescriptor, AcpHostKind, AcpHostReadiness, RegisterAcpHostReq,
     };
 
-    let host = setup_configured_host();
+    let host = setup_configured_host(sample_harness());
     block_on(api::dispatch(
         &host,
         services::ACP_REMOTE,
@@ -727,81 +724,51 @@ fn mid_stream_stall_does_not_replay_while_pre_first_byte_5xx_retries_once() {
     assert_eq!(mcp_token_count(&http_host), 0);
 }
 
-fn single_model_catalog(
-    id: &str,
-    label: &str,
-) -> nacho_contracts::acp_remote::AcpDiscoveredCatalog {
-    use nacho_contracts::acp_remote::{AcpDiscoveredCatalog, AcpDiscoveredModel};
-    AcpDiscoveredCatalog {
-        models: vec![AcpDiscoveredModel {
-            supports_audio: false,
-            id: id.to_owned(),
-            label: label.to_owned(),
-            reasoning_levels: Vec::new(),
-            reasoning_options: Vec::new(),
-        }],
-        ..AcpDiscoveredCatalog::default()
-    }
-}
-
-fn set_json_resp(slot: &Mutex<Option<HttpResponse>>, body: String) {
-    *slot.lock().unwrap() = Some(HttpResponse {
-        status: 200,
-        headers: BTreeMap::new(),
-        body,
-    });
-}
-
 #[test]
-fn warm_sync_refreshes_jsonrpc_modalities_for_an_existing_signed_in_catalog() {
+fn warm_sync_refreshes_audio_for_an_existing_model() -> Result<(), HostError> {
     use nacho_contracts::acp_remote::{
-        AcpAuthState, AcpAuthStatus, AcpHarnessAuthSpec, AcpModelDiscovery,
+        AcpAuthState, AcpAuthStatus, AcpDiscoveredCatalog, AcpModelDiscovery,
     };
     use serde_json::json;
 
-    let host = setup_configured_host();
     let mut harness = sample_harness();
-    harness.auth = Some(AcpHarnessAuthSpec::default());
+    harness.auth = Some(Default::default());
     harness.protocol = AcpProtocol::JsonRpcThreadStream;
     harness.launch.model_discovery = AcpModelDiscovery::JsonRpcModelList { args: Vec::new() };
-    block_on(api::dispatch(
-        &host,
-        services::ACP_REMOTE,
-        "register_harness",
-        encode(&RegisterAcpHarnessReq { harness }).unwrap(),
-    ))
-    .unwrap();
-    let mut catalog = single_model_catalog("same-id", "Same model");
+    let host = setup_configured_host(harness);
+    let status = AcpAuthStatus {
+        harness_id: "demo-cli".into(),
+        host_id: "http".into(),
+        state: AcpAuthState::SignedIn,
+        ..Default::default()
+    };
+    let mut catalog: AcpDiscoveredCatalog = crate::host::decode(json!({
+        "models": [{"id":"same-id", "label":"Same model"}]
+    }))?;
+    block_on(crate::auth::save_cached_status(&host, &status))?;
     block_on(crate::models::save_cached_catalog(
         &host, "http", "demo-cli", &catalog,
-    ))
-    .unwrap();
-    let status = AcpAuthStatus {
-        harness_id: "demo-cli".to_owned(),
-        host_id: "http".to_owned(),
-        state: AcpAuthState::SignedIn,
-        identity: Some("user@example.com".to_owned()),
-        detail: Some("Signed in".to_owned()),
-        checked_at_ms: None,
-    };
-    block_on(crate::auth::save_cached_status(&host, &status)).unwrap();
-    set_json_resp(&host.auth_response, serde_json::to_string(&status).unwrap());
-    catalog.models[0].supports_audio = true;
-    set_json_resp(
-        &host.models_response,
-        serde_json::to_string(&catalog).unwrap(),
-    );
+    ))?;
 
-    block_on(crate::sync::handle_auto_check_event(&host, json!({}))).unwrap();
+    catalog.models[0].supports_audio = true;
+    let response = |body: Value| {
+        Some(HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: body.to_string(),
+        })
+    };
+    *host.auth_response.lock().unwrap() = response(encode(&status)?);
+    *host.models_response.lock().unwrap() = response(encode(&catalog)?);
+    block_on(crate::sync::handle_auto_check_event(&host, json!({})))?;
 
     let presets = host.registered_presets.lock().unwrap();
     assert!(presets["acp_demo-cli"].model_audio["same-id"]);
-    assert_eq!(
-        block_on(crate::models::load_cached_catalog(
-            &host, "http", "demo-cli"
-        )),
-        Some(catalog)
-    );
+    let cached = block_on(crate::models::load_cached_catalog(
+        &host, "http", "demo-cli",
+    ));
+    assert_eq!(cached, Some(catalog));
+    Ok(())
 }
 
 mod complete;

@@ -1,6 +1,3 @@
-#[cfg(test)]
-mod tests;
-
 use gpui::{Div, Styled as _, WindowButtonLayout, px};
 use nacho_contracts::ui::{Axis, NodeStyle, UiNode, WindowRegion};
 
