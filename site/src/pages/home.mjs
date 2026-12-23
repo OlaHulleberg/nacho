@@ -18,11 +18,11 @@ export function renderHomePage() {
       <div class="hero-actions">
         <a class="btn btn-primary btn-lg" data-primary-download href="/download/">
           <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
-          Download Nacho
+          <span data-primary-download-label>Download Nacho</span>
         </a>
         <a class="btn btn-secondary btn-lg" href="${REPO_URL}" target="_blank" rel="noopener noreferrer">${GITHUB_ICON} View on GitHub</a>
       </div>
-      <a class="platform-link" href="/download/">macOS &middot; Windows &middot; Linux</a>
+      <a class="platform-link" href="/download/">macOS &middot; Windows &middot; Linux &middot; Android</a>
     </div>
   </div>
 </section>
@@ -203,7 +203,7 @@ export function renderHomePage() {
   <div class="home-heading">
     <span class="eyebrow">Quick start</span>
     <h2>Get Nacho.</h2>
-    <p>Download the desktop app for macOS, Windows, or Linux, or build it from source with Rust.</p>
+    <p>Download the desktop app or build it from source with Rust. The native <a href="/download/#android">Android app</a> supports cloud threads only.</p>
     <a class="btn btn-primary btn-lg" href="/download/">All downloads &rarr;</a>
   </div>
 

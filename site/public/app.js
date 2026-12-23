@@ -1,6 +1,8 @@
 (() => {
   const REPO = document.body.dataset.repo || "OlaHulleberg/nacho";
-  const API_URL = `https://api.github.com/repos/${REPO}/releases?per_page=15`;
+  const API_URL = `https://api.github.com/repos/${REPO}/releases`;
+  const ANDROID_TAG = "android-latest";
+  const ANDROID_APK = "Nacho-arm64.apk";
   const RELEASES_URL = `https://github.com/${REPO}/releases`;
 
   const formatBytes = (bytes) => {
@@ -123,17 +125,81 @@
     };
   };
 
+  const fetchRelease = (path) => fetch(API_URL + path, {
+    headers: { Accept: "application/vnd.github+json" },
+    signal: globalThis.AbortSignal?.timeout?.(10000),
+  });
+
+  const setDownload = (link, asset) => {
+    link.href = asset.browser_download_url;
+    link.download = asset.name;
+    link.hidden = false;
+  };
+
+  const getAndroidAssets = async () => {
+    const res = await fetchRelease(`/tags/${ANDROID_TAG}`);
+    if (!res.ok) return null;
+    const release = await res.json();
+    if (release?.tag_name !== ANDROID_TAG || release.draft || release.prerelease || !Array.isArray(release.assets)) {
+      return null;
+    }
+    const findAsset = (name) => release.assets.find((asset) =>
+      asset?.name === name && asset.state === "uploaded" &&
+      Number.isSafeInteger(asset.size) && asset.size > 0 &&
+      asset.browser_download_url === `${RELEASES_URL}/download/${ANDROID_TAG}/${name}`
+    );
+    const apk = findAsset(ANDROID_APK);
+    const checksum = findAsset(`${ANDROID_APK}.sha256`);
+    return apk && checksum ? { apk, checksum } : null;
+  };
+
+  const wireAndroidDownloads = async (primary) => {
+    const card = document.querySelector('[data-platform-card="android"]');
+    const status = card?.querySelector("[data-android-status]");
+    const label = primary?.querySelector("[data-primary-download-label]");
+    const meta = primary && document.querySelector("[data-release-meta-text]");
+    if (primary) card?.classList.add("is-detected");
+    if (label && !card) label.textContent = "All downloads";
+    if (status) status.textContent = "Checking for APK…";
+
+    const assets = await getAndroidAssets().catch(() => null);
+    if (!assets) {
+      if (status) status.textContent = "APK unavailable";
+      if (meta) meta.textContent = "Android APK unavailable. Choose another platform below.";
+      return;
+    }
+    if (card) {
+      setDownload(card.querySelector("[data-android-apk]"), assets.apk);
+      setDownload(card.querySelector("[data-android-checksum]"), assets.checksum);
+      status.hidden = true;
+    }
+    if (!primary) return;
+    setDownload(primary, assets.apk);
+    if (label) label.textContent = card ? "Download for Android" : "Download APK";
+    if (meta) {
+      meta.textContent = `Android 8.0+ · arm64-v8a · ${formatBytes(assets.apk.size)}`;
+      document.querySelector("[data-release-version-tag]").textContent = "Android app";
+      document.querySelector("[data-release-notes-link]").href = `${RELEASES_URL}/tag/${ANDROID_TAG}`;
+    }
+  };
+
   const wireDirectDownloads = async () => {
-    const mobile = /android|iphone|ipad|ipod/i.test(navigator.userAgent)
-      || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
     const primary = document.querySelector("[data-primary-download]");
-    if (!primary || (mobile && document.body.classList.contains("home"))) return;
+    if (!primary) return;
+    const home = document.body.classList.contains("home");
+    const android = /android/i.test(navigator.userAgent)
+      || /android/i.test(navigator.userAgentData?.platform || navigator.platform);
+    const mobile = android || navigator.userAgentData?.mobile || /iphone|ipad|ipod|mobile/i.test(navigator.userAgent)
+      || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    if (android || !home) wireAndroidDownloads(android ? primary : null);
+    if (mobile && home) return;
+
     const platform = mobile ? null : await detectPlatform();
-    const meta = document.querySelector("[data-release-meta-text]");
+    const meta = !android && document.querySelector("[data-release-meta-text]");
 
     let release = null;
     try {
-      const res = await fetch(API_URL, { headers: { Accept: "application/vnd.github+json" } });
+      const res = await fetchRelease("?per_page=15");
       if (res.ok) {
         const list = await res.json();
         if (Array.isArray(list)) {
@@ -141,6 +207,7 @@
             const tag = r.tag_name || "";
             if (
               r.draft ||
+              tag.startsWith("android-") ||
               tag.startsWith("plugins-") ||
               tag.startsWith("acp-proxy-") ||
               tag === "desktop-latest" ||
@@ -163,10 +230,10 @@
     }
 
     const version = (release.tag_name || "").replace(/^desktop-/, "");
-    const versionTag = document.querySelector("[data-release-version-tag]");
-    if (versionTag) versionTag.textContent = version;
-    const releaseLink = document.querySelector("[data-release-notes-link]");
-    if (releaseLink) releaseLink.href = release.html_url || RELEASES_URL;
+    if (!android && !home) {
+      document.querySelector("[data-release-version-tag]").textContent = `Desktop app ${version}`;
+      document.querySelector("[data-release-notes-link]").href = release.html_url || RELEASES_URL;
+    }
 
     const slots = matchSlotAssets(release.assets);
     const primaryOrder = {
@@ -179,10 +246,9 @@
 
     const bestAsset = primaryOrder.map((k) => slots[k]).find(Boolean);
     if (bestAsset) {
-      primary.href = bestAsset.browser_download_url;
-      primary.download = bestAsset.name;
+      setDownload(primary, bestAsset);
       const label = primary.querySelector("[data-primary-download-label]");
-      if (label) label.textContent = `Download for ${platform.label}`;
+      if (label && !home) label.textContent = `Download for ${platform.label}`;
       if (meta) meta.textContent = [bestAsset.name, formatBytes(bestAsset.size)].filter(Boolean).join(" · ");
       document.querySelector(`[data-platform-card="${platform.os}"]`)?.classList.add("is-detected");
     }
@@ -196,19 +262,16 @@
         link.href = release.html_url || RELEASES_URL;
         continue;
       }
-      link.hidden = false;
-      link.href = asset.browser_download_url;
-      link.download = asset.name;
+      setDownload(link, asset);
       link.title = asset.name;
       link.querySelector(".dl-action").replaceChildren(template.content.querySelector("svg").cloneNode(true));
     }
 
     const list = extraBox.querySelector("[data-extra-assets-list]");
     for (const asset of release.assets) {
-      if (asset.name === "latest.json" || asset.name.endsWith(".sig")) continue;
+      if (asset.name === "latest.json" || asset.name.endsWith(".sig") || /\.apk(\.sha256)?$/i.test(asset.name)) continue;
       const link = template.content.firstElementChild.cloneNode(true);
-      link.href = asset.browser_download_url;
-      link.download = asset.name;
+      setDownload(link, asset);
       link.querySelector("strong").textContent = asset.name;
       link.querySelector("span").textContent = formatBytes(asset.size);
       list.append(link);

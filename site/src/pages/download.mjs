@@ -64,10 +64,10 @@ export function renderDownloadPage() {
     <div>
       <div class="eyebrow">
         <svg width="20" height="20" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7 0h2v7h2V5h2v2h-2v2H9v2H7V9H5V7H3V5h2v2h2zM1 10h2v3h10v-3h2v5H1z"/></svg>
-        Desktop app <span data-release-version-tag></span>
+        <span data-release-version-tag>Native apps</span>
       </div>
       <h1>Download <span>Nacho.</span></h1>
-      <p>Run coding agents in the cloud or on your own machine. Get the native app for macOS, Windows, or Linux.</p>
+      <p>Run agents locally or in the cloud on macOS, Windows, and Linux. Pick up your cloud threads on Android.</p>
       <div class="hero-actions">
         <a class="btn btn-primary btn-lg" data-primary-download href="#platforms">
           ${downloadIcon} <span data-primary-download-label>Choose a platform</span>
@@ -85,9 +85,24 @@ export function renderDownloadPage() {
   </div>
   <div class="platform-grid">
     ${platforms.map(renderPlatform).join("")}
+    <article class="platform-card" id="android" data-platform-card="android">
+      <div class="platform-head">
+        <span aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="5" y="2" width="14" height="20" rx="3"/><path d="M11 18h2"/></svg></span>
+        <div>
+          <h3>Android</h3>
+          <p>Android 8.0+</p>
+        </div>
+      </div>
+      <p class="platform-note">Built with Rust and GPUI for <span>arm64-v8a</span>. Cloud threads only. No local execution.</p>
+      <div class="platform-files">
+        <span data-android-status role="status">APK unavailable</span>
+        <a class="dl-row" data-android-apk hidden><strong>Signed APK</strong><span>ARM64</span>${downloadIcon}</a>
+        <a class="dl-row" data-android-checksum hidden><strong>SHA-256</strong><span>Checksum</span>${downloadIcon}</a>
+      </div>
+    </article>
   </div>
   <details class="all-files" data-extra-assets-box hidden>
-    <summary>All release files <span data-extra-assets-tag></span></summary>
+    <summary>All desktop release files <span data-extra-assets-tag></span></summary>
     <div class="all-assets-list" data-extra-assets-list></div>
     <template data-asset-template>
       <a class="dl-row">
