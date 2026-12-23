@@ -21,6 +21,38 @@ Read the **requesting client**, not the computer running the plugin. The same pl
 
 These are **untrusted hints**, not authorization, capabilities, account state or proof of platform. Keep a useful default for older clients. Do not require a hint to access data or to perform an action. Prefer shared layout rules for sizing. Use platform hints for behavior such as showing touch instructions instead of keyboard shortcuts.
 
+## Change layout without changing identity
+
+Use `NodeStyle.media` on a box, clickable or scroll container. GPUI evaluates rules at paint time, including while resizing or showing the keyboard. For example, a row of related settings can stack in a narrow pane and use less padding on a short screen:
+
+```rust
+use nacho_contracts::ui::{Axis, NodeStyle, UiMediaRule};
+
+let settings_row = NodeStyle {
+    axis: Axis::Horizontal,
+    gap: Some(12),
+    padding_y: Some(12),
+    media: vec![
+        UiMediaRule {
+            max_width: Some(479),
+            axis: Some(Axis::Vertical),
+            gap: Some(6),
+            ..Default::default()
+        },
+        UiMediaRule {
+            max_height: Some(479),
+            padding_y: Some(4),
+            ..Default::default()
+        },
+    ],
+    ..Default::default()
+};
+```
+
+Bounds (`min_width`, `max_width`, `min_height`, `max_height`) are inclusive logical pixels. All specified bounds must match. Rules apply in order, so a short, narrow pane gets **both** changes; later values win field by field. Width accounts for adjacent fixed/resized panes and the compact navigation rail. Height uses the visible window after safe-area and keyboard insets. Overlays use the window, not the pane. Use `max_width_px` to set the resulting style's width limit, not as a condition. With no matching rule the base style applies, including in clients that don't implement media rules.
+
+Use `hidden: Some(true)` for redundant details such as a breadcrumb prefix, not the only entry point to an action. The [conversation and settings headers](../plugins/ui-conversation/src/nodes/header.rs) keep the current title and controls on one line without rebuilding a different tree. The [composer](../plugins/ui-conversation/src/chat/composer.rs) can omit a passive status strip on short screens, but keeps workspace and runtime choices when needed.
+
 ## Read a hint
 
 `render_ui` at the registry level accepts `UiRenderReq`, which has an optional `client_context`. For a shell slot or a `ui_action` call, use `UiClientRequest<T>`. Its request fields are flattened: `client_context` is a sibling of `slot` or `payload`, never part of the action payload.

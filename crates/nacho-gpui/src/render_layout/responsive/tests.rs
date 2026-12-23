@@ -263,3 +263,89 @@ fn compact_backdrop_fade_only_covers_the_visible_crop(cx: &mut TestAppContext) {
     cx.simulate_resize(size(px(1200.), px(720.)));
     assert_eq!(gradient_width(cx), None);
 }
+
+#[test]
+fn media_cascades_per_field_with_inclusive_logical_bounds() {
+    let style: nacho_contracts::ui::NodeStyle = serde_json::from_value(json!({
+        "width": 96, "media": [
+            {"max_width":360, "min_height":420, "hidden":true,"width":64,"padding_y":2},
+            {"min_width":360, "max_height":420,"hidden":false,"width":48,"max_width_px":40},
+            {"min_width":361, "max_height":420,"width":24}
+        ]
+    }))
+    .unwrap();
+    let viewport = Viewport {
+        width: 360.,
+        height: 420.,
+        ..Default::default()
+    };
+    let resolved = viewport.resolve(&style);
+    assert_eq!(resolved.width, Some(48));
+    assert_eq!(resolved.max_width, Some(40));
+    assert_eq!(resolved.padding_y, Some(2));
+    assert_eq!(style.width, Some(96));
+    let node = UiNode::Box {
+        style,
+        children: vec![],
+    };
+    assert!(viewport.fits(&node));
+    assert!(
+        !Viewport {
+            height: 421.,
+            ..viewport
+        }
+        .fits(&node)
+    );
+    let empty = nacho_contracts::ui::NodeStyle::default();
+    assert!(serde_json::to_value(empty).unwrap().get("media").is_none());
+}
+
+#[gpui::test]
+fn inset_media_changes_axis_and_removes_hidden_gap_on_repaint(cx: &mut TestAppContext) {
+    let root = serde_json::from_value(json!({
+        "type":"box","style":{"full_height":true,"media":[
+            {"max_width":340,"max_height":420,"axis":"horizontal","gap":6,"padding_x":8}
+        ]},
+        "children":[
+            {"type":"box","style":{"flex_grow":1,"colors":{"bg":"#ff0000"}}},
+            {"type":"box","style":{"flex_grow":1,"colors":{"bg":"#00ff00"},
+                "media":[{"max_width":340,"max_height":420,"hidden":true}]}},
+            {"type":"box","style":{"flex_grow":1,"colors":{"bg":"#0000ff"}}}
+        ]
+    }))
+    .unwrap();
+    let (app, cx) = mount(cx, root);
+    assert_eq!(widths(cx), [360.; 3]);
+    let insets = gpui::Edges {
+        left: px(10.),
+        right: px(10.),
+        bottom: px(300.),
+        ..Default::default()
+    };
+    cx.update(|_, cx| app.update(cx, |app, cx| app.set_viewport_insets(insets, cx)));
+    assert_eq!(widths(cx), [169., 0., 169.]);
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.set_viewport_insets(Default::default(), cx)
+        })
+    });
+    assert_eq!(widths(cx), [360.; 3]);
+}
+
+#[gpui::test]
+fn landscape_rail_keeps_tabs_tappable_and_wide_panes_query_remaining_space(
+    cx: &mut TestAppContext,
+) {
+    let mut tree = serde_json::to_value(layout("one")).unwrap();
+    tree["children"][1]["children"][0]["style"]["media"] =
+        json!([{"max_width":600,"max_width_px":400}]);
+    let (_, cx) = mount(cx, serde_json::from_value(tree).unwrap());
+    cx.simulate_resize(size(px(720.), px(360.)));
+    assert_eq!(widths(cx), [0., 632., 0.]);
+    cx.simulate_click(point(px(40.), px(25.)), Default::default());
+    assert_eq!(widths(cx), [632., 0., 0.]);
+    cx.simulate_resize(size(px(1160.), px(720.)));
+    assert_eq!(widths(cx), [240., 400., 320.]);
+    cx.simulate_resize(size(px(1200.), px(720.)));
+    assert_eq!(widths(cx), [240., 640., 320.]);
+}

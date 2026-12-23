@@ -2,7 +2,10 @@
 
 use gpui::{AppContext as _, Entity, Hsla, TestAppContext, VisualTestContext, px, rgb, size};
 use gpui_component::{Root, input::TextareaState};
-use nacho_contracts::{services, ui::UiActionReq};
+use nacho_contracts::{
+    services,
+    ui::{ScrollMode, UiActionReq},
+};
 use nacho_gpui::NachoApp;
 use nacho_host_local::{boot_full_kernel, client::UiTransport};
 use nacho_kernel::Payload;
@@ -25,6 +28,21 @@ async fn plugins() -> UiTransport {
         )
         .await
         .unwrap();
+    for i in 0..32 {
+        let role = if i % 2 == 0 { "user" } else { "assistant" };
+        let event = json!({
+            "session_id": THREAD, "kind": format!("{role}_message"),
+            "payload": { "role": role, "content": format!("Transcript row {i}") },
+        });
+        kernel
+            .call_service(
+                services::SESSION,
+                "append_event",
+                Payload::json(&event).unwrap(),
+            )
+            .await
+            .unwrap();
+    }
     let backend = UiTransport::InProcess {
         kernel: kernel.clone(),
     };
@@ -101,6 +119,53 @@ fn change_theme(view: &Entity<NachoApp>, cx: &mut VisualTestContext, mode: &str,
     });
 }
 
+fn transcript(app: &NachoApp) -> gpui::ListState {
+    app.virtual_scrolls
+        .values()
+        .find(|entry| entry.data.metrics.mode == ScrollMode::VirtualizedTail)
+        .unwrap()
+        .state
+        .clone()
+}
+
+fn rotate_with_draft(
+    view: &Entity<NachoApp>,
+    draft: &Entity<TextareaState>,
+    cx: &mut VisualTestContext,
+) {
+    cx.update(|window, cx| {
+        let list = transcript(view.read(cx));
+        assert!(list.item_count() >= 16);
+        list.scroll_to(gpui::ListOffset {
+            item_ix: 4,
+            offset_in_item: px(2.),
+        });
+        window.draw(cx).clear(cx);
+    });
+    for (width, height) in [
+        (320., 568.),
+        (360., 720.),
+        (360., 405.),
+        (670., 302.),
+        (390., 844.),
+        (430., 932.),
+        (599., 720.),
+        (600., 720.),
+        (959., 720.),
+        (960., 720.),
+        (1360., 860.),
+    ] {
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let anchor = transcript(view.read(cx)).logical_scroll_top();
+            assert_eq!(anchor.item_ix, 4, "scrolled at {width}x{height}");
+            assert_eq!(draft.read(cx).value().to_string(), DRAFT);
+        });
+        assert_eq!(editor(view, cx).entity_id(), draft.entity_id());
+    }
+}
+
 #[gpui::test]
 fn plugin_actions_repaint_both_widths_without_replacing_the_selected_draft(
     cx: &mut TestAppContext,
@@ -123,6 +188,7 @@ fn plugin_actions_repaint_both_widths_without_replacing_the_selected_draft(
     settle(&view, cx, "dark");
     let draft = editor(&view, cx);
     cx.update(|window, cx| draft.update(cx, |field, cx| field.set_value(DRAFT, window, cx)));
+    rotate_with_draft(&view, &draft, cx);
     for (width, mode, canvas) in [(360., "light", 0xf9f9f8), (1360., "dark", 0x19191b)] {
         cx.simulate_resize(size(px(width), px(720.)));
         cx.update(|window, cx| window.draw(cx).clear(cx));

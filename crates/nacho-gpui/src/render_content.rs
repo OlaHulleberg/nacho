@@ -1,7 +1,7 @@
 use gpui::{
     AnyElement, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, StyleRefinement,
-    Styled as _, div, img, px, relative, rems, rgba,
+    Styled as _, div, img, prelude::FluentBuilder as _, px, relative, rems, rgba,
 };
 use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::{Icon, h_flex, v_flex};
@@ -54,7 +54,13 @@ pub fn render_content_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &s
             additions,
             deletions,
             lines,
-        } => render_diff_view(path, *additions, *deletions, lines, palette),
+        } => render_diff_view(
+            path,
+            (*additions, *deletions),
+            lines,
+            palette,
+            rctx.viewport().tight(),
+        ),
         UiNode::KeyValue { key, value } => render_key_value(key, value, palette),
         UiNode::Canvas { .. } => crate::render_canvas::render_canvas(rctx, node, path),
         UiNode::Progress { .. } => render_progress(node, palette),
@@ -225,7 +231,14 @@ fn render_markdown(
 ) -> AnyElement {
     let view = rctx.cx.weak_entity();
     let palette = rctx.palette;
-    let style = rctx.app.markdown_style.clone();
+    let tight = rctx.viewport().tight();
+    let mut style = rctx.app.markdown_style.clone();
+    if tight {
+        style.code_block.overflow.x = Some(gpui::Overflow::Scroll);
+        style.code_block.text.white_space = Some(gpui::WhiteSpace::Nowrap);
+        style.code_block.padding.top = Some(px(52.).into());
+        style.table.overflow.x = Some(gpui::Overflow::Scroll);
+    }
     let state = rctx.app.cached_text_view(id, content, true, rctx.cx);
     div()
         .w_full()
@@ -246,7 +259,7 @@ fn render_markdown(
                         "copy".into(),
                         block.lang(),
                         block.code(),
-                        palette,
+                        (palette, tight),
                     )
                 }),
         )
@@ -312,7 +325,7 @@ fn fence_actions(
     id: SharedString,
     language: Option<SharedString>,
     code: SharedString,
-    palette: NachoPalette,
+    (palette, tight): (NachoPalette, bool),
 ) -> impl IntoElement {
     h_flex()
         .items_center()
@@ -334,7 +347,7 @@ fn fence_actions(
                 .focus_visible(move |s| s.shadow(vec![palette.ring()]))
                 .rounded(px(6.))
                 .px_2()
-                .h(px(28.))
+                .h(px(if tight { 40. } else { 28. }))
                 .gap_1()
                 .text_color(palette.text)
                 .hover(move |s| s.bg(palette.hover))
@@ -367,7 +380,7 @@ fn render_code(
         format!("copy-{path}").into(),
         language.map(|l| l.to_owned().into()),
         value.to_owned().into(),
-        palette,
+        (palette, rctx.viewport().tight()),
     );
     v_flex()
         .w_full()
@@ -393,15 +406,15 @@ fn render_code(
 
 fn render_diff_view(
     path: &str,
-    additions: u32,
-    deletions: u32,
+    (additions, deletions): (u32, u32),
     lines: &[DiffLine],
     palette: NachoPalette,
+    tight: bool,
 ) -> AnyElement {
-    let header = render_diff_header(path, additions, deletions, palette);
+    let header = render_diff_header(path, additions, deletions, palette, tight);
     let rows: Vec<AnyElement> = lines
         .iter()
-        .map(|line| render_diff_line(line, palette))
+        .map(|line| render_diff_line(line, palette, tight))
         .collect();
 
     v_flex()
@@ -426,6 +439,7 @@ fn render_diff_header(
     additions: u32,
     deletions: u32,
     palette: NachoPalette,
+    tight: bool,
 ) -> AnyElement {
     let left = h_flex()
         .items_center()
@@ -443,6 +457,7 @@ fn render_diff_header(
                 .font_family(ui_mono())
                 .text_color(palette.text)
                 .truncate()
+                .when(tight, |el| el.min_w_0().text_ellipsis_middle())
                 .child(path.to_owned()),
         );
     let right = h_flex()
@@ -505,7 +520,7 @@ fn diff_line_style(kind: DiffLineKind, palette: NachoPalette) -> (Hsla, Hsla, &'
     }
 }
 
-fn render_diff_line(line: &DiffLine, palette: NachoPalette) -> AnyElement {
+fn render_diff_line(line: &DiffLine, palette: NachoPalette, tight: bool) -> AnyElement {
     let (gutter, row_bg, sigil, sigil_fg, text_fg) = diff_line_style(line.kind, palette);
     let line_no = line.line_no.map(|n| n.to_string()).unwrap_or_default();
 
@@ -514,6 +529,7 @@ fn render_diff_line(line: &DiffLine, palette: NachoPalette) -> AnyElement {
         .items_start()
         .gap_2()
         .pr_3()
+        .when(tight, |el| el.gap_1().pr_1())
         .py_0p5()
         .bg(row_bg)
         .border_l(px(2.))

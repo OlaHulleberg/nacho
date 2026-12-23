@@ -108,6 +108,16 @@ pub fn render_children(
     path: &str,
     tag: &str,
 ) -> Vec<AnyElement> {
+    render_siblings(rctx, children, path, tag, None)
+}
+
+pub(crate) fn render_siblings(
+    rctx: &mut RenderCtx<'_, '_>,
+    children: &[UiNode],
+    path: &str,
+    tag: &str,
+    remaining: Option<f32>,
+) -> Vec<AnyElement> {
     let depth = rctx.keys.len();
     for child in children {
         if let UiNode::Scroll {
@@ -122,7 +132,9 @@ pub fn render_children(
     }
     let viewport = rctx.viewport();
     let visibility = rctx.app.pane_state.visibility(children, viewport);
-    let visible = |node: &UiNode| visibility.shows(node) && viewport.fits(node);
+    let media = rctx.media_viewport();
+    let visible =
+        |node: &UiNode| visibility.shows(node) && (remaining.is_some() || media.fits(node));
     let retained = rctx.app.exits.retained_for_parent(
         path,
         children,
@@ -140,18 +152,18 @@ pub fn render_children(
         {
             if let Some((_, ret_key, ret_node)) = ret_iter.next() {
                 let ret_path = format!("{path}-{tag}k:{ret_key}");
-                rendered.push(render_node(rctx, &ret_node, &ret_path));
+                rendered.push(rctx.render_in_pane(&ret_node, &ret_path, remaining));
             }
         }
         if !visible(child) || (matches!(child, UiNode::WindowControls) && !rctx.titlebar.inline()) {
             continue;
         }
         let child_path = crate::app::exits::child_segment(child, path, tag, idx);
-        rendered.push(render_node(rctx, child, &child_path));
+        rendered.push(rctx.render_in_pane(child, &child_path, remaining));
     }
     for (_, ret_key, ret_node) in ret_iter {
         let ret_path = format!("{path}-{tag}k:{ret_key}");
-        rendered.push(render_node(rctx, &ret_node, &ret_path));
+        rendered.push(rctx.render_in_pane(&ret_node, &ret_path, remaining));
     }
     rctx.keys.truncate(depth);
     rendered

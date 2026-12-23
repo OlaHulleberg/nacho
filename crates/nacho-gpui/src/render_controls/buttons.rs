@@ -29,7 +29,7 @@ struct ButtonFace<'a> {
 }
 
 impl ButtonFace<'_> {
-    fn shell(&self, key: &str) -> gpui::Stateful<gpui::Div> {
+    fn shell(&self, key: &str, tight: bool) -> gpui::Stateful<gpui::Div> {
         let shell = styled_action_shell(
             key.to_owned().into(),
             self.variant,
@@ -37,6 +37,21 @@ impl ButtonFace<'_> {
             self.style,
             self.scale,
         );
+        let shell = if tight
+            && self.label.is_none()
+            && matches!(self.variant, ButtonVariant::Icon | ButtonVariant::CompactIcon)
+        {
+            shell.size(px(40.)).min_w(px(40.)).max_h_full()
+        } else if tight
+            && self.label.is_some()
+            && matches!(
+                self.variant,
+                ButtonVariant::Primary | ButtonVariant::Secondary | ButtonVariant::Danger
+            ) {
+            shell.flex_shrink(1.).min_h(px(40.)).px(px(8.))
+        } else {
+            shell
+        };
         let Some(tip) = self.tooltip else {
             return shell;
         };
@@ -114,7 +129,8 @@ pub(super) fn render_action_button(
     let key = format!("act-{id}-{path}");
     let press = (!inactive).then(|| ButtonPress::new(key.clone().into(), rctx.window, rctx.cx));
     face.scale = press.as_ref().map_or(1., |p| p.scale);
-    let el = render_face(rctx, face.shell(&key), &face, &key, (spinning, inactive));
+    let shell = face.shell(&key, rctx.viewport().tight());
+    let el = render_face(rctx, shell, &face, &key, (spinning, inactive));
     let Some(press) = press else {
         let el = el.role(gpui::Role::Button).aria_label(face.name.to_owned());
         if circle {
@@ -139,7 +155,6 @@ pub(super) fn render_action_button(
     let el = crate::render_anim::hover_fill(el, style.bg, style.hover_bg, key, rctx);
     let el = style
         .interactive(el.hover(move |s| s.text_color(style.hover_fg)), press)
-        .flex_shrink_0()
         .role(gpui::Role::Button)
         .aria_label(face.name.to_owned());
     bind_action_click(rctx, el, *variant, req, field_ids.clone())

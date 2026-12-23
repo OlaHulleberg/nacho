@@ -9,7 +9,7 @@ use nacho_contracts::runtime::ListRuntimesRes;
 use nacho_contracts::services;
 use nacho_contracts::ui::{
     Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiActionReq,
-    UiActionRes, UiClientContext, UiClientRequest, UiNode, UiTone, WindowRegion,
+    UiActionRes, UiClientContext, UiClientRequest, UiNode, UiTone,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -231,31 +231,17 @@ fn top_bar(label: &str, sidebar_open: bool) -> UiNode {
     if !sidebar_open {
         left.push(UiNode::WindowControls);
     }
-    left.push(nodes::row(
-        6,
-        vec![
-            nodes::text("Settings", TextSize::Sm, UiTone::Muted),
-            nodes::text("/", TextSize::Sm, UiTone::Muted),
-            nodes::bold(label, TextSize::Sm, UiTone::Default),
-        ],
-    ));
+    left.push(nodes::header::detail(vec![
+        nodes::text("Settings", TextSize::Sm, UiTone::Muted),
+        nodes::text("/", TextSize::Sm, UiTone::Muted),
+    ]));
+    left.push(nodes::header::title(label));
     let back = Action::new("settings-back", "service.ui.shell", "back")
         .icon("x")
         .tooltip("Back")
         .variant(ButtonVariant::Icon)
         .build();
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            height: Some(46),
-            padding_x: Some(18),
-            align: Some(Align::Center),
-            justify: Some(Justify::Between),
-            window_region: WindowRegion::Drag,
-            ..NodeStyle::default()
-        },
-        vec![nodes::row(10, left), back],
-    )
+    nodes::header::bar(nodes::header::identity(None, left), vec![back])
 }
 
 struct NavView<'a> {

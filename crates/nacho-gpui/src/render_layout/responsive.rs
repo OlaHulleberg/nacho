@@ -1,3 +1,5 @@
+mod media;
+
 use gpui::{
     AnyElement, Edges, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     Pixels, Role, SharedString, Size, StatefulInteractiveElement as _, Styled as _, Window, div,
@@ -37,6 +39,13 @@ impl NachoApp {
 }
 
 impl RenderCtx<'_, '_> {
+    pub(crate) fn media_viewport(&self) -> Viewport {
+        Viewport {
+            width: self.app.pane_state.media_width,
+            ..self.viewport()
+        }
+    }
+
     pub(crate) fn viewport(&self) -> Viewport {
         self.app.pane_state.viewport
     }
@@ -106,19 +115,16 @@ impl Viewport {
         })
     }
 
-    pub fn short(self) -> bool {
-        self.height < 480.
+    fn rail(self, count: usize) -> bool {
+        count >= 2
+            && self.single_pane()
+            && self.width >= 520.
+            && self.short()
+            && self.height >= 48. * count as f32 + 4.
     }
 
-    pub fn fits(self, node: &UiNode) -> bool {
-        match node {
-            UiNode::Box { style, .. }
-            | UiNode::Scroll { style, .. }
-            | UiNode::Clickable { style, .. } => style
-                .min_viewport_height
-                .is_none_or(|h| self.height >= f32::from(h)),
-            _ => true,
-        }
+    pub fn short(self) -> bool {
+        self.height < 480.
     }
 
     pub fn fit_box(self, mut el: gpui::Div, style: &NodeStyle) -> gpui::Div {
@@ -134,10 +140,22 @@ impl Viewport {
                 .map_or(self.popup_width(), |w| f32::from(w).min(self.popup_width()));
             el = el.max_w(px(limit));
         }
-        if self.tight() && style.padding_x.is_some_and(|p| p > 10) {
+        if self.tight()
+            && style.padding_x.is_some_and(|p| p > 10)
+            && !style
+                .media
+                .iter()
+                .any(|r| r.padding_x.is_some() && self.matches(r))
+        {
             el = el.px(px(10.));
         }
-        if self.short() && style.padding_y.is_some_and(|p| p > 6) {
+        if self.short()
+            && style.padding_y.is_some_and(|p| p > 6)
+            && !style
+                .media
+                .iter()
+                .any(|r| r.padding_y.is_some() && self.matches(r))
+        {
             el = el.py(px(6.));
         }
         el
@@ -206,6 +224,7 @@ impl Viewport {
 pub struct PaneState {
     insets: Edges<Pixels>,
     pub(crate) viewport: Viewport,
+    media_width: f32,
     active: Option<String>,
     primary: Option<String>,
     selection: Option<String>,
@@ -252,11 +271,15 @@ impl PaneState {
 
     pub(crate) fn prepare<'a>(&mut self, root: &'a UiNode, viewport: Viewport) -> Vec<Pane<'a>> {
         self.viewport = viewport;
+        self.media_width = viewport.width;
         if !viewport.single_pane() {
             return Vec::new();
         }
         let mut panes = Vec::new();
         collect(root, viewport, &mut panes);
+        if viewport.rail(panes.len()) {
+            self.media_width -= RAIL_WIDTH;
+        }
         let primary = panes.iter().find(|p| p.hint.primary_selection.is_some());
         let key = primary.map(|p| p.key);
         if self.primary.as_deref() != key {
@@ -306,6 +329,8 @@ impl Visibility<'_> {
     }
 }
 
+const RAIL_WIDTH: f32 = 88.;
+
 pub(crate) fn with_navigation(
     rctx: &mut RenderCtx<'_, '_>,
     content: AnyElement,
@@ -315,24 +340,55 @@ pub(crate) fn with_navigation(
         return content;
     }
     let viewport = rctx.viewport();
-    let stacked = viewport.width < 118. * panes.len() as f32 && !viewport.short();
-    let tabs = h_flex()
-        .w_full()
+    let rail = viewport.rail(panes.len());
+    let stacked = rail || viewport.width < 118. * panes.len() as f32;
+    let tabs = if rail {
+        v_flex().w(px(RAIL_WIDTH)).h_full().border_r_1()
+    } else {
+        h_flex().w_full().border_t_1()
+    };
+    let tabs = tabs
         .flex_shrink_0()
         .gap(px(4.))
-        .p(px(4.))
+        .px(px(4.))
+        .py(px(if viewport.tight() || viewport.short() {
+            2.
+        } else {
+            4.
+        }))
         .bg(rctx.palette.panel)
-        .border_t_1()
         .border_color(rctx.palette.separator())
-        .children(panes.iter().map(|p| tab(rctx, *p, stacked)));
-    v_flex()
-        .size_full()
-        .child(div().w_full().flex_1().min_h_0().child(content))
-        .child(tabs)
-        .into_any_element()
+        .children(panes.iter().map(|p| tab(rctx, *p, stacked, rail)));
+    let body = div().flex_1().min_w_0().min_h_0().child(content);
+    if rail {
+        h_flex()
+            .size_full()
+            .child(tabs)
+            .child(body.h_full())
+            .into_any_element()
+    } else {
+        v_flex()
+            .size_full()
+            .child(body.w_full())
+            .child(tabs)
+            .into_any_element()
+    }
 }
 
-fn tab(rctx: &RenderCtx<'_, '_>, pane: Pane<'_>, stacked: bool) -> AnyElement {
+fn tab_layout(stacked: bool, rail: bool) -> gpui::Div {
+    let tab = if stacked {
+        v_flex().gap(px(2.))
+    } else {
+        h_flex().gap(px(6.))
+    };
+    if rail {
+        tab.w_full().h(px(52.)).flex_shrink(1.).min_h(px(44.))
+    } else {
+        tab.flex_1().h(px(44.))
+    }
+}
+
+fn tab(rctx: &RenderCtx<'_, '_>, pane: Pane<'_>, stacked: bool, rail: bool) -> AnyElement {
     let palette = rctx.palette;
     let key = pane.key.to_owned();
     let active = rctx.app.pane_state.selected() == Some(pane.key);
@@ -341,11 +397,7 @@ fn tab(rctx: &RenderCtx<'_, '_>, pane: Pane<'_>, stacked: bool) -> AnyElement {
     } else {
         palette.muted
     };
-    let mut tab = if stacked {
-        v_flex().gap(px(2.))
-    } else {
-        h_flex().gap(px(6.))
-    };
+    let mut tab = tab_layout(stacked, rail);
     if active {
         tab = tab.bg(palette.accent_soft);
     }
@@ -355,9 +407,7 @@ fn tab(rctx: &RenderCtx<'_, '_>, pane: Pane<'_>, stacked: bool) -> AnyElement {
         .role(Role::Tab)
         .aria_label(pane.hint.label.clone())
         .aria_selected(active)
-        .flex_1()
         .min_w_0()
-        .h(px(44.))
         .rounded(px(9.))
         .items_center()
         .justify_center()

@@ -1,6 +1,7 @@
 use gpui::{
     AnyElement, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement as _;
@@ -11,15 +12,19 @@ use nacho_contracts::ui::{
 };
 
 use crate::assets::resolve_icon_path;
+use crate::render_layout::responsive::Viewport;
 use crate::theme::{NachoPalette, ui_mono};
 use crate::ui_renderer::RenderCtx;
 
 use super::buttons::{hover_icon, render_ui_icon};
-use super::dropdown::{DROPDOWN_SEARCH_THRESHOLD, DROPDOWN_VISIBLE_LIMIT};
+use super::dropdown::{
+    DROPDOWN_SEARCH_THRESHOLD, DROPDOWN_VISIBLE_LIMIT, compact_menu, popup_target,
+};
 
 pub(super) struct DropdownMainCol<'a> {
     pub(super) id: &'a str,
     pub(super) path: &'a str,
+    pub(super) stacked: bool,
     pub(super) filtered: &'a [&'a DropdownItem],
     pub(super) footer_items: &'a [&'a DropdownItem],
     pub(super) header_action: Option<&'a DropdownAction>,
@@ -82,13 +87,7 @@ pub(super) fn render_dropdown_main_col(
             data.path,
         ));
     }
-    main_col = main_col.child(render_dropdown_list(
-        rctx,
-        data.id,
-        data.path,
-        data.filtered,
-        data.empty_hint,
-    ));
+    main_col = main_col.child(render_dropdown_list(rctx, &data));
     if !data.footer_items.is_empty() || !data.fallback_actions.is_empty() {
         main_col = main_col.child(render_dropdown_footer(
             rctx,
@@ -291,7 +290,7 @@ fn render_rail_tab(rctx: &mut RenderCtx<'_, '_>, data: RailTabData<'_>) -> AnyEl
         .id(SharedString::from(data.tab_key.to_owned()))
         .group(group_id.clone())
         .relative()
-        .size(px(32.))
+        .size(popup_target(rctx.viewport(), 32.))
         .rounded(px(7.))
         .items_center()
         .justify_center()
@@ -315,7 +314,7 @@ fn render_rail_tab(rctx: &mut RenderCtx<'_, '_>, data: RailTabData<'_>) -> AnyEl
         btn = btn.child(
             div()
                 .absolute()
-                .left(px(-6.))
+                .left((popup_target(rctx.viewport(), 32.) - px(44.)) / 2.)
                 .w(px(3.))
                 .h(px(20.))
                 .rounded(px(2.))
@@ -371,7 +370,7 @@ fn render_dropdown_action_button(
     let btn = h_flex()
         .id(SharedString::from(key.to_owned()))
         .group(group_id)
-        .size(px(style.box_px))
+        .size(popup_target(rctx.viewport(), style.box_px))
         .rounded(px(style.radius_px))
         .flex_shrink_0()
         .items_center()
@@ -423,6 +422,7 @@ fn render_dropdown_fallback_action(
         .gap_2()
         .px_2p5()
         .py_1p5()
+        .when(compact_menu(rctx.viewport()), |el| el.min_h(px(40.)))
         .rounded(px(7.))
         .child(icon_el)
         .child(
@@ -489,10 +489,11 @@ fn render_dropdown_search(
     let palette = rctx.palette;
     let mut bar = h_flex()
         .w_full()
-        .h(px(37.))
+        .h(popup_target(rctx.viewport(), 37.))
         .items_center()
         .gap_2()
         .px_2p5()
+        .when(rctx.viewport().tight(), |el| el.px_1().gap_1())
         .border_b_1()
         .border_color(palette.hairline_soft)
         .bg(palette.panel)
@@ -532,24 +533,44 @@ fn render_dropdown_search(
             },
         ));
     }
-    bar.child(
-        div()
-            .text_xs()
-            .font_family(ui_mono())
-            .text_color(palette.muted)
-            .flex_shrink_0()
-            .child("Esc"),
-    )
-    .into_any_element()
+    bar.child(search_dismiss(rctx)).into_any_element()
 }
 
-fn render_dropdown_list(
-    rctx: &mut RenderCtx<'_, '_>,
-    id: &str,
-    path: &str,
-    filtered: &[&DropdownItem],
-    empty_hint: &str,
-) -> AnyElement {
+fn search_dismiss(rctx: &mut RenderCtx<'_, '_>) -> AnyElement {
+    let palette = rctx.palette;
+    if compact_menu(rctx.viewport()) {
+        return h_flex()
+            .id("dd-close")
+            .role(gpui::Role::Button)
+            .aria_label("Close menu")
+            .size(px(40.))
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .child(render_ui_icon("x", 14., palette.muted))
+            .on_click(rctx.cx.listener(|this, _, _, cx| this.close_dropdown(cx)))
+            .into_any_element();
+    }
+    div()
+        .text_xs()
+        .font_family(ui_mono())
+        .text_color(palette.muted)
+        .flex_shrink_0()
+        .child("Esc")
+        .into_any_element()
+}
+
+fn list_height(viewport: Viewport, stacked: bool) -> f32 {
+    if stacked {
+        (viewport.height - 200.).clamp(88., 300.)
+    } else {
+        (viewport.height - 160.).clamp(120., 300.)
+    }
+}
+
+fn render_dropdown_list(rctx: &mut RenderCtx<'_, '_>, data: &DropdownMainCol<'_>) -> AnyElement {
+    let (id, path, filtered) = (data.id, data.path, data.filtered);
     let palette = rctx.palette;
     if filtered.is_empty() {
         return div()
@@ -557,7 +578,7 @@ fn render_dropdown_list(
             .py_4()
             .text_xs()
             .text_color(palette.muted)
-            .child(empty_hint.to_owned())
+            .child(data.empty_hint.to_owned())
             .into_any_element();
     }
     let mut rows = build_dropdown_rows(rctx, path, filtered);
@@ -573,7 +594,7 @@ fn render_dropdown_list(
                 .into_any_element(),
         );
     }
-    if filtered.len() <= DROPDOWN_SEARCH_THRESHOLD {
+    if !data.stacked && filtered.len() <= DROPDOWN_SEARCH_THRESHOLD {
         return v_flex()
             .w_full()
             .p_1p5()
@@ -582,10 +603,12 @@ fn render_dropdown_list(
             .into_any_element();
     }
     let scroll = &rctx.app.dropdown.cursor.scroll;
+    let height = px(list_height(rctx.viewport(), data.stacked));
     v_flex()
         .id(SharedString::from(format!("dd-scroll-{id}-{path}")))
         .w_full()
-        .h(px((rctx.viewport().height - 160.).clamp(120., 300.)))
+        .max_h(height)
+        .when(!data.stacked, |el| el.h(height))
         .p_1p5()
         .gap_0p5()
         .overflow_y_scroll()
@@ -767,7 +790,11 @@ fn render_dropdown_item(
         .gap_2()
         .px_2p5()
         .py_1p5()
+        .when(compact_menu(rctx.viewport()), |el| el.min_h(px(40.)))
         .rounded(px(7.))
+        .when(rctx.viewport().tight(), |el| {
+            el.gap_1().px_1p5().py_0p5().flex_shrink_0()
+        })
         .bg(if cursor.preview && cursor.id.as_ref() == Some(&item.id) {
             hover_bg
         } else if item.active {
@@ -794,10 +821,22 @@ fn render_dropdown_item(
             }
         }));
     }
-    row = append_dropdown_item_meta(row.child(render_dropdown_item_text(item, palette)), item, palette);
+    let text = render_dropdown_item_text(item, palette, rctx.viewport().tight());
+    row = append_dropdown_item_meta(row.child(text), item, palette);
     if let Some(pin) = &item.pin {
         row = row.child(render_dropdown_pin_button(rctx, item, pin, path, idx));
     }
+    bind_dropdown_item(rctx, row, item, hover_bg, pressed_bg)
+}
+
+fn bind_dropdown_item(
+    rctx: &RenderCtx<'_, '_>,
+    row: gpui::Stateful<gpui::Div>,
+    item: &DropdownItem,
+    hover_bg: Hsla,
+    pressed_bg: Hsla,
+) -> AnyElement {
+    let palette = rctx.palette;
     if item.disabled {
         return row.opacity(0.45).into_any_element();
     }
@@ -842,7 +881,7 @@ fn render_dropdown_pin_button(
     };
     h_flex()
         .id(SharedString::from(format!("dd-pin-{}-{path}-{idx}", item.id)))
-        .size(px(22.))
+        .size(popup_target(rctx.viewport(), 22.))
         .rounded(px(5.))
         .flex_shrink_0()
         .items_center()
@@ -902,7 +941,7 @@ pub(super) fn dropdown_item_req(item: &DropdownItem) -> UiActionReq {
     }
 }
 
-fn render_dropdown_item_text(item: &DropdownItem, palette: NachoPalette) -> AnyElement {
+fn render_dropdown_item_text(item: &DropdownItem, palette: NachoPalette, wrap: bool) -> AnyElement {
     let label_color = if item.tone == UiTone::Danger {
         palette.failed_fg
     } else {
@@ -921,7 +960,7 @@ fn render_dropdown_item_text(item: &DropdownItem, palette: NachoPalette) -> AnyE
             div()
                 .text_xs()
                 .text_color(palette.muted)
-                .truncate()
+                .when(!wrap, |el| el.truncate())
                 .child(sub.to_owned()),
         );
     }

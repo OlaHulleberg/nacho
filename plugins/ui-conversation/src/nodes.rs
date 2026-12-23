@@ -1,3 +1,5 @@
+pub(crate) mod header;
+
 use nacho_contracts::ui::{
     Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, ButtonVariant, DropdownAction,
     DropdownItem, DropdownSidePanel, DropdownTriggerStyle, Justify, MenuPlacement, NodeStyle,

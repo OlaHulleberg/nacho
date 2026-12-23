@@ -27,6 +27,10 @@ pub fn render_layout_node(
     node: &UiNode,
     path: &str,
 ) -> AnyElement {
+    let media = rctx.media_viewport();
+    if !media.fits(node) {
+        return div().hidden().into_any_element();
+    }
     let depth = rctx.keys.len();
     let parent_time = rctx.hover_timestamp_ms;
     if let UiNode::Box { style, .. }
@@ -36,9 +40,17 @@ pub fn render_layout_node(
         rctx.keys.extend(style.key.iter().cloned());
         rctx.hover_timestamp_ms = style.hover_timestamp_ms.or(parent_time);
     }
-    let element = match node {
-        UiNode::Box { style, children } => render_box(rctx, style, children, path),
-        UiNode::Clickable { .. } => render_clickable(rctx, node, path),
+    let element = render_layout_element(rctx, node, path);
+    rctx.keys.truncate(depth);
+    rctx.hover_timestamp_ms = parent_time;
+    element
+}
+
+fn render_layout_element(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
+    let media = rctx.media_viewport();
+    match node {
+        UiNode::Box { style, children } => render_box(rctx, &media.resolve(style), children, path),
+        UiNode::Clickable { style, .. } => render_clickable(rctx, node, &media.resolve(style), path),
         UiNode::Scroll {
             id,
             style,
@@ -47,6 +59,8 @@ pub fn render_layout_node(
             on_near_end,
             children,
         } => {
+            let resolved = media.resolve(style);
+            let style = resolved.as_ref();
             if *mode != nacho_contracts::ui::ScrollMode::Standard {
                 let args = crate::render_chat_list::VirtualScrollRenderArgs {
                     id,
@@ -82,10 +96,7 @@ pub fn render_layout_node(
             .bg(rctx.palette.separator())
             .into_any_element(),
         _ => div().into_any_element(),
-    };
-    rctx.keys.truncate(depth);
-    rctx.hover_timestamp_ms = parent_time;
-    element
+    }
 }
 
 fn box_children(
@@ -113,7 +124,10 @@ fn box_children(
                 path,
             )]
         }
-        _ => render_children(rctx, children, path, "b"),
+        _ => {
+            let remaining = rctx.remaining_width(style, children);
+            crate::ui_renderer::render_siblings(rctx, children, path, "b", remaining)
+        }
     };
     if let Some(fade) = rctx.viewport().compact_fade(style, rctx.palette.canvas) {
         rendered.push(fade);
@@ -428,10 +442,14 @@ fn style_has_border(style: &NodeStyle) -> bool {
     style.border.is_some() || style.colors.as_ref().is_some_and(|c| c.border.is_some())
 }
 
-fn render_clickable(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
+fn render_clickable(
+    rctx: &mut RenderCtx<'_, '_>,
+    node: &UiNode,
+    style: &NodeStyle,
+    path: &str,
+) -> AnyElement {
     let UiNode::Clickable {
         id,
-        style,
         active,
         service,
         plugin_id,
@@ -439,6 +457,7 @@ fn render_clickable(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
         payload,
         children,
         context_menu,
+        ..
     } = node
     else {
         return div().into_any_element();

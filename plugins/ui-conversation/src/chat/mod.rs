@@ -22,7 +22,7 @@ use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
     Align, Axis, ButtonVariant, DropdownItem, Justify, LayoutTransition, MenuDivider,
     MenuPlacement, NodeStyle, SuggestGroup, SurfaceBg, TextMotion, TextMotionKind, TextSize,
-    UiActionReq, UiClientContext, UiClientRequest, UiNode, UiTone, WindowRegion,
+    UiActionReq, UiClientContext, UiClientRequest, UiMediaRule, UiNode, UiTone,
 };
 use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
 use serde::Deserialize;
@@ -1488,35 +1488,12 @@ fn header(data: HeaderData<'_>) -> UiNode {
         let drawer_open = is_drawer_open(&data.studio.drawer);
         right.push(right_actions(data.git, drawer_open));
     }
-    let identity = nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
-            gap: Some(10),
-            key: data
-                .studio
-                .selected_session_id
-                .as_ref()
-                .map(|id| format!("thread-heading-{id}")),
-            animation: Some(nodes::fade_in()),
-            ..NodeStyle::default()
-        },
-        left,
-    );
-    let bar_children = vec![identity, nodes::row(8, right)];
-    nodes::boxed(header_style(), bar_children)
-}
-
-fn header_style() -> NodeStyle {
-    NodeStyle {
-        axis: Axis::Horizontal,
-        height: Some(46),
-        padding_x: Some(18),
-        align: Some(Align::Center),
-        justify: Some(Justify::Between),
-        window_region: WindowRegion::Drag,
-        ..NodeStyle::default()
-    }
+    let key = data
+        .studio
+        .selected_session_id
+        .as_ref()
+        .map(|id| format!("thread-heading-{id}"));
+    nodes::header::bar(nodes::header::identity(key, left), right)
 }
 
 fn right_actions(git: &GitStatusRes, drawer_open: bool) -> UiNode {
@@ -1688,6 +1665,19 @@ fn build_dock(
     nodes::boxed(
         NodeStyle {
             key: Some("conversation-input".to_owned()),
+            media: vec![
+                UiMediaRule {
+                    max_width: Some(599),
+                    padding_x: Some(8),
+                    padding_y: Some(6),
+                    ..Default::default()
+                },
+                UiMediaRule {
+                    max_height: Some(479),
+                    padding_y: Some(3),
+                    ..Default::default()
+                },
+            ],
             layout_transition: Some(Box::new(LayoutTransition {
                 duration_ms: 330,
                 on_action: Some("send_prompt".to_owned()),
@@ -1734,9 +1724,9 @@ fn header_title(data: &HeaderData<'_>) -> UiNode {
             .project
             .and_then(|p| p.git_branch.as_deref())
             .unwrap_or(data.title);
-        return nodes::bold(label, TextSize::Sm, UiTone::Default);
+        return nodes::header::title(label);
     }
-    let label = nodes::bold(data.title, TextSize::Sm, UiTone::Default);
+    let label = nodes::header::title(data.title);
     let Some(id) = &data.studio.selected_session_id else {
         return label;
     };
@@ -1766,28 +1756,24 @@ fn header_identity(data: &HeaderData<'_>) -> Vec<UiNode> {
             .variant(ButtonVariant::Ghost)
             .payload(json!({ "session_id": parent_id }))
             .build();
-        left.push(nodes::row(
-            6,
-            vec![
-                back,
-                nodes::text("/", TextSize::Sm, UiTone::Muted),
-                nodes::badge("Subagent", UiTone::Accent),
-                nodes::bold(data.title, TextSize::Sm, UiTone::Default),
-            ],
-        ));
+        left.push(back);
+        left.push(nodes::header::detail(vec![
+            nodes::text("/", TextSize::Sm, UiTone::Muted),
+            nodes::badge("Subagent", UiTone::Accent),
+        ]));
     } else {
-        left.push(nodes::row(
-            6,
-            vec![
-                nodes::icon("folder", 13, UiTone::Muted),
-                nodes::text(project_name, TextSize::Sm, UiTone::Muted),
-                nodes::text("/", TextSize::Sm, UiTone::Muted),
-                header_title(data),
-            ],
-        ));
+        left.push(nodes::header::detail(vec![
+            nodes::icon("folder", 13, UiTone::Muted),
+            nodes::text(project_name, TextSize::Sm, UiTone::Muted),
+            nodes::text("/", TextSize::Sm, UiTone::Muted),
+        ]));
     }
+    left.push(header_title(data));
     if data.has_messages {
-        left.push(nodes::badge(data.active.label.as_str(), UiTone::Muted));
+        left.push(nodes::header::detail(vec![nodes::badge(
+            data.active.label.as_str(),
+            UiTone::Muted,
+        )]));
     }
     left
 }
