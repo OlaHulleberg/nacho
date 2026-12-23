@@ -441,6 +441,8 @@ pub struct NodeStyle {
     pub compact_pane: Option<Box<CompactPane>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_viewport_height: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_fade_left: Option<u8>,
     #[serde(
         default,
         deserialize_with = "read_atlas",

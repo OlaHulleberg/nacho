@@ -1,13 +1,12 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use nacho_contracts::ui::{UiNode, UiSurface};
-use serde_json::Value;
+use nacho_contracts::ui::{UiClientRequest, UiNode, UiRenderReq, UiSurface};
 
 use crate::api::{BUILTIN_VIEWS, PRIORITY};
-use crate::cache::SlotCache;
-use crate::extensions::{self, CachedSlotMeta};
-use crate::host::{Host, HostError, encode};
+use crate::cache::{RenderKey, SlotCache};
+use crate::extensions::{self, CachedSlotMeta, RenderSlotReq, RenderSlotRes};
+use crate::host::{Host, HostError};
 use crate::manifest::{ID, SERVICE};
 use crate::nodes;
 use crate::state::{self, StudioState};
@@ -19,21 +18,46 @@ const LEFT_RAIL: &str = "left_rail";
 const STATUS_BAR: &str = "status_bar";
 const OVERLAY: &str = "overlay";
 
-pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
-    let meta = extensions::load_slot_meta(host).await?;
-    let cache = Mutex::new(SlotCache::new());
-    let version = cache.lock().unwrap_or_else(|e| e.into_inner()).version();
-    encode(&window_cached(host, &meta, &cache, version).await?)
+async fn load_meta<H: Host>(
+    host: &H,
+    cached: Option<CachedSlotMeta>,
+) -> Result<CachedSlotMeta, HostError> {
+    match cached {
+        Some(meta) => Ok(meta),
+        None => extensions::load_slot_meta(host).await,
+    }
 }
 
-pub(crate) async fn window_cached<H: Host>(
+pub(crate) async fn window<H: Host>(
+    host: &H,
+    cache: &Mutex<SlotCache>,
+    req: UiRenderReq,
+) -> Result<UiSurface, HostError> {
+    let (key, cached) = {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.apply_render_req(&req);
+        (
+            guard.render_key(req.client_context.as_ref()),
+            guard.cached_meta(),
+        )
+    };
+    let meta = load_meta(host, cached).await?;
+    let surface = window_cached(host, &meta, cache, key).await?;
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .finish_render(key.version, meta);
+    Ok(surface)
+}
+
+async fn window_cached<H: Host>(
     host: &H,
     meta: &CachedSlotMeta,
     cache: &Mutex<SlotCache>,
-    version: u64,
+    key: RenderKey<'_>,
 ) -> Result<UiSurface, HostError> {
     if meta.providers.iter().any(|p| p.slot == STARTUP) {
-        let mut startup = resolve_slots_cached(host, meta, cache, version, &[STARTUP])
+        let mut startup = resolve_slots_cached(host, meta, cache, key, &[STARTUP])
             .await
             .remove(STARTUP)
             .unwrap_or_default();
@@ -41,7 +65,7 @@ pub(crate) async fn window_cached<H: Host>(
             startup.retain(|node| !matches!(node, UiNode::Spacer));
             let mut layers = Vec::new();
             nodes::lift_overlays(&mut startup, &mut layers);
-            let overlays = resolve_slots_cached(host, meta, cache, version, &[OVERLAY]).await;
+            let overlays = resolve_slots_cached(host, meta, cache, key, &[OVERLAY]).await;
             layers.extend(overlays.into_values().flatten());
             startup.extend(nodes::overlay_stack(layers));
             return Ok(surface(startup));
@@ -55,13 +79,13 @@ pub(crate) async fn window_cached<H: Host>(
     {
         wanted.push(slot);
     }
-    let mut resolved = resolve_slots_cached(host, meta, cache, version, &wanted).await;
+    let mut resolved = resolve_slots_cached(host, meta, cache, key, &wanted).await;
     let mut main = main_slot
         .and_then(|slot| resolved.remove(slot))
         .unwrap_or_default();
     if !BUILTIN_VIEWS.contains(&studio.active_view.as_str()) && !has_content(&main) {
         studio = state::forget_views(host, std::slice::from_ref(&studio.active_view)).await?;
-        main = resolve_slots_cached(host, meta, cache, version, &[CENTER])
+        main = resolve_slots_cached(host, meta, cache, key, &[CENTER])
             .await
             .remove(CENTER)
             .unwrap_or_default();
@@ -77,22 +101,31 @@ pub(crate) async fn window_cached<H: Host>(
 
 pub(crate) async fn single_slot<H: Host>(
     host: &H,
-    meta: &CachedSlotMeta,
     cache: &Mutex<SlotCache>,
-    version: u64,
-    slot: &str,
-) -> Vec<UiNode> {
-    resolve_slots_cached(host, meta, cache, version, &[slot])
+    req: UiClientRequest<RenderSlotReq>,
+) -> Result<RenderSlotRes, HostError> {
+    let slot = req.request.slot.as_str();
+    let (key, cached) = {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let key = guard.render_key(req.client_context.as_ref());
+        if let Some(nodes) = guard.slot_if_clean(key, slot) {
+            return Ok(RenderSlotRes { nodes });
+        }
+        (key, guard.cached_meta())
+    };
+    let meta = load_meta(host, cached).await?;
+    let nodes = resolve_slots_cached(host, &meta, cache, key, &[slot])
         .await
         .remove(slot)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    Ok(RenderSlotRes { nodes })
 }
 
 async fn resolve_slots_cached<H: Host>(
     host: &H,
     meta: &CachedSlotMeta,
     cache: &Mutex<SlotCache>,
-    version: u64,
+    key: RenderKey<'_>,
     wanted: &[&str],
 ) -> BTreeMap<String, Vec<UiNode>> {
     let mut resolved = BTreeMap::new();
@@ -100,7 +133,7 @@ async fn resolve_slots_cached<H: Host>(
     {
         let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         for &slot in wanted {
-            if let Some(nodes) = guard.slot_if_clean(slot) {
+            if let Some(nodes) = guard.slot_if_clean(key, slot) {
                 resolved.insert(slot.to_owned(), nodes);
             } else {
                 dirty.push(slot);
@@ -110,10 +143,10 @@ async fn resolve_slots_cached<H: Host>(
     if dirty.is_empty() {
         return resolved;
     }
-    let fresh = extensions::render_slots_with_meta(host, meta, &dirty, cache, version).await;
+    let fresh = extensions::render_slots_with_meta(host, meta, &dirty, cache, key).await;
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     for (slot, nodes) in fresh {
-        guard.store_slot(version, &slot, nodes.clone());
+        guard.store_slot(key, &slot, nodes.clone());
         resolved.insert(slot, nodes);
     }
     resolved

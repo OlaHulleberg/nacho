@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use nacho_contracts::services;
-use nacho_contracts::ui::{UiSnapshot, UiUpdateReq, UiUpdateRes};
+use nacho_contracts::ui::{UiClientContext, UiSnapshot, UiUpdateRes};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::Value;
 
@@ -45,10 +45,11 @@ impl UiRegistryNativePlugin {
         &self,
         host: &ContextHost,
         include_surfaces: bool,
+        client_context: Option<UiClientContext>,
     ) -> Result<UiSnapshot, KernelError> {
         let plan = {
-            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.plan_build()
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.plan_build(client_context)
         };
         let meta = match plan.cached_meta {
             Some(meta) => meta,
@@ -80,14 +81,11 @@ impl UiRegistryNativePlugin {
         host: &ContextHost,
         input: &Payload,
     ) -> Result<Payload, KernelError> {
-        let value = request_json(input)?;
-        let include_surfaces = value
-            .get("include_surfaces")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+        let query = api::query(request_json(input)?).map_err(kernel_error)?;
+        let include_surfaces = query.request.include_surfaces.unwrap_or(true);
         let hit = {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.try_get_snapshot_bytes(include_surfaces)
+            cache.try_get_snapshot_bytes(include_surfaces, query.client_context.as_ref())
         };
         if let Some(body) = hit {
             return Ok(Payload {
@@ -95,7 +93,9 @@ impl UiRegistryNativePlugin {
                 body,
             });
         }
-        let built = self.build_cached_snapshot(host, include_surfaces).await?;
+        let built = self
+            .build_cached_snapshot(host, include_surfaces, query.client_context)
+            .await?;
         Payload::json(&built)
     }
 
@@ -104,20 +104,22 @@ impl UiRegistryNativePlugin {
         host: &ContextHost,
         input: &Payload,
     ) -> Result<Payload, KernelError> {
-        let req: UiUpdateReq = if input.body.is_empty() {
-            UiUpdateReq::default()
-        } else {
-            input.parse_json()?
-        };
-        let include_surfaces = req.include_surfaces.unwrap_or(false);
+        let query = api::query(request_json(input)?).map_err(kernel_error)?;
+        let include_surfaces = query.request.include_surfaces.unwrap_or(false);
         let hit = {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.try_get_update(req.since_version, include_surfaces)
+            cache.try_get_update(
+                query.request.since_version,
+                include_surfaces,
+                query.client_context.as_ref(),
+            )
         };
         if let Some(update) = hit {
             return Payload::json(&update);
         }
-        let built = self.build_cached_snapshot(host, include_surfaces).await?;
+        let built = self
+            .build_cached_snapshot(host, include_surfaces, query.client_context)
+            .await?;
         Payload::json(&UiUpdateRes::Snapshot {
             snapshot: Box::new(built),
         })

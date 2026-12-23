@@ -9,7 +9,7 @@ use nacho_contracts::runtime::ListRuntimesRes;
 use nacho_contracts::services;
 use nacho_contracts::ui::{
     Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiActionReq,
-    UiActionRes, UiNode, UiTone, WindowRegion,
+    UiActionRes, UiClientContext, UiClientRequest, UiNode, UiTone, WindowRegion,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -81,7 +81,11 @@ pub(crate) async fn resolve_tab<H: Host>(host: &H, tab: &str) -> String {
     resolve_tab_with_extras(tab, &extras)
 }
 
-pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
+pub(crate) async fn page<H: Host>(
+    host: &H,
+    studio: &StudioState,
+    client_context: Option<&UiClientContext>,
+) -> UiNode {
     let extras = load_extra_sections(host).await;
     let tab = active_tab(studio, &extras);
     let label = tab_label(&tab, &extras);
@@ -95,7 +99,7 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
         extras: &extras,
     };
     let nav = settings_nav(&view);
-    let pane_children = pane_content(host, &view).await;
+    let pane_children = pane_content(host, &view, client_context).await;
     let pane = UiNode::Scroll {
         id: format!("settings-scroll-{tab}"),
         style: NodeStyle {
@@ -122,9 +126,13 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     nodes::stage(vec![top_bar(&label, studio.sidebar_open), split])
 }
 
-async fn pane_content<H: Host>(host: &H, view: &NavView<'_>) -> Vec<UiNode> {
+async fn pane_content<H: Host>(
+    host: &H,
+    view: &NavView<'_>,
+    client_context: Option<&UiClientContext>,
+) -> Vec<UiNode> {
     let mut children = if let Some(extra) = view.extras.iter().find(|s| s.id == view.current) {
-        let mut slot = chat::shell_slot(host, &extra.slot).await;
+        let mut slot = chat::shell_slot(host, &extra.slot, client_context).await;
         if slot.is_empty() {
             slot.push(section_title(
                 &extra.label,
@@ -153,6 +161,7 @@ async fn pane_content<H: Host>(host: &H, view: &NavView<'_>) -> Vec<UiNode> {
 pub(crate) async fn action<H: Host>(
     host: &H,
     request: UiActionReq,
+    client_context: Option<UiClientContext>,
 ) -> Result<UiActionRes, HostError> {
     match request.action_id.as_str() {
         "set_attachment_retention" => attachments::apply(host, &request.payload).await,
@@ -160,9 +169,11 @@ pub(crate) async fn action<H: Host>(
         "request_workspace_removal" | "cancel_workspace_removal" | "confirm_workspace_removal" => {
             workspaces::removal::apply(host, request).await
         }
-        "toggle_scope" | "reset_overrides" => permissions::apply(host, request).await,
+        "toggle_scope" | "reset_overrides" => {
+            permissions::apply(host, request, client_context).await
+        }
         "request_account_sign_out" | "cancel_account_sign_out" | "confirm_account_sign_out" => {
-            accounts::apply(host, request).await
+            accounts::apply(host, request, client_context).await
         }
         _ => Ok(crate::api::failed("Unknown settings action".into())),
     }
@@ -296,6 +307,10 @@ fn settings_nav(view: &NavView<'_>) -> UiNode {
             view.current == id,
         ));
     }
+    settings_nav_panel(items)
+}
+
+fn settings_nav_panel(items: Vec<UiNode>) -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,

@@ -1,5 +1,5 @@
 use nacho_contracts::exec::ExecStreams;
-use nacho_contracts::ui::{UiNode, UiPatchOp};
+use nacho_contracts::ui::{UiClientContext, UiNode, UiPatchOp};
 use serde_json::Value;
 
 #[cfg_attr(not(feature = "native"), allow(dead_code))]
@@ -62,6 +62,7 @@ pub(crate) enum StreamEventOutcome {
 
 pub(crate) struct ConversationCache {
     version: u64,
+    client_context: Option<UiClientContext>,
     frame: Option<CachedChatFrame>,
     fast_key: Option<StreamFastKey>,
     mode: CacheMode,
@@ -72,6 +73,7 @@ impl ConversationCache {
     pub(crate) fn new() -> Self {
         Self {
             version: 1,
+            client_context: None,
             frame: None,
             fast_key: None,
             mode: CacheMode::FullRebuild,
@@ -79,7 +81,11 @@ impl ConversationCache {
         }
     }
 
-    pub(crate) fn version(&self) -> u64 {
+    pub(crate) fn begin_render(&mut self, client_context: Option<&UiClientContext>) -> u64 {
+        if self.client_context.as_ref() != client_context {
+            self.invalidate_full();
+            self.client_context = client_context.cloned();
+        }
         self.version
     }
 

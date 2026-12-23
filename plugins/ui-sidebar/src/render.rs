@@ -19,14 +19,14 @@ use nacho_contracts::storage::{KvListReq, KvListRes};
 use nacho_contracts::ui::{
     ActionMatch, Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide,
     ButtonVariant, DropdownItem, ExitKind, ExitMotion, Justify, LayoutTransition, MenuDivider,
-    NodeStyle, OverflowMode, SurfaceBg, TextMotion, TextMotionKind, TextSize, UiNode, UiSurface,
-    UiTone, WindowRegion,
+    NodeStyle, OverflowMode, SurfaceBg, TextMotion, TextMotionKind, TextSize, UiClientContext,
+    UiClientRequest, UiNode, UiSurface, UiTone, WindowRegion,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::api::PRIORITY;
-use crate::host::{Host, HostError, call_json, encode, join2};
+use crate::host::{Host, HostError, call_json, decode, join2};
 use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action};
 use crate::projects::{self, ProjectView};
@@ -59,10 +59,6 @@ struct ThreadListInput<'a> {
     running_ids: &'a BTreeSet<String>,
     activity: &'a TitleActivityRes,
     can_regenerate_title: bool,
-}
-
-pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
-    encode(&surface(host).await?)
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -100,7 +96,21 @@ struct RenderSlotRes {
     nodes: Vec<UiNode>,
 }
 
-pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
+struct ShellSlots {
+    extensions: ShellExtRes,
+    client_context: Option<UiClientContext>,
+}
+
+impl ShellSlots {
+    fn request(&self, slot: &str) -> UiClientRequest<Value> {
+        UiClientRequest {
+            request: json!({ "slot": slot }),
+            client_context: self.client_context.clone(),
+        }
+    }
+}
+
+pub(crate) async fn surface<H: Host>(host: &H, input: Value) -> Result<UiSurface, HostError> {
     let ((studio, (runtimes, accounts)), (extensions, sidebar_ui)) = join2(
         join2(
             state::load(host),
@@ -111,6 +121,10 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
     .await;
     let studio = studio?;
     let dock = profile::dock(&studio, &runtimes, &accounts, &extensions.views);
+    let slots = ShellSlots {
+        extensions,
+        client_context: decode(input["client_context"].clone())?,
+    };
     let needs_data = studio.sidebar_open || sidebar_ui.search_open || sidebar_ui.rename.is_some();
     let (sessions, projects) = if needs_data {
         join2(load_sessions(host), projects::load(host)).await
@@ -138,9 +152,9 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
             activity: &activity,
             can_regenerate_title,
         };
-        expanded_rail(host, &list_input, updates, dock, &extensions).await
+        expanded_rail(host, &list_input, updates, dock, &slots).await
     } else {
-        let compact_footer = footer::load(host, &extensions, "sidebar_footer_compact").await;
+        let compact_footer = footer::load(host, &slots, "sidebar_footer_compact").await;
         compact_rail(compact_footer, dock)
     };
     attach_modal(&mut root, &studio, &sidebar_ui, &sessions, &projects);
@@ -175,11 +189,11 @@ async fn expanded_rail<H: Host>(
     input: &ThreadListInput<'_>,
     updates: u64,
     dock: UiNode,
-    extensions: &ShellExtRes,
+    slots: &ShellSlots,
 ) -> UiNode {
     let (top_ext, footer_ext) = join2(
-        load_optional_shell_slot(host, extensions, "sidebar_top"),
-        footer::load(host, extensions, "sidebar_footer"),
+        load_optional_shell_slot(host, slots, "sidebar_top"),
+        footer::load(host, slots, "sidebar_footer"),
     )
     .await;
     let mut children = vec![top_bar()];
@@ -197,21 +211,21 @@ async fn expanded_rail<H: Host>(
 
 async fn load_optional_shell_slot<H: Host>(
     host: &H,
-    ext: &ShellExtRes,
+    slots: &ShellSlots,
     slot: &str,
 ) -> Vec<UiNode> {
-    if !ext.has_slot(slot) {
+    if !slots.extensions.has_slot(slot) {
         return Vec::new();
     }
-    load_shell_slot(host, slot).await
+    load_shell_slot(host, slots, slot).await
 }
 
-async fn load_shell_slot<H: Host>(host: &H, slot: &str) -> Vec<UiNode> {
+async fn load_shell_slot<H: Host>(host: &H, slots: &ShellSlots, slot: &str) -> Vec<UiNode> {
     call_json::<_, _, RenderSlotRes>(
         host,
         "service.ui.shell",
         "render_slot",
-        &json!({ "slot": slot }),
+        &slots.request(slot),
     )
     .await
     .map_or_else(|_| Vec::new(), |res| res.nodes)

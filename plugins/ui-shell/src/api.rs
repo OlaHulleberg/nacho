@@ -1,14 +1,16 @@
+use std::sync::Mutex;
+
 use nacho_contracts::services;
 use nacho_contracts::ui::{
-    KeybindingScope, LayoutPatch, RegisterKeybindingsReq, RegisterUiProviderReq,
-    SetLayoutPatchReq, UiActionReq, UiActionRes, UiKeybinding,
+    KeybindingScope, LayoutPatch, RegisterKeybindingsReq, RegisterUiProviderReq, SetLayoutPatchReq,
+    UiActionReq, UiActionRes, UiClientRequest, UiKeybinding, UiRenderReq,
 };
 use serde_json::{Value, json};
 
+use crate::cache::SlotCache;
 use crate::extensions::{
     self, DrawerTabExtension, NS_DRAWERS, NS_SETTINGS, NS_SLOT_PROVIDERS, NS_SLOT_SURFACES,
-    NS_VIEWS, RenderSlotReq, RenderSlotRes, SettingsSectionExtension, SlotProvider, SlotSurface,
-    ViewExtension,
+    NS_VIEWS, SettingsSectionExtension, SlotProvider, SlotSurface, ViewExtension,
 };
 use crate::host::{Host, HostError, call_void, decode, encode};
 use crate::manifest::{ID, SERVICE};
@@ -88,7 +90,10 @@ pub(crate) async fn dispatch<H: Host>(
         return Err(unknown(service, method));
     }
     match method {
-        "render_ui" => render::render(host).await,
+        "render_ui" => {
+            let req = decode::<Option<UiRenderReq>>(input)?.unwrap_or_default();
+            encode(&render::window(host, &Mutex::new(SlotCache::new()), req).await?)
+        }
         "ui_action" => ui_action(host, decode(input)?).await,
         "get_state" => encode(&state::load(host).await?),
         "register_slot_provider" => {
@@ -114,15 +119,18 @@ pub(crate) async fn dispatch<H: Host>(
         "unregister_plugin" => extensions::unregister_plugin(host, decode(input)?).await,
         "list_extensions" => encode(&extensions::list_extensions(host).await?),
         "render_slot" => {
-            let req: RenderSlotReq = decode(input)?;
-            let nodes = extensions::render_slot(host, &req.slot).await?;
-            encode(&RenderSlotRes { nodes })
+            let cache = Mutex::new(SlotCache::new());
+            encode(&render::single_slot(host, &cache, decode(input)?).await?)
         }
         _ => Err(unknown(service, method)),
     }
 }
 
-async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
+async fn ui_action<H: Host>(
+    host: &H,
+    action: UiClientRequest<UiActionReq>,
+) -> Result<Value, HostError> {
+    let request = action.request;
     let response = match request.action_id.as_str() {
         "toggle_focus" => toggle_focus(host).await?,
         "toggle_sidebar" => toggle_sidebar(host).await?,

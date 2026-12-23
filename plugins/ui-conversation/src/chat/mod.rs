@@ -20,9 +20,9 @@ use nacho_contracts::session::{
 use nacho_contracts::storage::{KvGetReq, KvGetRes, LogTailReq};
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
-    Align, Axis, ButtonVariant, DropdownItem, Justify, LayoutTransition, MenuDivider, MenuPlacement,
-    NodeStyle, SuggestGroup, SurfaceBg, TextMotion, TextMotionKind, TextSize, UiActionReq, UiNode,
-    UiTone, WindowRegion,
+    Align, Axis, ButtonVariant, DropdownItem, Justify, LayoutTransition, MenuDivider,
+    MenuPlacement, NodeStyle, SuggestGroup, SurfaceBg, TextMotion, TextMotionKind, TextSize,
+    UiActionReq, UiClientContext, UiClientRequest, UiNode, UiTone, WindowRegion,
 };
 use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
 use serde::Deserialize;
@@ -296,8 +296,16 @@ struct RenderSlotRes {
     nodes: Vec<UiNode>,
 }
 
-pub(crate) async fn shell_slot<H: Host>(host: &H, slot: &str) -> Vec<UiNode> {
-    call_json::<_, _, RenderSlotRes>(host, "service.ui.shell", "render_slot", &json!({ "slot": slot }))
+pub(crate) async fn shell_slot<H: Host>(
+    host: &H,
+    slot: &str,
+    client_context: Option<&UiClientContext>,
+) -> Vec<UiNode> {
+    let request = UiClientRequest {
+        request: json!({ "slot": slot }),
+        client_context: client_context.cloned(),
+    };
+    call_json::<_, _, RenderSlotRes>(host, "service.ui.shell", "render_slot", &request)
         .await
         .map_or_else(|_| Vec::new(), |res| res.nodes)
 }
@@ -485,21 +493,16 @@ pub(crate) struct StageFrameInfo {
 
 pub(crate) async fn stage_with_frame<H: Host>(
     host: &H,
+    client_context: Option<&UiClientContext>,
 ) -> Result<(UiNode, CachedChatFrame), HostError> {
-    let (node, frame, _) = stage_with_frame_info(host).await?;
+    let (node, frame, _) = stage_with_frame_info_preloaded(host, None, client_context).await?;
     Ok((node, frame))
 }
 
-pub(crate) async fn stage_with_frame_info<H: Host>(
-    host: &H,
-) -> Result<(UiNode, CachedChatFrame, StageFrameInfo), HostError> {
-    stage_with_frame_info_preloaded(host, None).await
-}
-
-#[cfg_attr(not(all(target_arch = "wasm32", target_os = "wasi")), allow(dead_code))]
 pub(crate) async fn stage_with_frame_info_preloaded<H: Host>(
     host: &H,
     preloaded: Option<(Vec<TaskView>, BTreeSet<String>)>,
+    client_context: Option<&UiClientContext>,
 ) -> Result<(UiNode, CachedChatFrame, StageFrameInfo), HostError> {
     let studio = state::load(host).await?;
     let inputs = load_stage_inputs(host, &studio, preloaded).await?;
@@ -518,7 +521,7 @@ pub(crate) async fn stage_with_frame_info_preloaded<H: Host>(
     };
     let has_messages =
         inputs.loaded_events.has_events() || inputs.pending.is_some() || inputs.running;
-    let extras = load_stage_extras(host, &studio, &inputs, has_messages).await?;
+    let extras = load_stage_extras(host, &studio, &inputs, has_messages, client_context).await?;
     let live = LiveDraftState {
         phase: if inputs.running || inputs.pending.is_some() {
             LivePhase::Running
@@ -558,6 +561,7 @@ async fn load_stage_extras<H: Host>(
     studio: &StudioState,
     inputs: &StageInputs,
     has_messages: bool,
+    client_context: Option<&UiClientContext>,
 ) -> Result<StageExtras, HostError> {
     let load_drawer = has_messages
         && studio.selected_session_id.is_some()
@@ -571,12 +575,12 @@ async fn load_stage_extras<H: Host>(
             ),
             join2(
                 join2(
-                    shell_slot(host, "header_extra"),
-                    shell_slot(host, "composer_top"),
+                    shell_slot(host, "header_extra", client_context),
+                    shell_slot(host, "composer_top", client_context),
                 ),
                 async {
                     if load_drawer {
-                        shell_slot(host, "right_drawer").await
+                        shell_slot(host, "right_drawer", client_context).await
                     } else {
                         Vec::new()
                     }

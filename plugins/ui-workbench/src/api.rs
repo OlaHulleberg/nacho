@@ -56,7 +56,8 @@ pub(crate) async fn dispatch<H: Host>(
             } else {
                 LoadMode::Swr
             };
-            render::render(host, mode).await
+            let client_context = decode(input["client_context"].clone())?;
+            render::render(host, mode, client_context).await
         }
         "ui_action" => ui_action(host, decode(input)?).await,
         _ => Err(unknown(service, method)),

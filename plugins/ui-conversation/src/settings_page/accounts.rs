@@ -53,6 +53,7 @@ pub(super) async fn section<H: Host>(host: &H) -> UiNode {
 pub(super) async fn apply<H: Host>(
     host: &H,
     request: UiActionReq,
+    client_context: Option<UiClientContext>,
 ) -> Result<UiActionRes, HostError> {
     match request.action_id.as_str() {
         "request_account_sign_out" => {
@@ -67,12 +68,15 @@ pub(super) async fn apply<H: Host>(
             crate::state::emit_updated(host).await?;
             Ok(crate::api::done(json!({ "cancelled": true })))
         }
-        "confirm_account_sign_out" => confirm_sign_out(host).await,
+        "confirm_account_sign_out" => confirm_sign_out(host, client_context).await,
         _ => Ok(crate::api::failed("Unknown accounts action".into())),
     }
 }
 
-async fn confirm_sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+async fn confirm_sign_out<H: Host>(
+    host: &H,
+    client_context: Option<UiClientContext>,
+) -> Result<UiActionRes, HostError> {
     let Some(pending) = load_pending(host).await else {
         return Ok(crate::api::done(Value::Null));
     };
@@ -84,7 +88,11 @@ async fn confirm_sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
         action_id: pending.action_id,
         payload: Value::Null,
     };
-    let result = call_json::<_, _, UiActionRes>(host, &pending.service, "ui_action", &req).await;
+    let action = UiClientRequest {
+        request: req,
+        client_context,
+    };
+    let result = call_json::<_, _, UiActionRes>(host, &pending.service, "ui_action", &action).await;
     crate::state::emit_updated(host).await?;
     match result {
         Ok(res) => Ok(res),

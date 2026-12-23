@@ -48,7 +48,7 @@ impl PluginInstance for EchoUi {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             for service in self.describe().provides {
-                ctx.provide_service(&service)?;
+                ctx.provide_service(service)?;
             }
             Ok(())
         })
@@ -144,6 +144,10 @@ async fn check_requests(transport: &UiTransport, client: Option<&UiClientContext
     assert_eq!(input.get("client_context"), expected.as_ref());
     assert_eq!(input["since_version"], 43);
     assert_eq!(input["include_surfaces"], false);
+    check_actions(transport, client).await
+}
+
+async fn check_actions(transport: &UiTransport, client: Option<&UiClientContext>) -> TestResult {
     for service in [DIRECT, services::UI, ""] {
         let req = action(service);
         let result = match client {
@@ -151,8 +155,8 @@ async fn check_requests(transport: &UiTransport, client: Option<&UiClientContext
             None => transport.dispatch_ui_action(&req).await?,
         };
         let mut params = json!(req);
-        if let Some(context) = &expected {
-            params["client_context"] = context.clone();
+        if let Some(context) = client {
+            params["client_context"] = json!(context);
         }
         let target = if service == DIRECT {
             DIRECT

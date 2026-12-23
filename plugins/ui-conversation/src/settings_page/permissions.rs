@@ -56,6 +56,7 @@ impl Notice {
 pub(super) async fn apply<H: Host>(
     host: &H,
     mut request: UiActionReq,
+    client_context: Option<UiClientContext>,
 ) -> Result<UiActionRes, HostError> {
     let scope = if request.action_id == "toggle_scope" {
         let Some(scope) = crate::state::payload_string(&request.payload, "scope") else {
@@ -71,8 +72,12 @@ pub(super) async fn apply<H: Host>(
         state: SaveState::Saving,
     };
     report(host, &notice).await?;
+    let action = UiClientRequest {
+        request,
+        client_context,
+    };
     let result: Result<UiActionRes, _> =
-        call_json(host, services::DEVTOOLS, "ui_action", &request).await;
+        call_json(host, services::DEVTOOLS, "ui_action", &action).await;
     let ok = result.as_ref().is_ok_and(|response| response.ok);
     notice.state = if ok {
         SaveState::Saved

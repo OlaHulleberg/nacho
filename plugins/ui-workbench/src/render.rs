@@ -7,8 +7,8 @@ use nacho_contracts::protocol::ParallelCall;
 use nacho_contracts::runtime::ComputeStatus;
 use nacho_contracts::storage::KvGetRes;
 use nacho_contracts::ui::{
-    AnimationEasing, AnimationKind, AnimationSpec, Axis, NodeStyle, TextSize, UiNode, UiSurface,
-    UiTone,
+    AnimationEasing, AnimationKind, AnimationSpec, Axis, NodeStyle, TextSize, UiClientContext,
+    UiClientRequest, UiNode, UiSurface, UiTone,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -93,7 +93,11 @@ pub(crate) fn needs_git_status(drawer: &str) -> bool {
     matches!(drawer, "changes" | "diff")
 }
 
-pub(crate) async fn render<H: Host>(host: &H, mode: LoadMode) -> Result<Value, HostError> {
+pub(crate) async fn render<H: Host>(
+    host: &H,
+    mode: LoadMode,
+    client_context: Option<UiClientContext>,
+) -> Result<Value, HostError> {
     let mut studio = state::load(host).await?;
     if studio.closed() {
         return surface(nodes::boxed(NodeStyle::default(), Vec::new()));
@@ -106,7 +110,7 @@ pub(crate) async fn render<H: Host>(host: &H, mode: LoadMode) -> Result<Value, H
     }
     let ctx = load_drawer_context(host, &studio, batch, mode).await;
     let dirty = ctx.status().map_or(0, |git| git.files.len());
-    let body = body(host, &studio, &ctx, &extra_tabs).await;
+    let body = body(host, &studio, &ctx, &extra_tabs, client_context).await;
     let frame_children = vec![
         tabs::header(&studio, dirty, ctx.agents_view.active_count, &extra_tabs),
         body,
@@ -341,9 +345,10 @@ async fn body<H: Host>(
     studio: &StudioState,
     ctx: &DrawerContext,
     extra_tabs: &[DrawerTabExt],
+    client_context: Option<UiClientContext>,
 ) -> UiNode {
     let custom_tab = extra_tabs.iter().find(|t| studio.drawer_is(&t.id));
-    let mut children = tab_content(host, studio, ctx, custom_tab).await;
+    let mut children = tab_content(host, studio, ctx, custom_tab, client_context).await;
     let selected = studio.selected_session_id.as_deref();
     if let Some(runtime) = compute::section(host, selected, &ctx.compute, ctx.remote_dirty()).await
     {
@@ -386,13 +391,17 @@ async fn tab_content<H: Host>(
     studio: &StudioState,
     ctx: &DrawerContext,
     custom_tab: Option<&DrawerTabExt>,
+    client_context: Option<UiClientContext>,
 ) -> Vec<UiNode> {
     if let Some(extra) = custom_tab {
         let nodes = call_json::<_, _, RenderSlotRes>(
             host,
             "service.ui.shell",
             "render_slot",
-            &json!({ "slot": extra.slot }),
+            &UiClientRequest {
+                request: json!({ "slot": extra.slot }),
+                client_context,
+            },
         )
         .await
         .map_or_else(|_| Vec::new(), |res| res.nodes);

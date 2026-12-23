@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use nacho_contracts::services;
 use nacho_contracts::ui::{
     LayoutPatch, RegisterKeybindingsReq, RegisterUiProviderReq, SetLayoutPatchReq,
-    SetThemePatchReq, ThemePatch, UiKeybinding, UiNode, UiRenderReq, UiSnapshot, UiSurface,
+    SetThemePatchReq, ThemePatch, UiClientContext, UiKeybinding, UiNode, UiRenderReq, UiSnapshot,
+    UiSurface,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -81,10 +82,14 @@ pub(crate) async fn load_meta<H: Host>(host: &H) -> Result<RegistryMeta, HostErr
 pub(crate) async fn build<H: Host>(
     host: &H,
     include_surfaces: bool,
+    client_context: Option<UiClientContext>,
 ) -> Result<UiSnapshot, HostError> {
     let meta = load_meta(host).await?;
     let mut cached = BTreeMap::new();
-    let req = UiRenderReq::default();
+    let req = UiRenderReq {
+        client_context,
+        ..UiRenderReq::default()
+    };
     let rendered = render_providers_incremental(
         host,
         &meta,

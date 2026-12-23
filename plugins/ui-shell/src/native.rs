@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::api;
 use crate::cache::SlotCache;
-use crate::extensions::{self, CachedSlotMeta, RenderSlotReq, RenderSlotRes};
+use crate::extensions;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 use crate::render;
@@ -34,20 +34,6 @@ impl ShellNativePlugin {
             .ok_or_else(|| KernelError::plugin("not_mounted", "ui-shell plugin is not mounted"))
     }
 
-    async fn load_meta(&self, host: &ContextHost) -> Result<(u64, CachedSlotMeta), KernelError> {
-        let (version, cached) = {
-            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            (cache.version(), cache.cached_meta())
-        };
-        let meta = match cached {
-            Some(meta) => meta,
-            None => extensions::load_slot_meta(host)
-                .await
-                .map_err(kernel_error)?,
-        };
-        Ok((version, meta))
-    }
-
     async fn render_window(
         &self,
         host: &ContextHost,
@@ -56,20 +42,13 @@ impl ShellNativePlugin {
         let req = if input.body.is_empty() {
             UiRenderReq::default()
         } else {
-            input.parse_json::<UiRenderReq>().unwrap_or_default()
+            input
+                .parse_json::<Option<UiRenderReq>>()?
+                .unwrap_or_default()
         };
-        self.cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .apply_render_req(&req);
-        let (version, meta) = self.load_meta(host).await?;
-        let surface = render::window_cached(host, &meta, &self.cache, version)
+        let surface = render::window(host, &self.cache, req)
             .await
             .map_err(kernel_error)?;
-        self.cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .finish_render(version, meta);
         Payload::json(&surface)
     }
 
@@ -78,17 +57,10 @@ impl ShellNativePlugin {
         host: &ContextHost,
         input: &Payload,
     ) -> Result<Payload, KernelError> {
-        let req: RenderSlotReq = input.parse_json()?;
-        let hit = {
-            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.slot_if_clean(&req.slot)
-        };
-        if let Some(nodes) = hit {
-            return Payload::json(&RenderSlotRes { nodes });
-        }
-        let (version, meta) = self.load_meta(host).await?;
-        let nodes = render::single_slot(host, &meta, &self.cache, version, &req.slot).await;
-        Payload::json(&RenderSlotRes { nodes })
+        let slot = render::single_slot(host, &self.cache, input.parse_json()?)
+            .await
+            .map_err(kernel_error)?;
+        Payload::json(&slot)
     }
 
     async fn list_extensions_cached(&self, host: &ContextHost) -> Result<Payload, KernelError> {

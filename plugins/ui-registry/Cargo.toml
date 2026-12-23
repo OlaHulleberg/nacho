@@ -15,6 +15,10 @@ nacho-kernel = { path = "../../crates/nacho-kernel", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+nacho-ui-shell = { path = "../ui-shell", features = ["native"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
 [features]
 default = []
 native = ["dep:nacho-kernel"]

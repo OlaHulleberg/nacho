@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nacho_contracts::ui::{
-    UiNode, UiPatchEvent, UiRenderReq, UiSlotUpdatedEvent, UiSurface, apply_patch_ops,
+    UiClientContext, UiNode, UiPatchEvent, UiRenderReq, UiSlotUpdatedEvent, UiSurface,
+    apply_patch_ops,
 };
 use serde_json::Value;
 
@@ -47,11 +48,35 @@ struct CachedExtensionsEntry {
     loaded_at_ms: u64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct RenderKey<'a> {
+    pub(crate) version: u64,
+    pub(crate) client_context: Option<&'a UiClientContext>,
+}
+
+struct CachedRender<T> {
+    client_context: Option<UiClientContext>,
+    value: T,
+}
+
+impl<T> CachedRender<T> {
+    fn new(key: RenderKey<'_>, value: T) -> Self {
+        Self {
+            client_context: key.client_context.cloned(),
+            value,
+        }
+    }
+
+    fn get(&self, key: RenderKey<'_>) -> Option<&T> {
+        (self.client_context.as_ref() == key.client_context).then_some(&self.value)
+    }
+}
+
 pub(crate) struct SlotCache {
     version: u64,
     meta_version: u64,
-    slots: BTreeMap<String, Vec<UiNode>>,
-    last_good: BTreeMap<String, (SlotProvider, UiSurface)>,
+    slots: BTreeMap<String, CachedRender<Vec<UiNode>>>,
+    last_good: BTreeMap<String, CachedRender<(SlotProvider, UiSurface)>>,
     meta: Option<CachedMetaEntry>,
     extensions: Option<CachedExtensionsEntry>,
     dirty: ShellDirty,
@@ -70,8 +95,14 @@ impl SlotCache {
         }
     }
 
-    pub(crate) fn version(&self) -> u64 {
-        self.version
+    pub(crate) fn render_key<'a>(
+        &self,
+        client_context: Option<&'a UiClientContext>,
+    ) -> RenderKey<'a> {
+        RenderKey {
+            version: self.version,
+            client_context,
+        }
     }
 
     pub(crate) fn meta_version(&self) -> u64 {
@@ -318,12 +349,12 @@ impl SlotCache {
         }
         if let Some(slot_id) = &event.slot_id
             && let Some(nodes) = self.slots.get_mut(slot_id)
-            && apply_to_slice(nodes, &event.ops)
+            && apply_to_slice(&mut nodes.value, &event.ops)
         {
             return;
         }
         for nodes in self.slots.values_mut() {
-            if apply_to_slice(nodes, &event.ops) {
+            if apply_to_slice(&mut nodes.value, &event.ops) {
                 return;
             }
         }
@@ -398,8 +429,8 @@ impl SlotCache {
         }
     }
 
-    pub(crate) fn slot_if_clean(&self, slot: &str) -> Option<Vec<UiNode>> {
-        if matches!(self.dirty, ShellDirty::Full) {
+    pub(crate) fn slot_if_clean(&self, key: RenderKey<'_>, slot: &str) -> Option<Vec<UiNode>> {
+        if key.version != self.version || matches!(self.dirty, ShellDirty::Full) {
             return None;
         }
         if let ShellDirty::Scoped { slots, plugins } = &self.dirty {
@@ -410,7 +441,7 @@ impl SlotCache {
                 return None;
             }
         }
-        self.slots.get(slot).cloned()
+        self.slots.get(slot)?.get(key).cloned()
     }
 
     fn slot_matches_plugins(&self, slot: &str, plugins: &BTreeSet<String>) -> bool {
@@ -431,15 +462,16 @@ impl SlotCache {
 
     pub(crate) fn resolve_provider(
         &mut self,
-        version: u64,
+        key: RenderKey<'_>,
         provider: &SlotProvider,
         rendered: Result<Option<UiSurface>, ()>,
     ) -> Option<UiSurface> {
         match rendered {
             Ok(surface) => {
-                if self.version == version {
+                if self.version == key.version {
                     if let Some(value) = &surface {
-                        self.last_good.insert(provider.id.clone(), (provider.clone(), value.clone()));
+                        let entry = CachedRender::new(key, (provider.clone(), value.clone()));
+                        self.last_good.insert(provider.id.clone(), entry);
                     } else {
                         self.last_good.remove(&provider.id);
                     }
@@ -448,16 +480,18 @@ impl SlotCache {
             }
             Err(()) => self.last_good
                 .get(&provider.id)
+                .and_then(|entry| entry.get(key))
                 .filter(|(source, _)| source == provider)
                 .map(|(_, surface)| surface.clone()),
         }
     }
 
-    pub(crate) fn store_slot(&mut self, version: u64, slot: &str, nodes: Vec<UiNode>) {
-        if self.version != version {
+    pub(crate) fn store_slot(&mut self, key: RenderKey<'_>, slot: &str, nodes: Vec<UiNode>) {
+        if self.version != key.version {
             return;
         }
-        self.slots.insert(slot.to_owned(), nodes);
+        self.slots
+            .insert(slot.to_owned(), CachedRender::new(key, nodes));
         if let ShellDirty::Scoped { slots, .. } = &mut self.dirty {
             slots.remove(slot);
         }
