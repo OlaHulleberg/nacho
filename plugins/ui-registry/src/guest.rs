@@ -44,14 +44,25 @@ impl UiRegistryPlugin {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn sync_from_storage(&self, host: &WasmHost) -> Result<(), PluginError> {
-        let Some(journal) = poll_once(load_journal(host))? else {
-            self.lock_state().cache.reset();
-            return Ok(());
+    fn sync_from_storage(
+        &self,
+        host: &WasmHost,
+        since_version: Option<u64>,
+    ) -> Result<(), PluginError> {
+        let journal = poll_once(load_journal(host))?;
+        let floor = {
+            let mut state = self.lock_state();
+            let GuestState { cache, cursor } = &mut *state;
+            match journal {
+                Some(journal) => journal.apply_to(cache, cursor),
+                None => cache.reset(),
+            }
+            cache.version_block_floor(since_version)
         };
-        let mut state = self.lock_state();
-        let GuestState { cache, cursor, .. } = &mut *state;
-        journal.apply_to(cache, cursor);
+        if let Some(floor) = floor {
+            let block = crate::sync::reserve_version_block(floor)?;
+            self.lock_state().cache.start_version_block(block)?;
+        }
         Ok(())
     }
 
@@ -96,7 +107,7 @@ impl UiRegistryPlugin {
     fn serve_snapshot(&self, host: &WasmHost, input: &Payload) -> Result<Payload, PluginError> {
         let query = api::query(request_json(input)?).map_err(plugin_error)?;
         let include_surfaces = query.request.include_surfaces.unwrap_or(true);
-        self.sync_from_storage(host)?;
+        self.sync_from_storage(host, None)?;
         if let Some(body) = self
             .lock_state()
             .cache
@@ -114,7 +125,7 @@ impl UiRegistryPlugin {
     fn serve_update(&self, host: &WasmHost, input: &Payload) -> Result<Payload, PluginError> {
         let query = api::query(request_json(input)?).map_err(plugin_error)?;
         let include_surfaces = query.request.include_surfaces.unwrap_or(false);
-        self.sync_from_storage(host)?;
+        self.sync_from_storage(host, query.request.since_version)?;
         if let Some(update) = self.lock_state().cache.try_get_update(
             query.request.since_version,
             include_surfaces,

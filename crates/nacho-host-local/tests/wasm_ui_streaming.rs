@@ -494,3 +494,47 @@ async fn compiled_conversation_streams_during_send_with_native_and_compiled_shel
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compiled_registry_and_shell_refresh_on_a_client_change_at_the_same_width() -> Result<()> {
+    use nacho_contracts::ui::{UiClientContext, UiFormFactor, UiInput, UiUpdateRes, UiViewport};
+    use nacho_host_local::client::UiTransport;
+
+    let (kernel, _rpc) = boot_full_kernel(None).await?;
+    let mut guests = Vec::new();
+    for plugin in ["plugins/ui-registry", "plugins/ui-shell"] {
+        guests.push(kernel.load_instance_bytes(&common::build_wasm(plugin)?)?);
+    }
+    kernel
+        .replace_batch(guests, Arc::new(()), async { Ok(()) }, || Ok(()))
+        .await?;
+    kernel.drain_events().await;
+    let backend = UiTransport::InProcess { kernel };
+    let desktop = UiClientContext {
+        os: "linux".to_owned(),
+        form_factor: UiFormFactor::Desktop,
+        input: UiInput::Pointer,
+        viewport: UiViewport::Compact,
+    };
+    let phone = UiClientContext {
+        os: "android".to_owned(),
+        form_factor: UiFormFactor::Mobile,
+        input: UiInput::Touch,
+        viewport: UiViewport::Compact,
+    };
+    let first = backend.get_ui_snapshot_with_context(&desktop).await?;
+    assert!(first.root.is_some());
+    let mut version = first.version;
+    for client in [&phone, &desktop] {
+        let update = backend
+            .get_ui_update_with_context(Some(version), client)
+            .await?;
+        let UiUpdateRes::Snapshot { snapshot } = update else {
+            return Err("new client needs a fresh tree".into());
+        };
+        assert!(snapshot.root.is_some());
+        assert_ne!(snapshot.version, version);
+        version = snapshot.version;
+    }
+    Ok(())
+}

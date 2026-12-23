@@ -194,6 +194,11 @@ pub(crate) async fn save_journal<H: Host>(host: &H, journal: &SyncJournal) {
 }
 
 #[cfg(target_os = "wasi")]
+pub(crate) fn reserve_version_block(floor: u64) -> Result<u64, nacho_sdk::PluginError> {
+    nacho_sdk::ephemeral::Ephemeral(SYNC_NAMESPACE).increment("version_block", floor)
+}
+
+#[cfg(target_os = "wasi")]
 pub(crate) fn append(op: &SyncOp) -> Result<SyncJournal, nacho_sdk::PluginError> {
     nacho_sdk::ephemeral::Ephemeral(SYNC_NAMESPACE).update(SYNC_KEY, |journal: &mut SyncJournal| {
         if journal.epoch == 0 {

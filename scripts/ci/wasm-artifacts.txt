@@ -13,6 +13,7 @@ plugins/runtime-registry nacho_runtime_registry
 plugins/session-log session_log
 plugins/ui-conversation nacho_ui_conversation
 plugins/ui-onboarding nacho_ui_onboarding
+plugins/ui-registry nacho_ui_registry
 plugins/ui-shell nacho_ui_shell
 plugins/ui-sidebar nacho_ui_sidebar
 crates/nacho-host-local/tests/fixtures/caller-identity nacho_test_caller_identity
