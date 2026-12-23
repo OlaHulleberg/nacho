@@ -45,6 +45,12 @@ pub(crate) struct BoatSessionState {
     pub sync: Option<crate::sync::Phase>,
 }
 
+impl BoatSessionState {
+    pub(crate) fn staging_key(&self, revision: &str) -> String {
+        format!("{}x{revision}", self.sync_epoch)
+    }
+}
+
 fn hydration_digest(hydration: &nacho_contracts::exec::RepoHydration) -> String {
     let metadata = json!({
         "remote_url": hydration.remote_url,
@@ -217,7 +223,7 @@ pub(crate) async fn stage_workspace<H: Host>(
     })
     .to_string();
     let revision = digest(update.as_bytes());
-    let staged = format!("/tmp/nacho-{}-{revision}.json", session.sync_epoch);
+    let staged = format!("/tmp/nacho-{}.json", session.staging_key(&revision));
     client::write_file(host, cfg, &session.sandbox_id, &staged, &update).await?;
     session.hydrated = true;
     session.revision = Some(revision);
@@ -424,7 +430,7 @@ async fn stage_deferred<H: Host>(
     let text = serde_json::to_string(&request)
         .map_err(|error| HostError::new("serialize", error.to_string()))?;
     let operation = digest(text.as_bytes());
-    let staged = format!("/tmp/nacho-{}-{operation}.json", session.sync_epoch);
+    let staged = format!("/tmp/nacho-{}.json", session.staging_key(&operation));
     client::write_file(host, cfg, &sandbox_id, &staged, &text).await?;
     session.hydrated = true;
     session.revision = Some(operation);

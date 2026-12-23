@@ -212,7 +212,7 @@ fn reconciliation_fences_an_unstarted_apply_without_resetting_the_checkout() {
     }).to_string();
     let revision = digest_hex(&payload);
     std::fs::write(format!("/tmp/nacho-{revision}.json"), payload).unwrap();
-    let observed = run_operation(&root, &format!("reconcile-{revision}"), &[]).unwrap();
+    let observed = run_operation(&root, &format!("reconcile{revision}"), &[]).unwrap();
     assert_eq!(observed, previous);
     assert!(run_operation(&root, &revision, &[]).is_err());
     assert!(!root.join("other").exists());

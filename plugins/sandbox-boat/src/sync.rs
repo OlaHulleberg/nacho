@@ -80,7 +80,7 @@ async fn reconcile(
         host,
         cfg,
         &bound.sandbox_id,
-        &format!("reconcile-{}-{revision}", bound.sync_epoch),
+        &format!("reconcile{}", bound.staging_key(revision)),
         &BTreeMap::new(),
     )
     .await?;
@@ -156,7 +156,7 @@ async fn apply(
     env: &BTreeMap<String, String>,
 ) -> Result<(), HostError> {
     let (id, revision) = target;
-    let operation = format!("{}-{revision}", state.sync_epoch);
+    let operation = state.staging_key(revision);
     if let Err(err) =
         hydrate::workspace_command(host, cfg, &state.sandbox_id, &operation, env).await
     {

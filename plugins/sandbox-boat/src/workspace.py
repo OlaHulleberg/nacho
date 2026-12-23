@@ -240,7 +240,7 @@ def discard_staged(key):
     if staged.exists():
         data = staged.read_bytes()
         staged.unlink()
-        if digest(data) == key.rsplit("-", 1)[-1]:
+        if digest(data) == key.rsplit("x", 1)[-1]:
             for path in json.loads(data).get("chunks", []):
                 Path(path).unlink(missing_ok=True)
 
@@ -441,14 +441,14 @@ with root.with_name(".nacho-lock").open("a") as lock:
     saved = json.loads(baseline.read_bytes()) if baseline.exists() else None
     if operation == "changes":
         changes(saved)
-    elif operation.startswith("reconcile-"):
+    elif operation.startswith("reconcile"):
         # Removing the unique manifest under the apply lock fences a delayed submitter.
-        discard_staged(operation.removeprefix("reconcile-"))
+        discard_staged(operation.removeprefix("reconcile"))
         if saved and not root.is_dir():
             raise ValueError("Missing workspace")
         print(json.dumps(saved["revision"] if saved else None))
     else:
-        revision = operation.rsplit("-", 1)[-1]
+        revision = operation.rsplit("x", 1)[-1]
         if saved and saved["revision"] == revision and root.is_dir():
             discard_staged(operation)
             sys.exit(0)
