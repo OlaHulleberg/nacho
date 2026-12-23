@@ -38,7 +38,7 @@ jobs:
         run: |
           set -euo pipefail
           rustup target add aarch64-linux-android
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
           bash packaging/android/build.sh release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -68,7 +68,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sdkmanager "build-tools;35.0.0"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0"
           tools="$ANDROID_HOME/build-tools/35.0.0"
           "$tools/zipalign" -c -P 16 4 unsigned.apk
           if "$tools/apksigner" verify unsigned.apk >/dev/null 2>&1; then
