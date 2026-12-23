@@ -1,5 +1,5 @@
 use nacho_contracts::{services, topics};
-use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once};
+use nacho_sdk::{InterceptOutcome, Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once};
 use serde_json::Value;
 
 use crate::api;
@@ -53,6 +53,7 @@ impl NachoPlugin for OrchestrationPlugin {
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(services::ORCHESTRATION)?;
+        let _ = ctx.intercept(topics::AGENT_MODEL_NOTICES, 0)?;
         let _ = ctx.subscribe(topics::AGENT_DONE)?;
         let _ = ctx.subscribe(topics::SESSION_EVENT)?;
         let host = WasmHost { ctx };
@@ -76,6 +77,21 @@ impl NachoPlugin for OrchestrationPlugin {
         let output =
             poll_once(api::dispatch(&host, service, method, value))?.map_err(plugin_error)?;
         Payload::json(&output)
+    }
+
+    fn on_intercept(
+        &self,
+        ctx: PluginCtx,
+        topic: &str,
+        data: Payload,
+    ) -> Result<InterceptOutcome, PluginError> {
+        if topic == topics::AGENT_MODEL_NOTICES
+            && let Ok(input) = request_json(&data)
+            && let Ok(value) = poll_once(crate::mailbox::add_notice(&WasmHost { ctx }, input))?
+        {
+            return Ok(InterceptOutcome::Pass(Payload::json(&value)?));
+        }
+        Ok(InterceptOutcome::Pass(data))
     }
 
     fn on_event(

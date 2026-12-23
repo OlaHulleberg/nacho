@@ -47,6 +47,7 @@ pub(crate) async fn dispatch<H: Host>(
         | "set_thread_archived"
         | "send_to_thread"
         | "wait_thread" => dispatch_threads(host, method, input).await,
+        "_post_mail" => encode(&crate::mailbox::post(host, decode(input)?).await?),
         "invoke_tool" => encode(&tools::invoke_tool(host, decode(input)?).await?),
         "ui_action" => encode(&ui_action(host, decode(input)?).await?),
         _ => Err(unknown(service, method)),

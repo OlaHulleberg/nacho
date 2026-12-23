@@ -820,6 +820,19 @@ async fn resolve_send_model(
 }
 
 #[cfg(target_arch = "wasm32")]
+async fn post_mail(kernel: &Kernel, body: &PeerSendBody) -> Result<Option<String>, KernelError> {
+    let mail = json!({
+        "thread_id": body.thread_id,
+        "agent": body.agent,
+        "message": body.message,
+    });
+    kernel
+        .call_service(services::ORCHESTRATION, "_post_mail", Payload::json(&mail)?)
+        .await?
+        .parse_json()
+}
+
+#[cfg(target_arch = "wasm32")]
 async fn handle_send(
     ctx: &InternalContext<'_>,
     body: PeerSendBody,
@@ -841,35 +854,39 @@ async fn handle_send(
             format!("thread {} not found", body.thread_id),
         ));
     }
-    if body.mode == ThreadSendMode::Restart {
-        let _ = ctx.turns.cancel_turn(ctx.kernel, &body.thread_id).await;
-    } else if ctx
-        .turns
-        .turn_status(ctx.kernel, &body.thread_id)
-        .await
-        .is_ok_and(|status| status.running)
-    {
-        return Err(KernelError::plugin(
-            "turn_busy",
-            format!("Thread {} is currently running.", body.thread_id),
-        ));
-    }
+    let mut response = SendThreadRes {
+        thread_id: body.thread_id.clone(),
+        dispatched: true,
+        summary: None,
+    };
+    let direct_input = body.agent.is_none() && body.mode == ThreadSendMode::Auto;
+    let prompt = if direct_input && !ctx.turns.turn_status(ctx.kernel, &body.thread_id).await?.running {
+        body.message.clone()
+    } else {
+        let Some(reminder) = post_mail(ctx.kernel, &body).await? else {
+            return Ok(json!(response));
+        };
+        if ctx.turns.turn_status(ctx.kernel, &body.thread_id).await?.running {
+            return Ok(json!(response));
+        }
+        reminder
+    };
     let sql = ctx.state.storage().sql();
     let (model_config, context_window) = resolve_send_model(&sql, ctx.kernel, &body).await?;
     let mut turn_req = build_turn_req(
         &body.thread_id,
-        body.message,
+        prompt,
         model_config,
         context_window,
         body.agent,
     );
     turn_req.automation = body.automation;
-    let summary = run_peer_turn(ctx, turn_req, body.wait).await?;
-    Ok(json!(SendThreadRes {
-        thread_id: body.thread_id,
-        dispatched: true,
-        summary,
-    }))
+    response.summary = match run_peer_turn(ctx, turn_req, body.wait).await {
+        Err(KernelError::Plugin { code, .. })
+            if !direct_input && matches!(code.as_str(), "turn_busy" | "session_busy") => None,
+        result => result?,
+    };
+    Ok(json!(response))
 }
 
 #[cfg(target_arch = "wasm32")]

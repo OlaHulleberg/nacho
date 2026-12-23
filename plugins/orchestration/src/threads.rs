@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json};
+use crate::mailbox::{self, Delivery, Message};
 pub(crate) use crate::peer::{
     ListThreadsReq, ListThreadsRes, PeerLaunchReq, PeerSendReq, ThreadEntry,
 };
@@ -30,6 +31,8 @@ pub(crate) struct ExecuteThreadTurnReq {
     pub automation: Option<nacho_contracts::agent::AutomationSource>,
     pub thread_id: String,
     pub message: String,
+    #[serde(default)]
+    pub mailbox_wake: bool,
     #[serde(default)]
     pub caller_session_id: Option<String>,
     #[serde(default)]
@@ -206,6 +209,7 @@ async fn launch_local_thread<H: Host>(
     };
     let turn_req = ExecuteThreadTurnReq {
         automation: None,
+        mailbox_wake: false,
         thread_id: plan.id,
         message,
         caller_session_id: request.caller_session_id,
@@ -224,8 +228,19 @@ async fn launch_local_thread<H: Host>(
 
 pub(crate) async fn execute_thread_turn<H: Host>(
     host: &H,
-    request: ExecuteThreadTurnReq,
+    mut request: ExecuteThreadTurnReq,
 ) -> Result<Option<String>, HostError> {
+    if request.mailbox_wake {
+        let Some(prompt) = mailbox::claim_wake(host, &request.thread_id).await? else {
+            return Ok(None);
+        };
+        if runtime::is_session_running(host, &request.thread_id).await
+            || runtime::session_waiting_approval(host, &request.thread_id).await
+        {
+            return Ok(None);
+        }
+        request.message = prompt;
+    }
     let resolved = match resolve_thread_model(host, &request).await {
         Ok(resolved) => resolved,
         Err(error) => {
@@ -483,17 +498,38 @@ async fn send_to_local_thread<H: Host>(
     body: String,
     caller_session_id: Option<String>,
 ) -> Result<SendThreadRes, HostError> {
-    tasks::ensure_thread_accepts_followup(host, &request.thread_id).await?;
-    if request.mode == ThreadSendMode::Restart {
-        runtime::cancel_session_turn(host, &request.thread_id).await;
+    let id = &request.thread_id;
+    let mut response = SendThreadRes {
+        thread_id: id.clone(),
+        dispatched: true,
+        summary: None,
+    };
+    let direct_input = caller_session_id.is_none()
+        && request.mode == ThreadSendMode::Auto
+        && !tasks::followup_task_busy(host, id).await?
+        && !runtime::is_session_running(host, id).await;
+    let message = if direct_input {
+        body
     } else {
-        tasks::ensure_thread_idle_for_followup(host, &request.thread_id).await?;
-    }
+        let mail = Message {
+            agent: agent_source(host, caller_session_id.as_deref(), id).await,
+            message: body,
+        };
+        let delivery = Delivery { thread_id: id.clone(), mail };
+        let Some(reminder) = mailbox::post(host, delivery).await? else {
+            return Ok(response);
+        };
+        if runtime::is_session_running(host, id).await {
+            return Ok(response);
+        }
+        reminder
+    };
     let caller_for_delivery = caller_session_id.clone();
     let turn_req = ExecuteThreadTurnReq {
         automation: request.automation,
-        thread_id: request.thread_id.clone(),
-        message: body,
+        mailbox_wake: !direct_input,
+        thread_id: id.clone(),
+        message,
         caller_session_id,
         provider_id: None,
         model: None,
@@ -501,8 +537,13 @@ async fn send_to_local_thread<H: Host>(
         permission_mode: None,
     };
     resolve_thread_model(host, &turn_req).await?;
-    tasks::sync_task_on_turn_start(host, &request.thread_id).await;
+    if direct_input {
+        tasks::sync_task_on_turn_start(host, &request.thread_id).await;
+    }
     let outcome = dispatch_thread_message(host, turn_req, request.wait).await;
+    if !direct_input && outcome.as_ref().is_err_and(is_busy_error) {
+        return Ok(response);
+    }
     if request.wait {
         tasks::mark_followup_delivered_to_caller(
             host,
@@ -511,12 +552,8 @@ async fn send_to_local_thread<H: Host>(
         )
         .await;
     }
-    let summary = outcome?;
-    Ok(SendThreadRes {
-        thread_id: request.thread_id,
-        dispatched: true,
-        summary,
-    })
+    response.summary = outcome?;
+    Ok(response)
 }
 
 pub(crate) async fn wait_thread<H: Host>(
@@ -613,6 +650,7 @@ async fn dispatch_thread_message<H: Host>(
             "_execute_thread_turn".to_owned(),
             json!({
                 "thread_id": turn.thread_id,
+                "mailbox_wake": turn.mailbox_wake,
                 "message": turn.message,
                 "automation": turn.automation,
                 "caller_session_id": turn.caller_session_id,

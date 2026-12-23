@@ -164,6 +164,13 @@ pub struct PreModelMessage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelNotices {
+    pub session_id: String,
+    #[serde(default)]
+    pub notices: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreModelPayload {
     pub session_id: String,
     pub turn_id: u64,

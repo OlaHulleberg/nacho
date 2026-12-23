@@ -723,3 +723,6 @@ mod reattach;
 
 #[path = "acp_remote_e2e/uploads.rs"]
 mod uploads;
+
+#[path = "acp_remote_e2e/mailbox.rs"]
+mod mailbox;

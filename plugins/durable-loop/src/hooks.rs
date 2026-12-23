@@ -1,5 +1,5 @@
 use nacho_contracts::agent::{
-    LoopCheckpoint, PreModelMessage, PreModelPayload, PreTurnPayload, RunTurnReq,
+    LoopCheckpoint, ModelNotices, PreModelMessage, PreModelPayload, PreTurnPayload, RunTurnReq,
     SystemPromptPayload,
 };
 use nacho_contracts::llm::{ChatMessage, ModelConfig};
@@ -190,6 +190,22 @@ pub(crate) async fn commit_pre_model<H: Host>(
         });
     }
     store::save(host, checkpoint).await
+}
+
+pub(crate) async fn append_model_notices(host: &impl Host, session_id: &str, text: &mut String) {
+    let input = json!({ "session_id": session_id });
+    let Ok(result) = host.emit(topics::AGENT_MODEL_NOTICES, input).await else {
+        return;
+    };
+    let Ok(payload) = decode::<ModelNotices>(result) else {
+        return;
+    };
+    for notice in payload.notices {
+        if !text.ends_with(&notice) {
+            text.push_str("\n\n");
+            text.push_str(&notice);
+        }
+    }
 }
 
 pub(crate) fn messages_for_model(checkpoint: &LoopCheckpoint) -> Vec<ChatMessage> {

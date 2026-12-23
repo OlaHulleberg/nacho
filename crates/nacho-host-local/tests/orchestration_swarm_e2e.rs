@@ -129,7 +129,13 @@ async fn verify_threads(kernel: &Kernel) {
     let prompts: Vec<_> = read.events.iter().filter(|e| e.kind == "user_message").collect();
     assert_eq!(prompts.len(), 2);
     assert_eq!(prompts[0].payload["content"], "Hello from coordinator");
-    assert_eq!(prompts[1].payload["content"], "Follow-up question");
+    let wake = prompts[1].payload["content"].as_str().unwrap();
+    assert!(wake.contains("1 unread message") && wake.contains("read_mailbox"));
+    assert!(!wake.contains("Follow-up question"));
+    let inbox = invoke_tool(kernel, &launched.session.id, "read_mailbox", json!({})).await;
+    let mail: Value = serde_json::from_str(&inbox.output).unwrap();
+    assert_eq!(mail["messages"][0]["message"], "Follow-up question");
+    assert_eq!(mail["messages"][0]["agent"]["session_id"], "root-e2e");
     for prompt in prompts {
         assert_eq!(prompt.payload["agent"], json!({"session_id":"root-e2e","title":"Root E2E"}));
         assert!(prompt.payload.get("automation").is_none());

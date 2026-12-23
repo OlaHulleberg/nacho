@@ -48,12 +48,13 @@ pub(crate) async fn run<H: Host>(
         return Ok(machine::turn_response(checkpoint, 0));
     }
     let request = params.request;
-    let (prompt, images) = if checkpoint.supports_vision == Some(false) {
+    let (mut prompt, images) = if checkpoint.supports_vision == Some(false) {
         let prompt = crate::hooks::text_without_images(&request.prompt, request.images.len());
         (prompt, Vec::new())
     } else {
         (request.prompt.clone(), request.images.clone())
     };
+    crate::hooks::append_model_notices(host, &checkpoint.session_id, &mut prompt).await;
     let ext_req = ExternalTurnReq {
         session_id: checkpoint.session_id.clone(),
         turn_id: checkpoint.turn_id,
@@ -89,10 +90,12 @@ pub(crate) async fn resume<H: Host>(
     checkpoint: &mut LoopCheckpoint,
     service: &str,
 ) -> Result<TurnRes, HostError> {
+    let mut prompt = continuation_prompt(checkpoint);
+    crate::hooks::append_model_notices(host, &checkpoint.session_id, &mut prompt).await;
     let req = ExternalTurnReq {
         session_id: checkpoint.session_id.clone(),
         turn_id: checkpoint.turn_id,
-        prompt: continuation_prompt(checkpoint),
+        prompt,
         audio: Vec::new(),
         images: Vec::new(),
         system_prompt: None,

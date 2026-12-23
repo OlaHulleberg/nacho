@@ -423,6 +423,7 @@ async fn try_wake_parent_attempt<H: Host>(
     let message = format_completion_notice(&prepared, remaining);
     let request = ExecuteThreadTurnReq {
         automation: None,
+        mailbox_wake: false,
         thread_id: parent_session_id.to_owned(),
         message,
         caller_session_id: Some(parent_session_id.to_owned()),
@@ -967,12 +968,12 @@ pub(crate) async fn sync_task_on_turn_start<H: Host>(host: &H, session_id: &str)
     emit_updated(host, &task).await;
 }
 
-pub(crate) async fn ensure_thread_accepts_followup<H: Host>(
+pub(crate) async fn followup_task_busy<H: Host>(
     host: &H,
     session_id: &str,
-) -> Result<(), HostError> {
+) -> Result<bool, HostError> {
     let Some(task) = store::find_by_child_session(host, session_id).await? else {
-        return Ok(());
+        return Ok(false);
     };
     if task.work_state == WorkState::Cancelled {
         return Err(HostError::new(
@@ -980,23 +981,7 @@ pub(crate) async fn ensure_thread_accepts_followup<H: Host>(
             format!("thread {session_id} is cancelled and cannot accept follow-up messages"),
         ));
     }
-    Ok(())
-}
-
-pub(crate) async fn ensure_thread_idle_for_followup<H: Host>(
-    host: &H,
-    session_id: &str,
-) -> Result<(), HostError> {
-    let Some(task) = store::find_by_child_session(host, session_id).await? else {
-        return Ok(());
-    };
-    if store::is_task_executing(host, &task.task_id)
-        .await
-        .unwrap_or(false)
-    {
-        return Err(turn_busy_error(session_id));
-    }
-    Ok(())
+    Ok(task.work_state == WorkState::Working || store::is_task_executing(host, &task.task_id).await?)
 }
 
 pub(crate) enum ThreadTurnExecution {
