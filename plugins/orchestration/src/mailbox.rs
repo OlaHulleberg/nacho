@@ -79,6 +79,19 @@ pub(crate) async fn post(host: &impl Host, delivery: Delivery) -> Result<Option<
     Ok(Some(reminder(count)))
 }
 
+pub(crate) async fn wake_pending(host: &impl Host, session_id: &str) -> Result<bool, HostError> {
+    Ok(load(host, session_id)
+        .await?
+        .is_some_and(|inbox| inbox["wake_pending"] == true))
+}
+
+pub(crate) async fn rearm_wake(host: &impl Host, session_id: &str) -> Result<(), HostError> {
+    update(host, session_id, |inbox| {
+        inbox.wake_pending = !inbox.messages.is_empty();
+    })
+    .await
+}
+
 pub(crate) async fn claim_wake(host: &impl Host, session_id: &str) -> Result<Option<String>, HostError> {
     update(host, session_id, |inbox| {
         std::mem::take(&mut inbox.wake_pending).then(|| reminder(inbox.messages.len()))

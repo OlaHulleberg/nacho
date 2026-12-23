@@ -25,7 +25,7 @@ use crate::tasks;
 const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30_000;
 const POLL_INTERVAL_MS: u64 = 50;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub(crate) struct ExecuteThreadTurnReq {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation: Option<nacho_contracts::agent::AutomationSource>,
@@ -230,17 +230,31 @@ pub(crate) async fn execute_thread_turn<H: Host>(
     host: &H,
     mut request: ExecuteThreadTurnReq,
 ) -> Result<Option<String>, HostError> {
-    if request.mailbox_wake {
-        let Some(prompt) = mailbox::claim_wake(host, &request.thread_id).await? else {
-            return Ok(None);
-        };
-        if runtime::is_session_running(host, &request.thread_id).await
-            || runtime::session_waiting_approval(host, &request.thread_id).await
-        {
-            return Ok(None);
-        }
-        request.message = prompt;
+    if !request.mailbox_wake {
+        return run_thread_turn(host, request).await;
     }
+    let id = request.thread_id.clone();
+    if runtime::is_session_running(host, &id).await
+        || runtime::session_waiting_approval(host, &id).await
+        || tasks::followup_task_busy(host, &id).await?
+    {
+        return Ok(None);
+    }
+    let Some(prompt) = mailbox::claim_wake(host, &id).await? else {
+        return Ok(None);
+    };
+    request.message = prompt;
+    let outcome = run_thread_turn(host, request).await;
+    if outcome.as_ref().is_err_and(is_busy_error) {
+        mailbox::rearm_wake(host, &id).await?;
+    }
+    outcome
+}
+
+async fn run_thread_turn<H: Host>(
+    host: &H,
+    request: ExecuteThreadTurnReq,
+) -> Result<Option<String>, HostError> {
     let resolved = match resolve_thread_model(host, &request).await {
         Ok(resolved) => resolved,
         Err(error) => {

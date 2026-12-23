@@ -833,22 +833,29 @@ async fn post_mail(kernel: &Kernel, body: &PeerSendBody) -> Result<Option<String
 }
 
 #[cfg(target_arch = "wasm32")]
+async fn claim_mailbox_wake(kernel: &Kernel, id: &str) -> Result<Option<String>, KernelError> {
+    kernel
+        .call_service(services::ORCHESTRATION, "_claim_mailbox_wake", Payload::json(&id)?)
+        .await?
+        .parse_json()
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn session_exists(kernel: &Kernel, id: &str) -> Result<bool, KernelError> {
+    let req = GetSessionReq { id: id.to_owned() };
+    let found: GetSessionRes = kernel
+        .call_service(services::SESSION, "get_session", Payload::json(&req)?)
+        .await?
+        .parse_json()?;
+    Ok(found.session.is_some())
+}
+
+#[cfg(target_arch = "wasm32")]
 async fn handle_send(
     ctx: &InternalContext<'_>,
     body: PeerSendBody,
 ) -> Result<Value, KernelError> {
-    let found: GetSessionRes = ctx
-        .kernel
-        .call_service(
-            services::SESSION,
-            "get_session",
-            Payload::json(&GetSessionReq {
-                id: body.thread_id.clone(),
-            })?,
-        )
-        .await?
-        .parse_json()?;
-    if found.session.is_none() {
+    if !session_exists(ctx.kernel, &body.thread_id).await? {
         return Err(KernelError::plugin(
             "thread_not_found",
             format!("thread {} not found", body.thread_id),
@@ -859,20 +866,25 @@ async fn handle_send(
         dispatched: true,
         summary: None,
     };
-    let direct_input = body.agent.is_none() && body.mode == ThreadSendMode::Auto;
-    let prompt = if direct_input && !ctx.turns.turn_status(ctx.kernel, &body.thread_id).await?.running {
-        body.message.clone()
-    } else {
-        let Some(reminder) = post_mail(ctx.kernel, &body).await? else {
-            return Ok(json!(response));
-        };
-        if ctx.turns.turn_status(ctx.kernel, &body.thread_id).await?.running {
-            return Ok(json!(response));
-        }
-        reminder
-    };
+    let direct_input = body.agent.is_none()
+        && body.mode == ThreadSendMode::Auto
+        && !ctx.turns.turn_status(ctx.kernel, &body.thread_id).await?.running;
+    if !direct_input
+        && (post_mail(ctx.kernel, &body).await?.is_none()
+            || ctx.turns.turn_status(ctx.kernel, &body.thread_id).await?.running)
+    {
+        return Ok(json!(response));
+    }
     let sql = ctx.state.storage().sql();
     let (model_config, context_window) = resolve_send_model(&sql, ctx.kernel, &body).await?;
+    let prompt = if direct_input {
+        body.message
+    } else {
+        let Some(reminder) = claim_mailbox_wake(ctx.kernel, &body.thread_id).await? else {
+            return Ok(json!(response));
+        };
+        reminder
+    };
     let mut turn_req = build_turn_req(
         &body.thread_id,
         prompt,
@@ -883,7 +895,17 @@ async fn handle_send(
     turn_req.automation = body.automation;
     response.summary = match run_peer_turn(ctx, turn_req, body.wait).await {
         Err(KernelError::Plugin { code, .. })
-            if !direct_input && matches!(code.as_str(), "turn_busy" | "session_busy") => None,
+            if !direct_input && matches!(code.as_str(), "turn_busy" | "session_busy") =>
+        {
+            ctx.kernel
+                .call_service(
+                    services::ORCHESTRATION,
+                    "_rearm_mailbox_wake",
+                    Payload::json(&body.thread_id)?,
+                )
+                .await?;
+            None
+        }
         result => result?,
     };
     Ok(json!(response))
@@ -915,18 +937,7 @@ async fn wait_for_active_turn(
 
 #[cfg(target_arch = "wasm32")]
 async fn handle_wait(ctx: &InternalContext<'_>, mut req: WaitThreadReq) -> Result<Value, KernelError> {
-    let found: GetSessionRes = ctx
-        .kernel
-        .call_service(
-            services::SESSION,
-            "get_session",
-            Payload::json(&GetSessionReq {
-                id: req.thread_id.clone(),
-            })?,
-        )
-        .await?
-        .parse_json()?;
-    if found.session.is_none() {
+    if !session_exists(ctx.kernel, &req.thread_id).await? {
         return Ok(json!(WaitThreadRes {
             thread_id: req.thread_id,
             settled: true,

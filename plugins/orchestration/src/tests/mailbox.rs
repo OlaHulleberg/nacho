@@ -36,6 +36,20 @@ fn read(host: &FakeHost) -> Value {
     invoke(host, "recipient", "read_mailbox", json!({}))["messages"].clone()
 }
 
+fn flush(host: &FakeHost) {
+    let calls = std::mem::take(&mut *host.spawn_calls.lock().unwrap());
+    assert!(!calls.is_empty());
+    for (_, method, input) in calls {
+        let _: Value = call_orch(host, &method, input);
+    }
+}
+
+fn finish_turn(host: &FakeHost) {
+    *host.spawn_enabled.lock().unwrap() = true;
+    run(crate::tasks::on_session_done(host, "recipient"));
+    flush(host);
+}
+
 #[test]
 fn running_agent_stays_in_control_and_only_the_recipient_can_drain_its_mail() {
     let host = recipient();
@@ -59,6 +73,58 @@ fn running_agent_stays_in_control_and_only_the_recipient_can_drain_its_mail() {
     }
     assert_eq!(read(&host), json!([]));
     assert!(run(crate::mailbox::notice(&host, "recipient")).is_none());
+    host.running_sessions.lock().unwrap().clear();
+    finish_turn(&host);
+    assert!(host.run_turns.lock().unwrap().is_empty());
+}
+
+#[test]
+fn completion_wakes_once_for_mail_that_arrived_during_the_final_response() {
+    let host = recipient();
+    host.running_sessions.lock().unwrap().push("recipient".into());
+    send(&host, "first", "private one", "auto");
+    send(&host, "second", "private two", "queue");
+    host.running_sessions.lock().unwrap().clear();
+    finish_turn(&host);
+    finish_turn(&host);
+    let turns = host.run_turns.lock().unwrap();
+    assert_eq!(turns.len(), 1);
+    assert!(turns[0].prompt.contains("2 unread messages"));
+    assert!(!turns[0].prompt.contains("private"));
+    assert_eq!(read(&host).as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn approval_defers_the_wake_until_the_session_finishes() {
+    let host = recipient();
+    host.checkpoints.lock().unwrap().insert(
+        "recipient".into(),
+        json!({
+            "session_id":"recipient", "turn_id":1, "step":1, "max_steps":8, "messages":[],
+            "phase":{"phase":"pending_approval","call_id":"call","request_id":"approval"},
+            "model_config":{"provider":"mock","model":"test"}
+        }),
+    );
+    send(&host, "sender", "private", "auto");
+    finish_turn(&host);
+    assert!(host.run_turns.lock().unwrap().is_empty());
+    assert!(host.spawn_calls.lock().unwrap().is_empty());
+    host.checkpoints.lock().unwrap().clear();
+    finish_turn(&host);
+    assert_eq!(host.run_turns.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn completion_retries_if_the_turn_guard_has_not_been_released_yet() {
+    let host = recipient();
+    host.running_sessions.lock().unwrap().push("recipient".into());
+    send(&host, "sender", "private", "auto");
+    finish_turn(&host);
+    assert!(host.run_turns.lock().unwrap().is_empty());
+    host.running_sessions.lock().unwrap().clear();
+    flush(&host);
+    assert_eq!(host.run_turns.lock().unwrap().len(), 1);
+    assert!(host.spawn_calls.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -93,16 +159,9 @@ fn queued_wakes_coalesce_and_recheck_the_mailbox_and_turn_at_execution() {
             }),
         )
     };
-    let flush = || {
-        let calls = std::mem::take(&mut *host.spawn_calls.lock().unwrap());
-        assert!(!calls.is_empty());
-        for (_, method, input) in calls {
-            let _: Value = call_orch(&host, &method, input);
-        }
-    };
     post();
     post();
-    flush();
+    flush(&host);
     assert_eq!(host.run_turns.lock().unwrap().len(), 1);
     assert!(
         host.run_turns.lock().unwrap()[0]
@@ -111,11 +170,14 @@ fn queued_wakes_coalesce_and_recheck_the_mailbox_and_turn_at_execution() {
     );
     post();
     assert_eq!(read(&host).as_array().unwrap().len(), 3);
-    flush();
+    flush(&host);
     post();
     host.running_sessions.lock().unwrap().push("recipient".into());
-    flush();
+    flush(&host);
     assert_eq!(host.run_turns.lock().unwrap().len(), 1);
+    host.running_sessions.lock().unwrap().clear();
+    finish_turn(&host);
+    assert_eq!(host.run_turns.lock().unwrap().len(), 2);
     assert_eq!(read(&host).as_array().unwrap().len(), 1);
 }
 
@@ -125,6 +187,10 @@ fn racing_turn_admission_does_not_fail_or_duplicate_delivery() {
     host.fail_sessions.lock().unwrap().insert("recipient".into());
     send(&host, "sender", "private", "restart");
     assert_eq!(host.run_turns.lock().unwrap().len(), 1);
+    host.fail_sessions.lock().unwrap().clear();
+    finish_turn(&host);
+    finish_turn(&host);
+    assert_eq!(host.run_turns.lock().unwrap().len(), 2);
     let mail = read(&host);
     assert_eq!(mail.as_array().unwrap().len(), 1);
     assert_eq!(mail[0]["message"], "private");
@@ -176,5 +242,29 @@ fn peer_delivery_stores_mail_at_destination_before_returning_a_wake_prompt() {
         }),
     );
     assert!(prompt.contains("read_mailbox") && !prompt.contains("private"));
+    let wake: String = call_orch(&host, "_claim_mailbox_wake", json!("recipient"));
+    assert_eq!(wake, prompt);
+    finish_turn(&host);
+    assert!(host.run_turns.lock().unwrap().is_empty());
     assert_eq!(read(&host)[0]["agent"]["session_id"], "remote");
+}
+
+#[test]
+fn busy_peer_rearms_only_if_mail_has_not_been_read_in_the_meantime() {
+    for drained in [false, true] {
+        let host = recipient();
+        let _: String = call_orch(
+            &host,
+            "_post_mail",
+            json!({"thread_id":"recipient", "message":"private"}),
+        );
+        let _: String = call_orch(&host, "_claim_mailbox_wake", json!("recipient"));
+        if drained {
+            assert_eq!(read(&host)[0]["message"], "private");
+        }
+        let _: () = call_orch(&host, "_rearm_mailbox_wake", json!("recipient"));
+        finish_turn(&host);
+        finish_turn(&host);
+        assert_eq!(host.run_turns.lock().unwrap().len(), usize::from(!drained));
+    }
 }
