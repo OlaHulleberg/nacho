@@ -481,13 +481,9 @@ async fn model_step<H: Host>(
     store::set_detail(host, &checkpoint.session_id, checkpoint.step, "Thinking...").await;
     emit_thinking(host, checkpoint).await;
     store::clear_stream(host, &checkpoint.session_id).await;
-    let mut messages = hooks::messages_for_model(checkpoint);
-    if let Some(last) = messages.last_mut() {
-        hooks::append_model_notices(host, &checkpoint.session_id, &mut last.content).await;
-    }
     let request = CompleteReq {
         config: checkpoint.model_config.clone(),
-        messages,
+        messages: hooks::messages_for_model(host, checkpoint).await,
         tools: tool_definitions(host).await,
         stream_session_id: stream_session(checkpoint),
         headers: Default::default(),

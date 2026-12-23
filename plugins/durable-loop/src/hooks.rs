@@ -208,7 +208,7 @@ pub(crate) async fn append_model_notices(host: &impl Host, session_id: &str, tex
     }
 }
 
-pub(crate) fn messages_for_model(checkpoint: &LoopCheckpoint) -> Vec<ChatMessage> {
+pub(crate) async fn messages_for_model(host: &impl Host, checkpoint: &LoopCheckpoint) -> Vec<ChatMessage> {
     let mut messages = checkpoint.messages.clone();
     for message in &mut messages {
         if checkpoint.supports_vision == Some(false) {
@@ -219,6 +219,9 @@ pub(crate) fn messages_for_model(checkpoint: &LoopCheckpoint) -> Vec<ChatMessage
             message.content = format!("{} [audio omitted]", message.content).trim().to_owned();
             message.audio.clear();
         }
+    }
+    if let Some(last) = messages.last_mut() {
+        append_model_notices(host, &checkpoint.session_id, &mut last.content).await;
     }
     messages
 }
