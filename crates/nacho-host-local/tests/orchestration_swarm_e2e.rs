@@ -126,20 +126,7 @@ async fn verify_threads(kernel: &Kernel) {
     )
     .await;
     let read: ReadThreadRes = serde_json::from_str(&read_tool.output).unwrap();
-    let prompts: Vec<_> = read.events.iter().filter(|e| e.kind == "user_message").collect();
-    assert_eq!(prompts.len(), 2);
-    assert_eq!(prompts[0].payload["content"], "Hello from coordinator");
-    let wake = prompts[1].payload["content"].as_str().unwrap();
-    assert!(wake.contains("1 unread message") && wake.contains("read_mailbox"));
-    assert!(!wake.contains("Follow-up question"));
-    let inbox = invoke_tool(kernel, &launched.session.id, "read_mailbox", json!({})).await;
-    let mail: Value = serde_json::from_str(&inbox.output).unwrap();
-    assert_eq!(mail["messages"][0]["message"], "Follow-up question");
-    assert_eq!(mail["messages"][0]["agent"]["session_id"], "root-e2e");
-    for prompt in prompts {
-        assert_eq!(prompt.payload["agent"], json!({"session_id":"root-e2e","title":"Root E2E"}));
-        assert!(prompt.payload.get("automation").is_none());
-    }
+    verify_mailbox(kernel, &launched.session.id, &read).await;
     let wait_tool = invoke_tool(
         kernel,
         "root-e2e",
@@ -150,6 +137,23 @@ async fn verify_threads(kernel: &Kernel) {
     let waited: WaitThreadRes = serde_json::from_str(&wait_tool.output).unwrap();
     assert!(waited.settled);
     verify_thread_archive(kernel, &launched.session.id, &read).await;
+}
+
+async fn verify_mailbox(kernel: &Kernel, id: &str, read: &ReadThreadRes) {
+    let prompts: Vec<_> = read.events.iter().filter(|e| e.kind == "user_message").collect();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[0].payload["content"], "Hello from coordinator");
+    let wake = prompts[1].payload["content"].as_str().unwrap();
+    assert!(wake.contains("1 unread message") && wake.contains("read_mailbox"));
+    assert!(!wake.contains("Follow-up question"));
+    let inbox = invoke_tool(kernel, id, "read_mailbox", json!({})).await;
+    let mail: Value = serde_json::from_str(&inbox.output).unwrap();
+    assert_eq!(mail["messages"][0]["message"], "Follow-up question");
+    assert_eq!(mail["messages"][0]["agent"]["session_id"], "root-e2e");
+    for prompt in prompts {
+        assert_eq!(prompt.payload["agent"], json!({"session_id":"root-e2e","title":"Root E2E"}));
+        assert!(prompt.payload.get("automation").is_none());
+    }
 }
 
 async fn assert_sidebar_archive(kernel: &Kernel, id: &str, archived: bool) {
