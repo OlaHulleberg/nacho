@@ -133,6 +133,19 @@ pub(crate) struct ExecutedWrite {
     pub value: Value,
 }
 
+fn requires_program_approval(op: &WriteOp) -> bool {
+    matches!(op, WriteOp::Listener { plan, .. }
+        if matches!(plan["action"].as_str(), Some("listener_create" | "listener_update"))
+        && plan["permission_mode"] != "full_access")
+}
+
+fn check_listener_scope(op: &WriteOp, root: &str, session: &str) -> Result<(), HostError> {
+    if matches!(op, WriteOp::Listener { .. }) && root != session {
+        return Err(HostError::new("invalid_listener", "Create listeners in the top-level thread."));
+    }
+    Ok(())
+}
+
 pub(crate) async fn submit_tool<H: Host>(
     host: &H,
     session_id: &str,
@@ -145,13 +158,12 @@ pub(crate) async fn submit_tool<H: Host>(
     let prepared = prepare::prepare(host, &cfg, session_id, tool_name, arguments).await?;
     let access = policy::for_op(host, &cfg, &prepared.op).await?;
     let (root_session_id, thread_title) = session_display(host, session_id).await;
-    if matches!(prepared.op, WriteOp::Listener { .. }) && root_session_id != session_id {
-        return Err(HostError::new(
-            "invalid_listener",
-            "Create listeners in the top-level thread.",
-        ));
-    }
-    let authorization = access.authorization(host, &cfg, &root_session_id).await?;
+    check_listener_scope(&prepared.op, &root_session_id, session_id)?;
+    let authorization = if requires_program_approval(&prepared.op) {
+        None
+    } else {
+        access.authorization(host, &cfg, &root_session_id).await?
+    };
     if authorization.is_some()
         && let Some(warning) = prepared.warning
     {

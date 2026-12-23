@@ -9,6 +9,7 @@ use crate::webhook::Request;
 pub(crate) const TOPIC: &str = "automations.listener";
 const LEASE_MS: u64 = 60_000;
 const MAX_PENDING: usize = 16;
+const MAX_PENDING_BYTES: usize = 1_500_000;
 const MAX_RECEIPTS: usize = 256;
 
 pub(crate) async fn receive(host: &impl Host, req: Request) -> Result<u16, HostError> {
@@ -49,7 +50,7 @@ pub(crate) async fn receive(host: &impl Host, req: Request) -> Result<u16, HostE
             return Ok(204);
         }
         let mut next = item.clone();
-        let status = enqueue(&mut next, &req, &payload, digest);
+        let status = enqueue(&mut next, &req, &payload, digest, host.now_ms());
         if matches!(status, 429 | 410) {
             return Ok(status);
         }
@@ -64,11 +65,21 @@ pub(crate) async fn receive(host: &impl Host, req: Request) -> Result<u16, HostE
     Err(conflict())
 }
 
-fn enqueue(item: &mut Listener, req: &Request, payload: &Value, digest: [u8; 32]) -> u16 {
+fn enqueue(item: &mut Listener, req: &Request, payload: &Value, digest: [u8; 32], now: u64) -> u16 {
     item.last_event = Some(req.event.clone());
     item.last_error = None;
-    let status = match item.config.evaluate(&req.event, payload) {
-        Ok(Some(prompt)) => {
+    let result = if item.permission_mode.is_some() {
+        Ok(item
+            .config
+            .matches(&req.event, payload)
+            .then(|| Task::Input(program::event(&req.event, &req.delivery, payload, now))))
+    } else {
+        item.config
+            .evaluate(&req.event, payload)
+            .map(|p| p.map(Task::Prompt))
+    };
+    let status = match result {
+        Ok(Some(task)) => {
             if item.pending.len() >= MAX_PENDING {
                 return 429;
             }
@@ -79,10 +90,14 @@ fn enqueue(item: &mut Listener, req: &Request, payload: &Value, digest: [u8; 32]
             item.pending.push_back(Pending {
                 delivery: req.delivery.clone(),
                 event: req.event.clone(),
-                prompt,
+                task,
                 attempts: 0,
                 lease_until: 0,
             });
+            if !serde_json::to_vec(&item.pending).is_ok_and(|data| data.len() <= MAX_PENDING_BYTES)
+            {
+                return 429;
+            }
             item.last_status = Some("queued".into());
             202
         }
@@ -158,18 +173,23 @@ pub(crate) async fn tick(host: &impl Host, id: &str) -> Result<(), HostError> {
             continue;
         }
         arm(host, id, LEASE_MS).await?;
-        let source = AutomationSource {
-            id: item.id,
-            name: item.config.name,
-            kind: "listener".into(),
-            event: Some(pending.event.clone()),
-        };
-        let result =
-            crate::api::deliver_prompt(host, &item.target_session_id, &pending.prompt, source)
-                .await;
+        let result = dispatch(host, &item, &pending).await;
         return finish(host, id, &pending, result.err()).await;
     }
     Err(conflict())
+}
+
+async fn dispatch(host: &impl Host, item: &Listener, pending: &Pending) -> Result<(), HostError> {
+    let Task::Prompt(prompt) = &pending.task else {
+        return program::execute(host, item, pending).await;
+    };
+    let source = AutomationSource {
+        id: item.id.clone(),
+        name: item.config.name.clone(),
+        kind: "listener".into(),
+        event: Some(pending.event.clone()),
+    };
+    crate::api::deliver_prompt(host, &item.target_session_id, prompt, source).await
 }
 
 async fn finish(
@@ -194,7 +214,19 @@ async fn finish(
         next.last_error = error
             .as_ref()
             .map(|e| crate::model::bounded_output(&e.message));
-        let delay = if error.is_none() {
+        let delay = if matches!(pending.task, Task::Input(_)) {
+            next.run_count += 1;
+            next.last_status = Some(
+                match error.as_ref().map(|e| e.code.as_str()) {
+                    None => "completed",
+                    Some("approval_pending") => "approval_pending",
+                    Some(_) => "code_error",
+                }
+                .into(),
+            );
+            next.pending.pop_front();
+            1_000
+        } else if error.is_none() {
             next.run_count += 1;
             next.last_status = Some("delivered".into());
             next.pending.pop_front();

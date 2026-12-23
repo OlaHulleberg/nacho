@@ -36,7 +36,6 @@ impl CodeModeNativePlugin {
             .clone()
             .ok_or_else(|| KernelError::plugin("not_mounted", "codemode plugin is not mounted"))
     }
-
 }
 
 impl Default for CodeModeNativePlugin {
@@ -50,6 +49,26 @@ struct ContextHost {
 }
 
 impl Host for ContextHost {
+    fn javascript<'a>(
+        &'a self,
+        request: &'a nacho_contracts::exec::ExecRequest,
+        bindings: Value,
+    ) -> HostFuture<'a, Result<nacho_contracts::exec::ExecResult, HostError>> {
+        Box::pin(async move {
+            let run = crate::javascript::Program::new(request, bindings);
+            let bridge = crate::javascript::Bridge::new(self.ctx.clone(), &run);
+            bridge.check().await.map_err(host_error)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            let result = crate::javascript::local::run(run, bridge.clone())
+                .await
+                .map_err(host_error)?;
+            #[cfg(target_arch = "wasm32")]
+            let result = crate::host::call_json(self, services::EXEC, "javascript", &run).await?;
+            bridge.authorize_commit(&result).await.map_err(host_error)?;
+            Ok(result)
+        })
+    }
+
     fn call<'a>(
         &'a self,
         service: &'a str,

@@ -27,6 +27,26 @@ pub(crate) type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 pub(crate) type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub(crate) trait Host: Sync {
+    fn javascript<'a>(
+        &'a self,
+        request: &'a nacho_contracts::exec::ExecRequest,
+        bindings: Value,
+    ) -> HostFuture<'a, Result<nacho_contracts::exec::ExecResult, HostError>> {
+        Box::pin(async move {
+            if !bindings.is_null() {
+                return Err(HostError::new(
+                    "unsupported_bindings",
+                    "This backend cannot enforce CodeMode bindings",
+                ));
+            }
+            let input = encode(request)?;
+            decode(
+                self.call(nacho_contracts::services::EXEC, "exec", input)
+                    .await?,
+            )
+        })
+    }
+
     fn call<'a>(
         &'a self,
         service: &'a str,

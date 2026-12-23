@@ -30,6 +30,8 @@ fn decision_request(request: &WriteRequest) -> DecisionRequest {
         icon: Some(review::icon(&request.op).to_owned()),
         title: if request.warning.is_some() {
             "GitHub write access needed"
+        } else if super::requires_program_approval(&request.op) {
+            "Approve persistent CodeMode listener"
         } else {
             "GitHub write approval required"
         }
@@ -40,7 +42,11 @@ fn decision_request(request: &WriteRequest) -> DecisionRequest {
         inbox_label: Some(review::inbox_label(&request.op)),
         warning: request.warning.clone(),
         kind: DecisionKind::Approval {
-            actions: approval_actions(request.warning.is_some()),
+            actions: if super::requires_program_approval(&request.op) {
+                approval_actions(false).into_iter().take(2).collect()
+            } else {
+                approval_actions(request.warning.is_some())
+            },
         },
         handler: DecisionHandler {
             service: Some(services::GITHUB.to_owned()),

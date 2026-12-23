@@ -400,7 +400,7 @@ fn prepare_listener(session: &str, plan: Value) -> Result<PreparedWrite, HostErr
     Ok(PreparedWrite {
         summary: format!("{verb} GitHub webhook on {owner}/{repo}"),
         detail: format!(
-            "GitHub sends event payloads to your Nacho Worker for this thread. Events: {events}"
+            "GitHub sends events to your Worker. Listener code may call harness tools autonomously with this thread’s access. Events: {events}"
         ),
         warning: None,
         op: WriteOp::Listener {

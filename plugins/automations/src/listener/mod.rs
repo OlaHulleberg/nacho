@@ -1,13 +1,16 @@
 mod delivery;
 mod filter;
 mod managed;
+mod program;
 mod relay;
 mod tools;
 pub(crate) use managed::apply;
+pub(crate) use program::authorize_run;
 pub(crate) use relay::{POLL, poll};
 
 use std::collections::VecDeque;
 
+use nacho_contracts::llm::PermissionMode;
 use nacho_contracts::services;
 use nacho_contracts::storage::{
     KvComparePutReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
@@ -28,9 +31,17 @@ const RETRIES: usize = 8;
 struct Pending {
     delivery: String,
     event: String,
-    prompt: String,
+    #[serde(flatten)]
+    task: Task,
     attempts: u32,
     lease_until: u64,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Task {
+    Prompt(String),
+    Input(Value),
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -44,6 +55,8 @@ struct Listener {
     id: String,
     target_session_id: String,
     config: filter::Config,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    permission_mode: Option<PermissionMode>,
     enabled: bool,
     #[serde(default)]
     revision: u64,
@@ -77,6 +90,22 @@ impl Listener {
         let mut view = json!(&self.config);
         view["id"] = json!(self.id);
         view["kind"] = json!("listener");
+        if let Some(mode) = self.permission_mode {
+            view["permission_mode"] = json!(mode);
+            view["created_by"] = json!(session);
+            view["revision"] = json!(self.revision);
+            view["enabled"] = json!(self.enabled);
+            view["trigger"] = json!({"type":"github","config":{
+                "repository":self.config.repository,"events":self.config.events
+            }});
+            if let Some(fields) = view.as_object_mut() {
+                for key in ["prompt", "repository", "events"] {
+                    fields.remove(key);
+                }
+            }
+        } else {
+            view["legacy"] = json!(true);
+        }
         view["target_session_id"] = json!(session);
         view["hook_id"] = json!(self.hook_id);
         if self.hook_id.is_some() {

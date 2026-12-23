@@ -246,5 +246,14 @@ async function exerciseIsolateReuse(request, session) {
     assert.equal(jsRes.stdout, "abc:a,b");
     assert.equal(jsRes.backend_used, "cf-isolate");
   }
-  console.log("In-process workspace ops and cached LOADER.get isolate reuse passed");
+  const program = await request("service/service.codemode/run", {
+    session_id: session, language: "js",
+    code: `const defs = await listTools();
+      if (!defs.some(t => t.name === 'listener_list')) throw Error('missing tool');
+      const result = await tools.listener_list({});
+      return JSON.stringify([fs.read("a"), result.listeners.length]);`,
+  });
+  assert.equal(program.exit_code, 0, JSON.stringify(program));
+  assert.deepEqual(JSON.parse(program.stdout), ["abc", 0]);
+  console.log("Workspace, cached isolates, and CodeMode tool RPC passed");
 }
