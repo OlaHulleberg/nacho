@@ -1,0 +1,282 @@
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AppContext as _, Entity, Focusable as _, TestAppContext, VisualTestContext, WindowVisibility,
+    px, size,
+};
+use gpui_component::Root;
+use nacho_contracts::ui::{
+    UiActionReq, UiActionRes, UiClientContext, UiFormFactor, UiInput, UiSnapshot, UiUpdateRes,
+    UiViewport,
+};
+use serde_json::json;
+
+use super::{DropdownOpenOpts, NachoApp};
+use crate::{UiBackend, UiFuture};
+
+#[derive(Default)]
+struct TestBackend {
+    keyboard: AtomicBool,
+    contexts: Mutex<Vec<UiClientContext>>,
+    snapshots: AtomicUsize,
+    updates: AtomicUsize,
+    stall_updates: AtomicBool,
+    imports: AtomicUsize,
+    actions: AtomicUsize,
+}
+
+impl UiBackend for TestBackend {
+    fn get_ui_snapshot(&self, client: UiClientContext) -> UiFuture<'_, UiSnapshot> {
+        self.contexts.lock().unwrap().push(client);
+        Box::pin(async {
+            self.snapshots.fetch_add(1, SeqCst);
+            serde_json::from_value(json!({
+                "version": 1,
+                "root": { "type": "column", "children": [
+                    { "type": "text_input", "field_id": "field" },
+                    { "type": "dropdown", "id": "menu", "label": "Menu", "search_placeholder": "Find" },
+                    { "type": "composer", "field_id": "editor", "action_id": "submit",
+                      "supports_attachments": true, "attachment_scope": "scope" }
+                ]}
+            })).map_err(|e| e.to_string())
+        })
+    }
+
+    fn get_ui_update(
+        &self,
+        since: Option<u64>,
+        client: UiClientContext,
+    ) -> UiFuture<'_, UiUpdateRes> {
+        self.contexts.lock().unwrap().push(client);
+        Box::pin(async move {
+            self.updates.fetch_add(1, SeqCst);
+            if self.stall_updates.load(SeqCst) {
+                return std::future::pending().await;
+            }
+            Ok(UiUpdateRes::Unchanged {
+                version: since.unwrap_or_default(),
+            })
+        })
+    }
+
+    fn dispatch_ui_action(
+        &self,
+        _req: UiActionReq,
+        client: UiClientContext,
+    ) -> UiFuture<'_, UiActionRes> {
+        self.contexts.lock().unwrap().push(client);
+        Box::pin(async {
+            self.actions.fetch_add(1, SeqCst);
+            Err("offline".to_owned())
+        })
+    }
+
+    fn keyboard(&self, visible: bool) {
+        self.keyboard.store(visible, SeqCst);
+    }
+
+    fn release_import(&self, _: &Path) {
+        self.imports.fetch_add(1, SeqCst);
+    }
+}
+
+fn settle(cx: &mut VisualTestContext, condition: impl Fn(&mut VisualTestContext) -> bool) {
+    let start = Instant::now();
+    loop {
+        cx.run_until_parked();
+        if condition(cx) {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn mount(cx: &mut TestAppContext) -> (Entity<NachoApp>, Arc<TestBackend>, &mut VisualTestContext) {
+    cx.background_executor.allow_parking();
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let backend = Arc::new(TestBackend::default());
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let mut app = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| NachoApp::with_backend(runtime, backend.clone(), window, cx));
+        app = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let app = app.unwrap();
+    settle(cx, |cx| cx.update(|_, cx| app.read(cx).ui.version == 1));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    (app, backend, cx)
+}
+
+#[gpui::test]
+fn keyboard_tracks_inputs_composer_and_dropdown(cx: &mut TestAppContext) {
+    let (view, backend, cx) = mount(cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let handles = cx.update(|_, cx| {
+        let app = view.read(cx);
+        let editor = &app.composers[&app.drafts.active["editor"]];
+        [
+            app.text_inputs["field"].focus_handle(cx),
+            editor.focus_handle(cx),
+        ]
+    });
+    for handle in handles {
+        cx.update(|window, cx| window.focus(&handle, cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(backend.keyboard.load(SeqCst));
+        cx.update(|window, cx| window.focus(&view.read(cx).focus_handle.clone(), cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!backend.keyboard.load(SeqCst));
+    }
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            let opts = DropdownOpenOpts {
+                search: Some("Find".into()),
+                ..Default::default()
+            };
+            app.toggle_dropdown("menu".into(), opts, window, cx);
+        });
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(backend.keyboard.load(SeqCst));
+    cx.update(|_, cx| view.update(cx, |app, cx| app.close_dropdown(cx)));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(!backend.keyboard.load(SeqCst));
+}
+
+#[gpui::test]
+fn scoped_editor_imports_only_selected_images_and_releases_picker_paths(cx: &mut TestAppContext) {
+    let (view, backend, cx) = mount(cx);
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            let key = app.drafts.active["editor"].clone();
+            assert!(key.contains("scope"));
+            assert!(!app.composer_scopes.contains_key(&key));
+            app.prompt_attach_images(key, window, cx);
+        });
+    });
+    assert!(cx.did_prompt_for_paths());
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    cx.simulate_path_prompt_response(|_| {
+        Some(vec![
+            root.join("../../assets/nacho-logo.png"),
+            root.join("Cargo.toml"),
+        ])
+    });
+    cx.run_until_parked();
+    assert_eq!(backend.imports.load(SeqCst), 2);
+    cx.update(|_, cx| {
+        let app = view.read(cx);
+        let images = &app.composer_attachments[&app.drafts.active["editor"]];
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].attachment.mime_type, "image/png");
+        assert!(!images[0].attachment.data_base64.is_empty());
+    });
+}
+
+#[gpui::test]
+fn polling_pauses_and_restarts_from_snapshot_without_replaying_actions(cx: &mut TestAppContext) {
+    let (view, backend, cx) = mount(cx);
+    cx.simulate_visibility_change(WindowVisibility::Hidden);
+    cx.run_until_parked();
+    cx.background_executor
+        .advance_clock(Duration::from_secs(10));
+    cx.run_until_parked();
+    assert_eq!(backend.updates.load(SeqCst), 0);
+    cx.simulate_visibility_change(WindowVisibility::Visible);
+    cx.run_until_parked();
+    cx.background_executor
+        .advance_clock(Duration::from_millis(100));
+    settle(cx, |cx| {
+        backend.snapshots.load(SeqCst) == 2
+            && cx.update(|_, cx| view.read(cx).refresh.synced_version.load(SeqCst) == 1)
+    });
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.dispatch_ui_action(
+                UiActionReq {
+                    service: "service".into(),
+                    plugin_id: "plugin".into(),
+                    surface_id: "field".into(),
+                    action_id: "apply".into(),
+                    payload: json!({}),
+                },
+                cx,
+            );
+        });
+    });
+    settle(cx, |cx| {
+        cx.update(|_, cx| view.read(cx).pending_actions.is_empty())
+    });
+    cx.background_executor.advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    cx.background_executor
+        .advance_clock(Duration::from_millis(100));
+    settle(cx, |_| backend.updates.load(SeqCst) > 0);
+    assert_eq!(backend.actions.load(SeqCst), 1);
+}
+
+#[gpui::test]
+fn viewport_changes_invalidate_only_on_breakpoints_and_never_change_platform(
+    cx: &mut TestAppContext,
+) {
+    let (_view, backend, cx) = mount(cx);
+    let initial = backend.contexts.lock().unwrap()[0].viewport;
+    assert_ne!(initial, UiViewport::Unknown);
+    let (width, next) = if initial == UiViewport::Compact {
+        (1024., UiViewport::Wide)
+    } else {
+        (360., UiViewport::Compact)
+    };
+    for width in [width, width + 10.] {
+        cx.simulate_resize(size(px(width), px(700.)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(Duration::from_millis(50));
+        settle(cx, |_| backend.snapshots.load(SeqCst) >= 2);
+    }
+    let contexts = backend.contexts.lock().unwrap();
+    assert_eq!(contexts.len(), 2);
+    assert_eq!(contexts[1].viewport, next);
+    for context in contexts.iter() {
+        assert_eq!(context.os, std::env::consts::OS);
+        assert_eq!(context.form_factor, UiFormFactor::Desktop);
+        assert_eq!(context.input, UiInput::Pointer);
+    }
+}
+
+#[gpui::test]
+fn unmount_releases_backend_and_stops_polling(cx: &mut TestAppContext) {
+    let (view, backend, cx) = mount(cx);
+    let _runtime = cx.update(|_, cx| view.read(cx).runtime.clone());
+    backend.stall_updates.store(true, SeqCst);
+    cx.background_executor.advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    cx.background_executor
+        .advance_clock(Duration::from_millis(50));
+    settle(cx, |_| backend.updates.load(SeqCst) == 1);
+    drop(view);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    cx.background_executor
+        .advance_clock(Duration::from_secs(20));
+    cx.run_until_parked();
+    settle(cx, |_| Arc::strong_count(&backend) == 1);
+    assert_eq!(backend.updates.load(SeqCst), 1);
+}

@@ -51,6 +51,9 @@ impl WidthDrag {
 
 pub(super) fn handle(rctx: &mut RenderCtx<'_, '_>, style: &NodeStyle) -> Option<(Div, Div)> {
     let spec = style.resize_width.as_deref()?;
+    if style.compact_pane.is_some() && rctx.viewport().single_pane() {
+        return None;
+    }
     let key = style.key.as_ref()?;
     let drag = rctx.app.width_drag.as_ref().filter(|d| d.key == *key);
     let desired = drag

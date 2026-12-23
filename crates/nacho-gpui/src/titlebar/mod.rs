@@ -1,9 +1,9 @@
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 mod kwin;
 mod regions;
 
 use gpui::{
-    AnyElement, App, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Role,
+    AnyElement, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Role,
     StatefulInteractiveElement as _, Styled as _, Window, WindowButton, WindowButtonLayout,
     WindowControlArea, div, px,
 };
@@ -15,13 +15,14 @@ pub(crate) use regions::Titlebar;
 
 const BUTTON_WIDTH: u16 = if cfg!(target_os = "windows") { 46 } else { 32 };
 const TRAFFIC_LIGHT_INSET: u16 = 76;
-const EMPTY: WindowButtonLayout = WindowButtonLayout {
+pub(crate) const EMPTY: WindowButtonLayout = WindowButtonLayout {
     left: [None; 3],
     right: [None; 3],
 };
 
-pub(crate) fn desktop_layout(cx: &App) -> WindowButtonLayout {
-    #[cfg(target_os = "linux")]
+#[cfg(feature = "desktop")]
+pub(crate) fn desktop_layout(cx: &gpui::App) -> WindowButtonLayout {
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
     if let Some(layout) = kwin::layout() {
         return layout;
     }

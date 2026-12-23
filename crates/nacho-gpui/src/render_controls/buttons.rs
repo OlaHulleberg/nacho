@@ -167,6 +167,9 @@ fn render_face(
         ButtonVariant::CircleSend => 16.,
         _ => 14.,
     } * face.scale;
+    if circle {
+        el = el.size(rctx.viewport().button_size());
+    }
     let overlay = spinning && face.icon.is_none() && face.label.is_some();
     if spinning {
         let spinner = crate::render_anim::mount_spinner_leaf(

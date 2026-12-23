@@ -3,14 +3,30 @@ name = "nacho-gpui"
 version = "0.1.36"
 edition = "2024"
 license = "MIT"
-description = "Standalone native GPUI desktop client for Nacho."
+description = "Native GPUI renderer and desktop client for Nacho."
+
+[features]
+default = ["desktop"]
+desktop = [
+    "dep:nacho-host-local",
+    "dep:nacho-kernel",
+    "dep:cpal",
+    "dep:gpui_platform",
+    "dep:tokio-tungstenite",
+    "gpui/default",
+]
+
+[[bin]]
+name = "nacho-gpui"
+path = "src/main.rs"
+required-features = ["desktop"]
 
 [dependencies]
 nacho-contracts = { path = "../nacho-contracts" }
-nacho-host-local = { path = "../nacho-host-local" }
-nacho-kernel = { path = "../nacho-kernel" }
-gpui = "=0.3.0"
-gpui_platform = "=0.3.0"
+nacho-host-local = { path = "../nacho-host-local", optional = true }
+nacho-kernel = { path = "../nacho-kernel", optional = true }
+gpui = { version = "=0.3.0", default-features = false }
+gpui_platform = { version = "=0.3.0", optional = true }
 gpui-base = "=1.1.0"
 gpui-component = "1.1.0"
 gpui-kit-assets = "1.1.0"
@@ -18,19 +34,20 @@ roxmltree = "0.21"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-cpal = "0.16"
+cpal = { version = "0.16", optional = true }
 base64 = "0.23"
+data-url = "0.3"
 image = { version = "0.25", default-features = false, features = ["png"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-webpki-roots", "json"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
-tokio-tungstenite = "0.30"
+tokio-tungstenite = { version = "0.30", optional = true }
 futures-util = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"], optional = true }
 
 [dev-dependencies]
-gpui = { version = "=0.3.0", features = ["test-support"] }
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
 
 [profile.release]
 strip = "symbols"

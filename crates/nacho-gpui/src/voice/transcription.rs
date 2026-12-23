@@ -8,6 +8,7 @@ use nacho_contracts::voice::{VoicePhase, VoiceProgress, VoiceRequest};
 
 use super::{Mode, Session, action, button, capsule};
 use crate::app::NachoApp;
+use crate::backend::UiClient;
 use crate::transport::UiTransport;
 use crate::ui_renderer::RenderCtx;
 
@@ -44,16 +45,13 @@ impl Transcription {
 }
 
 async fn invoke(
-    transport: Arc<UiTransport>,
+    transport: UiClient,
     target: UiActionTarget,
     req: VoiceRequest,
 ) -> Result<VoiceProgress, String> {
     let mut action = action("voice-input", target);
     action.payload = serde_json::to_value(req).map_err(|e| e.to_string())?;
-    let res = transport
-        .dispatch_ui_action(&action)
-        .await
-        .map_err(|e| e.to_string())?;
+    let res = transport.dispatch_ui_action(action).await?;
     if !res.ok {
         return Err(res
             .message
@@ -85,11 +83,12 @@ impl NachoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(transport) = self
-            .transport
-            .clone()
-            .filter(|t| matches!(t.as_ref(), UiTransport::InProcess { .. }))
-        else {
+        let Some(transport) = self.backend().filter(|_| {
+            matches!(
+                self.transport().as_deref(),
+                Some(UiTransport::InProcess { .. })
+            )
+        }) else {
             self.voice.active = None;
             self.push_toast("Local transcription unavailable.", true, cx);
             return;

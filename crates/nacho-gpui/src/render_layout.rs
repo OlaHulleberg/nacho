@@ -1,4 +1,7 @@
 pub(crate) mod resize;
+pub(crate) mod responsive;
+
+use responsive::Viewport;
 
 use gpui::{
     AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
@@ -91,7 +94,7 @@ fn box_children(
     children: &[UiNode],
     path: &str,
 ) -> Vec<AnyElement> {
-    match (style.change_action.as_deref(), children) {
+    let mut rendered = match (style.change_action.as_deref(), children) {
         (_, [label @ (UiNode::Text { .. } | UiNode::RichText { .. })]) if style.key.is_some() => {
             vec![crate::render_anim::mount_text(rctx, style, label)]
         }
@@ -111,7 +114,11 @@ fn box_children(
             )]
         }
         _ => render_children(rctx, children, path, "b"),
+    };
+    if let Some(fade) = rctx.viewport().compact_fade(style, rctx.palette.canvas) {
+        rendered.push(fade);
     }
+    rendered
 }
 
 fn box_exit_frame(
@@ -138,7 +145,7 @@ fn render_box(
         box_children(ctx, style, children, path)
     });
     let resize = resize::handle(rctx, style);
-    let el = styled_box(style, rctx.palette, resize.is_some());
+    let el = styled_box(rctx, style, resize.is_some());
     let el = rctx.titlebar.inset(el, style);
     let has_scroll = matches!(
         style.overflow,
@@ -189,8 +196,9 @@ fn render_box(
     out
 }
 
-fn styled_box(style: &NodeStyle, palette: NachoPalette, fill_frame: bool) -> Div {
-    let mut el = apply_node_style(div().flex().min_w_0(), style, palette);
+fn styled_box(rctx: &RenderCtx<'_, '_>, style: &NodeStyle, fill_frame: bool) -> Div {
+    let viewport = rctx.viewport();
+    let mut el = apply_node_style(div().flex().min_w_0(), style, rctx.palette);
     el = apply_custom_hover(el, style.colors.as_ref());
     el = apply_overflow_mode(
         el,
@@ -204,7 +212,8 @@ fn styled_box(style: &NodeStyle, palette: NachoPalette, fill_frame: bool) -> Div
     {
         el = el.w_full();
     }
-    apply_hover_groups(el, style)
+    let el = viewport.fit_box(el, style);
+    apply_hover_groups(el, style, viewport)
 }
 
 fn wrap_z_index(el: AnyElement, z_index: Option<u16>) -> AnyElement {
@@ -256,9 +265,7 @@ fn overlay_backdrop(
         .inset_0()
         .flex()
         .items_start()
-        .pt(px(
-            (f32::from(rctx.window.viewport_size().height) * 0.1).min(80.)
-        ))
+        .pt(px(rctx.viewport().sheet_top()))
         .justify_center()
         .track_focus(scope)
         .text_color(rctx.palette.text)
@@ -306,6 +313,7 @@ fn render_overlay(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> An
         .id(SharedString::from(format!("overlay-content-{id}")))
         .on_click(|_, _, cx| cx.stop_propagation())
         .children(rendered);
+    let content = rctx.viewport().fit_sheet(content);
     let backdrop = overlay_backdrop(rctx, id, *dim_backdrop, &layer.scope, layer.dismiss.clone());
     let content = crate::render_anim::reveal(
         content,
@@ -454,7 +462,7 @@ fn render_clickable(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
         style.overflow.unwrap_or(OverflowMode::Auto),
         style.border.is_some() || style.radius.is_some() || style.width.is_some(),
     );
-    el = apply_hover_groups(el, style);
+    el = apply_hover_groups(el, style, rctx.viewport());
     let req = UiActionReq {
         surface_id: id.clone(),
         plugin_id: plugin_id.clone(),
@@ -483,11 +491,17 @@ fn render_clickable(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
     wrap_z_index(out, style.z_index)
 }
 
-fn apply_hover_groups<E: gpui::InteractiveElement + gpui::Styled>(mut el: E, style: &NodeStyle) -> E {
+fn apply_hover_groups<E: gpui::InteractiveElement + gpui::Styled>(
+    mut el: E,
+    style: &NodeStyle,
+    viewport: Viewport,
+) -> E {
     if let Some(group) = style.hover_group.as_deref() {
         el = el.group(SharedString::from(group.to_owned()));
     }
-    if let Some(group) = style.reveal_on_hover_group.as_deref() {
+    if !viewport.single_pane()
+        && let Some(group) = style.reveal_on_hover_group.as_deref()
+    {
         let group_name = SharedString::from(group.to_owned());
         el = el.opacity(0.0).group_hover(group_name, |s| s.opacity(1.0));
     }
@@ -518,6 +532,7 @@ pub fn render_context_menu_overlay(
     menu: &ContextMenuState,
     palette: NachoPalette,
     cx: &mut Context<NachoApp>,
+    viewport: Viewport,
 ) -> AnyElement {
     let mut rows = v_flex().gap(px(2.));
     for item in &menu.items {
@@ -534,11 +549,10 @@ pub fn render_context_menu_overlay(
     }
     let card = div()
         .id("context-menu-card")
-        .absolute()
-        .left(menu.position.x)
-        .top(menu.position.y)
-        .min_w(px(208.))
-        .max_w(px(280.))
+        .min_w(px(viewport.popup_width().min(208.)))
+        .max_w(px(viewport.popup_width().min(280.)))
+        .max_h(px((viewport.height - 20.).max(1.)))
+        .overflow_y_scroll()
         .p(px(5.))
         .rounded(px(10.))
         .bg(palette.card)
@@ -548,6 +562,12 @@ pub fn render_context_menu_overlay(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(rows);
+    let anchor = match viewport.popup_origin() {
+        Some(origin) => gpui::anchored()
+            .anchor(gpui::Anchor::TopCenter)
+            .position(origin),
+        None => gpui::anchored().position(menu.position),
+    };
     div()
         .id("context-menu-backdrop")
         .absolute()
@@ -560,7 +580,11 @@ pub fn render_context_menu_overlay(
             MouseButton::Right,
             cx.listener(|this, _, _, cx| this.close_context_menu(cx)),
         )
-        .child(card)
+        .child(
+            anchor
+                .snap_to_window_with_margin(viewport.popup_margin())
+                .child(card),
+        )
         .into_any_element()
 }
 
@@ -712,7 +736,7 @@ fn render_grid(
         .collect();
     div()
         .grid()
-        .grid_cols(u16::from(columns.max(1)))
+        .grid_cols(rctx.viewport().columns(columns))
         .items_stretch()
         .gap(px(f32::from(gap)))
         .w_full()

@@ -198,7 +198,7 @@ pub fn wrap_composer(
     }
     let mut wrap = v_flex().w_full();
     if let Some(menu) = render_suggest_menu(rctx, field_id) {
-        wrap = wrap.child(render_dropdown_anchor(menu, true));
+        wrap = wrap.child(render_dropdown_anchor(menu, true, rctx.viewport()));
     }
     capture_suggest_keys(wrap.child(composer), field_id, rctx.cx).into_any_element()
 }
@@ -230,8 +230,9 @@ fn capture_suggest_keys(el: gpui::Div, field_id: &str, cx: &mut Context<NachoApp
             cx.stop_propagation();
         }
     }))
-    .capture_action(cx.listener(move |this, _: &Escape, _, cx| {
+    .capture_action(cx.listener(move |this, _: &Escape, window, cx| {
         if this.dismiss_suggest(&escape, cx) {
+            window.prevent_default();
             cx.stop_propagation();
         }
     }))
@@ -248,8 +249,11 @@ fn render_suggest_menu(rctx: &mut RenderCtx<'_, '_>, field_id: &str) -> Option<A
         .map(|(idx, item)| render_suggest_row(rctx, field_id, idx, item, idx == selected))
         .collect();
     let id = SharedString::from(format!("suggest-menu-{field_id}"));
+    let viewport = rctx.viewport();
     let menu = dropdown_menu_shell(id, rctx.palette, None)
-        .max_w(px(MENU_MAX_WIDTH))
+        .max_w(px(MENU_MAX_WIDTH.min(viewport.popup_width())))
+        .max_h(px((viewport.height - 24.).max(1.)))
+        .overflow_y_scroll()
         .child(v_flex().w_full().p_1p5().gap_0p5().children(rows));
     Some(menu.into_any_element())
 }

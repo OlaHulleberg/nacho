@@ -100,7 +100,7 @@ pub(super) fn render_dropdown_main_col(
     main_col.into_any_element()
 }
 
-const DROPDOWN_MENU_MIN_WIDTH: f32 = 232.;
+pub(super) const DROPDOWN_MENU_MIN_WIDTH: f32 = 232.;
 
 pub(super) fn dropdown_menu_width(
     variant: ButtonVariant,
@@ -585,7 +585,7 @@ fn render_dropdown_list(
     v_flex()
         .id(SharedString::from(format!("dd-scroll-{id}-{path}")))
         .w_full()
-        .h(px(300.))
+        .h(px((rctx.viewport().height - 160.).clamp(120., 300.)))
         .p_1p5()
         .gap_0p5()
         .overflow_y_scroll()

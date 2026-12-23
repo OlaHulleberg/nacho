@@ -5,6 +5,7 @@ use crate::app::NachoApp;
 use crate::render_content::render_content_node;
 use crate::render_controls::render_control_node;
 use crate::render_layout::render_layout_node;
+use crate::render_layout::responsive::{Viewport, with_navigation};
 use crate::theme::NachoPalette;
 
 pub struct RenderCtx<'a, 'b> {
@@ -27,6 +28,8 @@ pub fn render_ui_root(
     window: &mut Window,
     cx: &mut Context<'_, NachoApp>,
 ) -> (AnyElement, Vec<AnyElement>) {
+    let viewport = Viewport::of(window, app);
+    let panes = app.pane_state.prepare(root, viewport);
     let titlebar = crate::titlebar::Titlebar::new(
         root,
         app.button_layout,
@@ -55,7 +58,8 @@ pub fn render_ui_root(
     if !rctx.titlebar.inline() {
         content = content.children(rctx.titlebar.controls(palette, rctx.window.is_maximized()));
     }
-    (content.into_any_element(), rctx.overlays.unwrap_or_default())
+    let content = with_navigation(&mut rctx, content.into_any_element(), &panes);
+    (content, rctx.overlays.unwrap_or_default())
 }
 
 pub fn render_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
@@ -116,6 +120,9 @@ pub fn render_children(
             rctx.keys.push(key.clone());
         }
     }
+    let viewport = rctx.viewport();
+    let visibility = rctx.app.pane_state.visibility(children, viewport);
+    let visible = |node: &UiNode| visibility.shows(node) && viewport.fits(node);
     let retained = rctx.app.exits.retained_for_parent(
         path,
         children,
@@ -123,7 +130,10 @@ pub fn render_children(
         rctx.cx.reduce_motion(),
     );
     let mut rendered = Vec::with_capacity(children.len() + retained.len());
-    let mut ret_iter = retained.into_iter().peekable();
+    let mut ret_iter = retained
+        .into_iter()
+        .filter(|(_, _, node)| visible(node))
+        .peekable();
     for (idx, child) in children.iter().enumerate() {
         while let Some((ret_idx, _, _)) = ret_iter.peek()
             && *ret_idx <= idx
@@ -133,7 +143,7 @@ pub fn render_children(
                 rendered.push(render_node(rctx, &ret_node, &ret_path));
             }
         }
-        if matches!(child, UiNode::WindowControls) && !rctx.titlebar.inline() {
+        if !visible(child) || (matches!(child, UiNode::WindowControls) && !rctx.titlebar.inline()) {
             continue;
         }
         let child_path = crate::app::exits::child_segment(child, path, tag, idx);

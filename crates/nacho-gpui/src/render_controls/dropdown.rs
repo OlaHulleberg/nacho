@@ -14,6 +14,7 @@ use nacho_contracts::ui::{
 
 use crate::app::{DropdownOpenOpts, NachoApp};
 use crate::render_anim::{ButtonPress, Surface, reveal};
+use crate::render_layout::responsive::Viewport;
 use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, tone_dot_color};
 
@@ -74,7 +75,7 @@ pub(super) fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path:
     let opens_up = matches!(placement, MenuPlacement::Top);
     let popup = (is_open || closing).then(|| {
         let menu = render_dropdown_menu(rctx, node, path, trigger_bounds, searchable);
-        render_dropdown_anchor(menu, opens_up)
+        render_dropdown_anchor(menu, opens_up, rctx.viewport())
     });
     let mut container = v_flex()
         .min_w_0()
@@ -91,21 +92,27 @@ pub(super) fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path:
     container.into_any_element()
 }
 
-pub(crate) fn render_dropdown_anchor(menu: AnyElement, opens_up: bool) -> AnyElement {
+pub(crate) fn render_dropdown_anchor(
+    menu: AnyElement,
+    opens_up: bool,
+    viewport: Viewport,
+) -> AnyElement {
     let anchor = if opens_up {
         Anchor::BottomLeft
     } else {
         Anchor::TopLeft
     };
     let dy = if opens_up { px(-6.) } else { px(6.) };
+    let popup = match viewport.popup_origin() {
+        Some(origin) => anchored().anchor(Anchor::TopCenter).position(origin),
+        None => anchored().anchor(anchor).offset(point(px(0.), dy)),
+    };
     div()
         .h(px(0.))
         .child(
             deferred(
-                anchored()
-                    .anchor(anchor)
-                    .offset(point(px(0.), dy))
-                    .snap_to_window_with_margin(px(10.))
+                popup
+                    .snap_to_window_with_margin(viewport.popup_margin())
                     .child(menu),
             )
             .with_priority(10),
@@ -547,13 +554,30 @@ fn render_dropdown_menu(
         if !trigger_bounds.get().contains(&ev.position) {
             this.close_dropdown(cx);
         }
-    }))
-    .child(content);
+    }));
+    let menu = menu_content(menu, content, rctx.viewport());
     let open = rctx.app.dropdown.id.is_some();
     let menu = menu.when(!open, |menu| {
         menu.relative().child(div().absolute().inset_0().occlude())
     });
     reveal(menu, format!("menu-{id}-{path}"), Surface::Menu, open, rctx)
+}
+
+fn menu_content(
+    menu: gpui::Stateful<gpui::Div>,
+    content: AnyElement,
+    viewport: Viewport,
+) -> gpui::Stateful<gpui::Div> {
+    if !viewport.single_pane() && !viewport.short() {
+        return menu.child(content);
+    }
+    menu.min_w(px(viewport
+        .popup_width()
+        .min(super::dropdown_list::DROPDOWN_MENU_MIN_WIDTH)))
+        .max_w(px(viewport.popup_width()))
+        .max_h(px((viewport.height - 40.).max(1.)))
+        .overflow_y_scroll()
+        .child(div().flex_shrink_0().w_full().child(content))
 }
 
 pub(crate) fn dropdown_menu_shell(
@@ -618,7 +642,13 @@ fn render_dropdown_menu_body(
     }
     split = split.child(main_col);
     if let Some(panel) = spec.side_panel {
-        split = split.child(render_dropdown_side_panel(rctx, panel, spec.path));
+        let stacked = rctx.viewport().stack_menu();
+        let side = render_dropdown_side_panel(rctx, panel, spec.path);
+        split = if stacked {
+            v_flex().w_full().child(split).child(side)
+        } else {
+            split.child(side)
+        };
     }
     let content = super::dropdown_detail::with_detail(
         rctx,
@@ -644,11 +674,14 @@ fn render_dropdown_side_panel(
     path: &str,
 ) -> AnyElement {
     let palette = rctx.palette;
-    let mut col = v_flex()
-        .w(px(220.))
+    let col = if rctx.viewport().stack_menu() {
+        v_flex().w_full().border_t_1()
+    } else {
+        v_flex().w(px(220.)).border_l_1()
+    };
+    let mut col = col
         .flex_shrink_0()
         .justify_between()
-        .border_l_1()
         .border_color(palette.hairline_soft);
     if !panel.items.is_empty() {
         let rows: Vec<AnyElement> = panel

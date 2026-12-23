@@ -13,6 +13,7 @@ use nacho_contracts::ui::{
 use crate::render_anim::{
     SpinnerColors, apply_animation, mount_spinner_leaf_colored,
 };
+use crate::render_layout::responsive::Viewport;
 use crate::theme::{NachoPalette, ui_mono};
 use crate::ui_renderer::{RenderCtx, tone_badge_colors, tone_dot_color, tone_fg};
 
@@ -20,7 +21,7 @@ pub fn render_content_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &s
     let palette = rctx.palette;
     match node {
         UiNode::Text { .. } | UiNode::RichText { .. } => {
-            text_element(node, text_color(node, palette)).into_any_element()
+            responsive_text(node, text_color(node, palette), rctx.viewport())
         }
         UiNode::SelectableText {
             id,
@@ -78,6 +79,21 @@ pub fn text_color(node: &UiNode, palette: NachoPalette) -> Hsla {
             .unwrap_or_else(|| tone_fg(*tone, palette)),
         _ => palette.text,
     }
+}
+
+fn responsive_text(node: &UiNode, fg: Hsla, viewport: Viewport) -> AnyElement {
+    let mut text = text_element(node, fg);
+    let limit = (viewport.width * 0.08).max(24.);
+    if viewport.tight()
+        && let UiNode::RichText {
+            size_px: Some(size),
+            ..
+        } = node
+        && f32::from(*size) > limit
+    {
+        text = text.text_size(px(limit)).line_height(px(limit * 1.35));
+    }
+    text.into_any_element()
 }
 
 pub fn text_element(node: &UiNode, fg: Hsla) -> gpui::Div {
@@ -220,6 +236,7 @@ fn render_markdown(
         .text_color(rctx.palette.text)
         .child(
             TextView::new(&state)
+                .image_source(crate::remote_image::markdown_images(&rctx.app.runtime))
                 .style(style)
                 .selectable(true)
                 .stream_fade(false)

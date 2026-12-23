@@ -17,7 +17,7 @@ use transcription::Transcription;
 use crate::app::NachoApp;
 use crate::assets::resolve_icon_path;
 use crate::microphone::Capture;
-use crate::transport::LaunchMode;
+use crate::transport::UiTransport;
 use crate::ui_renderer::RenderCtx;
 
 #[derive(Default)]
@@ -298,8 +298,9 @@ pub fn control(
     supports_audio: bool,
     dictation: Option<&Dictation>,
 ) -> Option<AnyElement> {
+    let transport = rctx.app.transport()?;
     let dictation = dictation
-        .filter(|_| matches!(rctx.app.launch_mode, LaunchMode::InProcess { .. }))
+        .filter(|_| matches!(transport.as_ref(), UiTransport::InProcess { .. }))
         .cloned();
     let active = rctx.app.voice.active.as_ref().filter(|s| s.key == key);
     let (label, glyph) = match active.map(|s| &s.mode) {

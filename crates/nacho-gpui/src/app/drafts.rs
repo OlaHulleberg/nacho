@@ -1,11 +1,14 @@
 use super::{ComposerSpec, NachoApp, PendingFile, PendingImage};
 use gpui::{App, Entity, Focusable as _, Window};
 use gpui_component::input::TextareaState;
-use nacho_contracts::ui::UiActionReq;
+use nacho_contracts::ui::{ComposerBinding, UiActionReq};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub struct Drafts {
+    pub(super) submits: HashSet<(String, String)>,
+    pub(super) bindings: HashMap<String, Vec<ComposerBinding>>,
+    pub(super) fields: HashMap<String, String>,
     pub active: HashMap<String, String>,
     pending: HashMap<String, u64>,
     next_pending: u64,
@@ -19,6 +22,7 @@ pub(super) struct Submission {
     token: u64,
     editor: Entity<TextareaState>,
     images: Vec<PendingImage>,
+    #[cfg(feature = "desktop")]
     audio: Vec<nacho_contracts::llm::AudioAttachment>,
     files: Vec<PendingFile>,
 }
@@ -45,7 +49,9 @@ impl NachoApp {
         let local = self.local_fields(ids);
         !local.is_empty()
             && (self.composer_has_uploading_files(&local)
-                || local.iter().any(|k| self.draft_submitting(k) || self.voice.busy(k))
+                || local
+                    .iter()
+                    .any(|k| self.draft_submitting(k) || self.voice.busy(k))
                 || local.iter().all(|k| {
                     self.composers
                         .get(k)
@@ -63,11 +69,14 @@ impl NachoApp {
         window: &Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        if ids.iter().any(|id| self.draft_submitting(id) || self.voice.busy(id)) {
+        if ids
+            .iter()
+            .any(|id| self.draft_submitting(id) || self.voice.busy(id))
+        {
             return;
         }
         let mut submissions = Vec::new();
-        if self.transport.is_some()
+        if self.backend().is_some()
             && (self.collect_composer_images(ids).is_empty() || self.composer_allows_images(ids))
         {
             for key in ids {
@@ -85,6 +94,7 @@ impl NachoApp {
                     key: key.clone(),
                     token,
                     editor,
+                    #[cfg(feature = "desktop")]
                     audio: self.voice.clips.remove(key).unwrap_or_default(),
                     images: self.composer_attachments.remove(key).unwrap_or_default(),
                     files: self.composer_files.remove(key).unwrap_or_default(),
@@ -106,6 +116,7 @@ impl NachoApp {
             token,
             editor,
             images,
+            #[cfg(feature = "desktop")]
             audio,
             files,
         } = submission;
@@ -123,7 +134,12 @@ impl NachoApp {
             .entry(key.clone())
             .or_default()
             .extend(images);
-        self.voice.clips.entry(key.clone()).or_default().extend(audio);
+        #[cfg(feature = "desktop")]
+        self.voice
+            .clips
+            .entry(key.clone())
+            .or_default()
+            .extend(audio);
         self.composer_files.entry(key).or_default().extend(files);
     }
 }

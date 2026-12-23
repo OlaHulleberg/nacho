@@ -262,7 +262,7 @@ pub fn display_serif() -> &'static str {
     DISPLAY_SERIF.get().copied().unwrap_or("Georgia")
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "android"))]
 pub(crate) fn ui_sans() -> &'static str {
     ".SystemUIFont"
 }
@@ -272,7 +272,7 @@ pub(crate) fn ui_sans() -> &'static str {
     "Segoe UI"
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "android")))]
 pub(crate) fn ui_sans() -> &'static str {
     UI_SANS.get().copied().unwrap_or("DejaVu Sans")
 }
@@ -282,12 +282,17 @@ pub(crate) fn ui_mono() -> &'static str {
     "Menlo"
 }
 
+#[cfg(target_os = "android")]
+pub(crate) fn ui_mono() -> &'static str {
+    "Roboto Mono"
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn ui_mono() -> &'static str {
     "Cascadia Mono"
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "android")))]
 pub(crate) fn ui_mono() -> &'static str {
     UI_MONO.get().copied().unwrap_or("DejaVu Sans Mono")
 }
