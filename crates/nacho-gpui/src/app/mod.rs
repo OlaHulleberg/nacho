@@ -320,7 +320,12 @@ impl NachoApp {
     fn sync_layers(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.dropdown.mounted && (self.dropdown.id.is_some() || self.dropdown.closing.is_some())
         {
-            self.dropdown = DropdownState::default();
+            cx.defer_in(window, |this, _, cx| {
+                if !this.dropdown.mounted {
+                    this.dropdown = DropdownState::default();
+                    cx.notify();
+                }
+            });
         }
         if self.dropdown.id.is_none()
             && let Some(opener) = self.dropdown.opener.take()
