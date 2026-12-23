@@ -2,6 +2,7 @@ pub(crate) mod access;
 #[cfg(target_arch = "wasm32")]
 mod bridge;
 mod index;
+pub(crate) use index::account_meta;
 #[cfg(target_arch = "wasm32")]
 mod sync;
 

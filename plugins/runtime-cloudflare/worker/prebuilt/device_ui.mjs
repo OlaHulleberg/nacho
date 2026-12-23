@@ -5,13 +5,18 @@ import { setTimeout as delay } from "node:timers/promises";
 const path = "/ui/device";
 const first = "ui-first";
 const second = "ui-second";
+const android = { os: "android", form_factor: "mobile", input: "touch", viewport: "compact" };
 
 export function deviceModel() {
   const key = randomUUID();
   const calls = [];
   let live;
+  function delta(content) {
+    const frame = { choices: [{ index: 0, delta: { content } }] };
+    live.enqueue(Buffer.from("data: " + JSON.stringify(frame) + "\n\n"));
+  }
   return {
-    origin: "https://device-model.invalid", key, calls,
+    origin: "https://device-model.invalid", key, calls, delta,
     finish() { live?.close(); },
     async fetch(request) {
       if (request.url !== this.origin + "/v1/chat/completions" ||
@@ -24,8 +29,7 @@ export function deviceModel() {
         const stream = new ReadableStream({
           start(controller) {
             live = controller;
-            const delta = { choices: [{ index: 0, delta: { content: "Live draft" } }] };
-            controller.enqueue(Buffer.from("data: " + JSON.stringify(delta) + "\n\n"));
+            delta("Live draft");
           },
           cancel() { live = undefined; },
         });
@@ -65,6 +69,12 @@ function composer(page) {
   return control(page, "send_prompt", node => node.type === "composer");
 }
 
+async function unchanged(device, version) {
+  const update = await device.update(version);
+  assert.equal(update.kind, "unchanged");
+  assert.equal(update.version, version);
+}
+
 function thread(page, session_id) {
   return control(page, "select_session", node =>
     node.type === "clickable" && node.payload.session_id === session_id);
@@ -74,9 +84,9 @@ function action({ plugin_id, service, action_id, payload }, extra) {
   return { surface_id: "", plugin_id, service, action_id, payload: { ...payload, ...extra } };
 }
 
-function client(call, token, secrets) {
+function client(call, token, secrets, headers) {
   async function request(suffix, input, status) {
-    const data = await call(path + suffix, token, input, status);
+    const data = await call(path + suffix, token, input, status, headers);
     const text = JSON.stringify(data);
     assert.ok(!secrets.some(secret => text.includes(secret)), "Credential exposed by " + path + suffix);
     return data;
@@ -93,13 +103,14 @@ function client(call, token, secrets) {
   };
 }
 
-export async function rejectDeviceUi(call, token) {
-  await call(path, token, undefined, 401);
-  await call(path + "/update?since=1", token, undefined, 401);
+export async function rejectDeviceUi(call, token, device_id) {
+  const headers = { "x-nacho-device-id": device_id, "x-nacho-ui-client": JSON.stringify(android) };
+  await call(path, token, undefined, 401, headers);
+  await call(path + "/update?since=1", token, undefined, 401, headers);
   await call(path + "/action", token, {
     surface_id: "", plugin_id: "nacho.ui.sidebar", service: "service.ui.sidebar",
     action_id: "new_thread", payload: {},
-  }, 401);
+  }, 401, headers);
 }
 
 async function seed(call, token, model) {
@@ -127,6 +138,7 @@ async function seed(call, token, model) {
   }
   await eventually("account thread index", async () => {
     const { threads } = await call("/sync/changes?after_rev=0", token);
+    assert.ok(threads.some(t => t.session_id === "ui-local" && t.runtime_id === "local"));
     return [first, second].every(id => threads.some(t => t.session_id === id && t.last_seq > 0));
   });
 }
@@ -143,7 +155,7 @@ async function exerciseSelection(phone, peer, device_id) {
   assert.ok(JSON.stringify(train.children).includes("Train timetable"));
   assert.ok(JSON.stringify(garden.children).includes("Garden plans"));
   assert.ok(!JSON.stringify(start.root).includes("Desktop only"));
-  assert.deepEqual(await phone.update(start.version), { kind: "unchanged", version: start.version });
+  await unchanged(phone, start.version);
   const settings = start.keybindings.find(k => k.action_id === "set_view" && k.payload.tab === "appearance");
   await phone.act(settings);
   const mode = start.theme.mode === "dark" ? "light" : "dark";
@@ -164,8 +176,10 @@ async function exerciseSelection(phone, peer, device_id) {
   await peer.act(thread(untouched, first));
   await phone.act(garden, { device_id });
   for (const session_id of ["missing-thread", "ui-local", "account-v1"]) {
-    const denied = await phone.post(action(train, { session_id }), 403);
-    assert.equal(denied.error, "thread_unavailable");
+    for (const target of [train, control(start, "archive_session")]) {
+      const denied = await phone.post(action(target, { session_id }), 403);
+      assert.equal(denied.error, "thread_unavailable");
+    }
   }
   const switched = await phone.snapshot();
   assert.ok(thread(switched, second).active);
@@ -175,8 +189,27 @@ async function exerciseSelection(phone, peer, device_id) {
   return switched;
 }
 
+async function exerciseContext(asClient, phone, page, device_id) {
+  const otherOs = asClient(JSON.stringify({ ...android, os: "ios" }));
+  const changed = await otherOs.update(page.version);
+  assert.equal(changed.kind, "snapshot", "OS changed at the same viewport");
+  assert.ok(changed.snapshot.version > page.version);
+  assert.ok(thread(changed.snapshot, second).active);
+  const restored = await phone.update(changed.snapshot.version);
+  assert.equal(restored.kind, "snapshot");
+  assert.ok(restored.snapshot.version > changed.snapshot.version);
+  assert.equal(restored.snapshot.theme.mode, page.theme.mode);
+  const forged = JSON.stringify({ ...android, device_id });
+  const oversized = JSON.stringify({ ...android, extra: "x".repeat(512) });
+  assert.ok(thread(await asClient(forged).snapshot(), second).active);
+  const invalid = await asClient("{").snapshot();
+  assert.ok(thread(invalid, second).active);
+  await unchanged(asClient(oversized), invalid.version);
+}
+
 async function exerciseApproval(phone, call, token) {
-  const decisions = (method, input) => call("/sessions/" + second + "/service/service.decisions/" + method, token, input);
+  const decisions = (method, input) =>
+    call("/sessions/" + second + "/service/service.decisions/" + method, token, input);
   const { id } = await decisions("create", {
     request: {
       session_id: second, title: "Approve planting",
@@ -193,6 +226,7 @@ async function exerciseApproval(phone, call, token) {
   const approved = records.find(record => record.id === id);
   assert.equal(approved.status, "resolved");
   assert.equal(approved.result.action_id, "accept");
+  assert.equal((await phone.post(action(button))).ok, false);
 }
 
 async function exerciseSend(phone, page, model, events) {
@@ -200,12 +234,15 @@ async function exerciseSend(phone, page, model, events) {
   assert.equal(initial.service, "service.ui.conversation");
   const stale = action(initial, { session_id: first, fields: { prompt: "Wrong thread" } });
   assert.equal((await phone.post(stale)).ok, false);
+  assert.ok(!model.calls.some(body => JSON.stringify(body.messages).includes("Wrong thread")));
   await phone.act(control(page, "set_model", node => node.payload?.model === "gpt-4.1-mini"));
   const send = composer(await phone.snapshot());
   assert.equal(send.supports_attachments, true);
   const data_base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
-  const image = { id: "img", name: "leaf.png", mime_type: "image/png",
-    size_bytes: Buffer.from(data_base64, "base64").length, data_base64 };
+  const image = {
+    id: "img", name: "leaf.png", mime_type: "image/png",
+    size_bytes: Buffer.from(data_base64, "base64").length, data_base64,
+  };
   await phone.act(send, { fields: { prompt: "Inspect leaf" }, images: [image] });
   assert.ok(model.calls.some(body => body.model === "gpt-4.1-mini" &&
     JSON.stringify(body.messages).includes("data:image/png;base64," + data_base64)));
@@ -214,40 +251,42 @@ async function exerciseSend(phone, page, model, events) {
 }
 
 async function exerciseRunning(phone, model, events) {
-  const page = await phone.snapshot();
+  const page = await eventually("idle composer after image turn", async () => {
+    const current = await phone.snapshot();
+    return JSON.stringify(current.root).includes("Image received") && !composer(current).submit_bindings && current;
+  });
   const turn = phone.post(action(composer(page), { fields: { prompt: "Keep working" } }));
-  try {
+  async function useControls() {
     const running = await eventually("streaming device UI", async () => {
       const update = await phone.update(page.version);
-      return update.kind === "snapshot" && JSON.stringify(update.snapshot.root).includes("Live draft") && update.snapshot;
+      if (update.kind === "snapshot" && JSON.stringify(update.snapshot.root).includes("Live draft")) {
+        return update.snapshot;
+      }
     });
+    model.delta(" continues");
+    await eventually("next streaming update", async () => {
+      const update = await phone.update(running.version);
+      if (update.kind === "unchanged") return false;
+      if (update.kind === "patch") {
+        assert.equal(update.patch.base_version, running.version);
+        assert.ok(update.patch.version > running.version);
+        return JSON.stringify(update.patch.ops).includes("continues");
+      }
+      return JSON.stringify(update.snapshot.root).includes("Live draft continues");
+    });
+    assert.ok(JSON.stringify((await phone.snapshot()).root).includes("Live draft continues"));
     const steer = composer(running).submit_bindings.find(b => b.target.payload.followup_mode === "steer");
     assert.equal(steer.target.payload.session_id, second);
     const queued = await phone.act(steer.target, { fields: { prompt: "Add basil" } });
     assert.equal(queued.session_id, second);
     assert.ok(queued.items.some(item => item.mode === "steer" && item.content === "Add basil"));
     await phone.act(control(running, "stop_turn"));
-  } finally {
-    model.finish();
-    await turn;
   }
+  await Promise.all([turn, useControls().finally(model.finish)]);
   assert.ok((await events(second)).some(event => event.kind === "cancelled"));
 }
 
-export async function exerciseDeviceUi(call, token, other, model) {
-  await rejectDeviceUi(call, null);
-  for (const endpoint of ["", "/session", "/live"]) {
-    await call("/internal/device-ui" + endpoint, token, { device_id: other.device_id }, 404);
-  }
-  await seed(call, token, model);
-  const secrets = [token, other.device_token, model.key, "ghp_cloud_token", "token_hash"];
-  const phone = client(call, token, secrets);
-  const peer = client(call, other.device_token, secrets);
-  const events = async id => (await call("/sessions/" + id + "/events", token)).events;
-  const page = await exerciseSelection(phone, peer, other.device_id);
-  await exerciseApproval(phone, call, token);
-  await exerciseSend(phone, page, model, events);
-  await exerciseRunning(phone, model, events);
+async function exerciseCreation(phone, peer, events, call, token) {
   await phone.act(control(await phone.snapshot(), "new_thread"));
   await phone.act(composer(await phone.snapshot()), { fields: { prompt: "New garden thread" } });
   const createdPage = await phone.snapshot();
@@ -255,9 +294,66 @@ export async function exerciseDeviceUi(call, token, other, model) {
   const id = created.payload.session_id;
   assert.ok(id.startsWith("thread-"));
   assert.ok((await events(id)).some(event => event.payload.content === "New garden thread"));
+  const beforeArchive = await peer.snapshot();
+  assert.equal(thread(beforeArchive, id).active, false);
   await phone.act(control(createdPage, "archive_session", node => node.payload.session_id === id));
-  const { threads } = await call("/sync/changes?after_rev=0", other.device_token);
+  const { threads } = await call("/sync/changes?after_rev=0", token);
   assert.ok(threads.some(t => t.session_id === id && t.archived));
-  assert.ok(thread(await peer.snapshot(), first).active);
-  console.log("Per-device plugin UI, approvals, image turn, live controls and archive passed");
+  for (const session_id of [second, id]) {
+    const choice = JSON.parse(threads.find(t => t.session_id === session_id).model_json);
+    assert.equal(choice.provider_id, "openai");
+    assert.equal(choice.model, "gpt-4.1-mini");
+    assert.ok(!("api_key" in choice));
+  }
+  const archived = await peer.update(beforeArchive.version);
+  assert.equal(archived.kind, "snapshot");
+  assert.ok(thread(archived.snapshot, first).active);
+  assert.ok(!find(archived.snapshot.root, n => n.action_id === "select_session" && n.payload.session_id === id));
+}
+
+async function exerciseImportedThread(phone, call, token) {
+  const id = "ui-imported";
+  const title = "Synced from desktop";
+  await call("/sync/push", token, {
+    threads: [{
+      session_id: id, title, title_source: "manual", runtime_id: "cloudflare",
+      last_seq: 0, created_at_ms: 42, updated_at_ms: Date.now(),
+    }],
+  });
+  const page = await phone.snapshot();
+  await phone.act(control(page, "archive_session", node => node.payload.session_id === id));
+  const { session } = await call("/sessions/" + id + "/service/service.session/get_session", token, { id });
+  assert.equal(session.title, title);
+  assert.equal(session.archived, true);
+  assert.deepEqual((await call("/sessions/" + id + "/events", token)).events, []);
+  const { threads } = await call("/sync/changes?after_rev=0", token);
+  assert.ok(threads.some(t => t.session_id === id && t.archived && t.title === title));
+}
+
+export async function exerciseDeviceUi(call, token, other, model) {
+  await rejectDeviceUi(call, null, other.device_id);
+  for (const endpoint of ["", "/session", "/live", "/model"]) {
+    await call("/internal/device-ui" + endpoint, token, { device_id: other.device_id }, 404);
+  }
+  const secrets = [token, other.device_token, model.key, "ghp_cloud_token", "token_hash"];
+  const asClient = header => client(call, token, secrets, {
+    "x-nacho-device-id": other.device_id, "x-nacho-ui-client": header,
+  });
+  const phone = asClient(JSON.stringify(android));
+  const peer = client(call, other.device_token, secrets);
+  const events = async id => (await call("/sessions/" + id + "/events", token)).events;
+  const empty = await phone.snapshot();
+  assert.ok(!composer(empty).supports_attachments);
+  await seed(call, token, model);
+  const synced = await phone.update(empty.version);
+  assert.equal(synced.kind, "snapshot");
+  assert.equal(composer(synced.snapshot).supports_attachments, true);
+  const page = await exerciseSelection(phone, peer, other.device_id);
+  await exerciseContext(asClient, phone, page, other.device_id);
+  await exerciseApproval(phone, call, token);
+  await exerciseSend(phone, page, model, events);
+  await exerciseRunning(phone, model, events);
+  await exerciseCreation(phone, peer, events, call, other.device_token);
+  await exerciseImportedThread(phone, call, other.device_token);
+  console.log("Device UI: client context, isolation, approvals, image turn, live controls and archive passed");
 }

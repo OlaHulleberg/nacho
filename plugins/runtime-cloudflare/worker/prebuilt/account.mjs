@@ -244,9 +244,8 @@ async function rotateBootstrap(mf, options) {
 
 export async function exerciseAccount(mf, options, model) {
   const { NACHO_BOOTSTRAP_TOKEN, NACHO_STORAGE: r2 } = options.workers[0].config.env;
-  let spoofedDevice = "forged";
-  const call = async (path, auth, input, status = 200) => {
-    const headers = { "x-nacho-device-id": spoofedDevice };
+  const call = async (path, auth, input, status = 200, extraHeaders) => {
+    const headers = { "x-nacho-device-id": "forged", ...extraHeaders };
     if (auth) headers.authorization = "Bearer " + auth;
     const response = await mf.dispatchFetch("http://localhost" + path, {
       headers, method: input ? "POST" : "GET", body: JSON.stringify(input),
@@ -274,7 +273,10 @@ export async function exerciseAccount(mf, options, model) {
   await call("/sessions/account-v1/status", token, undefined, 404);
   await call("/sync/enroll", null, proof, 401);
   const { capabilities } = await call("/health", token);
-  for (const name of ["account_watch_v1", "turn_watch_v1", "git_smart_http_v1", "cloud_decisions_v1", "integration_settings_v1", "device_ui_v1"]) assert.ok(capabilities.includes(name));
+  for (const name of [
+    "account_watch_v1", "turn_watch_v1", "git_smart_http_v1",
+    "cloud_decisions_v1", "integration_settings_v1", "device_ui_v1",
+  ]) assert.ok(capabilities.includes(name), name);
   const batch = {
     config_items: [{ collection: "test", item_key: "a", value_json: "true", updated_at_ms: 1 }],
     threads: [{
@@ -339,7 +341,6 @@ export async function exerciseAccount(mf, options, model) {
       assert.equal(update.session_id, "indexed");
       assert.ok(update.rev > rev);
     }
-    spoofedDevice = other.device_id;
     await exerciseDeviceUi(call, token, other, model);
     await call("/sync/devices/revoke", other.device_token, { device_id });
     const closed = await bounded(sender.closed);
@@ -350,7 +351,7 @@ export async function exerciseAccount(mf, options, model) {
     sender.socket.close();
     receiver.socket.close();
   }
-  await rejectDeviceUi(call, token);
+  await rejectDeviceUi(call, token, other.device_id);
   await call("/health", token, undefined, 401);
   await call("/health", other.device_token);
   return other.device_token;

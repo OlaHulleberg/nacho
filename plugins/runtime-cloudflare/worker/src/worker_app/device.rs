@@ -32,21 +32,19 @@ impl NachoSessionDo {
             .headers()
             .get(account::edge::DEVICE)
             .map_err(worker_failure)?;
-        let Some(device) =
-            device.filter(|id| self.owns_name(&format!("{}{id}", device_ui::PREFIX)))
-        else {
+        if device.as_deref() != Some(ui.owner()) {
             return json_response(&json!({"error":"unauthorized"}), 401);
-        };
+        }
         self.remember_origin(req);
         let kernel = self.kernel().await?;
         let sql = self.state.storage().sql();
         let studio = storage_do::read_kv::<Value>(&sql, "ui_state", "studio")?.unwrap_or_default();
         let selected = studio["selected_session_id"].as_str();
-        if !ui.sync(&self.env, &device, &kernel, selected).await? {
+        if !ui.sync(&self.env, &kernel, selected).await? {
             return json_response(&json!({"error":"unauthorized"}), 401);
         }
         let mut response = match (req.method().as_ref(), path) {
-            ("GET", "/ui/device") => self.session_ui_snapshot(&kernel).await,
+            ("GET", "/ui/device") => self.ui_snapshot(&kernel, req, false).await,
             ("GET", "/ui/device/update") => self.session_ui_update(&kernel, req).await,
             ("POST", "/ui/device/action") => {
                 let action: UiActionReq = read_json(req).await?;
@@ -56,7 +54,7 @@ impl NachoSessionDo {
                     return json_response(&json!({"error":"thread_unavailable"}), 403);
                 }
                 let output = kernel
-                    .call_service(services::UI, "dispatch_action", Payload::json(&action)?)
+                    .call_service(services::UI, "dispatch_action", client::input(req, action)?)
                     .await?;
                 payload_response(output)
             }
@@ -99,6 +97,41 @@ impl NachoSessionDo {
         }
     }
 
+    async fn hydrate_account_metadata(&self, kernel: &Kernel, id: &str) -> Result<(), KernelError> {
+        let sql = self.state.storage().sql();
+        if let Some(meta) =
+            storage_do::read_kv::<nacho_contracts::session::SessionMeta>(&sql, "sessions", id)?
+        {
+            if meta.id != id || meta.is_subagent() {
+                return Err(KernelError::plugin(
+                    "thread_not_found",
+                    "Not a root thread.",
+                ));
+            }
+            return Ok(());
+        }
+        let row = account::get_thread(&self.env, id).await.unwrap_or_default();
+        let meta = device_ui::account_meta(id, row)?;
+        let insert = nacho_contracts::storage::KvComparePutReq {
+            write: KvPutReq {
+                namespace: "sessions".into(),
+                key: id.to_owned(),
+                value: json!(meta),
+            },
+            expected: None,
+        };
+        let result = kernel
+            .call_service(services::STORAGE, "kv_compare_put", Payload::json(&insert)?)
+            .await?;
+        if !result.parse_json::<bool>()? {
+            return Err(KernelError::plugin(
+                "thread_changed",
+                "Thread changed. Please retry.",
+            ));
+        }
+        Ok(())
+    }
+
     async fn device_mutate(&self, req: &mut Request) -> Result<Response, KernelError> {
         self.remember_origin(req);
         let body: Value = read_json(req).await?;
@@ -112,6 +145,9 @@ impl NachoSessionDo {
             return not_found_response().map_err(worker_failure);
         };
         let kernel = self.kernel().await?;
+        if matches!(method, "set_archived" | "set_title") {
+            self.hydrate_account_metadata(&kernel, id).await?;
+        }
         let output = kernel
             .call_service(services::SESSION, method, Payload::json(input)?)
             .await?;

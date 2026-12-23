@@ -14,17 +14,23 @@ const SERVICES: [&str; 4] = [
 
 pub(crate) struct DeviceUi {
     pub(super) peers: CfPeerThreads,
+    pub(super) device: String,
     index: Mutex<Index>,
     pub(super) refresh: futures_util::lock::Mutex<()>,
 }
 
 impl DeviceUi {
-    pub(crate) fn new(peers: CfPeerThreads) -> Self {
+    pub(crate) fn new(peers: CfPeerThreads, device: String) -> Self {
         Self {
             peers,
+            device,
             index: Default::default(),
             refresh: Default::default(),
         }
+    }
+
+    pub(crate) fn owner(&self) -> &str {
+        &self.device
     }
 
     pub(super) fn index(&self) -> MutexGuard<'_, Index> {
@@ -143,14 +149,7 @@ impl DeviceUi {
         let req: RuntimeDecisionActionReq = serde_json::from_value(input).map_err(|_| invalid())?;
         let root = &req.root_session_id;
         self.require(root)?;
-        let matches = self.index().decisions.get(root).is_some_and(|records| {
-            records.iter().any(|entry| {
-                entry.value["decision"]["id"] == req.decision_id
-                    && entry.value["decision"]["request"]["session_id"].as_str()
-                        == req.session_id.as_deref()
-            })
-        });
-        if !matches || req.runtime_id != "cloudflare" {
+        if !self.index().matches_decision(&req) {
             return Err(invalid());
         }
         let body = json!({"surface_id":"","service":services::DECISIONS,"plugin_id":"nacho.decisions",

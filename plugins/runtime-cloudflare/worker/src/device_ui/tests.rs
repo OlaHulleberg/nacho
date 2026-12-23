@@ -65,6 +65,38 @@ fn restricts_forwarding_and_drafts_to_current_cloud_roots() {
     assert!(index.require("a").is_err());
 }
 
+#[test]
+fn decision_target_is_unique_and_bound_to_the_original_session() {
+    let mut index = Index::default();
+    let record = |id: &str| nacho_contracts::storage::KvEntry {
+        key: format!("{id}/ask"),
+        value: json!({"root_session_id":id, "decision":{"id":"ask","request":{"session_id":id}}}),
+    };
+    index.decisions.insert("a".into(), vec![record("a")]);
+    let mut req: nacho_contracts::runtime::RuntimeDecisionActionReq =
+        serde_json::from_value(json!({
+            "decision_id":"ask","root_session_id":"a","session_id":"a","runtime_id":"cloudflare",
+            "action_id":"resolve","payload":{"request_id":"ask","action_id":"accept"}
+        }))
+        .unwrap();
+    assert!(index.matches_decision(&req));
+    for field in ["id", "request_id"] {
+        req.payload[field] = json!("other");
+        assert!(!index.matches_decision(&req));
+        req.payload[field] = json!("ask");
+    }
+    req.action_id = "submit_text:other".into();
+    assert!(!index.matches_decision(&req));
+    req.action_id = "submit_text:ask".into();
+    req.payload = json!({"text":"hello"});
+    assert!(index.matches_decision(&req));
+    req.session_id = Some("b".into());
+    assert!(!index.matches_decision(&req));
+    req.session_id = Some("a".into());
+    index.decisions.insert("b".into(), vec![record("b")]);
+    assert!(!index.matches_decision(&req));
+}
+
 #[derive(Default)]
 struct Fixture {
     index: Index,

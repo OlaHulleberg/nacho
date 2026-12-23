@@ -50,13 +50,6 @@ pub(super) enum Role {
 
 impl Role {
     pub(super) fn of(state: &State, env: &Env) -> Self {
-        if state
-            .id()
-            .name()
-            .is_some_and(|name| name.starts_with(crate::device_ui::PREFIX))
-        {
-            return Self::DeviceUi;
-        }
         let id = state.id().to_string();
         let named = |name| {
             env.durable_object(SESSION_BINDING)

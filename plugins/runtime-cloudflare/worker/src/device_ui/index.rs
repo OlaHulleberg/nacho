@@ -1,3 +1,4 @@
+use nacho_contracts::runtime::RuntimeDecisionActionReq;
 use nacho_contracts::session::{ListSessionsRes, SessionMeta};
 use nacho_contracts::storage::{KvEntry, KvListRes};
 use nacho_kernel::KernelError;
@@ -22,6 +23,8 @@ pub(super) struct Pending {
 #[derive(Deserialize)]
 pub(super) struct Page {
     pub rev: u64,
+    #[serde(default)]
+    pub providers_changed: bool,
     pub threads: Option<Vec<Thread>>,
     pub running: BTreeSet<String>,
     pub pending: Vec<Pending>,
@@ -47,6 +50,22 @@ pub(super) fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub(crate) fn account_meta(id: &str, mut row: Value) -> Result<SessionMeta, KernelError> {
+    if !valid_id(id)
+        || row["session_id"] != id
+        || row["runtime_id"] != "cloudflare"
+        || row["deleted"] != false
+    {
+        return Err(invalid());
+    }
+    row["id"] = json!(id);
+    let meta: SessionMeta = serde_json::from_value(row).map_err(|_| invalid())?;
+    if meta.is_subagent() {
+        return Err(invalid());
+    }
+    Ok(meta)
 }
 
 impl Index {
@@ -86,6 +105,36 @@ impl Index {
             .ok_or_else(invalid)
     }
 
+    pub fn matches_decision(&self, req: &RuntimeDecisionActionReq) -> bool {
+        let id = req.decision_id.as_str();
+        let submit_id = req.action_id.strip_prefix("submit_text:");
+        let target = req
+            .payload
+            .get("request_id")
+            .and_then(Value::as_str)
+            .or(submit_id);
+        if id.is_empty()
+            || req.runtime_id != "cloudflare"
+            || target != Some(id)
+            || submit_id.is_some_and(|value| value != id)
+            || req.payload.get("id").is_some_and(|value| value != id)
+        {
+            return false;
+        }
+        let mut records = self
+            .decisions
+            .values()
+            .flatten()
+            .filter(|entry| entry.value["decision"]["id"] == id);
+        let Some(record) = records.next() else {
+            return false;
+        };
+        records.next().is_none()
+            && record.value["root_session_id"] == req.root_session_id
+            && record.value["decision"]["request"]["session_id"].as_str()
+                == req.session_id.as_deref()
+    }
+
     pub fn sessions(&self) -> ListSessionsRes {
         ListSessionsRes {
             sessions: self.threads.values().map(|t| t.meta.clone()).collect(),
@@ -107,6 +156,17 @@ impl Index {
 
     pub fn list(&self, namespace: &str, prefix: &str) -> Option<KvListRes> {
         let entries = match namespace {
+            "thread_model" => self
+                .threads
+                .keys()
+                .filter(|id| id.starts_with(prefix))
+                .filter_map(|id| {
+                    self.value(namespace, id).map(|value| KvEntry {
+                        key: id.clone(),
+                        value,
+                    })
+                })
+                .collect(),
             "loop_status" => self
                 .running
                 .iter()

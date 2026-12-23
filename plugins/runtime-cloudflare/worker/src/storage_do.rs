@@ -764,6 +764,14 @@ impl DoSqliteStoragePlugin {
         req: storage::KvPutReq,
     ) -> Result<serde_json::Value, KernelError> {
         self.check_access(caller, &req.namespace, Operation::Put)?;
+        if req.namespace == "thread_model"
+            && let Some(ui) = &self.device_ui
+        {
+            if caller.plugin_id() != Some("nacho.ui.conversation") {
+                return Err(KernelError::plugin("forbidden", "Thread model is private."));
+            }
+            return ui.save_model(&self.env, &req).await;
+        }
         if self.session && is_overlay_namespace(&req.namespace) {
             return self.provider_write(caller, req).await;
         }
