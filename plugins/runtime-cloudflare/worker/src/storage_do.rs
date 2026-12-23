@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use worker::{SqlStorage, SqlStorageValue};
 
+use crate::device_ui::access::{self, Operation};
 use crate::storage_overlay::{ProviderOverlay, is_overlay_namespace, PROVIDERS_NAMESPACE};
 use crate::stream_cf::StreamHub;
 
@@ -36,6 +37,7 @@ pub struct DoSqliteStoragePlugin {
     session: bool,
     env: worker::Env,
     overlay: AsyncMutex<ProviderOverlay>,
+    device_ui: Option<std::sync::Arc<crate::device_ui::DeviceUi>>,
 }
 
 #[derive(Deserialize)]
@@ -238,7 +240,16 @@ impl DoSqliteStoragePlugin {
             session: false,
             env,
             overlay: AsyncMutex::new(ProviderOverlay::default()),
+            device_ui: None,
         }
+    }
+
+    pub(crate) fn with_device_ui(
+        mut self,
+        ui: Option<std::sync::Arc<crate::device_ui::DeviceUi>>,
+    ) -> Self {
+        self.device_ui = ui;
+        self
     }
 
     pub(crate) fn for_pool(mut self) -> Self {
@@ -318,6 +329,11 @@ impl DoSqliteStoragePlugin {
         match crate::account::fetch_provider_config(&self.env).await {
             Some(response) => {
                 overlay.apply_response(&response, now);
+                if self.device_ui.is_some()
+                    && let Ok(Some(active)) = read_kv(&self.sql, PROVIDERS_NAMESPACE, "active")
+                {
+                    overlay.put("active", active);
+                }
             }
             None => overlay.record_failure(now),
         }
@@ -480,6 +496,9 @@ impl DoSqliteStoragePlugin {
 
     async fn provider_write(&self, caller: &Caller, req: storage::KvPutReq) -> Result<serde_json::Value, KernelError> {
         if provider_caller(caller) {
+            if self.device_ui.is_some() && req.key == "active" {
+                self.kv_put_sync(req.clone())?;
+            }
             let mut overlay = self.overlay.lock().await;
             overlay.put(&req.key, req.value);
         }
@@ -533,6 +552,11 @@ impl DoSqliteStoragePlugin {
         req: storage::KvGetReq,
     ) -> Result<storage::KvGetRes, KernelError> {
         let mut value = read_kv(&self.sql, &req.namespace, &req.key)?;
+        if value.is_none()
+            && let Some(ui) = &self.device_ui
+        {
+            value = ui.value(&req.namespace, &req.key);
+        }
         match (req.namespace.as_str(), req.key.as_str()) {
             ("runtimes", "default") => value = (!self.pool).then(|| json!("pool")),
             ("sandbox_boat", "config")
@@ -710,12 +734,24 @@ impl DoSqliteStoragePlugin {
         Ok(storage::KvListRes { entries })
     }
 
+    fn check_access(
+        &self,
+        caller: &Caller,
+        namespace: &str,
+        operation: Operation,
+    ) -> Result<(), KernelError> {
+        if access::allowed(self.device_ui.is_some(), caller.plugin_id(), namespace, operation) {
+            return Ok(());
+        }
+        check_namespace(caller, namespace)
+    }
+
     async fn kv_get(
         &self,
         caller: &Caller,
         req: storage::KvGetReq,
     ) -> Result<storage::KvGetRes, KernelError> {
-        check_namespace(caller, &req.namespace)?;
+        self.check_access(caller, &req.namespace, Operation::Get)?;
         if self.session && is_overlay_namespace(&req.namespace) {
             return self.provider_get(caller, req).await;
         }
@@ -727,7 +763,7 @@ impl DoSqliteStoragePlugin {
         caller: &Caller,
         req: storage::KvPutReq,
     ) -> Result<serde_json::Value, KernelError> {
-        check_namespace(caller, &req.namespace)?;
+        self.check_access(caller, &req.namespace, Operation::Put)?;
         if self.session && is_overlay_namespace(&req.namespace) {
             return self.provider_write(caller, req).await;
         }
@@ -739,7 +775,7 @@ impl DoSqliteStoragePlugin {
         caller: &Caller,
         req: storage::KvDeleteReq,
     ) -> Result<serde_json::Value, KernelError> {
-        check_namespace(caller, &req.namespace)?;
+        self.check_access(caller, &req.namespace, Operation::Delete)?;
         if self.session && is_overlay_namespace(&req.namespace) {
             return self.provider_delete(caller, req).await;
         }
@@ -751,9 +787,14 @@ impl DoSqliteStoragePlugin {
         caller: &Caller,
         req: storage::KvListReq,
     ) -> Result<storage::KvListRes, KernelError> {
-        check_namespace(caller, &req.namespace)?;
+        self.check_access(caller, &req.namespace, Operation::List)?;
         if self.session && is_overlay_namespace(&req.namespace) {
             return self.provider_list(caller, req).await;
+        }
+        if let Some(ui) = &self.device_ui
+            && let Some(entries) = ui.list(&req.namespace, &req.prefix)
+        {
+            return Ok(entries);
         }
         self.kv_list_sync(req)
     }

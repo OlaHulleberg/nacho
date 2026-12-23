@@ -250,6 +250,12 @@ impl Route<'_> {
             ("POST", "/internal/threads/upsert") => {
                 Some(body(self.req, 65_536).await.and_then(|input| upsert(self.state, input)))
             }
+            ("POST", "/internal/device-ui") => Some(
+                body(self.req, 4096).await.and_then(|input: Value| {
+                    let id = input["device_id"].as_str().ok_or(DENIED)?;
+                    db.device_ui(id, input["since"].as_i64(), edge::now())
+                }),
+            ),
             ("POST", "/internal/threads/list") => Some(
                 body(self.req, 4096).await.and_then(|input: Value| {
                     let query = input["query"].as_str();

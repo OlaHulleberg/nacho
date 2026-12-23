@@ -45,10 +45,18 @@ pub(super) enum Role {
     Pool,
     Session,
     Ui,
+    DeviceUi,
 }
 
 impl Role {
     pub(super) fn of(state: &State, env: &Env) -> Self {
+        if state
+            .id()
+            .name()
+            .is_some_and(|name| name.starts_with(crate::device_ui::PREFIX))
+        {
+            return Self::DeviceUi;
+        }
         let id = state.id().to_string();
         let named = |name| {
             env.durable_object(SESSION_BINDING)
@@ -188,9 +196,13 @@ impl NachoSessionDo {
             }
             Role::Session => self.session_role_plugins(&mut plugins, sql, restoring),
             Role::Ui => self.ui_role_plugins(&mut plugins, sql),
+            Role::DeviceUi => {
+                plugins.extend(ui_plugins());
+                plugins.push(Arc::new(DecisionsNativePlugin::new()));
+            }
             Role::Account => {}
         }
-        if self.role != Role::Pool {
+        if !matches!(self.role, Role::Pool | Role::DeviceUi) {
             plugins.push(Arc::new(nacho_thread_titles::ThreadTitlesNativePlugin::new()));
         }
         plugins
@@ -200,11 +212,11 @@ impl NachoSessionDo {
         let storage = DoSqliteStoragePlugin::new(sql, self.hub.clone(), self.env.clone());
         let storage = match self.role {
             Role::Pool => storage.for_pool(),
-            Role::Session => storage.for_session(),
+            Role::Session | Role::DeviceUi => storage.for_session(),
             Role::Ui | Role::Account => storage,
         };
         let mut plugins: Plugins = vec![
-            Arc::new(storage),
+            Arc::new(storage.with_device_ui(self.device_ui.clone())),
             Arc::new(CfHttpPlugin::new(self.alarms.clone())),
             Arc::new(sandbox_cf::CfContainerBackendPlugin::new(
                 self.env.clone(),
@@ -215,13 +227,22 @@ impl NachoSessionDo {
             )),
         ];
         if self.role != Role::Pool {
-            plugins.push(Arc::new(pool::Bridge::new(
+            let bridge = pool::Bridge::new(
                 self.env.clone(),
                 self.origin.clone(),
                 kernel.clone(),
                 self.turns.clone(),
-            )));
-            plugins.extend(self.session_plugins(kernel));
+            );
+            plugins.push(Arc::new(bridge.with_device_ui(self.device_ui.clone())));
+            if let Some(ui) = &self.device_ui {
+                plugins.push(ui.clone());
+                plugins.push(Arc::new(LlmNativePlugin::new()));
+                plugins.push(Arc::new(ProjectsNativePlugin::new()));
+                plugins.push(Arc::new(ToolsCoreNativePlugin::new()));
+                plugins.push(Arc::new(ProvidersNativePlugin::new()));
+            } else {
+                plugins.extend(self.session_plugins(kernel));
+            }
             plugins.extend(provider_plugins());
         }
         plugins.extend(compute_plugins());
@@ -283,6 +304,9 @@ impl NachoSessionDo {
             kernel.register_plugin(plugin, Payload::empty()).await?;
         }
         kernel_control_cf::apply_persisted_disabled(&kernel).await;
+        if self.role == Role::DeviceUi {
+            hydrate_session_providers(&kernel).await;
+        }
         tracing::debug!("cloud kernel booted");
         Ok(kernel)
     }

@@ -21,7 +21,7 @@ def write_json(path, value):
 
 
 def stage_project(project, env):
-    for name in ("package.json", "package-lock.json", "cloudflare.config.ts", "smoke.mjs", "account.mjs", "leases.mjs", "pool.mjs", "ownership.mjs", "reattach.mjs", "retention.mjs", "git_fixture.mjs"):
+    for name in ("package.json", "package-lock.json", "cloudflare.config.ts", "smoke.mjs", "account.mjs", "device_ui.mjs", "leases.mjs", "pool.mjs", "ownership.mjs", "reattach.mjs", "retention.mjs", "git_fixture.mjs"):
         shutil.copyfile(HERE / name, project / name)
     helper = WORKER.parent.parent / "github" / "sandbox" / "git_access.py"
     shutil.copyfile(helper, project / "git_access.py")

@@ -58,6 +58,8 @@ use stream_cf::{StreamHub, sse_frame};
 #[cfg(target_arch = "wasm32")]
 mod boot;
 #[cfg(target_arch = "wasm32")]
+mod device;
+#[cfg(target_arch = "wasm32")]
 mod webhooks;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod fast_sql;
@@ -407,7 +409,8 @@ fn attach_public_origin(req: &mut Request, path: &str) -> worker::Result<()> {
         .headers()
         .get("x-nacho-device-id")?
         .is_some();
-    if !authorized_device || !path.starts_with("/sessions/") || path.ends_with("/mcp") {
+    let scoped = path.starts_with("/sessions/") || crate::device_ui::is_path(path);
+    if !authorized_device || !scoped || path.ends_with("/mcp") {
         return Ok(());
     }
     let url = req.url()?;
@@ -513,12 +516,15 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
                 "pool_revisions_v1", "boat_inventory_v1", "pool_busy_v1",
                 "account_sync_v1", "account_watch_v1", "turn_watch_v1",
                 "cloud_updates_v1", "git_smart_http_v1", "cloud_decisions_v1",
-                "integration_settings_v1"
+                "integration_settings_v1", "device_ui_v1"
             ],
             "worker_api": WORKER_API_VERSION,
             "release": release(),
             "version": env!("CARGO_PKG_VERSION"),
         }));
+    }
+    if crate::device_ui::is_path(&path) {
+        return crate::device_ui::route(&env, req).await;
     }
     let Some(name) = object_name(&path) else {
         return not_found_response();
@@ -536,6 +542,7 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
 #[durable_object]
 pub struct NachoSessionDo {
     role: Role,
+    device_ui: Option<Arc<crate::device_ui::DeviceUi>>,
     account_ready: std::cell::Cell<bool>,
     fast_tables_ready: std::cell::Cell<bool>,
     last_turn: Rc<std::cell::Cell<Option<u64>>>,
@@ -711,13 +718,17 @@ impl NachoSessionDo {
             (services::SESSION, "create_session" | "set_title" | "set_archived" | "delete_session") => {
                 Some("id")
             }
-            (services::LOOP, "run_turn" | "resume") => Some("session_id"),
+            (services::SESSION, "append_event") | (services::LOOP, "run_turn" | "resume") => {
+                Some("session_id")
+            }
             _ => None,
         };
         let id = target.and_then(|key| value[key].as_str().map(str::to_owned));
         drop(value);
         let output = kernel.call_service(service, method, input).await?;
-        if let Some(id) = id {
+        if let Some(id) = id
+            && self.owns_name(&id)
+        {
             self.index_thread(&id, method == "delete_session");
         }
         payload_response(output)
@@ -1113,8 +1124,8 @@ impl NachoSessionDo {
         if let Some(response) = webhooks::dispatch(self, req).await {
             return response;
         }
-        if path == "/internal/output-ticket" && self.role == Role::Session {
-            return crate::output_ticket::resolve(&self.state, req);
+        if let Some(response) = self.device_route(&path, req).await {
+            return response;
         }
         if path.starts_with("/internal/orchestration/") {
             return self.dispatch_orchestration_internal(&path, req).await;
@@ -1182,7 +1193,7 @@ impl NachoSessionDo {
     }
 
     fn remember_origin(&self, req: &Request) {
-        if self.role != Role::Session {
+        if !matches!(self.role, Role::Session | Role::DeviceUi) {
             return;
         }
         let Ok(Some(raw)) = req.headers().get(PUBLIC_ORIGIN_HEADER) else {
@@ -1316,6 +1327,11 @@ impl DurableObject for NachoSessionDo {
         );
         Self {
             role,
+            device_ui: (role == Role::DeviceUi).then(|| {
+                Arc::new(crate::device_ui::DeviceUi::new(
+                    crate::peer_threads::CfPeerThreads::new(state.clone(), env.clone(), origin.clone()),
+                ))
+            }),
             account_ready: Default::default(),
             fast_tables_ready: Default::default(),
             last_turn: last_turn.clone(),
