@@ -27,6 +27,7 @@ struct FakeHost {
     fail_dispatch: bool,
     fail_sync: std::sync::atomic::AtomicBool,
     syncs: Mutex<Vec<Value>>,
+    mode: Mutex<Option<String>>,
     running: bool,
     steer: Mutex<Vec<Value>>,
     cancelled: Mutex<Vec<Value>>,
@@ -124,6 +125,10 @@ impl Host for FakeHost {
                     "files_deleted": [],
                     "backend_used": "isolate"
                 }))
+            }
+            services::SESSION if method == "get_checkpoint" => {
+                let mode = self.mode.lock().unwrap();
+                Ok(json!({"checkpoint":{"model_config":{"permission_mode":mode.as_deref().unwrap_or("full_access")}}}))
             }
             services::GITHUB if method == "submit_listener" => {
                 return Box::pin(async move {

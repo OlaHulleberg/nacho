@@ -304,7 +304,7 @@ async fn file_sizes<H: Host>(host: &H, input: Value) -> Result<Value, HostError>
 fn tool_def() -> Result<Value, HostError> {
     encode(&ToolDef {
         name: "code_exec".to_owned(),
-        description: "Execute code against the session workspace in an isolated backend."
+        description: "Run JS in the workspace. Use await listTools() for schemas, await tools.name(args) or await callTool(name, args) for harness tools. Returns parsed JSON or text; throws on failure."
             .to_owned(),
         parameters: json!({
             "type": "object",
@@ -331,6 +331,7 @@ async fn run<H: Host>(
     input: Value,
     defer_workspace: bool,
 ) -> Result<Value, HostError> {
+    let bindings = input.get("bindings").cloned().unwrap_or(Value::Null);
     let request: CodeModeRunReq = decode(input)?;
     let logical_session_id = request
         .logical_session_id
@@ -358,7 +359,21 @@ async fn run<H: Host>(
         invocation: request.invocation,
         git_handle: None,
     };
-    let result: ExecResult = call_json(host, services::EXEC, "exec", &exec_request).await?;
+    let result: ExecResult = if matches!(exec_request.language.as_str(), "js" | "javascript")
+        && exec_request.backend != ExecBackendHint::Container
+    {
+        host.javascript(&exec_request, bindings).await?
+    } else {
+        call_json(host, services::EXEC, "exec", &exec_request).await?
+    };
+    commit_result(host, session, result).await
+}
+
+async fn commit_result(
+    host: &impl Host,
+    session: String,
+    result: ExecResult,
+) -> Result<Value, HostError> {
     let commit_req = ExecWorkspaceReq {
         session_id: session.clone(),
         op: "commit".to_owned(),

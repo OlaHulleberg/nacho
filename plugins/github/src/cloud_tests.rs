@@ -101,6 +101,7 @@ impl CloudHost {
     fn handle(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
         match service {
             services::GITHUB_AUTHORITY => self.authority(method, input),
+            services::AUTOMATIONS if method == "apply_listener" => Ok(json!({"applied":true})),
             services::WORKSPACE_GIT => self.workspace_git(method, input),
             services::STORAGE => self.storage(method, input),
             services::TOOLS | "service.ui.shell" | services::ACCOUNTS | services::DECISIONS => {
@@ -255,6 +256,29 @@ fn dispatch(host: &CloudHost, service: &str, method: &str, input: Value) -> Resu
 }
 
 const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
+
+#[test]
+fn executable_listener_requires_fresh_approval_except_in_full_access() {
+    for mode in ["supervised", "auto_accept_edits", "auto", "full_access"] {
+        let host = CloudHost::new();
+        for action in ["listener_create", "listener_update"] {
+            let input = json!({
+                "session_id":"root","tool_name":action,
+                "arguments":{"action":action,"session":"root","permission_mode":mode,
+                    "config":{"repository":"octocat/demo","events":["push"],"code":"return 1"}}
+            });
+            let result = block_on(api::dispatch_with_caller(&host, Some("nacho.automations"),
+                services::GITHUB, "submit_listener", input)).unwrap();
+            assert_eq!(result["pending"].is_object(), mode != "full_access", "{result}");
+            if let Some(id) = result["pending"]["request_id"].as_str() {
+                let approved = block_on(crate::write::decide(&host,id,crate::write::Decision::Accept)).unwrap();
+                assert!(approved.ok, "{}", approved.summary);
+            } else {
+                assert_eq!(result["ok"], true, "{result}");
+            }
+        }
+    }
+}
 
 fn commit_proof() -> (String, Value) {
     let tree = "a".repeat(40);

@@ -28,6 +28,7 @@ use crate::stream_cf::StreamHub;
 use crate::workspace_ops;
 
 mod isolate_cf;
+mod javascript;
 mod outputs;
 
 use isolate_cf::{ShellIsolateOutcome, ShellOutcome, ShellRunFlags};
@@ -144,9 +145,9 @@ fn set(target: &Object, name: &str, value: &JsValue) -> Result<(), KernelError> 
     Ok(())
 }
 
-fn loader_options(user: &str) -> Result<JsValue, KernelError> {
+fn loader_options(main: &str, user: &str) -> Result<JsValue, KernelError> {
     let modules = Object::new();
-    set(&modules, MAIN_MODULE, &JsValue::from_str(ISOLATE_MAIN_JS))?;
+    set(&modules, MAIN_MODULE, &JsValue::from_str(main))?;
     set(&modules, USER_MODULE, &JsValue::from_str(user))?;
     let options = Object::new();
     set(
@@ -172,7 +173,7 @@ fn js_worker_id(user: &str) -> String {
 
 fn js_loader_callback(user: String) -> Closure<dyn FnMut() -> JsValue> {
     Closure::wrap(Box::new(move || -> JsValue {
-        match loader_options(&user) {
+        match loader_options(ISOLATE_MAIN_JS, &user) {
             Ok(options) => Promise::resolve(&options).into(),
             Err(err) => Promise::reject(&JsValue::from_str(&err.to_string())).into(),
         }
@@ -802,6 +803,9 @@ impl PluginInstance for CfExecRouterPlugin {
         method: &'a str,
         input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        if caller.plugin_id() == Some("nacho.codemode") && method == "javascript" {
+            return Box::pin(javascript::execute(self, input));
+        }
         if caller.plugin_id() == Some("nacho.tools.core") {
             match method {
                 "output_retention" => return Box::pin(outputs::retention(self)),

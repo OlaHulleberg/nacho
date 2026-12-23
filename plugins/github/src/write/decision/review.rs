@@ -73,8 +73,9 @@ fn listener_facts(owner: &str, repo: &str, plan: &serde_json::Value) -> Vec<Deci
     vec![
         fact("Repository", format!("{owner}/{repo}")),
         fact("Listener", field("name")),
+        fact("Permission", plan["permission_mode"].as_str().unwrap_or_default()),
         fact("Prompt", field("prompt")),
-        fact("Filter", field("code")),
+        fact("Code", plan["config"]["code"].as_str().unwrap_or_default()),
     ]
 }
 

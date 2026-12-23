@@ -8,6 +8,8 @@ mod host;
 mod manifest;
 #[cfg(feature = "native")]
 mod native;
+#[cfg(feature = "native")]
+pub mod javascript;
 #[cfg(all(test, feature = "native"))]
 mod tests;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]

@@ -19,6 +19,7 @@ pub(crate) fn protected_namespace(namespace: &str) -> bool {
     matches!(
         lower.as_str(),
         "github"
+            | "automation_listeners"
             | "tool_outputs_v1"
             | "tool_output_due"
             | "session_output_changes"
@@ -68,6 +69,7 @@ pub(crate) fn blocked(service: &str, method: &str, input: &Value, pool: bool) ->
                             | "providers_reg"
                     )
                 )
+                || input["write"]["namespace"].as_str().is_some_and(protected_namespace)
                 || input["namespace"]
                     .as_str()
                     .is_some_and(protected_namespace)
@@ -216,6 +218,8 @@ mod tests {
                 "kv_get",
                 json!({"namespace":"providers_reg","key":"openai"}),
             ),
+            ("kv_list", json!({"namespace":"automation_listeners"})),
+            ("kv_compare_put", json!({"write":{"namespace":"automation_listeners"}})),
             ("kv_list", json!({"namespace":"tool_outputs_v1"})),
             ("kv_get", json!({"namespace":"github","key":"config"})),
             (

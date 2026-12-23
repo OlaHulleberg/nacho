@@ -143,6 +143,7 @@ fn namespace_allowed(caller: &Caller, namespace: &str) -> bool {
             "session_output_changes" | "session_output_copies" | "session_output_origins"
         ),
         Some("nacho.github") => lower == "github",
+        Some("nacho.automations") => lower == "automation_listeners",
         Some("nacho.decisions") => lower == "decisions" || lower == "decision_projections",
         Some("nacho.cf.github-authority") => {
             lower == "github_authority" || lower == "github_cloud_account"

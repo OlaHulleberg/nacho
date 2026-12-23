@@ -14,9 +14,16 @@ nacho-kernel = { path = "../../crates/nacho-kernel", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rquickjs = { version = "0.15", features = ["parallel"], optional = true }
+tokio = { version = "1", features = ["time", "rt"], optional = true }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+gloo-timers = { version = "0.4", features = ["futures"], optional = true }
+
 [features]
 default = []
-native = ["dep:nacho-kernel"]
+native = ["dep:nacho-kernel", "dep:rquickjs", "dep:tokio", "dep:gloo-timers"]
 
 [lints.clippy]
 cognitive_complexity = "deny"

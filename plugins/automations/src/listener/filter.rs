@@ -64,7 +64,7 @@ fn engine() -> Engine {
 }
 
 impl Config {
-    pub(super) fn validate(&self) -> Result<(), HostError> {
+    pub(super) fn validate(&self, program: bool) -> Result<(), HostError> {
         if self.name.trim().is_empty() || self.name.len() > 160 || !valid_repo(&self.repository) {
             return Err(invalid("Provide a short name and repository owner/name"));
         }
@@ -75,6 +75,17 @@ impl Config {
             ));
         }
         crate::model::validate_limits(self.max_runs, self.expires_at_ms)?;
+        if program {
+            if self.prompt.is_some()
+                || self
+                    .code
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty() || s.len() > 32_768)
+            {
+                return Err(invalid("Provide 1–32768 bytes of JavaScript and no prompt"));
+            }
+            return Ok(());
+        }
         if self.prompt.is_none() && self.code.is_none() {
             return Err(invalid("Provide a prompt or code that returns a prompt"));
         }
@@ -93,17 +104,20 @@ impl Config {
         Ok(())
     }
 
+    pub(super) fn matches(&self, event: &str, payload: &Value) -> bool {
+        let repo = string(&payload["repository"]["full_name"]);
+        let action = string(&payload["action"]);
+        let qualified = format!("{event}.{action}");
+        repo.eq_ignore_ascii_case(&self.repository)
+            && self.events.iter().any(|e| e == event || e == &qualified)
+    }
+
     pub(super) fn evaluate(
         &self,
         event: &str,
         payload: &Value,
     ) -> Result<Option<String>, HostError> {
-        let repo = string(&payload["repository"]["full_name"]);
-        let action = string(&payload["action"]);
-        let qualified = format!("{event}.{action}");
-        if !repo.eq_ignore_ascii_case(&self.repository)
-            || !self.events.iter().any(|e| e == event || e == &qualified)
-        {
+        if !self.matches(event, payload) {
             return Ok(None);
         }
         let output = if let Some(code) = &self.code {

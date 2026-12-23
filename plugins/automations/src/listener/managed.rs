@@ -12,6 +12,10 @@ struct Plan {
     config: filter::Config,
     id: Option<String>,
     revision: u64,
+    #[serde(default)]
+    permission_mode: Option<PermissionMode>,
+    #[serde(default)]
+    enabled: Option<bool>,
 }
 
 pub(super) async fn submit(
@@ -20,15 +24,49 @@ pub(super) async fn submit(
     config: filter::Config,
     item: Option<Listener>,
 ) -> Result<InvokeToolRes, HostError> {
-    let plan = Plan {
+    let change = matches!(
+        request.tool_name.as_str(),
+        "listener_create" | "listener_update"
+    );
+    let permission_mode = if change {
+        Some(program::mode(host, &request.session_id).await?)
+    } else {
+        item.as_ref().and_then(|i| i.permission_mode)
+    };
+    let mut plan = Plan {
+        permission_mode,
+        enabled: request.arguments["enabled"].as_bool(),
         session: request.session_id.clone(),
         action: request.tool_name.clone(),
         config,
         revision: item.as_ref().map_or(0, |i| i.revision),
         id: item.map(|i| i.id),
     };
+    if matches!(plan.action.as_str(), "listener_pause" | "listener_delete")
+        && let Some(id) = &plan.id
+    {
+        suspend(host, id, plan.revision).await?;
+        plan.revision += 1;
+    }
     request.arguments = encode(&plan)?;
     call_json(host, services::GITHUB, "submit_listener", &request).await
+}
+
+async fn suspend(host: &impl Host, id: &str, revision: u64) -> Result<(), HostError> {
+    for _ in 0..RETRIES {
+        let item = load(host, id).await?.ok_or_else(conflict)?;
+        if item.revision != revision || item.changing_until > host.now_ms() {
+            return Err(conflict());
+        }
+        let mut next = item.clone();
+        next.enabled = false;
+        next.revision += 1;
+        if save(host, Some(&item), &next).await? {
+            changed(host, &next).await;
+            return Ok(());
+        }
+    }
+    Err(conflict())
 }
 
 async fn claim(host: &impl Host, plan: &Plan) -> Result<Listener, HostError> {
@@ -47,6 +85,9 @@ async fn claim(host: &impl Host, plan: &Plan) -> Result<Listener, HostError> {
     {
         return Err(conflict());
     }
+    if existing.is_none() {
+        item.permission_mode = plan.permission_mode;
+    }
     item.changing_until = host.now_ms().saturating_add(60_000);
     item.revision += 1;
     if !save(host, existing.as_ref(), &item).await? {
@@ -57,10 +98,17 @@ async fn claim(host: &impl Host, plan: &Plan) -> Result<Listener, HostError> {
 
 pub(crate) async fn apply(host: &impl Host, input: Value) -> Result<Value, HostError> {
     let plan: Plan = decode(input["plan"].clone())?;
-    plan.config.validate()?;
+    plan.config.validate(plan.permission_mode.is_some())?;
+    if matches!(plan.action.as_str(), "listener_create" | "listener_update")
+        && let Some(approved) = plan.permission_mode
+        && program::mode(host, &plan.session).await? != approved
+    {
+        return Err(conflict());
+    }
     let item = claim(host, &plan).await?;
     let active = match plan.action.as_str() {
-        "listener_create" | "listener_resume" => true,
+        "listener_create" => plan.enabled.unwrap_or(true),
+        "listener_resume" => true,
         "listener_update" => item.enabled,
         _ => false,
     };
@@ -94,13 +142,13 @@ pub(crate) async fn apply(host: &impl Host, input: Value) -> Result<Value, HostE
                 })?;
             Ok(Some((hook_id, result["local"] == true)))
         });
-    finish(host, &item, plan.config, active, outcome).await
+    finish(host, &item, plan, active, outcome).await
 }
 
 async fn finish(
     host: &impl Host,
     claim: &Listener,
-    config: filter::Config,
+    plan: Plan,
     active: bool,
     outcome: Result<Option<(u64, bool)>, HostError>,
 ) -> Result<Value, HostError> {
@@ -117,7 +165,11 @@ async fn finish(
                 next.hook_id = Some(*id);
                 next.local = *local;
                 next.enabled = active;
-                next.config = config.clone();
+                if plan.action == "listener_update" {
+                    next.pending.clear();
+                }
+                next.config = plan.config.clone();
+                next.permission_mode = plan.permission_mode;
                 next.last_error = None;
                 next.last_status = Some("synced".into());
             }

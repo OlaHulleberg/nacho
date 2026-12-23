@@ -475,7 +475,11 @@ async fn code_exec_tool<H: Host>(
         logical_session_id: Some(request.session_id.clone()),
         invocation: request.invocation.clone(),
     };
-    let response: CodeModeRunRes = call_json(host, services::CODEMODE, "run", &code).await?;
+    let mut input = json!(code);
+    if let Some(guard) = request.arguments.get("_run_guard") {
+        input["bindings"] = json!({"guard":guard});
+    }
+    let response: CodeModeRunRes = call_json(host, services::CODEMODE, "run", &input).await?;
     Ok(code_result(&response, args.description.as_deref()))
 }
 
