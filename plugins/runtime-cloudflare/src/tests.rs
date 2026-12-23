@@ -445,6 +445,9 @@ fn unsafe_attachment_routes_never_send_device_credentials() {
     assert!(host.http_requests.lock().unwrap().is_empty());
 }
 
+#[path = "tests_cli.rs"]
+mod tests_cli;
+
 #[path = "tests_updates.rs"]
 mod tests_updates;
 

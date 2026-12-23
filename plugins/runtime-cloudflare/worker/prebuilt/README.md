@@ -261,8 +261,9 @@ check its exact file list and digests against the index. Each archive contains
 the complete `.cloudflare/output/v1/` tree, including the hidden directory.
 
 The [cf project commands](https://developers.cloudflare.com/cf/projects/)
-accept this tree with `cf deploy --prebuilt --dry-run`. Use the pinned CLI from
-the index. For the container variant, first load the verified image with
+accept this tree with `cf deploy --prebuilt --dry-run`. The release build pins
+its CLI for reproducibility; desktop installs need not match that exact version.
+For the container variant, first load the verified image with
 `docker image load -i cf-sandbox-image.tar.gz` and check the local tag and
 image ID against the index. The Dockerfile build leaves only a local image
 reference in Build Output. Keep the existing scheduling policy until the
@@ -277,7 +278,7 @@ assets and check session events, bindings, storage and existing secrets.
 
 ## Desktop deployment
 
-Install cf 1.2.0 and a GitHub CLI version that supports
+Install a stable cf 1.x release (1.2.0 or later) and a GitHub CLI version that supports
 `gh attestation verify --bundle --source-ref`. The desktop plugin looks in
 `~/.bun/bin`, `~/.local/bin`, `~/.volta/bin`, Homebrew and system bin directories.
 It accepts checksums attested by the release workflow on the main branch of

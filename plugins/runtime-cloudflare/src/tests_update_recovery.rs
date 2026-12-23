@@ -43,7 +43,7 @@ fn run_lease_case(extra: Vec<Value>, deploy: Value, background: bool) -> (FakeHo
     let host = with_shell(vec![
         identity_response(),
         shell_ok(""),
-        shell_ok(""),
+        shell_ok("1.2.0"),
         deploy,
     ]);
     set_config(&host, cloud_config());

@@ -19,18 +19,25 @@ fn network() -> HostError {
     unchanged("network", "Could not reach the Worker.")
 }
 
+fn worker_result(output: &str) -> Result<Value, HostError> {
+    let mut value: Value = serde_json::from_str(output).map_err(|_| network())?;
+    if value["success"] == false {
+        return Err(foreign());
+    }
+    Ok(value.get_mut("result").map(Value::take).unwrap_or(value))
+}
+
 async fn lookup(host: &impl Host, id: &str) -> Result<Option<Value>, HostError> {
     let output = match cli::run(host, id, Command::GetWorker).await {
         Ok(output) => output,
         Err(err) if err.code == "absent" => return Ok(None),
         Err(err) => return Err(unchanged(&err.code, &err.message)),
     };
-    let value: Value = serde_json::from_str(&output).map_err(|_| network())?;
-    let worker = value.get("result").unwrap_or(&value);
-    if value["success"] == false || worker["name"] != NAME {
+    let worker = worker_result(&output)?;
+    if worker["name"] != NAME {
         return Err(foreign());
     }
-    Ok(Some(worker.clone()))
+    Ok(Some(worker))
 }
 
 pub(crate) async fn require_absent(host: &impl Host, id: &str) -> Result<(), HostError> {
@@ -73,21 +80,53 @@ impl Discovery {
 }
 
 fn url(worker: &Value) -> Option<String> {
-    let name = worker["subdomain"]
+    let subdomain = &worker["subdomain"];
+    if subdomain["enabled"] == false {
+        return None;
+    }
+    let name = subdomain
         .as_str()
         .map(|sub| format!("https://{NAME}.{sub}.workers.dev"));
-    let url = worker["worker_url"]
-        .as_str()
-        .or(worker["url"].as_str())
-        .or(name.as_deref())?;
-    provision::workers_url(url)
+    let mut urls = [
+        worker["worker_url"].as_str(),
+        worker["url"].as_str(),
+        subdomain["url"].as_str(),
+        name.as_deref(),
+    ]
+    .into_iter()
+    .flatten();
+    let url = provision::workers_url(urls.next()?)?;
+    urls.all(|other| provision::workers_url(other).as_ref() == Some(&url))
+        .then_some(url)
 }
 
-async fn metadata(host: &impl Host, id: &str) -> Result<Value, HostError> {
-    let data = cli::run(host, id, Command::Metadata)
+async fn metadata(host: &impl Host, id: &str, command: Command<'_>) -> Result<Value, HostError> {
+    let data = cli::run(host, id, command)
         .await
         .map_err(|_| unchanged("permission", "Could not read Worker settings."))?;
-    serde_json::from_str(&data).map_err(|_| foreign())
+    worker_result(&data)
+}
+
+async fn deployed_version(host: &impl Host, id: &str) -> Result<Value, HostError> {
+    let list = metadata(host, id, Command::Deployments).await?;
+    let versions = list["deployments"][0]["versions"]
+        .as_array()
+        .ok_or_else(foreign)?;
+    let [active] = versions.as_slice() else {
+        return Err(foreign());
+    };
+    let version = active["version_id"].as_str().ok_or_else(foreign)?;
+    if active["percentage"].as_f64() != Some(100.0)
+        || !version.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+        || !version.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+    {
+        return Err(foreign());
+    }
+    let result = metadata(host, id, Command::WorkerVersion(version)).await?;
+    if result["id"] != version {
+        return Err(foreign());
+    }
+    Ok(result)
 }
 
 fn bindings(worker: &Value) -> Result<bool, HostError> {
@@ -145,7 +184,9 @@ pub(super) async fn discover(
 ) -> Result<Discovery, HostError> {
     let saved = api::stored_config(host).await?;
     if interactive && saved.is_none() && input["switch_account"] == true {
-        cli::run(host, "", Command::Login).await.map_err(|err| unchanged("auth", &err.message))?;
+        cli::run(host, "", Command::Login)
+            .await
+            .map_err(|err| unchanged("auth", &err.message))?;
     }
     let account = identity::resolve(host, saved.as_ref(), interactive)
         .await
@@ -175,14 +216,10 @@ pub(super) async fn discover(
             summary: Value::Null,
         });
     };
-    if url(&worker).is_none() || !worker["bindings"].is_array() {
-        let settings = metadata(host, &account.id).await?;
-        if url(&worker).is_some_and(|expected| url(&settings) != Some(expected)) {
-            return Err(foreign());
-        }
-        worker = settings;
-    }
     config.worker_url = url(&worker).ok_or_else(foreign)?;
+    if !worker["bindings"].is_array() {
+        worker = deployed_version(host, &account.id).await?;
+    }
     if let Some(old) = saved.filter(|old| old.enrolled() && old.worker_url == config.worker_url) {
         config = old;
         config.account_id = Some(account.id.clone());

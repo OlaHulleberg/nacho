@@ -63,7 +63,7 @@ fn apply(host: &FakeHost, busy: bool, cached_release: bool) -> Value {
     if !cached_release {
         shells.push(shell_ok(""));
     }
-    shells.push(shell_ok(""));
+    shells.push(shell_ok("1.3.0\n"));
     shells.push(shell_ok(""));
     *host.shell_responses.lock().unwrap() = shells.into();
     let request = json!({"id":"worker","background":true});
