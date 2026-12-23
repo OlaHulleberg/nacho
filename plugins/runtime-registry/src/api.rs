@@ -51,9 +51,9 @@ async fn dispatch_compute<H: Host>(
     input: Value,
 ) -> Result<Value, HostError> {
     match method {
-        "run_turn" => run_turn(host, decode(input)?).await,
+        "run_turn" => run_turn(host, input).await,
         "resume" => resume(host, decode(input)?).await,
-        "steer" => steer(host, decode(input)?).await,
+        "steer" => steer(host, input).await,
         "followups_read" | "followups_apply" => followups(host, method, input).await,
         "cancel_turn" => cancel_turn(host, decode(input)?).await,
         "turn_status" => turn_status(host, decode(input)?).await,
@@ -153,20 +153,26 @@ async fn list_thread_runtimes<H: Host>(host: &H) -> Result<Value, HostError> {
     encode(&ListThreadRuntimesRes { assignments })
 }
 
-async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostError> {
-    let target = target_for_thread(host, &request.session_id).await?;
-    store::put(host, THREADS_NAMESPACE, &request.session_id, &target.id).await?;
+async fn run_turn<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
+    let session_id = RunTurnReq::deserialize(&input)
+        .map_err(|error| HostError::new("deserialize", error.to_string()))?
+        .session_id;
+    let target = target_for_thread(host, &session_id).await?;
+    store::put(host, THREADS_NAMESPACE, &session_id, &target.id).await?;
     emit_updated(host).await?;
-    forward_turn(host, &target, "run_turn", &request).await
+    forward_turn(host, &target, "run_turn", input).await
 }
 
 async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostError> {
     let target = target_for_thread(host, &request.session_id).await?;
-    forward_turn(host, &target, "resume", &request).await
+    forward_turn(host, &target, "resume", encode(&request)?).await
 }
 
-async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError> {
-    forward_turn_call(host, &request.session_id, "steer", &request).await
+async fn steer<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
+    let session_id = SteerReq::deserialize(&input)
+        .map_err(|error| HostError::new("deserialize", error.to_string()))?
+        .session_id;
+    forward_turn_call(host, &session_id, "steer", &input).await
 }
 
 async fn followups<H: Host>(host: &H, method: &str, input: Value) -> Result<Value, HostError> {
@@ -205,7 +211,7 @@ where
         }
         Err(error) => return Err(error),
     };
-    match forward_turn(host, &target, method, request).await {
+    match forward_turn(host, &target, method, encode(request)?).await {
         Err(error) if target.id == LOCAL && is_unknown_method(&error) => {
             forward(host, services::LOOP, method, request).await
         }
@@ -217,9 +223,8 @@ async fn forward_turn(
     host: &impl Host,
     target: &RuntimeTarget,
     method: &str,
-    request: &impl Serialize,
+    mut input: Value,
 ) -> Result<Value, HostError> {
-    let mut input = encode(request)?;
     if target.id != LOCAL {
         crate::images::prepare(host, method, &mut input).await?;
     }

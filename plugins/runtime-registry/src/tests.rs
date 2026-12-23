@@ -259,6 +259,28 @@ fn turn_response(input: Value) -> Value {
 }
 
 #[test]
+fn turns_and_steers_preserve_media_fields_from_newer_clients() {
+    let audio = json!([{
+        "id": "clip", "name": "Voice message", "mime_type": "audio/wav",
+        "data_base64": "UklGRg==", "size_bytes": 4, "duration_ms": 1,
+        "sample_rate_hz": 16000
+    }]);
+    for id in ["local", "remote"] {
+        let host = FakeHost::default();
+        let runtime = target(id, "echo", "service.runtime.echo", 50, RuntimeReadiness::Ready);
+        register(&host, runtime);
+        let input = json!({
+            "session_id": "s", "prompt": "", "model_config": {"provider": "p", "model": "m"},
+            "audio": audio, "supports_audio": true, "supports_vision": false,
+            "future_media": [{"id": "extra"}]
+        });
+        assert_eq!(ok(&host, "run_turn", input.clone()), input);
+        let steer = json!({"session_id": "s", "content": "", "audio": audio});
+        assert_eq!(ok(&host, "steer", steer.clone()), steer);
+    }
+}
+
+#[test]
 fn decision_action_routes_only_to_owning_runtime_and_never_falls_back() {
     let host = FakeHost::default();
     register(
