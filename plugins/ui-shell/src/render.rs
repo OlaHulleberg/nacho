@@ -153,7 +153,7 @@ fn assemble_surface(
     if !studio.focused() || !has_content(&main) {
         children.extend(nodes::rail(left, studio));
     }
-    children.push(nodes::stage(&studio.active_view, main, bar));
+    children.push(nodes::stage(studio, main, bar));
     children.extend(nodes::overlay_stack(layers));
     surface(children)
 }
@@ -165,5 +165,56 @@ fn surface(children: Vec<UiNode>) -> UiSurface {
         service: SERVICE.to_owned(),
         priority: PRIORITY,
         root: nodes::root(children),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nacho_contracts::ui::{CompactPane, NodeStyle};
+
+    fn panes(studio: &StudioState) -> Vec<(NodeStyle, CompactPane)> {
+        let slot = || UiNode::Box {
+            style: NodeStyle::default(),
+            children: vec![UiNode::Divider],
+        };
+        let overlay = UiNode::Overlay {
+            id: "sheet".into(),
+            dim_backdrop: true,
+            dismiss: None,
+            children: vec![UiNode::Divider],
+        };
+        let surface = assemble_surface(studio, vec![slot()], vec![slot()], vec![], vec![overlay]);
+        let UiNode::Box { children, .. } = surface.root else {
+            panic!("expected shell layout");
+        };
+        assert!(matches!(children.last(), Some(UiNode::Overlay { .. })));
+        children
+            .into_iter()
+            .filter_map(|node| match node {
+                UiNode::Box { mut style, .. } => {
+                    let pane = style.compact_pane.take()?;
+                    Some((style, *pane))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn compact_metadata_keeps_desktop_slots_and_tracks_navigation() {
+        let mut studio = StudioState::default();
+        let initial = panes(&studio);
+        assert_eq!(initial.len(), 2);
+        assert_eq!(initial[0].0.width, Some(252));
+        assert!(initial[0].0.resize_width.is_some());
+        assert!(initial[0].1.primary_selection.is_none());
+        assert!(initial[1].1.primary_selection.is_some());
+        studio.selected_session_id = Some("next".into());
+        let changed = panes(&studio);
+        assert_eq!(initial[1].0.key, changed[1].0.key);
+        assert_ne!(initial[1].1.primary_selection, changed[1].1.primary_selection);
+        studio.preferences.insert("focus".into(), true.into());
+        assert_eq!(panes(&studio).len(), 1);
     }
 }

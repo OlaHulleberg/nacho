@@ -428,7 +428,19 @@ pub struct SubmitPreview {
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct CompactPane {
+    pub label: String,
+    pub icon: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_selection: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct NodeStyle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_pane: Option<Box<CompactPane>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_viewport_height: Option<u16>,
     #[serde(
         default,
         deserialize_with = "read_atlas",

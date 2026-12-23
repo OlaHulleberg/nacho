@@ -299,6 +299,12 @@ fn settings_nav(view: &NavView<'_>) -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
+            key: Some("settings-navigation".into()),
+            compact_pane: Some(Box::new(nacho_contracts::ui::CompactPane {
+                label: "Sections".into(),
+                icon: "list".into(),
+                primary_selection: None,
+            })),
             width: Some(200),
             overflow: Some(nacho_contracts::ui::OverflowMode::ScrollY),
             full_height: true,

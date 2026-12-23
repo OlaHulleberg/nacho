@@ -30,6 +30,11 @@ pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
         style: NodeStyle {
             axis: Axis::Vertical,
             key: Some("workbench-frame".to_owned()),
+            compact_pane: Some(Box::new(nacho_contracts::ui::CompactPane {
+                label: "Workbench".into(),
+                icon: "panel-right".into(),
+                primary_selection: None,
+            })),
             layout_transition: Some(Box::new(LayoutTransition {
                 duration_ms: DRAWER_MS,
                 on_action: None,

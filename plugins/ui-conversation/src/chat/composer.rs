@@ -32,6 +32,7 @@ pub(super) fn hero(
             padding_x: Some(24),
             animation: Some(nodes::fade_in()),
             submit_preview: Some(Box::new(preview)),
+            min_viewport_height: Some(520),
             ..Default::default()
         },
         vec![welcome],

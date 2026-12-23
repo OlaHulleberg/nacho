@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use nacho_contracts::ui::{
-    AnimationEasing, AnimationKind, AnimationSpec, Axis, LayoutTransition, NodeStyle, ScrollMode,
+    AnimationEasing, AnimationKind, AnimationSpec, Axis, CompactPane, LayoutTransition, NodeStyle, ScrollMode,
     SurfaceBg, UiActionTarget, UiNode, WidthResize, WindowRegion,
 };
 
@@ -34,6 +34,13 @@ fn align_chrome(panes: &mut [UiNode]) {
 
 pub(crate) fn rail(children: Vec<UiNode>, studio: &StudioState) -> Option<UiNode> {
     let mut rail = compose_rail(children, studio.sidebar_open)?;
+    if let UiNode::Box { style, .. } = &mut rail {
+        style.compact_pane = Some(Box::new(CompactPane {
+            label: "Sidebar".into(),
+            icon: "panel-left".into(),
+            primary_selection: None,
+        }));
+    }
     if studio.sidebar_open
         && let UiNode::Box { style, .. } = &mut rail
         && let Some(width) = style.width
@@ -95,15 +102,27 @@ fn compose_rail(mut children: Vec<UiNode>, expanded: bool) -> Option<UiNode> {
     })
 }
 
-pub(crate) fn stage(view: &str, mut main: Vec<UiNode>, mut bar: Vec<UiNode>) -> UiNode {
+pub(crate) fn stage(studio: &StudioState, mut main: Vec<UiNode>, mut bar: Vec<UiNode>) -> UiNode {
+    let view = &studio.active_view;
     main.retain(|node| !matches!(node, UiNode::Spacer));
     bar.retain(|node| !matches!(node, UiNode::Spacer));
     align_chrome(&mut main);
     let moves_content = main.iter_mut().any(prepare_column);
+    let compact_pane = (!main.is_empty()).then(|| {
+        Box::new(CompactPane {
+            label: "Content".into(),
+            icon: "panels-top-left".into(),
+            primary_selection: Some(format!(
+                "{view}:{:?}:{}",
+                studio.selected_session_id, studio.settings_tab
+            )),
+        })
+    });
     main.extend(bar);
     UiNode::Box {
         style: NodeStyle {
             key: Some(format!("shell-stage-{view}")),
+            compact_pane,
             layout_transition: (!moves_content).then(relocation),
             axis: Axis::Vertical,
             flex_grow: Some(1),
