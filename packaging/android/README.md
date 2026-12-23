@@ -37,7 +37,7 @@ adb shell am start -n app.getnacho.android.debug/app.getnacho.android.NachoActiv
 
 ARM64 only, min API 26 / target 35. The separate debug package uses a local disposable development key. Use hardware with a working wgpu driver. For emulation, use an API 35 Google APIs system image with arm64 translation and `-gpu lavapipe`; some SwiftShader versions crash compiling wgpu shaders. The `release` build produces **only an unsigned APK**. See [protected signing and publication](../../docs/android-release.md).
 
-Both packages are standalone Cargo workspaces with checked-in lockfiles. No Android SDK is needed for the host tests.
+Both packages are standalone Cargo workspaces with checked-in lockfiles. For desktop version bumps, use `scripts/bump-version.sh desktop` and commit both the desktop and Android lockfiles. A manual change to the local `nacho-gpui` version also requires updating its entry in both locks. No Android SDK is needed for the host tests.
 
 ```sh
 for project in plugins/runtime-cloudflare/mobile packaging/android; do

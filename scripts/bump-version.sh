@@ -8,7 +8,7 @@ Usage:
   scripts/bump-version.sh <plugin-dir> [patch|minor|major|X.Y.Z]
 
 Examples:
-  scripts/bump-version.sh desktop            # bumps Packager.toml + crates/nacho-gpui/Cargo.toml patch
+  scripts/bump-version.sh desktop            # bumps desktop manifests and both GPUI lockfiles
   scripts/bump-version.sh desktop 0.2.0      # sets Nacho desktop version to 0.2.0
   scripts/bump-version.sh ui-sidebar         # bumps plugins/ui-sidebar/Cargo.toml patch
   scripts/bump-version.sh ui-sidebar minor   # bumps plugins/ui-sidebar/Cargo.toml minor
@@ -54,9 +54,19 @@ def bump_file(path: pathlib.Path, spec: str):
     print(f"{path}: {old} -> {new}")
     return new
 
+def sync_renderer_lock(path: pathlib.Path, version: str):
+    pattern = r'^(name = "nacho-gpui"\nversion = ")[^"]+("\ndependencies = \[)'
+    updated, count = re.subn(pattern, rf'\g<1>{version}\g<2>', path.read_text(), flags=re.M)
+    if count != 1:
+        sys.exit(f"Expected one local nacho-gpui package in {path}")
+    path.write_text(updated)
+    print(f"{path}: nacho-gpui -> {version}")
+
 if target == "desktop":
     new_ver = bump_file(pathlib.Path("Packager.toml"), bump)
     bump_file(pathlib.Path("crates/nacho-gpui/Cargo.toml"), new_ver)
+    for directory in ("crates/nacho-gpui", "packaging/android"):
+        sync_renderer_lock(pathlib.Path(directory) / "Cargo.lock", new_ver)
 else:
     plugin_dir = target.removeprefix("plugins/").rstrip("/")
     bump_file(pathlib.Path("plugins") / plugin_dir / "Cargo.toml", bump)
