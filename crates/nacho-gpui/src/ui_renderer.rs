@@ -116,15 +116,9 @@ pub fn render_children(
             rctx.keys.push(key.clone());
         }
     }
-    let mut live_keys = std::collections::HashSet::new();
-    for child in children {
-        if let Some(key) = crate::app::exits::node_key(child) {
-            live_keys.insert(key.to_owned());
-        }
-    }
     let retained = rctx.app.exits.retained_for_parent(
         path,
-        &live_keys,
+        children,
         std::time::Instant::now(),
         rctx.cx.reduce_motion(),
     );

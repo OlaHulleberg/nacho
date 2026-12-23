@@ -1,3 +1,4 @@
+use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -97,7 +98,7 @@ impl Exits {
     }
 
     pub fn prune(&mut self, root: Option<&UiNode>, now: Instant, reduced: bool) {
-        let present = root.map(collect_keys).unwrap_or_default();
+        let present = LazyCell::new(|| root.map(collect_keys).unwrap_or_default());
         self.entries.retain(|key, entry| {
             if let Some((rev_start, _)) = entry.reversing {
                 if reduced {
@@ -145,13 +146,15 @@ impl Exits {
     pub fn retained_for_parent(
         &self,
         parent_path: &str,
-        live_keys: &HashSet<String>,
+        children: &[UiNode],
         now: Instant,
         reduced: bool,
     ) -> Vec<(usize, String, UiNode)> {
+        let live_keys =
+            LazyCell::new(|| children.iter().filter_map(node_key).collect::<HashSet<_>>());
         let mut out = Vec::new();
         for (key, entry) in &self.entries {
-            if entry.parent_path != parent_path || live_keys.contains(key) {
+            if entry.parent_path != parent_path || live_keys.contains(key.as_str()) {
                 continue;
             }
             if entry.reversing.is_some() || reduced {
