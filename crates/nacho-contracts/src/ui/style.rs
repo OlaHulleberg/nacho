@@ -428,7 +428,64 @@ pub struct SubmitPreview {
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct CompactPane {
+    pub label: String,
+    pub icon: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_selection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<CompactPlacement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dismiss_on: Vec<ActionMatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub back: Option<super::UiActionTarget>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactPlacement {
+    Drawer,
+    Page,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UiMediaRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_height: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_width: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_height: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padding_x: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padding_y: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width_px: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis: Option<Axis>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct NodeStyle {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<UiMediaRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_pane: Option<Box<CompactPane>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_viewport_height: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_fade_left: Option<u8>,
     #[serde(
         default,
         deserialize_with = "read_atlas",

@@ -245,7 +245,7 @@ impl CfPeerThreads {
         Ok(target.to_string() == self.state.id().to_string())
     }
 
-    async fn post_session<Res: serde::de::DeserializeOwned>(
+    pub(crate) async fn post_session<Res: serde::de::DeserializeOwned>(
         &self,
         thread_id: &str,
         path: &str,

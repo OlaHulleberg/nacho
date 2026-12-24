@@ -1,3 +1,4 @@
+mod drawer;
 mod footer;
 mod icons;
 pub(crate) mod navigation;
@@ -19,14 +20,14 @@ use nacho_contracts::storage::{KvListReq, KvListRes};
 use nacho_contracts::ui::{
     ActionMatch, Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide,
     ButtonVariant, DropdownItem, ExitKind, ExitMotion, Justify, LayoutTransition, MenuDivider,
-    NodeStyle, OverflowMode, SurfaceBg, TextMotion, TextMotionKind, TextSize, UiNode, UiSurface,
-    UiTone, WindowRegion,
+    NodeStyle, OverflowMode, SurfaceBg, TextMotion, TextMotionKind, TextSize, UiClientContext,
+    UiClientRequest, UiNode, UiSurface, UiTone, UiViewport, WindowRegion,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::api::PRIORITY;
-use crate::host::{Host, HostError, call_json, encode, join2};
+use crate::host::{Host, HostError, call_json, decode, join2};
 use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action};
 use crate::projects::{self, ProjectView};
@@ -49,6 +50,7 @@ struct ThreadMeta<'a> {
 }
 
 struct ThreadListInput<'a> {
+    drawer: bool,
     now: u64,
     studio: &'a StudioState,
     sidebar_ui: &'a SidebarUiState,
@@ -59,10 +61,6 @@ struct ThreadListInput<'a> {
     running_ids: &'a BTreeSet<String>,
     activity: &'a TitleActivityRes,
     can_regenerate_title: bool,
-}
-
-pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
-    encode(&surface(host).await?)
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -100,7 +98,28 @@ struct RenderSlotRes {
     nodes: Vec<UiNode>,
 }
 
-pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
+struct ShellSlots {
+    extensions: ShellExtRes,
+    client_context: Option<UiClientContext>,
+}
+
+impl ShellSlots {
+    fn request(&self, slot: &str) -> UiClientRequest<Value> {
+        UiClientRequest {
+            request: json!({ "slot": slot }),
+            client_context: self.client_context.clone(),
+        }
+    }
+}
+
+pub(crate) fn uses_drawer(client: Option<&UiClientContext>) -> bool {
+    matches!(
+        client.map(|c| c.viewport),
+        Some(UiViewport::Compact | UiViewport::Medium)
+    )
+}
+
+pub(crate) async fn surface<H: Host>(host: &H, input: Value) -> Result<UiSurface, HostError> {
     let ((studio, (runtimes, accounts)), (extensions, sidebar_ui)) = join2(
         join2(
             state::load(host),
@@ -110,16 +129,21 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
     )
     .await;
     let studio = studio?;
-    let dock = profile::dock(&studio, &runtimes, &accounts, &extensions.views);
-    let needs_data = studio.sidebar_open || sidebar_ui.search_open || sidebar_ui.rename.is_some();
+    let slots = ShellSlots {
+        extensions,
+        client_context: decode(input["client_context"].clone())?,
+    };
+    let drawer = uses_drawer(slots.client_context.as_ref());
+    let expanded = drawer || studio.sidebar_open;
+    let needs_data = expanded || sidebar_ui.search_open || sidebar_ui.rename.is_some();
     let (sessions, projects) = if needs_data {
         join2(load_sessions(host), projects::load(host)).await
     } else {
         Default::default()
     };
-    let mut root = if studio.sidebar_open {
+    let mut root = if expanded {
         let ((icons, (can_regenerate_title, activity)), (updates, running_ids)) = join2(
-            join2(ThreadIcons::load(host), load_titles(host)),
+            join2(ThreadIcons::load(host, drawer), load_titles(host)),
             join2(
                 navigation::updates(host),
                 load_running_sessions(host, &sessions),
@@ -127,6 +151,7 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
         )
         .await;
         let list_input = ThreadListInput {
+            drawer,
             now: host.now_ms(),
             studio: &studio,
             sidebar_ui: &sidebar_ui,
@@ -138,9 +163,10 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
             activity: &activity,
             can_regenerate_title,
         };
-        expanded_rail(host, &list_input, updates, dock, &extensions).await
+        expanded_rail(host, &list_input, updates, &accounts, &slots).await
     } else {
-        let compact_footer = footer::load(host, &extensions, "sidebar_footer_compact").await;
+        let compact_footer = footer::load(host, &slots, "sidebar_footer_compact").await;
+        let dock = profile::dock(&studio, &runtimes, &accounts, &slots.extensions.views);
         compact_rail(compact_footer, dock)
     };
     attach_modal(&mut root, &studio, &sidebar_ui, &sessions, &projects);
@@ -174,14 +200,20 @@ async fn expanded_rail<H: Host>(
     host: &H,
     input: &ThreadListInput<'_>,
     updates: u64,
-    dock: UiNode,
-    extensions: &ShellExtRes,
+    accounts: &ListAccountsRes,
+    slots: &ShellSlots,
 ) -> UiNode {
     let (top_ext, footer_ext) = join2(
-        load_optional_shell_slot(host, extensions, "sidebar_top"),
-        footer::load(host, extensions, "sidebar_footer"),
+        load_optional_shell_slot(host, slots, "sidebar_top"),
+        footer::load(host, slots, "sidebar_footer"),
     )
     .await;
+    let views = &slots.extensions.views;
+    if input.drawer {
+        let items = profile::drawer_items(input.studio, accounts, views, updates);
+        return drawer::rail(input, top_ext, footer_ext, accounts, items);
+    }
+    let dock = profile::dock(input.studio, input.runtimes, accounts, views);
     let mut children = vec![top_bar()];
     children.extend(top_ext);
     children.push(navigation::action_bar(input.studio, input.sidebar_ui));
@@ -201,21 +233,21 @@ async fn expanded_rail<H: Host>(
 
 async fn load_optional_shell_slot<H: Host>(
     host: &H,
-    ext: &ShellExtRes,
+    slots: &ShellSlots,
     slot: &str,
 ) -> Vec<UiNode> {
-    if !ext.has_slot(slot) {
+    if !slots.extensions.has_slot(slot) {
         return Vec::new();
     }
-    load_shell_slot(host, slot).await
+    load_shell_slot(host, slots, slot).await
 }
 
-async fn load_shell_slot<H: Host>(host: &H, slot: &str) -> Vec<UiNode> {
+async fn load_shell_slot<H: Host>(host: &H, slots: &ShellSlots, slot: &str) -> Vec<UiNode> {
     call_json::<_, _, RenderSlotRes>(
         host,
         "service.ui.shell",
         "render_slot",
-        &json!({ "slot": slot }),
+        &slots.request(slot),
     )
     .await
     .map_or_else(|_| Vec::new(), |res| res.nodes)
@@ -367,7 +399,10 @@ fn top_bar() -> UiNode {
 }
 
 fn index_sessions(sessions: &[SessionMeta]) -> HashMap<&str, &SessionMeta> {
-    sessions.iter().map(|item| (item.id.as_str(), item)).collect()
+    sessions
+        .iter()
+        .map(|item| (item.id.as_str(), item))
+        .collect()
 }
 
 fn root_ancestor<'a>(session_id: &'a str, by_id: &HashMap<&'a str, &'a SessionMeta>) -> &'a str {
@@ -471,21 +506,20 @@ fn build_thread_meta<'a>(
     }
 }
 
-fn archived_dock(input: &ThreadListInput<'_>, meta: &ThreadMeta<'_>) -> Option<UiNode> {
-    let query = input.query();
-    let archived: Vec<&SessionMeta> = input
+fn archived_threads<'a>(input: &ThreadListInput<'a>, query: &str) -> Vec<&'a SessionMeta> {
+    input
         .sessions
         .iter()
         .filter(|session| {
             !session.is_subagent()
                 && session.archived
-                && matches_thread(
-                    session,
-                    input.projects.project_name_for(&session.id),
-                    &query,
-                )
+                && matches_thread(session, input.projects.project_name_for(&session.id), query)
         })
-        .collect();
+        .collect()
+}
+
+fn archived_dock(input: &ThreadListInput<'_>, meta: &ThreadMeta<'_>) -> Option<UiNode> {
+    let archived = archived_threads(input, &input.query());
     if archived.is_empty() {
         return None;
     }
@@ -670,18 +704,16 @@ pub(crate) fn matches_thread(
         || project_name.is_some_and(|name| name.to_lowercase().contains(query))
 }
 
-fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta, pinned: bool) -> UiNode {
-    let selected = meta.studio.active_view == "chat"
+fn selected_thread(meta: &ThreadMeta<'_>, session: &SessionMeta) -> bool {
+    meta.studio.active_view == "chat"
         && (meta.studio.selected_session_id.as_deref() == Some(session.id.as_str())
-            || meta.active_root_id == Some(session.id.as_str()));
+            || meta.active_root_id == Some(session.id.as_str()))
+}
+
+fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta, pinned: bool) -> UiNode {
+    let selected = selected_thread(meta, session);
     let group_id = format!("thread-row-{}", session.id);
-    let top_row = thread_card_top(
-        session,
-        &group_id,
-        selected,
-        pinned,
-        meta.activity.sessions.get(&session.id),
-    );
+    let top_row = thread_card_top(session, &group_id, selected, pinned, meta);
     let bottom_row = thread_card_bottom(meta, session);
     let section = if session.archived {
         "archived"
@@ -716,7 +748,7 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta, pinned: bool) -> Ui
             action_id: "select_session".to_owned(),
             payload: json!({ "session_id": &session.id }),
             children: vec![top_row, bottom_row],
-            context_menu: thread_context_menu(session, meta.can_regenerate_title, pinned),
+            context_menu: thread_context_menu(session, meta.can_regenerate_title, pinned, false),
         }],
     )
 }
@@ -757,8 +789,9 @@ fn thread_card_top(
     group_id: &str,
     selected: bool,
     pinned: bool,
-    activity: Option<&TitleActivity>,
+    meta: &ThreadMeta<'_>,
 ) -> UiNode {
+    let activity = meta.activity.sessions.get(&session.id);
     let (label, text_motion) = title_presentation(session, activity, UiTone::Accent);
     let title = nodes::truncated_label(
         truncate_label(label, 26),
@@ -785,8 +818,9 @@ fn thread_context_menu(
     session: &SessionMeta,
     can_regenerate_title: bool,
     pinned: bool,
+    compact: bool,
 ) -> Vec<DropdownItem> {
-    let mut items = vec![copy_id(session)];
+    let mut items = Vec::new();
     if !session.archived {
         items.push(pins::menu_item(session, pinned));
     }
@@ -810,6 +844,7 @@ fn thread_context_menu(
             divider: MenuDivider::None,
         }));
     }
+    place_copy_action(&mut items, session, compact);
     if session.archived {
         items.push(menu_action_item(ThreadMenuSpec {
             id: format!("ctx-restore-thread-{}", session.id),
@@ -841,6 +876,16 @@ fn thread_context_menu(
         }));
     }
     items
+}
+
+fn place_copy_action(items: &mut Vec<DropdownItem>, session: &SessionMeta, compact: bool) {
+    let mut copy = copy_id(session);
+    if compact {
+        copy.subtitle = None;
+        items.push(copy);
+    } else {
+        items.insert(0, copy);
+    }
 }
 
 struct ThreadMenuSpec<'a> {

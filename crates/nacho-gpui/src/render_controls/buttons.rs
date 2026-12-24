@@ -29,7 +29,11 @@ struct ButtonFace<'a> {
 }
 
 impl ButtonFace<'_> {
-    fn shell(&self, key: &str) -> gpui::Stateful<gpui::Div> {
+    fn shell(
+        &self,
+        key: &str,
+        viewport: crate::render_layout::responsive::Viewport,
+    ) -> gpui::Stateful<gpui::Div> {
         let shell = styled_action_shell(
             key.to_owned().into(),
             self.variant,
@@ -37,6 +41,25 @@ impl ButtonFace<'_> {
             self.style,
             self.scale,
         );
+        let shell = if (viewport.tight()
+            || (viewport.single_pane() && self.variant == ButtonVariant::Icon))
+            && self.label.is_none()
+            && matches!(
+                self.variant,
+                ButtonVariant::Icon | ButtonVariant::CompactIcon
+            ) {
+            shell.size(px(40.)).min_w(px(40.)).max_h_full()
+        } else if viewport.tight()
+            && self.label.is_some()
+            && matches!(
+                self.variant,
+                ButtonVariant::Primary | ButtonVariant::Secondary | ButtonVariant::Danger
+            )
+        {
+            shell.flex_shrink(1.).min_h(px(40.)).px(px(8.))
+        } else {
+            shell
+        };
         let Some(tip) = self.tooltip else {
             return shell;
         };
@@ -103,6 +126,9 @@ pub(super) fn render_action_button(
     else {
         return div().into_any_element();
     };
+    if !rctx.app.pane_state.available(service, action_id, payload) {
+        return div().into_any_element();
+    }
     let Some(mut face) = button_face(node, rctx.palette) else {
         return div().into_any_element();
     };
@@ -114,7 +140,8 @@ pub(super) fn render_action_button(
     let key = format!("act-{id}-{path}");
     let press = (!inactive).then(|| ButtonPress::new(key.clone().into(), rctx.window, rctx.cx));
     face.scale = press.as_ref().map_or(1., |p| p.scale);
-    let el = render_face(rctx, face.shell(&key), &face, &key, (spinning, inactive));
+    let shell = face.shell(&key, rctx.viewport());
+    let el = render_face(rctx, shell, &face, &key, (spinning, inactive));
     let Some(press) = press else {
         let el = el.role(gpui::Role::Button).aria_label(face.name.to_owned());
         if circle {
@@ -139,7 +166,6 @@ pub(super) fn render_action_button(
     let el = crate::render_anim::hover_fill(el, style.bg, style.hover_bg, key, rctx);
     let el = style
         .interactive(el.hover(move |s| s.text_color(style.hover_fg)), press)
-        .flex_shrink_0()
         .role(gpui::Role::Button)
         .aria_label(face.name.to_owned());
     bind_action_click(rctx, el, *variant, req, field_ids.clone())
@@ -164,9 +190,13 @@ fn render_face(
     };
     let size = match face.variant {
         ButtonVariant::CompactIcon | ButtonVariant::CircleStop => 12.,
+        ButtonVariant::Icon if rctx.viewport().single_pane() => 19.,
         ButtonVariant::CircleSend => 16.,
         _ => 14.,
     } * face.scale;
+    if circle {
+        el = el.size(rctx.viewport().button_size());
+    }
     let overlay = spinning && face.icon.is_none() && face.label.is_some();
     if spinning {
         let spinner = crate::render_anim::mount_spinner_leaf(

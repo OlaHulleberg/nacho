@@ -11,7 +11,7 @@ use axum::{Json, Router};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use nacho_contracts::protocol::{RpcError, RpcNotification, RpcRequest, RpcResponse};
-use nacho_contracts::ui::{UiActionReq, UiActionRes};
+use nacho_contracts::ui::{UiActionReq, UiActionRes, UiClientContext};
 use nacho_contracts::{services, topics};
 use nacho_kernel::{CallClass, DispatchPolicy, Kernel, KernelError, KernelStatus, Payload};
 use rpc_acp::RpcAcpPlugin;
@@ -475,7 +475,15 @@ pub async fn dispatch_ui_action(
     kernel: &Kernel,
     req: &UiActionReq,
 ) -> Result<Payload, KernelError> {
-    let input = Payload::json(req)?;
+    dispatch_client_action(kernel, req, None).await
+}
+
+pub(crate) async fn dispatch_client_action(
+    kernel: &Kernel,
+    req: &UiActionReq,
+    client: Option<&UiClientContext>,
+) -> Result<Payload, KernelError> {
+    let input = Payload::json(&crate::ui_client::request(req, client))?;
     if req.service.is_empty() || req.service == services::UI {
         return kernel
             .call_service(services::UI, "dispatch_action", input)

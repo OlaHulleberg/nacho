@@ -1,10 +1,12 @@
 mod canvas;
+mod client;
 mod nodes;
 mod patch;
 mod style;
 mod suggest;
 
 pub use canvas::*;
+pub use client::*;
 pub use nodes::*;
 pub use patch::*;
 pub use style::*;
@@ -39,6 +41,8 @@ pub struct UiRenderReq {
     pub dirty_slots: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dirty_plugins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_context: Option<UiClientContext>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

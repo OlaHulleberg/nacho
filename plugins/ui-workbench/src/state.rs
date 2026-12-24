@@ -21,6 +21,8 @@ pub(crate) struct StudioState {
     #[serde(default = "default_drawer")]
     pub drawer: String,
     pub changes_expanded: bool,
+    #[serde(skip)]
+    pub compact: bool,
     pub selected_file: Option<String>,
     #[serde(skip)]
     original: Option<Value>,
@@ -39,13 +41,52 @@ impl StudioState {
         self.drawer.is_empty() || self.drawer_is("closed")
     }
 
+    pub(crate) fn use_page(&mut self) {
+        self.compact = true;
+        let page = self
+            .original
+            .as_ref()
+            .and_then(|value| value.get("workbench_page"))
+            .filter(|page| page["session_id"].as_str() == self.selected_session_id.as_deref());
+        if let Some(drawer) = page.and_then(|p| payload_string(p, "drawer")) {
+            self.drawer = drawer;
+        }
+        if self.closed() {
+            self.drawer = CHANGES.to_owned();
+        }
+        self.selected_file = page.and_then(|p| payload_string(p, "selected_file"));
+        self.changes_expanded = page
+            .and_then(|p| p["changes_expanded"].as_bool())
+            .unwrap_or(true);
+    }
+
+    pub(crate) fn payload(&self, mut value: Value) -> Value {
+        value["session_id"] = json!(self.selected_session_id);
+        if self.compact {
+            value["compact"] = json!(true);
+        }
+        value
+    }
+
+    fn page_state(&self) -> Value {
+        json!({
+            "session_id": self.selected_session_id,
+            "drawer": self.drawer,
+            "selected_file": self.selected_file,
+            "changes_expanded": self.changes_expanded,
+        })
+    }
+
     pub(crate) fn accepts(&self, payload: &Value) -> bool {
+        if self.compact && !payload["session_id"].is_string() {
+            return false;
+        }
         !self.closed()
             && payload.get("session_id").is_none_or(|session| {
                 session.as_str() == self.selected_session_id.as_deref()
                     && self.original.as_ref().is_none_or(|value| {
                         value["active_view"].as_str().unwrap_or(CHAT) == CHAT
-                            && value["focus"] != true
+                            && (self.compact || value["focus"] != true)
                     })
             })
     }
@@ -62,13 +103,30 @@ pub(crate) async fn load<H: Host>(host: &H) -> Result<StudioState, HostError> {
     Ok(studio)
 }
 
+pub(crate) async fn load_for_action<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<StudioState, HostError> {
+    let mut studio = load(host).await?;
+    if payload["compact"] == true {
+        studio.use_page();
+    }
+    Ok(studio)
+}
+
 pub(crate) async fn save<H: Host>(
     host: &H,
     studio: StudioState,
     fields: Value,
 ) -> Result<bool, HostError> {
     let mut value = studio.original.clone().unwrap_or_else(|| json!({}));
-    if let (Some(target), Value::Object(changes)) = (value.as_object_mut(), fields) {
+    let target = if studio.compact {
+        value["workbench_page"] = studio.page_state();
+        &mut value["workbench_page"]
+    } else {
+        &mut value
+    };
+    if let (Some(target), Value::Object(changes)) = (target.as_object_mut(), fields) {
         target.extend(changes);
     }
     let request = KvComparePutReq {

@@ -15,6 +15,7 @@ fn extract_search_text(payload: &Value) -> Option<String> {
 pub(super) async fn navigate<H: Host>(
     host: &H,
     req: &UiActionReq,
+    drawer: bool,
 ) -> Result<UiActionRes, HostError> {
     let mut ui = state::load_sidebar_ui(host).await;
     let submit = req.action_id == "search_submit";
@@ -28,7 +29,7 @@ pub(super) async fn navigate<H: Host>(
     let hits = if ui.search_open {
         index(&sessions, &projects, &query)
     } else {
-        render::search::inline_hit(&sessions, &projects, &query, &ui.pinned_threads)
+        render::search::inline_hit(&sessions, &projects, &query, &ui.pinned_threads, drawer)
     };
     if hits.is_empty() {
         if query != studio.search_query {

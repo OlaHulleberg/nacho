@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use nacho_contracts::services;
-use nacho_contracts::ui::{UiSnapshot, UiUpdateReq, UiUpdateRes};
+use nacho_contracts::ui::{UiClientContext, UiSnapshot, UiUpdateRes};
 use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once};
 use serde_json::Value;
 
@@ -44,14 +44,25 @@ impl UiRegistryPlugin {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn sync_from_storage(&self, host: &WasmHost) -> Result<(), PluginError> {
-        let Some(journal) = poll_once(load_journal(host))? else {
-            self.lock_state().cache.reset();
-            return Ok(());
+    fn sync_from_storage(
+        &self,
+        host: &WasmHost,
+        since_version: Option<u64>,
+    ) -> Result<(), PluginError> {
+        let journal = poll_once(load_journal(host))?;
+        let floor = {
+            let mut state = self.lock_state();
+            let GuestState { cache, cursor } = &mut *state;
+            match journal {
+                Some(journal) => journal.apply_to(cache, cursor),
+                None => cache.reset(),
+            }
+            cache.version_block_floor(since_version)
         };
-        let mut state = self.lock_state();
-        let GuestState { cache, cursor, .. } = &mut *state;
-        journal.apply_to(cache, cursor);
+        if let Some(floor) = floor {
+            let block = crate::sync::reserve_version_block(floor)?;
+            self.lock_state().cache.start_version_block(block)?;
+        }
         Ok(())
     }
 
@@ -67,8 +78,9 @@ impl UiRegistryPlugin {
         &self,
         host: &WasmHost,
         include_surfaces: bool,
+        client_context: Option<UiClientContext>,
     ) -> Result<UiSnapshot, PluginError> {
-        let plan = self.lock_state().cache.plan_build();
+        let plan = self.lock_state().cache.plan_build(client_context);
         let meta = match plan.cached_meta {
             Some(meta) => meta,
             None => poll_once(snapshot::load_meta(host))?.map_err(plugin_error)?,
@@ -93,42 +105,35 @@ impl UiRegistryPlugin {
     }
 
     fn serve_snapshot(&self, host: &WasmHost, input: &Payload) -> Result<Payload, PluginError> {
-        let value = request_json(input)?;
-        let include_surfaces = value
-            .get("include_surfaces")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        self.sync_from_storage(host)?;
+        let query = api::query(request_json(input)?).map_err(plugin_error)?;
+        let include_surfaces = query.request.include_surfaces.unwrap_or(true);
+        self.sync_from_storage(host, None)?;
         if let Some(body) = self
             .lock_state()
             .cache
-            .try_get_snapshot_bytes(include_surfaces)
+            .try_get_snapshot_bytes(include_surfaces, query.client_context.as_ref())
         {
             return Ok(Payload {
                 content_type: Payload::JSON.to_owned(),
                 body,
             });
         }
-        let built = self.build_cached_snapshot(host, include_surfaces)?;
+        let built = self.build_cached_snapshot(host, include_surfaces, query.client_context)?;
         Payload::json(&built)
     }
 
     fn serve_update(&self, host: &WasmHost, input: &Payload) -> Result<Payload, PluginError> {
-        let req: UiUpdateReq = if input.body.is_empty() {
-            UiUpdateReq::default()
-        } else {
-            input.parse_json()?
-        };
-        let include_surfaces = req.include_surfaces.unwrap_or(false);
-        self.sync_from_storage(host)?;
-        if let Some(update) = self
-            .lock_state()
-            .cache
-            .try_get_update(req.since_version, include_surfaces)
-        {
+        let query = api::query(request_json(input)?).map_err(plugin_error)?;
+        let include_surfaces = query.request.include_surfaces.unwrap_or(false);
+        self.sync_from_storage(host, query.request.since_version)?;
+        if let Some(update) = self.lock_state().cache.try_get_update(
+            query.request.since_version,
+            include_surfaces,
+            query.client_context.as_ref(),
+        ) {
             return Payload::json(&update);
         }
-        let built = self.build_cached_snapshot(host, include_surfaces)?;
+        let built = self.build_cached_snapshot(host, include_surfaces, query.client_context)?;
         Payload::json(&UiUpdateRes::Snapshot {
             snapshot: Box::new(built),
         })

@@ -6,13 +6,13 @@ use nacho_contracts::protocol::ParallelCall;
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvListReq, KvListRes, KvPutReq};
 use nacho_contracts::topics;
-use nacho_contracts::ui::{UiNode, UiSurface};
+use nacho_contracts::ui::{UiClientContext, UiClientRequest, UiNode, UiSurface};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
-use crate::cache::SlotCache;
+use crate::cache::{RenderKey, SlotCache};
 use crate::host::{Host, HostError, call_json, call_void, encode, join2};
 use crate::state;
 
@@ -107,7 +107,7 @@ pub(crate) struct SlotSurfaceMeta {
     pub priority: i32,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct RenderSlotReq {
     pub slot: String,
 }
@@ -299,7 +299,7 @@ pub(crate) async fn render_slots_with_meta<H: Host>(
     meta: &CachedSlotMeta,
     slots: &[&str],
     cache: &Mutex<SlotCache>,
-    version: u64,
+    key: RenderKey<'_>,
 ) -> BTreeMap<String, Vec<UiNode>> {
     if slots.is_empty() {
         return BTreeMap::new();
@@ -312,10 +312,10 @@ pub(crate) async fn render_slots_with_meta<H: Host>(
         .iter()
         .flat_map(|slot| meta.providers.iter().filter(move |p| p.slot == *slot))
         .collect();
-    let rendered = invoke_slot_providers(host, &targets).await;
+    let rendered = invoke_slot_providers(host, &targets, key.client_context).await;
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     for (provider, surface) in targets.into_iter().zip(rendered) {
-        if let Some(surface) = guard.resolve_provider(version, provider, surface)
+        if let Some(surface) = guard.resolve_provider(key, provider, surface)
             && let Some(items) = items_by_slot.get_mut(&provider.slot)
         {
             items.insert(
@@ -347,6 +347,7 @@ fn seed_static_surfaces(meta: &CachedSlotMeta, slot: &str) -> SlotItems {
 async fn invoke_slot_providers<H: Host>(
     host: &H,
     providers: &[&SlotProvider],
+    client_context: Option<&UiClientContext>,
 ) -> Vec<Result<Option<UiSurface>, ()>> {
     if providers.is_empty() {
         return Vec::new();
@@ -356,7 +357,12 @@ async fn invoke_slot_providers<H: Host>(
         .map(|provider| ParallelCall {
             service: provider.service.clone(),
             method: "render_ui".to_owned(),
-            input: json!({ "slot": provider.slot }),
+            input: json!(UiClientRequest {
+                request: RenderSlotReq {
+                    slot: provider.slot.clone()
+                },
+                client_context: client_context.cloned(),
+            }),
         })
         .collect();
     let batch = call_json::<_, _, Vec<Result<Box<RawValue>, String>>>(
@@ -376,30 +382,14 @@ async fn invoke_slot_providers<H: Host>(
             .collect(),
         Err(error) if matches!(error.code.as_str(), "unknown_method" | "service_not_found") => {
             let mut out = Vec::with_capacity(providers.len());
-            for provider in providers {
-                out.push(invoke_slot_provider(host, provider).await);
+            for call in calls {
+                let result = call_json(host, &call.service, &call.method, &call.input).await;
+                out.push(result.map_err(|_| ()));
             }
             out
         }
         _ => vec![Err(()); providers.len()],
     }
-}
-
-pub(crate) async fn render_slot<H: Host>(host: &H, slot: &str) -> Result<Vec<UiNode>, HostError> {
-    let meta = load_slot_meta(host).await?;
-    let cache = Mutex::new(SlotCache::new());
-    let version = cache.lock().unwrap_or_else(|e| e.into_inner()).version();
-    Ok(crate::render::single_slot(host, &meta, &cache, version, slot).await)
-}
-
-async fn invoke_slot_provider<H: Host>(
-    host: &H,
-    provider: &SlotProvider,
-) -> Result<Option<UiSurface>, ()> {
-    let req = json!({ "slot": provider.slot });
-    call_json(host, &provider.service, "render_ui", &req)
-        .await
-        .map_err(|_| ())
 }
 
 fn order_ext(left_ord: i32, left_id: &str, right_ord: i32, right_id: &str) -> Ordering {

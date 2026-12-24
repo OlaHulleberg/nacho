@@ -1,12 +1,41 @@
 use nacho_contracts::ui::{
     ActionMatch, Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, ButtonVariant,
-    ExitKind, ExitMotion, Justify, LayoutTransition, NodeStyle, SurfaceBg, TextSize, UiNode,
-    UiTone,
+    CompactPane, CompactPlacement, ExitKind, ExitMotion, Justify, LayoutTransition, NodeStyle,
+    SurfaceBg, TextSize, UiNode, UiTone,
 };
 
 use crate::manifest::ID;
 
 const DRAWER_MS: u32 = 210;
+
+fn pane_style() -> NodeStyle {
+    NodeStyle {
+        axis: Axis::Vertical,
+        key: Some("workbench-frame".to_owned()),
+        full_height: true,
+        compact_pane: Some(Box::new(CompactPane {
+            label: "Tools".into(),
+            icon: "blocks".into(),
+            placement: Some(CompactPlacement::Page),
+            dismiss_on: vec![ActionMatch {
+                service: "service.ui.shell".into(),
+                action_id: "select_session".into(),
+            }],
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn page(children: Vec<UiNode>) -> UiNode {
+    boxed(
+        NodeStyle {
+            bg: Some(SurfaceBg::Canvas),
+            ..pane_style()
+        },
+        children,
+    )
+}
 
 pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
     let card = UiNode::Box {
@@ -28,8 +57,6 @@ pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
     };
     UiNode::Box {
         style: NodeStyle {
-            axis: Axis::Vertical,
-            key: Some("workbench-frame".to_owned()),
             layout_transition: Some(Box::new(LayoutTransition {
                 duration_ms: DRAWER_MS,
                 on_action: None,
@@ -44,11 +71,10 @@ pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
                 }],
             })),
             width: Some(354),
-            full_height: true,
             justify: Some(Justify::Start),
             padding_x: Some(12),
             padding_y: Some(16),
-            ..NodeStyle::default()
+            ..pane_style()
         },
         children: vec![card],
     }

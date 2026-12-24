@@ -49,15 +49,25 @@ impl WidthDrag {
     }
 }
 
-pub(super) fn handle(rctx: &mut RenderCtx<'_, '_>, style: &NodeStyle) -> Option<(Div, Div)> {
+pub(super) fn width(rctx: &RenderCtx<'_, '_>, style: &NodeStyle) -> Option<u16> {
     let spec = style.resize_width.as_deref()?;
+    if style.compact_pane.is_some() && rctx.viewport().single_pane() {
+        return None;
+    }
     let key = style.key.as_ref()?;
     let drag = rctx.app.width_drag.as_ref().filter(|d| d.key == *key);
     let desired = drag
         .map(|d| d.width)
         .or_else(|| rctx.app.pending_widths.get(key).copied())
         .or(style.width)?;
-    let width = bounded(spec, f32::from(desired), rctx.window.viewport_size().width);
+    Some(bounded(spec, f32::from(desired), px(rctx.viewport().width)))
+}
+
+pub(super) fn handle(rctx: &mut RenderCtx<'_, '_>, style: &NodeStyle) -> Option<(Div, Div)> {
+    let width = width(rctx, style)?;
+    let spec = style.resize_width.as_deref()?;
+    let key = style.key.as_ref()?;
+    let drag = rctx.app.width_drag.as_ref().filter(|d| d.key == *key);
     let frame = div()
         .relative()
         .flex()

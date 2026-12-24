@@ -14,6 +14,7 @@ use nacho_contracts::ui::{
 
 use crate::app::{DropdownOpenOpts, NachoApp};
 use crate::render_anim::{ButtonPress, Surface, reveal};
+use crate::render_layout::responsive::Viewport;
 use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, tone_dot_color};
 
@@ -74,10 +75,10 @@ pub(super) fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path:
     let opens_up = matches!(placement, MenuPlacement::Top);
     let popup = (is_open || closing).then(|| {
         let menu = render_dropdown_menu(rctx, node, path, trigger_bounds, searchable);
-        render_dropdown_anchor(menu, opens_up)
+        render_dropdown_anchor(menu, opens_up, rctx.viewport())
     });
     let mut container = v_flex()
-        .min_w_0()
+        .min_w(px(if rctx.viewport().tight() { 40. } else { 0. }))
         .max_w_full()
         .relative()
         .when(full_width_profile, |el| el.w_full());
@@ -91,21 +92,27 @@ pub(super) fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path:
     container.into_any_element()
 }
 
-pub(crate) fn render_dropdown_anchor(menu: AnyElement, opens_up: bool) -> AnyElement {
+pub(crate) fn render_dropdown_anchor(
+    menu: AnyElement,
+    opens_up: bool,
+    viewport: Viewport,
+) -> AnyElement {
     let anchor = if opens_up {
         Anchor::BottomLeft
     } else {
         Anchor::TopLeft
     };
     let dy = if opens_up { px(-6.) } else { px(6.) };
+    let popup = match viewport.popup_origin() {
+        Some(origin) => anchored().anchor(Anchor::TopCenter).position(origin),
+        None => anchored().anchor(anchor).offset(point(px(0.), dy)),
+    };
     div()
         .h(px(0.))
         .child(
             deferred(
-                anchored()
-                    .anchor(anchor)
-                    .offset(point(px(0.), dy))
-                    .snap_to_window_with_margin(px(10.))
+                popup
+                    .snap_to_window_with_margin(viewport.popup_margin())
                     .child(menu),
             )
             .with_priority(10),
@@ -170,6 +177,7 @@ fn render_dropdown_trigger(
             subtitle: subtitle.as_deref().map(str::trim).filter(|s| !s.is_empty()),
             icon: icon.as_deref(),
             variant: *variant,
+            tight: rctx.viewport().tight(),
             is_open,
             open_opts: opts,
         },
@@ -183,6 +191,7 @@ struct StandardTriggerData<'a> {
     subtitle: Option<&'a str>,
     icon: Option<&'a str>,
     variant: ButtonVariant,
+    tight: bool,
     is_open: bool,
     open_opts: DropdownOpenOpts,
 }
@@ -195,13 +204,22 @@ fn render_standard_trigger(
     let (id, path, is_open) = (data.id, data.path, data.is_open);
     let trigger_id = SharedString::from(format!("dd-trigger-{id}-{path}"));
     let variant = match data.variant {
+        ButtonVariant::Icon if data.icon.is_some() && rctx.viewport().single_pane() => {
+            ButtonVariant::Icon
+        }
         ButtonVariant::SplitMenu | ButtonVariant::Secondary => data.variant,
         _ => ButtonVariant::Ghost,
     };
     let style = ButtonStyle::new(variant, palette);
     let press = ButtonPress::new(trigger_id.clone(), rctx.window, rctx.cx);
     let scale = press.scale;
-    let trigger = if variant == ButtonVariant::SplitMenu {
+    let trigger = if variant == ButtonVariant::Icon
+        && let Some(icon) = data.icon
+    {
+        styled_action_shell(trigger_id, variant, true, style, scale)
+            .size(px(40.))
+            .child(render_ui_icon(icon, 18. * scale, palette.muted))
+    } else if variant == ButtonVariant::SplitMenu {
         styled_action_shell(trigger_id, variant, true, style, scale).child(render_ui_icon(
             "chevron-down",
             14. * scale,
@@ -416,18 +434,22 @@ fn render_labeled_trigger(
         palette.text,
         group_id.clone(),
     );
-    let padding = if is_secondary { 12. } else { 8. };
+    let padding = match (is_secondary, data.tight) {
+        (true, _) => 12.,
+        (false, true) => 4.,
+        _ => 8.,
+    };
     let trigger = h_flex()
         .id(trigger_id)
         .group(group_id)
         .min_w_0()
         .max_w_full()
-        .h(px(BUTTON_SIZE))
+        .h(px(if data.tight { 36. } else { BUTTON_SIZE }))
         .px(px((padding * scale).floor()))
         .overflow_hidden()
         .items_center()
         .justify_between()
-        .gap(px(8. * scale))
+        .gap(px(if data.tight { 3. } else { 8. * scale }))
         .rounded(px(8.))
         .child(left)
         .child(chevron);
@@ -479,15 +501,18 @@ fn render_dropdown_trigger_left(
             .truncate()
             .child(data.label.to_owned()),
     )
-    .when_some(data.subtitle, |left, subtitle| {
-        left.child(
-            div()
-                .flex_shrink_0()
-                .max_w(px(96. * scale))
-                .truncate()
-                .child(subtitle.to_owned()),
-        )
-    })
+    .when_some(
+        data.subtitle.filter(|_| !data.tight || is_secondary),
+        |left, subtitle| {
+            left.child(
+                div()
+                    .flex_shrink_0()
+                    .max_w(px(96. * scale))
+                    .truncate()
+                    .child(subtitle.to_owned()),
+            )
+        },
+    )
     .into_any_element()
 }
 
@@ -531,29 +556,59 @@ fn render_dropdown_menu(
             id,
             path,
             items,
-            above: matches!(placement, MenuPlacement::Top),
+            above: matches!(placement, MenuPlacement::Top) && !rctx.viewport().stack_menu(),
             side_panel: side_panel.as_ref().filter(|panel| side_panel_visible(panel)),
             header_action: header_action.as_ref(),
             rail_actions,
             searchable,
         },
     );
+    let width = dropdown_menu_width(*variant, searchable, has_rail, has_side, trigger_width);
     let menu = dropdown_menu_shell(
         SharedString::from(format!("dd-menu-{id}-{path}")),
         palette,
-        dropdown_menu_width(*variant, searchable, has_rail, has_side, trigger_width),
+        width.or_else(|| rctx.viewport().tight().then_some(340.)),
     )
     .on_mouse_down_out(rctx.cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
         if !trigger_bounds.get().contains(&ev.position) {
             this.close_dropdown(cx);
         }
-    }))
-    .child(content);
+    }));
+    let menu = menu_content(menu, content, rctx.viewport());
     let open = rctx.app.dropdown.id.is_some();
     let menu = menu.when(!open, |menu| {
         menu.relative().child(div().absolute().inset_0().occlude())
     });
     reveal(menu, format!("menu-{id}-{path}"), Surface::Menu, open, rctx)
+}
+
+pub(super) fn compact_menu(viewport: Viewport) -> bool {
+    viewport.single_pane() || viewport.short()
+}
+
+pub(super) fn popup_target(viewport: Viewport, base: f32) -> Pixels {
+    px(if compact_menu(viewport) {
+        base.max(40.)
+    } else {
+        base
+    })
+}
+
+fn menu_content(
+    menu: gpui::Stateful<gpui::Div>,
+    content: AnyElement,
+    viewport: Viewport,
+) -> gpui::Stateful<gpui::Div> {
+    if !compact_menu(viewport) {
+        return menu.child(content);
+    }
+    menu.min_w(px(viewport
+        .popup_width()
+        .min(super::dropdown_list::DROPDOWN_MENU_MIN_WIDTH)))
+        .max_w(px(viewport.popup_width()))
+        .max_h(px((viewport.height - 20.).max(1.)))
+        .overflow_y_scroll()
+        .child(div().flex_shrink_0().w_full().child(content))
 }
 
 pub(crate) fn dropdown_menu_shell(
@@ -592,6 +647,7 @@ fn render_dropdown_menu_body(
             id: spec.id,
             path: spec.path,
             filtered: &filtered,
+            stacked: spec.side_panel.is_some() && rctx.viewport().stack_menu(),
             footer_items: &footer_items,
             header_action: spec.header_action,
             fallback_actions: if has_rail { &[] } else { spec.rail_actions },
@@ -618,7 +674,13 @@ fn render_dropdown_menu_body(
     }
     split = split.child(main_col);
     if let Some(panel) = spec.side_panel {
-        split = split.child(render_dropdown_side_panel(rctx, panel, spec.path));
+        let stacked = rctx.viewport().stack_menu();
+        let side = render_dropdown_side_panel(rctx, panel, spec.path);
+        split = if stacked {
+            v_flex().w_full().child(split).child(side)
+        } else {
+            split.child(side)
+        };
     }
     let content = super::dropdown_detail::with_detail(
         rctx,
@@ -644,11 +706,14 @@ fn render_dropdown_side_panel(
     path: &str,
 ) -> AnyElement {
     let palette = rctx.palette;
-    let mut col = v_flex()
-        .w(px(220.))
+    let col = if rctx.viewport().stack_menu() {
+        v_flex().w_full().border_t_1()
+    } else {
+        v_flex().w(px(220.)).border_l_1()
+    };
+    let mut col = col
         .flex_shrink_0()
         .justify_between()
-        .border_l_1()
         .border_color(palette.hairline_soft);
     if !panel.items.is_empty() {
         let rows: Vec<AnyElement> = panel
@@ -787,7 +852,7 @@ fn render_segment_option(
     let btn = h_flex()
         .id(SharedString::from(format!("dd-seg-{}-{path}-{idx}", opt.id)))
         .flex_1()
-        .h(px(26.))
+        .h(popup_target(rctx.viewport(), 26.))
         .items_center()
         .justify_center()
         .rounded(px(6.))
@@ -843,6 +908,7 @@ fn render_side_panel_item(
         .gap_2()
         .px_2p5()
         .py(px(7.))
+        .when(compact_menu(rctx.viewport()), |el| el.min_h(px(40.)))
         .rounded(px(7.))
         .bg(if item.active {
             palette.accent_soft
@@ -903,3 +969,50 @@ pub(super) fn resolve_group_selection(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Context, Edges, Render, ScrollHandle, TestAppContext, Window, size};
+
+    struct Popup(ScrollHandle);
+
+    impl Render for Popup {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let viewport = Viewport::from_window(
+                window,
+                Edges {
+                    top: px(24.),
+                    bottom: px(300.),
+                    ..Default::default()
+                },
+            );
+            let menu = v_flex()
+                .id("popup")
+                .w(px(620.))
+                .overflow_hidden()
+                .track_scroll(&self.0);
+            let content = div()
+                .w_full()
+                .h(px(600.))
+                .flex_shrink_0()
+                .into_any_element();
+            let menu = menu_content(menu, content, viewport);
+            render_dropdown_anchor(menu.into_any_element(), true, viewport)
+        }
+    }
+
+    #[gpui::test]
+    fn popup_scrolls_above_keyboard_and_recovers_wide_size(cx: &mut TestAppContext) {
+        let scroll = ScrollHandle::default();
+        let (_, cx) = cx.add_window_view(|_, _| Popup(scroll.clone()));
+        cx.simulate_resize(size(px(320.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(scroll.bounds().origin, point(px(10.), px(34.)));
+        assert_eq!(scroll.bounds().size, size(px(300.), px(376.)));
+        assert_eq!(scroll.max_offset().y, px(224.));
+        cx.simulate_resize(size(px(1200.), px(1080.)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(scroll.bounds().size, size(px(620.), px(600.)));
+        assert_eq!(scroll.max_offset().y, px(0.));
+    }
+}

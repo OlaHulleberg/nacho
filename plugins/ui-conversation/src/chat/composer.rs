@@ -3,7 +3,7 @@ use nacho_contracts::runtime::RuntimeReadiness;
 use nacho_contracts::ui::{
     Align, Axis, ButtonVariant, ComposerBinding, DropdownAction, DropdownItem, DropdownPin,
     DropdownSidePanel, Justify, MenuDivider, MenuPlacement, NodeStyle, SubmitPreview, SuggestGroup,
-    TextSize, UiActionTarget, UiNode, UiTone,
+    TextSize, UiActionTarget, UiMediaRule, UiNode, UiTone,
 };
 use serde_json::json;
 
@@ -17,6 +17,7 @@ pub(super) fn hero(
     composer: ComposerData<'_>,
     studio: &crate::state::StudioState,
     extra: Vec<UiNode>,
+    compact: bool,
 ) -> UiNode {
     let welcome = nodes::centered(782, 0, vec![crate::art::welcome(studio)]);
     let preview = SubmitPreview {
@@ -32,10 +33,24 @@ pub(super) fn hero(
             padding_x: Some(24),
             animation: Some(nodes::fade_in()),
             submit_preview: Some(Box::new(preview)),
+            min_viewport_height: Some(520),
             ..Default::default()
         },
         vec![welcome],
     );
+    let intro = if compact {
+        nodes::boxed(
+            NodeStyle {
+                flex_grow: Some(1),
+                justify: Some(Justify::Center),
+                overflow: Some(nacho_contracts::ui::OverflowMode::Hidden),
+                ..Default::default()
+            },
+            vec![intro],
+        )
+    } else {
+        intro
+    };
     nodes::boxed(
         NodeStyle {
             flex_grow: Some(1),
@@ -96,10 +111,26 @@ pub(super) fn composer_surface(data: ComposerData<'_>) -> UiNode {
                 None => "composer-draft".into(),
             }),
             gap: Some(8),
+            media: composer_spacing(),
             ..NodeStyle::default()
         },
         vec![card, strip],
     )
+}
+
+fn composer_spacing() -> Vec<UiMediaRule> {
+    vec![
+        UiMediaRule {
+            max_width: Some(599),
+            gap: Some(2),
+            ..Default::default()
+        },
+        UiMediaRule {
+            max_height: Some(479),
+            gap: Some(0),
+            ..Default::default()
+        },
+    ]
 }
 
 fn running_bindings(running: bool, session_id: Option<&str>) -> Option<Vec<ComposerBinding>> {
@@ -218,18 +249,56 @@ pub(super) fn context_strip(
                 .build(),
         );
     }
-    let right = context_strip_right(runtimes, context);
-    nodes::boxed(
+    let readout = match context {
+        "Enter to send" | "" => "0% context",
+        value => value,
+    };
+    let selectors = nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
-            padding_x: Some(4),
+            flex_grow: Some(1),
             align: Some(Align::Center),
-            justify: Some(Justify::Between),
-            gap: Some(8),
-            ..NodeStyle::default()
+            gap: Some(4),
+            ..Default::default()
         },
-        vec![nodes::row(4, left), right],
+        left,
+    );
+    nodes::boxed(
+        context_style(runtimes, projects.is_some(), readout),
+        vec![selectors, context_strip_right(runtimes, readout)],
     )
+}
+
+fn context_style(runtimes: &RuntimeView, has_projects: bool, readout: &str) -> NodeStyle {
+    let passive = !has_projects
+        && runtimes.active.readiness == RuntimeReadiness::Ready
+        && runtimes
+            .list
+            .runtimes
+            .iter()
+            .all(|entry| entry.id == runtimes.active.id)
+        && readout == "0% context";
+    NodeStyle {
+        axis: Axis::Horizontal,
+        padding_x: Some(4),
+        align: Some(Align::Center),
+        justify: Some(Justify::Between),
+        gap: Some(8),
+        media: vec![
+            UiMediaRule {
+                max_width: Some(599),
+                padding_x: Some(0),
+                gap: Some(4),
+                ..Default::default()
+            },
+            UiMediaRule {
+                max_height: Some(479),
+                hidden: passive.then_some(true),
+                ..Default::default()
+            },
+        ],
+        ..NodeStyle::default()
+    }
 }
 
 fn context_strip_right(runtimes: &RuntimeView, context: &str) -> UiNode {
@@ -249,11 +318,7 @@ fn context_strip_right(runtimes: &RuntimeView, context: &str) -> UiNode {
         .disabled(runtimes.active.readiness == RuntimeReadiness::SettingUp)
         .build();
     }
-    let readout = match context {
-        "Enter to send" | "" => "0% context",
-        value => value,
-    };
-    nodes::text(readout, TextSize::Xs, UiTone::Muted)
+    nodes::text(context, TextSize::Xs, UiTone::Muted)
 }
 
 fn runtime_items(runtimes: &RuntimeView) -> Vec<DropdownItem> {
@@ -688,5 +753,42 @@ fn native_reasoning_item(
             "session_id": session_id,
         }),
         pin: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_viewports_collapse_only_passive_context() {
+        let mut runtimes = RuntimeView {
+            active: runtime::default_target(),
+            list: runtime::fallback_list(),
+        };
+        let collapsed = |view: &RuntimeView, projects: Option<&ProjectsView>, context: &str| {
+            let UiNode::Box { style, .. } = context_strip(view, projects, context) else {
+                unreachable!()
+            };
+            style
+                .media
+                .iter()
+                .any(|rule| rule.max_height == Some(479) && rule.hidden == Some(true))
+        };
+        assert!(collapsed(&runtimes, None, "0% context"));
+        assert!(!collapsed(&runtimes, None, "<1% context"));
+        let projects = ProjectsView {
+            projects: vec![],
+            active: None,
+        };
+        assert!(!collapsed(&runtimes, Some(&projects), ""));
+        runtimes.active.readiness = RuntimeReadiness::NeedsAuth;
+        runtimes.active.connect_action = Some("connect".into());
+        assert!(!collapsed(&runtimes, None, "Enter to send"));
+        runtimes.active = runtime::default_target();
+        let mut other = runtime::default_target();
+        other.id = "another".into();
+        runtimes.list.runtimes.push(other);
+        assert!(!collapsed(&runtimes, None, "0% context"));
     }
 }

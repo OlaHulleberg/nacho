@@ -30,6 +30,7 @@ pub(crate) fn welcome(studio: &StudioState) -> UiNode {
                 left: None,
             }),
             width: Some(atlas::DISPLAY_WIDTH),
+            compact_fade_left: Some(76),
             image_patch_atlas: (!studio.focused()).then(|| atlas::welcome(night)),
             ..Default::default()
         },

@@ -17,6 +17,19 @@ fn color_svg_registry() -> &'static RwLock<HashMap<String, Arc<Image>>> {
     COLOR_SVGS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+pub(crate) fn self_contained_svg(svg: &str) -> bool {
+    let Ok(document) = roxmltree::Document::parse(svg) else {
+        return false;
+    };
+    document.root_element().tag_name().name() == "svg"
+        && document.descendants().all(|node| {
+            !matches!(node.tag_name().name(), "image" | "feImage")
+                && node
+                    .attributes()
+                    .all(|attr| attr.name() != "href" || attr.value().starts_with('#'))
+        })
+}
+
 fn inline_svg(icon: &str) -> Option<&str> {
     let trimmed = icon.trim();
     trimmed
@@ -69,6 +82,9 @@ pub fn resolve_color_svg(icon: &str, current_color_hex: &str) -> Option<Arc<Imag
     {
         return Some(Arc::clone(image));
     }
+    if !self_contained_svg(&resolved) {
+        return None;
+    }
     let image = Arc::new(Image::from_bytes(
         ImageFormat::Svg,
         resolved.as_bytes().to_vec(),
@@ -79,17 +95,37 @@ pub fn resolve_color_svg(icon: &str, current_color_hex: &str) -> Option<Arc<Imag
     Some(image)
 }
 
+fn icon_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 pub fn resolve_icon_path(icon: &str) -> String {
     if let Some(svg) = inline_svg(icon) {
         return register_svg(svg);
     }
-    format!("icons/{}.svg", icon.trim())
+    if icon_name(icon.trim()) {
+        format!("icons/{}.svg", icon.trim())
+    } else {
+        "icons/image-off.svg".into()
+    }
 }
 
 fn register_svg(svg: &str) -> String {
     let mut hasher = DefaultHasher::new();
     svg.hash(&mut hasher);
     let path = format!("plugin-svg/{:016x}.svg", hasher.finish());
+    if svg_registry()
+        .read()
+        .is_ok_and(|map| map.contains_key(&path))
+    {
+        return path;
+    }
+    if !self_contained_svg(svg) {
+        return "icons/image-off.svg".into();
+    }
     if let Ok(mut map) = svg_registry().write() {
         map.entry(path.clone())
             .or_insert_with(|| svg.as_bytes().to_vec());
@@ -106,6 +142,13 @@ impl AssetSource for NachoAssets {
             && let Some(bytes) = map.get(path)
         {
             return Ok(Some(Cow::Owned(bytes.clone())));
+        }
+        if !path
+            .strip_prefix("icons/")
+            .and_then(|name| name.strip_suffix(".svg"))
+            .is_some_and(icon_name)
+        {
+            return Ok(None);
         }
         let path = match path {
             "icons/bar-chart-2.svg" => "icons/chart-column.svg",
@@ -128,5 +171,26 @@ impl AssetSource for NachoAssets {
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         gpui_kit_assets::AllAssets.list(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_icons_are_embedded_names_or_self_contained_svg() {
+        let valid = r##"<svg><path id="glyph" d="M1 1"/><use href="#glyph"/></svg>"##;
+        let path = resolve_icon_path(valid);
+        assert!(path.starts_with("plugin-svg/"));
+        assert_eq!(
+            NachoAssets.load(&path).unwrap().unwrap().as_ref(),
+            valid.as_bytes()
+        );
+        let linked = r##"<svg><image href="relative.png" fill="#ffffff"/></svg>"##;
+        assert_eq!(resolve_icon_path(linked), "icons/image-off.svg");
+        assert!(resolve_color_svg(linked, "#ffffff").is_none());
+        assert!(NachoAssets.load("icons/../relative.svg").unwrap().is_none());
+        assert_eq!(resolve_icon_path("arrow-up"), "icons/arrow-up.svg");
     }
 }

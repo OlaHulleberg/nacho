@@ -6,7 +6,8 @@ mod titles;
 use nacho_contracts::services;
 use nacho_contracts::session::{DeleteSessionReq, SetArchivedReq};
 use nacho_contracts::ui::{
-    KeybindingScope, RegisterKeybindingsReq, UiActionReq, UiActionRes, UiKeybinding,
+    KeybindingScope, RegisterKeybindingsReq, UiActionReq, UiActionRes, UiClientContext,
+    UiClientRequest, UiKeybinding,
 };
 use serde_json::{Value, json};
 
@@ -73,13 +74,17 @@ pub(crate) async fn dispatch<H: Host>(
         return Err(unknown(service, method));
     }
     match method {
-        "render_ui" => render::render(host).await,
+        "render_ui" => encode(&render::surface(host, input).await?),
         "ui_action" => ui_action(host, decode(input)?).await,
         _ => Err(unknown(service, method)),
     }
 }
 
-async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
+async fn ui_action<H: Host>(
+    host: &H,
+    action: UiClientRequest<UiActionReq>,
+) -> Result<Value, HostError> {
+    let request = action.request;
     let response = match request.action_id.as_str() {
         "new_thread" => new_thread(host, &request.payload).await?,
         "open_search" | "close_modal" | "rename_thread" | "save_title" | "pick_thread" => {
@@ -95,12 +100,17 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         "toggle_archived" => toggle_archived(host).await?,
         "delete_session" => delete_session(host, &request.payload).await?,
         "search_submit" | "search_next" | "search_previous" | "search_page" => {
-            search::navigate(host, &request).await?
+            search::navigate(
+                host,
+                &request,
+                render::uses_drawer(action.client_context.as_ref()),
+            )
+            .await?
         }
         "set_search" | "clear_search" => search::update(host, &request).await?,
         "request_sign_out" => request_sign_out(host, &request.payload).await?,
         "cancel_sign_out" => cancel_sign_out(host).await?,
-        "confirm_sign_out" => confirm_sign_out(host).await?,
+        "confirm_sign_out" => confirm_sign_out(host, action.client_context).await?,
         other => failed(format!("unsupported action {other}")),
     };
     encode(&response)
@@ -246,7 +256,10 @@ async fn cancel_sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     Ok(done(json!({ "cancelled": true })))
 }
 
-async fn confirm_sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+async fn confirm_sign_out<H: Host>(
+    host: &H,
+    client_context: Option<UiClientContext>,
+) -> Result<UiActionRes, HostError> {
     let mut ui = state::load_sidebar_ui(host).await;
     let Some(pending) = ui.sign_out_confirm.take() else {
         return Ok(done(Value::Null));
@@ -259,7 +272,11 @@ async fn confirm_sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
         action_id: pending.action_id,
         payload: Value::Null,
     };
-    let result = call_json::<_, _, UiActionRes>(host, &pending.service, "ui_action", &req).await;
+    let action = UiClientRequest {
+        request: req,
+        client_context,
+    };
+    let result = call_json::<_, _, UiActionRes>(host, &pending.service, "ui_action", &action).await;
     state::emit_updated(host).await?;
     match result {
         Ok(res) => Ok(res),

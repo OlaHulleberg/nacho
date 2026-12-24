@@ -3,13 +3,17 @@ use nacho_contracts::file_store::{DEFAULT_RETENTION_DAYS, RETENTION_DAYS};
 
 const PREFERENCE: &str = "attachment_retention_days";
 
-pub(super) fn section(studio: &StudioState) -> UiNode {
-    let selected = studio
+pub(super) fn retention_days(studio: &StudioState) -> u64 {
+    studio
         .preferences
         .get(PREFERENCE)
         .and_then(Value::as_u64)
         .filter(|n| RETENTION_DAYS.contains(n))
-        .unwrap_or(DEFAULT_RETENTION_DAYS);
+        .unwrap_or(DEFAULT_RETENTION_DAYS)
+}
+
+pub(super) fn section(studio: &StudioState) -> UiNode {
+    let selected = retention_days(studio);
     let mut choices = Vec::new();
     for days in RETENTION_DAYS {
         if !choices.is_empty() {

@@ -8,14 +8,13 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::text::TextViewState;
-use nacho_contracts::file_store::{AttachmentRef, MAX_FILE_BYTES};
+use nacho_contracts::file_store::AttachmentRef;
 use nacho_contracts::llm::ImageAttachment;
 use nacho_contracts::ui::{ComposerBinding, DropdownAction, DropdownItem, UiActionReq};
 use serde_json::{Map, Value, json};
 
-use crate::client::FileUpload;
 use crate::lightbox::LightboxState;
-use crate::media::{self, LightboxEntry, MAX_ATTACHMENTS_PER_MESSAGE, PendingFile, PendingImage};
+use crate::media::{self, LightboxEntry, MAX_ATTACHMENTS_PER_MESSAGE, PendingImage};
 
 use super::{
     CachedTextView, ComposerSpec, ContextMenuState, NachoApp, TextInputSpec,
@@ -78,9 +77,12 @@ impl NachoApp {
     }
 
     pub fn composer_allows_images(&self, field_ids: &[String]) -> bool {
-        field_ids
-            .iter()
-            .all(|id| self.composer_supports_attachments.get(id).copied().unwrap_or(false))
+        field_ids.iter().all(|id| {
+            self.composer_supports_attachments
+                .get(id)
+                .copied()
+                .unwrap_or(false)
+        })
     }
 
     pub fn next_image_id(&mut self) -> String {
@@ -122,6 +124,7 @@ impl NachoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        #[cfg(feature = "desktop")]
         if let Some(scope_id) = self.composer_scopes.get(field_id).cloned() {
             return self.handle_scoped_paste(field_id, &scope_id, clipboard, cx);
         }
@@ -146,242 +149,30 @@ impl NachoApp {
         consumed
     }
 
-    fn handle_scoped_paste(
+    #[cfg(not(feature = "desktop"))]
+    pub(crate) fn attach_scoped_paths(
         &mut self,
-        field_id: &str,
-        scope_id: &str,
-        clipboard: &ClipboardItem,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let mut consumed = false;
-        for entry in clipboard.entries() {
-            match entry {
-                ClipboardEntry::Image(source) => {
-                    if self.attach_scoped_clipboard_image(field_id, scope_id, source, cx) {
-                        consumed = true;
-                    }
-                }
-                ClipboardEntry::ExternalPaths(paths) => {
-                    if self.attach_scoped_paths(field_id, scope_id, &paths.0, cx) > 0 {
-                        consumed = true;
-                    }
-                }
-                ClipboardEntry::String(_) => {}
-            }
-        }
-        consumed
-    }
-
-    fn next_file_local_id(&mut self) -> String {
-        let seq = self.next_attachment_id;
-        self.next_attachment_id = self.next_attachment_id.wrapping_add(1);
-        format!("file_{seq}")
-    }
-
-    pub fn attach_scoped_paths(
-        &mut self,
-        field_id: &str,
-        scope_id: &str,
-        paths: &[PathBuf],
+        _field_id: &str,
+        _scope_id: &str,
+        _paths: &[PathBuf],
         cx: &mut Context<Self>,
     ) -> usize {
-        let Some(transport) = self.transport.clone() else {
-            return 0;
-        };
-        let mut attached = 0;
-        for path in paths {
-            let current_len = self.composer_files.get(field_id).map_or(0, Vec::len);
-            if current_len >= MAX_ATTACHMENTS_PER_MESSAGE {
-                break;
-            }
-            let Ok(meta) = std::fs::metadata(path) else {
-                continue;
-            };
-            if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FILE_BYTES {
-                continue;
-            }
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map_or_else(|| "file".to_owned(), str::to_owned);
-            let mime_type = media::mime_from_path(path).to_owned();
-            let preview = media::preview_image_from_path(path);
-            let local_id = self.next_file_local_id();
-            self.push_pending_file(
-                field_id,
-                PendingFile {
-                    local_id: local_id.clone(),
-                    name: name.clone(),
-                    mime_type: mime_type.clone(),
-                    size_bytes: meta.len(),
-                    uploading: true,
-                    attachment: None,
-                    preview,
-                },
-            );
-            self.spawn_path_upload(
-                transport.clone(),
-                (field_id.to_owned(), local_id),
-                (path.clone(), scope_id.to_owned(), name, mime_type),
-                cx,
-            );
-            attached += 1;
-        }
-        if attached > 0 {
-            cx.notify();
-        }
-        attached
+        self.push_toast("File uploads are unavailable on this device.", true, cx);
+        0
     }
 
-    fn attach_scoped_clipboard_image(
+    #[cfg(not(feature = "desktop"))]
+    pub(crate) fn prompt_attach_files(
         &mut self,
-        field_id: &str,
-        scope_id: &str,
-        source: &Image,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(transport) = self.transport.clone() else {
-            return false;
-        };
-        let current_len = self.composer_files.get(field_id).map_or(0, Vec::len);
-        if current_len >= MAX_ATTACHMENTS_PER_MESSAGE {
-            return false;
-        }
-        let Some((name, mime, bytes)) = media::clipboard_image_parts(source) else {
-            return false;
-        };
-        let local_id = self.next_file_local_id();
-        self.push_pending_file(
-            field_id,
-            PendingFile {
-                local_id: local_id.clone(),
-                name: name.clone(),
-                mime_type: mime.to_owned(),
-                size_bytes: bytes.len() as u64,
-                uploading: true,
-                attachment: None,
-                preview: Some(Arc::new(source.clone())),
-            },
-        );
-        self.spawn_bytes_upload(
-            transport,
-            (field_id.to_owned(), local_id),
-            (scope_id.to_owned(), name, mime.to_owned(), bytes),
-            cx,
-        );
-        cx.notify();
-        true
-    }
-
-    fn push_pending_file(&mut self, field_id: &str, entry: PendingFile) {
-        self.composer_files
-            .entry(field_id.to_owned())
-            .or_default()
-            .push(entry);
-    }
-
-    fn spawn_path_upload(
-        &self,
-        transport: Arc<crate::transport::UiTransport>,
-        slot: (String, String),
-        target: (PathBuf, String, String, String),
+        _field_id: String,
+        _scope_id: String,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let runtime = self.runtime.clone();
-        let (field_id, local_id) = slot;
-        let (path, scope_id, name, mime_type) = target;
-        let handle = runtime.spawn(async move {
-            crate::transport::upload_file_path(&transport, &path, &scope_id, &name, &mime_type).await
-        });
-        cx.spawn(async move |this, cx| {
-            let result = handle.await.ok().and_then(Result::ok);
-            let _ = this.update(cx, |this, cx| {
-                this.finish_file_upload(&field_id, &local_id, result, cx);
-            });
-        })
-        .detach();
+        self.push_toast("File uploads are unavailable on this device.", true, cx);
     }
 
-    fn spawn_bytes_upload(
-        &self,
-        transport: Arc<crate::transport::UiTransport>,
-        slot: (String, String),
-        target: (String, String, String, Vec<u8>),
-        cx: &mut Context<Self>,
-    ) {
-        let runtime = self.runtime.clone();
-        let (field_id, local_id) = slot;
-        let (scope_id, name, mime_type, bytes) = target;
-        let handle = runtime.spawn(async move {
-            let file = FileUpload {
-                scope_id: &scope_id,
-                name: &name,
-                mime_type: &mime_type,
-                bytes,
-            };
-            crate::transport::upload_file_bytes(&transport, file).await
-        });
-        cx.spawn(async move |this, cx| {
-            let result = handle.await.ok().and_then(Result::ok);
-            let _ = this.update(cx, |this, cx| {
-                this.finish_file_upload(&field_id, &local_id, result, cx);
-            });
-        })
-        .detach();
-    }
-
-    fn finish_file_upload(
-        &mut self,
-        field_id: &str,
-        local_id: &str,
-        uploaded: Option<AttachmentRef>,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(items) = self.composer_files.get_mut(field_id) {
-            if let Some(att) = uploaded {
-                if let Some(entry) = items.iter_mut().find(|item| item.local_id == local_id) {
-                    entry.uploading = false;
-                    entry.name = att.name.clone();
-                    entry.mime_type = att.mime_type.clone();
-                    entry.size_bytes = att.size_bytes;
-                    entry.attachment = Some(att);
-                }
-            } else {
-                items.retain(|item| item.local_id != local_id);
-            }
-        }
-        cx.notify();
-    }
-
-    pub fn prompt_attach_files(
-        &mut self,
-        field_id: String,
-        scope_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Attach files".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.attach_scoped_paths(&field_id, &scope_id, &paths, cx);
-                });
-            }
-        })
-        .detach();
-    }
-
-    pub fn remove_composer_file(
-        &mut self,
-        field_id: &str,
-        local_id: &str,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn remove_composer_file(&mut self, field_id: &str, local_id: &str, cx: &mut Context<Self>) {
         if let Some(items) = self.composer_files.get_mut(field_id) {
             items.retain(|item| item.local_id != local_id);
         }
@@ -397,6 +188,11 @@ impl NachoApp {
     ) -> usize {
         let mut attached = 0;
         for path in paths {
+            if self.composer_attachments.get(field_id).map_or(0, Vec::len)
+                >= MAX_ATTACHMENTS_PER_MESSAGE
+            {
+                break;
+            }
             let id = self.next_image_id();
             if let Some(pending) = media::from_path(path, id) {
                 self.attach_pending_image(field_id, pending, window, cx);
@@ -418,11 +214,28 @@ impl NachoApp {
             multiple: true,
             prompt: Some("Attach images".into()),
         });
+        let backend = self.injected_backend().cloned();
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    this.attach_image_paths(&field_id, &paths, window, cx);
-                });
+            let paths = match receiver.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(None)) => return,
+                _ => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.push_toast("Could not open the image picker.", true, cx);
+                    });
+                    return;
+                }
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let attached = this.attach_image_paths(&field_id, &paths, window, cx);
+                if attached < paths.len() {
+                    this.push_toast("Some images could not be attached.", true, cx);
+                }
+            });
+            if let Some(backend) = backend {
+                for path in paths {
+                    backend.release_import(&path);
+                }
             }
         })
         .detach();
@@ -677,6 +490,7 @@ impl NachoApp {
         });
         if let Some(placeholder) = opts.search {
             let state = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+            self.track_keyboard(&state, window, cx);
             cx.subscribe_in(&state, window, |this, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.dropdown.cursor.reset();
@@ -763,9 +577,7 @@ impl NachoApp {
     }
 
     pub fn dropdown_group_choice(&self, id: &str) -> Option<Option<&str>> {
-        self.dropdown_group
-            .get(id)
-            .map(|group| group.as_deref())
+        self.dropdown_group.get(id).map(|group| group.as_deref())
     }
 
     pub fn set_dropdown_group(
@@ -777,6 +589,24 @@ impl NachoApp {
         self.dropdown.cursor.reset();
         self.dropdown_group.insert(id, group);
         cx.notify();
+    }
+
+    fn track_keyboard<T: gpui::EventEmitter<InputEvent>>(
+        &self,
+        state: &Entity<T>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.injected_backend().is_some() {
+            cx.subscribe_in(state, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Focus | InputEvent::Blur) {
+                    this.keyboard(
+                        this.refresh.window_active && this.any_text_input_focused(window, cx),
+                    );
+                }
+            })
+            .detach();
+        }
     }
 
     pub fn ensure_text_input(
@@ -803,6 +633,7 @@ impl NachoApp {
             }
             input
         });
+        self.track_keyboard(&state, window, cx);
         if spec.submit_action.is_some() || spec.change_action.is_some() {
             let change = spec.change_action.filter(|_| !masked).map(str::to_owned);
             let field_id = spec.field_id.to_owned();
@@ -844,9 +675,11 @@ impl NachoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TextareaState> {
-        self.composer_bindings
+        self.drafts
+            .bindings
             .insert(key.to_owned(), spec.submit_bindings.to_vec());
-        self.composer_fields
+        self.drafts
+            .fields
             .insert(key.to_owned(), spec.field_id.to_owned());
         if let Some(existing) = self.composers.get(key) {
             return existing.clone();
@@ -859,14 +692,29 @@ impl NachoApp {
                 .auto_grow(2, 6)
                 .placeholder(placeholder)
         });
+        self.drafts
+            .submits
+            .insert((spec.service.to_owned(), spec.action_id.to_owned()));
+        Self::subscribe_composer(spec, key, &state, window, cx);
+        self.track_keyboard(&state, window, cx);
+        self.watch_composer_suggest(key, &state, window, cx);
+        self.composers.insert(key.to_owned(), state.clone());
+        state
+    }
+
+    fn subscribe_composer(
+        spec: &ComposerSpec<'_>,
+        key: &str,
+        state: &Entity<TextareaState>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let field_id = spec.field_id.to_owned();
         let service = spec.service.to_owned();
         let plugin_id = spec.plugin_id.to_owned();
         let action_id = spec.action_id.to_owned();
         let local = key.to_owned();
-        self.composer_submits
-            .insert((service.clone(), action_id.clone()));
-        cx.subscribe_in(&state, window, move |this, entity, event, window, cx| {
+        cx.subscribe_in(state, window, move |this, entity, event, window, cx| {
             if matches!(event, InputEvent::Change) {
                 this.activity.reset();
                 this.drafts.edited.insert(local.clone());
@@ -901,13 +749,11 @@ impl NachoApp {
             }
         })
         .detach();
-        self.watch_composer_suggest(key, &state, window, cx);
-        self.composers.insert(key.to_owned(), state.clone());
-        state
     }
 
     fn composer_binding(&self, key: &str, chord: &str) -> Option<ComposerBinding> {
-        self.composer_bindings
+        self.drafts
+            .bindings
             .get(key)
             .and_then(|bindings| {
                 bindings
@@ -945,7 +791,8 @@ impl NachoApp {
             return false;
         };
         let surface_id = self
-            .composer_fields
+            .drafts
+            .fields
             .get(&key)
             .cloned()
             .unwrap_or_else(|| key.clone());
@@ -960,17 +807,16 @@ impl NachoApp {
         true
     }
 
-    fn build_composer_submit_payload(
-        &mut self,
-        ids: &[String],
-        text: String,
-    ) -> Option<Value> {
+    fn build_composer_submit_payload(&mut self, ids: &[String], text: String) -> Option<Value> {
         if self.composer_has_uploading_files(ids) || ids.iter().any(|k| self.voice.busy(k)) {
             return None;
         }
         let mut payload = Map::new();
         self.voice.inject(ids, &mut payload);
-        if ids.first().is_some_and(|id| self.composer_scopes.contains_key(id)) {
+        if ids
+            .first()
+            .is_some_and(|id| self.composer_scopes.contains_key(id))
+        {
             let files = self.collect_composer_files(ids);
             if !files.is_empty() {
                 payload.insert("attachments".into(), serde_json::to_value(files).ok()?);
@@ -987,7 +833,6 @@ impl NachoApp {
         payload.insert("text".into(), Value::String(text));
         Some(Value::Object(payload))
     }
-
 }
 
 fn merge_composer_payload(mut base: Value, built: Value) -> Value {

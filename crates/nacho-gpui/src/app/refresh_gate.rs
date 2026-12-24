@@ -1,6 +1,39 @@
+use nacho_contracts::ui::UiViewport;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
 
-use crate::transport::RefreshSignal;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshSignal {
+    Event(Instant),
+    ActionStarted(Instant),
+    ActionFinished { snapshot_started: Instant },
+}
+
+pub(super) struct RefreshState {
+    pub(super) viewport: watch::Sender<UiViewport>,
+    pub(super) window_active: bool,
+    pub(super) notify_tx: mpsc::UnboundedSender<RefreshSignal>,
+    pub(super) snapshot_gen: Arc<AtomicU64>,
+    pub(super) applied_gen: u64,
+    pub(super) synced_version: Arc<AtomicU64>,
+}
+
+impl RefreshState {
+    pub(super) fn new() -> (Self, mpsc::UnboundedReceiver<RefreshSignal>) {
+        let (notify_tx, rx) = mpsc::unbounded_channel();
+        let state = Self {
+            window_active: true,
+            viewport: watch::Sender::new(UiViewport::Unknown),
+            notify_tx,
+            snapshot_gen: Arc::default(),
+            applied_gen: 0,
+            synced_version: Arc::default(),
+        };
+        (state, rx)
+    }
+}
 
 pub(super) const ACTION_COALESCE_WINDOW: Duration = Duration::from_millis(35);
 

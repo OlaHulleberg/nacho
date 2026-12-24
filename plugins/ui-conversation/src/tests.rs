@@ -16,13 +16,13 @@ use nacho_contracts::ui::UiActionRes;
 use serde_json::{Value, json};
 
 use crate::api;
+use crate::chat::RENDER_LOCK;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::SERVICE;
 
 mod history;
+mod inherited_model;
 mod remote;
-
-static RENDER_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Default)]
 struct FakeHost {
@@ -31,6 +31,7 @@ struct FakeHost {
     store: Mutex<BTreeMap<(String, String), Value>>,
     sessions: Mutex<Vec<SessionMeta>>,
     events: Mutex<BTreeMap<String, Vec<SessionEvent>>>,
+    checkpoint: Option<Value>,
     history_fault: Mutex<Option<usize>>,
     tail_paging: Mutex<bool>,
     page_requests: Mutex<Vec<(u64, Option<usize>)>>,
@@ -73,11 +74,7 @@ impl FakeHost {
             (services::STORAGE, "kv_list") => self.kv_list(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
-            (services::SESSION, "list_sessions") => Ok(json!({ "sessions": self.sessions() })),
-            (services::SESSION, "get_session") => Ok(self.get_session(&input)),
-            (services::SESSION, "create_session") => self.create_session(input),
-            (services::SESSION, "fork_session") => self.fork_session(input),
-            (services::SESSION, "get_events") => self.get_events(input),
+            (services::SESSION, method) => self.handle_session(method, input),
             (services::STORAGE, "log_tail") => self.log_tail(input),
             (services::FILE_STORE, _) => Self::file_store(method, input),
             (services::WORKSPACE, "snapshot") => Ok(json!({ "files": {} })),
@@ -124,6 +121,18 @@ impl FakeHost {
                 .ok_or_else(|| HostError::new("service_not_found", "devtools missing")),
             (services::BROWSER_AUTH, "open_url") => Ok(json!({ "opened": true })),
             _ => Err(HostError::new("unknown", format!("unknown call {service}.{method}"))),
+        }
+    }
+
+    fn handle_session(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        match method {
+            "list_sessions" => Ok(json!({ "sessions": self.sessions() })),
+            "get_session" => Ok(self.get_session(&input)),
+            "create_session" => self.create_session(input),
+            "fork_session" => self.fork_session(input),
+            "get_events" => self.get_events(input),
+            "get_checkpoint" => Ok(json!({ "checkpoint": self.checkpoint })),
+            _ => Err(HostError::new("unknown", format!("unknown session call {method}"))),
         }
     }
 

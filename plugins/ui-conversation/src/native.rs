@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use nacho_contracts::topics;
-use nacho_contracts::ui::{UiPatchEvent, UiSlotUpdatedEvent};
+use nacho_contracts::ui::{UiClientContext, UiPatchEvent, UiSlotUpdatedEvent};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::Value;
 
@@ -143,10 +143,15 @@ impl ConversationNativePlugin {
         }
     }
 
-    async fn render_cached(&self, host: &ContextHost) -> Result<Payload, KernelError> {
-        let tail_plan = {
-            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.cached_tail_plan()
+    async fn render_cached(
+        &self,
+        host: &ContextHost,
+        client_context: Option<&UiClientContext>,
+    ) -> Result<Payload, KernelError> {
+        let (version, tail_plan) = {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let version = cache.begin_render(client_context);
+            (version, cache.cached_tail_plan())
         };
         if let Some((version, mode, mut frame)) = tail_plan {
             let fp = chat::subagents_fingerprint(host, frame.session_id.as_deref()).await;
@@ -162,12 +167,7 @@ impl ConversationNativePlugin {
                 return Payload::json(&render::wrap_surface(root));
             }
         }
-        let version = self
-            .cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .version();
-        let (surface, frame) = render::surface_with_frame(host)
+        let (surface, frame) = render::surface_with_frame(host, client_context)
             .await
             .map_err(kernel_error)?;
         self.cache
@@ -307,10 +307,11 @@ impl PluginInstance for ConversationNativePlugin {
         Box::pin(async move {
             let ctx = self.context()?;
             let host = ContextHost { ctx };
-            if service == SERVICE && method == "render_ui" {
-                return self.render_cached(&host).await;
-            }
             let value = request_json(&input)?;
+            if service == SERVICE && method == "render_ui" {
+                let client_context = render::client_context(&value).map_err(kernel_error)?;
+                return self.render_cached(&host, client_context.as_ref()).await;
+            }
             let download = method == "ui_action" && value["action_id"] == "download_file";
             let output = api::dispatch(&host, service, method, value)
                 .await

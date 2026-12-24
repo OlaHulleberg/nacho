@@ -156,7 +156,7 @@ fn changes_toggle_header(
         service: SERVICE.to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "toggle_changes".to_owned(),
-        payload: json!({"session_id":studio.selected_session_id}),
+        payload: studio.payload(json!({})),
         children,
         context_menu: Vec::new(),
     }

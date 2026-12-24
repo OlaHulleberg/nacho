@@ -3,7 +3,7 @@ use std::convert::Infallible;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::{StatusCode, Uri, header};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::server::AppState;
+use crate::ui_client;
 
 pub(crate) const MAX_ACTION_BYTES: usize = 12 * 1024 * 1024;
 
@@ -49,43 +50,50 @@ async fn session_status(State(state): State<AppState>) -> Response {
     Json(state.kernel.status()).into_response()
 }
 
-async fn ui_snapshot(State(state): State<AppState>) -> Response {
-    let req = Payload::json(&json!({ "include_surfaces": false }))
-        .unwrap_or_else(|_| Payload::empty());
-    let result = state
-        .kernel
-        .call_service(services::UI, "get_snapshot", req)
-        .await;
-    payload_or_error(result)
-}
-
-async fn ui_update(State(state): State<AppState>, uri: Uri) -> Response {
-    let since = parse_query_u64(uri.query().unwrap_or_default(), "since");
-    let req = Payload::json(&json!({
-        "since_version": since,
-        "include_surfaces": false,
-    }))
-    .unwrap_or_else(|_| Payload::empty());
-    let result = state
-        .kernel
-        .call_service(services::UI, "get_update", req)
-        .await;
-    payload_or_error(result)
-}
-
-async fn ui_action(State(state): State<AppState>, body: Bytes) -> Response {
-    if let Ok(req) = serde_json::from_slice::<UiActionReq>(&body) {
-        return payload_or_error(crate::server::dispatch_ui_action(&state.kernel, &req).await);
-    }
-    let payload = match body_payload(&body) {
+async fn ui_call(state: &AppState, method: &str, input: impl serde::Serialize) -> Response {
+    let payload = match Payload::json(&input) {
         Ok(payload) => payload,
+        Err(error) => return kernel_error_response(&error),
+    };
+    payload_or_error(
+        state
+            .kernel
+            .call_service(services::UI, method, payload)
+            .await,
+    )
+}
+
+async fn ui_snapshot(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let client = ui_client::from_headers(&headers);
+    let input = ui_client::request(json!({ "include_surfaces": false }), client.as_ref());
+    ui_call(&state, "get_snapshot", input).await
+}
+
+async fn ui_update(State(state): State<AppState>, headers: HeaderMap, uri: Uri) -> Response {
+    let since = parse_query_u64(uri.query().unwrap_or_default(), "since");
+    let client = ui_client::from_headers(&headers);
+    let input = ui_client::request(ui_client::update_request(since), client.as_ref());
+    ui_call(&state, "get_update", input).await
+}
+
+async fn ui_action(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let client = ui_client::from_headers(&headers);
+    if let Ok(req) = serde_json::from_slice::<UiActionReq>(&body) {
+        let result =
+            crate::server::dispatch_client_action(&state.kernel, &req, client.as_ref()).await;
+        return payload_or_error(result);
+    }
+    let mut input = match body_json(&body) {
+        Ok(input) => input,
         Err((status, msg)) => return (status, Json(json!({ "error": msg }))).into_response(),
     };
-    let result = state
-        .kernel
-        .call_service(services::UI, "dispatch_action", payload)
-        .await;
-    payload_or_error(result)
+    if let Some(fields) = input.as_object_mut() {
+        fields.remove("client_context");
+        if let Some(client) = client {
+            fields.insert("client_context".to_owned(), json!(client));
+        }
+    }
+    ui_call(&state, "dispatch_action", input).await
 }
 
 async fn run_turn(
@@ -347,21 +355,22 @@ async fn call_service(
     Path((_session_id, service, method)): Path<(String, String, String)>,
     body: Bytes,
 ) -> Response {
-    let payload = match body_payload(&body) {
-        Ok(payload) => payload,
+    let value = match body_json(&body) {
+        Ok(value) => value,
         Err((status, msg)) => return (status, Json(json!({ "error": msg }))).into_response(),
+    };
+    let payload = match Payload::json(&value) {
+        Ok(payload) => payload,
+        Err(error) => return kernel_error_response(&error),
     };
     payload_or_error(state.kernel.call_service(&service, &method, payload).await)
 }
 
-fn body_payload(bytes: &Bytes) -> Result<Payload, (StatusCode, String)> {
+fn body_json(bytes: &Bytes) -> Result<Value, (StatusCode, String)> {
     if bytes.iter().all(u8::is_ascii_whitespace) {
-        return Payload::json(&Value::Null)
-            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()));
+        return Ok(Value::Null);
     }
-    let value: Value = serde_json::from_slice(bytes)
-        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
-    Payload::json(&value).map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+    serde_json::from_slice(bytes).map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))
 }
 
 fn payload_or_error(result: Result<Payload, KernelError>) -> Response {

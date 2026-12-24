@@ -368,7 +368,11 @@ fn children_of(root_id: &str, sessions: &[SessionMeta]) -> Vec<SessionMeta> {
     out
 }
 
-pub(crate) fn section(view: &LineageView, icons: &AgentIcons, inspect: Option<&str>) -> UiNode {
+pub(crate) fn section(
+    view: &LineageView,
+    icons: &AgentIcons,
+    inspect: Option<&StudioState>,
+) -> UiNode {
     let mut items = vec![section_header(view, inspect)];
     if view.collapsed {
         return nodes::boxed(
@@ -401,20 +405,20 @@ pub(crate) fn section(view: &LineageView, icons: &AgentIcons, inspect: Option<&s
     )
 }
 
-fn section_header(view: &LineageView, inspect: Option<&str>) -> UiNode {
+fn section_header(view: &LineageView, inspect: Option<&StudioState>) -> UiNode {
     let title = if view.running.is_empty() {
         "Lineage".to_owned()
     } else {
         format!("Lineage · {} running", view.running.len())
     };
     let mut right = Vec::new();
-    if let Some(session_id) = inspect {
+    if let Some(studio) = inspect.filter(|studio| studio.selected_session_id.is_some()) {
         right.push(
             Action::new("lineage-open-agents", SERVICE, "set_drawer")
                 .icon("arrow-up-right")
                 .tooltip("Inspect agents and swarm")
                 .variant(ButtonVariant::CompactIcon)
-                .payload(json!({ "drawer": "agents", "session_id": session_id }))
+                .payload(studio.payload(json!({"drawer":"agents"})))
                 .build(),
         );
     }

@@ -8,7 +8,10 @@ pub(super) struct ThreadIcons {
 }
 
 impl ThreadIcons {
-    pub(super) async fn load<H: Host>(host: &H) -> Self {
+    pub(super) async fn load<H: Host>(host: &H, drawer: bool) -> Self {
+        if drawer {
+            return Self::default();
+        }
         let request = KvListReq {
             namespace: "thread_model".into(),
             prefix: String::new(),

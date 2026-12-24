@@ -130,11 +130,11 @@ impl PluginInstance for SidebarNativePlugin {
         Box::pin(async move {
             let ctx = self.context()?;
             let host = ContextHost { ctx };
+            let value = request_json(&input)?;
             if service == SERVICE && method == "render_ui" {
-                let surface = render::surface(&host).await.map_err(kernel_error)?;
+                let surface = render::surface(&host, value).await.map_err(kernel_error)?;
                 return Payload::json(&surface);
             }
-            let value = request_json(&input)?;
             let output = api::dispatch(&host, service, method, value)
                 .await
                 .map_err(kernel_error)?;

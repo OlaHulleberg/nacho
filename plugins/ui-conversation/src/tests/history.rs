@@ -63,6 +63,29 @@ fn bad_refresh_keeps_last_good_history_and_can_retry_without_sending_a_turn() {
     assert!(recovered.contains("history-stale-2-end"));
 }
 
+#[test]
+fn narrow_headers_keep_navigation_and_history_retry_together() {
+    let _guard = super::RENDER_LOCK.lock().unwrap();
+    let host = FakeHost::default();
+    host.seed_studio(json!({"selected_session_id":"unavailable"}));
+    append(&host, "unavailable", 1);
+    *host.history_fault.lock().unwrap() = Some(0);
+    for viewport in ["compact", "medium"] {
+        let input = json!({"client_context":{"viewport":viewport}});
+        let surface = super::block_on(super::api::dispatch(
+            &host,
+            super::SERVICE,
+            "render_ui",
+            input,
+        ))
+        .unwrap()
+        .to_string();
+        assert!(surface.contains("conv-menu"));
+        assert!(surface.contains("retry_history"));
+    }
+    assert!(host.runtime_turns.lock().unwrap().is_empty());
+}
+
 fn image_request(value: &serde_json::Value) -> Option<&serde_json::Value> {
     if value["history_image"].is_u64() {
         return Some(value);

@@ -18,6 +18,7 @@ use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::SERVICE;
 
+mod drawer;
 mod pins;
 
 #[derive(Default)]

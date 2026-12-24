@@ -19,20 +19,11 @@ pub(super) fn dock(
 ) -> UiNode {
     let expanded = studio.sidebar_open;
     let (title, subtitle, tone) = profile_summary(runtimes, accounts);
-    let mut items = menu_items(studio, views);
-    let has_menu_items = !items.is_empty();
-    let mut account_items = accounts
-        .accounts
-        .iter()
-        .filter(|acc| acc.scope == AccountScope::Workspace)
-        .filter_map(account_menu_item);
-    if let Some(mut first) = account_items.next() {
-        if has_menu_items {
-            first.divider = MenuDivider::Before;
-        }
-        items.push(first);
-        items.extend(account_items);
-    }
+    let mut settings = menu_item("settings", "Settings", "sliders-horizontal");
+    settings.active = studio.active_view == "settings";
+    settings.payload = json!({"view":"settings","tab":"appearance"});
+    let mut items = vec![settings];
+    add_extensions(&mut items, studio, views, accounts);
     let trigger = UiNode::Dropdown {
         id: "sidebar-profile-menu".to_owned(),
         label: if expanded { title } else { String::new() },
@@ -91,7 +82,10 @@ fn primary_account(accounts: &ListAccountsRes) -> Option<&AccountProvider> {
         })
 }
 
-fn profile_summary(runtimes: &RuntimeView, accounts: &ListAccountsRes) -> (String, String, UiTone) {
+pub(super) fn profile_summary(
+    runtimes: &RuntimeView,
+    accounts: &ListAccountsRes,
+) -> (String, String, UiTone) {
     let target = runtimes.default_target();
     let fallback_sub = runtime::footer_label(&target);
     let fallback_tone = runtime::status_tone(&target);
@@ -210,11 +204,28 @@ fn account_sign_in_item(provider: &AccountProvider) -> Option<DropdownItem> {
     })
 }
 
-fn menu_items(studio: &StudioState, views: &[ShellViewExt]) -> Vec<DropdownItem> {
-    let mut settings = menu_item("settings", "Settings", "sliders-horizontal");
-    settings.active = studio.active_view == "settings";
-    settings.payload = json!({"view":"settings","tab":"appearance"});
-    let mut items = vec![settings];
+pub(super) fn drawer_items(
+    studio: &StudioState,
+    accounts: &ListAccountsRes,
+    views: &[ShellViewExt],
+    updates: u64,
+) -> Vec<DropdownItem> {
+    let mut projects = menu_item("workspaces", "Workspaces", "folder");
+    projects.payload = json!({"view":"settings","tab":"workspaces"});
+    let mut customize = menu_item("plugins", "Customize", "puzzle");
+    customize.active = studio.active_view == "plugins";
+    customize.badge = (updates > 0).then(|| updates.to_string());
+    let mut items = vec![projects, customize];
+    add_extensions(&mut items, studio, views, accounts);
+    items
+}
+
+fn add_extensions(
+    items: &mut Vec<DropdownItem>,
+    studio: &StudioState,
+    views: &[ShellViewExt],
+    accounts: &ListAccountsRes,
+) {
     for view in views {
         if view.id.trim().is_empty()
             || view.title.trim().is_empty()
@@ -227,7 +238,16 @@ fn menu_items(studio: &StudioState, views: &[ShellViewExt]) -> Vec<DropdownItem>
         item.active = studio.active_view == view.id;
         items.push(item);
     }
-    items
+    let mut account_items = accounts
+        .accounts
+        .iter()
+        .filter(|acc| acc.scope == AccountScope::Workspace)
+        .filter_map(account_menu_item);
+    if let Some(mut first) = account_items.next() {
+        first.divider = MenuDivider::Before;
+        items.push(first);
+        items.extend(account_items);
+    }
 }
 
 fn menu_item(id: &str, label: &str, icon: &str) -> DropdownItem {

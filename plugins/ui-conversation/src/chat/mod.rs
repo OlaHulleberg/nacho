@@ -1,3 +1,4 @@
+mod compact;
 mod composer;
 mod history;
 mod images;
@@ -21,9 +22,9 @@ use nacho_contracts::session::{
 use nacho_contracts::storage::{KvGetReq, KvGetRes};
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
-    Align, Axis, ButtonVariant, DropdownItem, Justify, LayoutTransition, MenuDivider, MenuPlacement,
-    NodeStyle, SuggestGroup, SurfaceBg, TextMotion, TextMotionKind, TextSize, UiActionReq, UiNode,
-    UiTone, WindowRegion,
+    Align, Axis, ButtonVariant, DropdownItem, Justify, LayoutTransition, MenuDivider,
+    MenuPlacement, NodeStyle, SuggestGroup, SurfaceBg, TextMotion, TextMotionKind, TextSize,
+    UiActionReq, UiClientContext, UiClientRequest, UiMediaRule, UiNode, UiTone,
 };
 use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
 use serde::Deserialize;
@@ -273,6 +274,9 @@ fn providers_fingerprint(view: &providers::ProvidersView) -> u64 {
     hash
 }
 
+#[cfg(test)]
+pub(crate) static RENDER_LOCK: Mutex<()> = Mutex::new(());
+
 fn events_cache() -> &'static Mutex<Vec<CachedEventUi>> {
     static CACHE: OnceLock<Mutex<Vec<CachedEventUi>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(Vec::new()))
@@ -328,8 +332,16 @@ struct RenderSlotRes {
     nodes: Vec<UiNode>,
 }
 
-pub(crate) async fn shell_slot<H: Host>(host: &H, slot: &str) -> Vec<UiNode> {
-    call_json::<_, _, RenderSlotRes>(host, "service.ui.shell", "render_slot", &json!({ "slot": slot }))
+pub(crate) async fn shell_slot<H: Host>(
+    host: &H,
+    slot: &str,
+    client_context: Option<&UiClientContext>,
+) -> Vec<UiNode> {
+    let request = UiClientRequest {
+        request: json!({ "slot": slot }),
+        client_context: client_context.cloned(),
+    };
+    call_json::<_, _, RenderSlotRes>(host, "service.ui.shell", "render_slot", &request)
         .await
         .map_or_else(|_| Vec::new(), |res| res.nodes)
 }
@@ -392,7 +404,7 @@ struct StageInputs {
     running: bool,
     turn_detail: Option<String>,
     cancel_action: Option<UiActionReq>,
-    has_file_store: bool,
+    services: StageServices,
 }
 
 async fn stage_providers<H: Host>(host: &H, studio: &StudioState) -> providers::ProvidersView {
@@ -452,7 +464,7 @@ async fn load_stage_inputs<H: Host>(
     let pending = pending::load(host, sid).await;
     let (
         ((sessions, runtimes), (providers, (projects, slash))),
-        ((loaded_events, history_notice), (has_file_store, context)),
+        ((loaded_events, history_notice), (services, context)),
     ) = join2(
         join2(
             join2(load_sessions(host, sid), runtime::view(host, sid)),
@@ -463,7 +475,7 @@ async fn load_stage_inputs<H: Host>(
         ),
         join2(
             history::load(host, sid),
-            join2(file_store_active(host), context_label(host, sid)),
+            join2(stage_services(host), context_label(host, sid)),
         ),
     )
     .await;
@@ -504,7 +516,7 @@ async fn load_stage_inputs<H: Host>(
             .map(|_| "Starting...".to_owned())
             .or(status.turn.detail),
         pending,
-        has_file_store,
+        services,
     }
 }
 
@@ -518,21 +530,16 @@ pub(crate) struct StageFrameInfo {
 
 pub(crate) async fn stage_with_frame<H: Host>(
     host: &H,
+    client_context: Option<&UiClientContext>,
 ) -> Result<(UiNode, CachedChatFrame), HostError> {
-    let (node, frame, _) = stage_with_frame_info(host).await?;
+    let (node, frame, _) = stage_with_frame_info_preloaded(host, None, client_context).await?;
     Ok((node, frame))
 }
 
-pub(crate) async fn stage_with_frame_info<H: Host>(
-    host: &H,
-) -> Result<(UiNode, CachedChatFrame, StageFrameInfo), HostError> {
-    stage_with_frame_info_preloaded(host, None).await
-}
-
-#[cfg_attr(not(all(target_arch = "wasm32", target_os = "wasi")), allow(dead_code))]
 pub(crate) async fn stage_with_frame_info_preloaded<H: Host>(
     host: &H,
     preloaded: Option<(Vec<TaskView>, BTreeSet<String>)>,
+    client_context: Option<&UiClientContext>,
 ) -> Result<(UiNode, CachedChatFrame, StageFrameInfo), HostError> {
     let studio = state::load(host).await?;
     let inputs = load_stage_inputs(host, &studio, preloaded).await;
@@ -556,7 +563,7 @@ pub(crate) async fn stage_with_frame_info_preloaded<H: Host>(
         || inputs.loaded_events.has_events()
         || inputs.pending.is_some()
         || inputs.running;
-    let extras = load_stage_extras(host, &studio, &inputs, has_messages).await?;
+    let extras = load_stage_extras(host, &studio, &inputs, has_messages, client_context).await?;
     let live = LiveDraftState {
         phase: if inputs.running || inputs.pending.is_some() {
             LivePhase::Running
@@ -568,6 +575,7 @@ pub(crate) async fn stage_with_frame_info_preloaded<H: Host>(
         exec: extras.exec_draft.unwrap_or_default(),
     };
     let (node, frame) = finalize_chat_stage(StageBuildContext {
+        compact: nodes::is_compact(client_context),
         studio,
         inputs,
         live,
@@ -596,11 +604,12 @@ async fn load_stage_extras<H: Host>(
     studio: &StudioState,
     inputs: &StageInputs,
     has_messages: bool,
+    client_context: Option<&UiClientContext>,
 ) -> Result<StageExtras, HostError> {
     let load_drawer = has_messages
         && studio.selected_session_id.is_some()
-        && !studio.focused()
-        && is_drawer_open(&studio.drawer);
+        && (nodes::is_compact(client_context)
+            || (!studio.focused() && is_drawer_open(&studio.drawer)));
     let (((stream_draft, exec_draft), extras), ((header_extra, composer_top), drawer_nodes)) =
         join2(
             join2(
@@ -609,12 +618,12 @@ async fn load_stage_extras<H: Host>(
             ),
             join2(
                 join2(
-                    shell_slot(host, "header_extra"),
-                    shell_slot(host, "composer_top"),
+                    shell_slot(host, "header_extra", client_context),
+                    shell_slot(host, "composer_top", client_context),
                 ),
                 async {
                     if load_drawer {
-                        shell_slot(host, "right_drawer").await
+                        shell_slot(host, "right_drawer", client_context).await
                     } else {
                         Vec::new()
                     }
@@ -831,8 +840,8 @@ fn followup_mode_dropdown(session_id: &str, item: &FollowUpItem) -> UiNode {
         .build()
 }
 
-
 struct StageBuildContext {
+    compact: bool,
     studio: StudioState,
     inputs: StageInputs,
     live: LiveDraftState,
@@ -846,7 +855,12 @@ struct StageBuildContext {
 
 fn stage_header(ctx: &StageBuildContext) -> (UiNode, Option<UiNode>) {
     let sid = ctx.studio.selected_session_id.as_deref();
-    let (title, text_motion) = thread_title(sid, &ctx.inputs);
+    let fallback = if ctx.compact {
+        "New thread"
+    } else {
+        "New Thread"
+    };
+    let (title, text_motion) = thread_title(sid, &ctx.inputs, fallback);
     let parent_link = subagent_parent(&ctx.studio, &ctx.inputs.sessions);
     let banner = ctx.studio.status_banner.as_deref().map(banner_row);
     let banner = match (&ctx.inputs.history_notice, banner) {
@@ -856,6 +870,10 @@ fn stage_header(ctx: &StageBuildContext) -> (UiNode, Option<UiNode>) {
         )),
         (notice, other) => other.or_else(|| notice.clone()),
     };
+    if ctx.compact {
+        let top = compact::header(ctx, &title, text_motion, parent_link.as_ref());
+        return (top, banner);
+    }
     let top = header(HeaderData {
         title: &title,
         text_motion,
@@ -875,7 +893,11 @@ fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
     let now_ms = subagents::now_ms();
     let subagents_fp =
         subagents::cache_fingerprint(&ctx.inputs.task_views, &ctx.inputs.expanded_groups, now_ms);
-    let attachment_scope = ctx.inputs.has_file_store.then(|| sid.unwrap_or("default"));
+    let attachment_scope = ctx
+        .inputs
+        .services
+        .file_store
+        .then(|| sid.unwrap_or("default"));
     let composer = ComposerData {
         context: &ctx.inputs.context,
         runtimes: &ctx.inputs.runtimes,
@@ -887,7 +909,7 @@ fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
     };
     let (top, banner) = stage_header(&ctx);
     if !ctx.has_messages {
-        let hero_node = hero(composer, &ctx.studio, ctx.composer_top);
+        let hero_node = hero(composer, &ctx.studio, ctx.composer_top, ctx.compact);
         let (root, mut frame) = build_hero_frame(
             ctx.studio.selected_session_id,
             ctx.live,
@@ -1084,42 +1106,51 @@ fn stage_body(main: Vec<UiNode>, drawer_nodes: Vec<UiNode>) -> UiNode {
     )
 }
 
-#[derive(Deserialize)]
-struct FileStoreStatusRes {
+#[derive(Default, Deserialize)]
+struct ServiceStatus {
     #[serde(default)]
     active_services: Vec<String>,
     #[serde(default)]
-    plugins: Vec<FileStorePluginEntry>,
+    plugins: Vec<ServiceProvider>,
 }
 
 #[derive(Deserialize)]
-struct FileStorePluginEntry {
+struct ServiceProvider {
     #[serde(default)]
     state: String,
     #[serde(default)]
     provides: Vec<String>,
 }
 
-async fn file_store_active<H: Host>(host: &H) -> bool {
-    let Ok(status) = call_json::<_, _, FileStoreStatusRes>(
-        host,
-        services::KERNEL_CONTROL,
-        "status",
-        &Value::Null,
-    )
-    .await
-    else {
-        return false;
-    };
-    if !status.active_services.is_empty() {
-        return status
-            .active_services
+struct StageServices {
+    file_store: bool,
+    sidebar: bool,
+}
+
+impl ServiceStatus {
+    fn active(&self, service: &str) -> Option<bool> {
+        if !self.active_services.is_empty() {
+            return Some(self.active_services.iter().any(|name| name == service));
+        }
+        let mut providers = self
+            .plugins
             .iter()
-            .any(|svc| svc == services::FILE_STORE);
+            .filter(|plugin| plugin.provides.iter().any(|name| name == service))
+            .peekable();
+        providers.peek()?;
+        Some(providers.any(|plugin| plugin.state == "Active"))
     }
-    status.plugins.iter().any(|plugin| {
-        plugin.state == "Active" && plugin.provides.iter().any(|svc| svc == services::FILE_STORE)
-    })
+}
+
+async fn stage_services<H: Host>(host: &H) -> StageServices {
+    let status =
+        call_json::<_, _, ServiceStatus>(host, services::KERNEL_CONTROL, "status", &Value::Null)
+            .await
+            .unwrap_or_default();
+    StageServices {
+        file_store: status.active(services::FILE_STORE).unwrap_or(false),
+        sidebar: status.active(compact::SIDEBAR).unwrap_or(true),
+    }
 }
 
 async fn load_sessions<H: Host>(host: &H, sid: Option<&str>) -> Vec<SessionMeta> {
@@ -1329,14 +1360,18 @@ fn title_presentation<'a>(
     )
 }
 
-fn thread_title(sid: Option<&str>, inputs: &StageInputs) -> (String, Option<Box<TextMotion>>) {
+fn thread_title(
+    sid: Option<&str>,
+    inputs: &StageInputs,
+    fallback: &str,
+) -> (String, Option<Box<TextMotion>>) {
     let Some(session) = inputs.sessions.iter().find(|s| Some(s.id.as_str()) == sid) else {
-        return ("New Thread".into(), None);
+        return (fallback.into(), None);
     };
     let (text, motion) = title_presentation(session, inputs.activity.as_ref(), UiTone::Accent);
     let single = events::display_title(text);
     if single.is_empty() {
-        ("New Thread".into(), None)
+        (fallback.into(), None)
     } else {
         (single, motion)
     }
@@ -1485,35 +1520,12 @@ fn header(data: HeaderData<'_>) -> UiNode {
         let drawer_open = is_drawer_open(&data.studio.drawer);
         right.push(right_actions(data.git, drawer_open));
     }
-    let identity = nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
-            gap: Some(10),
-            key: data
-                .studio
-                .selected_session_id
-                .as_ref()
-                .map(|id| format!("thread-heading-{id}")),
-            animation: Some(nodes::fade_in()),
-            ..NodeStyle::default()
-        },
-        left,
-    );
-    let bar_children = vec![identity, nodes::row(8, right)];
-    nodes::boxed(header_style(), bar_children)
-}
-
-fn header_style() -> NodeStyle {
-    NodeStyle {
-        axis: Axis::Horizontal,
-        height: Some(46),
-        padding_x: Some(18),
-        align: Some(Align::Center),
-        justify: Some(Justify::Between),
-        window_region: WindowRegion::Drag,
-        ..NodeStyle::default()
-    }
+    let key = data
+        .studio
+        .selected_session_id
+        .as_ref()
+        .map(|id| format!("thread-heading-{id}"));
+    nodes::header::bar(nodes::header::identity(key, left), right)
 }
 
 fn right_actions(git: &GitStatusRes, drawer_open: bool) -> UiNode {
@@ -1715,6 +1727,19 @@ fn build_dock(
     nodes::boxed(
         NodeStyle {
             key: Some("conversation-input".to_owned()),
+            media: vec![
+                UiMediaRule {
+                    max_width: Some(599),
+                    padding_x: Some(8),
+                    padding_y: Some(6),
+                    ..Default::default()
+                },
+                UiMediaRule {
+                    max_height: Some(479),
+                    padding_y: Some(3),
+                    ..Default::default()
+                },
+            ],
             layout_transition: Some(Box::new(LayoutTransition {
                 duration_ms: 330,
                 on_action: Some("send_prompt".to_owned()),
@@ -1761,9 +1786,9 @@ fn header_title(data: &HeaderData<'_>) -> UiNode {
             .project
             .and_then(|p| p.git_branch.as_deref())
             .unwrap_or(data.title);
-        return nodes::bold(label, TextSize::Sm, UiTone::Default);
+        return nodes::header::title(label);
     }
-    let label = nodes::bold(data.title, TextSize::Sm, UiTone::Default);
+    let label = nodes::header::title(data.title);
     let Some(id) = &data.studio.selected_session_id else {
         return label;
     };
@@ -1777,6 +1802,16 @@ fn header_title(data: &HeaderData<'_>) -> UiNode {
     )
 }
 
+fn parent_action(parent_id: &str, parent_title: &str) -> UiNode {
+    Action::new("conv-back-parent", "service.ui.shell", "select_session")
+        .icon("arrow-left")
+        .label(parent_title)
+        .tooltip("Back to parent thread")
+        .variant(ButtonVariant::Ghost)
+        .payload(json!({ "session_id": parent_id }))
+        .build()
+}
+
 fn header_identity(data: &HeaderData<'_>) -> Vec<UiNode> {
     let project_name = data
         .project
@@ -1786,35 +1821,24 @@ fn header_identity(data: &HeaderData<'_>) -> Vec<UiNode> {
         left.push(UiNode::WindowControls);
     }
     if let Some((parent_id, parent_title)) = data.parent {
-        let back = Action::new("conv-back-parent", "service.ui.shell", "select_session")
-            .icon("arrow-left")
-            .label(parent_title)
-            .tooltip("Back to parent thread")
-            .variant(ButtonVariant::Ghost)
-            .payload(json!({ "session_id": parent_id }))
-            .build();
-        left.push(nodes::row(
-            6,
-            vec![
-                back,
-                nodes::text("/", TextSize::Sm, UiTone::Muted),
-                nodes::badge("Subagent", UiTone::Accent),
-                nodes::bold(data.title, TextSize::Sm, UiTone::Default),
-            ],
-        ));
+        left.push(parent_action(parent_id, parent_title));
+        left.push(nodes::header::detail(vec![
+            nodes::text("/", TextSize::Sm, UiTone::Muted),
+            nodes::badge("Subagent", UiTone::Accent),
+        ]));
     } else {
-        left.push(nodes::row(
-            6,
-            vec![
-                nodes::icon("folder", 13, UiTone::Muted),
-                nodes::text(project_name, TextSize::Sm, UiTone::Muted),
-                nodes::text("/", TextSize::Sm, UiTone::Muted),
-                header_title(data),
-            ],
-        ));
+        left.push(nodes::header::detail(vec![
+            nodes::icon("folder", 13, UiTone::Muted),
+            nodes::text(project_name, TextSize::Sm, UiTone::Muted),
+            nodes::text("/", TextSize::Sm, UiTone::Muted),
+        ]));
     }
+    left.push(header_title(data));
     if data.has_messages {
-        left.push(nodes::badge(data.active.label.as_str(), UiTone::Muted));
+        left.push(nodes::header::detail(vec![nodes::badge(
+            data.active.label.as_str(),
+            UiTone::Muted,
+        )]));
     }
     left
 }

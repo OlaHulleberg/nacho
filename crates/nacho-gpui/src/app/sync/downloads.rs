@@ -3,12 +3,15 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{Context, Image};
-use nacho_contracts::ui::UiActionReq;
+use nacho_contracts::ui::{UiActionReq, UiClientContext};
 use nacho_host_local::client::{can_open_with_system, is_image_download, suggested_download_name};
 
-use super::{ClientError, NachoApp, UiTransport, run_on_tokio};
+use super::{NachoApp, run_on_tokio};
+use crate::UiBackend;
+use crate::client::ClientError;
 use crate::media::{LightboxEntry, image_format_from_mime};
 use crate::remote_image::{RemoteImageState, detect_image_format};
+use crate::transport::UiTransport;
 
 fn cache_key(req: &UiActionReq) -> String {
     format!(
@@ -46,8 +49,9 @@ fn preview_image(mime: &str, bytes: Vec<u8>) -> Option<Arc<Image>> {
 async fn load_image(
     transport: &UiTransport,
     req: &UiActionReq,
+    client: &UiClientContext,
 ) -> Result<Option<Arc<Image>>, ClientError> {
-    let bytes = transport.download_image(req).await?;
+    let bytes = transport.download_image_with_context(req, client).await?;
     let mime = req.payload["mime_type"].as_str().unwrap_or_default();
     Ok(preview_image(mime, bytes))
 }
@@ -57,19 +61,71 @@ enum OpenResult {
     Saved(PathBuf),
 }
 
-async fn open(transport: &UiTransport, req: &UiActionReq) -> Result<OpenResult, ClientError> {
+async fn open(
+    transport: &UiTransport,
+    req: &UiActionReq,
+    client: &UiClientContext,
+) -> Result<OpenResult, ClientError> {
     if is_image_download(req)
-        && let Some(image) = load_image(transport, req).await?
+        && let Some(image) = load_image(transport, req, client).await?
     {
         return Ok(OpenResult::Preview(image));
     }
     transport
-        .save_in_downloads(req)
+        .save_in_downloads_with_context(req, client)
         .await
         .map(OpenResult::Saved)
 }
 
 impl NachoApp {
+    pub(super) fn download_file(&mut self, req: UiActionReq, cx: &mut Context<Self>) {
+        let Some(name) = nacho_host_local::client::suggested_download_name(&req) else {
+            self.push_toast("Invalid download name", true, cx);
+            return;
+        };
+        let Some(transport) = self.transport() else {
+            self.push_toast("Not connected", true, cx);
+            return;
+        };
+        let home = std::env::home_dir().unwrap_or_default();
+        let downloads = home.join("Downloads");
+        let directory = if downloads.is_dir() { downloads } else { home };
+        let picker = cx.prompt_for_new_path(&directory, Some(name));
+        let client = transport.client_context(*self.refresh.viewport.borrow());
+        let runtime = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let path = match picker.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) => return,
+                _ => {
+                    let _ = this.update(cx, |app, cx| {
+                        app.push_toast("Couldn't open Save As", true, cx)
+                    });
+                    return;
+                }
+            };
+            let key = req.surface_id.clone();
+            let _ = this.update(cx, |app, cx| app.mark_action_pending(&key, cx));
+            let result = run_on_tokio(&runtime, async move {
+                transport
+                    .save_download_with_context(&req, &path, &client)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+            .await;
+            let _ = this.update(cx, |app, cx| {
+                app.pending_actions.remove(&key);
+                app.pending_since.remove(&key);
+                app.live_pending_actions.remove(&key);
+                match result {
+                    Ok(()) => app.push_toast("File saved", false, cx),
+                    Err(err) => app.push_toast(err, true, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn retry_preview(&mut self, req: &UiActionReq, cx: &mut Context<Self>) {
         self.remote_images.clear_failure(&cache_key(req));
         cx.notify();
@@ -90,16 +146,21 @@ impl NachoApp {
         if self.remote_images.previews_busy() {
             return RemoteImageState::Loading;
         }
-        let Some(transport) = self.transport.clone() else {
+        let Some(transport) = self.transport() else {
             return RemoteImageState::Failed;
         };
         self.remote_images.mark_loading(&key);
+        let client = transport.client_context(*self.refresh.viewport.borrow());
         let runtime = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
-            let image = run_on_tokio(&runtime, async move { load_image(&transport, &req).await })
-                .await
-                .ok()
-                .flatten();
+            let image = run_on_tokio(&runtime, async move {
+                load_image(&transport, &req, &client)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .ok()
+            .flatten();
             let _ = this.update(cx, |app, cx| {
                 app.remote_images.store_result(&key, image);
                 cx.notify();
@@ -118,7 +179,7 @@ impl NachoApp {
             self.push_toast("This file has expired.", true, cx);
             return;
         }
-        let Some(transport) = self.transport.clone() else {
+        let Some(transport) = self.transport() else {
             self.push_toast("Not connected", true, cx);
             return;
         };
@@ -129,9 +190,15 @@ impl NachoApp {
         }
         let id = req.surface_id.clone();
         self.mark_action_pending(&id, cx);
+        let client = transport.client_context(*self.refresh.viewport.borrow());
         let runtime = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
-            let result = run_on_tokio(&runtime, async move { open(&transport, &req).await }).await;
+            let result = run_on_tokio(&runtime, async move {
+                open(&transport, &req, &client)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+            .await;
             let _ = this.update(cx, |app, cx| {
                 app.pending_actions.remove(&id);
                 app.pending_since.remove(&id);
@@ -149,7 +216,7 @@ impl NachoApp {
                         }
                         app.push_toast(format!("Saved {}", path.display()), false, cx);
                     }
-                    Err(err) => app.push_toast(err.to_string(), true, cx),
+                    Err(err) => app.push_toast(err, true, cx),
                 }
             });
         })

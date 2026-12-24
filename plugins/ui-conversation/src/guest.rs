@@ -3,6 +3,7 @@ use std::sync::Mutex;
 use crate::events::subagents;
 use crate::generation::{bump_action_gen, frame_updated, load_action_gen};
 use nacho_contracts::topics;
+use nacho_contracts::ui::UiClientContext;
 use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once};
 use serde_json::Value;
 
@@ -37,7 +38,12 @@ impl ConversationPlugin {
         self.cache.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn render_cached(&self, host: &WasmHost) -> Result<Payload, PluginError> {
+    fn render_cached(
+        &self,
+        host: &WasmHost,
+        client_context: Option<&UiClientContext>,
+    ) -> Result<Payload, PluginError> {
+        let version = self.lock_cache().begin_render(client_context);
         let studio = poll_once(state::load(host))?.map_err(plugin_error)?;
         if studio.active_view == state::CHAT {
             let sid = studio.selected_session_id.as_deref();
@@ -53,10 +59,12 @@ impl ConversationPlugin {
             )? {
                 return Payload::json(&surface);
             }
-            let version = self.lock_cache().version();
-            let (node, frame, info) =
-                poll_once(chat::stage_with_frame_info_preloaded(host, Some((tasks, expanded))))?
-                    .map_err(plugin_error)?;
+            let (node, frame, info) = poll_once(chat::stage_with_frame_info_preloaded(
+                host,
+                Some((tasks, expanded)),
+                client_context,
+            ))?
+            .map_err(plugin_error)?;
             let fast_key = info.events_fp.filter(|_| info.running).map(|events_fp| StreamFastKey {
                 studio_fp: chat::studio_fingerprint(&studio),
                 events_fp,
@@ -69,7 +77,7 @@ impl ConversationPlugin {
             return Payload::json(&render::wrap_surface(node));
         }
         self.lock_cache().invalidate_full();
-        let surface = poll_once(render::surface(host))?.map_err(plugin_error)?;
+        let surface = poll_once(render::surface(host, client_context))?.map_err(plugin_error)?;
         Payload::json(&surface)
     }
 
@@ -193,10 +201,11 @@ impl NachoPlugin for ConversationPlugin {
         input: Payload,
     ) -> Result<Payload, PluginError> {
         let host = WasmHost { ctx };
-        if service == SERVICE && method == "render_ui" {
-            return self.render_cached(&host);
-        }
         let value = request_json(&input)?;
+        if service == SERVICE && method == "render_ui" {
+            let client_context = render::client_context(&value).map_err(plugin_error)?;
+            return self.render_cached(&host, client_context.as_ref());
+        }
         let download = method == "ui_action" && value["action_id"] == "download_file";
         let output =
             poll_once(api::dispatch(&host, service, method, value))?.map_err(plugin_error)?;

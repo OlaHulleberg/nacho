@@ -56,7 +56,8 @@ pub(crate) async fn dispatch<H: Host>(
             } else {
                 LoadMode::Swr
             };
-            render::render(host, mode).await
+            let client_context = decode(input["client_context"].clone())?;
+            render::render(host, mode, client_context).await
         }
         "ui_action" => ui_action(host, decode(input)?).await,
         _ => Err(unknown(service, method)),
@@ -84,7 +85,7 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
 }
 
 async fn refresh_workbench<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    let studio = state::load(host).await?;
+    let studio = state::load_for_action(host, payload).await?;
     if !studio.accepts(payload) {
         return Ok(stale());
     }
@@ -122,17 +123,27 @@ fn stale() -> UiActionRes {
 }
 
 async fn toggle_changes<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    let studio = state::load(host).await?;
+    let studio = state::load_for_action(host, payload).await?;
     if !studio.accepts(payload) {
         return Ok(stale());
     }
-    let next = studio.selected_file.is_none() && !state::load_changes_expanded(host).await;
-    if studio.selected_file.is_some()
-        && !state::save(host, studio, json!({"selected_file": null})).await?
-    {
-        return Ok(stale());
-    }
-    state::save_changes_expanded(host, next).await?;
+    let next = if studio.compact {
+        let next = studio.selected_file.is_none() && !studio.changes_expanded;
+        let fields = json!({"selected_file":null, "changes_expanded": next});
+        if !state::save(host, studio, fields).await? {
+            return Ok(stale());
+        }
+        next
+    } else {
+        let next = studio.selected_file.is_none() && !state::load_changes_expanded(host).await;
+        if studio.selected_file.is_some()
+            && !state::save(host, studio, json!({"selected_file": null})).await?
+        {
+            return Ok(stale());
+        }
+        state::save_changes_expanded(host, next).await?;
+        next
+    };
     state::emit_updated(host).await?;
     Ok(done(json!({ "changes_expanded": next })))
 }
@@ -144,10 +155,12 @@ async fn set_drawer<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, H
     if !render::is_valid_drawer(host, &drawer).await {
         return Ok(failed(format!("unknown drawer {drawer}")));
     }
-    let studio = state::load(host).await?;
-    if !studio.accepts(payload)
-        || !state::save(host, studio, json!({"drawer":drawer, "active_view":CHAT})).await?
-    {
+    let studio = state::load_for_action(host, payload).await?;
+    let mut fields = json!({"drawer":drawer});
+    if !studio.compact {
+        fields["active_view"] = json!(CHAT);
+    }
+    if !studio.accepts(payload) || !state::save(host, studio, fields).await? {
         return Ok(stale());
     }
     state::emit_updated(host).await?;
@@ -158,7 +171,7 @@ async fn select_file<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, 
     let Some(path) = state::payload_string(payload, "path") else {
         return Ok(failed("missing path".to_owned()));
     };
-    let studio = state::load(host).await?;
+    let studio = state::load_for_action(host, payload).await?;
     if !studio.accepts(payload) || !state::save(host, studio, json!({"selected_file":path})).await?
     {
         return Ok(stale());

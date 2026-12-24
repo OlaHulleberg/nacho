@@ -13,18 +13,19 @@ impl Provider {
     }
 }
 
-pub(super) async fn load<H: Host>(host: &H, ext: &ShellExtRes, slot: &str) -> Vec<UiNode> {
+pub(super) async fn load<H: Host>(host: &H, slots: &ShellSlots, slot: &str) -> Vec<UiNode> {
+    let ext = &slots.extensions;
     let providers: Vec<_> = ext
         .slot_providers
         .iter()
         .filter(|p| p.slot == slot)
         .collect();
     if providers.iter().filter(|p| p.updates()).count() < 2 {
-        return load_optional_shell_slot(host, ext, slot).await;
+        return load_optional_shell_slot(host, slots, slot).await;
     }
     let mixed = ext.slot_surfaces.iter().any(|s| s["slot"] == slot);
     let mut nodes = if mixed {
-        load_shell_slot(host, slot).await
+        load_shell_slot(host, slots, slot).await
     } else {
         Vec::new()
     };
@@ -38,7 +39,7 @@ pub(super) async fn load<H: Host>(host: &H, ext: &ShellExtRes, slot: &str) -> Ve
             host,
             &provider.service,
             "render_ui",
-            &json!({"slot":slot}),
+            &slots.request(slot),
         )
         .await
         else {

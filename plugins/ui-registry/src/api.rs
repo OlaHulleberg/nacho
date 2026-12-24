@@ -2,7 +2,8 @@ use nacho_contracts::services;
 use nacho_contracts::topics;
 use nacho_contracts::ui::{
     RegisterKeybindingsReq, RegisterUiProviderReq, SetLayoutPatchReq, SetThemePatchReq,
-    UiActionReq, UiActionRes, UiSurface, UiUpdateReq, UiUpdateRes, UnregisterPluginUiReq,
+    UiActionReq, UiActionRes, UiClientRequest, UiSurface, UiUpdateReq, UiUpdateRes,
+    UnregisterPluginUiReq,
 };
 use serde_json::{Value, json};
 
@@ -26,8 +27,8 @@ pub(crate) async fn dispatch<H: Host>(
         "set_layout_patch" => set_layout_patch(host, decode(input)?).await,
         "register_keybindings" => register_keybindings(host, decode(input)?).await,
         "unregister_plugin" => unregister_plugin(host, decode(input)?).await,
-        "get_snapshot" => get_snapshot(host, &input).await,
-        "get_update" => get_update(host, decode(input).unwrap_or_default()).await,
+        "get_snapshot" => get_snapshot(host, query(input)?).await,
+        "get_update" => get_update(host, query(input)?).await,
         "dispatch_action" => dispatch_action(host, decode(input)?).await,
         _ => Err(unknown(service, method)),
     }
@@ -124,25 +125,36 @@ async fn unregister_plugin<H: Host>(
     Ok(Value::Null)
 }
 
-async fn get_snapshot<H: Host>(host: &H, input: &Value) -> Result<Value, HostError> {
-    let include_surfaces = input
-        .get("include_surfaces")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    encode(&snapshot::build(host, include_surfaces).await?)
+pub(crate) fn query(input: Value) -> Result<UiClientRequest<UiUpdateReq>, HostError> {
+    Ok(decode::<Option<UiClientRequest<UiUpdateReq>>>(input)?.unwrap_or_default())
 }
 
-async fn get_update<H: Host>(host: &H, request: UiUpdateReq) -> Result<Value, HostError> {
-    let include_surfaces = request.include_surfaces.unwrap_or(false);
-    let built = snapshot::build(host, include_surfaces).await?;
+async fn get_snapshot<H: Host>(
+    host: &H,
+    query: UiClientRequest<UiUpdateReq>,
+) -> Result<Value, HostError> {
+    let include_surfaces = query.request.include_surfaces.unwrap_or(true);
+    encode(&snapshot::build(host, include_surfaces, query.client_context).await?)
+}
+
+async fn get_update<H: Host>(
+    host: &H,
+    query: UiClientRequest<UiUpdateReq>,
+) -> Result<Value, HostError> {
+    let include_surfaces = query.request.include_surfaces.unwrap_or(false);
+    let built = snapshot::build(host, include_surfaces, query.client_context).await?;
     encode(&UiUpdateRes::Snapshot {
         snapshot: Box::new(built),
     })
 }
 
-async fn dispatch_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
+async fn dispatch_action<H: Host>(
+    host: &H,
+    action: UiClientRequest<UiActionReq>,
+) -> Result<Value, HostError> {
+    let request = &action.request;
     let output = host
-        .call(&request.service, "ui_action", encode(&request)?)
+        .call(&request.service, "ui_action", encode(&action)?)
         .await?;
     let response: UiActionRes = decode(output)?;
     if request.action_id == "download_file" {

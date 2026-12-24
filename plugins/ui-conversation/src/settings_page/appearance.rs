@@ -1,7 +1,14 @@
 use super::*;
+use nacho_contracts::ui::UiFormFactor;
 
-pub(super) fn section(studio: &StudioState) -> UiNode {
-    let heading = section_title("Appearance", "Choose a reading theme and window style.");
+pub(super) fn section(studio: &StudioState, client_context: Option<&UiClientContext>) -> UiNode {
+    let mobile = client_context.is_some_and(|context| context.form_factor == UiFormFactor::Mobile);
+    let subtitle = if mobile {
+        "Choose a reading theme and artwork."
+    } else {
+        "Choose a reading theme and window style."
+    };
+    let heading = section_title("Appearance", subtitle);
     let themes = nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -13,15 +20,11 @@ pub(super) fn section(studio: &StudioState) -> UiNode {
             theme_choice(studio, "dark", "Night"),
         ],
     );
-    let titlebar_row = toggle_setting_row(ToggleRowSpec {
-        id: "settings-system-titlebar",
-        title: "System titlebar",
-        subtitle: "Desktop only. Use the window controls supplied by your operating system.",
-        payload: json!({}),
-        checked: studio.use_system_titlebar,
-        service: "service.ui.shell",
-        action_id: "set_system_titlebar",
-    });
+    let mut rows = Vec::new();
+    if !mobile {
+        rows.push(group_row(vec![titlebar_row(studio)]));
+        rows.push(UiNode::Divider);
+    }
     let artwork = toggle_setting_row(ToggleRowSpec {
         id: "settings-artwork",
         title: "Landscape artwork",
@@ -31,14 +34,8 @@ pub(super) fn section(studio: &StudioState) -> UiNode {
         service: SERVICE,
         action_id: "set_artwork",
     });
-    let card = nodes::boxed(
-        settings_group_style(),
-        vec![
-            group_row(vec![titlebar_row]),
-            UiNode::Divider,
-            group_row(vec![artwork]),
-        ],
-    );
+    rows.push(group_row(vec![artwork]));
+    let card = nodes::boxed(settings_group_style(), rows);
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
@@ -47,6 +44,18 @@ pub(super) fn section(studio: &StudioState) -> UiNode {
         },
         vec![heading, themes, card],
     )
+}
+
+fn titlebar_row(studio: &StudioState) -> UiNode {
+    toggle_setting_row(ToggleRowSpec {
+        id: "settings-system-titlebar",
+        title: "System titlebar",
+        subtitle: "Desktop only. Use the window controls supplied by your operating system.",
+        payload: json!({}),
+        checked: studio.use_system_titlebar,
+        service: "service.ui.shell",
+        action_id: "set_system_titlebar",
+    })
 }
 
 fn theme_choice(studio: &StudioState, mode: &str, label: &str) -> UiNode {

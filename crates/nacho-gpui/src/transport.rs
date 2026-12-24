@@ -12,11 +12,53 @@ use tokio::sync::mpsc;
 use crate::client::{ClientError, FileUpload, upload_file};
 pub use nacho_host_local::client::{LaunchMode, UiTransport, parse_launch_args};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RefreshSignal {
-    Event(Instant),
-    ActionStarted(Instant),
-    ActionFinished { snapshot_started: Instant },
+use crate::app::RefreshSignal;
+use crate::{UiBackend, UiFuture};
+use nacho_contracts::ui::{UiActionReq, UiActionRes, UiClientContext, UiSnapshot, UiUpdateRes};
+
+impl UiBackend for UiTransport {
+    fn get_ui_snapshot(&self, client: UiClientContext) -> UiFuture<'_, UiSnapshot> {
+        Box::pin(async move {
+            self.get_ui_snapshot_with_context(&client)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn get_ui_update(
+        &self,
+        since: Option<u64>,
+        client: UiClientContext,
+    ) -> UiFuture<'_, UiUpdateRes> {
+        Box::pin(async move {
+            match self.get_ui_update_with_context(since, &client).await {
+                Err(ClientError::Kernel(msg))
+                    if msg.contains("unknown_method") || msg.contains("unsupported") =>
+                {
+                    Ok(UiUpdateRes::Snapshot {
+                        snapshot: Box::new(
+                            self.get_ui_snapshot_with_context(&client)
+                                .await
+                                .map_err(|e| e.to_string())?,
+                        ),
+                    })
+                }
+                other => other.map_err(|e| e.to_string()),
+            }
+        })
+    }
+
+    fn dispatch_ui_action(
+        &self,
+        req: UiActionReq,
+        client: UiClientContext,
+    ) -> UiFuture<'_, UiActionRes> {
+        Box::pin(async move {
+            self.dispatch_ui_action_with_context(&req, &client)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
 }
 
 pub async fn recovery_notice(transport: &UiTransport) -> Option<String> {
@@ -24,8 +66,10 @@ pub async fn recovery_notice(transport: &UiTransport) -> Option<String> {
         return None;
     };
     let request = kernel.call_service(services::KERNEL_CONTROL, "status", Payload::empty());
-    let response =
-        tokio::time::timeout(std::time::Duration::from_secs(1), request).await.ok()?.ok()?;
+    let response = tokio::time::timeout(std::time::Duration::from_secs(1), request)
+        .await
+        .ok()?
+        .ok()?;
     let status: serde_json::Value = response.parse_json().ok()?;
     let reports = status.get("plugin_recovery")?.as_array()?;
     let first = reports.first()?.as_str()?.split(':').next()?;
@@ -47,7 +91,16 @@ pub async fn upload_file_path(
     mime_type: &str,
 ) -> Result<AttachmentRef, ClientError> {
     let bytes = read_file_bounded(path).await?;
-    upload_file_bytes(transport, FileUpload { scope_id, name, mime_type, bytes }).await
+    upload_file_bytes(
+        transport,
+        FileUpload {
+            scope_id,
+            name,
+            mime_type,
+            bytes,
+        },
+    )
+    .await
 }
 
 pub async fn upload_file_bytes(
@@ -64,16 +117,21 @@ pub async fn upload_file_bytes(
                 staged_name: None,
             };
             let input = Payload::json(&req).map_err(|err| ClientError::Decode(err.to_string()))?;
-            let payload = kernel.call_service(services::FILE_STORE, "put", input).await?;
-            payload.parse_json().map_err(|err| ClientError::Decode(err.to_string()))
+            let payload = kernel
+                .call_service(services::FILE_STORE, "put", input)
+                .await?;
+            payload
+                .parse_json()
+                .map_err(|err| ClientError::Decode(err.to_string()))
         }
         UiTransport::Remote { client, endpoint } => upload_file(client, endpoint, file).await,
     }
 }
 
 async fn read_file_bounded(path: &Path) -> Result<Vec<u8>, ClientError> {
-    let file =
-        tokio::fs::File::open(path).await.map_err(|err| ClientError::Network(err.to_string()))?;
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|err| ClientError::Network(err.to_string()))?;
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)

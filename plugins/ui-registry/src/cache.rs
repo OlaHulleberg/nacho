@@ -1,9 +1,12 @@
+#[cfg(any(test, target_os = "wasi"))]
+mod versions;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use nacho_contracts::ui::{
-    UiPatch, UiPatchEvent, UiPatchOp, UiRenderReq, UiSlotUpdatedEvent, UiSnapshot, UiSurface,
-    UiUpdateRes, apply_patch_ops, coalesce_patch_ops,
+    UiClientContext, UiPatch, UiPatchEvent, UiPatchOp, UiRenderReq, UiSlotUpdatedEvent, UiSnapshot,
+    UiSurface, UiUpdateRes, apply_patch_ops, coalesce_patch_ops,
 };
 use serde_json::Value;
 
@@ -74,6 +77,9 @@ pub(crate) struct CompletedBuild {
 
 pub(crate) struct RegistryCache {
     version: u64,
+    #[cfg(any(test, target_os = "wasi"))]
+    version_block_end: u64,
+    client_context: Option<UiClientContext>,
     meta: Option<CachedMeta>,
     rendered_providers: BTreeMap<String, UiSurface>,
     dirty: DirtyState,
@@ -85,6 +91,9 @@ impl RegistryCache {
     pub(crate) fn new() -> Self {
         Self {
             version: 1,
+            #[cfg(any(test, target_os = "wasi"))]
+            version_block_end: 0,
+            client_context: None,
             meta: None,
             rendered_providers: BTreeMap::new(),
             dirty: DirtyState::Full { refresh_meta: true },
@@ -95,6 +104,7 @@ impl RegistryCache {
 
     pub(crate) fn reset(&mut self) {
         self.version += 1;
+        self.client_context = None;
         self.meta = None;
         self.rendered_providers.clear();
         self.dirty = DirtyState::Full { refresh_meta: true };
@@ -340,8 +350,12 @@ impl RegistryCache {
         }
     }
 
-    pub(crate) fn try_get_snapshot_bytes(&mut self, include_surfaces: bool) -> Option<Vec<u8>> {
-        if self.dirty != DirtyState::Clean {
+    pub(crate) fn try_get_snapshot_bytes(
+        &mut self,
+        include_surfaces: bool,
+        client_context: Option<&UiClientContext>,
+    ) -> Option<Vec<u8>> {
+        if self.client_context.as_ref() != client_context || self.dirty != DirtyState::Clean {
             return None;
         }
         let snap = self.snapshot.as_mut()?;
@@ -361,8 +375,9 @@ impl RegistryCache {
         &mut self,
         since_version: Option<u64>,
         include_surfaces: bool,
+        client_context: Option<&UiClientContext>,
     ) -> Option<Vec<u8>> {
-        if self.dirty != DirtyState::Clean {
+        if self.client_context.as_ref() != client_context || self.dirty != DirtyState::Clean {
             return None;
         }
         let (snap_version, built_at_ms, snap_include) = {
@@ -406,8 +421,9 @@ impl RegistryCache {
         &self,
         since_version: Option<u64>,
         include_surfaces: bool,
+        client_context: Option<&UiClientContext>,
     ) -> Option<UiUpdateRes> {
-        if self.dirty != DirtyState::Clean {
+        if self.client_context.as_ref() != client_context || self.dirty != DirtyState::Clean {
             return None;
         }
         let snap = self.snapshot.as_ref()?;
@@ -457,7 +473,12 @@ impl RegistryCache {
         })
     }
 
-    pub(crate) fn plan_build(&self) -> BuildPlan {
+    pub(crate) fn plan_build(&mut self, client_context: Option<UiClientContext>) -> BuildPlan {
+        if self.client_context != client_context {
+            self.client_context.clone_from(&client_context);
+            self.rendered_providers.clear();
+            self.on_domain_invalidation(false);
+        }
         let cached_meta = self
             .meta
             .as_ref()
@@ -476,9 +497,16 @@ impl RegistryCache {
                 UiRenderReq {
                     dirty_slots: slots.iter().cloned().collect(),
                     dirty_plugins: plugins.iter().cloned().collect(),
+                    client_context,
                 },
             ),
-            _ => (None, UiRenderReq::default()),
+            _ => (
+                None,
+                UiRenderReq {
+                    client_context,
+                    ..UiRenderReq::default()
+                },
+            ),
         };
         BuildPlan {
             version: self.version,

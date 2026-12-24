@@ -21,7 +21,7 @@ fn field_id(studio: &StudioState) -> String {
     format!("workspace_path-{}", revision(studio))
 }
 
-pub(super) fn section(projects: &ProjectsView, studio: &StudioState) -> UiNode {
+pub(super) fn section(projects: &ProjectsView, studio: &StudioState, mobile: bool) -> UiNode {
     let pending = removal::pending(studio);
     let mut rows = Vec::new();
     for project in &projects.projects {
@@ -34,13 +34,24 @@ pub(super) fn section(projects: &ProjectsView, studio: &StudioState) -> UiNode {
             rows.push(removal::confirmation(project, studio));
         }
     }
-    let mut children = vec![
-        section_title(
-            "Local Workspaces",
-            "Add folders here, then choose a workspace in New Thread.",
-        ),
-        add_row(studio),
-    ];
+    let mut children = if mobile {
+        vec![section_title(
+            "Workspaces",
+            if rows.is_empty() {
+                "No workspaces are available. Add folders on desktop."
+            } else {
+                "Choose a workspace when starting a new thread. Add folders on desktop."
+            },
+        )]
+    } else {
+        vec![
+            section_title(
+                "Local Workspaces",
+                "Add folders here, then choose a workspace in New Thread.",
+            ),
+            add_row(studio),
+        ]
+    };
     if !rows.is_empty() {
         children.push(nodes::boxed(settings_group_style(), rows));
     }

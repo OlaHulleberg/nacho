@@ -12,11 +12,12 @@ use gpui::{
 use gpui_component::Icon;
 use nacho_contracts::ui::{ImageFit, ImageSourceSpec, UiActionReq, UiNode};
 
-use crate::assets::resolve_icon_path;
+use crate::assets::{resolve_icon_path, self_contained_svg};
 use crate::media::{LightboxEntry, image_format_from_mime};
 use crate::theme::NachoPalette;
 use crate::ui_renderer::RenderCtx;
 
+#[cfg(any(feature = "desktop", test))]
 const MAX_PENDING_PREVIEWS: usize = 4;
 const MAX_REMOTE_ENTRIES: usize = 256;
 const MAX_REMOTE_BYTES: usize = 64 * 1024 * 1024;
@@ -59,6 +60,7 @@ impl RemoteImageCache {
         Some(entry.state.clone())
     }
 
+    #[cfg(any(feature = "desktop", test))]
     pub(crate) fn previews_busy(&self) -> bool {
         self.entries
             .values()
@@ -67,6 +69,7 @@ impl RemoteImageCache {
             .is_some()
     }
 
+    #[cfg(any(feature = "desktop", test))]
     pub(crate) fn clear_failure(&mut self, key: &str) {
         if matches!(self.lookup(key), Some(RemoteImageState::Failed)) {
             self.entries.remove(key);
@@ -138,11 +141,93 @@ pub fn validate_remote_url(raw: &str) -> bool {
     trimmed.starts_with("https://") || trimmed.starts_with("http://")
 }
 
+#[derive(Clone)]
+struct MarkdownImage {
+    runtime: tokio::runtime::Handle,
+    uri: gpui::SharedUri,
+}
+
+impl std::hash::Hash for MarkdownImage {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.runtime.id().hash(state);
+        self.uri.hash(state);
+    }
+}
+
+impl gpui::Asset for MarkdownImage {
+    type Source = Self;
+    type Output = Result<Arc<gpui::RenderImage>, gpui::ImageCacheError>;
+
+    fn load(
+        source: Self,
+        cx: &mut gpui::App,
+    ) -> impl Future<Output = Self::Output> + Send + 'static {
+        let renderer = cx.svg_renderer();
+        async move {
+            let url = source.uri.as_ref();
+            let image = if validate_remote_url(url) {
+                source
+                    .runtime
+                    .spawn(fetch_remote_image(url.to_owned()))
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                embedded_image(url)
+            };
+            image
+                .ok_or_else(|| gpui::ImageCacheError::Asset("Image unavailable".into()))?
+                .to_image_data(renderer)
+                .map_err(Into::into)
+        }
+    }
+}
+
+pub(crate) fn markdown_images(
+    runtime: &tokio::runtime::Runtime,
+) -> impl Fn(&gpui::SharedUri) -> gpui::ImageSource + Send + Sync + 'static + use<> {
+    let runtime = runtime.handle().clone();
+    move |uri| {
+        let url: &str = uri.as_ref();
+        if !validate_remote_url(url) && !url.starts_with("data:image/") {
+            return "icons/image-off.svg".into();
+        }
+        let source = MarkdownImage {
+            runtime: runtime.clone(),
+            uri: uri.clone(),
+        };
+        gpui::ImageSource::Custom(Arc::new(move |window, cx| {
+            window.use_asset::<MarkdownImage>(&source, cx)
+        }))
+    }
+}
+
+fn embedded_image(url: &str) -> Option<Arc<Image>> {
+    if url.len() > MAX_SINGLE_IMAGE_BYTES * 3 {
+        return None;
+    }
+    let data = data_url::DataUrl::process(url).ok()?;
+    let mime = data.mime_type();
+    if mime.type_ != "image" {
+        return None;
+    }
+    let (bytes, _) = data.decode_to_vec().ok()?;
+    let format = detect_image_format(Some(&format!("image/{}", mime.subtype)), &bytes)?;
+    Some(Arc::new(Image::from_bytes(format, bytes)))
+}
+
+fn svg_format(bytes: &[u8]) -> Option<ImageFormat> {
+    self_contained_svg(std::str::from_utf8(bytes).ok()?).then_some(ImageFormat::Svg)
+}
+
 pub fn detect_image_format(content_type: Option<&str>, bytes: &[u8]) -> Option<ImageFormat> {
+    if bytes.is_empty() || bytes.len() > MAX_SINGLE_IMAGE_BYTES {
+        return None;
+    }
     if let Some(ct) = content_type {
         let base = ct.split(';').next().unwrap_or(ct).trim();
         if base.eq_ignore_ascii_case("image/svg+xml") {
-            return Some(ImageFormat::Svg);
+            return svg_format(bytes);
         }
         if let Some(fmt) = image_format_from_mime(base) {
             return Some(fmt);
@@ -160,9 +245,11 @@ pub fn detect_image_format(content_type: Option<&str>, bytes: &[u8]) -> Option<I
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Some(ImageFormat::Webp);
     }
-    let head = std::str::from_utf8(&bytes[..bytes.len().min(64)]).ok()?.trim();
+    let head = std::str::from_utf8(&bytes[..bytes.len().min(64)])
+        .ok()?
+        .trim();
     if head.starts_with("<svg") || head.starts_with("<?xml") {
-        return Some(ImageFormat::Svg);
+        return svg_format(bytes);
     }
     None
 }
@@ -172,12 +259,12 @@ async fn fetch_remote_image(url: String) -> Option<Arc<Image>> {
         .timeout(FETCH_TIMEOUT)
         .build()
         .ok()?;
-    let response = client.get(&url).send().await.ok()?;
+    let mut response = client.get(&url).send().await.ok()?;
     if !response.status().is_success() {
         return None;
     }
     if let Some(len) = response.content_length()
-        && len as usize > MAX_SINGLE_IMAGE_BYTES
+        && len > MAX_SINGLE_IMAGE_BYTES as u64
     {
         return None;
     }
@@ -186,12 +273,18 @@ async fn fetch_remote_image(url: String) -> Option<Arc<Image>> {
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let bytes = response.bytes().await.ok()?;
-    if bytes.is_empty() || bytes.len() > MAX_SINGLE_IMAGE_BYTES {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > MAX_SINGLE_IMAGE_BYTES - bytes.len() {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.is_empty() {
         return None;
     }
     let format = detect_image_format(content_type.as_deref(), &bytes)?;
-    Some(Arc::new(Image::from_bytes(format, bytes.to_vec())))
+    Some(Arc::new(Image::from_bytes(format, bytes)))
 }
 
 struct ImageRenderSpec<'a> {
@@ -206,7 +299,12 @@ struct ImageRenderSpec<'a> {
 }
 
 fn download_request(id: &str, source: &ImageSourceSpec) -> Option<UiActionReq> {
-    let ImageSourceSpec::Download { service, plugin_id, payload } = source else {
+    let ImageSourceSpec::Download {
+        service,
+        plugin_id,
+        payload,
+    } = source
+    else {
         return None;
     };
     Some(UiActionReq {
@@ -261,7 +359,7 @@ fn gallery_preview(
     if let Some(image) = holder.read(rctx.cx).get() {
         return RemoteImageState::Ready(Arc::clone(image));
     }
-    let state = rctx.app.download_preview(request.clone(), rctx.cx);
+    let state = resolve_image_source(rctx, spec, source);
     if let RemoteImageState::Ready(image) = &state {
         let _ = holder.read(rctx.cx).set(Arc::clone(image));
     }
@@ -291,7 +389,10 @@ pub(crate) fn lightbox_group(
                 image,
             }),
             RemoteImageState::Loading => Err(render_placeholder(&spec, rctx.palette, false)),
+            #[cfg(feature = "desktop")]
             RemoteImageState::Failed => Err(failed_preview(rctx, &spec, key)),
+            #[cfg(not(feature = "desktop"))]
+            RemoteImageState::Failed => Err(render_placeholder(&spec, rctx.palette, true)),
         };
         entries.push(entry);
     }
@@ -303,6 +404,7 @@ pub(crate) fn lightbox_group(
     ))
 }
 
+#[cfg(feature = "desktop")]
 fn failed_preview(
     rctx: &mut RenderCtx<'_, '_>,
     spec: &ImageRenderSpec<'_>,
@@ -422,7 +524,9 @@ fn resolve_image_source(
             use std::hash::{DefaultHasher, Hash, Hasher};
             let mut hash = DefaultHasher::new();
             (mime_type, data_base64).hash(&mut hash);
-            let scale_height = (spec.fit == ImageFit::Cover).then_some(spec.height).flatten();
+            let scale_height = (spec.fit == ImageFit::Cover)
+                .then_some(spec.height)
+                .flatten();
             let cache_key = format!("img-b64:{}:{scale_height:?}", hash.finish());
             if let Some(cached) = rctx.app.image_cache.get(&cache_key) {
                 return RemoteImageState::Ready(Arc::clone(cached));
@@ -443,10 +547,15 @@ fn resolve_image_source(
             RemoteImageState::Ready(image)
         }
         ImageSourceSpec::Url { url } => resolve_remote_url(rctx, url),
-        ImageSourceSpec::Download { .. } => spec.download.clone().map_or(
-            RemoteImageState::Failed,
-            |req| rctx.app.download_preview(req, rctx.cx),
-        ),
+        #[cfg(not(feature = "desktop"))]
+        ImageSourceSpec::Download { .. } => RemoteImageState::Failed,
+        #[cfg(feature = "desktop")]
+        ImageSourceSpec::Download { .. } => spec
+            .download
+            .clone()
+            .map_or(RemoteImageState::Failed, |req| {
+                rctx.app.download_preview(req, rctx.cx)
+            }),
     }
 }
 
@@ -455,8 +564,8 @@ fn scale_pixel_art(bytes: Vec<u8>, height: Option<u16>) -> Vec<u8> {
     let Some(target) = height.map(u32::from) else {
         return bytes;
     };
-    let Ok(reader) =
-        image::ImageReader::with_format(std::io::Cursor::new(&bytes), Format::Png).into_dimensions()
+    let Ok(reader) = image::ImageReader::with_format(std::io::Cursor::new(&bytes), Format::Png)
+        .into_dimensions()
     else {
         return bytes;
     };
@@ -610,18 +719,48 @@ fn render_placeholder(
         .into_any_element()
 }
 
-#[test]
-fn preview_queue_reopens_when_a_download_finishes() {
-    let mut cache = RemoteImageCache::new();
-    for i in 0..MAX_PENDING_PREVIEWS {
-        assert!(!cache.previews_busy());
-        cache.mark_loading(&i.to_string());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markdown_images_never_resolve_local_paths_or_external_svg_references() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let resolve = markdown_images(&runtime);
+        for path in [
+            "relative.jpg",
+            "/local.png",
+            "file:///local.svg",
+            "content://media",
+        ] {
+            assert!(matches!(
+                resolve(&gpui::SharedUri::from(path)),
+                gpui::ImageSource::Resource(gpui::Resource::Embedded(path)) if path == "icons/image-off.svg"
+            ));
+        }
+        let safe = "data:image/svg+xml,%3Csvg%3E%3Cpath/%3E%3C/svg%3E";
+        assert_eq!(embedded_image(safe).unwrap().format, ImageFormat::Svg);
+        let linked = br#"<svg><image href="local.png"/></svg>"#;
+        assert!(detect_image_format(None, linked).is_none());
+        let data = format!("data:image/svg+xml;base64,{}", BASE64.encode(linked));
+        assert!(embedded_image(&data).is_none());
     }
-    assert!(cache.previews_busy());
-    cache.store_result("0", None);
-    assert!(!cache.previews_busy());
-    cache.clear_failure("0");
-    assert!(cache.lookup("0").is_none());
-    cache.clear_failure("1");
-    assert!(matches!(cache.lookup("1"), Some(RemoteImageState::Loading)));
+
+    #[test]
+    fn preview_queue_reopens_when_a_download_finishes() {
+        let mut cache = RemoteImageCache::new();
+        for i in 0..MAX_PENDING_PREVIEWS {
+            assert!(!cache.previews_busy());
+            cache.mark_loading(&i.to_string());
+        }
+        assert!(cache.previews_busy());
+        cache.store_result("0", None);
+        assert!(!cache.previews_busy());
+        cache.clear_failure("0");
+        assert!(cache.lookup("0").is_none());
+        cache.clear_failure("1");
+        assert!(matches!(cache.lookup("1"), Some(RemoteImageState::Loading)));
+    }
 }

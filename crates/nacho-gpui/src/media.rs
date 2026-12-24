@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Read as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -115,6 +116,7 @@ pub fn file_extension_badge(name: &str) -> String {
     }
 }
 
+#[cfg(feature = "desktop")]
 pub fn mime_from_path(path: &Path) -> &'static str {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return "application/octet-stream";
@@ -138,16 +140,29 @@ pub fn mime_from_path(path: &Path) -> &'static str {
     }
 }
 
+#[cfg(feature = "desktop")]
 pub fn preview_image_from_path(path: &Path) -> Option<Arc<Image>> {
     let (format, _) = image_format_from_path(path)?;
-    let meta = std::fs::metadata(path).ok()?;
-    if meta.len() == 0 || meta.len() > MAX_IMAGE_BYTES as u64 {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
-    Some(Arc::new(Image::from_bytes(format, bytes)))
+    Some(Arc::new(Image::from_bytes(format, read_image(path)?)))
 }
 
+fn read_image(path: &Path) -> Option<Vec<u8>> {
+    let file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_IMAGE_BYTES as u64 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_IMAGE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    Some(bytes)
+}
+
+#[cfg(feature = "desktop")]
 pub fn clipboard_image_parts(source: &Image) -> Option<(String, &'static str, Vec<u8>)> {
     let (ext, mime) = extension_for_format(source.format())?;
     let bytes = source.bytes();
@@ -179,10 +194,7 @@ pub fn from_clipboard_image(source: &Image, id: String) -> Option<PendingImage> 
 
 pub fn from_path(path: &Path, id: String) -> Option<PendingImage> {
     let (format, mime) = image_format_from_path(path)?;
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
-        return None;
-    }
+    let bytes = read_image(path)?;
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -224,7 +236,10 @@ pub fn strip_token_id(
     let current = state.content();
     let text = current.text().as_ref();
     let spans = current.tokens();
-    if !spans.iter().any(|span| span.token().id().as_ref() == token_id) {
+    if !spans
+        .iter()
+        .any(|span| span.token().id().as_ref() == token_id)
+    {
         return;
     }
     let mut next_text = String::with_capacity(text.len());

@@ -16,7 +16,7 @@ pub fn fallbacks() -> FontFallbacks {
     FONTS.clone()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 pub fn install(text: &gpui::TextSystem) {
     let bytes = include_bytes!("../../../../assets/fonts/NachoColorEmoji.ttf");
     if let Err(err) = text.add_fonts(vec![std::borrow::Cow::Borrowed(bytes)]) {

@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::api;
 use crate::cache::SlotCache;
-use crate::extensions::{self, CachedSlotMeta, RenderSlotReq, RenderSlotRes};
+use crate::extensions;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 use crate::render;
@@ -89,48 +89,24 @@ impl ShellPlugin {
         Ok(legacy_slots)
     }
 
-    fn load_meta(&self, host: &WasmHost) -> Result<(u64, CachedSlotMeta), PluginError> {
-        let (version, cached) = {
-            let cache = self.lock_cache();
-            (cache.version(), cache.cached_meta())
-        };
-        let meta = match cached {
-            Some(meta) => meta,
-            None => poll_once(extensions::load_slot_meta(host))?.map_err(plugin_error)?,
-        };
-        Ok((version, meta))
-    }
-
     fn render_window(&self, host: &WasmHost, input: &Payload) -> Result<Payload, PluginError> {
         self.sync_from_storage(host)?;
         let req = if input.body.is_empty() {
             UiRenderReq::default()
         } else {
-            input.parse_json::<UiRenderReq>().unwrap_or_default()
+            input
+                .parse_json::<Option<UiRenderReq>>()?
+                .unwrap_or_default()
         };
-        self.lock_cache().apply_render_req(&req);
-        let (version, meta) = self.load_meta(host)?;
-        let surface = poll_once(render::window_cached(host, &meta, &self.cache, version))?
-            .map_err(plugin_error)?;
-        self.lock_cache().finish_render(version, meta);
+        let surface = poll_once(render::window(host, &self.cache, req))?.map_err(plugin_error)?;
         Payload::json(&surface)
     }
 
     fn render_single_slot(&self, host: &WasmHost, input: &Payload) -> Result<Payload, PluginError> {
         self.sync_from_storage(host)?;
-        let req: RenderSlotReq = input.parse_json()?;
-        if let Some(nodes) = self.lock_cache().slot_if_clean(&req.slot) {
-            return Payload::json(&RenderSlotRes { nodes });
-        }
-        let (version, meta) = self.load_meta(host)?;
-        let nodes = poll_once(render::single_slot(
-            host,
-            &meta,
-            &self.cache,
-            version,
-            &req.slot,
-        ))?;
-        Payload::json(&RenderSlotRes { nodes })
+        let slot = poll_once(render::single_slot(host, &self.cache, input.parse_json()?))?
+            .map_err(plugin_error)?;
+        Payload::json(&slot)
     }
 
     fn list_extensions_cached(&self, host: &WasmHost) -> Result<Payload, PluginError> {

@@ -301,7 +301,7 @@ async fn verify_pending(
     let rendered = start.elapsed();
     eprintln!("Pending user notification in {notified:?}, snapshot in {rendered:?}");
     assert_eq!(draft.matches("\"id\":\"user-pending\"").count(), 1);
-    assert!(draft.contains("\"key\":\"user-turn-0\""));
+    assert!(draft.contains("\"key\":\"user-turn-pending\""));
     assert!(draft.contains(PROMPT) && draft.contains("Starting..."));
     assert_eq!(read(kernel, "loop_pending_user").await?["prompt"], PROMPT);
     let transcript = call(
@@ -324,7 +324,7 @@ async fn verify_user(
     tx.send(event(1, "user_message", PROMPT)).await?;
     notification(rx, topics::UI_UPDATED, "stream_event").await?;
     let recorded = update(kernel, version).await?;
-    assert!(recorded.contains("\"key\":\"user-turn-0\""));
+    assert!(recorded.contains("\"key\":\"user-turn-1\""));
     assert_eq!(recorded.matches("\"id\":\"user-").count(), 1);
     assert!(recorded.contains("\"id\":\"user-1\"") && recorded.contains(PROMPT));
     assert!(read(kernel, "loop_pending_user").await?.is_null());
@@ -344,7 +344,7 @@ async fn verify_stream(
         notification(rx, topics::UI_UPDATED, "stream").await?;
         let live = update(kernel, version).await?;
         assert!(live.contains("assistant-live-stream"));
-        assert!(live.contains("\"key\":\"reply-0\""));
+        assert!(live.contains("\"key\":\"reply-live\""));
         assert!(live.contains(&format!("\"content\":\"{text}\"")));
     }
     verify_steer(kernel, version, followups).await?;
@@ -456,7 +456,7 @@ async fn verify_stream_title(
 
 async fn verify_finish(kernel: &Kernel, version: &mut u64) -> Result<()> {
     let final_view = update(kernel, version).await?;
-    assert!(final_view.contains("\"key\":\"reply-0\""));
+    assert!(final_view.contains("\"key\":\"reply-4\""));
     assert_eq!(final_view.matches("\"id\":\"user-").count(), 1);
     assert!(final_view.contains("\"id\":\"assistant-4\"") && final_view.contains("gold sky"));
     assert!(
@@ -491,6 +491,50 @@ async fn compiled_conversation_streams_during_send_with_native_and_compiled_shel
         let mut rx = rpc.subscribe_notifications();
         let streaming = exercise(&kernel, &mut rx, tx, followups);
         timeout(Duration::from_secs(20), streaming).await??;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compiled_registry_and_shell_refresh_on_a_client_change_at_the_same_width() -> Result<()> {
+    use nacho_contracts::ui::{UiClientContext, UiFormFactor, UiInput, UiUpdateRes, UiViewport};
+    use nacho_host_local::client::UiTransport;
+
+    let (kernel, _rpc) = boot_full_kernel(None).await?;
+    let mut guests = Vec::new();
+    for plugin in ["plugins/ui-registry", "plugins/ui-shell"] {
+        guests.push(kernel.load_instance_bytes(&common::build_wasm(plugin)?)?);
+    }
+    kernel
+        .replace_batch(guests, Arc::new(()), async { Ok(()) }, || Ok(()))
+        .await?;
+    kernel.drain_events().await;
+    let backend = UiTransport::InProcess { kernel };
+    let desktop = UiClientContext {
+        os: "linux".to_owned(),
+        form_factor: UiFormFactor::Desktop,
+        input: UiInput::Pointer,
+        viewport: UiViewport::Compact,
+    };
+    let phone = UiClientContext {
+        os: "android".to_owned(),
+        form_factor: UiFormFactor::Mobile,
+        input: UiInput::Touch,
+        viewport: UiViewport::Compact,
+    };
+    let first = backend.get_ui_snapshot_with_context(&desktop).await?;
+    assert!(first.root.is_some());
+    let mut version = first.version;
+    for client in [&phone, &desktop] {
+        let update = backend
+            .get_ui_update_with_context(Some(version), client)
+            .await?;
+        let UiUpdateRes::Snapshot { snapshot } = update else {
+            return Err("new client needs a fresh tree".into());
+        };
+        assert!(snapshot.root.is_some());
+        assert_ne!(snapshot.version, version);
+        version = snapshot.version;
     }
     Ok(())
 }

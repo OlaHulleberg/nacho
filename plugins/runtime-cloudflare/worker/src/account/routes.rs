@@ -109,6 +109,14 @@ fn query(req: &Request, key: &str) -> Result<Option<String>> {
         .map(|(_, v)| v.into_owned()))
 }
 
+async fn device_model(state: &State, req: &mut Request) -> Result<Value> {
+    let change = body(req, 8192).await?;
+    let result = atomic(state, move |db| db.device_model(change, edge::now()))?;
+    let frame = json!({"type":"changed","rev":result["rev"],"session_id":result["session_id"]});
+    watch::broadcast(state, frame, None);
+    Ok(result)
+}
+
 fn upsert(state: &State, update: Update) -> Result<Value> {
     let sid = update.thread.session_id.clone();
     let root_sid = sid.clone();
@@ -250,6 +258,13 @@ impl Route<'_> {
             ("POST", "/internal/threads/upsert") => {
                 Some(body(self.req, 65_536).await.and_then(|input| upsert(self.state, input)))
             }
+            ("POST", "/internal/device-ui/model") => Some(device_model(self.state, self.req).await),
+            ("POST", "/internal/device-ui") => Some(
+                body(self.req, 4096).await.and_then(|input: Value| {
+                    let id = input["device_id"].as_str().ok_or(DENIED)?;
+                    db.device_ui(id, input["since"].as_i64(), edge::now())
+                }),
+            ),
             ("POST", "/internal/threads/list") => Some(
                 body(self.req, 4096).await.and_then(|input: Value| {
                     let query = input["query"].as_str();

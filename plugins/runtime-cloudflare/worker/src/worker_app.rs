@@ -57,6 +57,9 @@ use stream_cf::{StreamHub, sse_frame};
 
 #[cfg(target_arch = "wasm32")]
 mod boot;
+mod client;
+#[cfg(target_arch = "wasm32")]
+mod device;
 #[cfg(target_arch = "wasm32")]
 mod webhooks;
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -405,7 +408,8 @@ fn attach_public_origin(req: &mut Request, path: &str) -> worker::Result<()> {
         .headers()
         .get("x-nacho-device-id")?
         .is_some();
-    if !authorized_device || !path.starts_with("/sessions/") || path.ends_with("/mcp") {
+    let scoped = path.starts_with("/sessions/") || crate::device_ui::is_path(path);
+    if !authorized_device || !scoped || path.ends_with("/mcp") {
         return Ok(());
     }
     let url = req.url()?;
@@ -511,12 +515,15 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
                 "pool_revisions_v1", "boat_inventory_v1", "pool_busy_v1",
                 "account_sync_v1", "account_watch_v1", "turn_watch_v1",
                 "cloud_updates_v1", "git_smart_http_v1", "cloud_decisions_v1",
-                "integration_settings_v1"
+                "integration_settings_v1", "device_ui_v1"
             ],
             "worker_api": WORKER_API_VERSION,
             "release": release(),
             "version": env!("CARGO_PKG_VERSION"),
         }));
+    }
+    if crate::device_ui::is_path(&path) {
+        return crate::device_ui::route(&env, req).await;
     }
     let Some(name) = object_name(&path) else {
         return not_found_response();
@@ -534,6 +541,7 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
 #[durable_object]
 pub struct NachoSessionDo {
     role: Role,
+    device_ui: Option<Arc<crate::device_ui::DeviceUi>>,
     account_ready: std::cell::Cell<bool>,
     fast_tables_ready: std::cell::Cell<bool>,
     last_turn: Rc<std::cell::Cell<Option<u64>>>,
@@ -711,13 +719,17 @@ impl NachoSessionDo {
             (services::SESSION, "create_session" | "set_title" | "set_archived" | "delete_session") => {
                 Some("id")
             }
-            (services::LOOP, "run_turn" | "resume") => Some("session_id"),
+            (services::SESSION, "append_event") | (services::LOOP, "run_turn" | "resume") => {
+                Some("session_id")
+            }
             _ => None,
         };
         let id = target.and_then(|key| value[key].as_str().map(str::to_owned));
         drop(value);
         let output = kernel.call_service(service, method, input).await?;
-        if let Some(id) = id {
+        if let Some(id) = id
+            && self.owns_name(&id)
+        {
             self.index_thread(&id, method == "delete_session");
         }
         payload_response(output)
@@ -988,15 +1000,13 @@ impl NachoSessionDo {
         payload_response(output)
     }
 
-    async fn ui_snapshot(&self, kernel: &Kernel) -> Result<Response, KernelError> {
-        let output = kernel
-            .call_service(services::UI, "get_snapshot", Payload::empty())
-            .await?;
-        payload_response(output)
-    }
-
-    async fn session_ui_snapshot(&self, kernel: &Kernel) -> Result<Response, KernelError> {
-        let input = Payload::json(&json!({ "include_surfaces": false }))?;
+    async fn ui_snapshot(
+        &self,
+        kernel: &Kernel,
+        req: &Request,
+        include_surfaces: bool,
+    ) -> Result<Response, KernelError> {
+        let input = client::input(req, json!({ "include_surfaces": include_surfaces }))?;
         let output = kernel
             .call_service(services::UI, "get_snapshot", input)
             .await?;
@@ -1010,10 +1020,13 @@ impl NachoSessionDo {
     ) -> Result<Response, KernelError> {
         let url = req.url().map_err(worker_failure)?;
         let since = query_u64(&url, "since");
-        let input = Payload::json(&json!({
-            "since_version": (since > 0).then_some(since),
-            "include_surfaces": false,
-        }))?;
+        let input = client::input(
+            req,
+            nacho_contracts::ui::UiUpdateReq {
+                since_version: (since > 0).then_some(since),
+                include_surfaces: Some(false),
+            },
+        )?;
         let output = kernel
             .call_service(services::UI, "get_update", input)
             .await?;
@@ -1025,7 +1038,8 @@ impl NachoSessionDo {
         kernel: &Kernel,
         req: &mut Request,
     ) -> Result<Response, KernelError> {
-        let input = body_payload(req).await?;
+        let action: nacho_contracts::ui::UiActionReq = read_json(req).await?;
+        let input = client::input(req, action)?;
         let output = kernel
             .call_service(services::UI, "dispatch_action", input)
             .await?;
@@ -1038,7 +1052,7 @@ impl NachoSessionDo {
         }
         let kernel = self.kernel().await?;
         match (req.method().as_ref(), path) {
-            ("GET", "/ui") => self.ui_snapshot(&kernel).await,
+            ("GET", "/ui") => self.ui_snapshot(&kernel, req, true).await,
             ("POST", "/ui/action") => self.ui_action(&kernel, req).await,
             ("GET" | "POST", "/ui/integrations/github") => {
                 crate::github_authority::http::dispatch_settings(
@@ -1197,8 +1211,8 @@ impl NachoSessionDo {
         if let Some(response) = webhooks::dispatch(self, req).await {
             return response;
         }
-        if path == "/internal/output-ticket" && self.role == Role::Session {
-            return crate::output_ticket::resolve(&self.state, req);
+        if let Some(response) = self.device_route(&path, req).await {
+            return response;
         }
         if path.starts_with("/internal/orchestration/") {
             return self.dispatch_orchestration_internal(&path, req).await;
@@ -1266,7 +1280,7 @@ impl NachoSessionDo {
     }
 
     fn remember_origin(&self, req: &Request) {
-        if self.role != Role::Session {
+        if !matches!(self.role, Role::Session | Role::DeviceUi) {
             return;
         }
         let Ok(Some(raw)) = req.headers().get(PUBLIC_ORIGIN_HEADER) else {
@@ -1352,7 +1366,7 @@ impl NachoSessionDo {
             "workspace" => self.get_workspace(kernel, session_id).await,
             "compute/status" => self.compute_status(kernel, session_id).await,
             "changes" => self.remote_changes(kernel, session_id, req).await,
-            "ui" => self.session_ui_snapshot(kernel).await,
+            "ui" => self.ui_snapshot(kernel, req, false).await,
             "ui/update" => self.session_ui_update(kernel, req).await,
             _ => json_response(&json!({ "error": NOT_FOUND }), 404),
         }
@@ -1383,7 +1397,14 @@ impl NachoSessionDo {
 #[cfg(target_arch = "wasm32")]
 impl DurableObject for NachoSessionDo {
     fn new(state: State, env: Env) -> Self {
-        let role = Role::of(&state, &env);
+        let owner = state.id().name().and_then(|name| {
+            name.strip_prefix(crate::device_ui::PREFIX).map(str::to_owned)
+        });
+        let role = if owner.is_some() {
+            Role::DeviceUi
+        } else {
+            Role::of(&state, &env)
+        };
         if role == Role::Account
             && let Ok(pair) = worker::worker_sys::WebSocketRequestResponsePair::new("ping", "pong")
         {
@@ -1400,6 +1421,12 @@ impl DurableObject for NachoSessionDo {
         );
         Self {
             role,
+            device_ui: owner.map(|device| {
+                Arc::new(crate::device_ui::DeviceUi::new(
+                    crate::peer_threads::CfPeerThreads::new(state.clone(), env.clone(), origin.clone()),
+                    device,
+                ))
+            }),
             account_ready: Default::default(),
             fast_tables_ready: Default::default(),
             last_turn: last_turn.clone(),

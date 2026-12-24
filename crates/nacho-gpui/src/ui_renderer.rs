@@ -5,6 +5,7 @@ use crate::app::NachoApp;
 use crate::render_content::render_content_node;
 use crate::render_controls::render_control_node;
 use crate::render_layout::render_layout_node;
+use crate::render_layout::responsive::{Viewport, render_drawer, with_navigation};
 use crate::theme::NachoPalette;
 
 pub struct RenderCtx<'a, 'b> {
@@ -27,8 +28,11 @@ pub fn render_ui_root(
     window: &mut Window,
     cx: &mut Context<'_, NachoApp>,
 ) -> (AnyElement, Vec<AnyElement>) {
+    let viewport = Viewport::of(window, app);
+    let panes = app.pane_state.prepare(root, viewport);
+    let page = app.pane_state.active_page(&panes);
     let titlebar = crate::titlebar::Titlebar::new(
-        root,
+        page.unwrap_or(root),
         app.button_layout,
         app.ui.layout.use_system_titlebar.unwrap_or(false),
         window,
@@ -45,17 +49,32 @@ pub fn render_ui_root(
         virtual_row: None,
         overlays: Some(Vec::new()),
     };
+    let drawer = render_drawer(&mut rctx, &panes);
     let mut content = div()
         .relative()
         .size_full()
         .overflow_hidden()
         .bg(palette.canvas)
         .text_color(palette.text)
-        .child(render_node(&mut rctx, root, "root"));
+        .child(render_node(&mut rctx, page.unwrap_or(root), "root"));
+    if page.is_some()
+        && let UiNode::Box { children, .. } = root
+    {
+        for (index, node) in children.iter().enumerate() {
+            if matches!(node, UiNode::Overlay { .. }) {
+                let _ = render_node(&mut rctx, node, &format!("root-layer-{index}"));
+            }
+        }
+    }
     if !rctx.titlebar.inline() {
         content = content.children(rctx.titlebar.controls(palette, rctx.window.is_maximized()));
     }
-    (content.into_any_element(), rctx.overlays.unwrap_or_default())
+    let content = with_navigation(
+        &mut rctx,
+        content.children(drawer).into_any_element(),
+        &panes,
+    );
+    (content, rctx.overlays.unwrap_or_default())
 }
 
 pub fn render_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
@@ -104,6 +123,16 @@ pub fn render_children(
     path: &str,
     tag: &str,
 ) -> Vec<AnyElement> {
+    render_siblings(rctx, children, path, tag, None)
+}
+
+pub(crate) fn render_siblings(
+    rctx: &mut RenderCtx<'_, '_>,
+    children: &[UiNode],
+    path: &str,
+    tag: &str,
+    remaining: Option<f32>,
+) -> Vec<AnyElement> {
     let depth = rctx.keys.len();
     for child in children {
         if let UiNode::Scroll {
@@ -116,6 +145,11 @@ pub fn render_children(
             rctx.keys.push(key.clone());
         }
     }
+    let viewport = rctx.viewport();
+    let visibility = rctx.app.pane_state.visibility(children, viewport);
+    let media = rctx.media_viewport();
+    let visible =
+        |node: &UiNode| visibility.shows(node) && (remaining.is_some() || media.fits(node));
     let retained = rctx.app.exits.retained_for_parent(
         path,
         children,
@@ -123,25 +157,28 @@ pub fn render_children(
         rctx.cx.reduce_motion(),
     );
     let mut rendered = Vec::with_capacity(children.len() + retained.len());
-    let mut ret_iter = retained.into_iter().peekable();
+    let mut ret_iter = retained
+        .into_iter()
+        .filter(|(_, _, node)| visible(node))
+        .peekable();
     for (idx, child) in children.iter().enumerate() {
         while let Some((ret_idx, _, _)) = ret_iter.peek()
             && *ret_idx <= idx
         {
             if let Some((_, ret_key, ret_node)) = ret_iter.next() {
                 let ret_path = format!("{path}-{tag}k:{ret_key}");
-                rendered.push(render_node(rctx, &ret_node, &ret_path));
+                rendered.push(rctx.render_in_pane(&ret_node, &ret_path, remaining));
             }
         }
-        if matches!(child, UiNode::WindowControls) && !rctx.titlebar.inline() {
+        if !visible(child) || (matches!(child, UiNode::WindowControls) && !rctx.titlebar.inline()) {
             continue;
         }
         let child_path = crate::app::exits::child_segment(child, path, tag, idx);
-        rendered.push(render_node(rctx, child, &child_path));
+        rendered.push(rctx.render_in_pane(child, &child_path, remaining));
     }
     for (_, ret_key, ret_node) in ret_iter {
         let ret_path = format!("{path}-{tag}k:{ret_key}");
-        rendered.push(render_node(rctx, &ret_node, &ret_path));
+        rendered.push(rctx.render_in_pane(&ret_node, &ret_path, remaining));
     }
     rctx.keys.truncate(depth);
     rendered

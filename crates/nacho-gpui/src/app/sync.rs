@@ -1,29 +1,26 @@
+#[cfg(feature = "desktop")]
 mod downloads;
 
 use std::collections::HashSet;
 use std::future::Future;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, Entity, Focusable as _, KeyDownEvent, Window};
-use gpui_component::input::{InputEvent, InputState};
+use gpui::{Context, Focusable as _, KeyDownEvent, Window};
 use nacho_contracts::ui::{
     UiActionReq, UiActionRes, UiPatchOp, UiSnapshot, UiUpdateRes, apply_patch_op,
 };
-use nacho_host_local::client::{WatchEvent, WatchOptions};
 use serde_json::Value;
-use tokio::sync::{mpsc, watch};
-use tokio_tungstenite::tungstenite::Message;
+use tokio::sync::mpsc;
 
-use crate::client::{ClientError, EndpointKind, NachoClient};
+use super::RefreshSignal;
+use crate::backend::UiClient;
 use crate::render_chat_list::{
     VirtualSyncOutcome, apply_patch_to_virtual_scrolls, sync_virtual_scrolls, take_virtual_scrolls,
 };
 use crate::render_content::build_markdown_style;
 use crate::theme::{NachoPalette, apply_gpui_theme_with_patch};
-use crate::transport::{LaunchMode, RefreshSignal, UiTransport, boot_in_process};
 
 use super::refresh_gate::{RefreshDecision, RefreshGate};
 use super::{ConnectionStatus, NachoApp, ToastItem, resolve_theme_mode};
@@ -39,7 +36,7 @@ fn non_zero_version(version: u64) -> Option<u64> {
 struct ActionCompletion {
     surface_id: String,
     seq: u64,
-    result: Result<UiUpdateRes, ClientError>,
+    result: Result<UiUpdateRes, String>,
     toast: Option<(String, bool)>,
     drafts: Vec<super::drafts::Submission>,
     accepted: bool,
@@ -67,102 +64,31 @@ fn begin_pin(actions: &mut HashSet<String>, req: &UiActionReq, pinned: bool) -> 
 fn finish_background<T>(
     actions: &mut HashSet<String>,
     key: &str,
-    outcome: Result<T, ClientError>,
+    outcome: Result<T, String>,
 ) -> Option<T> {
     actions.remove(key);
     outcome.ok()
 }
 
 impl NachoApp {
-    pub(super) fn begin_initial_sync(&mut self, launch_mode: LaunchMode, cx: &mut Context<Self>) {
-        match launch_mode {
-            LaunchMode::InProcess { db_path, safe_mode } => {
-                self.start_in_process_boot(db_path, safe_mode, cx)
-            }
-            LaunchMode::Remote(_) => self.refresh_snapshot(cx),
-        }
-    }
-
-    fn start_in_process_boot(
-        &mut self,
-        db_path: Option<PathBuf>,
-        safe_mode: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let runtime = Arc::clone(&self.runtime);
-        let notify_tx = self.notify_tx.clone();
-        self.connection = ConnectionStatus::Connecting;
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let result = run_on_tokio(&runtime, async move {
-                let transport = Arc::new(boot_in_process(db_path, safe_mode, notify_tx).await?);
-                let snapshot = fetch_initial_snapshot_with_backoff(&transport).await;
-                let recovery = crate::transport::recovery_notice(&transport).await;
-                Ok((transport, snapshot, recovery))
-            })
-            .await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok((transport, snapshot_res, recovery)) => {
-                        this.transport = Some(transport);
-                        this.apply_snapshot_result(snapshot_res, cx);
-                        if let Some(message) = recovery {
-                            this.push_toast(message, true, cx);
-                        }
-                    }
-                    Err(err) => {
-                        this.connection = ConnectionStatus::Error(err.to_string());
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn on_fallback_enter(
-        &mut self,
-        _: &Entity<InputState>,
-        event: &InputEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if matches!(event, InputEvent::PressEnter { .. }) {
-            self.connect_from_fallback(cx);
-        }
-    }
-
-    pub fn connect_from_fallback(&mut self, cx: &mut Context<Self>) {
-        let Some(input) = self.fallback_endpoint_input.as_ref() else {
-            return;
-        };
-        let raw = input.read(cx).value().trim().to_owned();
-        let endpoint = EndpointKind::from_input(&raw);
-        let client = match self.transport.as_deref() {
-            Some(UiTransport::Remote { client, .. }) => Arc::clone(client),
-            _ => Arc::new(NachoClient::new()),
-        };
-        self.launch_mode = LaunchMode::Remote(endpoint.clone());
-        self.transport = Some(Arc::new(UiTransport::Remote {
-            client,
-            endpoint: endpoint.clone(),
-        }));
-        if let Some(tx) = &self.ws_target_tx {
-            let _ = tx.send(endpoint);
-        }
-        self.refresh_snapshot(cx);
+    pub(super) fn invalidate_snapshot(&mut self) {
+        self.refresh.applied_gen = self.refresh.snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.refresh.synced_version.store(0, Ordering::SeqCst);
+        self.request_update();
     }
 
     pub fn refresh_snapshot(&mut self, cx: &mut Context<Self>) {
-        let Some(transport) = self.transport.as_ref().map(Arc::clone) else {
-            if let LaunchMode::InProcess { db_path, safe_mode } = self.launch_mode.clone() {
-                self.start_in_process_boot(db_path, safe_mode, cx);
-            }
+        if self.injected_backend().is_some() {
+            self.invalidate_snapshot();
+            return;
+        }
+        let Some(transport) = self.backend() else {
+            #[cfg(feature = "desktop")]
+            self.retry_boot(cx);
             return;
         };
         let runtime = Arc::clone(&self.runtime);
-        let seq = self.snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let seq = self.refresh.snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let is_initial = self.ui_root.is_none();
 
         if is_initial {
@@ -236,7 +162,7 @@ impl NachoApp {
         cx: &mut Context<Self>,
     ) {
         let handled = self.try_handle_client_action(&req, cx);
-        let Some(transport) = self.transport.clone().filter(|_| !handled) else {
+        let Some(transport) = self.backend().filter(|_| !handled) else {
             self.finish_submissions(drafts, false);
             return;
         };
@@ -244,22 +170,22 @@ impl NachoApp {
         let track_pending = drafts.is_empty();
         self.begin_dispatched_action(&req, track_pending, cx);
         let runtime = Arc::clone(&self.runtime);
-        let snapshot_gen = Arc::clone(&self.snapshot_gen);
-        let synced_version = Arc::clone(&self.synced_version);
-        let notify_tx = self.notify_tx.clone();
-        let notify_tx_err = self.notify_tx.clone();
+        let snapshot_gen = Arc::clone(&self.refresh.snapshot_gen);
+        let synced_version = Arc::clone(&self.refresh.synced_version);
+        let notify_tx = self.refresh.notify_tx.clone();
+        let notify_tx_err = self.refresh.notify_tx.clone();
         let _ = notify_tx.send(RefreshSignal::ActionStarted(Instant::now()));
         cx.spawn(async move |this, cx| {
             let gen_for_err = Arc::clone(&snapshot_gen);
             let outcome = run_on_tokio(&runtime, async move {
-                let res = transport.dispatch_ui_action(&req).await;
+                let res = transport.dispatch_ui_action(req).await;
                 let toast = extract_action_toast(&res);
                 let accepted = res.as_ref().is_ok_and(|out| out.ok);
                 let snapshot_started = Instant::now();
                 let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 let since = non_zero_version(synced_version.load(Ordering::SeqCst));
                 let update = match res {
-                    Ok(_) => fetch_ui_update(&transport, since).await,
+                    Ok(_) => transport.get_ui_update(since).await,
                     Err(err) => Err(err),
                 };
                 let _ = notify_tx.send(RefreshSignal::ActionFinished { snapshot_started });
@@ -312,6 +238,7 @@ impl NachoApp {
     }
 
     fn finish_dispatched_action(&mut self, done: ActionCompletion, cx: &mut Context<Self>) {
+        #[cfg(feature = "desktop")]
         self.voice.action_finished(&done.surface_id, done.accepted);
         self.pending_actions.remove(&done.surface_id);
         self.pending_since.remove(&done.surface_id);
@@ -341,7 +268,7 @@ impl NachoApp {
     }
 
     pub fn dispatch_pin_action(&mut self, req: UiActionReq, pinned: bool, cx: &mut Context<Self>) {
-        let Some(transport) = self.transport.clone() else {
+        let Some(transport) = self.backend() else {
             return;
         };
         if let Some(key) = begin_pin(&mut self.pending_actions, &req, pinned) {
@@ -351,7 +278,7 @@ impl NachoApp {
     }
 
     pub fn dispatch_background_ui_action(&mut self, req: UiActionReq, cx: &mut Context<Self>) {
-        let Some(transport) = self.transport.clone() else {
+        let Some(transport) = self.backend() else {
             return;
         };
         let key = req.surface_id.clone();
@@ -363,17 +290,17 @@ impl NachoApp {
 
     fn dispatch_background(
         &mut self,
-        transport: Arc<UiTransport>,
+        transport: UiClient,
         req: UiActionReq,
         key: String,
         cx: &mut Context<Self>,
     ) {
         let runtime = Arc::clone(&self.runtime);
-        let snapshot_gen = Arc::clone(&self.snapshot_gen);
-        let synced_version = Arc::clone(&self.synced_version);
+        let snapshot_gen = Arc::clone(&self.refresh.snapshot_gen);
+        let synced_version = Arc::clone(&self.refresh.synced_version);
         cx.spawn(async move |this, cx| {
             let outcome = run_on_tokio(&runtime, async move {
-                let res = transport.dispatch_ui_action(&req).await;
+                let res = transport.dispatch_ui_action(req).await;
                 let toast = extract_action_toast(&res);
                 if !res.as_ref().is_ok_and(|out| {
                     out.ok && out.data.get("changed").and_then(Value::as_bool) != Some(false)
@@ -382,7 +309,7 @@ impl NachoApp {
                 }
                 let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 let since = non_zero_version(synced_version.load(Ordering::SeqCst));
-                let update = fetch_ui_update(&transport, since).await;
+                let update = transport.get_ui_update(since).await;
                 Ok((Some((seq, update)), toast))
             })
             .await;
@@ -450,53 +377,23 @@ impl NachoApp {
         }
     }
 
-    fn download_file(&mut self, req: UiActionReq, cx: &mut Context<Self>) {
-        let Some(name) = nacho_host_local::client::suggested_download_name(&req) else {
-            self.push_toast("Invalid download name", true, cx);
-            return;
-        };
-        let Some(transport) = self.transport.clone() else {
-            self.push_toast("Not connected", true, cx);
-            return;
-        };
-        let home = std::env::home_dir().unwrap_or_default();
-        let downloads = home.join("Downloads");
-        let directory = if downloads.is_dir() { downloads } else { home };
-        let picker = cx.prompt_for_new_path(&directory, Some(name));
-        let runtime = Arc::clone(&self.runtime);
-        cx.spawn(async move |this, cx| {
-            let path = match picker.await {
-                Ok(Ok(Some(path))) => path,
-                Ok(Ok(None)) => return,
-                _ => {
-                    let _ = this.update(cx, |app, cx| app.push_toast("Couldn't open Save As", true, cx));
-                    return;
-                }
-            };
-            let key = req.surface_id.clone();
-            let _ = this.update(cx, |app, cx| app.mark_action_pending(&key, cx));
-            let result = run_on_tokio(&runtime, async move {
-                transport.save_download(&req, &path).await
-            }).await;
-            let _ = this.update(cx, |app, cx| {
-                app.pending_actions.remove(&key);
-                app.pending_since.remove(&key);
-                app.live_pending_actions.remove(&key);
-                match result {
-                    Ok(()) => app.push_toast("File saved", false, cx),
-                    Err(err) => app.push_toast(err.to_string(), true, cx),
-                }
-            });
-        }).detach();
-    }
-
     fn try_handle_client_action(&mut self, req: &UiActionReq, cx: &mut Context<Self>) -> bool {
-        if req.action_id == "open_download" {
-            self.open_download(req.clone(), cx);
+        if self.pane_state.handle_action(req) {
+            self.keyboard(false);
+            cx.notify();
             return true;
         }
-        if req.action_id == "download_file" {
-            self.download_file(req.clone(), cx);
+        if matches!(req.action_id.as_str(), "open_download" | "download_file") {
+            #[cfg(feature = "desktop")]
+            if self.transport().is_some() {
+                if req.action_id == "open_download" {
+                    self.open_download(req.clone(), cx);
+                } else {
+                    self.download_file(req.clone(), cx);
+                }
+                return true;
+            }
+            self.push_toast("File downloads are unavailable on this device.", true, cx);
             return true;
         }
         if req.service == "client.clipboard" {
@@ -506,7 +403,8 @@ impl NachoApp {
             return true;
         }
         if self
-            .composer_submits
+            .drafts
+            .submits
             .iter()
             .any(|(service, action_id)| *service == req.service && *action_id == req.action_id)
         {
@@ -515,75 +413,70 @@ impl NachoApp {
         false
     }
 
-
     pub(super) fn spawn_refresh_loop(
         &self,
         mut notify_rx: mpsc::UnboundedReceiver<RefreshSignal>,
         cx: &mut Context<Self>,
     ) {
         let runtime = Arc::clone(&self.runtime);
-        let snapshot_gen = Arc::clone(&self.snapshot_gen);
-        cx.spawn(async move |this, cx| {
-            let min_gap = Duration::from_millis(12);
-            let mut last_fetch: Option<Instant> = None;
+        let snapshot_gen = Arc::clone(&self.refresh.snapshot_gen);
+        let task = cx.spawn(async move |this, cx| {
             let mut gate = RefreshGate::default();
-            while let Some(first) = notify_rx.recv().await {
-                if let Some(prev) = last_fetch {
-                    let elapsed = prev.elapsed();
-                    if elapsed < min_gap {
-                        cx.background_executor().timer(min_gap - elapsed).await;
-                    }
+            let mut polling = None;
+            let executor = cx.background_executor().clone();
+            while let Some(first) = next_refresh(&mut notify_rx, polling, &executor).await {
+                match wait_until_fetch_ready(&mut gate, &mut notify_rx, first, &executor).await {
+                    None => break,
+                    Some(false) => continue,
+                    Some(true) => {}
                 }
-                let ready = wait_until_fetch_ready(
-                    &mut gate,
-                    &mut notify_rx,
-                    first,
-                    cx.background_executor(),
-                )
-                .await;
-                let Some(true) = ready else {
-                    if ready.is_none() {
-                        break;
-                    }
+                let Ok(target) = this.read_with(cx, |app, _| app.refresh_target()) else {
+                    break;
+                };
+                let Some((transport, since)) = target else {
+                    polling = None;
                     continue;
                 };
-                let Ok((transport, since)) = this.read_with(cx, |this, _| {
-                    (this.transport.clone(), this.sync_since_version())
+                gate.covered_until = Some(Instant::now());
+                let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                let result = run_on_tokio(
+                    &runtime,
+                    async move { transport.get_ui_update(since).await },
+                )
+                .await;
+                let Ok(next) = this.update(cx, |app, cx| {
+                    let changed = app.apply_update_if_newer(seq, result, cx);
+                    if changed {
+                        cx.notify();
+                    }
+                    (app.refresh.window_active && app.injected_backend().is_some()).then(|| {
+                        poll_interval(
+                            &app.connection,
+                            polling,
+                            changed || !app.pending_actions.is_empty(),
+                        )
+                    })
                 }) else {
                     break;
                 };
-                let Some(transport) = transport else {
-                    continue;
-                };
-                last_fetch = Some(Instant::now());
-                gate.covered_until = last_fetch;
-                let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                let result =
-                    run_on_tokio(&runtime, async move { fetch_ui_update(&transport, since).await })
-                        .await;
-                if this
-                    .update(cx, |this, cx| {
-                        if this.apply_update_if_newer(seq, result, cx) {
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
+                polling = next;
             }
-        })
-        .detach();
+        });
+        cx.on_release(move |_, _| drop(task)).detach();
     }
 
-    fn sync_since_version(&self) -> Option<u64> {
-        (self.ui.version > 0 && self.ui_root.is_some()).then_some(self.ui.version)
+    fn refresh_target(&self) -> Option<(UiClient, Option<u64>)> {
+        if !self.refresh.window_active && self.injected_backend().is_some() {
+            return None;
+        }
+        let since = non_zero_version(self.refresh.synced_version.load(Ordering::SeqCst));
+        Some((self.backend()?, since))
     }
 
     fn record_ui_version(&mut self, version: u64) {
         self.ui.version = version;
         if self.ui_root.is_some() {
-            self.synced_version.store(version, Ordering::SeqCst);
+            self.refresh.synced_version.store(version, Ordering::SeqCst);
         }
     }
 
@@ -597,23 +490,31 @@ impl NachoApp {
     fn apply_update_if_newer(
         &mut self,
         seq: u64,
-        result: Result<UiUpdateRes, ClientError>,
+        result: Result<UiUpdateRes, String>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if seq < self.applied_gen {
+        if seq < self.refresh.applied_gen {
             return false;
         }
-        self.applied_gen = seq;
+        self.refresh.applied_gen = seq;
         match result {
             Ok(UiUpdateRes::Unchanged { version }) => {
+                if self.injected_backend().is_some() && version != self.ui.version {
+                    self.refresh_snapshot(cx);
+                    return false;
+                }
                 self.record_ui_version(version);
-                false
+                let recovered = self.connection != ConnectionStatus::Connected;
+                self.connection = ConnectionStatus::Connected;
+                recovered
             }
             Ok(UiUpdateRes::Patch { patch }) => {
                 if self.preview.is_none()
                     && patch.base_version == self.ui.version
+                    && patch.version >= patch.base_version
                     && self.apply_ui_patch_ops(&patch.ops)
                 {
+                    self.connection = ConnectionStatus::Connected;
                     self.record_ui_version(patch.version);
                     self.clear_live_pending_actions();
                     return true;
@@ -645,44 +546,43 @@ impl NachoApp {
     fn apply_snapshot_if_newer(
         &mut self,
         seq: u64,
-        result: Result<UiSnapshot, ClientError>,
+        result: Result<UiSnapshot, String>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if seq < self.applied_gen {
+        if seq < self.refresh.applied_gen {
             return false;
         }
-        self.applied_gen = seq;
+        self.refresh.applied_gen = seq;
         self.apply_snapshot_result(result, cx)
     }
 
-    fn apply_snapshot_result(
+    pub(super) fn apply_snapshot_result(
         &mut self,
-        result: Result<UiSnapshot, ClientError>,
+        result: Result<UiSnapshot, String>,
         cx: &mut Context<Self>,
     ) -> bool {
         match result {
             Ok(mut snapshot) => {
-                let mut next_root = snapshot.root.take();
-                if next_root.is_none() && self.ui_root.is_some() {
-                    self.push_toast(
-                        "UI refresh failed. Keeping the last working view.",
-                        true,
-                        cx,
-                    );
-                    return true;
-                }
-                if next_root.is_none() {
+                let Some(mut next_root) = snapshot.root.take() else {
+                    if self.injected_backend().is_some() {
+                        return self.set_connection_error("No UI is available.".to_owned());
+                    }
+                    if self.ui_root.is_some() {
+                        self.push_toast(
+                            "UI refresh failed. Keeping the last working view.",
+                            true,
+                            cx,
+                        );
+                        return true;
+                    }
                     return self.set_connection_error(EMPTY_ROOT_ERROR.to_owned());
-                }
-                let next_scrolls = next_root
-                    .as_mut()
-                    .map(take_virtual_scrolls)
-                    .unwrap_or_default();
-                if next_root.as_ref().is_some_and(|next| !self.supersedes_preview(next)) {
+                };
+                let next_scrolls = take_virtual_scrolls(&mut next_root);
+                if !self.supersedes_preview(&next_root) {
                     return false;
                 }
                 let theme_changed = self.ui_root.is_none() || self.ui.theme != snapshot.theme;
-                let root_changed = self.ui_root.as_deref() != next_root.as_ref();
+                let root_changed = self.ui_root.as_deref() != Some(&next_root);
                 let scroll_sync = sync_virtual_scrolls(&mut self.virtual_scrolls, next_scrolls);
                 let meta_changed = self.ui.layout != snapshot.layout
                     || self.ui.surfaces != snapshot.surfaces
@@ -708,13 +608,15 @@ impl NachoApp {
                     self.text_view_states.clear();
                 }
                 if root_changed {
-                    self.ui_root = next_root.map(Arc::new);
+                    self.ui_root = Some(Arc::new(next_root));
                 }
-                self.synced_version.store(self.ui.version, Ordering::SeqCst);
+                self.refresh
+                    .synced_version
+                    .store(self.ui.version, Ordering::SeqCst);
                 self.clear_live_pending_actions();
                 true
             }
-            Err(err) => self.set_connection_error(err.to_string()),
+            Err(err) => self.set_connection_error(err),
         }
     }
 
@@ -727,14 +629,59 @@ impl NachoApp {
         true
     }
 
-    fn any_text_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
-        self.text_inputs
-            .values()
-            .any(|state| state.read(cx).focus_handle(cx).is_focused(window))
+    pub(super) fn any_text_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        self.dropdown
+            .search
+            .as_ref()
+            .is_some_and(|state| state.read(cx).focus_handle(cx).is_focused(window))
+            || self
+                .text_inputs
+                .values()
+                .any(|state| state.read(cx).focus_handle(cx).is_focused(window))
             || self
                 .composers
                 .values()
                 .any(|state| state.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    pub fn navigate_back(
+        &mut self,
+        keyboard_visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if keyboard_visible || self.any_text_input_focused(window, cx) {
+            self.focus_handle.focus(window, cx);
+            self.keyboard(false);
+            return true;
+        }
+        if self.lightbox.is_some() {
+            self.close_lightbox(cx);
+            return true;
+        }
+        self.dismiss(cx)
+            || self.layers.dismissal().is_some()
+            || self.return_to_primary_pane(window, cx)
+    }
+
+    fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
+        #[cfg(feature = "desktop")]
+        if self.voice.cancel_native() {
+            cx.notify();
+            return true;
+        }
+        if self.open_context_menu.is_some() {
+            self.close_context_menu(cx);
+        } else if self.dropdown.id.is_some() {
+            self.close_dropdown(cx);
+        } else if let Some(req) = self.layers.dismissal()
+            && !self.pending_actions.contains(&req.surface_id)
+        {
+            self.dispatch_ui_action(req, cx);
+        } else {
+            return false;
+        }
+        true
     }
 
     pub(super) fn on_root_key_down(
@@ -743,35 +690,19 @@ impl NachoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = event.keystroke.key.as_str();
-        let mods = event.keystroke.modifiers;
         if self.lightbox.is_some() {
             return;
         }
-        if key.eq_ignore_ascii_case("escape") {
-            if self.voice.cancel_native() {
-                cx.notify();
+        let key = event.keystroke.key.as_str();
+        let escape = key.eq_ignore_ascii_case("escape");
+        if !escape || !(self.dismiss(cx) || self.return_to_primary_pane(window, cx)) {
+            let mods = event.keystroke.modifiers;
+            let focused = self.any_text_input_focused(window, cx);
+            let Some(binding) =
+                crate::keybindings::match_keybinding(&self.ui.keybindings, key, mods, focused)
+            else {
                 return;
-            }
-            if self.open_context_menu.is_some() {
-                self.close_context_menu(cx);
-                return;
-            }
-            if self.dropdown.id.is_some() {
-                self.close_dropdown(cx);
-                return;
-            }
-            if let Some(req) = self.layers.dismissal()
-                && !self.pending_actions.contains(&req.surface_id)
-            {
-                self.dispatch_ui_action(req, cx);
-                return;
-            }
-        }
-        let input_focused = self.any_text_input_focused(window, cx);
-        if let Some(binding) =
-            crate::keybindings::match_keybinding(&self.ui.keybindings, key, mods, input_focused)
-        {
+            };
             let req = UiActionReq {
                 surface_id: binding.id.clone(),
                 plugin_id: binding.plugin_id.clone(),
@@ -781,47 +712,36 @@ impl NachoApp {
             };
             self.dispatch_ui_action(req, cx);
         }
+        if escape && self.injected_backend().is_some() {
+            window.prevent_default();
+            cx.stop_propagation();
+        }
     }
 }
 
-pub(super) async fn run_ws_listener(
-    client: Arc<NachoClient>,
-    mut target_rx: watch::Receiver<EndpointKind>,
-    notify_tx: mpsc::UnboundedSender<RefreshSignal>,
-) {
-    let notify = |event: WatchEvent<'_>| {
-        let refresh = match event {
-            WatchEvent::Connected | WatchEvent::Poll => true,
-            WatchEvent::Frame(Message::Text(text)) => is_session_update(text),
-            _ => false,
-        };
-        if refresh {
-            let _ = notify_tx.send(RefreshSignal::Event(Instant::now()));
-        }
+fn poll_interval(status: &ConnectionStatus, previous: Option<Duration>, busy: bool) -> Duration {
+    if matches!(status, ConnectionStatus::Error(_)) {
+        let last = previous.unwrap_or(Duration::from_millis(500));
+        return (last * 2).min(Duration::from_secs(16));
+    }
+    Duration::from_secs(if busy { 1 } else { 3 })
+}
+
+async fn next_refresh(
+    rx: &mut mpsc::UnboundedReceiver<RefreshSignal>,
+    interval: Option<Duration>,
+    executor: &gpui::BackgroundExecutor,
+) -> Option<RefreshSignal> {
+    let Some(delay) = interval else {
+        return rx.recv().await;
     };
-    loop {
-        let target = target_rx.borrow_and_update().clone();
-        let url = target.ws_url();
-        let active = url.is_some() || matches!(target, EndpointKind::RemoteHttp { .. });
-        let options = WatchOptions {
-            retry: Duration::from_millis(500),
-            max_retry: Duration::from_secs(5),
-            poll: Duration::from_secs(3),
-            poll_immediately: false,
-        };
-        tokio::select! {
-            changed = target_rx.changed() => if changed.is_err() { break; },
-            _ = notify_tx.closed() => break,
-            _ = client.watch(url.as_deref(), options, notify), if active => break,
-        }
+    tokio::select! {
+        signal = rx.recv() => signal,
+        _ = executor.timer(delay) => Some(RefreshSignal::Event(Instant::now())),
     }
 }
 
-pub fn is_session_update(raw: &str) -> bool {
-    serde_json::from_str::<Value>(raw).is_ok_and(|v| v["method"] == "session/update")
-}
-
-fn extract_action_toast(res: &Result<UiActionRes, ClientError>) -> Option<(String, bool)> {
+fn extract_action_toast(res: &Result<UiActionRes, String>) -> Option<(String, bool)> {
     match res {
         Ok(action_res) => action_res
             .message
@@ -829,25 +749,25 @@ fn extract_action_toast(res: &Result<UiActionRes, ClientError>) -> Option<(Strin
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .map(|m| (m.to_owned(), !action_res.ok)),
-        Err(err) => Some((err.to_string(), true)),
+        Err(err) => Some((err.clone(), true)),
     }
 }
 
-async fn fetch_initial_snapshot_with_backoff(
-    transport: &UiTransport,
-) -> Result<UiSnapshot, ClientError> {
+pub(super) async fn fetch_initial_snapshot_with_backoff(
+    transport: &UiClient,
+) -> Result<UiSnapshot, String> {
     fetch_initial_snapshot_with_delays(transport, &INITIAL_SNAPSHOT_RETRY_DELAYS_MS).await
 }
 
 async fn fetch_initial_snapshot_with_delays(
-    transport: &UiTransport,
+    transport: &UiClient,
     delays_ms: &[u64],
-) -> Result<UiSnapshot, ClientError> {
+) -> Result<UiSnapshot, String> {
     let mut attempt = 0;
     loop {
         let last_err = match transport.get_ui_snapshot().await {
             Ok(snapshot) if snapshot.root.is_some() => return Ok(snapshot),
-            Ok(_) => ClientError::Kernel(EMPTY_ROOT_ERROR.to_owned()),
+            Ok(_) => EMPTY_ROOT_ERROR.to_owned(),
             Err(err) => err,
         };
         let Some(&delay_ms) = delays_ms.get(attempt) else {
@@ -870,6 +790,12 @@ async fn wait_until_fetch_ready(
     first: RefreshSignal,
     executor: &gpui::BackgroundExecutor,
 ) -> Option<bool> {
+    if let Some(last) = gate.covered_until {
+        let min_gap = Duration::from_millis(12);
+        if let Some(wait) = min_gap.checked_sub(last.elapsed()) {
+            executor.timer(wait).await;
+        }
+    }
     let mut signals = vec![first];
     drain_signals(notify_rx, &mut signals);
     let mut decision = gate.decide(&signals, Instant::now());
@@ -897,32 +823,18 @@ async fn wait_until_fetch_ready(
     Some(decision == RefreshDecision::Fetch)
 }
 
-async fn fetch_ui_update(
-    transport: &UiTransport,
-    since: Option<u64>,
-) -> Result<UiUpdateRes, ClientError> {
-    if let Some(version) = since.filter(|&v| v > 0) {
-        match transport.get_ui_update(Some(version)).await {
-            Err(ClientError::Kernel(msg))
-                if msg.contains("unknown_method") || msg.contains("unsupported") => {}
-            other => return other,
-        }
-    }
-    Ok(UiUpdateRes::Snapshot {
-        snapshot: Box::new(transport.get_ui_snapshot().await?),
-    })
-}
-
-async fn run_on_tokio<T: Send + 'static>(
+pub(super) async fn run_on_tokio<T: Send + 'static>(
     runtime: &tokio::runtime::Runtime,
-    fut: impl Future<Output = Result<T, ClientError>> + Send + 'static,
-) -> Result<T, ClientError> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
+    fut: impl Future<Output = Result<T, String>> + Send + 'static,
+) -> Result<T, String> {
+    let (mut tx, rx) = tokio::sync::oneshot::channel();
     runtime.spawn(async move {
-        let _ = tx.send(fut.await);
+        tokio::select! {
+            _ = tx.closed() => {}
+            result = fut => { let _ = tx.send(result); }
+        }
     });
-    rx.await
-        .unwrap_or_else(|_| Err(ClientError::Network("background task dropped".to_owned())))
+    rx.await.map_err(|_| "background task dropped".to_owned())?
 }
 
 fn pending_spinner_elapsed(since: Option<Instant>, now: Instant) -> bool {

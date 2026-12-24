@@ -82,11 +82,11 @@ impl NachoPlugin for SidebarPlugin {
         input: Payload,
     ) -> Result<Payload, PluginError> {
         let host = WasmHost { ctx };
+        let value = request_json(&input)?;
         if service == SERVICE && method == "render_ui" {
-            let surface = poll_once(render::surface(&host))?.map_err(plugin_error)?;
+            let surface = poll_once(render::surface(&host, value))?.map_err(plugin_error)?;
             return Payload::json(&surface);
         }
-        let value = request_json(&input)?;
         let output =
             poll_once(api::dispatch(&host, service, method, value))?.map_err(plugin_error)?;
         Payload::json(&output)

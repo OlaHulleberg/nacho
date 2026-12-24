@@ -1,3 +1,5 @@
+mod ui;
+
 use std::collections::BTreeSet;
 use std::sync::{Mutex, MutexGuard};
 
@@ -10,7 +12,7 @@ use nacho_contracts::protocol::{
 use nacho_contracts::services;
 use nacho_contracts::session::{ForkSessionReq, GetEventsReq, ListSessionsRes};
 use nacho_contracts::topics;
-use nacho_contracts::ui::{UiActionReq, UiActionRes};
+use nacho_contracts::ui::UiActionRes;
 use nacho_contracts::workspace::SnapshotReq;
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde::Deserialize;
@@ -98,8 +100,14 @@ impl RpcAcpPlugin {
                 self.call(services::KERNEL_CONTROL, "status", Value::Null)
                     .await
             }
-            "nacho/ui/snapshot" => self.call(services::UI, "get_snapshot", Value::Null).await,
-            "nacho/ui/update" => self.call(services::UI, "get_update", params).await,
+            "nacho/ui/snapshot" => {
+                self.call(services::UI, "get_snapshot", ui::snapshot(params))
+                    .await
+            }
+            "nacho/ui/update" => {
+                self.call(services::UI, "get_update", ui::update(params))
+                    .await
+            }
             "nacho/ui/action" => self.ui_action(params).await,
             "nacho/events" => self.nacho_events(params).await,
             "nacho/workspace" => self.nacho_workspace(params).await,
@@ -225,14 +233,15 @@ impl RpcAcpPlugin {
     }
 
     async fn ui_action(&self, params: Value) -> Result<Value, RpcError> {
-        let request: UiActionReq = decode(params)?;
+        let input = ui::action(params)?;
+        let request = &input.request;
         if request.service.is_empty() || request.service == services::UI {
             return self
-                .call(services::UI, "dispatch_action", json!(request))
+                .call(services::UI, "dispatch_action", json!(input))
                 .await;
         }
         let result = self
-            .call(&request.service, "ui_action", json!(request))
+            .call(&request.service, "ui_action", json!(input))
             .await?;
         let _: UiActionRes = serde_json::from_value(result.clone()).map_err(invalid_downstream)?;
         let context = self.mounted().map_err(downstream)?;

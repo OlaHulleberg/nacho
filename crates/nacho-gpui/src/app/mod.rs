@@ -1,3 +1,5 @@
+#[cfg(feature = "desktop")]
+mod desktop;
 mod drafts;
 pub(crate) mod exits;
 pub(crate) mod focus;
@@ -5,38 +7,41 @@ mod preview;
 mod refresh_gate;
 mod state;
 mod sync;
+#[cfg(test)]
+mod tests;
+#[cfg(feature = "desktop")]
+mod uploads;
 
 pub use state::DropdownOpenOpts;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 use gpui::{
-    AppContext as _, Context, Entity, FocusHandle, FontWeight, Image, ImageFormat,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, RenderImage,
+    Context, Entity, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Point, Render, RenderImage,
     StatefulInteractiveElement as _, Styled as _, Window, WindowDecorations, div, img, px,
 };
-use gpui_component::input::{Input, InputState, TextareaState};
+use gpui_component::input::{InputState, TextareaState};
 use gpui_component::text::{TextViewState, TextViewStyle};
-use gpui_component::{Icon, Sizable as _, Size, h_flex, v_flex};
+use gpui_component::{Icon, h_flex, v_flex};
 use nacho_contracts::ui::{ComposerBinding, DropdownItem, SuggestGroup, UiNode, UiSnapshot};
-use tokio::sync::{mpsc, watch};
 
+pub(crate) use self::refresh_gate::RefreshSignal;
+use self::refresh_gate::RefreshState;
+use crate::UiBackend;
 use crate::assets::resolve_icon_path;
-use crate::client::{DEFAULT_LOCAL_RPC_URL, EndpointKind, NachoClient};
+use crate::backend::UiClient;
 use crate::lightbox::LightboxState;
 use crate::media::{PendingFile, PendingImage};
 use crate::render_chat_list::VirtualScrollEntry;
 use crate::render_content::{build_markdown_style, escape_plain_html};
 use crate::render_controls::connection_button;
+use crate::render_layout::responsive::Viewport;
 use crate::suggest::SuggestPopup;
 use crate::theme::{NachoPalette, NachoThemeMode};
-use crate::transport::{LaunchMode, RefreshSignal, UiTransport};
 use crate::ui_renderer::render_ui_root;
-
-use self::sync::run_ws_listener;
 
 const NACHO_LOGO_BYTES: &[u8] = include_bytes!("../../../../assets/nacho-logo.png");
 const NACHO_SPINNER_BYTES: &[u8] = include_bytes!("../../../../assets/nacho-spinner.webp");
@@ -50,6 +55,7 @@ pub enum ConnectionStatus {
     Error(String),
 }
 
+#[cfg(feature = "desktop")]
 impl ConnectionStatus {
     pub fn summary(&self) -> String {
         match self {
@@ -81,11 +87,21 @@ pub struct ComposerSpec<'a> {
     pub submit_bindings: &'a [ComposerBinding],
 }
 
-type ModeSetup = (
-    Option<Arc<UiTransport>>,
-    Option<Entity<InputState>>,
-    Option<watch::Sender<EndpointKind>>,
-);
+enum Session {
+    Injected(Arc<dyn UiBackend>),
+    #[cfg(feature = "desktop")]
+    Desktop(desktop::Desktop),
+}
+
+impl Session {
+    fn button_layout(&self, _cx: &gpui::App) -> gpui::WindowButtonLayout {
+        match self {
+            Self::Injected(_) => crate::titlebar::EMPTY,
+            #[cfg(feature = "desktop")]
+            Self::Desktop(_) => crate::titlebar::desktop_layout(_cx),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DragState {
@@ -122,15 +138,15 @@ pub struct DropdownState {
     opener: Option<FocusHandle>,
     exit: Option<gpui::Task<()>>,
     pub id: Option<String>,
-    pub cursor: crate::render_controls::DropdownCursor,
+    pub(crate) cursor: crate::render_controls::DropdownCursor,
     pub focus: Option<FocusHandle>,
     search: Option<Entity<InputState>>,
 }
 
 pub struct NachoApp {
     pub runtime: Arc<tokio::runtime::Runtime>,
-    pub launch_mode: LaunchMode,
-    pub transport: Option<Arc<UiTransport>>,
+    session: Session,
+    refresh: RefreshState,
     pub connection: ConnectionStatus,
     pub ui: UiSnapshot,
     pub ui_root: Option<Arc<UiNode>>,
@@ -141,8 +157,9 @@ pub struct NachoApp {
     text_view_states: HashMap<String, CachedTextView>,
     text_view_tick: u64,
     pub virtual_scrolls: HashMap<String, VirtualScrollEntry>,
+    pub(crate) pane_state: crate::render_layout::responsive::PaneState,
     pub split_ratios: HashMap<String, f32>,
-    pub width_drag: Option<crate::render_layout::resize::WidthDrag>,
+    pub(crate) width_drag: Option<crate::render_layout::resize::WidthDrag>,
     pub pending_widths: HashMap<String, u16>,
     pub logo_image: Arc<Image>,
     pub spinner_image: Arc<Image>,
@@ -159,9 +176,6 @@ pub struct NachoApp {
     pub composer_files: HashMap<String, Vec<PendingFile>>,
     pub composer_supports_attachments: HashMap<String, bool>,
     pub composer_scopes: HashMap<String, String>,
-    pub composer_submits: HashSet<(String, String)>,
-    pub composer_bindings: HashMap<String, Vec<ComposerBinding>>,
-    pub composer_fields: HashMap<String, String>,
     pub composer_suggest: HashMap<String, Vec<SuggestGroup>>,
     pub suggest_popup: Option<SuggestPopup>,
     pub image_cache: HashMap<String, Arc<Image>>,
@@ -178,12 +192,6 @@ pub struct NachoApp {
     pub window_drag: DragState,
     pub button_layout: gpui::WindowButtonLayout,
     pub focus_handle: FocusHandle,
-    pub fallback_endpoint_input: Option<Entity<InputState>>,
-    ws_target_tx: Option<watch::Sender<EndpointKind>>,
-    notify_tx: mpsc::UnboundedSender<RefreshSignal>,
-    snapshot_gen: Arc<AtomicU64>,
-    applied_gen: u64,
-    synced_version: Arc<AtomicU64>,
     pub pending_actions: HashSet<String>,
     pub pending_since: HashMap<String, Instant>,
     pub live_pending_actions: HashSet<String>,
@@ -194,37 +202,147 @@ pub struct NachoApp {
 }
 
 impl NachoApp {
-    pub fn new(
+    pub fn with_backend(
         runtime: Arc<tokio::runtime::Runtime>,
-        launch_mode: LaunchMode,
+        backend: Arc<dyn UiBackend>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (notify_tx, notify_rx) = mpsc::unbounded_channel();
-        let mut app = Self::build_initial(runtime, &launch_mode, &notify_tx, window, cx);
-        let listener = cx.listener(Self::capture_key);
-        let keys = cx.intercept_keystrokes(listener);
-        cx.on_release(move |_, _| drop(keys)).detach();
-        cx.observe_button_layout_changed(window, |this, _, cx| this.refresh_button_layout(cx))
-            .detach();
-        cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
-                this.refresh_button_layout(cx);
-            } else {
-                if this.width_drag.take().is_some() {
-                    cx.notify();
-                }
-                this.cancel_lightbox_gesture(cx);
-            }
-        })
-        .detach();
-        app.spawn_refresh_loop(notify_rx, cx);
-        app.begin_initial_sync(launch_mode, cx);
+        crate::theme::apply_gpui_theme(NachoThemeMode::Dark, cx);
+        let app = Self::mount(runtime, Session::Injected(backend), window, cx);
+        app.request_update();
         app
     }
 
+    pub(crate) fn backend(&self) -> Option<UiClient> {
+        let backend: Arc<dyn UiBackend> = match &self.session {
+            Session::Injected(backend) => backend.clone(),
+            #[cfg(feature = "desktop")]
+            Session::Desktop(desktop) => desktop.transport.clone()?,
+        };
+        Some(UiClient::new(backend, self.refresh.viewport.subscribe()))
+    }
+
+    fn injected_backend(&self) -> Option<&Arc<dyn UiBackend>> {
+        match &self.session {
+            Session::Injected(backend) => Some(backend),
+            #[cfg(feature = "desktop")]
+            Session::Desktop(_) => None,
+        }
+    }
+
+    pub(crate) fn supports_file_uploads(&self) -> bool {
+        self.injected_backend().is_none()
+    }
+
+    fn mount(
+        runtime: Arc<tokio::runtime::Runtime>,
+        session: Session,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (refresh, notify_rx) = RefreshState::new();
+        let mut app = Self::build_initial(runtime, session, refresh, window, cx);
+        app.refresh
+            .viewport
+            .send_replace(Viewport::of(window, &app).breakpoint());
+        cx.observe_window_bounds(window, |this, window, _| this.sync_viewport(window))
+            .detach();
+        let listener = cx.listener(Self::capture_key);
+        let keys = cx.intercept_keystrokes(listener);
+        cx.on_release(move |this, _| {
+            drop(keys);
+            this.keyboard(false);
+        })
+        .detach();
+        cx.on_focus_lost(window, |this, window, cx| {
+            this.keyboard(false);
+            if this.pane_state.viewport.single_pane()
+                && this.focus_handle.is_rendered(window)
+                && let Some(target) = window.focus_lost_restore_target(cx)
+            {
+                target.focus(window, cx);
+            }
+        })
+        .detach();
+        cx.observe_button_layout_changed(window, |this, _, cx| this.refresh_button_layout(cx))
+            .detach();
+        app.observe_activity(window, cx);
+        app.spawn_refresh_loop(notify_rx, cx);
+        app
+    }
+
+    fn observe_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(mut activity) = self.injected_backend().and_then(|b| b.window_activity()) {
+            self.refresh.window_active = *activity.borrow_and_update();
+            let task = cx.spawn_in(window, async move |this, cx| {
+                while activity.changed().await.is_ok() {
+                    let active = *activity.borrow_and_update();
+                    let result = this.update_in(cx, |app, window, cx| {
+                        if app.refresh.window_active != active {
+                            app.window_activity(active, window, cx);
+                        }
+                    });
+                    if result.is_err() {
+                        break;
+                    }
+                }
+            });
+            cx.on_release(move |_, _| drop(task)).detach();
+            return;
+        }
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.window_activity(window.is_window_active(), window, cx);
+        })
+        .detach();
+        if self.injected_backend().is_some() {
+            cx.observe_window_visibility(window, |this, visibility, window, cx| {
+                this.window_activity(visibility.is_visible(), window, cx);
+            })
+            .detach();
+        }
+    }
+
+    fn sync_viewport(&mut self, window: &Window) {
+        let next = Viewport::of(window, self).breakpoint();
+        if *self.refresh.viewport.borrow() != next {
+            self.refresh.viewport.send_replace(next);
+            self.invalidate_snapshot();
+        }
+    }
+
+    fn window_activity(&mut self, active: bool, window: &Window, cx: &mut Context<Self>) {
+        let resumed = active && !self.refresh.window_active;
+        self.refresh.window_active = active;
+        self.keyboard(active && self.any_text_input_focused(window, cx));
+        if active {
+            if resumed && self.injected_backend().is_some() {
+                self.refresh_snapshot(cx);
+            }
+            self.refresh_button_layout(cx);
+        } else {
+            if self.width_drag.take().is_some() {
+                cx.notify();
+            }
+            self.cancel_lightbox_gesture(cx);
+        }
+    }
+
+    fn keyboard(&self, visible: bool) {
+        if let Some(backend) = self.injected_backend() {
+            backend.keyboard(visible);
+        }
+    }
+
+    fn request_update(&self) {
+        let _ = self
+            .refresh
+            .notify_tx
+            .send(RefreshSignal::Event(Instant::now()));
+    }
+
     fn refresh_button_layout(&mut self, cx: &mut Context<Self>) {
-        let layout = crate::titlebar::desktop_layout(cx);
+        let layout = self.session.button_layout(cx);
         if layout != self.button_layout {
             self.button_layout = layout;
             cx.notify();
@@ -233,46 +351,69 @@ impl NachoApp {
 
     fn build_initial(
         runtime: Arc<tokio::runtime::Runtime>,
-        launch_mode: &LaunchMode,
-        notify_tx: &mpsc::UnboundedSender<RefreshSignal>,
+        session: Session,
+        refresh: RefreshState,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let (logo_image, spinner_image, spinner_frames) = load_brand_images();
-        let (transport, fallback_endpoint_input, ws_target_tx) =
-            setup_mode_transport(&runtime, launch_mode, notify_tx, window, cx);
         let (focus_handle, palette) = init_focus_and_palette(window, cx);
         Self {
-            runtime, launch_mode: launch_mode.clone(), transport,
-            connection: ConnectionStatus::Connecting, ui: UiSnapshot::default(), ui_root: None,
-            preview: None, frame_action: None, palette,
+            runtime,
+            button_layout: session.button_layout(cx),
+            session,
+            refresh,
+            connection: ConnectionStatus::Connecting,
+            ui: UiSnapshot::default(),
+            ui_root: None,
+            preview: None,
+            frame_action: None,
+            palette,
             markdown_style: build_markdown_style(palette),
-            text_view_states: HashMap::new(), text_view_tick: 0,
-            virtual_scrolls: HashMap::new(), split_ratios: HashMap::new(),
-            width_drag: None, pending_widths: HashMap::new(),
-            logo_image, spinner_image, spinner_frames,
-            text_inputs: HashMap::new(), masked_text_inputs: HashSet::new(),
-            activity: Default::default(), text_playback: Default::default(),
-            layers: Default::default(), drafts: Default::default(), voice: Default::default(),
-            composers: HashMap::new(), composer_attachments: HashMap::new(),
-            composer_files: HashMap::new(), composer_supports_attachments: HashMap::new(),
-            composer_scopes: HashMap::new(), composer_submits: HashSet::new(),
-            composer_bindings: HashMap::new(), composer_fields: HashMap::new(),
-            composer_suggest: HashMap::new(), suggest_popup: None,
+            text_view_states: HashMap::new(),
+            text_view_tick: 0,
+            virtual_scrolls: HashMap::new(),
+            pane_state: Default::default(),
+            split_ratios: HashMap::new(),
+            width_drag: None,
+            pending_widths: HashMap::new(),
+            logo_image,
+            spinner_image,
+            spinner_frames,
+            text_inputs: HashMap::new(),
+            masked_text_inputs: HashSet::new(),
+            activity: Default::default(),
+            text_playback: Default::default(),
+            layers: Default::default(),
+            drafts: Default::default(),
+            voice: Default::default(),
+            composers: HashMap::new(),
+            composer_attachments: HashMap::new(),
+            composer_files: HashMap::new(),
+            composer_supports_attachments: HashMap::new(),
+            composer_scopes: HashMap::new(),
+            composer_suggest: HashMap::new(),
+            suggest_popup: None,
             image_cache: HashMap::new(),
             remote_images: crate::remote_image::RemoteImageCache::new(),
-            lightbox: None, next_attachment_id: 1,
-            disclosures: HashMap::new(), disclosure_epochs: HashMap::new(),
-            collapsing_disclosures: HashMap::new(), dropdown: DropdownState::default(),
-            dropdown_group: HashMap::new(), open_context_menu: None,
-            last_system_titlebar: None, window_drag: DragState::Idle,
-            button_layout: crate::titlebar::desktop_layout(cx),
-            focus_handle, fallback_endpoint_input, ws_target_tx,
-            notify_tx: notify_tx.clone(), snapshot_gen: Arc::new(AtomicU64::new(0)),
-            applied_gen: 0, synced_version: Arc::new(AtomicU64::new(0)),
-            pending_actions: HashSet::new(), pending_since: HashMap::new(),
-            live_pending_actions: HashSet::new(), pending_toggles: HashMap::new(),
-            exits: exits::Exits::default(), toasts: Vec::new(), next_toast_id: 1,
+            lightbox: None,
+            next_attachment_id: 1,
+            disclosures: HashMap::new(),
+            disclosure_epochs: HashMap::new(),
+            collapsing_disclosures: HashMap::new(),
+            dropdown: DropdownState::default(),
+            dropdown_group: HashMap::new(),
+            open_context_menu: None,
+            last_system_titlebar: None,
+            window_drag: DragState::Idle,
+            focus_handle,
+            pending_actions: HashSet::new(),
+            pending_since: HashMap::new(),
+            live_pending_actions: HashSet::new(),
+            pending_toggles: HashMap::new(),
+            exits: exits::Exits::default(),
+            toasts: Vec::new(),
+            next_toast_id: 1,
         }
     }
 }
@@ -317,6 +458,38 @@ fn format_text_view_content(raw_text: &str, is_markdown: bool) -> std::borrow::C
 }
 
 impl NachoApp {
+    fn sync_decorations(&mut self, window: &mut Window) {
+        let want_server = self.ui.layout.use_system_titlebar.unwrap_or(false);
+        if self.injected_backend().is_none() && self.last_system_titlebar != Some(want_server) {
+            self.last_system_titlebar = Some(want_server);
+            window.request_decorations(if want_server {
+                WindowDecorations::Server
+            } else {
+                WindowDecorations::Client
+            });
+        }
+    }
+
+    fn connection_banner(&self, palette: NachoPalette) -> Option<gpui::Div> {
+        if self.injected_backend().is_some()
+            && self.ui_root.is_some()
+            && let ConnectionStatus::Error(message) = &self.connection
+        {
+            return Some(
+                div()
+                    .absolute()
+                    .top_0()
+                    .w_full()
+                    .p_2()
+                    .bg(palette.failed_bg)
+                    .text_xs()
+                    .text_color(palette.failed_fg)
+                    .child(format!("{message} · Retrying…")),
+            );
+        }
+        None
+    }
+
     fn sync_layers(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.dropdown.mounted && (self.dropdown.id.is_some() || self.dropdown.closing.is_some())
         {
@@ -346,15 +519,8 @@ impl NachoApp {
 
 impl Render for NachoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let want_server = self.ui.layout.use_system_titlebar.unwrap_or(false);
-        if self.last_system_titlebar != Some(want_server) {
-            self.last_system_titlebar = Some(want_server);
-            window.request_decorations(if want_server {
-                WindowDecorations::Server
-            } else {
-                WindowDecorations::Client
-            });
-        }
+        self.sync_viewport(window);
+        self.sync_decorations(window);
         let palette = self.palette;
         let now = Instant::now();
         self.exits
@@ -365,16 +531,14 @@ impl Render for NachoApp {
         let (content, overlays) = if let Some(root) = self.ui_root.clone() {
             render_ui_root(self, &root, palette, window, cx)
         } else {
-            let fallback = match &self.launch_mode {
-                LaunchMode::InProcess { .. } => {
-                    render_in_process_splash(self, palette, window, cx).into_any_element()
-                }
-                LaunchMode::Remote(endpoint) => {
-                    render_fallback_connect(self, endpoint, palette, window, cx).into_any_element()
-                }
+            let fallback = match &self.session {
+                #[cfg(feature = "desktop")]
+                Session::Desktop(desktop) => desktop.render_startup(self, window, cx),
+                _ => render_startup(self, palette, window, cx).into_any_element(),
             };
             (fallback, Vec::new())
         };
+        #[cfg(feature = "desktop")]
         self.sync_voice(cx);
         let has_overlays = !overlays.is_empty();
         self.frame_action = None;
@@ -391,7 +555,10 @@ impl Render for NachoApp {
         root.text_style().font_fallbacks = Some(crate::theme::emoji::fallbacks());
         if let Some(menu) = self.open_context_menu.clone() {
             root = root.child(crate::render_layout::render_context_menu_overlay(
-                &menu, palette, cx,
+                &menu,
+                palette,
+                cx,
+                self.pane_state.viewport,
             ));
         }
         if let Some(lb) = &mut self.lightbox {
@@ -402,14 +569,23 @@ impl Render for NachoApp {
             root = root.child(lb.render(palette, &layer, window, cx));
         }
         self.sync_layers(has_overlays, window, cx);
+        root = root.children(self.connection_banner(palette));
         if !self.toasts.is_empty() {
-            root = root.child(render_toasts_overlay(&self.toasts, palette));
+            root = root.child(render_toasts_overlay(
+                &self.toasts,
+                palette,
+                self.pane_state.viewport,
+            ));
         }
         root
     }
 }
 
-fn render_toasts_overlay(toasts: &[ToastItem], palette: NachoPalette) -> impl IntoElement {
+fn render_toasts_overlay(
+    toasts: &[ToastItem],
+    palette: NachoPalette,
+    viewport: Viewport,
+) -> impl IntoElement {
     let cards: Vec<_> = toasts
         .iter()
         .map(|toast| {
@@ -450,41 +626,15 @@ fn render_toasts_overlay(toasts: &[ToastItem], palette: NachoPalette) -> impl In
                 )
         })
         .collect();
-    v_flex()
-        .absolute()
-        .bottom(px(20.))
-        .right(px(20.))
-        .items_end()
-        .gap_2()
-        .children(cards)
-}
-
-fn setup_mode_transport(
-    runtime: &tokio::runtime::Runtime,
-    launch_mode: &LaunchMode,
-    notify_tx: &mpsc::UnboundedSender<RefreshSignal>,
-    window: &mut Window,
-    cx: &mut Context<NachoApp>,
-) -> ModeSetup {
-    let LaunchMode::Remote(endpoint) = launch_mode else {
-        return (None, None, None);
-    };
-    let initial_url = endpoint.display_url().to_owned();
-    let input = cx.new(|cx| {
-        let mut state = InputState::new(window, cx).placeholder(DEFAULT_LOCAL_RPC_URL);
-        state.set_value(initial_url, window, cx);
-        state
-    });
-    cx.subscribe_in(&input, window, NachoApp::on_fallback_enter)
-        .detach();
-    let client = Arc::new(NachoClient::for_remote(endpoint));
-    let transport = Arc::new(UiTransport::Remote {
-        client: Arc::clone(&client),
-        endpoint: endpoint.clone(),
-    });
-    let (ws_target_tx, ws_target_rx) = watch::channel(endpoint.clone());
-    runtime.spawn(run_ws_listener(client, ws_target_rx, notify_tx.clone()));
-    (Some(transport), Some(input), Some(ws_target_tx))
+    let overlay = v_flex().absolute().items_end().gap_2().children(cards);
+    if viewport.single_pane() {
+        overlay
+            .top(px(50.))
+            .right(px(10.))
+            .max_w(px(viewport.popup_width()))
+    } else {
+        overlay.bottom(px(20.)).right(px(20.))
+    }
 }
 
 fn render_startup_error_banner(err: &str, palette: NachoPalette) -> impl IntoElement {
@@ -521,7 +671,7 @@ fn render_startup_error_banner(err: &str, palette: NachoPalette) -> impl IntoEle
         )
 }
 
-fn render_in_process_splash(
+fn render_startup(
     app: &NachoApp,
     palette: NachoPalette,
     window: &mut Window,
@@ -541,16 +691,20 @@ fn render_in_process_splash(
         );
 
     if let ConnectionStatus::Error(err) = &app.connection {
-        card = card
-            .child(render_startup_error_banner(err, palette))
-            .child(
-                connection_button("in-process-retry", ("Retry", false), palette, window, cx)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.refresh_snapshot(cx);
-                    })),
-            );
+        card = card.child(render_startup_error_banner(err, palette)).child(
+            connection_button("in-process-retry", ("Retry", false), palette, window, cx).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.refresh_snapshot(cx);
+                }),
+            ),
+        );
     } else {
-        card = card.child(div().text_xs().text_color(palette.muted).child("Starting..."));
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(palette.muted)
+                .child("Starting..."),
+        );
     }
 
     v_flex()
@@ -561,116 +715,4 @@ fn render_in_process_splash(
         .text_color(palette.text)
         .p_6()
         .child(card)
-}
-
-fn render_fallback_connect(
-    app: &NachoApp,
-    endpoint: &EndpointKind,
-    palette: NachoPalette,
-    window: &mut Window,
-    cx: &mut Context<NachoApp>,
-) -> impl IntoElement {
-    let mut panel = v_flex()
-        .w(px(420.))
-        .p_6()
-        .gap_4()
-        .rounded(px(14.))
-        .bg(palette.card)
-        .child(render_fallback_header(app, palette))
-        .child(
-            div()
-                .text_xs()
-                .text_color(palette.muted)
-                .child(format!("Endpoint ({})", endpoint.display_url())),
-        );
-    if let Some(input) = app.fallback_endpoint_input.as_ref() {
-        panel = panel.child(render_fallback_form(app, input, window, cx));
-    }
-
-    v_flex()
-        .size_full()
-        .items_center()
-        .justify_center()
-        .bg(palette.canvas)
-        .text_color(palette.text)
-        .p_6()
-        .child(panel)
-}
-
-fn render_fallback_header(app: &NachoApp, palette: NachoPalette) -> impl IntoElement {
-    let dot_color = match &app.connection {
-        ConnectionStatus::Connected => palette.active_fg,
-        ConnectionStatus::Connecting => palette.pending_fg,
-        ConnectionStatus::Disconnected => palette.muted,
-        ConnectionStatus::Error(_) => palette.failed_fg,
-    };
-    let status_text = match &app.connection {
-        ConnectionStatus::Connected => "Connected (awaiting UI root)".to_owned(),
-        other => other.summary(),
-    };
-    h_flex()
-        .items_center()
-        .gap_3()
-        .child(img(app.logo_image.clone()).size(px(48.)).rounded(px(12.)))
-        .child(
-            v_flex()
-                .gap_1()
-                .min_w_0()
-                .child(
-                    div()
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.text)
-                        .child("Nacho"),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .size(px(8.))
-                                .rounded(px(99.))
-                                .flex_shrink_0()
-                                .bg(dot_color),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.muted)
-                                .truncate()
-                                .child(status_text),
-                        ),
-                ),
-        )
-}
-
-fn render_fallback_form(
-    app: &NachoApp,
-    input: &Entity<InputState>,
-    window: &mut Window,
-    cx: &mut Context<NachoApp>,
-) -> impl IntoElement {
-    let connecting = matches!(app.connection, ConnectionStatus::Connecting);
-    let label = if connecting { "Connecting" } else { "Connect" };
-    let mut button = connection_button(
-        "fallback-connect",
-        (label, connecting),
-        app.palette,
-        window,
-        cx,
-    );
-    if !connecting {
-        button = button.on_click(cx.listener(|this, _, _, cx| this.connect_from_fallback(cx)));
-    }
-    h_flex()
-        .items_center()
-        .gap_2()
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(Input::new(input).with_size(Size::Medium)),
-        )
-        .child(button)
 }

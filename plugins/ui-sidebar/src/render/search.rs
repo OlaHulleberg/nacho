@@ -9,18 +9,23 @@ pub(crate) enum Match<'a> {
 
 pub(crate) fn inline_hit<'a>(
     sessions: &'a [SessionMeta],
-    projects: &ProjectView,
+    projects: &'a ProjectView,
     query: &str,
     pins: &[String],
+    drawer: bool,
 ) -> Vec<Match<'a>> {
     let (pinned, recent) =
         super::pins::active_threads(sessions, projects, &query.trim().to_lowercase(), pins);
-    pinned
-        .into_iter()
-        .chain(recent)
-        .take(1)
-        .map(|s| Match::Thread(s, None))
-        .collect()
+    if let Some(session) = pinned.into_iter().chain(recent).next() {
+        vec![Match::Thread(session, None)]
+    } else if drawer && !query.trim().is_empty() {
+        index(sessions, projects, query)
+            .into_iter()
+            .take(1)
+            .collect()
+    } else {
+        Vec::new()
+    }
 }
 
 pub(crate) fn index<'a>(
@@ -61,7 +66,7 @@ pub(super) fn age(now: u64, session: &SessionMeta) -> Option<String> {
 }
 
 impl Match<'_> {
-    fn row(&self, active: bool, now: u64) -> UiNode {
+    pub(super) fn row(&self, active: bool, now: u64) -> UiNode {
         let (id, title, icon, subtitle, action, payload) = match self {
             Self::Thread(s, name) => {
                 let mut detail = name.unwrap_or("No workspace").to_owned();
@@ -112,7 +117,11 @@ pub(super) fn results(
     projects: &ProjectView,
 ) -> Vec<UiNode> {
     let hits = index(sessions, projects, &studio.search_query);
-    let mut children = vec![navigation::search_field(studio, ui, true)];
+    let mut children = vec![navigation::search_field(
+        studio,
+        ui,
+        navigation::SearchField::Modal,
+    )];
     if hits.is_empty() {
         children.extend(empty_threads(&studio.search_query));
         if !studio.search_query.is_empty() {

@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use gpui::{
@@ -16,6 +17,7 @@ use crate::media::{
     PendingImage, TokenImageMeta, render_composer_file_tray, render_composer_tray,
     render_inline_token_chip,
 };
+use crate::render_layout::responsive::Viewport;
 use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, render_children};
 
@@ -45,13 +47,14 @@ pub fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) 
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let key = spec.key(&rctx.keys, scope);
+    let scope = scope.filter(|_| rctx.app.supports_file_uploads());
     rctx.app.drafts.active.insert(field_id.clone(), key.clone());
     let field_id = key.as_str();
     sync_composer_modes(rctx.app, field_id, *supports_attachments, scope);
     rctx.app.sync_composer_suggest(field_id, suggest);
     let state = composer_editor(rctx, &spec, field_id);
     let focused = state.focus_handle(rctx.cx).is_focused(rctx.window);
-    let palette = rctx.palette;
+    let viewport = rctx.viewport();
     let pending = rctx.app.composer_attachments.get(field_id).cloned().unwrap_or_default();
     let mut left_nodes = vec![render_attach_button(
         rctx,
@@ -66,13 +69,28 @@ pub fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) 
         right_nodes.insert(right_nodes.len().saturating_sub(1), mic);
     }
 
-    let shell = composer_shell(focused, field_id, palette, rctx.cx);
+    let shell = composer_shell(focused, field_id, rctx.palette, viewport, rctx.cx);
     let legacy = (*supports_attachments, attachment_hint.as_deref(), pending.as_slice());
     let box_el = attach_composer_tray(rctx, shell, field_id, scope.is_some(), legacy)
         .children(crate::voice::tray(rctx, field_id))
         .child(render_composer_textarea(rctx, &state, field_id, &pending, placeholder));
-    let box_el = box_el.child(render_composer_footer(left_nodes, right_nodes));
-    crate::suggest::wrap_composer(rctx, field_id, box_el)
+    let box_el = box_el.child(render_composer_footer(left_nodes, right_nodes, rctx.media_viewport()));
+    let editor = crate::suggest::wrap_composer(rctx, field_id, box_el);
+    fit_editor(editor, field_id, viewport)
+}
+
+fn fit_editor(editor: AnyElement, field_id: &str, viewport: Viewport) -> AnyElement {
+    if !viewport.short() && !viewport.tight() {
+        return editor;
+    }
+    div()
+        .id(SharedString::from(format!("composer-scroll-{field_id}")))
+        .w_full()
+        .min_h_0()
+        .max_h(px((viewport.height - 168.).max(96.)))
+        .overflow_y_scroll()
+        .child(editor)
+        .into_any_element()
 }
 
 fn composer_editor(
@@ -83,10 +101,31 @@ fn composer_editor(
     let state = rctx
         .app
         .ensure_composer(spec, field_id, rctx.window, rctx.cx);
+    let rows = composer_rows(rctx.viewport());
+    let previous =
+        rctx.window
+            .use_keyed_state(("composer-rows", state.entity_id()), rctx.cx, |_, _| {
+                Cell::new(None)
+            });
+    if previous.read(rctx.cx).replace(Some(rows)) != Some(rows) {
+        state.update(rctx.cx, |state, cx| state.set_auto_grow(rows.0, rows.1, cx));
+    }
     rctx.app
         .drafts
         .focus_editor(field_id, &state, rctx.window, rctx.cx);
     state
+}
+
+fn composer_rows(viewport: Viewport) -> (usize, usize) {
+    if viewport.height < 280. {
+        (1, 1)
+    } else if viewport.short() {
+        (1, 2)
+    } else if viewport.tight() {
+        (1, 4)
+    } else {
+        (2, 6)
+    }
 }
 
 fn attach_composer_tray(
@@ -145,6 +184,7 @@ fn composer_shell(
     focused: bool,
     field_id: &str,
     palette: NachoPalette,
+    viewport: Viewport,
     cx: &mut Context<'_, NachoApp>,
 ) -> gpui::Div {
     let drop_fid = field_id.to_owned();
@@ -163,6 +203,11 @@ fn composer_shell(
                 this.attach_image_paths(&drop_fid, &paths.0, window, cx);
             }
         }));
+    let el = if viewport.tight() || viewport.short() {
+        el.px(px(6.)).py(px(4.)).gap(px(2.))
+    } else {
+        el
+    };
     if focused {
         el.shadow(vec![palette.ring()])
     } else {
@@ -214,11 +259,12 @@ fn render_composer_textarea(
             });
     }
     let placeholder = placeholder.replace(['\n', '\r'], " ");
+    let viewport = rctx.viewport();
     let editor = state.clone();
     let label = placeholder.clone();
     div()
         .w_full()
-        .min_h(px(56.))
+        .min_h(px(if viewport.tight() || viewport.short() { 36. } else { 56. }))
         .on_children_prepainted(move |bounds, window, cx| {
             let Some(child) = bounds.first() else { return };
             let visible = fit_placeholder(&placeholder, child.size.width, window);
@@ -283,7 +329,7 @@ fn render_attach_button(
     let mut btn = h_flex()
         .id(SharedString::from(format!("composer-attach-{field_id}")))
         .group(hover_group)
-        .size(px(crate::render_controls::BUTTON_SIZE))
+        .size(rctx.viewport().button_size())
         .rounded(px(8.))
         .items_center()
         .justify_center()
@@ -361,14 +407,21 @@ fn render_vision_warning(hint: Option<&str>, palette: NachoPalette) -> AnyElemen
 fn render_composer_footer(
     left_nodes: Vec<AnyElement>,
     right_nodes: Vec<AnyElement>,
+    viewport: Viewport,
 ) -> AnyElement {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .items_center()
+    let footer = h_flex().w_full().min_w_0().items_center();
+    if viewport.tight() || viewport.short() {
+        return footer
+            .gap(px(2.))
+            .children(left_nodes)
+            .child(div().flex_1().min_w_0())
+            .children(right_nodes)
+            .into_any_element();
+    }
+    footer
+        .gap_2()
         .flex_wrap()
         .justify_between()
-        .gap_2()
         .child(
             h_flex()
                 .flex_grow(1.)
@@ -389,4 +442,69 @@ fn render_composer_footer(
                 .children(right_nodes),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Render, TestAppContext, Window, rgb, size};
+
+    struct Toolbar;
+
+    impl Render for Toolbar {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let viewport = Viewport::from_window(window, Default::default());
+            let button = || {
+                div()
+                    .size(px(40.))
+                    .flex_shrink_0()
+                    .bg(rgb(0xff0000))
+                    .into_any_element()
+            };
+            let selector = || {
+                div()
+                    .w(px(180.))
+                    .min_w(px(40.))
+                    .h(px(36.))
+                    .bg(rgb(0xff0000))
+                    .into_any_element()
+            };
+            div().w_full().px(px(16.)).child(render_composer_footer(
+                vec![button(), selector()],
+                vec![selector(), button(), button()],
+                viewport,
+            ))
+        }
+    }
+
+    #[gpui::test]
+    fn compact_toolbar_keeps_all_targets_in_one_row(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| Toolbar);
+        for (width, height, rows) in [
+            (320., 568., (1, 4)),
+            (360., 410., (1, 2)),
+            (720., 250., (1, 1)),
+            (720., 360., (1, 2)),
+            (390., 840., (1, 4)),
+        ] {
+            cx.simulate_resize(size(px(width), px(height)));
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let viewport = Viewport::from_window(window, Default::default());
+                assert_eq!(composer_rows(viewport), rows);
+                let mut controls = 0;
+                let scale = window.scale_factor();
+                for quad in window.painted_quads() {
+                    if quad.background.as_solid() == Some(rgb(0xff0000).into()) {
+                        controls += 1;
+                        let bounds = quad.bounds;
+                        assert!(bounds.size.width.as_f32() >= 40. * scale);
+                        assert!(bounds.right().as_f32() <= (width - 16.) * scale);
+                        assert!(bounds.bottom().as_f32() <= 40. * scale);
+                    }
+                }
+                assert_eq!(controls, 5);
+            });
+        }
+    }
 }

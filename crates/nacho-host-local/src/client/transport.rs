@@ -2,81 +2,24 @@ use std::path::Path;
 use std::sync::Arc;
 
 use nacho_contracts::services;
-use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSnapshot, UiUpdateReq, UiUpdateRes};
+use nacho_contracts::ui::{UiActionReq, UiActionRes, UiClientContext, UiSnapshot, UiUpdateRes};
 use nacho_kernel::{Kernel, Payload};
-use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 
-use super::{ClientError, EndpointKind, NachoClient, remote_url, send_json};
-
-fn update_request(since_version: Option<u64>) -> UiUpdateReq {
-    UiUpdateReq { since_version, include_surfaces: Some(false) }
-}
-
-impl NachoClient {
-    async fn fetch<R: DeserializeOwned>(
-        &self,
-        endpoint: &EndpointKind,
-        method: &str,
-        params: impl serde::Serialize,
-        path: &str,
-    ) -> Result<R, ClientError> {
-        match endpoint {
-            EndpointKind::Local(url) => self.rpc_call(url, method, params).await,
-            EndpointKind::RemoteHttp { base_url, session_id } => {
-                let url = remote_url(base_url, session_id, path);
-                send_json(self.request(Method::GET, &url)).await
-            }
-        }
-    }
-
-    pub async fn get_ui_snapshot(
-        &self,
-        endpoint: &EndpointKind,
-    ) -> Result<UiSnapshot, ClientError> {
-        self.fetch(endpoint, "nacho/ui/snapshot", json!({}), "ui").await
-    }
-
-    pub async fn get_ui_update(
-        &self,
-        endpoint: &EndpointKind,
-        since_version: Option<u64>,
-    ) -> Result<UiUpdateRes, ClientError> {
-        let path = match since_version {
-            Some(v) if v > 0 => format!("ui/update?since={v}"),
-            _ => "ui/update".to_owned(),
-        };
-        let req = update_request(since_version);
-        match self.fetch(endpoint, "nacho/ui/update", req, &path).await {
-            Err(ClientError::Rpc { code: -32601, .. })
-            | Err(ClientError::HttpStatus { status: 404, .. }) => Ok(UiUpdateRes::Snapshot {
-                snapshot: Box::new(self.get_ui_snapshot(endpoint).await?),
-            }),
-            other => other,
-        }
-    }
-
-    pub async fn dispatch_ui_action(
-        &self,
-        endpoint: &EndpointKind,
-        req: &UiActionReq,
-    ) -> Result<UiActionRes, ClientError> {
-        match endpoint {
-            EndpointKind::Local(url) => self.rpc_call(url, "nacho/ui/action", req).await,
-            EndpointKind::RemoteHttp { base_url, session_id } => {
-                let url = remote_url(base_url, session_id, "ui/action");
-                send_json(self.request(Method::POST, &url).json(req)).await
-            }
-        }
-    }
-}
+use super::{ClientError, EndpointKind, NachoClient};
+use crate::ui_client;
 
 #[derive(Clone)]
 pub enum UiTransport {
-    InProcess { kernel: Kernel },
-    Remote { client: Arc<NachoClient>, endpoint: EndpointKind },
+    InProcess {
+        kernel: Kernel,
+    },
+    Remote {
+        client: Arc<NachoClient>,
+        endpoint: EndpointKind,
+    },
 }
 
 async fn query<R: DeserializeOwned>(
@@ -90,30 +33,81 @@ async fn query<R: DeserializeOwned>(
 }
 
 fn decode<R: DeserializeOwned>(payload: Payload) -> Result<R, ClientError> {
-    payload.parse_json().map_err(|err| ClientError::Decode(err.to_string()))
+    payload
+        .parse_json()
+        .map_err(|err| ClientError::Decode(err.to_string()))
 }
 
 impl UiTransport {
     pub async fn get_ui_snapshot(&self) -> Result<UiSnapshot, ClientError> {
+        self.snapshot(None).await
+    }
+
+    pub async fn get_ui_snapshot_with_context(
+        &self,
+        client: &UiClientContext,
+    ) -> Result<UiSnapshot, ClientError> {
+        self.snapshot(Some(client)).await
+    }
+
+    async fn snapshot(&self, context: Option<&UiClientContext>) -> Result<UiSnapshot, ClientError> {
         match self {
             Self::InProcess { kernel } => {
-                query(kernel, "get_snapshot", json!({ "include_surfaces": false })).await
+                let req = ui_client::request(json!({ "include_surfaces": false }), context);
+                query(kernel, "get_snapshot", req).await
             }
-            Self::Remote { client, endpoint } => client.get_ui_snapshot(endpoint).await,
+            Self::Remote { client, endpoint } => client.ui(endpoint, context).snapshot().await,
         }
     }
 
     pub async fn get_ui_update(&self, since: Option<u64>) -> Result<UiUpdateRes, ClientError> {
+        self.update(since, None).await
+    }
+
+    pub async fn get_ui_update_with_context(
+        &self,
+        since: Option<u64>,
+        client: &UiClientContext,
+    ) -> Result<UiUpdateRes, ClientError> {
+        self.update(since, Some(client)).await
+    }
+
+    async fn update(
+        &self,
+        since: Option<u64>,
+        context: Option<&UiClientContext>,
+    ) -> Result<UiUpdateRes, ClientError> {
         match self {
-            Self::InProcess { kernel } => query(kernel, "get_update", update_request(since)).await,
-            Self::Remote { client, endpoint } => client.get_ui_update(endpoint, since).await,
+            Self::InProcess { kernel } => {
+                let req = ui_client::request(ui_client::update_request(since), context);
+                query(kernel, "get_update", req).await
+            }
+            Self::Remote { client, endpoint } => client.ui(endpoint, context).update(since).await,
         }
     }
 
     pub async fn dispatch_ui_action(&self, req: &UiActionReq) -> Result<UiActionRes, ClientError> {
+        self.action(req, None).await
+    }
+
+    pub async fn dispatch_ui_action_with_context(
+        &self,
+        req: &UiActionReq,
+        client: &UiClientContext,
+    ) -> Result<UiActionRes, ClientError> {
+        self.action(req, Some(client)).await
+    }
+
+    pub(super) async fn action(
+        &self,
+        req: &UiActionReq,
+        context: Option<&UiClientContext>,
+    ) -> Result<UiActionRes, ClientError> {
         match self {
-            Self::InProcess { kernel } => decode(crate::dispatch_ui_action(kernel, req).await?),
-            Self::Remote { client, endpoint } => client.dispatch_ui_action(endpoint, req).await,
+            Self::InProcess { kernel } => {
+                decode(crate::server::dispatch_client_action(kernel, req, context).await?)
+            }
+            Self::Remote { client, endpoint } => client.ui(endpoint, context).action(req).await,
         }
     }
 }

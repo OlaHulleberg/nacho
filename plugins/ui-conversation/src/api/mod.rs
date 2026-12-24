@@ -9,7 +9,7 @@ use nacho_contracts::providers::{
 };
 use nacho_contracts::runtime::{SetDefaultRuntimeReq, SetThreadRuntimeReq};
 use nacho_contracts::services;
-use nacho_contracts::ui::{UiActionReq, UiActionRes};
+use nacho_contracts::ui::{UiActionReq, UiActionRes, UiClientRequest};
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
@@ -47,13 +47,17 @@ pub(crate) async fn dispatch<H: Host>(
         return Err(unknown(service, method));
     }
     match method {
-        "render_ui" => render::render(host).await,
+        "render_ui" => render::render(host, &input).await,
         "ui_action" => ui_action(host, decode(input)?).await,
         _ => Err(unknown(service, method)),
     }
 }
 
-async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
+async fn ui_action<H: Host>(
+    host: &H,
+    action: UiClientRequest<UiActionReq>,
+) -> Result<Value, HostError> {
+    let request = action.request;
     let response = match request.action_id.as_str() {
         "refresh_models" | "sync_stale_models" | "set_model" | "set_reasoning"
         | "set_permission_mode" | "toggle_pin_model" => provider_action(host, &request).await?,
@@ -75,7 +79,7 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         | "request_account_sign_out"
         | "cancel_account_sign_out"
         | "confirm_account_sign_out" => {
-            settings_page::action(host, request).await?
+            settings_page::action(host, request, action.client_context).await?
         }
         "set_artwork" => {
             let enabled = request.payload["checked"].as_bool().unwrap_or(true);

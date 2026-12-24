@@ -1,0 +1,141 @@
+mod backend;
+mod controls;
+mod ime;
+mod pairing;
+
+use crate::device;
+use backend::DeviceBackend;
+use gpui::{prelude::*, *};
+use gpui_component::{Root, Theme, ThemeMode};
+use nacho_gpui::NachoApp;
+use nacho_mobile_client::{Client, Credentials};
+use std::{path::PathBuf, sync::Arc};
+use tokio::runtime::Runtime;
+
+pub fn open(cx: &mut App, storage: Option<PathBuf>) {
+    let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    else {
+        log::error!("Could not start networking");
+        return;
+    };
+    gpui_component::init(cx);
+    Theme::change(ThemeMode::Dark, None, cx);
+    let opening = cx.open_window(WindowOptions::default(), move |window, cx| {
+        let view = cx.new(|cx| Bootstrap::new(runtime, storage, window, cx));
+        cx.new(|cx| Root::new(view, window, cx))
+    });
+    cx.spawn(async move |_| {
+        if opening.await.is_err() {
+            log::error!("Could not open the Android window");
+        }
+    })
+    .detach();
+    cx.activate(true);
+}
+
+struct Session {
+    view: Entity<NachoApp>,
+    origin: String,
+}
+
+struct Bootstrap {
+    runtime: Arc<Runtime>,
+    storage: Option<PathBuf>,
+    pairing: Option<(String, String)>,
+    session: Option<Session>,
+    confirm_logout: bool,
+    focus: FocusHandle,
+    _insets: Task<()>,
+    busy: Option<&'static str>,
+    error: Option<String>,
+}
+
+impl Bootstrap {
+    fn new(
+        runtime: Runtime,
+        storage: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut app = Self {
+            runtime: Arc::new(runtime),
+            storage,
+            pairing: None,
+            session: None,
+            confirm_logout: false,
+            focus: cx.focus_handle(),
+            _insets: ime::observe(cx),
+            busy: None,
+            error: None,
+        };
+        app.focus.focus(window, cx);
+        let back = cx.listener(Self::system_back);
+        let keys = cx.intercept_keystrokes(back);
+        cx.on_release(move |_, _| drop(keys)).detach();
+        match app.storage.as_deref().map(device::load) {
+            Some(Ok(Some(credentials))) => app.mount(credentials, false, window, cx),
+            Some(Ok(None)) => {}
+            Some(Err(_)) => {
+                app.error = Some("Could not read this device’s login. Pair again.".into())
+            }
+            None => app.error = Some("Private storage unavailable. Restart Nacho to pair.".into()),
+        }
+        app
+    }
+
+    fn mount(
+        &mut self,
+        credentials: Credentials,
+        save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let client = match Client::new(credentials.clone()) {
+            Ok(client) => client,
+            Err(e) => {
+                self.error = Some(e.to_string());
+                return;
+            }
+        };
+        if save
+            && !self
+                .storage
+                .as_deref()
+                .is_some_and(|root| device::save(root, &credentials).is_ok())
+        {
+            self.error =
+                Some("Could not save login. Revoke this device on desktop and pair again.".into());
+            return;
+        }
+        let backend = Arc::new(DeviceBackend(client));
+        let view = cx.new(|cx| NachoApp::with_backend(self.runtime.clone(), backend, window, cx));
+        self.session = Some(Session {
+            view,
+            origin: credentials.origin,
+        });
+    }
+
+    fn logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(root) = &self.storage
+            && device::forget(root).is_err()
+        {
+            self.error = Some("Could not erase login. Clear storage in Android settings.".into());
+            return;
+        }
+        self.session = None;
+        self.confirm_logout = false;
+        self.error = None;
+        self.focus.focus(window, cx);
+    }
+
+    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pairing = None;
+        self.error = None;
+        self.confirm_logout = self.session.is_some() && !self.confirm_logout;
+        self.focus.focus(window, cx);
+        gpui_mobile::hide_keyboard();
+    }
+}
