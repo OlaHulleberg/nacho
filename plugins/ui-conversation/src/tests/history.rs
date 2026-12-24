@@ -269,16 +269,21 @@ fn tool_heavy_tail_loads_past_folded_tools_to_deliver_visible_messages() {
 fn compaction_dividers_stay_visible_between_segments_and_after_replay() {
     let _guard = super::RENDER_LOCK.lock().unwrap();
     let host = FakeHost::default();
-    host.seed_studio(json!({"selected_session_id":"sess-tools"}));
-    host.events.lock().unwrap().insert("sess-tools".into(), vec![
-        tool_event(1, "user_message", json!({"content":"Start here"})),
-        tool_event(2, "assistant_message", json!({"content":"Before boundary"})),
-        tool_event(3, "compacted", json!({"timestamp_ms":1234,"summary":"do not render"})),
-        tool_event(4, "reasoning_summary", json!({"content":"planning"})),
-        tool_event(5, "assistant_message", json!({"content":"After boundary"})),
-        tool_event(6, "compaction_failed", json!({})),
-        tool_event(7, "compaction_cancelled", json!({})),
-        tool_event(8, "compacted", json!({"messages_before":45,"messages_after":8})),
+    let id = "history-compaction";
+    host.seed_studio(json!({"selected_session_id":id}));
+    let event = |seq, kind, payload| SessionEvent {
+        session_id: id.into(),
+        ..tool_event(seq, kind, payload)
+    };
+    host.events.lock().unwrap().insert(id.into(), vec![
+        event(1, "user_message", json!({"content":"Start here"})),
+        event(2, "assistant_message", json!({"content":"Before boundary"})),
+        event(3, "compacted", json!({"timestamp_ms":1234,"summary":"do not render"})),
+        event(4, "reasoning_summary", json!({"content":"planning"})),
+        event(5, "assistant_message", json!({"content":"After boundary"})),
+        event(6, "compaction_failed", json!({})),
+        event(7, "compaction_cancelled", json!({})),
+        event(8, "compacted", json!({"messages_before":45,"messages_after":8})),
     ]);
     for running in [true, false] {
         *host.running.lock().unwrap() = running;
