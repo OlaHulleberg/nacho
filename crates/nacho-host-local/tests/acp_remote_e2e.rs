@@ -151,6 +151,7 @@ enum SseServerMode {
     DropConnectionCloseAfterToolAndDelta,
     DropChunkedAfterToolAndDelta,
     CompleteWithDone,
+    Compact { finish: bool },
 }
 
 struct MockSseProxyServer {
@@ -257,6 +258,20 @@ fn build_sse_response_bytes(mode: SseServerMode) -> Vec<u8> {
                 partial_events.len()
             )
             .into_bytes()
+        }
+        SseServerMode::Compact { finish } => {
+            let boundary = concat!(
+                "data: {\"type\":\"status\",\"detail\":\"Compacting context...\"}\n\n",
+                "data: {\"type\":\"assistant_segment\",\"text\":\"Before\"}\n\n",
+                "data: {\"type\":\"compacted\",\"summary\":\"private\"}\n\n",
+                "data: {\"type\":\"status\",\"detail\":\"Thinking...\"}\n\n"
+            );
+            let tail = if finish {
+                "data: {\"type\":\"delta\",\"text\":\"After\"}\n\ndata: {\"type\":\"done\",\"answer\":\"After\"}\n\n"
+            } else {
+                ""
+            };
+            format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{partial_events}{boundary}{tail}").into_bytes()
         }
         SseServerMode::CompleteWithDone => {
             let done = "data: {\"type\":\"done\",\"answer\":\"Complete E2E answer\",\"external_session_id\":\"ext-e2e-1\"}\n\n";
@@ -644,6 +659,41 @@ async fn acp_remote_real_http_clean_done_stream_completes_turn() -> Result<(), B
             && data.get("error").is_none()
     }));
     assert_eq!(count_mcp_tokens(&kernel).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn compaction_is_a_durable_boundary_not_a_turn_receipt() -> Result<(), Box<dyn Error>> {
+    for finish in [true, false] {
+        let server = MockSseProxyServer::start(SseServerMode::Compact { finish }).await?;
+        let (kernel, _, _) = setup_e2e_acp_kernel(server.addr).await?;
+        let turn = run_e2e_loop_turn(&kernel, "boundary", "continue").await?;
+        assert_eq!(server.posts(), 1);
+        if finish {
+            assert_eq!(turn.phase, LoopPhase::Completed { answer: "After".into() });
+        } else {
+            assert!(matches!(turn.phase, LoopPhase::Failed { .. }));
+        }
+        let events: GetEventsRes = call_json(
+            &kernel,
+            services::SESSION,
+            "get_events",
+            &GetEventsReq { session_id: "boundary".into(), after_seq: 0, limit: None },
+        ).await?;
+        let history: Vec<_> = events.events.iter().filter(|e| {
+            matches!(e.kind.as_str(), "assistant_message" | "compacted" | "error")
+        }).collect();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].payload["content"], "Before");
+        assert_eq!(history[1].kind, "compacted");
+        assert!(history[1].payload["timestamp_ms"].is_number());
+        assert!(history[1].payload.get("summary").is_none());
+        if finish {
+            assert_eq!(history[2].payload["content"], "After");
+        } else {
+            assert_eq!(history[2].kind, "error");
+        }
+    }
     Ok(())
 }
 

@@ -2,7 +2,7 @@ use nacho_contracts::llm::ReasoningEffort;
 use nacho_contracts::providers::ProviderPreset;
 use nacho_contracts::services;
 use nacho_contracts::session::SessionEvent;
-use nacho_contracts::ui::{Align, Axis, BorderSide, NodeStyle, TextSize, UiNode, UiTone};
+use nacho_contracts::ui::{TextSize, UiNode, UiTone};
 use serde::Deserialize;
 
 use crate::nodes;
@@ -57,29 +57,7 @@ pub(super) fn render_switch(
         7,
         vec![from, nodes::icon("arrow-right", 11, UiTone::Muted), to],
     );
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
-            gap: Some(12),
-            padding_y: Some(4),
-            animation: Some(nodes::fade_in()),
-            ..NodeStyle::default()
-        },
-        vec![hairline(), center, hairline()],
-    )
-}
-
-fn hairline() -> UiNode {
-    nodes::boxed(
-        NodeStyle {
-            flex_grow: Some(1),
-            height: Some(1),
-            border: Some(BorderSide::Top),
-            ..NodeStyle::default()
-        },
-        Vec::new(),
-    )
+    super::divider::line(center)
 }
 
 fn resolve_display(

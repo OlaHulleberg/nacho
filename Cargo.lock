@@ -2472,7 +2472,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.51"
+version = "0.1.52"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
@@ -3043,7 +3043,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.70"
+version = "0.1.71"
 dependencies = [
  "getrandom 0.4.4",
  "nacho-contracts",
@@ -4539,7 +4539,7 @@ dependencies = [
 
 [[package]]
 name = "session-log"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "js-sys",
  "nacho-contracts",

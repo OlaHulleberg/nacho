@@ -1,4 +1,5 @@
 pub(crate) mod attachments;
+mod divider;
 mod execution;
 mod model_switch;
 mod patch;
@@ -157,6 +158,11 @@ impl<'a> EventRenderState<'a> {
             match event.kind.as_str() {
                 "user_message" => self.apply_user_message(event),
                 "tool_call" => self.record_call(event),
+                "compacted" | "compaction_failed" | "compaction_cancelled" => {
+                    self.flush_tools();
+                    flush_assistant_turn(&mut self.turn_items, &mut self.nodes);
+                    self.nodes.push(stamp(event, divider::compaction(&event.kind)));
+                }
                 "assistant_attachment" => self.attachments.record(event),
                 "assistant_message" | "reasoning_summary" => {
                     self.flush_tools();

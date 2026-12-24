@@ -124,6 +124,7 @@ async fn append_event<S: Store + Sync>(
         request.kind.as_str(),
         "user_message" | "assistant_message" | "reasoning_summary" | "tool_call" | "tool_result"
             | "assistant_attachment" | "cancelled" | "error" | "empty_response"
+            | "compacted" | "compaction_failed" | "compaction_cancelled"
     ) && let Some(payload) = request.payload.as_object_mut()
     {
         payload.entry("timestamp_ms").or_insert_with(|| codec::wall_clock_ms().into());
