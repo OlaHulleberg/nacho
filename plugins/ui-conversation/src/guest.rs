@@ -65,9 +65,9 @@ impl ConversationPlugin {
                 client_context,
             ))?
             .map_err(plugin_error)?;
-            let fast_key = info.running.then(|| StreamFastKey {
+            let fast_key = info.events_fp.filter(|_| info.running).map(|events_fp| StreamFastKey {
                 studio_fp: chat::studio_fingerprint(&studio),
-                events_fp: info.events_fp,
+                events_fp,
                 action_gen,
                 has_pending: info.has_pending,
                 subagents_fp: info.subagents_fp,
@@ -93,7 +93,9 @@ impl ConversationPlugin {
             return Ok(None);
         }
         let has_pending = poll_once(pending::load(host, sid))?.is_some();
-        let events_fp = poll_once(chat::events_fingerprint(host, sid))?;
+        let Some(events_fp) = poll_once(chat::events_fingerprint(host, sid))? else {
+            return Ok(None);
+        };
         let key = StreamFastKey {
             studio_fp: chat::studio_fingerprint(studio),
             events_fp,
@@ -204,8 +206,12 @@ impl NachoPlugin for ConversationPlugin {
             let client_context = render::client_context(&value).map_err(plugin_error)?;
             return self.render_cached(&host, client_context.as_ref());
         }
+        let download = method == "ui_action" && value["action_id"] == "download_file";
         let output =
             poll_once(api::dispatch(&host, service, method, value))?.map_err(plugin_error)?;
+        if download {
+            return Payload::json(&output);
+        }
         self.lock_cache().invalidate_full();
         poll_once(bump_action_gen(&host))?;
         Payload::json(&output)

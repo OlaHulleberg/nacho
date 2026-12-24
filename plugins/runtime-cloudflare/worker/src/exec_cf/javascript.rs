@@ -27,6 +27,27 @@ fn failure(error: String) -> KernelError {
     plugin_err("exec_javascript", error)
 }
 
+fn codemode_worker_id(user: &str) -> String {
+    workspace_ops::dynamic_worker_id(
+        "nacho-codemode",
+        &[
+            COMPATIBILITY_DATE.as_bytes(),
+            RUNTIME.as_bytes(),
+            ENTRY.as_bytes(),
+            user.as_bytes(),
+        ],
+    )
+}
+
+fn codemode_loader_callback(user: String) -> Closure<dyn FnMut() -> JsValue> {
+    Closure::wrap(Box::new(move || -> JsValue {
+        match loader_options(&format!("{RUNTIME}\n{ENTRY}"), &user) {
+            Ok(options) => Promise::resolve(&options).into(),
+            Err(err) => Promise::reject(&JsValue::from_str(&err.to_string())).into(),
+        }
+    }) as Box<dyn FnMut() -> JsValue>)
+}
+
 async fn run(plugin: &CfExecRouterPlugin, mut program: Program) -> Result<Payload, KernelError> {
     let ctx = plugin
         .mounted_ctx()
@@ -43,14 +64,28 @@ async fn run(plugin: &CfExecRouterPlugin, mut program: Program) -> Result<Payloa
         "export default async function(fs, files, console, tools, callTool, listTools, event) {{\n{}\n}}",
         program.request.code
     );
-    let options = loader_options(&format!("{RUNTIME}\n{ENTRY}"), &user)?;
-    let worker = call_js(&loader, "load", &Array::of1(&options)).map_err(failure)?;
-    let entry = call_js(&worker, "getEntrypoint", &Array::new()).map_err(failure)?;
+    let worker_id = codemode_worker_id(&user);
+    let code_cb = codemode_loader_callback(user);
+    let worker = call_js(
+        &loader,
+        "get",
+        &Array::of2(&JsValue::from_str(&worker_id), code_cb.as_ref()),
+    )
+    .map_err(failure)?;
+    let entry_options =
+        entrypoint_options(crate::deadline::request_ms(Some(program.request.timeout_ms)))?;
+    let entry = call_js(
+        &worker,
+        "getEntrypoint",
+        &Array::of2(&JsValue::NULL, &entry_options),
+    )
+    .map_err(failure)?;
     let args = Array::of2(&JsValue::from_str(&program.input()?), callback.as_ref());
     let response = call_js(&entry, "run", &args).map_err(failure)?;
     let result = await_js(Promise::resolve(&response).into())
         .await
         .map_err(failure)?;
+    drop(code_cb);
     let text = result
         .as_string()
         .ok_or_else(|| failure("Invalid JavaScript response".into()))?;

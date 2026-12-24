@@ -15,6 +15,7 @@ import urllib.parse
 root = Path(sys.argv[1])
 operation = sys.argv[2]
 baseline = root.with_name(".nacho-baseline.json")
+stat_cache = root.with_name(".nacho-stat-cache.json")
 
 
 def digest(data):
@@ -37,23 +38,74 @@ def read(path):
     if not path.exists():
         return None
     data = path.read_bytes()
+    if b"\x00" in data[:8192]:
+        return {"binary": digest(data)}
     try:
         return data.decode()
     except UnicodeDecodeError:
         return {"binary": digest(data)}
 
 
-def snapshot(directory):
+def load_stat_cache():
+    try:
+        data = json.loads(stat_cache.read_bytes())
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_stat_cache(entries):
+    try:
+        tmp = root.with_name(".nacho-stat-cache.tmp")
+        tmp.write_text(json.dumps(entries, separators=(",", ":")))
+        tmp.replace(stat_cache)
+    except Exception:
+        pass
+
+
+def snapshot(directory, old_files=None, cache=None):
     def fail(error):
         raise error
 
     files = {}
+    next_cache = {} if cache is not None else None
     for folder, dirs, names in os.walk(directory, onerror=fail):
         dirs[:] = [d for d in dirs if d not in (".git", "target", "node_modules", "dist", "build")]
         for name in names + [d for d in dirs if (Path(folder) / d).is_symlink()]:
             path = Path(folder) / name
-            if name != ".git" and (path.is_symlink() or path.is_file()):
-                files[str(path.relative_to(directory))] = read(path)
+            if name == ".git":
+                continue
+            is_link = path.is_symlink()
+            if not is_link and not path.is_file():
+                continue
+            rel = str(path.relative_to(directory))
+            if is_link or cache is None or old_files is None:
+                files[rel] = read(path)
+                continue
+            st = os.lstat(path)
+            sig = [st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+            cached = cache.get(rel)
+            val = None
+            hit = False
+            if isinstance(cached, list) and len(cached) == 5 and cached[:4] == sig:
+                marker = cached[4]
+                if marker == "$B" and rel in old_files:
+                    val = old_files[rel]
+                    next_cache[rel] = cached
+                    hit = True
+                elif isinstance(marker, dict) and "binary" in marker:
+                    val = marker
+                    next_cache[rel] = cached
+                    hit = True
+            if not hit:
+                val = read(path)
+                if old_files.get(rel) == val:
+                    next_cache[rel] = sig + ["$B"]
+                elif isinstance(val, dict) and "binary" in val:
+                    next_cache[rel] = sig + [val]
+            files[rel] = val
+    if next_cache is not None:
+        save_stat_cache(next_cache)
     return files
 
 
@@ -299,6 +351,7 @@ def sync(request, state, temp, revision):
     saved = temp / "baseline.json"
     saved.write_text(json.dumps({"revision": revision, "files": files}))
     saved.replace(baseline)
+    stat_cache.unlink(missing_ok=True)
 
 
 def diff(name, before, after):
@@ -328,21 +381,26 @@ def diff(name, before, after):
 def changes(state):
     if not state or not root.is_dir():
         raise ValueError("Missing workspace or baseline")
-    old, new = state["files"], snapshot(root)
-    files, deleted, diffs, statuses, bases = {}, [], {}, [], {}
+    old = state["files"]
+    new = snapshot(root, old, load_stat_cache())
+    files, deleted, diffs, statuses, bases, conflicts = {}, [], {}, [], {}, []
     for name in sorted(old.keys() | new.keys()):
         before, after = old.get(name), new.get(name)
         if before == after:
             continue
+        status_code = "D" if after is None else "A" if before is None else "M"
         if isinstance(before, dict) or isinstance(after, dict):
-            raise ValueError(f"Uncollected binary or symbolic link change: {name}")
+            conflicts.append(name)
+            diffs[name] = dict(path=name, additions=0, deletions=0, lines=[], unified="Binary file changed\n")
+            statuses.append(dict(path=name, status=status_code, additions=0, deletions=0))
+            continue
         bases[name] = None if before is None else dict(sha256=digest(before.encode()), size=len(before.encode()))
         if after is None:
             deleted.append(name)
         else:
             files[name] = after
         change = diffs[name] = diff(name, before, after)
-        statuses.append(dict(path=name, status="D" if after is None else "A" if before is None else "M",
+        statuses.append(dict(path=name, status=status_code,
                              additions=change["additions"], deletions=change["deletions"]))
     repo = (root / ".git").exists()
     branch = (
@@ -352,7 +410,7 @@ def changes(state):
     status = dict(is_repo=repo, branch=branch, files=statuses,
                   total_additions=sum(d["additions"] for d in statuses),
                   total_deletions=sum(d["deletions"] for d in statuses))
-    print(json.dumps(dict(source="boat_vm", bases=bases, files=files, deleted_files=deleted, status=status, diffs=diffs)))
+    print(json.dumps(dict(source="boat_vm", bases=bases, files=files, deleted_files=deleted, conflicts=conflicts, status=status, diffs=diffs)))
 
 
 def send_part(upload, number, data):

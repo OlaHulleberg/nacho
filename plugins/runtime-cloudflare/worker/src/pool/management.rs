@@ -169,6 +169,12 @@ async fn invoke_pool(
     if matches!(service, PROXY_UPDATES | HARNESS_UPDATES) && method == "list" {
         value = runtime.updates.overlay_list(service, value, sql);
     }
+    if service == PROXY_UPDATES
+        && method == "check"
+        && value["outcome"] == "applied"
+    {
+        runtime.updates.spawn_queued_proxy_update(runtime);
+    }
     if matches!(service, PROXY_UPDATES | HARNESS_UPDATES) && matches!(method, "check" | "dismiss") {
         crate::account::notify_pool_changed(runtime.env).await;
     }

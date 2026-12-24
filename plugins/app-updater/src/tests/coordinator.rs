@@ -140,3 +140,88 @@ async fn retry_only_applies_a_still_failed_runtime_and_is_not_background_work() 
         [json!({"id":"runtime","background":false})]
     );
 }
+
+#[tokio::test]
+async fn apply_component_updates_available_remote_and_local_components() {
+    use nacho_contracts::managed_updates::{ManagedUpdate, UpdateStatus};
+    let host = MockHost::new(appimage_env("1"));
+    let service = "service.update_provider.acp_proxy";
+    host.respond(
+        services::KERNEL_CONTROL,
+        "status",
+        json!({"active_services":[service]}),
+    );
+    host.respond(service, "apply", json!({"ok":true,"outcome":"applied"}));
+    let item = ManagedUpdate {
+        id: "proxy".into(),
+        label: "ACP proxy".into(),
+        category: "Daemon".into(),
+        target: "Boat.dev".into(),
+        status: UpdateStatus::Available,
+        can_apply: true,
+        auto_update: true,
+        remote_auto_update: Some(true),
+        ..Default::default()
+    };
+    host.respond(service, "list", json!([item.clone()]));
+    let entry = crate::managed::Entry {
+        service: service.into(),
+        item,
+    };
+    let rendered = serde_json::to_string(&crate::ui::render_settings_page(crate::ui::Page {
+        st: &crate::state::UpdaterState::default(),
+        live: &crate::live::View::default(),
+        catalog: &crate::inventory::Catalog::default(),
+        components: &[entry],
+        guard: None,
+    }))
+    .unwrap();
+    assert!(rendered.contains("apply_component"));
+    assert!(rendered.contains("\"Update\""));
+    let payload = json!({"key":format!("component:{service}:proxy")});
+    assert!(ui_action(&host, "apply_component", payload).await.ok);
+    assert_eq!(
+        calls(&host, "apply"),
+        [json!({"id":"proxy","background":false})]
+    );
+}
+
+#[tokio::test]
+async fn deferred_component_schedules_fast_retry_and_wakes_on_pool_changed() {
+    use nacho_contracts::managed_updates::{ManagedUpdate, UpdateStatus};
+    let host = MockHost::new(appimage_env("1"));
+    let service = "service.update_provider.cloudflare";
+    host.respond(
+        services::KERNEL_CONTROL,
+        "status",
+        json!({"active_services":[service]}),
+    );
+    host.respond(
+        service,
+        "apply",
+        json!({"ok":true,"outcome":"deferred_busy","message":"Queued"}),
+    );
+    let item = ManagedUpdate {
+        id: "worker".into(),
+        label: "Cloudflare Worker".into(),
+        category: "Runtime".into(),
+        status: UpdateStatus::Available,
+        can_apply: true,
+        ..Default::default()
+    };
+    host.respond(service, "list", json!([item]));
+    let payload = json!({"key":format!("component:{service}:worker")});
+    assert!(ui_action(&host, "apply_component", payload).await.ok);
+    assert!(host.live().view().deferred.contains(&format!("component:{service}:worker")));
+    assert!(host.live().view().retry_scheduled);
+    assert_eq!(calls(&host, "schedule").last().unwrap()["delay_ms"], 5_000);
+    crate::api::handle_event(
+        &host,
+        nacho_contracts::topics::UPDATES_CHANGED,
+        json!({"pool_changed": true}),
+    )
+    .await
+    .unwrap();
+    assert!(host.live().view().retry_scheduled);
+    assert_eq!(calls(&host, "schedule").last().unwrap()["delay_ms"], 350);
+}

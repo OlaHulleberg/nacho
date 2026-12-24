@@ -162,19 +162,34 @@ fn item(
         message: state.message,
         ..worker
     };
+    apply_lease_overlay(&mut update, verified, current, lease);
+    update
+}
+
+fn apply_lease_overlay(
+    update: &mut ManagedUpdate,
+    verified: bool,
+    current: Option<&crate::release::Release>,
+    lease: Option<&DeployLeaseState>,
+) {
+    let Some(state) = lease else {
+        return;
+    };
     let reached_target = verified
-        && current
-            .zip(lease.and_then(|s| s.active.as_ref()))
-            .is_some_and(|(build, active)| {
-                build.build_id == active.target_build_id && build.sequence == active.target_sequence
-            });
-    if !reached_target
-        && let Some(state) = lease
-        && let Some(message) = crate::rollout::active_lease_message(state, crate::release::now_ms())
-    {
+        && current.zip(state.active.as_ref()).is_some_and(|(build, active)| {
+            build.build_id == active.target_build_id && build.sequence == active.target_sequence
+        });
+    if reached_target {
+        return;
+    }
+    let now = crate::release::now_ms();
+    if let Some(message) = crate::rollout::active_lease_message(state, now) {
         update.status = UpdateStatus::Updating;
         update.can_apply = false;
         update.message = Some(message);
+    } else if update.status == UpdateStatus::Available
+        && let Some(message) = crate::rollout::pending_lease_message(state, now)
+    {
+        update.message = Some(message);
     }
-    update
 }

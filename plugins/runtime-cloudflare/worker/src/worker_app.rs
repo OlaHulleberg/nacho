@@ -63,6 +63,8 @@ mod device;
 #[cfg(target_arch = "wasm32")]
 mod webhooks;
 #[cfg(any(test, target_arch = "wasm32"))]
+mod events;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod fast_sql;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod turns;
@@ -81,14 +83,6 @@ const WORKER_API_VERSION: u32 = 6;
 const SSE_KEEPALIVE_SECS: u64 = 15;
 #[cfg(target_arch = "wasm32")]
 pub(crate) const PUBLIC_ORIGIN_HEADER: &str = "x-nacho-public-origin";
-
-pub(crate) struct EventPoll {
-    pub session_id: String,
-    pub child: Option<String>,
-    pub after_seq: u64,
-    pub limit: Option<usize>,
-    pub may_have_children: bool,
-}
 
 pub(crate) struct ChangesContext<'a> {
     pub session_id: &'a str,
@@ -109,7 +103,11 @@ pub(crate) fn sandbox_has_no_dirty_paths(payload: &Value) -> bool {
         .get("deleted_files")
         .and_then(Value::as_array)
         .is_some_and(Vec::is_empty);
-    files_empty && deleted_empty
+    let conflicts_empty = payload
+        .get("conflicts")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    files_empty && deleted_empty && conflicts_empty
 }
 
 pub(crate) fn can_skip_workspace_diff(
@@ -555,6 +553,7 @@ pub struct NachoSessionDo {
     alarms: Arc<alarm::Owner>,
     resume_inflight: Rc<RefCell<BTreeSet<String>>>,
     updates: Rc<pool::updates::Coordinator>,
+    turn_gate: Rc<pool::turn_gate::TurnGate>,
     hub: StreamHub,
     turns: turns::TurnHost,
     state: Arc<State>,
@@ -645,6 +644,7 @@ impl NachoSessionDo {
             env: &self.env,
             owner: &self.alarms,
             updates: &self.updates,
+            turn_gate: &self.turn_gate,
             last_turn: &self.last_turn,
         };
         let mut response = pool::dispatch(&runtime, method, req).await?;
@@ -775,15 +775,15 @@ impl NachoSessionDo {
         let url = req.url().map_err(worker_failure)?;
         let child = query_str(&url, "child");
         let may_have_children = child.is_none() && has_other_sessions(&sql, session_id);
-        let poll = EventPoll {
+        let poll = events::EventPoll {
             session_id: session_id.to_owned(),
             child,
             after_seq: query_u64(&url, "after_seq"),
             limit: query_usize(&url, "limit"),
+            max_bytes: query_usize(&url, "max_bytes"),
             may_have_children,
         };
-        let (status, page) = fast_sql::events_page(&sql, poll)?;
-        json_response(&page, status)
+        events::response(sql, poll)
     }
 
     async fn commit_workspace(
@@ -1046,6 +1046,67 @@ impl NachoSessionDo {
         }
     }
 
+    async fn dispatch_pool_turn(
+        &self,
+        path: &str,
+        req: &mut Request,
+    ) -> Result<Option<Response>, KernelError> {
+        match path {
+            "/internal/turn-gate" => {
+                let body: Value = read_json(req).await.unwrap_or_default();
+                let session_id = body["session_id"].as_str().unwrap_or_default();
+                let root_id = body["root_id"].as_str().unwrap_or_default();
+                let now = js_sys::Date::now() as u64;
+                let allow_draining = self.turn_gate.is_session_active(session_id, now)
+                    || (!root_id.is_empty()
+                        && root_id != session_id
+                        && self.turn_gate.is_session_active(root_id, now));
+                let sql = self.state.storage().sql();
+                pool::updates::wait_for_barriers(
+                    &self.updates,
+                    &self.turn_gate,
+                    &sql,
+                    None,
+                    allow_draining,
+                )
+                .await;
+                let entered = js_sys::Date::now() as u64;
+                self.turn_gate.record_turn(session_id, entered);
+                self.last_turn.set(Some(entered));
+                self.alarms.note_turn_heartbeat(entered).await;
+                json_response(&true, 200).map(Some)
+            }
+            "/internal/turn-heartbeat" => {
+                let now = js_sys::Date::now() as u64;
+                let body: Value = read_json(req).await.unwrap_or_default();
+                if let Some(session_id) = body["session_id"].as_str() {
+                    self.turn_gate.record_turn(session_id, now);
+                }
+                self.last_turn.set(Some(now));
+                self.alarms.note_turn_heartbeat(now).await;
+                json_response(&true, 200).map(Some)
+            }
+            "/internal/turn-end" => {
+                let now = js_sys::Date::now() as u64;
+                let body: Value = read_json(req).await.unwrap_or_default();
+                let session_id = body["session_id"].as_str().unwrap_or_default();
+                if self.turn_gate.finish_turn(session_id, now) {
+                    self.last_turn.set(None);
+                    self.alarms.clear_turn_heartbeat().await;
+                    let sql = self.state.storage().sql();
+                    if pool::deploy_lease::has_pending_lease(&sql, now) {
+                        let env = self.env.clone();
+                        self.state.wait_until(async move {
+                            let _ = crate::account::notify_pool_changed(&env).await;
+                        });
+                    }
+                }
+                json_response(&true, 200).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
     async fn dispatch_pool_internal(
         &self,
         path: &str,
@@ -1054,22 +1115,23 @@ impl NachoSessionDo {
         if self.role != Role::Pool {
             return Ok(None);
         }
+        if req.method() == worker::Method::Post
+            && let Some(response) = self.dispatch_pool_turn(path, req).await?
+        {
+            return Ok(Some(response));
+        }
         match (req.method().as_ref(), path) {
             ("POST", "/internal/setup") => {
                 let setup = pool::setup(&self.kernel().await?).await?;
                 return json_response(&setup, 200).map(Some);
             }
-            ("POST", "/internal/turn-heartbeat") => {
-                let now = js_sys::Date::now() as u64;
-                self.last_turn.set(Some(now));
-                self.alarms.note_turn_heartbeat(now).await;
-                return json_response(&true, 200).map(Some);
-            }
             ("GET", "/pool/busy") => {
+                let now = js_sys::Date::now() as u64;
                 let leases = self.alarms.busy().await?;
                 let busy = leases
                     || self.updates.is_busy()
-                    || crate::busy::recent(self.last_turn.get(), js_sys::Date::now() as u64);
+                    || self.turn_gate.has_active_turns(now)
+                    || crate::busy::recent(self.last_turn.get(), now);
                 let mut response = json_response(&json!({"busy":busy}), 200)?;
                 response
                     .headers_mut()
@@ -1096,6 +1158,7 @@ impl NachoSessionDo {
                 env: &self.env,
                 owner: &self.alarms,
                 updates: &self.updates,
+                turn_gate: &self.turn_gate,
                 last_turn: &self.last_turn,
             };
             return pool::grant(&runtime, read_json(req).await?).await.map(Some);
@@ -1359,6 +1422,7 @@ impl DurableObject for NachoSessionDo {
             )),
             resume_inflight: Rc::new(RefCell::new(BTreeSet::new())),
             updates: Rc::new(pool::updates::Coordinator::default()),
+            turn_gate: Rc::new(pool::turn_gate::TurnGate::default()),
             hub,
             turns,
             state,
@@ -1546,6 +1610,7 @@ impl NachoSessionDo {
             env: self.env.clone(),
             sql,
             alarms: self.alarms.clone(),
+            turn_gate: self.turn_gate.clone(),
             last_turn: self.last_turn.clone(),
         };
         let updates = self.updates.clone();
@@ -1684,5 +1749,37 @@ async fn clear_stale_loop_status(kernel: &Kernel, session_id: &str) {
         let _ = kernel
             .call_service(services::STORAGE, "kv_put", payload)
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_conflicts_disable_clean_workspace_fast_path() {
+        let ctx = ChangesContext {
+            session_id: "s1",
+            receipt_revision: Some("rev-1"),
+            clean_revision: Some("rev-1"),
+            vfs_empty: true,
+        };
+        let dirty = json!({
+            "source": "boat_vm",
+            "files": {},
+            "deleted_files": [],
+            "conflicts": ["screenshot.png"],
+        });
+        assert!(!sandbox_has_no_dirty_paths(&dirty));
+        assert!(can_skip_workspace_diff(&dirty, &ctx).is_none());
+
+        let clean = json!({
+            "source": "boat_vm",
+            "files": {},
+            "deleted_files": [],
+            "conflicts": [],
+        });
+        assert!(sandbox_has_no_dirty_paths(&clean));
+        assert_eq!(can_skip_workspace_diff(&clean, &ctx).as_deref(), Some("rev-1"));
     }
 }

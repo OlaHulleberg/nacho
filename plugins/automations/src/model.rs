@@ -18,6 +18,7 @@ pub(crate) enum Status {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Action {
+    Program(crate::timer::Program),
     Prompt {
         prompt: String,
     },
@@ -360,6 +361,9 @@ fn apply_action_update(
                 *prompt = new_prompt;
             }
             Action::Code { prompt, .. } => *prompt = Some(new_prompt),
+            Action::Program(_) => {
+                return Err(HostError::new("invalid_prompt", "Timers never prompt implicitly"));
+            }
         }
     }
     if let Some(new_code) = new_code {
@@ -374,6 +378,7 @@ fn apply_action_update(
                     *language = new_lang;
                 }
             }
+            Action::Program(program) => program.code = new_code,
             Action::Prompt { prompt } => {
                 let prompt_value = prompt.trim().to_owned();
                 current.action = Action::Code {

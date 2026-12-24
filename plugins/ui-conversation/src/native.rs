@@ -56,12 +56,25 @@ impl ConversationNativePlugin {
     }
 
     fn classify_event(&self, topic: &str, payload: &Payload) -> (StreamEventOutcome, Option<String>) {
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(
+            topic,
+            topics::AGENT_DELTA
+                | topics::EXEC_OUTPUT
+                | topics::UI_UPDATED
+                | topics::UI_SLOT_UPDATED
+        ) {
+            self.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .invalidate_full();
+            return (StreamEventOutcome::NoOp, None);
+        }
         let parsed = serde_json::from_slice::<Value>(&payload.body).ok();
         let sid = parsed
             .as_ref()
             .and_then(|v| v.get("session_id").and_then(Value::as_str))
             .map(str::to_owned);
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let outcome = match topic {
             topics::AGENT_DELTA => match (&sid, &parsed) {
                 (Some(session_id), Some(value)) => {
@@ -94,10 +107,7 @@ impl ConversationNativePlugin {
                 StreamEventOutcome::NoOp
             }
             topics::UI_SLOT_UPDATED => StreamEventOutcome::NoOp,
-            _ => {
-                cache.invalidate_full();
-                StreamEventOutcome::NoOp
-            }
+            _ => StreamEventOutcome::NoOp,
         };
         (outcome, sid)
     }
@@ -302,9 +312,13 @@ impl PluginInstance for ConversationNativePlugin {
                 let client_context = render::client_context(&value).map_err(kernel_error)?;
                 return self.render_cached(&host, client_context.as_ref()).await;
             }
+            let download = method == "ui_action" && value["action_id"] == "download_file";
             let output = api::dispatch(&host, service, method, value)
                 .await
                 .map_err(kernel_error)?;
+            if download {
+                return Payload::json(&output);
+            }
             self.cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

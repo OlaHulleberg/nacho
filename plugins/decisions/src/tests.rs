@@ -21,6 +21,7 @@ struct DecisionHost {
     kv: Mutex<BTreeMap<(String, String), Value>>,
     selected: Mutex<Option<String>>,
     loop_resolutions: Mutex<Vec<Value>>,
+    replies: Mutex<Vec<Value>>,
     sent_threads: Mutex<Vec<String>>,
     handler_calls: Mutex<Vec<DecisionHandlerReq>>,
     fail_delivery: Mutex<bool>,
@@ -34,6 +35,7 @@ impl Default for DecisionHost {
             kv: Mutex::new(BTreeMap::new()),
             selected: Mutex::new(Some("s1".to_owned())),
             loop_resolutions: Mutex::new(Vec::new()),
+            replies: Mutex::new(Vec::new()),
             sent_threads: Mutex::new(Vec::new()),
             handler_calls: Mutex::new(Vec::new()),
             fail_delivery: Mutex::new(false),
@@ -100,24 +102,34 @@ impl DecisionHost {
         }
     }
 
+    fn runtime_action(&self, input: Value) -> Result<Value, HostError> {
+        if *self.fail_decision_action.lock().unwrap() {
+            return Err(HostError::new("runtime_unavailable", "cloud runtime offline"));
+        }
+        self.decision_actions.lock().unwrap().push(input);
+        Ok(json!({
+            "ok": true,
+            "message": "Answered in Cloud",
+            "data": {"status": "resolved"}
+        }))
+    }
+
     fn handle_call(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
         match service {
+            services::LOOP if method == "followups_apply" => {
+                self.replies.lock().unwrap().push(input);
+                Ok(json!({}))
+            }
+            services::ACP_REMOTE if method == "steer_external_turn" => {
+                self.replies.lock().unwrap().push(input);
+                Ok(json!({"accepted": true}))
+            }
             services::STORAGE => self.handle_storage(method, input),
             "service.ui.shell" if method == "get_state" => Ok(json!({
                 "selected_session_id": self.selected.lock().unwrap().clone()
             })),
             services::TOOLS | "service.ui.shell" => Ok(Value::Null),
-            services::RUNTIMES if method == "decision_action" => {
-                if *self.fail_decision_action.lock().unwrap() {
-                    return Err(HostError::new("runtime_unavailable", "cloud runtime offline"));
-                }
-                self.decision_actions.lock().unwrap().push(input);
-                Ok(json!({
-                    "ok": true,
-                    "message": "Answered in Cloud",
-                    "data": {"status": "resolved"}
-                }))
-            }
+            services::RUNTIMES if method == "decision_action" => self.runtime_action(input),
             services::SESSION if method == "get_session" => Ok(json!({
                 "session": {
                     "id": "s1",
@@ -314,6 +326,8 @@ fn select(host: &DecisionHost, request_id: &str, step_id: &str, option_id: &str)
         json!({"request_id": request_id, "step_id": step_id, "option_id": option_id}),
     )
 }
+
+mod questions;
 
 #[test]
 fn cancelling_session_cancels_open_decisions_and_rejects_stale_answers() {

@@ -2,11 +2,15 @@ use super::*;
 use futures_util::stream::{self, TryStreamExt};
 use nacho_contracts::http::SessionReplayReq;
 use nacho_contracts::session::{
-    CreateChildSessionReq, GetSessionReq, GetSessionRes, RemoteEventBatchReq, RemoteEventPage,
-    RemoteEventReq, SessionMeta,
+    CreateChildSessionReq, GetSessionReq, GetSessionRes, RemoteEventPage, RemoteEventReq,
+    SessionMeta,
 };
+use serde::Serialize;
 
 const PAGE_SIZE: usize = 256;
+const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PROJECT_BATCH_BYTES: usize = 4 * 1024 * 1024;
+const PAGE_TIMEOUT_SECS: u64 = 45;
 const CHILD_REPLAY_CONCURRENCY: usize = 4;
 
 pub(super) struct Replay<'a> {
@@ -137,25 +141,21 @@ impl<'a> Replay<'a> {
         Ok(cursor)
     }
 
-    async fn project_page(
+    async fn project_validated(
         &self,
         ctx: &Context,
         sid: &str,
-        cursor: u64,
-        events: Vec<SessionEvent>,
+        mut cursor: u64,
+        validated: Vec<SessionEvent>,
     ) -> Result<u64, KernelError> {
-        let (validated, page_error) = split_contiguous_events(sid, cursor, events);
-        let committed = if validated.is_empty() {
-            cursor
-        } else if validated.len() == 1 {
-            self.project_single(ctx, sid, &validated[0]).await?
-        } else {
-            self.project_batch(ctx, sid, cursor, validated).await?
-        };
-        if let Some(message) = page_error {
-            return Err(invalid(message));
+        for chunk in chunk_events_by_bytes(validated, MAX_PROJECT_BATCH_BYTES) {
+            cursor = if chunk.len() == 1 {
+                self.project_single(ctx, sid, &chunk[0]).await?
+            } else {
+                self.project_batch(ctx, sid, cursor, chunk).await?
+            };
         }
-        Ok(committed)
+        Ok(cursor)
     }
 
     async fn project_single(
@@ -178,12 +178,18 @@ impl<'a> Replay<'a> {
         cursor: u64,
         validated: Vec<SessionEvent>,
     ) -> Result<u64, KernelError> {
+        #[derive(Serialize)]
+        struct BorrowedBatch<'a> {
+            source: &'a str,
+            session_id: &'a str,
+            events: &'a [SessionEvent],
+        }
         let target_seq = validated.last().map_or(cursor, |ev| ev.seq);
         let has_user = validated.iter().any(|ev| ev.kind == "user_message");
-        let req = RemoteEventBatchReq {
-            source: self.request.url.clone(),
-            session_id: sid.to_owned(),
-            events: validated.clone(),
+        let req = BorrowedBatch {
+            source: &self.request.url,
+            session_id: sid,
+            events: &validated,
         };
         match ctx
             .call_service(
@@ -236,23 +242,103 @@ impl<'a> Replay<'a> {
         through: Option<u64>,
     ) -> Result<(Vec<SessionMeta>, u64), KernelError> {
         let mut cursor = self.project(ctx, sid, None, false).await?;
+        let mut page_limit = PAGE_SIZE;
+        let mut prefetched: Option<PrefetchedPage> = None;
         loop {
-            let remaining = through.map_or(u64::MAX, |end| end.saturating_sub(cursor));
-            let limit = remaining.min(PAGE_SIZE as u64) as usize;
+            let limit = page_request_limit(cursor, through, page_limit);
             if limit == 0 {
                 return Ok((Vec::new(), cursor));
             }
-            let page = self.page(sid, cursor, limit).await?;
+            let page = match self.next_page(sid, cursor, limit, &mut prefetched).await {
+                Ok(page) => page,
+                Err(KernelError::Plugin { code, .. }) if code == "http_timeout" && limit > 1 => {
+                    page_limit = (limit / 4).max(1);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             let count = page.events.len();
+            let has_more = page.has_more;
+            let (validated, page_error) = split_contiguous_events(sid, cursor, page.events);
+            let next_cursor = validated.last().map_or(cursor, |ev| ev.seq);
+            let next_limit = if page_error.is_none()
+                && next_cursor > cursor
+                && (has_more || count == limit)
+            {
+                page_request_limit(next_cursor, through, page_limit)
+            } else {
+                0
+            };
             let start = cursor;
-            cursor = self.project_page(ctx, sid, cursor, page.events).await?;
-            if through.is_none() && count < limit {
+            cursor = self
+                .project_and_prefetch(
+                    ctx,
+                    sid,
+                    validated,
+                    PrefetchStep {
+                        cursor,
+                        next_cursor,
+                        next_limit,
+                        slot: &mut prefetched,
+                    },
+                )
+                .await?;
+            if let Some(message) = page_error {
+                return Err(invalid(message));
+            }
+            if through.is_none() && !has_more && count < limit {
                 return Ok((page.children, cursor));
             }
             if start == cursor {
+                if through.is_none() && count == 0 {
+                    return Ok((page.children, cursor));
+                }
                 return Err(invalid("Remote log did not fill the sequence gap"));
             }
         }
+    }
+
+    async fn next_page(
+        &self,
+        sid: &str,
+        cursor: u64,
+        limit: usize,
+        prefetched: &mut Option<PrefetchedPage>,
+    ) -> Result<RemoteEventPage, KernelError> {
+        if let Some(cached) = prefetched.take()
+            && cached.after_seq == cursor
+            && cached.limit == limit
+        {
+            return cached.result;
+        }
+        self.page(sid, cursor, limit).await
+    }
+
+    async fn project_and_prefetch(
+        &self,
+        ctx: &Context,
+        sid: &str,
+        validated: Vec<SessionEvent>,
+        step: PrefetchStep<'_>,
+    ) -> Result<u64, KernelError> {
+        if step.next_limit == 0 {
+            return self
+                .project_validated(ctx, sid, step.cursor, validated)
+                .await;
+        }
+        let (projected, next_result) = tokio::join!(
+            self.project_validated(ctx, sid, step.cursor, validated),
+            self.page(sid, step.next_cursor, step.next_limit),
+        );
+        let committed = projected?;
+        if committed == step.next_cursor {
+            *step.slot = Some(PrefetchedPage {
+                after_seq: step.next_cursor,
+                limit: step.next_limit,
+                result: next_result,
+            });
+        }
+        Ok(committed)
     }
 
     async fn page(
@@ -265,12 +351,13 @@ impl<'a> Replay<'a> {
         let mut url = reqwest::Url::parse(&req.url).map_err(|_| invalid("Invalid events URL"))?;
         url.query_pairs_mut()
             .append_pair("after_seq", &cursor.to_string())
-            .append_pair("limit", &limit.to_string());
+            .append_pair("limit", &limit.to_string())
+            .append_pair("max_bytes", &MAX_PAGE_BYTES.to_string());
         if sid != req.session_id {
             url.query_pairs_mut().append_pair("child", sid);
         }
         let response = LocalHttpPlugin::build_request(self.client, "GET", url.as_str(), &req.headers, None)?
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(PAGE_TIMEOUT_SECS))
             .send()
             .await
             .map_err(http_err)?
@@ -279,6 +366,66 @@ impl<'a> Replay<'a> {
         let bytes = response.bytes().await.map_err(http_err)?;
         serde_json::from_slice(&bytes).map_err(|err| KernelError::Serialization(err.to_string()))
     }
+}
+
+struct PrefetchStep<'a> {
+    cursor: u64,
+    next_cursor: u64,
+    next_limit: usize,
+    slot: &'a mut Option<PrefetchedPage>,
+}
+
+struct PrefetchedPage {
+    after_seq: u64,
+    limit: usize,
+    result: Result<RemoteEventPage, KernelError>,
+}
+
+fn page_request_limit(cursor: u64, through: Option<u64>, page_limit: usize) -> usize {
+    let remaining = through.map_or(u64::MAX, |end| end.saturating_sub(cursor));
+    remaining.min(page_limit as u64) as usize
+}
+
+fn estimate_value_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(flag) => if *flag { 4 } else { 5 },
+        Value::Number(_) => 16,
+        Value::String(text) => text.len().saturating_add(2),
+        Value::Array(items) => items.iter().fold(2usize, |acc, item| {
+            acc.saturating_add(estimate_value_bytes(item).saturating_add(1))
+        }),
+        Value::Object(map) => map.iter().fold(2usize, |acc, (key, val)| {
+            acc.saturating_add(key.len().saturating_add(4))
+                .saturating_add(estimate_value_bytes(val))
+        }),
+    }
+}
+
+fn estimate_event_bytes(event: &SessionEvent) -> usize {
+    64usize
+        .saturating_add(event.session_id.len())
+        .saturating_add(event.kind.len())
+        .saturating_add(estimate_value_bytes(&event.payload))
+}
+
+fn chunk_events_by_bytes(events: Vec<SessionEvent>, max_bytes: usize) -> Vec<Vec<SessionEvent>> {
+    let mut batches = Vec::new();
+    let mut current = Vec::new();
+    let mut current_bytes = 0usize;
+    for event in events {
+        let size = estimate_event_bytes(&event);
+        if !current.is_empty() && current_bytes.saturating_add(size) > max_bytes {
+            batches.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current_bytes = current_bytes.saturating_add(size);
+        current.push(event);
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
 }
 
 fn invalid(message: &str) -> KernelError {

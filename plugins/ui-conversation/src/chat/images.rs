@@ -12,7 +12,72 @@ use crate::host::{Host, call_json};
 
 const MAX_HISTORY_BYTES: u64 = 24 * 1024 * 1024;
 
-pub(super) async fn restore(
+#[derive(Default)]
+pub(super) struct EventBuffer {
+    events: Vec<SessionEvent>,
+    uploads: std::sync::Arc<[(usize, Value)]>,
+}
+
+impl std::ops::Deref for EventBuffer {
+    type Target = [SessionEvent];
+
+    fn deref(&self) -> &Self::Target {
+        &self.events
+    }
+}
+
+fn has_upload(event: &SessionEvent) -> bool {
+    event.kind == "user_message"
+        && (event.payload["attachments"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+            || event.payload["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("[Attachments: ")))
+}
+
+impl EventBuffer {
+    pub(super) async fn extend(
+        host: &impl Host,
+        previous: Option<&Self>,
+        mut delta: Vec<SessionEvent>,
+    ) -> Self {
+        let Some(prefix) = previous else {
+            return Self::hydrate(host, delta, &[]).await;
+        };
+        let rebalance = delta.iter().any(has_upload);
+        let mut events = Vec::with_capacity(prefix.len() + delta.len());
+        events.extend_from_slice(prefix);
+        events.append(&mut delta);
+        if !rebalance {
+            return Self {
+                events,
+                uploads: prefix.uploads.clone(),
+            };
+        }
+        for (index, original) in prefix.uploads.iter() {
+            events[*index].payload = original.clone();
+        }
+        Self::hydrate(host, events, prefix).await
+    }
+
+    async fn hydrate(
+        host: &impl Host,
+        mut events: Vec<SessionEvent>,
+        previous: &[SessionEvent],
+    ) -> Self {
+        let uploads = events
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| has_upload(event))
+            .map(|(index, event)| (index, event.payload.clone()))
+            .collect();
+        restore(host, &mut events, previous).await;
+        Self { events, uploads }
+    }
+}
+
+async fn restore(
     host: &impl Host,
     events: &mut [SessionEvent],
     previous: &[SessionEvent],

@@ -61,7 +61,7 @@ pub(crate) async fn event<H: Host>(
 ) -> Result<(), HostError> {
     match topic {
         topics::AGENT_DONE => {
-            retry(host, 350).await;
+            wake_retry(host, 350).await;
             api::emit_updated(host).await;
         }
         RETRY_TOPIC => {
@@ -94,9 +94,17 @@ pub(crate) async fn postpone<H: Host>(host: &H) {
 }
 
 pub(crate) async fn retry<H: Host>(host: &H, delay: u64) {
+    schedule_retry(host, delay, false).await;
+}
+
+pub(crate) async fn wake_retry<H: Host>(host: &H, delay: u64) {
+    schedule_retry(host, delay, true).await;
+}
+
+async fn schedule_retry<H: Host>(host: &H, delay: u64, force: bool) {
     let queue = {
         let mut v = host.live().view();
-        let queue = !v.deferred.is_empty() && !v.retry_scheduled;
+        let queue = !v.deferred.is_empty() && (force || !v.retry_scheduled);
         v.retry_scheduled |= queue;
         queue
     };

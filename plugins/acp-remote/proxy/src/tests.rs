@@ -18,6 +18,7 @@ pub(crate) fn sample_req(
     launch: AcpHarnessLaunchSpec,
 ) -> AcpProxyTurnReq {
     AcpProxyTurnReq {
+        question_mode: nacho_contracts::acp_remote::AcpQuestionMode::Interactive,
         session_id: "sess-1".to_owned(),
         turn_id: 2,
         prompt: "inspect tests".to_owned(),
@@ -262,6 +263,7 @@ fn mock_acp_turn_req(
     args: Vec<String>,
 ) -> AcpProxyTurnReq {
     AcpProxyTurnReq {
+        question_mode: Default::default(),
         session_id: session_id.to_owned(),
         turn_id: 1,
         prompt: "hi".to_owned(),
@@ -417,3 +419,4 @@ for line in sys.stdin:
 mod standby_pool;
 #[cfg(unix)]
 mod steering;
+mod questions;

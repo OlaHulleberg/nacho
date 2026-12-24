@@ -157,6 +157,19 @@ fn loader_options(main: &str, user: &str) -> Result<JsValue, KernelError> {
     )?;
     set(&options, "mainModule", &JsValue::from_str(MAIN_MODULE))?;
     set(&options, "modules", &modules)?;
+    set(&options, "globalOutbound", &JsValue::NULL)?;
+    Ok(options.into())
+}
+
+fn entrypoint_options(timeout_ms: u64) -> Result<JsValue, KernelError> {
+    let limits = Object::new();
+    set(
+        &limits,
+        "cpuMs",
+        &JsValue::from(timeout_ms.clamp(1, 300_000) as u32),
+    )?;
+    let options = Object::new();
+    set(&options, "limits", &limits)?;
     Ok(options.into())
 }
 
@@ -379,9 +392,14 @@ impl CfExecRouterPlugin {
             Ok(worker) => worker,
             Err(err) => return Ok(error_exec_result(err, ISOLATE_BACKEND)),
         };
+        let entry_options = entrypoint_options(crate::deadline::request_ms(Some(req.timeout_ms)))?;
         let entry = await_js(
-            call_js(&worker, "getEntrypoint", &Array::new())
-                .map_err(|e| plugin_err("exec_javascript", e))?,
+            call_js(
+                &worker,
+                "getEntrypoint",
+                &Array::of2(&JsValue::NULL, &entry_options),
+            )
+            .map_err(|e| plugin_err("exec_javascript", e))?,
         )
         .await
         .map_err(|e| plugin_err("exec_javascript", e))?;

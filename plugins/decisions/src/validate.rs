@@ -94,7 +94,7 @@ fn validate_steps(steps: &[DecisionStep]) -> Result<(), HostError> {
 
 fn validate_input(input: &DecisionInput) -> Result<(), HostError> {
     match input {
-        DecisionInput::SingleChoice { options } => validate_options(options, 1),
+        DecisionInput::SingleChoice { options, .. } => validate_options(options, 1),
         DecisionInput::MultiChoice {
             options, min, max, ..
         } => {

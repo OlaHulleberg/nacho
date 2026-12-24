@@ -16,9 +16,11 @@ use nacho_contracts::ui::UiActionRes;
 use serde_json::{Value, json};
 
 use crate::api;
+use crate::chat::RENDER_LOCK;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::SERVICE;
 
+mod history;
 mod inherited_model;
 mod remote;
 
@@ -30,6 +32,8 @@ struct FakeHost {
     sessions: Mutex<Vec<SessionMeta>>,
     events: Mutex<BTreeMap<String, Vec<SessionEvent>>>,
     checkpoint: Option<Value>,
+    history_fault: Mutex<Option<usize>>,
+    page_requests: Mutex<Vec<(u64, Option<usize>)>>,
     providers: Mutex<Value>,
     projects: Mutex<Value>,
     project_files: Mutex<Value>,
@@ -69,11 +73,9 @@ impl FakeHost {
             (services::STORAGE, "kv_list") => self.kv_list(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
-            (services::SESSION, "list_sessions") => Ok(json!({ "sessions": self.sessions() })),
-            (services::SESSION, "create_session") => self.create_session(input),
-            (services::SESSION, "fork_session") => self.fork_session(input),
-            (services::SESSION, "get_events") => self.get_events(input),
-            (services::SESSION, "get_checkpoint") => Ok(json!({ "checkpoint": self.checkpoint })),
+            (services::SESSION, method) => self.handle_session(method, input),
+            (services::STORAGE, "log_tail") => self.log_tail(input),
+            (services::FILE_STORE, _) => Self::file_store(method, input),
             (services::WORKSPACE, "snapshot") => Ok(json!({ "files": {} })),
             (services::KERNEL_CONTROL, "status") => Ok(self.kernel()),
             (services::KERNEL_CONTROL, "enable_plugin") => Ok(json!({ "enabled": true })),
@@ -120,6 +122,28 @@ impl FakeHost {
                 .ok_or_else(|| HostError::new("service_not_found", "devtools missing")),
             (services::BROWSER_AUTH, "open_url") => Ok(json!({ "opened": true })),
             _ => Err(HostError::new("unknown", format!("unknown call {service}.{method}"))),
+        }
+    }
+
+    fn handle_session(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        match method {
+            "list_sessions" => Ok(json!({ "sessions": self.sessions() })),
+            "create_session" => self.create_session(input),
+            "fork_session" => self.fork_session(input),
+            "get_events" => self.get_events(input),
+            "get_checkpoint" => Ok(json!({ "checkpoint": self.checkpoint })),
+            _ => Err(HostError::new("unknown", format!("unknown session call {method}"))),
+        }
+    }
+
+    fn file_store(method: &str, input: Value) -> Result<Value, HostError> {
+        match method {
+            "get_meta" => Ok(json!({
+                "id":input["id"], "name":"upload.png", "mime_type":"image/png",
+                "size_bytes":4, "scope_id":"uploads", "created_at_ms":0
+            })),
+            "read_bytes" => Ok(json!({"size_bytes":4,"bytes_base64":"YWJjZA=="})),
+            _ => Err(HostError::new("unknown", "unknown file method")),
         }
     }
 
@@ -407,15 +431,38 @@ impl FakeHost {
         Ok(json!(meta))
     }
 
+    fn log_tail(&self, input: Value) -> Result<Value, HostError> {
+        let query: nacho_contracts::storage::LogTailQuery = decode(input)?;
+        let req = query.tail;
+        let id = req.stream.strip_prefix("session:").unwrap_or_default();
+        let events = self.events.lock().unwrap_or_else(|err| err.into_inner());
+        let entries: Vec<_> = events.get(id).and_then(|log| log.last())
+            .map(|e| if query.sequence_only {
+                json!({"seq":e.seq, "data":null})
+            } else {
+                json!({"seq":e.seq, "data":{"kind":e.kind,"payload":e.payload}})
+            })
+            .into_iter().collect();
+        Ok(json!({"entries":entries}))
+    }
+
     fn get_events(&self, input: Value) -> Result<Value, HostError> {
         let request: nacho_contracts::session::GetEventsReq = decode(input)?;
-        let events = self
-            .events
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(&request.session_id)
-            .cloned()
-            .unwrap_or_default();
+        self.page_requests.lock().unwrap_or_else(|err| err.into_inner())
+            .push((request.after_seq, request.limit));
+        let limit = request.limit.unwrap_or(usize::MAX);
+        let fault = *self.history_fault.lock().unwrap_or_else(|err| err.into_inner());
+        if fault == Some(0) {
+            return Ok(json!({"malformed": true}));
+        }
+        if fault.is_some_and(|cap| limit > cap) {
+            return Err(HostError::new("size", "response too large"));
+        }
+        let log = self.events.lock().unwrap_or_else(|error| error.into_inner());
+        let events: Vec<_> = log.get(&request.session_id).into_iter().flatten()
+            .filter(|e| e.seq > request.after_seq)
+            .take(limit)
+            .collect();
         Ok(json!({ "events": events }))
     }
 
@@ -778,12 +825,14 @@ fn sends_images_to_vision_models_and_rejects_text_only_models() {
 
     vision_host.events.lock().expect("events").insert(
         turns[0].session_id.clone(),
-        vec![tool_event(
-            1,
-            "user_message",
-            json!({ "content": "See [Image: shot.png; ref=img_1]", "images": [image] }),
-        )],
+        vec![SessionEvent {
+            session_id: turns[0].session_id.clone(),
+            ..tool_event(1, "user_message", json!({
+                "content": "See [Image: shot.png; ref=img_1]", "images": [image]
+            }))
+        }],
     );
+    let _guard = RENDER_LOCK.lock().expect("render lock");
     let tree = render(&vision_host);
     assert!(tree.contains("\"type\":\"image_gallery\""));
     assert!(tree.contains("See [shot.png]"));

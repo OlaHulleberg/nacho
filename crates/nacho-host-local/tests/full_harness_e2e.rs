@@ -538,3 +538,57 @@ async fn non_vision_upload_reopens_in_a_gallery_after_restart() -> Result<(), Bo
     fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+fn preview_payload(value: &Value) -> Option<&Value> {
+    if value["history_image"].is_u64() {
+        return Some(value);
+    }
+    match value {
+        Value::Array(items) => items.iter().find_map(preview_payload),
+        Value::Object(map) => map.values().find_map(preview_payload),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn tool_image_is_lazy_and_round_trips_the_original_png() -> Result<(), Box<dyn Error>> {
+    use base64::Engine as _;
+    let (kernel, _rpc) = boot_full_kernel(None).await?;
+    let bytes = include_bytes!("../../../assets/nacho-logo.png");
+    let png = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let sid = "lazy-images";
+    let _: Value = call_json(
+        &kernel,
+        services::SESSION,
+        "create_session",
+        &json!({"id":sid}),
+    )
+    .await?;
+    let image = json!({
+        "id":"file-logo", "name":"logo.png", "mime_type":"image/png",
+        "size_bytes":bytes.len(), "data_base64":png,
+    });
+    let call = json!({"name":"read_file","arguments":{"path":"logo.png"},"call_id":"logo"});
+    let result = json!({"call_id":"logo","ok":true,"result":{"images":[image]}});
+    for (kind, payload) in [
+        ("user_message", json!({"content":"Show me the logo"})),
+        ("tool_call", call),
+        ("tool_result", result),
+    ] {
+        let event = json!({"session_id":sid,"kind":kind,"payload":payload});
+        let _: Value = call_json(&kernel, services::SESSION, "append_event", &event).await?;
+    }
+    let state = json!({"namespace":"ui_state","key":"studio","value":{"selected_session_id":sid}});
+    kernel
+        .call_service(services::STORAGE, "kv_put", Payload::json(&state)?)
+        .await?;
+    let service = "service.ui.conversation";
+    let surface: Value = call_json(&kernel, service, "render_ui", &Value::Null).await?;
+    assert!(!surface.to_string().contains(&png));
+    let request = preview_payload(&surface).ok_or("missing lazy image")?;
+    let response = ui_action(&kernel, service, "download_file", request.clone()).await?;
+    assert!(response.ok);
+    let payload = response.data["download"]["bytes_base64"].as_str();
+    assert!(payload == Some(png.as_str()));
+    Ok(())
+}

@@ -23,10 +23,11 @@ pub(crate) async fn submit(
     if !crate::is_authorized(&state, &headers) {
         return crate::unauthorized();
     }
+    let has_prompt = !req.prompt.trim().is_empty() || !req.images.is_empty();
     if req.session_id != session_id
         || req.id.trim().is_empty()
         || req.id.len() > 128
-        || (req.prompt.trim().is_empty() && req.images.is_empty())
+        || has_prompt == req.answers.is_some()
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -70,6 +71,10 @@ impl Steering {
             self.requests.insert(id, wire.clone());
         }
         self.pending.insert(wire, req.id.clone());
+    }
+
+    pub fn expects(&self, wire: &str) -> bool {
+        self.pending.contains_key(wire)
     }
 
     pub fn receipt(&mut self, wire: &str, delivered: bool) {

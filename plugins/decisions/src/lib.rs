@@ -13,6 +13,8 @@ mod native;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod projection;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
+mod questions;
+#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod resolve;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod store;

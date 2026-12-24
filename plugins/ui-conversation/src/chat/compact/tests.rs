@@ -74,6 +74,7 @@ impl Host for ChatHost {
 }
 
 fn render(host: &ChatHost, viewport: UiViewport) -> Value {
+    let _guard = crate::chat::RENDER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let client = UiClientContext {
         viewport,
         form_factor: UiFormFactor::Desktop,

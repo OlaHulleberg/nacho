@@ -1,0 +1,188 @@
+#![allow(clippy::unwrap_used)]
+
+use serde_json::json;
+
+use super::{FakeHost, SessionEvent, action, render, tool_event};
+
+fn append(host: &FakeHost, id: &str, seq: u64) {
+    let payload = json!({"content":format!("history-{id}-{seq}-end")});
+    host.events
+        .lock()
+        .unwrap()
+        .entry(id.into())
+        .or_default()
+        .push(SessionEvent {
+            session_id: id.into(),
+            ..tool_event(seq, "user_message", payload)
+        });
+}
+
+#[test]
+fn oversized_pages_shrink_without_skipping_or_duplicating_events() {
+    let _guard = super::RENDER_LOCK.lock().unwrap();
+    let host = FakeHost::default();
+    host.seed_studio(json!({"selected_session_id":"large"}));
+    for i in 1..=1005 {
+        append(&host, "large", i);
+    }
+    *host.history_fault.lock().unwrap() = Some(4);
+    let tree = render(&host);
+    for i in [1, 4, 5, 1000, 1005] {
+        assert!(tree.contains(&format!("history-large-{i}-end")));
+    }
+    let requests = host.page_requests.lock().unwrap();
+    assert!(requests.iter().all(|(_, limit)| limit.is_some()));
+    assert_eq!(requests.last(), Some(&(1004, Some(4))));
+    assert!(!tree.contains("retry_history"));
+}
+
+#[test]
+fn bad_refresh_keeps_last_good_history_and_can_retry_without_sending_a_turn() {
+    let _guard = super::RENDER_LOCK.lock().unwrap();
+    let host = FakeHost::default();
+    host.seed_studio(json!({"selected_session_id":"stale"}));
+    append(&host, "stale", 1);
+    assert!(render(&host).contains("history-stale-1-end"));
+    append(&host, "stale", 2);
+    *host.history_fault.lock().unwrap() = Some(0);
+    let failed = render(&host);
+    assert!(failed.contains("history-stale-1-end"));
+    assert!(failed.contains("retry_history"));
+    assert!(!failed.contains("history-stale-2-end"));
+    host.seed_studio(json!({"selected_session_id":"other"}));
+    append(&host, "other", 1);
+    let other = render(&host);
+    assert!(other.contains("retry_history"));
+    assert!(!other.contains("history-stale"));
+    host.seed_studio(json!({"selected_session_id":"stale"}));
+    *host.history_fault.lock().unwrap() = None;
+    assert!(action(&host, "retry_history", json!({})).ok);
+    assert!(host.runtime_turns.lock().unwrap().is_empty());
+    let recovered = render(&host);
+    assert!(!recovered.contains("retry_history"));
+    assert!(recovered.contains("history-stale-2-end"));
+}
+
+#[test]
+fn narrow_headers_keep_navigation_and_history_retry_together() {
+    let _guard = super::RENDER_LOCK.lock().unwrap();
+    let host = FakeHost::default();
+    host.seed_studio(json!({"selected_session_id":"unavailable"}));
+    append(&host, "unavailable", 1);
+    *host.history_fault.lock().unwrap() = Some(0);
+    for viewport in ["compact", "medium"] {
+        let input = json!({"client_context":{"viewport":viewport}});
+        let surface = super::block_on(super::api::dispatch(
+            &host,
+            super::SERVICE,
+            "render_ui",
+            input,
+        ))
+        .unwrap()
+        .to_string();
+        assert!(surface.contains("conv-menu"));
+        assert!(surface.contains("retry_history"));
+    }
+    assert!(host.runtime_turns.lock().unwrap().is_empty());
+}
+
+fn image_request(value: &serde_json::Value) -> Option<&serde_json::Value> {
+    if value["history_image"].is_u64() {
+        return Some(value);
+    }
+    match value {
+        serde_json::Value::Object(map) => map.values().find_map(image_request),
+        serde_json::Value::Array(items) => items.iter().find_map(image_request),
+        _ => None,
+    }
+}
+
+fn seed_images(host: &FakeHost, data: &str) {
+    host.seed_studio(json!({"selected_session_id":"sess-tools"}));
+    let mut pair = Vec::new();
+    for i in 0..8 {
+        let call = json!({"call_id":format!("read-{i}"),"name":"read_file","arguments":{"path":"shot.png"}});
+        let image = json!({
+            "id":format!("file-{i}"),"name":"shot.png","mime_type":"image/png",
+            "size_bytes":data.len()/4*3,"data_base64":data,
+        });
+        let result = json!({"call_id":call["call_id"],"ok":true,"result":{"images":[image]}});
+        pair.push(tool_event(2 * i + 1, "tool_call", call));
+        pair.push(tool_event(2 * i + 2, "tool_result", result));
+    }
+    host.events
+        .lock()
+        .unwrap()
+        .insert("sess-tools".into(), pair);
+}
+
+#[test]
+fn image_heavy_history_uses_small_previews_and_only_reads_the_delta() {
+    let _guard = super::RENDER_LOCK.lock().unwrap();
+    let host = FakeHost::default();
+    let data = "ABCD".repeat(256 * 1024);
+    seed_images(&host, &data);
+    let tree = render(&host);
+    assert_eq!(tree.matches("history_image").count(), 8);
+    assert!(!tree.contains(&data[..64]));
+    assert!(tree.len() < 128 * 1024);
+    println!(
+        "{} bytes of encoded images, {} bytes in the entire UI",
+        data.len() * 8,
+        tree.len()
+    );
+    host.page_requests.lock().unwrap().clear();
+    append(&host, "sess-tools", 17);
+    let updated = render(&host);
+    println!("UI after append: {} bytes", updated.len());
+    assert!(updated.contains("history-sess-tools-17-end"));
+    assert_eq!(updated.matches("history_image").count(), 8);
+    assert_eq!(*host.page_requests.lock().unwrap(), [(16, Some(16))]);
+    host.page_requests.lock().unwrap().clear();
+    render(&host);
+    assert!(host.page_requests.lock().unwrap().is_empty());
+    let value = serde_json::from_str(&updated).unwrap();
+    let mut payload = image_request(&value).unwrap().clone();
+    let seq = payload["history_image"].as_u64().unwrap();
+    let result = action(&host, "download_file", payload.clone());
+    assert!(result.ok);
+    assert_eq!(
+        result.data["download"]["bytes_base64"].as_str(),
+        Some(data.as_str())
+    );
+    assert_eq!(*host.page_requests.lock().unwrap(), [(seq - 1, Some(1))]);
+    host.seed_studio(json!({"selected_session_id":"elsewhere"}));
+    assert!(!action(&host, "download_file", payload.clone()).ok);
+    host.seed_studio(json!({"selected_session_id":"sess-tools"}));
+    payload["id"] = json!("wrong-file");
+    assert!(!action(&host, "download_file", payload).ok);
+}
+
+#[test]
+fn new_uploads_restore_without_duplicate_images_or_reloading_history() {
+    let _guard = super::RENDER_LOCK.lock().unwrap();
+    let host = FakeHost::default();
+    host.seed_studio(json!({"selected_session_id":"uploads"}));
+    for seq in 1..=3 {
+        let payload = json!({
+            "content":format!("message-{seq}"),
+            "attachments":[{
+                "id":format!("upload-{seq}"), "name":"upload.png",
+                "mime_type":"image/png", "size_bytes":4
+            }]
+        });
+        host.events
+            .lock()
+            .unwrap()
+            .entry("uploads".into())
+            .or_default()
+            .push(SessionEvent {
+                session_id: "uploads".into(),
+                ..tool_event(seq, "user_message", payload)
+            });
+        host.page_requests.lock().unwrap().clear();
+        let tree = render(&host);
+        assert_eq!(tree.matches("YWJjZA==").count(), seq as usize);
+        assert_eq!(*host.page_requests.lock().unwrap(), [(seq - 1, Some(16))]);
+    }
+}

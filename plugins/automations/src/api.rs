@@ -13,6 +13,7 @@ use crate::model::{
     bounded_output, public_view, render_prompt, resume,
 };
 use crate::store;
+use crate::timer;
 use crate::tools;
 
 const MAX_UPDATE_RETRIES: usize = 4;
@@ -54,7 +55,14 @@ pub(crate) async fn dispatch<H: Host>(
     }
     match method {
         "invoke_tool" => encode(&tools::invoke_tool(host, decode(input)?).await?),
-        "list" => encode(&list_all(host).await?),
+        "list" => {
+            let mut items = list_all(host).await?;
+            items.retain(|item| item.kind != timer::KIND);
+            encode(&items)
+        }
+        "authorize_run" if input["guard"]["kind"] == timer::KIND => {
+            encode(&timer::authorize_run(host, &input).await?)
+        }
         "authorize_run" => encode(&crate::listener::authorize_run(host, &input).await?),
         "tick" => {
             tick(host).await;
@@ -77,7 +85,7 @@ pub(crate) async fn create<H: Host>(
     input: CreateInput,
 ) -> Result<Automation, HostError> {
     input.trigger.validate()?;
-    let id = store::next_id(host).await?;
+    let id = store::next_id(host, "auto").await?;
     let now = host.now_ms();
     let automation = input.build(caller_session_id, id, now)?;
     store::save(host, &automation).await?;
@@ -115,6 +123,12 @@ pub(crate) async fn pause<H: Host>(host: &H, id: &str) -> Result<Automation, Hos
             return Err(not_found(id));
         };
         let expected = current.clone();
+        if let Action::Program(program) = &mut current.action {
+            if program.lease_deadline().is_some() {
+                current.last_status = Some("interrupted".into());
+            }
+            program.revoke();
+        }
         if current.status != Status::Done {
             current.status = Status::Paused;
             current.updated_at_ms = host.now_ms();
@@ -161,6 +175,11 @@ pub(crate) async fn run_now<H: Host>(host: &H, id: &str) -> Result<Automation, H
         return Err(not_found(id));
     };
     let now = host.now_ms();
+    if matches!(record.action, Action::Program(_)) {
+        let result = timer::run(host, record, now, false).await;
+        let _ = reschedule_timer(host).await;
+        return result;
+    }
     let (status, output) = execute_action(host, &record, now).await;
     let Some(mut current) = store::load(host, id).await? else {
         return Err(not_found(id));
@@ -176,21 +195,33 @@ pub(crate) async fn run_now<H: Host>(host: &H, id: &str) -> Result<Automation, H
 }
 
 pub(crate) async fn tick<H: Host>(host: &H) {
-    let now = host.now_ms();
     let Ok(items) = store::list(host).await else {
         return;
     };
     for item in items {
-        if !is_due(&item, now) {
+        let now = host.now_ms();
+        if next_wake(&item).is_none_or(|at| at > now) {
             continue;
         }
-        process_due(host, item, now).await;
+        if matches!(item.action, Action::Program(_)) {
+            let _ = timer::tick(host, item, now).await;
+        } else {
+            process_due(host, item, now).await;
+        }
     }
     let _ = reschedule_timer(host).await;
 }
 
-fn is_due(item: &Automation, now: u64) -> bool {
-    item.status == Status::Active && item.next_run_at_ms.is_some_and(|at| at <= now)
+fn next_wake(item: &Automation) -> Option<u64> {
+    if let Action::Program(program) = &item.action
+        && let Some(lease) = program.lease_deadline()
+    {
+        return Some(lease);
+    }
+    if item.status == Status::Active {
+        return item.next_run_at_ms;
+    }
+    None
 }
 
 async fn process_due<H: Host>(host: &H, record: Automation, now: u64) {
@@ -232,6 +263,7 @@ async fn execute_action<H: Host>(
             Err(error) => ("delivery_failed".to_owned(), error.message),
         },
         Action::Code { .. } => run_code_action(host, record, now).await,
+        Action::Program(_) => ("code_error".into(), "Timer requires a guarded claim".into()),
     }
 }
 
@@ -370,11 +402,7 @@ async fn steer_session<H: Host>(
 
 pub(crate) async fn reschedule_timer<H: Host>(host: &H) -> Result<(), HostError> {
     let items = store::list(host).await?;
-    let next = items
-        .into_iter()
-        .filter(|item| item.status == Status::Active)
-        .filter_map(|item| item.next_run_at_ms)
-        .min();
+    let next = items.iter().filter_map(next_wake).min();
     if let Some(at) = next {
         let now = host.now_ms();
         let delay = at
@@ -407,7 +435,7 @@ pub(crate) async fn reschedule_timer<H: Host>(host: &H) -> Result<(), HostError>
     Ok(())
 }
 
-async fn emit_changed<H: Host>(host: &H, automation: &Automation) {
+pub(crate) async fn emit_changed<H: Host>(host: &H, automation: &Automation) {
     let payload = public_view(automation);
     let _ = host.emit(UI_TOPIC, payload.clone()).await;
     let _ = host.emit(nacho_contracts::topics::UI_UPDATED, payload).await;

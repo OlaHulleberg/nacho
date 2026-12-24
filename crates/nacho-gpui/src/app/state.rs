@@ -402,6 +402,7 @@ impl NachoApp {
     pub fn arm_chat_follow(&mut self) {
         for entry in self.virtual_scrolls.values() {
             if entry.data.metrics.mode == nacho_contracts::ui::ScrollMode::VirtualizedTail {
+                entry.reset_scroll_motion();
                 entry.state.set_follow_mode(FollowMode::Tail);
                 entry.state.scroll_to_end();
             }

@@ -118,7 +118,7 @@ impl Store for FakeStore {
 
     async fn log_compare_append_batch(
         &self,
-        request: nacho_contracts::storage::LogCompareAppendBatchReq,
+        request: &nacho_contracts::storage::LogCompareAppendBatchReq,
     ) -> Result<Vec<u64>, Fault> {
         let enabled = self.with(|state| state.batch_enabled);
         if !enabled {
@@ -126,16 +126,16 @@ impl Store for FakeStore {
         }
         self.with(|state| {
             state.batch_calls += 1;
-            let kv = request.checkpoint.write;
-            let key = (kv.namespace, kv.key);
+            let kv = &request.checkpoint.write;
+            let key = (kv.namespace.clone(), kv.key.clone());
             if state.entries.get(&key) != request.checkpoint.expected.as_ref() {
                 return Ok(Vec::new());
             }
-            state.entries.insert(key, kv.value);
+            state.entries.insert(key, kv.value.clone());
             let mut seqs = Vec::with_capacity(request.appends.len());
-            for append in request.appends {
-                let log = state.logs.entry(append.stream).or_default();
-                log.push(append.data);
+            for append in &request.appends {
+                let log = state.logs.entry(append.stream.clone()).or_default();
+                log.push(append.data.clone());
                 seqs.push(log.len() as u64);
             }
             Ok(seqs)
@@ -182,4 +182,62 @@ fn call(store: &FakeStore, method: &str, body: &Value) -> Value {
 
 fn session(id: &str, title: &str) -> Value {
     json!({ "id": id, "title": title })
+}
+
+#[test]
+fn project_remote_batch_coalesces_events_and_preserves_delegated_tasks() {
+    let store = FakeStore::default();
+    store.with(|state| state.batch_enabled = true);
+    call(&store, "create_session", &session("s1", "Batch"));
+    let batch = json!({
+        "source": "https://worker/events",
+        "session_id": "s1",
+        "events": [
+            {"seq": 1, "session_id": "s1", "kind": "tool_result", "payload": {"huge": "x".repeat(4096)}},
+            {"seq": 2, "session_id": "s1", "kind": "delegated_task_updated", "payload": {"id": "t1", "status": "done"}},
+            {"seq": 3, "session_id": "s1", "kind": "usage_recorded", "payload": {"session_id": "s1", "provider_id": "p", "model": "m", "input_tokens": 1, "output_tokens": 2, "total_tokens": 3, "timestamp_ms": 1}},
+            {"seq": 4, "session_id": "s1", "kind": "usage_recorded", "payload": {"session_id": "s1", "provider_id": "p", "model": "m", "input_tokens": 4, "output_tokens": 5, "total_tokens": 9, "timestamp_ms": 2}},
+            {"seq": 5, "session_id": "s1", "kind": "assistant_message", "payload": {"content": "hi"}}
+        ]
+    });
+    assert_eq!(call(&store, "project_remote_batch", &batch), json!(5));
+    let emitted = store.with(|state| state.emitted.clone());
+    let session_events: Vec<_> = emitted
+        .iter()
+        .filter(|(topic, _)| topic == nacho_contracts::topics::SESSION_EVENT)
+        .collect();
+    let usage_events: Vec<_> = emitted
+        .iter()
+        .filter(|(topic, _)| topic == nacho_contracts::topics::USAGE_UPDATED)
+        .collect();
+    assert_eq!(usage_events.len(), 1);
+    assert_eq!(session_events.len(), 2);
+    assert_eq!(session_events[0].1["kind"], "delegated_task_updated");
+    assert_eq!(session_events[0].1["payload"]["id"], "t1");
+    assert_eq!(session_events[0].1["replayed"], true);
+    assert_eq!(session_events[1].1["kind"], "assistant_message");
+    assert!(session_events[1].1["payload"].is_null());
+    assert_eq!(session_events[1].1["replayed"], true);
+    let stored = call(&store, "get_events", &json!({"session_id": "s1", "after_seq": 0}));
+    assert_eq!(stored["events"].as_array().unwrap().len(), 3);
+    assert_eq!(stored["events"][0]["payload"]["huge"].as_str().unwrap().len(), 4096);
+}
+
+#[test]
+fn project_remote_batch_falls_back_sequentially_when_batch_storage_is_missing() {
+    let store = FakeStore::default();
+    call(&store, "create_session", &session("s2", "Fallback"));
+    let batch = json!({
+        "source": "https://worker/events",
+        "session_id": "s2",
+        "events": [
+            {"seq": 1, "session_id": "s2", "kind": "user_message", "payload": {"content": "hello"}},
+            {"seq": 2, "session_id": "s2", "kind": "assistant_message", "payload": {"content": "world"}}
+        ]
+    });
+    assert_eq!(call(&store, "project_remote_batch", &batch), json!(2));
+    let stored = call(&store, "get_events", &json!({"session_id": "s2", "after_seq": 0}));
+    assert_eq!(stored["events"].as_array().unwrap().len(), 2);
+    assert_eq!(stored["events"][0]["payload"]["content"], "hello");
+    assert_eq!(stored["events"][1]["payload"]["content"], "world");
 }

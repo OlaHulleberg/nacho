@@ -283,7 +283,17 @@ pub fn changes(
     let mut deleted: std::collections::BTreeSet<String> =
         serde_json::from_value(payload["deleted_files"].clone())
             .map_err(|err| conflict(err.to_string()))?;
-    let mut conflicts = Vec::new();
+    let mut conflicts: std::collections::BTreeSet<String> = payload
+        .get("conflicts")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
     for path in baseline
         .files
         .keys()
@@ -297,7 +307,7 @@ pub fn changes(
         }
         if files.contains_key(path) || deleted.contains(path) {
             if files.get(path) != live {
-                conflicts.push(path);
+                conflicts.insert(path.clone());
             }
         } else if let Some(text) = live {
             files.insert(path.clone(), text.clone());

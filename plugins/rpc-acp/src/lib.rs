@@ -394,6 +394,9 @@ impl PluginInstance for RpcAcpPlugin {
         data: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
+            if self.notifications.receiver_count() == 0 {
+                return Ok(());
+            }
             let payload = serde_json::from_slice(&data.body).unwrap_or(Value::Null);
             let notification = RpcNotification {
                 jsonrpc: "2.0".to_owned(),

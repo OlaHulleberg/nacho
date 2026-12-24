@@ -51,9 +51,27 @@ pub(crate) struct RolloutSummary {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingDeployLease {
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub target_build_id: String,
+    #[serde(default)]
+    pub target_sequence: u64,
+    #[serde(default)]
+    pub requested_at_ms: i64,
+    #[serde(default)]
+    pub expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DeployLeaseState {
     #[serde(default)]
     pub active: Option<DeployLease>,
+    #[serde(default)]
+    pub pending: Option<PendingDeployLease>,
     #[serde(default)]
     pub last_rollout: Option<RolloutSummary>,
     #[serde(default)]
@@ -99,6 +117,14 @@ fn lease_message(lease: &DeployLease) -> String {
 
 pub(crate) fn active_lease_message(state: &DeployLeaseState, now: i64) -> Option<String> {
     active_lease(state, now).map(lease_message)
+}
+
+pub(crate) fn pending_lease_message(state: &DeployLeaseState, now: i64) -> Option<String> {
+    state
+        .pending
+        .as_ref()
+        .filter(|pending| pending.expires_at_ms > now)
+        .map(|_| "Queued — waiting for active turn to finish…".to_owned())
 }
 
 pub(crate) async fn cached_deploy_lease<H: Host>(host: &H) -> Option<DeployLeaseState> {
@@ -247,6 +273,7 @@ pub(crate) async fn acquire_deploy_lease<H: Host>(
         "target_build_id": target.release.build_id,
         "target_sequence": target.release.sequence,
         "interactive": interactive,
+        "wait_ms": if interactive { 25_000 } else { 15_000 },
     });
     let response = post_lease(host, config, &request).await?;
     let body = serde_json::from_str::<Value>(&response.body).unwrap_or_default();

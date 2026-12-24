@@ -113,6 +113,9 @@ pub(crate) async fn handle_event<H: Host>(
 ) -> Result<(), HostError> {
     if topic == topics::UPDATES_CHANGED {
         inventory::manual(host, &payload).await?;
+        if payload["pool_changed"] == true {
+            schedule::wake_retry(host, 350).await;
+        }
         emit_updated(host).await;
         Ok(())
     } else {
@@ -234,6 +237,10 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostErr
         "retry_runtime" => {
             let key = req.payload["key"].as_str().unwrap_or_default();
             action_check(host, Mode::RetryRuntime(key.into())).await?
+        }
+        "apply_component" => {
+            let key = req.payload["key"].as_str().unwrap_or_default();
+            action_check(host, Mode::ApplyComponent(key.into())).await?
         }
         "install_update" => action_install(host, &req.payload).await?,
         "dismiss_banner" => action_dismiss(host, &req.payload).await?,

@@ -67,6 +67,7 @@ try {
   assert.equal(worker_api, 6);
   assert.equal(release.worker_api, worker_api);
   assert.ok(capabilities.includes("account_sync_v1"));
+  assert.ok(capabilities.includes("device_ui_v1"));
   assert.equal(release.min_api, 6);
   assert.ok(release.min_api <= worker_api && release.max_api >= worker_api);
   assert.equal(release.do_schema, 1);

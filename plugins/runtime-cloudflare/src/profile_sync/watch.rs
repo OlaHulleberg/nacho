@@ -207,6 +207,12 @@ async fn refresh_pool_state(
         let _ = crate::rollout::fetch_deploy_lease(host, c).await;
     }
     crate::account::emit_pool_updated(host).await?;
+    let _ = host
+        .emit(
+            nacho_contracts::topics::UPDATES_CHANGED,
+            json!({"pool_changed": true}),
+        )
+        .await;
     crate::api::emit_sidebar_slots_updated(host).await;
     Ok(())
 }

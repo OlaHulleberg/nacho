@@ -126,6 +126,11 @@ impl NachoApp {
         .detach();
     }
 
+    pub(crate) fn retry_preview(&mut self, req: &UiActionReq, cx: &mut Context<Self>) {
+        self.remote_images.clear_failure(&cache_key(req));
+        cx.notify();
+    }
+
     pub(crate) fn download_preview(
         &mut self,
         req: UiActionReq,
@@ -137,6 +142,9 @@ impl NachoApp {
         let key = cache_key(&req);
         if let Some(state) = self.remote_images.lookup(&key) {
             return state;
+        }
+        if self.remote_images.previews_busy() {
+            return RemoteImageState::Loading;
         }
         let Some(transport) = self.transport() else {
             return RemoteImageState::Failed;

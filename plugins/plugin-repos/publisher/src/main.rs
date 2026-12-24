@@ -13,7 +13,7 @@ use crypto::{
     RepoIndexPayload, RepoMeta, SignedRepoIndex, encode_hex, fingerprint, generate_keypair,
     sign_payload, signing_key_from_hex, verify_signed,
 };
-use merge::{MergeOptions, load_existing_plugins, merge_plugins};
+use merge::{MergeOptions, MergeOutput, load_existing_plugins, merge_plugins};
 use scan::{ScanConfig, scan_plugins_with_artifacts};
 
 fn main() {
@@ -55,6 +55,7 @@ struct BuildIndexArgs {
     merge_index: Option<String>,
     upload_dir: Option<String>,
     changed_out: Option<String>,
+    removed_out: Option<String>,
     content_hash: bool,
     auth: Option<serde_json::Value>,
 }
@@ -91,6 +92,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildIndexArgs, String> {
         merge_index: flag(args, "--merge-index"),
         upload_dir: flag(args, "--upload-dir"),
         changed_out: flag(args, "--changed-out"),
+        removed_out: flag(args, "--removed-out"),
         content_hash: has_flag(args, "--content-hash"),
         auth: load_auth_config(args)?,
     })
@@ -119,15 +121,11 @@ fn cmd_build_index(args: &[String]) -> Result<(), String> {
             content_hash: parsed.content_hash,
         },
     )?;
-    if let Some(path) = parsed.changed_out {
-        let lines: Vec<String> = merged
-            .changed
-            .iter()
-            .map(|c| format!("{}\t{}\t{}", c.id, c.version, c.artifact_name))
-            .collect();
-        fs::write(&path, lines.join("\n"))
-            .map_err(|err| format!("write {path}: {err}"))?;
-    }
+    write_diff_reports(
+        parsed.changed_out.as_deref(),
+        parsed.removed_out.as_deref(),
+        &merged,
+    )?;
     let payload = RepoIndexPayload {
         format_version: 1,
         repo: RepoMeta {
@@ -146,12 +144,33 @@ fn cmd_build_index(args: &[String]) -> Result<(), String> {
     fs::write(&parsed.out_path, json)
         .map_err(|err| format!("write {}: {err}", parsed.out_path))?;
     println!(
-        "signed {} plugins ({} changed) -> {} (fingerprint: {})",
+        "signed {} plugins ({} changed, {} removed) -> {} (fingerprint: {})",
         signed.plugins.len(),
         merged.changed.len(),
+        merged.removed.len(),
         parsed.out_path,
         fingerprint(&pub_bytes)
     );
+    Ok(())
+}
+
+fn write_diff_reports(
+    changed_out: Option<&str>,
+    removed_out: Option<&str>,
+    merged: &MergeOutput,
+) -> Result<(), String> {
+    if let Some(path) = changed_out {
+        let lines: Vec<String> = merged
+            .changed
+            .iter()
+            .map(|c| format!("{}\t{}\t{}", c.id, c.version, c.artifact_name))
+            .collect();
+        fs::write(path, lines.join("\n")).map_err(|err| format!("write {path}: {err}"))?;
+    }
+    if let Some(path) = removed_out {
+        fs::write(path, merged.removed.join("\n"))
+            .map_err(|err| format!("write {path}: {err}"))?;
+    }
     Ok(())
 }
 

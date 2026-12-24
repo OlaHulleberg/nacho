@@ -350,14 +350,25 @@ async fn flush_proxy_status(ctx: &Context, session_id: &str, state: &mut ProxySt
     }
 }
 
-async fn emit_delivery(ctx: &Context, session_id: &str, value: &Value) {
-    let event = json!({
-        "session_id":session_id, "id":value["id"],
-        "turn_id":value["turn_id"], "delivered":value["delivered"]
-    });
+async fn emit_input_event(ctx: &Context, session_id: &str, value: &Value) -> bool {
+    let (topic, event) = match value["type"].as_str() {
+        Some("question" | "question_closed") => (
+            topics::AGENT_QUESTION,
+            json!({"session_id":session_id, "event":value}),
+        ),
+        Some("input_delivery") => (
+            topics::AGENT_INPUT_DELIVERY,
+            json!({
+                "session_id":session_id, "id":value["id"],
+                "turn_id":value["turn_id"], "delivered":value["delivered"]
+            }),
+        ),
+        _ => return false,
+    };
     if let Ok(payload) = Payload::json(&event) {
-        let _ = ctx.emit(topics::AGENT_INPUT_DELIVERY, payload).await;
+        let _ = ctx.emit(topic, payload).await;
     }
+    true
 }
 
 async fn process_sse_line(
@@ -386,8 +397,7 @@ async fn process_sse_line(
     let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
         return;
     };
-    if value["type"] == "input_delivery" {
-        emit_delivery(ctx, spec.session_id, &value).await;
+    if emit_input_event(ctx, spec.session_id, &value).await {
         return;
     }
     let buffered_first = !state.pending_text.is_empty();

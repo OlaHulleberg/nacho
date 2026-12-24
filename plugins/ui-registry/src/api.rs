@@ -157,6 +157,9 @@ async fn dispatch_action<H: Host>(
         .call(&request.service, "ui_action", encode(&action)?)
         .await?;
     let response: UiActionRes = decode(output)?;
+    if request.action_id == "download_file" {
+        return encode(&response);
+    }
     emit_updated(
         host,
         json!({

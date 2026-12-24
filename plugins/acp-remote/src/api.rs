@@ -731,6 +731,13 @@ async fn execute_granted_turn<H: Host>(
     proxy_req: &mut AcpProxyTurnReq,
     receipt: crate::operation::Receipt,
 ) -> Result<stream::SseTurnOutcome, HostError> {
+    if host
+        .call(services::DECISIONS, "supports_questions", Value::Null)
+        .await
+        .is_ok_and(|value| value == true)
+    {
+        proxy_req.question_mode = nacho_contracts::acp_remote::AcpQuestionMode::Interactive;
+    }
     let (active_receipt, turn_result) = if attach {
         resume_attached_turn(host, ctx, proxy_req, receipt).await
     } else {
@@ -1023,6 +1030,7 @@ fn build_proxy_turn_req(
         req.fresh,
     );
     AcpProxyTurnReq {
+        question_mode: Default::default(),
         session_id: req.session_id,
         turn_id: req.turn_id,
         prompt: req.prompt,

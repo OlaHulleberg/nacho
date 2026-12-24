@@ -302,6 +302,7 @@ impl TurnHost {
         let meta = session_meta(&sql, &session_id);
         let kind: Option<SessionKind> = meta.as_ref().map(|meta| meta.kind);
         let parent_session_id = meta.and_then(|meta| meta.parent_session_id);
+        crate::busy::gate_turn(&self.env, &session_id, &root_id).await;
         let heartbeat = crate::busy::heartbeat(&self.env, session_id.clone());
         let start = account::Publication {
             running: Some(true),
@@ -323,6 +324,7 @@ impl TurnHost {
             .finish_turn_with_meta(&session_id, frame, done_meta);
         drop(guard);
         drop(heartbeat);
+        crate::busy::finish_turn(&self.env, &session_id).await;
         let _ = notify.send(output);
         let still_running = is_recovering_status(&sql, &session_id);
         let end = account::Publication {

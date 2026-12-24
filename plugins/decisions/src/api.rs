@@ -32,6 +32,9 @@ pub(crate) async fn on_event<H: Host>(
     topic: &str,
     data: Value,
 ) -> Result<(), HostError> {
+    if topic == nacho_contracts::topics::AGENT_QUESTION {
+        return crate::questions::receive(host, decode(data)?).await;
+    }
     if topic == nacho_contracts::topics::AGENT_CANCEL_REQUESTED
         && let Ok(request) = decode::<CancelTurnReq>(data)
     {
@@ -50,6 +53,7 @@ pub(crate) async fn dispatch<H: Host>(
         return Err(unknown(service, method));
     }
     match method {
+        "supports_questions" => Ok(Value::Bool(true)),
         "create" => encode(&resolve::create_record(host, decode::<CreateDecisionReq>(input)?).await?),
         "list" => encode(&resolve::list_records(host, decode::<ListDecisionsReq>(input)?).await?),
         "get" => encode(&resolve::get_record(host, decode::<GetDecisionReq>(input)?).await?),

@@ -702,7 +702,12 @@ function renderBox(node, ctx) {
   }
   /** @type {VChild[]} */
   let rendered;
-  if (children.length === 1 && first.type === "image" && style.image_patch_atlas && validAtlas(style.image_patch_atlas)) {
+  if (style.lightbox_group && children.every((child) => child.type === "image")) {
+    styled.classes.push("n-gallery");
+    styled.style["flex-direction"] = "row";
+    styled.style["flex-wrap"] = "wrap";
+    rendered = children.map((child) => renderImage(child, ctx, undefined, true));
+  } else if (children.length === 1 && first.type === "image" && style.image_patch_atlas && validAtlas(style.image_patch_atlas)) {
     rendered = [renderImage(first, ctx, style.image_patch_atlas)];
   } else if (style.change_action && children.length === 1 && children[0]?.type === "text_input") {
     rendered = [renderNode({ ...children[0], change_action: style.change_action }, ctx)];

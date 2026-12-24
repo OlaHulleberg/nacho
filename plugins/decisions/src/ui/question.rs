@@ -18,6 +18,7 @@ pub(super) fn content(
     let answer = record.answers.iter().find(|a| a.step_id == step.id);
     let count = answer.map_or(0, |a| a.selected.len());
     let (hint, ready) = requirements(&step.input, count);
+    let ready = ready || resolve::uses_text(step, answer);
     let description = match (step.description.trim(), &step.input) {
         ("", _) => hint,
         (copy, DecisionInput::SingleChoice { .. }) => copy.to_owned(),
@@ -86,13 +87,39 @@ fn input(
     answer: Option<&DecisionStepAnswer>,
 ) -> UiNode {
     match &step.input {
-        DecisionInput::SingleChoice { options } | DecisionInput::MultiChoice { options, .. } => {
+        DecisionInput::SingleChoice { options, .. }
+        | DecisionInput::MultiChoice { options, .. } => {
             let selected = answer.map_or(&[][..], |a| a.selected.as_slice());
-            let choices = options
+            let mut choices: Vec<_> = options
                 .iter()
                 .map(|option| choice(record, step, option, selected))
                 .collect();
-            if options.len() > 4 {
+            if matches!(
+                step.input,
+                DecisionInput::SingleChoice {
+                    allow_text: true,
+                    ..
+                }
+            ) {
+                let other = DecisionOption {
+                    id: String::new(),
+                    label: "Other".to_owned(),
+                    description: String::new(),
+                    icon: None,
+                };
+                let active = resolve::uses_text(step, answer);
+                let custom = [String::new()];
+                choices.push(choice(
+                    record,
+                    step,
+                    &other,
+                    if active { &custom } else { selected },
+                ));
+                if active {
+                    choices.push(text_input(record, step, answer, None, None));
+                }
+            }
+            if choices.len() > 4 {
                 bounded_list(
                     format!("decision-options-{}-{}", record.id, step.id),
                     164,
@@ -107,22 +134,35 @@ fn input(
             placeholder,
             default_value,
             ..
-        } => UiNode::TextInput {
-            field_id: resolve::step_field_id(&record.id, &step.id),
-            placeholder: placeholder
-                .as_deref()
-                .unwrap_or("Type your answer")
-                .to_owned(),
-            value: answer
-                .map_or_else(|| default_value.clone(), |a| a.text.clone())
-                .unwrap_or_default(),
-            icon: Some("pencil".to_owned()),
-            shortcut_hint: None,
-            masked: false,
-            service: services::DECISIONS.to_owned(),
-            plugin_id: ID.to_owned(),
-            submit_action: Some(format!("submit_text:{}", record.id)),
-        },
+        } => text_input(
+            record,
+            step,
+            answer,
+            placeholder.as_deref(),
+            default_value.clone(),
+        ),
+    }
+}
+
+fn text_input(
+    record: &DecisionRecord,
+    step: &DecisionStep,
+    answer: Option<&DecisionStepAnswer>,
+    placeholder: Option<&str>,
+    default_value: Option<String>,
+) -> UiNode {
+    UiNode::TextInput {
+        field_id: resolve::step_field_id(&record.id, &step.id),
+        placeholder: placeholder.unwrap_or("Type your answer").to_owned(),
+        value: answer
+            .map_or(default_value, |a| a.text.clone())
+            .unwrap_or_default(),
+        icon: Some("pencil".to_owned()),
+        shortcut_hint: None,
+        masked: false,
+        service: services::DECISIONS.to_owned(),
+        plugin_id: ID.to_owned(),
+        submit_action: Some(format!("submit_text:{}", record.id)),
     }
 }
 
@@ -259,7 +299,8 @@ fn button(
 ) -> UiNode {
     let next = action == "next_step";
     let busy = record.status == DecisionStatus::Dispatching;
-    let field_ids = if next && matches!(step.input, DecisionInput::Text { .. }) {
+    let answer = record.answers.iter().find(|a| a.step_id == step.id);
+    let field_ids = if next && resolve::uses_text(step, answer) {
         vec![resolve::step_field_id(&record.id, &step.id)]
     } else {
         Vec::new()

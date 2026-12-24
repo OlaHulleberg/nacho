@@ -595,9 +595,8 @@ impl SqliteStoragePlugin {
     }
 
     fn log_tail(&self, input: Payload) -> Result<Payload, KernelError> {
-        let req: nacho_contracts::storage::LogTailReq = input.parse_json()?;
-        let entries = self.tail_entries(&req.stream, i64::MAX as u64, req.limit)?;
-        Payload::json(&LogReadRes { entries })
+        let req: nacho_contracts::storage::LogTailQuery = input.parse_json()?;
+        self.tail_payload(&req.tail.stream, i64::MAX as u64, req.tail.limit, req.sequence_only)
     }
 
     pub(crate) fn raw_kv_namespace(
@@ -624,6 +623,7 @@ impl SqliteStoragePlugin {
         stream: &str,
         through: u64,
         limit: usize,
+        sequence_only: bool,
     ) -> Result<Vec<LogEntry>, KernelError> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -633,17 +633,32 @@ impl SqliteStoragePlugin {
             if let Some(all) = guard.logs.get(stream) {
                 let end = all.partition_point(|entry| entry.seq <= through);
                 let start = end.saturating_sub(limit);
-                return Ok(all[start..end].to_vec());
+                return Ok(copy_entries(&all[start..end], sequence_only));
             }
         }
+        let sql = if sequence_only {
+            "SELECT seq, 'null' FROM logs WHERE stream = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT ?3"
+        } else {
+            "SELECT seq, data FROM logs WHERE stream = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT ?3"
+        };
+        let mut entries = self.log_page(sql, stream, through, limit)?;
+        entries.reverse();
+        Ok(entries)
+    }
+
+    fn log_page(
+        &self,
+        sql: &str,
+        stream: &str,
+        cursor: u64,
+        limit: usize,
+    ) -> Result<Vec<LogEntry>, KernelError> {
         let connection = self.connection()?;
-        let mut stmt = connection
-            .prepare_cached(
-                "SELECT seq, data FROM logs WHERE stream = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT ?3",
-            )
-            .map_err(storage_err)?;
+        let mut stmt = connection.prepare_cached(sql).map_err(storage_err)?;
+        let cursor = i64::try_from(cursor).unwrap_or(i64::MAX);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut rows = stmt
-            .query(params![stream, through as i64, limit as i64])
+            .query(params![stream, cursor, limit])
             .map_err(storage_err)?;
         let mut entries = Vec::new();
         while let Some(row) = rows.next().map_err(storage_err)? {
@@ -653,8 +668,98 @@ impl SqliteStoragePlugin {
                     .map_err(json_err)?,
             });
         }
-        entries.reverse();
         Ok(entries)
+    }
+
+    fn tail_payload(
+        &self,
+        stream: &str,
+        through: u64,
+        limit: usize,
+        sequence_only: bool,
+    ) -> Result<Payload, KernelError> {
+        if limit == 0 {
+            return Ok(json_payload(br#"{"entries":[]}"#));
+        }
+        {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(all) = guard.logs.get(stream) {
+                let end = all.partition_point(|entry| entry.seq <= through);
+                let start = end.saturating_sub(limit);
+                let entries = copy_entries(&all[start..end], sequence_only);
+                return Payload::json(&LogReadRes { entries });
+            }
+        }
+        let sql = if sequence_only {
+            "SELECT seq, 'null' FROM logs WHERE stream = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT ?3"
+        } else {
+            "SELECT seq, data FROM logs WHERE stream = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT ?3"
+        };
+        let connection = self.connection()?;
+        let mut stmt = connection.prepare_cached(sql).map_err(storage_err)?;
+        let cursor = i64::try_from(through).unwrap_or(i64::MAX);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut rows = stmt
+            .query(params![stream, cursor, limit])
+            .map_err(storage_err)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(storage_err)? {
+            items.push((
+                row.get::<_, i64>(0).map_err(storage_err)? as u64,
+                row.get::<_, String>(1).map_err(storage_err)?,
+            ));
+        }
+        items.reverse();
+        let mut body = Vec::with_capacity(256);
+        body.extend_from_slice(br#"{"entries":["#);
+        for (idx, (seq, data)) in items.iter().enumerate() {
+            append_raw_log_entry(&mut body, idx > 0, *seq, data);
+        }
+        body.extend_from_slice(b"]}");
+        Ok(Payload {
+            content_type: JSON_CT.to_owned(),
+            body,
+        })
+    }
+
+    fn log_page_payload(
+        &self,
+        stream: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Payload, KernelError> {
+        if limit == 0 {
+            return Ok(json_payload(br#"{"entries":[]}"#));
+        }
+        let connection = self.connection()?;
+        let mut stmt = connection
+            .prepare_cached(
+                "SELECT seq, data FROM logs WHERE stream = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+            )
+            .map_err(storage_err)?;
+        let cursor = i64::try_from(after_seq).unwrap_or(i64::MAX);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut rows = stmt
+            .query(params![stream, cursor, limit])
+            .map_err(storage_err)?;
+        let mut body = Vec::with_capacity(1024);
+        body.extend_from_slice(br#"{"entries":["#);
+        let mut comma = false;
+        while let Some(row) = rows.next().map_err(storage_err)? {
+            let seq = row.get::<_, i64>(0).map_err(storage_err)? as u64;
+            let data = row
+                .get_ref(1)
+                .map_err(storage_err)?
+                .as_str()
+                .map_err(|err| KernelError::plugin("storage", err.to_string()))?;
+            append_raw_log_entry(&mut body, comma, seq, data);
+            comma = true;
+        }
+        body.extend_from_slice(b"]}");
+        Ok(Payload {
+            content_type: JSON_CT.to_owned(),
+            body,
+        })
     }
 
     fn log_read(&self, input: Payload) -> Result<Payload, KernelError> {
@@ -664,6 +769,17 @@ impl SqliteStoragePlugin {
             let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(bytes) = guard.log_full_bytes.get(&req.stream) {
                 return Ok(json_payload(bytes));
+            }
+        }
+        if let Some(limit) = req.limit {
+            let warm = self
+                .cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .logs
+                .contains_key(&req.stream);
+            if !warm {
+                return self.log_page_payload(&req.stream, req.after_seq, limit);
             }
         }
         self.ensure_stream(&req.stream)?;
@@ -839,6 +955,19 @@ fn log_position(connection: &Connection, stream: &str) -> Result<u64, KernelErro
         .map_err(storage_err)
 }
 
+fn copy_entries(entries: &[LogEntry], sequence_only: bool) -> Vec<LogEntry> {
+    if !sequence_only {
+        return entries.to_vec();
+    }
+    entries
+        .iter()
+        .map(|entry| LogEntry {
+            seq: entry.seq,
+            data: serde_json::Value::Null,
+        })
+        .collect()
+}
+
 fn next_log_seq(current: u64) -> Result<u64, KernelError> {
     if current >= i64::MAX as u64 {
         return Err(KernelError::plugin("storage", "log sequence exhausted"));
@@ -869,6 +998,16 @@ fn insert_log(
     let next_seq = next_log_seq(log_position(tx, stream)?)?;
     insert_log_at(tx, stream, next_seq, data_text)?;
     Ok(next_seq)
+}
+
+fn append_raw_log_entry(body: &mut Vec<u8>, comma: bool, seq: u64, data: &str) {
+    use std::io::Write as _;
+    if comma {
+        body.push(b',');
+    }
+    let _ = write!(body, r#"{{"seq":{seq},"data":"#);
+    body.extend_from_slice(data.as_bytes());
+    body.push(b'}');
 }
 
 fn json_payload(bytes: &[u8]) -> Payload {

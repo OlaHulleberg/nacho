@@ -61,6 +61,10 @@ async fn ui_action<H: Host>(
     let response = match request.action_id.as_str() {
         "refresh_models" | "sync_stale_models" | "set_model" | "set_reasoning"
         | "set_permission_mode" | "toggle_pin_model" => provider_action(host, &request).await?,
+        "retry_history" => {
+            state::emit_center_updated(host).await?;
+            done(Value::Null)
+        }
         "set_runtime" | "set_default_runtime" => runtime_action(host, &request).await?,
         "set_project" => set_project(host, &request.payload).await?,
         "download_file" | "open_download" => attachments::download(host, &request.payload).await,

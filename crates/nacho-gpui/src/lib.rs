@@ -22,6 +22,7 @@ mod render_timestamp;
 mod suggest;
 mod theme;
 mod titlebar;
+mod trackpad;
 #[cfg(feature = "desktop")]
 mod transport;
 mod ui_renderer;

@@ -95,6 +95,7 @@ impl Target {
             images.clear();
         }
         let input = ExternalSteerReq {
+            answers: None,
             session_id: sid.clone(),
             turn_id: *turn_id,
             id: id.to_owned(),

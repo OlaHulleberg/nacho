@@ -20,6 +20,13 @@ Send an authenticated `POST /v1/sessions/{id}/steer` with `{session_id, turn_id,
 - OpenCode: use `_session/steering` only when advertised by ACP. `injected` confirms injection; `promptRequired` leaves the follow-up to Nacho. Plain ACP has no equivalent.
 - Mistral Vibe: interactive sessions use `vibe-app-server` when installed, with `turn/steered` delivery notifications. Older ACP-only installations retain standard prompts without concurrent injection.
 
+## Native questions
+
+When Decisions is available, Nacho opts into `question_mode: "interactive"` for a turn. The proxy sends `question` and `question_closed` events to the existing questionnaire UI. A completed asynchronous message is committed as its own assistant segment even in text-only mode. It does not end the turn.
+
+- Async questions use normal follow-up steering (or queue when the turn has finished). Users can pick a suggestion or write their own answer.
+- Server input requests use the same authenticated steering route with the question ID, empty prompt, and an `answers` map. The proxy checks the active session, turn, and question keys, then answers the original RPC rather than sending a new prompt. Resolution, timeout, and turn teardown clear pending requests. Secret inputs are not supported by the durable inbox.
+
 ## Turn recovery
 
 Authenticated health responses advertise `operations_supported`. API 16 still accepts turns without an ID. To enable recovery, send a unique `operation_id` (1–128 letters, digits, underscores or hyphens) with `POST /v1/turns/stream`. Nacho hashes the deployment, session and turn number and saves the ID before dispatch. The daemon durably claims that ID before launching a harness. A duplicate submission waits for the original terminal frame. Reusing an ID for another session, turn or harness returns HTTP 409.
