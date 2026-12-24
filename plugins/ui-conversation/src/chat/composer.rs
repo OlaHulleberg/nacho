@@ -59,7 +59,7 @@ fn submit_preview(replacement: UiNode) -> Box<SubmitPreview> {
         service: SERVICE.to_owned(),
         action_id: "send_prompt".to_owned(),
         field_id: "prompt".to_owned(),
-        text_id: "user-pending".to_owned(),
+        text_id: crate::events::PREVIEW_TEXT_ID.to_owned(),
         skip_prefix: Some("/".to_owned()),
         replacement,
     })
@@ -72,7 +72,7 @@ pub(super) fn pending_slot(data: ComposerData<'_>) -> UiNode {
             vec![
                 nodes::bold("Follow-up", TextSize::Xs, UiTone::Muted),
                 UiNode::SelectableText {
-                    id: "user-pending".into(),
+                    id: crate::events::PREVIEW_TEXT_ID.into(),
                     value: String::new(),
                     size: TextSize::Sm,
                     tone: UiTone::Default,

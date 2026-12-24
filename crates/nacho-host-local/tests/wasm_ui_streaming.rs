@@ -301,6 +301,7 @@ async fn verify_pending(
     let rendered = start.elapsed();
     eprintln!("Pending user notification in {notified:?}, snapshot in {rendered:?}");
     assert_eq!(draft.matches("\"id\":\"user-pending\"").count(), 1);
+    assert_eq!(draft.matches("\"id\":\"composer-preview-text\"").count(), 1);
     assert!(draft.contains("\"key\":\"user-turn-pending\""));
     assert!(draft.contains(PROMPT) && draft.contains("Starting..."));
     assert_eq!(read(kernel, "loop_pending_user").await?["prompt"], PROMPT);
