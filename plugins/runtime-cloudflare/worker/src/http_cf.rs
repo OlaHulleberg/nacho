@@ -400,6 +400,13 @@ async fn process_sse_line(
     if emit_input_event(ctx, spec.session_id, &value).await {
         return;
     }
+    if let Some(kind @ ("compacted" | "compaction_failed" | "compaction_cancelled")) =
+        value["type"].as_str()
+    {
+        flush_summary(ctx, spec.session_id, state).await;
+        append_segment(ctx, spec.session_id, kind, json!({})).await;
+        return;
+    }
     let buffered_first = !state.pending_text.is_empty();
     let boundary = matches!(
         value["type"].as_str(),

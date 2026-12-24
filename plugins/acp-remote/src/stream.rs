@@ -173,6 +173,10 @@ async fn handle_sse_value<H: Host>(
             emit_activity_event(host, ctx.session_id, ctx.turn_id, value).await;
             Ok(None)
         }
+        Some("compacted") => {
+            acc.prompt_tokens = None;
+            Ok(None)
+        }
         Some("usage") => {
             record_context_usage(value, acc);
             emit_usage_record(host, ctx, value).await;

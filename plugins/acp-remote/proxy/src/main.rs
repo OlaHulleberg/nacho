@@ -5,6 +5,7 @@ mod auth;
 mod auth_parse;
 mod batch;
 mod cli_stream;
+mod compaction;
 mod complete;
 mod drain;
 mod integrations;

@@ -41,6 +41,20 @@ When Decisions is available, Nacho opts into `question_mode: "interactive"` for 
 - Async questions use normal follow-up steering (or queue when the turn has finished). Users can pick a suggestion or write their own answer.
 - Server input requests use the same authenticated steering route with the question ID, empty prompt, and an `answers` map. The proxy checks the active session, turn, and question keys, then answers the original RPC rather than sending a new prompt. Resolution, timeout, and turn teardown clear pending requests. Secret inputs are not supported by the durable inbox.
 
+## Context compaction
+
+Compaction makes room in the agent's context window by replacing older history with a shorter representation. The agent owns this process. It can take time, lose detail, or fail. It is **not** a new prompt, a reason to truncate Nacho's transcript, or proof that the turn finished. The proxy continues reading the same turn. Do not infer compaction from a token count drop, a pause, or assistant prose.
+
+| Transport | Progress | Successful boundary |
+| --- | --- | --- |
+| [Claude Code stream-json](https://code.claude.com/docs/en/agent-sdk/typescript) | system status `compacting` | `system/compact_boundary` or explicit successful `compact_result` |
+| [Codex app-server](https://developers.openai.com/codex/app-server/) | `item/started` for `contextCompaction` | matching `item/completed` (legacy: `thread/compacted`) |
+| [ACP v1](https://agentclientprotocol.com/announcements/session-compaction-stabilized) | opt into `clientCapabilities.session.compaction`; in-progress update or first summary chunk | `compaction_update` with `completed`, by ID |
+
+The proxy flushes preceding text as an assistant segment, reports live progress via `status`, and emits a content-free `{"type":"compacted"}` boundary. Explicit failure or cancellation uses `compaction_failed` or `compaction_cancelled`; the agent may still continue. The local and Worker stream readers append those events in order. The UI also recognizes Nacho's native `compacted` event. No retained summary is copied into chat. Upgrade the proxy, host and conversation plugin together: older or silent harnesses may show no marker. Reconnecting to an operation replays only its receipt, not markers missed while disconnected.
+
+If a thread appears to stop, distinguish the live status from the terminal event. Codex can retry (`willRetry`) before `turn/completed`; Claude Code must supply a `result`. Partial text or tools alone cannot turn an interruption into success. Check for a failed turn, pending input, or transport loss before retrying manually: tools may already have run. A long quiet operation still has the idle limit below.
+
 ## Turn recovery
 
 Authenticated health responses advertise `operations_supported`. API 16 still accepts turns without an ID. To enable recovery, send a unique `operation_id` (1–128 letters, digits, underscores or hyphens) with `POST /v1/turns/stream`. Nacho hashes the deployment, session and turn number and saves the ID before dispatch. The daemon durably claims that ID before launching a harness. A duplicate submission waits for the original terminal frame. Reusing an ID for another session, turn or harness returns HTTP 409.

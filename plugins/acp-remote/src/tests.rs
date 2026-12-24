@@ -816,3 +816,31 @@ fn resume_recovery_refreshes_stale_ephemeral_endpoint_without_replaying_turn() {
     );
     assert_eq!(mcp_token_count(&host), 0);
 }
+
+#[test]
+fn boundary_invalidates_pre_compaction_usage_but_never_finishes_the_turn() {
+    let host = FakeHost::default();
+    let ctx = crate::stream::SseContext {
+        session_id: "session",
+        turn_id: 1,
+        host_id: "h",
+        harness_id: "a",
+        harness_label: "Agent",
+        model: "m",
+    };
+    let prefix = concat!(
+        "data: {\"type\":\"usage\",\"context_used\":900,\"context_window\":1000}\n",
+        "data: {\"type\":\"compacted\"}\n",
+    );
+    assert!(block_on(crate::stream::parse_and_emit_sse(&host, &ctx, prefix)).is_err());
+    for (usage, expected) in [
+        ("", None),
+        ("data: {\"type\":\"usage\",\"context_used\":100}\n", Some(100)),
+    ] {
+        let body = format!("{prefix}{usage}data: {{\"type\":\"done\",\"answer\":\"continued\"}}\n");
+        let result = block_on(crate::stream::parse_and_emit_sse(&host, &ctx, &body)).unwrap();
+        assert_eq!(result.answer, "continued");
+        assert_eq!(result.prompt_tokens, expected);
+        assert_eq!(result.context_window, Some(1000));
+    }
+}

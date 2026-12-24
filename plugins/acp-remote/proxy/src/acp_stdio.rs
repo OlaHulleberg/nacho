@@ -1154,7 +1154,10 @@ pub(crate) fn acp_child_env(req: &AcpProxyTurnReq) -> Vec<(String, String)> {
 pub(crate) fn init_params() -> Value {
     json!({
         "protocolVersion": 1,
-        "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false } },
+        "clientCapabilities": {
+            "fs": { "readTextFile": false, "writeTextFile": false },
+            "session": { "compaction": {} },
+        },
         "clientInfo": { "name": "nacho-acp-proxy", "version": crate::VERSION },
     })
 }
@@ -1267,6 +1270,7 @@ async fn read_until_id(
 
 #[derive(Default)]
 struct AcpStreamAcc {
+    compactions: crate::compaction::Updates,
     text: String,
     cost_usd: Option<f64>,
     meta_usage: Option<Value>,
@@ -1357,7 +1361,9 @@ async fn read_prompt_stream(
         {
             set_config_options(&mut io.proc, options);
         }
-        forward_notification(&val, io.tx, &mut acc);
+        if val["params"]["sessionId"].as_str().is_none_or(|id| id == ext_id) {
+            forward_notification(&val, io.tx, &mut acc);
+        }
     }
 }
 
@@ -1566,6 +1572,15 @@ fn forward_notification(val: &Value, tx: &mpsc::UnboundedSender<Value>, acc: &mu
                 "tool": update.get("title").cloned().unwrap_or(Value::Null),
                 "output": update.get("rawOutput").cloned().unwrap_or(Value::Null),
             }));
+        }
+        "compaction_update" | "compaction_summary_chunk" if val["method"] == "session/update" => {
+            if let Some(phase) = acc.compactions.observe(update) {
+                acc.flush_segment(tx);
+                if phase == crate::compaction::Phase::Completed {
+                    acc.context_used = None;
+                }
+                phase.emit(tx);
+            }
         }
         "usage_update" => record_acp_usage_update(update, acc),
         _ => {}

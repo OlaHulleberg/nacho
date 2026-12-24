@@ -419,6 +419,7 @@ pub(crate) struct StreamCollector {
     pub streamed_partial: bool,
     pub emitted_segment: bool,
     pub last_context_used: Option<u64>,
+    pub boundaries: crate::compaction::Boundaries,
 }
 
 impl StreamCollector {
@@ -440,6 +441,14 @@ impl StreamCollector {
 
     pub(crate) fn has_output(&self) -> bool {
         !self.accumulated.is_empty() || self.final_result.is_some() || self.emitted_segment
+    }
+
+    pub(crate) fn finish(mut self, tx: &mpsc::UnboundedSender<Value>) -> Result<String, String> {
+        if let Some(message) = self.last_error.take() {
+            self.flush_segment(tx);
+            return Err(message);
+        }
+        Ok(self.final_answer())
     }
 
     pub(crate) fn final_answer(self) -> String {
@@ -490,6 +499,13 @@ async fn execute_cli_spec(
             Ok(None) => break,
             Err(e) => return Err(format!("read error: {e}")),
         }
+    }
+    if req.harness.launch.jsonl_dialect == AcpJsonlDialect::AssistantContentStream {
+        let _ = child.wait().await;
+        if collector.lifecycle != TurnLifecycle::Completed {
+            collector.last_error = Some(format!("`{}` exited before finishing turn", spec.program));
+        }
+        return collector.finish(tx);
     }
     finish_cli_child(child, &spec.program, collector).await
 }
@@ -590,6 +606,7 @@ fn extract_assistant_stream(
     collector: &mut StreamCollector,
 ) {
     match val.get("type").and_then(Value::as_str) {
+        Some("system") => collector.system_message(val, tx),
         Some("stream_event") => extract_claude_stream_event(val, tx, collector),
         Some("assistant") => {
             if let Some(message) = val.get("message") {
@@ -617,25 +634,23 @@ fn extract_assistant_stream(
         Some("result") => {
             collector.lifecycle = TurnLifecycle::Completed;
             emit_cli_result_usage(val, tx, collector.last_context_used);
-            let is_error = val.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-            if let Some(text) = val.get("result").and_then(Value::as_str)
-                && !text.trim().is_empty()
-            {
-                if is_error {
-                    collector.last_error = Some(text.to_owned());
-                } else {
-                    collector.final_result = Some(text.to_owned());
-                }
-            } else if is_error {
-                collector.last_error = val
-                    .get("errors")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-            }
+            record_result(val, collector);
         }
         _ => {}
+    }
+}
+
+fn record_result(val: &Value, collector: &mut StreamCollector) {
+    let text = val["result"].as_str().filter(|s| !s.trim().is_empty());
+    let subtype = val["subtype"].as_str().unwrap_or_default();
+    if val["is_error"] == true || subtype.starts_with("error_") {
+        let message = text
+            .or_else(|| val["errors"][0].as_str().filter(|s| !s.trim().is_empty()))
+            .or_else(|| (!subtype.is_empty() && subtype != "success").then_some(subtype))
+            .unwrap_or("Agent reported a turn error");
+        collector.last_error = Some(message.to_owned());
+    } else {
+        collector.final_result = text.map(str::to_owned);
     }
 }
 
