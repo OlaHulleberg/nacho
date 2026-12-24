@@ -115,10 +115,12 @@ fn engine_row(
         expanded,
         trailing: connect,
     });
-    if !expanded {
-        return header;
-    }
-    vcol(0, vec![header, engine_expanded_panel(view, ui_state)])
+    disclosure(
+        "engine",
+        "toggle_expand_agent",
+        header,
+        expanded.then(|| engine_expanded_panel(view, ui_state)),
+    )
 }
 
 fn engine_expanded_panel(view: &ComputeView, ui_state: &ComputeUiState) -> UiNode {
@@ -261,10 +263,12 @@ fn api_provider_row(
         ],
         context_menu: Vec::new(),
     };
-    if !expanded {
-        return header;
-    }
-    vcol(0, vec![header, api_provider_editor(provider, connected)])
+    disclosure(
+        &provider.id,
+        "toggle_expand_api_provider",
+        header,
+        expanded.then(|| api_provider_editor(provider, connected)),
+    )
 }
 
 fn api_provider_row_left(provider: &ProviderPreset, connected: bool, subtitle: &str) -> UiNode {
@@ -529,21 +533,19 @@ fn harness_row(
         expanded,
         trailing,
     });
-    if !expanded {
-        return header;
-    }
-    let checked_note = auth.and_then(|s| s.checked_at_ms).map(format_checked_time);
-    let auth_view = HarnessAuthView {
-        control,
-        auth_text: &auth_text,
-        checked_note: checked_note.as_deref(),
-    };
-    vcol(
-        0,
-        vec![
-            header,
-            harness_expanded_panel(acp, harness, &auth_view, version, host_ready),
-        ],
+    disclosure(
+        &harness.id,
+        "toggle_expand_agent",
+        header,
+        expanded.then(|| {
+            let checked_note = auth.and_then(|s| s.checked_at_ms).map(format_checked_time);
+            let auth_view = HarnessAuthView {
+                control,
+                auth_text: &auth_text,
+                checked_note: checked_note.as_deref(),
+            };
+            harness_expanded_panel(acp, harness, &auth_view, version, host_ready)
+        }),
     )
 }
 
@@ -587,15 +589,20 @@ fn multi_provider_harness_row(
         expanded,
         trailing,
     });
-    if !expanded {
-        return header;
-    }
-    let mut rows = integrations::multi_provider_section(view, ui_state, harness, &host_label);
-    if let Some(version_row) = harness_version_row(harness, version, host_ready) {
-        rows.push(version_row);
-    }
-    append_harness_settings_rows(&mut rows, acp, harness);
-    vcol(0, vec![header, inline_panel(rows)])
+    disclosure(
+        &harness.id,
+        "toggle_expand_agent",
+        header,
+        expanded.then(|| {
+            let mut rows =
+                integrations::multi_provider_section(view, ui_state, harness, &host_label);
+            if let Some(version_row) = harness_version_row(harness, version, host_ready) {
+                rows.push(version_row);
+            }
+            append_harness_settings_rows(&mut rows, acp, harness);
+            inline_panel(rows)
+        }),
+    )
 }
 
 fn append_harness_settings_rows(
@@ -924,6 +931,23 @@ struct AgentRowSpec<'a> {
     dot_tone: UiTone,
     expanded: bool,
     trailing: Option<UiNode>,
+}
+
+fn disclosure(id: &str, action: &str, header: UiNode, content: Option<UiNode>) -> UiNode {
+    boxed(
+        NodeStyle {
+            key: Some(format!("agents-{action}-{id}")),
+            action_preview: Some(Box::new(nacho_contracts::ui::ActionPreview::Disclosure {
+                on: nacho_contracts::ui::ActionMatch {
+                    service: UI_SERVICE.into(),
+                    action_id: action.into(),
+                },
+                expanded: content.is_some(),
+            })),
+            ..Default::default()
+        },
+        std::iter::once(header).chain(content).collect(),
+    )
 }
 
 fn agent_identity(spec: &AgentRowSpec<'_>) -> UiNode {

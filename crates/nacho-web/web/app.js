@@ -190,6 +190,9 @@ export function boot(transport, options = {}) {
   const PENDING_SPINNER_DELAY_MS = 400;
   /** @type {Set<string>} */
   const livePendingActions = new Set();
+  let foregroundWaiting = 0;
+  /** @type {Map<string, symbol>} */
+  const owners = new Map();
   /** @type {Map<string, ReturnType<typeof setTimeout>>} */
   const spinnerTimers = new Map();
   /** @type {Map<HTMLElement, () => void>} */
@@ -412,7 +415,14 @@ export function boot(transport, options = {}) {
     const exiting = key && Array.from(mount.querySelectorAll("[data-exit-key]")).find((el) => el.getAttribute("data-exit-key") === key);
     const exitMatch = exiting instanceof HTMLElement ? matchExitEl(exiting, req.service, req.action_id) : null;
     const restoreExit = exitMatch ? startOptimisticExit(exitMatch.el, exitMatch.spec) : null;
+    const waiting = !background && !preview && !restoreExit;
+    if (waiting) {
+      foregroundWaiting++;
+      schedule(true);
+    }
+    const owner = Symbol();
     if (actionKey) {
+      owners.set(actionKey, owner);
       state.pendingActions.add(actionKey);
       if (isLiveAction) {
         livePendingActions.add(actionKey);
@@ -486,7 +496,12 @@ export function boot(transport, options = {}) {
         schedule(true);
       }
       if (ctx.submission === req) ctx.submission = null;
-      if (actionKey) {
+      if (waiting) {
+        foregroundWaiting--;
+        schedule(true);
+      }
+      if (actionKey && owners.get(actionKey) === owner) {
+        owners.delete(actionKey);
         clearSpinnerTimer(actionKey);
         state.pendingActions.delete(actionKey);
         state.pendingSpinners.delete(actionKey);
@@ -550,6 +565,7 @@ export function boot(transport, options = {}) {
     ctx.portalDropdown = null;
     ctx.inDrawer = false;
     appEl.hidden = mode === "auth";
+    appEl.setAttribute("aria-busy", String(foregroundWaiting > 0));
     const updateFocus = focus.beforePatch();
     const animate = capturePositions(appEl, frameAction, win);
     frameAction = undefined;

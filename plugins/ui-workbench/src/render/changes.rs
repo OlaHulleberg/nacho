@@ -38,7 +38,7 @@ pub(super) async fn panel<H: Host>(
     let expanded = studio.changes_expanded || studio.selected_file.is_some();
     let mut children = vec![changes_toggle_header(project, status, expanded, studio)];
     if !expanded {
-        return children;
+        return vec![nodes::disclosure("toggle_changes", false, 8, children)];
     }
     if status.files.is_empty() {
         children.push(hint("Working tree clean."));
@@ -54,7 +54,7 @@ pub(super) async fn panel<H: Host>(
             .and(studio.selected_session_id.as_deref());
         children.extend(review(host, project, remote, file).await);
     }
-    children
+    vec![nodes::disclosure("toggle_changes", true, 8, children)]
 }
 
 async fn review<H: Host>(

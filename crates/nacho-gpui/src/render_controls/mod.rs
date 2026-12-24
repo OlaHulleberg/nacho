@@ -211,15 +211,8 @@ fn render_toggle_switch(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str)
         payload: payload.clone(),
     };
     let app_entity = rctx.cx.entity().clone();
-    let toggle_id = id.clone();
-    let displayed = rctx
-        .app
-        .pending_toggles
-        .get(id.as_str())
-        .copied()
-        .unwrap_or(*checked);
     let mut switch = Switch::new(SharedString::from(format!("switch-{id}-{path}")))
-        .checked(displayed)
+        .checked(*checked)
         .with_size(Size::Small);
     if let Some(text) = label {
         switch = switch.label(text.clone());
@@ -237,10 +230,7 @@ fn render_toggle_switch(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str)
                 }
                 _ => json!({ "checked": *next }),
             };
-            let tid = toggle_id.clone();
-            let val = *next;
             app_entity.update(cx, |this, cx| {
-                this.pending_toggles.insert(tid, val);
                 this.dispatch_ui_action(next_req, cx);
             });
         })

@@ -5,11 +5,36 @@ use nacho_contracts::ui::{
 
 use crate::manifest::ID;
 
+fn sidebar_preview(width: u16) -> Box<nacho_contracts::ui::ActionPreview> {
+    Box::new(nacho_contracts::ui::ActionPreview::Replace {
+        on: vec![nacho_contracts::ui::ActionMatch {
+            service: "service.ui.shell".into(),
+            action_id: "toggle_sidebar".into(),
+        }],
+        replacement: boxed(
+            NodeStyle {
+                width: Some(width),
+                full_height: true,
+                bg: Some(SurfaceBg::Panel),
+                align: Some(Align::Center),
+                justify: Some(Justify::Center),
+                ..Default::default()
+            },
+            vec![UiNode::Spinner {
+                size: Some(16),
+                label: None,
+            }],
+        ),
+    })
+}
+
 pub(crate) fn panel(children: Vec<UiNode>) -> UiNode {
     UiNode::Box {
         style: NodeStyle {
             axis: Axis::Vertical,
             width: Some(252),
+            key: Some("sidebar-expanded".into()),
+            action_preview: Some(sidebar_preview(48)),
             full_height: true,
             bg: Some(SurfaceBg::Panel),
             border: Some(BorderSide::Right),
@@ -31,6 +56,8 @@ pub(crate) fn compact_panel(children: Vec<UiNode>) -> UiNode {
         style: NodeStyle {
             axis: Axis::Vertical,
             width: Some(48),
+            key: Some("sidebar-collapsed".into()),
+            action_preview: Some(sidebar_preview(252)),
             full_height: true,
             align: Some(Align::Stretch),
             bg: Some(SurfaceBg::Panel),

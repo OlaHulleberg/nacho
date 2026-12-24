@@ -20,29 +20,14 @@ pub(super) fn section(studio: &StudioState) -> UiNode {
             choices.push(UiNode::Divider);
         }
         let active = days == selected;
-        let mut row = vec![nodes::text(
-            format!("{days} days"),
-            TextSize::Sm,
-            UiTone::Default,
-        )];
-        if active {
-            row.push(nodes::icon("check", 16, UiTone::Accent));
+        let mut choice = retention_choice(days, active);
+        if let UiNode::Clickable { style, .. } = &mut choice {
+            style.action_preview = Some(Box::new(nacho_contracts::ui::ActionPreview::Choice {
+                group: Some("attachment-retention".into()),
+                alternate: retention_choice(days, !active),
+            }));
         }
-        choices.push(UiNode::Clickable {
-            id: format!("attachment-retention-{days}"),
-            active,
-            style: NodeStyle::default(),
-            service: SERVICE.into(),
-            plugin_id: ID.into(),
-            action_id: "set_attachment_retention".into(),
-            payload: json!({"days":days}),
-            context_menu: vec![],
-            children: vec![group_row(vec![nodes::justify_row(
-                8,
-                Justify::Between,
-                row,
-            )])],
-        });
+        choices.push(choice);
     }
     nodes::boxed(
         NodeStyle {
@@ -62,6 +47,32 @@ pub(super) fn section(studio: &StudioState) -> UiNode {
             ),
         ],
     )
+}
+
+fn retention_choice(days: u64, active: bool) -> UiNode {
+    let mut row = vec![nodes::text(
+        format!("{days} days"),
+        TextSize::Sm,
+        UiTone::Default,
+    )];
+    if active {
+        row.push(nodes::icon("check", 16, UiTone::Accent));
+    }
+    UiNode::Clickable {
+        id: format!("attachment-retention-{days}"),
+        active,
+        style: NodeStyle::default(),
+        service: SERVICE.into(),
+        plugin_id: ID.into(),
+        action_id: "set_attachment_retention".into(),
+        payload: json!({"days":days}),
+        context_menu: vec![],
+        children: vec![group_row(vec![nodes::justify_row(
+            8,
+            Justify::Between,
+            row,
+        )])],
+    }
 }
 
 pub(super) async fn apply(host: &impl Host, payload: &Value) -> Result<UiActionRes, HostError> {

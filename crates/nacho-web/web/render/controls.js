@@ -175,8 +175,7 @@ function renderListItem(node, ctx) {
  * @returns {VElement}
  */
 function renderToggle(node, ctx) {
-  const pending = ctx.state.pendingToggles.get(node.id);
-  const checked = pending ?? node.checked;
+  const checked = node.checked;
   const label = node.label?.trim();
   return h(
     "button",
@@ -190,16 +189,8 @@ function renderToggle(node, ctx) {
         click: (/** @type {MouseEvent} */ event) => {
           event.stopPropagation();
           const next = !checked;
-          ctx.state.pendingToggles.set(node.id, next);
-          ctx.requestRender();
-          const payload = objectPayload(node.payload);
-          payload.checked = next;
-          void ctx
-            .dispatch({ surface_id: node.id, plugin_id: node.plugin_id ?? "", service: node.service ?? "", action_id: node.action_id, payload })
-            .finally(() => {
-              ctx.state.pendingToggles.delete(node.id);
-              ctx.requestRender();
-            });
+          const payload = { ...objectPayload(node.payload), checked: next };
+          void ctx.dispatch({ surface_id: node.id, plugin_id: node.plugin_id ?? "", service: node.service ?? "", action_id: node.action_id, payload });
         },
       },
     },

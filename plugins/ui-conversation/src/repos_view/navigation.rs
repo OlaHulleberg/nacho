@@ -40,7 +40,7 @@ pub(crate) fn tab_bar(
             align: Some(Align::Center),
             ..Default::default()
         },
-        vec![nodes::row(2, tabs)],
+        vec![nodes::segments("plugins-tabs", nodes::row(2, tabs))],
     )
 }
 
@@ -105,7 +105,7 @@ pub(super) fn category_chips(view: &PluginsViewState, state: &ReposState) -> Opt
             view.category == category,
         )
     }));
-    Some(nodes::row(6, chips))
+    Some(nodes::segments("plugins-categories", nodes::row(6, chips)))
 }
 
 fn category_chip(category: &str, label: &str, active: bool) -> UiNode {

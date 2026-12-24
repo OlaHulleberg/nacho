@@ -18,7 +18,8 @@ pub(super) fn rail(
             flex_grow: Some(1),
             padding_x: Some(10),
             gap: Some(2),
-            ..Default::default()
+            padding_y: None,
+            ..thread_scroll_style()
         },
         mode: ScrollMode::Standard,
         on_near_start: None,
@@ -199,17 +200,18 @@ fn append_results(rows: &mut Vec<UiNode>, input: &ThreadListInput<'_>) {
     if !archived.is_empty() {
         let searching = !query.is_empty();
         let open = input.sidebar_ui.archived_open;
-        if searching {
-            rows.push(heading("Archived"));
+        let mut section = vec![if searching {
+            heading("Archived")
         } else {
-            rows.push(nodes::boxed(
+            nodes::boxed(
                 nodes::bar_style(44),
                 vec![archived_toggle_bar(archived.len(), open)],
-            ));
-        }
+            )
+        }];
         if searching || open {
-            rows.extend(archived.into_iter().map(|s| thread(&meta, s, false)));
+            section.extend(archived.into_iter().map(|s| thread(&meta, s, false)));
         }
+        rows.push(archive_section(searching || open, section));
     }
     if !query.is_empty() {
         let mut matches = input
@@ -240,8 +242,7 @@ fn heading(label: &str) -> UiNode {
     )
 }
 
-fn thread(meta: &ThreadMeta<'_>, session: &SessionMeta, pinned: bool) -> UiNode {
-    let selected = selected_thread(meta, session);
+fn thread_title(meta: &ThreadMeta<'_>, session: &SessionMeta) -> Vec<UiNode> {
     let activity = meta.activity.sessions.get(&session.id);
     let (title, motion) = title_presentation(session, activity, UiTone::Accent);
     let title = title.replace(['\r', '\n'], " ");
@@ -258,6 +259,12 @@ fn thread(meta: &ThreadMeta<'_>, session: &SessionMeta, pinned: bool) -> UiNode 
             size: Some(14),
         });
     }
+    children
+}
+
+fn thread(meta: &ThreadMeta<'_>, session: &SessionMeta, pinned: bool) -> UiNode {
+    let selected = selected_thread(meta, session);
+    let children = thread_title(meta, session);
     let items = thread_context_menu(session, meta.can_regenerate_title, pinned, true);
     let select = UiNode::Clickable {
         id: format!("thread-{}", session.id),
@@ -283,6 +290,7 @@ fn thread(meta: &ThreadMeta<'_>, session: &SessionMeta, pinned: bool) -> UiNode 
     nodes::boxed(
         NodeStyle {
             key: Some(format!("sidebar-thread-{}", session.id)),
+            exit: Some(thread_exit()),
             axis: Axis::Horizontal,
             align: Some(Align::Center),
             height: Some(44),

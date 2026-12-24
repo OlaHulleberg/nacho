@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 #[derive(Debug, Default)]
 pub(crate) struct Pending {
     next: u64,
+    waiting: Vec<u64>,
     controls: BTreeMap<u64, UiPreview>,
     drafts: BTreeMap<String, (u64, String)>,
 }
@@ -22,6 +23,8 @@ impl TuiState {
                 .controls
                 .retain(|_, old| !old.same_target(&preview));
             self.pending.controls.insert(token, preview);
+        } else {
+            self.pending.waiting.push(token);
         }
         for region in &self.hit_regions {
             if let HitAction::FocusInput {
@@ -43,6 +46,7 @@ impl TuiState {
 
     pub(crate) fn finish(&mut self, token: u64, accepted: bool) {
         self.pending.controls.remove(&token);
+        self.pending.waiting.retain(|id| *id != token);
         self.pending.drafts.retain(|id, (owner, text)| {
             if *owner != token {
                 return true;
@@ -59,14 +63,20 @@ impl TuiState {
 }
 
 impl Pending {
+    pub(crate) fn waiting(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
     pub(crate) fn project(&self, root: &UiNode) -> Option<UiNode> {
         if self.controls.is_empty() {
             return None;
         }
         let mut view = root.clone();
         visit_ui_mut(&mut view, &mut |node| {
-            if let Some(next) = self.controls.values().rev().find_map(|p| p.project(node)) {
-                *node = next;
+            for preview in self.controls.values() {
+                if let Some(next) = preview.project(node) {
+                    *node = next;
+                }
             }
         });
         Some(view)

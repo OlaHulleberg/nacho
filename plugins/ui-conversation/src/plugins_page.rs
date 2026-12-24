@@ -276,13 +276,16 @@ fn local_action(view: &PluginsViewState) -> UiNode {
 }
 
 fn toolbar(view: &PluginsViewState, total: usize, active: usize, inactive: usize) -> UiNode {
-    nodes::row(
-        6,
-        vec![
-            filter_button("all", &format!("All ({total})"), &view.filter),
-            filter_button("active", &format!("Active ({active})"), &view.filter),
-            filter_button("inactive", &format!("Inactive ({inactive})"), &view.filter),
-        ],
+    nodes::segments(
+        "plugins-filter",
+        nodes::row(
+            6,
+            vec![
+                filter_button("all", &format!("All ({total})"), &view.filter),
+                filter_button("active", &format!("Active ({active})"), &view.filter),
+                filter_button("inactive", &format!("Inactive ({inactive})"), &view.filter),
+            ],
+        ),
     )
 }
 

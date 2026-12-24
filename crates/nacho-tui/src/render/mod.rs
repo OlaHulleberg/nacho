@@ -80,6 +80,15 @@ pub fn render_snapshot(
         render_toast(&palette, &message, area, buf);
     }
 
+    if ctx.state.pending.waiting() && area.width > 0 && area.height > 0 {
+        let glyph = crate::icons::spinner_glyph(ctx.state.spinner_frame);
+        buf.set_string(
+            area.right() - 1,
+            area.top(),
+            glyph,
+            Style::default().fg(palette.accent),
+        );
+    }
     ctx.state.ensure_focus();
 }
 

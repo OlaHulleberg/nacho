@@ -120,6 +120,7 @@ impl SegItem {
 }
 
 pub(crate) fn segmented(items: Vec<SegItem>) -> UiNode {
+    let key = items.first().map(|item| format!("segments-{}", item.id));
     let children = items
         .into_iter()
         .map(|item| UiNode::ActionButton {
@@ -143,6 +144,11 @@ pub(crate) fn segmented(items: Vec<SegItem>) -> UiNode {
         .collect();
     boxed(
         NodeStyle {
+            key,
+            action_preview: Some(Box::new(nacho_contracts::ui::ActionPreview::Segments {
+                selected: ButtonVariant::Secondary,
+                unselected: ButtonVariant::Ghost,
+            })),
             axis: Axis::Horizontal,
             align: Some(Align::Center),
             gap: Some(2),

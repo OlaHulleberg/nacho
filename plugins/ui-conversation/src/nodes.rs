@@ -23,6 +23,20 @@ pub(crate) fn row(gap: u16, children: Vec<UiNode>) -> UiNode {
     UiNode::Row { gap, children }
 }
 
+pub(crate) fn segments(key: &str, row: UiNode) -> UiNode {
+    boxed(
+        NodeStyle {
+            key: Some(key.into()),
+            action_preview: Some(Box::new(nacho_contracts::ui::ActionPreview::Segments {
+                selected: ButtonVariant::Secondary,
+                unselected: ButtonVariant::Ghost,
+            })),
+            ..Default::default()
+        },
+        vec![row],
+    )
+}
+
 pub(crate) fn stage(children: Vec<UiNode>) -> UiNode {
     UiNode::Box {
         style: NodeStyle {

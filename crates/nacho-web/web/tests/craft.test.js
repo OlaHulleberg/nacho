@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { capturePreview } from "../render/preview.js";
 import { boot } from "../app.js";
 import { FakeEvent, installFakeDom } from "./fake-dom.js";
 import { fakeTransport, tick } from "./harness.js";
@@ -261,5 +262,124 @@ test("follow-up previews use the submitted text and restore the draft immediatel
   await paint();
   assert.doesNotMatch(root.textContent, /follow-up/);
   assert.equal(root.querySelector("textarea").value, "follow-up");
+  app.destroy();
+});
+
+test("switch previews belong to the latest click even when an older response arrives first", async () => {
+  const node = { type: "toggle_switch", id: "one", checked: false, action_id: "flip", service: "ui", plugin_id: "" };
+  const { app, root, win, transport, paint } = await mount({ root: node });
+  const requests = [Promise.withResolvers(), Promise.withResolvers()];
+  let cursor = 0;
+  transport.dispatchAction = () => requests[cursor++].promise;
+  const control = root.querySelector(".n-switch");
+  control.click();
+  win.flushFrames();
+  assert.equal(control.getAttribute("aria-checked"), "true");
+  control.click();
+  win.flushFrames();
+  assert.equal(control.getAttribute("aria-checked"), "false");
+  node.checked = true;
+  requests[0].resolve({ ok: true });
+  await paint();
+  assert.equal(control.getAttribute("aria-checked"), "false");
+  assert.equal(app.state.pendingActions.has("one"), true);
+  requests[1].resolve({ ok: false });
+  await paint();
+  assert.equal(control.getAttribute("aria-checked"), "true");
+  app.destroy();
+});
+
+test("foreground feedback survives overlapping actions and ignores background work", async () => {
+  const { app, root, transport, win } = await mount({ root: { type: "text", value: "Ready" } });
+  const calls = [Promise.withResolvers(), Promise.withResolvers(), Promise.withResolvers()];
+  let cursor = 0;
+  transport.dispatchAction = () => calls[cursor++].promise;
+  const busy = () => { win.flushFrames(); return root.querySelector(".n-app").getAttribute("aria-busy"); };
+  const req = { surface_id: "button", action_id: "run", service: "ui", plugin_id: "", payload: null };
+  const background = app.dispatch(req, { background: true });
+  assert.equal(busy(), "false");
+  const first = app.dispatch(req);
+  const second = app.dispatch(req);
+  assert.equal(busy(), "true");
+  calls[1].resolve({ ok: true });
+  await first;
+  assert.equal(busy(), "true");
+  calls[2].resolve({ ok: false });
+  await second;
+  assert.equal(busy(), "false");
+  calls[0].resolve({ ok: true });
+  await background;
+  app.destroy();
+});
+
+test("moving keyed rows is reversible and never moves a refreshed list twice", async () => {
+  const action = { service: "ui", plugin_id: "", action_id: "move" };
+  const row = (id) => ({ type: "box", style: { key: id }, children: [
+    { type: "action_button", id, label: id, ...action },
+  ] });
+  const style = { key: "queue", action_preview: { kind: "reorder", later: action } };
+  const tree = { type: "box", style, children: [row("A"), row("B")] };
+  const { app, root, transport, win } = await mount({ root: tree });
+  const order = () => { win.flushFrames(); return root.querySelector(".n-app").textContent; };
+  const req = { ...action, surface_id: "A", payload: null };
+  const request = Promise.withResolvers();
+  transport.dispatchAction = () => request.promise;
+  const result = app.dispatch(req);
+  assert.equal(order(), "BA");
+  assert.equal(tree.children[0].style.key, "A");
+  request.resolve({ ok: false });
+  await result;
+  assert.equal(order(), "AB");
+  const preview = capturePreview(tree, req, Object.is);
+  tree.children.reverse();
+  assert.equal(preview.project(tree), undefined);
+  app.destroy();
+});
+
+test("dragging requires a matching channel, source payload and drop target", () => {
+  const action = { service: "ui", plugin_id: "", action_id: "drop" };
+  const row = (id) => ({ type: "clickable", id, style: { key: id,
+    drag: { channel: "list", payload: id }, drop: { channel: "list", payload: id, ...action } } });
+  const tree = { type: "scroll", id: "pane", style: { key: "list", action_preview: { kind: "reorder" } },
+    children: [row("A"), row("B"), row("C")] };
+  const req = { ...action, surface_id: "C", payload: { target: "C", dragged: "A" } };
+  const moved = capturePreview(tree, req, Object.is).project(tree);
+  assert.deepEqual(moved.children.map((item) => item.id), ["B", "C", "A"]);
+  tree.children[0].style.drag.channel = "other";
+  assert.equal(capturePreview(tree, req, Object.is), undefined);
+});
+
+test("menu pins, side selections and footer options compose independently", () => {
+  const item = (id, active = false) => ({ id, label: id, active, service: "ui", action_id: "select", plugin_id: "" });
+  const root = { type: "dropdown", id: "menu", label: "main", items: [{ ...item("A", true), pin: { action_id: "pin" } }],
+    side_panel: { items: [item("B", true), item("C")], footer_picker: { options: [item("D"), item("E", true)] } } };
+  const apply = (node, id, action = "select") =>
+    capturePreview(root, { ...item(id), action_id: action, surface_id: id, payload: null }, Object.is).project(node);
+  const next = apply(apply(apply(root, "C"), "D"), "pin-A", "pin");
+  assert.equal(next.label, "main");
+  assert.equal(next.items[0].pin.pinned, true);
+  assert.deepEqual(next.side_panel.items.map((option) => option.active), [false, true]);
+  assert.deepEqual(next.side_panel.footer_picker.options.map((option) => option.active), [true, false]);
+  assert.equal(root.side_panel.items[0].active, true);
+});
+
+test("a pane toggled outside its subtree swaps immediately and restores after rejection", async () => {
+  const target = { service: "ui", action_id: "toggle", plugin_id: "" };
+  const tree = { type: "box", children: [
+    { type: "action_button", id: "toggle", label: "Toggle", ...target },
+    { type: "box", style: { key: "expanded", action_preview: {
+      kind: "replace", on: [target], replacement: { type: "text", value: "Small" },
+    } }, children: [{ type: "text", value: "Large" }] },
+  ] };
+  const { app, root, win, transport } = await mount({ root: tree });
+  const reply = Promise.withResolvers();
+  transport.dispatchAction = () => reply.promise;
+  const req = app.dispatch({ ...target, surface_id: "toggle", payload: null });
+  win.flushFrames();
+  assert.equal(root.querySelector(".n-app").textContent, "ToggleSmall");
+  reply.resolve({ ok: false });
+  await req;
+  win.flushFrames();
+  assert.equal(root.querySelector(".n-app").textContent, "ToggleLarge");
   app.destroy();
 });

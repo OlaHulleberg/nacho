@@ -335,6 +335,13 @@ pub(crate) fn card(
         NodeStyle {
             axis: Axis::Vertical,
             key: Some(format!("{}-card", group.key)),
+            action_preview: Some(Box::new(nacho_contracts::ui::ActionPreview::Disclosure {
+                on: nacho_contracts::ui::ActionMatch {
+                    service: SERVICE.into(),
+                    action_id: "toggle_subagents_group".into(),
+                },
+                expanded,
+            })),
             gap: Some(6),
             padding_y: Some(2),
             ..NodeStyle::default()

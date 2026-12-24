@@ -1,26 +1,52 @@
 use super::NachoApp;
+use crate::theme::NachoPalette;
+use gpui::{Styled as _, div, px};
 use nacho_contracts::ui::{UiActionReq, UiNode, UiPreview};
 
 #[derive(Default)]
 pub(crate) struct Previews {
     next: u64,
     controls: Vec<(u64, UiPreview)>,
+    waiting: Vec<u64>,
 }
 
 impl Previews {
     pub(crate) fn project(&self, node: &UiNode) -> Option<UiNode> {
-        self.controls.iter().rev().find_map(|(_, preview)| {
-            let mut node = preview.project(node)?;
+        let mut view = None;
+        for (_, preview) in &self.controls {
+            let Some(mut node) = preview.project(view.as_ref().unwrap_or(node)) else {
+                continue;
+            };
             if preview.is_submission()
                 && let UiNode::Scroll { mode, .. } = &mut node
             {
                 *mode = nacho_contracts::ui::ScrollMode::Standard;
             }
-            Some(node)
+            view = Some(node);
+        }
+        view
+    }
+
+    pub(super) fn track_wait(&mut self, token: u64) {
+        if !self.controls.iter().any(|(id, _)| *id == token) {
+            self.waiting.push(token);
+        }
+    }
+
+    pub(super) fn indicator(&self, palette: NachoPalette) -> Option<gpui::Div> {
+        (!self.waiting.is_empty()).then(|| {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .w_full()
+                .h(px(2.))
+                .bg(palette.accent)
         })
     }
 
     pub(super) fn finish(&mut self, token: u64) {
+        self.waiting.retain(|id| *id != token);
         self.controls.retain(|(id, _)| *id != token);
     }
 
