@@ -19,6 +19,7 @@ mod render_timestamp;
 mod suggest;
 mod theme;
 mod titlebar;
+mod trackpad;
 mod transport;
 mod ui_renderer;
 mod voice;

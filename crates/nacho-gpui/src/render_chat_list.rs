@@ -11,8 +11,7 @@ use arrivals::arrivals;
 
 use gpui::{
     AnyElement, Context, EntityId, FollowMode, InteractiveElement as _, IntoElement, ListAlignment,
-    ListState, ParentElement as _, Pixels, ScrollDelta, ScrollSource, Styled as _, Window, div,
-    list, px,
+    ListState, ParentElement as _, Pixels, Styled as _, Window, div, list, px,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use nacho_contracts::ui::{
@@ -21,6 +20,7 @@ use nacho_contracts::ui::{
 
 use crate::app::NachoApp;
 use crate::theme::NachoPalette;
+use crate::trackpad::{Trackpad, Viewport};
 use crate::ui_renderer::{RenderCtx, render_node};
 
 const BOUNDARY_TRIGGER_PX: f32 = 240.0;
@@ -54,12 +54,17 @@ pub struct VirtualScrollEntry {
     mounted: Option<Instant>,
     arrivals: Arc<HashMap<usize, Instant>>,
     pub state: ListState,
+    trackpad: Trackpad,
     pub near_start_fired: bool,
     pub near_end_fired: bool,
     pub row_heights: Rc<Cell<RowHeights>>,
 }
 
 impl VirtualScrollEntry {
+    pub fn reset_scroll_motion(&self) {
+        self.trackpad.reset();
+    }
+
     pub fn new(data: VirtualListData, animate_rows: bool) -> Self {
         let state = new_list_state(data.metrics.mode);
         state.reset_with_uniform_height(data.rows.len(), px(UNMEASURED_ROW_PX));
@@ -76,6 +81,7 @@ impl VirtualScrollEntry {
             arrivals: Arc::new(starts),
             data,
             state,
+            trackpad: Trackpad::default(),
             near_start_fired: false,
             near_end_fired: false,
             row_heights: Rc::default(),
@@ -300,6 +306,7 @@ pub fn sync_virtual_scrolls(
         if let Some(entry) = entries.get_mut(&id) {
             let item_outcome = sync_single_list_state(&entry.data, &next_data, &entry.state);
             if item_outcome == VirtualSyncOutcome::Reset {
+                entry.reset_scroll_motion();
                 apply_follow_mode(&entry.state, next_data.metrics.mode);
                 entry.mounted = Some(Instant::now());
                 entry.arrivals = Arc::default();
@@ -311,7 +318,11 @@ pub fn sync_virtual_scrolls(
                     entry.near_start_fired = false;
                     entry.near_end_fired = false;
                 }
-                fill_unmeasured_rows(&entry.state, entry.row_heights.get());
+                if entry.state.is_scrolled_to_end().is_none()
+                    || entry.data.metrics != next_data.metrics
+                {
+                    fill_unmeasured_rows(&entry.state, entry.row_heights.get());
+                }
                 entry.data = next_data;
                 outcome = merge_outcome(outcome, item_outcome);
             }
@@ -468,6 +479,7 @@ fn ensure_virtual_entry<'a>(
     });
     let total = entry.data.rows.len();
     if entry.state.item_count() != total {
+        entry.reset_scroll_motion();
         entry
             .state
             .reset_with_uniform_height(total, entry.row_heights.get().estimate());
@@ -488,6 +500,8 @@ pub fn render_virtual_scroll(
 ) -> AnyElement {
     let entry = ensure_virtual_entry(&mut rctx.app.virtual_scrolls, args);
     let list_state = entry.state.clone();
+    let trackpad = entry.trackpad.clone();
+    trackpad.advance(Viewport::List(&list_state), rctx.window, rctx.cx);
     let heights = Rc::clone(&entry.row_heights);
     let rows = Arc::clone(&entry.data.rows);
     let metrics = entry.data.metrics;
@@ -502,6 +516,7 @@ pub fn render_virtual_scroll(
     let palette = rctx.palette;
     let list_id = args.id.to_owned();
     let row_state = list_state.clone();
+    let cancel_motion = trackpad.clone();
     let list_el = list(list_state.clone(), move |ix, window, cx| {
         let Some(row) = rows.get(ix) else {
             return div().into_any_element();
@@ -521,22 +536,13 @@ pub fn render_virtual_scroll(
             row,
             Rc::clone(&heights),
             row_state.clone(),
+            trackpad.clone(),
             view.entity_id(),
         )
     })
     .size_full();
 
-    let outer = div()
-        .relative()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .w_full()
-        .min_h_0()
-        .min_w_0()
-        .overflow_hidden()
-        .child(list_el)
-        .vertical_scrollbar(&list_state);
+    let outer = list_container(list_el, &list_state, cancel_motion);
     let child = match args.style.animation.as_ref() {
         Some(spec) if spec.repeat => crate::render_anim::apply_animation(outer, format!("scroll-{}", args.id).into(), Some(spec)),
         Some(spec) if !rctx.cx.reduce_motion() => crate::render_anim::entrance(outer, spec, mounted, rctx.window),
@@ -545,34 +551,35 @@ pub fn render_virtual_scroll(
     crate::render_anim::column_transition(child, args.id, metrics.max_width, metrics.pad_x, rctx)
 }
 
+fn list_container(
+    list_el: impl IntoElement,
+    list_state: &ListState,
+    trackpad: Trackpad,
+) -> gpui::Div {
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .w_full()
+        .min_h_0()
+        .min_w_0()
+        .overflow_hidden()
+        .capture_any_mouse_down(move |_, _, _| trackpad.reset())
+        .child(list_el)
+        .vertical_scrollbar(list_state)
+}
+
 fn virtual_row(
     row: AnyElement,
     heights: Rc<Cell<RowHeights>>,
     state: ListState,
+    trackpad: Trackpad,
     view: EntityId,
 ) -> AnyElement {
     div()
         .w_full()
-        .on_scroll(move |event, _, cx| {
-            let ScrollDelta::Pixels(delta) = event.delta else {
-                return;
-            };
-            if event.source != ScrollSource::Pointer || delta.y == px(0.) {
-                return;
-            }
-            let max = state.max_offset_for_scrollbar().y;
-            if max <= px(0.) || state.is_scrollbar_dragging() {
-                return;
-            }
-            let top = -state.scroll_px_offset_for_scrollbar().y;
-            let visible_top = top.min(max);
-            let target = (visible_top - delta.y).clamp(px(0.), max);
-            if target != visible_top {
-                state.scroll_by(target - top);
-                cx.notify(view);
-            }
-            cx.stop_propagation();
-        })
+        .on_scroll(move |event, _, cx| trackpad.scroll(event, Viewport::List(&state), view, cx))
         .on_children_prepainted(move |bounds, _, _| {
             if let Some(row) = bounds.first() {
                 heights.set(heights.get().record(f32::from(row.size.height)));

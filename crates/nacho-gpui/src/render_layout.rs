@@ -1,4 +1,5 @@
 pub(crate) mod resize;
+mod scroll;
 
 use gpui::{
     AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
@@ -648,15 +649,16 @@ fn render_scroll(
     if auto_height {
         inner = inner.h_auto();
     }
-    let el = inner
-        .overflow_y_scrollbar()
-        .id(scroll_id)
-        .children(rendered);
-    apply_animation(
-        el,
-        SharedString::from(format!("anim-scroll-{id}-{path}")),
-        style.animation.as_ref(),
-    )
+    let animation_id = SharedString::from(format!("anim-scroll-{id}-{path}"));
+    if cfg!(target_os = "linux")
+        && style.flex_grow.is_some_and(|grow| grow > 0)
+        && style.height.is_none()
+    {
+        let el = scroll::flex_scroll(scroll_id, inner.children(rendered), rctx.window, rctx.cx);
+        return apply_animation(el, animation_id, style.animation.as_ref());
+    }
+    let el = inner.overflow_y_scrollbar().id(scroll_id).children(rendered);
+    apply_animation(el, animation_id, style.animation.as_ref())
 }
 
 fn render_column(
