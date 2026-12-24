@@ -117,8 +117,8 @@ fn replay_cursor_stops_at_the_original_tail() -> rusqlite::Result<()> {
     let mut poll = poll();
     poll.limit = None;
     let mut rows = query.query_map(
-        rusqlite::params![poll.id(), poll.after_seq, poll.sql_limit()],
-        |row| row.get::<_, u64>(0),
+        rusqlite::params![poll.id(), poll.after_seq as i64, poll.sql_limit()],
+        |row| row.get::<_, i64>(0),
     )?;
     assert_eq!(rows.next().transpose()?, Some(257));
     db.execute("INSERT INTO logs VALUES ('root',259,'{}')", [])?;
