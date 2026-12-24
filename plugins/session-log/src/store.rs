@@ -89,6 +89,55 @@ pub trait Store {
         limit: usize,
     ) -> impl Future<Output = Result<Vec<LogEntry>, Fault>> + MaybeSend;
 
+    fn log_read_before(
+        &self,
+        stream: &str,
+        after_seq: u64,
+        before_seq: u64,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<LogEntry>, Fault>> + MaybeSend
+    where
+        Self: Sync,
+    {
+        async move {
+            if limit == 0 || before_seq <= after_seq.saturating_add(1) {
+                return Ok(Vec::new());
+            }
+            let tail = self.log_tail(stream, Some(before_seq), limit).await?;
+            if tail.last().is_none_or(|entry| entry.seq < before_seq) {
+                return Ok(tail
+                    .into_iter()
+                    .filter(|entry| entry.seq > after_seq)
+                    .collect());
+            }
+            let mut collected = Vec::new();
+            let mut upper = before_seq;
+            let mut window = limit.max(16);
+            while upper > after_seq.saturating_add(1) && collected.len() < limit {
+                let start = upper.saturating_sub(window as u64 + 1).max(after_seq);
+                let page = self.log_read(stream, start, Some(window)).await?;
+                let mut chunk: Vec<LogEntry> = page
+                    .into_iter()
+                    .filter(|entry| entry.seq > after_seq && entry.seq < upper)
+                    .collect();
+                if !chunk.is_empty() {
+                    chunk.extend(collected);
+                    collected = chunk;
+                }
+                if start == after_seq {
+                    break;
+                }
+                upper = start.saturating_add(1);
+                window = window.saturating_mul(2).min(512);
+            }
+            if collected.len() > limit {
+                let excess = collected.len() - limit;
+                collected.drain(..excess);
+            }
+            Ok(collected)
+        }
+    }
+
     fn log_read_all(
         &self,
         stream: &str,

@@ -195,7 +195,8 @@ fn assert_window(tree: &str, present: &[u64], absent: &[u64], has_older: bool) {
         assert!(!tree.contains(&format!("history-long-thread-{seq}-end")));
     }
     assert_eq!(tree.contains("load_older_history"), has_older);
-    assert!(tree.contains("user-turn-180"));
+    assert_eq!(tree.contains("history-loading-before-"), has_older);
+    assert!(tree.contains("user-turn-300"));
 }
 
 #[test]
@@ -204,23 +205,62 @@ fn tail_window_loads_latest_events_and_prepends_older_on_scroll() {
     let host = FakeHost::default();
     *host.tail_paging.lock().unwrap() = true;
     host.seed_studio(json!({"selected_session_id":"long-thread"}));
-    for i in 1..=180 {
+    for i in 1..=300 {
         append(&host, "long-thread", i);
     }
-    assert_window(&render(&host), &[117, 180], &[1], true);
+    assert_window(&render(&host), &[173, 300], &[1], true);
     assert_eq!(host.page_requests.lock().unwrap().len(), 1);
     let step = action(
         &host,
         "load_older_history",
-        json!({"session_id": "long-thread", "before_seq": 117}),
+        json!({"session_id": "long-thread", "before_seq": 173}),
     );
-    assert_eq!((step.ok, &step.data["earliest_seq"]), (true, &json!(53)));
-    assert_window(&render(&host), &[53, 180], &[1], true);
+    assert_eq!((step.ok, &step.data["earliest_seq"]), (true, &json!(45)));
+    assert_window(&render(&host), &[45, 300], &[1], true);
     let last = action(
         &host,
         "load_older_history",
-        json!({"session_id": "long-thread", "before_seq": 53}),
+        json!({"session_id": "long-thread", "before_seq": 45}),
     );
     assert_eq!((last.ok, &last.data["earliest_seq"]), (true, &json!(1)));
-    assert_window(&render(&host), &[1, 180], &[], false);
+    assert_window(&render(&host), &[1, 300], &[], false);
+}
+
+#[test]
+fn tool_heavy_tail_loads_past_folded_tools_to_deliver_visible_messages() {
+    let _guard = super::RENDER_LOCK.lock().unwrap();
+    let host = FakeHost::default();
+    *host.tail_paging.lock().unwrap() = true;
+    host.seed_studio(json!({"selected_session_id":"tool-heavy"}));
+    for i in 1..=20 {
+        append(&host, "tool-heavy", i);
+    }
+    let mut seq = 21u64;
+    for i in 0..80 {
+        let call = json!({"call_id":format!("c-{i}"),"name":"read_file","arguments":{"path":"a.rs"}});
+        let res = json!({"call_id":format!("c-{i}"),"ok":true,"result":{"output":"ok"}});
+        host.events
+            .lock()
+            .unwrap()
+            .entry("tool-heavy".into())
+            .or_default()
+            .push(SessionEvent {
+                session_id: "tool-heavy".into(),
+                ..tool_event(seq, "tool_call", call)
+            });
+        seq += 1;
+        host.events
+            .lock()
+            .unwrap()
+            .entry("tool-heavy".into())
+            .or_default()
+            .push(SessionEvent {
+                session_id: "tool-heavy".into(),
+                ..tool_event(seq, "tool_result", res)
+            });
+        seq += 1;
+    }
+    let tree = render(&host);
+    assert!(tree.contains("history-tool-heavy-11-end"));
+    assert!(tree.contains("history-tool-heavy-20-end"));
 }

@@ -57,6 +57,54 @@ fn swipe(cx: &mut VisualTestContext, deltas: &[f32]) {
 }
 
 #[gpui::test]
+fn prepend_with_changing_loader_preserves_anchor_without_jumping(cx: &mut TestAppContext) {
+    use std::sync::Arc;
+    use nacho_contracts::ui::{NodeStyle, UiNode};
+    use super::{VirtualListRow, diff_rows};
+
+    let row = |key: &str| {
+        Arc::new(VirtualListRow {
+            node: UiNode::Box {
+                style: NodeStyle {
+                    key: Some(key.to_owned()),
+                    ..NodeStyle::default()
+                },
+                children: Vec::new(),
+            },
+            gap_above: 0,
+        })
+    };
+    let prev = vec![
+        row("history-loading-before-200"),
+        row("user-turn-200"),
+        row("reply-201"),
+    ];
+    let next = vec![
+        row("history-loading-before-100"),
+        row("user-turn-100"),
+        row("reply-101"),
+        row("user-turn-200"),
+        row("reply-201"),
+    ];
+    let diff = diff_rows(&prev, &next).expect("prepend diff");
+    assert_eq!(diff.dropped_front, 1);
+    assert_eq!(diff.added_front, 3);
+
+    let state = new_list_state(ScrollMode::VirtualizedTail).measure_all();
+    state.reset(prev.len());
+    let (_, cx) = cx.add_window_view(|_, _| TestList(state.clone(), Trackpad::default()));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    state.scroll_to(gpui::ListOffset {
+        item_ix: 1,
+        offset_in_item: px(12.),
+    });
+    diff.apply(&state);
+    let after = state.logical_scroll_top();
+    assert_eq!(after.item_ix, 3);
+    assert_eq!(after.offset_in_item, px(12.));
+}
+
+#[gpui::test]
 fn trackpad_reversal_preserves_fractional_motion_between_frames(cx: &mut TestAppContext) {
     let (state, cx) = mount(cx, ScrollMode::VirtualizedTop);
     swipe(cx, &[-30.5, -2.25, 5.]);

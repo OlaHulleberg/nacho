@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use arrivals::arrivals;
 
@@ -23,8 +23,12 @@ use crate::theme::NachoPalette;
 use crate::trackpad::{Trackpad, Viewport};
 use crate::ui_renderer::{RenderCtx, render_node};
 
-const BOUNDARY_TRIGGER_PX: f32 = 240.0;
-const BOUNDARY_REARM_PX: f32 = 400.0;
+const BOUNDARY_TRIGGER_PX: f32 = 900.0;
+const BOUNDARY_REARM_EXTRA_PX: f32 = 320.0;
+const PREFETCH_ROW_BUFFER: usize = 8;
+const REARM_ROW_BUFFER: usize = 12;
+const LIST_OVERSCAN_PX: f32 = 900.0;
+const BOUNDARY_RETRY_COOLDOWN: Duration = Duration::from_secs(3);
 const UNMEASURED_ROW_PX: f32 = 64.0;
 const ROW_SAMPLE_LIMIT: u32 = 512;
 
@@ -49,14 +53,19 @@ pub struct VirtualListData {
     pub metrics: VirtualListMetrics,
 }
 
+#[derive(Default)]
+struct BoundaryState {
+    start_cursor: Option<(serde_json::Value, Instant)>,
+    end_fired: bool,
+}
+
 pub struct VirtualScrollEntry {
     pub data: VirtualListData,
     mounted: Option<Instant>,
     arrivals: Arc<HashMap<usize, Instant>>,
     pub state: ListState,
     trackpad: Trackpad,
-    pub near_start_fired: bool,
-    pub near_end_fired: bool,
+    boundary: BoundaryState,
     pub row_heights: Rc<Cell<RowHeights>>,
 }
 
@@ -82,8 +91,7 @@ impl VirtualScrollEntry {
             data,
             state,
             trackpad: Trackpad::default(),
-            near_start_fired: false,
-            near_end_fired: false,
+            boundary: BoundaryState::default(),
             row_heights: Rc::default(),
         }
     }
@@ -134,7 +142,7 @@ pub struct VirtualScrollRenderArgs<'a> {
 }
 
 pub fn new_list_state(mode: ScrollMode) -> ListState {
-    let state = ListState::new(0, ListAlignment::Top, px(280.));
+    let state = ListState::new(0, ListAlignment::Top, px(LIST_OVERSCAN_PX));
     apply_follow_mode(&state, mode);
     state
 }
@@ -311,13 +319,13 @@ pub fn sync_virtual_scrolls(
                 apply_follow_mode(&entry.state, next_data.metrics.mode);
                 entry.mounted = Some(Instant::now());
                 entry.arrivals = Arc::default();
+                entry.boundary = BoundaryState::default();
             } else if item_outcome == VirtualSyncOutcome::Updated {
                 entry.arrivals = Arc::new(arrivals(&entry.data.rows, &next_data.rows, &entry.arrivals));
             }
             if item_outcome != VirtualSyncOutcome::Unchanged {
                 if entry.data.rows.len() != next_data.rows.len() {
-                    entry.near_start_fired = false;
-                    entry.near_end_fired = false;
+                    entry.boundary.end_fired = false;
                 }
                 if entry.data.metrics != next_data.metrics {
                     entry.state.remeasure_items(0..next_data.rows.len());
@@ -460,9 +468,15 @@ fn align_front(prev: &[Arc<VirtualListRow>], next: &[Arc<VirtualListRow>]) -> (u
     if let Some(dropped) = prev.iter().position(|row| row.matches(first_next)) {
         return (dropped, 0);
     }
-    next.iter()
-        .position(|row| row.matches(first_prev))
-        .map_or((0, 0), |added| (0, added))
+    if let Some(added) = next.iter().position(|row| row.matches(first_prev)) {
+        return (0, added);
+    }
+    for (dropped, prev_row) in prev.iter().enumerate().skip(1).take(3) {
+        if let Some(added) = next.iter().position(|row| row.matches(prev_row)) {
+            return (dropped, added);
+        }
+    }
+    (0, 0)
 }
 
 fn common_len<'a>(
@@ -602,24 +616,43 @@ fn check_boundary_triggers(
         return actions;
     }
     let max_y = f32::from(entry.state.max_offset_for_scrollbar().y);
-    if max_y <= 0.0 {
+    let viewport_h = f32::from(entry.state.viewport_bounds().size.height);
+    if viewport_h <= 0.0 {
         return actions;
     }
+    let trigger_px = (viewport_h * 1.5).max(BOUNDARY_TRIGGER_PX);
+    let rearm_px = trigger_px + BOUNDARY_REARM_EXTRA_PX;
     let pos_y = (-f32::from(entry.state.scroll_px_offset_for_scrollbar().y)).max(0.0);
+    let top_ix = entry.state.logical_scroll_top().item_ix;
     if let Some(target) = on_near_start {
-        if pos_y <= BOUNDARY_TRIGGER_PX && !entry.near_start_fired {
-            entry.near_start_fired = true;
-            actions.push(target_to_req(scroll_id, target));
-        } else if pos_y > BOUNDARY_REARM_PX {
-            entry.near_start_fired = false;
+        let near_top = max_y <= 0.0
+            || (top_ix <= PREFETCH_ROW_BUFFER && (pos_y <= trigger_px || top_ix <= 3));
+        let far_from_top = max_y > 0.0 && top_ix >= REARM_ROW_BUFFER && pos_y > rearm_px;
+        if near_top {
+            let now = Instant::now();
+            let in_flight = entry.boundary.start_cursor.as_ref().is_some_and(
+                |(payload, fired_at)| {
+                    *payload == target.payload && now.duration_since(*fired_at) < BOUNDARY_RETRY_COOLDOWN
+                },
+            );
+            if !in_flight {
+                entry.boundary.start_cursor = Some((target.payload.clone(), now));
+                actions.push(target_to_req(scroll_id, target));
+            }
+        } else if far_from_top {
+            entry.boundary.start_cursor = None;
         }
+    } else {
+        entry.boundary.start_cursor = None;
     }
-    if let Some(target) = on_near_end {
-        if pos_y + BOUNDARY_TRIGGER_PX >= max_y && !entry.near_end_fired {
-            entry.near_end_fired = true;
+    if max_y > 0.0
+        && let Some(target) = on_near_end
+    {
+        if pos_y + trigger_px >= max_y && !entry.boundary.end_fired {
+            entry.boundary.end_fired = true;
             actions.push(target_to_req(scroll_id, target));
-        } else if pos_y + BOUNDARY_REARM_PX < max_y {
-            entry.near_end_fired = false;
+        } else if pos_y + rearm_px < max_y {
+            entry.boundary.end_fired = false;
         }
     }
     actions

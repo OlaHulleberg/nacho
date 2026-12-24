@@ -3033,7 +3033,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "getrandom 0.4.4",
  "nacho-contracts",
@@ -4529,7 +4529,7 @@ dependencies = [
 
 [[package]]
 name = "session-log"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "js-sys",
  "nacho-contracts",
