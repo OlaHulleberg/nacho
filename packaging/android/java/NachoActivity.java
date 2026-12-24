@@ -13,7 +13,28 @@ public final class NachoActivity extends GpuiInputActivity {
     private final int[] position = new int[2];
     private final ViewTreeObserver.OnGlobalLayoutListener layout = this::measure;
     private View content;
+    private boolean resumed;
     private static native void keyboardInset(float height);
+    private static native void windowActive(boolean active);
+
+    // A recreated native surface can already be marked active before GPUI gets
+    // its resume event. Report the Activity and focus transitions directly.
+    @Override protected void onResume() {
+        super.onResume();
+        resumed = true;
+        windowActive(hasWindowFocus());
+    }
+
+    @Override protected void onPause() {
+        resumed = false;
+        windowActive(false);
+        super.onPause();
+    }
+
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        windowActive(resumed && focused);
+    }
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);

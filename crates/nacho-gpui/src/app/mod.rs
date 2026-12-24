@@ -242,7 +242,7 @@ impl NachoApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let (refresh, notify_rx) = RefreshState::new();
-        let app = Self::build_initial(runtime, session, refresh, window, cx);
+        let mut app = Self::build_initial(runtime, session, refresh, window, cx);
         app.refresh
             .viewport
             .send_replace(Viewport::of(window, &app).breakpoint());
@@ -259,18 +259,40 @@ impl NachoApp {
             .detach();
         cx.observe_button_layout_changed(window, |this, _, cx| this.refresh_button_layout(cx))
             .detach();
+        app.observe_activity(window, cx);
+        app.spawn_refresh_loop(notify_rx, cx);
+        app
+    }
+
+    fn observe_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(mut activity) = self.injected_backend().and_then(|b| b.window_activity()) {
+            self.refresh.window_active = *activity.borrow_and_update();
+            let task = cx.spawn_in(window, async move |this, cx| {
+                while activity.changed().await.is_ok() {
+                    let active = *activity.borrow_and_update();
+                    let result = this.update_in(cx, |app, window, cx| {
+                        if app.refresh.window_active != active {
+                            app.window_activity(active, window, cx);
+                        }
+                    });
+                    if result.is_err() {
+                        break;
+                    }
+                }
+            });
+            cx.on_release(move |_, _| drop(task)).detach();
+            return;
+        }
         cx.observe_window_activation(window, |this, window, cx| {
             this.window_activity(window.is_window_active(), window, cx);
         })
         .detach();
-        if app.injected_backend().is_some() {
+        if self.injected_backend().is_some() {
             cx.observe_window_visibility(window, |this, visibility, window, cx| {
                 this.window_activity(visibility.is_visible(), window, cx);
             })
             .detach();
         }
-        app.spawn_refresh_loop(notify_rx, cx);
-        app
     }
 
     fn sync_viewport(&mut self, window: &Window) {

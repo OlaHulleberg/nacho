@@ -32,6 +32,10 @@ pub trait UiBackend: Send + Sync + 'static {
         }
     }
 
+    fn window_activity(&self) -> Option<watch::Receiver<bool>> {
+        None
+    }
+
     fn keyboard(&self, _visible: bool) {}
 
     fn release_import(&self, _path: &Path) {}

@@ -3,6 +3,15 @@ use nacho_contracts::ui::{
 };
 use nacho_gpui::{UiBackend, UiFuture};
 use nacho_mobile_client::Client;
+use std::{ffi::c_void, sync::LazyLock};
+use tokio::sync::watch;
+
+static ACTIVE: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
+
+#[unsafe(export_name = "Java_app_getnacho_android_NachoActivity_windowActive")]
+extern "system" fn window_active(_: *mut c_void, _: *mut c_void, active: u8) {
+    ACTIVE.send_replace(active != 0);
+}
 
 pub(super) struct DeviceBackend(pub Client);
 
@@ -44,6 +53,10 @@ impl UiBackend for DeviceBackend {
                 .await
                 .map_err(|e| e.to_string())
         })
+    }
+
+    fn window_activity(&self) -> Option<watch::Receiver<bool>> {
+        Some(ACTIVE.subscribe())
     }
 
     fn keyboard(&self, visible: bool) {

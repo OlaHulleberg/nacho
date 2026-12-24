@@ -19,6 +19,7 @@ use crate::{UiBackend, UiFuture};
 
 #[derive(Default)]
 struct TestBackend {
+    activity: Option<tokio::sync::watch::Receiver<bool>>,
     keyboard: AtomicBool,
     contexts: Mutex<Vec<UiClientContext>>,
     snapshots: AtomicUsize,
@@ -74,6 +75,10 @@ impl UiBackend for TestBackend {
         })
     }
 
+    fn window_activity(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.activity.clone()
+    }
+
     fn keyboard(&self, visible: bool) {
         self.keyboard.store(visible, SeqCst);
     }
@@ -96,6 +101,13 @@ fn settle(cx: &mut VisualTestContext, condition: impl Fn(&mut VisualTestContext)
 }
 
 fn mount(cx: &mut TestAppContext) -> (Entity<NachoApp>, Arc<TestBackend>, &mut VisualTestContext) {
+    mount_with(cx, TestBackend::default())
+}
+
+fn mount_with(
+    cx: &mut TestAppContext,
+    backend: TestBackend,
+) -> (Entity<NachoApp>, Arc<TestBackend>, &mut VisualTestContext) {
     cx.background_executor.allow_parking();
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -104,7 +116,7 @@ fn mount(cx: &mut TestAppContext) -> (Entity<NachoApp>, Arc<TestBackend>, &mut V
             .build()
             .unwrap(),
     );
-    let backend = Arc::new(TestBackend::default());
+    let backend = Arc::new(backend);
     cx.update(|cx| {
         gpui_component::init(cx);
         cx.set_reduce_motion(true);
@@ -237,6 +249,67 @@ fn polling_pauses_and_restarts_from_snapshot_without_replaying_actions(cx: &mut 
         .advance_clock(Duration::from_millis(100));
     settle(cx, |_| backend.updates.load(SeqCst) > 0);
     assert_eq!(backend.actions.load(SeqCst), 1);
+}
+
+#[gpui::test]
+fn native_activity_resumes_after_picker_without_window_callbacks(cx: &mut TestAppContext) {
+    let (active, activity) = tokio::sync::watch::channel(true);
+    let backend = TestBackend {
+        activity: Some(activity),
+        ..Default::default()
+    };
+    let (view, backend, cx) = mount_with(cx, backend);
+    let draft = cx.update(|window, cx| {
+        let app = view.read(cx);
+        let editor = app.composers[&app.drafts.active["editor"]].clone();
+        editor.update(cx, |field, cx| field.set_value("draft", window, cx));
+        editor
+    });
+    for (expected, select) in [(2, true), (3, false)] {
+        cx.update(|window, cx| {
+            view.update(cx, |app, cx| {
+                app.prompt_attach_images(app.drafts.active["editor"].clone(), window, cx);
+            });
+        });
+        active.send_replace(false);
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+        assert_eq!(backend.updates.load(SeqCst), 0);
+        assert_eq!(backend.snapshots.load(SeqCst), expected - 1);
+        cx.simulate_path_prompt_response(|_| {
+            select.then(|| {
+                vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/nacho-logo.png")]
+            })
+        });
+        cx.run_until_parked();
+        active.send_replace(true);
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(Duration::from_millis(100));
+        settle(cx, |cx| {
+            backend.snapshots.load(SeqCst) == expected
+                && cx.update(|_, cx| view.read(cx).refresh.synced_version.load(SeqCst) == 1)
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let app = view.read(cx);
+            let key = &app.drafts.active["editor"];
+            assert_eq!(app.composers[key].entity_id(), draft.entity_id());
+            assert!(draft.read(cx).value().contains("draft"));
+            assert_eq!(app.composer_attachments[key].len(), 1);
+        });
+    }
+    active.send_replace(true);
+    cx.run_until_parked();
+    cx.background_executor.advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    cx.background_executor
+        .advance_clock(Duration::from_millis(100));
+    settle(cx, |_| backend.updates.load(SeqCst) > 0);
+    assert_eq!(backend.snapshots.load(SeqCst), 3);
+    assert_eq!(backend.actions.load(SeqCst), 0);
 }
 
 #[gpui::test]

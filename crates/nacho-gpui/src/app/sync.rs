@@ -461,10 +461,7 @@ impl NachoApp {
     }
 
     fn refresh_target(&self) -> Option<(UiClient, Option<u64>)> {
-        if !self.refresh.window_active
-            && self.refresh.applied_gen != 0
-            && self.injected_backend().is_some()
-        {
+        if !self.refresh.window_active && self.injected_backend().is_some() {
             return None;
         }
         let since = non_zero_version(self.refresh.synced_version.load(Ordering::SeqCst));
