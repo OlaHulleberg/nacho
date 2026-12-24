@@ -11,7 +11,11 @@ After pairing, Android mounts the same [NachoApp](../../crates/nacho-gpui/src/ap
 ## Connect
 
 1. Use a working R2-backed Nacho Cloud account. The Worker must advertise `device_ui_v1` in its API 6 health response. A Worker version number alone does not guarantee support. Update any Worker missing this capability before pairing. There is no fallback to a different Android interface. An APK installation does not update the Worker.
-2. Configure providers or remote harnesses on desktop. Use the [desktop pairing helper](../../plugins/runtime-cloudflare/mobile-pair/README.md) to issue a five-minute single-use code. Do not paste an API key, bootstrap token or device secret.
+2. Configure providers or remote harnesses on desktop. On your computer, follow the [Nacho pairing helper instructions](../../plugins/runtime-cloudflare/mobile-pair/README.md#issue-a-code). From the repository root, replace both placeholders and run this command in a private terminal to issue a five-minute, single-use code:
+   ```sh
+   python3 plugins/runtime-cloudflare/mobile-pair/pair.py --origin https://nacho-host-cf.YOUR-SUBDOMAIN.workers.dev --account-id YOUR_32_HEX_ACCOUNT_ID
+   ```
+   Add `--qr` for a QR code with local `qrencode`. Do not paste an API key, bootstrap token or device secret.
 3. Choose **Paste pairing code** with the full JSON (`origin`, `challenge_id`, `nonce`) or **Import QR image** with a saved screenshot. Verify the HTTPS origin **before** tapping **Pair device**. Clear the clipboard and remove saved images afterwards.
 4. Use the menu to search and switch threads, **…** for thread actions, or the profile at the bottom for Settings. The pencil starts a new thread. Check history before resending after an interruption: a request may have reached the server. Reconnecting does not replay the action.
 5. At the root, use Android **Back** to open device sign-out. Signing out deletes the local login, not remote history. Follow [device revocation](../../plugins/runtime-cloudflare/mobile-pair/README.md#cancel-or-revoke) separately for lost devices or exposed codes.

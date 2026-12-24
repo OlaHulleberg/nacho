@@ -37,7 +37,9 @@ impl Bootstrap {
                 .child(button("Pair device",true,cx,Self::pair))
                 .child(button("Cancel",false,cx,Self::back));
         }
-        body=body.child(note("Generate a single-use pairing code in Nacho on your desktop. Paste the code here or choose a saved image of the QR code."));
+        body = body.child(note(
+            "Use the Nacho pairing helper on your computer to generate a one-time code. Paste it here or import a saved QR image.",
+        ));
         if self.busy.is_none() {
             body = body
                 .child(button("Paste pairing code", true, cx, |this, _, cx| {
