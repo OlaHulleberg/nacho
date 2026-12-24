@@ -78,13 +78,13 @@ async fn cli_login_forwards_only_a_code_to_the_original_process() {
     let state = ProxyState::try_new(None, 300, false).unwrap();
     let mut harness = request().harness;
     harness.launch.code_login = Some(AcpCodeLoginSpec {
-        authorization_endpoint: "https://login.example/auth".into(),
-        redirect_uri: "https://agent.example/finish".into(),
+        authorization_endpoint: "https://login.example.com/auth".into(),
+        redirect_uri: "https://agent.example.com/finish".into(),
     });
     let script = r#"
 import sys
-print("https://help.example")
-print("https://login.example/auth?state=s&response_type=code&redirect_uri=https%3A%2F%2Fagent.example%2Ffinish")
+print("https://help.example.com")
+print("https://login.example.com/auth?state=s&response_type=code&redirect_uri=https%3A%2F%2Fagent.example.com%2Ffinish")
 assert not sys.stdin.isatty()
 assert input() == "4/correct"
 "#;
@@ -102,7 +102,7 @@ assert input() == "4/correct"
         started
             .verification_url
             .unwrap()
-            .starts_with("https://login.example/auth?")
+            .starts_with("https://login.example.com/auth?")
     );
     let attempt = &started.attempt_id;
     assert!(

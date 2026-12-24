@@ -17,7 +17,7 @@ fn matches_endpoint(raw: &str, spec: &AcpCodeLoginSpec) -> bool {
     let Some((endpoint, _)) = raw.split_once('?') else {
         return false;
     };
-    if endpoint != spec.authorization_endpoint || !endpoint.starts_with("https://") {
+    if endpoint != spec.authorization_endpoint {
         return false;
     }
     let Ok(url) = Url::parse(raw) else {
@@ -28,7 +28,8 @@ fn matches_endpoint(raw: &str, spec: &AcpCodeLoginSpec) -> bool {
         let (_, value) = values.next()?;
         values.next().is_none().then(|| value.into_owned())
     };
-    url.fragment().is_none()
+    url.scheme() == "https"
+        && url.fragment().is_none()
         && unique("redirect_uri").as_deref() == Some(&spec.redirect_uri)
         && unique("response_type").as_deref() == Some("code")
         && unique("state").is_some_and(|s| !s.is_empty() && !s.contains(char::is_whitespace))
