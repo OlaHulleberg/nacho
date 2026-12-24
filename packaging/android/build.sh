@@ -30,6 +30,7 @@ work=$(mktemp -d "$out/build.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work"/{classes,res/drawable-nodpi,lib/arm64-v8a}
 cp -R res/xml "$work/res/"
+cp vendor/accesskit_android/NOTICE.txt "$work/accesskit-notice.txt"
 cp ../../assets/nacho-logo.png "$work/res/drawable-nodpi/nacho.png"
 cp "$CARGO_TARGET_DIR/$target/$mode/libnacho_android.so" "$work/lib/arm64-v8a/"
 "$tools/aapt2" compile --dir "$work/res" -o "$work/res.zip"
@@ -41,7 +42,7 @@ javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$platform:$tools/core-
     "$src/packages/clipboard/java/dev/gpui/mobile/GpuiClipboard.java" java/{GpuiPlatformView,NachoActivity}.java
 jar cf "$work/classes.jar" -C "$work/classes" .
 "$tools/d8" --min-api 26 --lib "$platform" --output "$work" "$work/classes.jar"
-(cd "$work"; zip -q -0 base.apk classes.dex lib/arm64-v8a/libnacho_android.so)
+(cd "$work"; zip -q -0 base.apk classes.dex lib/arm64-v8a/libnacho_android.so accesskit-notice.txt)
 "$tools/zipalign" -f -P 16 4 "$work/base.apk" "$out/unsigned.apk"
 if [[ $mode == release ]]; then
     echo "$out/unsigned.apk"

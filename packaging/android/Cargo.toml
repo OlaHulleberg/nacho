@@ -46,3 +46,7 @@ expect_used = "deny"
 panic = "deny"
 todo = "deny"
 dbg_macro = "deny"
+
+# gpui-mobile pins this adapter to 0.7.5 (AccessKit 0.24).
+[patch.crates-io]
+accesskit_android = { path = "vendor/accesskit_android" }
