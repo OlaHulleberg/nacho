@@ -204,4 +204,6 @@ pub struct RemoteEventPage {
     pub events: Vec<SessionEvent>,
     #[serde(default)]
     pub children: Vec<SessionMeta>,
+    #[serde(default)]
+    pub has_more: bool,
 }

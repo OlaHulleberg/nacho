@@ -1,10 +1,17 @@
+use std::borrow::Cow;
+use std::io::Write as _;
+
 use nacho_contracts::session::{SessionEvent, SessionMeta};
 use nacho_kernel::KernelError;
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use super::fast_sql::FastSql;
 
 const CHUNK_BYTES: usize = 64 * 1024;
+const MIN_PAGE_BYTES: usize = 64 * 1024;
+const DEFAULT_MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LOG_LIMIT: usize = 4096;
 const READ_LOGS: &str = "SELECT seq, data FROM logs WHERE stream = ?1 AND seq > ?2
     AND seq <= (SELECT MAX(seq) FROM logs WHERE stream = ?1) ORDER BY seq LIMIT ?3";
@@ -14,6 +21,7 @@ pub(super) struct EventPoll {
     pub child: Option<String>,
     pub after_seq: u64,
     pub limit: Option<usize>,
+    pub max_bytes: Option<usize>,
     pub may_have_children: bool,
 }
 
@@ -22,8 +30,19 @@ impl EventPoll {
         self.child.as_deref().unwrap_or(&self.session_id)
     }
 
+    fn effective_limit(&self) -> Option<usize> {
+        self.limit.map(|n| n.min(MAX_LOG_LIMIT))
+    }
+
     fn sql_limit(&self) -> i64 {
-        self.limit.map_or(-1, |n| n.min(MAX_LOG_LIMIT) as i64)
+        self.effective_limit()
+            .map_or(-1, |n| n.saturating_add(1) as i64)
+    }
+
+    fn byte_budget(&self) -> usize {
+        self.max_bytes.map_or(DEFAULT_MAX_PAGE_BYTES, |n| {
+            n.clamp(MIN_PAGE_BYTES, MAX_PAGE_BYTES)
+        })
     }
 }
 
@@ -33,13 +52,36 @@ struct LogRow {
     data: String,
 }
 
+#[derive(serde::Deserialize)]
+struct RawRecord<'a> {
+    #[serde(default)]
+    kind: Cow<'a, str>,
+    #[serde(borrow, default)]
+    payload: Option<&'a RawValue>,
+}
+
 fn serialization(err: serde_json::Error) -> KernelError {
     KernelError::Serialization(err.to_string())
 }
 
-fn event(row: LogRow, session_id: &str) -> Result<SessionEvent, KernelError> {
+fn write_event(
+    bytes: &mut Vec<u8>,
+    row: LogRow,
+    session_id: &str,
+    quoted_session_id: &[u8],
+) -> Result<(), KernelError> {
+    if let Ok(record) = serde_json::from_str::<RawRecord<'_>>(&row.data) {
+        let _ = write!(bytes, r#"{{"seq":{},"session_id":"#, row.seq);
+        bytes.extend_from_slice(quoted_session_id);
+        bytes.extend_from_slice(br#","kind":"#);
+        serde_json::to_writer(&mut *bytes, record.kind.as_ref()).map_err(serialization)?;
+        bytes.extend_from_slice(br#","payload":"#);
+        bytes.extend_from_slice(record.payload.map_or(b"null", |raw| raw.get().as_bytes()));
+        bytes.push(b'}');
+        return Ok(());
+    }
     let mut record: Value = serde_json::from_str(&row.data).map_err(serialization)?;
-    Ok(SessionEvent {
+    let event = SessionEvent {
         seq: row.seq,
         session_id: session_id.to_owned(),
         kind: record["kind"].as_str().unwrap_or_default().to_owned(),
@@ -47,7 +89,8 @@ fn event(row: LogRow, session_id: &str) -> Result<SessionEvent, KernelError> {
             .get_mut("payload")
             .map(Value::take)
             .unwrap_or_default(),
-    })
+    };
+    serde_json::to_writer(bytes, &event).map_err(serialization)
 }
 
 fn children(sql: &impl FastSql) -> Result<Vec<SessionMeta>, KernelError> {
@@ -71,40 +114,80 @@ fn children(sql: &impl FastSql) -> Result<Vec<SessionMeta>, KernelError> {
 struct EventPage<S, I> {
     sql: S,
     poll: EventPoll,
+    quoted_session_id: Vec<u8>,
     rows: I,
     count: usize,
+    emitted_bytes: usize,
+    has_more: bool,
     done: bool,
 }
 
 impl<S: FastSql, I: Iterator<Item = Result<LogRow, KernelError>>> EventPage<S, I> {
+    fn new(sql: S, poll: EventPoll, rows: I) -> Result<Self, KernelError> {
+        let quoted_session_id = serde_json::to_vec(poll.id()).map_err(serialization)?;
+        Ok(Self {
+            sql,
+            poll,
+            quoted_session_id,
+            rows,
+            count: 0,
+            emitted_bytes: 0,
+            has_more: false,
+            done: false,
+        })
+    }
+
+    fn reached_cap(&self) -> bool {
+        self.poll
+            .effective_limit()
+            .is_some_and(|limit| self.count >= limit)
+            || (self.count > 0 && self.emitted_bytes >= self.poll.byte_budget())
+    }
+
     fn chunk(&mut self) -> Result<Vec<u8>, KernelError> {
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(CHUNK_BYTES + 1024);
         if self.count == 0 {
             bytes.extend_from_slice(br#"{"events":["#);
         }
-        let id = self.poll.id();
-        for row in self.rows.by_ref() {
+        while let Some(row) = self.rows.next() {
+            if self.reached_cap() {
+                self.has_more = true;
+                break;
+            }
             if self.count > 0 {
                 bytes.push(b',');
             }
-            serde_json::to_writer(&mut bytes, &event(row?, id)?).map_err(serialization)?;
+            let before = bytes.len();
+            write_event(&mut bytes, row?, self.poll.id(), &self.quoted_session_id)?;
+            self.emitted_bytes = self.emitted_bytes.saturating_add(bytes.len() - before);
             self.count += 1;
             if bytes.len() >= CHUNK_BYTES {
                 return Ok(bytes);
             }
         }
+        self.finish(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn finish(&mut self, bytes: &mut Vec<u8>) -> Result<(), KernelError> {
         bytes.push(b']');
-        let full = self.poll.limit.is_some_and(|limit| self.count >= limit);
-        if self.poll.may_have_children && !full {
+        if self.has_more {
+            bytes.extend_from_slice(br#","has_more":true"#);
+        }
+        let full = self
+            .poll
+            .effective_limit()
+            .is_some_and(|limit| self.count >= limit);
+        if self.poll.may_have_children && !self.has_more && !full {
             let children = children(&self.sql)?;
             if !children.is_empty() {
                 bytes.extend_from_slice(br#","children":"#);
-                serde_json::to_writer(&mut bytes, &children).map_err(serialization)?;
+                serde_json::to_writer(&mut *bytes, &children).map_err(serialization)?;
             }
         }
         bytes.push(b'}');
         self.done = true;
-        Ok(bytes)
+        Ok(())
     }
 }
 
@@ -138,14 +221,7 @@ pub(super) fn response(
     let rows = cursor
         .next::<LogRow>()
         .map(|row| row.map_err(worker_failure));
-    let page = EventPage {
-        sql,
-        poll,
-        rows,
-        count: 0,
-        done: false,
-    };
-    page.into_response()
+    EventPage::new(sql, poll, rows)?.into_response()
 }
 
 #[cfg(target_arch = "wasm32")]

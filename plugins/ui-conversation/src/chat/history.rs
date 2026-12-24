@@ -12,6 +12,7 @@ use crate::manifest::SERVICE;
 use crate::nodes::{self, Action};
 
 const PAGE: usize = 16;
+const REGROW_THRESHOLD_BYTES: usize = 1024 * 1024;
 type Fingerprint = (usize, u64);
 
 struct Tail {
@@ -113,6 +114,9 @@ async fn read(
         events.extend(batch);
         if through == Some(cursor) || (through.is_none() && short) {
             return Some((events, fingerprint));
+        }
+        if limit < PAGE && bytes < REGROW_THRESHOLD_BYTES {
+            limit = (limit * 2).min(PAGE);
         }
     }
 }

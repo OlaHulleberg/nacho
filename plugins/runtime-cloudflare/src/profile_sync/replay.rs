@@ -144,13 +144,21 @@ async fn replay_parallel(
         restore_updated_at(host, root, before.get(*root), after.get(*root)).await?;
     }
     let pending: Vec<String> = state.replay.keys().cloned().collect();
+    let cursors = list(host, "remote_event_cursor").await?;
     for id in pending {
         let root = crate::profile_sync::root_session_id(host, &id).await?;
         if !succeeded.contains(root.as_str()) {
             continue;
         }
         restore_updated_at(host, &id, before.get(&id), after.get(&id)).await?;
-        state.replay.remove(&id);
+        let target = state.replay.get(&id).map(|(_, last)| *last).unwrap_or_default();
+        let current = cursors
+            .get(&cursor_key(&c.worker_url, &root, &id))
+            .and_then(Value::as_u64)
+            .unwrap_or_default();
+        if current >= target {
+            state.replay.remove(&id);
+        }
     }
     Ok(true)
 }

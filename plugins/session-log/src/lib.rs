@@ -85,8 +85,8 @@ impl SessionLogPlugin {
         let entries = poll_once(store.log_read_all(&stream, req.after_seq, req.limit))??;
         let last_seq = entries.last().map_or(0, |entry| entry.seq);
         let events = entries
-            .iter()
-            .map(|entry| codec::event_from_record(entry.seq, &req.session_id, &entry.data))
+            .into_iter()
+            .map(|entry| codec::event_from_record_owned(entry.seq, &req.session_id, entry.data))
             .collect();
         let payload = Payload::json(&GetEventsRes { events })?;
         if cacheable {
@@ -116,16 +116,13 @@ impl SessionLogPlugin {
         ) {
             return;
         }
+        let target = codec::extract_target_session(body);
         let mut guard = self.events_cache.lock().unwrap_or_else(|e| e.into_inner());
-        let parsed = serde_json::from_slice::<serde_json::Value>(body).ok();
-        let target = parsed.as_ref().and_then(|v| {
-            v.get("session_id")
-                .or_else(|| v.get("id"))
-                .or_else(|| v.get("new_session_id"))
-                .and_then(serde_json::Value::as_str)
-        });
+        if guard.is_empty() {
+            return;
+        }
         if let Some(id) = target {
-            guard.remove(id);
+            guard.remove(&id);
         } else {
             guard.clear();
         }

@@ -764,6 +764,7 @@ impl NachoSessionDo {
             child,
             after_seq: query_u64(&url, "after_seq"),
             limit: query_usize(&url, "limit"),
+            max_bytes: query_usize(&url, "max_bytes"),
             may_have_children,
         };
         events::response(sql, poll)
