@@ -4900,7 +4900,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-app-updater"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -5324,7 +5324,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.67"
+version = "0.1.68"
 dependencies = [
  "base64 0.23.1",
  "flate2",
