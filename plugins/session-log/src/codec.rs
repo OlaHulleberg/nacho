@@ -15,12 +15,29 @@ pub const CHECKPOINTS: &str = "checkpoints";
 static LAST_TIMESTAMP_MS: AtomicU64 = AtomicU64::new(0);
 
 pub fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, Fault> {
-    let value = if body.is_empty() {
-        Value::Null
+    if body.is_empty() {
+        Ok(serde_json::from_value(Value::Null)?)
     } else {
-        serde_json::from_slice(body)?
-    };
-    Ok(serde_json::from_value(value)?)
+        Ok(serde_json::from_slice(body)?)
+    }
+}
+
+pub fn extract_target_session(body: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Target<'a> {
+        #[serde(borrow)]
+        session_id: Option<std::borrow::Cow<'a, str>>,
+        #[serde(borrow)]
+        id: Option<std::borrow::Cow<'a, str>>,
+        #[serde(borrow)]
+        new_session_id: Option<std::borrow::Cow<'a, str>>,
+    }
+    let parsed: Target<'_> = serde_json::from_slice(body).ok()?;
+    parsed
+        .session_id
+        .or(parsed.id)
+        .or(parsed.new_session_id)
+        .map(std::borrow::Cow::into_owned)
 }
 
 pub fn encode<T: Serialize>(value: &T) -> Result<Value, Fault> {
@@ -35,6 +52,10 @@ pub fn event_record(kind: &str, payload: &Value) -> Value {
     serde_json::json!({ "kind": kind, "payload": payload })
 }
 
+pub fn event_record_owned(kind: &str, payload: Value) -> Value {
+    serde_json::json!({ "kind": kind, "payload": payload })
+}
+
 pub fn event_from_record(seq: u64, session_id: &str, record: &Value) -> SessionEvent {
     SessionEvent {
         seq,
@@ -45,6 +66,24 @@ pub fn event_from_record(seq: u64, session_id: &str, record: &Value) -> SessionE
             .unwrap_or_default()
             .to_owned(),
         payload: record.get("payload").cloned().unwrap_or(Value::Null),
+    }
+}
+
+pub fn event_from_record_owned(seq: u64, session_id: &str, mut record: Value) -> SessionEvent {
+    let kind = record
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let payload = record
+        .get_mut("payload")
+        .map(Value::take)
+        .unwrap_or(Value::Null);
+    SessionEvent {
+        seq,
+        session_id: session_id.to_owned(),
+        kind,
+        payload,
     }
 }
 

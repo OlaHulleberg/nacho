@@ -1027,18 +1027,37 @@ async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostErro
     encode(&response)
 }
 
+async fn remote_cursor<H: Host>(host: &H, url: &str, root: &str) -> u64 {
+    let key = json!([url, root]).to_string();
+    store::get::<u64, _>(host, "remote_event_cursor", &key)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
 pub(crate) async fn sync_remote_events<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     session_id: &str,
 ) -> Result<(), HostError> {
     let root = profile_sync::root_session_id(host, session_id).await?;
+    let url = worker_endpoint(config, &root, "events");
     let req = nacho_contracts::http::SessionReplayReq {
         session_id: root.clone(),
-        url: worker_endpoint(config, &root, "events"),
+        url: url.clone(),
         headers: auth_headers(config),
     };
-    call_void(host, services::HTTP, "replay_session", &req).await
+    let mut previous = remote_cursor(host, &url, &root).await;
+    for _ in 0..256 {
+        call_void(host, services::HTTP, "replay_session", &req).await?;
+        let next = remote_cursor(host, &url, &root).await;
+        if next <= previous {
+            break;
+        }
+        previous = next;
+    }
+    Ok(())
 }
 
 pub(crate) async fn logical_endpoint<H: Host>(

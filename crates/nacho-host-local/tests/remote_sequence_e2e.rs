@@ -201,3 +201,51 @@ async fn paginated_replay_stops_at_a_hole_and_retries_from_last_commit() -> Resu
     task.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn byte_capped_replay_continues_when_has_more_is_true() -> Result<()> {
+    use axum::{Json, Router, http::Uri, routing::get};
+
+    let page = move |uri: Uri| async move {
+        let parameter = |key| {
+            uri.query()
+                .unwrap_or_default()
+                .split('&')
+                .filter_map(|q| q.split_once('='))
+                .find(|(k, _)| *k == key)
+                .and_then(|(_, v)| v.parse::<u64>().ok())
+                .unwrap_or_default()
+        };
+        assert!(parameter("max_bytes") > 0);
+        let start = parameter("after_seq") + 1;
+        let total = 7u64;
+        let end = (start + 2).min(total + 1);
+        let events = (start..end)
+            .map(|i| json!({"seq":i,"session_id":"parent","kind":"message","payload":i}))
+            .collect::<Vec<_>>();
+        let has_more = end <= total;
+        Json(json!({"events":events,"has_more":has_more}))
+    };
+    let server = Router::new().route("/events", get(page));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/events", listener.local_addr()?);
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, server).await;
+    });
+    let (kernel, _) = boot_full_kernel(None).await?;
+    call(
+        &kernel,
+        services::HTTP,
+        "replay_session",
+        json!({"session_id":"parent","url":url,"headers":{}}),
+    )
+    .await?;
+    let full = events(&kernel, "parent").await?;
+    let items = full.as_array().ok_or("events")?;
+    assert_eq!(items.len(), 7);
+    for (index, entry) in items.iter().enumerate() {
+        assert_eq!(entry["payload"], index + 1);
+    }
+    task.abort();
+    Ok(())
+}

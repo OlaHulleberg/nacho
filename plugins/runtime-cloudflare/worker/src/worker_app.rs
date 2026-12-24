@@ -100,7 +100,11 @@ pub(crate) fn sandbox_has_no_dirty_paths(payload: &Value) -> bool {
         .get("deleted_files")
         .and_then(Value::as_array)
         .is_some_and(Vec::is_empty);
-    files_empty && deleted_empty
+    let conflicts_empty = payload
+        .get("conflicts")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    files_empty && deleted_empty && conflicts_empty
 }
 
 pub(crate) fn can_skip_workspace_diff(
@@ -764,6 +768,7 @@ impl NachoSessionDo {
             child,
             after_seq: query_u64(&url, "after_seq"),
             limit: query_usize(&url, "limit"),
+            max_bytes: query_usize(&url, "max_bytes"),
             may_have_children,
         };
         events::response(sql, poll)
@@ -1717,5 +1722,37 @@ async fn clear_stale_loop_status(kernel: &Kernel, session_id: &str) {
         let _ = kernel
             .call_service(services::STORAGE, "kv_put", payload)
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_conflicts_disable_clean_workspace_fast_path() {
+        let ctx = ChangesContext {
+            session_id: "s1",
+            receipt_revision: Some("rev-1"),
+            clean_revision: Some("rev-1"),
+            vfs_empty: true,
+        };
+        let dirty = json!({
+            "source": "boat_vm",
+            "files": {},
+            "deleted_files": [],
+            "conflicts": ["screenshot.png"],
+        });
+        assert!(!sandbox_has_no_dirty_paths(&dirty));
+        assert!(can_skip_workspace_diff(&dirty, &ctx).is_none());
+
+        let clean = json!({
+            "source": "boat_vm",
+            "files": {},
+            "deleted_files": [],
+            "conflicts": [],
+        });
+        assert!(sandbox_has_no_dirty_paths(&clean));
+        assert_eq!(can_skip_workspace_diff(&clean, &ctx).as_deref(), Some("rev-1"));
     }
 }

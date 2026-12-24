@@ -52,6 +52,12 @@ pub(crate) async fn project<S: Store + Sync>(
     Ok(json!(remote_seq))
 }
 
+struct BatchMeta {
+    remote_seq: u64,
+    kind: String,
+    delegated_payload: Option<Value>,
+}
+
 pub(crate) async fn project_batch<S: Store + Sync>(
     store: &S,
     req: RemoteEventBatchReq,
@@ -65,34 +71,68 @@ pub(crate) async fn project_batch<S: Store + Sync>(
     let Some(last_remote) = todo.last().map(|ev| ev.seq) else {
         return Ok(json!(cursor));
     };
-    let appends = todo
-        .iter()
-        .map(projection)
-        .collect::<Result<Vec<_>, _>>()?;
-    let checkpoint = KvComparePutReq {
-        write: KvPutReq {
-            namespace: CURSORS.to_owned(),
-            key: key.clone(),
-            value: json!(last_remote),
+    let mut items = Vec::with_capacity(todo.len());
+    let mut appends = Vec::with_capacity(todo.len());
+    for event in todo {
+        let delegated_payload = (event.kind == "delegated_task_updated")
+            .then(|| event.payload.clone());
+        items.push(BatchMeta {
+            remote_seq: event.seq,
+            kind: event.kind.clone(),
+            delegated_payload,
+        });
+        appends.push(projection_owned(event)?);
+    }
+    let batch = LogCompareAppendBatchReq {
+        checkpoint: KvComparePutReq {
+            write: KvPutReq {
+                namespace: CURSORS.to_owned(),
+                key: key.clone(),
+                value: json!(last_remote),
+            },
+            expected: current,
         },
-        expected: current,
+        appends,
     };
-    match store
-        .log_compare_append_batch(LogCompareAppendBatchReq {
-            checkpoint,
-            appends,
-        })
-        .await
-    {
-        Ok(seqs) if seqs.len() == todo.len() => {
-            finish_batch(store, &req.session_id, todo, seqs, last_remote).await
+    match store.log_compare_append_batch(&batch).await {
+        Ok(seqs) if seqs.len() == items.len() => {
+            finish_batch(store, &req.session_id, items, seqs, last_remote).await
         }
         Ok(_) => Ok(store.kv_get(CURSORS, &key).await?.unwrap_or(json!(0))),
         Err(err) if err.code == "unknown_method" => {
-            project_sequential_fallback(store, &req.source, &req.session_id, todo, cursor).await
+            let events = rebuild_events(&req.session_id, items, batch.appends);
+            project_sequential_fallback(store, &req.source, &req.session_id, events, cursor).await
         }
         Err(err) => Err(err),
     }
+}
+
+fn rebuild_events(
+    session_id: &str,
+    items: Vec<BatchMeta>,
+    appends: Vec<LogAppendReq>,
+) -> Vec<SessionEvent> {
+    items
+        .into_iter()
+        .zip(appends)
+        .map(|(item, mut append)| {
+            let payload = if item.kind == "usage_recorded" {
+                append.data
+            } else {
+                append
+                    .data
+                    .get_mut("payload")
+                    .map(Value::take)
+                    .unwrap_or(Value::Null)
+            };
+            SessionEvent {
+                seq: item.remote_seq,
+                session_id: session_id.to_owned(),
+                kind: item.kind,
+                payload,
+            }
+        })
+        .collect()
 }
 
 fn collect_contiguous(
@@ -121,16 +161,52 @@ fn collect_contiguous(
 async fn finish_batch<S: Store + Sync>(
     store: &S,
     session_id: &str,
-    events: Vec<SessionEvent>,
+    items: Vec<BatchMeta>,
     seqs: Vec<u64>,
     last_remote: u64,
 ) -> Result<Value, Fault> {
-    if events.iter().any(|ev| ev.kind != "usage_recorded") {
+    let mut has_usage = false;
+    let mut has_non_usage = false;
+    let mut last_summary: Option<(u64, String)> = None;
+    for (item, local_seq) in items.into_iter().zip(seqs) {
+        if item.kind == "usage_recorded" {
+            has_usage = true;
+            continue;
+        }
+        has_non_usage = true;
+        if let Some(payload) = item.delegated_payload {
+            let notification = json!({
+                "seq": local_seq,
+                "session_id": session_id,
+                "kind": item.kind,
+                "payload": payload,
+                "replayed": true,
+            });
+            store.emit(topics::SESSION_EVENT, notification).await?;
+        } else {
+            last_summary = Some((local_seq, item.kind));
+        }
+    }
+    if has_non_usage {
         touch_session(store, session_id).await?;
     }
-    for (mut event, local_seq) in events.into_iter().zip(seqs) {
-        event.seq = local_seq;
-        emit_projected(store, &event, false, true).await?;
+    if has_usage {
+        store
+            .emit(
+                topics::USAGE_UPDATED,
+                json!({"session_id": session_id, "replayed": true}),
+            )
+            .await?;
+    }
+    if let Some((local_seq, kind)) = last_summary {
+        let summary = json!({
+            "seq": local_seq,
+            "session_id": session_id,
+            "kind": kind,
+            "payload": Value::Null,
+            "replayed": true,
+        });
+        store.emit(topics::SESSION_EVENT, summary).await?;
     }
     Ok(json!(last_remote))
 }
@@ -201,5 +277,25 @@ fn projection(event: &SessionEvent) -> Result<LogAppendReq, Fault> {
     Ok(LogAppendReq {
         stream: codec::stream(&event.session_id),
         data: codec::event_record(&event.kind, &event.payload),
+    })
+}
+
+fn projection_owned(event: SessionEvent) -> Result<LogAppendReq, Fault> {
+    if event.kind == "usage_recorded" {
+        let record: UsageRecord = serde_json::from_value(event.payload)?;
+        if record.session_id != event.session_id {
+            return Err(Fault::new(
+                "remote_usage",
+                "Usage belongs to another session",
+            ));
+        }
+        return Ok(LogAppendReq {
+            stream: REMOTE_USAGE_STREAM.to_owned(),
+            data: codec::encode(&record)?,
+        });
+    }
+    Ok(LogAppendReq {
+        stream: codec::stream(&event.session_id),
+        data: codec::event_record_owned(&event.kind, event.payload),
     })
 }

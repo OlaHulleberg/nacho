@@ -142,8 +142,8 @@ async fn get_events<S: Store + Sync>(
         .log_read_all(&codec::stream(&request.session_id), request.after_seq, request.limit)
         .await?;
     let events = entries
-        .iter()
-        .map(|entry| codec::event_from_record(entry.seq, &request.session_id, &entry.data))
+        .into_iter()
+        .map(|entry| codec::event_from_record_owned(entry.seq, &request.session_id, entry.data))
         .collect();
     codec::encode(&GetEventsRes { events })
 }

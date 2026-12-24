@@ -31,12 +31,13 @@ fn poll() -> EventPoll {
         child: None,
         after_seq: 256,
         limit: Some(256),
+        max_bytes: None,
         may_have_children: true,
     }
 }
 
 #[test]
-fn large_results_are_read_on_demand_without_shortening_the_page() -> Result<(), KernelError> {
+fn large_results_are_capped_by_byte_budget_and_set_has_more() -> Result<(), KernelError> {
     let payload = "a".repeat(1_500_000);
     let rows = (257..=512).map(|seq| {
         let data = if seq <= 259 {
@@ -46,34 +47,77 @@ fn large_results_are_read_on_demand_without_shortening_the_page() -> Result<(), 
         };
         Ok(LogRow { seq, data })
     });
-    let mut page = EventPage {
-        sql: Sessions,
-        poll: poll(),
-        rows,
-        count: 0,
-        done: false,
-    };
+    let mut page = EventPage::new(Sessions, poll(), rows)?;
     let mut body = Vec::new();
-    for expected in 1..=3 {
+    while !page.done {
         body.extend(page.chunk()?);
-        assert_eq!(page.count, expected);
-        assert_eq!(page.rows.size_hint().0, 256 - expected);
-        assert!(!page.done);
     }
-    body.extend(page.chunk()?);
-    assert!(page.done);
-    let page: RemoteEventPage = serde_json::from_slice(&body).map_err(serialization)?;
-    assert!(page.children.is_empty());
-    assert_eq!(page.events.len(), 256);
-    for (i, event) in page.events.iter().enumerate() {
+    let result: RemoteEventPage = serde_json::from_slice(&body).map_err(serialization)?;
+    assert!(result.has_more);
+    assert!(result.children.is_empty());
+    assert_eq!(result.events.len(), 3);
+    for (i, event) in result.events.iter().enumerate() {
         assert_eq!(event.seq, 257 + i as u64);
         assert_eq!(event.session_id, "root");
-        if i < 3 {
-            assert_eq!(event.payload["image"], payload);
-        } else {
-            assert_eq!(event.payload, event.seq);
-        }
+        assert_eq!(event.payload["image"], payload);
     }
+    Ok(())
+}
+
+#[test]
+fn single_event_over_byte_budget_still_makes_progress() -> Result<(), KernelError> {
+    let payload = "a".repeat(200_000);
+    let rows = [257u64, 258].into_iter().map(|seq| {
+        let data = json!({"kind":"tool_result","payload":{"image":payload}}).to_string();
+        Ok(LogRow { seq, data })
+    });
+    let mut poll = poll();
+    poll.max_bytes = Some(MIN_PAGE_BYTES);
+    let mut page = EventPage::new(Sessions, poll, rows)?;
+    let mut body = Vec::new();
+    while !page.done {
+        body.extend(page.chunk()?);
+    }
+    let result: RemoteEventPage = serde_json::from_slice(&body).map_err(serialization)?;
+    assert!(result.has_more);
+    assert_eq!(result.events.len(), 1);
+    assert_eq!(result.events[0].seq, 257);
+    Ok(())
+}
+
+#[test]
+fn raw_event_streaming_preserves_escapes_and_fallbacks() -> Result<(), KernelError> {
+    let rows = vec![
+        Ok(LogRow {
+            seq: 1,
+            data: r#"{"kind":"quote\"kind","payload":{"nested":[1,true,"a\nb"]}}"#.into(),
+        }),
+        Ok(LogRow {
+            seq: 2,
+            data: r#"{"kind":null,"payload":42}"#.into(),
+        }),
+        Ok(LogRow {
+            seq: 3,
+            data: r#"{"kind":"no_payload"}"#.into(),
+        }),
+    ];
+    let mut poll = poll();
+    poll.session_id = "root\"id".into();
+    poll.may_have_children = false;
+    let mut page = EventPage::new(Sessions, poll, rows.into_iter())?;
+    let mut body = Vec::new();
+    while !page.done {
+        body.extend(page.chunk()?);
+    }
+    let result: RemoteEventPage = serde_json::from_slice(&body).map_err(serialization)?;
+    assert_eq!(result.events.len(), 3);
+    assert_eq!(result.events[0].session_id, "root\"id");
+    assert_eq!(result.events[0].kind, "quote\"kind");
+    assert_eq!(result.events[0].payload, json!({"nested": [1, true, "a\nb"]}));
+    assert_eq!(result.events[1].kind, "");
+    assert_eq!(result.events[1].payload, json!(42));
+    assert_eq!(result.events[2].kind, "no_payload");
+    assert_eq!(result.events[2].payload, Value::Null);
     Ok(())
 }
 
@@ -85,18 +129,13 @@ fn only_short_root_pages_list_children() -> Result<(), KernelError> {
         poll.child = child;
         let data = json!({"kind":"tool_result","payload":"a".repeat(CHUNK_BYTES)}).to_string();
         let rows = std::iter::once(Ok(LogRow { seq: 257, data }));
-        let mut page = EventPage {
-            sql: Sessions,
-            poll,
-            rows,
-            count: 0,
-            done: false,
-        };
+        let mut page = EventPage::new(Sessions, poll, rows)?;
         let mut bytes = page.chunk()?;
         assert!(!page.done);
         bytes.extend(page.chunk()?);
         assert!(page.done);
         let result: RemoteEventPage = serde_json::from_slice(&bytes).map_err(serialization)?;
+        assert!(!result.has_more);
         assert_eq!(result.events[0].session_id, page.poll.id());
         assert_eq!(
             result.children.len(),
