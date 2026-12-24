@@ -60,6 +60,8 @@ mod boot;
 #[cfg(target_arch = "wasm32")]
 mod webhooks;
 #[cfg(any(test, target_arch = "wasm32"))]
+mod events;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod fast_sql;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod turns;
@@ -78,14 +80,6 @@ const WORKER_API_VERSION: u32 = 6;
 const SSE_KEEPALIVE_SECS: u64 = 15;
 #[cfg(target_arch = "wasm32")]
 pub(crate) const PUBLIC_ORIGIN_HEADER: &str = "x-nacho-public-origin";
-
-pub(crate) struct EventPoll {
-    pub session_id: String,
-    pub child: Option<String>,
-    pub after_seq: u64,
-    pub limit: Option<usize>,
-    pub may_have_children: bool,
-}
 
 pub(crate) struct ChangesContext<'a> {
     pub session_id: &'a str,
@@ -765,15 +759,14 @@ impl NachoSessionDo {
         let url = req.url().map_err(worker_failure)?;
         let child = query_str(&url, "child");
         let may_have_children = child.is_none() && has_other_sessions(&sql, session_id);
-        let poll = EventPoll {
+        let poll = events::EventPoll {
             session_id: session_id.to_owned(),
             child,
             after_seq: query_u64(&url, "after_seq"),
             limit: query_usize(&url, "limit"),
             may_have_children,
         };
-        let (status, page) = fast_sql::events_page(&sql, poll)?;
-        json_response(&page, status)
+        events::response(sql, poll)
     }
 
     async fn commit_workspace(
