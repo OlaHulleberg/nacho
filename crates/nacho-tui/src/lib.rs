@@ -6,6 +6,7 @@ pub mod input;
 pub mod keybindings;
 pub mod markdown;
 pub mod measure;
+mod pending;
 pub mod render;
 pub mod state;
 pub mod theme;

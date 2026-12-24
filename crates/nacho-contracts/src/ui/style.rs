@@ -417,6 +417,20 @@ pub struct LayoutTransition {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ActionPreview {
+    Navigate {
+        on: Vec<ActionMatch>,
+        placeholder: super::UiNode,
+    },
+    Choice {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
+        alternate: super::UiNode,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubmitPreview {
     pub service: String,
     pub action_id: String,
@@ -500,6 +514,8 @@ pub struct NodeStyle {
     pub layout_transition: Option<Box<LayoutTransition>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submit_preview: Option<Box<SubmitPreview>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_preview: Option<Box<ActionPreview>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_family: Option<FontFamily>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

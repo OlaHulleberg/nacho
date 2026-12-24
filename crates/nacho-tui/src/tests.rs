@@ -110,10 +110,18 @@ fn composer_typing_and_enter_dispatches_fields_and_clears() {
             assert_eq!(req.service, "svc.chat");
             assert_eq!(req.action_id, "send_prompt");
             assert_eq!(req.payload["fields"]["prompt"], "hello");
+            assert!(state.input_text("prompt").is_empty());
+            let token = state.begin(snapshot.root.as_ref(), &req);
+            state.finish(token, false);
+            assert_eq!(state.input_text("prompt"), "hello");
+            state.inputs.get_mut("prompt").unwrap().clear();
+            let token = state.begin(snapshot.root.as_ref(), &req);
+            state.ensure_input("prompt", "").insert_str("new");
+            state.finish(token, false);
+            assert_eq!(state.input_text("prompt"), "new");
         }
         other => panic!("expected dispatch, got {other:?}"),
     }
-    assert!(state.input_text("prompt").is_empty());
 }
 
 #[test]

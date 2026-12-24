@@ -2,6 +2,7 @@ mod canvas;
 mod client;
 mod nodes;
 mod patch;
+mod preview;
 mod style;
 mod suggest;
 
@@ -9,6 +10,7 @@ pub use canvas::*;
 pub use client::*;
 pub use nodes::*;
 pub use patch::*;
+pub use preview::*;
 pub use style::*;
 pub use suggest::*;
 

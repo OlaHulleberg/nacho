@@ -120,10 +120,11 @@ impl NachoApp {
             audio,
             files,
         } = submission;
-        if self.drafts.pending.get(&key) == Some(&token) {
+        let current = self.drafts.pending.get(&key) == Some(&token);
+        if current {
             self.drafts.pending.remove(&key);
         }
-        let edited = self.drafts.edited.remove(&key);
+        let edited = !current || self.drafts.edited.remove(&key);
         if accepted {
             return;
         }
@@ -145,10 +146,6 @@ impl NachoApp {
 }
 
 impl Drafts {
-    pub(super) fn detach_pending(&mut self, key: &str) {
-        self.pending.remove(key);
-    }
-
     pub fn focus_editor(
         &mut self,
         key: &str,

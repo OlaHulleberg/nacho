@@ -2572,7 +2572,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-decisions"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
@@ -3043,7 +3043,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.68"
+version = "0.1.69"
 dependencies = [
  "getrandom 0.4.4",
  "nacho-contracts",
@@ -3077,7 +3077,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-shell"
-version = "0.1.27"
+version = "0.1.28"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

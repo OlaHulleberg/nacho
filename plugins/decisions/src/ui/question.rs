@@ -1,7 +1,7 @@
 use nacho_contracts::decision::{
     DecisionInput, DecisionOption, DecisionStatus, DecisionStep, DecisionStepAnswer,
 };
-use nacho_contracts::ui::ButtonVariant;
+use nacho_contracts::ui::{ActionPreview, ButtonVariant};
 
 use super::*;
 
@@ -178,7 +178,7 @@ fn choice(
         || (!checked
             && matches!(step.input, DecisionInput::MultiChoice { max: Some(max), .. } if selected.len() >= max as usize));
     let children = choice_content(option, multi, checked);
-    let style = NodeStyle {
+    let mut style = NodeStyle {
         axis: Axis::Horizontal,
         align: Some(Align::Center),
         gap: Some(10),
@@ -196,6 +196,18 @@ fn choice(
     if disabled {
         return boxed(style, children);
     }
+    let alternate = NodeStyle {
+        bg: Some(if checked {
+            SurfaceBg::Code
+        } else {
+            SurfaceBg::AccentSoft
+        }),
+        ..style.clone()
+    };
+    style.action_preview = Some(Box::new(ActionPreview::Choice {
+        group: (!multi).then(|| format!("decision-{}-{}", record.id, step.id)),
+        alternate: boxed(alternate, choice_content(option, multi, !checked)),
+    }));
     UiNode::Clickable {
         id: format!("decision-option-{}-{}-{}", record.id, step.id, option.id),
         style,

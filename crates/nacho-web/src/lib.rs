@@ -41,6 +41,7 @@ const FILES: &[(&str, &str, &[u8])] = &[
     embed!("render/lightbox.js", JS),
     embed!("render/h.js", JS),
     embed!("render/motion.js", JS),
+    embed!("render/preview.js", JS),
     embed!("render/index.js", JS),
     embed!("render/layout.js", JS),
     embed!("render/resize.js", JS),

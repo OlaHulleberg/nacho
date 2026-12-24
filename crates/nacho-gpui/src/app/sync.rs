@@ -34,9 +34,10 @@ fn non_zero_version(version: u64) -> Option<u64> {
 }
 
 struct ActionCompletion {
+    token: u64,
     surface_id: String,
     seq: u64,
-    result: Result<UiUpdateRes, String>,
+    result: Option<Result<UiUpdateRes, String>>,
     toast: Option<(String, bool)>,
     drafts: Vec<super::drafts::Submission>,
     accepted: bool,
@@ -168,12 +169,11 @@ impl NachoApp {
         };
         let surface_id = req.surface_id.clone();
         let track_pending = drafts.is_empty();
-        self.begin_dispatched_action(&req, track_pending, cx);
+        let token = self.begin_dispatched_action(&req, track_pending, cx);
         let runtime = Arc::clone(&self.runtime);
         let snapshot_gen = Arc::clone(&self.refresh.snapshot_gen);
         let synced_version = Arc::clone(&self.refresh.synced_version);
         let notify_tx = self.refresh.notify_tx.clone();
-        let notify_tx_err = self.refresh.notify_tx.clone();
         let _ = notify_tx.send(RefreshSignal::ActionStarted(Instant::now()));
         cx.spawn(async move |this, cx| {
             let gen_for_err = Arc::clone(&snapshot_gen);
@@ -185,30 +185,27 @@ impl NachoApp {
                 let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 let since = non_zero_version(synced_version.load(Ordering::SeqCst));
                 let update = match res {
-                    Ok(_) => transport.get_ui_update(since).await,
-                    Err(err) => Err(err),
+                    Ok(_) if accepted => Some(transport.get_ui_update(since).await),
+                    Ok(_) => None,
+                    Err(err) => Some(Err(err)),
                 };
-                let _ = notify_tx.send(RefreshSignal::ActionFinished { snapshot_started });
-                Ok((seq, update, toast, accepted))
+                Ok((seq, update, toast, accepted, snapshot_started))
             })
             .await;
-            let (seq, result, toast, accepted) = match outcome {
-                Ok(quad) => quad,
-                Err(err) => {
-                    let _ = notify_tx_err.send(RefreshSignal::ActionFinished {
-                        snapshot_started: Instant::now(),
-                    });
-                    (
-                        gen_for_err.fetch_add(1, Ordering::SeqCst) + 1,
-                        Err(err),
-                        None,
-                        false,
-                    )
-                }
-            };
+            let (seq, result, toast, accepted, snapshot_started) = outcome.unwrap_or_else(|err| {
+                (
+                    gen_for_err.fetch_add(1, Ordering::SeqCst) + 1,
+                    Some(Err(err)),
+                    None,
+                    false,
+                    Instant::now(),
+                )
+            });
+            let _ = notify_tx.send(RefreshSignal::ActionFinished { snapshot_started });
             let _ = this.update(cx, |this, cx| {
                 this.finish_dispatched_action(
                     ActionCompletion {
+                        token,
                         surface_id,
                         seq,
                         result,
@@ -228,13 +225,15 @@ impl NachoApp {
         req: &UiActionReq,
         track_pending: bool,
         cx: &mut Context<Self>,
-    ) {
-        self.begin_preview(req);
+    ) -> u64 {
+        let token = self.begin_preview(req);
         self.exits
             .begin_for_action(self.ui_root.as_deref(), req, Instant::now());
         if track_pending {
             self.mark_action_pending(&req.surface_id, cx);
         }
+        cx.notify();
+        token
     }
 
     fn finish_dispatched_action(&mut self, done: ActionCompletion, cx: &mut Context<Self>) {
@@ -248,10 +247,12 @@ impl NachoApp {
         if let Some((msg, is_danger)) = done.toast {
             self.push_toast(msg, is_danger, cx);
         }
-        if matches!(done.result, Ok(UiUpdateRes::Patch { .. })) {
-            self.finish_preview(&done.surface_id);
+        self.previews.finish(done.token);
+        if let Some(result) = done.result {
+            self.apply_update_if_newer(done.seq, result, cx);
+        } else {
+            self.request_update();
         }
-        let _ = self.apply_update_if_newer(done.seq, done.result, cx);
         self.exits.finish_action(
             &done.surface_id,
             done.accepted,
@@ -259,7 +260,6 @@ impl NachoApp {
             Instant::now(),
         );
         self.finish_submissions(done.drafts, done.accepted);
-        self.finish_preview(&done.surface_id);
         cx.notify();
     }
 
@@ -509,8 +509,7 @@ impl NachoApp {
                 recovered
             }
             Ok(UiUpdateRes::Patch { patch }) => {
-                if self.preview.is_none()
-                    && patch.base_version == self.ui.version
+                if patch.base_version == self.ui.version
                     && patch.version >= patch.base_version
                     && self.apply_ui_patch_ops(&patch.ops)
                 {
@@ -578,9 +577,6 @@ impl NachoApp {
                     return self.set_connection_error(EMPTY_ROOT_ERROR.to_owned());
                 };
                 let next_scrolls = take_virtual_scrolls(&mut next_root);
-                if !self.supersedes_preview(&next_root) {
-                    return false;
-                }
                 let theme_changed = self.ui_root.is_none() || self.ui.theme != snapshot.theme;
                 let root_changed = self.ui_root.as_deref() != Some(&next_root);
                 let scroll_sync = sync_virtual_scrolls(&mut self.virtual_scrolls, next_scrolls);
@@ -608,6 +604,7 @@ impl NachoApp {
                     self.text_view_states.clear();
                 }
                 if root_changed {
+                    self.previews.clear_submission();
                     self.ui_root = Some(Arc::new(next_root));
                 }
                 self.refresh

@@ -151,3 +151,115 @@ test("nested modals focus useful controls, trap both directions and restore each
   assert.equal(doc.activeElement, opener);
   app.destroy();
 });
+
+test("pending choices survive unrelated refreshes and stale completions, then roll back to the latest host view", async () => {
+  const items = ["A", "B", "C"].map((id) => ({
+    id, label: id, active: id === "A", service: "ui", action_id: "pick", plugin_id: "", payload: { id },
+  }));
+  const snapshot = { root: { type: "dropdown", id: "choices", label: "A", items } };
+  const { app, root, win, transport } = await mount(snapshot);
+  const choices = [Promise.withResolvers(), Promise.withResolvers()];
+  transport.dispatchAction = (req) => choices[req.surface_id === "B" ? 0 : 1].promise;
+  const choose = (i) => app.dispatch({ ...items[i], surface_id: items[i].id });
+  const trigger = () => {
+    win.flushFrames();
+    return root.querySelector(".n-dd-trigger").textContent;
+  };
+  const first = choose(1);
+  assert.equal(trigger(), "B");
+  const second = choose(2);
+  assert.equal(trigger(), "C");
+  snapshot.root.label = "Updated";
+  await app.refresh();
+  choices[0].reject(new Error("offline"));
+  assert.equal(await first, false);
+  assert.equal(trigger(), "C");
+  choices[1].resolve({ ok: false, message: "Unavailable" });
+  assert.equal(await second, false);
+  assert.equal(trigger(), "Updated");
+  app.destroy();
+});
+
+test("dismissal and navigation are immediate, scoped and reversible", async () => {
+  const target = { service: "ui", plugin_id: "p", action_id: "dismiss" };
+  const modal = (id) => ({ type: "overlay", id, dismiss: target, children: [
+    { type: "action_button", id: id + "-close", ...target, label: id },
+  ] });
+  const style = { key: "page", action_preview: { kind: "navigate", on: [{ service: "ui", action_id: "go" }],
+    placeholder: { type: "text", value: "Opening" } } };
+  const snapshot = { root: { type: "column", children: [
+    { type: "box", style, children: [{ type: "text", value: "Current" }] }, modal("first"), modal("second"),
+  ] } };
+  const { app, root, win, transport } = await mount(snapshot);
+  const dismiss = Promise.withResolvers();
+  transport.dispatchAction = () => dismiss.promise;
+  const pending = app.dispatch({ ...target, surface_id: "second-close" });
+  win.flushFrames();
+  assert.deepEqual(root.querySelectorAll(".n-overlay").map((el) => el.textContent), ["first"]);
+  dismiss.resolve({ ok: false });
+  await pending;
+  win.flushFrames();
+  assert.equal(root.querySelectorAll(".n-overlay").length, 2);
+  const move = Promise.withResolvers();
+  transport.dispatchAction = () => move.promise;
+  const navigating = app.dispatch({ ...target, action_id: "go", surface_id: "item" });
+  win.flushFrames();
+  assert.match(root.textContent, /Opening/);
+  assert.doesNotMatch(root.textContent, /Current/);
+  snapshot.root.children[0] = { type: "text", value: "Destination" };
+  move.resolve({ ok: true });
+  await navigating;
+  win.flushFrames();
+  assert.match(root.textContent, /Destination/);
+  app.destroy();
+});
+
+test("an attachment appears before decoding, cannot be sent early, and a failed read rolls back", async (t) => {
+  const readers = [];
+  t.after(() => { delete globalThis.FileReader; });
+  globalThis.FileReader = class { readAsDataURL() { readers.push(this); } };
+  const { app, root, win, transport, paint } = await mount({ root: composer });
+  const drop = (name) => {
+    const files = [new File(["x"], name, { type: "image/png" })];
+    root.querySelector(".n-composer").dispatchEvent(new FakeEvent("drop", { dataTransfer: { files } }));
+    win.flushFrames();
+  };
+  drop("one.png");
+  drop("two.png");
+  assert.equal(root.querySelectorAll(".n-tray-thumb").length, 2);
+  edit(root.querySelector("textarea"), "draft");
+  root.querySelector(".n-btn-circle-send").click();
+  root.querySelector("textarea").dispatchEvent(new FakeEvent("keydown", { key: "Enter" }));
+  assert.equal(transport.actions.length, 0);
+  readers[0].onerror();
+  readers[1].result = "data:image/png;base64,eA==";
+  readers[1].onload();
+  await paint();
+  assert.equal(root.querySelectorAll(".n-tray-thumb").length, 1);
+  root.querySelector(".n-btn-circle-send").click();
+  assert.deepEqual(transport.actions[0].payload.images.map((i) => i.data_base64), ["eA=="]);
+  await paint();
+  app.destroy();
+});
+
+test("follow-up previews use the submitted text and restore the draft immediately on rejection", async () => {
+  const submit_preview = {
+    service: "", action_id: "submit", field_id: "body", text_id: "preview", skip_prefix: "/",
+    replacement: { type: "selectable_text", id: "preview", value: "" },
+  };
+  const snapshot = { root: { type: "column", children: [{ type: "box", style: { submit_preview } }, composer] } };
+  const { app, root, win, transport, paint } = await mount(snapshot);
+  const request = Promise.withResolvers();
+  transport.dispatchAction = () => request.promise;
+  transport.fetchSnapshot = () => new Promise(() => {});
+  edit(root.querySelector("textarea"), "follow-up");
+  root.querySelector(".n-btn-circle-send").click();
+  win.flushFrames();
+  assert.match(root.textContent, /follow-up/);
+  assert.equal(root.querySelector("textarea").value, "");
+  request.resolve({ ok: false });
+  await paint();
+  assert.doesNotMatch(root.textContent, /follow-up/);
+  assert.equal(root.querySelector("textarea").value, "follow-up");
+  app.destroy();
+});

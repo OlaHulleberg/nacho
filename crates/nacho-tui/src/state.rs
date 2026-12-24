@@ -66,7 +66,7 @@ pub enum HitAction {
         index: usize,
     },
     TriggerDropdownAction(Box<DropdownAction>),
-    DismissOverlay(Option<UiActionTarget>),
+    DismissOverlay(String, Option<UiActionTarget>),
     DragWidth(Box<WidthDrag>),
     DragSplit {
         id: String,
@@ -168,6 +168,7 @@ pub struct DragSplitState {
 
 #[derive(Debug, Default)]
 pub struct TuiState {
+    pub(crate) pending: crate::pending::Pending,
     pub focused_id: Option<String>,
     pub change_actions: BTreeMap<String, ActionSpec>,
     pub inputs: BTreeMap<String, InputBuffer>,

@@ -26,9 +26,11 @@ function bindText(node, id, text) {
  */
 export function previewNode(spec, request) {
   if (request.service !== spec.service || request.action_id !== spec.action_id) return null;
-  const payload = /** @type {{fields?: Record<string, unknown>, text?: unknown} | null} */ (request.payload);
+  const payload = /** @type {{fields?: Record<string, unknown>, text?: unknown, images?: unknown[], attachments?: unknown[], audio?: unknown[]} | null} */ (request.payload);
   const field = payload?.fields?.[spec.field_id] ?? (request.surface_id === spec.field_id ? payload?.text : null);
-  const text = typeof field === "string" ? field.trim() : "";
+  if (typeof field !== "string") return null;
+  const media = payload?.images?.length || payload?.attachments?.length || payload?.audio?.length;
+  const text = field.trim() || (media ? "Attachment" : "");
   if (!text || (spec.skip_prefix && text.startsWith(spec.skip_prefix))) return null;
   const node = structuredClone(spec.replacement);
   return bindText(node, spec.text_id, text) ? node : null;

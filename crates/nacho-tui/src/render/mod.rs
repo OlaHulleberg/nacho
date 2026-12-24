@@ -48,6 +48,10 @@ pub fn render_snapshot(
     let palette = Palette::from_patch(&snapshot.theme);
     fill_rect(buf, area, Style::default().bg(palette.canvas).fg(palette.text));
 
+    let preview = snapshot
+        .root
+        .as_ref()
+        .and_then(|root| state.pending.project(root));
     let mut ctx = RenderCtx {
         palette,
         state,
@@ -56,7 +60,7 @@ pub fn render_snapshot(
         parent_bg: palette.canvas,
     };
 
-    if let Some(root) = &snapshot.root {
+    if let Some(root) = preview.as_ref().or(snapshot.root.as_ref()) {
         render_node(&mut ctx, root, area, buf);
     } else {
         render_empty_root(&palette, area, buf);
@@ -151,7 +155,7 @@ fn render_overlays<'a>(
         ctx.record_hit(HitRegion {
             id: format!("overlay-bg:{}", overlay.id),
             rect: area,
-            action: HitAction::DismissOverlay(overlay.dismiss.cloned()),
+            action: HitAction::DismissOverlay(overlay.id.into(), overlay.dismiss.cloned()),
             focusable: false,
         });
         let modal = centered_modal_rect(area);

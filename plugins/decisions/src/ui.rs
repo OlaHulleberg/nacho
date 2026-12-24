@@ -5,8 +5,9 @@ mod question;
 use nacho_contracts::decision::{DecisionKind, DecisionRecord, DecisionRequest, ListDecisionsReq};
 use nacho_contracts::services;
 use nacho_contracts::ui::{
-    Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide, FontWeightSpec,
-    NodeStyle, ScrollMode, SurfaceBg, TextSize, UiNode, UiSurface, UiTone,
+    ActionMatch, Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide, ExitKind,
+    ExitMotion, FontWeightSpec, NodeStyle, ScrollMode, SurfaceBg, TextSize, UiNode, UiSurface,
+    UiTone,
 };
 use serde_json::{Value, json};
 
@@ -125,6 +126,28 @@ fn bounded_list(id: String, height: u16, gap: u16, items: Vec<UiNode>) -> UiNode
     }
 }
 
+fn card_exit(record: &DecisionRecord) -> Option<Box<ExitMotion>> {
+    let actions = match &record.request.kind {
+        DecisionKind::Approval { .. } => vec!["resolve".to_owned()],
+        DecisionKind::Questionnaire { steps, .. } if record.step as usize + 1 == steps.len() => {
+            vec!["next_step".to_owned(), format!("submit_text:{}", record.id)]
+        }
+        _ => return None,
+    };
+    Some(Box::new(ExitMotion {
+        kind: ExitKind::SlideDown,
+        duration_ms: 140,
+        collapse: true,
+        on: actions
+            .into_iter()
+            .map(|action_id| ActionMatch {
+                service: services::DECISIONS.to_owned(),
+                action_id,
+            })
+            .collect(),
+    }))
+}
+
 fn card(record: &DecisionRecord) -> Option<UiNode> {
     let (body, footer) = match &record.request.kind {
         DecisionKind::Approval { actions } => approval::content(record, actions),
@@ -154,6 +177,7 @@ fn card(record: &DecisionRecord) -> Option<UiNode> {
     Some(boxed(
         NodeStyle {
             key: Some(format!("decision-card-{}", record.id)),
+            exit: card_exit(record),
             bg: Some(SurfaceBg::Card),
             radius: Some(16),
             border: Some(BorderSide::All),

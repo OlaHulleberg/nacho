@@ -56,20 +56,31 @@ async function addFiles(fieldId, files, ctx) {
   const list = ctx.state.attachments.get(fieldId) ?? [];
   const accepted = files.filter(acceptsImage).slice(0, Math.max(0, MAX_ATTACHMENTS - list.length));
   if (accepted.length < files.length) ctx.toast("Images must be PNG, JPEG, WebP or GIF under 10 MB, up to 10 per message.", "danger");
-  for (const file of accepted) {
-    const data = await readBase64(file).catch(() => null);
-    if (data === null) continue;
+  await Promise.all(accepted.map(async (file) => {
     const id = `img_${ctx.state.nextAttachmentId}`;
     ctx.state.nextAttachmentId += 1;
     const ext = file.type.split("/")[1] === "jpeg" ? "jpg" : file.type.split("/")[1];
     const current = ctx.state.attachments.get(fieldId) ?? [];
-    current.push({
-      attachment: { id, name: file.name || `image.${ext}`, mime_type: file.type, size_bytes: file.size, data_base64: data },
+    const item = {
+      attachment: { id, name: file.name || `image.${ext}`, mime_type: file.type, size_bytes: file.size, data_base64: "" },
       url: URL.createObjectURL(file),
-    });
-    ctx.state.attachments.set(fieldId, current);
-  }
-  ctx.requestRender();
+      reading: true,
+    };
+    ctx.state.attachments.set(fieldId, [...current, item]);
+    ctx.requestRender();
+    const data = await readBase64(file).catch(() => null);
+    const latest = ctx.state.attachments.get(fieldId);
+    if (!latest?.includes(item)) return;
+    if (data === null) {
+      URL.revokeObjectURL(item.url);
+      ctx.state.attachments.set(fieldId, latest.filter((other) => other !== item));
+      ctx.toast("Could not read " + item.attachment.name + ". Please try again.", "danger");
+    } else {
+      item.attachment.data_base64 = data;
+      item.reading = false;
+    }
+    ctx.requestRender();
+  }));
 }
 
 /**
@@ -113,7 +124,9 @@ export function renderComposer(node, ctx) {
   /** @param {ComposerSubmitBinding | null} binding */
   const submit = async (binding = null) => {
     const text = entry.value.trim();
-    const images = pending.map((item) => item.attachment);
+    const files = ctx.state.attachments.get(fieldId) ?? [];
+    if (files.some((item) => item.reading)) return;
+    const images = files.map((item) => item.attachment);
     if (ctx.state.voice?.key === fieldId) return;
     if (text === "" && audio.length === 0 && images.length === 0) return;
     const settle = images.length === 0 || supports ? takeDrafts(ctx.state, [fieldId]) : null;
@@ -157,7 +170,7 @@ export function renderComposer(node, ctx) {
   const syncSend = (el) => {
     const send = el.closest(".n-composer")?.querySelector(".n-btn-circle-send");
     if (!send) return;
-    const empty = ctx.state.voice?.key === fieldId || (!el.value.trim() && !pending.length && !audio.length);
+    const empty = pending.some((item) => item.reading) || ctx.state.voice?.key === fieldId || (!el.value.trim() && !pending.length && !audio.length);
     send.classList.toggle("is-empty", empty);
     send.setAttribute("aria-disabled", String(empty || send.hasAttribute("disabled")));
   };
@@ -224,7 +237,7 @@ export function renderComposer(node, ctx) {
                         URL.revokeObjectURL(item.url);
                         ctx.state.attachments.set(
                           fieldId,
-                          pending.filter((other) => other.attachment.id !== item.attachment.id),
+                          (ctx.state.attachments.get(fieldId) ?? []).filter((other) => other !== item),
                         );
                         ctx.requestRender();
                       },

@@ -42,6 +42,17 @@ Nacho splits UI ownership into two clean layers:
 
 ---
 
+### Immediate action feedback
+
+Clients render previews locally while the host handles the original action. They never patch the authoritative snapshot with preview data. A rejection removes the preview, so intervening host updates are retained. Keep IDs stable and unique:
+
+- A modal closes when its own backdrop, Escape or a child invokes its `dismiss` target. Use a keyed box with `style.exit.on` for a dismissible inline widget. Include only actions that should remove the widget, not intermediate form steps.
+- A dropdown with an active item previews another enabled item with the same plugin, service and action. Keep command items on separate actions. Use `style.action_preview: {kind: "choice", group: "question-1", alternate: <node>}` on a clickable to show the opposite selection state. Omit the group for independent toggles.
+- Put `style.action_preview: {kind: "navigate", on: [{service, action_id}], placeholder: <node>}` on a keyed destination box. The placeholder replaces its children while navigation is pending. Use non-interactive content until the host supplies the actual destination.
+- A box with `style.submit_preview` binds submitted text to a selectable text node in its replacement. Use a distinct key per draft context and a bounded replacement. The composer keeps later edits if a submission fails.
+
+Previews are presentation only. Never use one to authorize an operation, execute a command, or infer that a request succeeded.
+
 ## 2. ThemePatch & LayoutPatch
 
 ### `ThemePatch` (via `ui_set_theme` or `service.ui` → `"set_theme_patch"`)

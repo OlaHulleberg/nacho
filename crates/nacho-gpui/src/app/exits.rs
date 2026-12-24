@@ -268,7 +268,7 @@ fn check_child(
     if let UiNode::Box { style, .. } = child
         && let (Some(key), Some(spec)) = (style.key.as_ref(), style.exit.as_ref())
         && matches_action(spec, req)
-        && subtree_contains_surface(child, &req.surface_id)
+        && nacho_contracts::ui::contains_surface(child, &req.surface_id)
     {
         return Some(FoundExit {
             key: key.clone(),
@@ -301,53 +301,6 @@ fn matches_action(spec: &ExitMotion, req: &UiActionReq) -> bool {
     spec.on
         .iter()
         .any(|item| item.service == req.service && item.action_id == req.action_id)
-}
-
-fn subtree_contains_surface(node: &UiNode, surface_id: &str) -> bool {
-    if surface_id.is_empty() {
-        return false;
-    }
-    match node {
-        UiNode::ActionButton { id, .. }
-        | UiNode::ListItem { id, .. }
-        | UiNode::ToggleSwitch { id, .. }
-        | UiNode::Dropdown { id, .. }
-        | UiNode::Overlay { id, .. } => id == surface_id,
-        UiNode::Clickable { id, children, .. } => {
-            id == surface_id
-                || children
-                    .iter()
-                    .any(|c| subtree_contains_surface(c, surface_id))
-        }
-        UiNode::Box { children, .. }
-        | UiNode::Scroll { children, .. }
-        | UiNode::Column { children, .. }
-        | UiNode::Row { children, .. }
-        | UiNode::Grid { children, .. }
-        | UiNode::Card { children, .. }
-        | UiNode::Collapsible { children, .. } => children
-            .iter()
-            .any(|c| subtree_contains_surface(c, surface_id)),
-        UiNode::SplitPane { first, second, .. } => {
-            subtree_contains_surface(first, surface_id)
-                || subtree_contains_surface(second, surface_id)
-        }
-        UiNode::Composer {
-            field_id,
-            bottom_left,
-            bottom_right,
-            ..
-        } => {
-            field_id == surface_id
-                || bottom_left
-                    .iter()
-                    .any(|c| subtree_contains_surface(c, surface_id))
-                || bottom_right
-                    .iter()
-                    .any(|c| subtree_contains_surface(c, surface_id))
-        }
-        _ => false,
-    }
 }
 
 fn collect_keys(root: &UiNode) -> HashSet<String> {
