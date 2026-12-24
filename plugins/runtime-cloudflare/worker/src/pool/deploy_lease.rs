@@ -148,6 +148,13 @@ pub(super) fn write_state<S: Kv>(
     store.put(NAMESPACE, LEASE_KEY, &state_json(state))
 }
 
+pub(crate) fn has_active_lease<S: Kv>(store: &S, now: u64) -> bool {
+    read_state(store)
+        .ok()
+        .and_then(|state| state.active)
+        .is_some_and(|lease| lease.expires_at_ms > now)
+}
+
 pub(crate) fn has_pending_lease<S: Kv>(store: &S, now: u64) -> bool {
     read_state(store)
         .ok()

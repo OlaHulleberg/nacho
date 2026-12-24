@@ -60,6 +60,17 @@ impl TurnGate {
         !state.active.is_empty()
     }
 
+    pub(crate) fn is_session_active(&self, session_id: &str, now: u64) -> bool {
+        let key = session_id.trim();
+        if key.is_empty() {
+            return false;
+        }
+        let mut state = self.state.borrow_mut();
+        state.prune(now);
+        state.wake_drain_if_idle();
+        state.active.contains_key(key)
+    }
+
     #[cfg(test)]
     pub(crate) fn active_count(&self, now: u64) -> usize {
         let mut state = self.state.borrow_mut();
@@ -103,6 +114,8 @@ mod tests {
         gate.record_turn("s1", 1_000);
         gate.record_turn("s2", 1_100);
         assert!(gate.has_active_turns(1_200));
+        assert!(gate.is_session_active("s1", 1_200));
+        assert!(!gate.is_session_active("s3", 1_200));
         assert_eq!(gate.active_count(1_200), 2);
         let mut waiter = gate.subscribe_idle(1_200).expect("waiter");
         assert!(!gate.finish_turn("s1", 1_300));

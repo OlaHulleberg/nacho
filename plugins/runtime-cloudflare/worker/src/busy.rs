@@ -13,8 +13,8 @@ pub(crate) fn lease_busy(
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) async fn gate_turn(env: &worker::Env, session_id: &str) {
-    let body = serde_json::json!({"session_id": session_id});
+pub(crate) async fn gate_turn(env: &worker::Env, session_id: &str, root_id: &str) {
+    let body = serde_json::json!({"session_id": session_id, "root_id": root_id});
     let pool = crate::sandbox_cf::pool_request::<_, bool>(
         env,
         "https://nacho.internal/internal/turn-gate",

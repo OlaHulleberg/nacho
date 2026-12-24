@@ -192,6 +192,13 @@ impl Coordinator {
         self.active.borrow().is_some()
     }
 
+    pub(crate) fn is_applying(&self) -> bool {
+        self.active
+            .borrow()
+            .as_ref()
+            .is_some_and(|active| active.phase == UpdatePhase::Updating)
+    }
+
     fn begin(&self, target: UpdateTarget, phase: UpdatePhase) -> Option<ActiveGuard> {
         let mut slot = self.active.borrow_mut();
         if slot.is_some() {
@@ -571,20 +578,30 @@ pub(crate) async fn wait_for_barriers(
     turn_gate: &super::turn_gate::TurnGate,
     sql: &worker::SqlStorage,
     harness_id: Option<&str>,
-    timeout_ms: u64,
+    allow_draining: bool,
 ) {
-    let deadline = js_sys::Date::now() as u64 + timeout_ms;
+    let deadline = js_sys::Date::now() as u64 + 60_000;
     loop {
         let now = js_sys::Date::now() as u64;
         if now >= deadline {
             return;
         }
         let remaining = deadline.saturating_sub(now);
-        if updates.is_busy() {
+        let update_blocks = if allow_draining {
+            updates.is_applying()
+        } else {
+            updates.is_busy()
+        };
+        if update_blocks {
             updates.wait_if_conflicting(harness_id, remaining).await;
             continue;
         }
-        if deploy_lease::has_barrier(sql, now) {
+        let deploy_blocks = if allow_draining {
+            deploy_lease::has_active_lease(sql, now)
+        } else {
+            deploy_lease::has_barrier(sql, now)
+        };
+        if deploy_blocks {
             let receiver = turn_gate.subscribe_barrier();
             let _ = crate::deadline::within(remaining.min(1_000), receiver).await;
             continue;

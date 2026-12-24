@@ -302,7 +302,7 @@ impl TurnHost {
         let meta = session_meta(&sql, &session_id);
         let kind: Option<SessionKind> = meta.as_ref().map(|meta| meta.kind);
         let parent_session_id = meta.and_then(|meta| meta.parent_session_id);
-        crate::busy::gate_turn(&self.env, &session_id).await;
+        crate::busy::gate_turn(&self.env, &session_id, &root_id).await;
         let heartbeat = crate::busy::heartbeat(&self.env, session_id.clone());
         let start = account::Publication {
             running: Some(true),

@@ -35,12 +35,16 @@ pub(crate) fn connection(env: &Env, saved: Option<Value>) -> Option<Value> {
 
 pub(crate) async fn grant(runtime: &Runtime<'_>, input: Value) -> Result<Response, KernelError> {
     let sql = runtime.state.storage().sql();
+    let now = js_sys::Date::now() as u64;
+    let in_flight = input["session_id"]
+        .as_str()
+        .is_some_and(|id| runtime.turn_gate.is_session_active(id, now));
     super::updates::wait_for_barriers(
         runtime.updates,
         runtime.turn_gate,
         &sql,
         input["harness_id"].as_str(),
-        60_000,
+        in_flight,
     )
     .await;
     let revision = ledger::revision(&sql)?;

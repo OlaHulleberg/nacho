@@ -1043,13 +1043,25 @@ impl NachoSessionDo {
             "/internal/turn-gate" => {
                 let body: Value = read_json(req).await.unwrap_or_default();
                 let session_id = body["session_id"].as_str().unwrap_or_default();
-                let sql = self.state.storage().sql();
-                pool::updates::wait_for_barriers(&self.updates, &self.turn_gate, &sql, None, 60_000)
-                    .await;
+                let root_id = body["root_id"].as_str().unwrap_or_default();
                 let now = js_sys::Date::now() as u64;
-                self.turn_gate.record_turn(session_id, now);
-                self.last_turn.set(Some(now));
-                self.alarms.note_turn_heartbeat(now).await;
+                let allow_draining = self.turn_gate.is_session_active(session_id, now)
+                    || (!root_id.is_empty()
+                        && root_id != session_id
+                        && self.turn_gate.is_session_active(root_id, now));
+                let sql = self.state.storage().sql();
+                pool::updates::wait_for_barriers(
+                    &self.updates,
+                    &self.turn_gate,
+                    &sql,
+                    None,
+                    allow_draining,
+                )
+                .await;
+                let entered = js_sys::Date::now() as u64;
+                self.turn_gate.record_turn(session_id, entered);
+                self.last_turn.set(Some(entered));
+                self.alarms.note_turn_heartbeat(entered).await;
                 json_response(&true, 200).map(Some)
             }
             "/internal/turn-heartbeat" => {
