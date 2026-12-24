@@ -684,7 +684,6 @@ impl NachoApp {
         if let Some(existing) = self.composers.get(key) {
             return existing.clone();
         }
-        self.drafts.detach_pending(key);
         let placeholder = spec.placeholder.to_owned();
         let state = cx.new(|cx| {
             TextareaState::new(window, cx)

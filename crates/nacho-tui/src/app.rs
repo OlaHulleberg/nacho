@@ -48,16 +48,21 @@ impl Drop for TerminalGuard {
     }
 }
 
+enum Notice {
+    Toast(String),
+    Finished(u64, bool),
+}
+
 struct ActionBus {
     transport: UiTransport,
     notify_tx: mpsc::UnboundedSender<RefreshSignal>,
-    toast_tx: mpsc::UnboundedSender<String>,
+    toast_tx: mpsc::UnboundedSender<Notice>,
 }
 
 pub async fn run(mode: LaunchMode) -> Result<(), Box<dyn std::error::Error>> {
     install_panic_hook();
     let (notify_tx, notify_rx) = mpsc::unbounded_channel();
-    let (toast_tx, toast_rx) = mpsc::unbounded_channel::<String>();
+    let (toast_tx, toast_rx) = mpsc::unbounded_channel::<Notice>();
     let transport = transport::connect(mode, notify_tx.clone()).await?;
     let snapshots = snapshots(transport.clone(), notify_rx, toast_tx.clone());
     let bus = ActionBus {
@@ -75,7 +80,7 @@ async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     bus: ActionBus,
     mut snapshots: watch::Receiver<Arc<UiSnapshot>>,
-    mut toast_rx: mpsc::UnboundedReceiver<String>,
+    mut toast_rx: mpsc::UnboundedReceiver<Notice>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut snapshot = snapshots.borrow_and_update().clone();
     let mut state = TuiState::default();
@@ -105,7 +110,7 @@ async fn event_loop(
 async fn poll_next(
     term_events: &mut (impl futures_util::Stream<Item = io::Result<Event>> + Unpin),
     snapshots: &mut watch::Receiver<Arc<UiSnapshot>>,
-    toast_rx: &mut mpsc::UnboundedReceiver<String>,
+    toast_rx: &mut mpsc::UnboundedReceiver<Notice>,
     tick: &mut tokio::time::Interval,
     ctx: (&mut Arc<UiSnapshot>, &mut TuiState, &ActionBus),
 ) -> Result<bool, Box<dyn std::error::Error>> {
@@ -124,7 +129,10 @@ async fn poll_next(
             Ok(true)
         }
         Some(msg) = toast_rx.recv() => {
-            state.set_toast(msg);
+            match msg {
+                Notice::Toast(text) => state.set_toast(text),
+                Notice::Finished(token, accepted) => state.finish(token, accepted),
+            }
             Ok(true)
         }
         _ = tick.tick() => {
@@ -140,12 +148,13 @@ async fn poll_next(
 fn snapshots(
     transport: UiTransport,
     mut signals: mpsc::UnboundedReceiver<RefreshSignal>,
-    toast: mpsc::UnboundedSender<String>,
+    toast: mpsc::UnboundedSender<Notice>,
 ) -> watch::Receiver<Arc<UiSnapshot>> {
     let (tx, rx) = watch::channel(Arc::new(UiSnapshot::default()));
     tokio::spawn(async move {
         let refresh = async {
             let mut current = Arc::new(UiSnapshot::default());
+            let mut finished = Vec::new();
             loop {
                 match refresh_snapshot(&current, &transport).await {
                     Ok(Some(next)) => {
@@ -154,13 +163,22 @@ fn snapshots(
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        let _ = toast.send(error.to_string());
+                        let _ = toast.send(Notice::Toast(error.to_string()));
                     }
                 }
-                if signals.recv().await.is_none() {
-                    break;
+                for token in finished.drain(..) {
+                    let _ = toast.send(Notice::Finished(token, true));
                 }
-                while signals.try_recv().is_ok() {}
+                let Some(first) = signals.recv().await else {
+                    break;
+                };
+                for signal in
+                    std::iter::once(first).chain(std::iter::from_fn(|| signals.try_recv().ok()))
+                {
+                    if let RefreshSignal::ActionFinished(token) = signal {
+                        finished.push(token);
+                    }
+                }
             }
         };
         tokio::select! {
@@ -252,7 +270,9 @@ fn handle_term_event(
             true
         }
         EventOutcome::Dispatch(req) => {
+            let token = state.begin(snapshot.root.as_ref(), &req);
             spawn_action(
+                token,
                 bus.transport.clone(),
                 req,
                 bus.notify_tx.clone(),
@@ -264,27 +284,37 @@ fn handle_term_event(
 }
 
 fn spawn_action(
+    token: u64,
     transport: UiTransport,
     req: UiActionReq,
     notify_tx: mpsc::UnboundedSender<RefreshSignal>,
-    toast_tx: mpsc::UnboundedSender<String>,
+    toast_tx: mpsc::UnboundedSender<Notice>,
 ) {
     tokio::spawn(async move {
         if matches!(req.action_id.as_str(), "download_file" | "open_download") {
-            let _ = toast_tx.send(download_file(&transport, &req).await);
+            let _ = toast_tx.send(Notice::Toast(download_file(&transport, &req).await));
+            let _ = toast_tx.send(Notice::Finished(token, true));
             return;
         }
-        match transport.dispatch_ui_action(&req).await {
+        let accepted = match transport.dispatch_ui_action(&req).await {
             Ok(res) => {
                 if let Some(msg) = res.message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-                    let _ = toast_tx.send(msg.to_owned());
+                    let _ = toast_tx.send(Notice::Toast(msg.to_owned()));
                 }
+                res.ok
             }
             Err(err) => {
-                let _ = toast_tx.send(err.to_string());
+                let _ = toast_tx.send(Notice::Toast(err.to_string()));
+                false
             }
-        }
-        let _ = notify_tx.send(RefreshSignal::ActionFinished);
+        };
+        let signal = if accepted {
+            RefreshSignal::ActionFinished(token)
+        } else {
+            let _ = toast_tx.send(Notice::Finished(token, false));
+            RefreshSignal::Event
+        };
+        let _ = notify_tx.send(signal);
     });
 }
 

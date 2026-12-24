@@ -779,9 +779,23 @@ fn followup_row(session_id: &str, item: &FollowUpItem, index: usize, len: usize)
             .payload(json!({ "session_id": session_id, "id": item.id }))
             .build(),
     ];
-    UiNode::Row {
-        gap: 8,
-        children: vec![
+    nodes::boxed(
+        NodeStyle {
+            key: Some(format!("followup-row-{}", item.id)),
+            axis: Axis::Horizontal,
+            gap: Some(8),
+            exit: Some(Box::new(nacho_contracts::ui::ExitMotion {
+                kind: nacho_contracts::ui::ExitKind::SlideUp,
+                duration_ms: 140,
+                collapse: true,
+                on: vec![nacho_contracts::ui::ActionMatch {
+                    service: SERVICE.into(),
+                    action_id: "followup_remove".into(),
+                }],
+            })),
+            ..Default::default()
+        },
+        vec![
             nodes::boxed(
                 NodeStyle {
                     flex_grow: Some(1),
@@ -791,7 +805,7 @@ fn followup_row(session_id: &str, item: &FollowUpItem, index: usize, len: usize)
             ),
             nodes::row(4, controls),
         ],
-    }
+    )
 }
 
 fn followup_mode_dropdown(session_id: &str, item: &FollowUpItem) -> UiNode {
@@ -933,7 +947,7 @@ fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
     if let Some(draft) = ctx.inputs.pending {
         history.nodes.push(events::pending_message(draft));
     }
-    let dock_node = build_dock(composer, ctx.composer_top, ctx.inputs.cancel_action);
+    let dock_node = build_dock(composer, ctx.composer_top, ctx.inputs.cancel_action, true);
     let frame = CachedChatFrame {
         session_id: ctx.studio.selected_session_id,
         has_messages: true,
@@ -1709,13 +1723,14 @@ fn running_row(streaming: bool, detail: Option<&str>) -> UiNode {
 }
 
 fn dock(composer: ComposerData<'_>, composer_top: Vec<UiNode>) -> UiNode {
-    build_dock(composer, composer_top, None)
+    build_dock(composer, composer_top, None, false)
 }
 
 fn build_dock(
     composer: ComposerData<'_>,
     composer_top: Vec<UiNode>,
     cancel: Option<UiActionReq>,
+    show_pending: bool,
 ) -> UiNode {
     let mut surface = composer_surface(composer);
     if let Some(action) = cancel {
@@ -1724,6 +1739,11 @@ fn build_dock(
     let mut children = composer_top;
     children.push(surface);
     let inner = nodes::centered(782, 8, children);
+    let mut content = Vec::new();
+    if show_pending {
+        content.push(composer::pending_slot(composer));
+    }
+    content.push(inner);
     nodes::boxed(
         NodeStyle {
             key: Some("conversation-input".to_owned()),
@@ -1748,7 +1768,7 @@ fn build_dock(
             padding_y: Some(12),
             ..NodeStyle::default()
         },
-        vec![inner],
+        content,
     )
 }
 

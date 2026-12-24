@@ -1,135 +1,49 @@
-use std::sync::Arc;
-
-use nacho_contracts::ui::{SubmitPreview, UiActionReq, UiNode};
-
 use super::NachoApp;
-use crate::render_chat_list::{VirtualScrollEntry, take_virtual_scrolls};
+use nacho_contracts::ui::{UiActionReq, UiNode, UiPreview};
 
-pub(super) struct Preview {
-    surface_id: String,
-    original: Arc<UiNode>,
-    lists: Vec<String>,
+#[derive(Default)]
+pub(crate) struct Previews {
+    next: u64,
+    controls: Vec<(u64, UiPreview)>,
+}
+
+impl Previews {
+    pub(crate) fn project(&self, node: &UiNode) -> Option<UiNode> {
+        self.controls.iter().rev().find_map(|(_, preview)| {
+            let mut node = preview.project(node)?;
+            if preview.is_submission()
+                && let UiNode::Scroll { mode, .. } = &mut node
+            {
+                *mode = nacho_contracts::ui::ScrollMode::Standard;
+            }
+            Some(node)
+        })
+    }
+
+    pub(super) fn finish(&mut self, token: u64) {
+        self.controls.retain(|(id, _)| *id != token);
+    }
+
+    pub(super) fn clear_submission(&mut self) {
+        self.controls
+            .retain(|(_, preview)| !preview.is_submission());
+    }
 }
 
 impl NachoApp {
-    pub(super) fn begin_preview(&mut self, request: &UiActionReq) {
+    pub(super) fn begin_preview(&mut self, request: &UiActionReq) -> u64 {
         self.frame_action = Some(request.action_id.clone());
-        if self.preview.is_some()
-            || request.payload.get("fields").is_none() && request.payload.get("text").is_none()
-        {
-            return;
-        }
-        let Some(root) = self.ui_root.as_mut() else {
-            return;
+        self.previews.next = self.previews.next.wrapping_add(1);
+        let token = self.previews.next;
+        let Some(root) = self.ui_root.as_deref() else {
+            return token;
         };
-        let matches = |node: &UiNode| preview_spec(node, request).is_some();
-        let Some(mut replacement) = find_mut(Arc::make_mut(root), &matches)
-            .and_then(|node| preview_spec(node, request))
-            .and_then(|(spec, text)| bind_text(spec, text))
-        else {
-            return;
-        };
-        let lists = take_virtual_scrolls(&mut replacement);
-        if lists.keys().any(|id| self.virtual_scrolls.contains_key(id)) {
-            return;
+        if let Some(preview) = UiPreview::capture(root, request) {
+            self.previews
+                .controls
+                .retain(|(_, old)| !old.same_target(&preview));
+            self.previews.controls.push((token, preview));
         }
-        let original = Arc::clone(root);
-        let Some(slot) = find_mut(Arc::make_mut(root), &matches) else {
-            return;
-        };
-        *slot = replacement;
-        self.preview = Some(Preview {
-            surface_id: request.surface_id.clone(),
-            original,
-            lists: lists.keys().cloned().collect(),
-        });
-        for (id, data) in lists {
-            self.virtual_scrolls
-                .insert(id, VirtualScrollEntry::new(data, true));
-        }
-    }
-
-    pub(super) fn finish_preview(&mut self, surface_id: &str) {
-        if let Some(preview) = self.preview.take_if(|p| p.surface_id == surface_id) {
-            self.ui_root = Some(preview.original);
-            for id in preview.lists {
-                self.virtual_scrolls.remove(&id);
-            }
-        }
-    }
-
-    pub(super) fn supersedes_preview(&mut self, next: &UiNode) -> bool {
-        if self
-            .preview
-            .as_ref()
-            .is_some_and(|p| p.original.as_ref() == next)
-        {
-            return false;
-        }
-        self.preview = None;
-        true
-    }
-}
-
-fn preview_spec<'a, 'b>(
-    node: &'a UiNode,
-    request: &'b UiActionReq,
-) -> Option<(&'a SubmitPreview, &'b str)> {
-    let UiNode::Box { style, .. } = node else {
-        return None;
-    };
-    let spec = style.submit_preview.as_deref()?;
-    if spec.service != request.service || spec.action_id != request.action_id {
-        return None;
-    }
-    let text = request.payload["fields"]
-        .get(&spec.field_id)
-        .or_else(|| (request.surface_id == spec.field_id).then(|| &request.payload["text"]))?
-        .as_str()?
-        .trim();
-    if text.is_empty()
-        || spec
-            .skip_prefix
-            .as_ref()
-            .is_some_and(|prefix| text.starts_with(prefix))
-    {
-        return None;
-    }
-    Some((spec, text))
-}
-
-fn bind_text(spec: &SubmitPreview, text: &str) -> Option<UiNode> {
-    let mut replacement = spec.replacement.clone();
-    let matches =
-        |node: &UiNode| matches!(node, UiNode::SelectableText { id, .. } if id == &spec.text_id);
-    if let UiNode::SelectableText { value, .. } = find_mut(&mut replacement, &matches)? {
-        *value = text.to_owned();
-    }
-    Some(replacement)
-}
-
-fn find_mut<'a>(
-    node: &'a mut UiNode,
-    matches: &impl Fn(&UiNode) -> bool,
-) -> Option<&'a mut UiNode> {
-    if matches(node) {
-        return Some(node);
-    }
-    match node {
-        UiNode::Box { children, .. }
-        | UiNode::Column { children, .. }
-        | UiNode::Row { children, .. }
-        | UiNode::Overlay { children, .. }
-        | UiNode::Clickable { children, .. }
-        | UiNode::Grid { children, .. }
-        | UiNode::Scroll { children, .. }
-        | UiNode::Card { children, .. }
-        | UiNode::Collapsible { children, .. } => children
-            .iter_mut()
-            .find_map(|child| find_mut(child, matches)),
-        UiNode::SplitPane { first, second, .. } => {
-            find_mut(first, matches).or_else(|| find_mut(second, matches))
-        }
-        _ => None,
+        token
     }
 }

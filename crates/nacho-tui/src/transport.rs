@@ -10,7 +10,7 @@ pub use crate::client::{LaunchMode, UiTransport, default_db_path, parse_launch_a
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshSignal {
     Event,
-    ActionFinished,
+    ActionFinished(u64),
 }
 
 pub async fn connect(

@@ -20,19 +20,12 @@ pub(super) fn hero(
     compact: bool,
 ) -> UiNode {
     let welcome = nodes::centered(782, 0, vec![crate::art::welcome(studio)]);
-    let preview = SubmitPreview {
-        service: SERVICE.to_owned(),
-        action_id: "send_prompt".to_owned(),
-        field_id: "prompt".to_owned(),
-        text_id: "user-pending".to_owned(),
-        skip_prefix: Some("/".to_owned()),
-        replacement: super::preview_stream(studio.selected_session_id.as_deref()),
-    };
+    let preview = submit_preview(super::preview_stream(studio.selected_session_id.as_deref()));
     let intro = nodes::boxed(
         NodeStyle {
             padding_x: Some(24),
             animation: Some(nodes::fade_in()),
-            submit_preview: Some(Box::new(preview)),
+            submit_preview: Some(preview),
             min_viewport_height: Some(520),
             ..Default::default()
         },
@@ -58,6 +51,55 @@ pub(super) fn hero(
             ..Default::default()
         },
         vec![intro, super::dock(composer, extra)],
+    )
+}
+
+fn submit_preview(replacement: UiNode) -> Box<SubmitPreview> {
+    Box::new(SubmitPreview {
+        service: SERVICE.to_owned(),
+        action_id: "send_prompt".to_owned(),
+        field_id: "prompt".to_owned(),
+        text_id: "user-pending".to_owned(),
+        skip_prefix: Some("/".to_owned()),
+        replacement,
+    })
+}
+
+pub(super) fn pending_slot(data: ComposerData<'_>) -> UiNode {
+    let message = if data.running {
+        nodes::row(
+            8,
+            vec![
+                nodes::bold("Follow-up", TextSize::Xs, UiTone::Muted),
+                UiNode::SelectableText {
+                    id: "user-pending".into(),
+                    value: String::new(),
+                    size: TextSize::Sm,
+                    tone: UiTone::Default,
+                },
+            ],
+        )
+    } else {
+        crate::events::preview_message()
+    };
+    let preview = UiNode::Scroll {
+        id: "pending-preview".into(),
+        style: NodeStyle {
+            max_height: Some(120),
+            ..Default::default()
+        },
+        mode: nacho_contracts::ui::ScrollMode::Standard,
+        on_near_start: None,
+        on_near_end: None,
+        children: vec![nodes::centered(782, 0, vec![message])],
+    };
+    nodes::boxed(
+        NodeStyle {
+            key: Some(format!("pending-slot-{:?}", data.providers.session_id)),
+            submit_preview: Some(submit_preview(preview)),
+            ..Default::default()
+        },
+        Vec::new(),
     )
 }
 

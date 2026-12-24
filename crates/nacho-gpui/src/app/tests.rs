@@ -361,3 +361,42 @@ fn unmount_releases_backend_and_stops_polling(cx: &mut TestAppContext) {
     settle(cx, |_| Arc::strong_count(&backend) == 1);
     assert_eq!(backend.updates.load(SeqCst), 1);
 }
+
+#[gpui::test]
+fn a_late_completion_cannot_undo_a_newer_selection(cx: &mut TestAppContext) {
+    let (view, _, cx) = mount(cx);
+    cx.update(|_, cx| {
+        view.update(cx, |app, _| {
+            let root = serde_json::from_value(json!({
+                "type": "dropdown", "id": "menu", "label": "A", "items": [
+                    {"id":"a","label":"A","active":true,"action_id":"set"},
+                    {"id":"b","label":"B","action_id":"set"},
+                    {"id":"c","label":"C","action_id":"set"}
+                ]
+            }))
+            .unwrap();
+            app.ui_root = Some(Arc::new(root));
+            let request = |id: &str| UiActionReq {
+                surface_id: id.into(),
+                service: String::new(),
+                plugin_id: String::new(),
+                action_id: "set".into(),
+                payload: serde_json::Value::Null,
+            };
+            let first = app.begin_preview(&request("b"));
+            let second = app.begin_preview(&request("c"));
+            app.previews.finish(first);
+            let root = app.ui_root.as_deref().unwrap();
+            let projected = app.previews.project(root).unwrap();
+            assert!(
+                matches!(projected, nacho_contracts::ui::UiNode::Dropdown { label, items, .. }
+                if label == "C" && items[2].active && !items[0].active)
+            );
+            app.previews.finish(second);
+            assert!(app.previews.project(root).is_none());
+            assert!(
+                matches!(root, nacho_contracts::ui::UiNode::Dropdown { label, .. } if label == "A")
+            );
+        });
+    });
+}

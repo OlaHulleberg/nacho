@@ -99,3 +99,30 @@ fn close_only_dismisses_matching_pending_question() {
     assert_eq!(submit(&host)["ok"], false);
     assert!(host.replies.lock().unwrap().is_empty());
 }
+
+#[test]
+fn choice_and_final_exit_previews_do_not_answer_the_question() {
+    use nacho_contracts::ui::{UiNode, UiPreview, UiSurface, find_ui_node};
+
+    let host = DecisionHost::default();
+    ask(&host, "blocking");
+    let surface: UiSurface = serde_json::from_value(render(&host, "composer_top")).unwrap();
+    let mut request = UiActionReq {
+        surface_id: "decision-option-question-demo-q0-o0".into(),
+        plugin_id: "nacho.decisions".into(),
+        service: services::DECISIONS.into(),
+        action_id: "select_option".into(),
+        payload: Value::Null,
+    };
+    let preview = UiPreview::capture(&surface.root, &request).unwrap();
+    let selected = find_ui_node(&surface.root, &|node| preview.project(node)).unwrap();
+    assert!(matches!(selected, UiNode::Box { .. }));
+    assert!(UiPreview::exit(&surface.root, &request).is_none());
+    request.action_id = "next_step".into();
+    request.surface_id = "decision-next-question-demo".into();
+    assert!(UiPreview::exit(&surface.root, &request).is_some());
+    request.surface_id = "decision-next-other".into();
+    assert!(UiPreview::exit(&surface.root, &request).is_none());
+    assert!(host.replies.lock().unwrap().is_empty());
+    assert_eq!(submit(&host)["ok"], false);
+}

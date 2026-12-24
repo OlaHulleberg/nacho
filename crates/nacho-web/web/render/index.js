@@ -28,6 +28,7 @@ import { renderComposer } from "./composer.js";
  *   hoverTimestamp?: string,
  *   inlineTimestampRow?: UiNode,
  *   submission?: UiActionReq | null,
+ *   previews?: Map<string, import("./preview.js").Preview>,
  *   viewport: Viewport,
  *   layout: LayoutPlan,
  *   overlays: (UiActionReq | null)[],
@@ -334,6 +335,15 @@ export function nodeKey(node) {
  * @returns {VChild}
  */
 export function renderNode(node, ctx) {
+  if (ctx.previews?.size) {
+    for (const preview of ctx.previews.values()) {
+      const next = preview.project(node);
+      if (next) {
+        node = next;
+        break;
+      }
+    }
+  }
   if (node.type === "box" && node.style?.submit_preview && ctx.submission) {
     const replacement = previewNode(node.style.submit_preview, ctx.submission);
     if (replacement) node = replacement;

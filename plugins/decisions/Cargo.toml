@@ -1,6 +1,6 @@
 [package]
 name = "nacho-decisions"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 description = "Durable human decision inbox and ask-user questions for Nacho."

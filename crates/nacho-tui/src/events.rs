@@ -298,7 +298,7 @@ fn activate_hit(state: &mut TuiState, action: HitAction) -> EventOutcome {
             state.open_dropdown = None;
             EventOutcome::Redraw
         }
-        HitAction::DismissOverlay(target) => target.map_or(EventOutcome::None, dispatch_target),
+        HitAction::DismissOverlay(id, target) => dismiss(id, target),
         HitAction::DragWidth(drag) => {
             state.dragging_width = Some(drag);
             EventOutcome::None
@@ -565,11 +565,22 @@ fn apply_scroll(
 
 fn dismiss_top_overlay(state: &mut TuiState) -> EventOutcome {
     for region in state.hit_regions.iter().rev() {
-        if let HitAction::DismissOverlay(target) = &region.action {
-            return target.clone().map_or(EventOutcome::None, dispatch_target);
+        if let HitAction::DismissOverlay(id, target) = &region.action {
+            return dismiss(id.clone(), target.clone());
         }
     }
     EventOutcome::None
+}
+
+fn dismiss(id: String, target: Option<UiActionTarget>) -> EventOutcome {
+    let Some(target) = target else {
+        return EventOutcome::None;
+    };
+    let mut outcome = dispatch_target(target);
+    if let EventOutcome::Dispatch(req) = &mut outcome {
+        req.surface_id = id;
+    }
+    outcome
 }
 
 fn binding_spec(field_id: &str, binding: &ComposerBinding) -> ActionSpec {

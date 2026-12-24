@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use nacho_contracts::ui::{
-    ActionMatch, AnimationEasing, AnimationKind, AnimationSpec, Axis, CompactPane,
+    ActionMatch, ActionPreview, AnimationEasing, AnimationKind, AnimationSpec, Axis, CompactPane,
     CompactPlacement, LayoutTransition, NodeStyle, ScrollMode, SurfaceBg, UiActionTarget, UiNode,
     WidthResize, WindowRegion,
 };
@@ -148,6 +148,7 @@ pub(crate) fn stage(studio: &StudioState, mut main: Vec<UiNode>, mut bar: Vec<Ui
     UiNode::Box {
         style: NodeStyle {
             key: Some(format!("shell-stage-{view}")),
+            action_preview: Some(navigation_preview()),
             compact_pane,
             layout_transition: (!moves_content).then(relocation),
             axis: Axis::Vertical,
@@ -165,6 +166,37 @@ pub(crate) fn stage(studio: &StudioState, mut main: Vec<UiNode>, mut bar: Vec<Ui
         },
         children: main,
     }
+}
+
+fn navigation_preview() -> Box<ActionPreview> {
+    let on = [
+        (SERVICE, "set_view"),
+        (SERVICE, "back"),
+        (SERVICE, "select_session"),
+        ("service.ui.sidebar", "new_thread"),
+        ("service.ui.sidebar", "pick_thread"),
+    ]
+    .into_iter()
+    .map(|(service, action_id)| ActionMatch {
+        service: service.into(),
+        action_id: action_id.into(),
+    })
+    .collect();
+    Box::new(ActionPreview::Navigate {
+        on,
+        placeholder: UiNode::Box {
+            style: NodeStyle {
+                flex_grow: Some(1),
+                align: Some(nacho_contracts::ui::Align::Center),
+                justify: Some(nacho_contracts::ui::Justify::Center),
+                ..Default::default()
+            },
+            children: vec![UiNode::Spinner {
+                label: None,
+                size: Some(22),
+            }],
+        },
+    })
 }
 
 fn back_target(studio: &StudioState) -> Option<UiActionTarget> {

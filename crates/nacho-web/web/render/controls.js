@@ -80,7 +80,7 @@ function renderActionButton(node, ctx) {
   const inDrawer = ctx.inDrawer;
   const audio = keys.flatMap((id) => ctx.state.audio.get(id) ?? []);
   const empty = () => send && fieldIds.length > 0 && (
-    keys.some((id) => ctx.state.voice?.key === id) ||
+    keys.some((id) => ctx.state.voice?.key === id || ctx.state.attachments.get(id)?.some((item) => item.reading)) ||
     (!audio.length && !Object.values(collectFields(ctx.state, keys)).some((value) => value.trim()) && !collectImages(ctx.state, keys).length)
   );
   const fire = async (/** @type {MouseEvent} */ event) => {
