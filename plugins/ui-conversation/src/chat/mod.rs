@@ -56,7 +56,7 @@ struct CachedEventUi {
     files: BTreeMap<String, usize>,
     history: events::History,
     running: bool,
-    events: Arc<[SessionEvent]>,
+    events: Arc<images::EventBuffer>,
 }
 
 struct EventsRenderInputs<'a> {
@@ -75,7 +75,7 @@ struct CacheChunk {
     tail_fp: Option<(usize, u64)>,
     has_events: bool,
     latest_context: Option<(u64, Option<u64>)>,
-    events: Arc<[SessionEvent]>,
+    events: Arc<images::EventBuffer>,
 }
 
 fn build_and_store(
@@ -123,13 +123,13 @@ enum LoadedEvents {
         files: BTreeMap<String, usize>,
         history: events::History,
         running: bool,
-        events: Arc<[SessionEvent]>,
+        events: Arc<images::EventBuffer>,
     },
     Fresh {
         session_id: String,
         fingerprint: (usize, u64),
         tail_fp: Option<(usize, u64)>,
-        events: Arc<[SessionEvent]>,
+        events: Arc<images::EventBuffer>,
     },
 }
 

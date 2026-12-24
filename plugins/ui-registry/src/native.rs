@@ -258,9 +258,13 @@ impl PluginInstance for UiRegistryNativePlugin {
                 return self.serve_update(&host, &input).await;
             }
             let value = request_json(&input)?;
+            let download = method == "dispatch_action" && value["action_id"] == "download_file";
             let output = api::dispatch(&host, service, method, value)
                 .await
                 .map_err(kernel_error)?;
+            if download {
+                return Payload::json(&output);
+            }
             let refresh_meta = method != "dispatch_action";
             self.cache
                 .lock()

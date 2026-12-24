@@ -3,7 +3,7 @@ pub(crate) mod followups;
 use nacho_contracts::file_store::AttachmentRef;
 use nacho_contracts::llm::ImageAttachment;
 use nacho_contracts::services;
-use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq, LogReadRes, LogTailReq};
+use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq, LogReadRes, LogTailQuery, LogTailReq};
 use serde::{Deserialize, Serialize};
 
 use crate::host::{Host, HostError, call_json, call_void, encode};
@@ -64,9 +64,12 @@ pub(crate) async fn last_sequence<H: Host>(host: &H, session_id: &str) -> u64 {
     if session_id == NEW_THREAD {
         return 0;
     }
-    let tail = LogTailReq {
-        stream: format!("session:{session_id}"),
-        limit: 1,
+    let tail = LogTailQuery {
+        tail: LogTailReq {
+            stream: format!("session:{session_id}"),
+            limit: 1,
+        },
+        sequence_only: true,
     };
     if let Ok(log) = call_json::<_, _, LogReadRes>(host, services::STORAGE, "log_tail", &tail).await
     {

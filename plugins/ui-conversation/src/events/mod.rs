@@ -5,6 +5,7 @@ mod patch;
 pub(crate) mod subagents;
 mod timestamps;
 mod tool_icons;
+pub(crate) mod tool_images;
 mod tools;
 mod turns;
 
@@ -356,15 +357,9 @@ fn push_tool_images(calls: &[&SessionEvent], tools: &ToolIndex, rows: &mut Vec<U
     let Some(&first) = results.peek() else {
         return;
     };
-    let images: Vec<_> = results
-        .flat_map(|event| payload_images(&event.payload["result"]))
-        .collect();
+    let images: Vec<_> = results.flat_map(tool_images::previews).collect();
     if !images.is_empty() {
-        let gallery = UiNode::ImageGallery {
-            id: tools.ui_id(calls[0], "tool-imgs"),
-            images,
-            thumb_size: Some(112),
-        };
+        let gallery = tool_images::group(tools.ui_id(calls[0], "tool-imgs"), images);
         rows.push(stamp(first, gallery));
     }
 }

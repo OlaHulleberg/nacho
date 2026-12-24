@@ -62,3 +62,104 @@ fn bad_refresh_keeps_last_good_history_and_can_retry_without_sending_a_turn() {
     assert!(!recovered.contains("retry_history"));
     assert!(recovered.contains("history-stale-2-end"));
 }
+
+fn image_request(value: &serde_json::Value) -> Option<&serde_json::Value> {
+    if value["history_image"].is_u64() {
+        return Some(value);
+    }
+    match value {
+        serde_json::Value::Object(map) => map.values().find_map(image_request),
+        serde_json::Value::Array(items) => items.iter().find_map(image_request),
+        _ => None,
+    }
+}
+
+fn seed_images(host: &FakeHost, data: &str) {
+    host.seed_studio(json!({"selected_session_id":"sess-tools"}));
+    let mut pair = Vec::new();
+    for i in 0..8 {
+        let call = json!({"call_id":format!("read-{i}"),"name":"read_file","arguments":{"path":"shot.png"}});
+        let image = json!({
+            "id":format!("file-{i}"),"name":"shot.png","mime_type":"image/png",
+            "size_bytes":data.len()/4*3,"data_base64":data,
+        });
+        let result = json!({"call_id":call["call_id"],"ok":true,"result":{"images":[image]}});
+        pair.push(tool_event(2 * i + 1, "tool_call", call));
+        pair.push(tool_event(2 * i + 2, "tool_result", result));
+    }
+    host.events
+        .lock()
+        .unwrap()
+        .insert("sess-tools".into(), pair);
+}
+
+#[test]
+fn image_heavy_history_uses_small_previews_and_only_reads_the_delta() {
+    let _guard = super::RENDER_LOCK.lock().unwrap();
+    let host = FakeHost::default();
+    let data = "ABCD".repeat(256 * 1024);
+    seed_images(&host, &data);
+    let tree = render(&host);
+    assert_eq!(tree.matches("history_image").count(), 8);
+    assert!(!tree.contains(&data[..64]));
+    assert!(tree.len() < 128 * 1024);
+    println!(
+        "{} bytes of encoded images, {} bytes in the entire UI",
+        data.len() * 8,
+        tree.len()
+    );
+    host.page_requests.lock().unwrap().clear();
+    append(&host, "sess-tools", 17);
+    let updated = render(&host);
+    println!("UI after append: {} bytes", updated.len());
+    assert!(updated.contains("history-sess-tools-17-end"));
+    assert_eq!(updated.matches("history_image").count(), 8);
+    assert_eq!(*host.page_requests.lock().unwrap(), [(16, Some(16))]);
+    host.page_requests.lock().unwrap().clear();
+    render(&host);
+    assert!(host.page_requests.lock().unwrap().is_empty());
+    let value = serde_json::from_str(&updated).unwrap();
+    let mut payload = image_request(&value).unwrap().clone();
+    let seq = payload["history_image"].as_u64().unwrap();
+    let result = action(&host, "download_file", payload.clone());
+    assert!(result.ok);
+    assert_eq!(
+        result.data["download"]["bytes_base64"].as_str(),
+        Some(data.as_str())
+    );
+    assert_eq!(*host.page_requests.lock().unwrap(), [(seq - 1, Some(1))]);
+    host.seed_studio(json!({"selected_session_id":"elsewhere"}));
+    assert!(!action(&host, "download_file", payload.clone()).ok);
+    host.seed_studio(json!({"selected_session_id":"sess-tools"}));
+    payload["id"] = json!("wrong-file");
+    assert!(!action(&host, "download_file", payload).ok);
+}
+
+#[test]
+fn new_uploads_restore_without_duplicate_images_or_reloading_history() {
+    let _guard = super::RENDER_LOCK.lock().unwrap();
+    let host = FakeHost::default();
+    host.seed_studio(json!({"selected_session_id":"uploads"}));
+    for seq in 1..=3 {
+        let payload = json!({
+            "content":format!("message-{seq}"),
+            "attachments":[{
+                "id":format!("upload-{seq}"), "name":"upload.png",
+                "mime_type":"image/png", "size_bytes":4
+            }]
+        });
+        host.events
+            .lock()
+            .unwrap()
+            .entry("uploads".into())
+            .or_default()
+            .push(SessionEvent {
+                session_id: "uploads".into(),
+                ..tool_event(seq, "user_message", payload)
+            });
+        host.page_requests.lock().unwrap().clear();
+        let tree = render(&host);
+        assert_eq!(tree.matches("YWJjZA==").count(), seq as usize);
+        assert_eq!(*host.page_requests.lock().unwrap(), [(seq - 1, Some(16))]);
+    }
+}

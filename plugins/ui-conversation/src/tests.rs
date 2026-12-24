@@ -77,6 +77,7 @@ impl FakeHost {
             (services::SESSION, "fork_session") => self.fork_session(input),
             (services::SESSION, "get_events") => self.get_events(input),
             (services::STORAGE, "log_tail") => self.log_tail(input),
+            (services::FILE_STORE, _) => Self::file_store(method, input),
             (services::WORKSPACE, "snapshot") => Ok(json!({ "files": {} })),
             (services::KERNEL_CONTROL, "status") => Ok(self.kernel()),
             (services::KERNEL_CONTROL, "enable_plugin") => Ok(json!({ "enabled": true })),
@@ -123,6 +124,17 @@ impl FakeHost {
                 .ok_or_else(|| HostError::new("service_not_found", "devtools missing")),
             (services::BROWSER_AUTH, "open_url") => Ok(json!({ "opened": true })),
             _ => Err(HostError::new("unknown", format!("unknown call {service}.{method}"))),
+        }
+    }
+
+    fn file_store(method: &str, input: Value) -> Result<Value, HostError> {
+        match method {
+            "get_meta" => Ok(json!({
+                "id":input["id"], "name":"upload.png", "mime_type":"image/png",
+                "size_bytes":4, "scope_id":"uploads", "created_at_ms":0
+            })),
+            "read_bytes" => Ok(json!({"size_bytes":4,"bytes_base64":"YWJjZA=="})),
+            _ => Err(HostError::new("unknown", "unknown file method")),
         }
     }
 
@@ -411,11 +423,16 @@ impl FakeHost {
     }
 
     fn log_tail(&self, input: Value) -> Result<Value, HostError> {
-        let req: nacho_contracts::storage::LogTailReq = decode(input)?;
+        let query: nacho_contracts::storage::LogTailQuery = decode(input)?;
+        let req = query.tail;
         let id = req.stream.strip_prefix("session:").unwrap_or_default();
         let events = self.events.lock().unwrap_or_else(|err| err.into_inner());
         let entries: Vec<_> = events.get(id).and_then(|log| log.last())
-            .map(|e| json!({"seq":e.seq, "data":{"kind":e.kind,"payload":e.payload}}))
+            .map(|e| if query.sequence_only {
+                json!({"seq":e.seq, "data":null})
+            } else {
+                json!({"seq":e.seq, "data":{"kind":e.kind,"payload":e.payload}})
+            })
             .into_iter().collect();
         Ok(json!({"entries":entries}))
     }

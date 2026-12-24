@@ -301,9 +301,13 @@ impl PluginInstance for ConversationNativePlugin {
                 return self.render_cached(&host).await;
             }
             let value = request_json(&input)?;
+            let download = method == "ui_action" && value["action_id"] == "download_file";
             let output = api::dispatch(&host, service, method, value)
                 .await
                 .map_err(kernel_error)?;
+            if download {
+                return Payload::json(&output);
+            }
             self.cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

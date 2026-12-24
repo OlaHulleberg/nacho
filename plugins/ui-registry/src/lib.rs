@@ -18,3 +18,6 @@ mod store;
 mod sync;
 #[cfg(feature = "native")]
 pub use native::UiRegistryNativePlugin;
+
+#[cfg(all(test, feature = "native"))]
+mod tests;
