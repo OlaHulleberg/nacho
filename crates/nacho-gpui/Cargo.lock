@@ -5049,7 +5049,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-gpui"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "base64 0.23.1",
  "chrono",
