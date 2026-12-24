@@ -143,11 +143,8 @@ async fn get_events<S: Store + Sync>(
     let entries = if let Some(before_seq) = query.before_seq {
         let limit = request.limit.unwrap_or(100);
         store
-            .log_tail(&stream, Some(before_seq), limit)
+            .log_read_before(&stream, request.after_seq, before_seq, limit)
             .await?
-            .into_iter()
-            .filter(|entry| entry.seq > request.after_seq)
-            .collect()
     } else {
         store
             .log_read_all(&stream, request.after_seq, request.limit)

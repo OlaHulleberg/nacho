@@ -1567,6 +1567,9 @@ fn stream(
         append_live_items(&mut children, live_items);
     }
     key_messages(&mut children);
+    if let Some(before_seq) = earliest_older_seq {
+        children.insert(0, history_loading_row(before_seq));
+    }
     let inner = nodes::centered(782, 18, children);
     let on_near_start = earliest_older_seq.and_then(|before_seq| {
         let sid = session_id?;
@@ -1596,6 +1599,23 @@ fn stream(
         on_near_end: None,
         children: vec![inner],
     }
+}
+
+fn history_loading_row(before_seq: u64) -> UiNode {
+    nodes::boxed(
+        NodeStyle {
+            key: Some(format!("history-loading-before-{before_seq}")),
+            axis: Axis::Horizontal,
+            justify: Some(Justify::Center),
+            align: Some(Align::Center),
+            height: Some(44),
+            ..NodeStyle::default()
+        },
+        vec![UiNode::Spinner {
+            label: Some("Loading earlier messages…".to_owned()),
+            size: Some(14),
+        }],
+    )
 }
 
 fn key_messages(history: &mut [UiNode]) {

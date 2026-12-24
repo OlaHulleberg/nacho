@@ -32,8 +32,9 @@ import { DRAWER_BREAKPOINT, GRID_MIN_CELL, SPLIT_BREAKPOINT, consumeLongPress, l
 const SIDE_PANEL_MIN = 160;
 const STAGE_MIN = 260;
 const TOPBAR_MAX_HEIGHT = 64;
-const BOUNDARY_TRIGGER_PX = 240;
-const BOUNDARY_REARM_PX = 400;
+const BOUNDARY_TRIGGER_PX = 900;
+const BOUNDARY_REARM_EXTRA_PX = 320;
+const BOUNDARY_RETRY_COOLDOWN_MS = 3000;
 const PIN_TOLERANCE_PX = 32;
 
 /** @type {LayoutPlan} */
@@ -847,23 +848,34 @@ function renderClickable(node, ctx) {
  * @param {RenderCtx} ctx
  */
 function checkBoundaries(node, el, ctx) {
+  if (el.clientHeight <= 0) return;
   const state = scrollState(ctx.state, node.id);
   const maxY = el.scrollHeight - el.clientHeight;
-  if (maxY <= 0) return;
+  const triggerPx = Math.max(BOUNDARY_TRIGGER_PX, el.clientHeight * 1.5);
+  const rearmPx = triggerPx + BOUNDARY_REARM_EXTRA_PX;
   const pos = Math.max(0, el.scrollTop);
   if (node.on_near_start) {
-    if (pos <= BOUNDARY_TRIGGER_PX && !state.nearStartFired) {
-      state.nearStartFired = true;
-      void ctx.dispatch(targetRequest(node.on_near_start, node.id), { background: true });
-    } else if (pos > BOUNDARY_REARM_PX) {
-      state.nearStartFired = false;
+    const nearTop = maxY <= 0 || pos <= triggerPx;
+    if (nearTop) {
+      const cursorKey = JSON.stringify(node.on_near_start.payload ?? null);
+      const now = performance.now();
+      const inFlight = state.nearStartKey === cursorKey && now - (state.nearStartAt ?? 0) < BOUNDARY_RETRY_COOLDOWN_MS;
+      if (!inFlight) {
+        state.nearStartKey = cursorKey;
+        state.nearStartAt = now;
+        void ctx.dispatch(targetRequest(node.on_near_start, node.id), { background: true });
+      }
+    } else if (pos > rearmPx) {
+      state.nearStartKey = null;
     }
+  } else {
+    state.nearStartKey = null;
   }
-  if (node.on_near_end) {
-    if (pos + BOUNDARY_TRIGGER_PX >= maxY && !state.nearEndFired) {
+  if (maxY > 0 && node.on_near_end) {
+    if (pos + triggerPx >= maxY && !state.nearEndFired) {
       state.nearEndFired = true;
       void ctx.dispatch(targetRequest(node.on_near_end, node.id), { background: true });
-    } else if (pos + BOUNDARY_REARM_PX < maxY) {
+    } else if (pos + rearmPx < maxY) {
       state.nearEndFired = false;
     }
   }
@@ -952,6 +964,7 @@ function renderScroll(node, ctx) {
             if (rows[mid].getBoundingClientRect().bottom <= edge) low = mid + 1;
             else high = mid;
           }
+          if (low === 0 && rows.length > 1 && rows[0].querySelector(".n-spinner")) low = 1;
           const row = rows[low];
           if (row) anchor = { row, top: row.getBoundingClientRect().top };
         },
