@@ -257,14 +257,20 @@ async fn verify_plugins_and_events(k: &Kernel) {
         get(k, "runtime_cf", &key).await["pending"]["plug"]["version"],
         "1"
     );
-    let events = call(
-        k,
-        services::SESSION,
-        "get_events",
-        json!({"session_id":"s","after_seq":0}),
-    )
-    .await;
-    assert_eq!(events["events"][0]["payload"]["content"], "hello");
+    let events = || {
+        call(
+            k,
+            services::SESSION,
+            "get_events",
+            json!({"session_id":"s","after_seq":0}),
+        )
+    };
+    assert_eq!(events().await["events"], json!([]));
+    let mut studio = get(k, "ui_state", "studio").await;
+    studio["selected_session_id"] = json!("s");
+    put(k, "ui_state", "studio", studio).await;
+    assert_eq!(action(k, "sync_now").await["pushed"], 0);
+    assert_eq!(events().await["events"][0]["payload"]["content"], "hello");
 }
 
 async fn reject_early_push(state: &Shared, base: &str) {

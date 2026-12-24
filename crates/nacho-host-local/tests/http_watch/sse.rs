@@ -60,7 +60,7 @@ fn frame(value: Value) -> String {
 }
 
 async fn page(uri: Uri, headers: HeaderMap) -> Json<Value> {
-    assert_eq!(uri.query(), Some("after_seq=0&limit=1"));
+    assert_eq!(uri.query(), Some("after_seq=0&limit=1&max_bytes=4194304"));
     assert_eq!(headers["x-test"], "yes");
     Json(json!({"events":[{"session_id":"s","seq":1,"kind":"message","payload":"from replay"}]}))
 }

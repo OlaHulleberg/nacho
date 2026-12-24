@@ -61,6 +61,34 @@ mod tests {
     }
 
     #[test]
+    fn serialized_updates_require_the_building_client_context() {
+        let mut cache = RegistryCache::new();
+        cache.start_version_block(1).unwrap();
+        let desktop = UiClientContext {
+            os: "linux".into(),
+            ..Default::default()
+        };
+        let mobile = UiClientContext {
+            os: "android".into(),
+            ..Default::default()
+        };
+        let version = snapshot(&mut cache, &desktop);
+        for since in [None, Some(version)] {
+            assert!(
+                cache
+                    .try_get_update_bytes(since, false, Some(&desktop))
+                    .is_some()
+            );
+            assert!(
+                cache
+                    .try_get_update_bytes(since, false, Some(&mobile))
+                    .is_none()
+            );
+            assert!(cache.try_get_update_bytes(since, false, None).is_none());
+        }
+    }
+
+    #[test]
     fn pooled_guests_never_acknowledge_or_patch_another_instances_version() {
         let mut first = RegistryCache::new();
         let mut second = RegistryCache::new();
@@ -78,9 +106,6 @@ mod tests {
         let a = snapshot(&mut first, &mobile);
         let b = snapshot(&mut second, &desktop);
         assert!(b > a);
-        assert!(second.try_get_update_bytes(Some(b), false, Some(&mobile)).is_none());
-        assert!(second.try_get_update_bytes(None, false, Some(&mobile)).is_none());
-        assert!(second.try_get_update_bytes(Some(b), false, Some(&desktop)).is_some());
         assert!(matches!(
             second.try_get_update(Some(a), false, Some(&desktop)),
             Some(UiUpdateRes::Snapshot { .. })
