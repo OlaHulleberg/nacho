@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
-use js_sys::{Array, Object, Promise, Uint8Array};
+use js_sys::{Array, Promise};
 use nacho_contracts::exec::{ExecRequest, ExecResult, ExecWorkspaceReq, ExecWorkspaceRes};
 use nacho_contracts::services;
 use nacho_contracts::storage::{
@@ -21,7 +21,8 @@ use crate::container_cf::{await_js, call_js, lookup_binding};
 use crate::workspace_ops;
 
 use super::{
-    CfExecRouterPlugin, EXEC_URL, LOADER_BINDING, error_exec_result, json_failure, plugin_err, set,
+    CfExecRouterPlugin, EXEC_URL, LOADER_BINDING, error_exec_result, json_failure, loader_options,
+    plugin_err,
 };
 
 const ISOLATE_JS_MODULE: &str = "nacho-isolate.js";
@@ -153,25 +154,13 @@ fn isolate_worker_id() -> &'static str {
 }
 
 fn isolate_loader_options() -> Result<JsValue, KernelError> {
-    let modules = Object::new();
-    set(&modules, ISOLATE_JS_MODULE, &JsValue::from_str(ISOLATE_JS))?;
-    let wasm = Object::new();
-    let buffer = Uint8Array::from(ISOLATE_WASM).buffer();
-    set(&wasm, "wasm", &buffer.into())?;
-    set(&modules, ISOLATE_WASM_MODULE, &wasm.into())?;
-    let options = Object::new();
-    set(
-        &options,
-        "compatibilityDate",
-        &JsValue::from_str(super::COMPATIBILITY_DATE),
-    )?;
-    set(
-        &options,
-        "mainModule",
-        &JsValue::from_str(ISOLATE_JS_MODULE),
-    )?;
-    set(&options, "modules", &modules.into())?;
-    Ok(options.into())
+    loader_options(
+        ISOLATE_JS_MODULE,
+        ISOLATE_JS,
+        ISOLATE_WASM_MODULE,
+        ISOLATE_WASM,
+    )
+    .map(Into::into)
 }
 
 fn isolate_json_request(body: &str) -> Result<Request, KernelError> {
