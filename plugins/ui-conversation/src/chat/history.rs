@@ -2,23 +2,30 @@ use std::sync::Arc;
 
 use nacho_contracts::services;
 use nacho_contracts::session::{GetEventsQuery, GetEventsReq, GetEventsRes, SessionEvent};
-use nacho_contracts::storage::{LogTailQuery, LogTailReq};
+use nacho_contracts::storage::{
+    KvGetReq, KvGetRes, KvMutation, KvPutReq, LogTailQuery, LogTailReq,
+};
 use nacho_contracts::ui::{NodeStyle, TextSize, UiNode, UiTone};
 use serde::Deserialize;
+use serde_json::json;
 
 use super::{
     LoadedEvents, cached_events, cached_events_by_raw, events_cache, fnv1a_64, images,
     replace_cached_events,
 };
-use crate::host::Host;
+use crate::events;
+use crate::host::{Host, call_json};
 use crate::manifest::SERVICE;
 use crate::nodes::{self, Action};
 
 const PAGE: usize = 16;
-const INITIAL_TAIL_EVENTS: usize = 64;
-const OLDER_PAGE_EVENTS: usize = 64;
-const MAX_TURN_SNAP_EXTRA: usize = 128;
+const INITIAL_TAIL_THRESHOLD: u64 = 64;
+const FETCH_CHUNK_EVENTS: usize = 128;
+const INITIAL_TARGET_VISIBLE: usize = 10;
+const OLDER_TARGET_VISIBLE: usize = 12;
+const MAX_STEP_RAW_EVENTS: usize = 640;
 const REGROW_THRESHOLD_BYTES: usize = 1024 * 1024;
+const WINDOW_NAMESPACE: &str = "ui_conv_window";
 type Fingerprint = (usize, u64);
 
 struct Tail {
@@ -34,6 +41,39 @@ struct TailResponse {
 #[derive(Deserialize)]
 struct Sequence {
     seq: u64,
+}
+
+async fn load_window_floor(host: &impl Host, id: &str) -> Option<u64> {
+    let req = KvGetReq {
+        namespace: WINDOW_NAMESPACE.to_owned(),
+        key: id.to_owned(),
+    };
+    call_json::<_, _, KvGetRes>(host, services::STORAGE, "kv_get", &req)
+        .await
+        .ok()?
+        .value?
+        .as_u64()
+        .filter(|&seq| seq >= 1)
+}
+
+async fn save_window_floor(host: &impl Host, id: &str, earliest_seq: u64) {
+    let req = KvPutReq {
+        namespace: WINDOW_NAMESPACE.to_owned(),
+        key: id.to_owned(),
+        value: json!(earliest_seq.max(1)),
+    };
+    let _ = call_json::<_, _, serde_json::Value>(
+        host,
+        services::STORAGE,
+        "kv_put",
+        &KvMutation::ephemeral(req),
+    )
+    .await;
+}
+
+fn is_visible_message(event: &SessionEvent) -> bool {
+    (event.kind == "user_message" && !events::is_internal_wakeup(event))
+        || event.kind == "assistant_message"
 }
 
 async fn tail(host: &impl Host, id: &str) -> Option<Tail> {
@@ -136,36 +176,42 @@ async fn fetch_before_adaptive(
     }
 }
 
-async fn snap_to_turn_start(
+fn combine_fp(base: Fingerprint, bytes: usize, hash: u64) -> Fingerprint {
+    (base.0.saturating_add(bytes), base.1.rotate_left(7) ^ hash)
+}
+
+async fn fetch_visible_window_before(
     host: &impl Host,
     id: &str,
-    mut events: Vec<SessionEvent>,
-    mut fingerprint: Fingerprint,
-) -> (Vec<SessionEvent>, Fingerprint) {
-    let mut extra = 0usize;
-    while extra < MAX_TURN_SNAP_EXTRA {
-        let Some(first) = events.first() else {
-            break;
-        };
-        if first.seq <= 1 || first.kind == "user_message" {
-            break;
-        }
-        let before_seq = first.seq;
-        let Some((mut older, (bytes, hash))) =
-            fetch_before_adaptive(host, id, before_seq, OLDER_PAGE_EVENTS).await
+    upper_exclusive: u64,
+    target_visible: usize,
+) -> Option<(Vec<SessionEvent>, Fingerprint)> {
+    let mut events: Vec<SessionEvent> = Vec::new();
+    let mut fp = (0, 0);
+    let mut cursor = upper_exclusive;
+    let mut visible = 0usize;
+    while cursor > 1 && events.len() < MAX_STEP_RAW_EVENTS {
+        let Some((mut chunk, (bytes, hash))) =
+            fetch_before_adaptive(host, id, cursor, FETCH_CHUNK_EVENTS).await
         else {
             break;
         };
-        if older.is_empty() || older.last().is_some_and(|ev| ev.seq >= before_seq) {
+        if chunk.is_empty() || chunk.last().is_some_and(|ev| ev.seq >= cursor) {
             break;
         }
-        extra = extra.saturating_add(older.len());
-        fingerprint.0 = fingerprint.0.saturating_add(bytes);
-        fingerprint.1 = fingerprint.1.rotate_left(7) ^ hash;
-        older.extend(events);
-        events = older;
+        visible = visible.saturating_add(chunk.iter().filter(|ev| is_visible_message(ev)).count());
+        fp = combine_fp(fp, bytes, hash);
+        cursor = chunk[0].seq;
+        chunk.extend(events);
+        events = chunk;
+        let on_turn_start = events
+            .first()
+            .is_some_and(|ev| ev.seq <= 1 || ev.kind == "user_message");
+        if visible >= target_visible && on_turn_start {
+            break;
+        }
     }
-    (events, fingerprint)
+    (!events.is_empty()).then_some((events, fp))
 }
 
 async fn read_tail_window(
@@ -173,12 +219,27 @@ async fn read_tail_window(
     id: &str,
     tail_seq: u64,
 ) -> Option<(Vec<SessionEvent>, Fingerprint)> {
-    let (batch, (bytes, hash)) =
-        fetch_before_adaptive(host, id, tail_seq.saturating_add(1), INITIAL_TAIL_EVENTS).await?;
-    if batch.last().map(|ev| ev.seq) != Some(tail_seq) {
+    let (events, fp) = fetch_visible_window_before(
+        host,
+        id,
+        tail_seq.saturating_add(1),
+        INITIAL_TARGET_VISIBLE,
+    )
+    .await?;
+    if events.last().map(|ev| ev.seq) != Some(tail_seq) {
         return None;
     }
-    Some(snap_to_turn_start(host, id, batch, (bytes, hash)).await)
+    Some((events, fp))
+}
+
+async fn read_range(
+    host: &impl Host,
+    id: &str,
+    from_seq_inclusive: u64,
+    through_seq_inclusive: u64,
+) -> Option<(Vec<SessionEvent>, Fingerprint)> {
+    let after = from_seq_inclusive.saturating_sub(1);
+    read(host, id, Some(through_seq_inclusive), after, (0, 0)).await
 }
 
 async fn read(
@@ -201,8 +262,7 @@ async fn read(
         if let Some(end) = through {
             batch.retain(|event| event.seq <= end);
         }
-        fingerprint.0 = fingerprint.0.saturating_add(bytes);
-        fingerprint.1 = fingerprint.1.rotate_left(7) ^ hash;
+        fingerprint = combine_fp(fingerprint, bytes, hash);
         let Some(last) = batch.last() else {
             return through.is_none().then_some((events, fingerprint));
         };
@@ -240,15 +300,54 @@ fn prefix(id: &str, through: Option<u64>) -> Option<Prefix> {
     })
 }
 
-async fn refresh(host: &impl Host, id: &str, tail: Option<Tail>) -> Option<LoadedEvents> {
-    let through = tail.as_ref().map(|t| t.seq);
-    let tail_fp = tail.map(|t| t.fingerprint);
-    let prefix = prefix(id, through);
-    if prefix.is_none()
-        && let Some(tail_seq) = through.filter(|&seq| seq > INITIAL_TAIL_EVENTS as u64)
-        && let Some((window, fingerprint)) = read_tail_window(host, id, tail_seq).await
+async fn expand_cached_to_floor(
+    host: &impl Host,
+    id: &str,
+    desired_floor: u64,
+    tail_fp: Option<Fingerprint>,
+) -> Option<LoadedEvents> {
+    let (existing, earliest_seq, fp) = {
+        let guard = events_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let cached = guard.iter().find(|entry| entry.session_id == id)?;
+        if cached.tail_fp != tail_fp || cached.earliest_seq <= desired_floor {
+            return None;
+        }
+        (
+            Arc::clone(&cached.events),
+            cached.earliest_seq,
+            cached.fingerprint,
+        )
+    };
+    let (older, (bytes, hash)) =
+        read_range(host, id, desired_floor, earliest_seq.saturating_sub(1)).await?;
+    if older.is_empty() || older.last().is_some_and(|ev| ev.seq >= earliest_seq) {
+        return None;
+    }
+    let new_earliest = older.first().map_or(desired_floor, |ev| ev.seq);
+    let next_fp = combine_fp(fp, bytes, hash);
+    let merged = Arc::new(images::EventBuffer::prepend(host, older, &existing).await);
+    replace_cached_events(id, new_earliest, next_fp, Arc::clone(&merged));
+    Some(LoadedEvents::Fresh {
+        session_id: id.to_owned(),
+        earliest_seq: new_earliest,
+        fingerprint: next_fp,
+        tail_fp,
+        events: merged,
+    })
+}
+
+async fn load_windowed_initial(
+    host: &impl Host,
+    id: &str,
+    tail_seq: u64,
+    desired_floor: Option<u64>,
+    tail_fp: Option<Fingerprint>,
+) -> Option<LoadedEvents> {
+    if let Some(floor) = desired_floor.filter(|&f| f > 1 && f <= tail_seq)
+        && let Some((window, fingerprint)) = read_range(host, id, floor, tail_seq).await
+        && window.last().map(|ev| ev.seq) == Some(tail_seq)
     {
-        let earliest_seq = window.first().map_or(1, |ev| ev.seq);
+        let earliest_seq = window.first().map_or(floor, |ev| ev.seq);
         let events = images::EventBuffer::extend(host, None, window).await;
         return Some(LoadedEvents::Fresh {
             session_id: id.to_owned(),
@@ -257,6 +356,39 @@ async fn refresh(host: &impl Host, id: &str, tail: Option<Tail>) -> Option<Loade
             tail_fp,
             events: events.into(),
         });
+    }
+    if desired_floor != Some(1)
+        && let Some((window, fingerprint)) = read_tail_window(host, id, tail_seq).await
+    {
+        let earliest_seq = window.first().map_or(1, |ev| ev.seq);
+        save_window_floor(host, id, earliest_seq).await;
+        let events = images::EventBuffer::extend(host, None, window).await;
+        return Some(LoadedEvents::Fresh {
+            session_id: id.to_owned(),
+            earliest_seq,
+            fingerprint,
+            tail_fp,
+            events: events.into(),
+        });
+    }
+    None
+}
+
+async fn refresh(
+    host: &impl Host,
+    id: &str,
+    tail: Option<Tail>,
+    desired_floor: Option<u64>,
+) -> Option<LoadedEvents> {
+    let through = tail.as_ref().map(|t| t.seq);
+    let tail_fp = tail.map(|t| t.fingerprint);
+    let prefix = prefix(id, through);
+    if prefix.is_none()
+        && let Some(tail_seq) = through.filter(|&seq| seq > INITIAL_TAIL_THRESHOLD)
+        && let Some(loaded) =
+            load_windowed_initial(host, id, tail_seq, desired_floor, tail_fp).await
+    {
+        return Some(loaded);
     }
     let (cursor, initial) = prefix
         .as_ref()
@@ -285,31 +417,37 @@ async fn refresh(host: &impl Host, id: &str, tail: Option<Tail>) -> Option<Loade
 }
 
 pub(super) async fn load_older(host: &impl Host, id: &str, requested_before: u64) -> Option<u64> {
-    let (existing, earliest_seq, fingerprint) = {
+    let cached = {
         let guard = events_cache().lock().unwrap_or_else(|e| e.into_inner());
-        let cached = guard.iter().find(|entry| entry.session_id == id)?;
-        if cached.earliest_seq <= 1 || cached.earliest_seq < requested_before {
-            return None;
-        }
-        (
-            Arc::clone(&cached.events),
-            cached.earliest_seq,
-            cached.fingerprint,
-        )
+        guard
+            .iter()
+            .find(|entry| entry.session_id == id)
+            .map(|entry| (Arc::clone(&entry.events), entry.earliest_seq, entry.fingerprint))
     };
-    let (batch, (bytes, hash)) =
-        fetch_before_adaptive(host, id, earliest_seq, OLDER_PAGE_EVENTS).await?;
-    if batch.is_empty() || batch.last().is_some_and(|ev| ev.seq >= earliest_seq) {
+    let stored_floor = load_window_floor(host, id).await;
+    let current_earliest = match (cached.as_ref().map(|c| c.1), stored_floor) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => requested_before,
+    };
+    if current_earliest <= 1 || current_earliest < requested_before {
         return None;
     }
-    let combined_fp = (
-        fingerprint.0.saturating_add(bytes),
-        fingerprint.1.rotate_left(7) ^ hash,
-    );
-    let (older, next_fp) = snap_to_turn_start(host, id, batch, combined_fp).await;
+    let (older, (bytes, hash)) =
+        fetch_visible_window_before(host, id, current_earliest, OLDER_TARGET_VISIBLE).await?;
+    if older.is_empty() || older.last().is_some_and(|ev| ev.seq >= current_earliest) {
+        return None;
+    }
     let new_earliest = older.first().map_or(1, |ev| ev.seq);
-    let merged = images::EventBuffer::prepend(host, older, &existing).await;
-    replace_cached_events(id, new_earliest, next_fp, merged.into());
+    save_window_floor(host, id, new_earliest).await;
+    if let Some((existing, cached_earliest, fp)) = cached
+        && cached_earliest == current_earliest
+    {
+        let next_fp = combine_fp(fp, bytes, hash);
+        let merged = images::EventBuffer::prepend(host, older, &existing).await;
+        replace_cached_events(id, new_earliest, next_fp, merged.into());
+    }
     Some(new_earliest)
 }
 
@@ -317,14 +455,20 @@ pub(super) async fn load(host: &impl Host, id: Option<&str>) -> (LoadedEvents, O
     let Some(id) = id else {
         return (LoadedEvents::Empty, None);
     };
-    let tail = tail(host, id).await;
+    let (tail, desired_floor) = super::join2(tail(host, id), load_window_floor(host, id)).await;
     let tail_fp = tail.as_ref().map(|tail| tail.fingerprint);
     if tail_fp.is_some()
         && let Some(cached) = cached_events(id, tail_fp)
     {
+        if let Some(floor) = desired_floor
+            && cached.earliest_older_seq().is_some_and(|cur| floor < cur)
+            && let Some(expanded) = expand_cached_to_floor(host, id, floor, tail_fp).await
+        {
+            return (expanded, None);
+        }
         return (cached, None);
     }
-    let Some(loaded) = refresh(host, id, tail).await else {
+    let Some(loaded) = refresh(host, id, tail, desired_floor).await else {
         return (
             cached_events(id, None).unwrap_or(LoadedEvents::Empty),
             Some(notice()),

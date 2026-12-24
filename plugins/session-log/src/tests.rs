@@ -20,6 +20,7 @@ struct Fake {
     batch_enabled: bool,
     batch_calls: usize,
     reject_compares: usize,
+    legacy_tail: u8,
     fail_delete: bool,
 }
 
@@ -175,7 +176,12 @@ impl Store for FakeStore {
         before_seq: Option<u64>,
         limit: usize,
     ) -> Result<Vec<LogEntry>, Fault> {
-        let entries = self.with(|state| state.logs.get(stream).cloned().unwrap_or_default());
+        let (entries, legacy) = self.with(|state| {
+            (
+                state.logs.get(stream).cloned().unwrap_or_default(),
+                state.legacy_tail,
+            )
+        });
         let mut filtered: Vec<LogEntry> = entries
             .into_iter()
             .enumerate()
@@ -183,7 +189,7 @@ impl Store for FakeStore {
                 seq: index as u64 + 1,
                 data,
             })
-            .filter(|entry| before_seq.is_none_or(|upper| entry.seq < upper))
+            .filter(|entry| legacy != 0 || before_seq.is_none_or(|upper| entry.seq < upper))
             .collect();
         let start = filtered.len().saturating_sub(limit);
         filtered.drain(..start);
@@ -286,4 +292,30 @@ fn get_events_before_seq_returns_ascending_tail_window() {
         .map(|ev| ev["seq"].as_u64().unwrap())
         .collect();
     assert_eq!(seqs, [5, 6, 7]);
+}
+
+#[test]
+fn get_events_before_seq_falls_back_when_storage_ignores_before_seq() {
+    let store = FakeStore::default();
+    store.with(|state| state.legacy_tail = 1);
+    call(&store, "create_session", &session("s4", "LegacyTail"));
+    for i in 1..=20 {
+        call(
+            &store,
+            "append_event",
+            &json!({"session_id": "s4", "kind": "user_message", "payload": {"n": i}}),
+        );
+    }
+    let page = call(
+        &store,
+        "get_events",
+        &json!({"session_id": "s4", "before_seq": 15, "limit": 5}),
+    );
+    let seqs: Vec<u64> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|ev| ev["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(seqs, [10, 11, 12, 13, 14]);
 }

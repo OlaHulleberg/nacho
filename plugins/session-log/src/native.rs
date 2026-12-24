@@ -209,11 +209,8 @@ impl SessionLogNativePlugin {
         }
         let entries = if let Some(before_seq) = query.before_seq {
             store
-                .log_tail(&stream, Some(before_seq), req.limit.unwrap_or(100))
+                .log_read_before(&stream, req.after_seq, before_seq, req.limit.unwrap_or(100))
                 .await?
-                .into_iter()
-                .filter(|entry| entry.seq > req.after_seq)
-                .collect()
         } else {
             store.log_read_all(&stream, req.after_seq, req.limit).await?
         };

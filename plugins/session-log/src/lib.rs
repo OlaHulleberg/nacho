@@ -84,10 +84,12 @@ impl SessionLogPlugin {
             }
         }
         let entries = if let Some(before_seq) = query.before_seq {
-            poll_once(store.log_tail(&stream, Some(before_seq), req.limit.unwrap_or(100)))??
-                .into_iter()
-                .filter(|entry| entry.seq > req.after_seq)
-                .collect()
+            poll_once(store.log_read_before(
+                &stream,
+                req.after_seq,
+                before_seq,
+                req.limit.unwrap_or(100),
+            ))??
         } else {
             poll_once(store.log_read_all(&stream, req.after_seq, req.limit))??
         };
