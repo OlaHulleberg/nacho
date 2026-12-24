@@ -617,6 +617,9 @@ fn check_boundary_triggers(
     }
     let max_y = f32::from(entry.state.max_offset_for_scrollbar().y);
     let viewport_h = f32::from(entry.state.viewport_bounds().size.height);
+    if viewport_h <= 0.0 {
+        return actions;
+    }
     let trigger_px = (viewport_h * 1.5).max(BOUNDARY_TRIGGER_PX);
     let rearm_px = trigger_px + BOUNDARY_REARM_EXTRA_PX;
     let pos_y = (-f32::from(entry.state.scroll_px_offset_for_scrollbar().y)).max(0.0);

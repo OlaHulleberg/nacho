@@ -848,6 +848,7 @@ function renderClickable(node, ctx) {
  * @param {RenderCtx} ctx
  */
 function checkBoundaries(node, el, ctx) {
+  if (el.clientHeight <= 0) return;
   const state = scrollState(ctx.state, node.id);
   const maxY = el.scrollHeight - el.clientHeight;
   const triggerPx = Math.max(BOUNDARY_TRIGGER_PX, el.clientHeight * 1.5);
