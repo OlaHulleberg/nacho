@@ -82,6 +82,13 @@ pub trait Store {
         limit: Option<usize>,
     ) -> impl Future<Output = Result<Vec<LogEntry>, Fault>> + MaybeSend;
 
+    fn log_tail(
+        &self,
+        stream: &str,
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<LogEntry>, Fault>> + MaybeSend;
+
     fn log_read_all(
         &self,
         stream: &str,
@@ -224,6 +231,24 @@ impl Store for GuestStore {
             limit,
         };
         let response: LogReadRes = self.call("log_read", &request)?;
+        Ok(response.entries)
+    }
+
+    async fn log_tail(
+        &self,
+        stream: &str,
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<LogEntry>, Fault> {
+        let request = nacho_contracts::storage::LogTailQuery {
+            tail: nacho_contracts::storage::LogTailReq {
+                stream: stream.to_owned(),
+                limit,
+            },
+            sequence_only: false,
+            before_seq,
+        };
+        let response: LogReadRes = self.call("log_tail", &request)?;
         Ok(response.entries)
     }
 

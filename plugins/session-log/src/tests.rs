@@ -169,6 +169,27 @@ impl Store for FakeStore {
             .collect())
     }
 
+    async fn log_tail(
+        &self,
+        stream: &str,
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<LogEntry>, Fault> {
+        let entries = self.with(|state| state.logs.get(stream).cloned().unwrap_or_default());
+        let mut filtered: Vec<LogEntry> = entries
+            .into_iter()
+            .enumerate()
+            .map(|(index, data)| LogEntry {
+                seq: index as u64 + 1,
+                data,
+            })
+            .filter(|entry| before_seq.is_none_or(|upper| entry.seq < upper))
+            .collect();
+        let start = filtered.len().saturating_sub(limit);
+        filtered.drain(..start);
+        Ok(filtered)
+    }
+
     async fn emit(&self, topic: &str, data: Value) -> Result<(), Fault> {
         self.with(|state| state.emitted.push((topic.to_owned(), data)));
         Ok(())
@@ -240,4 +261,29 @@ fn project_remote_batch_falls_back_sequentially_when_batch_storage_is_missing() 
     assert_eq!(stored["events"].as_array().unwrap().len(), 2);
     assert_eq!(stored["events"][0]["payload"]["content"], "hello");
     assert_eq!(stored["events"][1]["payload"]["content"], "world");
+}
+
+#[test]
+fn get_events_before_seq_returns_ascending_tail_window() {
+    let store = FakeStore::default();
+    call(&store, "create_session", &session("s3", "Tail"));
+    for i in 1..=10 {
+        call(
+            &store,
+            "append_event",
+            &json!({"session_id": "s3", "kind": "user_message", "payload": {"n": i}}),
+        );
+    }
+    let tail = call(
+        &store,
+        "get_events",
+        &json!({"session_id": "s3", "before_seq": 8, "limit": 3}),
+    );
+    let seqs: Vec<u64> = tail["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|ev| ev["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(seqs, [5, 6, 7]);
 }

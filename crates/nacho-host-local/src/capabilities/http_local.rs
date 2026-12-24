@@ -175,7 +175,11 @@ impl LocalHttpPlugin {
         if tracker.caught_up {
             headers.insert("x-nacho-replay-caught-up".to_owned(), "1".to_owned());
         }
-        let body = String::from_utf8_lossy(&tracker.raw_body).into_owned();
+        let body = if spec.protocol == "nacho-turn" {
+            tracker.turn_response_body()
+        } else {
+            String::from_utf8_lossy(&tracker.raw_body).into_owned()
+        };
         Payload::json(&HttpResponse {
             status,
             headers,
@@ -334,7 +338,7 @@ impl PluginInstance for LocalHttpPlugin {
                         request: input.parse_json()?,
                     };
                     replay.catch_up(&ctx).await?;
-                    Payload::json(&Value::Null)
+                    Payload::json(&json!({ "caught_up": true }))
                 }
                 other => Err(KernelError::plugin(
                     "unknown_method",
@@ -363,6 +367,8 @@ struct StreamTracker {
     cursors: BTreeMap<String, u64>,
     frames: Vec<TurnFrame>,
     terminal: Option<(&'static str, Option<String>)>,
+    terminal_line: Option<String>,
+    saw_sse_line: bool,
     caught_up: bool,
     pending_status: Option<KvPutReq>,
     pending_segments: Vec<AppendEventReq>,
@@ -385,6 +391,8 @@ impl StreamTracker {
             cursors: BTreeMap::new(),
             frames: Vec::new(),
             terminal: None,
+            terminal_line: None,
+            saw_sse_line: false,
             caught_up: false,
             pending_status: None,
             pending_segments: Vec::new(),
@@ -411,18 +419,41 @@ impl StreamTracker {
                 self.handle_line(line.trim_end_matches('\r'), spec);
             }
         }
-        if spec.passive {
+        if spec.passive || (spec.protocol == "nacho-turn" && self.saw_sse_line) {
             self.raw_body.drain(..self.line_start);
             self.line_start = 0;
         }
     }
 
+    fn turn_response_body(&self) -> String {
+        if let Some(line) = &self.terminal_line {
+            return format!("{line}\n");
+        }
+        if self.saw_sse_line {
+            if !self.raw_body.is_empty() {
+                let tail = String::from_utf8_lossy(&self.raw_body);
+                return format!(":\n{tail}\n");
+            }
+            return ":\n".to_owned();
+        }
+        String::from_utf8_lossy(&self.raw_body).into_owned()
+    }
+
     fn handle_line(&mut self, line: &str, spec: &StreamSpec<'_>) {
         if spec.protocol == "nacho-turn" {
-            if let Some(data) = line.trim().strip_prefix("data:")
-                && let Ok(frame) = serde_json::from_str(data)
-            {
-                self.frames.push(frame);
+            let trimmed = line.trim();
+            if trimmed.starts_with(':') {
+                self.saw_sse_line = true;
+                return;
+            }
+            if let Some(data) = trimmed.strip_prefix("data:") {
+                self.saw_sse_line = true;
+                if let Ok(frame) = serde_json::from_str::<TurnFrame>(data) {
+                    if matches!(frame, TurnFrame::Done { .. } | TurnFrame::Error { .. }) {
+                        self.terminal_line = Some(line.to_owned());
+                    }
+                    self.frames.push(frame);
+                }
             }
             return;
         }
@@ -1208,5 +1239,48 @@ mod tests {
         assert_eq!(decoded, b"SAFE_BINARY");
         origin_srv.abort();
         target_srv.abort();
+    }
+
+    #[test]
+    fn nacho_turn_sse_drains_deltas_and_preserves_terminal_or_trailing_line() {
+        let spec = StreamSpec {
+            session_id: "s1",
+            protocol: "nacho-turn",
+            extractor: None,
+            replay: None,
+            passive: false,
+        };
+        let mut tracker = StreamTracker::new();
+        tracker.push_chunk(
+            b"data:{\"type\":\"delta\",\"delta\":\"hello\"}\ndata:{\"type\":\"done\",\"seq\":3}\n",
+            &spec,
+        );
+        assert!(tracker.raw_body.is_empty());
+        assert_eq!(
+            tracker.turn_response_body(),
+            "data:{\"type\":\"done\",\"seq\":3}\n"
+        );
+
+        let mut unterminated = StreamTracker::new();
+        unterminated.push_chunk(b":\ndata:{\"type\":\"done\",\"seq\":4}", &spec);
+        assert_eq!(
+            unterminated.turn_response_body(),
+            ":\ndata:{\"type\":\"done\",\"seq\":4}\n"
+        );
+    }
+
+    #[test]
+    fn nacho_turn_non_sse_multiline_json_is_not_drained() {
+        let spec = StreamSpec {
+            session_id: "s1",
+            protocol: "nacho-turn",
+            extractor: None,
+            replay: None,
+            passive: false,
+        };
+        let mut tracker = StreamTracker::new();
+        let body = "{\n  \"session_id\": \"s1\",\n  \"steps\": 1\n}\n";
+        tracker.push_chunk(body.as_bytes(), &spec);
+        assert_eq!(tracker.turn_response_body(), body);
     }
 }

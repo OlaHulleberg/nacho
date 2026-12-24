@@ -87,7 +87,7 @@ async fn verify(env: &Env, token: &str) -> Result<Option<String>> {
         if cache.entries.len() >= 128 {
             cache.entries.remove(0);
         }
-        cache.entries.push((digest, id.to_owned(), start + 15_000));
+        cache.entries.push((digest, id.to_owned(), start + 60_000));
         Some(id.to_owned())
     }))
 }

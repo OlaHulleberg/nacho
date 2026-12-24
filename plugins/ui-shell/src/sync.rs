@@ -39,6 +39,7 @@ pub(crate) enum SyncOp {
     Patch(UiPatchEvent),
     Slot(UiSlotUpdatedEvent),
     Stream,
+    CenterStage,
     UiUpdated(Option<Value>),
     AllSlots,
     All,
@@ -78,6 +79,11 @@ pub(crate) fn classify_event(topic: &str, body: &[u8]) -> Option<SyncOp> {
             Some(SyncOp::Slot(event))
         }
         topics::AGENT_DELTA | topics::EXEC_OUTPUT => Some(SyncOp::Stream),
+        topics::AGENT_STEP
+        | topics::AGENT_THINKING
+        | topics::AGENT_TOOL_CALL
+        | topics::AGENT_TOOL_RESULT
+        | topics::ORCHESTRATION_UPDATED => Some(SyncOp::CenterStage),
         topics::UI_UPDATED => Some(SyncOp::UiUpdated(serde_json::from_slice::<Value>(body).ok())),
         topics::PLUGIN_DEACTIVATED => Some(SyncOp::All),
         _ => Some(SyncOp::AllSlots),

@@ -149,6 +149,14 @@ pub struct GetEventsReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GetEventsQuery {
+    #[serde(flatten)]
+    pub req: GetEventsReq,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GetEventsRes {
     pub events: Vec<SessionEvent>,
 }

@@ -596,7 +596,16 @@ impl SqliteStoragePlugin {
 
     fn log_tail(&self, input: Payload) -> Result<Payload, KernelError> {
         let req: nacho_contracts::storage::LogTailQuery = input.parse_json()?;
-        self.tail_payload(&req.tail.stream, i64::MAX as u64, req.tail.limit, req.sequence_only)
+        let Some(through) = req
+            .before_seq
+            .map_or(Some(i64::MAX as u64), |seq| seq.checked_sub(1))
+        else {
+            return Ok(json_payload(br#"{"entries":[]}"#));
+        };
+        if through == 0 {
+            return Ok(json_payload(br#"{"entries":[]}"#));
+        }
+        self.tail_payload(&req.tail.stream, through, req.tail.limit, req.sequence_only)
     }
 
     pub(crate) fn raw_kv_namespace(

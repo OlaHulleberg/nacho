@@ -15,11 +15,14 @@ const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LOG_LIMIT: usize = 4096;
 const READ_LOGS: &str = "SELECT seq, data FROM logs WHERE stream = ?1 AND seq > ?2
     AND seq <= (SELECT MAX(seq) FROM logs WHERE stream = ?1) ORDER BY seq LIMIT ?3";
+const READ_LOGS_BEFORE: &str = "SELECT seq, data FROM logs WHERE stream = ?1 AND seq > ?2
+    AND seq < ?3 ORDER BY seq DESC LIMIT ?4";
 
 pub(super) struct EventPoll {
     pub session_id: String,
     pub child: Option<String>,
     pub after_seq: u64,
+    pub before_seq: Option<u64>,
     pub limit: Option<usize>,
     pub max_bytes: Option<usize>,
     pub may_have_children: bool,
@@ -208,6 +211,9 @@ pub(super) fn response(
             return json_response(&serde_json::json!({"error":"unknown_child"}), 404);
         }
     }
+    if let Some(before_seq) = poll.before_seq {
+        return response_before(sql, poll, before_seq);
+    }
     let cursor = sql
         .exec(
             READ_LOGS,
@@ -222,6 +228,85 @@ pub(super) fn response(
         .next::<LogRow>()
         .map(|row| row.map_err(worker_failure));
     EventPage::new(sql, poll, rows)?.into_response()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn response_before(
+    sql: worker::SqlStorage,
+    poll: EventPoll,
+    before_seq: u64,
+) -> Result<worker::Response, KernelError> {
+    use super::worker_failure;
+
+    let limit = poll.effective_limit().unwrap_or(256);
+    let cursor = sql
+        .exec(
+            READ_LOGS_BEFORE,
+            vec![
+                format!("session:{}", poll.id()).into(),
+                (poll.after_seq as i64).into(),
+                (before_seq as i64).into(),
+                (limit.saturating_add(1) as i64).into(),
+            ],
+        )
+        .map_err(worker_failure)?;
+    let rows = cursor
+        .next::<LogRow>()
+        .map(|row| row.map_err(worker_failure));
+    let body = build_before_page(&sql, &poll, rows)?;
+    let mut response = worker::Response::from_bytes(body).map_err(worker_failure)?;
+    response
+        .headers_mut()
+        .set("content-type", "application/json")
+        .map_err(worker_failure)?;
+    Ok(response)
+}
+
+#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+fn build_before_page<S: FastSql, I: Iterator<Item = Result<LogRow, KernelError>>>(
+    sql: &S,
+    poll: &EventPoll,
+    rows: I,
+) -> Result<Vec<u8>, KernelError> {
+    let max_count = poll.effective_limit().unwrap_or(256);
+    let budget = poll.byte_budget();
+    let mut collected = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut has_more = false;
+    for row in rows {
+        let row = row?;
+        let approx = row.data.len().saturating_add(96);
+        if collected.len() >= max_count
+            || (!collected.is_empty() && total_bytes.saturating_add(approx) > budget)
+        {
+            has_more = true;
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(approx);
+        collected.push(row);
+    }
+    collected.reverse();
+    let quoted_session_id = serde_json::to_vec(poll.id()).map_err(serialization)?;
+    let mut bytes = Vec::with_capacity(total_bytes.saturating_add(256));
+    bytes.extend_from_slice(br#"{"events":["#);
+    for (idx, row) in collected.into_iter().enumerate() {
+        if idx > 0 {
+            bytes.push(b',');
+        }
+        write_event(&mut bytes, row, poll.id(), &quoted_session_id)?;
+    }
+    bytes.push(b']');
+    if has_more {
+        bytes.extend_from_slice(br#","has_more":true"#);
+    } else if poll.may_have_children {
+        let children = children(sql)?;
+        if !children.is_empty() {
+            bytes.extend_from_slice(br#","children":"#);
+            serde_json::to_writer(&mut bytes, &children).map_err(serialization)?;
+        }
+    }
+    bytes.push(b'}');
+    Ok(bytes)
 }
 
 #[cfg(target_arch = "wasm32")]

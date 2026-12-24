@@ -70,6 +70,7 @@ pub(crate) async fn last_sequence<H: Host>(host: &H, session_id: &str) -> u64 {
             limit: 1,
         },
         sequence_only: true,
+        before_seq: None,
     };
     if let Ok(log) = call_json::<_, _, LogReadRes>(host, services::STORAGE, "log_tail", &tail).await
     {

@@ -14,8 +14,8 @@ use crate::manifest::RUNTIME_ID;
 use crate::native::ContextHost;
 use crate::sync;
 
-const COMPUTE_TTL: Duration = Duration::from_secs(5);
-const CHANGES_TTL: Duration = Duration::from_secs(8);
+const COMPUTE_TTL: Duration = Duration::from_secs(15);
+const CHANGES_TTL: Duration = Duration::from_secs(15);
 
 struct ComputeEntry {
     value: ComputeStatus,
