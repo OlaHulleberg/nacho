@@ -740,14 +740,16 @@ fn message_text<'a>(prompt: &str, names: impl Iterator<Item = &'a str>) -> Strin
     text
 }
 
+pub(crate) const PREVIEW_TEXT_ID: &str = "composer-preview-text";
+
 pub(crate) fn preview_message() -> UiNode {
-    user_row("", Vec::new(), None)
+    user_bubble("preview", PREVIEW_TEXT_ID.into(), "", Vec::new())
 }
 
 fn user_row(text: &str, images: Vec<ImageAttachment>, event: Option<&SessionEvent>) -> UiNode {
     let id = event.map_or_else(|| "pending".to_owned(), |e| e.seq.to_string());
     let group = format!("msg-{id}");
-    let row = user_bubble(&id, text, images);
+    let row = user_bubble(&id, format!("user-{id}"), text, images);
     let actions = user_hover_actions(event, text, &group);
     let mut arrival = nodes::slide_up();
     arrival.duration_ms = 80;
@@ -764,7 +766,12 @@ fn user_row(text: &str, images: Vec<ImageAttachment>, event: Option<&SessionEven
     )
 }
 
-fn user_bubble(id: &str, display_text: &str, images: Vec<ImageAttachment>) -> UiNode {
+fn user_bubble(
+    id: &str,
+    text_id: String,
+    display_text: &str,
+    images: Vec<ImageAttachment>,
+) -> UiNode {
     let mut bubble_children = Vec::new();
     if !images.is_empty() {
         bubble_children.push(UiNode::ImageGallery {
@@ -775,7 +782,7 @@ fn user_bubble(id: &str, display_text: &str, images: Vec<ImageAttachment>) -> Ui
     }
     if bubble_children.is_empty() || !display_text.trim().is_empty() {
         bubble_children.push(UiNode::SelectableText {
-            id: format!("user-{id}"),
+            id: text_id,
             value: display_text.to_owned(),
             size: TextSize::Sm,
             tone: UiTone::Default,
