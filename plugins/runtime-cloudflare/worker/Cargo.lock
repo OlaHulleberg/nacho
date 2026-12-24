@@ -808,7 +808,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-host-cf"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "base64",
  "futures-channel",
@@ -1104,7 +1104,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.66"
+version = "0.1.67"
 dependencies = [
  "getrandom",
  "nacho-contracts",
@@ -1116,7 +1116,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-registry"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -1127,7 +1127,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-shell"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -1138,7 +1138,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-sidebar"
-version = "0.1.30"
+version = "0.1.31"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -1484,7 +1484,7 @@ dependencies = [
 
 [[package]]
 name = "session-log"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "js-sys",
  "nacho-contracts",

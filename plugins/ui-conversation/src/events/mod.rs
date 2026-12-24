@@ -684,7 +684,7 @@ fn attributed_bubble(
     );
     nodes::boxed(
         NodeStyle {
-            key: Some("user-turn".to_owned()),
+            key: Some(format!("user-turn-{}", event.seq)),
             axis: Axis::Horizontal,
             justify: Some(Justify::End),
             ..NodeStyle::default()
@@ -747,7 +747,7 @@ fn user_row(text: &str, images: Vec<ImageAttachment>, event: Option<&SessionEven
     arrival.duration_ms = 80;
     nodes::boxed(
         NodeStyle {
-            key: Some("user-turn".to_owned()),
+            key: Some(format!("user-turn-{id}")),
             axis: Axis::Vertical,
             gap: Some(6),
             hover_group: Some(group),
@@ -816,7 +816,7 @@ fn assistant_message(event: &SessionEvent, show_actions: bool, files: &attachmen
         NodeStyle {
             axis: Axis::Vertical,
             gap: Some(6),
-            key: Some("reply".to_owned()),
+            key: Some(format!("reply-{}", event.seq)),
             hover_timestamp_ms: timestamps::time(event),
             hover_group: Some(group_id),
             animation: Some(nodes::slide_up()),

@@ -186,3 +186,41 @@ fn new_uploads_restore_without_duplicate_images_or_reloading_history() {
         assert_eq!(*host.page_requests.lock().unwrap(), [(seq - 1, Some(16))]);
     }
 }
+
+fn assert_window(tree: &str, present: &[u64], absent: &[u64], has_older: bool) {
+    for seq in present {
+        assert!(tree.contains(&format!("history-long-thread-{seq}-end")));
+    }
+    for seq in absent {
+        assert!(!tree.contains(&format!("history-long-thread-{seq}-end")));
+    }
+    assert_eq!(tree.contains("load_older_history"), has_older);
+    assert!(tree.contains("user-turn-180"));
+}
+
+#[test]
+fn tail_window_loads_latest_events_and_prepends_older_on_scroll() {
+    let _guard = super::RENDER_LOCK.lock().unwrap();
+    let host = FakeHost::default();
+    *host.tail_paging.lock().unwrap() = true;
+    host.seed_studio(json!({"selected_session_id":"long-thread"}));
+    for i in 1..=180 {
+        append(&host, "long-thread", i);
+    }
+    assert_window(&render(&host), &[117, 180], &[1], true);
+    assert_eq!(host.page_requests.lock().unwrap().len(), 1);
+    let step = action(
+        &host,
+        "load_older_history",
+        json!({"session_id": "long-thread", "before_seq": 117}),
+    );
+    assert_eq!((step.ok, &step.data["earliest_seq"]), (true, &json!(53)));
+    assert_window(&render(&host), &[53, 180], &[1], true);
+    let last = action(
+        &host,
+        "load_older_history",
+        json!({"session_id": "long-thread", "before_seq": 53}),
+    );
+    assert_eq!((last.ok, &last.data["earliest_seq"]), (true, &json!(1)));
+    assert_window(&render(&host), &[1, 180], &[], false);
+}

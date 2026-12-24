@@ -78,6 +78,9 @@ mod tests {
         let a = snapshot(&mut first, &mobile);
         let b = snapshot(&mut second, &desktop);
         assert!(b > a);
+        assert!(second.try_get_update_bytes(Some(b), false, Some(&mobile)).is_none());
+        assert!(second.try_get_update_bytes(None, false, Some(&mobile)).is_none());
+        assert!(second.try_get_update_bytes(Some(b), false, Some(&desktop)).is_some());
         assert!(matches!(
             second.try_get_update(Some(a), false, Some(&desktop)),
             Some(UiUpdateRes::Snapshot { .. })

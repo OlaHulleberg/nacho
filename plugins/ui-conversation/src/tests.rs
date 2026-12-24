@@ -33,6 +33,7 @@ struct FakeHost {
     events: Mutex<BTreeMap<String, Vec<SessionEvent>>>,
     checkpoint: Option<Value>,
     history_fault: Mutex<Option<usize>>,
+    tail_paging: Mutex<bool>,
     page_requests: Mutex<Vec<(u64, Option<usize>)>>,
     providers: Mutex<Value>,
     projects: Mutex<Value>,
@@ -81,9 +82,7 @@ impl FakeHost {
             (services::KERNEL_CONTROL, "enable_plugin") => Ok(json!({ "enabled": true })),
             (services::KERNEL_CONTROL, "disable_plugin") => Ok(json!({ "disabled": true })),
             (services::KERNEL_CONTROL, "unload_plugin") => Ok(json!({ "unloaded": true })),
-            (services::KERNEL_CONTROL, "load_plugin_file") => {
-                Ok(json!({ "plugin_id": "custom.tool", "reloaded": false }))
-            }
+            (services::KERNEL_CONTROL, "load_plugin_file") => Ok(json!({ "plugin_id": "custom.tool", "reloaded": false })),
             (services::PROVIDERS, method) => self.handle_providers(method, input),
             (services::PROJECTS, "list_files") => Ok(self.project_files.lock().unwrap_or_else(|e| e.into_inner()).clone()),
             (services::PROJECTS, "list") => Ok(self.projects()),
@@ -128,6 +127,7 @@ impl FakeHost {
     fn handle_session(&self, method: &str, input: Value) -> Result<Value, HostError> {
         match method {
             "list_sessions" => Ok(json!({ "sessions": self.sessions() })),
+            "get_session" => Ok(self.get_session(&input)),
             "create_session" => self.create_session(input),
             "fork_session" => self.fork_session(input),
             "get_events" => self.get_events(input),
@@ -431,6 +431,12 @@ impl FakeHost {
         Ok(json!(meta))
     }
 
+    fn get_session(&self, input: &Value) -> Value {
+        let id = input["id"].as_str().unwrap_or_default();
+        let session = self.sessions().into_iter().find(|s| s.id == id);
+        json!({ "session": session })
+    }
+
     fn log_tail(&self, input: Value) -> Result<Value, HostError> {
         let query: nacho_contracts::storage::LogTailQuery = decode(input)?;
         let req = query.tail;
@@ -447,7 +453,8 @@ impl FakeHost {
     }
 
     fn get_events(&self, input: Value) -> Result<Value, HostError> {
-        let request: nacho_contracts::session::GetEventsReq = decode(input)?;
+        let query: nacho_contracts::session::GetEventsQuery = decode(input)?;
+        let request = query.req;
         self.page_requests.lock().unwrap_or_else(|err| err.into_inner())
             .push((request.after_seq, request.limit));
         let limit = request.limit.unwrap_or(usize::MAX);
@@ -459,10 +466,25 @@ impl FakeHost {
             return Err(HostError::new("size", "response too large"));
         }
         let log = self.events.lock().unwrap_or_else(|error| error.into_inner());
-        let events: Vec<_> = log.get(&request.session_id).into_iter().flatten()
-            .filter(|e| e.seq > request.after_seq)
-            .take(limit)
-            .collect();
+        let tail_paging = *self.tail_paging.lock().unwrap_or_else(|err| err.into_inner());
+        let events: Vec<_> = if tail_paging && let Some(before) = query.before_seq {
+            let mut filtered: Vec<_> = log
+                .get(&request.session_id)
+                .into_iter()
+                .flatten()
+                .filter(|e| e.seq > request.after_seq && e.seq < before)
+                .collect();
+            let start = filtered.len().saturating_sub(limit);
+            filtered.drain(..start);
+            filtered
+        } else {
+            log.get(&request.session_id)
+                .into_iter()
+                .flatten()
+                .filter(|e| e.seq > request.after_seq)
+                .take(limit)
+                .collect()
+        };
         Ok(json!({ "events": events }))
     }
 

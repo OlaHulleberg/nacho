@@ -25,6 +25,7 @@ pub(crate) struct LiveDraftState {
 pub(crate) struct CachedChatFrame {
     pub session_id: Option<String>,
     pub has_messages: bool,
+    pub earliest_older_seq: Option<u64>,
     pub live: LiveDraftState,
     pub header: UiNode,
     pub banner: Option<UiNode>,

@@ -107,15 +107,18 @@ impl UiRegistryNativePlugin {
         let query = api::query(request_json(input)?).map_err(kernel_error)?;
         let include_surfaces = query.request.include_surfaces.unwrap_or(false);
         let hit = {
-            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.try_get_update(
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.try_get_update_bytes(
                 query.request.since_version,
                 include_surfaces,
                 query.client_context.as_ref(),
             )
         };
-        if let Some(update) = hit {
-            return Payload::json(&update);
+        if let Some(body) = hit {
+            return Ok(Payload {
+                content_type: "application/json".to_owned(),
+                body,
+            });
         }
         let built = self
             .build_cached_snapshot(host, include_surfaces, query.client_context)
@@ -260,11 +263,17 @@ impl PluginInstance for UiRegistryNativePlugin {
                 return self.serve_update(&host, &input).await;
             }
             let value = request_json(&input)?;
-            let download = method == "dispatch_action" && value["action_id"] == "download_file";
+            let action_id = value["action_id"].as_str().map(str::to_owned);
+            let skip_invalidation = method == "dispatch_action"
+                && matches!(action_id.as_deref(), Some("download_file" | "load_older_history"));
             let output = api::dispatch(&host, service, method, value)
                 .await
                 .map_err(kernel_error)?;
-            if download {
+            if skip_invalidation
+                || (method == "dispatch_action"
+                    && output["ok"] == true
+                    && output["data"]["changed"] == false)
+            {
                 return Payload::json(&output);
             }
             let refresh_meta = method != "dispatch_action";

@@ -159,12 +159,21 @@ pub(crate) async fn refresh_one(host: &impl Host, session_id: &str) {
     }
 }
 
+async fn is_running<H: Host>(host: &H, session_id: &str) -> bool {
+    store::get::<Value, _>(host, "loop_status", session_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|status| status["running"] == true)
+}
+
 pub(crate) async fn refresh_cached<H: Host>(host: &H, config: &CloudflareConfig) {
     let Ok(mut sessions) = cached_sessions(host).await else {
         return;
     };
     if let Some(selected) = selected_session(host).await
         && !sessions.iter().any(|session| session == &selected)
+        && is_running(host, &selected).await
     {
         sessions.push(selected);
     }

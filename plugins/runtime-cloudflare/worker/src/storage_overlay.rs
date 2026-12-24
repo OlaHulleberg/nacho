@@ -4,7 +4,7 @@ use nacho_contracts::storage::KvEntry;
 use serde_json::Value;
 
 pub(crate) const PROVIDERS_NAMESPACE: &str = "providers";
-pub(crate) const OVERLAY_TTL_MS: u64 = 5_000;
+pub(crate) const OVERLAY_TTL_MS: u64 = 30_000;
 pub(crate) const FAILURE_RETRY_MS: u64 = 1_000;
 
 pub(crate) fn is_provider_key(key: &str) -> bool {

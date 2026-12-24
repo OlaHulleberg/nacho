@@ -171,6 +171,10 @@ impl SlotCache {
                 Vec::new()
             }
             SyncOp::Stream => self.on_stream_event(),
+            SyncOp::CenterStage => {
+                self.mark_slot_names(&["center_stage"]);
+                Vec::new()
+            }
             SyncOp::UiUpdated(value) => self.on_ui_updated(value.as_ref()),
             SyncOp::AllSlots => {
                 self.mark_all_slots_dirty();
@@ -228,6 +232,9 @@ impl SlotCache {
     ) {
         match kind {
             Some("ui_compute") => self.dirty_compute_slots(plugin_id),
+            Some("runtime_cache") => {
+                self.mark_slot_names(&["right_drawer"]);
+            }
             Some("plugin_repos" | "session_title") => {
                 self.mark_slot_names(&["left_rail", "center_stage"]);
             }
@@ -551,6 +558,8 @@ fn is_center_only_action(action_id: Option<&str>) -> bool {
                 | "stop_turn"
                 | "toggle_scope"
                 | "reset_overrides"
+                | "load_older_history"
+                | "retry_history"
         )
     )
 }

@@ -854,7 +854,7 @@ function checkBoundaries(node, el, ctx) {
   if (node.on_near_start) {
     if (pos <= BOUNDARY_TRIGGER_PX && !state.nearStartFired) {
       state.nearStartFired = true;
-      void ctx.dispatch(targetRequest(node.on_near_start, node.id));
+      void ctx.dispatch(targetRequest(node.on_near_start, node.id), { background: true });
     } else if (pos > BOUNDARY_REARM_PX) {
       state.nearStartFired = false;
     }
@@ -862,7 +862,7 @@ function checkBoundaries(node, el, ctx) {
   if (node.on_near_end) {
     if (pos + BOUNDARY_TRIGGER_PX >= maxY && !state.nearEndFired) {
       state.nearEndFired = true;
-      void ctx.dispatch(targetRequest(node.on_near_end, node.id));
+      void ctx.dispatch(targetRequest(node.on_near_end, node.id), { background: true });
     } else if (pos + BOUNDARY_REARM_PX < maxY) {
       state.nearEndFired = false;
     }
@@ -882,8 +882,10 @@ function renderScroll(node, ctx) {
   const state = scrollState(ctx.state, node.id);
   state.tail = tail;
   const children = node.children ?? [];
-  if (state.count !== children.length) {
-    state.count = children.length;
+  const centered = children.length === 1 && isBox(children[0]) && children[0].style?.center_x ? children[0] : null;
+  const rowCount = centered ? (centered.children?.length ?? 0) : children.length;
+  if (state.count !== rowCount) {
+    state.count = rowCount;
     state.nearStartFired = false;
     state.nearEndFired = false;
   }
@@ -893,7 +895,6 @@ function renderScroll(node, ctx) {
   if (virtual && (style.gap === null || style.gap === undefined)) styled.style.gap = px(12);
   /** @type {VChild[]} */
   let rendered;
-  const centered = children.length === 1 && isBox(children[0]) && children[0].style?.center_x ? children[0] : null;
   if (virtual && centered) {
     ctx.layout.roles.set(centered, "rows");
     rendered = [renderNode(centered, ctx)];

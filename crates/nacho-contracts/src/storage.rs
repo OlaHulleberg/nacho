@@ -202,6 +202,8 @@ pub struct LogTailQuery {
     pub tail: LogTailReq,
     #[serde(default)]
     pub sequence_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

@@ -1050,7 +1050,12 @@ pub(crate) async fn sync_remote_events<H: Host>(
     };
     let mut previous = remote_cursor(host, &url, &root).await;
     for _ in 0..256 {
-        call_void(host, services::HTTP, "replay_session", &req).await?;
+        let out = host
+            .call(services::HTTP, "replay_session", encode(&req)?)
+            .await?;
+        if out["caught_up"] == true {
+            break;
+        }
         let next = remote_cursor(host, &url, &root).await;
         if next <= previous {
             break;

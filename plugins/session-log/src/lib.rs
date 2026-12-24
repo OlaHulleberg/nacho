@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use nacho_contracts::services;
-use nacho_contracts::session::{GetEventsReq, GetEventsRes};
+use nacho_contracts::session::{GetEventsQuery, GetEventsRes};
 use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError, poll_once};
 
 use crate::store::Store as _;
@@ -62,8 +62,9 @@ impl SessionLogPlugin {
         store: &store::GuestStore,
         body: &[u8],
     ) -> Result<Payload, PluginError> {
-        let req: GetEventsReq = codec::decode(body)?;
-        let cacheable = req.after_seq == 0 && req.limit.is_none();
+        let query: GetEventsQuery = codec::decode(body)?;
+        let req = query.req;
+        let cacheable = req.after_seq == 0 && req.limit.is_none() && query.before_seq.is_none();
         let stream = codec::stream(&req.session_id);
         let tail_seq = if cacheable {
             store.log_tail_seq(&stream).ok()
@@ -82,7 +83,14 @@ impl SessionLogPlugin {
                 });
             }
         }
-        let entries = poll_once(store.log_read_all(&stream, req.after_seq, req.limit))??;
+        let entries = if let Some(before_seq) = query.before_seq {
+            poll_once(store.log_tail(&stream, Some(before_seq), req.limit.unwrap_or(100)))??
+                .into_iter()
+                .filter(|entry| entry.seq > req.after_seq)
+                .collect()
+        } else {
+            poll_once(store.log_read_all(&stream, req.after_seq, req.limit))??
+        };
         let last_seq = entries.last().map_or(0, |entry| entry.seq);
         let events = entries
             .into_iter()

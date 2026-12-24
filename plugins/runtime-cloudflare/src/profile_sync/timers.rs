@@ -99,6 +99,9 @@ fn ignore_event(topic: &str, kind: &str) -> bool {
 async fn handle_update(host: &impl Host, config: &CloudflareConfig, topic: &str, kind: &str) {
     if topic == topics::UI_UPDATED {
         let _ = watch::reconcile(host, config).await;
+        if kind == "state" {
+            let _ = replay::catch_up_selected(host, config).await;
+        }
     }
     let urgent = kind == "runtimes" && new_assignment(host, config).await.unwrap_or_default();
     schedule(host, PUSH, if urgent { 100 } else { 2_000 }).await;

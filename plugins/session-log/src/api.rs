@@ -5,8 +5,8 @@ pub(crate) use metadata::touch_session;
 
 use nacho_contracts::session::{
     AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq, CreateChildSessionReq,
-    CreateSessionReq, DeleteSessionReq, ForkSessionReq, GetEventsReq, GetEventsRes, GetSessionReq,
-    GetSessionRes, ListSessionsRes, SessionEvent, SessionKind, SessionMeta,
+    CreateSessionReq, DeleteSessionReq, ForkSessionReq, GetEventsQuery, GetEventsRes,
+    GetSessionReq, GetSessionRes, ListSessionsRes, SessionEvent, SessionKind, SessionMeta,
 };
 use nacho_contracts::topics;
 use nacho_contracts::storage::LogEntry;
@@ -136,11 +136,23 @@ async fn append_event<S: Store + Sync>(
 
 async fn get_events<S: Store + Sync>(
     store: &S,
-    request: GetEventsReq,
+    query: GetEventsQuery,
 ) -> Result<Value, Fault> {
-    let entries = store
-        .log_read_all(&codec::stream(&request.session_id), request.after_seq, request.limit)
-        .await?;
+    let request = query.req;
+    let stream = codec::stream(&request.session_id);
+    let entries = if let Some(before_seq) = query.before_seq {
+        let limit = request.limit.unwrap_or(100);
+        store
+            .log_tail(&stream, Some(before_seq), limit)
+            .await?
+            .into_iter()
+            .filter(|entry| entry.seq > request.after_seq)
+            .collect()
+    } else {
+        store
+            .log_read_all(&stream, request.after_seq, request.limit)
+            .await?
+    };
     let events = entries
         .into_iter()
         .map(|entry| codec::event_from_record_owned(entry.seq, &request.session_id, entry.data))

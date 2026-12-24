@@ -779,6 +779,7 @@ impl NachoSessionDo {
             session_id: session_id.to_owned(),
             child,
             after_seq: query_u64(&url, "after_seq"),
+            before_seq: query_str(&url, "before_seq").and_then(|raw| raw.parse().ok()),
             limit: query_usize(&url, "limit"),
             max_bytes: query_usize(&url, "max_bytes"),
             may_have_children,
@@ -822,6 +823,30 @@ impl NachoSessionDo {
         }
     }
 
+    fn fast_turn_status(
+        &self,
+        session_id: &str,
+        req: &Request,
+    ) -> Result<Option<Response>, KernelError> {
+        let url = req.url().map_err(worker_failure)?;
+        let child = query_str(&url, "child")
+            .or_else(|| query_str(&url, "session_id"))
+            .filter(|id| !id.trim().is_empty() && id != session_id);
+        let target = child.as_deref().unwrap_or(session_id);
+        if self.hub.is_root_session(target) {
+            return Ok(None);
+        }
+        let sql = self.state.storage().sql();
+        self.ensure_fast_tables(&sql)?;
+        if let Some(child_id) = child.as_deref()
+            && !fast_sql::is_descendant_subagent(&sql, session_id, child_id)?
+        {
+            return Ok(None);
+        }
+        let status = fast_sql::idle_turn_status(&sql, target)?;
+        Ok(Some(json_response(&status, 200)?))
+    }
+
     async fn try_fast_session(
         &self,
         session_id: &str,
@@ -831,17 +856,13 @@ impl NachoSessionDo {
         match (req.method().as_ref(), endpoint) {
             ("GET", "turn/stream") => Ok(Some(turns::sse_response(self.hub.attach(session_id))?)),
             ("GET", "events") => Ok(Some(self.fast_events(session_id, req)?)),
-            ("GET", "turn/status") => {
-                let url = req.url().map_err(worker_failure)?;
-                let has_child = query_str(&url, "child").is_some()
-                    || query_str(&url, "session_id").is_some();
-                if has_child || self.hub.is_root_session(session_id) {
-                    return Ok(None);
-                }
+            ("GET", "turn/status") => self.fast_turn_status(session_id, req),
+            ("POST", "service/service.loop/followups_read") if self.role == Role::Session => {
+                let body: nacho_contracts::agent::FollowUpListReq = read_json(req).await?;
                 let sql = self.state.storage().sql();
                 self.ensure_fast_tables(&sql)?;
-                let status = fast_sql::idle_turn_status(&sql, session_id)?;
-                Ok(Some(json_response(&status, 200)?))
+                let list = fast_sql::followups_read(&sql, &body.session_id)?;
+                Ok(Some(json_response(&list, 200)?))
             }
             ("GET", "workspace/manifest") => {
                 let sql = self.state.storage().sql();

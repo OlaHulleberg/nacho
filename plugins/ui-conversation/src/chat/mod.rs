@@ -16,7 +16,7 @@ use nacho_contracts::projects::{GitStatusRes, ProjectInfo};
 use nacho_contracts::runtime::{RuntimeReadiness, RuntimeTarget};
 use nacho_contracts::services;
 use nacho_contracts::session::{
-    ListSessionsRes, SessionEvent, SessionMeta, TitleActivity,
+    GetSessionReq, GetSessionRes, ListSessionsRes, SessionEvent, SessionMeta, TitleActivity,
     TitleActivityRes, TitlePhase, TitleSource,
 };
 use nacho_contracts::storage::{KvGetReq, KvGetRes};
@@ -46,8 +46,11 @@ use self::composer::{ComposerData, composer_surface, hero};
 
 pub(crate) const SETUP_MESSAGE: &str = "Draft kept. Connect a model, then return to send.";
 
+const MAX_CACHED_SESSIONS: usize = 4;
+
 struct CachedEventUi {
     session_id: String,
+    earliest_seq: u64,
     fingerprint: (usize, u64),
     tail_fp: Option<(usize, u64)>,
     providers_fp: u64,
@@ -72,6 +75,7 @@ struct EventsRenderInputs<'a> {
 
 struct CacheChunk {
     session_id: String,
+    earliest_seq: u64,
     fingerprint: (usize, u64),
     tail_fp: Option<(usize, u64)>,
     has_events: bool,
@@ -97,6 +101,7 @@ fn build_and_store(
     );
     store_events_cache(CachedEventUi {
         session_id: chunk.session_id,
+        earliest_seq: chunk.earliest_seq,
         fingerprint: chunk.fingerprint,
         tail_fp: chunk.tail_fp,
         providers_fp,
@@ -115,6 +120,7 @@ enum LoadedEvents {
     Empty,
     Cached {
         session_id: String,
+        earliest_seq: u64,
         fingerprint: (usize, u64),
         tail_fp: Option<(usize, u64)>,
         providers_fp: u64,
@@ -128,6 +134,7 @@ enum LoadedEvents {
     },
     Fresh {
         session_id: String,
+        earliest_seq: u64,
         fingerprint: (usize, u64),
         tail_fp: Option<(usize, u64)>,
         events: Arc<images::EventBuffer>,
@@ -135,6 +142,15 @@ enum LoadedEvents {
 }
 
 impl LoadedEvents {
+    fn earliest_older_seq(&self) -> Option<u64> {
+        match self {
+            Self::Empty => None,
+            Self::Cached { earliest_seq, .. } | Self::Fresh { earliest_seq, .. } => {
+                (*earliest_seq > 1).then_some(*earliest_seq)
+            }
+        }
+    }
+
     fn has_user_after(&self, seq: u64) -> bool {
         let recorded = |event: &SessionEvent| {
             event.seq > seq && event.kind == "user_message" && !events::is_internal_wakeup(event)
@@ -180,10 +196,11 @@ impl LoadedEvents {
 
     fn into_history(self, input: &EventsRenderInputs<'_>) -> events::History {
         let pfp = providers_fingerprint(input.providers);
-        match self {
-            Self::Empty => events::History::default(),
+        let chunk = match self {
+            Self::Empty => return events::History::default(),
             Self::Cached {
                 session_id,
+                earliest_seq,
                 fingerprint,
                 tail_fp,
                 providers_fp,
@@ -202,41 +219,33 @@ impl LoadedEvents {
                 {
                     return history;
                 }
-                build_and_store(
-                    CacheChunk {
-                        session_id,
-                        fingerprint,
-                        tail_fp,
-                        has_events,
-                        latest_context,
-                        events,
-                    },
-                    input,
-                    pfp,
-                )
+                CacheChunk {
+                    session_id,
+                    earliest_seq,
+                    fingerprint,
+                    tail_fp,
+                    has_events,
+                    latest_context,
+                    events,
+                }
             }
             Self::Fresh {
                 session_id,
+                earliest_seq,
                 fingerprint,
                 tail_fp,
                 events,
-            } => {
-                let has_events = !events.is_empty();
-                let latest_context = events::latest_context_snapshot(&events);
-                build_and_store(
-                    CacheChunk {
-                        session_id,
-                        fingerprint,
-                        tail_fp,
-                        has_events,
-                        latest_context,
-                        events,
-                    },
-                    input,
-                    pfp,
-                )
-            }
-        }
+            } => CacheChunk {
+                session_id,
+                earliest_seq,
+                fingerprint,
+                tail_fp,
+                has_events: !events.is_empty(),
+                latest_context: events::latest_context_snapshot(&events),
+                events,
+            },
+        };
+        build_and_store(chunk, input, pfp)
     }
 }
 
@@ -268,13 +277,44 @@ fn providers_fingerprint(view: &providers::ProvidersView) -> u64 {
 #[cfg(test)]
 pub(crate) static RENDER_LOCK: Mutex<()> = Mutex::new(());
 
-fn events_cache() -> &'static Mutex<Option<CachedEventUi>> {
-    static CACHE: OnceLock<Mutex<Option<CachedEventUi>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
+fn events_cache() -> &'static Mutex<Vec<CachedEventUi>> {
+    static CACHE: OnceLock<Mutex<Vec<CachedEventUi>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 fn store_events_cache(entry: CachedEventUi) {
-    *events_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(entry);
+    let mut guard = events_cache().lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|existing| existing.session_id != entry.session_id);
+    guard.push(entry);
+    if guard.len() > MAX_CACHED_SESSIONS {
+        let excess = guard.len() - MAX_CACHED_SESSIONS;
+        guard.drain(..excess);
+    }
+}
+
+fn replace_cached_events(
+    session_id: &str,
+    earliest_seq: u64,
+    fingerprint: (usize, u64),
+    events: Arc<images::EventBuffer>,
+) {
+    let mut guard = events_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = guard.iter_mut().find(|e| e.session_id == session_id) {
+        entry.earliest_seq = earliest_seq;
+        entry.fingerprint = fingerprint;
+        entry.has_events = !events.is_empty();
+        entry.latest_context = events::latest_context_snapshot(&events);
+        entry.providers_fp = 0;
+        entry.events = events;
+    }
+}
+
+pub(crate) async fn load_older_history<H: Host>(
+    host: &H,
+    session_id: &str,
+    before_seq: u64,
+) -> Option<u64> {
+    history::load_older(host, session_id, before_seq).await
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -427,7 +467,7 @@ async fn load_stage_inputs<H: Host>(
         ((loaded_events, history_notice), (services, context)),
     ) = join2(
         join2(
-            join2(load_sessions(host), runtime::view(host, sid)),
+            join2(load_sessions(host, sid), runtime::view(host, sid)),
             join2(
                 stage_providers(host, studio),
                 load_projects_and_suggestions(host, sid),
@@ -880,6 +920,7 @@ fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
         frame.subagents_fp = subagents_fp;
         return (root, frame);
     }
+    let earliest_older_seq = ctx.inputs.loaded_events.earliest_older_seq();
     let mut history = ctx.inputs.loaded_events.into_history(&EventsRenderInputs {
         running: ctx.inputs.running && ctx.inputs.pending.is_none(),
         files: &ctx.files,
@@ -896,6 +937,7 @@ fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
     let frame = CachedChatFrame {
         session_id: ctx.studio.selected_session_id,
         has_messages: true,
+        earliest_older_seq,
         live: ctx.live,
         header: top,
         banner,
@@ -925,6 +967,7 @@ fn build_hero_frame(
     let frame = CachedChatFrame {
         session_id,
         has_messages: false,
+        earliest_older_seq: None,
         live,
         header: top,
         banner,
@@ -945,6 +988,7 @@ pub(crate) fn assemble_stage_from_frame(frame: &CachedChatFrame) -> UiNode {
         frame.session_id.as_deref(),
         frame.history.with_output(&frame.live.exec),
         &frame.live,
+        frame.earliest_older_seq,
     )];
     body.extend(frame.dock.iter().cloned());
     main.push(nodes::boxed(NodeStyle { flex_grow: Some(1), ..Default::default() }, body));
@@ -1109,7 +1153,37 @@ async fn stage_services<H: Host>(host: &H) -> StageServices {
     }
 }
 
-async fn load_sessions<H: Host>(host: &H) -> Vec<SessionMeta> {
+async fn load_sessions<H: Host>(host: &H, sid: Option<&str>) -> Vec<SessionMeta> {
+    let Some(id) = sid else {
+        return Vec::new();
+    };
+    if let Ok(res) = call_json::<_, _, GetSessionRes>(
+        host,
+        services::SESSION,
+        "get_session",
+        &GetSessionReq { id: id.to_owned() },
+    )
+    .await
+    {
+        let mut sessions = Vec::new();
+        if let Some(session) = res.session {
+            let parent_id = session.is_subagent().then(|| session.parent_session_id.clone()).flatten();
+            sessions.push(session);
+            if let Some(pid) = parent_id
+                && let Ok(parent) = call_json::<_, _, GetSessionRes>(
+                    host,
+                    services::SESSION,
+                    "get_session",
+                    &GetSessionReq { id: pid },
+                )
+                .await
+                && let Some(parent_meta) = parent.session
+            {
+                sessions.push(parent_meta);
+            }
+        }
+        return sessions;
+    }
     call_json::<_, _, ListSessionsRes>(host, services::SESSION, "list_sessions", &Value::Null)
         .await
         .map_or_else(|_| Vec::new(), |response| response.sessions)
@@ -1117,12 +1191,13 @@ async fn load_sessions<H: Host>(host: &H) -> Vec<SessionMeta> {
 
 fn cached_events(session_id: &str, tail_fp: Option<(usize, u64)>) -> Option<LoadedEvents> {
     let guard = events_cache().lock().unwrap_or_else(|e| e.into_inner());
-    let cached = guard.as_ref()?;
-    if cached.session_id != session_id || (tail_fp.is_some() && cached.tail_fp != tail_fp) {
+    let cached = guard.iter().find(|entry| entry.session_id == session_id)?;
+    if tail_fp.is_some() && cached.tail_fp != tail_fp {
         return None;
     }
     Some(LoadedEvents::Cached {
         session_id: session_id.to_owned(),
+        earliest_seq: cached.earliest_seq,
         fingerprint: cached.fingerprint,
         tail_fp: cached.tail_fp,
         running: cached.running,
@@ -1142,12 +1217,12 @@ fn cached_events_by_raw(
     tail_fp: Option<(usize, u64)>,
 ) -> Option<LoadedEvents> {
     let guard = events_cache().lock().unwrap_or_else(|e| e.into_inner());
-    let cached = guard.as_ref()?;
-    if cached.session_id != session_id || cached.fingerprint != fingerprint {
-        return None;
-    }
+    let cached = guard
+        .iter()
+        .find(|entry| entry.session_id == session_id && entry.fingerprint == fingerprint)?;
     Some(LoadedEvents::Cached {
         session_id: session_id.to_owned(),
+        earliest_seq: cached.earliest_seq,
         fingerprint,
         tail_fp,
         running: cached.running,
@@ -1484,13 +1559,14 @@ fn preview_stream(session_id: Option<&str>) -> UiNode {
         markdown: None,
         exec: ExecStreams::default(),
     };
-    stream(session_id, vec![events::preview_message()], &live)
+    stream(session_id, vec![events::preview_message()], &live, None)
 }
 
 fn stream(
     session_id: Option<&str>,
     mut children: Vec<UiNode>,
     live: &LiveDraftState,
+    earliest_older_seq: Option<u64>,
 ) -> UiNode {
     let mut live_items = Vec::new();
     if let Some(text) = live.markdown.as_deref() {
@@ -1504,6 +1580,15 @@ fn stream(
     }
     key_messages(&mut children);
     let inner = nodes::centered(782, 18, children);
+    let on_near_start = earliest_older_seq.and_then(|before_seq| {
+        let sid = session_id?;
+        Some(nacho_contracts::ui::UiActionTarget {
+            service: SERVICE.to_owned(),
+            plugin_id: ID.to_owned(),
+            action_id: "load_older_history".to_owned(),
+            payload: json!({ "session_id": sid, "before_seq": before_seq }),
+        })
+    });
     UiNode::Scroll {
         id: "chat-scroll".to_owned(),
         style: NodeStyle {
@@ -1519,7 +1604,7 @@ fn stream(
             ..NodeStyle::default()
         },
         mode: nacho_contracts::ui::ScrollMode::VirtualizedTail,
-        on_near_start: None,
+        on_near_start,
         on_near_end: None,
         children: vec![inner],
     }
@@ -1575,7 +1660,7 @@ fn live_draft(text: &str) -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            key: Some("reply".to_owned()),
+            key: Some("reply-live".to_owned()),
             hover_group: Some("assistant-live-stream".to_owned()),
             animation: Some(anim),
             ..NodeStyle::default()
