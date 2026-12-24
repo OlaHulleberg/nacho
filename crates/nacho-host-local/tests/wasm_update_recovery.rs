@@ -32,6 +32,7 @@ struct Probe {
     release: Notify,
     wait_calls: AtomicUsize,
     checked: Notify,
+    applied: AtomicUsize,
 }
 
 impl Probe {
@@ -92,8 +93,13 @@ impl PluginInstance for Probe {
                     Payload::json(&"ok")
                 }
                 (HEALTHY, "list") => Payload::json(&json!([{
-                    "id":"second","label":"Second","target":"local","category":"Tool","status":"current"
+                    "id":"second","label":"Second","target":"local","category":"Tool",
+                    "status":"available","can_apply":true,"auto_update":false
                 }])),
+                (HEALTHY, "apply") => {
+                    self.applied.fetch_add(1, Ordering::SeqCst);
+                    Payload::json(&json!({"ok":true}))
+                }
                 (HEALTHY, "check") => {
                     assert!(matches!(caller, Caller::Plugin(_)));
                     self.checked.notify_one();
@@ -143,9 +149,7 @@ async fn responsive(kernel: &Kernel) -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn wasm_manual_check_offers_desktop_and_checks_siblings_while_one_provider_hangs()
--> TestResult {
+async fn setup_updater() -> TestResult<(Kernel, Arc<Probe>, String)> {
     let (kernel, probe, loader) = setup().await?;
     kernel
         .register_plugin(
@@ -166,6 +170,40 @@ async fn wasm_manual_check_offers_desktop_and_checks_siblings_while_one_provider
     let updater = loader.load_async(&bytes).await?;
     let service = updater.describe().provides.remove(0);
     kernel.register_plugin(updater, Payload::empty()).await?;
+    Ok((kernel, probe, service))
+}
+
+#[tokio::test]
+async fn wasm_update_queue_hands_off_between_instances_after_a_blocked_check() -> TestResult {
+    let (kernel, probe, service) = setup_updater().await?;
+    let k = kernel.clone();
+    let target = service.clone();
+    let check = tokio::spawn(async move {
+        k.call_service(&target, "check_now", Payload::empty()).await
+    });
+    timeout(SHORT, probe.waiting.notified()).await?;
+    let req = Payload::json(&json!({
+        "action_id":"apply_component","surface_id":"settings","service":service,"plugin_id":"fixture",
+        "payload":{"key":format!("component:{HEALTHY}:second")}
+    }))?;
+    for _ in 0..2 {
+        let call = kernel.call_service(&service, "ui_action", req.clone());
+        let result = timeout(SHORT, call).await??.parse_json::<Value>()?;
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["message"], "Update queued.");
+    }
+    assert_eq!(probe.applied.load(Ordering::SeqCst), 0);
+    probe.release.notify_one();
+    timeout(SHORT, check).await???;
+    timeout(SHORT, kernel.drain_events()).await?;
+    assert_eq!(probe.applied.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn wasm_manual_check_offers_desktop_and_checks_siblings_while_one_provider_hangs()
+-> TestResult {
+    let (kernel, probe, service) = setup_updater().await?;
     pause();
     let k = kernel.clone();
     let target = service.clone();

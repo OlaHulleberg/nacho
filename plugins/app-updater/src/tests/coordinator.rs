@@ -1,15 +1,5 @@
 use super::*;
 
-fn calls(host: &MockHost, method: &str) -> Vec<Value> {
-    host.calls
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(_, m, _)| m == method)
-        .map(|(_, _, v)| v.clone())
-        .collect()
-}
-
 #[tokio::test]
 async fn desktop_restart_fails_closed_then_accepts_idle_without_repositories() {
     let host = MockHost::new(appimage_env("1"));

@@ -119,7 +119,7 @@ pub(crate) async fn handle_event<H: Host>(
         emit_updated(host).await;
         Ok(())
     } else {
-        schedule::event(host, topic, payload).await
+        schedule::event(host, topic).await
     }
 }
 
@@ -141,7 +141,7 @@ pub(crate) async fn dispatch<H: Host>(
             let count = input["count"].as_u64().unwrap_or_default() as usize;
             let owner = input["owner"].as_str().map(str::to_owned);
             if input["background"] == true {
-                schedule::components(host, count, owner).await?;
+                coordinator::enqueue(host, Mode::Components(count, owner)).await?;
                 Ok(Value::Null)
             } else {
                 coordinator::run(host, Mode::Components(count, owner)).await
@@ -219,30 +219,28 @@ fn sidebar(
             compact,
         ));
     }
-    state.visible_banner_update().map(|update| ui::strip::app(update, compact))
+    state.visible_banner_update().map(|update| {
+        if live.desktop_queued(&update.version) {
+            ui::strip::progress("Desktop update queued", compact)
+        } else {
+            ui::strip::app(update, compact)
+        }
+    })
 }
 
 async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostError> {
+    let field = |name: &str| req.payload[name].as_str().unwrap_or_default().to_owned();
     let res = match req.action_id.as_str() {
         "dismiss_update_notice" => {
             state::change(host, |st| st.installed = 0).await?;
             emit_updated(host).await;
             ok_res(None)
         }
-        "update_plugin" => match coordinator::update_plugin(host, &req.payload).await {
-            Ok(_) => ok_res(None),
-            Err(err) => failed(err.message),
-        },
-        "check_updates" => action_check(host, Mode::Check).await?,
-        "retry_runtime" => {
-            let key = req.payload["key"].as_str().unwrap_or_default();
-            action_check(host, Mode::RetryRuntime(key.into())).await?
-        }
-        "apply_component" => {
-            let key = req.payload["key"].as_str().unwrap_or_default();
-            action_check(host, Mode::ApplyComponent(key.into())).await?
-        }
-        "install_update" => action_install(host, &req.payload).await?,
+        "update_plugin" => update_action(host, Mode::Plugin(field("id"))).await,
+        "check_updates" => update_action(host, Mode::Check).await,
+        "retry_runtime" => update_action(host, Mode::RetryRuntime(field("key"))).await,
+        "apply_component" => update_action(host, Mode::ApplyComponent(field("key"))).await,
+        "install_update" => update_action(host, Mode::Install(field("version"))).await,
         "dismiss_banner" => action_dismiss(host, &req.payload).await?,
         "set_auto_update" => action_toggle_auto(host, &req.payload).await?,
         "save_config" => action_save_config(host, &req.payload).await?,
@@ -252,10 +250,11 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostErr
     encode(&res)
 }
 
-async fn action_check<H: Host>(host: &H, mode: Mode) -> Result<UiActionRes, HostError> {
+async fn update_action<H: Host>(host: &H, mode: Mode) -> UiActionRes {
     match coordinator::run(host, mode).await {
-        Ok(_) => Ok(ok_res(None)),
-        Err(err) => Ok(failed(err.message)),
+        Ok(Value::String(message)) => ok_res(Some(message)),
+        Ok(_) => ok_res(None),
+        Err(err) => failed(err.message),
     }
 }
 
@@ -316,19 +315,17 @@ async fn restart_guard<H: Host>(host: &H) -> Option<String> {
     }
 }
 
-async fn action_install<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+pub(crate) async fn install<H: Host>(host: &H, version: &str) -> Result<Value, HostError> {
     let st = state::load(host).await?;
     if !st
         .installable_update()
-        .is_some_and(|update| payload["version"] == update.version)
+        .is_some_and(|update| version == update.version)
     {
-        return Ok(failed(
-            "This update is no longer available. Check again.".into(),
+        return Err(HostError::new(
+            "stale",
+            "This update is no longer available. Check again.",
         ));
     }
-    let Ok(guard) = host.live().start() else {
-        return Ok(failed("Another update is in progress.".into()));
-    };
     {
         let mut view = host.live().view();
         view.progress = Some("Updating desktop app…".into());
@@ -336,10 +333,7 @@ async fn action_install<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
     }
     emit_updated(host).await;
     if let Some(message) = restart_guard(host).await {
-        host.live().view().desktop_updating = false;
-        drop(guard);
-        emit_updated(host).await;
-        return Ok(failed(message));
+        return Err(HostError::new("restart_blocked", message));
     }
     let req = InstallUpdateReq {
         endpoints: vec![st.effective_feed_url()],
@@ -349,9 +343,7 @@ async fn action_install<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
     let result =
         call_json::<_, _, InstallUpdateRes>(host, services::APP_UPDATE, "install_update", &req)
             .await;
-    host.live().view().desktop_updating = false;
-    drop(guard);
-    let res = match result {
+    match result {
         Ok(res) => {
             host.live().view().desktop_error = None;
             state::change(host, |st| {
@@ -359,15 +351,13 @@ async fn action_install<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
                 st.record("Desktop app".into(), res.installed_version, false);
             })
             .await?;
-            ok_res(Some(res.message))
+            Ok(Value::String(res.message))
         }
         Err(err) => {
             host.live().view().desktop_error = Some("Update failed. Try again.".into());
-            failed(err.message)
+            Err(err)
         }
-    };
-    emit_updated(host).await;
-    Ok(res)
+    }
 }
 
 async fn action_dismiss<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {

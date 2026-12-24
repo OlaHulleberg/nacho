@@ -1,43 +1,20 @@
 use crate::{
     api, coordinator,
     host::{Host, HostError, call_void},
-    manifest::{AUTO_CHECK_TOPIC, COMPONENTS_TOPIC, ID, PERIODIC_TOPIC, RETRY_TOPIC},
+    manifest::{AUTO_CHECK_TOPIC, ID, PERIODIC_TOPIC, QUEUE_TOPIC, RETRY_TOPIC},
 };
 use nacho_contracts::{services, timer::ScheduleTimerReq, topics};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-async fn schedule_with<H: Host>(
-    host: &H,
-    topic: &str,
-    delay_ms: u64,
-    payload: Value,
-) -> Result<(), HostError> {
+async fn schedule<H: Host>(host: &H, topic: &str, delay_ms: u64) -> Result<(), HostError> {
     let req = ScheduleTimerReq {
         timer_id: Some(format!("{ID}.{topic}")),
         delay_ms,
         topic: topic.into(),
-        payload,
+        payload: Value::Null,
         owner_plugin_id: ID.into(),
     };
     call_void(host, services::TIMER, "schedule", &req).await
-}
-
-async fn schedule<H: Host>(host: &H, topic: &str, delay_ms: u64) -> Result<(), HostError> {
-    schedule_with(host, topic, delay_ms, Value::Null).await
-}
-
-pub(crate) async fn components<H: Host>(
-    host: &H,
-    count: usize,
-    owner: Option<String>,
-) -> Result<(), HostError> {
-    schedule_with(
-        host,
-        COMPONENTS_TOPIC,
-        250,
-        json!({ "count": count, "owner": owner }),
-    )
-    .await
 }
 
 async fn periodic<H: Host>(host: &H) {
@@ -52,26 +29,21 @@ async fn periodic<H: Host>(host: &H) {
 pub(crate) async fn start<H: Host>(host: &H) {
     let _ = schedule(host, AUTO_CHECK_TOPIC, 500).await;
     periodic(host).await;
+    if !host.live().view().pending.is_empty() {
+        let _ = wake_queue(host, 250).await;
+    }
 }
 
-pub(crate) async fn event<H: Host>(
-    host: &H,
-    topic: &str,
-    payload: Value,
-) -> Result<(), HostError> {
+pub(crate) async fn event<H: Host>(host: &H, topic: &str) -> Result<(), HostError> {
     match topic {
         topics::AGENT_DONE => {
             wake_retry(host, 350).await;
             api::emit_updated(host).await;
         }
+        QUEUE_TOPIC => coordinator::drain(host).await?,
         RETRY_TOPIC => {
             host.live().view().retry_scheduled = false;
             coordinator::run(host, coordinator::Mode::Retry).await?;
-        }
-        COMPONENTS_TOPIC => {
-            let count = payload["count"].as_u64().unwrap_or_default() as usize;
-            let owner = payload["owner"].as_str().map(str::to_owned);
-            coordinator::run(host, coordinator::Mode::Components(count, owner)).await?;
         }
         AUTO_CHECK_TOPIC | PERIODIC_TOPIC => {
             if topic == PERIODIC_TOPIC {
@@ -87,6 +59,10 @@ pub(crate) async fn event<H: Host>(
         _ => {}
     }
     Ok(())
+}
+
+pub(crate) async fn wake_queue<H: Host>(host: &H, delay_ms: u64) -> Result<(), HostError> {
+    schedule(host, QUEUE_TOPIC, delay_ms).await
 }
 
 pub(crate) async fn postpone<H: Host>(host: &H) {
