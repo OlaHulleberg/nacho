@@ -9,6 +9,12 @@ pub(super) async fn download(
     use crate::{host::call_json, runtime};
     use nacho_contracts::file_store::{FileDownload, ReadOutputFileReq};
 
+    if payload.get("history_image").is_some() {
+        return match crate::events::tool_images::download(host, payload).await {
+            Some(download) => super::done(serde_json::json!({"download":download})),
+            None => super::failed("Image unavailable in this conversation.".into()),
+        };
+    }
     let Ok(req) = ReadOutputFileReq::deserialize(payload) else {
         return super::failed("Invalid file reference.".into());
     };

@@ -1,6 +1,6 @@
 use super::*;
 use nacho_contracts::storage::{
-    KvComparePutReq, LogCompareAppendBatchReq, LogCompareAppendReq, LogTailReq,
+    KvComparePutReq, LogCompareAppendBatchReq, LogCompareAppendReq, LogTailQuery,
 };
 use serde_json::Value;
 
@@ -599,17 +599,28 @@ impl Pending {
         Payload::json(&page)
     }
 
-    fn tail(&self, storage: &SqliteStoragePlugin, req: LogTailReq) -> Result<Payload, KernelError> {
+    fn tail(
+        &self,
+        storage: &SqliteStoragePlugin,
+        query: LogTailQuery,
+    ) -> Result<Payload, KernelError> {
+        let req = query.tail;
         let pending = self.logs.get(&req.stream).map_or(&[][..], Vec::as_slice);
         let mut entries = if req.limit > pending.len() {
             let through = pending
                 .first()
                 .map_or(i64::MAX as u64, |entry| entry.seq - 1);
-            storage.tail_entries(&req.stream, through, req.limit - pending.len())?
+            storage.tail_entries(
+                &req.stream,
+                through,
+                req.limit - pending.len(),
+                query.sequence_only,
+            )?
         } else {
             Vec::new()
         };
-        entries.extend_from_slice(&pending[pending.len().saturating_sub(req.limit)..]);
+        let slice = &pending[pending.len().saturating_sub(req.limit)..];
+        entries.extend(super::copy_entries(slice, query.sequence_only));
         Payload::json(&LogReadRes { entries })
     }
 }

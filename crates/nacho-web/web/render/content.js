@@ -84,9 +84,10 @@ const IMAGE_EVENTS = {
  * @param {ImageNode} node
  * @param {RenderCtx} ctx
  * @param {ImagePatchAtlas} [atlas]
+ * @param {boolean} [grouped]
  * @returns {VElement}
  */
-export function renderImage(node, ctx, atlas) {
+export function renderImage(node, ctx, atlas, grouped) {
   const src = imageSourceUrl(node.source, ctx);
   const name = node.alt?.trim() || "Image";
   const request = node.source.kind === "download" ? {
@@ -94,7 +95,22 @@ export function renderImage(node, ctx, atlas) {
     plugin_id: node.source.plugin_id, payload: node.source.payload,
   } : null;
   const zoom = node.lightbox && (src !== null || request !== null);
-  const open = () => {
+  /** @param {EventTarget | null} target */
+  const open = (target) => {
+    if (grouped && target) {
+      const button = /** @type {HTMLElement} */ (target);
+      const current = button.querySelector("img");
+      const loaded = Array.from(button.parentElement?.querySelectorAll("img") ?? [])
+        .filter((image) => image.src && !image.classList.contains("is-error"));
+      const index = current ? loaded.indexOf(current) : -1;
+      if (index >= 0) {
+        ctx.openLightbox(loaded.map((image) => ({
+          src: image.src, name: image.getAttribute("alt") || "Image",
+          sizeBytes: Number(image.getAttribute("data-size")) || undefined,
+        })), index);
+        return;
+      }
+    }
     if (request) {
       void ctx.dispatch(request);
       return;
@@ -107,7 +123,8 @@ export function renderImage(node, ctx, atlas) {
   return h(
     "span",
     {
-      class: cx("n-img", zoom && "is-zoomable"),
+      class: cx("n-img", grouped && "n-thumb", zoom && "is-zoomable"),
+      title: grouped ? hoverTitle(ctx, name) : undefined,
       style: { width: px(node.width), height: px(node.height), "border-radius": px(node.radius) },
       role: zoom ? "button" : undefined,
       tabindex: zoom ? "0" : undefined,
@@ -116,12 +133,12 @@ export function renderImage(node, ctx, atlas) {
         ? {
             click: (/** @type {MouseEvent} */ event) => {
               event.stopPropagation();
-              open();
+              open(event.currentTarget);
             },
             keydown: (/** @type {KeyboardEvent} */ event) => {
               if (event.key === "Enter" || event.key === " ") {
                 event.preventDefault();
-                open();
+                open(event.currentTarget);
               }
             },
           }
@@ -137,11 +154,12 @@ export function renderImage(node, ctx, atlas) {
             class: "n-img-el",
             src,
             alt: node.alt ?? "",
+            "data-size": grouped && request ? /** @type {{size_bytes?: number} | null} */ (request.payload)?.size_bytes : undefined,
             loading: "lazy",
             decoding: "async",
             style: {
               "object-fit": (node.fit ?? "contain").replace("_", "-"),
-              "image-rendering": node.fit === "cover" && node.source.kind === "base64" && node.source.mime_type === "image/png" ? "pixelated" : undefined,
+              "image-rendering": !grouped && node.fit === "cover" && node.source.kind === "base64" && node.source.mime_type === "image/png" ? "pixelated" : undefined,
             },
             on: IMAGE_EVENTS,
           }),

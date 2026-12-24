@@ -1,6 +1,8 @@
+use std::sync::Arc;
+
 use nacho_contracts::services;
 use nacho_contracts::session::{GetEventsReq, GetEventsRes, SessionEvent};
-use nacho_contracts::storage::LogTailReq;
+use nacho_contracts::storage::{LogTailQuery, LogTailReq};
 use nacho_contracts::ui::{NodeStyle, TextSize, UiNode, UiTone};
 use serde::Deserialize;
 
@@ -32,7 +34,11 @@ async fn tail(host: &impl Host, id: &str) -> Option<Tail> {
         stream: format!("session:{id}"),
         limit: 1,
     };
-    let input = serde_json::to_vec(&req).ok()?;
+    let input = serde_json::to_vec(&LogTailQuery {
+        tail: req,
+        sequence_only: true,
+    })
+    .ok()?;
     let raw = host
         .call_bytes(services::STORAGE, "log_tail", input)
         .await
@@ -65,13 +71,14 @@ async fn page(
         .call_bytes(services::SESSION, "get_events", input)
         .await
         .ok()?;
-    let events = serde_json::from_slice::<GetEventsRes>(&raw).ok()?.events;
+    let mut events = serde_json::from_slice::<GetEventsRes>(&raw).ok()?.events;
     let mut previous = after_seq;
-    for event in &events {
+    for event in &mut events {
         if event.session_id != id || event.seq <= previous {
             return None;
         }
         previous = event.seq;
+        crate::events::tool_images::compact(event);
     }
     Some((events, (raw.len(), fnv1a_64(&raw))))
 }
@@ -80,11 +87,11 @@ async fn read(
     host: &impl Host,
     id: &str,
     through: Option<u64>,
+    mut cursor: u64,
+    mut fingerprint: Fingerprint,
 ) -> Option<(Vec<SessionEvent>, Fingerprint)> {
     let mut events = Vec::new();
-    let mut cursor = 0;
     let mut limit = PAGE;
-    let mut fingerprint = (0usize, 0u64);
     loop {
         let Some((mut batch, (bytes, hash))) = page(host, id, cursor, limit).await else {
             if limit == 1 {
@@ -110,6 +117,51 @@ async fn read(
     }
 }
 
+struct Prefix {
+    events: Arc<images::EventBuffer>,
+    seq: u64,
+    fingerprint: Fingerprint,
+}
+
+fn prefix(id: &str, through: Option<u64>) -> Option<Prefix> {
+    let guard = events_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.as_ref()?;
+    let seq = cache.events.last()?.seq;
+    if cache.session_id != id || cache.tail_fp.is_none() || through? <= seq {
+        return None;
+    }
+    Some(Prefix {
+        events: Arc::clone(&cache.events),
+        seq,
+        fingerprint: cache.fingerprint,
+    })
+}
+
+async fn refresh(host: &impl Host, id: &str, tail: Option<Tail>) -> Option<LoadedEvents> {
+    let through = tail.as_ref().map(|t| t.seq);
+    let tail_fp = tail.map(|t| t.fingerprint);
+    let prefix = prefix(id, through);
+    let (cursor, initial) = prefix
+        .as_ref()
+        .map_or((0, (0, 0)), |p| (p.seq, p.fingerprint));
+    let (delta, fingerprint) = read(host, id, through, cursor, initial).await?;
+    if prefix.is_some() {
+        if delta.first()?.seq != cursor.checked_add(1)? {
+            return None;
+        }
+    } else if let Some(cached) = cached_events_by_raw(id, fingerprint, tail_fp) {
+        return Some(cached);
+    }
+    let previous = prefix.as_ref().map(|p| p.events.as_ref());
+    let events = images::EventBuffer::extend(host, previous, delta).await;
+    Some(LoadedEvents::Fresh {
+        session_id: id.to_owned(),
+        fingerprint,
+        tail_fp,
+        events: events.into(),
+    })
+}
+
 pub(super) async fn load(host: &impl Host, id: Option<&str>) -> (LoadedEvents, Option<UiNode>) {
     let Some(id) = id else {
         return (LoadedEvents::Empty, None);
@@ -121,27 +173,11 @@ pub(super) async fn load(host: &impl Host, id: Option<&str>) -> (LoadedEvents, O
     {
         return (cached, None);
     }
-    let Some((mut events, fingerprint)) = read(host, id, tail.map(|tail| tail.seq)).await else {
+    let Some(loaded) = refresh(host, id, tail).await else {
         return (
             cached_events(id, None).unwrap_or(LoadedEvents::Empty),
             Some(notice()),
         );
-    };
-    if let Some(cached) = cached_events_by_raw(id, fingerprint, tail_fp) {
-        return (cached, None);
-    }
-    let previous = events_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .filter(|cached| cached.session_id == id)
-        .map(|cached| cached.events.clone());
-    images::restore(host, &mut events, previous.as_deref().unwrap_or_default()).await;
-    let loaded = LoadedEvents::Fresh {
-        session_id: id.to_owned(),
-        fingerprint,
-        tail_fp,
-        events: events.into(),
     };
     (loaded, None)
 }

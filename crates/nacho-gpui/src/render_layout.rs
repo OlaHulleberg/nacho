@@ -92,6 +92,11 @@ fn box_children(
     children: &[UiNode],
     path: &str,
 ) -> Vec<AnyElement> {
+    if style.lightbox_group == Some(true)
+        && let Some(group) = crate::remote_image::lightbox_group(rctx, children, path)
+    {
+        return vec![group];
+    }
     match (style.change_action.as_deref(), children) {
         (_, [label @ (UiNode::Text { .. } | UiNode::RichText { .. })]) if style.key.is_some() => {
             vec![crate::render_anim::mount_text(rctx, style, label)]

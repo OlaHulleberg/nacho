@@ -15,6 +15,24 @@ use crate::state::{ActionSpec, HitAction, HitRegion, ScrollRegion, ScrollState, 
 use crate::theme::parse_hex_color;
 
 pub fn render<'a>(ctx: &mut RenderCtx<'a>, node: &'a UiNode, area: Rect, buf: &mut Buffer) {
+    if let Some(images) = measure::gallery(node) {
+        let names: Vec<_> = images
+            .iter()
+            .filter_map(|image| match image {
+                UiNode::Image { alt, .. } => alt.as_deref(),
+                _ => None,
+            })
+            .collect();
+        let label = if names.is_empty() {
+            "images".into()
+        } else {
+            names.join(", ")
+        };
+        ratatui::widgets::Paragraph::new(format!("[{label}]"))
+            .style(Style::default().fg(ctx.palette.muted).bg(ctx.parent_bg))
+            .render(area, buf);
+        return;
+    }
     match node {
         UiNode::Box { style, children } => render_box(ctx, style, children, area, buf),
         UiNode::Clickable { .. } => render_clickable(ctx, node, area, buf),

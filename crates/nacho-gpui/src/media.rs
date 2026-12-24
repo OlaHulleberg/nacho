@@ -611,23 +611,46 @@ pub fn render_image_gallery(
     thumb_size: Option<u16>,
 ) -> AnyElement {
     let size_px = f32::from(thumb_size.unwrap_or(72));
-    let palette = rctx.palette;
     let mut resolved = Vec::with_capacity(images.len());
     for att in images {
         if let Some(decoded) = rctx.app.cached_attachment_image(att) {
-            resolved.push(LightboxEntry {
+            resolved.push(Ok(LightboxEntry {
                 name: att.name.clone(),
                 size_bytes: att.size_bytes,
                 image: decoded,
-            });
+            }));
         }
     }
-    if resolved.is_empty() {
-        return div().into_any_element();
-    }
-    let mut cells = Vec::with_capacity(resolved.len());
-    for (idx, entry) in resolved.iter().enumerate() {
-        let all = resolved.clone();
+    gallery_cells(rctx, id, resolved, size_px)
+}
+
+pub(crate) fn gallery_cells(
+    rctx: &mut RenderCtx<'_, '_>,
+    id: &str,
+    entries: Vec<Result<LightboxEntry, AnyElement>>,
+    size_px: f32,
+) -> AnyElement {
+    let palette = rctx.palette;
+    let ready: Arc<Vec<_>> = Arc::new(
+        entries
+            .iter()
+            .filter_map(|cell| cell.as_ref().ok())
+            .cloned()
+            .collect(),
+    );
+    let mut cells = Vec::with_capacity(entries.len());
+    let mut index = 0;
+    for (idx, entry) in entries.into_iter().enumerate() {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(placeholder) => {
+                cells.push(placeholder);
+                continue;
+            }
+        };
+        let all = Arc::clone(&ready);
+        let selected = index;
+        index += 1;
         cells.push(
             div()
                 .id(SharedString::from(format!("gal-{id}-{idx}")))
@@ -638,7 +661,7 @@ pub fn render_image_gallery(
                 .cursor_pointer()
                 .on_click(rctx.cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.open_lightbox(all.clone(), idx, cx);
+                    this.open_lightbox((*all).clone(), selected, cx);
                 }))
                 .child(
                     img(entry.image.clone())

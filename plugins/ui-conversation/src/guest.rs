@@ -197,8 +197,12 @@ impl NachoPlugin for ConversationPlugin {
             return self.render_cached(&host);
         }
         let value = request_json(&input)?;
+        let download = method == "ui_action" && value["action_id"] == "download_file";
         let output =
             poll_once(api::dispatch(&host, service, method, value))?.map_err(plugin_error)?;
+        if download {
+            return Payload::json(&output);
+        }
         self.lock_cache().invalidate_full();
         poll_once(bump_action_gen(&host))?;
         Payload::json(&output)

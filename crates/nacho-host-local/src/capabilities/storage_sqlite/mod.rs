@@ -595,8 +595,13 @@ impl SqliteStoragePlugin {
     }
 
     fn log_tail(&self, input: Payload) -> Result<Payload, KernelError> {
-        let req: nacho_contracts::storage::LogTailReq = input.parse_json()?;
-        let entries = self.tail_entries(&req.stream, i64::MAX as u64, req.limit)?;
+        let req: nacho_contracts::storage::LogTailQuery = input.parse_json()?;
+        let entries = self.tail_entries(
+            &req.tail.stream,
+            i64::MAX as u64,
+            req.tail.limit,
+            req.sequence_only,
+        )?;
         Payload::json(&LogReadRes { entries })
     }
 
@@ -624,6 +629,7 @@ impl SqliteStoragePlugin {
         stream: &str,
         through: u64,
         limit: usize,
+        sequence_only: bool,
     ) -> Result<Vec<LogEntry>, KernelError> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -633,17 +639,32 @@ impl SqliteStoragePlugin {
             if let Some(all) = guard.logs.get(stream) {
                 let end = all.partition_point(|entry| entry.seq <= through);
                 let start = end.saturating_sub(limit);
-                return Ok(all[start..end].to_vec());
+                return Ok(copy_entries(&all[start..end], sequence_only));
             }
         }
+        let sql = if sequence_only {
+            "SELECT seq, 'null' FROM logs WHERE stream = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT ?3"
+        } else {
+            "SELECT seq, data FROM logs WHERE stream = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT ?3"
+        };
+        let mut entries = self.log_page(sql, stream, through, limit)?;
+        entries.reverse();
+        Ok(entries)
+    }
+
+    fn log_page(
+        &self,
+        sql: &str,
+        stream: &str,
+        cursor: u64,
+        limit: usize,
+    ) -> Result<Vec<LogEntry>, KernelError> {
         let connection = self.connection()?;
-        let mut stmt = connection
-            .prepare_cached(
-                "SELECT seq, data FROM logs WHERE stream = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT ?3",
-            )
-            .map_err(storage_err)?;
+        let mut stmt = connection.prepare_cached(sql).map_err(storage_err)?;
+        let cursor = i64::try_from(cursor).unwrap_or(i64::MAX);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut rows = stmt
-            .query(params![stream, through as i64, limit as i64])
+            .query(params![stream, cursor, limit])
             .map_err(storage_err)?;
         let mut entries = Vec::new();
         while let Some(row) = rows.next().map_err(storage_err)? {
@@ -653,7 +674,6 @@ impl SqliteStoragePlugin {
                     .map_err(json_err)?,
             });
         }
-        entries.reverse();
         Ok(entries)
     }
 
@@ -664,6 +684,19 @@ impl SqliteStoragePlugin {
             let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(bytes) = guard.log_full_bytes.get(&req.stream) {
                 return Ok(json_payload(bytes));
+            }
+        }
+        if let Some(limit) = req.limit {
+            let warm = self
+                .cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .logs
+                .contains_key(&req.stream);
+            if !warm {
+                let sql = "SELECT seq, data FROM logs WHERE stream = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3";
+                let entries = self.log_page(sql, &req.stream, req.after_seq, limit)?;
+                return Payload::json(&LogReadRes { entries });
             }
         }
         self.ensure_stream(&req.stream)?;
@@ -837,6 +870,19 @@ fn log_position(connection: &Connection, stream: &str) -> Result<u64, KernelErro
         .query_row(params![stream], |row| row.get::<_, i64>(0))
         .map(|seq| seq as u64)
         .map_err(storage_err)
+}
+
+fn copy_entries(entries: &[LogEntry], sequence_only: bool) -> Vec<LogEntry> {
+    if !sequence_only {
+        return entries.to_vec();
+    }
+    entries
+        .iter()
+        .map(|entry| LogEntry {
+            seq: entry.seq,
+            data: serde_json::Value::Null,
+        })
+        .collect()
 }
 
 fn next_log_seq(current: u64) -> Result<u64, KernelError> {
