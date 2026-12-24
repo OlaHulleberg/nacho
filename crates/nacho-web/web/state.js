@@ -3,7 +3,7 @@
  * @typedef {import("./types.js").ImageAttachment} ImageAttachment
  *
  * @typedef {{ value: string, dirty: boolean, error?: string, revision?: number, selection?: [number, number, "forward" | "backward" | "none"] }} FieldState
- * @typedef {{ pinned: boolean, tail: boolean, count: number, nearStartFired: boolean, nearEndFired: boolean }} ScrollState
+ * @typedef {{ pinned: boolean, tail: boolean, count: number, nearStartFired: boolean, nearEndFired: boolean, nearStartKey: string | null, nearStartAt: number }} ScrollState
  * @typedef {{ attachment: ImageAttachment, url: string }} PendingImage
  * @typedef {{ src: string, name: string, sizeBytes?: number }} LightboxEntry
  * @typedef {{ entries: LightboxEntry[], index: number, view: import("./lightbox.js").LightboxViewport, binding?: { paint: () => void, dispose: () => void } }} LightboxState
@@ -99,7 +99,7 @@ export function fieldState(state, fieldId) {
 export function scrollState(state, id) {
   let entry = state.scrolls.get(id);
   if (!entry) {
-    entry = { pinned: true, tail: false, count: 0, nearStartFired: false, nearEndFired: false };
+    entry = { pinned: true, tail: false, count: 0, nearStartFired: false, nearEndFired: false, nearStartKey: null, nearStartAt: 0 };
     state.scrolls.set(id, entry);
   }
   return entry;
