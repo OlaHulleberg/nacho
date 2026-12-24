@@ -1,6 +1,6 @@
 [package]
 name = "nacho-automations"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 description = "Scheduled tasks and code-first monitors for Nacho."

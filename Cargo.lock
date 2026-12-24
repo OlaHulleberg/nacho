@@ -2463,7 +2463,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.50"
+version = "0.1.51"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
@@ -2490,7 +2490,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-automations"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
@@ -2530,7 +2530,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-codemode"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "gloo-timers",
  "nacho-contracts",
@@ -2563,7 +2563,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-decisions"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
@@ -2602,7 +2602,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-github"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.4",
@@ -2962,7 +2962,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-swarm"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2987,7 +2987,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-tools-core"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "base64 0.23.1",
  "js-sys",
