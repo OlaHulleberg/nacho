@@ -15,26 +15,6 @@ python3 -B prebuilt/package_worker.py --desktop-only /tmp/nacho-desktop
 python3 -B prebuilt/test_prebuilt.py /tmp/nacho-desktop
 ```
 
-## JavaScript isolate
-
-Building the wasm32 Worker also needs Node and npm. The build script installs
-the locked `js-vm/` dependencies with lifecycle scripts disabled in Cargo's
-output directory. It embeds the bundled entrypoint (including CodeMode's
-`runtime.js`) and QuickJS-NG Wasm. Native tests do not need npm.
-
-Both CodeMode and direct isolate JS/TS use `LOADER.get` with an ID derived
-from the compatibility date and these two static modules. Code, input, and
-tool access are per-call RPC arguments, never loader configuration. Each call
-instantiates a fresh VM with a 64 MiB heap and 512 KiB stack limit. Only
-CodeMode receives a tool callback; the worker has no outbound network.
-The entrypoint CPU cap backs up the VM interrupt because production Workers
-clocks only advance after I/O. The separate shell isolate retains its network policy.
-
-The desktop-only release check above runs `js_vm.mjs` in Miniflare. It
-records loader IDs across 100 distinct CodeMode programs and direct execution,
-reports module size and first-request time, and exercises RPC, approval,
-resource limits, and recovery. Local timings are not deployed startup metrics.
-
 ## Account sync
 
 API 6 advertises `account_sync_v1` at `GET /health`.

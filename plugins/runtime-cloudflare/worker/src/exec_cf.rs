@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
-use js_sys::{Object, Reflect, Uint8Array};
+use js_sys::{Array, Object, Promise, Reflect};
 use nacho_contracts::exec::{
     ComputeTier, ExecBackendHint, ExecRequest, ExecResult, ExecWorkspaceReq, ExecWorkspaceRes,
 };
@@ -16,10 +16,12 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use wasm_bindgen::JsValue;
-use worker::Env;
+use wasm_bindgen::closure::Closure;
+use worker::{Env, Headers, Method, Request, RequestInit};
 
 use crate::container_cf::{
-    self, CONTAINER_BACKEND, ExecContext, GitExecContext, is_available, js_message,
+    self, CONTAINER_BACKEND, ExecContext, GitExecContext, await_js, call_js, is_available,
+    js_message, lookup_binding,
 };
 use crate::sandbox_cf;
 use crate::stream_cf::StreamHub;
@@ -36,7 +38,55 @@ const VERSION: &str = "0.2.0";
 const LOADER_BINDING: &str = "LOADER";
 const ISOLATE_BACKEND: &str = "cf-isolate";
 const COMPATIBILITY_DATE: &str = "2026-11-01";
+const MAIN_MODULE: &str = "nacho-exec.js";
+const USER_MODULE: &str = "user-code.js";
 const EXEC_URL: &str = "https://nacho.internal/exec";
+
+const ISOLATE_MAIN_JS: &str = r#"import runUser from "./user-code.js";
+export default {
+  async fetch(request) {
+    const body = await request.json();
+    const files = Object.assign({}, body.files || {});
+    const stdout = [];
+    const stderr = [];
+    const fileChanges = {};
+    const deletedFiles = [];
+    const capture = (sink) => (...items) => sink.push(items.map((item) => String(item)).join(" "));
+    const outConsole = { log: capture(stdout), info: capture(stdout), error: capture(stderr), warn: capture(stderr) };
+    const fs = {
+      read: (path) => files[path] ?? "",
+      exists: (path) => Object.prototype.hasOwnProperty.call(files, path),
+      write: (path, content) => {
+        const text = String(content);
+        files[path] = text;
+        fileChanges[path] = text;
+      },
+      remove: (path) => {
+        delete files[path];
+        delete fileChanges[path];
+        deletedFiles.push(path);
+      },
+      list: (prefix = "") => Object.keys(files).filter((k) => !prefix || k.startsWith(prefix)).sort(),
+    };
+    let exitCode = 0;
+    try {
+      const value = await runUser(fs, files, outConsole);
+      if (value !== undefined) stdout.push(String(value));
+    } catch (error) {
+      exitCode = 1;
+      stderr.push(String(error && error.stack ? error.stack : error));
+    }
+    return Response.json({
+      stdout: stdout.join("\n"),
+      stderr: stderr.join("\n"),
+      exit_code: exitCode,
+      file_changes: fileChanges,
+      deleted_files: deletedFiles,
+      backend_used: "cf-isolate",
+    });
+  },
+};
+"#;
 
 async fn workspace_call<Req: Serialize, Res: DeserializeOwned>(
     ctx: &Context,
@@ -76,6 +126,11 @@ pub struct CfExecRouterPlugin {
     fingerprints: Mutex<workspace_ops::FingerprintCache>,
 }
 
+#[derive(Serialize)]
+struct IsolateBody<'a> {
+    files: &'a BTreeMap<String, String>,
+}
+
 fn json_failure(error: serde_json::Error) -> KernelError {
     KernelError::Serialization(error.to_string())
 }
@@ -90,26 +145,76 @@ fn set(target: &Object, name: &str, value: &JsValue) -> Result<(), KernelError> 
     Ok(())
 }
 
-fn loader_options(
-    main: &str,
-    source: &str,
-    wasm_module: &str,
-    bytes: &[u8],
-) -> Result<Object, KernelError> {
+fn loader_options(main: &str, user: &str) -> Result<JsValue, KernelError> {
     let modules = Object::new();
-    set(&modules, main, &JsValue::from_str(source))?;
-    let wasm = Object::new();
-    set(&wasm, "wasm", &Uint8Array::from(bytes).buffer())?;
-    set(&modules, wasm_module, &wasm)?;
+    set(&modules, MAIN_MODULE, &JsValue::from_str(main))?;
+    set(&modules, USER_MODULE, &JsValue::from_str(user))?;
     let options = Object::new();
     set(
         &options,
         "compatibilityDate",
         &JsValue::from_str(COMPATIBILITY_DATE),
     )?;
-    set(&options, "mainModule", &JsValue::from_str(main))?;
+    set(&options, "mainModule", &JsValue::from_str(MAIN_MODULE))?;
     set(&options, "modules", &modules)?;
-    Ok(options)
+    set(&options, "globalOutbound", &JsValue::NULL)?;
+    Ok(options.into())
+}
+
+fn entrypoint_options(timeout_ms: u64) -> Result<JsValue, KernelError> {
+    let limits = Object::new();
+    set(
+        &limits,
+        "cpuMs",
+        &JsValue::from(timeout_ms.clamp(1, 300_000) as u32),
+    )?;
+    let options = Object::new();
+    set(&options, "limits", &limits)?;
+    Ok(options.into())
+}
+
+fn js_worker_id(user: &str) -> String {
+    workspace_ops::dynamic_worker_id(
+        "nacho-js",
+        &[
+            COMPATIBILITY_DATE.as_bytes(),
+            ISOLATE_MAIN_JS.as_bytes(),
+            user.as_bytes(),
+        ],
+    )
+}
+
+fn js_loader_callback(user: String) -> Closure<dyn FnMut() -> JsValue> {
+    Closure::wrap(Box::new(move || -> JsValue {
+        match loader_options(ISOLATE_MAIN_JS, &user) {
+            Ok(options) => Promise::resolve(&options).into(),
+            Err(err) => Promise::reject(&JsValue::from_str(&err.to_string())).into(),
+        }
+    }) as Box<dyn FnMut() -> JsValue>)
+}
+
+fn isolate_post_request(files: &BTreeMap<String, String>) -> Result<Request, KernelError> {
+    let body = serde_json::to_string(&IsolateBody { files }).map_err(json_failure)?;
+    let headers = Headers::new();
+    headers
+        .set("content-type", "application/json")
+        .map_err(|e| plugin_err("exec_worker", e.to_string()))?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post);
+    init.with_headers(headers);
+    init.with_body(Some(JsValue::from_str(&body)));
+    Request::new_with_init(EXEC_URL, &init).map_err(|e| plugin_err("exec_worker", e.to_string()))
+}
+
+fn parse_result(text: &str, backend: &str) -> Result<ExecResult, KernelError> {
+    let mut value: serde_json::Value = serde_json::from_str(text).map_err(json_failure)?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "backend_used".to_owned(),
+            serde_json::Value::String(backend.to_owned()),
+        );
+    }
+    serde_json::from_value(value).map_err(json_failure)
 }
 
 fn wants_elevated_tier(tier: Option<ComputeTier>) -> bool {
@@ -261,6 +366,65 @@ impl CfExecRouterPlugin {
             req.workspace_deferred = false;
         }
         Ok(())
+    }
+
+    async fn run_isolate(&self, mut req: ExecRequest) -> Result<ExecResult, KernelError> {
+        self.materialize_workspace(&mut req).await?;
+        let user = format!(
+            "export default async function(fs, files, console) {{\n{}\n}}\n",
+            req.code
+        );
+        let worker_id = js_worker_id(&user);
+        let env = JsValue::from(self.env.clone());
+        let loader = lookup_binding(&env, LOADER_BINDING)
+            .map_err(|e| plugin_err("binding_missing", e))?;
+        let code_cb = js_loader_callback(user);
+        let worker = match await_js(
+            call_js(
+                &loader,
+                "get",
+                &Array::of2(&JsValue::from_str(&worker_id), code_cb.as_ref()),
+            )
+            .map_err(|e| plugin_err("exec_javascript", e))?,
+        )
+        .await
+        {
+            Ok(worker) => worker,
+            Err(err) => return Ok(error_exec_result(err, ISOLATE_BACKEND)),
+        };
+        let entry_options = entrypoint_options(crate::deadline::request_ms(Some(req.timeout_ms)))?;
+        let entry = await_js(
+            call_js(
+                &worker,
+                "getEntrypoint",
+                &Array::of2(&JsValue::NULL, &entry_options),
+            )
+            .map_err(|e| plugin_err("exec_javascript", e))?,
+        )
+        .await
+        .map_err(|e| plugin_err("exec_javascript", e))?;
+        let request = isolate_post_request(&req.workspace_files)?;
+        let request_js = JsValue::from(request.inner().to_owned());
+        let response = match await_js(
+            call_js(&entry, "fetch", &Array::of1(&request_js))
+                .map_err(|e| plugin_err("exec_javascript", e))?,
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(err) => return Ok(error_exec_result(err, ISOLATE_BACKEND)),
+        };
+        drop(code_cb);
+        let text_js = await_js(
+            call_js(&response, "text", &Array::new())
+                .map_err(|e| plugin_err("exec_response", e))?,
+        )
+        .await
+        .map_err(|e| plugin_err("exec_response", e))?;
+        let text = text_js
+            .as_string()
+            .ok_or_else(|| plugin_err("exec_response", "isolate returned non-text response"))?;
+        parse_result(&text, ISOLATE_BACKEND)
     }
 
     async fn workspace_session_id(&self, session_id: &str) -> String {
@@ -599,7 +763,7 @@ async fn run_exec_backend(
     } else if is_javascript(&req.language) {
         crate::deadline::within(
             crate::deadline::exec_ms(req.timeout_ms),
-            javascript::run_isolate(plugin, req),
+            plugin.run_isolate(req),
         )
         .await
         .ok_or_else(|| plugin_err("http_timeout", "Isolate execution timed out"))?

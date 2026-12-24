@@ -1,9 +1,0 @@
-{
-  "name": "nacho-cf-js-vm",
-  "private": true,
-  "dependencies": {
-    "@jitl/quickjs-ng-wasmfile-release-sync": "0.32.0",
-    "esbuild-wasm": "0.28.2",
-    "quickjs-emscripten-core": "0.32.0"
-  }
-}
