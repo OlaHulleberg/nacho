@@ -1,5 +1,6 @@
 use std::cell::LazyCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nacho_contracts::ui::{AnimationSpec, UiNode};
@@ -28,8 +29,8 @@ impl VirtualListRow {
 }
 
 pub(super) fn arrivals(
-    old: &[VirtualListRow],
-    next: &[VirtualListRow],
+    old: &[Arc<VirtualListRow>],
+    next: &[Arc<VirtualListRow>],
     active: &HashMap<usize, Instant>,
 ) -> HashMap<usize, Instant> {
     let (removed, added) = align_front(old, next);
@@ -47,7 +48,7 @@ pub(super) fn arrivals(
         };
         let aligned = ix - added + removed;
         let old_ix = match row.key() {
-            Some(key) if old.get(aligned).and_then(VirtualListRow::key) != Some(key) => {
+            Some(key) if old.get(aligned).and_then(|r| r.key()) != Some(key) => {
                 previous.get(key).copied()
             }
             _ => (aligned < old.len()).then_some(aligned),

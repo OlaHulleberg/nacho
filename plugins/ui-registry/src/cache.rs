@@ -356,6 +356,52 @@ impl RegistryCache {
         Some(serialized)
     }
 
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    pub(crate) fn try_get_update_bytes(
+        &mut self,
+        since_version: Option<u64>,
+        include_surfaces: bool,
+    ) -> Option<Vec<u8>> {
+        if self.dirty != DirtyState::Clean {
+            return None;
+        }
+        let (snap_version, built_at_ms, snap_include) = {
+            let snap = self.snapshot.as_ref()?;
+            (snap.version, snap.built_at_ms, snap.include_surfaces)
+        };
+        if snap_include != include_surfaces || !is_fresh(built_at_ms) {
+            return None;
+        }
+        if let Some(since) = since_version
+            && since > 0
+        {
+            if since == snap_version {
+                return serde_json::to_vec(&UiUpdateRes::Unchanged {
+                    version: snap_version,
+                })
+                .ok();
+            }
+            if let Some(patch) = self.coalesce_patches_since(since, snap_version) {
+                return serde_json::to_vec(&UiUpdateRes::Patch { patch }).ok();
+            }
+        }
+        let snap = self.snapshot.as_mut()?;
+        let raw = if let Some(bytes) = &snap.bytes {
+            bytes.clone()
+        } else {
+            let serialized = serde_json::to_vec(&snap.data).ok()?;
+            let arc: Arc<[u8]> = Arc::from(serialized.as_slice());
+            snap.bytes = Some(Arc::clone(&arc));
+            arc
+        };
+        let mut out = Vec::with_capacity(raw.len() + 32);
+        out.extend_from_slice(br#"{"kind":"snapshot","snapshot":"#);
+        out.extend_from_slice(&raw);
+        out.push(b'}');
+        Some(out)
+    }
+
+    #[cfg_attr(feature = "native", allow(dead_code))]
     pub(crate) fn try_get_update(
         &self,
         since_version: Option<u64>,

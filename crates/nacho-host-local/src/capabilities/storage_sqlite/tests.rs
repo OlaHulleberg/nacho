@@ -229,6 +229,17 @@ fn bounded_log_reads_and_tail_probes_do_not_materialize_a_cold_stream() {
         assert_eq!(keys.iter().map(|e| e.seq).collect::<Vec<_>>(), [4, 5]);
         assert!(keys.iter().all(|e| e.data.is_null()));
         assert_eq!(tail(false)[1].data["index"], 5);
+        let before_four: LogReadRes = storage
+            .log_tail(
+                Payload::json(&json!({"stream":"large","limit":2,"before_seq":4})).unwrap(),
+            )
+            .unwrap()
+            .parse_json()
+            .unwrap();
+        assert_eq!(
+            before_four.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            [2, 3]
+        );
         assert_eq!(storage.cache.read().unwrap().logs.contains_key("large"), warm);
     }
 }

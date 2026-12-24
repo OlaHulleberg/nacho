@@ -30,6 +30,7 @@ fn poll() -> EventPoll {
         session_id: "root".into(),
         child: None,
         after_seq: 256,
+        before_seq: None,
         limit: Some(256),
         max_bytes: None,
         may_have_children: true,
@@ -162,5 +163,23 @@ fn replay_cursor_stops_at_the_original_tail() -> rusqlite::Result<()> {
     assert_eq!(rows.next().transpose()?, Some(257));
     db.execute("INSERT INTO logs VALUES ('root',259,'{}')", [])?;
     assert_eq!(rows.collect::<rusqlite::Result<Vec<_>>>()?, [258]);
+    Ok(())
+}
+
+#[test]
+fn before_seq_returns_ascending_byte_bounded_window() -> Result<(), KernelError> {
+    let rows = (10u64..=14)
+        .rev()
+        .map(|seq| Ok(LogRow { seq, data: json!({"kind":"message","payload":seq}).to_string() }));
+    let mut p = poll();
+    p.after_seq = 0;
+    p.before_seq = Some(15);
+    p.limit = Some(3);
+    p.may_have_children = false;
+    let body = build_before_page(&Sessions, &p, rows)?;
+    let page: RemoteEventPage = serde_json::from_slice(&body).map_err(serialization)?;
+    assert!(page.has_more);
+    let seqs: Vec<u64> = page.events.iter().map(|ev| ev.seq).collect();
+    assert_eq!(seqs, [12, 13, 14]);
     Ok(())
 }

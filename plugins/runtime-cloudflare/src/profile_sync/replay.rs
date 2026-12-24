@@ -54,29 +54,39 @@ pub(super) async fn migrate(
 async fn candidate_ids(
     host: &impl Host,
     state: &Baseline,
-    eager: bool,
+    _eager: bool,
 ) -> Result<Vec<String>, HostError> {
-    let mut pending: Vec<_> = state
-        .replay
-        .iter()
-        .map(|(id, (time, _))| (*time, id.clone()))
-        .collect();
-    pending.sort_unstable_by(|a, b| b.cmp(a));
-    let mut ids: Vec<_> = pending
-        .into_iter()
-        .take(if eager { 5 } else { 0 })
-        .map(|(_, id)| id)
-        .collect();
     let studio = store::get::<Value, _>(host, "ui_state", "studio")
         .await?
         .unwrap_or_default();
-    if let Some(id) = studio["selected_session_id"]
+    let Some(id) = studio["selected_session_id"]
         .as_str()
-        .filter(|id| state.replay.contains_key(*id) && !ids.iter().any(|existing| existing == id))
-    {
-        ids.push(id.into());
+        .filter(|id| state.replay.contains_key(*id))
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(vec![id.to_owned()])
+}
+
+pub(super) async fn catch_up_selected(
+    host: &impl Host,
+    c: &CloudflareConfig,
+) -> Result<(), HostError> {
+    let mut state = baseline(host, c).await?;
+    if state.replay.is_empty() {
+        return Ok(());
     }
-    Ok(ids)
+    let before_len = state.replay.len();
+    pending(host, c, &mut state, false).await?;
+    if state.replay.len() != before_len {
+        store::put(host, NAMESPACE, &state_key(c)?, &state).await?;
+        host.emit(
+            topics::UI_UPDATED,
+            json!({"kind":"sync_pull","id":RUNTIME_ID}),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 async fn restore_updated_at(
@@ -212,15 +222,32 @@ pub(super) async fn pending(
     Ok(())
 }
 
+async fn session_kv_snapshot(
+    host: &impl Host,
+    root: &str,
+    ids: &[String],
+) -> std::collections::BTreeMap<String, Value> {
+    let mut out = std::collections::BTreeMap::new();
+    for id in std::iter::once(root).chain(ids.iter().map(String::as_str)) {
+        if out.contains_key(id) {
+            continue;
+        }
+        if let Ok(Some(value)) = store::get::<Value, _>(host, "sessions", id).await {
+            out.insert(id.to_owned(), value);
+        }
+    }
+    out
+}
+
 async fn catch_up_root(
     host: &impl Host,
     c: &CloudflareConfig,
     root: &str,
     ids: &[String],
 ) -> Result<(), HostError> {
-    let before = list(host, "sessions").await?;
+    let before = session_kv_snapshot(host, root, ids).await;
     api::sync_remote_events(host, c, root).await?;
-    let after = list(host, "sessions").await?;
+    let after = session_kv_snapshot(host, root, ids).await;
     restore_updated_at(host, root, before.get(root), after.get(root)).await?;
     for id in ids {
         restore_updated_at(host, id, before.get(id), after.get(id)).await?;

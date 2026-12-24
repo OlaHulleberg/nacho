@@ -767,6 +767,7 @@ impl NachoSessionDo {
             session_id: session_id.to_owned(),
             child,
             after_seq: query_u64(&url, "after_seq"),
+            before_seq: query_str(&url, "before_seq").and_then(|raw| raw.parse().ok()),
             limit: query_usize(&url, "limit"),
             max_bytes: query_usize(&url, "max_bytes"),
             may_have_children,
@@ -821,15 +822,36 @@ impl NachoSessionDo {
             ("GET", "events") => Ok(Some(self.fast_events(session_id, req)?)),
             ("GET", "turn/status") => {
                 let url = req.url().map_err(worker_failure)?;
-                let has_child = query_str(&url, "child").is_some()
-                    || query_str(&url, "session_id").is_some();
-                if has_child || self.hub.is_root_session(session_id) {
+                let child = query_str(&url, "child")
+                    .or_else(|| query_str(&url, "session_id"))
+                    .filter(|id| !id.trim().is_empty() && id != session_id);
+                if self.hub.is_root_session(session_id) {
                     return Ok(None);
                 }
                 let sql = self.state.storage().sql();
                 self.ensure_fast_tables(&sql)?;
-                let status = fast_sql::idle_turn_status(&sql, session_id)?;
+                let target = if let Some(child_id) = child {
+                    let meta = crate::storage_do::read_kv(&sql, "sessions", &child_id)?
+                        .and_then(|v| serde_json::from_value::<nacho_contracts::session::SessionMeta>(v).ok());
+                    if meta.is_none_or(|m| !m.is_subagent()) {
+                        return Ok(None);
+                    }
+                    child_id
+                } else {
+                    session_id.to_owned()
+                };
+                let status = fast_sql::idle_turn_status(&sql, &target)?;
                 Ok(Some(json_response(&status, 200)?))
+            }
+            ("POST", "service/service.loop/followups_read") => {
+                let body: nacho_contracts::agent::FollowUpListReq = read_json(req).await?;
+                if body.session_id != session_id {
+                    return Ok(None);
+                }
+                let sql = self.state.storage().sql();
+                self.ensure_fast_tables(&sql)?;
+                let list = fast_sql::followups_read(&sql, &body.session_id)?;
+                Ok(Some(json_response(&list, 200)?))
             }
             ("GET", "workspace/manifest") => {
                 let sql = self.state.storage().sql();

@@ -61,6 +61,7 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
             state::emit_center_updated(host).await?;
             done(Value::Null)
         }
+        "load_older_history" => load_older_history_action(host, &request.payload).await?,
         "set_runtime" | "set_default_runtime" => runtime_action(host, &request).await?,
         "set_project" => set_project(host, &request.payload).await?,
         "download_file" | "open_download" => attachments::download(host, &request.payload).await,
@@ -104,6 +105,22 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
     encode(&response)
 }
 
+
+async fn load_older_history_action<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let sid = payload["session_id"].as_str().unwrap_or_default();
+    let before_seq = payload["before_seq"].as_u64().unwrap_or(0);
+    if !sid.is_empty()
+        && before_seq > 1
+        && let Some(earliest) = crate::chat::load_older_history(host, sid, before_seq).await
+    {
+        state::emit_center_updated(host).await?;
+        return Ok(done(json!({ "changed": true, "earliest_seq": earliest })));
+    }
+    Ok(done(json!({ "changed": false })))
+}
 
 async fn provider_action<H: Host>(
     host: &H,

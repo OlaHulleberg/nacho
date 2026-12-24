@@ -2,10 +2,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use nacho_contracts::services;
-use nacho_contracts::session::{GetEventsReq, GetEventsRes};
+use nacho_contracts::session::{GetEventsQuery, GetEventsRes};
 use nacho_contracts::storage::{
     KvComparePutReq, KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
-    LogAppendReq, LogAppendRes, LogEntry, LogReadReq, LogReadRes, LogTailReq,
+    LogAppendReq, LogAppendRes, LogEntry, LogReadReq, LogReadRes, LogTailQuery, LogTailReq,
 };
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde::Serialize;
@@ -130,6 +130,24 @@ impl Store for NativeStore<'_> {
         Ok(response.entries)
     }
 
+    async fn log_tail(
+        &self,
+        stream: &str,
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<LogEntry>, Fault> {
+        let request = LogTailQuery {
+            tail: LogTailReq {
+                stream: stream.to_owned(),
+                limit,
+            },
+            sequence_only: false,
+            before_seq,
+        };
+        let response: LogReadRes = self.call("log_tail", &request).await?;
+        Ok(response.entries)
+    }
+
     async fn emit(&self, topic: &str, data: Value) -> Result<(), Fault> {
         self.ctx.emit(topic, Payload::json(&data)?).await?;
         Ok(())
@@ -171,8 +189,9 @@ impl SessionLogNativePlugin {
         store: &NativeStore<'_>,
         body: &[u8],
     ) -> Result<Payload, KernelError> {
-        let req: GetEventsReq = codec::decode(body)?;
-        let cacheable = req.after_seq == 0 && req.limit.is_none();
+        let query: GetEventsQuery = codec::decode(body)?;
+        let req = query.req;
+        let cacheable = req.after_seq == 0 && req.limit.is_none() && query.before_seq.is_none();
         let stream = codec::stream(&req.session_id);
         let tail_seq = if cacheable {
             store.log_tail_seq(&stream).await.ok()
@@ -188,7 +207,16 @@ impl SessionLogNativePlugin {
                 return Ok(json_payload(&entry.bytes));
             }
         }
-        let entries = store.log_read_all(&stream, req.after_seq, req.limit).await?;
+        let entries = if let Some(before_seq) = query.before_seq {
+            store
+                .log_tail(&stream, Some(before_seq), req.limit.unwrap_or(100))
+                .await?
+                .into_iter()
+                .filter(|entry| entry.seq > req.after_seq)
+                .collect()
+        } else {
+            store.log_read_all(&stream, req.after_seq, req.limit).await?
+        };
         let last_seq = entries.last().map_or(0, |entry| entry.seq);
         let events = entries
             .into_iter()

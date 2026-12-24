@@ -605,17 +605,31 @@ impl Pending {
         query: LogTailQuery,
     ) -> Result<Payload, KernelError> {
         let req = query.tail;
+        let upper = query
+            .before_seq
+            .map_or(i64::MAX as u64, |seq| seq.saturating_sub(1));
+        if upper == 0 || req.limit == 0 {
+            return Payload::json(&LogReadRes {
+                entries: Vec::new(),
+            });
+        }
         let pending = self.logs.get(&req.stream).map_or(&[][..], Vec::as_slice);
+        let pending_end = pending.partition_point(|entry| entry.seq <= upper);
+        let pending = &pending[..pending_end];
         let mut entries = if req.limit > pending.len() {
             let through = pending
                 .first()
-                .map_or(i64::MAX as u64, |entry| entry.seq - 1);
-            storage.tail_entries(
-                &req.stream,
-                through,
-                req.limit - pending.len(),
-                query.sequence_only,
-            )?
+                .map_or(upper, |entry| entry.seq.saturating_sub(1).min(upper));
+            if through == 0 {
+                Vec::new()
+            } else {
+                storage.tail_entries(
+                    &req.stream,
+                    through,
+                    req.limit - pending.len(),
+                    query.sequence_only,
+                )?
+            }
         } else {
             Vec::new()
         };

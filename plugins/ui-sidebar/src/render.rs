@@ -186,8 +186,12 @@ async fn expanded_rail<H: Host>(
     children.extend(top_ext);
     children.push(navigation::action_bar(input.studio, input.sidebar_ui));
     children.push(navigation::customize_button(input.studio, updates));
-    children.push(threads(input));
-    if let Some(archived) = archived_dock(input) {
+    let by_id = index_sessions(input.sessions);
+    let child_counts = count_running_subagents(input.sessions, &by_id, input.running_ids);
+    let effective_running = expand_running_to_roots(&by_id, input.running_ids);
+    let meta = build_thread_meta(input, &by_id, &child_counts, &effective_running);
+    children.push(threads(input, &meta));
+    if let Some(archived) = archived_dock(input, &meta) {
         children.push(archived);
     }
     children.extend(footer_ext);
@@ -423,12 +427,8 @@ impl ThreadListInput<'_> {
     }
 }
 
-fn threads(input: &ThreadListInput<'_>) -> UiNode {
-    let by_id = index_sessions(input.sessions);
-    let child_counts = count_running_subagents(input.sessions, &by_id, input.running_ids);
-    let effective_running = expand_running_to_roots(&by_id, input.running_ids);
-    let meta = build_thread_meta(input, &by_id, &child_counts, &effective_running);
-    let children = pins::cards(&meta, input);
+fn threads(input: &ThreadListInput<'_>, meta: &ThreadMeta<'_>) -> UiNode {
+    let children = pins::cards(meta, input);
     UiNode::Scroll {
         id: "sidebar-threads".to_owned(),
         style: NodeStyle {
@@ -471,7 +471,7 @@ fn build_thread_meta<'a>(
     }
 }
 
-fn archived_dock(input: &ThreadListInput<'_>) -> Option<UiNode> {
+fn archived_dock(input: &ThreadListInput<'_>, meta: &ThreadMeta<'_>) -> Option<UiNode> {
     let query = input.query();
     let archived: Vec<&SessionMeta> = input
         .sessions
@@ -515,7 +515,7 @@ fn archived_dock(input: &ThreadListInput<'_>) -> Option<UiNode> {
     if !open {
         return Some(toggle);
     }
-    let list = archived_thread_list(input, archived);
+    let list = archived_thread_list(meta, archived);
     Some(nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
@@ -609,11 +609,7 @@ fn archived_toggle_bar(count: usize, open: bool) -> UiNode {
     }
 }
 
-fn archived_thread_list(input: &ThreadListInput<'_>, archived: Vec<&SessionMeta>) -> UiNode {
-    let by_id = index_sessions(input.sessions);
-    let child_counts = count_running_subagents(input.sessions, &by_id, input.running_ids);
-    let effective_running = expand_running_to_roots(&by_id, input.running_ids);
-    let meta = build_thread_meta(input, &by_id, &child_counts, &effective_running);
+fn archived_thread_list(meta: &ThreadMeta<'_>, archived: Vec<&SessionMeta>) -> UiNode {
     let height = match archived.len() {
         1 => 80,
         2 => 140,
@@ -621,7 +617,7 @@ fn archived_thread_list(input: &ThreadListInput<'_>, archived: Vec<&SessionMeta>
     };
     let items: Vec<UiNode> = archived
         .into_iter()
-        .map(|session| thread_card(&meta, session, false))
+        .map(|session| thread_card(meta, session, false))
         .collect();
     UiNode::Scroll {
         id: "sidebar-archived-list".to_owned(),

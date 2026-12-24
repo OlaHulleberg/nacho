@@ -1,11 +1,37 @@
+use nacho_contracts::agent::{FollowUpItem, FollowUpListRes};
 use nacho_contracts::tools::TurnStatusRes;
 use nacho_kernel::KernelError;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub(crate) trait FastSql {
     fn read_kv_json(&self, namespace: &str, key: &str) -> Result<Option<Value>, KernelError>;
     fn list_kv_json(&self, namespace: &str) -> Result<Vec<(String, Value)>, KernelError>;
     fn write_kv_json(&self, namespace: &str, key: &str, value: &Value) -> Result<(), KernelError>;
+}
+
+pub(crate) fn followups_read(
+    sql: &impl FastSql,
+    session_id: &str,
+) -> Result<FollowUpListRes, KernelError> {
+    #[derive(Default, Deserialize)]
+    struct StoredFollowUps {
+        #[serde(default)]
+        paused: bool,
+        #[serde(default)]
+        items: Vec<FollowUpItem>,
+    }
+    let stored = match sql.read_kv_json("loop_followups", session_id)? {
+        Some(value) => serde_json::from_value::<StoredFollowUps>(value)
+            .map_err(|err| KernelError::Serialization(err.to_string()))?,
+        None => StoredFollowUps::default(),
+    };
+    let paused = !stored.items.is_empty() && stored.paused;
+    Ok(FollowUpListRes {
+        session_id: session_id.to_owned(),
+        items: stored.items,
+        paused,
+    })
 }
 
 pub(crate) fn idle_turn_status(

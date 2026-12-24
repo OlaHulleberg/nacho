@@ -45,7 +45,7 @@ pub struct VirtualListMetrics {
 #[derive(Clone, PartialEq)]
 pub struct VirtualListData {
     pub key: Option<String>,
-    pub rows: Arc<Vec<VirtualListRow>>,
+    pub rows: Arc<Vec<Arc<VirtualListRow>>>,
     pub metrics: VirtualListMetrics,
 }
 
@@ -117,10 +117,6 @@ impl RowHeights {
     }
 }
 
-fn fill_unmeasured_rows(state: &ListState, heights: RowHeights) {
-    state.clone().with_uniform_item_height(heights.estimate());
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VirtualSyncOutcome {
     Unchanged,
@@ -174,7 +170,7 @@ pub fn apply_patch_to_virtual_scrolls(
         };
         let rows = Arc::make_mut(&mut entry.data.rows);
         if let Some(row) = rows.get_mut(ix)
-            && apply_patch_op(&mut row.node, op)
+            && apply_patch_op(&mut Arc::make_mut(row).node, op)
         {
             entry.state.remeasure_items(ix..ix + 1);
             if entry.data.metrics.mode == ScrollMode::VirtualizedTail
@@ -304,7 +300,12 @@ pub fn sync_virtual_scrolls(
     }
     for (id, next_data) in next_map {
         if let Some(entry) = entries.get_mut(&id) {
-            let item_outcome = sync_single_list_state(&entry.data, &next_data, &entry.state);
+            let item_outcome = sync_single_list_state(
+                &entry.data,
+                &next_data,
+                &entry.state,
+                entry.row_heights.get().estimate(),
+            );
             if item_outcome == VirtualSyncOutcome::Reset {
                 entry.reset_scroll_motion();
                 apply_follow_mode(&entry.state, next_data.metrics.mode);
@@ -318,10 +319,8 @@ pub fn sync_virtual_scrolls(
                     entry.near_start_fired = false;
                     entry.near_end_fired = false;
                 }
-                if entry.state.is_scrolled_to_end().is_none()
-                    || entry.data.metrics != next_data.metrics
-                {
-                    fill_unmeasured_rows(&entry.state, entry.row_heights.get());
+                if entry.data.metrics != next_data.metrics {
+                    entry.state.remeasure_items(0..next_data.rows.len());
                 }
                 entry.data = next_data;
                 outcome = merge_outcome(outcome, item_outcome);
@@ -350,6 +349,7 @@ pub fn sync_single_list_state(
     prev: &VirtualListData,
     next: &VirtualListData,
     state: &ListState,
+    estimate: Pixels,
 ) -> VirtualSyncOutcome {
     let next_len = next.rows.len();
     let tail = next.metrics.mode == ScrollMode::VirtualizedTail;
@@ -364,7 +364,7 @@ pub fn sync_single_list_state(
         if !same_mode {
             apply_follow_mode(state, next.metrics.mode);
         }
-        state.reset(next_len);
+        state.reset_with_uniform_height(next_len, estimate);
         if tail {
             state.scroll_to_end();
         }
@@ -404,6 +404,9 @@ impl RowDiff {
 
     fn apply(&self, state: &ListState) {
         if self.dropped_front > 0 || self.added_front > 0 {
+            if self.added_front > 0 && !state.is_following_tail() {
+                state.scroll_to(state.logical_scroll_top());
+            }
             state.splice(0..self.dropped_front, self.added_front);
         }
         if !self.remeasured.is_empty() {
@@ -415,7 +418,7 @@ impl RowDiff {
     }
 }
 
-fn diff_rows(prev: &[VirtualListRow], next: &[VirtualListRow]) -> Option<RowDiff> {
+fn diff_rows(prev: &[Arc<VirtualListRow>], next: &[Arc<VirtualListRow>]) -> Option<RowDiff> {
     let (dropped_front, added_front) = align_front(prev, next);
     let old = &prev[dropped_front..];
     let new = &next[added_front..];
@@ -435,7 +438,7 @@ fn diff_rows(prev: &[VirtualListRow], next: &[VirtualListRow]) -> Option<RowDiff
     let changed = old_kept
         .iter()
         .zip(new_kept)
-        .rposition(|(a, b)| a != b)
+        .rposition(|(a, b)| !Arc::ptr_eq(a, b) && a != b)
         .map_or(0, |ix| ix + 1);
     let start = added_front + prefix;
     Some(RowDiff {
@@ -447,7 +450,7 @@ fn diff_rows(prev: &[VirtualListRow], next: &[VirtualListRow]) -> Option<RowDiff
     })
 }
 
-fn align_front(prev: &[VirtualListRow], next: &[VirtualListRow]) -> (usize, usize) {
+fn align_front(prev: &[Arc<VirtualListRow>], next: &[Arc<VirtualListRow>]) -> (usize, usize) {
     let (Some(first_prev), Some(first_next)) = (prev.first(), next.first()) else {
         return (0, 0);
     };
@@ -463,10 +466,12 @@ fn align_front(prev: &[VirtualListRow], next: &[VirtualListRow]) -> (usize, usiz
 }
 
 fn common_len<'a>(
-    a: impl Iterator<Item = &'a VirtualListRow>,
-    b: impl Iterator<Item = &'a VirtualListRow>,
+    a: impl Iterator<Item = &'a Arc<VirtualListRow>>,
+    b: impl Iterator<Item = &'a Arc<VirtualListRow>>,
 ) -> usize {
-    a.zip(b).take_while(|(x, y)| x == y).count()
+    a.zip(b)
+        .take_while(|(x, y)| Arc::ptr_eq(x, y) || x == y)
+        .count()
 }
 
 fn ensure_virtual_entry<'a>(
@@ -488,9 +493,6 @@ fn ensure_virtual_entry<'a>(
             entry.state.scroll_to_end();
         }
     }
-    if entry.state.is_scrolled_to_end().is_none() {
-        fill_unmeasured_rows(&entry.state, entry.row_heights.get());
-    }
     entry
 }
 
@@ -510,7 +512,7 @@ pub fn render_virtual_scroll(
     let total = rows.len();
     let actions = check_boundary_triggers(entry, args.id, args.on_near_start, args.on_near_end);
     for req in actions {
-        rctx.app.dispatch_ui_action(req, rctx.cx);
+        rctx.app.dispatch_background_ui_action(req, rctx.cx);
     }
     let view = rctx.cx.entity().clone();
     let palette = rctx.palette;
@@ -715,16 +717,16 @@ fn unwrap_centered_owned(
     (children, None, default_gap)
 }
 
-fn push_turn_rows_owned(turn: UiNode, first_gap: u16, out: &mut Vec<VirtualListRow>) {
+fn push_turn_rows_owned(turn: UiNode, first_gap: u16, out: &mut Vec<Arc<VirtualListRow>>) {
     match turn {
         UiNode::Box { style, children } if is_flattenable_turn_box(&style) && !children.is_empty() => {
             let item_gap = style.gap.unwrap_or(6);
             for (idx, node) in children.into_iter().enumerate() {
                 let gap_above = if idx == 0 { first_gap } else { item_gap };
-                out.push(VirtualListRow { node, gap_above });
+                out.push(Arc::new(VirtualListRow { node, gap_above }));
             }
         }
-        node => out.push(VirtualListRow { node, gap_above: first_gap }),
+        node => out.push(Arc::new(VirtualListRow { node, gap_above: first_gap })),
     }
 }
 

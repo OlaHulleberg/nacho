@@ -61,6 +61,31 @@ impl EventBuffer {
         Self::hydrate(host, events, prefix).await
     }
 
+    pub(super) async fn prepend(
+        host: &impl Host,
+        mut older: Vec<SessionEvent>,
+        existing: &Self,
+    ) -> Self {
+        let shift = older.len();
+        let rebalance = older.iter().any(has_upload);
+        older.extend_from_slice(existing);
+        if !rebalance {
+            let uploads = existing
+                .uploads
+                .iter()
+                .map(|(index, original)| (index + shift, original.clone()))
+                .collect();
+            return Self {
+                events: older,
+                uploads,
+            };
+        }
+        for (index, original) in existing.uploads.iter() {
+            older[index + shift].payload = original.clone();
+        }
+        Self::hydrate(host, older, existing).await
+    }
+
     async fn hydrate(
         host: &impl Host,
         mut events: Vec<SessionEvent>,

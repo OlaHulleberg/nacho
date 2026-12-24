@@ -1,7 +1,7 @@
 use nacho_contracts::projects::{ListProjectsRes, ListSessionProjectsRes, ProjectInfo};
 use nacho_contracts::services;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::host::{Host, call_json, join2};
 
@@ -9,15 +9,13 @@ use crate::host::{Host, call_json, join2};
 pub(crate) struct ProjectView {
     pub projects: Vec<ProjectInfo>,
     pub assignments: BTreeMap<String, String>,
+    names_by_id: HashMap<String, String>,
 }
 
 impl ProjectView {
     pub(crate) fn project_name_for(&self, session_id: &str) -> Option<&str> {
         let project_id = self.assignments.get(session_id)?;
-        self.projects
-            .iter()
-            .find(|project| project.id == *project_id)
-            .map(|project| project.name.as_str())
+        self.names_by_id.get(project_id).map(String::as_str)
     }
 }
 
@@ -35,8 +33,14 @@ pub(crate) async fn load<H: Host>(host: &H) -> ProjectView {
     let Ok(list) = list else {
         return ProjectView::default();
     };
+    let names_by_id = list
+        .projects
+        .iter()
+        .map(|project| (project.id.clone(), project.name.clone()))
+        .collect();
     ProjectView {
         projects: list.projects,
         assignments: bindings.unwrap_or_default().assignments,
+        names_by_id,
     }
 }
