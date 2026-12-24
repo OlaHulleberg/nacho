@@ -125,7 +125,24 @@ pub struct AcpPermissionBinding {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpAgentOnlySpec {
+    pub default_permission_mode: PermissionMode,
+    #[serde(default)]
+    pub resend_current_model: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpCodeLoginSpec {
+    pub authorization_endpoint: String,
+    pub redirect_uri: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpHarnessLaunchSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_only: Option<AcpAgentOnlySpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_login: Option<AcpCodeLoginSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub base_args: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -414,6 +414,11 @@ fn spawn_probe_child(
         .kill_on_drop(true);
     auth::apply_saved_env(&mut cmd, &harness.id);
     cmd.envs(&harness.launch.ephemeral_env);
+    if harness.launch.agent_only.is_some() {
+        for key in crate::agent_session::PRIVATE_ENV {
+            cmd.env_remove(key);
+        }
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| ProbeError::Transport(format!("failed to spawn `{}`: {e}", harness.command)))?;

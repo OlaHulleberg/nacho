@@ -7,14 +7,15 @@ use crate::auth::{PROXY_JSON_TIMEOUT_MS, post_proxy_json_on_endpoint};
 use crate::grant::{self, Grant};
 use crate::host::{Host, HostError, encode};
 
-pub(super) async fn complete<H: Host>(host: &H, request: CompleteReq) -> Result<Value, HostError> {
-    let id = request
-        .config
-        .provider
-        .strip_prefix("acp:")
-        .or_else(|| request.config.provider.strip_prefix("acp_"))
+pub(super) fn harness_id(provider: &str) -> Result<&str, HostError> {
+    provider.strip_prefix("acp:")
+        .or_else(|| provider.strip_prefix("acp_"))
         .filter(|id| !id.is_empty())
-        .ok_or_else(|| HostError::new("acp_harness", "Missing harness identifier"))?;
+        .ok_or_else(|| HostError::new("acp_harness", "Missing harness identifier"))
+}
+
+pub(super) async fn complete<H: Host>(host: &H, request: CompleteReq) -> Result<Value, HostError> {
+    let id = harness_id(&request.config.provider)?;
     let (system_prompt, prompt) = prompts(request.messages)?;
     let mut grant = grant::acquire_warm(host, id).await?;
     let result = submit(host, &mut grant, request.config, system_prompt, prompt).await;
@@ -59,7 +60,7 @@ async fn submit<H: Host>(
     let mut harness = grant
         .harness
         .take()
-        .filter(|h| h.enabled)
+        .filter(|h| h.enabled && h.launch.agent_only.is_none())
         .ok_or_else(|| HostError::new("acp_harness", "Harness unavailable"))?;
     harness.disable_default_tools = true;
     let catalog = grant.catalog.take().unwrap_or_default();

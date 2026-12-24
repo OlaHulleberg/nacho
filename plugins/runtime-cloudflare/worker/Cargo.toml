@@ -55,6 +55,7 @@ nacho-acp-harness-claude = { path = "../../acp-harness-claude", features = ["nat
 nacho-acp-harness-codex = { path = "../../acp-harness-codex", features = ["native"] }
 nacho-acp-harness-opencode = { path = "../../acp-harness-opencode", features = ["native"] }
 nacho-acp-harness-vibe = { path = "../../acp-harness-vibe", features = ["native"] }
+nacho-acp-harness-agy = { path = "../../acp-harness-agy", features = ["native"] }
 worker = "0.9"
 futures-channel = "0.3"
 futures-util = "0.3"

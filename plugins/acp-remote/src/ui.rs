@@ -247,7 +247,11 @@ fn harness_row(harness: &AcpHarnessProfile) -> UiNode {
             left,
             UiNode::Row {
                 gap: 8,
-                children: vec![mcp_only, enabled],
+                children: if harness.launch.agent_only.is_some() {
+                    vec![enabled]
+                } else {
+                    vec![mcp_only, enabled]
+                },
             },
         ],
     )

@@ -52,6 +52,9 @@ pub(crate) async fn prepare<H: Host>(host: &H, input: Value) -> Result<Value, Ho
                 "The selected harness is disabled",
             ));
         }
+        if input["ephemeral"] == true && harness.launch.agent_only.is_some() {
+            return Err(agent_only());
+        }
         if input["ephemeral"] == true && harness.auth.is_some()
             && !crate::auth::load_cached_status(host, &cfg.active_host_id, id)
                 .await
@@ -103,6 +106,10 @@ async fn acquire_opt<H: Host>(
     acquire_input(host, id, input).await
 }
 
+pub(crate) fn agent_only() -> HostError {
+    HostError::new("acp_agent_only", "Agent sessions do not support text completion")
+}
+
 pub(crate) fn unavailable() -> HostError {
     HostError::new("acp_unavailable", "No active endpoint for text completion")
 }
@@ -125,7 +132,10 @@ async fn acquire_input<H: Host>(
         return Err(unavailable());
     }
     if let Some(id) = id {
-        let _ = find_harness(host, &AcpRemoteConfig::default(), id).await?;
+        let harness = find_harness(host, &AcpRemoteConfig::default(), id).await?;
+        if input["ephemeral"] == true && harness.launch.agent_only.is_some() {
+            return Err(agent_only());
+        }
     }
     let result = host
         .call(services::RUNTIMES, "acp_grant", input)
