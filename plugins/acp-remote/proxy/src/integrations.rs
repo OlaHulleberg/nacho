@@ -284,6 +284,7 @@ async fn build_oauth_attempt(
         .clamp(30, 900);
     let record = Arc::new(Mutex::new(AuthAttemptRecord {
         command_guard: Some(Arc::new(command_guard)),
+        code_login: None,
         snapshot: snapshot.clone(),
         output: String::new(),
         stdin: None,

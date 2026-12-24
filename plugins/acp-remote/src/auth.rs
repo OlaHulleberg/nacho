@@ -42,7 +42,8 @@ pub(crate) fn probe_timeout(harnesses: &[AcpHarnessProfile], default: u64) -> u6
 
 pub(crate) fn looks_like_auth_error(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    const PHRASES: [&str; 10] = [
+    const PHRASES: [&str; 11] = [
+        "authentication required",
         "failed to authenticate",
         "oauth session expired",
         "oauth token has expired",
@@ -271,10 +272,15 @@ pub(crate) async fn start_auth<H: Host>(
         harness,
         timeout_secs: Some(600),
     };
+    let path = if body.harness.launch.code_login.is_some() {
+        "/v1/auth/code/start"
+    } else {
+        "/v1/auth/start"
+    };
     let (endpoint, mut attempt): (AcpHostEndpoint, AcpAuthAttempt) = post_proxy_json_with_retry(
         host,
         &cfg,
-        ProxyCall::new("/v1/auth/start", &body).with_timeout(proxy_timeout(&body.harness)),
+        ProxyCall::new(path, &body).with_timeout(proxy_timeout(&body.harness)),
     )
     .await?;
     attempt.host_id = endpoint.host_id.clone();

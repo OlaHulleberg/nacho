@@ -248,6 +248,7 @@ pub(crate) async fn dispatch<H: Host>(
         "register_host"
             | "unregister_host"
             | "register_harness"
+            | "register_agent_harness"
             | "unregister_harness"
             | "complete"
             | "run_external_turn"
@@ -274,11 +275,16 @@ async fn forward_desktop_complete<H: Host>(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
-    if !cloud::cached(host, runtime)
+    let projection = cloud::cached(host, runtime)
         .await?
-        .is_some_and(|p| p.fast_text_ready)
+        .filter(|p| p.fast_text_ready)
+        .ok_or_else(crate::grant::unavailable)?;
+    let provider = input["config"]["provider"].as_str().unwrap_or_default();
+    let id = complete::harness_id(provider)?;
+    if projection.snapshot.harnesses.iter()
+        .any(|h| h.id == id && h.launch.agent_only.is_some())
     {
-        return Err(crate::grant::unavailable());
+        return Err(crate::grant::agent_only());
     }
     cloud::forward(host, runtime, service, method, input).await
 }
@@ -307,7 +313,7 @@ async fn dispatch_remote<H: Host>(
         "steer_external_turn" => steer_external_turn(host, decode(input)?).await,
         "complete" => complete::complete(host, decode(input)?).await,
         "register_host" | "unregister_host" | "set_host_enabled" | "register_harness"
-        | "unregister_harness" | "list" | "set_config" | "set_mcp_base_url" => {
+        | "register_agent_harness" | "unregister_harness" | "list" | "set_config" | "set_mcp_base_url" => {
             dispatch_registry(host, method, input).await
         }
         "run_external_turn" | "resume_external_turn" | "cancel_session" | "delete_session" | "sleep_host"
@@ -407,7 +413,7 @@ async fn dispatch_registry<H: Host>(
         "register_host" => register_host(host, decode(input)?).await,
         "unregister_host" => unregister_host(host, decode(input)?).await,
         "set_host_enabled" => set_host_enabled(host, decode(input)?).await,
-        "register_harness" => register_harness(host, decode(input)?).await,
+        "register_harness" | "register_agent_harness" => register_harness(host, decode(input)?).await,
         "unregister_harness" => unregister_harness(host, decode(input)?).await,
         "list" => {
             let snapshot = build_snapshot(host).await?;
@@ -1022,11 +1028,17 @@ fn build_proxy_turn_req(
     meta: ProxyTurnMeta,
 ) -> AcpProxyTurnReq {
     let harness_mode_config_id = harness.launch.mode_config_id.clone();
+    let permission_mode = match &harness.launch.agent_only {
+        Some(policy) => req.model_config.permission_mode
+            .filter(|mode| harness.launch.permission_modes.contains_key(mode))
+            .unwrap_or(policy.default_permission_mode),
+        None => req.model_config.permission_mode.unwrap_or_default(),
+    };
     let cat = meta.catalog.as_ref();
     let system_prompt = enrich_system_prompt(
         req.system_prompt,
         meta.mcp.as_ref(),
-        harness.disable_default_tools,
+        &harness,
         req.fresh,
     );
     AcpProxyTurnReq {
@@ -1048,7 +1060,7 @@ fn build_proxy_turn_req(
         reasoning_effort_value: req.model_config.reasoning_effort_value,
         model_config_id: cat.and_then(|c| c.model_config_id.clone()),
         thought_config_id: cat.and_then(|c| c.thought_config_id.clone()),
-        permission_mode: req.model_config.permission_mode.unwrap_or_default(),
+        permission_mode,
         mode_config_id: cat
             .and_then(|c| c.mode_config_id.clone())
             .or(harness_mode_config_id),
@@ -1059,7 +1071,7 @@ fn build_proxy_turn_req(
 fn enrich_system_prompt(
     base: Option<String>,
     mcp: Option<&nacho_contracts::acp_remote::AcpMcpBinding>,
-    disable_default_tools: bool,
+    harness: &AcpHarnessProfile,
     fresh: bool,
 ) -> Option<String> {
     if !fresh {
@@ -1069,7 +1081,12 @@ fn enrich_system_prompt(
         return base;
     };
     let mut hints = Vec::new();
-    if disable_default_tools {
+    if harness.launch.agent_only.is_some() {
+        hints.push(format!(
+            "The project workspace is on the `{}` MCP server. The agent's working directory on this host is separate scratch space.",
+            binding.server_name
+        ));
+    } else if harness.disable_default_tools {
         hints.push(format!(
             "Workspace files and commands live in the `{}` MCP server (tools like read_file, edit_file, write_file, run_command). Use `run_command` with ls, find, grep, rg, cat, and other shell commands to inspect the workspace. Always call those `{}` MCP tools directly instead of built-in local shell or filesystem tools.",
             binding.server_name, binding.server_name
@@ -1156,6 +1173,14 @@ async fn check_cancelled(host: &impl Host, session_id: &str) -> Result<(), HostE
     Ok(())
 }
 
+fn turn_path(req: &AcpProxyTurnReq) -> &'static str {
+    if req.harness.launch.agent_only.is_some() {
+        "/v1/agent-sessions/stream"
+    } else {
+        "/v1/turns/stream"
+    }
+}
+
 async fn invoke_proxy_turn_with_refresh<H: Host>(
     host: &H,
     turn: &mut ProxyTurnExec<'_>,
@@ -1168,7 +1193,7 @@ async fn invoke_proxy_turn_with_refresh<H: Host>(
         host,
         &turn.grant.endpoint,
         &turn.proxy_req.session_id,
-        "/v1/turns/stream",
+        turn_path(turn.proxy_req),
         Some(body.clone()),
     )
     .await;
@@ -1201,7 +1226,7 @@ async fn invoke_proxy_turn_once<H: Host>(
         host,
         &turn.grant.endpoint,
         &turn.proxy_req.session_id,
-        "/v1/turns/stream",
+        turn_path(turn.proxy_req),
         Some(body),
     )
     .await
@@ -1651,6 +1676,10 @@ async fn action_toggle_mcp_only<H: Host>(
     let Some(id) = payload.get("harness_id").and_then(Value::as_str) else {
         return Ok(failed("Missing harness_id".to_owned()));
     };
+    let mut cfg = load_config(host).await?;
+    if find_harness(host, &cfg, id).await?.launch.agent_only.is_some() {
+        return Ok(failed("This agent requires its native tools".to_owned()));
+    }
     let flag = payload
         .get("disable_default_tools")
         .and_then(Value::as_bool)
@@ -1660,7 +1689,6 @@ async fn action_toggle_mcp_only<H: Host>(
         h.disable_default_tools = flag;
         store::put(host, NAMESPACE, HARNESSES_KEY, &harnesses).await?;
     }
-    let mut cfg = load_config(host).await?;
     if let Some(h) = cfg.custom_harnesses.iter_mut().find(|h| h.id == id) {
         h.disable_default_tools = flag;
         store::put(host, NAMESPACE, CONFIG_KEY, &cfg).await?;
@@ -1942,8 +1970,12 @@ pub(crate) fn preset_for_harness(
         requires_key: false,
         env_var: None,
         models,
-        fast_models: harness.fast_models.clone(),
-        fast_text_ready: ready && warm,
+        fast_models: if harness.launch.agent_only.is_none() {
+            harness.fast_models.clone()
+        } else {
+            Vec::new()
+        },
+        fast_text_ready: ready && warm && harness.launch.agent_only.is_none(),
         model_labels,
         key_source: if ready {
             KeySource::NotRequired
@@ -2097,6 +2129,9 @@ pub(crate) async fn effective_harnesses<H: Host>(
     let mut list: Vec<AcpHarnessProfile> = merged
         .into_values()
         .map(|mut h| {
+            if h.launch.agent_only.is_some() {
+                h.disable_default_tools = false;
+            }
             if disabled.contains(h.id.as_str()) {
                 h.enabled = false;
             }

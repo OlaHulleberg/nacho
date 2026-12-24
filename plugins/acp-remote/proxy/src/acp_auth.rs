@@ -135,6 +135,7 @@ pub(crate) async fn start_auth(
     let (cancel_tx, cancel_rx) = oneshot::channel();
     let record = Arc::new(Mutex::new(AuthAttemptRecord {
         command_guard: None,
+        code_login: None,
         snapshot: snapshot.clone(),
         output: String::new(),
         stdin: None,

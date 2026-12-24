@@ -69,7 +69,12 @@ async fn discover_acp_catalog_on_process(
     proc: &mut WarmProbeProcess,
     harness: AcpHarnessProfile,
 ) -> Result<AcpDiscoveredCatalog, ProbeError> {
-    let result = create_discovery_session(proc).await?;
+    let cwd = if harness.launch.agent_only.is_some() {
+        crate::agent_session::workspace(None).map_err(ProbeError::Application)?
+    } else {
+        std::env::temp_dir()
+    };
+    let result = create_discovery_session(proc, &cwd).await?;
     let mut catalog = probe_catalog(&harness, proc.init_payload.as_ref(), &result);
     if let Some(session_id) = result.get("sessionId").and_then(Value::as_str) {
         probe_model_thought_levels(proc, session_id, &result, &mut catalog).await;
@@ -112,6 +117,7 @@ pub(crate) fn probe_catalog(
 
 async fn create_discovery_session(
     proc: &mut WarmProbeProcess,
+    cwd: &std::path::Path,
 ) -> Result<Value, ProbeError> {
     let req_id = proc.next_id();
     let create = json!({
@@ -119,7 +125,7 @@ async fn create_discovery_session(
         "id": req_id,
         "method": "session/new",
         "params": {
-            "cwd": std::env::temp_dir().to_string_lossy().into_owned(),
+            "cwd": cwd,
             "mcpServers": []
         },
     });

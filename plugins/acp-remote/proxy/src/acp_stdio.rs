@@ -28,11 +28,13 @@ struct TurnIo<'a> {
     cancel_rx: &'a mut oneshot::Receiver<()>,
     permission_mode: PermissionMode,
     ephemeral: bool,
+    agent_only: bool,
     handshake_timeout: Duration,
     prompt_idle_timeout: Duration,
 }
 
 enum AcpReplyErr {
+    Authentication,
     Server(String),
     Fatal(String),
     Cancelled,
@@ -41,6 +43,7 @@ enum AcpReplyErr {
 impl AcpReplyErr {
     fn into_attempt_err(self) -> AttemptErr {
         match self {
+            Self::Authentication => AttemptErr::Final("Authentication required".into()),
             Self::Server(msg) | Self::Fatal(msg) => AttemptErr::Retryable(msg),
             Self::Cancelled => AttemptErr::Cancelled,
         }
@@ -200,6 +203,7 @@ async fn run_acp_attempt(
         cancel_rx,
         permission_mode: req.permission_mode,
         ephemeral: req.ephemeral,
+        agent_only: req.harness.launch.agent_only.is_some(),
         handshake_timeout: cfg.handshake,
         prompt_idle_timeout: cfg.prompt_idle,
     };
@@ -476,6 +480,9 @@ fn build_acp_effective_env(
         env.insert(k, v);
     }
     let mut removed_env = Vec::new();
+    if req.harness.launch.agent_only.is_some() {
+        removed_env.extend(crate::agent_session::PRIVATE_ENV.map(String::from));
+    }
     if req.ephemeral {
         for (k, v) in &req.harness.launch.ephemeral_env {
             env.insert(k.clone(), v.clone());
@@ -623,6 +630,11 @@ pub(crate) async fn spawn_acp_process(
         cmd.env(k, v);
     }
     crate::complete::apply_env(&mut cmd, req);
+    if req.harness.launch.agent_only.is_some() {
+        for key in crate::agent_session::PRIVATE_ENV {
+            cmd.env_remove(key);
+        }
+    }
     finish_spawn(cmd, req.harness.command.clone(), match_key.to_owned())
 }
 
@@ -722,7 +734,7 @@ async fn ensure_acp_session(
         return Ok((existing.clone(), live_catalog_from_proc(&io.proc)));
     }
     close_open_session(io).await?;
-    let mcp_params = session_mcp_params(state, req).await;
+    let mcp_params = session_mcp_params(state, req).await.map_err(AttemptErr::Final)?;
     if let Some(existing) = resume_id
         && let Some(live) = try_load_session(state, &req.session_id, &existing, &mcp_params, io).await?
     {
@@ -837,8 +849,7 @@ async fn try_rpc_call(
     match read_until_id(io, id, method).await {
         Ok(result) => Ok(Some(result)),
         Err(AcpReplyErr::Server(_)) => Ok(None),
-        Err(AcpReplyErr::Fatal(err)) => Err(AttemptErr::Retryable(err)),
-        Err(AcpReplyErr::Cancelled) => Err(AttemptErr::Cancelled),
+        Err(err) => Err(err.into_attempt_err()),
     }
 }
 
@@ -861,7 +872,8 @@ async fn apply_acp_model(
     let Some(model) = req.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(());
     };
-    if io.proc.applied_model.as_deref() == Some(model) {
+    let resend = req.harness.launch.agent_only.as_ref().is_some_and(|a| a.resend_current_model);
+    if !resend && io.proc.applied_model.as_deref() == Some(model) {
         return Ok(());
     }
     let config_id = req.model_config_id.as_deref().unwrap_or("model");
@@ -1075,12 +1087,16 @@ async fn try_load_session(
             Ok(Some(live))
         }
         Err(AcpReplyErr::Server(_)) => Ok(None),
-        Err(AcpReplyErr::Fatal(err)) => Err(AttemptErr::Retryable(err)),
-        Err(AcpReplyErr::Cancelled) => Err(AttemptErr::Cancelled),
+        Err(err) => Err(err.into_attempt_err()),
     }
 }
 
-async fn session_mcp_params(state: &ProxyState, req: &AcpProxyTurnReq) -> Value {
+async fn session_mcp_params(state: &ProxyState, req: &AcpProxyTurnReq) -> Result<Value, String> {
+    let cwd = if req.harness.launch.agent_only.is_some() {
+        crate::agent_session::workspace(Some(&req.session_id))?
+    } else {
+        PathBuf::from("/tmp")
+    };
     let mut mcp_servers = Vec::new();
     if let Some(mcp) = &req.mcp {
         let port = state.listen_port().await;
@@ -1094,10 +1110,10 @@ async fn session_mcp_params(state: &ProxyState, req: &AcpProxyTurnReq) -> Value 
             ]
         }));
     }
-    json!({
-        "cwd": "/tmp",
+    Ok(json!({
+        "cwd": cwd,
         "mcpServers": mcp_servers,
-    })
+    }))
 }
 
 pub(crate) fn full_args(harness: &AcpHarnessProfile) -> Vec<String> {
@@ -1139,7 +1155,7 @@ pub(crate) fn init_params() -> Value {
     json!({
         "protocolVersion": 1,
         "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false } },
-        "clientInfo": { "name": "nacho-acp-proxy", "version": "0.1.0" },
+        "clientInfo": { "name": "nacho-acp-proxy", "version": crate::VERSION },
     })
 }
 
@@ -1238,6 +1254,9 @@ async fn read_until_id(
             continue;
         }
         if val.get("id").and_then(Value::as_u64) == Some(target_id) {
+            if val["error"]["code"] == -32000 {
+                return Err(AcpReplyErr::Authentication);
+            }
             if let Some(err) = val.get("error") {
                 return Err(AcpReplyErr::Server(format!("ACP RPC error: {err}")));
             }
@@ -1304,7 +1323,7 @@ async fn read_prompt_stream(
         };
         let line = match next {
             Ok(line) => line,
-            Err(AcpReplyErr::Cancelled) => return Err(AttemptErr::Cancelled),
+            Err(err @ (AcpReplyErr::Authentication | AcpReplyErr::Cancelled)) => return Err(err.into_attempt_err()),
             Err(AcpReplyErr::Fatal(msg) | AcpReplyErr::Server(msg)) => {
                 return Err(AttemptErr::Final(msg));
             }
@@ -1393,7 +1412,7 @@ async fn handle_agent_request(io: &mut TurnIo<'_>, val: &Value) -> Result<bool, 
     let reply = if io.ephemeral && method == "session/request_permission" {
         json!({"jsonrpc":"2.0","id":req_id,"result":{"outcome":{"outcome":"cancelled"}}})
     } else {
-        build_agent_request_reply(req_id, method, val.get("params"), io.permission_mode)
+        build_agent_request_reply(req_id, method, val.get("params"), io.permission_mode, io.agent_only)
     };
     send_json_line(&mut io.proc.stdin, &reply).await?;
     Ok(true)
@@ -1404,10 +1423,11 @@ pub(crate) fn build_agent_request_reply(
     method: &str,
     params: Option<&Value>,
     mode: PermissionMode,
+    once_only: bool,
 ) -> Value {
     if method == "session/request_permission" {
         let allow = should_allow_permission(params, mode);
-        let option_id = select_permission_option(params, allow);
+        let option_id = select_permission_option(params, allow, once_only);
         let outcome = match option_id {
             Some(id) => json!({ "outcome": "selected", "optionId": id }),
             None => json!({ "outcome": "cancelled" }),
@@ -1444,14 +1464,15 @@ fn should_allow_permission(params: Option<&Value>, mode: PermissionMode) -> bool
     }
 }
 
-fn select_permission_option(params: Option<&Value>, allow: bool) -> Option<String> {
+fn select_permission_option(params: Option<&Value>, allow: bool, once_only: bool) -> Option<String> {
     let options = params?.get("options")?.as_array()?;
-    let preferred: [&str; 2] = if allow {
-        ["allow_always", "allow_once"]
-    } else {
-        ["reject_once", "reject_always"]
+    let preferred: &[&str] = match (allow, once_only) {
+        (true, true) => &["allow_once"],
+        (false, true) => &["reject_once"],
+        (true, false) => &["allow_always", "allow_once"],
+        (false, false) => &["reject_once", "reject_always"],
     };
-    for kind in preferred {
+    for &kind in preferred {
         if let Some(id) = options
             .iter()
             .find(|opt| opt.get("kind").and_then(Value::as_str) == Some(kind))
@@ -1460,7 +1481,7 @@ fn select_permission_option(params: Option<&Value>, allow: bool) -> Option<Strin
             return Some(id.to_owned());
         }
     }
-    if allow {
+    if allow && !once_only {
         options
             .first()
             .and_then(|opt| opt.get("optionId").and_then(Value::as_str))
