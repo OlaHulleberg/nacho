@@ -11,6 +11,7 @@ use crate::model::{
     CreateInput, KIND_MONITOR, KIND_SCHEDULE, Status, UpdateInput, public_view,
 };
 use crate::schedule::Trigger;
+use crate::timer;
 
 const TOOL_ACTIONS: [&str; 7] = [
     "create", "list", "update", "delete", "pause", "resume", "run_now",
@@ -48,36 +49,44 @@ pub(crate) async fn invoke_tool<H: Host>(
     let (family, action) = parse_tool_name(tool).ok_or_else(|| {
         HostError::new("unknown_tool", format!("automations does not provide tool {tool}"))
     })?;
+    if family == timer::KIND && matches!(action, "create" | "update") {
+        return timer::submit(host, request).await;
+    }
     match action {
         "create" => run_create(host, &request.session_id, family, request.arguments).await,
-        "list" => run_list(host, family, request.arguments).await,
+        "list" => run_list(host, family, &request.session_id, request.arguments).await,
         "update" => run_update(host, family, request.arguments).await,
-        "delete" => {
-            let id = id_from_args(request.arguments)?;
-            api::delete(host, &id).await?;
-            Ok(ok_json(format!("Deleted automation {id}"), &json!({ "id": id, "deleted": true })))
+        _ => {
+            let id = id_from_args(&request.arguments)?;
+            timer::check_access(host, &request.session_id, family, &id).await?;
+            manage(host, action, &id).await
         }
-        "pause" => {
-            let id = id_from_args(request.arguments)?;
-            let item = api::pause(host, &id).await?;
-            Ok(ok_json(format!("Paused automation {}", item.id), &public_view(&item)))
-        }
-        "resume" => {
-            let id = id_from_args(request.arguments)?;
-            let item = api::resume_automation(host, &id).await?;
-            Ok(ok_json(format!("Resumed automation {}", item.id), &public_view(&item)))
-        }
-        "run_now" => {
-            let id = id_from_args(request.arguments)?;
-            let item = api::run_now(host, &id).await?;
-            Ok(ok_json(format!("Ran automation {}", item.id), &public_view(&item)))
-        }
-        _ => Err(HostError::new("unknown_tool", format!("unsupported automation tool {tool}"))),
     }
 }
 
+async fn manage(host: &impl Host, action: &str, id: &str) -> Result<InvokeToolRes, HostError> {
+    let (verb, item) = match action {
+        "delete" => {
+            api::delete(host, id).await?;
+            return Ok(ok_json(
+                format!("Deleted automation {id}"),
+                &json!({ "id": id, "deleted": true }),
+            ));
+        }
+        "pause" => ("Paused", api::pause(host, id).await?),
+        "resume" => ("Resumed", api::resume_automation(host, id).await?),
+        "run_now" => ("Ran", api::run_now(host, id).await?),
+        _ => return Err(HostError::new("unknown_tool", "Unsupported automation action")),
+    };
+    Ok(ok_json(format!("{verb} automation {id}"), &public_view(&item)))
+}
+
 fn parse_tool_name(name: &str) -> Option<(&'static str, &'static str)> {
-    for (prefix, family) in [("schedule_", KIND_SCHEDULE), ("monitor_", KIND_MONITOR)] {
+    for (prefix, family) in [
+        ("schedule_", KIND_SCHEDULE),
+        ("monitor_", KIND_MONITOR),
+        ("timer_", timer::KIND),
+    ] {
         if let Some(action) = name.strip_prefix(prefix)
             && TOOL_ACTIONS.contains(&action)
         {
@@ -91,7 +100,7 @@ fn parse_tool_name(name: &str) -> Option<(&'static str, &'static str)> {
     None
 }
 
-fn id_from_args(arguments: Value) -> Result<String, HostError> {
+fn id_from_args(arguments: &Value) -> Result<String, HostError> {
     let id = arguments
         .get("id")
         .or_else(|| arguments.get("automation_id"))
@@ -285,6 +294,7 @@ fn default_name(prompt: Option<&str>, code: Option<&str>) -> String {
 async fn run_list<H: Host>(
     host: &H,
     family: &str,
+    session: &str,
     arguments: Value,
 ) -> Result<InvokeToolRes, HostError> {
     let include_done = arguments
@@ -300,6 +310,7 @@ async fn run_list<H: Host>(
         .await?
         .into_iter()
         .filter(|item| item.kind == family)
+        .filter(|item| family != timer::KIND || item.target_session_id == session)
         .filter(|item| include_done || item.status != Status::Done)
         .filter(|item| session_filter.is_none_or(|session| item.target_session_id == session))
         .map(|item| public_view(&item))
@@ -358,6 +369,12 @@ async fn run_update<H: Host>(
         .or_else(|| args.automation_id.clone())
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| HostError::new("missing_id", "id is required"))?;
+    if id.starts_with("timer-") {
+        return Err(HostError::new(
+            "wrong_automation_kind",
+            "Use timer_update in the owning thread",
+        ));
+    }
     if let Some(existing) = crate::store::load(host, &id).await?
         && existing.kind != family
     {
@@ -437,6 +454,7 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
         defs.push(id_def(family, "resume", "Resume a paused automation."));
         defs.push(id_def(family, "run_now", "Run an active automation once now without changing its schedule."));
     }
+    defs.extend(timer::definitions());
     defs.extend(crate::listener::definitions());
     defs
 }

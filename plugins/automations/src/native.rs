@@ -163,6 +163,13 @@ impl PluginInstance for AutomationsNativePlugin {
             let ctx = self.context()?;
             let host = self.host(ctx);
             let value = request_json(&input)?;
+            if service == services::AUTOMATIONS && method == "resolve_timer" {
+                if caller.plugin_id() != Some("nacho.decisions") {
+                    return Err(KernelError::plugin("forbidden_caller", "Decision required"));
+                }
+                let output = crate::timer::resolve(&host, value).await.map_err(kernel_error)?;
+                return Payload::json(&output);
+            }
             if service == services::AUTOMATIONS && method == "apply_listener" {
                 if caller.plugin_id() != Some("nacho.github") {
                     return Err(KernelError::plugin(
