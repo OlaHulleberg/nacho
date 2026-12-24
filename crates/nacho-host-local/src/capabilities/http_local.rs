@@ -498,6 +498,15 @@ impl StreamTracker {
 
     fn capture_proxy_segment(&mut self, val: &Value, sid: &str) {
         let kind = val.get("type").and_then(Value::as_str);
+        if let Some(name @ ("compacted" | "compaction_failed" | "compaction_cancelled")) = kind {
+            self.capture_summary(sid);
+            self.pending_segments.push(AppendEventReq {
+                session_id: sid.to_owned(),
+                kind: name.to_owned(),
+                payload: json!({}),
+            });
+            return;
+        }
         if matches!(kind, Some("question" | "question_closed")) {
             self.pending_segments.push(AppendEventReq {
                 session_id: sid.to_owned(),
@@ -519,8 +528,12 @@ impl StreamTracker {
             self.capture_summary(sid);
             return;
         }
+        self.commit_proxy_text(val, sid);
+    }
+
+    fn commit_proxy_text(&mut self, val: &Value, sid: &str) {
         let buffered_first = self.drafts.contains_key(sid);
-        let segment = match kind {
+        let segment = match val["type"].as_str() {
             Some("assistant_segment") => {
                 let buffered = self.drafts.remove(sid).unwrap_or_default();
                 self.pending_deltas.remove(sid);

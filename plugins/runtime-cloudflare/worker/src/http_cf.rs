@@ -397,7 +397,23 @@ async fn process_sse_line(
     let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
         return;
     };
-    if emit_input_event(ctx, spec.session_id, &value).await {
+    process_proxy_event(ctx, spec.session_id, &value, state).await;
+}
+
+async fn process_proxy_event(
+    ctx: &Context,
+    session_id: &str,
+    value: &Value,
+    state: &mut ProxyStreamState,
+) {
+    if emit_input_event(ctx, session_id, value).await {
+        return;
+    }
+    if let Some(kind @ ("compacted" | "compaction_failed" | "compaction_cancelled")) =
+        value["type"].as_str()
+    {
+        flush_summary(ctx, session_id, state).await;
+        append_segment(ctx, session_id, kind, json!({})).await;
         return;
     }
     let buffered_first = !state.pending_text.is_empty();
@@ -406,16 +422,16 @@ async fn process_sse_line(
         Some("assistant_segment" | "tool_call" | "tool_result" | "status" | "done" | "error")
     );
     if boundary && !buffered_first {
-        flush_summary(ctx, spec.session_id, state).await;
+        flush_summary(ctx, session_id, state).await;
     }
-    if let Some(segment) = take_proxy_segment(&value, &mut state.pending_text) {
+    if let Some(segment) = take_proxy_segment(value, &mut state.pending_text) {
         let payload = json!({ "role": "assistant", "content": segment });
-        append_segment(ctx, spec.session_id, "assistant_message", payload).await;
+        append_segment(ctx, session_id, "assistant_message", payload).await;
     }
     if boundary && buffered_first {
-        flush_summary(ctx, spec.session_id, state).await;
+        flush_summary(ctx, session_id, state).await;
     }
-    if let Some(detail) = state.status.apply(&value) {
+    if let Some(detail) = state.status.apply(value) {
         state.pending_detail = Some(detail);
     }
 }

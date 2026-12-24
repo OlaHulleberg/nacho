@@ -421,3 +421,4 @@ mod standby_pool;
 mod steering;
 mod questions;
 mod agent_only;
+mod compaction;

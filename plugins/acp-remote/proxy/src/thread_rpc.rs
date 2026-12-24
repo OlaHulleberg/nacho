@@ -920,12 +920,7 @@ async fn read_turn_stream(
             break;
         }
     }
-    if let Some(err) = collector.last_error.as_ref()
-        && !collector.has_output()
-    {
-        return Err(err.clone());
-    }
-    Ok(collector.final_answer())
+    collector.finish(io.tx)
 }
 
 fn handle_rpc_notification(
@@ -959,29 +954,43 @@ fn handle_rpc_notification(
         "thread/status/changed" => questions.thread_status(&params["status"], collector),
         "thread/tokenUsage/updated" => emit_rpc_token_usage(params, tx),
         "account/rateLimits/updated" => emit_rpc_rate_limits(params, tx),
+        "thread/compacted" => collector.compacted(tx, crate::compaction::Signal::Status, None),
+        "error" if params["willRetry"] == true => {
+            let _ = tx.send(json!({"type":"status", "detail":"Retrying..."}));
+        }
         "error" => {
-            if let Some(msg) = params
-                .pointer("/error/message")
-                .or_else(|| params.get("message"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            {
-                collector.last_error = Some(msg.to_owned());
-            }
+            collector.last_error = rpc_message(params).or_else(|| Some("Agent turn failed".into()));
         }
         "turn/completed" => {
-            if let Some(msg) = params
-                .pointer("/turn/error/message")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            {
-                collector.last_error = Some(msg.to_owned());
-            }
+            finish_turn_status(&params["turn"], collector);
             return true;
         }
         _ => {}
     }
     false
+}
+
+fn rpc_message(params: &Value) -> Option<String> {
+    params["error"]["message"]
+        .as_str()
+        .or_else(|| params["message"].as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+}
+
+fn finish_turn_status(turn: &Value, collector: &mut StreamCollector) {
+    let fallback = match turn["status"].as_str() {
+        Some("failed") => Some("Agent turn failed"),
+        Some("interrupted") => Some("Agent turn interrupted"),
+        _ => None,
+    };
+    if let Some(message) = rpc_message(turn) {
+        collector.last_error = Some(message);
+    } else if turn["status"] == "completed" {
+        collector.last_error = None;
+    } else if let Some(message) = fallback {
+        collector.last_error.get_or_insert_with(|| message.to_owned());
+    }
 }
 
 fn handle_reasoning_notification(method: &str, params: &Value, tx: &mpsc::UnboundedSender<Value>) {
@@ -1056,6 +1065,7 @@ fn handle_item_started(
         return;
     };
     match item.get("type").and_then(Value::as_str) {
+        Some("contextCompaction") => collector.start_compaction(tx),
         Some("agentMessage") if is_async_message(item) => {
             collector.flush_segment(tx);
             collector.streamed_partial = false;
@@ -1097,6 +1107,9 @@ fn handle_item_completed(
         return;
     };
     match item.get("type").and_then(Value::as_str) {
+        Some("contextCompaction") => {
+            collector.compacted(tx, crate::compaction::Signal::Boundary, item["id"].as_str());
+        }
         Some("mcpToolCall") => {
             collector.flush_segment(tx);
             let tool = item.get("tool").cloned().unwrap_or(Value::Null);
