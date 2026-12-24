@@ -45,6 +45,13 @@ public final class NachoActivity extends GpuiInputActivity {
         content.getViewTreeObserver().addOnGlobalLayoutListener(layout);
     }
 
+    // Only unhandled Back events reach the Activity. Keep the native GPUI
+    // thread alive: a new Activity in this process cannot reuse its looper.
+    @SuppressWarnings("deprecation")
+    @Override public void onBackPressed() {
+        moveTaskToBack(true);
+    }
+
     private void measure() {
         content.getWindowVisibleDisplayFrame(frame);
         content.getLocationOnScreen(position);
