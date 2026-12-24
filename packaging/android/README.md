@@ -10,7 +10,7 @@ After pairing, Android mounts the same [NachoApp](../../crates/nacho-gpui/src/ap
 
 ## Connect
 
-1. Use a working R2-backed Nacho Cloud account. The Worker must advertise `device_ui_v1` in its API 6 health response. A Worker version number alone does not guarantee support. Update any Worker missing this capability before pairing. There is no fallback to a different Android interface. An APK installation does not update the Worker.
+1. Use an R2-backed Nacho Cloud account. On an enrolled desktop with the Cloudflare `cf` CLI signed in, open **Settings → Updates → Check now**. Under **Runtime & tools**, choose **Update** next to **Cloudflare Worker** if available. Wait for the update to finish before generating a code. The Worker must advertise `device_ui_v1` in its authenticated `/health` response; API 6 alone is not sufficient. Installing the APK does not update the Worker.
 2. Configure providers or remote harnesses on desktop. On your computer, follow the [Nacho pairing helper instructions](../../plugins/runtime-cloudflare/mobile-pair/README.md#issue-a-code). From the repository root, replace both placeholders and run this command in a private terminal to issue a five-minute, single-use code:
    ```sh
    python3 plugins/runtime-cloudflare/mobile-pair/pair.py --origin https://nacho-host-cf.YOUR-SUBDOMAIN.workers.dev --account-id YOUR_32_HEX_ACCOUNT_ID
