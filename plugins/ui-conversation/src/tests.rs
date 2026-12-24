@@ -19,7 +19,10 @@ use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::SERVICE;
 
+mod history;
 mod remote;
+
+static RENDER_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Default)]
 struct FakeHost {
@@ -28,6 +31,8 @@ struct FakeHost {
     store: Mutex<BTreeMap<(String, String), Value>>,
     sessions: Mutex<Vec<SessionMeta>>,
     events: Mutex<BTreeMap<String, Vec<SessionEvent>>>,
+    history_fault: Mutex<Option<usize>>,
+    page_requests: Mutex<Vec<(u64, Option<usize>)>>,
     providers: Mutex<Value>,
     projects: Mutex<Value>,
     project_files: Mutex<Value>,
@@ -71,6 +76,7 @@ impl FakeHost {
             (services::SESSION, "create_session") => self.create_session(input),
             (services::SESSION, "fork_session") => self.fork_session(input),
             (services::SESSION, "get_events") => self.get_events(input),
+            (services::STORAGE, "log_tail") => self.log_tail(input),
             (services::WORKSPACE, "snapshot") => Ok(json!({ "files": {} })),
             (services::KERNEL_CONTROL, "status") => Ok(self.kernel()),
             (services::KERNEL_CONTROL, "enable_plugin") => Ok(json!({ "enabled": true })),
@@ -404,15 +410,33 @@ impl FakeHost {
         Ok(json!(meta))
     }
 
+    fn log_tail(&self, input: Value) -> Result<Value, HostError> {
+        let req: nacho_contracts::storage::LogTailReq = decode(input)?;
+        let id = req.stream.strip_prefix("session:").unwrap_or_default();
+        let events = self.events.lock().unwrap_or_else(|err| err.into_inner());
+        let entries: Vec<_> = events.get(id).and_then(|log| log.last())
+            .map(|e| json!({"seq":e.seq, "data":{"kind":e.kind,"payload":e.payload}}))
+            .into_iter().collect();
+        Ok(json!({"entries":entries}))
+    }
+
     fn get_events(&self, input: Value) -> Result<Value, HostError> {
         let request: nacho_contracts::session::GetEventsReq = decode(input)?;
-        let events = self
-            .events
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(&request.session_id)
-            .cloned()
-            .unwrap_or_default();
+        self.page_requests.lock().unwrap_or_else(|err| err.into_inner())
+            .push((request.after_seq, request.limit));
+        let limit = request.limit.unwrap_or(usize::MAX);
+        let fault = *self.history_fault.lock().unwrap_or_else(|err| err.into_inner());
+        if fault == Some(0) {
+            return Ok(json!({"malformed": true}));
+        }
+        if fault.is_some_and(|cap| limit > cap) {
+            return Err(HostError::new("size", "response too large"));
+        }
+        let log = self.events.lock().unwrap_or_else(|error| error.into_inner());
+        let events: Vec<_> = log.get(&request.session_id).into_iter().flatten()
+            .filter(|e| e.seq > request.after_seq)
+            .take(limit)
+            .collect();
         Ok(json!({ "events": events }))
     }
 
@@ -775,12 +799,14 @@ fn sends_images_to_vision_models_and_rejects_text_only_models() {
 
     vision_host.events.lock().expect("events").insert(
         turns[0].session_id.clone(),
-        vec![tool_event(
-            1,
-            "user_message",
-            json!({ "content": "See [Image: shot.png; ref=img_1]", "images": [image] }),
-        )],
+        vec![SessionEvent {
+            session_id: turns[0].session_id.clone(),
+            ..tool_event(1, "user_message", json!({
+                "content": "See [Image: shot.png; ref=img_1]", "images": [image]
+            }))
+        }],
     );
+    let _guard = RENDER_LOCK.lock().expect("render lock");
     let tree = render(&vision_host);
     assert!(tree.contains("\"type\":\"image_gallery\""));
     assert!(tree.contains("See [shot.png]"));

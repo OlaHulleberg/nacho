@@ -1,4 +1,5 @@
 mod composer;
+mod history;
 mod images;
 mod suggest;
 
@@ -14,10 +15,10 @@ use nacho_contracts::projects::{GitStatusRes, ProjectInfo};
 use nacho_contracts::runtime::{RuntimeReadiness, RuntimeTarget};
 use nacho_contracts::services;
 use nacho_contracts::session::{
-    GetEventsReq, GetEventsRes, ListSessionsRes, SessionEvent, SessionMeta, TitleActivity,
+    ListSessionsRes, SessionEvent, SessionMeta, TitleActivity,
     TitleActivityRes, TitlePhase, TitleSource,
 };
-use nacho_contracts::storage::{KvGetReq, KvGetRes, LogTailReq};
+use nacho_contracts::storage::{KvGetReq, KvGetRes};
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
     Align, Axis, ButtonVariant, DropdownItem, Justify, LayoutTransition, MenuDivider, MenuPlacement,
@@ -281,15 +282,6 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn parse_events_bytes(bytes: &[u8]) -> Vec<SessionEvent> {
-    if bytes.is_empty() {
-        return Vec::new();
-    }
-    serde_json::from_slice::<GetEventsRes>(bytes)
-        .map(|res| res.events)
-        .unwrap_or_default()
-}
-
 #[derive(Debug, Default, Deserialize)]
 struct RenderSlotRes {
     #[serde(default)]
@@ -353,6 +345,7 @@ struct StageInputs {
     projects: ProjectsView,
     slash: Vec<SuggestGroup>,
     loaded_events: LoadedEvents,
+    history_notice: Option<UiNode>,
     task_views: Vec<TaskView>,
     expanded_groups: BTreeSet<String>,
     pending: Option<PendingUser>,
@@ -414,12 +407,12 @@ async fn load_stage_inputs<H: Host>(
     host: &H,
     studio: &StudioState,
     preloaded: Option<(Vec<TaskView>, BTreeSet<String>)>,
-) -> Result<StageInputs, HostError> {
+) -> StageInputs {
     let sid = studio.selected_session_id.as_deref();
     let pending = pending::load(host, sid).await;
     let (
         ((sessions, runtimes), (providers, (projects, slash))),
-        (loaded_events, (has_file_store, context)),
+        ((loaded_events, history_notice), (has_file_store, context)),
     ) = join2(
         join2(
             join2(load_sessions(host), runtime::view(host, sid)),
@@ -429,7 +422,7 @@ async fn load_stage_inputs<H: Host>(
             ),
         ),
         join2(
-            load_events(host, studio),
+            history::load(host, sid),
             join2(file_store_active(host), context_label(host, sid)),
         ),
     )
@@ -440,7 +433,6 @@ async fn load_stage_inputs<H: Host>(
     } else {
         TurnStatus::default()
     };
-    let loaded_events = loaded_events?;
     let context = resolve_context_label(&loaded_events, context);
     let (task_views, expanded_groups) = match preloaded {
         Some(pair) => pair,
@@ -453,7 +445,7 @@ async fn load_stage_inputs<H: Host>(
         }
     };
     let pending = pending.filter(|draft| !loaded_events.has_user_after(draft.after_seq));
-    Ok(StageInputs {
+    StageInputs {
         context,
         sessions,
         activity: load_activity(host, sid).await,
@@ -462,6 +454,7 @@ async fn load_stage_inputs<H: Host>(
         projects,
         slash,
         loaded_events,
+        history_notice,
         task_views,
         expanded_groups,
         running: status.turn.running,
@@ -472,12 +465,12 @@ async fn load_stage_inputs<H: Host>(
             .or(status.turn.detail),
         pending,
         has_file_store,
-    })
+    }
 }
 
 #[cfg_attr(not(all(target_arch = "wasm32", target_os = "wasi")), allow(dead_code))]
 pub(crate) struct StageFrameInfo {
-    pub events_fp: (usize, u64),
+    pub events_fp: Option<(usize, u64)>,
     pub has_pending: bool,
     pub running: bool,
     pub subagents_fp: u64,
@@ -502,12 +495,15 @@ pub(crate) async fn stage_with_frame_info_preloaded<H: Host>(
     preloaded: Option<(Vec<TaskView>, BTreeSet<String>)>,
 ) -> Result<(UiNode, CachedChatFrame, StageFrameInfo), HostError> {
     let studio = state::load(host).await?;
-    let inputs = load_stage_inputs(host, &studio, preloaded).await?;
+    let inputs = load_stage_inputs(host, &studio, preloaded).await;
     let active_subagents = subagents::any_active(&inputs.task_views);
     subagents::sync_timer(host, active_subagents, studio.selected_session_id.as_deref()).await;
     let now_ms = subagents::now_ms();
     let info = StageFrameInfo {
-        events_fp: inputs.loaded_events.fingerprint(),
+        events_fp: inputs
+            .history_notice
+            .is_none()
+            .then(|| inputs.loaded_events.fingerprint()),
         has_pending: inputs.pending.is_some(),
         running: inputs.running,
         subagents_fp: subagents::cache_fingerprint(
@@ -516,8 +512,10 @@ pub(crate) async fn stage_with_frame_info_preloaded<H: Host>(
             now_ms,
         ),
     };
-    let has_messages =
-        inputs.loaded_events.has_events() || inputs.pending.is_some() || inputs.running;
+    let has_messages = inputs.history_notice.is_some()
+        || inputs.loaded_events.has_events()
+        || inputs.pending.is_some()
+        || inputs.running;
     let extras = load_stage_extras(host, &studio, &inputs, has_messages).await?;
     let live = LiveDraftState {
         phase: if inputs.running || inputs.pending.is_some() {
@@ -811,6 +809,13 @@ fn stage_header(ctx: &StageBuildContext) -> (UiNode, Option<UiNode>) {
     let (title, text_motion) = thread_title(sid, &ctx.inputs);
     let parent_link = subagent_parent(&ctx.studio, &ctx.inputs.sessions);
     let banner = ctx.studio.status_banner.as_deref().map(banner_row);
+    let banner = match (&ctx.inputs.history_notice, banner) {
+        (Some(notice), Some(other)) => Some(nodes::boxed(
+            NodeStyle::default(),
+            vec![other, notice.clone()],
+        )),
+        (notice, other) => other.or_else(|| notice.clone()),
+    };
     let top = header(HeaderData {
         title: &title,
         text_motion,
@@ -972,43 +977,8 @@ pub(crate) async fn reload_live_drafts_if_running<H: Host>(
     })
 }
 
-async fn tail_fingerprint<H: Host>(host: &H, session_id: &str) -> Option<(usize, u64)> {
-    let req = LogTailReq {
-        stream: format!("session:{session_id}"),
-        limit: 1,
-    };
-    let input = serde_json::to_vec(&req).ok()?;
-    let raw = host
-        .call_bytes(services::STORAGE, "log_tail", input)
-        .await
-        .ok()?;
-    if raw.len() <= 16 {
-        return None;
-    }
-    Some((raw.len(), fnv1a_64(&raw)))
-}
-
-#[cfg_attr(not(all(target_arch = "wasm32", target_os = "wasi")), allow(dead_code))]
-pub(crate) async fn events_fingerprint<H: Host>(host: &H, session_id: Option<&str>) -> (usize, u64) {
-    let Some(sid) = session_id else {
-        return (0, 0);
-    };
-    if let Some(fp) = tail_fingerprint(host, sid).await {
-        return fp;
-    }
-    let request = GetEventsReq {
-        session_id: sid.to_owned(),
-        after_seq: 0,
-        limit: None,
-    };
-    let Ok(input) = serde_json::to_vec(&request) else {
-        return (0, 0);
-    };
-    let Ok(raw) = host.call_bytes(services::SESSION, "get_events", input).await else {
-        return (0, 0);
-    };
-    (raw.len(), fnv1a_64(&raw))
-}
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+pub(crate) use history::events_fingerprint;
 
 #[cfg_attr(not(all(target_arch = "wasm32", target_os = "wasi")), allow(dead_code))]
 pub(crate) fn studio_fingerprint(studio: &StudioState) -> u64 {
@@ -1114,54 +1084,10 @@ async fn load_sessions<H: Host>(host: &H) -> Vec<SessionMeta> {
         .map_or_else(|_| Vec::new(), |response| response.sessions)
 }
 
-async fn load_events<H: Host>(
-    host: &H,
-    studio: &StudioState,
-) -> Result<LoadedEvents, HostError> {
-    let Some(session_id) = studio.selected_session_id.clone() else {
-        return Ok(LoadedEvents::Empty);
-    };
-    let tail_fp = tail_fingerprint(host, &session_id).await;
-    if tail_fp.is_some()
-        && let Some(cached) = cached_events_by_tail(&session_id, tail_fp)
-    {
-        return Ok(cached);
-    }
-    let request = GetEventsReq {
-        session_id: session_id.clone(),
-        after_seq: 0,
-        limit: None,
-    };
-    let Ok(input) = serde_json::to_vec(&request) else {
-        return Ok(LoadedEvents::Empty);
-    };
-    let Ok(raw) = host.call_bytes(services::SESSION, "get_events", input).await else {
-        return Ok(LoadedEvents::Empty);
-    };
-    let fingerprint = (raw.len(), fnv1a_64(&raw));
-    if let Some(cached) = cached_events_by_raw(&session_id, fingerprint, tail_fp) {
-        return Ok(cached);
-    }
-    let mut events = parse_events_bytes(&raw);
-    let previous = events_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .filter(|cached| cached.session_id == session_id)
-        .map(|cached| Arc::clone(&cached.events));
-    images::restore(host, &mut events, previous.as_deref().unwrap_or_default()).await;
-    Ok(LoadedEvents::Fresh {
-        session_id,
-        fingerprint,
-        tail_fp,
-        events: events.into(),
-    })
-}
-
-fn cached_events_by_tail(session_id: &str, tail_fp: Option<(usize, u64)>) -> Option<LoadedEvents> {
+fn cached_events(session_id: &str, tail_fp: Option<(usize, u64)>) -> Option<LoadedEvents> {
     let guard = events_cache().lock().unwrap_or_else(|e| e.into_inner());
     let cached = guard.as_ref()?;
-    if cached.session_id != session_id || cached.tail_fp != tail_fp {
+    if cached.session_id != session_id || (tail_fp.is_some() && cached.tail_fp != tail_fp) {
         return None;
     }
     Some(LoadedEvents::Cached {
