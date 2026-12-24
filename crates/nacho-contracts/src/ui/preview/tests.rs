@@ -104,3 +104,32 @@ fn disclosure_targets_its_own_header_not_a_nested_action() -> Result<(), Box<dyn
     assert_eq!(next["children"][0]["id"], "first");
     Ok(())
 }
+
+#[test]
+fn unknown_action_preview_and_placement_preserve_forward_compatibility() -> Result<(), Box<dyn Error>>
+{
+    let raw = json!({
+        "type": "box",
+        "style": {
+            "key": "rail",
+            "compact_pane": {
+                "label": "Threads",
+                "icon": "layers",
+                "placement": "floating_sheet"
+            },
+            "action_preview": {
+                "kind": "swipe_archive",
+                "threshold_px": 72
+            }
+        },
+        "children": [
+            {"type": "action_button", "id": "btn", "service": "control", "action_id": "act"}
+        ]
+    });
+    let decoded: UiNode = serde_json::from_value(raw.clone())?;
+    assert!(UiPreview::capture(&decoded, &request("btn", "act")).is_none());
+    let roundtrip = serde_json::to_value(&decoded)?;
+    assert_eq!(roundtrip["style"]["action_preview"], raw["style"]["action_preview"]);
+    assert_eq!(roundtrip["style"]["compact_pane"]["placement"], "unknown");
+    Ok(())
+}

@@ -183,9 +183,21 @@ async fn invoke_provider<H: Host>(
     provider: &RegisterUiProviderReq,
     req: &UiRenderReq,
 ) -> Option<UiSurface> {
-    call_json(host, &provider.service, "render_ui", req)
-        .await
-        .ok()
+    match call_json(host, &provider.service, "render_ui", req).await {
+        Ok(surface) => Some(surface),
+        Err(error) => {
+            if error.code == "deserialize" {
+                host.log(
+                    "warn",
+                    &format!(
+                        "ui-registry failed to decode provider '{}' ({}): {}",
+                        provider.id, provider.service, error.message
+                    ),
+                );
+            }
+            None
+        }
+    }
 }
 
 fn merge_keybindings(sets: Vec<RegisterKeybindingsReq>) -> Vec<UiKeybinding> {
