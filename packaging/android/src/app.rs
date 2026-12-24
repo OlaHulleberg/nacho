@@ -72,6 +72,9 @@ impl Bootstrap {
             error: None,
         };
         app.focus.focus(window, cx);
+        let back = cx.listener(Self::system_back);
+        let keys = cx.intercept_keystrokes(back);
+        cx.on_release(move |_, _| drop(keys)).detach();
         match app.storage.as_deref().map(device::load) {
             Some(Ok(Some(credentials))) => app.mount(credentials, false, window, cx),
             Some(Ok(None)) => {}

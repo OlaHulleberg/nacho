@@ -204,13 +204,22 @@ fn render_standard_trigger(
     let (id, path, is_open) = (data.id, data.path, data.is_open);
     let trigger_id = SharedString::from(format!("dd-trigger-{id}-{path}"));
     let variant = match data.variant {
+        ButtonVariant::Icon if data.icon.is_some() && rctx.viewport().single_pane() => {
+            ButtonVariant::Icon
+        }
         ButtonVariant::SplitMenu | ButtonVariant::Secondary => data.variant,
         _ => ButtonVariant::Ghost,
     };
     let style = ButtonStyle::new(variant, palette);
     let press = ButtonPress::new(trigger_id.clone(), rctx.window, rctx.cx);
     let scale = press.scale;
-    let trigger = if variant == ButtonVariant::SplitMenu {
+    let trigger = if variant == ButtonVariant::Icon
+        && let Some(icon) = data.icon
+    {
+        styled_action_shell(trigger_id, variant, true, style, scale)
+            .size(px(40.))
+            .child(render_ui_icon(icon, 18. * scale, palette.muted))
+    } else if variant == ButtonVariant::SplitMenu {
         styled_action_shell(trigger_id, variant, true, style, scale).child(render_ui_icon(
             "chevron-down",
             14. * scale,

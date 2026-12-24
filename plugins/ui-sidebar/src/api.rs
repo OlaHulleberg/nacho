@@ -100,7 +100,12 @@ async fn ui_action<H: Host>(
         "toggle_archived" => toggle_archived(host).await?,
         "delete_session" => delete_session(host, &request.payload).await?,
         "search_submit" | "search_next" | "search_previous" | "search_page" => {
-            search::navigate(host, &request).await?
+            search::navigate(
+                host,
+                &request,
+                render::uses_drawer(action.client_context.as_ref()),
+            )
+            .await?
         }
         "set_search" | "clear_search" => search::update(host, &request).await?,
         "request_sign_out" => request_sign_out(host, &request.payload).await?,

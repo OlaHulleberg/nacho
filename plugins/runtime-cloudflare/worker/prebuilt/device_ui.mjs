@@ -62,7 +62,7 @@ function find(node, matches) {
 }
 
 function control(page, action, predicate = () => true) {
-  const node = find(page.root, value => value.action_id === action && value.service && predicate(value));
+  const node = find(page.root, value => value.action_id === action && value.service && "plugin_id" in value && predicate(value));
   assert.ok(node, "Missing plugin control: " + action);
   return node;
 }
@@ -158,13 +158,25 @@ async function exerciseSelection(phone, peer, device_id) {
   assert.ok(JSON.stringify(garden.children).includes("Garden plans"));
   assert.ok(!JSON.stringify(start.root).includes("Desktop only"));
   await unchanged(phone, start.version);
-  const settings = start.keybindings.find(k => k.action_id === "set_view" && k.payload.tab === "appearance");
-  await phone.act(settings);
+  const rail = find(start.root, node => node.style?.compact_pane?.placement === "drawer");
+  assert.ok(rail);
+  const open = control(start, "open", node => node.service === "client.pane" && node.payload.key === rail.style.key);
+  assert.ok(open.tooltip);
+  assert.ok(find(rail, node => node.type === "dropdown" && node.icon === "ellipsis" &&
+    node.items.some(item => item.action_id === "archive_session" && item.payload.session_id === first)));
+  await phone.act(control(start, "set_view", node => node.payload.tab === "__index"));
+  const index = await phone.snapshot();
+  await phone.act(control(index, "set_view", node => node.type === "clickable" && node.payload.tab === "appearance"));
+  const detail = await phone.snapshot();
+  assert.ok(!JSON.stringify(detail.root).includes("Desktop only"));
   const mode = start.theme.mode === "dark" ? "light" : "dark";
-  await phone.act(control(await phone.snapshot(), "set_mode", node => node.payload.mode === mode));
+  await phone.act(control(detail, "set_mode", node => node.payload.mode === mode));
   const themed = await phone.snapshot();
   assert.equal(themed.theme.mode, mode);
   assert.notEqual(themed.theme.canvas, start.theme.canvas);
+  await phone.act(control(themed, "set_view", node => node.id === "settings-back"));
+  const back = control(await phone.snapshot(), "back", node => node.id === "settings-back");
+  await phone.act(back);
   await phone.act(train);
   const change = await phone.update(themed.version);
   assert.equal(change.kind, "snapshot");
@@ -316,7 +328,7 @@ async function exerciseRunning(phone, model, events) {
 }
 
 async function exerciseCreation(phone, peer, events, call, token) {
-  await phone.act(control(await phone.snapshot(), "new_thread"));
+  await phone.act(control(await phone.snapshot(), "new_thread", node => node.id === "conv-new-thread"));
   await phone.act(composer(await phone.snapshot()), { fields: { prompt: "New garden thread" } });
   const createdPage = await phone.snapshot();
   const created = control(createdPage, "select_session", node => node.active);
@@ -337,7 +349,7 @@ async function exerciseCreation(phone, peer, events, call, token) {
   const archived = await peer.update(beforeArchive.version);
   assert.equal(archived.kind, "snapshot");
   assert.ok(thread(archived.snapshot, first).active);
-  assert.ok(!find(archived.snapshot.root, n => n.action_id === "select_session" && n.payload.session_id === id));
+  assert.ok(!find(archived.snapshot.root, n => n.action_id === "select_session" && n.payload?.session_id === id));
 }
 
 async function exerciseImportedThread(phone, call, token) {

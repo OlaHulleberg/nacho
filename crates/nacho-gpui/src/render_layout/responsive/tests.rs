@@ -17,7 +17,8 @@ fn layout(selection: &str) -> UiNode {
         "children": [
             {"type":"box", "style":{
                 "key":"a","width":240,"full_height":true,"colors":{"bg":"#ff0000"},
-                "compact_pane":{"label":"A","icon":"list"}
+                "compact_pane":{"label":"A","icon":"list","placement":"drawer",
+                    "dismiss_on":[{"service":"example","action_id":"pick"}]}
             }},
             {"type":"box", "style":{
                 "key":"b","axis":"horizontal","flex_grow":1,"full_height":true,
@@ -25,10 +26,19 @@ fn layout(selection: &str) -> UiNode {
             }, "children":[
                 {"type":"box","style":{
                     "flex_grow":1,"full_height":true,"colors":{"bg":"#00ff00"}
-                }},
+                },"children":[
+                    {"type":"box","style":{"axis":"horizontal","height":44},"children":[
+                        {"type":"action_button","id":"menu","variant":"icon","icon":"list",
+                        "service":"client.pane","action_id":"open","payload":{"key":"a"}},
+                        {"type":"spacer"},
+                        {"type":"action_button","id":"next","variant":"icon","icon":"list",
+                        "service":"client.pane","action_id":"open","payload":{"key":"c"}}
+                    ]},
+                    {"type":"composer","field_id":"input","action_id":"submit","attachment_scope":"one"}
+                ]},
                 {"type":"box","style":{
                     "key":"c","width":320,"full_height":true,"colors":{"bg":"#0000ff"},
-                    "compact_pane":{"label":"C","icon":"list"}
+                    "compact_pane":{"label":"C","icon":"list","placement":"page"}
                 }}
             ]}
         ]
@@ -99,8 +109,8 @@ fn navigation_keeps_overlays_and_returns_to_changed_primary_selection() {
         unreachable!()
     };
     let filter = state.visibility(children, viewport);
-    assert!(filter.shows(&children[0]));
-    assert!(!filter.shows(&children[1]));
+    assert!(!filter.shows(&children[0]));
+    assert!(filter.shows(&children[1]));
     assert!(filter.shows(&UiNode::Overlay {
         id: "layer".into(),
         dim_backdrop: true,
@@ -172,18 +182,52 @@ fn mount(cx: &mut TestAppContext, root: UiNode) -> (Entity<NachoApp>, &mut Visua
 
 #[gpui::test]
 fn taps_and_resizes_reflow_nested_panes_without_mutating_widths(cx: &mut TestAppContext) {
-    let (_, cx) = mount(cx, layout("one"));
+    let (view, cx) = mount(cx, layout("one"));
     assert_eq!(widths(cx), [0., 360., 0.]);
-    cx.simulate_click(point(px(60.), px(692.)), Default::default());
-    assert_eq!(widths(cx), [360., 0., 0.]);
-    cx.simulate_click(point(px(300.), px(692.)), Default::default());
+    let key = cx.update(|window, cx| {
+        let app = view.read(cx);
+        let key = app.drafts.active["input"].clone();
+        let editor = app.composers[&key].clone();
+        editor.update(cx, |field, cx| field.set_value("draft", window, cx));
+        key
+    });
+    cx.simulate_click(point(px(20.), px(20.)), Default::default());
+    assert_eq!(widths(cx), [313., 360., 0.]);
+    cx.simulate_click(point(px(120.), px(20.)), Default::default());
+    assert_eq!(widths(cx), [313., 360., 0.]);
+    cx.simulate_click(point(px(340.), px(20.)), Default::default());
+    assert_eq!(widths(cx), [0., 360., 0.]);
+    cx.simulate_click(point(px(340.), px(20.)), Default::default());
     assert_eq!(widths(cx), [0., 0., 360.]);
     cx.simulate_resize(size(px(1200.), px(720.)));
     assert_eq!(widths(cx), [240., 640., 320.]);
     cx.simulate_resize(size(px(320.), px(680.)));
     assert_eq!(widths(cx), [0., 0., 320.]);
-    cx.simulate_click(point(px(160.), px(650.)), Default::default());
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| assert!(app.navigate_back(false, window, cx)))
+    });
     assert_eq!(widths(cx), [0., 320., 0.]);
+    cx.update(|_, cx| {
+        let app = view.read(cx);
+        assert_eq!(app.drafts.active["input"], key);
+        assert_eq!(app.composers[&key].read(cx).value().as_ref(), "draft");
+    });
+}
+
+#[gpui::test]
+fn nested_page_replaces_the_entire_stage_including_its_header(cx: &mut TestAppContext) {
+    let mut tree = serde_json::to_value(layout("one")).unwrap();
+    let children = &mut tree["children"][1]["children"];
+    let body = children.take();
+    *children = json!([
+        {"type":"box","style":{"height":48,"colors":{"bg":"#ff0000"}}},
+        {"type":"box","style":{"flex_grow":1},"children":body}
+    ]);
+    tree["children"][1]["style"]["axis"] = json!("vertical");
+    let (_, cx) = mount(cx, serde_json::from_value(tree).unwrap());
+    assert_eq!(widths(cx), [360., 360., 0.]);
+    cx.simulate_click(point(px(340.), px(64.)), Default::default());
+    assert_eq!(widths(cx), [0., 0., 360.]);
 }
 
 #[gpui::test]
@@ -194,7 +238,11 @@ fn back_only_consumes_secondary_pane_navigation(cx: &mut TestAppContext) {
     };
     assert_eq!(widths(cx), [0., 360., 0.]);
     assert!(!back(cx));
-    cx.simulate_click(point(px(300.), px(692.)), Default::default());
+    cx.simulate_click(point(px(20.), px(20.)), Default::default());
+    assert_eq!(widths(cx), [313., 360., 0.]);
+    assert!(back(cx));
+    assert_eq!(widths(cx), [0., 360., 0.]);
+    cx.simulate_click(point(px(340.), px(20.)), Default::default());
     assert_eq!(widths(cx), [0., 0., 360.]);
     cx.simulate_resize(size(px(1200.), px(720.)));
     assert_eq!(widths(cx), [240., 640., 320.]);
@@ -205,6 +253,28 @@ fn back_only_consumes_secondary_pane_navigation(cx: &mut TestAppContext) {
     assert_eq!(widths(cx), [0., 360., 0.]);
     assert!(cx.update(|window, cx| app.read(cx).focus_handle.is_focused(window)));
     assert!(!back(cx));
+}
+
+#[gpui::test]
+fn removing_the_focused_control_keeps_escape_in_the_window(cx: &mut TestAppContext) {
+    use gpui::Focusable as _;
+    let (view, cx) = mount(cx, layout("one"));
+    assert_eq!(widths(cx), [0., 360., 0.]);
+    cx.update(|window, cx| {
+        let app = view.read(cx);
+        let field = &app.composers[&app.drafts.active["input"]];
+        window.focus(&field.focus_handle(cx), cx);
+        window.draw(cx).clear(cx);
+    });
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.pane_state.open("c");
+            cx.notify();
+        })
+    });
+    assert_eq!(widths(cx), [0., 0., 360.]);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(widths(cx), [0., 360., 0.]);
 }
 
 #[gpui::test]
@@ -336,69 +406,55 @@ fn inset_media_changes_axis_and_removes_hidden_gap_on_repaint(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn landscape_rail_keeps_tabs_tappable_and_wide_panes_query_remaining_space(
-    cx: &mut TestAppContext,
-) {
+fn landscape_uses_full_stage_and_wide_panes_query_remaining_space(cx: &mut TestAppContext) {
     let mut tree = serde_json::to_value(layout("one")).unwrap();
     tree["children"][1]["children"][0]["style"]["media"] =
         json!([{"max_width":600,"max_width_px":400}]);
     let (_, cx) = mount(cx, serde_json::from_value(tree).unwrap());
     cx.simulate_resize(size(px(720.), px(360.)));
-    assert_eq!(widths(cx), [0., 632., 0.]);
-    cx.simulate_click(point(px(40.), px(25.)), Default::default());
-    assert_eq!(widths(cx), [632., 0., 0.]);
+    assert_eq!(widths(cx), [0., 720., 0.]);
+    cx.simulate_click(point(px(15.), px(15.)), Default::default());
+    assert_eq!(widths(cx), [376., 720., 0.]);
     cx.simulate_resize(size(px(1160.), px(720.)));
     assert_eq!(widths(cx), [240., 400., 320.]);
     cx.simulate_resize(size(px(1200.), px(720.)));
     assert_eq!(widths(cx), [240., 640., 320.]);
 }
 
-#[gpui::test]
-fn dock_indicator_tracks_selected_slot_and_inherits_the_pane_surface(cx: &mut TestAppContext) {
-    let (_, cx) = mount(cx, layout("one"));
-    let indicator = |cx: &mut VisualTestContext| {
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-            let scale = window.scale_factor();
-            window
-                .painted_quads()
-                .iter()
-                .find(|q| q.background.as_solid().is_none())
-                .map(|q| {
-                    (
-                        q.bounds.origin.x.as_f32() / scale,
-                        q.bounds.size.width.as_f32() / scale,
-                        q.bounds.size.height.as_f32() / scale,
-                    )
-                })
-                .unwrap()
-        })
-    };
-    for (x, index) in [(72., 0.), (285., 2.), (180., 1.)] {
-        cx.simulate_click(point(px(x), px(674.)), Default::default());
-        let (left, width, height) = indicator(cx);
-        assert!((left - (22.5 + 105. * index)).abs() < 1.);
-        assert_eq!((width, height), (105., 54.));
-    }
-    cx.simulate_click(point(px(71.), px(674.)), Default::default());
-    cx.update(|window, cx| {
-        window.draw(cx).clear(cx);
-        let red = window
-            .painted_quads()
-            .iter()
-            .filter(|q| q.background.as_solid() == Some(rgb(0xff0000).into()))
-            .map(|q| q.bounds.size.height.as_f32() / window.scale_factor())
-            .sum::<f32>();
-        assert_eq!(red, 720.);
-    });
-    cx.simulate_resize(size(px(320.), px(366.)));
-    let (_, width, height) = indicator(cx);
-    assert!((96.0..=97.0).contains(&width));
-    assert_eq!(height, 48.);
+#[test]
+fn routes_validate_keys_match_explicit_dismissals_and_forward_back_payloads() {
+    let mut tree = serde_json::to_value(layout("one")).unwrap();
+    tree["children"][1]["style"]["compact_pane"]["back"] = json!({"service":"test","plugin_id":"contributor","action_id":"previous","payload":{"x":1}});
+    let root = serde_json::from_value(tree).unwrap();
+    let mut state = PaneState::default();
+    state.prepare(
+        &root,
+        Viewport {
+            width: 360.,
+            height: 600.,
+            ..Default::default()
+        },
+    );
+    let back = state.back_request().unwrap();
+    assert_eq!(back.service, "test");
+    assert_eq!(back.plugin_id, "contributor");
+    assert_eq!(back.action_id, "previous");
+    assert_eq!(back.payload["x"], 1);
+    state.open("missing");
+    assert_eq!(state.selected(), Some("b"));
+    state.open("a");
+    assert!(!state.handle_action(&back));
+    assert_eq!(state.selected(), Some("a"));
+    assert!(!state.handle_action(&UiActionReq {
+        action_id: "pick".into(),
+        service: "example".into(),
+        ..back
+    }));
+    assert_eq!(state.selected(), Some("b"));
 }
 
 #[gpui::test]
-fn four_destinations_keep_keyboard_and_pointer_targets_at_320(cx: &mut TestAppContext) {
+fn extra_contributors_without_custom_openers_remain_accessible(cx: &mut TestAppContext) {
     let mut tree = serde_json::to_value(layout("one")).unwrap();
     tree["children"].as_array_mut().unwrap().push(json!({
         "type":"box", "style":{
@@ -408,27 +464,12 @@ fn four_destinations_keep_keyboard_and_pointer_targets_at_320(cx: &mut TestAppCo
     }));
     let (app, cx) = mount(cx, serde_json::from_value(tree).unwrap());
     cx.simulate_resize(size(px(320.), px(640.)));
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    let selected = |cx: &mut VisualTestContext, expected: &str| {
-        cx.update(|_, cx| assert_eq!(app.read(cx).pane_state.selected(), Some(expected)));
-    };
-    selected(cx, "b");
-    for (key, destination) in [("enter", "a"), ("space", "b")] {
-        cx.update(|window, cx| window.focus_next(cx));
-        cx.run_until_parked();
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        let keystroke =
-            cx.update(|_, cx| gpui::Keystroke::parse_with_os(key, cx.platform_info().os).unwrap());
-        cx.simulate_event(gpui::KeyDownEvent {
-            keystroke: keystroke.clone(),
-            is_held: false,
-            prefer_character_input: false,
+    assert_eq!(widths(cx), [0., 320., 0.]);
+    for key in ["extra", "b"] {
+        cx.simulate_click(point(px(24.), px(20.)), Default::default());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(app.read(cx).pane_state.selected(), Some(key));
         });
-        cx.simulate_event(gpui::KeyUpEvent { keystroke });
-        selected(cx, destination);
-    }
-    for (x, key) in [(270., "extra"), (194., "c"), (55., "a"), (125., "b")] {
-        cx.simulate_click(point(px(x), px(598.)), Default::default());
-        selected(cx, key);
     }
 }

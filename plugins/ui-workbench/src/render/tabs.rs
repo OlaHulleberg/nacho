@@ -1,5 +1,6 @@
 use nacho_contracts::ui::{
-    Axis, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
+    Axis, ButtonVariant, Justify, NodeStyle, OverflowMode, SurfaceBg, TextSize, UiNode, UiTone,
+    WindowRegion,
 };
 use serde_json::json;
 
@@ -20,17 +21,42 @@ pub(super) fn header(
     active_agents: usize,
     extra_tabs: &[DrawerTabExt],
 ) -> UiNode {
+    let scrolling = studio.compact && !extra_tabs.is_empty();
     let tabs = vec![
-        tab(studio, "changes", None, counted("Changes", dirty)),
-        tab(studio, "files", None, "Files".into()),
-        tab(studio, "agents", None, counted("Agents", active_agents)),
+        tab(
+            studio,
+            "changes",
+            None,
+            counted("Changes", dirty),
+            scrolling,
+        ),
+        tab(studio, "files", None, "Files".into(), scrolling),
+        tab(
+            studio,
+            "agents",
+            None,
+            counted("Agents", active_agents),
+            scrolling,
+        ),
     ];
     let refresh = Action::new("workbench-refresh", SERVICE, "refresh")
         .icon("refresh-cw")
         .tooltip("Refresh Workbench")
         .variant(ButtonVariant::Icon)
-        .payload(json!({ "session_id": studio.selected_session_id }))
+        .payload(studio.payload(json!({})))
         .build();
+    if studio.compact {
+        return page_header(studio, tabs, extra_tabs, refresh);
+    }
+    drawer_header(studio, tabs, extra_tabs, refresh)
+}
+
+fn drawer_header(
+    studio: &StudioState,
+    tabs: Vec<UiNode>,
+    extra_tabs: &[DrawerTabExt],
+    refresh: UiNode,
+) -> UiNode {
     let close = Action::new("workbench-close", "service.ui.shell", "close_drawer")
         .icon("x")
         .tooltip("Close Workbench")
@@ -46,7 +72,7 @@ pub(super) fn header(
     for group in extra_tabs.chunks(3) {
         let buttons = group
             .iter()
-            .map(|ext| tab(studio, &ext.id, Some(&ext.icon), ext.label.clone()));
+            .map(|ext| tab(studio, &ext.id, Some(&ext.icon), ext.label.clone(), false));
         rows.push(nodes::boxed(
             NodeStyle {
                 axis: Axis::Horizontal,
@@ -66,6 +92,60 @@ pub(super) fn header(
             ..NodeStyle::default()
         },
         rows,
+    )
+}
+
+fn page_header(
+    studio: &StudioState,
+    mut tabs: Vec<UiNode>,
+    extra_tabs: &[DrawerTabExt],
+    refresh: UiNode,
+) -> UiNode {
+    let back = Action::new("workbench-back", "client.pane", "close")
+        .icon("arrow-left")
+        .tooltip("Back to chat")
+        .variant(ButtonVariant::Icon)
+        .payload(json!({}))
+        .build();
+    let bar = nodes::boxed(
+        NodeStyle {
+            height: Some(50),
+            window_region: WindowRegion::Drag,
+            ..nodes::inline_style(4)
+        },
+        vec![
+            back,
+            nodes::bold("Tools", TextSize::Base, UiTone::Default),
+            UiNode::Spacer,
+            refresh,
+        ],
+    );
+    tabs.extend(
+        extra_tabs
+            .iter()
+            .map(|ext| tab(studio, &ext.id, Some(&ext.icon), ext.label.clone(), true)),
+    );
+    let strip = nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            height: Some(48),
+            radius: Some(12),
+            bg: Some(SurfaceBg::Panel),
+            padding_y: Some(4),
+            padding_x: Some(4),
+            gap: Some(2),
+            overflow: Some(OverflowMode::ScrollX),
+            ..Default::default()
+        },
+        tabs,
+    );
+    nodes::boxed(
+        NodeStyle {
+            padding_x: Some(10),
+            height: Some(104),
+            ..Default::default()
+        },
+        vec![bar, strip],
     )
 }
 
@@ -93,17 +173,32 @@ fn segments(buttons: Vec<UiNode>) -> UiNode {
     )
 }
 
-fn tab(studio: &StudioState, name: &str, icon: Option<&str>, label: String) -> UiNode {
+fn tab(
+    studio: &StudioState,
+    name: &str,
+    icon: Option<&str>,
+    label: String,
+    scrolling: bool,
+) -> UiNode {
     let active = studio.drawer_is(name);
     let tone = if active {
         UiTone::Accent
     } else {
         UiTone::Muted
     };
-    let title = if active {
-        nodes::bold(label, TextSize::Xs, tone)
+    let size = if studio.compact {
+        TextSize::Sm
     } else {
-        nodes::text(label, TextSize::Xs, tone)
+        TextSize::Xs
+    };
+    let width = scrolling.then(|| {
+        let text = label.chars().count().min(24) as u16 * 8;
+        (text + if icon.is_some() { 44 } else { 24 }).max(76)
+    });
+    let title = if active {
+        nodes::bold(label, size, tone)
+    } else {
+        nodes::text(label, size, tone)
     };
     let mut children = Vec::new();
     if let Some(icon) = icon {
@@ -114,8 +209,9 @@ fn tab(studio: &StudioState, name: &str, icon: Option<&str>, label: String) -> U
         id: format!("drawer-tab-{name}"),
         style: NodeStyle {
             justify: Some(Justify::Center),
-            flex_grow: Some(1),
-            height: Some(TAB_HEIGHT),
+            width,
+            flex_grow: (!scrolling).then_some(1),
+            height: Some(if studio.compact { 40 } else { TAB_HEIGHT }),
             bg: active.then_some(SurfaceBg::AccentSoft),
             radius: Some(6),
             ..nodes::inline_style(4)
@@ -124,7 +220,7 @@ fn tab(studio: &StudioState, name: &str, icon: Option<&str>, label: String) -> U
         service: SERVICE.into(),
         plugin_id: ID.into(),
         action_id: "set_drawer".into(),
-        payload: json!({"drawer": name, "session_id": studio.selected_session_id}),
+        payload: studio.payload(json!({"drawer": name})),
         children,
         context_menu: Vec::new(),
     }

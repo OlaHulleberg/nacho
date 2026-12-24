@@ -62,8 +62,17 @@ pub(super) fn button(
 }
 
 impl Bootstrap {
-    fn system_back(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.key != "escape" || (self.pairing.is_none() && self.session.is_none()) {
+    pub(super) fn system_back(
+        &mut self,
+        event: &KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key != "escape"
+            || window.default_prevented()
+            || !self.focus.is_rendered(window)
+            || (self.pairing.is_none() && self.session.is_none())
+        {
             return;
         }
         window.prevent_default();
@@ -89,8 +98,7 @@ impl Render for Bootstrap {
             .bg(rgb(BG))
             .text_color(rgb(FG))
             .text_size(px(16.))
-            .track_focus(&self.focus)
-            .capture_key_down(cx.listener(Self::system_back));
+            .track_focus(&self.focus);
         let insets = ime::insets();
         root = root
             .pt(insets.top)

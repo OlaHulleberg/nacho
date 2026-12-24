@@ -1,94 +1,99 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, BoxShadow, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _, div,
-    linear_color_stop, linear_gradient, px,
+    AnyElement, InteractiveElement as _, IntoElement, ParentElement as _, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use gpui_component::{h_flex, v_flex};
+use nacho_contracts::ui::{CompactPlacement, UiActionTarget};
 
-use super::{Pane, RAIL_WIDTH, Viewport};
+use super::Pane;
 use crate::render_controls::render_ui_icon;
-use crate::render_layout::surface_bg_color;
-use crate::theme::{NachoPalette, parse_hex_color};
-use crate::ui_renderer::RenderCtx;
+use crate::ui_renderer::{RenderCtx, render_node};
 
-const GLIDE: Duration = Duration::from_millis(175);
-
-#[derive(Clone, Copy, PartialEq)]
-struct Layout {
-    viewport: Viewport,
-    count: usize,
+fn progress(elapsed: Option<Duration>, reduced: bool) -> f32 {
+    let Some(elapsed) = elapsed.filter(|_| !reduced) else {
+        return 1.;
+    };
+    crate::render_anim::ease_out((elapsed.as_secs_f32() / 0.18).min(1.))
 }
 
-impl Layout {
-    fn rail(self) -> bool {
-        self.viewport.rail(self.count)
+pub(crate) fn render_drawer(
+    rctx: &mut RenderCtx<'_, '_>,
+    panes: &[Pane<'_>],
+) -> Option<AnyElement> {
+    let state = &rctx.app.pane_state;
+    state.primary.as_ref()?;
+    let pane = panes.iter().find(|pane| {
+        pane.hint.placement == Some(CompactPlacement::Drawer) && state.selected() == Some(pane.key)
+    })?;
+    let width = (state.viewport.width * 0.87).min(376.).round();
+    let offset = progress(
+        state.opened.map(|time| time.elapsed()),
+        rctx.cx.reduce_motion(),
+    );
+    if offset < 1. {
+        rctx.window.request_animation_frame();
     }
-
-    fn inset(self) -> f32 {
-        if self.viewport.short() { 3. } else { 5. }
+    let id = format!("pane-drawer-{}", pane.key);
+    let target = UiActionTarget {
+        service: "client.pane".into(),
+        action_id: "close".into(),
+        plugin_id: String::new(),
+        payload: Default::default(),
+    };
+    let (layer, fresh) = rctx
+        .app
+        .layers
+        .mount(&id, Some(&target), rctx.window, rctx.cx);
+    if fresh {
+        layer.scope.focus(rctx.window, rctx.cx);
     }
-
-    fn width(self) -> f32 {
-        if self.rail() {
-            return RAIL_WIDTH - 8. - 2. * self.inset();
-        }
-        let available = self.viewport.width - 24. - 2. * self.inset();
-        (available / self.count as f32).clamp(48., 105.)
-    }
-
-    fn height(self) -> f32 {
-        if self.rail() {
-            return ((self.viewport.height - 16.) / self.count as f32).clamp(48., 58.);
-        }
-        if self.viewport.short() { 48. } else { 54. }
-    }
-
-    fn slot(self, element: Div) -> Div {
-        element
-            .w(px(self.width()))
-            .h(px(self.height()))
-            .flex_shrink_0()
-            .rounded_full()
-    }
+    rctx.app.pane_state.media_width = width;
+    let content = render_node(rctx, pane.node, &id);
+    rctx.app.pane_state.media_width = rctx.viewport().width;
+    let panel = v_flex()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px((offset - 1.) * width))
+        .w(px(width))
+        .overflow_hidden()
+        .occlude()
+        .bg(rctx.palette.panel)
+        .child(content);
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .track_focus(&layer.scope)
+            .child(layer.boundary(false))
+            .child(panel)
+            .child(scrim(rctx, pane, width, offset))
+            .child(layer.boundary(true))
+            .into_any_element(),
+    )
 }
 
-#[derive(Default)]
-pub(super) struct Indicator(Option<Slide>);
-
-struct Slide {
-    layout: Layout,
-    target: usize,
-    from: f32,
-    since: Instant,
-}
-
-impl Slide {
-    fn position(&self, now: Instant) -> f32 {
-        let elapsed = now.saturating_duration_since(self.since);
-        if elapsed >= GLIDE {
-            return self.target as f32;
-        }
-        let progress = crate::render_anim::ease_out(elapsed.as_secs_f32() / GLIDE.as_secs_f32());
-        self.from + (self.target as f32 - self.from) * progress
-    }
-}
-
-impl Indicator {
-    fn frame(&mut self, layout: Layout, target: usize, now: Instant, reduced: bool) -> f32 {
-        let previous = self.0.as_ref().filter(|s| !reduced && s.layout == layout);
-        let position = previous.map_or(target as f32, |slide| slide.position(now));
-        if previous.is_none_or(|s| s.target != target) {
-            self.0 = Some(Slide {
-                layout,
-                target,
-                from: position,
-                since: now,
-            });
-        }
-        position
-    }
+fn scrim(rctx: &RenderCtx<'_, '_>, pane: &Pane<'_>, width: f32, offset: f32) -> AnyElement {
+    div()
+        .id("pane-scrim")
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .right_0()
+        .left(px(width * offset))
+        .occlude()
+        .bg(gpui::black().alpha(0.42 * offset))
+        .focusable()
+        .tab_stop(true)
+        .role(Role::Button)
+        .aria_label(format!("Dismiss {}", pane.hint.label))
+        .on_click(rctx.cx.listener(|app, _, window, cx| {
+            app.return_to_primary_pane(window, cx);
+            cx.stop_propagation();
+        }))
+        .into_any_element()
 }
 
 pub(crate) fn with_navigation(
@@ -96,239 +101,78 @@ pub(crate) fn with_navigation(
     content: AnyElement,
     panes: &[Pane<'_>],
 ) -> AnyElement {
-    let layout = Layout {
-        viewport: rctx.viewport(),
-        count: panes.len(),
-    };
-    let state = &mut rctx.app.pane_state;
-    if layout.count < 2 {
-        state.indicator = Indicator::default();
+    let is_unplaced =
+        |p: &Pane<'_>| p.hint.primary_selection.is_none() && p.hint.placement.is_none();
+    if panes.len() < 2 || !panes.iter().any(is_unplaced) {
         return content;
     }
-    let index = panes
+    let current = rctx.app.pane_state.selected();
+    let primary = rctx.app.pane_state.primary.as_deref();
+    let back = current != primary && primary.is_some();
+    let choices = panes
         .iter()
-        .position(|p| Some(p.key) == state.selected())
-        .unwrap_or(0);
-    let position = state
-        .indicator
-        .frame(layout, index, Instant::now(), rctx.cx.reduce_motion());
-    if position != index as f32 {
-        rctx.window.request_animation_frame();
-    }
-    let bg = backdrop(panes[index], rctx.palette);
-    let tabs = if layout.rail() { v_flex() } else { h_flex() };
-    let tabs = tabs
-        .relative()
-        .flex_shrink_0()
-        .child(highlight(layout, position, rctx.palette))
-        .children(panes.iter().map(|p| tab(rctx, *p, layout)));
-    let dock = tray(layout, tabs, rctx.palette);
-    let body = div().flex_1().min_w_0().min_h_0().child(content);
-    if layout.rail() {
-        let rail = v_flex()
-            .bg(bg)
-            .w(px(RAIL_WIDTH))
-            .h_full()
-            .flex_shrink_0()
-            .pt(px(6.))
-            .items_center()
-            .child(dock);
-        h_flex()
-            .size_full()
-            .child(rail)
-            .child(body.h_full())
-            .into_any_element()
-    } else {
-        let short = layout.viewport.short();
-        let bottom = h_flex()
-            .bg(bg)
-            .w_full()
-            .flex_shrink_0()
-            .justify_center()
-            .pt(px(if short { 2. } else { 5. }))
-            .pb(px(if short { 4. } else { 11. }))
-            .child(dock);
-        v_flex()
-            .size_full()
-            .child(body.w_full())
-            .child(bottom)
-            .into_any_element()
-    }
-}
-
-fn backdrop(pane: Pane<'_>, palette: NachoPalette) -> Hsla {
-    pane.style
-        .colors
-        .as_ref()
-        .and_then(|c| c.bg.as_deref())
-        .and_then(parse_hex_color)
-        .or_else(|| {
-            pane.style
-                .bg
-                .and_then(|kind| surface_bg_color(kind, palette))
+        .filter(|p| Some(p.key) != current)
+        .filter(|p| {
+            if back {
+                Some(p.key) == primary
+            } else {
+                is_unplaced(p)
+            }
         })
-        .unwrap_or(palette.canvas)
-}
-
-fn tray(layout: Layout, tabs: Div, p: NachoPalette) -> AnyElement {
-    let dark = p.canvas.l < 0.5;
-    let shadow = gpui::black().alpha(if dark { 0.24 } else { 0.09 });
-    let inner = layout.width()
-        * if layout.rail() {
-            1.
-        } else {
-            layout.count as f32
-        };
-    let max = (layout.viewport.width - 24. - 2. * layout.inset()).max(1.);
-    let tabs = if inner > max {
-        div()
-            .id("pane-overflow")
-            .w(px(max))
-            .overflow_x_scroll()
-            .child(tabs)
-            .into_any_element()
-    } else {
-        tabs.into_any_element()
-    };
-    div()
-        .id("pane-dock")
-        .role(Role::TabList)
+        .map(|pane| shortcut(rctx, pane, back));
+    let bar = h_flex()
+        .id("pane-shortcuts")
+        .w_full()
+        .overflow_x_scroll()
         .flex_shrink_0()
-        .rounded_full()
-        .border_1()
-        .border_color(p.floating_edge)
-        .bg(p.card.blend(p.text.alpha(if dark { 0.026 } else { 0. })))
-        .shadow(vec![
-            BoxShadow::new(px(0.), px(4.), shadow)
-                .blur_radius(px(14.))
-                .spread_radius(px(-2.)),
-            BoxShadow::new(px(0.), px(1.), shadow.opacity(0.45)).blur_radius(px(3.)),
-        ])
-        .p(px(layout.inset() - 1.))
-        .child(tabs)
+        .bg(rctx.palette.canvas)
+        .children(choices);
+    v_flex()
+        .size_full()
+        .child(bar)
+        .child(div().flex_1().min_h_0().w_full().child(content))
         .into_any_element()
 }
 
-fn highlight(layout: Layout, position: f32, p: NachoPalette) -> Div {
-    let dark = p.canvas.l < 0.5;
-    let mut glow = layout.slot(div()).absolute();
-    if layout.rail() {
-        glow = glow.top(px(layout.height() * position));
-    } else {
-        glow = glow.left(px(layout.width() * position));
-    }
-    glow.bg(linear_gradient(
-        177.,
-        linear_color_stop(p.accent.alpha(if dark { 0.26 } else { 0.14 }), 0.),
-        linear_color_stop(p.accent.alpha(if dark { 0.12 } else { 0.068 }), 1.),
-    ))
-    .border_1()
-    .border_color(p.accent.alpha(if dark { 0.13 } else { 0.105 }))
-    .shadow(vec![
-        BoxShadow::new(px(0.), px(1.), p.accent.alpha(0.074))
-            .blur_radius(px(4.))
-            .inset(),
-    ])
-}
-
-fn tab(rctx: &RenderCtx<'_, '_>, pane: Pane<'_>, layout: Layout) -> AnyElement {
-    let p = rctx.palette;
-    let active = rctx.app.pane_state.selected() == Some(pane.key);
+fn shortcut(rctx: &RenderCtx<'_, '_>, pane: &Pane<'_>, back: bool) -> AnyElement {
     let key = pane.key.to_owned();
-    let short = layout.viewport.short();
-    let label = div()
-        .min_w_0()
-        .max_w_full()
-        .truncate()
-        .text_size(px(12.))
-        .line_height(px(15.))
-        .text_color(if active { p.text } else { p.muted })
-        .font_weight(if active {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .child(pane.hint.label.clone());
-    let mut tab = layout
-        .slot(v_flex())
-        .gap(px(if short { 1. } else { 2. }))
-        .id(SharedString::from(format!("pane-tab-{key}")))
+    let palette = rctx.palette;
+    let icon = if back { "arrow-left" } else { &pane.hint.icon };
+    h_flex()
+        .id(SharedString::from(format!("pane-link-{key}")))
         .focusable()
         .tab_stop(true)
-        .role(Role::Tab)
+        .role(Role::Button)
         .aria_label(pane.hint.label.clone())
-        .aria_selected(active)
-        .items_center()
-        .justify_center()
         .cursor_pointer()
-        .focus_visible(move |s| s.shadow(vec![p.ring()]));
-    if !active {
-        tab = tab
-            .hover(move |s| s.bg(p.hover))
-            .active(move |s| s.bg(p.pressed));
-    }
-    tab.child(render_ui_icon(
-        &pane.hint.icon,
-        if short { 20. } else { 22. },
-        if active { p.accent } else { p.muted },
-    ))
-    .child(label)
-    .on_click(rctx.cx.listener(move |app, _, _, cx| {
-        app.pane_state.active = Some(key.clone());
-        cx.notify();
-    }))
-    .into_any_element()
+        .h(px(44.))
+        .px(px(12.))
+        .gap(px(8.))
+        .flex_shrink_0()
+        .text_sm()
+        .text_color(palette.text)
+        .hover(move |s| s.bg(palette.hover))
+        .focus_visible(move |s| s.shadow(vec![palette.ring()]))
+        .child(render_ui_icon(icon, 18., palette.muted))
+        .child(pane.hint.label.clone())
+        .on_click(rctx.cx.listener(move |app, _, _, cx| {
+            app.pane_state.open(&key);
+            cx.notify();
+        }))
+        .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn layout(width: f32, height: f32, count: usize) -> Layout {
-        Layout {
-            viewport: Viewport {
-                width,
-                height,
-                ..Default::default()
-            },
-            count,
-        }
-    }
-
     #[test]
-    fn indicator_eases_retargets_without_jumping_and_settles() {
-        let layout = layout(360., 720., 3);
-        let mut indicator = Indicator::default();
-        let now = Instant::now();
-        assert_eq!(indicator.frame(layout, 1, now, false), 1.);
-        assert_eq!(indicator.frame(layout, 2, now, false), 1.);
-        let mid = now + GLIDE / 2;
-        let partial = indicator.frame(layout, 2, mid, false);
-        assert!(partial > 1.5 && partial < 2.);
-        assert_eq!(indicator.frame(layout, 0, mid, false), partial);
-        let back = indicator.frame(layout, 0, mid + GLIDE / 2, false);
-        assert!(back > 0. && back < partial);
-        assert_eq!(indicator.frame(layout, 0, mid + GLIDE, false), 0.);
-        assert_eq!(indicator.frame(layout, 0, mid + GLIDE * 2, false), 0.);
-    }
-
-    #[test]
-    fn dock_snaps_on_resize_keyboard_reflow_or_reduced_motion() {
-        let mut indicator = Indicator::default();
-        let now = Instant::now();
-        let mut index = 0;
-        for next in [
-            layout(320., 640., 2),
-            layout(320., 640., 3),
-            layout(320., 374., 3),
-            layout(720., 320., 3),
-            layout(430., 880., 4),
-        ] {
-            assert!(next.width() >= 48. && next.height() >= 48.);
-            assert_eq!(indicator.frame(next, index, now, false), index as f32);
-            assert_eq!(indicator.frame(next, 1 - index, now, false), index as f32);
-            index = 1 - index;
-        }
-        assert_eq!(indicator.frame(layout(430., 880., 4), 3, now, true), 3.);
+    fn slide_eases_and_honors_reduced_motion() {
+        let mid = Some(Duration::from_millis(90));
+        assert_eq!(progress(None, false), 1.);
+        assert_eq!(progress(Some(Duration::ZERO), false), 0.);
+        assert!((0.5..1.).contains(&progress(mid, false)));
+        assert_eq!(progress(mid, true), 1.);
+        assert_eq!(progress(Some(Duration::from_secs(3)), false), 1.);
     }
 }

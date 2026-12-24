@@ -1,9 +1,13 @@
 mod accounts;
 mod appearance;
 mod attachments;
+mod compact;
 mod permissions;
 mod runtimes;
 mod workspaces;
+
+#[cfg(test)]
+mod tests;
 
 use nacho_contracts::runtime::ListRuntimesRes;
 use nacho_contracts::services;
@@ -23,7 +27,10 @@ use crate::projects::{self, ProjectsView};
 use crate::runtime;
 use crate::state::StudioState;
 
-const SECTIONS: [(&str, &str, &str, i32); 6] = [
+const INDEX: &str = "__index";
+type Section<'a> = (&'a str, &'a str, &'a str, i32);
+
+const SECTIONS: [Section<'static>; 6] = [
     ("runtimes", "Runtimes", "cpu", 20),
     ("accounts", "Accounts", "user", 30),
     ("workspaces", "Workspaces", "folder", 40),
@@ -77,6 +84,9 @@ fn replacement_for<'a>(id: &str, extras: &'a [ExtraSection]) -> Option<&'a str> 
 }
 
 pub(crate) async fn resolve_tab<H: Host>(host: &H, tab: &str) -> String {
+    if tab == INDEX {
+        return INDEX.to_owned();
+    }
     let extras = load_extra_sections(host).await;
     resolve_tab_with_extras(tab, &extras)
 }
@@ -87,43 +97,68 @@ pub(crate) async fn page<H: Host>(
     client_context: Option<&UiClientContext>,
 ) -> UiNode {
     let extras = load_extra_sections(host).await;
-    let tab = active_tab(studio, &extras);
-    let label = tab_label(&tab, &extras);
-    let runtimes = runtime::list(host).await;
-    let projects = projects::load(host, None).await;
+    let compact = nodes::is_compact(client_context);
+    let index = compact && studio.settings_tab == INDEX;
+    let tab = if index {
+        INDEX.to_owned()
+    } else {
+        resolve_tab_with_extras(&studio.settings_tab, &extras)
+    };
+    let show_navigation = !compact || index;
+    let runtimes = if show_navigation || tab == "runtimes" {
+        runtime::list(host).await
+    } else {
+        ListRuntimesRes::default()
+    };
+    let projects = if show_navigation || tab == "workspaces" {
+        projects::load(host, None).await
+    } else {
+        ProjectsView::default()
+    };
     let view = NavView {
+        mobile: client_context
+            .is_some_and(|client| client.form_factor == nacho_contracts::ui::UiFormFactor::Mobile),
         current: &tab,
         studio,
         runtimes: &runtimes,
         projects: &projects,
         extras: &extras,
     };
-    let nav = settings_nav(&view);
-    let pane_children = pane_content(host, &view, client_context).await;
-    let pane = UiNode::Scroll {
-        id: format!("settings-scroll-{tab}"),
-        style: NodeStyle {
-            axis: Axis::Vertical,
-            flex_grow: Some(1),
-            padding_x: Some(24),
-            padding_y: Some(24),
-            animation: Some(nodes::fade_in()),
-            ..NodeStyle::default()
-        },
-        mode: nacho_contracts::ui::ScrollMode::Standard,
-        on_near_start: None,
-        on_near_end: None,
-        children: vec![nodes::centered(660, 16, pane_children)],
-    };
+    if index {
+        return compact::page(INDEX, compact::index(&view));
+    }
+    let children = pane_content(host, &view, client_context).await;
+    if compact {
+        return compact::page(&tab, children);
+    }
     let split = nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
             flex_grow: Some(1),
             ..NodeStyle::default()
         },
-        vec![nav, pane],
+        vec![settings_nav(&view), scroll(&tab, 24, children)],
     );
+    let label = tab_label(&tab, &extras);
     nodes::stage(vec![top_bar(&label, studio.sidebar_open), split])
+}
+
+fn scroll(tab: &str, padding: u16, children: Vec<UiNode>) -> UiNode {
+    UiNode::Scroll {
+        id: format!("settings-scroll-{tab}"),
+        style: NodeStyle {
+            axis: Axis::Vertical,
+            flex_grow: Some(1),
+            padding_x: Some(padding),
+            padding_y: Some(padding),
+            animation: Some(nodes::fade_in()),
+            ..NodeStyle::default()
+        },
+        mode: nacho_contracts::ui::ScrollMode::Standard,
+        on_near_start: None,
+        on_near_end: None,
+        children: vec![nodes::centered(660, 16, children)],
+    }
 }
 
 async fn pane_content<H: Host>(
@@ -136,15 +171,19 @@ async fn pane_content<H: Host>(
         if slot.is_empty() {
             slot.push(section_title(
                 &extra.label,
-                "This section is unavailable. Choose another Settings tab.",
+                if nodes::is_compact(client_context) {
+                    "This section is unavailable. Go back to Settings to choose another section."
+                } else {
+                    "This section is unavailable. Choose another Settings tab."
+                },
             ));
         }
         slot
     } else {
         vec![match view.current {
             "accounts" => accounts::section(host).await,
-            "workspaces" => workspaces::section(view.projects, view.studio),
-            "appearance" => appearance::section(view.studio),
+            "workspaces" => workspaces::section(view.projects, view.studio, view.mobile),
+            "appearance" => appearance::section(view.studio, client_context),
             "attachments" => attachments::section(view.studio),
             "permissions" => permissions::section(host, view.studio).await,
             _ => runtimes_section(view.runtimes),
@@ -179,16 +218,21 @@ pub(crate) async fn action<H: Host>(
     }
 }
 
-fn default_tab(extras: &[ExtraSection]) -> String {
-    let builtin_min = SECTIONS
-        .iter()
+fn sections(extras: &[ExtraSection]) -> Vec<Section<'_>> {
+    let mut entries: Vec<_> = SECTIONS
+        .into_iter()
         .filter(|(id, _, _, _)| !is_replaced(id, extras))
-        .map(|(id, _, _, order)| (*order, *id));
-    let extra_min = extras.iter().map(|extra| (extra.order, extra.id.as_str()));
-    builtin_min
-        .chain(extra_min)
-        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)))
-        .map_or_else(|| "runtimes".to_owned(), |(_, id)| id.to_owned())
+        .collect();
+    entries.extend(extras.iter().map(|extra| {
+        (
+            extra.id.as_str(),
+            extra.label.as_str(),
+            extra.icon.as_str(),
+            extra.order,
+        )
+    }));
+    entries.sort_by_key(|(id, _, _, order)| (*order, *id));
+    entries
 }
 
 fn resolve_tab_with_extras(tab: &str, extras: &[ExtraSection]) -> String {
@@ -204,11 +248,10 @@ fn resolve_tab_with_extras(tab: &str, extras: &[ExtraSection]) -> String {
     {
         return tab.to_owned();
     }
-    default_tab(extras)
-}
-
-fn active_tab(studio: &StudioState, extras: &[ExtraSection]) -> String {
-    resolve_tab_with_extras(studio.settings_tab.as_str(), extras)
+    sections(extras)
+        .first()
+        .map_or("runtimes", |(id, _, _, _)| *id)
+        .to_owned()
 }
 
 fn tab_label(tab: &str, extras: &[ExtraSection]) -> String {
@@ -245,6 +288,7 @@ fn top_bar(label: &str, sidebar_open: bool) -> UiNode {
 }
 
 struct NavView<'a> {
+    mobile: bool,
     current: &'a str,
     studio: &'a StudioState,
     runtimes: &'a ListRuntimesRes,
@@ -253,29 +297,6 @@ struct NavView<'a> {
 }
 
 fn settings_nav(view: &NavView<'_>) -> UiNode {
-    let mut entries: Vec<(i32, String, String, String, Option<String>)> = Vec::new();
-    for (id, label, icon, order) in SECTIONS {
-        if is_replaced(id, view.extras) {
-            continue;
-        }
-        entries.push((
-            order,
-            id.to_owned(),
-            label.to_owned(),
-            icon.to_owned(),
-            builtin_nav_badge(id, view),
-        ));
-    }
-    for extra in view.extras {
-        entries.push((
-            extra.order,
-            extra.id.clone(),
-            extra.label.clone(),
-            extra.icon.clone(),
-            None,
-        ));
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let mut items = vec![nodes::boxed(
         NodeStyle {
             padding_x: Some(8),
@@ -284,12 +305,12 @@ fn settings_nav(view: &NavView<'_>) -> UiNode {
         },
         vec![crate::art::display("Settings", 26, false, None)],
     )];
-    for (_, id, label, icon, badge) in entries {
+    for (id, label, icon, _) in sections(view.extras) {
         items.push(settings_nav_item(
-            &id,
-            &label,
-            &icon,
-            badge,
+            id,
+            label,
+            icon,
+            builtin_nav_badge(id, view),
             view.current == id,
         ));
     }
@@ -305,6 +326,7 @@ fn settings_nav_panel(items: Vec<UiNode>) -> UiNode {
                 label: "Sections".into(),
                 icon: "list".into(),
                 primary_selection: None,
+                ..Default::default()
             })),
             width: Some(200),
             overflow: Some(nacho_contracts::ui::OverflowMode::ScrollY),

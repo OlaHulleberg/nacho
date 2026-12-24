@@ -5,7 +5,7 @@ use crate::app::NachoApp;
 use crate::render_content::render_content_node;
 use crate::render_controls::render_control_node;
 use crate::render_layout::render_layout_node;
-use crate::render_layout::responsive::{Viewport, with_navigation};
+use crate::render_layout::responsive::{Viewport, render_drawer, with_navigation};
 use crate::theme::NachoPalette;
 
 pub struct RenderCtx<'a, 'b> {
@@ -30,8 +30,9 @@ pub fn render_ui_root(
 ) -> (AnyElement, Vec<AnyElement>) {
     let viewport = Viewport::of(window, app);
     let panes = app.pane_state.prepare(root, viewport);
+    let page = app.pane_state.active_page(&panes);
     let titlebar = crate::titlebar::Titlebar::new(
-        root,
+        page.unwrap_or(root),
         app.button_layout,
         app.ui.layout.use_system_titlebar.unwrap_or(false),
         window,
@@ -48,17 +49,31 @@ pub fn render_ui_root(
         virtual_row: None,
         overlays: Some(Vec::new()),
     };
+    let drawer = render_drawer(&mut rctx, &panes);
     let mut content = div()
         .relative()
         .size_full()
         .overflow_hidden()
         .bg(palette.canvas)
         .text_color(palette.text)
-        .child(render_node(&mut rctx, root, "root"));
+        .child(render_node(&mut rctx, page.unwrap_or(root), "root"));
+    if page.is_some()
+        && let UiNode::Box { children, .. } = root
+    {
+        for (index, node) in children.iter().enumerate() {
+            if matches!(node, UiNode::Overlay { .. }) {
+                let _ = render_node(&mut rctx, node, &format!("root-layer-{index}"));
+            }
+        }
+    }
     if !rctx.titlebar.inline() {
         content = content.children(rctx.titlebar.controls(palette, rctx.window.is_maximized()));
     }
-    let content = with_navigation(&mut rctx, content.into_any_element(), &panes);
+    let content = with_navigation(
+        &mut rctx,
+        content.children(drawer).into_any_element(),
+        &panes,
+    );
     (content, rctx.overlays.unwrap_or_default())
 }
 

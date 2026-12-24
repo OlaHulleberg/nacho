@@ -378,6 +378,11 @@ impl NachoApp {
     }
 
     fn try_handle_client_action(&mut self, req: &UiActionReq, cx: &mut Context<Self>) -> bool {
+        if self.pane_state.handle_action(req) {
+            self.keyboard(false);
+            cx.notify();
+            return true;
+        }
         if matches!(req.action_id.as_str(), "open_download" | "download_file") {
             #[cfg(feature = "desktop")]
             if self.transport().is_some() {
@@ -690,7 +695,7 @@ impl NachoApp {
         }
         let key = event.keystroke.key.as_str();
         let escape = key.eq_ignore_ascii_case("escape");
-        if !escape || !self.dismiss(cx) {
+        if !escape || !(self.dismiss(cx) || self.return_to_primary_pane(window, cx)) {
             let mods = event.keystroke.modifiers;
             let focused = self.any_text_input_focused(window, cx);
             let Some(binding) =

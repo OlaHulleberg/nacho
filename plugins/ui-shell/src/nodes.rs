@@ -1,8 +1,9 @@
 use std::collections::BTreeSet;
 
 use nacho_contracts::ui::{
-    AnimationEasing, AnimationKind, AnimationSpec, Axis, CompactPane, LayoutTransition, NodeStyle, ScrollMode,
-    SurfaceBg, UiActionTarget, UiNode, WidthResize, WindowRegion,
+    ActionMatch, AnimationEasing, AnimationKind, AnimationSpec, Axis, CompactPane,
+    CompactPlacement, LayoutTransition, NodeStyle, ScrollMode, SurfaceBg, UiActionTarget, UiNode,
+    WidthResize, WindowRegion,
 };
 
 use crate::manifest::{ID, SERVICE};
@@ -32,16 +33,33 @@ fn align_chrome(panes: &mut [UiNode]) {
     }
 }
 
-pub(crate) fn rail(children: Vec<UiNode>, studio: &StudioState) -> Option<UiNode> {
-    let mut rail = compose_rail(children, studio.sidebar_open)?;
+pub(crate) fn rail(children: Vec<UiNode>, studio: &StudioState, compact: bool) -> Option<UiNode> {
+    let mut rail = compose_rail(children, compact || studio.sidebar_open)?;
     if let UiNode::Box { style, .. } = &mut rail {
+        if compact {
+            style.key = Some("shell-rail".into());
+        }
         style.compact_pane = Some(Box::new(CompactPane {
             label: "Threads".into(),
             icon: "layers".into(),
-            primary_selection: None,
+            placement: compact.then_some(CompactPlacement::Drawer),
+            dismiss_on: [
+                (SERVICE, "select_session"),
+                (SERVICE, "set_view"),
+                ("service.ui.sidebar", "new_thread"),
+                ("service.ui.sidebar", "pick_thread"),
+            ]
+            .into_iter()
+            .map(|(service, action_id)| ActionMatch {
+                service: service.into(),
+                action_id: action_id.into(),
+            })
+            .collect(),
+            ..Default::default()
         }));
     }
-    if studio.sidebar_open
+    if !compact
+        && studio.sidebar_open
         && let UiNode::Box { style, .. } = &mut rail
         && let Some(width) = style.width
         && width >= MIN_RAIL_WIDTH
@@ -116,12 +134,14 @@ pub(crate) fn stage(studio: &StudioState, mut main: Vec<UiNode>, mut bar: Vec<Ui
             _ => ("Content", "panels-top-left"),
         };
         Box::new(CompactPane {
+            back: back_target(studio),
             label: label.into(),
             icon: icon.into(),
             primary_selection: Some(format!(
                 "{view}:{:?}:{}",
                 studio.selected_session_id, studio.settings_tab
             )),
+            ..Default::default()
         })
     });
     main.extend(bar);
@@ -145,6 +165,23 @@ pub(crate) fn stage(studio: &StudioState, mut main: Vec<UiNode>, mut bar: Vec<Ui
         },
         children: main,
     }
+}
+
+fn back_target(studio: &StudioState) -> Option<UiActionTarget> {
+    let (action, payload) = match studio.active_view.as_str() {
+        crate::state::CHAT => return None,
+        "settings" if studio.settings_tab != "__index" => (
+            "set_view",
+            serde_json::json!({"view": "settings", "tab": "__index"}),
+        ),
+        _ => ("back", serde_json::json!({})),
+    };
+    Some(UiActionTarget {
+        service: SERVICE.into(),
+        plugin_id: ID.into(),
+        action_id: action.into(),
+        payload,
+    })
 }
 
 fn relocation() -> Box<LayoutTransition> {

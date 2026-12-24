@@ -2,7 +2,10 @@ use super::*;
 use nacho_contracts::ui::UiActionTarget;
 
 pub(super) async fn updates<H: Host>(host: &H) -> u64 {
-    match host.call(services::PLUGIN_REPOS, "summary", Value::Null).await {
+    match host
+        .call(services::PLUGIN_REPOS, "summary", Value::Null)
+        .await
+    {
         Ok(v) => v["updates_available"].as_u64().unwrap_or_default(),
         Err(err) if is_unknown_method(&err) => host
             .call(services::PLUGIN_REPOS, "get_state", Value::Null)
@@ -55,7 +58,7 @@ pub(super) fn clear_button() -> UiNode {
 }
 
 pub(super) fn action_bar(studio: &StudioState, ui: &SidebarUiState) -> UiNode {
-    let mut children = vec![search_field(studio, ui, false)];
+    let mut children = vec![search_field(studio, ui, SearchField::Inline)];
     if !studio.search_query.is_empty() && !ui.search_open {
         children.push(clear_button());
     } else {
@@ -99,11 +102,17 @@ pub(super) fn customize_button(studio: &StudioState, updates: u64) -> UiNode {
     )
 }
 
-pub(super) fn search_field(studio: &StudioState, ui: &SidebarUiState, modal: bool) -> UiNode {
-    let name = if modal {
-        "sidebar_search"
-    } else {
-        "sidebar_inline_search"
+pub(super) enum SearchField {
+    Inline,
+    Drawer,
+    Modal,
+}
+
+pub(super) fn search_field(studio: &StudioState, ui: &SidebarUiState, mode: SearchField) -> UiNode {
+    let (name, placeholder) = match mode {
+        SearchField::Inline => ("sidebar_inline_search", "Search"),
+        SearchField::Drawer => ("sidebar_drawer_search", "Search threads"),
+        SearchField::Modal => ("sidebar_search", "Search threads and workspaces"),
     };
     let field = if ui.search_epoch == 0 {
         name.to_owned()
@@ -112,20 +121,15 @@ pub(super) fn search_field(studio: &StudioState, ui: &SidebarUiState, modal: boo
     };
     nodes::boxed(
         NodeStyle {
-            flex_grow: (!modal).then_some(1),
+            flex_grow: (!matches!(mode, SearchField::Modal)).then_some(1),
             change_action: Some("set_search".into()),
             ..Default::default()
         },
         vec![UiNode::TextInput {
             field_id: field,
-            placeholder: if modal {
-                "Search threads and workspaces"
-            } else {
-                "Search"
-            }
-            .into(),
+            placeholder: placeholder.into(),
             value: studio.search_query.clone(),
-            icon: modal.then(|| "search".into()),
+            icon: (!matches!(mode, SearchField::Inline)).then(|| "search".into()),
             shortcut_hint: None,
             masked: false,
             service: SERVICE.into(),
@@ -269,7 +273,10 @@ pub(super) fn sign_out_modal(pending: &state::PendingSignOut) -> UiNode {
             vec![
                 nodes::boxed(
                     nodes::bar_style(28),
-                    vec![nodes::label(&title, TextSize::Base, UiTone::Default, true), close],
+                    vec![
+                        nodes::label(&title, TextSize::Base, UiTone::Default, true),
+                        close,
+                    ],
                 ),
                 nodes::label(&body, TextSize::Sm, UiTone::Muted, false),
                 actions,

@@ -92,7 +92,7 @@ pub(super) fn item(studio: &StudioState, prefix: &str, path: &str) -> ListEntry 
         .icon("file-code")
         .active(studio.selected_file.as_deref() == Some(path))
         .action(SERVICE, "select_file")
-        .payload(json!({ "path": path, "session_id": studio.selected_session_id }))
+        .payload(studio.payload(json!({"path":path})))
 }
 
 pub(super) fn untracked(file: &GitChangedFile) -> bool {

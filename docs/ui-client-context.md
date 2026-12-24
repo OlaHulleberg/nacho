@@ -49,15 +49,19 @@ let settings_row = NodeStyle {
 };
 ```
 
-Bounds (`min_width`, `max_width`, `min_height`, `max_height`) are inclusive logical pixels. All specified bounds must match. Rules apply in order, so a short, narrow pane gets **both** changes; later values win field by field. Width accounts for adjacent fixed/resized panes and the compact navigation rail. Height uses the visible window after safe-area and keyboard insets. Overlays use the window, not the pane. Use `max_width_px` to set the resulting style's width limit, not as a condition. With no matching rule the base style applies, including in clients that don't implement media rules.
+Bounds (`min_width`, `max_width`, `min_height`, `max_height`) are inclusive logical pixels. All specified bounds must match. Rules apply in order, so a short, narrow pane gets **both** changes; later values win field by field. Width accounts for adjacent fixed/resized panes; inside a drawer the width is the drawer’s own content width. Height uses the visible window after safe-area and keyboard insets. Overlays use the window, not the pane. Use `max_width_px` to set the resulting style's width limit, not as a condition. With no matching rule the base style applies, including in clients that don't implement media rules.
 
 Use `hidden: Some(true)` for redundant details such as a breadcrumb prefix, not the only entry point to an action. The [conversation and settings headers](../plugins/ui-conversation/src/nodes/header.rs) keep the current title and controls on one line without rebuilding a different tree. The [composer](../plugins/ui-conversation/src/chat/composer.rs) can omit a passive status strip on short screens, but keeps workspace and runtime choices when needed.
 
-## Name compact destinations
+## Navigate in a narrow window
 
-A plugin can mark a keyed `UiNode::Box` with `NodeStyle.compact_pane`. Supply a concise destination label and a distinct icon in `CompactPane`, not a screen position. For example, the [shell](../plugins/ui-shell/src/nodes.rs) supplies Threads and names its main destination Chat, Plugins or Settings. The [workbench](../plugins/ui-workbench/src/nodes.rs) contributes Tools only when present. Use `primary_selection` on the primary pane to return there when the underlying selection changes. Keep the box key stable across resizes.
+Mark a keyed `UiNode::Box` with `NodeStyle.compact_pane` and give it a short label and icon. Set `primary_selection` on the main pane. Keep that identity independent of width and focus: changing the selection returns to the primary pane, rotating or resizing does not.
 
-The [GPUI dock](../crates/nacho-gpui/src/render_layout/responsive/navigation.rs) uses those same labels and icons for touch, keyboard and accessibility. Its highlight moves independently of the tap targets and snaps into place on resize, pane count changes or reduced motion. It reserves space below the active pane, or beside it in short landscape windows. Wide layouts show the panes directly.
+- The [shell](../plugins/ui-shell/src/nodes.rs) marks the sidebar as a `drawer`. The [conversation header](../plugins/ui-conversation/src/chat/compact.rs) opens it with an ordinary button targeting service `client.pane`, action `open`, payload `{"key":"shell-rail"}`. The key must exist on the current surface. Use `close` with an empty payload to return. These actions are local and do not contact the host.
+- The [GPUI renderer](../crates/nacho-gpui/src/render_layout/responsive/navigation.rs) keeps the selected conversation behind the drawer. The drawer takes 87% of the usable width, capped at 376 logical pixels. Tap outside, use Back/Escape or activate a close button to dismiss it. `dismiss_on` lists service/action pairs that should also close it, including selecting the already active item. The normal plugin request is still dispatched.
+- Use `page` for a full-width secondary pane with its own opener and Back control, like the [workbench](../plugins/ui-workbench/src/nodes.rs). Unplaced secondary panes get a labeled shortcut. For navigation within a primary pane, supply a `back` action target, as the shell does for settings detail → index → previous view. Overlays and menus dismiss first.
+
+The conversation owns the bottom of the window in portrait and landscape. Wide windows lay out all visible panes normally. Use compact placements when the request’s viewport is compact or medium, not based on OS.
 
 ## Read a hint
 

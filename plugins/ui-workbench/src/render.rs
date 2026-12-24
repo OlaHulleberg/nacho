@@ -8,7 +8,7 @@ use nacho_contracts::runtime::ComputeStatus;
 use nacho_contracts::storage::KvGetRes;
 use nacho_contracts::ui::{
     AnimationEasing, AnimationKind, AnimationSpec, Axis, NodeStyle, TextSize, UiClientContext,
-    UiClientRequest, UiNode, UiSurface, UiTone,
+    UiClientRequest, UiNode, UiSurface, UiTone, UiViewport,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -99,11 +99,19 @@ pub(crate) async fn render<H: Host>(
     client_context: Option<UiClientContext>,
 ) -> Result<Value, HostError> {
     let mut studio = state::load(host).await?;
+    if matches!(
+        client_context.as_ref().map(|context| context.viewport),
+        Some(UiViewport::Compact | UiViewport::Medium)
+    ) {
+        studio.use_page();
+    }
     if studio.closed() {
         return surface(nodes::boxed(NodeStyle::default(), Vec::new()));
     }
     let batch = load_initial_batch(host, &studio).await;
-    studio.changes_expanded = batch.changes_expanded;
+    if !studio.compact {
+        studio.changes_expanded = batch.changes_expanded;
+    }
     let extra_tabs = batch.extra_tabs.clone();
     if !builtin(&studio.drawer) && !extra_tabs.iter().any(|tab| studio.drawer_is(&tab.id)) {
         studio.drawer = state::CHANGES.to_owned();
@@ -115,7 +123,11 @@ pub(crate) async fn render<H: Host>(
         tabs::header(&studio, dirty, ctx.agents_view.active_count, &extra_tabs),
         body,
     ];
-    surface(nodes::frame(frame_children))
+    if studio.compact {
+        surface(nodes::page(frame_children))
+    } else {
+        surface(nodes::frame(frame_children))
+    }
 }
 
 fn surface(root: UiNode) -> Result<Value, HostError> {
@@ -360,12 +372,17 @@ async fn body<H: Host>(
     let agents = &ctx.agents_view;
     if custom_tab.is_none() && !studio.drawer_is("agents") && agents.lineage.has_any() {
         children.push(UiNode::Divider);
-        children.push(lineage::section(&agents.lineage, &agents.icons, selected));
+        children.push(lineage::section(
+            &agents.lineage,
+            &agents.icons,
+            Some(studio),
+        ));
     }
     UiNode::Scroll {
         id: format!("drawer-scroll-{}", studio.drawer),
         style: NodeStyle {
             key: Some(format!("drawer-scroll-{}", studio.drawer)),
+            flex_grow: studio.compact.then_some(1),
             axis: Axis::Vertical,
             padding_x: Some(12),
             padding_y: Some(8),

@@ -17,6 +17,7 @@ pub(super) fn hero(
     composer: ComposerData<'_>,
     studio: &crate::state::StudioState,
     extra: Vec<UiNode>,
+    compact: bool,
 ) -> UiNode {
     let welcome = nodes::centered(782, 0, vec![crate::art::welcome(studio)]);
     let preview = SubmitPreview {
@@ -37,6 +38,19 @@ pub(super) fn hero(
         },
         vec![welcome],
     );
+    let intro = if compact {
+        nodes::boxed(
+            NodeStyle {
+                flex_grow: Some(1),
+                justify: Some(Justify::Center),
+                overflow: Some(nacho_contracts::ui::OverflowMode::Hidden),
+                ..Default::default()
+            },
+            vec![intro],
+        )
+    } else {
+        intro
+    };
     nodes::boxed(
         NodeStyle {
             flex_grow: Some(1),

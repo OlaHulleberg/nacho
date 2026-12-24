@@ -3,10 +3,17 @@ pub(crate) mod header;
 use nacho_contracts::ui::{
     Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, ButtonVariant, DropdownAction,
     DropdownItem, DropdownSidePanel, DropdownTriggerStyle, Justify, MenuPlacement, NodeStyle,
-    SurfaceBg, TextSize, UiNode, UiTone,
+    SurfaceBg, TextSize, UiClientContext, UiNode, UiTone, UiViewport,
 };
 
 use crate::manifest::ID;
+
+pub(crate) fn is_compact(client_context: Option<&UiClientContext>) -> bool {
+    matches!(
+        client_context.map(|context| context.viewport),
+        Some(UiViewport::Compact | UiViewport::Medium)
+    )
+}
 
 pub(crate) fn boxed(style: NodeStyle, children: Vec<UiNode>) -> UiNode {
     UiNode::Box { style, children }

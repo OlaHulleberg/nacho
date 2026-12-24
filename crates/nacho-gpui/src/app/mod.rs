@@ -255,8 +255,16 @@ impl NachoApp {
             this.keyboard(false);
         })
         .detach();
-        cx.on_focus_lost(window, |this, _, _| this.keyboard(false))
-            .detach();
+        cx.on_focus_lost(window, |this, window, cx| {
+            this.keyboard(false);
+            if this.pane_state.viewport.single_pane()
+                && this.focus_handle.is_rendered(window)
+                && let Some(target) = window.focus_lost_restore_target(cx)
+            {
+                target.focus(window, cx);
+            }
+        })
+        .detach();
         cx.observe_button_layout_changed(window, |this, _, cx| this.refresh_button_layout(cx))
             .detach();
         app.observe_activity(window, cx);
