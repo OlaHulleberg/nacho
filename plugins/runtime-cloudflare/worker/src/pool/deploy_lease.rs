@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use super::updates::Kv;
 
 pub(crate) const LEASE_TTL_MS: u64 = 360_000;
+pub(crate) const PENDING_TTL_MS: u64 = 45_000;
+const MAX_WAIT_MS: u64 = 25_000;
 pub(super) const NAMESPACE: &str = "pool_updates";
 pub(super) const LEASE_KEY: &str = "deploy_lease";
 
@@ -16,6 +18,16 @@ pub(crate) struct ActiveDeployLease {
     pub target_build_id: String,
     pub target_sequence: u64,
     pub acquired_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingDeployLease {
+    pub device_id: String,
+    pub device_name: String,
+    pub target_build_id: String,
+    pub target_sequence: u64,
+    pub requested_at_ms: u64,
     pub expires_at_ms: u64,
 }
 
@@ -34,6 +46,8 @@ pub(crate) struct DeployRollout {
 pub(crate) struct DeployLeaseState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<ActiveDeployLease>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<PendingDeployLease>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_rollout: Option<DeployRollout>,
     #[serde(default)]
@@ -92,6 +106,14 @@ pub(crate) fn reconcile(
         state.highest_sequence = compiled_sequence;
         changed = true;
     }
+    if let Some(pending) = state.pending.as_ref() {
+        let reached = compiled_build_id == pending.target_build_id
+            || compiled_sequence >= pending.target_sequence;
+        if reached || pending.expires_at_ms <= now {
+            state.pending = None;
+            changed = true;
+        }
+    }
     let Some(active) = state.active.clone() else {
         return changed;
     };
@@ -100,6 +122,7 @@ pub(crate) fn reconcile(
     if verified {
         state.last_rollout = Some(rollout_from(active, "verified", None, now));
         state.active = None;
+        state.pending = None;
         return true;
     }
     if active.expires_at_ms <= now {
@@ -125,11 +148,25 @@ pub(super) fn write_state<S: Kv>(
     store.put(NAMESPACE, LEASE_KEY, &state_json(state))
 }
 
-pub(crate) fn has_active_lease<S: Kv>(store: &S, now: u64) -> bool {
+pub(crate) fn has_pending_lease<S: Kv>(store: &S, now: u64) -> bool {
     read_state(store)
         .ok()
-        .and_then(|state| state.active)
+        .and_then(|state| state.pending)
         .is_some_and(|lease| lease.expires_at_ms > now)
+}
+
+pub(crate) fn has_barrier<S: Kv>(store: &S, now: u64) -> bool {
+    let Ok(state) = read_state(store) else {
+        return false;
+    };
+    state
+        .active
+        .as_ref()
+        .is_some_and(|lease| lease.expires_at_ms > now)
+        || state
+            .pending
+            .as_ref()
+            .is_some_and(|lease| lease.expires_at_ms > now)
 }
 
 fn blocked_failed_build(state: &DeployLeaseState, target_build_id: &str) -> bool {
@@ -179,6 +216,7 @@ fn grant_lease(
     let lease_id = state.next_lease_id;
     let expires = ctx.now + LEASE_TTL_MS;
     let device_name = input["device_name"].as_str().unwrap_or("Unknown device");
+    state.pending = None;
     state.active = Some(ActiveDeployLease {
         lease_id,
         device_id: ctx.device_id.to_owned(),
@@ -194,6 +232,37 @@ fn grant_lease(
         "expires_at_ms": expires
     });
     (respond(200, body, state), true)
+}
+
+fn queue_pending(
+    state: &mut DeployLeaseState,
+    ctx: &DeployContext<'_>,
+    input: &Value,
+    target_build: &str,
+    target_sequence: u64,
+) -> (LeaseDecision, bool) {
+    let device_name = input["device_name"].as_str().unwrap_or("Unknown device");
+    let replace = state.pending.as_ref().is_none_or(|pending| {
+        pending.expires_at_ms <= ctx.now
+            || pending.device_id == ctx.device_id
+            || target_sequence > pending.target_sequence
+    });
+    if replace {
+        state.pending = Some(PendingDeployLease {
+            device_id: ctx.device_id.to_owned(),
+            device_name: device_name.to_owned(),
+            target_build_id: target_build.to_owned(),
+            target_sequence,
+            requested_at_ms: ctx.now,
+            expires_at_ms: ctx.now + PENDING_TTL_MS,
+        });
+    }
+    let body = json!({
+        "error": "pool_busy",
+        "queued": true,
+        "message": "Queued — waiting for active turn to finish…"
+    });
+    (respond(409, body, state), replace)
 }
 
 fn apply_acquire(
@@ -224,11 +293,7 @@ fn apply_acquire(
         return response;
     }
     if pool_busy {
-        let body = json!({
-            "error": "pool_busy",
-            "message": "Cloud runtime is busy; worker update deferred."
-        });
-        return (respond(409, body, state), false);
+        return queue_pending(state, ctx, input, target_build, target_sequence);
     }
     grant_lease(state, ctx, input, target_build, target_sequence)
 }
@@ -284,11 +349,111 @@ pub(super) fn apply_post(
 }
 
 #[cfg(target_arch = "wasm32")]
+async fn pool_is_busy(runtime: &super::Runtime<'_>, now: u64) -> Result<bool, KernelError> {
+    Ok(runtime.owner.busy().await?
+        || runtime.turn_gate.has_active_turns(now)
+        || crate::busy::recent(runtime.last_turn.get(), now)
+        || runtime.updates.is_busy())
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn wait_for_pool_idle(runtime: &super::Runtime<'_>, wait_ms: u64) {
+    use std::time::Duration;
+
+    let deadline = js_sys::Date::now() as u64 + wait_ms.min(MAX_WAIT_MS);
+    loop {
+        let now = js_sys::Date::now() as u64;
+        if now >= deadline {
+            return;
+        }
+        if !pool_is_busy(runtime, now).await.unwrap_or(true) {
+            return;
+        }
+        let remaining = deadline.saturating_sub(now);
+        if runtime.updates.is_busy() {
+            runtime.updates.wait_if_conflicting(None, remaining).await;
+            continue;
+        }
+        if let Some(receiver) = runtime.turn_gate.subscribe_idle(now) {
+            let _ = crate::deadline::within(remaining, receiver).await;
+            continue;
+        }
+        worker::Delay::from(Duration::from_millis(remaining.min(250))).await;
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn evaluate_post(
+    runtime: &super::Runtime<'_>,
+    sql: &worker::SqlStorage,
+    build: (&str, u64),
+    device_id: &str,
+    input: &Value,
+) -> Result<(LeaseDecision, bool), KernelError> {
+    let now = js_sys::Date::now() as u64;
+    let pool_busy = if input["action"] == "acquire" {
+        pool_is_busy(runtime, now).await?
+    } else {
+        false
+    };
+    let mut state = read_state(sql)?;
+    let ctx = DeployContext {
+        build_id: build.0,
+        sequence: build.1,
+        now,
+        device_id,
+    };
+    let (decision, changed) = apply_post(&mut state, &ctx, input, pool_busy);
+    if changed {
+        write_state(sql, &state)?;
+        let _ = crate::account::notify_pool_changed(runtime.env).await;
+    }
+    Ok((decision, changed))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn handle_post(
+    runtime: &super::Runtime<'_>,
+    sql: &worker::SqlStorage,
+    build: (&str, u64),
+    req: &mut worker::Request,
+) -> Result<worker::Response, KernelError> {
+    use crate::worker_app::{json_failure, json_response, worker_failure};
+
+    let body = req.text().await.map_err(worker_failure)?;
+    let input: Value = serde_json::from_str(&body).map_err(json_failure)?;
+    let device_id = req
+        .headers()
+        .get(crate::account::edge::DEVICE)
+        .ok()
+        .flatten()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "unknown".to_owned());
+    let (mut decision, mut changed) = evaluate_post(runtime, sql, build, &device_id, &input).await?;
+    let wait_ms = input["wait_ms"].as_u64().unwrap_or_default().min(MAX_WAIT_MS);
+    if input["action"] == "acquire"
+        && decision.status == 409
+        && decision.body["queued"] == true
+        && wait_ms > 0
+    {
+        wait_for_pool_idle(runtime, wait_ms).await;
+        let (retry_decision, retry_changed) =
+            evaluate_post(runtime, sql, build, &device_id, &input).await?;
+        decision = retry_decision;
+        changed |= retry_changed;
+    }
+    if changed && !has_barrier(sql, js_sys::Date::now() as u64) {
+        runtime.turn_gate.wake_barrier();
+    }
+    json_response(&decision.body, decision.status)
+}
+
+#[cfg(target_arch = "wasm32")]
 pub(super) async fn dispatch(
     runtime: &super::Runtime<'_>,
     req: &mut worker::Request,
 ) -> Result<worker::Response, KernelError> {
-    use crate::worker_app::{json_failure, json_response, worker_failure};
+    use crate::worker_app::json_response;
 
     let sql = runtime.state.storage().sql();
     let release = crate::worker_app::release();
@@ -300,41 +465,14 @@ pub(super) async fn dispatch(
             let mut state = read_state(&sql)?;
             if reconcile(&mut state, build_id, sequence, now) {
                 write_state(&sql, &state)?;
+                if !has_barrier(&sql, now) {
+                    runtime.turn_gate.wake_barrier();
+                }
                 let _ = crate::account::notify_pool_changed(runtime.env).await;
             }
             json_response(&state, 200)
         }
-        "POST" => {
-            let body = req.text().await.map_err(worker_failure)?;
-            let input: Value = serde_json::from_str(&body).map_err(json_failure)?;
-            let device_id = req
-                .headers()
-                .get(crate::account::edge::DEVICE)
-                .ok()
-                .flatten()
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or_else(|| "unknown".to_owned());
-            let pool_busy = if input["action"] == "acquire" {
-                runtime.owner.busy().await?
-                    || crate::busy::recent(runtime.last_turn.get(), now)
-                    || runtime.updates.is_busy()
-            } else {
-                false
-            };
-            let ctx = DeployContext {
-                build_id,
-                sequence,
-                now,
-                device_id: &device_id,
-            };
-            let mut state = read_state(&sql)?;
-            let (decision, changed) = apply_post(&mut state, &ctx, &input, pool_busy);
-            if changed {
-                write_state(&sql, &state)?;
-                let _ = crate::account::notify_pool_changed(runtime.env).await;
-            }
-            json_response(&decision.body, decision.status)
-        }
+        "POST" => handle_post(runtime, &sql, (build_id, sequence), req).await,
         _ => json_response(&json!({"error": "not_found"}), 404),
     }
 }
@@ -412,5 +550,41 @@ mod tests {
         assert!(!changed);
         let (decision, _) = apply_post(&mut state, &ctx, &acquire("Laptop", "cf-2", 2, true), false);
         assert_eq!(decision.body["status"], "already_current");
+    }
+
+    #[test]
+    fn busy_acquire_queues_pending_barrier_and_promotes_when_idle() {
+        let mut state = DeployLeaseState::default();
+        let ctx = context("cf-1", 1, 1_000, "dev-a");
+        let (decision, changed) =
+            apply_post(&mut state, &ctx, &acquire("Laptop", "cf-2", 2, true), true);
+        assert_eq!(decision.status, 409);
+        assert_eq!(decision.body["error"], "pool_busy");
+        assert_eq!(decision.body["queued"], true);
+        assert!(changed);
+        let pending = state.pending.as_ref().expect("pending lease");
+        assert_eq!(pending.target_build_id, "cf-2");
+        assert_eq!(pending.expires_at_ms, 1_000 + PENDING_TTL_MS);
+
+        let idle_ctx = context("cf-1", 1, 2_000, "dev-a");
+        let (decision, changed) =
+            apply_post(&mut state, &idle_ctx, &acquire("Laptop", "cf-2", 2, true), false);
+        assert_eq!(decision.status, 200);
+        assert_eq!(decision.body["status"], "acquired");
+        assert!(changed);
+        assert!(state.pending.is_none());
+        assert_eq!(state.active.as_ref().unwrap().target_build_id, "cf-2");
+    }
+
+    #[test]
+    fn reconcile_expires_stale_pending_deploy_barrier() {
+        let mut state = DeployLeaseState::default();
+        let ctx = context("cf-1", 1, 1_000, "dev-a");
+        let _ = apply_post(&mut state, &ctx, &acquire("Laptop", "cf-2", 2, false), true);
+        assert!(state.pending.is_some());
+        assert!(!reconcile(&mut state, "cf-1", 1, 1_000 + PENDING_TTL_MS - 1));
+        assert!(state.pending.is_some());
+        assert!(reconcile(&mut state, "cf-1", 1, 1_000 + PENDING_TTL_MS));
+        assert!(state.pending.is_none());
     }
 }

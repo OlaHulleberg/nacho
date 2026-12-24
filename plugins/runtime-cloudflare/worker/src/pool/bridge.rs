@@ -34,11 +34,15 @@ pub(crate) fn connection(env: &Env, saved: Option<Value>) -> Option<Value> {
 }
 
 pub(crate) async fn grant(runtime: &Runtime<'_>, input: Value) -> Result<Response, KernelError> {
-    runtime
-        .updates
-        .wait_if_conflicting(input["harness_id"].as_str(), 60_000)
-        .await;
     let sql = runtime.state.storage().sql();
+    super::updates::wait_for_barriers(
+        runtime.updates,
+        runtime.turn_gate,
+        &sql,
+        input["harness_id"].as_str(),
+        60_000,
+    )
+    .await;
     let revision = ledger::revision(&sql)?;
     let mut result: Value = runtime
         .kernel

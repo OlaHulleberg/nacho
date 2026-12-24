@@ -19,6 +19,7 @@ pub(crate) enum Mode {
     Check,
     Retry,
     RetryRuntime(String),
+    ApplyComponent(String),
     Components(usize, Option<String>),
 }
 
@@ -90,14 +91,26 @@ pub(crate) async fn run<H: Host>(host: &H, mode: Mode) -> Result<Value, HostErro
         retry,
         report: Report::default(),
     };
-    let outcome = match &pass.mode {
-        Mode::Check => execute_check(host, &initial, &mut pass).await,
-        Mode::RetryRuntime(key) => components::retry_runtime(host, key, &mut pass.report).await,
-        _ => execute_scheduled(host, &initial, &mut pass).await,
-    };
+    let outcome = dispatch_pass(host, &initial, &mut pass).await;
     drop(guard);
+    if !host.live().view().deferred.is_empty() {
+        crate::schedule::retry(host, 5_000).await;
+    }
     api::emit_updated(host).await;
     outcome
+}
+
+async fn dispatch_pass<H: Host>(
+    host: &H,
+    initial: &UpdaterState,
+    pass: &mut Pass,
+) -> Result<Value, HostError> {
+    match &pass.mode {
+        Mode::Check => execute_check(host, initial, pass).await,
+        Mode::RetryRuntime(key) => components::retry_runtime(host, key, &mut pass.report).await,
+        Mode::ApplyComponent(key) => components::apply_component(host, key, &mut pass.report).await,
+        _ => execute_scheduled(host, initial, pass).await,
+    }
 }
 
 async fn execute_scheduled<H: Host>(

@@ -54,26 +54,45 @@ pub(super) fn components(page: &Page) -> Option<UiNode> {
             let status = page.live.status(&key, entry.item.status);
             let detail = component_detail(entry);
             let mut row = vec![details(page, &key, &entry.item.label, &detail, status)];
-            if entry.retryable_runtime() && page.live.progress.is_none() {
-                row.push(UiNode::ActionButton {
-                    id: format!("app-updater-retry-{key}"),
-                    label: Some("Retry".into()),
-                    icon: Some("refresh-cw".into()),
-                    tooltip: Some(format!("Retry updating {}", entry.item.label)),
-                    variant: ButtonVariant::Secondary,
-                    service: UI_SERVICE.into(),
-                    plugin_id: ID.into(),
-                    action_id: "retry_runtime".into(),
-                    payload: json!({"key":key}),
-                    field_ids: vec![],
-                    disabled: false,
-                    loading: false,
-                });
+            if let Some(button) = component_action(entry, status, page.live.progress.is_none()) {
+                row.push(button);
             }
             line(row, i + 1 < visible.len())
         })
         .collect();
     Some(section_card("Runtime & tools", rows))
+}
+
+fn component_action(entry: &Entry, status: UpdateStatus, idle: bool) -> Option<UiNode> {
+    if !idle || !entry.actionable() || status == UpdateStatus::Updating {
+        return None;
+    }
+    let key = entry.key();
+    let failed = status == UpdateStatus::Failed;
+    let action_id = if entry.retryable_runtime() {
+        "retry_runtime"
+    } else {
+        "apply_component"
+    };
+    let (label, icon, verb) = if failed {
+        ("Retry", "refresh-cw", "Retry updating")
+    } else {
+        ("Update", "download", "Update")
+    };
+    Some(UiNode::ActionButton {
+        id: format!("app-updater-action-{key}"),
+        label: Some(label.into()),
+        icon: Some(icon.into()),
+        tooltip: Some(format!("{verb} {}", entry.item.label)),
+        variant: ButtonVariant::Secondary,
+        service: UI_SERVICE.into(),
+        plugin_id: ID.into(),
+        action_id: action_id.into(),
+        payload: json!({"key":key}),
+        field_ids: vec![],
+        disabled: false,
+        loading: false,
+    })
 }
 
 fn short_build(build: &str) -> &str {

@@ -18,6 +18,7 @@ pub(crate) use projection::setup;
 #[cfg(target_arch = "wasm32")]
 mod rpc;
 mod session_runtime;
+pub(crate) mod turn_gate;
 pub(crate) mod updates;
 
 #[cfg(target_arch = "wasm32")]
@@ -30,8 +31,9 @@ pub(crate) struct Runtime<'a> {
     pub kernel: &'a nacho_kernel::Kernel,
     pub state: &'a worker::State,
     pub env: &'a worker::Env,
-    pub owner: &'a crate::alarm::Owner,
+    pub owner: &'a std::sync::Arc<crate::alarm::Owner>,
     pub updates: &'a std::rc::Rc<updates::Coordinator>,
+    pub turn_gate: &'a std::rc::Rc<turn_gate::TurnGate>,
     pub last_turn: &'a std::rc::Rc<std::cell::Cell<Option<u64>>>,
 }
 
