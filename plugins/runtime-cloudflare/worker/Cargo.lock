@@ -908,7 +908,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-plugin-usage"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base64",
  "js-sys",
@@ -1103,7 +1103,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-compute"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -1114,7 +1114,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.69"
+version = "0.1.70"
 dependencies = [
  "getrandom",
  "nacho-contracts",
@@ -1148,7 +1148,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-sidebar"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -1170,7 +1170,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-workbench"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

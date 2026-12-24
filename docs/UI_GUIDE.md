@@ -51,6 +51,14 @@ Clients render previews locally while the host handles the original action. They
 - Put `style.action_preview: {kind: "navigate", on: [{service, action_id}], placeholder: <node>}` on a keyed destination box. The placeholder replaces its children while navigation is pending. Use non-interactive content until the host supplies the actual destination.
 - A box with `style.submit_preview` binds submitted text to a selectable text node in its replacement. Use a distinct key per draft context and a bounded replacement. The composer keeps later edits if a submission fails.
 
+- Mark a **keyed box** containing only mutually exclusive action buttons with `style.action_preview: {kind: "segments", selected: "secondary", unselected: "ghost"}`. Include decorative labels or badges, but keep unrelated buttons outside the group.
+- For a keyed box with a header followed by optional detail rows, use `{kind: "disclosure", on: {service, action_id}, expanded: true}`. Only a header action folds the group. Expansion reserves a spinner until the host supplies the details.
+- Use `{kind: "reorder", earlier: {service, action_id}, later: {service, action_id}}` on a keyed box of keyed rows. Omit both actions for drag-and-drop ordering on a keyed scroll or box. The source and destination must share a drag channel. The preview stops applying once either row moves.
+- Use `{kind: "replace", on: [{service, action_id}], replacement: <node>}` to replace a whole keyed box, including its geometry, even when a shortcut or an outside button triggered the action. Use different keys for different host states. Use `navigate` instead to preserve the container.
+- Give switches and list items stable IDs. List items sharing a plugin, service and action form a selection set; a declared navigation destination takes precedence. A dropdown's primary list, side list and footer picker reconcile independently.
+
+See the [interaction map](ui-action-map.md) for the distinction between local changes, reversible previews and pending-only actions.
+
 Previews are presentation only. Never use one to authorize an operation, execute a command, or infer that a request succeeded.
 
 ## 2. ThemePatch & LayoutPatch

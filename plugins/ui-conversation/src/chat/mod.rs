@@ -685,10 +685,7 @@ fn followup_tray(
         false
     });
     if !list.items.is_empty() {
-        rows.push(followup_tray_header(session_id, &list));
-    }
-    for (index, item) in list.items.iter().enumerate() {
-        rows.push(followup_row(session_id, item, index, list.items.len()));
+        rows.push(queued_followups(session_id, &list));
     }
     for preview in sending {
         let label = match preview.mode {
@@ -716,9 +713,72 @@ fn followup_tray(
     ))
 }
 
-fn followup_tray_header(session_id: &str, list: &FollowUpListRes) -> UiNode {
+fn queued_followups(session_id: &str, list: &FollowUpListRes) -> UiNode {
+    use nacho_contracts::ui::{ActionMatch, ActionPreview, ExitKind, ExitMotion};
+    let action = |id: &str| ActionMatch {
+        service: SERVICE.into(),
+        action_id: id.into(),
+    };
+    let count = list.items.len();
+    let header = nodes::boxed(
+        NodeStyle {
+            key: Some(format!("followup-header-{session_id}-{}", list.paused)),
+            action_preview: Some(Box::new(ActionPreview::Replace {
+                on: vec![action("followup_set_paused")],
+                replacement: UiNode::Spinner {
+                    label: Some(queue_label(!list.paused, count)),
+                    size: Some(14),
+                },
+            })),
+            ..Default::default()
+        },
+        vec![followup_tray_header(session_id, count, list.paused)],
+    );
+    let rows = list
+        .items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| followup_row(session_id, item, i, count))
+        .collect();
+    let queue = nodes::boxed(
+        NodeStyle {
+            key: Some(format!("followup-order-{session_id}")),
+            gap: Some(4),
+            action_preview: Some(Box::new(ActionPreview::Reorder {
+                earlier: Some(action("followup_move_up")),
+                later: Some(action("followup_move_down")),
+            })),
+            ..Default::default()
+        },
+        rows,
+    );
+    nodes::boxed(
+        NodeStyle {
+            key: Some(format!("followup-queued-{session_id}")),
+            gap: Some(4),
+            exit: Some(Box::new(ExitMotion {
+                kind: ExitKind::SlideUp,
+                duration_ms: 140,
+                collapse: true,
+                on: vec![action("followup_clear")],
+            })),
+            ..Default::default()
+        },
+        vec![header, queue],
+    )
+}
+
+fn queue_label(paused: bool, count: usize) -> String {
+    if paused {
+        format!("Paused · {count} queued")
+    } else {
+        format!("Up next · {count}")
+    }
+}
+
+fn followup_tray_header(session_id: &str, count: usize, paused: bool) -> UiNode {
     let mut actions = Vec::new();
-    if list.paused {
+    if paused {
         actions.push(
             Action::new("followup-resume", SERVICE, "followup_set_paused")
                 .label("Resume queue")
@@ -741,11 +801,7 @@ fn followup_tray_header(session_id: &str, list: &FollowUpListRes) -> UiNode {
             .payload(json!({ "session_id": session_id }))
             .build(),
     );
-    let label = if list.paused {
-        format!("Paused · {} queued", list.items.len())
-    } else {
-        format!("Up next · {}", list.items.len())
-    };
+    let label = queue_label(paused, count);
     nodes::justify_row(
         8,
         Justify::Between,

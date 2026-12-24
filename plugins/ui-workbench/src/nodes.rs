@@ -70,6 +70,19 @@ pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
                     action_id: "close_drawer".to_owned(),
                 }],
             })),
+            action_preview: Some(Box::new(nacho_contracts::ui::ActionPreview::Replace {
+                on: ["toggle_panel", "toggle_focus"]
+                    .into_iter()
+                    .map(|action_id| ActionMatch {
+                        service: "service.ui.shell".into(),
+                        action_id: action_id.into(),
+                    })
+                    .collect(),
+                replacement: UiNode::Column {
+                    gap: 0,
+                    children: Vec::new(),
+                },
+            })),
             width: Some(354),
             justify: Some(Justify::Start),
             padding_x: Some(12),
@@ -78,6 +91,24 @@ pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
         },
         children: vec![card],
     }
+}
+
+pub(crate) fn disclosure(action: &str, expanded: bool, gap: u16, children: Vec<UiNode>) -> UiNode {
+    boxed(
+        NodeStyle {
+            key: Some(format!("workbench-{action}")),
+            gap: Some(gap),
+            action_preview: Some(Box::new(nacho_contracts::ui::ActionPreview::Disclosure {
+                on: ActionMatch {
+                    service: crate::manifest::SERVICE.into(),
+                    action_id: action.into(),
+                },
+                expanded,
+            })),
+            ..Default::default()
+        },
+        children,
+    )
 }
 
 pub(crate) fn boxed(style: NodeStyle, children: Vec<UiNode>) -> UiNode {

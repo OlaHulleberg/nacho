@@ -338,10 +338,7 @@ export function renderNode(node, ctx) {
   if (ctx.previews?.size) {
     for (const preview of ctx.previews.values()) {
       const next = preview.project(node);
-      if (next) {
-        node = next;
-        break;
-      }
+      if (next) node = next;
     }
   }
   if (node.type === "box" && node.style?.submit_preview && ctx.submission) {

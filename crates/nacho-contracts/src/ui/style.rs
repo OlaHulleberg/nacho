@@ -419,6 +419,24 @@ pub struct LayoutTransition {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ActionPreview {
+    Replace {
+        on: Vec<ActionMatch>,
+        replacement: super::UiNode,
+    },
+    Segments {
+        selected: ButtonVariant,
+        unselected: ButtonVariant,
+    },
+    Disclosure {
+        on: ActionMatch,
+        expanded: bool,
+    },
+    Reorder {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        earlier: Option<ActionMatch>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        later: Option<ActionMatch>,
+    },
     Navigate {
         on: Vec<ActionMatch>,
         placeholder: super::UiNode,

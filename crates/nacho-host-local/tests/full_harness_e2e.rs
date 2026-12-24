@@ -84,11 +84,15 @@ fn any_node(node: &UiNode, check: impl Fn(&UiNode) -> bool + Copy) -> bool {
     }
 }
 
-async fn verify_providers_are_pluggable(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
-    let state: ProviderStateRes =
-        call_json(kernel, services::PROVIDERS, "get_state", &Value::Null).await?;
-    assert_eq!(state.providers.len(), 12);
-    for id in ["acp_claude", "acp_codex", "acp_opencode", "acp_vibe"] {
+fn verify_provider_presets(state: &ProviderStateRes) -> Result<(), Box<dyn Error>> {
+    assert_eq!(state.providers.len(), 13);
+    for id in [
+        "acp_claude",
+        "acp_codex",
+        "acp_opencode",
+        "acp_vibe",
+        "acp_agy",
+    ] {
         assert!(state.providers.iter().any(|p| p.id == id));
     }
     for id in [
@@ -107,6 +111,13 @@ async fn verify_providers_are_pluggable(kernel: &Kernel) -> Result<(), Box<dyn E
             .ok_or("missing provider preset")?;
         assert_eq!(preset.key_source, KeySource::Missing);
     }
+    Ok(())
+}
+
+async fn verify_providers_are_pluggable(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
+    let state: ProviderStateRes =
+        call_json(kernel, services::PROVIDERS, "get_state", &Value::Null).await?;
+    verify_provider_presets(&state)?;
     let save = SaveProviderReq {
         provider_id: "anthropic".to_owned(),
         model: Some("claude-sonnet-4-5".to_owned()),
@@ -136,7 +147,7 @@ async fn verify_providers_are_pluggable(kernel: &Kernel) -> Result<(), Box<dyn E
     .await?;
     let after: ProviderStateRes =
         call_json(kernel, services::PROVIDERS, "get_state", &Value::Null).await?;
-    assert_eq!(after.providers.len(), 11);
+    assert_eq!(after.providers.len() + 1, state.providers.len());
     assert!(!after.providers.iter().any(|p| p.id == "openai"));
     Ok(())
 }
@@ -156,6 +167,8 @@ async fn verify_chat_controls(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
     let snap: UiSnapshot = call_json(kernel, services::UI, "get_snapshot", &Value::Null).await?;
     let root = snap.root.as_ref().ok_or("missing root")?;
     assert!(!serde_json::to_string(&snap)?.contains("mock-v1"));
+    assert!(any_node(root, |n| matches!(n, UiNode::Scroll { style, .. }
+        if matches!(style.action_preview.as_deref(), Some(nacho_contracts::ui::ActionPreview::Reorder { .. })))));
     assert!(any_node(root, |n| matches!(n, UiNode::Box { style, .. }
         if style.resize_width.is_some() && style.width == Some(317))));
     assert!(any_node(

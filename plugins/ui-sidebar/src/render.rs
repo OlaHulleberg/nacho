@@ -466,18 +466,27 @@ fn threads(input: &ThreadListInput<'_>, meta: &ThreadMeta<'_>) -> UiNode {
     let children = pins::cards(meta, input);
     UiNode::Scroll {
         id: "sidebar-threads".to_owned(),
-        style: NodeStyle {
-            axis: Axis::Vertical,
-            flex_grow: Some(1),
-            padding_x: Some(8),
-            padding_y: Some(4),
-            gap: Some(4),
-            ..NodeStyle::default()
-        },
+        style: thread_scroll_style(),
         mode: nacho_contracts::ui::ScrollMode::Standard,
         on_near_start: None,
         on_near_end: None,
         children,
+    }
+}
+
+fn thread_scroll_style() -> NodeStyle {
+    NodeStyle {
+        key: Some("sidebar-threads".into()),
+        action_preview: Some(Box::new(nacho_contracts::ui::ActionPreview::Reorder {
+            earlier: None,
+            later: None,
+        })),
+        axis: Axis::Vertical,
+        flex_grow: Some(1),
+        padding_x: Some(8),
+        padding_y: Some(4),
+        gap: Some(4),
+        ..NodeStyle::default()
     }
 }
 
@@ -546,17 +555,28 @@ fn archived_dock(input: &ThreadListInput<'_>, meta: &ThreadMeta<'_>) -> Option<U
         },
         bar,
     );
-    if !open {
-        return Some(toggle);
+    let mut rows = vec![toggle];
+    if open {
+        rows.push(archived_thread_list(meta, archived));
     }
-    let list = archived_thread_list(meta, archived);
-    Some(nodes::boxed(
+    Some(archive_section(open, rows))
+}
+
+fn archive_section(open: bool, children: Vec<UiNode>) -> UiNode {
+    nodes::boxed(
         NodeStyle {
-            axis: Axis::Vertical,
-            ..NodeStyle::default()
+            key: Some("sidebar-archive-section".into()),
+            action_preview: Some(Box::new(nacho_contracts::ui::ActionPreview::Disclosure {
+                on: ActionMatch {
+                    service: SERVICE.into(),
+                    action_id: "toggle_archived".into(),
+                },
+                expanded: open,
+            })),
+            ..Default::default()
         },
-        vec![toggle, list],
-    ))
+        children,
+    )
 }
 
 fn archive_undo(undo: &state::ArchiveUndo, revision: u64, now: u64) -> UiNode {
@@ -710,6 +730,21 @@ fn selected_thread(meta: &ThreadMeta<'_>, session: &SessionMeta) -> bool {
             || meta.active_root_id == Some(session.id.as_str()))
 }
 
+fn thread_exit() -> Box<ExitMotion> {
+    Box::new(ExitMotion {
+        kind: ExitKind::SlideUp,
+        collapse: true,
+        duration_ms: 140,
+        on: ["archive_session", "unarchive_session", "delete_session"]
+            .into_iter()
+            .map(|action_id| ActionMatch {
+                service: SERVICE.into(),
+                action_id: action_id.into(),
+            })
+            .collect(),
+    })
+}
+
 fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta, pinned: bool) -> UiNode {
     let selected = selected_thread(meta, session);
     let group_id = format!("thread-row-{}", session.id);
@@ -722,6 +757,7 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta, pinned: bool) -> Ui
     };
     let style = NodeStyle {
         key: Some(format!("sidebar-{section}-{}", session.id)),
+        exit: Some(thread_exit()),
         layout_transition: Some(Box::new(LayoutTransition {
             duration_ms: 210,
             on_action: None,

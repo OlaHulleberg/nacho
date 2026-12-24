@@ -120,6 +120,16 @@ button {
   background: var(--nacho-canvas);
 }
 
+.n-app[aria-busy="true"]::after {
+  content: "";
+  position: fixed;
+  inset: 0 0 auto;
+  height: 2px;
+  background: var(--nacho-accent);
+  pointer-events: none;
+  z-index: 1000;
+}
+
 .n-app > .n-box {
   flex: 1 1 auto;
 }

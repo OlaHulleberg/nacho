@@ -136,7 +136,7 @@ async fn poll_next(
             Ok(true)
         }
         _ = tick.tick() => {
-            if has_spinner(snapshot.root.as_ref()) || state.toast.is_some() {
+            if has_spinner(snapshot.root.as_ref()) || state.pending.waiting() || state.toast.is_some() {
                 state.spinner_frame = state.spinner_frame.wrapping_add(1);
                 return Ok(true);
             }

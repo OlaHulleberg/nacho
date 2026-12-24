@@ -227,8 +227,12 @@ impl NachoApp {
         cx: &mut Context<Self>,
     ) -> u64 {
         let token = self.begin_preview(req);
-        self.exits
-            .begin_for_action(self.ui_root.as_deref(), req, Instant::now());
+        if !self
+            .exits
+            .begin_for_action(self.ui_root.as_deref(), req, Instant::now())
+        {
+            self.previews.track_wait(token);
+        }
         if track_pending {
             self.mark_action_pending(&req.surface_id, cx);
         }
@@ -242,7 +246,6 @@ impl NachoApp {
         self.pending_actions.remove(&done.surface_id);
         self.pending_since.remove(&done.surface_id);
         self.live_pending_actions.remove(&done.surface_id);
-        self.pending_toggles.remove(&done.surface_id);
         self.pending_widths.remove(&done.surface_id);
         if let Some((msg, is_danger)) = done.toast {
             self.push_toast(msg, is_danger, cx);

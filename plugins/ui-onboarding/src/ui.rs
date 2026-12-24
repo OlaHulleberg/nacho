@@ -55,12 +55,26 @@ pub(crate) async fn render(host: &impl Host, s: &State, c: &Contributors) -> UiN
             ),
         );
     }
-    frame(body)
+    frame(page, body)
 }
 
-fn frame(body: Vec<UiNode>) -> UiNode {
+fn frame(page: Page, body: Vec<UiNode>) -> UiNode {
     let card = UiNode::Box {
         style: NodeStyle {
+            key: Some(format!("onboarding-{page:?}")),
+            action_preview: Some(Box::new(ActionPreview::Navigate {
+                on: ["local", "continue", "next", "back", "finish"]
+                    .into_iter()
+                    .map(|action_id| ActionMatch {
+                        service: crate::manifest::UI_SERVICE.into(),
+                        action_id: action_id.into(),
+                    })
+                    .collect(),
+                placeholder: UiNode::Spinner {
+                    size: Some(22),
+                    label: None,
+                },
+            })),
             max_width: Some(524),
             center_x: true,
             padding_x: Some(28),

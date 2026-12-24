@@ -181,6 +181,23 @@ fn tab(
     scrolling: bool,
 ) -> UiNode {
     let active = studio.drawer_is(name);
+    let mut button = tab_state(studio, name, icon, &label, (scrolling, active));
+    if let UiNode::Clickable { style, .. } = &mut button {
+        style.action_preview = Some(Box::new(nacho_contracts::ui::ActionPreview::Choice {
+            group: Some("workbench-tabs".into()),
+            alternate: tab_state(studio, name, icon, &label, (scrolling, !active)),
+        }));
+    }
+    button
+}
+
+fn tab_state(
+    studio: &StudioState,
+    name: &str,
+    icon: Option<&str>,
+    label: &str,
+    (scrolling, active): (bool, bool),
+) -> UiNode {
     let tone = if active {
         UiTone::Accent
     } else {

@@ -375,34 +375,28 @@ pub(crate) fn section(
 ) -> UiNode {
     let mut items = vec![section_header(view, inspect)];
     if view.collapsed {
-        return nodes::boxed(
-            NodeStyle {
-                gap: Some(1),
-                ..NodeStyle::default()
-            },
-            items,
-        );
+        return nodes::disclosure("toggle_lineage", false, 1, items);
     }
     for entry in &view.running {
         items.push(agent_row(entry, icons, true));
     }
     if view.previous_count > 0 {
         let open = !view.previous.is_empty();
-        items.push(previous_toggle_row(view.previous_count, open));
+        let mut previous = vec![previous_toggle_row(view.previous_count, open)];
         for entry in &view.previous {
-            items.push(agent_row(entry, icons, false));
+            previous.push(agent_row(entry, icons, false));
         }
         if open && view.previous_count > view.previous.len() {
-            items.push(show_more_row(view.previous_count - view.previous.len()));
+            previous.push(show_more_row(view.previous_count - view.previous.len()));
         }
+        items.push(nodes::disclosure(
+            "toggle_previous_agents",
+            open,
+            1,
+            previous,
+        ));
     }
-    nodes::boxed(
-        NodeStyle {
-            gap: Some(1),
-            ..NodeStyle::default()
-        },
-        items,
-    )
+    nodes::disclosure("toggle_lineage", true, 1, items)
 }
 
 fn section_header(view: &LineageView, inspect: Option<&StudioState>) -> UiNode {

@@ -40,7 +40,11 @@
  *   lightbox_group?: boolean,
  *   key?: string, layout_transition?: {duration_ms: number, on_action?: string}, submit_preview?: SubmitPreview,
  *   compact_pane?: { primary_selection?: string },
- *   action_preview?: { kind: "navigate", on: ActionMatch[], placeholder: UiNode } | { kind: "choice", group?: string, alternate: UiNode },
+ *   action_preview?: { kind: "navigate", on: ActionMatch[], placeholder: UiNode } | { kind: "choice", group?: string, alternate: UiNode }
+ *     | { kind: "replace", on: ActionMatch[], replacement: UiNode }
+ *     | { kind: "segments", selected: ButtonVariant, unselected: ButtonVariant }
+ *     | { kind: "disclosure", on: ActionMatch, expanded: boolean }
+ *     | { kind: "reorder", earlier?: ActionMatch, later?: ActionMatch },
  *   axis?: Axis, gap?: number | null, width?: number | null, max_width?: number | null,
  *   height?: number | null, max_height?: number | null, max_height_pct?: number | null, padding_x?: number | null,
  *   padding_y?: number | null, flex_grow?: number | null, bg?: SurfaceBg | null,
