@@ -13,6 +13,10 @@ mod model;
 #[cfg(feature = "native")]
 mod native;
 #[cfg(feature = "native")]
+mod program;
+#[cfg(feature = "native")]
+mod timer;
+#[cfg(feature = "native")]
 mod schedule;
 #[cfg(feature = "native")]
 mod store;

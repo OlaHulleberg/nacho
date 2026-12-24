@@ -80,7 +80,7 @@ impl Config {
                 || self
                     .code
                     .as_deref()
-                    .is_none_or(|s| s.trim().is_empty() || s.len() > 32_768)
+                    .is_none_or(|s| s.trim().is_empty() || s.len() > crate::program::MAX_CODE_BYTES)
             {
                 return Err(invalid("Provide 1–32768 bytes of JavaScript and no prompt"));
             }

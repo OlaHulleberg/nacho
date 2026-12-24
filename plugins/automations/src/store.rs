@@ -11,7 +11,7 @@ const NAMESPACE: &str = "automations";
 const META: &str = "automations_meta";
 const MAX_SEQ_RETRIES: usize = 32;
 
-pub(crate) async fn next_id<H: Host>(host: &H) -> Result<String, HostError> {
+pub(crate) async fn next_id<H: Host>(host: &H, prefix: &str) -> Result<String, HostError> {
     for _ in 0..MAX_SEQ_RETRIES {
         let current: KvGetRes = call_json(
             host,
@@ -38,7 +38,7 @@ pub(crate) async fn next_id<H: Host>(host: &H) -> Result<String, HostError> {
             expected: current.value,
         };
         if call_json::<_, _, bool>(host, services::STORAGE, "kv_compare_put", &compare).await? {
-            return Ok(format!("auto-{seq}"));
+            return Ok(format!("{prefix}-{seq}"));
         }
     }
     Err(HostError::new(
@@ -61,13 +61,21 @@ pub(crate) async fn save_if_match<H: Host>(
     expected: &Automation,
     automation: &Automation,
 ) -> Result<bool, HostError> {
+    compare_save(host, Some(expected), automation).await
+}
+
+pub(crate) async fn compare_save<H: Host>(
+    host: &H,
+    expected: Option<&Automation>,
+    automation: &Automation,
+) -> Result<bool, HostError> {
     let compare = KvComparePutReq {
         write: KvPutReq {
             namespace: NAMESPACE.to_owned(),
             key: automation.id.clone(),
             value: encode(automation)?,
         },
-        expected: Some(encode(expected)?),
+        expected: expected.map(encode).transpose()?,
     };
     call_json(host, services::STORAGE, "kv_compare_put", &compare).await
 }

@@ -13,6 +13,7 @@ use crate::model::{CreateInput, Status};
 use crate::schedule::Trigger;
 
 mod listeners;
+mod timers;
 
 const NOW: u64 = 1_700_000_000_000;
 
@@ -21,6 +22,8 @@ struct FakeHost {
     kv: Mutex<BTreeMap<(String, String), Value>>,
     code_output: Mutex<(i32, String, String)>,
     code_requests: Mutex<Vec<Value>>,
+    decisions: Mutex<Vec<Value>>,
+    pending: Mutex<Option<Value>>,
     sent: Mutex<Vec<Value>>,
     timers: Mutex<Vec<Value>>,
     time_offset: std::sync::atomic::AtomicU64,
@@ -123,8 +126,17 @@ impl Host for FakeHost {
                     "exit_code": exit_code,
                     "files_modified": [],
                     "files_deleted": [],
-                    "backend_used": "isolate"
+                    "backend_used": "isolate",
+                    "pending": self.pending.lock().unwrap().clone()
                 }))
+            }
+            services::SESSION if method == "get_session" => {
+                Ok(json!({"session":{"id":input["id"],"title":"Test",
+                    "kind":if input["id"]=="child" {"subagent"} else {"thread"}}}))
+            }
+            services::DECISIONS if method == "create" => {
+                self.decisions.lock().unwrap().push(input.clone());
+                Ok(input)
             }
             services::SESSION if method == "get_checkpoint" => {
                 let mode = self.mode.lock().unwrap();
