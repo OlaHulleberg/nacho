@@ -55,6 +55,7 @@ struct BuildIndexArgs {
     merge_index: Option<String>,
     upload_dir: Option<String>,
     changed_out: Option<String>,
+    removed_out: Option<String>,
     content_hash: bool,
     auth: Option<serde_json::Value>,
 }
@@ -91,6 +92,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildIndexArgs, String> {
         merge_index: flag(args, "--merge-index"),
         upload_dir: flag(args, "--upload-dir"),
         changed_out: flag(args, "--changed-out"),
+        removed_out: flag(args, "--removed-out"),
         content_hash: has_flag(args, "--content-hash"),
         auth: load_auth_config(args)?,
     })
@@ -128,6 +130,10 @@ fn cmd_build_index(args: &[String]) -> Result<(), String> {
         fs::write(&path, lines.join("\n"))
             .map_err(|err| format!("write {path}: {err}"))?;
     }
+    if let Some(path) = parsed.removed_out {
+        fs::write(&path, merged.removed.join("\n"))
+            .map_err(|err| format!("write {path}: {err}"))?;
+    }
     let payload = RepoIndexPayload {
         format_version: 1,
         repo: RepoMeta {
@@ -146,9 +152,10 @@ fn cmd_build_index(args: &[String]) -> Result<(), String> {
     fs::write(&parsed.out_path, json)
         .map_err(|err| format!("write {}: {err}", parsed.out_path))?;
     println!(
-        "signed {} plugins ({} changed) -> {} (fingerprint: {})",
+        "signed {} plugins ({} changed, {} removed) -> {} (fingerprint: {})",
         signed.plugins.len(),
         merged.changed.len(),
+        merged.removed.len(),
         parsed.out_path,
         fingerprint(&pub_bytes)
     );

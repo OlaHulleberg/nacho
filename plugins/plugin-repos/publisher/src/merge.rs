@@ -16,6 +16,7 @@ pub struct MergeOptions<'a> {
 pub struct MergeOutput {
     pub plugins: Vec<RepoPluginEntry>,
     pub changed: Vec<ChangedPlugin>,
+    pub removed: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +52,12 @@ pub fn merge_plugins(
         .existing
         .iter()
         .map(|entry| (entry.id.as_str(), entry))
+        .collect();
+    let removed: Vec<String> = opts
+        .existing
+        .iter()
+        .filter(|entry| !opts.active_ids.contains_key(&entry.id))
+        .map(|entry| entry.id.clone())
         .collect();
     let mut final_by_id: BTreeMap<String, RepoPluginEntry> = opts
         .existing
@@ -94,6 +101,7 @@ pub fn merge_plugins(
     Ok(MergeOutput {
         plugins: final_by_id.into_values().collect(),
         changed,
+        removed,
     })
 }
 
