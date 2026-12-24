@@ -373,23 +373,56 @@ async fn invoke_slot_providers<H: Host>(
     )
     .await;
     match batch {
-        Ok(results) if results.len() == providers.len() => results
-            .into_iter()
-            .map(|res| {
-                let raw = res.map_err(|_| ())?;
-                serde_json::from_str(raw.get()).map_err(|_| ())
-            })
+        Ok(results) if results.len() == providers.len() => providers
+            .iter()
+            .zip(results)
+            .map(|(provider, res)| decode_slot_surface(host, provider, res))
             .collect(),
         Err(error) if matches!(error.code.as_str(), "unknown_method" | "service_not_found") => {
-            let mut out = Vec::with_capacity(providers.len());
-            for call in calls {
-                let result = call_json(host, &call.service, &call.method, &call.input).await;
-                out.push(result.map_err(|_| ()));
-            }
-            out
+            invoke_slot_providers_sequential(host, providers, &calls).await
         }
         _ => vec![Err(()); providers.len()],
     }
+}
+
+fn decode_slot_surface<H: Host>(
+    host: &H,
+    provider: &SlotProvider,
+    result: Result<Box<RawValue>, String>,
+) -> Result<Option<UiSurface>, ()> {
+    let raw = result.map_err(|_| ())?;
+    serde_json::from_str(raw.get()).map_err(|error| {
+        host.log(
+            "warn",
+            &format!(
+                "ui-shell failed to decode slot '{}' from plugin '{}': {error}",
+                provider.slot, provider.plugin_id
+            ),
+        );
+    })
+}
+
+async fn invoke_slot_providers_sequential<H: Host>(
+    host: &H,
+    providers: &[&SlotProvider],
+    calls: &[ParallelCall],
+) -> Vec<Result<Option<UiSurface>, ()>> {
+    let mut out = Vec::with_capacity(providers.len());
+    for (provider, call) in providers.iter().zip(calls) {
+        let result = call_json(host, &call.service, &call.method, &call.input).await;
+        out.push(result.map_err(|error| {
+            if error.code == "deserialize" {
+                host.log(
+                    "warn",
+                    &format!(
+                        "ui-shell failed to decode slot '{}' from plugin '{}': {}",
+                        provider.slot, provider.plugin_id, error.message
+                    ),
+                );
+            }
+        }));
+    }
+    out
 }
 
 fn order_ext(left_ord: i32, left_id: &str, right_ord: i32, right_id: &str) -> Ordering {
@@ -459,4 +492,91 @@ where
         }
     }
     Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::HostFuture;
+
+    #[derive(Default)]
+    struct LogHost {
+        logs: Mutex<Vec<(String, String)>>,
+    }
+
+    impl Host for LogHost {
+        fn call<'a>(
+            &'a self,
+            _service: &'a str,
+            _method: &'a str,
+            _input: Value,
+        ) -> HostFuture<'a, Result<Value, HostError>> {
+            Box::pin(async { Err(HostError::new("unsupported", "unused")) })
+        }
+
+        fn emit<'a>(
+            &'a self,
+            _topic: &'a str,
+            _data: Value,
+        ) -> HostFuture<'a, Result<(), HostError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn log(&self, level: &str, message: &str) {
+            self.logs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((level.to_owned(), message.to_owned()));
+        }
+    }
+
+    fn slot_provider() -> SlotProvider {
+        SlotProvider {
+            id: "nacho.ui.sidebar.left-rail".into(),
+            plugin_id: "nacho.ui.sidebar".into(),
+            service: "service.ui.sidebar".into(),
+            slot: "left_rail".into(),
+            priority: 100,
+            scoped_invalidation: true,
+            metadata: Value::Null,
+        }
+    }
+
+    #[test]
+    fn decode_slot_surface_preserves_unknown_preview_and_logs_malformed_json() {
+        let host = LogHost::default();
+        let provider = slot_provider();
+        let future_surface = json!({
+            "id": "nacho.ui.sidebar.left-rail",
+            "plugin_id": "nacho.ui.sidebar",
+            "service": "service.ui.sidebar",
+            "priority": 100,
+            "root": {
+                "type": "box",
+                "style": {
+                    "key": "sidebar-expanded",
+                    "action_preview": { "kind": "future_kind", "value": 7 }
+                },
+                "children": []
+            }
+        });
+        let raw = RawValue::from_string(future_surface.to_string()).unwrap();
+        let decoded = decode_slot_surface(&host, &provider, Ok(raw))
+            .unwrap()
+            .unwrap();
+        let encoded = serde_json::to_value(&decoded).unwrap();
+        assert_eq!(
+            encoded["root"]["style"]["action_preview"],
+            json!({ "kind": "future_kind", "value": 7 })
+        );
+        assert!(host.logs.lock().unwrap().is_empty());
+
+        let broken = RawValue::from_string(r#"{"id": 42}"#.into()).unwrap();
+        assert!(decode_slot_surface(&host, &provider, Ok(broken)).is_err());
+        let logs = host.logs.lock().unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].0, "warn");
+        assert!(logs[0].1.contains("left_rail"));
+        assert!(logs[0].1.contains("nacho.ui.sidebar"));
+    }
 }

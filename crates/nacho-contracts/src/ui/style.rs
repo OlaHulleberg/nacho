@@ -416,8 +416,7 @@ pub struct LayoutTransition {
     pub on_action: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ActionPreview {
     Replace {
         on: Vec<ActionMatch>,
@@ -432,9 +431,7 @@ pub enum ActionPreview {
         expanded: bool,
     },
     Reorder {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         earlier: Option<ActionMatch>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         later: Option<ActionMatch>,
     },
     Navigate {
@@ -442,10 +439,145 @@ pub enum ActionPreview {
         placeholder: super::UiNode,
     },
     Choice {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         group: Option<String>,
         alternate: super::UiNode,
     },
+    Unknown(serde_json::Value),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum KnownActionPreview {
+    Replace {
+        on: Vec<ActionMatch>,
+        replacement: super::UiNode,
+    },
+    Segments {
+        selected: ButtonVariant,
+        unselected: ButtonVariant,
+    },
+    Disclosure {
+        on: ActionMatch,
+        expanded: bool,
+    },
+    Reorder {
+        #[serde(default)]
+        earlier: Option<ActionMatch>,
+        #[serde(default)]
+        later: Option<ActionMatch>,
+    },
+    Navigate {
+        on: Vec<ActionMatch>,
+        placeholder: super::UiNode,
+    },
+    Choice {
+        #[serde(default)]
+        group: Option<String>,
+        alternate: super::UiNode,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum KnownActionPreviewRef<'a> {
+    Replace {
+        on: &'a [ActionMatch],
+        replacement: &'a super::UiNode,
+    },
+    Segments {
+        selected: ButtonVariant,
+        unselected: ButtonVariant,
+    },
+    Disclosure {
+        on: &'a ActionMatch,
+        expanded: bool,
+    },
+    Reorder {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        earlier: Option<&'a ActionMatch>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        later: Option<&'a ActionMatch>,
+    },
+    Navigate {
+        on: &'a [ActionMatch],
+        placeholder: &'a super::UiNode,
+    },
+    Choice {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        group: Option<&'a str>,
+        alternate: &'a super::UiNode,
+    },
+}
+
+impl From<KnownActionPreview> for ActionPreview {
+    fn from(value: KnownActionPreview) -> Self {
+        match value {
+            KnownActionPreview::Replace { on, replacement } => Self::Replace { on, replacement },
+            KnownActionPreview::Segments {
+                selected,
+                unselected,
+            } => Self::Segments {
+                selected,
+                unselected,
+            },
+            KnownActionPreview::Disclosure { on, expanded } => Self::Disclosure { on, expanded },
+            KnownActionPreview::Reorder { earlier, later } => Self::Reorder { earlier, later },
+            KnownActionPreview::Navigate { on, placeholder } => Self::Navigate { on, placeholder },
+            KnownActionPreview::Choice { group, alternate } => Self::Choice { group, alternate },
+        }
+    }
+}
+
+impl Serialize for ActionPreview {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Replace { on, replacement } => KnownActionPreviewRef::Replace {
+                on,
+                replacement,
+            }
+            .serialize(serializer),
+            Self::Segments {
+                selected,
+                unselected,
+            } => KnownActionPreviewRef::Segments {
+                selected: *selected,
+                unselected: *unselected,
+            }
+            .serialize(serializer),
+            Self::Disclosure { on, expanded } => KnownActionPreviewRef::Disclosure {
+                on,
+                expanded: *expanded,
+            }
+            .serialize(serializer),
+            Self::Reorder { earlier, later } => KnownActionPreviewRef::Reorder {
+                earlier: earlier.as_ref(),
+                later: later.as_ref(),
+            }
+            .serialize(serializer),
+            Self::Navigate { on, placeholder } => KnownActionPreviewRef::Navigate {
+                on,
+                placeholder,
+            }
+            .serialize(serializer),
+            Self::Choice { group, alternate } => KnownActionPreviewRef::Choice {
+                group: group.as_deref(),
+                alternate,
+            }
+            .serialize(serializer),
+            Self::Unknown(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ActionPreview {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(
+            serde_json::from_value::<KnownActionPreview>(value.clone())
+                .map(Self::from)
+                .unwrap_or(Self::Unknown(value)),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -478,6 +610,8 @@ pub struct CompactPane {
 pub enum CompactPlacement {
     Drawer,
     Page,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

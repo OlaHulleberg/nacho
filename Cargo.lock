@@ -3066,7 +3066,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-registry"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -3077,7 +3077,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-shell"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
