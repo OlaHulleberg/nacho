@@ -6,7 +6,7 @@ license = "MIT"
 description = "Scheduled tasks and code-first monitors for Nacho."
 
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [dependencies]
 getrandom = "0.4"

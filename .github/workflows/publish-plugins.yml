@@ -122,7 +122,6 @@ jobs:
 
       - name: Diff SHA-256, merge, and sign repo-index.json
         id: sign
-        if: steps.plan.outputs.has_candidates == 'true'
         env:
           NACHO_REPO_SIGNING_KEY: ${{ secrets.NACHO_REPO_SIGNING_KEY }}
         run: |
@@ -142,16 +141,23 @@ jobs:
             --content-hash \
             --upload-dir target/wasm-upload \
             --changed-out target/changed-plugins.txt \
+            --removed-out target/removed-plugins.txt \
             --out plugins/plugin-repos/worker/repo-index.json
           cargo run --manifest-path plugins/plugin-repos/publisher/Cargo.toml --release -- \
             verify plugins/plugin-repos/worker/repo-index.json
-          if [ -s target/changed-plugins.txt ]; then
+          if [ -s target/changed-plugins.txt ] || [ -s target/removed-plugins.txt ]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
-            echo "Changed plugins:"
-            cat target/changed-plugins.txt
+            if [ -s target/changed-plugins.txt ]; then
+              echo "Changed plugins:"
+              cat target/changed-plugins.txt
+            fi
+            if [ -s target/removed-plugins.txt ]; then
+              echo "Removed plugins:"
+              cat target/removed-plugins.txt
+            fi
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "All rebuilt WASM binaries matched existing SHA-256; skipping release upload."
+            echo "No plugin artifacts or index entries changed; skipping release upload."
           fi
 
       - name: Publish changed WASM artifacts and signed index to GitHub Release

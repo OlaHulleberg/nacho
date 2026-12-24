@@ -16,6 +16,7 @@ pub struct MergeOptions<'a> {
 pub struct MergeOutput {
     pub plugins: Vec<RepoPluginEntry>,
     pub changed: Vec<ChangedPlugin>,
+    pub removed: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +52,12 @@ pub fn merge_plugins(
         .existing
         .iter()
         .map(|entry| (entry.id.as_str(), entry))
+        .collect();
+    let removed: Vec<String> = opts
+        .existing
+        .iter()
+        .filter(|entry| !opts.active_ids.contains_key(&entry.id))
+        .map(|entry| entry.id.clone())
         .collect();
     let mut final_by_id: BTreeMap<String, RepoPluginEntry> = opts
         .existing
@@ -94,6 +101,7 @@ pub fn merge_plugins(
     Ok(MergeOutput {
         plugins: final_by_id.into_values().collect(),
         changed,
+        removed,
     })
 }
 
@@ -155,4 +163,52 @@ fn parse_semver(version: &str) -> (u64, u64, u64) {
     let minor = parts.next().unwrap_or(0);
     let patch = parts.next().unwrap_or(0);
     (major, minor, patch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_entry(id: &str) -> RepoPluginEntry {
+        RepoPluginEntry {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            version: "0.1.2".to_owned(),
+            summary: String::new(),
+            category: "tool".to_owned(),
+            provides: Vec::new(),
+            requires: Vec::new(),
+            min_contracts_version: "0.1.0".to_owned(),
+            wasm_url: format!("https://example.invalid/{id}.wasm"),
+            auth_wasm_url: None,
+            auth_accept: None,
+            sha256: "deadbeef".to_owned(),
+            size_bytes: 128,
+            source_url: "https://example.invalid/src".to_owned(),
+            icon: None,
+        }
+    }
+
+    #[test]
+    fn merge_reports_and_prunes_inactive_plugins_without_new_artifacts() {
+        let existing = vec![sample_entry("nacho.automations"), sample_entry("nacho.github")];
+        let mut active_ids = BTreeMap::new();
+        active_ids.insert("nacho.github".to_owned(), "github".to_owned());
+        let output = merge_plugins(
+            Vec::new(),
+            &MergeOptions {
+                existing: &existing,
+                active_ids: &active_ids,
+                artifacts_dir: Path::new("nonexistent-artifacts-dir"),
+                upload_dir: None,
+                release_base_url: "https://example.invalid",
+                content_hash: true,
+            },
+        )
+        .expect("merge succeeds");
+        assert!(output.changed.is_empty());
+        assert_eq!(output.removed, vec!["nacho.automations".to_owned()]);
+        assert_eq!(output.plugins.len(), 1);
+        assert_eq!(output.plugins[0].id, "nacho.github");
+    }
 }
