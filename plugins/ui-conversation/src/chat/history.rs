@@ -204,9 +204,9 @@ async fn fetch_visible_window_before(
         cursor = chunk[0].seq;
         chunk.extend(events);
         events = chunk;
-        let on_turn_start = events
-            .first()
-            .is_some_and(|ev| ev.seq <= 1 || ev.kind == "user_message");
+        let on_turn_start = events.first().is_some_and(|ev| {
+            ev.seq <= 1 || (ev.kind == "user_message" && !events::is_internal_wakeup(ev))
+        });
         if visible >= target_visible && on_turn_start {
             break;
         }
@@ -382,7 +382,8 @@ async fn refresh(
 ) -> Option<LoadedEvents> {
     let through = tail.as_ref().map(|t| t.seq);
     let tail_fp = tail.map(|t| t.fingerprint);
-    let prefix = prefix(id, through);
+    let prefix = prefix(id, through)
+        .filter(|p| desired_floor.is_none_or(|floor| floor >= p.earliest_seq));
     if prefix.is_none()
         && let Some(tail_seq) = through.filter(|&seq| seq > INITIAL_TAIL_THRESHOLD)
         && let Some(loaded) =
