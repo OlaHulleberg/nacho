@@ -377,8 +377,7 @@ async fn wait_for_pool_idle(runtime: &super::Runtime<'_>, wait_ms: u64) {
             return;
         }
         let remaining = deadline.saturating_sub(now);
-        if runtime.updates.is_busy() {
-            runtime.updates.wait_if_conflicting(None, remaining).await;
+        if runtime.updates.wait_if_blocking(None, false, remaining).await {
             continue;
         }
         if let Some(receiver) = runtime.turn_gate.subscribe_idle(now) {

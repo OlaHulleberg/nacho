@@ -214,7 +214,7 @@ async fn deferred_component_schedules_fast_retry_and_wakes_on_pool_changed() {
     assert!(ui_action(&host, "apply_component", payload).await.ok);
     assert!(host.live().view().deferred.contains(&format!("component:{service}:worker")));
     assert!(host.live().view().retry_scheduled);
-    host.live().view().retry_scheduled = false;
+    assert_eq!(calls(&host, "schedule").last().unwrap()["delay_ms"], 5_000);
     crate::api::handle_event(
         &host,
         nacho_contracts::topics::UPDATES_CHANGED,
@@ -223,4 +223,5 @@ async fn deferred_component_schedules_fast_retry_and_wakes_on_pool_changed() {
     .await
     .unwrap();
     assert!(host.live().view().retry_scheduled);
+    assert_eq!(calls(&host, "schedule").last().unwrap()["delay_ms"], 350);
 }

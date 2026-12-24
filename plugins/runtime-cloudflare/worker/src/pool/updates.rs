@@ -192,13 +192,6 @@ impl Coordinator {
         self.active.borrow().is_some()
     }
 
-    pub(crate) fn is_applying(&self) -> bool {
-        self.active
-            .borrow()
-            .as_ref()
-            .is_some_and(|active| active.phase == UpdatePhase::Updating)
-    }
-
     fn begin(&self, target: UpdateTarget, phase: UpdatePhase) -> Option<ActiveGuard> {
         let mut slot = self.active.borrow_mut();
         if slot.is_some() {
@@ -231,14 +224,21 @@ impl Coordinator {
         }
     }
 
-    pub(crate) async fn wait_if_conflicting(&self, harness_id: Option<&str>, timeout_ms: u64) {
+    pub(crate) async fn wait_if_blocking(
+        &self,
+        harness_id: Option<&str>,
+        allow_draining: bool,
+        timeout_ms: u64,
+    ) -> bool {
         let receiver = {
             let mut slot = self.active.borrow_mut();
             let Some(active) = slot.as_mut() else {
-                return;
+                return false;
             };
-            if !active.target.conflicts(harness_id) {
-                return;
+            let blocks_phase = !allow_draining || active.phase == UpdatePhase::Updating;
+            let blocks_target = harness_id.is_none_or(|id| active.target.conflicts(Some(id)));
+            if !blocks_phase || !blocks_target {
+                return false;
             }
             let (sender, receiver) = oneshot::channel();
             active.waiters.push(sender);
@@ -253,6 +253,7 @@ impl Coordinator {
             let _ = timeout_ms;
             let _ = receiver.await;
         }
+        true
     }
 
     pub(crate) fn overlay_list<S: Kv>(&self, service: &str, items: Value, _store: &S) -> Value {
@@ -587,13 +588,10 @@ pub(crate) async fn wait_for_barriers(
             return;
         }
         let remaining = deadline.saturating_sub(now);
-        let update_blocks = if allow_draining {
-            updates.is_applying()
-        } else {
-            updates.is_busy()
-        };
-        if update_blocks {
-            updates.wait_if_conflicting(harness_id, remaining).await;
+        if updates
+            .wait_if_blocking(harness_id, allow_draining, remaining)
+            .await
+        {
             continue;
         }
         let deploy_blocks = if allow_draining {
@@ -725,5 +723,37 @@ mod tests {
         );
         drop(guard);
         assert!(!coord.is_busy());
+    }
+
+    #[test]
+    fn wait_if_blocking_avoids_spin_on_non_conflicting_harness_and_waits_for_none() {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::task::{Context as TaskContext, Poll, Waker};
+
+        let waker = Waker::noop();
+        let mut cx = TaskContext::from_waker(waker);
+
+        let coord = Coordinator::default();
+        let guard = coord
+            .begin(UpdateTarget::Harness("codex".into()), UpdatePhase::Draining)
+            .expect("guard");
+
+        let mut other = pin!(coord.wait_if_blocking(Some("claude-code"), false, 60_000));
+        assert_eq!(other.as_mut().poll(&mut cx), Poll::Ready(false));
+
+        let mut in_flight = pin!(coord.wait_if_blocking(Some("codex"), true, 60_000));
+        assert_eq!(in_flight.as_mut().poll(&mut cx), Poll::Ready(false));
+
+        let mut gate_waiter = pin!(coord.wait_if_blocking(None, false, 60_000));
+        assert_eq!(gate_waiter.as_mut().poll(&mut cx), Poll::Pending);
+
+        coord.set_phase(UpdatePhase::Updating);
+        let mut updating_conflict = pin!(coord.wait_if_blocking(Some("codex"), true, 60_000));
+        assert_eq!(updating_conflict.as_mut().poll(&mut cx), Poll::Pending);
+
+        drop(guard);
+        assert_eq!(gate_waiter.as_mut().poll(&mut cx), Poll::Ready(true));
+        assert_eq!(updating_conflict.as_mut().poll(&mut cx), Poll::Ready(true));
     }
 }

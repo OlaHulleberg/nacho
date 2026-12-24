@@ -114,7 +114,7 @@ pub(crate) async fn handle_event<H: Host>(
     if topic == topics::UPDATES_CHANGED {
         inventory::manual(host, &payload).await?;
         if payload["pool_changed"] == true {
-            schedule::retry(host, 350).await;
+            schedule::wake_retry(host, 350).await;
         }
         emit_updated(host).await;
         Ok(())
