@@ -1,5 +1,7 @@
 mod components;
 mod plugins;
+mod queue;
+pub(crate) use queue::{drain, enqueue, run};
 use crate::{
     api,
     host::{Host, HostError, call_json, decode, encode},
@@ -12,11 +14,13 @@ use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Mode {
     Startup,
     Automatic,
     Check,
+    Plugin(String),
+    Install(String),
     Retry,
     RetryRuntime(String),
     ApplyComponent(String),
@@ -64,20 +68,17 @@ impl Pass {
     }
 }
 
-pub(crate) async fn run<H: Host>(host: &H, mode: Mode) -> Result<Value, HostError> {
+async fn execute<H: Host>(host: &H, mode: Mode) -> Result<Value, HostError> {
+    match mode {
+        Mode::Plugin(id) => return update_plugin(host, &id).await,
+        Mode::Install(version) => return api::install(host, &version).await,
+        _ => {}
+    }
     let initial = state::load(host).await?;
     if matches!(mode, Mode::Automatic | Mode::Startup) && inventory::busy(host).await {
         crate::schedule::postpone(host).await;
         return Ok(Value::Null);
     }
-    let guard = match host.live().start() {
-        Ok(guard) => guard,
-        Err(_) if mode == Mode::Retry => {
-            crate::schedule::retry(host, 2_000).await;
-            return Ok(Value::Null);
-        }
-        Err(err) => return Err(err),
-    };
     let retry = if matches!(mode, Mode::Startup | Mode::Automatic | Mode::Retry) {
         std::mem::take(&mut host.live().view().deferred)
     } else {
@@ -91,13 +92,7 @@ pub(crate) async fn run<H: Host>(host: &H, mode: Mode) -> Result<Value, HostErro
         retry,
         report: Report::default(),
     };
-    let outcome = dispatch_pass(host, &initial, &mut pass).await;
-    drop(guard);
-    if !host.live().view().deferred.is_empty() {
-        crate::schedule::retry(host, 5_000).await;
-    }
-    api::emit_updated(host).await;
-    outcome
+    dispatch_pass(host, &initial, &mut pass).await
 }
 
 async fn dispatch_pass<H: Host>(
@@ -267,9 +262,7 @@ async fn progress<H: Host>(host: &H, message: String, active: BTreeSet<String>) 
     notify(host, &message, true).await;
 }
 
-pub(crate) async fn update_plugin<H: Host>(host: &H, payload: &Value) -> Result<Value, HostError> {
-    let guard = host.live().start()?;
-    let id = payload["id"].as_str().unwrap_or_default();
+async fn update_plugin<H: Host>(host: &H, id: &str) -> Result<Value, HostError> {
     let data = inventory::catalog(host, false).await?;
     let Some(item) = data
         .catalog
@@ -304,7 +297,5 @@ pub(crate) async fn update_plugin<H: Host>(host: &H, payload: &Value) -> Result<
             let _ = components::reconcile(host, &mut pass).await;
         }
     }
-    drop(guard);
-    api::emit_updated(host).await;
-    result
+    result.map(|_| Value::Null)
 }

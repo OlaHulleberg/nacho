@@ -63,7 +63,7 @@ impl NachoPlugin for AppUpdaterPlugin {
             AUTO_CHECK_TOPIC,
             crate::manifest::PERIODIC_TOPIC,
             crate::manifest::RETRY_TOPIC,
-            crate::manifest::COMPONENTS_TOPIC,
+            crate::manifest::QUEUE_TOPIC,
             nacho_contracts::topics::AGENT_DONE,
         ] {
             let _ = ctx.subscribe(topic)?;

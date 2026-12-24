@@ -1,6 +1,8 @@
-use super::{HostError, View};
+use super::{HostError, Mode, VecDeque, View};
 use crate::managed::Entry;
+use nacho_contracts::{services, timer::SleepReq};
 use nacho_sdk::ephemeral::{Ephemeral, Lease};
+use nacho_sdk::{PluginCtx, PluginError};
 use std::collections::BTreeSet;
 use std::ops::{Deref, DerefMut};
 
@@ -9,15 +11,30 @@ const LIVE: Ephemeral = Ephemeral("app_updater_live");
 #[derive(Default)]
 pub(crate) struct Live;
 
-fn claim(key: &str) -> Result<Lease, HostError> {
-    LIVE.claim(key, true)
-        .map_err(|error| HostError::new(error.code, error.message))?
-        .ok_or_else(|| HostError::new("busy", "Another update is in progress."))
+fn host_error(error: PluginError) -> HostError {
+    HostError::new(error.code, error.message)
 }
 
 impl Live {
     pub async fn write(&self) -> Result<Lease, HostError> {
-        claim("writing")
+        loop {
+            if let Some(lease) = LIVE.claim("writing", true).map_err(host_error)? {
+                return Ok(lease);
+            }
+            PluginCtx
+                .call_json::<_, serde_json::Value>(
+                    services::TIMER,
+                    "sleep",
+                    &SleepReq { delay_ms: 10 },
+                )
+                .map_err(host_error)?;
+        }
+    }
+
+    pub fn edit_pending(&self, edit: impl Fn(&mut VecDeque<Mode>)) -> Result<(), HostError> {
+        LIVE.update("view", |v: &mut View| edit(&mut v.pending))
+            .map(|_| ())
+            .map_err(host_error)
     }
 
     pub fn set_launch(&self, items: Option<Vec<Entry>>) {
@@ -38,6 +55,7 @@ impl Live {
         let mut view = LIVE.get::<View>("view").ok().flatten().unwrap_or_default();
         if !matches!(LIVE.get("running"), Ok(Some(true))) {
             view.progress = None;
+            view.desktop_updating = false;
             view.active.clear();
         }
         Edit {
@@ -46,14 +64,17 @@ impl Live {
         }
     }
 
-    pub fn start(&self) -> Result<Lease, HostError> {
-        let run = claim("running")?;
+    pub fn try_start(&self) -> Result<Option<Lease>, HostError> {
+        let Some(run) = LIVE.claim("running", true).map_err(host_error)? else {
+            return Ok(None);
+        };
         LIVE.update("view", |v: &mut View| {
             v.progress = Some("Checking for updates…".into());
             v.active.clear();
+            v.desktop_updating = false;
         })
-        .map_err(|e| HostError::new(e.code, e.message))?;
-        Ok(run)
+        .map_err(host_error)?;
+        Ok(Some(run))
     }
 }
 
@@ -92,6 +113,9 @@ impl Drop for Edit {
         let _ = LIVE.update("view", |view: &mut View| {
             if old.launch_revision != new.launch_revision {
                 view.launch_revision.clone_from(&new.launch_revision);
+            }
+            if old.queue_error != new.queue_error {
+                view.queue_error.clone_from(&new.queue_error);
             }
             if old.desktop_error != new.desktop_error {
                 view.desktop_error.clone_from(&new.desktop_error);

@@ -1,6 +1,7 @@
+use crate::coordinator::Mode;
 use crate::host::HostError;
 use nacho_contracts::managed_updates::UpdateStatus;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 #[cfg(not(target_os = "wasi"))]
 use std::sync::{Mutex, MutexGuard};
 
@@ -17,6 +18,10 @@ pub(crate) struct View {
     pub launch_revision: Option<String>,
     pub progress: Option<String>,
     pub active: BTreeSet<String>,
+    #[serde(default)]
+    pub pending: VecDeque<Mode>,
+    #[serde(default)]
+    pub queue_error: Option<String>,
     pub deferred: BTreeSet<String>,
     pub failed: BTreeSet<String>,
     pub desktop_error: Option<String>,
@@ -26,6 +31,20 @@ pub(crate) struct View {
 }
 
 impl View {
+    pub fn queued(&self, key: &str) -> bool {
+        self.pending.iter().any(|mode| match mode {
+            Mode::Plugin(id) => key.strip_prefix("plugin:") == Some(id.as_str()),
+            Mode::ApplyComponent(item) | Mode::RetryRuntime(item) => item == key,
+            _ => false,
+        })
+    }
+
+    pub fn desktop_queued(&self, version: &str) -> bool {
+        self.pending
+            .iter()
+            .any(|mode| matches!(mode, Mode::Install(v) if version == v))
+    }
+
     pub fn status(&self, key: &str, base: UpdateStatus) -> UpdateStatus {
         if self.active.contains(key) {
             UpdateStatus::Updating
@@ -64,13 +83,18 @@ impl Live {
     pub fn view(&self) -> MutexGuard<'_, View> {
         self.view.lock().unwrap_or_else(|e| e.into_inner())
     }
-    pub fn start(&self) -> Result<Run<'_>, HostError> {
+    pub fn edit_pending(&self, edit: impl Fn(&mut VecDeque<Mode>)) -> Result<(), HostError> {
+        edit(&mut self.view().pending);
+        Ok(())
+    }
+
+    pub fn try_start(&self) -> Result<Option<Run<'_>>, HostError> {
         let mut v = self.view();
         if v.progress.is_some() {
-            return Err(HostError::new("busy", "Another update is in progress."));
+            return Ok(None);
         }
         v.progress = Some("Checking for updates…".into());
-        Ok(Run(self))
+        Ok(Some(Run(self)))
     }
 }
 #[cfg(not(target_os = "wasi"))]
@@ -79,6 +103,7 @@ impl Drop for Run<'_> {
         let mut v = self.0.view();
         v.active.clear();
         v.progress = None;
+        v.desktop_updating = false;
     }
 }
 

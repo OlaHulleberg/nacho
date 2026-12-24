@@ -37,7 +37,11 @@ pub(crate) struct Page<'a> {
 
 pub(crate) fn render_settings_page(page: Page<'_>) -> UiNode {
     let st = page.st;
-    let mut children = vec![header(&page), card(vec![policy(st), desktop(&page)])];
+    let mut children = vec![header(&page)];
+    if let Some(message) = &page.live.queue_error {
+        children.push(rich_text(message, TextSize::Sm, UiTone::Danger, false));
+    }
+    children.push(card(vec![policy(st), desktop(&page)]));
     if let Some(section) = managed::components(&page) {
         children.push(section);
     }
@@ -113,7 +117,10 @@ fn header(page: &Page) -> UiNode {
     if available > 0 {
         last.push_str(&format!("  ·  {available} available"));
     }
-    let text = page.live.progress.as_deref().unwrap_or(&last);
+    let mut text = page.live.progress.as_deref().unwrap_or(&last).to_owned();
+    if !page.live.pending.is_empty() {
+        text.push_str(&format!("  ·  {} queued", page.live.pending.len()));
+    }
     let mut children = vec![boxed(
         NodeStyle {
             flex_grow: Some(1),
@@ -122,7 +129,7 @@ fn header(page: &Page) -> UiNode {
         },
         vec![
             rich_text("Updates", TextSize::Lg, UiTone::Default, true),
-            rich_text(text, TextSize::Sm, UiTone::Muted, false),
+            rich_text(&text, TextSize::Sm, UiTone::Muted, false),
         ],
     )];
     if page.live.progress.is_some() {
@@ -190,7 +197,11 @@ fn desktop(page: &Page) -> UiNode {
     };
     let mut content = vec![copy(&title, &status)];
     if let Some(update) = st.installable_update() {
-        content.push(strip::install(update, "app-updater-install", false));
+        if page.live.desktop_queued(&update.version) {
+            content.push(rich_text("Queued", TextSize::Sm, UiTone::Accent, false));
+        } else if !page.live.desktop_updating {
+            content.push(strip::install(update, "app-updater-install", false));
+        }
     }
     let mut rows = vec![line(content, false)];
     if let Some(hint) = &env.managed_hint {

@@ -54,7 +54,9 @@ pub(super) fn components(page: &Page) -> Option<UiNode> {
             let status = page.live.status(&key, entry.item.status);
             let detail = component_detail(entry);
             let mut row = vec![details(page, &key, &entry.item.label, &detail, status)];
-            if let Some(button) = component_action(entry, status, page.live.progress.is_none()) {
+            if !page.live.queued(&key)
+                && let Some(button) = component_action(entry, status)
+            {
                 row.push(button);
             }
             line(row, i + 1 < visible.len())
@@ -63,8 +65,8 @@ pub(super) fn components(page: &Page) -> Option<UiNode> {
     Some(section_card("Runtime & tools", rows))
 }
 
-fn component_action(entry: &Entry, status: UpdateStatus, idle: bool) -> Option<UiNode> {
-    if !idle || !entry.actionable() || status == UpdateStatus::Updating {
+fn component_action(entry: &Entry, status: UpdateStatus) -> Option<UiNode> {
+    if !entry.actionable() || status == UpdateStatus::Updating {
         return None;
     }
     let key = entry.key();
@@ -156,6 +158,7 @@ fn component_detail(entry: &Entry) -> String {
 fn details(page: &Page, key: &str, name: &str, detail: &str, status: UpdateStatus) -> UiNode {
     let (label, tone) = match status {
         UpdateStatus::Updating => ("Updating…", UiTone::Accent),
+        _ if page.live.queued(key) => ("Queued", UiTone::Accent),
         _ if page.live.deferred.contains(key) => ("Deferred while busy", UiTone::Warning),
         UpdateStatus::Unchecked => ("Not checked", UiTone::Muted),
         UpdateStatus::Current => ("Up to date", UiTone::Success),
@@ -207,7 +210,10 @@ pub(super) fn plugins(page: &Page) -> UiNode {
                 detail.push_str(&format!("  →  v{}", p.version));
             }
             let mut children = vec![details(page, &key, p.label(), &detail, status)];
-            if p.status == "update_available" && status != UpdateStatus::Updating {
+            if p.status == "update_available"
+                && status != UpdateStatus::Updating
+                && !page.live.queued(&key)
+            {
                 children.push(UiNode::ActionButton {
                     id: format!("app-updater-install-{}", p.id),
                     label: Some("Update".into()),

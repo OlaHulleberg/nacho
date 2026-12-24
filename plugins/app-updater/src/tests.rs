@@ -164,3 +164,14 @@ async fn ui_action(host: &MockHost, action_id: &str, payload: Value) -> UiAction
 }
 
 mod coordinator;
+mod queue;
+
+fn calls(host: &MockHost, method: &str) -> Vec<Value> {
+    host.calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, m, _)| m == method)
+        .map(|(_, _, v)| v.clone())
+        .collect()
+}
