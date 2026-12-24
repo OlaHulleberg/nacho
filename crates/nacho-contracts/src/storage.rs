@@ -196,6 +196,14 @@ pub struct LogTailReq {
     pub limit: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogTailQuery {
+    #[serde(flatten)]
+    pub tail: LogTailReq,
+    #[serde(default)]
+    pub sequence_only: bool,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct StorageMeta {
     pub fresh_install: bool,

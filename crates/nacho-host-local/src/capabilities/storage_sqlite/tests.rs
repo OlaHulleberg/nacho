@@ -194,3 +194,41 @@ fn staged_writes_remain_private_and_sql_errors_roll_back_the_entire_batch() {
 }
 
 mod staging;
+
+#[test]
+fn bounded_log_reads_and_tail_probes_do_not_materialize_a_cold_stream() {
+    let storage = SqliteStoragePlugin::in_memory().unwrap();
+    for n in 1..=5 {
+        let req = json!({"stream":"large","data":{"index":n}});
+        storage.log_append(Payload::json(&req).unwrap()).unwrap();
+    }
+    let read = |after: u64, limit: Option<usize>| {
+        let req = json!({"stream":"large","after_seq":after,"limit":limit});
+        storage.log_read(Payload::json(&req).unwrap()).unwrap()
+            .parse_json::<LogReadRes>().unwrap().entries
+    };
+    let tail = |keys: bool| {
+        let mut req = json!({"stream":"large","limit":2});
+        if keys {
+            req["sequence_only"] = json!(true);
+        }
+        storage.log_tail(Payload::json(&req).unwrap()).unwrap()
+            .parse_json::<LogReadRes>().unwrap().entries
+    };
+    for warm in [false, true] {
+        if warm {
+            assert_eq!(read(0, None).len(), 5);
+        }
+        let page = read(2, Some(2));
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].data["index"], 3);
+        assert_eq!(page[1].seq, 4);
+        assert!(read(u64::MAX, Some(1)).is_empty());
+        assert!(read(0, Some(0)).is_empty());
+        let keys = tail(true);
+        assert_eq!(keys.iter().map(|e| e.seq).collect::<Vec<_>>(), [4, 5]);
+        assert!(keys.iter().all(|e| e.data.is_null()));
+        assert_eq!(tail(false)[1].data["index"], 5);
+        assert_eq!(storage.cache.read().unwrap().logs.contains_key("large"), warm);
+    }
+}
