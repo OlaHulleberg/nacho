@@ -263,8 +263,17 @@ pub fn measure_height(node: &UiNode, width: u16, state: &TuiState) -> u16 {
     }
 }
 
+pub(crate) fn gallery(node: &UiNode) -> Option<&[UiNode]> {
+    let UiNode::Box { style, children } = node else {
+        return None;
+    };
+    (style.lightbox_group == Some(true)
+        && children.iter().all(|n| matches!(n, UiNode::Image { .. })))
+    .then_some(children)
+}
+
 fn is_single_row_leaf(node: &UiNode) -> bool {
-    matches!(
+    gallery(node).is_some() || matches!(
         node,
         UiNode::Spacer
             | UiNode::Divider

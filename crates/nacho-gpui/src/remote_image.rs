@@ -17,6 +17,7 @@ use crate::media::{LightboxEntry, image_format_from_mime};
 use crate::theme::NachoPalette;
 use crate::ui_renderer::RenderCtx;
 
+const MAX_PENDING_PREVIEWS: usize = 4;
 const MAX_REMOTE_ENTRIES: usize = 256;
 const MAX_REMOTE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SINGLE_IMAGE_BYTES: usize = 12 * 1024 * 1024;
@@ -56,6 +57,20 @@ impl RemoteImageCache {
         let entry = self.entries.get_mut(url)?;
         entry.last_used = tick;
         Some(entry.state.clone())
+    }
+
+    pub(crate) fn previews_busy(&self) -> bool {
+        self.entries
+            .values()
+            .filter(|entry| matches!(entry.state, RemoteImageState::Loading))
+            .nth(MAX_PENDING_PREVIEWS - 1)
+            .is_some()
+    }
+
+    pub(crate) fn clear_failure(&mut self, key: &str) {
+        if matches!(self.lookup(key), Some(RemoteImageState::Failed)) {
+            self.entries.remove(key);
+        }
     }
 
     pub fn mark_loading(&mut self, url: &str) {
@@ -203,12 +218,7 @@ fn download_request(id: &str, source: &ImageSourceSpec) -> Option<UiActionReq> {
     })
 }
 
-pub fn render_image_node(
-    rctx: &mut RenderCtx<'_, '_>,
-    node: &UiNode,
-    hint: Option<&nacho_contracts::ui::ImagePatchAtlas>,
-    path: &str,
-) -> AnyElement {
+fn image_spec(node: &UiNode) -> Option<(ImageRenderSpec<'_>, &ImageSourceSpec)> {
     let UiNode::Image {
         id,
         source,
@@ -220,7 +230,7 @@ pub fn render_image_node(
         lightbox,
     } = node
     else {
-        return div().into_any_element();
+        return None;
     };
     let spec = ImageRenderSpec {
         id,
@@ -232,6 +242,97 @@ pub fn render_image_node(
         lightbox: *lightbox,
         download: download_request(id, source),
     };
+    Some((spec, source))
+}
+
+fn gallery_preview(
+    rctx: &mut RenderCtx<'_, '_>,
+    spec: &ImageRenderSpec<'_>,
+    source: &ImageSourceSpec,
+    path: &str,
+) -> RemoteImageState {
+    let Some(request) = &spec.download else {
+        return unscaled_source(rctx, spec, source, path);
+    };
+    let key = SharedString::from(format!("gallery-{path}-{request:?}"));
+    let holder = rctx.window.use_keyed_state(key, rctx.cx, |_, _| {
+        std::cell::OnceCell::<Arc<Image>>::new()
+    });
+    if let Some(image) = holder.read(rctx.cx).get() {
+        return RemoteImageState::Ready(Arc::clone(image));
+    }
+    let state = rctx.app.download_preview(request.clone(), rctx.cx);
+    if let RemoteImageState::Ready(image) = &state {
+        let _ = holder.read(rctx.cx).set(Arc::clone(image));
+    }
+    state
+}
+
+pub(crate) fn lightbox_group(
+    rctx: &mut RenderCtx<'_, '_>,
+    children: &[UiNode],
+    path: &str,
+) -> Option<AnyElement> {
+    let mut entries = Vec::with_capacity(children.len());
+    let mut size = None;
+    for (index, node) in children.iter().enumerate() {
+        let (spec, source) = image_spec(node)?;
+        let width = spec.width?;
+        if !spec.lightbox || spec.height != Some(width) || size.is_some_and(|s| s != width) {
+            return None;
+        }
+        size = Some(width);
+        let key = format!("{path}-{index}");
+        let state = gallery_preview(rctx, &spec, source, &key);
+        let entry = match state {
+            RemoteImageState::Ready(image) => Ok(LightboxEntry {
+                name: spec.alt.unwrap_or(spec.id).to_owned(),
+                size_bytes: image.bytes().len() as u64,
+                image,
+            }),
+            RemoteImageState::Loading => Err(render_placeholder(&spec, rctx.palette, false)),
+            RemoteImageState::Failed => Err(failed_preview(rctx, &spec, key)),
+        };
+        entries.push(entry);
+    }
+    Some(crate::media::gallery_cells(
+        rctx,
+        path,
+        entries,
+        f32::from(size?),
+    ))
+}
+
+fn failed_preview(
+    rctx: &mut RenderCtx<'_, '_>,
+    spec: &ImageRenderSpec<'_>,
+    key: String,
+) -> AnyElement {
+    let placeholder = render_placeholder(spec, rctx.palette, true);
+    let Some(retry) = spec.download.clone() else {
+        return placeholder;
+    };
+    div()
+        .id(SharedString::from(format!("retry-{key}")))
+        .cursor_pointer()
+        .on_click(rctx.cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.retry_preview(&retry, cx);
+        }))
+        .child(placeholder)
+        .into_any_element()
+}
+
+pub fn render_image_node(
+    rctx: &mut RenderCtx<'_, '_>,
+    node: &UiNode,
+    hint: Option<&nacho_contracts::ui::ImagePatchAtlas>,
+    path: &str,
+) -> AnyElement {
+    let Some((spec, source)) = image_spec(node) else {
+        return div().into_any_element();
+    };
+    let id = spec.id;
     if let Some(atlas) = hint
         && let RemoteImageState::Ready(image) = unscaled_source(rctx, &spec, source, path)
         && let Some(player) =
@@ -253,7 +354,7 @@ pub fn render_image_node(
         && let ImageSourceSpec::Asset { name } = source
         && name == "nacho-spinner"
     {
-        let size = px(f32::from(width.or(*height).unwrap_or(20).max(14)));
+        let size = px(f32::from(spec.width.or(spec.height).unwrap_or(20).max(14)));
         return crate::render_anim::mount_spinner_leaf(
             rctx,
             SharedString::from(format!("img-spinner-{id}-{path}")),
@@ -507,4 +608,20 @@ fn render_placeholder(
                 .text_color(palette.muted),
         )
         .into_any_element()
+}
+
+#[test]
+fn preview_queue_reopens_when_a_download_finishes() {
+    let mut cache = RemoteImageCache::new();
+    for i in 0..MAX_PENDING_PREVIEWS {
+        assert!(!cache.previews_busy());
+        cache.mark_loading(&i.to_string());
+    }
+    assert!(cache.previews_busy());
+    cache.store_result("0", None);
+    assert!(!cache.previews_busy());
+    cache.clear_failure("0");
+    assert!(cache.lookup("0").is_none());
+    cache.clear_failure("1");
+    assert!(matches!(cache.lookup("1"), Some(RemoteImageState::Loading)));
 }

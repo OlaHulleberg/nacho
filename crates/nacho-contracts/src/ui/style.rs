@@ -436,6 +436,8 @@ pub struct NodeStyle {
     )]
     pub image_patch_atlas: Option<Box<ImagePatchAtlas>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lightbox_group: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout_transition: Option<Box<LayoutTransition>>,
