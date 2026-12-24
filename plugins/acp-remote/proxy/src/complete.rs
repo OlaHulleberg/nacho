@@ -24,6 +24,9 @@ pub(crate) async fn handle(
 }
 
 pub(crate) async fn respond(state: &ProxyState, mut req: AcpProxyTurnReq) -> Response {
+    if req.harness.launch.agent_only.is_some() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"Agent requires a session"}))).into_response();
+    }
     let _guard = match crate::readiness::ready_command(state, &req.harness).await {
         Ok(guard) => guard,
         Err(error) => return (StatusCode::BAD_GATEWAY, Json(json!({"error":error}))).into_response(),

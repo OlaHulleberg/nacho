@@ -1,4 +1,5 @@
 mod acp_auth;
+mod agent_session;
 mod acp_stdio;
 mod auth;
 mod auth_parse;
@@ -51,7 +52,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::state::ProxyState;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const PROXY_API: u32 = 18;
+const PROXY_API: u32 = 19;
 const BUILD_ID: &str = match option_env!("NACHO_ACP_BUILD_ID") {
     Some(value) => value,
     None => concat!("local-", env!("CARGO_PKG_VERSION")),
@@ -148,6 +149,10 @@ pub(crate) fn router(state: ProxyState) -> Router {
             "/v1/turns/stream",
             post(submit_turn).layer(DefaultBodyLimit::max(MAX_TURN_BYTES)),
         )
+        .route(
+            "/v1/agent-sessions/stream",
+            post(submit_turn).layer(DefaultBodyLimit::max(MAX_TURN_BYTES)),
+        )
         .route("/v1/operations/{id}", get(operations::lookup))
         .route("/v1/operations/{id}/stream", get(operations::attach))
         .route(
@@ -159,6 +164,7 @@ pub(crate) fn router(state: ProxyState) -> Router {
         .route("/v1/sessions/{session_id}/delete", post(delete_session))
         .route("/v1/auth/status", post(auth_status))
         .route("/v1/auth/start", post(auth_start))
+        .route("/v1/auth/code/start", post(auth_start))
         .route("/v1/auth/{attempt_id}/poll", post(auth_poll))
         .route("/v1/auth/{attempt_id}/respond", post(auth_respond))
         .route("/v1/auth/{attempt_id}/cancel", post(auth_cancel))
@@ -340,6 +346,11 @@ async fn run_harness(
     tx: &mpsc::UnboundedSender<Value>,
     cancel: oneshot::Receiver<()>,
 ) -> Result<String, String> {
+    if req.harness.launch.agent_only.is_some()
+        && (req.ephemeral || req.harness.disable_default_tools || req.session_id.trim().is_empty())
+    {
+        return Err("Agent requires a session with native tools".into());
+    }
     if !req.ephemeral
         && let Some(program) = &req.harness.launch.session_server_command
         && auth::binary_exists_with(program, &req.harness.launch.extra_path_dirs)

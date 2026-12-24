@@ -31,7 +31,10 @@ const RESPOND_WAIT_MS: u64 = 3000;
 const LOOPBACK_WAIT_MS: u64 = 15_000;
 const STATUS_TIMEOUT_SECS: u64 = 10;
 
+mod code_login;
+
 pub(crate) struct AuthAttemptRecord {
+    pub code_login: Option<nacho_contracts::acp_remote::AcpCodeLoginSpec>,
     pub command_guard: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
     pub snapshot: AcpAuthAttempt,
     pub output: String,
@@ -150,10 +153,7 @@ pub(crate) async fn start_auth(
     state: &ProxyState,
     req: AcpProxyAuthStartReq,
 ) -> Result<AcpAuthAttempt, String> {
-    let spec = req
-        .harness
-        .auth
-        .clone()
+    let spec = req.harness.auth.clone()
         .ok_or_else(|| "Harness does not declare an interactive login flow".to_owned())?;
     if let Some(method_id) = spec.acp_auth_method.clone() {
         return acp_auth::start_auth(state, req, &spec, &method_id).await;
@@ -166,7 +166,10 @@ pub(crate) async fn start_auth(
     let attempt_id = format!("auth_{}", random_hex_secret()?);
     let timeout_secs = req.timeout_secs.unwrap_or(DEFAULT_AUTH_TIMEOUT_SECS).clamp(30, 900);
     let extra = &req.harness.launch.extra_path_dirs;
-    let mut child = spawn_login_command(&req.harness.command, &spec.login_args, &req.harness.id, extra)?;
+    let code_login = req.harness.launch.code_login;
+    let mut child = spawn_login_command(
+        &req.harness.command, &spec.login_args, &req.harness.id, extra, code_login.is_some(),
+    )?;
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -183,6 +186,7 @@ pub(crate) async fn start_auth(
     };
     let record = Arc::new(Mutex::new(AuthAttemptRecord {
         command_guard: Some(Arc::new(command_guard)),
+        code_login,
         snapshot: snapshot.clone(),
         output: String::new(),
         stdin,
@@ -192,12 +196,7 @@ pub(crate) async fn start_auth(
         expires_at: Instant::now() + Duration::from_secs(timeout_secs),
     }));
     state.insert_auth_attempt(attempt_id.clone(), record.clone()).await;
-    if let Some(out) = stdout {
-        spawn_output_pump(record.clone(), out);
-    }
-    if let Some(err) = stderr {
-        spawn_output_pump(record.clone(), err);
-    }
+    start_output_pumps(&record, stdout, stderr);
     wait_for_challenge(&record, spec.challenge_kind, INITIAL_WAIT_MS).await;
     refresh_attempt_exit(&record).await;
     let snap = record.lock().await.snapshot.clone();
@@ -258,6 +257,11 @@ pub(crate) async fn respond_auth(
     };
     let (_reader, remote) = {
         let guard = record.lock().await;
+        if guard.code_login.is_some() && (guard.snapshot.verification_url.is_none()
+            || !code_login::valid_code(trimmed))
+        {
+            return Err("Expected the one-time authorization code from the login page".into());
+        }
         (guard.command_guard.clone(), guard.remote_oauth.clone())
     };
     if let Some(remote) = remote {
@@ -487,12 +491,13 @@ fn spawn_login_command(
     args: &[String],
     harness_id: &str,
     extra_dirs: &[String],
+    direct: bool,
 ) -> Result<Child, String> {
     let no_pty = std::env::var("NACHO_ACP_AUTH_NO_PTY")
         .ok()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let resolved = resolve_binary_with(program, extra_dirs);
-    let mut cmd = if !no_pty {
+    let mut cmd = if !direct && !no_pty {
         build_pty_command(&resolved, args)
     } else {
         build_direct_command(&resolved, args)
@@ -633,6 +638,19 @@ fn build_pty_command(program: &str, args: &[String]) -> Command {
     build_direct_command(program, args)
 }
 
+fn start_output_pumps(
+    record: &Arc<Mutex<AuthAttemptRecord>>,
+    stdout: Option<tokio::process::ChildStdout>,
+    stderr: Option<tokio::process::ChildStderr>,
+) {
+    if let Some(out) = stdout {
+        spawn_output_pump(record.clone(), out);
+    }
+    if let Some(err) = stderr {
+        spawn_output_pump(record.clone(), err);
+    }
+}
+
 fn spawn_output_pump<R: AsyncRead + Unpin + Send + 'static>(
     record: Arc<Mutex<AuthAttemptRecord>>,
     mut reader: R,
@@ -655,14 +673,17 @@ fn spawn_output_pump<R: AsyncRead + Unpin + Send + 'static>(
 
 fn update_snapshot_from_output(rec: &mut AuthAttemptRecord) {
     if rec.snapshot.verification_url.is_none() {
-        rec.snapshot.verification_url = extract_url(&rec.output);
+        rec.snapshot.verification_url = match &rec.code_login {
+            Some(spec) => code_login::authorization_url(&rec.output, spec),
+            None => extract_url(&rec.output),
+        };
     }
     if rec.snapshot.challenge_kind == AcpAuthChallengeKind::EnterCodeOnSite
         && rec.snapshot.user_code.is_none()
     {
         rec.snapshot.user_code = extract_device_code(&rec.output);
     }
-    if rec.snapshot.identity.is_none() {
+    if rec.code_login.is_none() && rec.snapshot.identity.is_none() {
         rec.snapshot.identity = extract_identity(&rec.output);
     }
     if rec.snapshot.verification_url.is_some() {
@@ -755,10 +776,12 @@ pub(crate) async fn refresh_attempt_exit(record: &Arc<Mutex<AuthAttemptRecord>>)
         guard.snapshot.detail = Some("Signed in".to_owned());
     } else {
         guard.snapshot.state = AcpAuthState::Error;
-        guard.snapshot.detail = Some(
-            first_error_line(&strip_ansi(&guard.output))
-                .unwrap_or_else(|| format!("Login exited with status {status}")),
-        );
+        guard.snapshot.detail = if guard.code_login.is_some() {
+            Some("CLI sign-in failed".into())
+        } else {
+            Some(first_error_line(&strip_ansi(&guard.output))
+                .unwrap_or_else(|| format!("Login exited with status {status}")))
+        };
     }
 }
 

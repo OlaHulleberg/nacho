@@ -136,6 +136,7 @@ fn compute_plugins() -> Plugins {
         Arc::new(nacho_acp_harness_codex::AcpHarnessCodexPlugin::new()),
         Arc::new(nacho_acp_harness_opencode::AcpHarnessOpencodePlugin::new()),
         Arc::new(nacho_acp_harness_vibe::AcpHarnessVibePlugin::new()),
+        Arc::new(nacho_acp_harness_agy::AcpHarnessAgyPlugin::new()),
     ]
 }
 

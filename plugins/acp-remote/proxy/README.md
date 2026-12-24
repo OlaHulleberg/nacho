@@ -1,6 +1,20 @@
 # nacho-acp-proxy
 
-Data-driven HTTP/SSE daemon that runs local or containerized CLI/ACP harnesses with built-in tools disabled and all tool execution routed back to Nacho's session MCP endpoint (`POST /sessions/{id}/mcp`).
+Data-driven HTTP/SSE daemon that runs local or containerized CLI/ACP harnesses with Nacho's session MCP endpoint (`POST /sessions/{id}/mcp`). Most harnesses can disable native tools. Agent-only profiles retain them.
+
+## Google Antigravity (`agy`)
+
+Use a **private, single-user** ACP host and update the proxy to API 19 or later. Update the ACP Remote plugin alongside the harness. The agent-only registration method, agent-session route and code-login route deliberately have no fallback on older installations. The host needs to support the CLI's terminal sandbox.
+
+1. Install the [official CLI](https://antigravity.google/docs/cli/acp/) on that host and check `agy acp --help` (tested with 1.6.4). Sign in there with `agy acp --login` and check `agy login --status`. Alternatively, **Sign in** in Nacho runs the CLI login on that host and relays the one-time code to its stdin. Only paste the code from Antigravity, never tokens, passwords or callback URLs.
+2. In Nacho's agent settings, check the account on the selected host. Choose **Google Antigravity** and a model offered by the CLI. Start a thread. Use `agy usage` on the host for quotas; Nacho does not poll Google. Use `agy update` to update and `agy logout` to sign out. Sign-out affects the CLI profile on that host.
+3. Check permissions before use. Native tools run on the agent host, not in the project sandbox. The agent gets a per-session scratch directory under `~/.nacho/acp-workspaces`; the project is available through session MCP. CLI settings and hooks still apply. Nacho answers permission requests according to the selected mode using one-time decisions. **Full Access** can approve native commands. Keep that host isolated and clear unneeded scratch data there.
+
+### Integration boundary
+
+Nacho identifies itself and speaks [standard ACP](https://antigravity.google/docs/ide/extensions/acp/) over stdio to `agy acp --sandbox --process-per-session`. The CLI owns the agent loop, authentication, session history, model catalog and native tools. As in [T3 Code's ACP integration](https://github.com/pingdotgg/t3code/blob/9f19d7c66013ff9c61b926db6692305a2e327562/apps/server/src/provider/acp/AntigravityAcpSupport.ts), the client explicitly binds a selected model even when the initial session already reports that value.
+
+The harness does not read credential files, implement Google OAuth, impersonate another client, or provide text completions or an MCP-only mode. Do not share credentials or individual entitlements between users or turn this into a raw inference backend. See [Google Antigravity Additional Terms §6](https://antigravity.google/terms).
 
 ## Features
 

@@ -613,6 +613,10 @@ fn append_harness_settings_rows(
         "toggle_harness",
         json!({ "harness_id": harness.id, "enabled": !harness.enabled }),
     ));
+    if harness.launch.agent_only.is_some() {
+        rows.push(text(harness.description.clone(), TextSize::Xs, UiTone::Muted));
+        return;
+    }
     rows.push(harness_toggle_row(
         &format!("compute-mcp-only-{}", harness.id),
         "Nacho MCP tools only",

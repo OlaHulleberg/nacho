@@ -4833,6 +4833,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacho-acp-harness-agy"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+]
+
+[[package]]
 name = "nacho-acp-harness-claude"
 version = "0.1.6"
 dependencies = [
@@ -5076,6 +5085,7 @@ dependencies = [
  "libc",
  "llm",
  "nacho-accounts",
+ "nacho-acp-harness-agy",
  "nacho-acp-harness-claude",
  "nacho-acp-harness-codex",
  "nacho-acp-harness-opencode",

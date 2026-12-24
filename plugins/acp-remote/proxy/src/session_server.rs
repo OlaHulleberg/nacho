@@ -219,7 +219,7 @@ async fn answer_request(
     };
     let reply = match method {
         "session/request_permission" => {
-            build_agent_request_reply(id, method, frame.get("params"), mode)
+            build_agent_request_reply(id, method, frame.get("params"), mode, false)
         }
         "callback/call" => json!({
             "jsonrpc":"2.0", "id":id,
