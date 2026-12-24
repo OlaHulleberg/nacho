@@ -57,9 +57,9 @@ impl ConversationPlugin {
             let (node, frame, info) =
                 poll_once(chat::stage_with_frame_info_preloaded(host, Some((tasks, expanded))))?
                     .map_err(plugin_error)?;
-            let fast_key = info.running.then(|| StreamFastKey {
+            let fast_key = info.events_fp.filter(|_| info.running).map(|events_fp| StreamFastKey {
                 studio_fp: chat::studio_fingerprint(&studio),
-                events_fp: info.events_fp,
+                events_fp,
                 action_gen,
                 has_pending: info.has_pending,
                 subagents_fp: info.subagents_fp,
@@ -85,7 +85,9 @@ impl ConversationPlugin {
             return Ok(None);
         }
         let has_pending = poll_once(pending::load(host, sid))?.is_some();
-        let events_fp = poll_once(chat::events_fingerprint(host, sid))?;
+        let Some(events_fp) = poll_once(chat::events_fingerprint(host, sid))? else {
+            return Ok(None);
+        };
         let key = StreamFastKey {
             studio_fp: chat::studio_fingerprint(studio),
             events_fp,
