@@ -181,6 +181,7 @@ pub(crate) struct ActiveTurn {
     turn_id: u64,
     pub cancel_tx: Option<oneshot::Sender<()>>,
     steering: crate::steering::Sender,
+    questions: crate::thread_rpc::PendingQuestions,
     admitted: HashSet<String>,
     inbox: Option<crate::steering::Inbox>,
 }
@@ -442,6 +443,7 @@ impl ProxyState {
             cancel_tx: Some(cancel_tx),
             steering,
             admitted: HashSet::new(),
+            questions: Default::default(),
             inbox: Some(inbox),
         });
         access
@@ -515,6 +517,18 @@ impl ProxyState {
         turn.inbox.take()
     }
 
+    pub(crate) async fn questions(
+        &self,
+        req: &AcpProxyTurnReq,
+    ) -> Option<crate::thread_rpc::PendingQuestions> {
+        let sessions = self.sessions.lock().await;
+        let turn = sessions.get(&req.session_id)?.active_turn.as_ref()?;
+        (req.question_mode == nacho_contracts::acp_remote::AcpQuestionMode::Interactive
+            && !req.ephemeral
+            && turn.turn_id == req.turn_id)
+            .then(|| turn.questions.clone())
+    }
+
     pub(crate) async fn steer(&self, req: nacho_contracts::agent::ExternalSteerReq) -> bool {
         let mut sessions = self.sessions.lock().await;
         let Some(active) = sessions
@@ -524,6 +538,11 @@ impl ProxyState {
             return false;
         };
         if active.turn_id != req.turn_id || active.cancel_tx.is_none() {
+            return false;
+        }
+        if let Some(answers) = &req.answers
+            && !active.questions.accepts(&req.id, answers)
+        {
             return false;
         }
         if active.admitted.contains(&req.id) {

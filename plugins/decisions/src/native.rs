@@ -90,6 +90,7 @@ impl PluginInstance for DecisionsNativePlugin {
         Box::pin(async move {
             let _ = ctx.provide_service(services::DECISIONS)?;
             let _ = ctx.subscribe(nacho_contracts::topics::AGENT_CANCEL_REQUESTED)?;
+            let _ = ctx.subscribe(nacho_contracts::topics::AGENT_QUESTION)?;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx.clone());
             let host = ContextHost { ctx };
             api::mount(&host).await.map_err(kernel_error)?;

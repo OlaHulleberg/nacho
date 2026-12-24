@@ -357,6 +357,8 @@ pub struct PreTurnPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExternalSteerReq {
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<std::collections::BTreeMap<String, String>>,
     pub turn_id: u64,
     pub id: String,
     pub prompt: String,

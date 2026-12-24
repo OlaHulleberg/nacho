@@ -386,6 +386,13 @@ async fn process_sse_line(
     let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
         return;
     };
+    if matches!(value["type"].as_str(), Some("question" | "question_closed")) {
+        let input = json!({"session_id":spec.session_id, "event":value});
+        if let Ok(payload) = Payload::json(&input) {
+            let _ = ctx.emit(topics::AGENT_QUESTION, payload).await;
+        }
+        return;
+    }
     if value["type"] == "input_delivery" {
         emit_delivery(ctx, spec.session_id, &value).await;
         return;

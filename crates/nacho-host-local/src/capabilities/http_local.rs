@@ -467,6 +467,14 @@ impl StreamTracker {
 
     fn capture_proxy_segment(&mut self, val: &Value, sid: &str) {
         let kind = val.get("type").and_then(Value::as_str);
+        if matches!(kind, Some("question" | "question_closed")) {
+            self.pending_segments.push(AppendEventReq {
+                session_id: sid.to_owned(),
+                kind: "external_question".to_owned(),
+                payload: json!({"session_id":sid, "event":val}),
+            });
+            return;
+        }
         if kind == Some("input_delivery") {
             self.pending_segments.push(AppendEventReq {
                 session_id: sid.to_owned(),
@@ -831,10 +839,13 @@ async fn flush_segments(
     tracker: &mut StreamTracker,
 ) -> Result<(), KernelError> {
     for req in std::mem::take(&mut tracker.pending_segments) {
-        if req.kind == "input_delivery" {
-            let _ = ctx
-                .emit(topics::AGENT_INPUT_DELIVERY, Payload::json(&req.payload)?)
-                .await;
+        let topic = match req.kind.as_str() {
+            "external_question" => Some(topics::AGENT_QUESTION),
+            "input_delivery" => Some(topics::AGENT_INPUT_DELIVERY),
+            _ => None,
+        };
+        if let Some(topic) = topic {
+            let _ = ctx.emit(topic, Payload::json(&req.payload)?).await;
             continue;
         }
         let _ = ctx
@@ -1087,6 +1098,35 @@ fn header_err(error: impl std::fmt::Display) -> KernelError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn question_follows_committed_segment_and_uses_stream_session() {
+        let mut tracker = StreamTracker::new();
+        let spec = StreamSpec {
+            session_id: "local",
+            protocol: "acp-proxy",
+            extractor: None,
+            replay: None,
+            passive: false,
+        };
+        tracker.push_delta("local".into(), "Choose");
+        for event in [
+            json!({"type":"assistant_segment","text":"Choose"}),
+            json!({"type":"question","session_id":"other","id":"question-1"}),
+            json!({"type":"status","detail":"Waiting for your answer..."}),
+        ] {
+            tracker.handle_line(&format!("data: {event}"), &spec);
+        }
+        assert!(tracker.drafts.is_empty());
+        assert!(tracker.pending_deltas.is_empty());
+        assert_eq!(tracker.pending_segments.len(), 2);
+        assert_eq!(tracker.pending_segments[0].kind, "assistant_message");
+        let req = &tracker.pending_segments[1];
+        assert_eq!(req.kind, "external_question");
+        assert_eq!(req.payload["session_id"], "local");
+        assert_eq!(req.payload["event"]["id"], "question-1");
+        assert_eq!(tracker.last_proxy_status, "Waiting for your answer...");
+    }
 
     async fn spawn_redirect_pair() -> (u16, tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
         use axum::Router;

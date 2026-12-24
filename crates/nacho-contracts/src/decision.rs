@@ -67,6 +67,8 @@ pub struct DecisionOption {
 pub enum DecisionInput {
     SingleChoice {
         options: Vec<DecisionOption>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_text: bool,
     },
     MultiChoice {
         options: Vec<DecisionOption>,
@@ -136,6 +138,24 @@ pub struct DecisionToolBinding {
     pub turn_id: Option<u64>,
     #[serde(default)]
     pub external: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<QuestionDelivery>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionDelivery {
+    FollowUp,
+    Blocking,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalQuestion {
+    pub id: String,
+    pub turn_id: u64,
+    pub delivery: QuestionDelivery,
+    pub steps: Vec<DecisionStep>,
+    pub ttl_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

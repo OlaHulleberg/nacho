@@ -57,6 +57,7 @@ fn decision_request(request: &WriteRequest) -> DecisionRequest {
             call_id: request.invocation.call_id.clone().unwrap_or_default(),
             turn_id: request.invocation.turn_id,
             external: request.invocation.external,
+            question: None,
         }),
         ttl_ms: None,
     }

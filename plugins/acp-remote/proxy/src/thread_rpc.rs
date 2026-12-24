@@ -20,6 +20,10 @@ use crate::standby_pool::{
 };
 use crate::state::{McpRouteGuard, ProxyState, WarmRpcProcess, render_template};
 
+mod questions;
+pub(crate) use questions::PendingQuestions;
+use questions::Questions;
+
 const DEFAULT_RPC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(45);
 const ROUTE_SENTINEL: &str = "\x1fnacho-mcp-route\x1f";
 const MCP_JSON_FILE_SENTINEL: &str = "\x1fnacho-mcp-json-file\x1f";
@@ -46,6 +50,7 @@ impl RpcPrepareErr {
 
 struct RpcTurnIo<'a> {
     proc: WarmRpcProcess,
+    questions: Questions,
     tx: &'a mpsc::UnboundedSender<Value>,
     cancel_rx: oneshot::Receiver<()>,
     permission_mode: PermissionMode,
@@ -64,6 +69,7 @@ pub(crate) async fn run_thread_rpc(
     let (proc, origin) = acquire_rpc_process(state, req, &spec, &match_key).await?;
     let mut mcp_guard = bind_rpc_mcp_route(state, req, &proc);
     let mut io = RpcTurnIo {
+        questions: Questions::new(req.turn_id, state.questions(req).await, tx.clone()),
         proc,
         tx,
         cancel_rx,
@@ -797,6 +803,7 @@ fn matches_turn(val: &Value, thread_id: &str, active: Option<&str>) -> bool {
 }
 
 fn observe_input(
+    questions: &mut Questions,
     steering: &mut crate::steering::Steering,
     val: &Value,
     turn_id: Option<&str>,
@@ -812,8 +819,47 @@ fn observe_input(
         && p["item"]["type"] == "userMessage"
         && let Some(id) = p["item"]["clientId"].as_str()
     {
+        if steering.expects(id) {
+            questions.received(id);
+        }
         steering.receipt(id, true);
     }
+}
+
+async fn next_turn_line(
+    io: &mut RpcTurnIo<'_>,
+    steering: &mut crate::steering::Steering,
+    thread_id: &str,
+    active: Option<&str>,
+) -> Result<String, String> {
+    loop {
+        let timeout = io.questions.next_timeout();
+        tokio::select! {
+            line = next_line_or_cancel(io) => return line.map_err(RpcLineErr::into_message),
+            Some(mut input) = steering.rx.recv(), if active.is_some() => {
+                if let Some(answers) = input.answers.take() {
+                    if let Some(reply) = io.questions.answer(&input.id, answers) {
+                        send_json_line(&mut io.proc.stdin, &reply).await?;
+                    }
+                } else if let Some(turn_id) = active {
+                    steer_turn(io, steering, input, thread_id, turn_id).await?;
+                }
+            }
+            id = questions::expired(timeout) => {
+                if let Some(reply) = io.questions.answer(&id, BTreeMap::new()) {
+                    send_json_line(&mut io.proc.stdin, &reply).await?;
+                }
+            }
+        }
+    }
+}
+
+fn is_input_request(val: &Value, thread_id: &str, active: Option<&str>) -> bool {
+    val["method"] == "item/tool/requestUserInput"
+        && (val["id"].is_string() || val["id"].is_number())
+        && active.is_some()
+        && val["params"]["threadId"] == thread_id
+        && val["params"]["turnId"].as_str() == active
 }
 
 async fn read_turn_stream(
@@ -825,18 +871,15 @@ async fn read_turn_stream(
     let mut collector = StreamCollector::default();
     let mut active = None::<String>;
     loop {
-        let line = tokio::select! {
-            line = next_line_or_cancel(io) => line.map_err(RpcLineErr::into_message)?,
-            Some(input) = steering.rx.recv(), if active.is_some() => {
-                if let Some(turn_id) = active.as_deref() {
-                    steer_turn(io, steering, input, thread_id, turn_id).await?;
-                }
-                continue;
-            }
-        };
+        let line = next_turn_line(io, steering, thread_id, active.as_deref()).await?;
         let Ok(val) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        if is_input_request(&val, thread_id, active.as_deref())
+            && io.questions.request(&val, &mut collector).is_some()
+        {
+            continue;
+        }
         if handle_server_request(io, &val).await? {
             continue;
         }
@@ -866,8 +909,14 @@ async fn read_turn_stream(
         if !matches_turn(&val, thread_id, active.as_deref()) {
             continue;
         }
-        observe_input(steering, &val, active.as_deref(), thread_id);
-        if handle_rpc_notification(&val, io.tx, &mut collector) {
+        observe_input(
+            &mut io.questions,
+            steering,
+            &val,
+            active.as_deref(),
+            thread_id,
+        );
+        if handle_rpc_notification(&val, io.tx, &mut collector, &mut io.questions) {
             break;
         }
     }
@@ -883,6 +932,7 @@ fn handle_rpc_notification(
     val: &Value,
     tx: &mpsc::UnboundedSender<Value>,
     collector: &mut StreamCollector,
+    questions: &mut Questions,
 ) -> bool {
     let Some(method) = val.get("method").and_then(Value::as_str) else {
         return false;
@@ -904,7 +954,9 @@ fn handle_rpc_notification(
             handle_reasoning_notification(method, params, tx);
         }
         "item/started" => handle_item_started(params.get("item"), tx, collector),
-        "item/completed" => handle_item_completed(params.get("item"), tx, collector),
+        "item/completed" => handle_item_completed(params.get("item"), tx, collector, questions),
+        "serverRequest/resolved" => questions.resolved(&params["requestId"]),
+        "thread/status/changed" => questions.thread_status(&params["status"], collector),
         "thread/tokenUsage/updated" => emit_rpc_token_usage(params, tx),
         "account/rateLimits/updated" => emit_rpc_rate_limits(params, tx),
         "error" => {
@@ -1004,6 +1056,10 @@ fn handle_item_started(
         return;
     };
     match item.get("type").and_then(Value::as_str) {
+        Some("agentMessage") if is_async_message(item) => {
+            collector.flush_segment(tx);
+            collector.streamed_partial = false;
+        }
         Some("reasoning") => {
             let _ = tx.send(json!({ "type": "status", "detail": "Thinking..." }));
         }
@@ -1027,10 +1083,15 @@ fn handle_item_started(
     }
 }
 
+fn is_async_message(item: &Value) -> bool {
+    item["delivery"] == "async" || item["questions"].is_array()
+}
+
 fn handle_item_completed(
     item: Option<&Value>,
     tx: &mpsc::UnboundedSender<Value>,
     collector: &mut StreamCollector,
+    questions: &mut Questions,
 ) {
     let Some(item) = item else {
         return;
@@ -1046,9 +1107,15 @@ fn handle_item_completed(
         Some("agentMessage") => {
             let had_partial = collector.streamed_partial;
             collector.streamed_partial = false;
-            if !had_partial
-                && let Some(text) = item.get("text").and_then(Value::as_str)
-            {
+            let text = item["text"].as_str().unwrap_or_default();
+            if is_async_message(item) {
+                if !had_partial {
+                    collector.flush_segment(tx);
+                    collector.accumulated.push_str(text);
+                }
+                collector.flush_segment(tx);
+                questions.message(item);
+            } else if !had_partial {
                 collector.push_delta(text, tx);
             }
         }
@@ -1088,7 +1155,12 @@ fn build_approval_reply(
             !disable_default_tools
                 && matches!(mode, PermissionMode::FullAccess | PermissionMode::Auto)
         }
-        _ => matches!(mode, PermissionMode::FullAccess | PermissionMode::Auto),
+        _ => {
+            return json!({
+                "jsonrpc": "2.0", "id": req_id,
+                "error": {"code": -32601, "message": "Unsupported server request"}
+            });
+        }
     };
     let decision = if allow { "accept" } else { "decline" };
     json!({

@@ -1,0 +1,101 @@
+use super::*;
+
+fn event(host: &DecisionHost, session: &str, event: Value) {
+    run(api::on_event(
+        host,
+        nacho_contracts::topics::AGENT_QUESTION,
+        json!({"session_id":session,"event":event}),
+    ))
+    .unwrap();
+}
+
+fn ask(host: &DecisionHost, mode: &str) {
+    event(
+        host,
+        "s1",
+        json!({
+            "type":"question","turn_id":7,"id":"question-demo","delivery":mode,
+            "steps":[{"id":"q0","title":"Ship now?","input":{
+                "type":"single_choice","allow_text":true,
+                "options":[{"id":"o0","label":"Later"}]
+            }}]
+        }),
+    );
+}
+
+fn submit(host: &DecisionHost) -> Value {
+    ui_action(
+        host,
+        "next_step",
+        json!({"request_id":"question-demo","step_id":"q0"}),
+    )
+}
+
+#[test]
+fn choice_uses_existing_followup_queue_once() {
+    let host = DecisionHost::default();
+    ask(&host, "follow_up");
+    assert!(
+        render(&host, "composer_top")
+            .to_string()
+            .contains("Ship now?")
+    );
+    assert_eq!(select(&host, "question-demo", "q0", "o0")["ok"], true);
+    assert_eq!(submit(&host)["ok"], true);
+    assert_eq!(submit(&host)["ok"], false);
+    assert!(render(&host, "composer_top").is_null());
+    let sent = host.replies.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["op"]["mode"], "steer");
+    assert_eq!(sent[0]["op"]["content"], "Later");
+    assert_eq!(sent[0]["op"]["id"], "question-demo");
+}
+
+#[test]
+fn custom_answer_returns_only_to_blocked_request() {
+    let host = DecisionHost::default();
+    ask(&host, "blocking");
+    assert_eq!(select(&host, "question-demo", "q0", "")["ok"], true);
+    assert_eq!(submit(&host)["ok"], false);
+    let field = "decision-question-demo-q0";
+    assert!(render(&host, "composer_top").to_string().contains(field));
+    let result = ui_action(
+        &host,
+        "submit_text:question-demo",
+        json!({
+            "field_id":field, "text":"Next week"
+        }),
+    );
+    assert_eq!(result["ok"], true);
+    let sent = host.replies.lock().unwrap();
+    assert_eq!(
+        sent.as_slice(),
+        &[json!({
+            "session_id":"s1","turn_id":7,"id":"question-demo","answers":{"q0":"Next week"},
+            "prompt":"","images":[]
+        })]
+    );
+    assert!(host.sent_threads.lock().unwrap().is_empty());
+}
+
+#[test]
+fn close_only_dismisses_matching_pending_question() {
+    let host = DecisionHost::default();
+    ask(&host, "blocking");
+    let close = |sid, turn| {
+        event(
+            &host,
+            sid,
+            json!({
+                "type":"question_closed","id":"question-demo","turn_id":turn
+            }),
+        )
+    };
+    close("s2", 7);
+    close("s1", 6);
+    assert!(!render(&host, "composer_top").is_null());
+    close("s1", 7);
+    assert!(render(&host, "composer_top").is_null());
+    assert_eq!(submit(&host)["ok"], false);
+    assert!(host.replies.lock().unwrap().is_empty());
+}

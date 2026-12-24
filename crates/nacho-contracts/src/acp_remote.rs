@@ -884,8 +884,18 @@ pub struct AcpProxyUsageLimitsBatchRes {
     pub items: Vec<AcpProxyUsageLimitsBatchItem>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpQuestionMode {
+    #[default]
+    Text,
+    Interactive,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcpProxyTurnReq {
+    #[serde(default)]
+    pub question_mode: AcpQuestionMode,
     pub session_id: String,
     pub turn_id: u64,
     pub prompt: String,
