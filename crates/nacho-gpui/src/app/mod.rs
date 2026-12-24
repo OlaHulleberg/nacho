@@ -541,13 +541,21 @@ impl Render for NachoApp {
         self.sync_layers(has_overlays, window, cx);
         root = root.children(self.connection_banner(palette));
         if !self.toasts.is_empty() {
-            root = root.child(render_toasts_overlay(&self.toasts, palette));
+            root = root.child(render_toasts_overlay(
+                &self.toasts,
+                palette,
+                self.pane_state.viewport,
+            ));
         }
         root
     }
 }
 
-fn render_toasts_overlay(toasts: &[ToastItem], palette: NachoPalette) -> impl IntoElement {
+fn render_toasts_overlay(
+    toasts: &[ToastItem],
+    palette: NachoPalette,
+    viewport: Viewport,
+) -> impl IntoElement {
     let cards: Vec<_> = toasts
         .iter()
         .map(|toast| {
@@ -588,13 +596,15 @@ fn render_toasts_overlay(toasts: &[ToastItem], palette: NachoPalette) -> impl In
                 )
         })
         .collect();
-    v_flex()
-        .absolute()
-        .bottom(px(20.))
-        .right(px(20.))
-        .items_end()
-        .gap_2()
-        .children(cards)
+    let overlay = v_flex().absolute().items_end().gap_2().children(cards);
+    if viewport.single_pane() {
+        overlay
+            .top(px(50.))
+            .right(px(10.))
+            .max_w(px(viewport.popup_width()))
+    } else {
+        overlay.bottom(px(20.)).right(px(20.))
+    }
 }
 
 fn render_startup_error_banner(err: &str, palette: NachoPalette) -> impl IntoElement {

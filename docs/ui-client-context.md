@@ -53,6 +53,12 @@ Bounds (`min_width`, `max_width`, `min_height`, `max_height`) are inclusive logi
 
 Use `hidden: Some(true)` for redundant details such as a breadcrumb prefix, not the only entry point to an action. The [conversation and settings headers](../plugins/ui-conversation/src/nodes/header.rs) keep the current title and controls on one line without rebuilding a different tree. The [composer](../plugins/ui-conversation/src/chat/composer.rs) can omit a passive status strip on short screens, but keeps workspace and runtime choices when needed.
 
+## Name compact destinations
+
+A plugin can mark a keyed `UiNode::Box` with `NodeStyle.compact_pane`. Supply a concise destination label and a distinct icon in `CompactPane`, not a screen position. For example, the [shell](../plugins/ui-shell/src/nodes.rs) supplies Threads and names its main destination Chat, Plugins or Settings. The [workbench](../plugins/ui-workbench/src/nodes.rs) contributes Tools only when present. Use `primary_selection` on the primary pane to return there when the underlying selection changes. Keep the box key stable across resizes.
+
+The [GPUI dock](../crates/nacho-gpui/src/render_layout/responsive/navigation.rs) uses those same labels and icons for touch, keyboard and accessibility. Its highlight moves independently of the tap targets and snaps into place on resize, pane count changes or reduced motion. It reserves space below the active pane, or beside it in short landscape windows. Wide layouts show the panes directly.
+
 ## Read a hint
 
 `render_ui` at the registry level accepts `UiRenderReq`, which has an optional `client_context`. For a shell slot or a `ui_action` call, use `UiClientRequest<T>`. Its request fields are flattened: `client_context` is a sibling of `slot` or `payload`, never part of the action payload.

@@ -47,7 +47,7 @@ where
         .into_any_element()
 }
 
-fn ease_out(t: f32) -> f32 {
+pub(crate) fn ease_out(t: f32) -> f32 {
     1. - (1. - t).powi(3)
 }
 

@@ -657,7 +657,9 @@ impl NachoApp {
             self.close_lightbox(cx);
             return true;
         }
-        self.dismiss(cx) || self.layers.dismissal().is_some() || self.return_to_primary_pane(cx)
+        self.dismiss(cx)
+            || self.layers.dismissal().is_some()
+            || self.return_to_primary_pane(window, cx)
     }
 
     fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {

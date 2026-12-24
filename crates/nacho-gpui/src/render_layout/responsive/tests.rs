@@ -141,8 +141,9 @@ fn widths(cx: &mut VisualTestContext) -> [f32; 3] {
         [0xff0000, 0x00ff00, 0x0000ff].map(|color| {
             quads
                 .iter()
-                .find(|q| q.background.as_solid() == Some(rgb(color).into()))
-                .map_or(0., |q| q.bounds.size.width.as_f32() / window.scale_factor())
+                .filter(|q| q.background.as_solid() == Some(rgb(color).into()))
+                .map(|q| q.bounds.size.width.as_f32() / window.scale_factor())
+                .fold(0., f32::max)
         })
     })
 }
@@ -202,6 +203,7 @@ fn back_only_consumes_secondary_pane_navigation(cx: &mut TestAppContext) {
     assert_eq!(widths(cx), [0., 0., 360.]);
     assert!(back(cx));
     assert_eq!(widths(cx), [0., 360., 0.]);
+    assert!(cx.update(|window, cx| app.read(cx).focus_handle.is_focused(window)));
     assert!(!back(cx));
 }
 
@@ -349,4 +351,84 @@ fn landscape_rail_keeps_tabs_tappable_and_wide_panes_query_remaining_space(
     assert_eq!(widths(cx), [240., 400., 320.]);
     cx.simulate_resize(size(px(1200.), px(720.)));
     assert_eq!(widths(cx), [240., 640., 320.]);
+}
+
+#[gpui::test]
+fn dock_indicator_tracks_selected_slot_and_inherits_the_pane_surface(cx: &mut TestAppContext) {
+    let (_, cx) = mount(cx, layout("one"));
+    let indicator = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let scale = window.scale_factor();
+            window
+                .painted_quads()
+                .iter()
+                .find(|q| q.background.as_solid().is_none())
+                .map(|q| {
+                    (
+                        q.bounds.origin.x.as_f32() / scale,
+                        q.bounds.size.width.as_f32() / scale,
+                        q.bounds.size.height.as_f32() / scale,
+                    )
+                })
+                .unwrap()
+        })
+    };
+    for (x, index) in [(72., 0.), (285., 2.), (180., 1.)] {
+        cx.simulate_click(point(px(x), px(674.)), Default::default());
+        let (left, width, height) = indicator(cx);
+        assert!((left - (22.5 + 105. * index)).abs() < 1.);
+        assert_eq!((width, height), (105., 54.));
+    }
+    cx.simulate_click(point(px(71.), px(674.)), Default::default());
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let red = window
+            .painted_quads()
+            .iter()
+            .filter(|q| q.background.as_solid() == Some(rgb(0xff0000).into()))
+            .map(|q| q.bounds.size.height.as_f32() / window.scale_factor())
+            .sum::<f32>();
+        assert_eq!(red, 720.);
+    });
+    cx.simulate_resize(size(px(320.), px(366.)));
+    let (_, width, height) = indicator(cx);
+    assert!((96.0..=97.0).contains(&width));
+    assert_eq!(height, 48.);
+}
+
+#[gpui::test]
+fn four_destinations_keep_keyboard_and_pointer_targets_at_320(cx: &mut TestAppContext) {
+    let mut tree = serde_json::to_value(layout("one")).unwrap();
+    tree["children"].as_array_mut().unwrap().push(json!({
+        "type":"box", "style":{
+            "key":"extra","full_height":true,
+            "compact_pane":{"label":"More","icon":"list"}
+        }, "children":[{"type":"divider"}]
+    }));
+    let (app, cx) = mount(cx, serde_json::from_value(tree).unwrap());
+    cx.simulate_resize(size(px(320.), px(640.)));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let selected = |cx: &mut VisualTestContext, expected: &str| {
+        cx.update(|_, cx| assert_eq!(app.read(cx).pane_state.selected(), Some(expected)));
+    };
+    selected(cx, "b");
+    for (key, destination) in [("enter", "a"), ("space", "b")] {
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let keystroke =
+            cx.update(|_, cx| gpui::Keystroke::parse_with_os(key, cx.platform_info().os).unwrap());
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        selected(cx, destination);
+    }
+    for (x, key) in [(270., "extra"), (194., "c"), (55., "a"), (125., "b")] {
+        cx.simulate_click(point(px(x), px(598.)), Default::default());
+        selected(cx, key);
+    }
 }

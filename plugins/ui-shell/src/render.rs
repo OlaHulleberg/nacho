@@ -235,6 +235,27 @@ mod tests {
     }
 
     #[test]
+    fn compact_navigation_names_the_current_destination() {
+        for (view, name, icon) in [
+            ("chat", "Chat", "message-circle-more"),
+            ("settings", "Settings", "settings-2"),
+            ("plugins", "Plugins", "puzzle"),
+            ("extension", "Content", "panels-top-left"),
+        ] {
+            let slots = panes(&StudioState {
+                active_view: view.into(),
+                ..Default::default()
+            });
+            let identity = |index: usize| {
+                let pane = &slots[index].1;
+                (pane.label.as_str(), pane.icon.as_str())
+            };
+            assert_eq!(identity(0), ("Threads", "layers"));
+            assert_eq!(identity(1), (name, icon));
+        }
+    }
+
+    #[test]
     fn compact_metadata_keeps_desktop_slots_and_tracks_navigation() {
         let mut studio = StudioState::default();
         let initial = panes(&studio);

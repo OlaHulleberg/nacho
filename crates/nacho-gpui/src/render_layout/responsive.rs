@@ -1,17 +1,18 @@
 mod media;
+mod navigation;
+
+pub(crate) use navigation::with_navigation;
 
 use gpui::{
-    AnyElement, Edges, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, Role, SharedString, Size, StatefulInteractiveElement as _, Styled as _, Window, div,
-    px,
+    AnyElement, Edges, IntoElement, Pixels, Size, StatefulInteractiveElement as _, Styled as _,
+    Window, div, px,
 };
-use gpui_component::{h_flex, v_flex};
 use nacho_contracts::ui::{CompactPane, NodeStyle, UiNode, UiViewport};
 
 use crate::app::NachoApp;
 use crate::ui_renderer::RenderCtx;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) struct Viewport {
     insets: Edges<Pixels>,
     pub width: f32,
@@ -19,13 +20,18 @@ pub(crate) struct Viewport {
 }
 
 impl NachoApp {
-    pub(crate) fn return_to_primary_pane(&mut self, cx: &mut gpui::Context<Self>) -> bool {
+    pub(crate) fn return_to_primary_pane(
+        &mut self,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> bool {
         let state = &mut self.pane_state;
         if !state.viewport.single_pane() || state.primary.is_none() || state.active == state.primary
         {
             return false;
         }
         state.active.clone_from(&state.primary);
+        self.focus_handle.focus(window, cx);
         cx.notify();
         true
     }
@@ -120,7 +126,7 @@ impl Viewport {
             && self.single_pane()
             && self.width >= 520.
             && self.short()
-            && self.height >= 48. * count as f32 + 4.
+            && self.height >= 48. * count as f32 + 16.
     }
 
     pub fn short(self) -> bool {
@@ -225,6 +231,7 @@ pub struct PaneState {
     insets: Edges<Pixels>,
     pub(crate) viewport: Viewport,
     media_width: f32,
+    indicator: navigation::Indicator,
     active: Option<String>,
     primary: Option<String>,
     selection: Option<String>,
@@ -234,6 +241,7 @@ pub struct PaneState {
 pub(crate) struct Pane<'a> {
     key: &'a str,
     hint: &'a CompactPane,
+    style: &'a NodeStyle,
 }
 
 fn pane(node: &UiNode) -> Option<Pane<'_>> {
@@ -243,6 +251,7 @@ fn pane(node: &UiNode) -> Option<Pane<'_>> {
     Some(Pane {
         key: style.key.as_deref()?,
         hint: style.compact_pane.as_deref()?,
+        style,
     })
 }
 
@@ -330,113 +339,6 @@ impl Visibility<'_> {
 }
 
 const RAIL_WIDTH: f32 = 88.;
-
-pub(crate) fn with_navigation(
-    rctx: &mut RenderCtx<'_, '_>,
-    content: AnyElement,
-    panes: &[Pane<'_>],
-) -> AnyElement {
-    if panes.len() < 2 {
-        return content;
-    }
-    let viewport = rctx.viewport();
-    let rail = viewport.rail(panes.len());
-    let stacked = rail || viewport.width < 118. * panes.len() as f32;
-    let tabs = if rail {
-        v_flex().w(px(RAIL_WIDTH)).h_full().border_r_1()
-    } else {
-        h_flex().w_full().border_t_1()
-    };
-    let tabs = tabs
-        .flex_shrink_0()
-        .gap(px(4.))
-        .px(px(4.))
-        .py(px(if viewport.tight() || viewport.short() {
-            2.
-        } else {
-            4.
-        }))
-        .bg(rctx.palette.panel)
-        .border_color(rctx.palette.separator())
-        .children(panes.iter().map(|p| tab(rctx, *p, stacked, rail)));
-    let body = div().flex_1().min_w_0().min_h_0().child(content);
-    if rail {
-        h_flex()
-            .size_full()
-            .child(tabs)
-            .child(body.h_full())
-            .into_any_element()
-    } else {
-        v_flex()
-            .size_full()
-            .child(body.w_full())
-            .child(tabs)
-            .into_any_element()
-    }
-}
-
-fn tab_layout(stacked: bool, rail: bool) -> gpui::Div {
-    let tab = if stacked {
-        v_flex().gap(px(2.))
-    } else {
-        h_flex().gap(px(6.))
-    };
-    if rail {
-        tab.w_full().h(px(52.)).flex_shrink(1.).min_h(px(44.))
-    } else {
-        tab.flex_1().h(px(44.))
-    }
-}
-
-fn tab(rctx: &RenderCtx<'_, '_>, pane: Pane<'_>, stacked: bool, rail: bool) -> AnyElement {
-    let palette = rctx.palette;
-    let key = pane.key.to_owned();
-    let active = rctx.app.pane_state.selected() == Some(pane.key);
-    let fg = if active {
-        palette.accent
-    } else {
-        palette.muted
-    };
-    let mut tab = tab_layout(stacked, rail);
-    if active {
-        tab = tab.bg(palette.accent_soft);
-    }
-    tab.id(SharedString::from(format!("pane-tab-{key}")))
-        .focusable()
-        .tab_stop(true)
-        .role(Role::Tab)
-        .aria_label(pane.hint.label.clone())
-        .aria_selected(active)
-        .min_w_0()
-        .rounded(px(9.))
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_color(fg)
-        .hover(move |s| s.bg(palette.hover))
-        .active(move |s| s.bg(palette.pressed))
-        .focus_visible(move |s| s.shadow(vec![palette.ring()]))
-        .child(crate::render_controls::render_ui_icon(
-            &pane.hint.icon,
-            16.,
-            fg,
-        ))
-        .child(
-            div()
-                .min_w_0()
-                .max_w_full()
-                .truncate()
-                .text_size(px(12.))
-                .line_height(px(16.))
-                .font_weight(FontWeight::MEDIUM)
-                .child(pane.hint.label.clone()),
-        )
-        .on_click(rctx.cx.listener(move |app, _, _, cx| {
-            app.pane_state.active = Some(key.clone());
-            cx.notify();
-        }))
-        .into_any_element()
-}
 
 #[cfg(test)]
 mod tests;

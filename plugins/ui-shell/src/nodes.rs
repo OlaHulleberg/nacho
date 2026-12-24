@@ -36,8 +36,8 @@ pub(crate) fn rail(children: Vec<UiNode>, studio: &StudioState) -> Option<UiNode
     let mut rail = compose_rail(children, studio.sidebar_open)?;
     if let UiNode::Box { style, .. } = &mut rail {
         style.compact_pane = Some(Box::new(CompactPane {
-            label: "Sidebar".into(),
-            icon: "panel-left".into(),
+            label: "Threads".into(),
+            icon: "layers".into(),
             primary_selection: None,
         }));
     }
@@ -109,9 +109,15 @@ pub(crate) fn stage(studio: &StudioState, mut main: Vec<UiNode>, mut bar: Vec<Ui
     align_chrome(&mut main);
     let moves_content = main.iter_mut().any(prepare_column);
     let compact_pane = (!main.is_empty()).then(|| {
+        let (label, icon) = match view.as_str() {
+            crate::state::CHAT => ("Chat", "message-circle-more"),
+            "settings" => ("Settings", "settings-2"),
+            "plugins" => ("Plugins", "puzzle"),
+            _ => ("Content", "panels-top-left"),
+        };
         Box::new(CompactPane {
-            label: "Content".into(),
-            icon: "panels-top-left".into(),
+            label: label.into(),
+            icon: icon.into(),
             primary_selection: Some(format!(
                 "{view}:{:?}:{}",
                 studio.selected_session_id, studio.settings_tab
