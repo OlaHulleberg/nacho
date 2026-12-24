@@ -26,6 +26,7 @@ fn main() {
         let _ = fs::write(&destination, []);
         return;
     }
+    build_js_vm(&out_dir);
     let worker_dir = match env::var("CARGO_MANIFEST_DIR") {
         Ok(value) => PathBuf::from(value),
         Err(_) => std::process::exit(1),
@@ -60,4 +61,17 @@ fn main() {
 fn copy_artifact(source: &Path, destination: &Path) -> std::io::Result<()> {
     fs::copy(source, destination)?;
     Ok(())
+}
+
+fn build_js_vm(out_dir: &Path) {
+    println!("cargo:rerun-if-changed=js-vm");
+    println!("cargo:rerun-if-changed=../../codemode/src/javascript/runtime.js");
+    let status = Command::new("node")
+        .arg("js-vm/build.mjs")
+        .arg(out_dir)
+        .status();
+    if !matches!(status, Ok(value) if value.success()) {
+        eprintln!("failed to bundle QuickJS (requires node and npm)");
+        std::process::exit(1);
+    }
 }
