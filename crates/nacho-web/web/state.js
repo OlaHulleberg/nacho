@@ -4,7 +4,7 @@
  *
  * @typedef {{ value: string, dirty: boolean, error?: string, revision?: number, selection?: [number, number, "forward" | "backward" | "none"] }} FieldState
  * @typedef {{ pinned: boolean, tail: boolean, count: number, nearStartFired: boolean, nearEndFired: boolean, nearStartKey: string | null, nearStartAt: number }} ScrollState
- * @typedef {{ attachment: ImageAttachment, url: string }} PendingImage
+ * @typedef {{ attachment: ImageAttachment, url: string, reading?: boolean }} PendingImage
  * @typedef {{ src: string, name: string, sizeBytes?: number }} LightboxEntry
  * @typedef {{ entries: LightboxEntry[], index: number, view: import("./lightbox.js").LightboxViewport, binding?: { paint: () => void, dispose: () => void } }} LightboxState
  * @typedef {{ id: string, items: DropdownItem[], x: number, y: number }} ContextMenuState

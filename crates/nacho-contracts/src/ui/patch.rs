@@ -250,7 +250,7 @@ fn apply_in_children(node: &mut UiNode, op: &UiPatchOp) -> bool {
     }
 }
 
-fn node_id(node: &UiNode) -> Option<&str> {
+pub(super) fn node_id(node: &UiNode) -> Option<&str> {
     match node {
         UiNode::Clickable { id, .. }
         | UiNode::Scroll { id, .. }

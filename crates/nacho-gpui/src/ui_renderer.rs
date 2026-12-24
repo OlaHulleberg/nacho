@@ -78,6 +78,8 @@ pub fn render_ui_root(
 }
 
 pub fn render_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
+    let preview = rctx.app.previews.project(node);
+    let node = preview.as_ref().unwrap_or(node);
     match node {
         UiNode::Box { .. }
         | UiNode::Clickable { .. }

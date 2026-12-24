@@ -211,8 +211,13 @@ impl NachoApp {
                     entry.size_bytes = att.size_bytes;
                     entry.attachment = Some(att);
                 }
-            } else {
-                items.retain(|item| item.local_id != local_id);
+            } else if let Some(index) = items.iter().position(|item| item.local_id == local_id) {
+                let name = items.remove(index).name;
+                self.push_toast(
+                    format!("Could not attach {name}. Please try again."),
+                    true,
+                    cx,
+                );
             }
         }
         cx.notify();

@@ -1,3 +1,4 @@
+import { capturePreview, exitKey } from "./render/preview.js";
 import { capturePositions, settleExits, TextPlayback } from "./render/motion.js";
 import { h } from "./render/h.js";
 import { applyPatchOps } from "./patch.js";
@@ -134,8 +135,11 @@ export function boot(transport, options = {}) {
     schedule(false);
   };
 
+  /** @type {Map<string, import("./render/preview.js").Preview>} */
+  const previews = new Map();
   /** @type {RenderCtx} */
   const ctx = {
+    previews,
     state,
     textPlayback,
     viewport: readViewport(win),
@@ -215,35 +219,6 @@ export function boot(transport, options = {}) {
         return { el, spec };
       }
     } catch {}
-    return null;
-  };
-
-  /**
-   * @param {string} surfaceId
-   * @param {string} service
-   * @param {string} actionId
-   * @returns {{ el: HTMLElement, spec: { kind?: string, duration_ms?: number, collapse?: boolean } } | null}
-   */
-  const findOptimisticExit = (surfaceId, service, actionId) => {
-    if (typeof mount.querySelector !== "function") return null;
-    if (surfaceId) {
-      const esc = typeof globalThis.CSS?.escape === "function" ? globalThis.CSS.escape(surfaceId) : surfaceId.replace(/"/g, '\\"');
-      const target = mount.querySelector(`[data-surface-id="${esc}"]`);
-      if (target) {
-        let cur = target.parentElement;
-        while (cur && cur !== mount) {
-          const hit = matchExitEl(/** @type {HTMLElement} */ (cur), service, actionId);
-          if (hit) return hit;
-          cur = cur.parentElement;
-        }
-        return null;
-      }
-    }
-    if (typeof mount.querySelectorAll !== "function") return null;
-    for (const candidate of mount.querySelectorAll("[data-exit-spec]")) {
-      const hit = matchExitEl(/** @type {HTMLElement} */ (candidate), service, actionId);
-      if (hit) return hit;
-    }
     return null;
   };
 
@@ -427,7 +402,15 @@ export function boot(transport, options = {}) {
     const isLiveAction = LIVE_PROGRESS_ACTIONS.has(req.action_id);
     const skipsGate = background || isLiveAction;
     const actionKey = typeof req.surface_id === "string" && req.surface_id.length > 0 ? req.surface_id : null;
-    const exitMatch = !background && actionKey ? findOptimisticExit(actionKey, req.service, req.action_id) : null;
+    const root = !background && snapshot?.root;
+    const preview = root ? capturePreview(root, req, deepEqual) : undefined;
+    if (preview) {
+      previews.set(preview.key, preview);
+      schedule(true);
+    }
+    const key = root && actionKey ? exitKey(root, req) : undefined;
+    const exiting = key && Array.from(mount.querySelectorAll("[data-exit-key]")).find((el) => el.getAttribute("data-exit-key") === key);
+    const exitMatch = exiting instanceof HTMLElement ? matchExitEl(exiting, req.service, req.action_id) : null;
     const restoreExit = exitMatch ? startOptimisticExit(exitMatch.el, exitMatch.spec) : null;
     if (actionKey) {
       state.pendingActions.add(actionKey);
@@ -478,7 +461,10 @@ export function boot(transport, options = {}) {
           return false;
         }
       }
-      if (sent && !unchanged) await fetchAndApply(true);
+      if (sent && !unchanged) {
+        if (outcome.res?.ok) await fetchAndApply(true);
+        else void fetchAndApply(true);
+      }
       const msg = outcome.res && typeof outcome.res.message === "string" ? outcome.res.message.trim() : "";
       if (msg && outcome.res?.ok === false && markInvalidField(state, req, outcome.res.data, msg)) {
         schedule(true);
@@ -495,6 +481,10 @@ export function boot(transport, options = {}) {
       }
       return accepted;
     } finally {
+      if (preview && previews.get(preview.key) === preview) {
+        previews.delete(preview.key);
+        schedule(true);
+      }
       if (ctx.submission === req) ctx.submission = null;
       if (actionKey) {
         clearSpinnerTimer(actionKey);
