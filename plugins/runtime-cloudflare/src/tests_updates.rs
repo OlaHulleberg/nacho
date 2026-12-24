@@ -287,6 +287,7 @@ fn cloud_updates_acquires_lease_deploys_and_finishes_verified() {
     assert_eq!(requests[0]["target_build_id"], "build-2");
     assert_eq!(requests[0]["target_sequence"], 2);
     assert_eq!(requests[0]["interactive"], false);
+    assert_eq!(requests[0]["wait_ms"], 15_000);
     assert!(requests[0]["device_name"]
         .as_str()
         .is_some_and(|name| !name.is_empty()));

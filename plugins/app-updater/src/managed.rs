@@ -130,6 +130,10 @@ impl Entry {
             && self.item.can_apply
             && self.item.remote_auto_update.is_none()
     }
+    pub fn actionable(&self) -> bool {
+        self.item.can_apply
+            && matches!(self.item.status, UpdateStatus::Available | UpdateStatus::Failed)
+    }
     fn checkable(&self) -> bool {
         !matches!(
             self.item.status,

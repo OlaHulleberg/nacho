@@ -17,8 +17,11 @@ pub(super) async fn reconcile<H: Host>(host: &H, pass: &mut Pass) -> Result<(), 
     } else {
         managed::list(host, false, owner.as_deref()).await
     };
+    let remote: Vec<Entry> = entries
+        .extract_if(.., |entry| entry.item.remote_auto_update == Some(true))
+        .collect();
     entries.retain(|entry| entry.item.remote_auto_update.is_none());
-    if entries.is_empty() {
+    if entries.is_empty() && remote.is_empty() {
         return Ok(());
     }
     progress(host, "Checking managed components…".into(), BTreeSet::new()).await;
@@ -32,7 +35,16 @@ pub(super) async fn reconcile<H: Host>(host: &H, pass: &mut Pass) -> Result<(), 
     for entry in entries.iter().filter(|e| e.item.category != "Runtime") {
         process(host, pass, entry).await?;
     }
+    check_remote(host, pass, &remote).await;
     Ok(())
+}
+
+async fn check_remote<H: Host>(host: &H, pass: &Pass, remote: &[Entry]) {
+    for entry in remote {
+        if pass.selects(&entry.key()) && entry.eligible() {
+            let _ = managed::request(host, entry, "check", true).await;
+        }
+    }
 }
 
 pub(super) async fn apply_available<H: Host>(host: &H, pass: &mut Pass) -> Result<(), HostError> {
@@ -119,6 +131,23 @@ pub(super) async fn retry_runtime<H: Host>(
     let entry = entries
         .iter()
         .find(|e| e.key() == key && e.retryable_runtime())
+        .ok_or_else(|| HostError::new("stale", "Check for updates again."))?;
+    let result = apply_ready(host, entry, false).await;
+    record(host, report, entry, result.clone());
+    result
+        .map(|_| Value::Null)
+        .map_err(|message| HostError::new("update_failed", message))
+}
+
+pub(super) async fn apply_component<H: Host>(
+    host: &H,
+    key: &str,
+    report: &mut Report,
+) -> Result<Value, HostError> {
+    let entries = managed::list(host, true, None).await;
+    let entry = entries
+        .iter()
+        .find(|e| e.key() == key && e.actionable())
         .ok_or_else(|| HostError::new("stale", "Check for updates again."))?;
     let result = apply_ready(host, entry, false).await;
     record(host, report, entry, result.clone());

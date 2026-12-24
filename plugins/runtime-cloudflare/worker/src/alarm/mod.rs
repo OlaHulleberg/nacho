@@ -311,6 +311,12 @@ impl Owner {
         let _ = self.storage.put(HEARTBEAT_KEY, at).await;
     }
 
+    pub(crate) async fn clear_turn_heartbeat(&self) {
+        self.last_turn.store(0, Ordering::Relaxed);
+        self.last_persisted_turn.store(0, Ordering::Relaxed);
+        let _ = self.storage.delete(HEARTBEAT_KEY).await;
+    }
+
     async fn is_turn_active(&self, at: u64) -> bool {
         let mut last = self.last_turn.load(Ordering::Relaxed);
         if last == 0
