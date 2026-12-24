@@ -811,6 +811,30 @@ impl NachoSessionDo {
         }
     }
 
+    fn fast_turn_status(
+        &self,
+        session_id: &str,
+        req: &Request,
+    ) -> Result<Option<Response>, KernelError> {
+        let url = req.url().map_err(worker_failure)?;
+        let child = query_str(&url, "child")
+            .or_else(|| query_str(&url, "session_id"))
+            .filter(|id| !id.trim().is_empty() && id != session_id);
+        let target = child.as_deref().unwrap_or(session_id);
+        if self.hub.is_root_session(target) {
+            return Ok(None);
+        }
+        let sql = self.state.storage().sql();
+        self.ensure_fast_tables(&sql)?;
+        if let Some(child_id) = child.as_deref()
+            && !fast_sql::is_descendant_subagent(&sql, session_id, child_id)?
+        {
+            return Ok(None);
+        }
+        let status = fast_sql::idle_turn_status(&sql, target)?;
+        Ok(Some(json_response(&status, 200)?))
+    }
+
     async fn try_fast_session(
         &self,
         session_id: &str,
@@ -820,34 +844,9 @@ impl NachoSessionDo {
         match (req.method().as_ref(), endpoint) {
             ("GET", "turn/stream") => Ok(Some(turns::sse_response(self.hub.attach(session_id))?)),
             ("GET", "events") => Ok(Some(self.fast_events(session_id, req)?)),
-            ("GET", "turn/status") => {
-                let url = req.url().map_err(worker_failure)?;
-                let child = query_str(&url, "child")
-                    .or_else(|| query_str(&url, "session_id"))
-                    .filter(|id| !id.trim().is_empty() && id != session_id);
-                if self.hub.is_root_session(session_id) {
-                    return Ok(None);
-                }
-                let sql = self.state.storage().sql();
-                self.ensure_fast_tables(&sql)?;
-                let target = if let Some(child_id) = child {
-                    let meta = crate::storage_do::read_kv(&sql, "sessions", &child_id)?
-                        .and_then(|v| serde_json::from_value::<nacho_contracts::session::SessionMeta>(v).ok());
-                    if meta.is_none_or(|m| !m.is_subagent()) {
-                        return Ok(None);
-                    }
-                    child_id
-                } else {
-                    session_id.to_owned()
-                };
-                let status = fast_sql::idle_turn_status(&sql, &target)?;
-                Ok(Some(json_response(&status, 200)?))
-            }
-            ("POST", "service/service.loop/followups_read") => {
+            ("GET", "turn/status") => self.fast_turn_status(session_id, req),
+            ("POST", "service/service.loop/followups_read") if self.role == Role::Session => {
                 let body: nacho_contracts::agent::FollowUpListReq = read_json(req).await?;
-                if body.session_id != session_id {
-                    return Ok(None);
-                }
                 let sql = self.state.storage().sql();
                 self.ensure_fast_tables(&sql)?;
                 let list = fast_sql::followups_read(&sql, &body.session_id)?;
