@@ -3,7 +3,6 @@ use nacho_contracts::llm::{ModelConfig, ReasoningEffort, ReasoningOption};
 use nacho_contracts::orchestration::{ListTaskViewsReq, ListTaskViewsRes};
 use nacho_contracts::providers::{KeySource, ProviderPreset, ProviderStateRes, ResolveModelRes};
 use nacho_contracts::services;
-use nacho_contracts::session::{CheckpointGetReq, CheckpointGetRes};
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -118,10 +117,7 @@ async fn resolve_session_model<H: Host>(
     if let Some(choice) = load_thread_model(host, session_id).await? {
         return Ok(Some(choice));
     }
-    if let Some(choice) = load_subagent_model(host, session_id).await {
-        return Ok(Some(choice));
-    }
-    Ok(load_checkpoint_model(host, session_id).await)
+    Ok(load_subagent_model(host, session_id).await)
 }
 
 async fn load_subagent_model<H: Host>(host: &H, session_id: &str) -> Option<ThreadModel> {
@@ -145,28 +141,6 @@ async fn load_subagent_model<H: Host>(host: &H, session_id: &str) -> Option<Thre
         model,
         reasoning_effort: task.reasoning_effort,
         reasoning_effort_value: None,
-    })
-}
-
-async fn load_checkpoint_model<H: Host>(host: &H, session_id: &str) -> Option<ThreadModel> {
-    let req = CheckpointGetReq {
-        session_id: session_id.to_owned(),
-    };
-    let res: CheckpointGetRes = call_json(host, services::SESSION, "get_checkpoint", &req)
-        .await
-        .ok()?;
-    let cfg = res.checkpoint?.get("model_config")?.clone();
-    let model_cfg: ModelConfig = serde_json::from_value(cfg).ok()?;
-    let provider_id = model_cfg.provider.trim().to_owned();
-    let model = model_cfg.model.trim().to_owned();
-    if provider_id.is_empty() || model.is_empty() {
-        return None;
-    }
-    Some(ThreadModel {
-        provider_id,
-        model,
-        reasoning_effort: model_cfg.reasoning_effort,
-        reasoning_effort_value: model_cfg.reasoning_effort_value,
     })
 }
 
@@ -224,26 +198,6 @@ fn apply_overlay_reasoning(state: &mut ProviderStateRes, choice: &ThreadModel) {
     );
 }
 
-fn normalize_overlay_choice(
-    state: &ProviderStateRes,
-    mut choice: ThreadModel,
-) -> ThreadModel {
-    let preset = state
-        .providers
-        .iter()
-        .find(|p| p.id == choice.provider_id)
-        .or_else(|| {
-            state
-                .providers
-                .iter()
-                .find(|p| p.protocol == choice.provider_id)
-        });
-    if let Some(matched) = preset {
-        choice.provider_id = matched.id.clone();
-    }
-    choice
-}
-
 fn overlay_levels(options: &[ReasoningOption]) -> Vec<ReasoningEffort> {
     let mut levels = Vec::new();
     for option in options {
@@ -257,7 +211,6 @@ fn overlay_levels(options: &[ReasoningOption]) -> Vec<ReasoningEffort> {
 }
 
 async fn overlay_model<H: Host>(host: &H, state: &mut ProviderStateRes, choice: ThreadModel) {
-    let choice = normalize_overlay_choice(state, choice);
     let same_provider = state.active_provider_id == choice.provider_id;
     if same_provider && state.active_model == choice.model {
         apply_overlay_reasoning(state, &choice);

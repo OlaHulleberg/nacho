@@ -35,7 +35,9 @@ export function deviceModel() {
         });
         return new Response(stream, { headers: { "content-type": "text/event-stream" } });
       }
-      const message = { role: "assistant", content: "Image received" };
+      const prompt = body.messages.at(-1).content;
+      const content = typeof prompt === "string" ? "Reply: " + prompt : "Image received";
+      const message = { role: "assistant", content };
       return Response.json({ choices: [{ message, finish_reason: "stop" }] });
     },
   };
@@ -229,6 +231,33 @@ async function exerciseApproval(phone, call, token) {
   assert.equal((await phone.post(action(button))).ok, false);
 }
 
+function readyComposer(page) {
+  assert.ok(thread(page, second).active);
+  const send = composer(page);
+  assert.equal(send.supports_attachments, true);
+  assert.ok(JSON.stringify(page.root).includes("conv-send"));
+  assert.ok(!JSON.stringify(page.root).includes("Connect a model"));
+  return send;
+}
+
+async function exerciseInheritedModel(phone, peer, model, call, token) {
+  await peer.act(thread(await peer.snapshot(), second));
+  for (const [device, prompt] of [[phone, "Plan beds"], [peer, "Pick seeds"]]) {
+    await device.act(readyComposer(await device.snapshot()), { fields: { prompt } });
+    assert.ok(model.calls.some(body => body.model === "gpt-4.1" && body.messages.at(-1).content === prompt));
+    for (const client of [phone, peer]) {
+      const page = await eventually("reply on both devices", async () => {
+        const current = await client.snapshot();
+        return JSON.stringify(current.root).includes("Reply: " + prompt) && !composer(current).submit_bindings && current;
+      });
+      readyComposer(page);
+    }
+    const { threads } = await call("/sync/changes?after_rev=0", token);
+    assert.ok(!threads.find(t => t.session_id === second).model_json);
+  }
+  await peer.act(thread(await peer.snapshot(), first));
+}
+
 async function exerciseSend(phone, page, model, events) {
   const initial = composer(page);
   assert.equal(initial.service, "service.ui.conversation");
@@ -351,9 +380,10 @@ export async function exerciseDeviceUi(call, token, other, model) {
   const page = await exerciseSelection(phone, peer, other.device_id);
   await exerciseContext(asClient, phone, page, other.device_id);
   await exerciseApproval(phone, call, token);
-  await exerciseSend(phone, page, model, events);
+  await exerciseInheritedModel(phone, peer, model, call, token);
+  await exerciseSend(phone, await phone.snapshot(), model, events);
   await exerciseRunning(phone, model, events);
   await exerciseCreation(phone, peer, events, call, other.device_token);
   await exerciseImportedThread(phone, call, other.device_token);
-  console.log("Device UI: client context, isolation, approvals, image turn, live controls and archive passed");
+  console.log("Device UI: client context, isolation, approvals, inherited and explicit models, image turn, live controls and archive passed");
 }

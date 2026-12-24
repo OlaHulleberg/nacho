@@ -19,6 +19,7 @@ use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::SERVICE;
 
+mod inherited_model;
 mod remote;
 
 #[derive(Default)]
@@ -28,6 +29,7 @@ struct FakeHost {
     store: Mutex<BTreeMap<(String, String), Value>>,
     sessions: Mutex<Vec<SessionMeta>>,
     events: Mutex<BTreeMap<String, Vec<SessionEvent>>>,
+    checkpoint: Option<Value>,
     providers: Mutex<Value>,
     projects: Mutex<Value>,
     project_files: Mutex<Value>,
@@ -71,6 +73,7 @@ impl FakeHost {
             (services::SESSION, "create_session") => self.create_session(input),
             (services::SESSION, "fork_session") => self.fork_session(input),
             (services::SESSION, "get_events") => self.get_events(input),
+            (services::SESSION, "get_checkpoint") => Ok(json!({ "checkpoint": self.checkpoint })),
             (services::WORKSPACE, "snapshot") => Ok(json!({ "files": {} })),
             (services::KERNEL_CONTROL, "status") => Ok(self.kernel()),
             (services::KERNEL_CONTROL, "enable_plugin") => Ok(json!({ "enabled": true })),
