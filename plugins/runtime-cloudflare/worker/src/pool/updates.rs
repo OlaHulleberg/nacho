@@ -16,7 +16,7 @@ pub(crate) const ACP_UI: &str = "service.ui.acp_remote";
 const UPDATE_NAMESPACE: &str = "pool_updates";
 const HELD_KEY: &str = "held";
 const LAST_IDLE_KEY: &str = "last_idle_ms";
-const IDLE_COOLDOWN_MS: u64 = 15_000;
+const IDLE_COOLDOWN_MS: u64 = 120_000;
 const DRAIN_TIMEOUT_MS: u64 = 180_000;
 const MANUAL_DRAIN_WAIT_MS: u64 = 25_000;
 
