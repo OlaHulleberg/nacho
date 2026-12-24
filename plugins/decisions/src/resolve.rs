@@ -226,7 +226,7 @@ fn matches_session(record: &DecisionRecord, session_id: Option<&str>) -> bool {
     record.request.session_id == session_id || record.request.root_session_id == session_id
 }
 
-async fn save_update<H: Host>(
+pub(crate) async fn save_update<H: Host>(
     host: &H,
     old: &DecisionRecord,
     record: &DecisionRecord,
@@ -275,8 +275,10 @@ fn updated_selection(
     option_id: &str,
 ) -> Result<Vec<String>, HostError> {
     match input {
-        DecisionInput::SingleChoice { options } => {
-            ensure_option(options, option_id)?;
+        DecisionInput::SingleChoice { options, allow_text } => {
+            if !allow_text || !option_id.is_empty() {
+                ensure_option(options, option_id)?;
+            }
             Ok(vec![option_id.to_owned()])
         }
         DecisionInput::MultiChoice {
@@ -494,7 +496,12 @@ fn format_answers(steps: &[DecisionStep], answers: &[DecisionStepAnswer]) -> Str
         let value = match (&step.input, answer) {
             (DecisionInput::SingleChoice { .. }, Some(answer))
             | (DecisionInput::MultiChoice { .. }, Some(answer)) => {
-                if answer.selected.is_empty() {
+                if let Some(text) = &answer.text
+                    && answer.selected.is_empty()
+                    && matches!(step.input, DecisionInput::SingleChoice { allow_text: true, .. })
+                {
+                    text.clone()
+                } else if answer.selected.is_empty() {
                     "(no answer)".to_owned()
                 } else {
                     answer.selected.join(", ")
@@ -673,60 +680,64 @@ async fn finish_handler_error<H: Host>(
     Ok(finish_tool_binding(host, record).await)
 }
 
+pub(crate) fn uses_text(step: &DecisionStep, answer: Option<&DecisionStepAnswer>) -> bool {
+    match &step.input {
+        DecisionInput::Text { .. } => true,
+        DecisionInput::SingleChoice {
+            allow_text: true, ..
+        } => answer.is_some_and(|a| a.text.is_some() || a.selected.iter().any(String::is_empty)),
+        _ => false,
+    }
+}
+
 fn build_step_answer(
     record: &DecisionRecord,
     step: &DecisionStep,
     request: &DecisionNextReq,
 ) -> DecisionStepAnswer {
-    match &step.input {
-        DecisionInput::SingleChoice { .. } | DecisionInput::MultiChoice { .. } => {
-            let selected = record
-                .answers
-                .iter()
-                .find(|answer| answer.step_id == step.id)
+    let previous = record
+        .answers
+        .iter()
+        .find(|answer| answer.step_id == step.id);
+    if !uses_text(step, previous) {
+        return DecisionStepAnswer {
+            step_id: step.id.clone(),
+            selected: previous
                 .map(|answer| answer.selected.clone())
-                .unwrap_or_default();
-            DecisionStepAnswer {
-                step_id: step.id.clone(),
-                selected,
-                text: None,
-            }
-        }
-        DecisionInput::Text { default_value, .. } => {
-            let value = request
-                .text
-                .as_deref()
+                .unwrap_or_default(),
+            text: None,
+        };
+    }
+    let default_value = match &step.input {
+        DecisionInput::Text { default_value, .. } => default_value.clone(),
+        _ => None,
+    };
+    let value = request
+        .text
+        .as_deref()
+        .map(str::to_owned)
+        .or_else(|| {
+            request
+                .fields
+                .get(step_field_id(&record.id, &step.id))
+                .and_then(Value::as_str)
                 .map(str::to_owned)
-                .or_else(|| {
-                    request
-                        .fields
-                        .get(step_field_id(&record.id, &step.id))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .or_else(|| {
-                    request
-                        .fields
-                        .get(&step.id)
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .or_else(|| {
-                    record
-                        .answers
-                        .iter()
-                        .find(|answer| answer.step_id == step.id)
-                        .and_then(|answer| answer.text.clone())
-                })
-                .or_else(|| default_value.clone())
-                .unwrap_or_default();
-            let trimmed = value.trim().to_owned();
-            DecisionStepAnswer {
-                step_id: step.id.clone(),
-                selected: Vec::new(),
-                text: (!trimmed.is_empty()).then_some(trimmed),
-            }
-        }
+        })
+        .or_else(|| {
+            request
+                .fields
+                .get(&step.id)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .or_else(|| previous.and_then(|answer| answer.text.clone()))
+        .or(default_value)
+        .unwrap_or_default();
+    let trimmed = value.trim().to_owned();
+    DecisionStepAnswer {
+        step_id: step.id.clone(),
+        selected: Vec::new(),
+        text: (!trimmed.is_empty()).then_some(trimmed),
     }
 }
 
@@ -736,7 +747,14 @@ pub(crate) fn step_field_id(request_id: &str, step_id: &str) -> String {
 
 fn validate_step_answer(step: &DecisionStep, answer: &DecisionStepAnswer) -> Result<(), HostError> {
     match &step.input {
-        DecisionInput::SingleChoice { options } => validate_single(options, &answer.selected),
+        DecisionInput::SingleChoice {
+            allow_text: true, ..
+        } if answer.selected.is_empty()
+            && answer.text.as_ref().is_some_and(|s| !s.trim().is_empty()) =>
+        {
+            Ok(())
+        }
+        DecisionInput::SingleChoice { options, .. } => validate_single(options, &answer.selected),
         DecisionInput::MultiChoice {
             options,
             min,
@@ -864,8 +882,14 @@ fn questionnaire_steps(record: &DecisionRecord) -> Result<&[DecisionStep], HostE
 
 async fn finish_tool_binding<H: Host>(host: &H, record: DecisionRecord) -> DecisionRecord {
     let binding = record.request.tool.clone();
-    let result = record_to_tool_result(&record);
-    match resolve_tool_binding(host, binding.as_ref(), result).await {
+    let delivery = if let Some(tool) = &binding
+        && let Some(mode) = tool.question
+    {
+        crate::questions::deliver(host, &record, tool, mode).await
+    } else {
+        resolve_tool_binding(host, binding.as_ref(), record_to_tool_result(&record)).await
+    };
+    match delivery {
         Ok(()) => record,
         Err(error) => fail_delivery(host, record, &error).await,
     }

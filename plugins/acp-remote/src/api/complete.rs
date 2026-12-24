@@ -64,6 +64,7 @@ async fn submit<H: Host>(
     harness.disable_default_tools = true;
     let catalog = grant.catalog.take().unwrap_or_default();
     let req = AcpProxyTurnReq {
+        question_mode: Default::default(),
         ephemeral: true,
         fresh: true,
         session_id: String::new(),

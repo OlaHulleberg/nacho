@@ -17,6 +17,7 @@ async fn steering_requires_auth_and_retries_do_not_inject_twice() {
     let (cancel, _rx) = oneshot::channel();
     let _reader = state.register_turn(&req, cancel).await;
     let input = ExternalSteerReq {
+        answers: None,
         session_id: req.session_id.clone(),
         turn_id: req.turn_id,
         id: "m".into(),

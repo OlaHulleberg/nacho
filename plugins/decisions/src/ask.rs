@@ -1,5 +1,6 @@
 use nacho_contracts::decision::{
-    CreateDecisionReq, DecisionKind, DecisionRequest, DecisionStep, DecisionToolBinding, ListDecisionsReq,
+    CreateDecisionReq, DecisionKind, DecisionRecord, DecisionRequest, DecisionStep,
+    DecisionToolBinding, ExternalQuestion, ListDecisionsReq,
 };
 use nacho_contracts::llm::ToolDef;
 use nacho_contracts::services;
@@ -58,19 +59,55 @@ pub(crate) async fn invoke_tool<H: Host>(
         ));
     }
     let args: AskUserArgs = decode(request.arguments)?;
-    let (root_session_id, thread_title) = session_display(host, &request.session_id).await;
     let invocation = request.invocation.unwrap_or_default();
     let binding = DecisionToolBinding {
         session_id: request.session_id.clone(),
         call_id: invocation.call_id.unwrap_or_default(),
         turn_id: invocation.turn_id,
         external: invocation.external,
+        question: None,
     };
     if let Some(existing) = find_existing(host, &binding).await? {
         return Ok(pending_result(&existing));
     }
+    let record = create(host, args, binding, None, None).await?;
+    Ok(pending_result(&record))
+}
+
+pub(crate) async fn external(
+    host: &impl Host,
+    session_id: String,
+    question: ExternalQuestion,
+) -> Result<(), HostError> {
+    let args = AskUserArgs {
+        title: "Question from the agent".to_owned(),
+        summary: String::new(),
+        detail: String::new(),
+        icon: None,
+        submit_label: Some("Send answer".to_owned()),
+        steps: question.steps,
+    };
+    let binding = DecisionToolBinding {
+        session_id,
+        call_id: question.id.clone(),
+        turn_id: Some(question.turn_id),
+        external: true,
+        question: Some(question.delivery),
+    };
+    create(host, args, binding, Some(question.id), question.ttl_ms).await?;
+    Ok(())
+}
+
+async fn create(
+    host: &impl Host,
+    args: AskUserArgs,
+    binding: DecisionToolBinding,
+    id: Option<String>,
+    ttl_ms: Option<u64>,
+) -> Result<DecisionRecord, HostError> {
+    let (root_session_id, thread_title) = session_display(host, &binding.session_id).await;
     let decision_request = DecisionRequest {
-        session_id: request.session_id,
+        session_id: binding.session_id.clone(),
         root_session_id,
         thread_title,
         plugin_id: Some(ID.to_owned()),
@@ -79,7 +116,9 @@ pub(crate) async fn invoke_tool<H: Host>(
         summary: args.summary,
         detail: args.detail,
         review: Vec::new(),
-        inbox_label: None,
+        inbox_label: binding
+            .question
+            .and_then(|_| args.steps.first().map(|step| step.title.clone())),
         warning: None,
         kind: DecisionKind::Questionnaire {
             steps: args.steps,
@@ -87,17 +126,16 @@ pub(crate) async fn invoke_tool<H: Host>(
         },
         handler: Default::default(),
         tool: Some(binding),
-        ttl_ms: None,
+        ttl_ms,
     };
-    let record = resolve::create_record(
+    resolve::create_record(
         host,
         CreateDecisionReq {
-            id: None,
+            id,
             request: decision_request,
         },
     )
-    .await?;
-    Ok(pending_result(&record))
+    .await
 }
 
 async fn find_existing<H: Host>(
