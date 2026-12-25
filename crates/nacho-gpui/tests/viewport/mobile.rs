@@ -44,6 +44,7 @@ impl UiBackend for Mobile {
 struct Phone {
     app: Entity<NachoApp>,
     bottom: f32,
+    session_action: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 impl Render for Phone {
@@ -87,8 +88,17 @@ fn mount(cx: &mut TestAppContext) -> (Entity<Phone>, &mut VisualTestContext) {
     });
     let mut view = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let app = cx.new(|cx| NachoApp::with_backend(runtime, backend, window, cx));
-        let phone = cx.new(|_| Phone { app, bottom: 24. });
+        let session_action = std::rc::Rc::new(std::cell::Cell::new(false));
+        let clicked = session_action.clone();
+        let app = cx.new(|cx| {
+            NachoApp::with_backend(runtime, backend, window, cx)
+                .with_session_action("Local action", "log-out", move |_, _, _| clicked.set(true))
+        });
+        let phone = cx.new(|_| Phone {
+            app,
+            bottom: 24.,
+            session_action,
+        });
         view = Some(phone.clone());
         Root::new(phone, window, cx)
     });
@@ -172,6 +182,17 @@ fn navigate(
 }
 
 #[gpui::test]
+fn drawer_footer_runs_only_the_local_session_action(cx: &mut TestAppContext) {
+    let (phone, cx) = mount(cx);
+    let app = cx.update(|_, cx| phone.read(cx).app.clone());
+    navigate(&app, cx, "open", json!({"key":"shell-rail"}));
+    assert!(!cx.update(|_, cx| phone.read(cx).session_action.get()));
+    cx.simulate_click(gpui::point(px(90.), px(867.)), Default::default());
+    assert!(cx.update(|_, cx| phone.read(cx).session_action.get()));
+    assert!(cx.update(|_, cx| app.read(cx).pending_actions.is_empty()));
+}
+
+#[gpui::test]
 fn system_back_retraces_thread_and_settings_navigation_then_propagates(cx: &mut TestAppContext) {
     let (phone, cx) = mount(cx);
     let app = cx.update(|_, cx| phone.read(cx).app.clone());
@@ -192,7 +213,10 @@ fn system_back_retraces_thread_and_settings_navigation_then_propagates(cx: &mut 
     };
     let drawer = |cx: &mut VisualTestContext| {
         cx.update(|_, cx| {
-            app.read(cx).layers.dismissal().is_some_and(|req| req.service == "client.pane")
+            app.read(cx)
+                .layers
+                .dismissal()
+                .is_some_and(|req| req.service == "client.pane")
         })
     };
     assert!(!back(cx));

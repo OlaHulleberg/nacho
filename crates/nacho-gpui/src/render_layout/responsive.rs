@@ -273,6 +273,7 @@ pub struct PaneState {
     primary: Option<String>,
     selection: Option<String>,
     drawer_origin: Option<String>,
+    pub(crate) session_action: Option<Box<dyn Fn(crate::theme::NachoPalette) -> AnyElement>>,
 }
 
 #[derive(Clone, Copy)]

@@ -148,7 +148,6 @@ pub struct DropdownState {
 pub struct NachoApp {
     pub runtime: Arc<tokio::runtime::Runtime>,
     session: Session,
-    session_action: Option<Box<dyn Fn(NachoPalette) -> gpui::AnyElement>>,
     refresh: RefreshState,
     pub connection: ConnectionStatus,
     pub ui: UiSnapshot,
@@ -225,7 +224,7 @@ impl NachoApp {
         on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
     ) -> Self {
         let on_click = std::rc::Rc::new(on_click);
-        self.session_action = Some(Box::new(move |palette| {
+        self.pane_state.session_action = Some(Box::new(move |palette| {
             let click = on_click.clone();
             h_flex()
                 .id("session-action")
@@ -251,7 +250,10 @@ impl NachoApp {
     }
 
     pub(crate) fn session_action(&self) -> Option<gpui::AnyElement> {
-        self.session_action.as_ref().map(|render| render(self.palette))
+        self.pane_state
+            .session_action
+            .as_ref()
+            .map(|render| render(self.palette))
     }
 
     pub(crate) fn backend(&self) -> Option<UiClient> {
@@ -419,7 +421,6 @@ impl NachoApp {
             text_view_tick: 0,
             virtual_scrolls: HashMap::new(),
             pane_state: Default::default(),
-            session_action: None,
             split_ratios: HashMap::new(),
             width_drag: None,
             pending_widths: HashMap::new(),
