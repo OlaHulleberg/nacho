@@ -53,6 +53,17 @@ impl DeviceUi {
         self.index().list(namespace, prefix)
     }
 
+    pub(crate) async fn history_tail(
+        &self,
+        caller: Option<&str>,
+        query: nacho_contracts::storage::LogTailQuery,
+    ) -> Result<Payload, KernelError> {
+        let id = super::history::probe(&self.index(), caller, &query)?;
+        let body = json!({"session_id":id, "method":"history_tail"});
+        let seq = self.peers.post_session(id, super::LIVE_PATH, &body).await?;
+        Payload::json(&super::history::sequence(seq))
+    }
+
     async fn mutate(&self, method: &str, input: &Value) -> Result<Payload, KernelError> {
         let id = input["id"]
             .as_str()
@@ -117,6 +128,13 @@ impl DeviceUi {
         };
         let id = input[key].as_str().ok_or_else(invalid)?;
         self.require(id)?;
+        if service == services::SESSION && method == "get_events" && input["before_seq"].is_u64() {
+            let mut body = input.clone();
+            body["method"] = json!("history_before");
+            let response: Box<serde_json::value::RawValue> =
+                self.peers.post_session(id, super::LIVE_PATH, &body).await?;
+            return Payload::json(&response);
+        }
         let path = format!("/sessions/{id}/service/{service}/{method}");
         let response: Value = self.peers.post_session(id, &path, &input).await?;
         Payload::json(&response)

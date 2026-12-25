@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-fn page() -> Page {
+mod history;
+
+pub(super) fn page() -> Page {
     serde_json::from_value(json!({
         "rev":3,"threads":[
             {"id":"a","title":"First on cloud","model_json":"{\"model\":\"vision\"}","project_id":"work"},
@@ -100,6 +102,7 @@ fn decision_target_is_unique_and_bound_to_the_original_session() {
 #[derive(Default)]
 struct Fixture {
     index: Index,
+    history: Option<Mutex<history::Transcript>>,
     kv: Mutex<BTreeMap<(String, String), Value>>,
 }
 
@@ -162,14 +165,23 @@ impl PluginInstance for Fixture {
         })
     }
 
-    fn invoke_service<'a>(
+    fn invoke_service_with_caller<'a>(
         &'a self,
+        caller: &'a nacho_kernel::Caller,
         service: &'a str,
         method: &'a str,
         input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             match (service, method) {
+                (services::STORAGE, "log_tail") | (services::SESSION, "get_events")
+                    if let Some(trace) = &self.history =>
+                {
+                    trace
+                        .lock()
+                        .unwrap()
+                        .read(&self.index, caller.plugin_id(), method, input)
+                }
                 (services::STORAGE, _) => self.storage(method, input.parse_json()?),
                 (services::SESSION, "list_sessions") => Payload::json(&self.index.sessions()),
                 (services::SESSION, "get_events") => {
@@ -201,12 +213,10 @@ async fn call<T: DeserializeOwned>(kernel: &Kernel, method: &str, body: Value) -
         .unwrap()
 }
 
-async fn plugin_flow() {
+async fn mounted(fixture: Arc<Fixture>) -> Kernel {
     let kernel = Kernel::new();
-    let mut fixture = Fixture::default();
-    fixture.index.apply(page());
     let plugins: Vec<Arc<dyn PluginInstance>> = vec![
-        Arc::new(fixture),
+        fixture,
         Arc::new(nacho_ui_registry::UiRegistryNativePlugin::new()),
         Arc::new(nacho_ui_theme_obsidian::ThemeObsidianNativePlugin::new()),
         Arc::new(nacho_ui_shell::ShellNativePlugin::new()),
@@ -219,6 +229,13 @@ async fn plugin_flow() {
             .await
             .unwrap();
     }
+    kernel
+}
+
+async fn plugin_flow() {
+    let mut fixture = Fixture::default();
+    fixture.index.apply(page());
+    let kernel = mounted(Arc::new(fixture)).await;
     let initial: UiSnapshot =
         call(&kernel, "get_snapshot", json!({"include_surfaces":false})).await;
     assert!(initial.surfaces.is_empty());

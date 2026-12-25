@@ -167,6 +167,59 @@ fn replay_cursor_stops_at_the_original_tail() -> rusqlite::Result<()> {
 }
 
 #[test]
+fn device_window_is_exclusive_and_root_only() {
+    let query = |before_seq, limit| {
+        serde_json::from_value(json!({
+            "session_id":"root","child":"other","after_seq":1,"before_seq":before_seq,
+            "limit":limit,"max_bytes":10000000
+        }))
+        .unwrap()
+    };
+    assert!(EventPoll::device_history(query(None, 1)).is_err());
+    assert!(EventPoll::device_history(query(Some(u64::MAX), 1)).is_err());
+    let poll = EventPoll::device_history(query(Some(7), 500)).unwrap();
+    assert_eq!(poll.id(), "root");
+    assert!(!poll.may_have_children);
+    assert_eq!(poll.limit, Some(128));
+    assert_eq!(poll.byte_budget(), 2 * 1024 * 1024);
+
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE logs (stream TEXT, seq INTEGER, data TEXT, PRIMARY KEY (stream, seq));
+         INSERT INTO logs VALUES ('session:root',1,'{}'),('session:root',2,'{}'),
+         ('session:root',5,'{}'),('session:root',7,'{}'),('session:other',3,'{}');",
+    )
+    .unwrap();
+    let mut stmt = db.prepare(READ_LOGS_BEFORE).unwrap();
+    let rows = stmt
+        .query_map(
+            (
+                format!("session:{}", poll.id()),
+                poll.after_seq as i64,
+                poll.before_seq.unwrap() as i64,
+                poll.sql_limit(),
+            ),
+            |row| {
+                Ok(LogRow {
+                    seq: row.get::<_, i64>(0)? as u64,
+                    data: row.get(1)?,
+                })
+            },
+        )
+        .unwrap();
+    let body = build_before_page(&Sessions, &poll, rows.map(|r| Ok(r.unwrap()))).unwrap();
+    let result: nacho_contracts::session::GetEventsRes = serde_json::from_slice(&body).unwrap();
+    let seqs: Vec<_> = result.events.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, [2, 5]);
+    assert!(
+        serde_json::from_slice::<Value>(&body)
+            .unwrap()
+            .get("children")
+            .is_none()
+    );
+}
+
+#[test]
 fn before_seq_returns_ascending_byte_bounded_window() -> Result<(), KernelError> {
     let rows = (10u64..=14)
         .rev()
