@@ -24,7 +24,13 @@ struct WebCall {
 pub(super) fn is_web(name: &str) -> bool {
     matches!(
         name,
-        "web_search" | "webSearch" | "WebSearch" | "web_fetch" | "webFetch" | "WebFetch"
+        "web_search"
+            | "webSearch"
+            | "WebSearch"
+            | "search_web"
+            | "web_fetch"
+            | "webFetch"
+            | "WebFetch"
     )
 }
 

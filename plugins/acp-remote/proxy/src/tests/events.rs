@@ -740,3 +740,27 @@ fn codex_web_search_items_normalize_actions_and_emit_compat_results() {
     assert_eq!(results[2]["arguments"]["queries"], json!(["gpui android", "gpui apk"]));
     assert_eq!(results[2]["result"]["summary"], "1 result");
 }
+
+#[test]
+fn bound_mcp_wrapper_calls_are_classified_as_session_mcp() {
+    let nacho_call = json!({
+        "type": "tool_call",
+        "name": "call_mcp_tool",
+        "tool": "MCP Tool wait_thread",
+        "arguments": {"ServerName": "nacho", "ToolName": "wait_thread", "Arguments": {"thread_id": "sub-1"}}
+    });
+    let nacho_resources = json!({
+        "type": "tool_call",
+        "name": "list_resources",
+        "arguments": {"server_name": "nacho"}
+    });
+    let external_mcp = json!({
+        "type": "tool_call",
+        "name": "call_mcp_tool",
+        "tool": "MCP Tool create_issue",
+        "arguments": {"ServerName": "tracker", "ToolName": "create_issue"}
+    });
+    assert!(crate::replay::is_bound_tool(&nacho_call, "nacho"));
+    assert!(crate::replay::is_bound_tool(&nacho_resources, "nacho"));
+    assert!(!crate::replay::is_bound_tool(&external_mcp, "nacho"));
+}

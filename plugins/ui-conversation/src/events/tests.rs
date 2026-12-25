@@ -371,3 +371,44 @@ fn non_external_tool_result_without_nested_result_still_completes() {
     assert!(rendered.contains("\"trailing\":\"ok\""), "{rendered}");
     assert!(!rendered.contains("\"trailing\":\"running\""), "{rendered}");
 }
+
+#[test]
+fn bound_mcp_wrapper_rows_are_hidden_while_third_party_mcp_and_search_web_render_cleanly() {
+    let ext = |seq, kind, mut data: Value| {
+        data["source"] = json!("external");
+        data["operation_id"] = json!("op2");
+        event(seq, kind, data)
+    };
+    let events = vec![
+        event(1, "user_message", json!({"content":"check pr"})),
+        ext(
+            2,
+            "tool_call",
+            json!({"call_id":"m1","name":"call_mcp_tool","tool":"MCP Tool wait_thread","arguments":{"ServerName":"nacho","ToolName":"wait_thread"}}),
+        ),
+        event(3, "tool_call", json!({"call_id":"mcp-1","name":"wait_thread","arguments":{"thread_id":"sub-1"}})),
+        event(4, "tool_result", json!({"call_id":"mcp-1","ok":true,"result":{"ok":true,"summary":"Thread sub-1 still running","output":"{}"}})),
+        ext(
+            5,
+            "tool_call",
+            json!({"call_id":"m2","name":"call_mcp_tool","tool":"MCP Tool create_issue","arguments":{"ServerName":"tracker","ToolName":"create_issue"}}),
+        ),
+        ext(6, "tool_result", json!({"call_id":"m2","name":"call_mcp_tool","ok":true,"status":"completed"})),
+        ext(7, "tool_call", json!({"call_id":"s1","name":"search_web","arguments":{"query":"nacho acp"}})),
+        ext(8, "tool_result", json!({"call_id":"s1","name":"search_web","ok":true,"status":"completed","output":"Found docs"})),
+    ];
+    let rendered = render(&events, true);
+    for expected in [
+        "Thread sub-1 still running",
+        "create_issue",
+        "tracker",
+        "nacho acp",
+        "Found docs",
+    ] {
+        assert!(rendered.contains(expected), "{expected} missing: {rendered}");
+    }
+    assert!(!rendered.contains("\"id\":\"tool-m1\""), "{rendered}");
+    assert!(!rendered.contains("\"title\":\"call_mcp_tool\""), "{rendered}");
+    assert!(!rendered.contains("MCP Tool wait_thread"), "{rendered}");
+    assert!(!rendered.contains("\"trailing\":\"running\""), "{rendered}");
+}

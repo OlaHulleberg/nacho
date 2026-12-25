@@ -120,6 +120,7 @@ pub(crate) fn build_history(
     let exec_targets = events
         .iter()
         .filter(|e| e.kind == "tool_call" && !tools.duplicate_calls.contains(&e.seq))
+        .filter(|e| !tools::is_bound_mcp_wrapper(e))
         .filter(|e| tools.result(e).is_none() && execution::is_exec(tool_name(e)))
         .map(|e| (event_call_id(e).to_owned(), execution::card_id(e)))
         .collect();
@@ -234,9 +235,15 @@ impl<'a> EventRenderState<'a> {
     }
 
     fn record_call(&mut self, event: &'a SessionEvent) {
-        if !self.ctx.tools.duplicate_calls.contains(&event.seq) {
-            self.pending_tools.push(event);
+        if self.ctx.tools.duplicate_calls.contains(&event.seq) {
+            return;
         }
+        let revised = tools::revised_call(event, self.ctx.tools);
+        let effective = revised.as_ref().unwrap_or(event);
+        if tools::is_bound_mcp_wrapper(effective) {
+            return;
+        }
+        self.pending_tools.push(event);
     }
 
     fn flush_tools(&mut self) {

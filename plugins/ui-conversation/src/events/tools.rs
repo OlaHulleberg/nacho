@@ -262,6 +262,10 @@ fn header(event: &SessionEvent, name: &str, result: Option<&ToolResult>) -> (Ico
     if web::is_web(name) {
         return web::header(event, name);
     }
+    if name == "call_mcp_tool" {
+        let title = mcp_wrapper_tool(event).unwrap_or_else(|| raw_name(event));
+        return (tool_icons::EXTENSION, title.to_owned());
+    }
     let Some(icon) = tool_icons::lookup(name) else {
         let raw = raw_name(event);
         let icon = if name != raw || raw.starts_with("mcp_") {
@@ -340,6 +344,11 @@ fn tool_subtitle(
     if web::is_web(name) {
         return web::subtitle(event, name, result);
     }
+    if name == "call_mcp_tool"
+        && let Some(server) = mcp_wrapper_server(event)
+    {
+        return Some(server.to_owned());
+    }
     let item = result?;
     if !item.summary.is_empty() {
         return Some(item.summary.clone());
@@ -384,6 +393,44 @@ fn raw_name(event: &SessionEvent) -> &str {
                 "Unknown tool"
             }
         })
+}
+
+pub(super) fn mcp_wrapper_server(event: &SessionEvent) -> Option<&str> {
+    let args = &event.payload["arguments"];
+    let meta = &event.payload["metadata"];
+    [
+        &args["ServerName"],
+        &args["serverName"],
+        &args["server_name"],
+        &args["server"],
+        &meta["ServerName"],
+        &meta["serverName"],
+        &meta["server_name"],
+        &meta["server"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+}
+
+fn mcp_wrapper_tool(event: &SessionEvent) -> Option<&str> {
+    let args = &event.payload["arguments"];
+    [&args["ToolName"], &args["toolName"], &args["tool_name"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+}
+
+pub(super) fn is_bound_mcp_wrapper(event: &SessionEvent) -> bool {
+    if event.payload["source"] != "external" {
+        return false;
+    }
+    matches!(
+        tool_name(event),
+        "call_mcp_tool" | "list_resources" | "read_resource"
+    ) && mcp_wrapper_server(event) == Some("nacho")
 }
 
 pub(super) fn tool_name(event: &SessionEvent) -> &str {
