@@ -785,6 +785,11 @@ impl DoSqliteStoragePlugin {
         req: storage::KvGetReq,
     ) -> Result<storage::KvGetRes, KernelError> {
         self.check_access(caller, &req.namespace, Operation::Get)?;
+        if req.namespace == crate::device_ui::WINDOW
+            && let Some(ui) = &self.device_ui
+        {
+            return Ok(storage::KvGetRes { value: ui.value(&req.namespace, &req.key) });
+        }
         if self.session && is_overlay_namespace(&req.namespace) {
             return self.provider_get(caller, req).await;
         }
@@ -797,11 +802,14 @@ impl DoSqliteStoragePlugin {
         req: storage::KvPutReq,
     ) -> Result<serde_json::Value, KernelError> {
         self.check_access(caller, &req.namespace, Operation::Put)?;
-        if req.namespace == "thread_model"
+        if matches!(req.namespace.as_str(), "thread_model" | crate::device_ui::WINDOW)
             && let Some(ui) = &self.device_ui
         {
             if caller.plugin_id() != Some("nacho.ui.conversation") {
-                return Err(KernelError::plugin("forbidden", "Thread model is private."));
+                return Err(KernelError::plugin("forbidden", "Thread setting is private."));
+            }
+            if req.namespace == crate::device_ui::WINDOW {
+                return ui.set_window(req.key, req.value);
             }
             return ui.save_model(&self.env, &req).await;
         }

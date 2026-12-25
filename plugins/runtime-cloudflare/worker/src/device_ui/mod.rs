@@ -3,6 +3,7 @@ pub(crate) mod access;
 mod bridge;
 mod history;
 mod index;
+mod status;
 pub(crate) use index::account_meta;
 #[cfg(target_arch = "wasm32")]
 mod sync;
@@ -10,8 +11,13 @@ mod sync;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use bridge::DeviceUi;
 #[cfg(target_arch = "wasm32")]
+pub(crate) use status::register_status;
+#[cfg(target_arch = "wasm32")]
+pub(crate) type DeviceResult<T> = Result<T, (&'static str, nacho_kernel::KernelError)>;
+#[cfg(target_arch = "wasm32")]
 use worker::{Env, Request, Response};
 
+pub(crate) const WINDOW: &str = "ui_conv_window";
 #[cfg(target_arch = "wasm32")]
 pub(crate) const PREFIX: &str = "device-ui/";
 #[cfg(target_arch = "wasm32")]

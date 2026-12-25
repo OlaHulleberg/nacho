@@ -333,13 +333,18 @@ pub(crate) fn json_response<T: Serialize>(value: &T, status: u16) -> Result<Resp
 }
 
 #[cfg(target_arch = "wasm32")]
-fn error_response(error: &KernelError, pool_env: Option<&Env>) -> worker::Result<Response> {
-    let status = match error {
+fn error_status(error: &KernelError) -> u16 {
+    match error {
         KernelError::ServiceNotFound(_) | KernelError::PluginNotFound(_) => 404,
         KernelError::Plugin { code, .. } if code == "file_expired" => 410,
         KernelError::Plugin { code, .. } if code == "file_unavailable" => 404,
         _ => 500,
-    };
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn error_response(error: &KernelError, pool_env: Option<&Env>) -> worker::Result<Response> {
+    let status = error_status(error);
     let body = match pool_env {
         Some(env) => pool::error::response(error, |s| pool::error::sanitize(env, s)),
         None => json!({"error":error.to_string()}),

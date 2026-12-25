@@ -301,6 +301,7 @@ impl NachoSessionDo {
         }
         kernel_control_cf::apply_persisted_disabled(&kernel).await;
         if self.role == Role::DeviceUi {
+            let _ = crate::device_ui::register_status(&kernel).await;
             hydrate_session_providers(&kernel).await;
         }
         tracing::debug!("cloud kernel booted");

@@ -5,7 +5,8 @@ use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginIns
 use serde_json::{Value, json};
 use std::sync::{Mutex, MutexGuard};
 
-const SERVICES: [&str; 4] = [
+const SERVICES: [&str; 5] = [
+    super::status::SERVICE,
     services::SESSION,
     services::LOOP,
     services::WORKSPACE,
@@ -39,6 +40,10 @@ impl DeviceUi {
 
     pub(crate) fn require(&self, id: &str) -> Result<(), KernelError> {
         self.index().require(id)
+    }
+
+    pub(crate) fn set_window(&self, id: String, floor: Value) -> Result<Value, KernelError> {
+        self.index().set_window(id, floor)
     }
 
     pub(crate) fn value(&self, namespace: &str, key: &str) -> Option<Value> {
@@ -104,6 +109,9 @@ impl DeviceUi {
         input: Value,
     ) -> Result<Payload, KernelError> {
         let key = match (service, method) {
+            (super::status::SERVICE, "render_ui") if input["slot"] == "status_bar" => {
+                return Payload::json(&self.index().status());
+            }
             (services::SESSION, "list_sessions") => return Payload::json(&self.index().sessions()),
             (
                 services::SESSION,
@@ -146,6 +154,19 @@ impl DeviceUi {
         }
         let id = input["session_id"].as_str().ok_or_else(invalid)?;
         self.require(id)?;
+        if self.index().live_unavailable.as_deref() == Some(id) {
+            match method {
+                "turn_status" => {
+                    return Payload::json(&nacho_contracts::tools::TurnStatusRes {
+                        session_id: id.to_owned(),
+                        running: true,
+                        ..Default::default()
+                    });
+                }
+                "run_turn" => return Err(invalid()),
+                _ => {}
+            }
+        }
         let path = match method {
             "run_turn" => format!("/sessions/{id}/turn"),
             "resume" => format!("/sessions/{id}/resume"),
@@ -190,7 +211,7 @@ impl DeviceUi {
 impl PluginInstance for DeviceUi {
     fn describe(&self) -> Manifest {
         Manifest {
-            id: "nacho.cf.device-ui".into(),
+            id: super::status::PLUGIN.into(),
             version: env!("CARGO_PKG_VERSION").into(),
             provides: SERVICES.map(str::to_owned).to_vec(),
             requires: Vec::new(),

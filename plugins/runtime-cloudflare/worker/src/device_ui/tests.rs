@@ -11,9 +11,10 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 mod history;
+mod recovery;
 
 pub(super) fn page() -> Page {
-    serde_json::from_value(json!({
+    let mut data = json!({
         "rev":3,"threads":[
             {"id":"a","title":"First on cloud","model_json":"{\"model\":\"vision\"}","project_id":"work"},
             {"id":"b","title":"Second on cloud"},
@@ -22,7 +23,16 @@ pub(super) fn page() -> Page {
             {"id":"../bad","title":"Invalid"}
         ],
         "running":["a","bad"],"pending":[{"root_session_id":"child","revision":1}]
-    })).unwrap()
+    });
+    for row in data["threads"].as_array_mut().unwrap() {
+        row["kind"] = json!("thread");
+        row["forked_from_seq"] = Value::Null;
+        row.as_object_mut()
+            .unwrap()
+            .entry("parent_session_id")
+            .or_insert(Value::Null);
+    }
+    serde_json::from_value(data).unwrap()
 }
 
 #[test]
