@@ -62,6 +62,33 @@ fn invoke(host: &super::FakeHost, root: &Value, id: &str) -> bool {
 }
 
 #[test]
+fn lineage_rows_shrink_the_title_without_wrapping_controls() {
+    let mut host = host();
+    host.seed_studio(json!({"drawer":"changes","selected_session_id":"sess-1"}));
+    host.responses.insert(
+        "service.orchestration.list_task_views".into(),
+        json!({"tasks":[{
+            "task_id":"running", "parent_session_id":"sess-1", "child_session_id":"sess-2",
+            "title":"Bug hunt: saves, co-op, crafting", "work_state":"working", "started_at_ms":1
+        }]}),
+    );
+    assert!(action(&host, "toggle_previous_agents", json!({})).ok);
+    let root = page(&host, "wide");
+    for id in ["lineage-sess-2", "lineage-sess-4"] {
+        let row = find(&root, id).unwrap();
+        let left = &row["children"][0];
+        assert_eq!(left["style"]["axis"], "horizontal");
+        assert_eq!(left["style"]["flex_grow"], 1);
+        let title = left["children"].as_array().unwrap().last().unwrap();
+        assert_eq!(title["truncate"], true);
+        assert_eq!(row["children"][1]["style"]["axis"], "horizontal");
+    }
+    let controls = &find(&root, "lineage-sess-2").unwrap()["children"][1];
+    assert_eq!(controls["children"][0]["mono"], true);
+    assert!(find(controls, "cancel-running").is_some());
+}
+
+#[test]
 fn page_has_one_local_back_control_without_drawer_constraints() {
     let host = host();
     host.seed_studio(json!({"drawer":"closed","selected_session_id":"sess-1"}));
