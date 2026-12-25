@@ -26,11 +26,19 @@ pub(crate) enum Phase {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DivergedBaseline {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_revision: Option<String>,
+}
+
 fn superseded() -> HostError {
     HostError::new("boat_busy", "Workspace sync superseded; retry the command")
 }
 
-async fn acquire(
+pub(crate) async fn acquire(
     host: &impl Host,
     cfg: &BoatConfig,
     id: &str,
@@ -89,10 +97,26 @@ async fn reconcile(
     settle(host, id, bound, actual.as_deref()).await
 }
 
-fn prefix(revision: Option<&str>) -> &str {
+pub(crate) fn prefix(revision: Option<&str>) -> &str {
     revision
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .map_or("unknown", |s| &s[..12])
+}
+
+pub(crate) fn unrecognized_baseline_error(
+    state: &BoatSessionState,
+    diverged: &DivergedBaseline,
+) -> HostError {
+    HostError::new(
+        "boat_workspace",
+        format!(
+            "Unrecognized workspace baseline (generation {}, stored {}, pending {}, VM {}). Use inspect_workspace to inspect VM changes and reconcile_workspace to recover.",
+            state.generation,
+            prefix(state.revision.as_deref()),
+            prefix(diverged.pending_revision.as_deref()),
+            prefix(diverged.vm_revision.as_deref()),
+        ),
+    )
 }
 
 async fn settle(
@@ -119,18 +143,53 @@ async fn settle(
             state.revision = Some(revision);
             state.inputs = inputs;
             state.hydration_signature = hydration_signature;
-        } else if actual != state.revision.as_deref() {
-            return Err(HostError::new(
-                "boat_workspace",
-                format!(
-                    "Unrecognized workspace baseline (generation {}, stored {}, pending {}, VM {})",
-                    state.generation,
-                    prefix(state.revision.as_deref()),
-                    prefix(Some(&revision)),
-                    prefix(actual)
-                ),
-            ));
+            state.diverged_baseline = None;
+        } else if actual == state.revision.as_deref() {
+            state.diverged_baseline = None;
+        } else {
+            state.sync_epoch = state.sync_epoch.checked_add(1).ok_or_else(superseded)?;
+            state.diverged_baseline = Some(DivergedBaseline {
+                vm_revision: actual.map(str::to_owned),
+                pending_revision: Some(revision),
+            });
         }
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn release_preparing(host: &impl Host, id: &str, state: &BoatSessionState) {
+    let _ = session::update(host, id, state, |current| {
+        if current.sync_epoch == state.sync_epoch && current.sync == state.sync {
+            current.sync = None;
+        }
+        Ok(())
+    })
+    .await;
+}
+
+pub(crate) async fn commit_phase(
+    host: &impl Host,
+    id: &str,
+    state: &BoatSessionState,
+    target: Option<&String>,
+) -> Result<(), HostError> {
+    session::update(host, id, state, |current| {
+        if current.sync_epoch != state.sync_epoch || current.sync != state.sync {
+            return Err(superseded());
+        }
+        current.helper_version.clone_from(&state.helper_version);
+        current.helper_signature.clone_from(&state.helper_signature);
+        current
+            .gh_bridge_revision
+            .clone_from(&state.gh_bridge_revision);
+        current.sync = target.map(|revision| Phase::Applying {
+            since_ms: lease::now_epoch_ms(),
+            revision: revision.clone(),
+            inputs: state.inputs.clone(),
+            hydration_signature: state.hydration_signature.clone(),
+        });
         Ok(())
     })
     .await?;
@@ -148,7 +207,7 @@ async fn stage(
     hydrate::stage_workspace(host, cfg, state, &req.exec, &req.pending_deletes).await
 }
 
-async fn apply(
+pub(crate) async fn apply(
     host: &impl Host,
     cfg: &BoatConfig,
     state: &BoatSessionState,
@@ -185,40 +244,24 @@ pub(crate) async fn prepare(
     *state = acquire(host, cfg, id, state).await?;
     let previous = state.revision.clone();
     if let Err(err) = stage(host, cfg, state, req, bootstrap).await {
-        let _ = session::update(host, id, state, |current| {
-            if current.sync_epoch == state.sync_epoch && current.sync == state.sync {
-                current.sync = None;
-            }
-            Ok(())
-        })
-        .await;
+        release_preparing(host, id, state).await;
         return Err(err);
     }
     let target = state
         .revision
         .as_ref()
         .filter(|_| state.revision != previous);
-    session::update(host, id, state, |current| {
-        if current.sync_epoch != state.sync_epoch || current.sync != state.sync {
-            return Err(superseded());
-        }
-        current.helper_version.clone_from(&state.helper_version);
-        current.helper_signature.clone_from(&state.helper_signature);
-        current
-            .gh_bridge_revision
-            .clone_from(&state.gh_bridge_revision);
-        current.sync = target.map(|revision| Phase::Applying {
-            since_ms: lease::now_epoch_ms(),
-            revision: revision.clone(),
-            inputs: state.inputs.clone(),
-            hydration_signature: state.hydration_signature.clone(),
-        });
-        Ok(())
-    })
-    .await?;
+    if target.is_none()
+        && let Some(diverged) = state.diverged_baseline.clone()
+    {
+        release_preparing(host, id, state).await;
+        return Err(unrecognized_baseline_error(state, &diverged));
+    }
+    commit_phase(host, id, state, target).await?;
     if let Some(revision) = target {
         apply(host, cfg, state, (id, revision), bootstrap.env).await?;
     }
     state.sync = None;
+    state.diverged_baseline = None;
     Ok(())
 }

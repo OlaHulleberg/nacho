@@ -2950,7 +2950,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-boat"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "nacho-boat-client",
  "nacho-contracts",

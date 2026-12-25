@@ -5,7 +5,8 @@ pub(crate) const PROBE_REFRESH_TOPIC: &str = "sandbox_boat.cloud_probe_refresh";
 
 pub(super) fn operation<'a>(method: &'a str, input: &Value) -> Option<&'a str> {
     match method {
-        "exec" | "status" | "sleep" | "changes" | "read_bytes" | "release_workspace" | "inventory"
+        "exec" | "status" | "sleep" | "changes" | "read_bytes" | "release_workspace"
+        | "inspect_workspace" | "reconcile_workspace" | "inventory"
         | "lifecycle_gc" | "probe_usage" | "set_machine_type" => Some(method),
         "ui_action" if input["action_id"] == "set_machine_type" => Some("set_machine_type"),
         _ => None,

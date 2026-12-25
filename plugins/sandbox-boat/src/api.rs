@@ -29,7 +29,7 @@ use crate::manifest::{
     SESSIONS_NAMESPACE, WORKSPACE_ROOT,
 };
 use crate::sizing::{self, SessionReadyReq};
-use crate::{session, store, sync};
+use crate::{recovery, session, store, sync};
 use nacho_boat_client::lifecycle::{self, Operation, Outcome};
 
 const INCLUDED_VM_SECONDS_20_PLAN: u64 = 2_000_000;
@@ -90,14 +90,29 @@ pub(crate) async fn dispatch<H: Host>(
         "status" => status(host, decode(input)?).await,
         "sleep" => sleep(host, decode(input)?).await,
         "read_bytes" | "upload_output" => transfer(host, method, input).await,
-        "changes" | "release_workspace" => {
-            changes(host, decode(input)?, method == "release_workspace").await
+        "changes" | "release_workspace" | "inspect_workspace" | "reconcile_workspace" => {
+            dispatch_workspace(host, method, input).await
         }
         "inventory" | "lifecycle_gc" => inventory(host, method, input).await,
         "probe_usage" => probe_usage(host).await,
         "probe_connect" => encode(&cli::probe_connect(host).await),
         "ui_action" => ui_action(host, decode(input)?).await,
         _ => dispatch_config(host, method, &input).await,
+    }
+}
+
+async fn dispatch_workspace<H: Host>(
+    host: &H,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    match method {
+        "changes" | "release_workspace" => {
+            changes(host, decode(input)?, method == "release_workspace").await
+        }
+        "inspect_workspace" => inspect_workspace(host, decode(input)?).await,
+        "reconcile_workspace" => reconcile_workspace(host, input).await,
+        _ => Err(unknown(SERVICE, method)),
     }
 }
 
@@ -552,6 +567,144 @@ async fn transfer(
     let raw = hydrate::workspace_command(host, &cfg, &session.sandbox_id, method, &env).await?;
     serde_json::from_str(&raw)
         .map_err(|_| HostError::new("boat_workspace", "Incomplete workspace file response"))
+}
+
+enum RecoveryAction {
+    Inspect(recovery::InspectWorkspaceReq),
+    Reconcile {
+        req: recovery::ReconcileWorkspaceReq,
+        has_expected: bool,
+    },
+}
+
+impl RecoveryAction {
+    fn session_id(&self) -> &str {
+        match self {
+            Self::Inspect(req) => &req.session_id,
+            Self::Reconcile { req, .. } => &req.session_id,
+        }
+    }
+
+    async fn run<H: Host>(
+        &self,
+        host: &H,
+        cfg: &BoatConfig,
+        session: &mut BoatSessionState,
+    ) -> Result<Value, HostError> {
+        match self {
+            Self::Inspect(req) => recovery::inspect(host, cfg, session, req).await,
+            Self::Reconcile { req, has_expected } => {
+                recovery::reconcile(host, cfg, session, req, *has_expected).await
+            }
+        }
+    }
+}
+
+async fn inspect_workspace<H: Host>(
+    host: &H,
+    req: recovery::InspectWorkspaceReq,
+) -> Result<Value, HostError> {
+    let cfg = require_config(host).await?;
+    let mut vm = String::new();
+    run_recovery_with_cfg(host, RecoveryAction::Inspect(req), cfg, &mut vm).await
+}
+
+async fn reconcile_workspace<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
+    let has_expected = input.get("expected_vm_revision").is_some();
+    let req: recovery::ReconcileWorkspaceReq = decode(input)?;
+    let cfg = require_config(host).await?;
+    let op = Operation::start(host, &cfg, &req.session_id, false).await?;
+    let mut vm = String::new();
+    let action = RecoveryAction::Reconcile { req, has_expected };
+    let result = run_recovery_with_cfg(host, action, cfg, &mut vm).await;
+    let finish = op.finish(host, &vm, Outcome::Dirty).await;
+    result.and_then(|value| finish.map(|()| value))
+}
+
+async fn run_recovery_with_cfg<H: Host>(
+    host: &H,
+    action: RecoveryAction,
+    mut cfg: BoatConfig,
+    vm: &mut String,
+) -> Result<Value, HostError> {
+    let session_id = action.session_id();
+    let existing = store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, session_id)
+        .await?
+        .ok_or_else(|| HostError::new("boat_missing", "Workspace session unavailable"))?;
+    if existing.generation != cfg.generation {
+        return Err(HostError::new(
+            "boat_ownership",
+            "Workspace generation mismatch",
+        ));
+    }
+    let policy = LeasePolicy::from_config(&cfg);
+    let idle_secs = cfg.ttl_seconds.max(lease::DEFAULT_IDLE_TTL_SECS);
+    let op_ttl_secs = policy.active_ttl_secs(idle_secs);
+    let ready_req = SessionReadyReq {
+        session_id,
+        compute_tier: None,
+        policy: &policy,
+        op_ttl_secs,
+    };
+    if let Some(mut hot_session) = sizing::try_hot_session(host, &cfg, &ready_req).await? {
+        let mut grant = hot_lease_grant(&hot_session);
+        match run_recovery_in_lease(host, &cfg, &mut hot_session, (&action, &mut grant, &policy, op_ttl_secs), vm).await {
+            Ok(value) => return Ok(value),
+            Err(err) if is_hot_retry_error(&err) => {
+                let _ = session::invalidate(host, session_id, &hot_session).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let ready = sizing::ensure_existing_session_ready(host, &mut cfg, &ready_req).await?;
+    let mut session = ready.state;
+    let mut lease_grant = lease::ensure_active_lease(
+        host,
+        &cfg,
+        &EnsureLeaseReq {
+            sandbox_id: &session.sandbox_id,
+            record: &ready.record,
+            op_ttl_secs,
+            force_extend: false,
+        },
+    )
+    .await?;
+    run_recovery_in_lease(host, &cfg, &mut session, (&action, &mut lease_grant, &policy, op_ttl_secs), vm).await
+}
+
+fn hot_lease_grant(session: &BoatSessionState) -> LeaseGrant {
+    let deadline_ms = session.archive_after_ms.unwrap_or_default();
+    let now_ms = lease::now_epoch_ms();
+    LeaseGrant {
+        archive_after: None,
+        archive_after_ms: Some(deadline_ms),
+        granted_window_ms: deadline_ms.saturating_sub(now_ms),
+        effective_deadline_ms: deadline_ms,
+    }
+}
+
+async fn run_recovery_in_lease<H: Host>(
+    host: &H,
+    cfg: &BoatConfig,
+    session: &mut BoatSessionState,
+    ctx: (&RecoveryAction, &mut LeaseGrant, &LeasePolicy, u64),
+    vm: &mut String,
+) -> Result<Value, HostError> {
+    let (action, lease_grant, policy, op_ttl_secs) = ctx;
+    let sandbox_id = session.sandbox_id.clone();
+    vm.clone_from(&sandbox_id);
+    let mut lease_ctx = LeaseRunCtx {
+        sandbox_id: &sandbox_id,
+        lease: lease_grant,
+        policy,
+        op_ttl_secs,
+    };
+    let value = lease::run_with_lease_renewal(host, cfg, &mut lease_ctx, async {
+        action.run(host, cfg, session).await
+    })
+    .await?;
+    session::verify(host, action.session_id(), session, lease_grant).await?;
+    Ok(value)
 }
 
 async fn changes<H: Host>(
