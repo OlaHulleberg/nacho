@@ -1,8 +1,8 @@
 use nacho_contracts::ui::{
     UiActionReq, UiActionRes, UiClientContext, UiSnapshot, UiUpdateRes, UiViewport,
 };
-use nacho_gpui::{UiBackend, UiFuture};
-use nacho_mobile_client::Client;
+use nacho_gpui::{RefreshError, UiBackend, UiFuture};
+use nacho_mobile_client::{Client, Error};
 use std::{ffi::c_void, sync::LazyLock};
 use tokio::sync::watch;
 
@@ -42,6 +42,36 @@ impl UiBackend for DeviceBackend {
                 .get_ui_update(since, &client)
                 .await
                 .map_err(|e| self.revocation.report(e))
+        })
+    }
+
+    fn poll_ui(
+        &self,
+        since: Option<u64>,
+        client: UiClientContext,
+    ) -> UiFuture<'_, UiUpdateRes, RefreshError> {
+        Box::pin(async move {
+            let result = if since.is_some() {
+                self.client.get_ui_update(since, &client).await
+            } else {
+                self.client
+                    .get_ui_snapshot(&client)
+                    .await
+                    .map(|snapshot| UiUpdateRes::Snapshot {
+                        snapshot: Box::new(snapshot),
+                    })
+            };
+            result.map_err(|error| {
+                let retry_after = match error {
+                    Error::RetryAfter(delay) => Some(delay),
+                    _ if error.is_transient() => Some(std::time::Duration::ZERO),
+                    _ => None,
+                };
+                RefreshError {
+                    message: self.revocation.report(error),
+                    retry_after,
+                }
+            })
         })
     }
 

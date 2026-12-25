@@ -324,6 +324,9 @@ impl NachoApp {
             }
             self.refresh_button_layout(cx);
         } else {
+            if self.injected_backend().is_some() {
+                self.refresh.interrupt.send_replace(());
+            }
             if self.width_drag.take().is_some() {
                 cx.notify();
             }
@@ -474,7 +477,11 @@ impl NachoApp {
         }
     }
 
-    fn connection_banner(&self, palette: NachoPalette) -> Option<gpui::Div> {
+    fn connection_banner(
+        &self,
+        palette: NachoPalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
         if self.injected_backend().is_some()
             && self.ui_root.is_some()
             && let ConnectionStatus::Error(message) = &self.connection
@@ -488,7 +495,11 @@ impl NachoApp {
                     .bg(palette.failed_bg)
                     .text_xs()
                     .text_color(palette.failed_fg)
-                    .child(format!("{message} · Retrying…")),
+                    .id("retry-connection")
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("{message}. Retry"))
+                    .child(format!("{message} · Tap to retry"))
+                    .on_click(cx.listener(|app, _, _, cx| app.refresh_snapshot(cx))),
             );
         }
         None
@@ -582,7 +593,7 @@ impl Render for NachoApp {
             root = root.child(lb.render(palette, &layer, window, cx));
         }
         self.sync_layers(has_overlays, window, cx);
-        root = root.children(self.connection_banner(palette));
+        root = root.children(self.connection_banner(palette, cx));
         if !self.toasts.is_empty() {
             root = root.child(render_toasts_overlay(
                 &self.toasts,
@@ -712,12 +723,13 @@ fn render_startup(
             ),
         );
     } else {
-        card = card.child(
-            div()
-                .text_xs()
-                .text_color(palette.muted)
-                .child("Starting..."),
-        );
+        card = card.child(div().text_xs().text_color(palette.muted).child(
+            if app.refresh.applied_gen > 0 {
+                "Reconnecting…"
+            } else {
+                "Connecting…"
+            },
+        ));
     }
 
     v_flex()

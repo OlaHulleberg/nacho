@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use nacho_contracts::ui::{
     UiActionReq, UiActionRes, UiClientContext, UiFormFactor, UiInput, UiSnapshot, UiUpdateRes,
@@ -8,7 +9,22 @@ use nacho_contracts::ui::{
 };
 use tokio::sync::watch;
 
-pub type UiFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
+pub type UiFuture<'a, T, E = String> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
+
+#[derive(Debug)]
+pub struct RefreshError {
+    pub message: String,
+    pub retry_after: Option<Duration>,
+}
+
+impl From<String> for RefreshError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            retry_after: Some(Duration::ZERO),
+        }
+    }
+}
 
 pub trait UiBackend: Send + Sync + 'static {
     fn get_ui_snapshot(&self, client: UiClientContext) -> UiFuture<'_, UiSnapshot>;
@@ -17,6 +33,21 @@ pub trait UiBackend: Send + Sync + 'static {
         since: Option<u64>,
         client: UiClientContext,
     ) -> UiFuture<'_, UiUpdateRes>;
+    fn poll_ui(
+        &self,
+        since: Option<u64>,
+        client: UiClientContext,
+    ) -> UiFuture<'_, UiUpdateRes, RefreshError> {
+        Box::pin(async move {
+            if since.is_some() {
+                return self.get_ui_update(since, client).await.map_err(Into::into);
+            }
+            Ok(UiUpdateRes::Snapshot {
+                snapshot: Box::new(self.get_ui_snapshot(client).await?),
+            })
+        })
+    }
+
     fn dispatch_ui_action(
         &self,
         req: UiActionReq,
@@ -62,17 +93,18 @@ impl UiClient {
     }
 
     pub(crate) async fn get_ui_update(&self, since: Option<u64>) -> Result<UiUpdateRes, String> {
+        self.poll_ui(since).await.map_err(|err| err.message)
+    }
+
+    pub(crate) async fn poll_ui(&self, since: Option<u64>) -> Result<UiUpdateRes, RefreshError> {
         let context = self.context();
         let resized = self
             .viewport
             .has_changed()
             .map_err(|_| "UI unmounted".to_owned())?;
-        if since.is_some() && !resized {
-            return self.backend.get_ui_update(since, context).await;
-        }
-        Ok(UiUpdateRes::Snapshot {
-            snapshot: Box::new(self.backend.get_ui_snapshot(context).await?),
-        })
+        self.backend
+            .poll_ui(since.filter(|_| !resized), context)
+            .await
     }
 
     pub(crate) fn dispatch_ui_action(&self, req: UiActionReq) -> UiFuture<'_, UiActionRes> {
