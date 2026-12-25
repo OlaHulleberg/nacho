@@ -423,6 +423,8 @@ mod compaction;
 mod events;
 #[cfg(unix)]
 mod interactions;
+#[cfg(unix)]
+mod prompt_steering;
 mod questions;
 #[cfg(unix)]
 mod reconnect;

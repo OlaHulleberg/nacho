@@ -14,6 +14,7 @@ fn delegates_the_agent_and_catalog_to_official_acp() {
     assert_eq!(h.launch.model_discovery, AcpModelDiscovery::AcpSession);
     assert_eq!(h.launch.usage_limits_probe, AcpUsageLimitsProbe::None);
     assert_eq!(h.launch.image_delivery, AcpImageDelivery::AcpPromptBlocks);
+    assert_eq!(h.launch.acp_steering, AcpSteering::SupersedingPrompt);
     let policy = h.launch.agent_only.unwrap();
     assert!(policy.resend_current_model);
     assert_eq!(policy.default_permission_mode, PermissionMode::Supervised);
