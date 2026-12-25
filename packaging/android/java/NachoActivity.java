@@ -14,6 +14,7 @@ public final class NachoActivity extends GpuiInputActivity {
     private final ViewTreeObserver.OnGlobalLayoutListener layout = this::measure;
     private View content;
     private boolean resumed;
+    private final QrCamera camera = new QrCamera(this);
     private static native void keyboardInset(float height);
     private static native void windowActive(boolean active);
 
@@ -23,17 +24,37 @@ public final class NachoActivity extends GpuiInputActivity {
         super.onResume();
         resumed = true;
         windowActive(hasWindowFocus());
+        camera.visible(hasWindowFocus());
     }
 
     @Override protected void onPause() {
         resumed = false;
         windowActive(false);
+        camera.visible(false);
         super.onPause();
     }
 
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
         windowActive(resumed && focused);
+        camera.visible(resumed && focused);
+    }
+
+    public void scanQr(long id, boolean start) {
+        runOnUiThread(() -> {
+            if (start) camera.start(id);
+            else camera.cancel(id);
+        });
+    }
+
+    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request == QrCamera.REQUEST) camera.permissionResult(results);
+    }
+
+    @Override protected void onStop() {
+        camera.stop();
+        super.onStop();
     }
 
     @Override protected void onCreate(Bundle state) {
@@ -61,6 +82,7 @@ public final class NachoActivity extends GpuiInputActivity {
     }
 
     @Override protected void onDestroy() {
+        camera.stop();
         content.getViewTreeObserver().removeOnGlobalLayoutListener(layout);
         keyboardInset(0);
         super.onDestroy();

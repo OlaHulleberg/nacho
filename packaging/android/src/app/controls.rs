@@ -71,7 +71,7 @@ impl Bootstrap {
         if event.keystroke.key != "escape"
             || window.default_prevented()
             || !self.focus.is_rendered(window)
-            || (self.pairing.is_none() && self.session.is_none())
+            || (matches!(self.pairing, Pairing::Welcome) && self.session.is_none())
         {
             return;
         }
@@ -91,7 +91,7 @@ impl Bootstrap {
 }
 
 impl Render for Bootstrap {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut root = col()
             .size_full()
             .overflow_hidden()
@@ -115,7 +115,7 @@ impl Render for Bootstrap {
                     .update(cx, |view, cx| view.set_viewport_insets(insets, cx));
                 return root.child(session.view.clone());
             }
-            None => self.welcome(cx).into_any_element(),
+            None => self.welcome(window, cx).into_any_element(),
         };
         root.child(
             col()

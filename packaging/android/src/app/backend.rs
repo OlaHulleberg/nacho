@@ -13,7 +13,10 @@ extern "system" fn window_active(_: *mut c_void, _: *mut c_void, active: u8) {
     ACTIVE.send_replace(active != 0);
 }
 
-pub(super) struct DeviceBackend(pub Client);
+pub(super) struct DeviceBackend {
+    pub client: Client,
+    pub revocation: crate::device::Revocation,
+}
 
 impl UiBackend for DeviceBackend {
     fn client_context(&self, viewport: UiViewport) -> UiClientContext {
@@ -22,10 +25,10 @@ impl UiBackend for DeviceBackend {
 
     fn get_ui_snapshot(&self, client: UiClientContext) -> UiFuture<'_, UiSnapshot> {
         Box::pin(async move {
-            self.0
+            self.client
                 .get_ui_snapshot(&client)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| self.revocation.report(e))
         })
     }
 
@@ -35,10 +38,10 @@ impl UiBackend for DeviceBackend {
         client: UiClientContext,
     ) -> UiFuture<'_, UiUpdateRes> {
         Box::pin(async move {
-            self.0
+            self.client
                 .get_ui_update(since, &client)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| self.revocation.report(e))
         })
     }
 
@@ -48,10 +51,10 @@ impl UiBackend for DeviceBackend {
         client: UiClientContext,
     ) -> UiFuture<'_, UiActionRes> {
         Box::pin(async move {
-            self.0
+            self.client
                 .dispatch_ui_action(&req, &client)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| self.revocation.report(e))
         })
     }
 
