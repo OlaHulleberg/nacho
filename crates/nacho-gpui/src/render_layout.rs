@@ -161,11 +161,12 @@ fn render_box(
     if exit_frame.is_some_and(|f| f.phase == crate::app::exits::ExitPhase::Hidden) {
         return div().into_any_element();
     }
-    let (rendered, tooltip_ms) = crate::render_timestamp::box_content(rctx, style, children, |ctx| {
+    let (mut rendered, tooltip_ms) = crate::render_timestamp::box_content(rctx, style, children, |ctx| {
         box_children(ctx, style, children, path)
     });
     let resize = resize::handle(rctx, style);
     let el = styled_box(rctx, style, resize.is_some());
+    let el = crate::render_anim::preview::disclosure(el, style, &mut rendered, path, rctx);
     let el = rctx.titlebar.inset(el, style);
     let has_scroll = matches!(
         style.overflow,
@@ -372,7 +373,7 @@ fn maybe_animate_box<E: gpui::Styled + IntoElement + 'static>(
         .unwrap_or(path);
     apply_animation(
         el,
-        SharedString::from(format!("anim-box-{anim_key}")),
+        SharedString::from(format!("anim-box-{anim_key}-{:?}", anim.kind)),
         Some(anim),
     )
 }
@@ -426,26 +427,22 @@ fn wrap_drag_region(
 fn apply_clickable_states(
     el: Stateful<Div>,
     active: bool,
-    has_bg: bool,
-    _has_border: bool,
-    palette: NachoPalette,
+    style: &NodeStyle,
+    key: String,
+    rctx: &mut RenderCtx<'_, '_>,
 ) -> Stateful<Div> {
-    let base = if active && !has_bg {
-        el.bg(palette.card)
-    } else {
+    let palette = rctx.palette;
+    let base = if style.colors.as_ref().is_some_and(|colors| colors.bg.is_some()) {
         el
+    } else {
+        let fill = style.bg.and_then(|bg| surface_bg_color(bg, palette))
+            .or_else(|| (active && style.bg.is_none()).then_some(palette.card))
+            .unwrap_or_else(gpui::transparent_black);
+        el.bg(crate::render_anim::preview::control_fill(key, fill, rctx))
     };
     base.cursor_pointer()
         .hover(move |s| s.bg(palette.hover))
         .active(move |s| s.bg(palette.pressed))
-}
-
-fn style_has_bg(style: &NodeStyle) -> bool {
-    style.bg.is_some() || style.colors.as_ref().is_some_and(|c| c.bg.is_some())
-}
-
-fn style_has_border(style: &NodeStyle) -> bool {
-    style.border.is_some() || style.colors.as_ref().is_some_and(|c| c.border.is_some())
 }
 
 fn render_clickable(
@@ -495,13 +492,7 @@ fn render_clickable(
         action_id: action_id.clone(),
         payload: payload.clone(),
     };
-    let el = apply_clickable_states(
-        el,
-        *active,
-        style_has_bg(style),
-        style_has_border(style),
-        palette,
-    );
+    let el = apply_clickable_states(el, *active, style, format!("click-{id}-{path}"), rctx);
     let el = apply_custom_hover(el, style.colors.as_ref()).on_click(rctx.cx.listener(
         move |this, _, _, cx| {
             this.close_context_menu(cx);

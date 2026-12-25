@@ -149,8 +149,9 @@ fn action_button(
     let circle = send || *variant == ButtonVariant::CircleStop;
     let (pending, spinning) = pending_state(rctx, id, if send { field_ids } else { &[] }, *loading);
     let inactive = *disabled || pending || (send && rctx.app.send_disabled(field_ids, rctx.cx));
-    let style = face.style;
     let key = format!("act-{id}-{path}");
+    face.style.bg = crate::render_anim::preview::control_fill(key.clone(), face.style.bg, rctx);
+    let style = face.style;
     let press = (!inactive).then(|| ButtonPress::new(key.clone().into(), rctx.window, rctx.cx));
     face.scale = press.as_ref().map_or(1., |p| p.scale);
     let shell = face.shell(&key, rctx.viewport());

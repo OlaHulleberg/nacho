@@ -86,6 +86,7 @@ pub(super) fn pending_slot(data: ComposerData<'_>) -> UiNode {
         id: "pending-preview".into(),
         style: NodeStyle {
             max_height: Some(120),
+            animation: data.running.then(nodes::slide_up),
             ..Default::default()
         },
         mode: nacho_contracts::ui::ScrollMode::Standard,

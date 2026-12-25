@@ -1,5 +1,5 @@
 import { SVG_NS, h } from "./h.js";
-import { leaveSurface, previewNode } from "./motion.js";
+import { leaveSurface, previewMotion } from "./motion.js";
 import { renderLayoutNode } from "./layout.js";
 import { renderContentNode, syncPlayback } from "./content.js";
 import { renderControlNode } from "./controls.js";
@@ -27,7 +27,6 @@ import { renderComposer } from "./composer.js";
  *   draftScope?: string[],
  *   hoverTimestamp?: string,
  *   inlineTimestampRow?: UiNode,
- *   submission?: UiActionReq | null,
  *   previews?: Map<string, import("./preview.js").Preview>,
  *   viewport: Viewport,
  *   layout: LayoutPlan,
@@ -335,15 +334,12 @@ export function nodeKey(node) {
  * @returns {VChild}
  */
 export function renderNode(node, ctx) {
+  const source = node;
   if (ctx.previews?.size) {
     for (const preview of ctx.previews.values()) {
       const next = preview.project(node);
       if (next) node = next;
     }
-  }
-  if (node.type === "box" && node.style?.submit_preview && ctx.submission) {
-    const replacement = previewNode(node.style.submit_preview, ctx.submission);
-    if (replacement) node = replacement;
   }
   const key = nodeKey(node);
   const previous = ctx.draftScope;
@@ -367,6 +363,7 @@ export function renderNode(node, ctx) {
     : undefined;
   const out = renderVariant(node, stamp ? { ...ctx, hoverTimestamp: stamp, inlineTimestampRow } : ctx);
   if (stamp && !inlineTimestampRow && typeof out !== "string" && out.kind === "el") out.attrs.title = stamp;
+  if (out.kind === "el") previewMotion(out, source, node, ctx.textPlayback?.preference);
   ctx.draftScope = previous;
   if (typeof out !== "string" && key !== undefined && out.key === undefined) out.key = key;
   return out;

@@ -1,6 +1,7 @@
 mod leaf;
 mod offset;
 mod press;
+pub(crate) mod preview;
 #[cfg(test)]
 mod tests;
 mod text;

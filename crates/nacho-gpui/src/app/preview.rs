@@ -1,6 +1,6 @@
 use super::NachoApp;
 use crate::theme::NachoPalette;
-use gpui::{Styled as _, div, px};
+use gpui::{Animation, AnimationExt as _, AnyElement, IntoElement as _, Styled as _, div, px};
 use nacho_contracts::ui::{UiActionReq, UiNode, UiPreview};
 
 #[derive(Default)]
@@ -14,7 +14,8 @@ impl Previews {
     pub(crate) fn project(&self, node: &UiNode) -> Option<UiNode> {
         let mut view = None;
         for (_, preview) in &self.controls {
-            let Some(mut node) = preview.project(view.as_ref().unwrap_or(node)) else {
+            let source = view.as_ref().unwrap_or(node);
+            let Some(mut node) = preview.project(source) else {
                 continue;
             };
             if preview.is_submission()
@@ -22,6 +23,7 @@ impl Previews {
             {
                 *mode = nacho_contracts::ui::ScrollMode::Standard;
             }
+            crate::render_anim::preview::prepare(source, &mut node);
             view = Some(node);
         }
         view
@@ -33,7 +35,7 @@ impl Previews {
         }
     }
 
-    pub(super) fn indicator(&self, palette: NachoPalette) -> Option<gpui::Div> {
+    pub(super) fn indicator(&self, palette: NachoPalette) -> Option<AnyElement> {
         (!self.waiting.is_empty()).then(|| {
             div()
                 .absolute()
@@ -42,12 +44,22 @@ impl Previews {
                 .w_full()
                 .h(px(2.))
                 .bg(palette.accent)
+                .with_animation(
+                    "foreground-wait",
+                    Animation::new(std::time::Duration::from_millis(180))
+                        .with_easing(crate::render_anim::ease_out),
+                    |bar, t| bar.opacity(0.3 + 0.7 * t),
+                )
+                .into_any_element()
         })
     }
 
-    pub(super) fn finish(&mut self, token: u64) {
+    pub(super) fn finish(&mut self, token: u64) -> bool {
         self.waiting.retain(|id| *id != token);
-        self.controls.retain(|(id, _)| *id != token);
+        let Some(index) = self.controls.iter().position(|(id, _)| *id == token) else {
+            return false;
+        };
+        self.controls.remove(index).1.is_submission()
     }
 
     pub(super) fn clear_submission(&mut self) {

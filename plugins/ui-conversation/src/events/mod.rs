@@ -743,7 +743,12 @@ fn message_text<'a>(prompt: &str, names: impl Iterator<Item = &'a str>) -> Strin
 pub(crate) const PREVIEW_TEXT_ID: &str = "composer-preview-text";
 
 pub(crate) fn preview_message() -> UiNode {
-    user_bubble("preview", PREVIEW_TEXT_ID.into(), "", Vec::new())
+    let mut row = user_bubble("preview", PREVIEW_TEXT_ID.into(), "", Vec::new());
+    if let UiNode::Box { style, .. } = &mut row {
+        style.key = Some(PREVIEW_TEXT_ID.into());
+        style.animation = Some(nodes::slide_up());
+    }
+    row
 }
 
 fn user_row(text: &str, images: Vec<ImageAttachment>, event: Option<&SessionEvent>) -> UiNode {
@@ -751,15 +756,12 @@ fn user_row(text: &str, images: Vec<ImageAttachment>, event: Option<&SessionEven
     let group = format!("msg-{id}");
     let row = user_bubble(&id, format!("user-{id}"), text, images);
     let actions = user_hover_actions(event, text, &group);
-    let mut arrival = nodes::slide_up();
-    arrival.duration_ms = 80;
     nodes::boxed(
         NodeStyle {
             key: Some(format!("user-turn-{id}")),
             axis: Axis::Vertical,
             gap: Some(6),
             hover_group: Some(group),
-            animation: Some(arrival),
             ..NodeStyle::default()
         },
         vec![row, actions],

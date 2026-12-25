@@ -61,7 +61,10 @@ fn retention_choice(days: u64, active: bool) -> UiNode {
     UiNode::Clickable {
         id: format!("attachment-retention-{days}"),
         active,
-        style: NodeStyle::default(),
+        style: NodeStyle {
+            bg: active.then_some(SurfaceBg::AccentSoft),
+            ..NodeStyle::default()
+        },
         service: SERVICE.into(),
         plugin_id: ID.into(),
         action_id: "set_attachment_retention".into(),

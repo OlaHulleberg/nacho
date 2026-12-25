@@ -1,4 +1,4 @@
-import { capturePreview, exitKey } from "./render/preview.js";
+import { capturePreview, exitKey, SUBMISSION } from "./render/preview.js";
 import { capturePositions, settleExits, TextPlayback } from "./render/motion.js";
 import { h } from "./render/h.js";
 import { applyPatchOps } from "./patch.js";
@@ -234,10 +234,13 @@ export function boot(transport, options = {}) {
     const prevDisplay = el.style.display;
     const prevOverflow = el.style.overflow;
     const prevPointer = el.style.pointerEvents;
+    const prevInert = el.inert;
+    el.inert = true;
     el.style.pointerEvents = "none";
     if (reduced.matches || typeof el.animate !== "function") {
       el.style.display = "none";
       return () => {
+        el.inert = prevInert;
         el.style.display = prevDisplay;
         el.style.pointerEvents = prevPointer;
       };
@@ -262,11 +265,23 @@ export function boot(transport, options = {}) {
       easing: "cubic-bezier(0.33, 1, 0.68, 1)",
       fill: "forwards",
     });
+    anim.oncancel = () => { el.style.display = "none"; };
     return () => {
+      const reverse = !reduced.matches && el.isConnected && anim.playState !== "idle";
+      const painted = reverse ? getComputedStyle(el) : null;
+      const start = painted && { opacity: painted.opacity, transform: painted.transform, height: painted.height };
+      anim.oncancel = null;
       anim.cancel();
+      el.inert = prevInert;
       el.style.display = prevDisplay;
       el.style.overflow = prevOverflow;
       el.style.pointerEvents = prevPointer;
+      if (!start) return;
+      const end = { opacity: 1, transform: "none" };
+      const frames = spec.collapse
+        ? [{ ...start, overflow: "hidden" }, { ...end, overflow: "hidden", height: el.getBoundingClientRect().height + "px" }]
+        : [{ opacity: start.opacity, transform: start.transform }, end];
+      el.animate(frames, { duration: 160, easing: "cubic-bezier(.33,1,.68,1)" });
     };
   };
 
@@ -277,7 +292,7 @@ export function boot(transport, options = {}) {
       return;
     }
     if (!snapshot || !deepEqual(snapshot.theme, next.theme)) applyTheme(doc, applyThemePatch(next.theme));
-    if (ctx.submission && !deepEqual(snapshot?.root, next.root)) ctx.submission = null;
+    if (previews.has(SUBMISSION) && !deepEqual(snapshot?.root, next.root)) previews.delete(SUBMISSION);
     snapshot = next;
     mode = "ready";
     authEl.hidden = true;
@@ -397,15 +412,11 @@ export function boot(transport, options = {}) {
       return;
     }
     const background = Boolean(opts?.background);
-    if (!background) {
-      frameAction = req.action_id;
-      const payload = /** @type {{ fields?: unknown, text?: unknown } | null} */ (req.payload);
-      if (payload?.fields || payload?.text) ctx.submission = req;
-    }
+    const root = !background && snapshot?.root;
+    if (!background) frameAction = req.action_id;
     const isLiveAction = LIVE_PROGRESS_ACTIONS.has(req.action_id);
     const skipsGate = background || isLiveAction;
     const actionKey = typeof req.surface_id === "string" && req.surface_id.length > 0 ? req.surface_id : null;
-    const root = !background && snapshot?.root;
     const preview = root ? capturePreview(root, req, deepEqual) : undefined;
     if (preview) {
       previews.set(preview.key, preview);
@@ -493,9 +504,9 @@ export function boot(transport, options = {}) {
     } finally {
       if (preview && previews.get(preview.key) === preview) {
         previews.delete(preview.key);
+        if (preview.key === SUBMISSION) frameAction ??= req.action_id;
         schedule(true);
       }
-      if (ctx.submission === req) ctx.submission = null;
       if (waiting) {
         foregroundWaiting--;
         schedule(true);

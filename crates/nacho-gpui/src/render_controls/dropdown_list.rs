@@ -887,7 +887,9 @@ fn render_dropdown_pin_button(
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_color(color)
+        .text_color(crate::render_anim::preview::control_fill(
+            format!("pin-{}-{path}", item.id), color, rctx,
+        ))
         .hover(move |s| s.bg(palette.pressed).text_color(palette.pending_fg))
         .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
         .on_mouse_down(MouseButton::Left, |_, _, cx| {

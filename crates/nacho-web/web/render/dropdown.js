@@ -407,6 +407,7 @@ function menuItem(item, index, highlighted, preview, ctx) {
   return h(
     "div",
     {
+      key: item.id,
       class: cx("n-menu-item", item.active && "is-active", highlighted && "is-highlight", danger && "is-danger", accent && "is-accent", item.disabled && "is-disabled"),
       role: "option",
       "aria-selected": item.active ? "true" : "false",

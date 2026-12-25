@@ -5,7 +5,7 @@ mod dropdown_list;
 mod inputs;
 
 use gpui::{
-    AnyElement, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    AnyElement, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use gpui_component::switch::Switch;
@@ -52,6 +52,7 @@ fn list_item_shell(
     id: SharedString,
     group_id: SharedString,
     active: bool,
+    fill: Hsla,
     palette: NachoPalette,
 ) -> gpui::Stateful<gpui::Div> {
     let hover_bg = if active { palette.hover } else { palette.card };
@@ -68,11 +69,7 @@ fn list_item_shell(
         .py_1p5()
         .rounded(px(8.))
         .cursor_pointer()
-        .bg(if active {
-            palette.card
-        } else {
-            gpui::transparent_black()
-        })
+        .bg(fill)
         .hover(move |s| s.bg(hover_bg))
         .active(move |s| s.bg(palette.pressed))
 }
@@ -107,6 +104,11 @@ fn render_list_item(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
         SharedString::from(format!("list-item-{id}-{path}")),
         group_id.clone(),
         *active,
+        crate::render_anim::preview::control_fill(
+            format!("list-{id}-{path}"),
+            if *active { palette.card } else { gpui::transparent_black() },
+            rctx,
+        ),
         palette,
     )
     .focusable()

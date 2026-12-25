@@ -36,6 +36,83 @@ export function previewNode(spec, request) {
   return bindText(node, spec.text_id, text) ? node : null;
 }
 
+/** @type {WeakMap<HTMLElement, { phase: string, animation?: Animation }>} */
+const previews = new WeakMap();
+
+/** @param {UiNode} source @param {UiNode} node */
+function previewPhase(source, node) {
+  if (source.type === "dropdown" && node.type === "dropdown" && source.items !== node.items) {
+    const selected = node.items?.find((item, i) => item.active && !source.items?.[i]?.active);
+    if (selected) return "select:" + selected.id;
+  }
+  if (source.type === "dropdown") return "idle";
+  if (source.type === "clickable" && source.style?.action_preview?.kind === "choice" && node.type === "box") return "choice";
+  if (source.type !== "box") return;
+  const spec = source.style?.action_preview;
+  if (spec?.kind === "navigate") return node === source ? "page" : "loading";
+  if (spec?.kind === "replace") return node === source ? "idle" : "replace";
+  if (spec?.kind === "disclosure") {
+    if (node !== source && !spec.expanded) return "opening";
+    if (node !== source) return "closed";
+    return spec.expanded ? "open" : "closed";
+  }
+}
+
+/**
+ * @param {import("./h.js").VElement} out
+ * @param {UiNode} source
+ * @param {UiNode} node
+ * @param {MediaQueryList | undefined} preference
+ */
+export function previewMotion(out, source, node, preference) {
+  const phase = previewPhase(source, node);
+  if (!phase) return;
+  const fold = phase === "open" || phase === "opening" || phase === "closed";
+  const hooks = out.hooks;
+  let height = 0;
+  /** @param {HTMLElement} el */
+  function sync(el) {
+    const old = previews.get(el);
+    if (!phase || old?.phase === phase) return;
+    old?.animation?.cancel();
+    previews.set(el, { phase });
+    if (phase === "idle" || !el.animate || preference?.matches) return;
+    const easing = "cubic-bezier(.33,1,.68,1)";
+    if (fold) {
+      if (!old || !height) return;
+      const next = el.getBoundingClientRect().height;
+      if (height === next) return;
+      const animation = el.animate([
+        { height: height + "px", overflow: "hidden" },
+        { height: next + "px", overflow: "hidden" },
+      ], { duration: next > height ? 160 : 120, easing });
+      previews.set(el, { phase, animation });
+      return;
+    }
+    if (phase === "page" && old?.phase !== "loading") return;
+    const selection = phase.startsWith("select:") || phase === "choice";
+    const lift = selection ? 2 : 4;
+    const animation = el.animate([
+      { opacity: selection ? 0.7 : 0.35, transform: "translateY(" + lift + "px)" },
+      { opacity: 1, transform: "translateY(0)" },
+    ], { duration: selection ? 120 : 160, easing });
+    previews.set(el, { phase, animation });
+  }
+  out.hooks = {
+    prepatch(el) {
+      hooks?.prepatch?.(el);
+      const old = previews.get(el);
+      if (fold && !preference?.matches && old && old.phase !== phase) {
+        height = el.getBoundingClientRect().height;
+        old.animation?.cancel();
+        old.animation = undefined;
+      }
+    },
+    create(el) { hooks?.create?.(el); sync(el); },
+    update(el) { hooks?.update?.(el); sync(el); },
+  };
+}
+
 /** @type {WeakMap<Element, Animation>} */
 const moving = new WeakMap();
 
@@ -52,8 +129,8 @@ function targets(container) {
   });
 }
 
-/** @param {Element} el @param {number} x @param {number} y @param {number} duration */
-function move(el, x, y, duration) {
+/** @param {Element} el @param {number} x @param {number} y @param {number} duration @param {boolean} crossing */
+function move(el, x, y, duration, crossing) {
   const previous = moving.get(el);
   if (previous?.playState === "running") {
     const [dx, dy] = getComputedStyle(el).translate.split(" ").map(parseFloat);
@@ -61,7 +138,11 @@ function move(el, x, y, duration) {
     y += dy || 0;
     previous.cancel();
   }
-  const animation = el.animate([{ translate: `${x}px ${y}px` }, { translate: "0 0" }], {
+  /** @type {Keyframe[]} */
+  const frames = [{ translate: `${x}px ${y}px` }];
+  if (crossing) frames.push({ opacity: 0, offset: 0.32 }, { opacity: 0, offset: 0.68 });
+  frames.push({ translate: "0 0" });
+  const animation = el.animate(frames, {
     duration, easing: "cubic-bezier(.22,.61,.36,1)",
   });
   moving.set(el, animation);
@@ -86,12 +167,19 @@ export function capturePositions(container, action, win) {
       const { el, measure, horizontal } = target;
       if (el.hasAttribute("data-layout-action") && el.getAttribute("data-layout-action") !== action) continue;
       const next = measure.getBoundingClientRect();
-      const x = !horizontal && el.querySelector(".n-composer") ? 0 : old.rect.left - next.left;
-      const y = horizontal ? 0 : old.rect.top - next.top;
+      const dock = !horizontal && el.querySelector(".n-composer");
+      const x = dock ? 0 : old.rect.left - next.left;
+      const anchor = dock && el.hasAttribute("data-layout-action") ? "bottom" : "top";
+      const y = horizontal ? 0 : old.rect[anchor] - next[anchor];
       const duration = horizontal ? 210 : Number(el.getAttribute("data-layout-duration"));
       if (duration > 0 && (x || y)) changes.push({ el, x, y, duration });
     }
-    for (const { el, x, y, duration } of changes) move(el, x, y, duration);
+    const rising = new Set(changes.filter(({ y }) => y > 0).map(({ el }) => el.parentElement));
+    for (const { el, x, y, duration } of changes) {
+      const parent = el.parentElement;
+      const crossing = y < 0 && rising.has(parent) && Boolean(parent?.hasAttribute("data-reorder"));
+      move(el, x, y, duration, crossing);
+    }
   };
 }
 
