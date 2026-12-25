@@ -46,6 +46,21 @@ pub(crate) trait Host: Sync {
         false
     }
 
+    fn has_scheduled_turn(&self, _thread_id: &str) -> bool {
+        false
+    }
+
+    fn require_spawn(&self) -> Result<(), HostError> {
+        if self.can_spawn() {
+            Ok(())
+        } else {
+            Err(HostError::new(
+                "spawn_unavailable",
+                "This host cannot run background turns",
+            ))
+        }
+    }
+
     fn spawn_call(&self, _service: String, _method: String, _input: Value) -> bool {
         false
     }

@@ -146,6 +146,7 @@ impl NachoSessionDo {
         let executor: Arc<dyn BackgroundExecutor> = Arc::new(WorkerExecutor {
             state: SendWrapper::new(self.state.clone()),
         });
+        let swarm_executor = executor.clone();
         let orchestration = if self.role == Role::Session {
             let peers = Arc::new(crate::peer_threads::CfPeerThreads::new(
                 self.state.clone(),
@@ -175,7 +176,7 @@ impl NachoSessionDo {
             Arc::new(CommandsNativePlugin::new()),
             Arc::new(DurableLoopNativePlugin::new()),
             Arc::new(orchestration),
-            Arc::new(SwarmNativePlugin::new()),
+            Arc::new(SwarmNativePlugin::with_spawner(move |fut| swarm_executor.spawn(fut))),
             Arc::new(ProvidersNativePlugin::new()),
         ]
     }

@@ -57,6 +57,9 @@ pub(crate) async fn add_workers<H: Host>(
     if brief.is_empty() {
         return Err(HostError::new("invalid_brief", "worker brief must not be empty"));
     }
+    if !host.can_spawn() {
+        return Err(HostError::new("spawn_unavailable", "Cannot start background workers"));
+    }
     let resolved = runtime::resolve_model(
         host,
         Some(&request.session_id),
@@ -97,7 +100,7 @@ pub(crate) async fn add_workers<H: Host>(
     store::save_board(host, &board).await?;
     emit_updated(host, &board).await;
     for member in &spawned {
-        trigger_wake(host, &board.board_id, &member.name, 0).await;
+        trigger_wake(host, &board.board_id, &member.name, 0)?;
     }
     Ok(SwarmAddRes {
         board_id: board.board_id,
@@ -130,7 +133,7 @@ pub(crate) async fn post_message<H: Host>(
     emit_updated(host, &board).await;
     let targets = wake_targets(&board, &author, &mentions, host.can_spawn());
     for target in &targets {
-        trigger_wake(host, &board.board_id, target, 0).await;
+        trigger_wake(host, &board.board_id, target, 0)?;
     }
     Ok(SwarmPostRes {
         message,
@@ -293,7 +296,7 @@ pub(crate) async fn on_session_done<H: Host>(
     store::save_board(host, &board).await?;
     emit_updated(host, &board).await;
     if host.can_spawn() && has_unread_mention(host, &board, &snapshot).await? {
-        trigger_wake(host, &board.board_id, &snapshot.name, 0).await;
+        trigger_wake(host, &board.board_id, &snapshot.name, 0)?;
     }
     Ok(())
 }
@@ -385,7 +388,7 @@ async fn finalize_member_wake<H: Host>(
         && (!member.is_coordinator || host.can_spawn())
         && has_unread_mention(host, &board, &member).await?
     {
-        trigger_wake(host, board_id, member_name, depth + 1).await;
+        trigger_wake(host, board_id, member_name, depth + 1)?;
     }
     Ok(())
 }
@@ -522,26 +525,21 @@ async fn create_worker<H: Host>(
     })
 }
 
-async fn trigger_wake<H: Host>(host: &H, board_id: &str, member_name: &str, depth: u8) {
-    if host.can_spawn() {
-        let spawned = host.spawn_call(
-            services::SWARM.to_owned(),
-            "_wake_member".to_owned(),
-            json!({ "board_id": board_id, "member_name": member_name, "depth": depth }),
-        );
-        if spawned {
-            return;
-        }
+fn trigger_wake(
+    host: &impl Host,
+    board_id: &str,
+    member_name: &str,
+    depth: u8,
+) -> Result<(), HostError> {
+    if host.spawn_call(
+        services::SWARM.to_owned(),
+        "_wake_member".to_owned(),
+        json!({ "board_id": board_id, "member_name": member_name, "depth": depth }),
+    ) {
+        Ok(())
+    } else {
+        Err(HostError::new("spawn_failed", format!("Could not schedule @{member_name}")))
     }
-    let _ = Box::pin(wake_member(
-        host,
-        WakeMemberReq {
-            board_id: board_id.to_owned(),
-            member_name: member_name.to_owned(),
-            depth,
-        },
-    ))
-    .await;
 }
 
 fn expand_worker_specs(

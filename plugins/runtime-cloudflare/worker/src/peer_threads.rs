@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 
 #[cfg(target_arch = "wasm32")]
-use nacho_contracts::agent::{LoopCheckpoint, LoopPhase, RunTurnReq, TurnRes};
+use nacho_contracts::agent::{LoopCheckpoint, RunTurnReq};
 #[cfg(target_arch = "wasm32")]
 use nacho_contracts::orchestration::{
     LaunchThreadRes, ReadThreadReq, ReadThreadRes, SendThreadRes, SetThreadArchivedReq,
@@ -78,8 +78,6 @@ pub(crate) struct PeerLaunchBody {
     #[serde(default)]
     pub message: Option<String>,
     #[serde(default)]
-    pub wait: bool,
-    #[serde(default)]
     pub model_config: Option<ModelConfig>,
     #[serde(default)]
     pub context_window: Option<u32>,
@@ -95,8 +93,6 @@ pub(crate) struct PeerSendBody {
     pub message: String,
     #[serde(default)]
     pub mode: ThreadSendMode,
-    #[serde(default)]
-    pub wait: bool,
     #[serde(default)]
     pub fallback_model_config: Option<ModelConfig>,
     #[serde(default)]
@@ -392,7 +388,6 @@ impl PeerThreads for CfPeerThreads {
                 model_json,
                 bootstrap,
                 message: req.message,
-                wait: req.wait,
                 model_config: req.model_config,
                 context_window: req.context_window,
             };
@@ -479,7 +474,6 @@ impl PeerThreads for CfPeerThreads {
                 thread_id: req.thread_id.clone(),
                 message: req.message,
                 mode: req.mode,
-                wait: req.wait,
                 fallback_model_config: req.fallback_model_config,
                 fallback_context_window: req.fallback_context_window,
             };
@@ -640,28 +634,6 @@ fn build_turn_req(
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn run_peer_turn(
-    ctx: &InternalContext<'_>,
-    turn_req: RunTurnReq,
-    wait: bool,
-) -> Result<Option<String>, KernelError> {
-    let session_id = turn_req.session_id.clone();
-    if wait {
-        let out = ctx
-            .turns
-            .run_logical_turn(ctx.kernel, &session_id, "run_turn", Payload::json(&turn_req)?)
-            .await?;
-        let turn: TurnRes = out.parse_json()?;
-        Ok(turn_summary(ctx.kernel, &session_id, &turn).await)
-    } else {
-        ctx.turns
-            .start_detached_turn(ctx.kernel, &session_id, turn_req)
-            .await?;
-        Ok(None)
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
 async fn handle_launch(
     ctx: &InternalContext<'_>,
     body: PeerLaunchBody,
@@ -704,11 +676,13 @@ async fn handle_launch(
         body.context_window,
         body.agent,
     );
-    let summary = run_peer_turn(ctx, turn_req, body.wait).await?;
+    ctx.turns
+        .start_detached_turn(ctx.kernel, &body.thread_id, turn_req)
+        .await?;
     Ok(json!(LaunchThreadRes {
         session,
         started: true,
-        summary,
+        summary: None,
     }))
 }
 
@@ -861,7 +835,7 @@ async fn handle_send(
             format!("thread {} not found", body.thread_id),
         ));
     }
-    let mut response = SendThreadRes {
+    let response = SendThreadRes {
         thread_id: body.thread_id.clone(),
         dispatched: true,
         summary: None,
@@ -893,7 +867,7 @@ async fn handle_send(
         body.agent,
     );
     turn_req.automation = body.automation;
-    response.summary = match run_peer_turn(ctx, turn_req, body.wait).await {
+    match ctx.turns.start_detached_turn(ctx.kernel, &body.thread_id, turn_req).await {
         Err(KernelError::Plugin { code, .. })
             if !direct_input && matches!(code.as_str(), "turn_busy" | "session_busy") =>
         {
@@ -904,10 +878,9 @@ async fn handle_send(
                     Payload::json(&body.thread_id)?,
                 )
                 .await?;
-            None
         }
         result => result?,
-    };
+    }
     Ok(json!(response))
 }
 
@@ -967,16 +940,6 @@ async fn handle_wait(ctx: &InternalContext<'_>, mut req: WaitThreadReq) -> Resul
         )
         .await?;
     out.parse_json()
-}
-
-#[cfg(target_arch = "wasm32")]
-async fn turn_summary(kernel: &Kernel, session_id: &str, turn: &TurnRes) -> Option<String> {
-    if let LoopPhase::Completed { answer } = &turn.phase
-        && !answer.trim().is_empty()
-    {
-        return Some(answer.clone());
-    }
-    latest_event_summary(kernel, session_id).await
 }
 
 #[cfg(target_arch = "wasm32")]
