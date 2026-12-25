@@ -137,21 +137,18 @@ async fn history_flow() {
     let delta = refresh(&kernel, warm.version).await;
     assert!(json!(delta.root).to_string().contains("message-1025!"));
     assert_eq!(reads(&fixture), (1, vec![1]));
+    assert_current(&kernel, delta.version).await;
+    assert_eq!(reads(&fixture), (0, vec![]));
+}
+
+async fn assert_current(kernel: &Kernel, version: u64) {
     let update: UiUpdateRes = mobile(
-        &kernel,
+        kernel,
         "get_update",
-        json!({
-            "include_surfaces":false,"since_version":delta.version
-        }),
+        json!({"include_surfaces":false, "since_version":version}),
     )
     .await;
-    assert_eq!(
-        update,
-        UiUpdateRes::Unchanged {
-            version: delta.version
-        }
-    );
-    assert_eq!(reads(&fixture), (0, vec![]));
+    assert_eq!(update, UiUpdateRes::Unchanged { version });
 }
 
 async fn baseline() {

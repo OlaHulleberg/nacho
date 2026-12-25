@@ -26,7 +26,7 @@ pub(super) fn page() -> Page {
 }
 
 #[test]
-fn restricts_forwarding_and_drafts_to_current_cloud_roots() {
+fn restricts_forwarding_to_current_cloud_roots() {
     let mut index = Index::default();
     assert!(index.apply(page()));
     assert_eq!(index.sessions().sessions.len(), 2);
@@ -46,6 +46,12 @@ fn restricts_forwarding_and_drafts_to_current_cloud_roots() {
     assert_eq!(index.value("thread_model", "a").unwrap()["model"], "vision");
     assert_eq!(index.list("loop_status", "").unwrap().entries.len(), 1);
     assert!(index.pending.is_empty());
+}
+
+#[test]
+fn invalidates_only_changed_drafts_and_removed_roots() {
+    let mut index = Index::default();
+    index.apply(page());
     let draft = |id: &str, text: &str| json!({"session_id":id,"seq":1,"loop_stream":text});
     assert_eq!(
         index.replace_live(draft("a", "one")).unwrap().0,
@@ -232,17 +238,21 @@ async fn mounted(fixture: Arc<Fixture>) -> Kernel {
     kernel
 }
 
+fn assert_unselected(initial: &UiSnapshot) {
+    assert!(initial.surfaces.is_empty());
+    assert_ne!(initial.theme, Default::default());
+    let root = json!(initial.root).to_string();
+    assert!(root.contains("First on cloud") && root.contains("Second on cloud"));
+    assert!(!root.contains("Hidden") && !root.contains("Only in thread"));
+}
+
 async fn plugin_flow() {
     let mut fixture = Fixture::default();
     fixture.index.apply(page());
     let kernel = mounted(Arc::new(fixture)).await;
     let initial: UiSnapshot =
         call(&kernel, "get_snapshot", json!({"include_surfaces":false})).await;
-    assert!(initial.surfaces.is_empty());
-    assert_ne!(initial.theme, Default::default());
-    let root = json!(initial.root).to_string();
-    assert!(root.contains("First on cloud") && root.contains("Second on cloud"));
-    assert!(!root.contains("Hidden") && !root.contains("Only in thread"));
+    assert_unselected(&initial);
     let mut version = initial.version;
     for (id, other) in [("a", "b"), ("b", "a")] {
         let action:UiActionRes=call(&kernel,"dispatch_action",json!({
