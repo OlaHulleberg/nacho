@@ -181,21 +181,17 @@ fn append_results(rows: &mut Vec<UiNode>, input: &ThreadListInput<'_>) {
     let child_counts = BTreeMap::new();
     let meta = build_thread_meta(input, &by_id, &child_counts, &running);
     let query = input.query();
-    let (pinned, recent) = pins::active_threads(
-        input.sessions,
-        input.projects,
-        &query,
-        &input.sidebar_ui.pinned_threads,
-    );
+    let (pinned, threads) =
+        pins::active_threads(input.sessions, input.projects, &query, input.sidebar_ui);
     let archived = archived_threads(input, &query);
     let start = rows.len();
     if !pinned.is_empty() {
         rows.push(heading("Pinned"));
         rows.extend(pinned.into_iter().map(|s| thread(&meta, s, true)));
     }
-    if !recent.is_empty() {
-        rows.push(heading("Recent"));
-        rows.extend(recent.into_iter().map(|s| thread(&meta, s, false)));
+    if !threads.is_empty() {
+        rows.push(heading("Threads"));
+        rows.extend(threads.into_iter().map(|s| thread(&meta, s, false)));
     }
     if !archived.is_empty() {
         let searching = !query.is_empty();
