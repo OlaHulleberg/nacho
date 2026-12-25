@@ -18,6 +18,7 @@
  * @typedef {{
  *   draftKeys: Map<string, string>,
  *   fields: Map<string, FieldState>,
+ *   forms: Map<string, import("./render/forms.js").FormDraft>,
  *   revealed: Set<string>,
  *   masked: Set<string>,
  *   scrolls: Map<string, ScrollState>,
@@ -49,6 +50,7 @@ export function createClientState() {
   return {
     draftKeys: new Map(),
     fields: new Map(),
+    forms: new Map(),
     revealed: new Set(),
     masked: new Set(),
     scrolls: new Map(),

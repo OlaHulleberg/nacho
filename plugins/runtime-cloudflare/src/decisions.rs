@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use nacho_contracts::decision::{DecisionRecord, ListDecisionsRes};
+use nacho_contracts::decision::{DecisionKind, DecisionRecord, DecisionStatus, ListDecisionsRes};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::runtime::RuntimeDecisionActionReq;
 use nacho_contracts::services;
@@ -727,22 +727,14 @@ async fn refresh_after_action<H: Host>(
     config: &CloudflareConfig,
     root: &str,
 ) {
-    if refresh_root_with_error(host, config, root).await.is_err() {
-        let _ = clear_root(host, config, root).await;
-    }
+    let Ok(records) = refresh_root_with_error(host, config, root).await else {
+        return;
+    };
     let mut state = load_state(host, config).await;
     if let Some(marker) = state.roots.get_mut(root) {
-        marker.has_pending = list_projections(host)
-            .await
-            .map(|entries| {
-                entries.iter().any(|(_, entry)| {
-                    entry.deployment == deployment_key(config)
-                        && entry.root_session_id == root
-                })
-            })
-            .unwrap_or(false);
+        marker.has_pending = !records.is_empty();
+        let _ = save_state(host, config, &state).await;
     }
-    let _ = save_state(host, config, &state).await;
 }
 
 async fn post_action<H: Host>(
@@ -785,7 +777,7 @@ async fn validate_action_target<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     request: &RuntimeDecisionActionReq,
-) -> Result<(), UiActionRes> {
+) -> Result<(String, ProjectionEntry), UiActionRes> {
     if !request.runtime_id.trim().is_empty() && request.runtime_id != RUNTIME_ID {
         return Err(failed("This decision belongs to another runtime."));
     }
@@ -804,16 +796,29 @@ async fn validate_action_target<H: Host>(
         .await
         .map_err(|_| failed("Cloud decision projection is unavailable."))?;
     let deployment = deployment_key(config);
-    let found = entries.into_iter().any(|(_, entry)| {
-        entry.deployment == deployment
-            && entry.runtime_id == RUNTIME_ID
-            && entry.root_session_id == request.root_session_id
-            && entry.decision.id == request.decision_id
-    });
-    if !found {
-        return Err(failed("This decision changed or is no longer pending."));
+    entries
+        .into_iter()
+        .find(|(_, entry)| {
+            entry.deployment == deployment
+                && entry.runtime_id == RUNTIME_ID
+                && entry.root_session_id == request.root_session_id
+                && entry.decision.id == request.decision_id
+        })
+        .ok_or_else(|| failed("This decision changed or is no longer pending."))
+}
+
+fn confirms_submission(entry: &ProjectionEntry, response: &UiActionRes) -> bool {
+    if !response.ok || !matches!(entry.decision.request.kind, DecisionKind::Questionnaire { .. }) {
+        return false;
     }
-    Ok(())
+    let Ok(record) = serde_json::from_value::<DecisionRecord>(response.data.clone()) else {
+        return false;
+    };
+    record.id == entry.decision.id
+        && record.created_at_ms == entry.decision.created_at_ms
+        && record.request.session_id == entry.decision.request.session_id
+        && record.request.root_session_id == entry.decision.request.root_session_id
+        && record.status == DecisionStatus::Resolved
 }
 
 pub(crate) async fn decision_action<H: Host>(
@@ -821,10 +826,13 @@ pub(crate) async fn decision_action<H: Host>(
     request: RuntimeDecisionActionReq,
 ) -> Result<UiActionRes, HostError> {
     let config = api::load_config(host).await?;
-    if let Err(response) = validate_action_target(host, &config, &request).await {
-        refresh_after_action(host, &config, &request.root_session_id).await;
-        return Ok(response);
-    }
+    let (key, entry) = match validate_action_target(host, &config, &request).await {
+        Ok(target) => target,
+        Err(response) => {
+            refresh_after_action(host, &config, &request.root_session_id).await;
+            return Ok(response);
+        }
+    };
     let ui_request = UiActionReq {
         surface_id: String::new(),
         plugin_id: DECISIONS_PLUGIN_ID.to_owned(),
@@ -838,6 +846,13 @@ pub(crate) async fn decision_action<H: Host>(
         Ok(response) => failed(&response_message(&response)),
         Err(_) => failed("Cloud decision action could not be delivered. Check the connection and try again."),
     };
-    refresh_after_action(host, &config, &request.root_session_id).await;
+    if request.action_id == "resolve"
+        && confirms_submission(&entry, &response)
+        && delete_projection(host, &key).await.is_ok()
+    {
+        emit_decisions_updated(host).await;
+    } else {
+        refresh_after_action(host, &config, &request.root_session_id).await;
+    }
     Ok(response)
 }

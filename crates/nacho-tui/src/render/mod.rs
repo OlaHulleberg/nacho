@@ -89,6 +89,7 @@ pub fn render_snapshot(
             Style::default().fg(palette.accent),
         );
     }
+    ctx.state.forms.end_frame();
     ctx.state.ensure_focus();
 }
 

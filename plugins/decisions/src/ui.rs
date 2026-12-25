@@ -126,15 +126,15 @@ fn bounded_list(id: String, height: u16, gap: u16, items: Vec<UiNode>) -> UiNode
     }
 }
 
-fn card_exit(record: &DecisionRecord) -> Option<Box<ExitMotion>> {
-    let actions = match &record.request.kind {
-        DecisionKind::Approval { .. } => vec!["resolve".to_owned()],
-        DecisionKind::Questionnaire { steps, .. } if record.step as usize + 1 == steps.len() => {
-            vec!["next_step".to_owned(), format!("submit_text:{}", record.id)]
-        }
-        _ => return None,
-    };
-    Some(Box::new(ExitMotion {
+fn card_exit(record: &DecisionRecord) -> Box<ExitMotion> {
+    let mut actions = vec!["resolve".to_owned()];
+    if let DecisionKind::Questionnaire { steps, .. } = &record.request.kind
+        && record.step as usize + 1 == steps.len()
+    {
+        actions.push("next_step".to_owned());
+        actions.push(format!("submit_text:{}", record.id));
+    }
+    Box::new(ExitMotion {
         kind: ExitKind::SlideDown,
         duration_ms: 140,
         collapse: true,
@@ -145,17 +145,30 @@ fn card_exit(record: &DecisionRecord) -> Option<Box<ExitMotion>> {
                 action_id,
             })
             .collect(),
-    }))
+    })
 }
 
 fn card(record: &DecisionRecord) -> Option<UiNode> {
-    let (body, footer) = match &record.request.kind {
-        DecisionKind::Approval { actions } => approval::content(record, actions),
+    let mut style = NodeStyle {
+        key: Some(format!("decision-card-{}", record.id)),
+        exit: Some(card_exit(record)),
+        bg: Some(SurfaceBg::Card),
+        radius: Some(16),
+        border: Some(BorderSide::All),
+        animation: Some(enter(AnimationKind::FadeIn, 160)),
+        ..Default::default()
+    };
+    let children = match &record.request.kind {
+        DecisionKind::Approval { actions } => card_parts(approval::content(record, actions)),
         DecisionKind::Questionnaire {
             steps,
             submit_label,
-        } => question::content(record, steps, submit_label.as_deref())?,
+        } => question::form(record, steps, submit_label.as_deref(), &mut style)?,
     };
+    Some(boxed(style, children))
+}
+
+fn card_parts((body, footer): (Vec<UiNode>, UiNode)) -> Vec<UiNode> {
     let body = boxed(
         NodeStyle {
             gap: Some(12),
@@ -174,18 +187,7 @@ fn card(record: &DecisionRecord) -> Option<UiNode> {
         },
         vec![footer],
     );
-    Some(boxed(
-        NodeStyle {
-            key: Some(format!("decision-card-{}", record.id)),
-            exit: card_exit(record),
-            bg: Some(SurfaceBg::Card),
-            radius: Some(16),
-            border: Some(BorderSide::All),
-            animation: Some(enter(AnimationKind::FadeIn, 160)),
-            ..Default::default()
-        },
-        vec![body, footer],
-    ))
+    vec![body, footer]
 }
 
 fn header(request: &DecisionRequest, trailing: Option<UiNode>) -> UiNode {

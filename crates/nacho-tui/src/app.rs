@@ -269,7 +269,17 @@ fn handle_term_event(
             }
             true
         }
-        EventOutcome::Dispatch(req) => {
+        EventOutcome::Dispatch(mut req) => {
+            if req.service == nacho_contracts::ui::LOCAL_FORM {
+                match state.forms.handle(&req) {
+                    Ok(Some(submission)) => req = submission,
+                    Ok(None) => return true,
+                    Err(message) => {
+                        state.set_toast(message);
+                        return true;
+                    }
+                }
+            }
             let token = state.begin(snapshot.root.as_ref(), &req);
             spawn_action(
                 token,

@@ -3,7 +3,9 @@
 use crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use nacho_contracts::ui::{Axis, ButtonVariant, NodeStyle, ScrollMode, UiNode, UiSnapshot};
+use nacho_contracts::ui::{
+    Axis, ButtonVariant, LOCAL_FORM, NodeStyle, ScrollMode, UiActionReq, UiNode, UiSnapshot,
+};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::json;
@@ -122,6 +124,70 @@ fn composer_typing_and_enter_dispatches_fields_and_clears() {
         }
         other => panic!("expected dispatch, got {other:?}"),
     }
+}
+
+fn enter_local_form(snapshot: &UiSnapshot, state: &mut TuiState) -> Option<UiActionReq> {
+    let enter = press(KeyCode::Enter, KeyModifiers::NONE);
+    let EventOutcome::Dispatch(req) = handle_key(enter, snapshot, state) else {
+        panic!("expected a local form action");
+    };
+    assert_eq!(req.service, LOCAL_FORM);
+    state.forms.handle(&req).expect("valid form input")
+}
+
+#[test]
+fn local_form_enter_advances_text_and_submits_custom_choice() {
+    let root = serde_json::from_value(json!({
+        "type": "box",
+        "style": {"local_form": {
+            "initial": 0, "next_id": "next", "back_id": "back",
+            "submit": {"service": "svc.form", "action_id": "send"},
+            "pages": [
+                {"id": "name", "input": {
+                    "type": "text", "field_id": "name-field", "value": "", "required": true
+                }},
+                {"id": "color", "input": {
+                    "type": "choice", "multiple": false, "min": 1, "max": 1,
+                    "options": [{
+                        "id": "other", "value": "", "selected": false,
+                        "text_input": {"type": "text_input", "field_id": "color-field"}
+                    }]
+                }, "children": [{
+                    "type": "clickable", "id": "other", "action_id": "select",
+                    "children": [{"type": "text", "value": "Other"}]
+                }]}
+            ]
+        }},
+        "children": [{"type": "text_input", "field_id": "name-field"}]
+    }))
+    .expect("form");
+    let snapshot = UiSnapshot {
+        root: Some(root),
+        ..UiSnapshot::default()
+    };
+    let mut state = TuiState::default();
+    let key =
+        |code, state: &mut TuiState| handle_key(press(code, KeyModifiers::NONE), &snapshot, state);
+    render_to_string(&snapshot, &mut state, 60, 10);
+    key(KeyCode::Char('A'), &mut state);
+    assert!(enter_local_form(&snapshot, &mut state).is_none());
+    let page = render_to_string(&snapshot, &mut state, 60, 10);
+    assert!(page.contains("Other"), "{page}");
+    assert!(enter_local_form(&snapshot, &mut state).is_none());
+    render_to_string(&snapshot, &mut state, 60, 10);
+    key(KeyCode::Tab, &mut state);
+    for ch in "blue".chars() {
+        key(KeyCode::Char(ch), &mut state);
+    }
+    let submission = enter_local_form(&snapshot, &mut state).expect("submit");
+    assert_eq!(submission.action_id, "send");
+    assert_eq!(
+        submission.payload["answers"],
+        json!([
+            {"step_id": "name", "text": "A"},
+            {"step_id": "color", "text": "blue"}
+        ])
+    );
 }
 
 #[test]
