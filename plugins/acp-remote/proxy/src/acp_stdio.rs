@@ -19,6 +19,9 @@ use crate::standby_pool::{
 };
 use crate::state::{ProxyState, WarmAcpProcess, render_template};
 
+mod prompt_steering;
+use prompt_steering::PromptSteering;
+
 const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 45;
 const DEFAULT_PROMPT_IDLE_TIMEOUT_SECS: u64 = 3600;
 const EPHEMERAL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -255,12 +258,15 @@ async fn run_acp_attempt(
     };
     io.proc.open_session_id = Some(ext_id.clone());
     flush_early(&mut io, &ext_id);
-    let mut steering =
-        crate::steering::Steering::open(state, req, tx, io.proc.supports_steering).await;
+    let mut steering = PromptSteering::open(state, req, tx, io.proc.supports_steering).await;
     let result = prompt_session(req, &ext_id, &live_modes, &mut io, &mut steering).await;
     io.decisions.close().await;
     *io.proc.children = io.events.tree;
-    finish_acp_turn(state, req, io.proc, ext_id, &result).await;
+    if steering.awaiting_handoff() {
+        io.proc.kill_and_reap().await;
+    } else {
+        finish_acp_turn(state, req, io.proc, ext_id, &result).await;
+    }
     result
 }
 
@@ -388,7 +394,7 @@ async fn prompt_session(
     ext_id: &str,
     live_modes: &AcpDiscoveredCatalog,
     io: &mut TurnIo<'_>,
-    steering: &mut crate::steering::Steering,
+    steering: &mut PromptSteering,
 ) -> Result<crate::turn::Reply, AttemptErr> {
     if !req.audio.is_empty() && !io.proc.supports_audio {
         return Err(AttemptErr::Final(
@@ -1387,33 +1393,11 @@ fn observe(io: &mut TurnIo<'_>, session: &str, frame: &Value) {
     }
 }
 
-async fn steer_session(
-    io: &mut TurnIo<'_>,
-    ext_id: &str,
-    steering: &mut crate::steering::Steering,
-    input: nacho_contracts::agent::ExternalSteerReq,
-) -> Result<(), AttemptErr> {
-    let mut prompt = Vec::new();
-    for img in &input.images {
-        prompt.push(json!({"type":"image","mimeType":img.mime_type,"data":img.data_base64}));
-    }
-    prompt.push(json!({"type":"text","text":input.prompt}));
-    let params = json!({
-        "sessionId":ext_id, "prompt":prompt,
-        "_meta":{"steering":{"idleBehavior":"promptRequired"}}
-    });
-    let id = io.proc.next_id();
-    steering.track(&input, input.id.clone(), Some(id));
-    send_rpc(&mut io.proc.stdin, id, "_session/steering", params)
-        .await
-        .map_err(AttemptErr::Final)
-}
-
 async fn read_prompt_stream(
     io: &mut TurnIo<'_>,
-    target_id: u64,
+    mut target_id: u64,
     ext_id: &str,
-    steering: &mut crate::steering::Steering,
+    steering: &mut PromptSteering,
 ) -> Result<crate::turn::Reply, AttemptErr> {
     let timeout = io.prompt_idle_timeout;
     loop {
@@ -1423,8 +1407,8 @@ async fn read_prompt_stream(
                 send_json_line(&mut io.proc.stdin, &reply).await.map_err(AttemptErr::Final)?;
                 continue;
             }
-            Some(input) = steering.rx.recv() => {
-                steer_session(io, ext_id, steering, input).await?;
+            Some(input) = steering.inbox.rx.recv(), if !steering.awaiting_handoff() => {
+                steering.send(io, ext_id, input).await?;
                 continue;
             }
         };
@@ -1446,14 +1430,15 @@ async fn read_prompt_stream(
         if handle_agent_request(io, &val, false)
             .await
             .map_err(AttemptErr::Final)?
-            || steering.rpc_reply(&val, true)
+            || steering.inbox.rpc_reply(&val, true)
         {
             continue;
         }
-        if val["id"].as_u64() == Some(target_id) {
-            return Ok(io.events.take_turn().finish(io.tx, ext_id, &val));
+        if val.get("method").is_some() {
+            observe(io, ext_id, &val);
+        } else if let Some(reply) = steering.terminal_reply(&mut target_id, val) {
+            return Ok(io.events.take_turn().finish(io.tx, ext_id, &reply));
         }
-        observe(io, ext_id, &val);
     }
 }
 

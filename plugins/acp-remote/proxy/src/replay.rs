@@ -316,19 +316,37 @@ impl Forwarder {
     }
 }
 
-fn is_bound_tool(frame: &Value, server: &str) -> bool {
+pub(crate) fn is_bound_tool(frame: &Value, server: &str) -> bool {
     if let Some(source) = frame["server"].as_str() {
         return source == server;
+    }
+    if [
+        &frame["arguments"]["ServerName"],
+        &frame["arguments"]["serverName"],
+        &frame["arguments"]["server_name"],
+        &frame["arguments"]["server"],
+        &frame["metadata"]["ServerName"],
+        &frame["metadata"]["serverName"],
+        &frame["metadata"]["server_name"],
+        &frame["metadata"]["server"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .any(|source| source == server)
+    {
+        return true;
     }
     let prefixes = [
         format!("mcp__{server}__"),
         format!("mcp_{server}."),
         format!("{server}_"),
+        format!("{server}:"),
     ];
     [
         &frame["name"],
         &frame["tool"],
         &frame["arguments"]["toolName"],
+        &frame["arguments"]["ToolName"],
         &frame["metadata"]["tool_name"],
     ]
     .into_iter()

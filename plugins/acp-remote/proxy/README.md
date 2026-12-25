@@ -27,10 +27,11 @@ The harness does not read credential files, implement Google OAuth, impersonate 
 
 ## Steering an active turn
 
-Send an authenticated `POST /v1/sessions/{id}/steer` with `{session_id, turn_id, id, prompt, images}`. Use the Nacho turn number and a unique input ID. This never starts a prompt or cancels an active turn. `accepted: true` only admits input to the live driver. The existing turn SSE stream reports `{"type":"input_delivery","id":"…","turn_id":1,"delivered":true}` for a matching receipt. A negative receipt means the input was not consumed; missing evidence is **not** an instruction to resend.
+Send an authenticated `POST /v1/sessions/{id}/steer` with `{session_id, turn_id, id, prompt, images}`. Use the Nacho turn number and a unique input ID. Steering does not cancel the active turn. `accepted: true` only admits input to the live driver. The existing turn SSE stream reports `{"type":"input_delivery","id":"…","turn_id":1,"delivered":true}` for a matching receipt. A negative receipt means the input was not consumed; missing evidence is **not** an instruction to resend.
 
 - Codex: `turn/steer` with the native thread and expected turn; correlate the recorded user item by client ID.
 - Claude Code: send a UUID-tagged, next-priority message on persistent stream-json stdin; wait for command start or a matching prompt UUID, not a replay.
+- Antigravity: update the harness, ACP Remote and proxy together. The harness opts into [steering via a second `session/prompt`](https://antigravity.google/docs/ide/extensions/acp/#work-with-the-agent) on the same session. The previous prompt's `end_turn` without usage signals a handoff, not completion: acknowledge the steer and keep streaming until the new prompt finishes. This confirms handoff to the CLI, not when the model reads the message. An explicit rejection keeps the original prompt running. A competing terminal result with usage or a lost connection leaves the steer unconfirmed rather than automatically resending it.
 - OpenCode: use `_session/steering` only when advertised by ACP. `injected` confirms injection; `promptRequired` leaves the follow-up to Nacho. Plain ACP has no equivalent.
 - Mistral Vibe: interactive sessions use `vibe-app-server` when installed, with `turn/steered` delivery notifications. Older ACP-only installations retain standard prompts without concurrent injection.
 

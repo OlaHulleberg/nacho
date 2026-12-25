@@ -90,10 +90,14 @@ impl Steering {
     pub fn receipt(&mut self, wire: &str, delivered: bool) {
         if let Some(id) = self.pending.remove(wire) {
             self.requests.retain(|_, key| key != wire);
-            let _ = self.events.send(json!({
-                "type":"input_delivery","id":id,"turn_id":self.turn_id,"delivered":delivered
-            }));
+            self.delivery(&id, delivered);
         }
+    }
+
+    pub fn delivery(&self, id: &str, delivered: bool) {
+        let _ = self.events.send(json!({
+            "type":"input_delivery","id":id,"turn_id":self.turn_id,"delivered":delivered
+        }));
     }
 
     pub fn rpc_reply(&mut self, value: &Value, acp: bool) -> bool {
@@ -154,9 +158,7 @@ impl Steering {
     fn reject_unsent(&mut self) {
         self.rx.close();
         while let Ok(req) = self.rx.try_recv() {
-            let _ = self.events.send(json!({
-                "type":"input_delivery","id":req.id,"turn_id":self.turn_id,"delivered":false
-            }));
+            self.delivery(&req.id, false);
         }
     }
 }
