@@ -5008,7 +5008,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-durable-loop"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "js-sys",
  "nacho-contracts",
@@ -5173,7 +5173,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-orchestration"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "getrandom 0.4.4",
  "nacho-contracts",
@@ -5472,7 +5472,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.77"
+version = "0.1.78"
 dependencies = [
  "getrandom 0.4.4",
  "nacho-contracts",

@@ -15,6 +15,7 @@ struct SteerHost {
     fake: FakeHost,
     accept: AtomicBool,
     steer_calls: AtomicUsize,
+    prompt: Mutex<Value>,
 }
 
 impl SteerHost {
@@ -23,6 +24,7 @@ impl SteerHost {
             fake: FakeHost::default(),
             accept: AtomicBool::new(accept),
             steer_calls: AtomicUsize::new(0),
+            prompt: Mutex::default(),
         }
     }
 }
@@ -37,6 +39,7 @@ impl Host for SteerHost {
         Box::pin(async move {
             if service == "test.ext" && method == "steer_external_turn" {
                 self.steer_calls.fetch_add(1, Ordering::Relaxed);
+                *self.prompt.lock().unwrap() = input["prompt"].clone();
                 return Ok(json!({ "accepted": self.accept.load(Ordering::Relaxed) }));
             }
             self.fake.call(service, method, input).await
@@ -77,6 +80,7 @@ fn list(host: &impl Host) -> FollowUpListRes {
 fn seed_external_turn(host: &SteerHost, turn_id: u64) {
     block_on(store::start_turn(host, "session"));
     let cp = LoopCheckpoint {
+        stop: None,
         session_id: "session".to_owned(),
         turn_id,
         step: 1,
@@ -155,13 +159,19 @@ fn declined_external_steer_keeps_mode_and_blocks_same_turn_retry() {
 
 #[test]
 fn accepted_then_declined_receipt_keeps_steer_mode() {
-    let host = SteerHost::new(true);
+    let mut host = SteerHost::new(true);
+    host.fake.model_notices.push("Subagent completed".into());
     seed_external_turn(&host, 5);
     let added = apply(
         &host,
         json!({"op":"add","mode":"steer","content":"switch branch"}),
     );
     let id = added.item_id.unwrap();
+    assert_eq!(
+        *host.prompt.lock().unwrap(),
+        "switch branch\n\nSubagent completed"
+    );
+    assert_eq!(added.items[0].content, "switch branch");
     assert_eq!(added.items[0].mode, FollowUpMode::Steer);
     assert_eq!(added.items[0].delivery, FollowUpDelivery::Sending);
 

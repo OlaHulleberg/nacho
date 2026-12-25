@@ -45,8 +45,8 @@ pub(crate) async fn invoke_tool<H: Host>(
             run_capabilities(host, &request.session_id, request.arguments).await
         }
         "delegate_task" => run_delegate(host, &request.session_id, request.arguments).await,
-        "task_status" => run_status(host, request.arguments).await,
-        "task_cancel" => run_cancel(host, request.arguments).await,
+        "task_status" => run_status(host, &request.session_id, request.arguments).await,
+        "task_cancel" => run_cancel(host, &request.session_id, request.arguments).await,
         "launch_thread" => run_launch(host, &request.session_id, request.arguments).await,
         "list_threads" => run_list_threads(host, request.arguments).await,
         "read_thread" => run_read_thread(host, request.arguments).await,
@@ -179,16 +179,25 @@ fn parse_optional_permission(raw: Option<&str>) -> Result<Option<PermissionMode>
     })
 }
 
-async fn run_status<H: Host>(host: &H, arguments: Value) -> Result<InvokeToolRes, HostError> {
+async fn run_status<H: Host>(
+    host: &H,
+    caller: &str,
+    arguments: Value,
+) -> Result<InvokeToolRes, HostError> {
     let req: TaskStatusReq = decode(arguments)?;
-    let res = tasks::task_status(host, req).await?;
+    let res = tasks::task_status(host, req, Some(caller)).await?;
     let summary = format!("{} state: {:?}", res.task.task_id, res.task.work_state);
     Ok(ok_json(summary, &res))
 }
 
-async fn run_cancel<H: Host>(host: &H, arguments: Value) -> Result<InvokeToolRes, HostError> {
+async fn run_cancel<H: Host>(
+    host: &H,
+    caller: &str,
+    arguments: Value,
+) -> Result<InvokeToolRes, HostError> {
     let req: TaskCancelReq = decode(arguments)?;
     let res = tasks::task_cancel(host, req).await?;
+    tasks::acknowledge_result(host, caller, &res.task).await;
     let summary = format!(
         "Cancelled {} (+{} descendants)",
         res.task.task_id, res.cancelled_descendants
