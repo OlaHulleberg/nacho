@@ -197,6 +197,9 @@ impl NachoSessionDo {
             }
             Role::Account => {}
         }
+        if matches!(self.role, Role::Session | Role::Ui | Role::DeviceUi) {
+            plugins.push(Arc::new(nacho_agents_md::AgentsMd::default()));
+        }
         if !matches!(self.role, Role::Pool | Role::DeviceUi) {
             plugins.push(Arc::new(nacho_thread_titles::ThreadTitlesNativePlugin::new()));
         }

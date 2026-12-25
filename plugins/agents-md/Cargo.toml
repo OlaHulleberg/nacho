@@ -1,0 +1,17 @@
+[package]
+name = "nacho-agents-md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Global AGENTS.md instructions for Nacho agents."
+
+[dependencies]
+nacho-contracts.workspace = true
+nacho-kernel.workspace = true
+serde_json.workspace = true
+
+[features]
+native = []
+
+[lints]
+workspace = true

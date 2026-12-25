@@ -36,6 +36,9 @@ pub fn render_control_node(
         UiNode::ListItem { .. } => render_list_item(rctx, node, path),
         UiNode::ToggleSwitch { .. } => render_toggle_switch(rctx, node, path),
         UiNode::Collapsible { .. } => render_collapsible(rctx, node, path),
+        UiNode::TextArea { field_id, placeholder, value } => {
+            inputs::render_text_area(rctx, (field_id, placeholder, value))
+        }
         UiNode::TextInput { .. } => render_text_input(rctx, node, None),
         UiNode::Composer { .. } => crate::render_composer::render_composer(rctx, node, path),
         UiNode::WindowControls if rctx.titlebar.inline() => h_flex()

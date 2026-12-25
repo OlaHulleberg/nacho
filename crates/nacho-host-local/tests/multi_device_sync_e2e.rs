@@ -191,6 +191,7 @@ async fn seed(k: &Kernel) {
             json!({"theme_mode":"dark","active_view":"settings","selected_session_id":"s"}),
         ),
         ("github", "config", json!({"token":"user-token"})),
+        ("agents_md", "document", json!("# Rules\n- Run tests")),
         ("thread_titles", "settings", json!({"mode":"off"})),
         (
             "plugin_repos",
@@ -243,6 +244,7 @@ async fn verify_preferences(k: &Kernel) {
         json!({"theme_mode":"dark"})
     );
     assert!(get(k, "github", "config").await.is_null());
+    assert_eq!(get(k, "agents_md", "document").await, "# Rules\n- Run tests");
     assert_eq!(get(k, "thread_titles", "settings").await["mode"], "off");
 }
 

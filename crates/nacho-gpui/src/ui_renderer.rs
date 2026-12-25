@@ -114,6 +114,7 @@ pub fn render_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
         | UiNode::ListItem { .. }
         | UiNode::ToggleSwitch { .. }
         | UiNode::Collapsible { .. }
+        | UiNode::TextArea { .. }
         | UiNode::TextInput { .. }
         | UiNode::Composer { .. }
         | UiNode::WindowControls => render_control_node(rctx, node, path),

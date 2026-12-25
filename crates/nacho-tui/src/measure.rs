@@ -130,7 +130,7 @@ pub fn measure_width(node: &UiNode, state: &TuiState) -> u16 {
             .map(|c| measure_width(c, state))
             .max()
             .unwrap_or(0),
-        UiNode::Composer { .. } | UiNode::TextInput { .. } => u16::MAX,
+        UiNode::Composer { .. } | UiNode::TextArea { .. } | UiNode::TextInput { .. } => u16::MAX,
         _ => 24,
     }
 }
@@ -236,6 +236,7 @@ pub fn measure_height(node: &UiNode, width: u16, state: &TuiState) -> u16 {
                 1
             }
         }
+        UiNode::TextArea { .. } => 12,
         UiNode::TextInput { .. } => 3,
         UiNode::Composer { field_id, .. } => measure_composer_h(field_id, avail, state),
         UiNode::Collapsible {

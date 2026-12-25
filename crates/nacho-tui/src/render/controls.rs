@@ -19,6 +19,7 @@ pub fn render<'a>(ctx: &mut RenderCtx<'a>, node: &'a UiNode, area: Rect, buf: &m
         UiNode::ListItem { .. } => render_list_item(ctx, node, area, buf),
         UiNode::ToggleSwitch { .. } => render_toggle(ctx, node, area, buf),
         UiNode::Collapsible { .. } => render_collapsible(ctx, node, area, buf),
+        UiNode::TextArea { .. } => render_text_area(ctx, node, area, buf),
         UiNode::TextInput { .. } => render_text_input(ctx, node, area, buf),
         UiNode::Composer { .. } => render_composer(ctx, node, area, buf),
         UiNode::Dropdown { .. } => render_dropdown_trigger(ctx, node, area, buf),
@@ -367,6 +368,42 @@ fn render_collapsible<'a>(
         );
         render_vertical_children(ctx, children, body_rect, VerticalLayout::default(), buf);
     }
+}
+
+fn render_text_area(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, buf: &mut Buffer) {
+    let UiNode::TextArea { field_id, placeholder, value } = node else {
+        return;
+    };
+    let id = format!("input:{field_id}");
+    let focused = ctx.is_focused(&id);
+    let inner = draw_input_frame(ctx, focused, area, buf);
+    let input = ctx.state.ensure_input(field_id, value);
+    let (line, col) = if focused { input.cursor_line_col() } else { (0, 0) };
+    let top = line.saturating_sub(usize::from(inner.height.saturating_sub(1)));
+    let left = col.saturating_sub(usize::from(inner.width.saturating_sub(1)));
+    let (text, fg) = if input.is_empty() {
+        (placeholder.as_str(), ctx.palette.muted)
+    } else {
+        (input.text(), ctx.palette.text)
+    };
+    Paragraph::new(text)
+        .style(Style::default().fg(fg).bg(ctx.palette.surface))
+        .scroll((top as u16, left as u16))
+        .render(inner, buf);
+    if focused && !inner.is_empty() {
+        ctx.state.cursor_pos = Some((inner.x + (col - left) as u16, inner.y + (line - top) as u16));
+    }
+    ctx.record_hit(HitRegion {
+        id,
+        rect: area,
+        action: HitAction::FocusInput {
+            field_id: field_id.clone(),
+            submit: None,
+            bindings: Vec::new(),
+            multiline: true,
+        },
+        focusable: true,
+    });
 }
 
 fn render_text_input(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, buf: &mut Buffer) {

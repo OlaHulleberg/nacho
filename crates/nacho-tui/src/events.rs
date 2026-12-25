@@ -136,8 +136,8 @@ fn handle_input_key(
         multiline,
     } = actions;
     if key.code == KeyCode::Enter {
-        if multiline && (mods.contains(KeyModifiers::ALT) || mods.contains(KeyModifiers::SHIFT)) {
-            state.ensure_input(field_id, "").insert_char('\n');
+        if multiline && (submit.is_none() || mods.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT)) {
+            state.inputs.entry(field_id.into()).or_default().insert_char('\n');
             return EventOutcome::Redraw;
         }
         if !mods.contains(KeyModifiers::CONTROL)
@@ -155,11 +155,12 @@ fn handle_input_key(
         return EventOutcome::None;
     }
     let live = state.change_actions.contains_key(field_id);
-    let buf = state.ensure_input(field_id, "");
+    let buf = state.inputs.entry(field_id.into()).or_default();
     let previous = live.then(|| buf.text().to_owned());
     match key.code {
         KeyCode::Backspace => buf.backspace(),
         KeyCode::Delete => buf.delete(),
+        KeyCode::Up | KeyCode::Down if multiline => buf.move_line(key.code == KeyCode::Down),
         KeyCode::Left => buf.move_left(),
         KeyCode::Right => buf.move_right(),
         KeyCode::Home => buf.move_home(),
@@ -211,7 +212,7 @@ pub fn handle_paste(text: &str, state: &mut TuiState) -> EventOutcome {
     } else {
         text.replace(['\r', '\n'], " ")
     };
-    state.ensure_input(&field_id, "").insert_str(&clean);
+    state.inputs.entry(field_id.clone()).or_default().insert_str(&clean);
     input_changed(state, &field_id)
 }
 

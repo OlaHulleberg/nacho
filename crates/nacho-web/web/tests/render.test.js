@@ -57,3 +57,28 @@ test("masked input sends its value only on explicit submit and then clears it", 
   assert.deepEqual(transport.actions[2].payload.fields, { secret: "private" });
   app.destroy();
 });
+
+test("text areas preserve multiline fields until explicit save", async () => {
+  const { win, doc } = installFakeDom();
+  const transport = fakeTransport({ root: { type: "column", children: [
+    { type: "text_area", field_id: "doc", value: "one\ntwo" },
+    { type: "action_button", id: "save", label: "Save", service: "ui", action_id: "save", field_ids: ["doc"] },
+  ] } });
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const app = boot(transport, { root, window: win });
+  await tick();
+  win.flushFrames();
+  const field = root.querySelector("textarea");
+  assert.equal(field.value, "one\ntwo");
+  const enter = new FakeEvent("keydown", { key: "Enter", bubbles: true });
+  field.dispatchEvent(enter);
+  assert.equal(enter.defaultPrevented, false);
+  field.value += "\n    three";
+  field.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  assert.equal(transport.actions.length, 0);
+  root.querySelector("button").dispatchEvent(new FakeEvent("click", { bubbles: true }));
+  await tick();
+  assert.deepEqual(transport.actions[0].payload.fields, { doc: "one\ntwo\n    three" });
+  app.destroy();
+});

@@ -24,6 +24,7 @@ function nodeId(node) {
     case "image_gallery":
     case "canvas":
       return node.id;
+    case "text_area":
     case "text_input":
     case "composer":
       return node.field_id;

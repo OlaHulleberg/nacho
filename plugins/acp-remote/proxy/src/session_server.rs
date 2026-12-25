@@ -119,7 +119,7 @@ async fn start_turn(
     sid: &str,
     cancel: &mut oneshot::Receiver<()>,
 ) -> Result<Value, String> {
-    let message = blocks(&compose_prompt(req), &req.images);
+    let message = blocks(&compose_prompt(req, true), &req.images);
     let params = json!({"sessionId":sid,"message":message});
     tokio::select! {
         _ = cancel => Err("turn cancelled".to_owned()),

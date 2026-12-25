@@ -35,6 +35,8 @@ impl NachoApp {
             if let Some(input) = self.text_inputs.get(field_id) {
                 let val = input.read(cx).value().to_string();
                 fields.insert(field_id.clone(), Value::String(val));
+            } else if let Some((_, input)) = self.drafts.text_areas.get(field_id) {
+                fields.insert(field_id.clone(), Value::String(input.read(cx).value().to_string()));
             } else if let Some(composer) = self
                 .drafts
                 .active
@@ -607,6 +609,35 @@ impl NachoApp {
             })
             .detach();
         }
+    }
+
+    pub fn ensure_text_area(
+        &mut self,
+        field: (&str, &str, &str),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextareaState> {
+        let (field_id, placeholder, value) = field;
+        if let Some((previous, state)) = self.drafts.text_areas.get_mut(field_id) {
+            if previous != value {
+                if state.read(cx).value().as_ref() == previous.as_str() {
+                    state.update(cx, |input, cx| input.set_value(value.to_owned(), window, cx));
+                }
+                value.clone_into(previous);
+            }
+            return state.clone();
+        }
+        let state = cx.new(|cx| {
+            let mut input = TextareaState::new(window, cx)
+                .submit_on_enter(false)
+                .auto_grow(8, 16)
+                .placeholder(placeholder.to_owned());
+            input.set_value(value.to_owned(), window, cx);
+            input
+        });
+        self.track_keyboard(&state, window, cx);
+        self.drafts.text_areas.insert(field_id.into(), (value.into(), state.clone()));
+        state
     }
 
     pub fn ensure_text_input(

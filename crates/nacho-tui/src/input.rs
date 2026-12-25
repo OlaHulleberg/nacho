@@ -20,7 +20,9 @@ impl InputBuffer {
     }
 
     pub fn sync_external(&mut self, value: &str) {
-        if !self.dirty && self.text != value {
+        if self.text == value {
+            self.dirty = false;
+        } else if !self.dirty {
             self.text = value.to_owned();
             self.cursor = self.text.len();
         }
@@ -107,6 +109,20 @@ impl InputBuffer {
         let idx = self.clamp_cursor();
         if let Some(next) = next_grapheme_boundary(&self.text, idx) {
             self.cursor = next;
+        }
+    }
+
+    pub fn move_line(&mut self, down: bool) {
+        let (line, _) = self.cursor_line_col();
+        let target = if down { line + 1 } else { line.saturating_sub(1) };
+        let column = self.text[..self.cursor].rsplit('\n').next().unwrap_or_default().graphemes(true).count();
+        let mut start = 0;
+        for (index, row) in self.text.split('\n').enumerate() {
+            if index == target {
+                self.cursor = start + row.grapheme_indices(true).nth(column).map_or(row.len(), |(i, _)| i);
+                return;
+            }
+            start += row.len() + 1;
         }
     }
 

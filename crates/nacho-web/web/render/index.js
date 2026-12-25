@@ -306,6 +306,7 @@ export function nodeKey(node) {
   switch (node.type) {
     case "box":
       return node.style?.key ? `box:${node.style.key}` : undefined;
+    case "text_area":
     case "text_input":
     case "composer":
       return `${node.type}:${node.field_id}`;
@@ -417,6 +418,7 @@ function renderVariant(node, ctx) {
     case "list_item":
     case "toggle_switch":
     case "collapsible":
+    case "text_area":
     case "text_input":
     case "window_controls":
       return renderControlNode(node, ctx);

@@ -3,6 +3,15 @@ use std::collections::BTreeMap;
 use nacho_contracts::storage::KvEntry;
 use serde_json::Value;
 
+pub(crate) const AGENTS_MD_PATH: &str = "/internal/agents-md";
+
+pub(crate) fn account_path(namespace: &str, key: &str) -> Option<&'static str> {
+    match (namespace, key) {
+        ("agents_md", "document") => Some(AGENTS_MD_PATH),
+        _ => None,
+    }
+}
+
 pub(crate) const PROVIDERS_NAMESPACE: &str = "providers";
 pub(crate) const OVERLAY_TTL_MS: u64 = 30_000;
 pub(crate) const FAILURE_RETRY_MS: u64 = 1_000;

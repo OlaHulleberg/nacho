@@ -779,6 +779,19 @@ impl DoSqliteStoragePlugin {
         check_namespace(caller, namespace)
     }
 
+    async fn account_kv(&self, path: &str, input: Value) -> Result<Value, KernelError> {
+        let result = crate::account::edge::internal(&self.env, path, None, &input)
+            .await
+            .map_err(storage_failure)?;
+        if result["error"] == "payload_too_large" {
+            return Err(KernelError::plugin("storage", "AGENTS.md exceeds the 64 KiB encoded limit"));
+        }
+        if result.get("value").is_none() && result["ok"] != true {
+            return Err(KernelError::plugin("storage", "Cannot access account setting"));
+        }
+        Ok(result)
+    }
+
     async fn kv_get(
         &self,
         caller: &Caller,
@@ -789,6 +802,10 @@ impl DoSqliteStoragePlugin {
             && let Some(ui) = &self.device_ui
         {
             return Ok(storage::KvGetRes { value: ui.value(&req.namespace, &req.key) });
+        }
+        if let Some(path) = crate::storage_overlay::account_path(&req.namespace, &req.key) {
+            let result = self.account_kv(path, json!({})).await?;
+            return serde_json::from_value(result).map_err(json_failure);
         }
         if self.session && is_overlay_namespace(&req.namespace) {
             return self.provider_get(caller, req).await;
@@ -802,6 +819,9 @@ impl DoSqliteStoragePlugin {
         req: storage::KvPutReq,
     ) -> Result<serde_json::Value, KernelError> {
         self.check_access(caller, &req.namespace, Operation::Put)?;
+        if let Some(path) = crate::storage_overlay::account_path(&req.namespace, &req.key) {
+            return self.account_kv(path, json!({"value":req.value})).await;
+        }
         if matches!(req.namespace.as_str(), "thread_model" | crate::device_ui::WINDOW)
             && let Some(ui) = &self.device_ui
         {

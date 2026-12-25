@@ -296,3 +296,25 @@ async fn navigates_live_views_and_renders_chat_settings_and_plugins() {
         eprintln!("=== HERO ===\n{hero_frame}\n=== SETTINGS ===\n{settings_frame}\n=== PLUGINS ===\n{plugins_frame}");
     }
 }
+
+#[test]
+fn text_area_edits_initial_value_and_scrolls_to_cursor() {
+    let snapshot = UiSnapshot {
+        root: Some(UiNode::TextArea {
+            field_id: "doc".into(),
+            placeholder: String::new(),
+            value: "first".into(),
+        }),
+        ..UiSnapshot::default()
+    };
+    let mut state = TuiState::default();
+    render_to_string(&snapshot, &mut state, 36, 5);
+    handle_key(press(KeyCode::Enter, KeyModifiers::NONE), &snapshot, &mut state);
+    crate::events::handle_paste("second\r\nthird\nfourth", &mut state);
+    let screen = render_to_string(&snapshot, &mut state, 36, 5);
+    assert!(screen.contains("fourth"));
+    assert_eq!(state.input_text("doc"), "first\nsecond\nthird\nfourth");
+    handle_key(press(KeyCode::Up, KeyModifiers::NONE), &snapshot, &mut state);
+    handle_key(press(KeyCode::Char('!'), KeyModifiers::NONE), &snapshot, &mut state);
+    assert_eq!(state.input_text("doc"), "first\nsecond\nthird!\nfourth");
+}

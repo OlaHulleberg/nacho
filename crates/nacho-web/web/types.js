@@ -111,7 +111,7 @@
  * @typedef {{ type: "list_item", id: string, icon?: string | null, title: string, subtitle?: string | null, trailing?: string | null, badge?: string | null, active?: boolean, service?: string, plugin_id?: string, action_id: string, payload?: unknown }} ListItemNode
  * @typedef {{ type: "toggle_switch", id: string, label?: string | null, checked: boolean, service?: string, plugin_id?: string, action_id: string, payload?: unknown }} ToggleSwitchNode
  * @typedef {{ type: "collapsible", id: string, title: string, subtitle?: string | null, trailing?: string | null, icon?: string | null, tone?: UiTone, default_open?: boolean, live?: boolean, children?: UiNode[] }} CollapsibleNode
- * @typedef {{ type: "text_input", field_id: string, placeholder?: string, value?: string, icon?: string | null, shortcut_hint?: string | null, masked?: boolean, service?: string, plugin_id?: string, submit_action?: string | null, change_action?: string }} TextInputNode
+ * @typedef {{ type: "text_input" | "text_area", field_id: string, placeholder?: string, value?: string, icon?: string | null, shortcut_hint?: string | null, masked?: boolean, service?: string, plugin_id?: string, submit_action?: string | null, change_action?: string }} TextInputNode
  * @typedef {{ label: string, detail?: string | null, insert: string }} Suggestion
  * @typedef {{ trigger: string, items?: Suggestion[] }} SuggestGroup
  * @typedef {{ service: string, plugin_id?: string, action_id: string, payload?: Record<string, unknown> }} ComposerSubmitTarget

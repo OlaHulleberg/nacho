@@ -694,6 +694,7 @@ impl NachoApp {
             .search
             .as_ref()
             .is_some_and(|state| state.read(cx).focus_handle(cx).is_focused(window))
+            || self.drafts.text_areas.values().any(|(_, state)| state.read(cx).focus_handle(cx).is_focused(window))
             || self
                 .text_inputs
                 .values()

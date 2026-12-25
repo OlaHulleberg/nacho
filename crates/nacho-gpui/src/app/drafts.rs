@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Default)]
 pub struct Drafts {
     pub forms: Forms,
+    pub(super) text_areas: HashMap<String, (String, Entity<TextareaState>)>,
     pub(super) submits: HashSet<(String, String)>,
     pub(super) bindings: HashMap<String, Vec<ComposerBinding>>,
     pub(super) fields: HashMap<String, String>,
