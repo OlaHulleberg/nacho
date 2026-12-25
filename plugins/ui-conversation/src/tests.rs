@@ -20,6 +20,7 @@ use crate::chat::RENDER_LOCK;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::SERVICE;
 
+mod followups;
 mod history;
 mod inherited_model;
 mod remote;

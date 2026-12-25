@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nacho_contracts::agent::{
-    FollowUpApplyReq, FollowUpApplyRes, FollowUpItem, FollowUpListReq, FollowUpListRes,
-    FollowUpMode, FollowUpOp, LoopCheckpoint, LoopPhase,
+    FollowUpApplyReq, FollowUpApplyRes, FollowUpDelivery, FollowUpItem, FollowUpListReq,
+    FollowUpListRes, FollowUpMode, FollowUpOp, LoopCheckpoint, LoopPhase,
 };
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvComparePutReq, KvGetReq, KvGetRes, KvPutReq};
@@ -28,6 +28,8 @@ struct StoredState {
     items: Vec<FollowUpItem>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     in_flight: std::collections::BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    declined: std::collections::BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     recorded: Vec<(u64, FollowUpItem)>,
 }
@@ -194,6 +196,9 @@ fn apply_op(state: &mut StoredState, op: FollowUpOp) -> Result<Option<String>, H
             state
                 .items
                 .retain(|item| state.in_flight.contains_key(&item.id));
+            state
+                .declined
+                .retain(|id, _| state.items.iter().any(|item| item.id == *id));
             state.paused = false;
             Ok(None)
         }
@@ -228,6 +233,7 @@ fn add_item(
     let item = FollowUpItem {
         id: id.clone(),
         mode,
+        delivery: FollowUpDelivery::Waiting,
         content: body.content,
         audio: body.audio,
         images: body.images,
@@ -263,6 +269,7 @@ fn set_mode(
 ) -> Result<Option<String>, HostError> {
     let index = find_index(state, &id)?;
     state.items[index].mode = mode;
+    state.items[index].delivery = FollowUpDelivery::Waiting;
     if mode == FollowUpMode::Interrupt {
         let item = state.items.remove(index);
         state.items.insert(0, item);
@@ -292,6 +299,7 @@ fn move_item(
 fn remove_item(state: &mut StoredState, id: String) -> Result<Option<String>, HostError> {
     let index = find_index(state, &id)?;
     state.items.remove(index);
+    state.declined.remove(&id);
     Ok(Some(id))
 }
 
@@ -338,6 +346,7 @@ pub(crate) async fn take_next(
             return Ok(None);
         };
         let item = state.items.remove(index);
+        state.declined.remove(&item.id);
         if item.mode != FollowUpMode::Interrupt
             && !matches!(checkpoint.phase, LoopPhase::Idle)
             && !crate::machine::terminal(&checkpoint.phase)
@@ -345,6 +354,7 @@ pub(crate) async fn take_next(
             return Ok(None);
         }
         if commit(host, session_id, snapshot).await? {
+            steering::notify(host, session_id).await;
             return Ok(Some((item, checkpoint)));
         }
     }
@@ -354,8 +364,9 @@ pub(crate) async fn take_next(
 pub(crate) async fn restore(
     host: &impl Host,
     session_id: &str,
-    item: FollowUpItem,
+    mut item: FollowUpItem,
 ) -> Result<(), HostError> {
+    item.delivery = FollowUpDelivery::Waiting;
     for _ in 0..MAX_ATTEMPTS {
         let mut snapshot = load(host, session_id).await?;
         let state = &mut snapshot.state;
