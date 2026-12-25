@@ -581,6 +581,7 @@ impl FakeHost {
     fn run_turn(&self, input: Value) -> Result<Value, HostError> {
         let request: RunTurnReq = decode(input)?;
         let turn = TurnRes {
+            stop: None,
             session_id: request.session_id.clone(),
             turn_id: 1,
             step: 1,

@@ -31,6 +31,7 @@ const CREATE_KV: &str = "CREATE TABLE IF NOT EXISTS kv (namespace TEXT NOT NULL,
 const CREATE_LOGS: &str = "CREATE TABLE IF NOT EXISTS logs (stream TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (stream, seq))";
 
 pub struct DoSqliteStoragePlugin {
+    state: std::sync::Arc<worker::State>,
     sql: SqlStorage,
     hub: StreamHub,
     pool: bool,
@@ -142,7 +143,10 @@ fn namespace_allowed(caller: &Caller, namespace: &str) -> bool {
         ),
         Some("nacho.session-log") => matches!(
             lower.as_str(),
-            "session_output_changes" | "session_output_copies" | "session_output_origins"
+            "session_frame_cursor"
+                | "session_output_changes"
+                | "session_output_copies"
+                | "session_output_origins"
         ),
         Some("nacho.github") => lower == "github",
         Some("nacho.automations") => lower == "automation_listeners",
@@ -231,10 +235,39 @@ pub(crate) fn write_rows(
     Ok(())
 }
 
+fn insert_log(
+    sql: &SqlStorage,
+    req: storage::LogAppendReq,
+) -> Result<storage::LogAppendRes, KernelError> {
+    let data = encode(&req.data)?;
+    let stream = req.stream;
+    let rows: Vec<SeqRow> = sql.exec(
+        "INSERT INTO logs (stream, seq, data) VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM logs WHERE stream = ?), ?) RETURNING seq",
+        vec![stream.clone().into(), stream.into(), data.into()],
+    ).and_then(|cursor| cursor.to_array()).map_err(storage_failure)?;
+    let row = rows
+        .first()
+        .ok_or_else(|| KernelError::plugin("storage", "Missing event sequence"))?;
+    Ok(storage::LogAppendRes {
+        seq: row.seq as u64,
+    })
+}
+
+fn compare_append(sql: &SqlStorage, req: storage::LogCompareAppendReq) -> Result<u64, KernelError> {
+    let write = req.checkpoint.write;
+    if read_kv::<Value>(sql, &write.namespace, &write.key)? != req.checkpoint.expected {
+        return Ok(0);
+    }
+    let seq = insert_log(sql, req.append)?.seq;
+    write_rows(sql, &[(&write.namespace, &write.key, write.value)])?;
+    Ok(seq)
+}
+
 impl DoSqliteStoragePlugin {
-    pub fn new(sql: SqlStorage, hub: StreamHub, env: worker::Env) -> Self {
+    pub fn new(state: std::sync::Arc<worker::State>, hub: StreamHub, env: worker::Env) -> Self {
         Self {
-            sql,
+            sql: state.storage().sql(),
+            state,
             hub,
             pool: false,
             session: false,
@@ -872,15 +905,37 @@ impl DoSqliteStoragePlugin {
         Ok(true)
     }
 
-    fn log_append(&self, req: storage::LogAppendReq) -> Result<storage::LogAppendRes, KernelError> {
-        let data = encode(&req.data)?;
-        let stream = req.stream;
-        let rows: Vec<SeqRow> = self.rows(
-            "INSERT INTO logs (stream, seq, data) VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM logs WHERE stream = ?), ?) RETURNING seq",
-            vec![stream.clone().into(), stream.into(), data.into()],
-        )?;
-        let seq = rows.first().map_or(0, |row| row.seq) as u64;
-        Ok(storage::LogAppendRes { seq })
+    fn log_compare_append(
+        &self,
+        caller: &Caller,
+        req: storage::LogCompareAppendReq,
+    ) -> Result<u64, KernelError> {
+        use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+
+        let namespace = &req.checkpoint.write.namespace;
+        check_namespace(caller, namespace)?;
+        if !crate::pool::access::log_cursor(namespace) {
+            return Err(KernelError::plugin(
+                "invalid_checkpoint",
+                "Log checkpoints must be session event cursors.",
+            ));
+        }
+        let sql = self.sql.clone();
+        let transaction = Closure::once(move || {
+            compare_append(&sql, req)
+                .map(|seq| seq.to_string())
+                .map_err(|error| JsValue::from_str(&error.to_string()))
+        });
+        let failure = |err: JsValue| KernelError::plugin("storage", format!("{err:?}"));
+        let storage = self.state.as_raw().storage().map_err(failure)?;
+        let method = js_sys::Reflect::get(&storage, &"transactionSync".into()).map_err(failure)?;
+        let function = method.dyn_into::<js_sys::Function>().map_err(failure)?;
+        let seq = function
+            .call1(&storage, transaction.as_ref())
+            .map_err(failure)?;
+        seq.as_string()
+            .and_then(|raw| raw.parse().ok())
+            .ok_or_else(|| KernelError::plugin("storage", "Missing transaction result"))
     }
 
     fn log_read(&self, req: storage::LogReadReq) -> Result<storage::LogReadRes, KernelError> {
@@ -924,7 +979,9 @@ async fn dispatch(
         "kv_list_keys" => Payload::json(&plugin.kv_list_keys(caller, input.parse_json()?).await?),
         "kv_list_page" => Payload::json(&plugin.kv_list_page(caller, input.parse_json()?).await?),
         "kv_list_sizes" => Payload::json(&plugin.kv_list_sizes(caller, input.parse_json()?).await?),
-        "kv_list_hashes" => Payload::json(&plugin.kv_list_hashes(caller, input.parse_json()?).await?),
+        "kv_list_hashes" => {
+            Payload::json(&plugin.kv_list_hashes(caller, input.parse_json()?).await?)
+        }
         "providers_overlay_refresh" => {
             let request = if input.body.is_empty() {
                 Value::Null
@@ -937,7 +994,10 @@ async fn dispatch(
                 .unwrap_or(true);
             Payload::json(&plugin.overlay_refresh(caller, force).await?)
         }
-        "log_append" => Payload::json(&plugin.log_append(input.parse_json()?)?),
+        "log_append" => Payload::json(&insert_log(&plugin.sql, input.parse_json()?)?),
+        "log_compare_append" => {
+            Payload::json(&plugin.log_compare_append(caller, input.parse_json()?)?)
+        }
         "log_read" => Payload::json(&plugin.log_read(input.parse_json()?)?),
         "log_tail" if let Some(ui) = &plugin.device_ui => {
             ui.history_tail(caller.plugin_id(), input.parse_json()?).await

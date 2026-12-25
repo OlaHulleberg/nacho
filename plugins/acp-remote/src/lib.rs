@@ -14,6 +14,7 @@ mod sync;
 mod ui;
 mod updates;
 mod usage;
+mod usage_delta;
 
 #[cfg(not(feature = "native"))]
 mod guest;

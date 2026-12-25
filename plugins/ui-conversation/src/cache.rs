@@ -299,7 +299,7 @@ fn resolve_next_markdown(
     delta: Option<&str>,
     full_text: Option<&str>,
 ) -> Option<String> {
-    if let Some(text) = full_text.filter(|t| !t.is_empty()) {
+    if let Some(text) = full_text.filter(|t| !t.is_empty() || delta.is_none_or(str::is_empty)) {
         return Some(text.to_owned());
     }
     let chunk = delta.filter(|d| !d.is_empty())?;

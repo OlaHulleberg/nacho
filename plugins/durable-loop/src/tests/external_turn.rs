@@ -233,11 +233,15 @@ fn recoverable_external_stall_schedules_alarm_and_recovers_without_duplicate_use
     let host = RecoveryHost::default();
     host.inner
         .set_error("http_timeout", "SSE stream stalled after 45s without data");
-    host.resume_replies.lock().unwrap().push(Ok(ExternalTurnRes {
-        answer: "finished after reconnect".to_owned(),
-        prompt_tokens: None,
-        context_window: None,
-    }));
+    host.resume_replies
+        .lock()
+        .unwrap()
+        .push(Ok(ExternalTurnRes {
+            stop: None,
+            answer: "finished after reconnect".to_owned(),
+            prompt_tokens: None,
+            context_window: None,
+        }));
 
     let first = block_on(driver::run_turn(&host, recovery_request(sid))).expect("scheduled");
     assert_eq!(
@@ -285,4 +289,80 @@ fn recoverable_external_stall_schedules_alarm_and_recovers_without_duplicate_use
     );
     assert!(!block_on(store::status(&host, sid)).unwrap().running);
     assert_eq!(user_messages(&host.inner), ["hello"]);
+}
+
+#[test]
+fn stopped_external_turn_keeps_partial_message_without_recovery() {
+    for reason in [
+        "max_tokens",
+        "cancelled",
+        "failed",
+        "refusal",
+        "max_turn_requests",
+    ] {
+        let host = RecoveryHost::default();
+        let stop = nacho_contracts::agent::TurnStop {
+            reason: reason.into(),
+            message: "partial stop".into(),
+            retryable: true,
+        };
+        *host.inner.ext_reply.lock().unwrap() = Some(Ok(ExternalTurnRes {
+            stop: Some(stop),
+            answer: "partial".into(),
+            prompt_tokens: Some(12),
+            context_window: Some(500),
+        }));
+        let res = block_on(driver::run_turn(&host, recovery_request(reason))).unwrap();
+        assert_eq!(res.stop.unwrap().reason, reason);
+        let saved = recovery_checkpoint(&host, reason);
+        assert_eq!(saved.stop.unwrap().reason, reason);
+        assert_eq!(saved.messages.last().unwrap().content, "partial");
+        assert_eq!(saved.prompt_usage.unwrap().prompt_tokens, 12);
+        assert!(host.timers.lock().unwrap().is_empty());
+        let events = event_kinds(&host.inner.fake);
+        assert_eq!(
+            events.iter().filter(|k| *k == "assistant_message").count(),
+            1
+        );
+        if reason == "cancelled" {
+            assert!(events.iter().any(|k| k == "cancelled"));
+        } else {
+            assert!(matches!(res.phase, LoopPhase::Failed { .. }));
+            assert!(events.iter().any(|k| k == "error"));
+        }
+    }
+}
+
+#[test]
+fn cancellation_while_running_preserves_the_drained_partial_once() {
+    let host = RecoveryHost::default();
+    host.inner.hold_external.store(true, Ordering::Relaxed);
+    *host.inner.ext_reply.lock().unwrap() = Some(Ok(ExternalTurnRes {
+        stop: Some(nacho_contracts::agent::TurnStop {
+            reason: "cancelled".into(),
+            message: "Stopped.".into(),
+            retryable: false,
+        }),
+        answer: "partial while stopping".into(),
+        ..ExternalTurnRes::default()
+    }));
+    let turn = driver::run_turn(&host, recovery_request("live"));
+    let mut turn = std::pin::pin!(turn);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(std::future::Future::poll(turn.as_mut(), &mut cx).is_pending());
+    assert_eq!(host.inner.paused.load(Ordering::Relaxed), 1);
+    block_on(driver::request_cancel(&host, "live")).unwrap();
+    host.inner.release.notify_one();
+    let response = block_on(turn).unwrap();
+    assert_eq!(response.stop.unwrap().reason, "cancelled");
+    let saved = recovery_checkpoint(&host, "live");
+    assert_eq!(
+        saved.messages.last().unwrap().content,
+        "partial while stopping"
+    );
+    let kinds = event_kinds(&host.inner.fake);
+    for name in ["assistant_message", "cancelled"] {
+        assert_eq!(kinds.iter().filter(|&k| k == name).count(), 1);
+    }
+    assert!(host.timers.lock().unwrap().is_empty());
 }

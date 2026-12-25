@@ -128,6 +128,60 @@ fn choice_and_final_exit_previews_do_not_answer_the_question() {
 }
 
 #[test]
+fn dismissed_blocking_question_releases_peer_but_followup_stays_silent() {
+    for (mode, action) in [
+        ("blocking", "cancel"),
+        ("blocking", "decline"),
+        ("follow_up", "cancel"),
+    ] {
+        let host = DecisionHost::default();
+        ask(&host, mode);
+        let dismiss = || {
+            run(api::dispatch(
+                &host,
+                services::DECISIONS,
+                "resolve",
+                json!({"request_id":"question-demo","action_id":action}),
+            ))
+        };
+        let result = if action == "decline" {
+            let button = super::cards::card_action(
+                &host,
+                "question-demo",
+                "Decline",
+                nacho_contracts::ui::ButtonVariant::Ghost,
+            );
+            let response = ui_action(&host, &button.action_id, button.payload);
+            assert_eq!(response["ok"], true);
+            response["data"].clone()
+        } else {
+            dismiss().unwrap()
+        };
+        assert_eq!(
+            result["status"],
+            if action == "cancel" {
+                "cancelled"
+            } else {
+                "rejected"
+            }
+        );
+        assert!(dismiss().is_err());
+        let sent = host.replies.lock().unwrap();
+        if mode == "blocking" {
+            assert_eq!(
+                sent.as_slice(),
+                &[json!({
+                    "session_id":"s1","turn_id":7,"id":"question-demo","answers":{},
+                    "prompt":"","images":[]
+                })]
+            );
+        } else {
+            assert!(sent.is_empty());
+        }
+    }
+}
+
+#[test]
 fn local_custom_answer_reaches_blocked_request_once() {
     use nacho_contracts::ui::{Forms, LOCAL_FORM, LocalForm, UiNode, find_ui_node};
 
