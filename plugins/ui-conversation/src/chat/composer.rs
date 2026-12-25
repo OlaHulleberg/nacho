@@ -3,7 +3,7 @@ use nacho_contracts::runtime::RuntimeReadiness;
 use nacho_contracts::ui::{
     Align, Axis, ButtonVariant, ComposerBinding, DropdownAction, DropdownItem, DropdownPin,
     DropdownSidePanel, Justify, MenuDivider, MenuPlacement, NodeStyle, SubmitPreview, SuggestGroup,
-    TextSize, UiActionTarget, UiMediaRule, UiNode, UiTone,
+    OverflowMode, TextSize, UiActionTarget, UiFormFactor, UiMediaRule, UiNode, UiTone,
 };
 use serde_json::json;
 
@@ -18,7 +18,9 @@ pub(super) fn hero(
     studio: &crate::state::StudioState,
     extra: Vec<UiNode>,
     compact: bool,
+    form_factor: UiFormFactor,
 ) -> UiNode {
+    let phone = compact && form_factor == UiFormFactor::Mobile;
     let welcome = nodes::centered(782, 0, vec![crate::art::welcome(studio)]);
     let preview = submit_preview(super::preview_stream(studio.selected_session_id.as_deref()));
     let intro = nodes::boxed(
@@ -27,16 +29,18 @@ pub(super) fn hero(
             animation: Some(nodes::fade_in()),
             submit_preview: Some(preview),
             min_viewport_height: Some(520),
+            overflow: phone.then_some(OverflowMode::Hidden),
+            justify: phone.then_some(Justify::Center),
             ..Default::default()
         },
         vec![welcome],
     );
-    let intro = if compact {
+    let intro = if compact && !phone {
         nodes::boxed(
             NodeStyle {
                 flex_grow: Some(1),
                 justify: Some(Justify::Center),
-                overflow: Some(nacho_contracts::ui::OverflowMode::Hidden),
+                overflow: Some(OverflowMode::Hidden),
                 ..Default::default()
             },
             vec![intro],

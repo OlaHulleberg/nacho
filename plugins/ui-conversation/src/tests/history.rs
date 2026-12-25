@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
+mod native;
+
 use serde_json::json;
 
 use super::{FakeHost, SessionEvent, action, render, tool_event};

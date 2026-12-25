@@ -6,6 +6,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
+mod reads;
 mod ui;
 
 pub(crate) fn token() -> String {
@@ -30,6 +31,7 @@ impl Worker {
         let client = Client {
             origin: Url::parse(&format!("http://{address}")).unwrap(),
             http: http::transport(Some(&token())).unwrap(),
+            cooldown: http::Cooldown::default(),
         };
         Self { listener, client }
     }
@@ -54,6 +56,7 @@ impl Worker {
                 assert_eq!(headers["authorization"], format!("Bearer {}", token()));
             }
             if path.contains(" /ui/device") {
+                assert!(headers["accept-encoding"].contains("gzip"));
                 let header = &headers["x-nacho-ui-client"];
                 assert!(header.len() <= 512);
                 assert_eq!(
@@ -101,12 +104,17 @@ impl Request {
             .await;
     }
 
-    pub async fn respond(mut self, status: &str, mime: &str, body: &str) {
+    pub async fn respond(self, status: &str, mime: &str, body: &str) {
+        self.bytes(status, &format!("Content-Type: {mime}"), body.as_bytes())
+            .await;
+    }
+
+    async fn bytes(mut self, status: &str, headers: &str, body: &[u8]) {
         let head = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            "HTTP/1.1 {status}\r\n{headers}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
             body.len()
         );
         self.socket.write_all(head.as_bytes()).await.unwrap();
-        self.socket.write_all(body.as_bytes()).await.unwrap();
+        self.socket.write_all(body).await.unwrap();
     }
 }
