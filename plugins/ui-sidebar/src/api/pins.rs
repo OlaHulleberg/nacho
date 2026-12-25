@@ -1,4 +1,4 @@
-use nacho_contracts::session::{GetSessionReq, GetSessionRes};
+use nacho_contracts::session::{GetSessionReq, GetSessionRes, ListSessionsRes};
 
 use super::*;
 
@@ -39,6 +39,39 @@ pub(super) async fn change<H: Host>(
     } else if ui.unpin(id).is_none() {
         return Ok(done(Value::Null));
     }
+    state::save_sidebar_ui(host, &ui).await?;
+    state::emit_rail_updated(host).await?;
+    Ok(done(Value::Null))
+}
+
+pub(super) async fn reorder_thread<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let list: ListSessionsRes =
+        call_json(host, services::SESSION, "list_sessions", &Value::Null).await?;
+    let mut ui = state::load_sidebar_ui(host).await;
+    let mut threads: Vec<_> = list.sessions.iter().filter(|s| !s.is_subagent()).collect();
+    ui.sort_threads(&mut threads);
+    let position = |item: &Value| {
+        let id = item["session_id"].as_str()?;
+        if id.trim().is_empty() || ui.pinned_threads.iter().any(|pin| pin == id) {
+            return None;
+        }
+        threads.iter().position(|s| s.id == id && !s.archived)
+    };
+    let (Some(from), Some(to)) = (position(&payload["dragged"]), position(&payload["target"]))
+    else {
+        return Ok(failed(
+            "Only active, unpinned threads can be reordered".into(),
+        ));
+    };
+    if from == to {
+        return Ok(done(Value::Null));
+    }
+    let moved = threads.remove(from);
+    threads.insert(to, moved);
+    ui.thread_order = threads.into_iter().map(|s| s.id.clone()).collect();
     state::save_sidebar_ui(host, &ui).await?;
     state::emit_rail_updated(host).await?;
     Ok(done(Value::Null))

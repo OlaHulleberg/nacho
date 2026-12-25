@@ -1,3 +1,7 @@
+use std::cmp::Reverse;
+use std::collections::HashMap;
+
+use nacho_contracts::session::SessionMeta;
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::{services, topics};
 use serde::{Deserialize, Serialize};
@@ -15,6 +19,7 @@ pub(crate) const CHAT: &str = "chat";
 #[serde(default)]
 pub(crate) struct SidebarUiState {
     pub pinned_threads: Vec<String>,
+    pub thread_order: Vec<String>,
     pub archived_open: bool,
     pub search_open: bool,
     pub rename: Option<String>,
@@ -49,6 +54,21 @@ pub(crate) struct ArchiveUndo {
 pub(crate) const UNDO_MOTION_MS: u32 = 160;
 
 impl SidebarUiState {
+    pub(crate) fn sort_threads(&self, threads: &mut [&SessionMeta]) {
+        let positions: HashMap<_, _> = self
+            .thread_order
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), i))
+            .collect();
+        threads.sort_by_cached_key(|s| {
+            (
+                positions.get(s.id.as_str()).copied(),
+                Reverse((s.created_at_ms, s.id.as_str())),
+            )
+        });
+    }
+
     pub(crate) fn unpin(&mut self, id: &str) -> Option<usize> {
         let index = self.pinned_threads.iter().position(|pin| pin == id)?;
         self.pinned_threads.retain(|pin| pin != id);

@@ -19,6 +19,7 @@ use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::SERVICE;
 
 mod drawer;
+mod order;
 mod pins;
 
 #[derive(Default)]
