@@ -1,4 +1,5 @@
 import { cx, h, memo, px } from "./h.js";
+import { SUBMISSION } from "./preview.js";
 import { resizableBox } from "./resize.js";
 import { renderImage, validAtlas } from "./content.js";
 import { nodeKey, renderChildren, renderNode } from "./index.js";
@@ -430,6 +431,7 @@ export function boxStyle(input, options) {
     if (style.animation.repeat) css["animation-iteration-count"] = "infinite";
   }
   if (style.key) attrs["data-layout-key"] = style.key;
+  if (style.action_preview?.kind === "reorder") attrs["data-reorder"] = "";
   if (style.key && style.exit) {
     attrs["data-exit-key"] = style.key;
     attrs["data-exit-spec"] = JSON.stringify(style.exit);
@@ -919,7 +921,7 @@ function renderScroll(node, ctx) {
   const syncScope = (/** @type {Element} */ el, mounted = false) => {
     if (!virtual) return;
     const previousKey = el.getAttribute("data-list-key");
-    if (style.key && ((mounted && !ctx.submission) || (previousKey && previousKey !== style.key))) {
+    if (style.key && ((mounted && !ctx.previews?.has(SUBMISSION)) || (previousKey && previousKey !== style.key))) {
       state.pinned = true;
       for (const animation of el.getAnimations?.({ subtree: true }) ?? []) {
         if (animation.effect?.getTiming().iterations === 1) animation.finish();

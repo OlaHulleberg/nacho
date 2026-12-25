@@ -70,7 +70,7 @@ enum Translation {
         state: Entity<Cell<Option<Motion>>>,
         duration: Duration,
         armed: bool,
-        vertical_only: bool,
+        bottom_anchor: bool,
     },
 }
 
@@ -109,11 +109,13 @@ pub fn transition(
         .as_ref()
         .is_none_or(|action| Some(action) == rctx.app.frame_action.as_ref());
     let duration = layout_duration(rctx, spec.duration_ms);
-    let column =
-        spec.on_action.is_some() && matches!(children, [UiNode::Box {style, ..}] if style.center_x);
-    let child = if let [UiNode::Box { style: inner, .. }] = children
-        && column
-    {
+    let column = match children.last() {
+        Some(UiNode::Box { style, .. }) if spec.on_action.is_some() && style.center_x => {
+            Some(style)
+        }
+        _ => None,
+    };
+    let child = if let Some(inner) = column {
         column_transition(
             child,
             key,
@@ -130,7 +132,7 @@ pub fn transition(
             state,
             duration,
             armed,
-            vertical_only: column,
+            bottom_anchor: column.is_some(),
         },
     }
     .into_any_element()
@@ -186,10 +188,10 @@ impl Translation {
                 state,
                 duration,
                 armed,
-                vertical_only,
+                bottom_anchor,
             } => {
-                if *vertical_only {
-                    origin.x = px(0.);
+                if *bottom_anchor {
+                    origin = point(px(0.), origin.y + bounds.size.height);
                 }
                 (state, *duration, *armed)
             }

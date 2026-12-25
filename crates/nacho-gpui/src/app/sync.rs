@@ -35,6 +35,7 @@ fn non_zero_version(version: u64) -> Option<u64> {
 
 struct ActionCompletion {
     token: u64,
+    action_id: String,
     surface_id: String,
     seq: u64,
     result: Option<Result<UiUpdateRes, String>>,
@@ -168,6 +169,7 @@ impl NachoApp {
             return;
         };
         let surface_id = req.surface_id.clone();
+        let action_id = req.action_id.clone();
         let track_pending = drafts.is_empty();
         let token = self.begin_dispatched_action(&req, track_pending, cx);
         let runtime = Arc::clone(&self.runtime);
@@ -206,6 +208,7 @@ impl NachoApp {
                 this.finish_dispatched_action(
                     ActionCompletion {
                         token,
+                        action_id,
                         surface_id,
                         seq,
                         result,
@@ -250,7 +253,10 @@ impl NachoApp {
         if let Some((msg, is_danger)) = done.toast {
             self.push_toast(msg, is_danger, cx);
         }
-        self.previews.finish(done.token);
+        let submitted = self.previews.finish(done.token);
+        if submitted && !done.accepted && self.frame_action.is_none() {
+            self.frame_action = Some(done.action_id);
+        }
         if let Some(result) = done.result {
             self.apply_update_if_newer(done.seq, result, cx);
         } else {

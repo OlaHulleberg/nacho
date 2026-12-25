@@ -856,11 +856,11 @@ fn render_segment_option(
         .items_center()
         .justify_center()
         .rounded(px(6.))
-        .bg(if opt.active {
-            palette.hover
-        } else {
-            gpui::transparent_black()
-        })
+        .bg(crate::render_anim::preview::control_fill(
+            format!("segment-{}-{path}", opt.id),
+            if opt.active { palette.hover } else { gpui::transparent_black() },
+            rctx,
+        ))
         .child(render_ui_icon(
             &opt.icon,
             13.,
@@ -910,11 +910,11 @@ fn render_side_panel_item(
         .py(px(7.))
         .when(compact_menu(rctx.viewport()), |el| el.min_h(px(40.)))
         .rounded(px(7.))
-        .bg(if item.active {
-            palette.accent_soft
-        } else {
-            gpui::transparent_black()
-        })
+        .bg(crate::render_anim::preview::control_fill(
+            format!("side-{}-{path}", item.id),
+            if item.active { palette.accent_soft } else { gpui::transparent_black() },
+            rctx,
+        ))
         .child(
             div()
                 .flex_1()

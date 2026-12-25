@@ -838,6 +838,10 @@ fn followup_row(session_id: &str, item: &FollowUpItem, index: usize, len: usize)
     nodes::boxed(
         NodeStyle {
             key: Some(format!("followup-row-{}", item.id)),
+            layout_transition: Some(Box::new(LayoutTransition {
+                duration_ms: 210,
+                on_action: None,
+            })),
             axis: Axis::Horizontal,
             gap: Some(8),
             exit: Some(Box::new(nacho_contracts::ui::ExitMotion {

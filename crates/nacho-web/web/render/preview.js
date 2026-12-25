@@ -1,3 +1,5 @@
+import { previewNode } from "./motion.js";
+
 /**
  * @typedef {import("../types.js").UiNode} UiNode
  * @typedef {import("../types.js").UiActionReq} UiActionReq
@@ -14,6 +16,24 @@ function find(node, test) {
     const hit = find(child, test);
     if (hit) return hit;
   }
+}
+
+export const SUBMISSION = "submission";
+
+/** @param {import("../types.js").BoxNode} slot @param {UiActionReq} req @returns {Preview | undefined} */
+function submissionPreview(slot, req) {
+  const spec = slot.style?.submit_preview;
+  if (!spec) return;
+  const replacement = previewNode(spec, req);
+  if (!replacement) return;
+  const key = slot.style?.key;
+  return { key: SUBMISSION, project(node) {
+    if (node.type !== "box" || node.style?.key !== key) return;
+    const target = node.style?.submit_preview;
+    if (target?.field_id === spec.field_id && target.service === req.service && target.action_id === req.action_id) {
+      return replacement;
+    }
+  } };
 }
 
 /** @param {UiNode} node @param {string} id */
@@ -50,6 +70,10 @@ export function capturePreview(root, req, equal) {
   const source = find(root, (node) => {
     if (node.type === "overlay") return Boolean(node.dismiss && matches(node.dismiss) && contains(node, id));
     if (node.type === "dropdown") pending = menuPreview(node, req, equal);
+    if (node.type === "box" && node.style?.submit_preview) {
+      pending = submissionPreview(node, req);
+      if (pending) return true;
+    }
     if (node.type === "clickable") return node.id === id && matches(node) && node.style?.action_preview?.kind === "choice";
     if ((node.type === "toggle_switch" || node.type === "list_item") && node.id === id && matches(node)) fallback = node;
     if ((node.type === "box" || node.type === "scroll") && node.style?.key) {

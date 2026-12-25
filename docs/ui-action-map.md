@@ -44,6 +44,23 @@ The same action can appear as a switch, a shortcut, or a command. Preview behavi
 | Updater | Notice/banner dismissal and auto-update switch | Check, retry, save/reset feed, component/plugin updates, progress, install and restart |
 | Orchestration, swarm, voice and contributed actions | Client-side insert, record controls, mode selectors and any contributed preview | Cancel task, stop member, post message, transcription, remote decisions and extension-defined results |
 
+## Motion at the preview boundary
+
+Animate a change of **visible state**, not each dispatch, render or snapshot. The same affordances apply to keyboard and pointer activation. No interaction waits on a timer. The terminal keeps its cell geometry and pending spinner; the following timings are for graphical clients.
+
+| Change | Visual response |
+| --- | --- |
+| Submit from the welcome screen | Lift the preview row in 160 ms. Move the composer from its old **bottom** edge to the dock over 330 ms. A shorter draft or disappearing attachment tray must not pull the dock away from the bottom. |
+| Send in a thread, queue a follow-up, submit media only | Lift just the preview above the dock. Don't replay a second entrance on the pending or recorded user row. Keep distinct selectable text identities. Unmatched commands still get ordinary waiting feedback. |
+| Navigate, switch threads, start a thread or change setup step | Change selection immediately. Ease in the declared placeholder, then reveal the destination (or restored page) without leaving the old page interactive. Never stagger historical rows. |
+| Choose an item, segment, tab, menu option or star | Blend the changed fill or tint in about 100–140 ms. Keep the existing switch travel, press, menu and tray animations. Don't move adjacent controls to emphasize a choice. |
+| Fold a group or swap a panel | Reveal in 160 ms, fold in 120 ms. Use the declared replacement, not a copy of a stale pane. Existing keyed column motion handles the room gained or lost. |
+| Reorder by button or drag | Move keyed siblings over 210 ms; a rejected move returns to host order. On Web, dip the descending row out where labels would cross. |
+| Remove or dismiss | Use the matching exit or sheet motion. Keep exiting DOM out of the focus order; on refusal, restore interaction immediately and reverse keyed exits from the painted frame. |
+| No matching preview | Ease in the thin accent line once per busy interval. No simulated completion percentage or success signal. Background work stays quiet. |
+
+With reduced motion, show the same projected state at its final geometry. Reconciliation, draft recovery, focus, and scroll ownership are independent of animation playback. See [motion and identity](UI_GUIDE.md#motion-and-identity) for capture and retargeting conventions.
+
 ## Review checklist
 
 1. Inventory emitted UI nodes, keybindings and `ui_action` handlers together. Include nested menu entries, matching client actions, optional slots and compact surfaces. Do not mistake backend-only APIs for clickable controls.
