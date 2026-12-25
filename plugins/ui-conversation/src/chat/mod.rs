@@ -24,7 +24,7 @@ use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
     Align, Axis, ButtonVariant, DropdownItem, Justify, LayoutTransition, MenuDivider,
     MenuPlacement, NodeStyle, SuggestGroup, SurfaceBg, TextMotion, TextMotionKind, TextSize,
-    UiActionReq, UiClientContext, UiClientRequest, UiMediaRule, UiNode, UiTone,
+    UiActionReq, UiClientContext, UiClientRequest, UiFormFactor, UiMediaRule, UiNode, UiTone,
 };
 use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
 use serde::Deserialize;
@@ -576,6 +576,7 @@ pub(crate) async fn stage_with_frame_info_preloaded<H: Host>(
     };
     let (node, frame) = finalize_chat_stage(StageBuildContext {
         compact: nodes::is_compact(client_context),
+        form_factor: client_context.map(|client| client.form_factor).unwrap_or_default(),
         studio,
         inputs,
         live,
@@ -916,6 +917,7 @@ fn followup_mode_dropdown(session_id: &str, item: &FollowUpItem) -> UiNode {
 
 struct StageBuildContext {
     compact: bool,
+    form_factor: UiFormFactor,
     studio: StudioState,
     inputs: StageInputs,
     live: LiveDraftState,
@@ -983,7 +985,7 @@ fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
     };
     let (top, banner) = stage_header(&ctx);
     if !ctx.has_messages {
-        let hero_node = hero(composer, &ctx.studio, ctx.composer_top, ctx.compact);
+        let hero_node = hero(composer, &ctx.studio, ctx.composer_top, ctx.compact, ctx.form_factor);
         let (root, mut frame) = build_hero_frame(
             ctx.studio.selected_session_id,
             ctx.live,

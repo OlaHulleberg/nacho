@@ -1,5 +1,8 @@
 #![cfg(feature = "desktop")]
 
+#[path = "viewport/mobile.rs"]
+mod mobile;
+
 use gpui::{AppContext as _, Entity, Hsla, TestAppContext, VisualTestContext, px, rgb, size};
 use gpui_component::{Root, input::TextareaState};
 use nacho_contracts::{
