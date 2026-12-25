@@ -5539,7 +5539,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-workbench"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
