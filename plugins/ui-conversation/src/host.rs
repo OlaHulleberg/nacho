@@ -27,6 +27,16 @@ pub(crate) type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 pub(crate) type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub(crate) trait Host: Sync {
+    #[cfg(not(any(test, target_os = "wasi")))]
+    fn events_cache(&self) -> &crate::chat::EventsCache;
+
+    #[cfg(any(test, target_os = "wasi"))]
+    fn events_cache(&self) -> &crate::chat::EventsCache {
+        static CACHE: std::sync::LazyLock<crate::chat::EventsCache> =
+            std::sync::LazyLock::new(Default::default);
+        &CACHE
+    }
+
     fn call<'a>(
         &'a self,
         service: &'a str,
