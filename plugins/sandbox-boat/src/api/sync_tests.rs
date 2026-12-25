@@ -365,7 +365,6 @@ fn third_vm_revision_unwedges_applying_and_recovers_once_input_is_provable() {
     let old = host.session.lock().unwrap().clone();
     host.edit("b", "second");
     host.run("printf dirty > b").unwrap();
-    // Simulate lost publication (controller rolled back to A while VM is at B).
     *host.session.lock().unwrap() = old;
     host.edit("b", "different");
     let err = host.run("echo ran >> marker").unwrap_err();
@@ -377,8 +376,6 @@ fn third_vm_revision_unwedges_applying_and_recovers_once_input_is_provable() {
     assert_eq!(first_sync["Applying"]["since_ms"], json!(0));
     let first_epoch = host.session.lock().unwrap()["sync_epoch"].as_u64().unwrap();
 
-    // Subsequent commands while input is still unprovable must exit stale Applying,
-    // replan against fresh inputs, and still fail closed without running user code.
     for _ in 0..2 {
         let err = host.run("echo ran >> marker").unwrap_err();
         assert!(
@@ -393,7 +390,6 @@ fn third_vm_revision_unwedges_applying_and_recovers_once_input_is_provable() {
     assert!(!root.join("marker").exists());
     assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "dirty");
 
-    // Restore provable inputs: recovery must preserve dirty b, apply c once, and run command once.
     host.edit("b", "second");
     host.edit("c", "third");
     let result = host.run("echo ran >> marker && cat b c").unwrap();
@@ -421,7 +417,6 @@ fn diverged_baseline_fails_closed_on_subsequent_zero_delta_commands() {
             .contains("Missing or stale workspace baseline")
     );
 
-    // Revert VFS to match stored inputs (zero delta relative to stored A, while VM is still at B).
     host.files.lock().unwrap().remove("b");
     for _ in 0..2 {
         let err = host.run("touch should-not-run").unwrap_err();
@@ -436,7 +431,6 @@ fn diverged_baseline_fails_closed_on_subsequent_zero_delta_commands() {
     assert!(!root.join("should-not-run").exists());
     assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "dirty");
 
-    // Once provable inputs return, commands recover cleanly.
     host.edit("b", "second");
     host.edit("c", "third");
     let result = host.run("cat b c").unwrap();
@@ -456,7 +450,6 @@ fn competing_newer_generation_blocks_stale_reconcile_and_recovery() {
     host.edit("b", "different");
     let _ = host.run("false").unwrap_err();
 
-    // While reconcile settles the stale Applying claim, a newer generation replaces the session.
     *host.fault.lock().unwrap() = Some(Fault::BumpGenerationOnNextCas);
     let err = host.run("touch should-not-run").unwrap_err();
     assert_eq!(err.code, "boat_ownership");
@@ -464,7 +457,6 @@ fn competing_newer_generation_blocks_stale_reconcile_and_recovery() {
     assert_eq!(host.session.lock().unwrap()["sandbox_id"], json!("vm-next"));
     assert!(!host.dir.path().join("workspace/should-not-run").exists());
 
-    // Explicit inspect and reconcile against generation 0 also fail with boat_ownership.
     assert_eq!(host.inspect(false).unwrap_err().code, "boat_ownership");
     assert_eq!(
         host.reconcile_ws(json!({
@@ -642,7 +634,6 @@ fn fresh_copy_recovery_preserves_dirty_backup_and_refuses_silent_reset() {
     fs::write(root.join("notes.txt"), "vm-only").unwrap();
     host.edit("b", "different");
 
-    // Refuses to silently discard a dirty tree when preserve_backup is false.
     let refused = host
         .reconcile_ws(json!({
             "session_id": "shared",
@@ -655,7 +646,6 @@ fn fresh_copy_recovery_preserves_dirty_backup_and_refuses_silent_reset() {
     assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "dirty");
     assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "vm-only");
 
-    // With preserve_backup: true, stages fresh copy and moves dirty workspace + baseline to backup.
     let recovered = host
         .reconcile_ws(json!({
             "session_id": "shared",
