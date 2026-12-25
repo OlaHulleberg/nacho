@@ -2,6 +2,7 @@ use super::{Db, Failure, INVALID, MAX_INT, Result, flag, threads::Thread, valid_
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+const MAX_JSON_BYTES: usize = 65_536;
 const ACTIVE_TTL_MS: i64 = 90_000;
 
 #[derive(Deserialize)]
@@ -22,7 +23,7 @@ struct Config {
 }
 
 pub(super) fn valid_json(text: &str) -> bool {
-    text.len() <= 65_536 && serde_json::from_str::<Value>(text).is_ok()
+    text.len() <= MAX_JSON_BYTES && serde_json::from_str::<Value>(text).is_ok()
 }
 
 impl Config {
@@ -118,12 +119,25 @@ impl Db {
     }
 
     pub fn agents_md(&self, input: Value, now: i64) -> Result<Value> {
+        let rows = self.rows(
+            "SELECT value_json, updated_at_ms FROM config_items WHERE collection='agents_md' AND item_key='document'",
+            vec![],
+        )?;
         if let Some(value) = input.get("value") {
+            let value_json = value.to_string();
+            if value_json.len() > MAX_JSON_BYTES {
+                return Err(Failure(413, "payload_too_large"));
+            }
+            let updated_at_ms = rows
+                .first()
+                .and_then(|row| row["updated_at_ms"].as_i64())
+                .unwrap_or(now)
+                .max(now);
             let item = Config {
                 collection: "agents_md".into(),
                 item_key: "document".into(),
-                value_json: Some(value.to_string()),
-                updated_at_ms: now,
+                value_json: Some(value_json),
+                updated_at_ms,
             };
             let rev = self.rev()? + 1;
             if !value.is_string() || !item.valid() || !self.config_at(item, "cloud", rev)? {
@@ -132,10 +146,6 @@ impl Db {
             self.set_rev(rev)?;
             return Ok(json!({"ok":true,"rev":rev}));
         }
-        let rows = self.rows(
-            "SELECT value_json FROM config_items WHERE collection='agents_md' AND item_key='document'",
-            vec![],
-        )?;
         let value = rows.first()
             .and_then(|row| row["value_json"].as_str())
             .and_then(|raw| serde_json::from_str::<String>(raw).ok());

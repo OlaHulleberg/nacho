@@ -27,6 +27,7 @@ fn atomic(state: &State, work: impl FnOnce(Db) -> Result<Value> + 'static) -> Re
             Some(400.0) => INVALID,
             Some(401.0) => DENIED,
             Some(409.0) => Failure(409, "hydrate_required"),
+            Some(413.0) => Failure(413, "payload_too_large"),
             _ => STORAGE,
         })?;
     serde_json::from_str(&result.as_string().ok_or(STORAGE)?).map_err(|_| STORAGE)

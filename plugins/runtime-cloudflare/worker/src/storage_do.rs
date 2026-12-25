@@ -783,6 +783,9 @@ impl DoSqliteStoragePlugin {
         let result = crate::account::edge::internal(&self.env, path, None, &input)
             .await
             .map_err(storage_failure)?;
+        if result["error"] == "payload_too_large" {
+            return Err(KernelError::plugin("storage", "AGENTS.md exceeds the 64 KiB encoded limit"));
+        }
         if result.get("value").is_none() && result["ok"] != true {
             return Err(KernelError::plugin("storage", "Cannot access account setting"));
         }

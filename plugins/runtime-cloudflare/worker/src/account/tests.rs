@@ -231,6 +231,34 @@ fn cloud_ui_and_sessions_share_the_account_document_without_a_desktop() {
 }
 
 #[test]
+fn cloud_agents_md_edit_wins_over_a_fast_desktop_clock() {
+    let db = Db::memory();
+    let id = hydrated_device(&db);
+    let item = json!({
+        "collection":"agents_md","item_key":"document",
+        "value_json":json!("desktop").to_string(),"updated_at_ms":200
+    });
+    let pushed = push(&db, json!({"config_items":[item]}), &id).unwrap();
+    let rev = pushed["rev"].as_i64().unwrap();
+    let saved = db.agents_md(json!({"value":"cloud"}), 100).unwrap();
+    assert_eq!(saved["rev"], rev + 1);
+    assert_eq!(db.agents_md(json!({}), 100).unwrap()["value"], "cloud");
+    let changes = db.changes(rev, &id, 100).unwrap();
+    let row = &changes["config_items"][0];
+    assert_eq!(row["value_json"], json!("cloud").to_string());
+    assert_eq!(row["updated_at_ms"], 200);
+    assert_eq!(row["rev"], rev + 1);
+}
+
+#[test]
+fn cloud_agents_md_reports_oversized_encoded_documents() {
+    let db = Db::memory();
+    let input = json!({"value":"x".repeat(65_535)});
+    assert_eq!(db.agents_md(input, 1), Err(Failure(413, "payload_too_large")));
+    assert_eq!(db.rev().unwrap(), 0);
+}
+
+#[test]
 fn provider_config_returns_only_live_provider_rows() {
     let db = Db::memory();
     db.initialize().unwrap();
