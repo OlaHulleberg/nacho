@@ -270,6 +270,7 @@ fn tool_patch(item: &Value, done: bool) -> Value {
     let name = item["tool"].as_str().unwrap_or(match kind {
         "commandExecution" => "run_command",
         "fileChange" => "file_change",
+        "webSearch" => "web_search",
         _ => kind,
     });
     let first = |keys: &[&str]| {
@@ -280,6 +281,7 @@ fn tool_patch(item: &Value, done: bool) -> Value {
         "commandExecution" => json!({"command":item["command"],"cwd":item["cwd"]}),
         "fileChange" => json!({"paths":item["changes"].as_array().into_iter().flatten()
             .filter_map(|change|change["path"].as_str()).collect::<Vec<_>>()}),
+        "webSearch" => web_search_args(item),
         "sleep" => json!({"duration_ms":item["durationMs"]}),
         _ => first(&["arguments", "query", "path", "prompt", "action"])
             .cloned()
@@ -320,6 +322,46 @@ fn tool_patch(item: &Value, done: bool) -> Value {
         patch["output"] = output.clone();
     }
     patch
+}
+
+fn web_search_args(item: &Value) -> Value {
+    let action = &item["action"];
+    let mut map = serde_json::Map::new();
+    if let Some(kind) = non_empty_str(&action["type"]) {
+        map.insert("action".into(), json!(kind));
+    }
+    if let Some(url) = non_empty_str(&action["url"]) {
+        map.insert("url".into(), json!(url));
+    }
+    if let Some(pattern) = non_empty_str(&action["pattern"]) {
+        map.insert("pattern".into(), json!(pattern));
+    }
+    let queries: Vec<&str> = action["queries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(non_empty_str)
+        .collect();
+    if let Some(query) = non_empty_str(&action["query"])
+        .or_else(|| non_empty_str(&item["query"]))
+        .or_else(|| queries.first().copied())
+        && map.get("url").and_then(Value::as_str) != Some(query)
+        && !map.contains_key("pattern")
+    {
+        map.insert("query".into(), json!(query));
+    }
+    if queries.len() > 1 {
+        map.insert("queries".into(), json!(queries));
+    }
+    if map.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(map)
+    }
+}
+
+fn non_empty_str(v: &Value) -> Option<&str> {
+    v.as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
 fn tool_details(patch: &mut Value, item: &Value) {

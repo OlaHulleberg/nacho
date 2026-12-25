@@ -12,6 +12,7 @@ mod tool_icons;
 pub(crate) mod tool_images;
 mod tools;
 mod turns;
+mod web;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -324,9 +325,18 @@ fn build_tool_rows(
 ) -> Vec<UiNode> {
     let mut rows = Vec::new();
     let mut emitted_files = BTreeSet::new();
-    for event in batch {
+    let mut index = 0;
+    while index < batch.len() {
+        let event = batch[index];
         push_group_card(event, ctx, emitted_groups, &mut rows);
         if ctx.plan.hidden_seqs.contains(&event.seq) {
+            index += 1;
+            continue;
+        }
+        if web::is_web(tool_name(event)) {
+            let end = web_run_end(batch, index, ctx);
+            push_web_rows(&batch[index..end], ctx, &mut rows);
+            index = end;
             continue;
         }
         match FileKind::of(event) {
@@ -339,8 +349,35 @@ fn build_tool_rows(
                 push_tool_images(&[event], ctx.tools, &mut rows);
             }
         }
+        index += 1;
     }
     rows
+}
+
+fn web_run_end(batch: &[&SessionEvent], start: usize, ctx: &ToolRunCtx<'_>) -> usize {
+    let mut end = start + 1;
+    while let Some(event) = batch.get(end) {
+        if ctx.plan.first_seq.contains_key(&event.seq)
+            || ctx.plan.hidden_seqs.contains(&event.seq)
+            || !web::is_web(tool_name(event))
+        {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
+fn push_web_rows(run: &[&SessionEvent], ctx: &ToolRunCtx<'_>, rows: &mut Vec<UiNode>) {
+    match run {
+        [] => return,
+        [call] => rows.push(tool_call(call, ctx.tools)),
+        [first, ..] => {
+            let card = web::group(run, ctx.tools);
+            rows.push(timestamps::group(first, run.iter().copied(), card));
+        }
+    }
+    push_tool_images(run, ctx.tools, rows);
 }
 
 fn push_group_card(
@@ -566,6 +603,18 @@ fn apply_external_tool<'a>(index: &mut ToolIndex<'a>, event: &'a SessionEvent, s
     }
 }
 
+fn apply_native_result<'a>(index: &mut ToolIndex<'a>, event: &'a SessionEvent, seq: u64) {
+    if let Ok(mut result) = ToolResult::deserialize(&event.payload["result"]) {
+        result.ok = result.ok.or_else(|| event.payload["ok"].as_bool());
+        if is_ok(&result) && event.payload["result"]["images"].is_array() {
+            index.image_results.insert(seq, event);
+        }
+        index.results.insert(seq, result);
+    } else {
+        apply_external_tool(index, event, seq);
+    }
+}
+
 fn collect_tools(events: &[SessionEvent]) -> ToolIndex<'_> {
     let mut index = ToolIndex::default();
     let mut pending: BTreeMap<(&str, Option<&str>), u64> = BTreeMap::new();
@@ -597,15 +646,8 @@ fn collect_tools(events: &[SessionEvent]) -> ToolIndex<'_> {
                 }
             }
             "tool_result" => {
-                if let Some(call_seq) = pending.remove(&key)
-                    && let Ok(mut result) = ToolResult::deserialize(&event.payload["result"])
-                {
-                    result.ok = result.ok.or_else(|| event.payload["ok"].as_bool());
-                    let payload = &event.payload["result"];
-                    if is_ok(&result) && payload["images"].is_array() {
-                        index.image_results.insert(call_seq, event);
-                    }
-                    index.results.insert(call_seq, result);
+                if let Some(call_seq) = pending.remove(&key) {
+                    apply_native_result(&mut index, event, call_seq);
                 }
             }
             "cancelled" | "error" | "user_message" => {

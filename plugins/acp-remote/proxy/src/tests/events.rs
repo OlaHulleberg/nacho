@@ -694,3 +694,49 @@ os._exit(7)
     assert_eq!(frames.last().unwrap()["answer"], "partial");
     assert_eq!(frames.last().unwrap()["stop_reason"], "failed");
 }
+
+fn codex_web_search_frames() -> Vec<Value> {
+    let url = "https://raw.example.com/org/repo/main/src/sync.rs";
+    let find_url = "https://example.com/app.rs";
+    capture(|tx| {
+        let mut c = CodexEvents::default();
+        let seq = [
+            ("item/started", json!({"item":{"id":"w1","type":"webSearch","query":"","action":null}})),
+            ("item/completed", json!({"item":{"id":"w1","type":"webSearch","query":url,
+                "action":{"type":"openPage","url":url},
+                "results":[{"type":"text_result","domain":"raw.example.com","url":url,"snippet":"Total lines: 858"}]}})),
+            ("item/started", json!({"item":{"id":"w2","type":"webSearch","query":"","action":null}})),
+            ("item/completed", json!({"item":{"id":"w2","type":"webSearch","query":"'on_key_down' in https://example.com/app.rs",
+                "action":{"type":"findInPage","pattern":"on_key_down","url":find_url},
+                "results":[{"type":"text_result","domain":"example.com","url":find_url,"snippet":"Line 42"}]}})),
+            ("item/completed", json!({"item":{"id":"w3","type":"webSearch","query":"gpui android",
+                "action":{"type":"search","query":"gpui android","queries":["gpui android","gpui apk"]},
+                "results":[{"type":"text_result","title":"GPUI","domain":"docs.example.com","url":"https://docs.example.com","snippet":"GPU UI"}]}})),
+        ];
+        for (method, params) in seq {
+            c.observe(tx, &json!({"method":method,"params":params}));
+        }
+        assert!(c.finish(tx, "t", &json!({"status":"completed"})).stop.is_none());
+    })
+}
+
+#[test]
+fn codex_web_search_items_normalize_actions_and_emit_compat_results() {
+    let frames = codex_web_search_frames();
+    let calls: Vec<_> = frames.iter().filter(|v| v["type"] == "tool_call").collect();
+    let results: Vec<_> = frames.iter().filter(|v| v["type"] == "tool_result").collect();
+    assert_eq!((calls.len(), results.len()), (3, 3));
+    assert_eq!(calls[0]["tool"], "web_search");
+    assert!(calls[0]["arguments"].is_null());
+    assert_eq!(results[0]["arguments"]["action"], "openPage");
+    assert_eq!(results[0]["result"]["ok"], true);
+    assert_eq!(
+        results[0]["result"]["summary"],
+        "raw.example.com/org/repo/main/src/sync.rs"
+    );
+    assert_eq!(results[1]["arguments"]["pattern"], "on_key_down");
+    assert_eq!(results[1]["result"]["summary"], "Found \"on_key_down\"");
+    assert_eq!(results[2]["arguments"]["query"], "gpui android");
+    assert_eq!(results[2]["arguments"]["queries"], json!(["gpui android", "gpui apk"]));
+    assert_eq!(results[2]["result"]["summary"], "1 result");
+}

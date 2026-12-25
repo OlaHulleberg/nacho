@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use crate::nodes::{self, Action};
 
 use super::tool_icons::{self, Icon};
-use super::{ToolIndex, ToolResult, execution};
+use super::{ToolIndex, ToolResult, execution, web};
 
 pub(super) fn tool_call(event: &SessionEvent, tools: &ToolIndex) -> UiNode {
     let revised = revised_call(event, tools);
@@ -76,7 +76,7 @@ fn with_links(collapsible: UiNode, links: Vec<UiNode>) -> UiNode {
     )
 }
 
-fn revised_call(event: &SessionEvent, tools: &ToolIndex) -> Option<SessionEvent> {
+pub(super) fn revised_call(event: &SessionEvent, tools: &ToolIndex) -> Option<SessionEvent> {
     tools.revisions.get(&event.seq).map(|fields| {
         let mut updated = event.clone();
         for (&key, &value) in fields {
@@ -117,14 +117,10 @@ fn tool_body(event: &SessionEvent, name: &str, result: Option<&ToolResult>) -> V
     if execution::is_exec(name) {
         return execution::body(event, name, result);
     }
+    if web::is_web(name) {
+        return web::body(event, name, result);
+    }
     let mut children = match result {
-        Some(item) if name == "web_search" && is_ok(item) && !item.output.trim().is_empty() => {
-            vec![UiNode::Markdown {
-                id: format!("web-search-{}", event.seq),
-                content: item.output.clone(),
-                stream_smooth: false,
-            }]
-        }
         Some(item) => output(item),
         None => Vec::new(),
     };
@@ -263,6 +259,9 @@ fn header(event: &SessionEvent, name: &str, result: Option<&ToolResult>) -> (Ico
     if execution::is_exec(name) {
         return execution::header(event, name);
     }
+    if web::is_web(name) {
+        return web::header(event, name);
+    }
     let Some(icon) = tool_icons::lookup(name) else {
         let raw = raw_name(event);
         let icon = if name != raw || raw.starts_with("mcp_") {
@@ -286,8 +285,7 @@ fn header(event: &SessionEvent, name: &str, result: Option<&ToolResult>) -> (Ico
             return (icon, title);
         }
         "list_files" | "plugin_load_file" => arg_str(event, "path"),
-        "search_files" | "web_search" | "list_threads" => arg_str(event, "query"),
-        "web_fetch" => arg_str(event, "url").and_then(page_target),
+        "search_files" | "list_threads" => arg_str(event, "query"),
         "ask_user" | "launch_thread" | "swarm_title" => arg_str(event, "title"),
         "delegate_task" => arg_str(event, "title").or_else(|| arg_str(event, "task")),
         "orchestrator_capabilities" => arg_str(event, "search"),
@@ -316,14 +314,6 @@ fn header(event: &SessionEvent, name: &str, result: Option<&ToolResult>) -> (Ico
     (icon, title)
 }
 
-fn page_target(url: &str) -> Option<&str> {
-    let address = url.split(['?', '#']).next()?;
-    let address = address.split_once("://").map_or(address, |(_, rest)| rest);
-    let authority = address.split('/').next()?;
-    let start = authority.rfind('@').map_or(0, |index| index + 1);
-    address.get(start..).filter(|text| !text.is_empty())
-}
-
 fn relative_path(path: &str) -> &str {
     let trimmed = path.trim();
     trimmed.strip_prefix("./").unwrap_or(trimmed)
@@ -346,6 +336,9 @@ fn tool_subtitle(
     }
     if execution::is_exec(name) {
         return execution::subtitle(result?);
+    }
+    if web::is_web(name) {
+        return web::subtitle(event, name, result);
     }
     let item = result?;
     if !item.summary.is_empty() {

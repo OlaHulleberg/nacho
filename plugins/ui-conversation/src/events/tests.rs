@@ -293,3 +293,81 @@ fn sparse_result_keeps_the_initial_tool_and_arguments_and_last_streamed_output()
         }
     }
 }
+
+fn codex_web_search_sample_events() -> Vec<SessionEvent> {
+    let sync_url = "https://raw.example.com/org/project/8564056dfebe5515658b4e9073b6bf4113836758/crates/app/src/app/sync.rs";
+    let docs_url = "https://docs.example.com/guide/navigation/custom-back";
+    let ext = |seq, kind, mut data: Value| {
+        data["source"] = json!("external");
+        data["operation_id"] = json!("op1");
+        event(seq, kind, data)
+    };
+    vec![
+        event(1, "user_message", json!({"content":"check android"})),
+        ext(2, "tool_call", json!({"call_id":"w1","tool":"webSearch","kind":"webSearch","arguments":"","status":"in_progress"})),
+        ext(3, "tool_call", json!({"call_id":"w2","tool":"webSearch","kind":"webSearch","arguments":"","status":"in_progress"})),
+        ext(4, "tool_result", json!({
+            "call_id":"w1","tool":"webSearch","kind":"webSearch","ok":true,"status":"completed",
+            "arguments":sync_url,"detail":{"action":{"type":"openPage","url":sync_url}},
+            "output":[{"domain":"raw.example.com","snippet":"Total lines: 858","type":"text_result","url":sync_url}]
+        })),
+        ext(5, "tool_result", json!({
+            "call_id":"w2","tool":"webSearch","kind":"webSearch","ok":true,"status":"completed",
+            "arguments":docs_url,"detail":{"action":{"type":"openPage","url":docs_url}},
+            "output":[{"domain":"docs.example.com","snippet":"Custom back navigation","type":"text_result","url":docs_url}]
+        })),
+        event(6, "tool_call", json!({"call_id":"m1","name":"read_mailbox","arguments":{}})),
+        event(7, "tool_result", json!({"call_id":"m1","ok":true,"result":{"ok":true,"summary":"Read 0 mailbox message(s)","output":"{}"}})),
+        ext(8, "tool_call", json!({"call_id":"w3","tool":"web_search","kind":"webSearch","status":"in_progress"})),
+        ext(9, "tool_result", json!({
+            "call_id":"w3","tool":"web_search","kind":"webSearch","ok":true,"status":"completed",
+            "arguments":{"action":"findInPage","pattern":"fn on_root_key_down","url":sync_url},
+            "detail":{"action":{"type":"findInPage","pattern":"fn on_root_key_down","url":sync_url}},
+            "output":[{"domain":"raw.example.com","snippet":"Total lines: 858","type":"text_result","url":sync_url}]
+        })),
+    ]
+}
+
+#[test]
+fn codex_web_search_renders_integrated_rows_and_groups_contiguous_runs() {
+    let events = codex_web_search_sample_events();
+    let live = render(&events[..3], true);
+    assert!(live.contains("Searching the web (2)"), "{live}");
+    assert!(live.contains("\"trailing\":\"running\""), "{live}");
+    assert!(!live.contains("\"title\":\"webSearch\""), "{live}");
+
+    let done = render(&events, true);
+    for expected in [
+        "Opened 2 pages",
+        "sync.rs, custom-back",
+        "raw.example.com/…/app/sync.rs",
+        "docs.example.com/guide/navigation/custom-back",
+        "Total lines: 858",
+        "fn on_root_key_down",
+        "Read 0 mailbox message(s)",
+    ] {
+        assert!(done.contains(expected), "{expected} missing: {done}");
+    }
+    for unexpected in [
+        "\"title\":\"webSearch\"",
+        "\"trailing\":\"running\"",
+        "\"subtitle\":\"completed\"",
+        "\"type\":\"text_result\"",
+    ] {
+        assert!(!done.contains(unexpected), "{unexpected} found: {done}");
+    }
+}
+
+#[test]
+fn non_external_tool_result_without_nested_result_still_completes() {
+    let events = vec![
+        event(1, "user_message", json!({"content":"search"})),
+        event(2, "tool_call", json!({"call_id":"w1","tool":"web_search","arguments":{"query":"rust gpui"}})),
+        event(3, "tool_result", json!({"call_id":"w1","ok":true,"status":"completed","output":[{"title":"GPUI","domain":"docs.example.com","url":"https://docs.example.com","snippet":"Fast UI"}]})),
+    ];
+    let rendered = render(&events, true);
+    assert!(rendered.contains("rust gpui"), "{rendered}");
+    assert!(rendered.contains("1 result · docs.example.com"), "{rendered}");
+    assert!(rendered.contains("\"trailing\":\"ok\""), "{rendered}");
+    assert!(!rendered.contains("\"trailing\":\"running\""), "{rendered}");
+}
