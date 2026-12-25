@@ -143,7 +143,10 @@ fn namespace_allowed(caller: &Caller, namespace: &str) -> bool {
         ),
         Some("nacho.session-log") => matches!(
             lower.as_str(),
-            "session_output_changes" | "session_output_copies" | "session_output_origins"
+            "session_frame_cursor"
+                | "session_output_changes"
+                | "session_output_copies"
+                | "session_output_origins"
         ),
         Some("nacho.github") => lower == "github",
         Some("nacho.automations") => lower == "automation_listeners",
@@ -909,7 +912,14 @@ impl DoSqliteStoragePlugin {
     ) -> Result<u64, KernelError> {
         use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 
-        check_namespace(caller, &req.checkpoint.write.namespace)?;
+        let namespace = &req.checkpoint.write.namespace;
+        check_namespace(caller, namespace)?;
+        if !crate::pool::access::log_cursor(namespace) {
+            return Err(KernelError::plugin(
+                "invalid_checkpoint",
+                "Log checkpoints must be session event cursors.",
+            ));
+        }
         let sql = self.sql.clone();
         let transaction = Closure::once(move || {
             compare_append(&sql, req)

@@ -22,6 +22,10 @@ fn sandbox_session_method(method: &str) -> bool {
     )
 }
 
+pub(crate) fn log_cursor(namespace: &str) -> bool {
+    matches!(namespace, "session_frame_cursor" | "remote_event_cursor")
+}
+
 pub(crate) fn protected_namespace(namespace: &str) -> bool {
     let lower = namespace.to_ascii_lowercase();
     matches!(
@@ -30,6 +34,7 @@ pub(crate) fn protected_namespace(namespace: &str) -> bool {
             | "automation_listeners"
             | "tool_outputs_v1"
             | "tool_output_due"
+            | "session_frame_cursor"
             | "session_output_changes"
             | "session_output_copies"
             | "session_output_origins"
@@ -61,7 +66,7 @@ pub(crate) fn blocked(service: &str, method: &str, input: &Value, pool: bool) ->
                 | "cloud_git_account"
         ),
         services::STORAGE => {
-            method == "providers_overlay_refresh"
+            matches!(method, "providers_overlay_refresh" | "log_compare_append")
                 || matches!(
                     input["namespace"].as_str(),
                     Some(
@@ -200,6 +205,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn atomic_log_writes_use_only_session_cursors() {
+        for cursor in ["session_frame_cursor", "remote_event_cursor"] {
+            assert!(super::log_cursor(cursor));
+        }
+        for ns in ["providers", "sandbox_boat", "loop_status", "decisions"] {
+            assert!(!super::log_cursor(ns));
+        }
+    }
+
+    #[test]
     fn public_routes_block_credentials_and_internal_state() {
         for (service, method) in [
             (services::PROVIDERS, "get_state"),
@@ -227,7 +242,19 @@ mod tests {
                 json!({"namespace":"providers_reg","key":"openai"}),
             ),
             ("kv_list", json!({"namespace":"automation_listeners"})),
-            ("kv_compare_put", json!({"write":{"namespace":"automation_listeners"}})),
+            ("kv_put", json!({"namespace":"session_frame_cursor"})),
+            (
+                "log_compare_append",
+                json!({"checkpoint":{"namespace":"session_frame_cursor"}}),
+            ),
+            (
+                "log_compare_append",
+                json!({"checkpoint":{"namespace":"decisions"}}),
+            ),
+            (
+                "kv_compare_put",
+                json!({"write":{"namespace":"automation_listeners"}}),
+            ),
             ("kv_list", json!({"namespace":"tool_outputs_v1"})),
             ("kv_get", json!({"namespace":"github","key":"config"})),
             (
