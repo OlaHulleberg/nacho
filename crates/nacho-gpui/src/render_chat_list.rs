@@ -255,7 +255,7 @@ fn node_matches_id(node: &UiNode, target: &str) -> bool {
         | UiNode::Collapsible { id, .. }
         | UiNode::ImageGallery { id, .. }
         | UiNode::Canvas { id, .. } => id == target,
-        UiNode::TextInput { field_id, .. } | UiNode::Composer { field_id, .. } => {
+        UiNode::TextArea { field_id, .. } | UiNode::TextInput { field_id, .. } | UiNode::Composer { field_id, .. } => {
             field_id == target
         }
         _ => false,

@@ -12,6 +12,16 @@ use crate::acp_stdio;
 use crate::state::ProxyState;
 use crate::validate_bind_auth;
 
+#[test]
+fn system_prompt_requires_a_fresh_turn_and_new_acp_session() {
+    let mut req = sample_req("test", AcpProtocol::AcpStdio, AcpHarnessLaunchSpec::default());
+    assert_eq!(acp_stdio::compose_prompt(&req, true), "use MCP tools only\n\ninspect tests");
+    assert_eq!(acp_stdio::compose_prompt(&req, false), req.prompt);
+    req.fresh = false;
+    assert_eq!(acp_stdio::compose_prompt(&req, true), req.prompt);
+    assert_eq!(acp_stdio::compose_prompt(&req, false), req.prompt);
+}
+
 pub(crate) fn sample_req(
     command: &str,
     protocol: AcpProtocol,
@@ -422,3 +432,39 @@ mod steering;
 mod questions;
 mod agent_only;
 mod compaction;
+
+#[tokio::test]
+async fn acp_prompts_prefix_only_session_new_not_open_or_loaded_sessions() {
+    let script = r#"
+import sys, json
+phase = ""
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    result = {}
+    if method in ("session/new", "session/load"):
+        phase = method
+        result = {"sessionId":"ext"}
+    elif method == "session/prompt":
+        text = phase + ":" + msg["params"]["prompt"][0]["text"]
+        update = {"sessionUpdate":"agent_message_chunk","content":{"text":text}}
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":update}}))
+        result = {"stopReason":"end_turn"}
+        phase = "open"
+    print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":result}), flush=True)
+"#;
+    let mut req = mock_acp_turn_req("reuse", "Mock", "python3", vec!["-uc".into(), script.into()]);
+    req.system_prompt = Some("rules".into());
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    for expected in ["session/new:rules\n\nhi", "open:hi", "session/load:hi"] {
+        if req.turn_id == 3 {
+            drop(state.take_warm_acp(&req.session_id).await);
+        }
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_cancel, rx) = tokio::sync::oneshot::channel();
+        let answer = acp_stdio::run_acp_stdio(&state, &req, &tx, rx).await.unwrap();
+        assert_eq!(answer, expected);
+        req.fresh = false;
+        req.turn_id += 1;
+    }
+}

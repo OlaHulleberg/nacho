@@ -1,7 +1,8 @@
 use super::*;
 use nacho_contracts::storage::KvListRes;
 
-const SINGLE: [(&str, &str, &str); 5] = [
+const SINGLE: [(&str, &str, &str); 6] = [
+    ("agents_md:document", "agents_md", "document"),
     ("thread_titles:settings", "thread_titles", "settings"),
     ("ui_prefs:pinned_models", "ui_state", "pinned_models"),
     ("plugins:plugin_repos.sources", "plugin_repos", "sources"),

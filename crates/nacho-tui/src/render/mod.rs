@@ -123,6 +123,7 @@ pub fn render_node<'a>(ctx: &mut RenderCtx<'a>, node: &'a UiNode, area: Rect, bu
         | UiNode::ListItem { .. }
         | UiNode::ToggleSwitch { .. }
         | UiNode::Collapsible { .. }
+        | UiNode::TextArea { .. }
         | UiNode::TextInput { .. }
         | UiNode::Composer { .. }
         | UiNode::Dropdown { .. } => controls::render(ctx, node, area, buf),

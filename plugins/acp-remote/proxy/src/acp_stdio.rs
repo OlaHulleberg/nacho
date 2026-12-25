@@ -211,7 +211,7 @@ async fn run_acp_attempt(
         io.proc.kill_and_reap().await;
         return Err(err);
     }
-    let (ext_id, live_modes) = match ensure_acp_session(state, req, &mut io).await {
+    let session = match ensure_acp_session(state, req, &mut io).await {
         Ok(session) => session,
         Err(AttemptErr::Retryable(msg)) if origin == AcpProcessOrigin::Standby => {
             io.proc.kill_and_reap().await;
@@ -224,8 +224,8 @@ async fn run_acp_attempt(
     };
     let mut steering =
         crate::steering::Steering::open(state, req, tx, io.proc.supports_steering).await;
-    let result = prompt_session(req, &ext_id, &live_modes, &mut io, &mut steering).await;
-    finish_acp_turn(state, req, io.proc, ext_id, &result).await;
+    let result = prompt_session(req, &session, &mut io, &mut steering).await;
+    finish_acp_turn(state, req, io.proc, session.id, &result).await;
     result
 }
 
@@ -327,22 +327,28 @@ async fn cleanup_ephemeral_session(proc: &mut WarmAcpProcess, ext_id: &str) {
     }
 }
 
+struct AcpSession {
+    id: String,
+    live: AcpDiscoveredCatalog,
+    created_new: bool,
+}
+
 async fn prompt_session(
     req: &AcpProxyTurnReq,
-    ext_id: &str,
-    live_modes: &AcpDiscoveredCatalog,
+    session: &AcpSession,
     io: &mut TurnIo<'_>,
     steering: &mut crate::steering::Steering,
 ) -> Result<String, AttemptErr> {
     if !req.audio.is_empty() && !io.proc.supports_audio {
         return Err(AttemptErr::Final("This agent does not accept audio.".into()));
     }
-    apply_acp_session_options(req, ext_id, live_modes, io).await?;
+    let ext_id = &session.id;
+    apply_acp_session_options(req, ext_id, &session.live, io).await?;
     let _ = io.tx.send(json!({ "type": "status", "detail": "Thinking..." }));
     let prompt_id = io.proc.next_id();
     let prompt_params = json!({
         "sessionId": ext_id,
-        "prompt": build_prompt_blocks(req),
+        "prompt": build_prompt_blocks(req, session.created_new),
     });
     send_rpc(
         &mut io.proc.stdin,
@@ -726,19 +732,19 @@ async fn ensure_acp_session(
     state: &ProxyState,
     req: &AcpProxyTurnReq,
     io: &mut TurnIo<'_>,
-) -> Result<(String, AcpDiscoveredCatalog), AttemptErr> {
+) -> Result<AcpSession, AttemptErr> {
     let resume_id = resolve_resume_id(state, req).await;
     if let Some(existing) = &resume_id
         && io.proc.open_session_id.as_deref() == Some(existing.as_str())
     {
-        return Ok((existing.clone(), live_catalog_from_proc(&io.proc)));
+        return Ok(AcpSession { id: existing.clone(), live: live_catalog_from_proc(&io.proc), created_new: false });
     }
     close_open_session(io).await?;
     let mcp_params = session_mcp_params(state, req).await.map_err(AttemptErr::Final)?;
     if let Some(existing) = resume_id
         && let Some(live) = try_load_session(state, &req.session_id, &existing, &mcp_params, io).await?
     {
-        return Ok((existing, live));
+        return Ok(AcpSession { id: existing, live, created_new: false });
     }
     let new_id = io.proc.next_id();
     send_rpc(&mut io.proc.stdin, new_id, "session/new", mcp_params)
@@ -756,7 +762,7 @@ async fn ensure_acp_session(
     if !req.ephemeral {
         state.set_external_id(&req.session_id, id.clone()).await;
     }
-    Ok((id, live))
+    Ok(AcpSession { id, live, created_new: true })
 }
 
 fn record_live_session_state(proc: &mut WarmAcpProcess, result: &Value) -> AcpDiscoveredCatalog {
@@ -1166,7 +1172,7 @@ pub(crate) fn supports_audio(result: &Value) -> bool {
     result.pointer("/agentCapabilities/promptCapabilities/audio") == Some(&Value::Bool(true))
 }
 
-pub(crate) fn build_prompt_blocks(req: &AcpProxyTurnReq) -> Vec<Value> {
+pub(crate) fn build_prompt_blocks(req: &AcpProxyTurnReq, created_new: bool) -> Vec<Value> {
     let mut blocks = Vec::new();
     for img in &req.images {
         blocks.push(json!({
@@ -1178,20 +1184,20 @@ pub(crate) fn build_prompt_blocks(req: &AcpProxyTurnReq) -> Vec<Value> {
     blocks.extend(req.audio.iter().map(|clip| json!({
         "type": "audio", "mimeType": clip.mime_type, "data": clip.data_base64,
     })));
-    let prompt = compose_prompt(req);
+    let prompt = compose_prompt(req, created_new);
     if !prompt.is_empty() || blocks.is_empty() {
         blocks.push(json!({ "type": "text", "text": prompt }));
     }
     blocks
 }
 
-pub(crate) fn compose_prompt(req: &AcpProxyTurnReq) -> String {
+pub(crate) fn compose_prompt(req: &AcpProxyTurnReq, created_new: bool) -> String {
     match req
         .system_prompt
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
-        Some(sys) if req.fresh => format!("{sys}\n\n{}", req.prompt),
+        Some(sys) if req.fresh && created_new => format!("{sys}\n\n{}", req.prompt),
         _ => req.prompt.clone(),
     }
 }

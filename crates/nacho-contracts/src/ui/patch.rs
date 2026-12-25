@@ -266,7 +266,7 @@ pub(super) fn node_id(node: &UiNode) -> Option<&str> {
         | UiNode::Collapsible { id, .. }
         | UiNode::ImageGallery { id, .. }
         | UiNode::Canvas { id, .. } => Some(id.as_str()),
-        UiNode::TextInput { field_id, .. } | UiNode::Composer { field_id, .. } => {
+        UiNode::TextArea { field_id, .. } | UiNode::TextInput { field_id, .. } | UiNode::Composer { field_id, .. } => {
             Some(field_id.as_str())
         }
         _ => None,

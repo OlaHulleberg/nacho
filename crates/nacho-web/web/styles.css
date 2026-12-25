@@ -2036,6 +2036,13 @@ button {
   font: 13px/20px var(--n-font);
 }
 
+textarea.n-input-field {
+  height: 16em;
+  min-height: 8em;
+  resize: vertical;
+  font: 14px/1.5 monospace;
+}
+
 .n-input-field::placeholder,
 .n-composer-input::placeholder,
 .n-menu-search-input::placeholder {

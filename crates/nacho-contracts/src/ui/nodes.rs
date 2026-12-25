@@ -339,6 +339,13 @@ pub enum UiNode {
         #[serde(default)]
         children: Vec<UiNode>,
     },
+    TextArea {
+        field_id: String,
+        #[serde(default)]
+        placeholder: String,
+        #[serde(default)]
+        value: String,
+    },
     TextInput {
         field_id: String,
         #[serde(default)]

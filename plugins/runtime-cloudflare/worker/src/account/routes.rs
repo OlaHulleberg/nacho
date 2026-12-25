@@ -109,6 +109,15 @@ fn query(req: &Request, key: &str) -> Result<Option<String>> {
         .map(|(_, v)| v.into_owned()))
 }
 
+async fn agents_md(state: &State, req: &mut Request) -> Result<Value> {
+    let input = body(req, 1_048_576).await?;
+    let result = atomic(state, move |db| db.agents_md(input, edge::now()))?;
+    if let Some(rev) = result.get("rev") {
+        watch::broadcast(state, json!({"type":"changed","rev":rev}), None);
+    }
+    Ok(result)
+}
+
 async fn device_model(state: &State, req: &mut Request) -> Result<Value> {
     let change = body(req, 8192).await?;
     let result = atomic(state, move |db| db.device_model(change, edge::now()))?;
@@ -258,6 +267,7 @@ impl Route<'_> {
             ("POST", "/internal/threads/upsert") => {
                 Some(body(self.req, 65_536).await.and_then(|input| upsert(self.state, input)))
             }
+            ("POST", crate::storage_overlay::AGENTS_MD_PATH) => Some(agents_md(self.state, self.req).await),
             ("POST", "/internal/device-ui/model") => Some(device_model(self.state, self.req).await),
             ("POST", "/internal/device-ui") => Some(
                 body(self.req, 4096).await.and_then(|input: Value| {

@@ -51,6 +51,7 @@ impl UiBackend for TestBackend {
                 "version": 1,
                 "root": { "type": "column", "children": [
                     { "type": "text_input", "field_id": "field" },
+                    { "type": "text_area", "field_id": "notes", "value": "first\nsecond" },
                     { "type": "dropdown", "id": "menu", "label": "Menu", "search_placeholder": "Find" },
                     { "type": "composer", "field_id": "editor", "action_id": "submit",
                       "supports_attachments": true, "attachment_scope": "scope" }
@@ -168,8 +169,10 @@ fn keyboard_tracks_inputs_composer_and_dropdown(cx: &mut TestAppContext) {
     let handles = cx.update(|_, cx| {
         let app = view.read(cx);
         let editor = &app.composers[&app.drafts.active["editor"]];
+        assert_eq!(app.collect_field_values(&["notes".into()], cx)["notes"], "first\nsecond");
         [
             app.text_inputs["field"].focus_handle(cx),
+            app.drafts.text_areas["notes"].1.focus_handle(cx),
             editor.focus_handle(cx),
         ]
     });

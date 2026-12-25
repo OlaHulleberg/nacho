@@ -1,5 +1,5 @@
 use gpui::{AnyElement, Focusable as _, IntoElement, ParentElement as _, Styled as _, div, px};
-use gpui_component::input::Input;
+use gpui_component::input::{Input, Textarea};
 use gpui_component::{FocusableExt as _, Icon, Sizable as _, Size, h_flex};
 use nacho_contracts::ui::UiNode;
 
@@ -23,6 +23,19 @@ fn text_input_shell(focused: bool, palette: NachoPalette) -> gpui::Div {
     } else {
         el
     }
+}
+
+pub(super) fn render_text_area(
+    rctx: &mut RenderCtx<'_, '_>,
+    field: (&str, &str, &str),
+) -> AnyElement {
+    let state = rctx.app.ensure_text_area(field, rctx.window, rctx.cx);
+    let focused = state.focus_handle(rctx.cx).is_focused(rctx.window);
+    let input = Textarea::new(&state).appearance(false).bordered(false);
+    text_input_shell(focused, rctx.palette)
+        .font_family(crate::theme::ui_mono())
+        .child(div().flex_1().min_w_0().child(input))
+        .into_any_element()
 }
 
 pub(crate) fn render_text_input(

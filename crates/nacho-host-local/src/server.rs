@@ -377,6 +377,7 @@ fn standard_plugins() -> Vec<Arc<dyn nacho_kernel::PluginInstance>> {
         Arc::new(nacho_acp_harness_opencode::AcpHarnessOpencodePlugin::new()),
         Arc::new(nacho_acp_harness_vibe::AcpHarnessVibePlugin::new()),
         Arc::new(nacho_acp_harness_agy::AcpHarnessAgyPlugin::new()),
+        Arc::new(nacho_agents_md::AgentsMd::default()),
         Arc::new(nacho_thread_titles::ThreadTitlesNativePlugin::new()),
         Arc::new(nacho_ui_compute::UiComputeNativePlugin::new()),
         Arc::new(nacho_ui_onboarding::UiOnboardingNativePlugin::new()),

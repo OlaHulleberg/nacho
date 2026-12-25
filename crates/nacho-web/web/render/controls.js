@@ -277,6 +277,8 @@ function renderCollapsible(node, ctx) {
  */
 function renderTextInput(node, ctx) {
   const entry = fieldState(ctx.state, node.field_id);
+  const multiline = node.type === "text_area";
+  if (multiline && entry.value === node.value) entry.dirty = false;
   if (!entry.dirty) entry.value = node.value ?? "";
   if (node.masked) ctx.state.masked.add(node.field_id);
   const revealed = ctx.state.revealed.has(node.field_id);
@@ -288,9 +290,9 @@ function renderTextInput(node, ctx) {
   const error = !node.masked && entry.error;
   return h("label", { class: cx("n-input", error && "has-error") }, [
     node.icon ? icon(node.icon, 14, { class: "n-input-icon" }) : null,
-    h("input", {
+    h(multiline ? "textarea" : "input", {
       class: "n-input-field",
-      type: node.masked && !revealed ? "password" : "text",
+      type: multiline ? undefined : node.masked && !revealed ? "password" : "text",
       placeholder: node.placeholder ?? "",
       autocomplete: node.masked ? "off" : "on",
       autocapitalize: node.masked ? "off" : undefined,
@@ -381,6 +383,7 @@ export function renderControlNode(node, ctx) {
       return renderToggle(node, ctx);
     case "collapsible":
       return renderCollapsible(node, ctx);
+    case "text_area":
     case "text_input":
       return renderTextInput(node, ctx);
     default:

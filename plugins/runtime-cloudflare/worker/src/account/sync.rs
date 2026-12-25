@@ -117,6 +117,31 @@ impl Db {
         Ok(json!({"days":days}))
     }
 
+    pub fn agents_md(&self, input: Value, now: i64) -> Result<Value> {
+        if let Some(value) = input.get("value") {
+            let item = Config {
+                collection: "agents_md".into(),
+                item_key: "document".into(),
+                value_json: Some(value.to_string()),
+                updated_at_ms: now,
+            };
+            let rev = self.rev()? + 1;
+            if !value.is_string() || !item.valid() || !self.config_at(item, "cloud", rev)? {
+                return Err(INVALID);
+            }
+            self.set_rev(rev)?;
+            return Ok(json!({"ok":true,"rev":rev}));
+        }
+        let rows = self.rows(
+            "SELECT value_json FROM config_items WHERE collection='agents_md' AND item_key='document'",
+            vec![],
+        )?;
+        let value = rows.first()
+            .and_then(|row| row["value_json"].as_str())
+            .and_then(|raw| serde_json::from_str::<String>(raw).ok());
+        Ok(json!({"value":value}))
+    }
+
     pub fn provider_config(&self) -> Result<Value> {
         let rows = self.rows(
             "SELECT item_key, value_json FROM config_items WHERE collection='providers' AND value_json IS NOT NULL AND (item_key='active' OR item_key LIKE 'cfg:%' OR item_key LIKE 'acct:%') ORDER BY item_key",

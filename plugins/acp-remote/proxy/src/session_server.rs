@@ -35,7 +35,7 @@ async fn run_turn(
 ) -> Result<String, String> {
     let (mut proc, sid) = acquire(state, req).await?;
     state.set_external_id(&req.session_id, sid.clone()).await;
-    let message = blocks(&compose_prompt(req), &req.images);
+    let message = blocks(&compose_prompt(req, true), &req.images);
     let params = json!({"sessionId":sid,"message":message});
     let started = call(&mut proc, req.permission_mode, "turn/start", params).await?;
     let turn = started["turn"]["id"].as_str().ok_or("missing turn ID")?;

@@ -2505,6 +2505,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacho-agents-md"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "serde_json",
+]
+
+[[package]]
 name = "nacho-app-updater"
 version = "0.1.27"
 dependencies = [
@@ -2665,6 +2674,7 @@ dependencies = [
  "nacho-acp-harness-vibe",
  "nacho-acp-host-boat",
  "nacho-acp-remote",
+ "nacho-agents-md",
  "nacho-app-updater",
  "nacho-automations",
  "nacho-catalog-models-dev",

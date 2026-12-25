@@ -214,6 +214,23 @@ fn publication_seeds_only_missing_titles() {
 }
 
 #[test]
+fn cloud_ui_and_sessions_share_the_account_document_without_a_desktop() {
+    let db = Db::memory();
+    assert_eq!(db.agents_md(json!({}), 1).unwrap()["value"], Value::Null);
+    let text = "# Global\n- Run tests";
+    let saved = db.agents_md(json!({"value":text}), 2).unwrap();
+    assert_eq!(saved["rev"], 1);
+    assert_eq!(db.agents_md(json!({}), 3).unwrap()["value"], text);
+    let changes = db.changes(0, "reader", 3).unwrap();
+    let row = &changes["config_items"][0];
+    assert_eq!(row["collection"], "agents_md");
+    assert_eq!(row["item_key"], "document");
+    assert_eq!(row["value_json"], json!(text).to_string());
+    assert_eq!(db.agents_md(json!({"value":""}), 4).unwrap()["rev"], 2);
+    assert_eq!(db.agents_md(json!({}), 5).unwrap()["value"], "");
+}
+
+#[test]
 fn provider_config_returns_only_live_provider_rows() {
     let db = Db::memory();
     db.initialize().unwrap();
