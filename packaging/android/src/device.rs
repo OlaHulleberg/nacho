@@ -1,10 +1,30 @@
-use nacho_mobile_client::Credentials;
+use nacho_mobile_client::{Credentials, Error};
+use std::sync::Mutex;
 use std::{
     fs,
     io::{self, Write},
     os::unix::fs::OpenOptionsExt,
     path::Path,
 };
+use tokio::sync::oneshot;
+
+pub struct Revocation(Mutex<Option<oneshot::Sender<()>>>);
+
+impl Revocation {
+    pub fn channel() -> (Self, oneshot::Receiver<()>) {
+        let (tx, rx) = oneshot::channel();
+        (Self(Mutex::new(Some(tx))), rx)
+    }
+
+    pub fn report(&self, error: Error) -> String {
+        if matches!(error, Error::DeviceUnauthorized)
+            && let Some(tx) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            let _ = tx.send(());
+        }
+        error.to_string()
+    }
+}
 
 const FILE: &str = "device.json";
 
@@ -51,6 +71,21 @@ pub fn forget(root: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn rejection_is_typed_and_scoped_to_one_mount() {
+        use oneshot::error::TryRecvError;
+        let (old, listener) = Revocation::channel();
+        drop(listener);
+        let (current, mut listener) = Revocation::channel();
+        old.report(Error::DeviceUnauthorized);
+        current.report(Error::Message("401 Unauthorized"));
+        assert_eq!(listener.try_recv(), Err(TryRecvError::Empty));
+        current.report(Error::DeviceUnauthorized);
+        current.report(Error::DeviceUnauthorized);
+        assert_eq!(listener.try_recv(), Ok(()));
+        assert_eq!(listener.try_recv(), Err(TryRecvError::Closed));
+    }
 
     #[test]
     fn private_round_trip_replace_and_forget() {

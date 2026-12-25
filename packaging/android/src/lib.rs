@@ -6,6 +6,8 @@ mod device;
 mod platform;
 #[cfg(any(test, target_os = "android"))]
 mod qr;
+#[cfg(any(test, target_os = "android"))]
+mod scan;
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]

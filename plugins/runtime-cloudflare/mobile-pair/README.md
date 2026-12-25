@@ -22,10 +22,11 @@ domains are not supported.
    python3 pair.py --origin https://nacho-host-cf.YOUR-SUBDOMAIN.workers.dev --account-id YOUR_32_HEX_ACCOUNT_ID
    ```
 
-3. Paste the entire single-line JSON into Nacho Android. Or add `--qr` to
-   the command to display the **same payload** using local `qrencode` via
-   stdin. Use a UTF-8 terminal wide enough to avoid wrapping. Include the
-   full border when scanning or importing a QR image.
+3. For scanning, add `--qr` to the command above to display the **same
+   payload** using local `qrencode` via stdin. Use a UTF-8 terminal wide
+   enough to avoid wrapping. On Android, tap **Scan QR code** and include
+   the full border in the frame. Alternatively, open **Other ways to pair**
+   to paste the full single-line JSON or import a saved QR image.
 
 **Anyone with the code can enroll a device with account access.** Verify the
 origin on the phone, too. Never use a web QR service, synced clipboard or

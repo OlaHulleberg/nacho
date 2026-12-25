@@ -3107,6 +3107,7 @@ dependencies = [
  "gpui-component",
  "gpui-mobile",
  "image",
+ "jni 0.22.5",
  "log",
  "nacho-contracts",
  "nacho-gpui",
