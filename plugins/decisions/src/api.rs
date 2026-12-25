@@ -54,18 +54,16 @@ pub(crate) async fn dispatch<H: Host>(
     }
     match method {
         "supports_questions" => Ok(Value::Bool(true)),
-        "create" => encode(&resolve::create_record(host, decode::<CreateDecisionReq>(input)?).await?),
+        "external" => crate::external::dispatch(host, input).await,
+        "create" => {
+            encode(&resolve::create_record(host, decode::<CreateDecisionReq>(input)?).await?)
+        }
         "list" => encode(&resolve::list_records(host, decode::<ListDecisionsReq>(input)?).await?),
         "get" => encode(&resolve::get_record(host, decode::<GetDecisionReq>(input)?).await?),
         "resolve" => {
             let request = decode::<ResolveDecisionReq>(input)?;
-            if let Some(response) = projected_response(
-                host,
-                &request.request_id,
-                "resolve",
-                encode(&request)?,
-            )
-            .await?
+            if let Some(response) =
+                projected_response(host, &request.request_id, "resolve", encode(&request)?).await?
             {
                 return encode(&response);
             }

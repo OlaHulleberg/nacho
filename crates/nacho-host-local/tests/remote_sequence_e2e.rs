@@ -117,10 +117,19 @@ async fn reconnect_miniflare() -> Result<()> {
     let first = snapshot(&kernel).await?;
     assert_eq!(first["input"], 23, "{first}");
     assert_eq!(first["output"], 7);
-    assert_eq!(first["root"].as_array().ok_or("parent")?.len(), 3);
+    assert_eq!(
+        first["root"].as_array().ok_or("parent")?.len(),
+        5,
+        "{first}"
+    );
     assert_eq!(first["root"][0]["payload"], "keep");
     assert_eq!(first["root"][1]["payload"]["content"], "once");
-    assert_eq!(first["root"][2]["payload"]["content"], "finished");
+    assert_eq!(first["root"][2]["kind"], "agent_activity");
+    assert_eq!(first["root"][2]["payload"]["data"]["title"], "Replay once");
+    assert_eq!(first["root"][3]["payload"]["content"], "finished");
+    assert_eq!(first["root"][4]["kind"], "context_updated");
+    assert_eq!(first["root"][4]["payload"]["prompt_tokens"], 31);
+    assert_eq!(first["root"][4]["payload"]["context_window"], 100);
     assert_eq!(first["child"].as_array().ok_or("child")?.len(), 2);
     assert_eq!(first["child"][0]["payload"]["content"], "child question");
     assert_eq!(first["child"][1]["payload"]["content"], "child answer");

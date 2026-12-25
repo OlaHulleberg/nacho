@@ -285,8 +285,8 @@ async fn read_sse_stream(
             .map_err(request_failure);
     };
     let idle_ms = stream_idle_timeout_ms(spec.protocol);
-    let mut raw_body = String::new();
-    let mut line_buf = String::new();
+    let mut raw_body = Vec::new();
+    let mut line_start = 0;
     let mut state = ProxyStreamState::default();
     loop {
         let Some(next) = deadline::within(idle_ms, stream.next()).await else {
@@ -299,15 +299,18 @@ async fn read_sse_stream(
             break;
         };
         let bytes = chunk.map_err(request_failure)?;
-        let text = String::from_utf8_lossy(&bytes);
-        raw_body.push_str(&text);
-        line_buf.push_str(&text);
-        while let Some(pos) = line_buf.find('\n') {
-            let line = line_buf[..pos].trim_end_matches('\r').to_owned();
-            line_buf.drain(..=pos);
-            if let Some(ref ctx) = ctx {
-                process_sse_line(ctx, spec, &line, &mut state).await;
+        let offset = raw_body.len();
+        raw_body.extend_from_slice(&bytes);
+        for (pos, byte) in bytes.iter().enumerate() {
+            if *byte != b'\n' {
+                continue;
             }
+            let end = offset + pos;
+            if let Some(ref ctx) = ctx {
+                let line = String::from_utf8_lossy(&raw_body[line_start..end]);
+                process_sse_line(ctx, spec, line.trim_end_matches('\r'), &mut state).await;
+            }
+            line_start = end + 1;
         }
         if let Some(ref ctx) = ctx {
             flush_proxy_status(ctx, spec.session_id, &mut state).await;
@@ -316,7 +319,7 @@ async fn read_sse_stream(
     if let Some(ctx) = &ctx {
         flush_summary(ctx, spec.session_id, &mut state).await;
     }
-    Ok(raw_body)
+    Ok(String::from_utf8_lossy(&raw_body).into_owned())
 }
 
 #[derive(Default)]
@@ -409,6 +412,10 @@ async fn process_proxy_event(
     if emit_input_event(ctx, session_id, value).await {
         return;
     }
+    if value["seq"].is_u64() {
+        capture_frame(ctx, session_id, value, state).await;
+        return;
+    }
     if let Some(kind @ ("compacted" | "compaction_failed" | "compaction_cancelled")) =
         value["type"].as_str()
     {
@@ -430,6 +437,38 @@ async fn process_proxy_event(
     }
     if boundary && buffered_first {
         flush_summary(ctx, session_id, state).await;
+    }
+    if let Some(detail) = state.status.apply(value) {
+        state.pending_detail = Some(detail);
+    }
+}
+
+async fn capture_frame(ctx: &Context, sid: &str, value: &Value, state: &mut ProxyStreamState) {
+    match value["type"].as_str() {
+        Some("assistant_snapshot") => {
+            state.pending_text = value["text"].as_str().unwrap_or_default().to_owned();
+            let event = json!({"session_id":sid,"text":&state.pending_text,"replace":true});
+            if let Ok(payload) = Payload::json(&event) {
+                let _ = ctx.emit(topics::AGENT_DELTA, payload).await;
+            }
+        }
+        Some("assistant_segment") => state.pending_text.clear(),
+        Some("reasoning_summary") => state.status.reasoning.clear(),
+        _ => {}
+    }
+    if let Some(
+        kind @ ("assistant_message"
+        | "reasoning_summary"
+        | "agent_activity"
+        | "tool_call"
+        | "tool_update"
+        | "tool_result"
+        | "compacted"
+        | "compaction_failed"
+        | "compaction_cancelled"),
+    ) = value["event_kind"].as_str()
+    {
+        append_segment(ctx, sid, kind, value.clone()).await;
     }
     if let Some(detail) = state.status.apply(value) {
         state.pending_detail = Some(detail);

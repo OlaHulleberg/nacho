@@ -29,7 +29,9 @@ pub(crate) async fn respond(state: &ProxyState, mut req: AcpProxyTurnReq) -> Res
     }
     let _guard = match crate::readiness::ready_command(state, &req.harness).await {
         Ok(guard) => guard,
-        Err(error) => return (StatusCode::BAD_GATEWAY, Json(json!({"error":error}))).into_response(),
+        Err(error) => {
+            return (StatusCode::BAD_GATEWAY, Json(json!({"error":error}))).into_response();
+        }
     };
     req.ephemeral = true;
     req.fresh = true;
@@ -43,18 +45,27 @@ pub(crate) async fn respond(state: &ProxyState, mut req: AcpProxyTurnReq) -> Res
     if let AcpMcpDelivery::JsonFileFlag { strict_args, .. } = &launch.mcp_delivery {
         launch.base_args.extend_from_slice(strict_args);
     }
-    let (tx, rx) = mpsc::unbounded_channel();
-    drop(rx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let (_cancel, cancel_rx) = oneshot::channel();
     let run = crate::run_harness(state, &req, &tx, cancel_rx);
     match tokio::time::timeout(Duration::from_secs(40), run).await {
-        Ok(Ok(answer)) => Json(CompleteRes {
-            content: answer.trim().to_owned(),
-            tool_calls: Vec::new(),
-            finish_reason: "stop".into(),
-            usage: None,
-        })
-        .into_response(),
+        Ok(Ok(reply)) => {
+            let reason = match reply.stop {
+                None => "stop".to_owned(),
+                Some(stop) if matches!(stop.reason.as_str(), "failed" | "cancelled") => {
+                    return (StatusCode::BAD_GATEWAY, Json(json!({"error":stop.message})))
+                        .into_response();
+                }
+                Some(stop) => stop.reason,
+            };
+            Json(CompleteRes {
+                content: reply.answer.trim().to_owned(),
+                tool_calls: Vec::new(),
+                finish_reason: reason,
+                usage: crate::turn::usage(&mut rx),
+            })
+            .into_response()
+        }
         Ok(Err(error)) => (StatusCode::BAD_GATEWAY, Json(json!({"error":error}))).into_response(),
         Err(_) => StatusCode::GATEWAY_TIMEOUT.into_response(),
     }

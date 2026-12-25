@@ -39,9 +39,15 @@ config.manifest.mainModule = "sequence.js";
 const frame = value => "data: " + JSON.stringify(value) + "\n\n";
 const outbound = async req => {
   assert.equal(req.url, "https://proxy.test/v1/turns/stream");
+  const activity = {
+    type:"activity", kind:"notice", data:{title:"Replay once"}, event_kind:"agent_activity",
+    operation_id:"replay", seq:1, turn_id:1,
+  };
   const events = [
+    activity,
+    activity,
     {type:"usage", input_tokens:11, output_tokens:2},
-    {type:"usage", input_tokens:12, output_tokens:5},
+    {type:"usage", input_tokens:12, output_tokens:5, context_used:31, context_window:100},
     {type:"done", answer:"finished", external_session_id:"retained"},
   ];
   return new Response(events.map(frame).join(""), {headers:{"content-type":"text/event-stream"}});
@@ -135,13 +141,13 @@ try {
   });
   assert.equal((await once(test, "exit"))[0], 0);
   assert.deepEqual(streamPaths, [base + "/turn/stream", base + "/resume/stream", base + "/resume/stream"]);
-  assert.deepEqual(sequences, [1, 2, 3, 4]);
+  assert.deepEqual(sequences, [1, 2, 3, 4, 5, 6]);
   assert.ok(statuses.some(s => s.running && s.session_id === "parent"));
   assert.equal(statuses.at(-1).running, false);
-  assert.equal(duplicate.event.seq, 3);
+  assert.equal(duplicate.event.seq, 4);
   assert.ok(reads.some(r => !r.child && r.after_seq === "1" && r.limit === "1"));
   assert.ok(reads.some(r => r.child === "child" && r.after_seq === "0" && r.limit === "1"));
-  assert.ok(reads.some(r => !r.child && r.after_seq === "4"));
+  assert.ok(reads.some(r => !r.child && r.after_seq === "6"));
   console.log("Verified live root and child gaps, duplicate usage, reconnect and SQLite restart");
 } finally {
   server.close();

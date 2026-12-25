@@ -54,7 +54,11 @@ impl PluginInstance for CfStreamBridgePlugin {
                 return Ok(());
             };
             if topic == topics::AGENT_DELTA {
-                if let Some(delta) = value.get("delta").and_then(Value::as_str) {
+                if value["replace"] == true
+                    && let Some(text) = value["text"].as_str()
+                {
+                    self.hub.broadcast_text(session_id, text, true);
+                } else if let Some(delta) = value.get("delta").and_then(Value::as_str) {
                     self.hub.broadcast_delta(session_id, delta);
                 }
             } else if topic == topics::EXEC_OUTPUT {

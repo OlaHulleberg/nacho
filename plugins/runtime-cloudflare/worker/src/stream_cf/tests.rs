@@ -43,3 +43,40 @@ fn attaching_during_broadcast_never_loses_or_duplicates_a_delta() {
     }
     assert_eq!(draft, "x".repeat(128));
 }
+
+#[test]
+fn corrected_drafts_survive_activity_child_tools_and_reattachment() {
+    let hub = StreamHub::default();
+    let _guard = hub.try_begin_turn("s", 0).unwrap();
+    hub.broadcast_delta("s", "old");
+    let mut live = hub.attach("s").unwrap();
+    assert_eq!(next(&mut live)["drafts"]["s"], "old");
+    hub.broadcast_text("s", "corrected", true);
+    let replacement = next(&mut live);
+    assert_eq!(replacement["type"], "assistant_snapshot");
+    assert_eq!(replacement["text"], "corrected");
+    hub.broadcast_delta("s", " ☀");
+    for (seq, kind, parent) in [
+        (1, "agent_activity", Value::Null),
+        (2, "tool_update", Value::Null),
+        (3, "tool_call", json!("c")),
+        (4, "tool_result", json!("c")),
+    ] {
+        hub.broadcast_event(
+            "s",
+            &json!({"session_id":"s","seq":seq,"kind":kind,"payload":{"parent_id":parent}}),
+        );
+    }
+    let mut reattached = hub.attach("s").unwrap();
+    assert_eq!(next(&mut reattached)["drafts"]["s"], "corrected ☀");
+    hub.broadcast_text("s", "", true);
+    assert_eq!(next(&mut reattached)["text"], "");
+    hub.broadcast_delta("s", "after");
+    let mut again = hub.attach("s").unwrap();
+    assert_eq!(next(&mut again)["drafts"]["s"], "after");
+    hub.broadcast_event(
+        "s",
+        &json!({"session_id":"s","seq":5,"kind":"assistant_message","payload":{"content":"after"}}),
+    );
+    assert!(next(&mut hub.attach("s").unwrap())["drafts"]["s"].is_null());
+}

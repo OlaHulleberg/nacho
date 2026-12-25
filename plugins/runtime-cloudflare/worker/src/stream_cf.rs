@@ -63,7 +63,10 @@ impl Channel {
             .retain_mut(|tx| try_send_frame(tx, &bytes));
     }
 
-    fn apply_delta(&mut self, sid: &str, delta: &str) {
+    fn apply_delta(&mut self, sid: &str, delta: &str, replace: bool) {
+        if replace {
+            self.drafts.remove(sid);
+        }
         self.drafts
             .entry(sid.to_owned())
             .or_default()
@@ -95,8 +98,15 @@ impl Channel {
         }
         if !matches!(
             event["kind"].as_str(),
-            Some("usage_recorded" | "context_updated" | "reasoning_summary")
-        ) {
+            Some(
+                "usage_recorded"
+                    | "context_updated"
+                    | "reasoning_summary"
+                    | "agent_activity"
+                    | "tool_update"
+            )
+        ) && !event["payload"]["parent_id"].is_string()
+        {
             self.drafts.remove(sid);
             if matches!(event["kind"].as_str(), Some("tool_call" | "tool_result"))
                 && let Some(drafts) = self.exec_drafts.get_mut(sid)
@@ -330,30 +340,38 @@ impl StreamHub {
     }
 
     pub fn broadcast_delta(&self, sid: &str, delta: &str) {
-        let frame = json!({"type":"delta", "session_id":sid, "delta":delta});
+        self.broadcast_text(sid, delta, false);
+    }
+
+    pub fn broadcast_text(&self, sid: &str, delta: &str, replace: bool) {
+        let frame = if replace {
+            json!({"type":"assistant_snapshot","session_id":sid,"text":delta})
+        } else {
+            json!({"type":"delta", "session_id":sid, "delta":delta})
+        };
         let mut state = self.state();
         let Some(root_id) = state.resolve_root(sid) else {
             for run in state.runs.values_mut() {
-                run.channel.apply_delta(sid, delta);
+                run.channel.apply_delta(sid, delta, replace);
                 run.channel.send(&frame);
             }
             for passive in state.passive.values_mut() {
-                passive.apply_delta(sid, delta);
+                passive.apply_delta(sid, delta, replace);
                 passive.send(&frame);
             }
             return;
         };
         let child_active = state.runs.contains_key(sid);
         if child_active && let Some(run) = state.runs.get_mut(sid) {
-            run.channel.apply_delta(sid, delta);
+            run.channel.apply_delta(sid, delta, replace);
             run.channel.send(&frame);
         }
         if root_id != sid {
             state.deliver_root(&root_id, &frame, |channel| {
-                channel.apply_delta(sid, delta);
+                channel.apply_delta(sid, delta, replace);
             });
         } else if !child_active && let Some(passive) = state.passive.get_mut(&root_id) {
-            passive.apply_delta(sid, delta);
+            passive.apply_delta(sid, delta, replace);
             passive.send(&frame);
         }
     }

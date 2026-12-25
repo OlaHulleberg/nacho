@@ -772,6 +772,9 @@ async fn kv_get(kernel: &Kernel, ns: &str, key: &str) -> Result<Option<Value>, B
 #[path = "acp_remote_e2e/reattach.rs"]
 mod reattach;
 
+#[path = "acp_remote_e2e/cancel.rs"]
+mod cancel;
+
 #[path = "acp_remote_e2e/uploads.rs"]
 mod uploads;
 

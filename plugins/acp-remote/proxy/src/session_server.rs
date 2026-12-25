@@ -10,6 +10,7 @@ use crate::acp_stdio::{
 };
 use crate::state::{ProxyState, WarmAcpProcess};
 use crate::steering::Steering;
+use crate::vibe_events::{Projection, Step};
 
 type Events = mpsc::UnboundedSender<Value>;
 
@@ -19,52 +20,307 @@ pub(crate) async fn run(
     tx: &Events,
     cancel: oneshot::Receiver<()>,
     program: &str,
-) -> Result<String, String> {
-    let mut launch = req.clone();
-    launch.harness.command = program.to_owned();
-    tokio::select! {
-        _ = cancel => Err("turn cancelled".to_owned()),
-        result = run_turn(state, &launch, tx) => result,
+) -> crate::turn::Outcome {
+    let mut cancel = cancel;
+    let (mut proc, sid) = prepare(state, req, tx, &mut cancel, program).await?;
+    let started = start_turn(&mut proc, req, &sid, &mut cancel).await?;
+    let turn = started["turn"]["id"].as_str().ok_or("missing turn ID")?;
+    let mut stream = Stream {
+        tx,
+        mode: req.permission_mode,
+        cancel: &mut cancel,
+        decisions: crate::decisions::Decisions::new(state, req),
+        callbacks: std::collections::HashSet::new(),
+        replies: std::collections::HashMap::new(),
+        output: Projection::new(proc.projection.take(), turn),
+        steering: Steering::open(state, req, tx, proc.supports_steering).await,
+    };
+    let end = stream.read_turn(&mut proc, &started["turn"]).await;
+    stream.decisions.close().await;
+    let current = stream.output.id().to_owned();
+    state
+        .set_external_id(&req.session_id, current.clone())
+        .await;
+    let (session, reply) = stream.output.finish(tx, &end);
+    *proc.projection = session;
+    proc.open_session_id = Some(current);
+    if reply.stop.is_none() && proc.is_alive() {
+        state.put_warm_acp(&req.session_id, proc).await;
+    } else {
+        proc.kill_and_reap().await;
     }
+    Ok(reply)
 }
 
-async fn run_turn(
+async fn prepare(
     state: &ProxyState,
     req: &AcpProxyTurnReq,
     tx: &Events,
-) -> Result<String, String> {
-    let (mut proc, sid) = acquire(state, req).await?;
+    cancel: &mut oneshot::Receiver<()>,
+    program: &str,
+) -> Result<(WarmAcpProcess, String), String> {
+    let mut launch = req.clone();
+    launch.harness.command = program.to_owned();
+    let (mut proc, mut sid) = tokio::select! {
+        _=&mut *cancel=>return Err("turn cancelled".to_owned()),
+        result=acquire(state,&launch)=>result?,
+    };
     state.set_external_id(&req.session_id, sid.clone()).await;
+    proc.projection.early.extend(proc.reader.wake(tx).await);
+    if proc.projection.recovering.is_some() {
+        sid = follow_previous(state, req, &mut proc, tx, cancel).await?;
+        state.set_external_id(&req.session_id, sid.clone()).await;
+    }
+    Ok((proc, sid))
+}
+
+async fn follow_previous(
+    state: &ProxyState,
+    req: &AcpProxyTurnReq,
+    proc: &mut WarmAcpProcess,
+    tx: &Events,
+    cancel: &mut oneshot::Receiver<()>,
+) -> Result<String, String> {
+    let previous = proc
+        .projection
+        .recovering
+        .take()
+        .ok_or("Missing active turn")?;
+    crate::turn::status(tx, "Finishing the previous turn...");
+    let (sink, _) = mpsc::unbounded_channel();
+    let mut stream = Stream {
+        tx: &sink,
+        mode: req.permission_mode,
+        cancel,
+        decisions: crate::decisions::Decisions::new(state, req),
+        callbacks: Default::default(),
+        replies: Default::default(),
+        output: Projection::new(proc.projection.take(), &previous),
+        steering: Steering::detached(&sink),
+    };
+    let end = stream.run(proc).await?;
+    stream.decisions.close().await;
+    let sid = stream.output.id().to_owned();
+    *proc.projection = stream.output.session;
+    if end["local_cancel"] == true {
+        return Err("turn cancelled".into());
+    }
+    crate::turn::activity(
+        tx,
+        "resumed_turn",
+        &json!({"id":previous,"status":end["status"]}),
+    );
+    Ok(sid)
+}
+
+async fn start_turn(
+    proc: &mut WarmAcpProcess,
+    req: &AcpProxyTurnReq,
+    sid: &str,
+    cancel: &mut oneshot::Receiver<()>,
+) -> Result<Value, String> {
     let message = blocks(&compose_prompt(req), &req.images);
     let params = json!({"sessionId":sid,"message":message});
-    let started = call(&mut proc, req.permission_mode, "turn/start", params).await?;
-    let turn = started["turn"]["id"].as_str().ok_or("missing turn ID")?;
-    let mut steering = Steering::open(state, req, tx, proc.supports_steering).await;
-    let mut output = Output::default();
-    loop {
-        tokio::select! {
-            Some(input) = steering.rx.recv() => {
-                steer(&mut proc, &sid, turn, &mut steering, input).await?;
+    tokio::select! {
+        _ = cancel => Err("turn cancelled".to_owned()),
+        result = call(proc,req.permission_mode,"turn/start",params) => result,
+    }
+}
+
+struct Stream<'a> {
+    tx: &'a Events,
+    mode: PermissionMode,
+    cancel: &'a mut oneshot::Receiver<()>,
+    output: Projection,
+    steering: Steering,
+    decisions: crate::decisions::Decisions,
+    callbacks: std::collections::HashSet<String>,
+    replies: std::collections::HashMap<u64, Value>,
+}
+
+impl Stream<'_> {
+    async fn read_turn(&mut self, proc: &mut WarmAcpProcess, started: &Value) -> Value {
+        if matches!(
+            started["status"].as_str(),
+            Some("completed" | "interrupted" | "failed")
+        ) {
+            self.output.session.early.push_back(json!({"method":"turn/completed","params":{"sessionId":self.output.id(),"turn":started}}));
+        }
+        self.run(proc)
+            .await
+            .unwrap_or_else(|e| json!({"status":"failed","error":{"message":e}}))
+    }
+
+    async fn run(&mut self, proc: &mut WarmAcpProcess) -> Result<Value, String> {
+        loop {
+            for cb in std::mem::take(&mut self.output.session.callbacks) {
+                self.callback(proc, &cb, None).await?;
             }
-            next = read(&mut proc) => {
-                let frame = next?;
-                if answer_request(&mut proc, req.permission_mode, &frame).await?
-                    || steering.rpc_reply(&frame, false)
-                    || frame["params"]["sessionId"] != sid
-                {
-                    continue;
+            let frame = if let Some(frame) = self.output.session.early.pop_front() {
+                frame
+            } else {
+                tokio::select! {
+                    _ = &mut *self.cancel => return Ok(self.interrupt(proc).await),
+                    Some(input) = self.steering.rx.recv() => {
+                        steer(proc,self.output.id(),&self.output.turn,&mut self.steering,input).await?;
+                        continue;
+                    }
+                    Some(result)=self.decisions.next() => {
+                        self.answer(proc,result).await?;
+                        continue;
+                    }
+                    next = read(proc) => next?,
                 }
-                if output.observe(tx, &frame, turn, &mut steering)? {
-                    break;
-                }
+            };
+            if self.control(proc, &frame).await? {
+                continue;
+            }
+            if let Step::Complete(turn) = self.apply(proc, &frame).await? {
+                return Ok(turn);
             }
         }
     }
-    state.put_warm_acp(&req.session_id, proc).await;
-    if let Some(usage) = output.usage {
-        let _ = tx.send(usage);
+
+    async fn apply(&mut self, proc: &mut WarmAcpProcess, frame: &Value) -> Result<Step, String> {
+        let mut step = self.output.observe(self.tx, frame, &mut self.steering);
+        if matches!(step, Step::Recover) {
+            step = self.recover(proc, frame).await?;
+        }
+        self.reconcile();
+        proc.open_session_id = Some(self.output.id().to_owned());
+        Ok(step)
     }
-    Ok(output.answer)
+
+    fn reconcile(&mut self) {
+        let mut closed = std::mem::take(&mut self.output.closed_callbacks);
+        if let Some(open) = self.output.callback_snapshot.take() {
+            closed.extend(
+                self.callbacks
+                    .iter()
+                    .filter(|id| !open.contains(id))
+                    .cloned(),
+            );
+        }
+        for id in closed {
+            self.callbacks.remove(&id);
+            self.decisions.cancel(&json!(id), false);
+        }
+    }
+
+    async fn control(&mut self, proc: &mut WarmAcpProcess, frame: &Value) -> Result<bool, String> {
+        if frame["method"] == "callback/call" {
+            self.callback(proc, &frame["params"]["callback"], frame.get("id"))
+                .await?;
+            return Ok(true);
+        }
+        if let Some(id) = frame["id"].as_u64()
+            && frame.get("method").is_none()
+            && let Some(callback) = self.replies.remove(&id)
+        {
+            if frame["result"]["accepted"] != true {
+                crate::turn::activity(
+                    self.tx,
+                    "notice",
+                    &json!({"message":"Callback was not accepted","id":callback,"error":frame["error"]}),
+                );
+            }
+            return Ok(true);
+        }
+        Ok(answer_request(proc, self.mode, frame).await? || self.steering.rpc_reply(frame, false))
+    }
+
+    async fn callback(
+        &mut self,
+        proc: &mut WarmAcpProcess,
+        cb: &Value,
+        wire: Option<&Value>,
+    ) -> Result<(), String> {
+        let id = cb["callbackId"].as_str().unwrap_or_default();
+        let valid = self.output.session.interactive
+            && cb["sessionId"] == self.output.id()
+            && cb["turnId"].as_str().is_none_or(|t| t == self.output.turn);
+        let outcome = if valid && self.callbacks.contains(id) {
+            Some(Value::Null)
+        } else if valid {
+            crate::requests::vibe(&mut self.decisions, cb, self.mode)
+        } else {
+            None
+        };
+        if let Some(wire) = wire {
+            let ack =
+                crate::forms::rpc(wire, json!({"accepted":outcome.is_some(),"callbackId":id}));
+            send_json_line(&mut proc.stdin, &ack).await?;
+        }
+        if let Some(result) = outcome {
+            self.callbacks.insert(id.to_owned());
+            if !result.is_null() {
+                self.answer(proc, result).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn answer(&mut self, proc: &mut WarmAcpProcess, result: Value) -> Result<(), String> {
+        let id = proc.next_id();
+        self.replies.insert(id, result["callbackId"].clone());
+        let params = json!({"sessionId":self.output.id(),"result":result});
+        send_rpc(&mut proc.stdin, id, "callback/result", params).await
+    }
+
+    async fn interrupt(&mut self, proc: &mut WarmAcpProcess) -> Value {
+        let params = json!({"sessionId":self.output.id(),"expectedTurnId":self.output.turn});
+        let id = proc.next_id();
+        let drain = async {
+            let _ = send_rpc(&mut proc.stdin, id, "turn/interrupt", params).await;
+            while let Ok(frame) = read(proc).await {
+                if matches!(
+                    self.output.observe(self.tx, &frame, &mut self.steering),
+                    Step::Complete(_)
+                ) {
+                    break;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), drain).await;
+        json!({"status":"interrupted","local_cancel":true})
+    }
+
+    async fn recover(&mut self, proc: &mut WarmAcpProcess, frame: &Value) -> Result<Step, String> {
+        let params =
+            json!({"sessionId":self.output.id(),"history":{"limit":500},"turns":{"limit":500}});
+        crate::turn::activity(
+            self.tx,
+            "stream_gap",
+            &json!({"after":self.output.session.watermark,
+            "received":frame["params"]["eventId"]}),
+        );
+        let res = call(proc, self.mode, "session/read", params).await?;
+        let state = &res["state"];
+        if state["session"]["id"] != self.output.id()
+            || state["eventId"]
+                .as_u64()
+                .is_none_or(|id| id < self.output.session.watermark)
+        {
+            return Err("Invalid session recovery snapshot".into());
+        }
+        let mut step = self.output.snapshot(self.tx, state);
+        self.output.session.early.append(&mut proc.projection.early);
+        let covered = frame["method"] == "connection/resync"
+            || frame["params"]["eventId"]
+                .as_u64()
+                .is_some_and(|id| id <= self.output.session.watermark);
+        if !matches!(step, Step::Complete(_)) && (!covered || frame["method"] == "turn/completed") {
+            step = if covered && frame["params"]["turn"]["id"] == self.output.turn {
+                Step::Complete(frame["params"]["turn"].clone())
+            } else {
+                self.output.observe(self.tx, frame, &mut self.steering)
+            };
+        }
+        if matches!(step, Step::Recover) {
+            return Err("Session event gap could not be recovered".into());
+        }
+        Ok(step)
+    }
 }
 
 async fn acquire(
@@ -89,22 +345,37 @@ async fn acquire(
         proc.kill_and_reap().await;
     }
     let mut proc = spawn_acp_process(req, &[], &key).await?;
-    initialize(&mut proc, req.permission_mode).await?;
+    initialize(&mut proc, req.permission_mode, req.mcp.is_some()).await?;
     open(state, req, proc, resume).await
 }
 
-async fn initialize(proc: &mut WarmAcpProcess, mode: PermissionMode) -> Result<(), String> {
+async fn initialize(
+    proc: &mut WarmAcpProcess,
+    mode: PermissionMode,
+    interactive: bool,
+) -> Result<(), String> {
+    let mut capabilities = json!({"turnSteered":true,"todoPlan":true});
+    if interactive {
+        capabilities["callbackKinds"] = json!(["approval", "user_input"]);
+    }
     let init = call(
         proc,
         mode,
         "initialize",
         json!({
             "clientInfo":{"name":"nacho","version":env!("CARGO_PKG_VERSION")},
-            "capabilities":{"turnSteered":true}
+            "capabilities":capabilities
         }),
     )
     .await?;
-    proc.supports_steering = init["protocolVersion"].as_u64().is_some_and(|v| v >= 1);
+    if init["protocolVersion"] != 1 {
+        return Err(format!(
+            "Unsupported session server protocol version: {}",
+            init["protocolVersion"]
+        ));
+    }
+    proc.supports_steering = true;
+    proc.projection.interactive = interactive;
     send_json_line(
         &mut proc.stdin,
         &json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
@@ -125,6 +396,16 @@ async fn open(
         .ok_or("missing session ID")?
         .to_owned();
     proc.open_session_id = Some(sid.clone());
+    proc.projection.adopt(&opened["state"]);
+    let latest = opened["state"]["turns"]
+        .as_array()
+        .and_then(|turns| turns.last());
+    let running = latest
+        .filter(|turn| turn["status"] == "in_progress")
+        .and_then(|turn| turn["id"].as_str());
+    proc.projection.recovering = running
+        .or_else(|| proc.projection.callbacks.first()?.get("turnId")?.as_str())
+        .map(str::to_owned);
     Ok((proc, sid))
 }
 
@@ -136,6 +417,7 @@ async fn open_session(
 ) -> Result<Value, String> {
     let mode = req.permission_mode;
     if let Some(id) = resume {
+        proc.open_session_id = Some(id.into());
         let params = json!({"sessionId":id,"agentConfig":config});
         let reply = exchange(proc, mode, "session/resume", params).await?;
         if !missing_session(&reply["error"]) {
@@ -148,6 +430,8 @@ async fn open_session(
             }
             return Ok(opened);
         }
+        proc.open_session_id = None;
+        proc.projection.early.clear();
     }
     call(
         proc,
@@ -217,8 +501,12 @@ async fn answer_request(
     let (Some(method), Some(id)) = (frame["method"].as_str(), frame.get("id")) else {
         return Ok(false);
     };
+    let belongs = proc
+        .open_session_id
+        .as_deref()
+        .is_none_or(|id| crate::acp_events::belongs(frame, id));
     let reply = match method {
-        "session/request_permission" => {
+        "session/request_permission" if belongs => {
             build_agent_request_reply(id, method, frame.get("params"), mode, false)
         }
         "callback/call" => json!({
@@ -234,6 +522,30 @@ async fn answer_request(
     Ok(true)
 }
 
+async fn retain_callback(proc: &mut WarmAcpProcess, mut frame: Value) -> Result<(), String> {
+    let cb = &frame["params"]["callback"];
+    let sid = proc.open_session_id.as_deref();
+    let accepted = proc.projection.interactive
+        && sid.is_some()
+        && cb["sessionId"].as_str() == sid
+        && matches!(
+            cb["detail"]["kind"].as_str(),
+            Some("user_input" | "approval")
+        );
+    let ack = crate::forms::rpc(
+        &frame["id"],
+        json!({"accepted":accepted,"callbackId":cb["callbackId"]}),
+    );
+    send_json_line(&mut proc.stdin, &ack).await?;
+    if accepted {
+        if let Some(obj) = frame.as_object_mut() {
+            obj.remove("id");
+        }
+        proc.projection.early.push_back(frame);
+    }
+    Ok(())
+}
+
 async fn exchange(
     proc: &mut WarmAcpProcess,
     mode: PermissionMode,
@@ -244,8 +556,18 @@ async fn exchange(
     send_rpc(&mut proc.stdin, id, method, params).await?;
     loop {
         let reply = read(proc).await?;
-        if !answer_request(proc, mode, &reply).await? && reply["id"] == id {
+        if reply["method"] == "callback/call" {
+            retain_callback(proc, reply).await?;
+            continue;
+        }
+        if answer_request(proc, mode, &reply).await? {
+            continue;
+        }
+        if reply["id"] == id {
             return Ok(reply);
+        }
+        if reply.get("method").is_some() {
+            proc.projection.early.push_back(reply);
         }
     }
 }
@@ -293,108 +615,4 @@ async fn steer(
         "sessionId":sid,"expectedTurnId":turn,"deliveryId":input.id,"clientUserMessageId":input.id,
         "message":blocks(&input.prompt,&input.images)
     })).await
-}
-
-#[derive(Default)]
-struct Output {
-    entry: Option<String>,
-    answer: String,
-    usage: Option<Value>,
-}
-
-impl Output {
-    fn observe(
-        &mut self,
-        tx: &Events,
-        frame: &Value,
-        turn: &str,
-        steering: &mut Steering,
-    ) -> Result<bool, String> {
-        let params = &frame["params"];
-        match frame["method"].as_str() {
-            Some("turn/steered") if params["turnId"] == turn => {
-                if let Some(id) = params["deliveryId"]
-                    .as_str()
-                    .or(params["messageEntryId"].as_str())
-                {
-                    steering.receipt(id, true);
-                }
-            }
-            Some("turn/completed") if params["turn"]["id"] == turn => {
-                return match params["turn"]["status"].as_str() {
-                    Some("completed") => Ok(true),
-                    Some("interrupted") => Err("turn cancelled".to_owned()),
-                    _ => Err(params["turn"]["error"]["message"]
-                        .as_str()
-                        .unwrap_or("turn failed")
-                        .to_owned()),
-                };
-            }
-            Some("history/entryAdded") if params["entry"]["turnId"] == turn => {
-                self.add_entry(tx, &params["entry"]);
-            }
-            Some("session/statsUpdated") => {
-                let stats = &params["stats"];
-                self.usage = Some(json!({
-                    "type":"usage","input_tokens":stats["lastTurnPromptTokens"],
-                    "output_tokens":stats["lastTurnCompletionTokens"],
-                    "cached_input_tokens":stats["lastTurnCachedTokens"],
-                    "context_used":stats["contextTokens"],"context_window":params["contextWindow"]
-                }));
-            }
-            Some("history/entryUpdated")
-                if self.entry.is_some() && self.entry.as_deref() == params["entryId"].as_str() =>
-            {
-                for patch in params["patch"].as_array().into_iter().flatten() {
-                    self.patch(tx, patch);
-                }
-            }
-            _ => {}
-        }
-        Ok(false)
-    }
-
-    fn add_entry(&mut self, tx: &Events, entry: &Value) {
-        if entry["role"] == "assistant" || entry["type"] == "effect" {
-            if !self.answer.trim().is_empty() {
-                let _ = tx.send(json!({"type":"assistant_segment","text":self.answer}));
-            }
-            self.entry = None;
-            self.answer.clear();
-        }
-        if entry["role"] == "assistant" {
-            self.entry = entry["id"].as_str().map(String::from);
-            self.append(tx, &entry["content"]);
-        } else if entry["type"] == "effect" {
-            let _ = tx.send(json!({"type":"tool_call","tool":entry["title"]}));
-        } else if entry["type"] == "reasoning" {
-            let _ = tx.send(json!({"type":"status","detail":"Thinking..."}));
-        }
-    }
-
-    fn patch(&mut self, tx: &Events, op: &Value) {
-        let path = op["path"].as_str().unwrap_or_default();
-        if path == "/content" && op["op"] == "replace" {
-            self.answer.clear();
-            self.append(tx, &op["value"]);
-        } else if (path.starts_with("/content/") && op["op"] == "add")
-            || (op["op"] == "append" && (path == "/content" || path.ends_with("/text")))
-        {
-            self.append(tx, &op["value"]);
-        }
-    }
-
-    fn append(&mut self, tx: &Events, block: &Value) {
-        if let Some(list) = block.as_array() {
-            for item in list {
-                self.append(tx, item);
-            }
-        } else if let Some(text) = block
-            .as_str()
-            .or_else(|| block["text"].as_str().filter(|_| block["type"] == "text"))
-        {
-            self.answer.push_str(text);
-            let _ = tx.send(json!({"type":"delta","text":text}));
-        }
-    }
 }

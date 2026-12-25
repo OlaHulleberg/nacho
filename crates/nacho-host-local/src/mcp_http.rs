@@ -96,6 +96,16 @@ async fn dispatch_mcp(
         "ping" => Ok(json!({})),
         "tools/list" => list_tools(kernel).await,
         "tools/call" => call_tool(kernel, session_id, params).await,
+        "nacho/decision" => {
+            let input = json!({"session_id":session_id,"params":params});
+            let body = Payload::json(&input).map_err(|e| (-32602, e.to_string()))?;
+            let out = kernel
+                .call_service(services::DECISIONS, "external", body)
+                .await
+                .map_err(|e| (-32603, e.to_string()))?;
+            out.parse_json::<Value>()
+                .map_err(|e| (-32603, e.to_string()))
+        }
         other => Err((-32601, format!("unsupported MCP method: {other}"))),
     }
 }

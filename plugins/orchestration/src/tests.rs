@@ -342,6 +342,7 @@ impl FakeHost {
             return None;
         }
         let res = TurnRes {
+            stop: None,
             session_id: session_id.to_owned(),
             turn_id: 1,
             step: 1,
@@ -397,6 +398,7 @@ impl FakeHost {
                     payload: json!({ "role": "assistant", "content": &answer }),
                 });
                 let res = TurnRes {
+                    stop: None,
                     session_id: req.session_id,
                     turn_id: 1,
                     step: 1,

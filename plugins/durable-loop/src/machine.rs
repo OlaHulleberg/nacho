@@ -64,6 +64,7 @@ pub(crate) fn new_turn(previous: Option<LoopCheckpoint>, request: &RunTurnReq) -
         .unwrap_or_default();
     answer_pending_calls(&mut messages, NO_RESULT_INTERRUPTED);
     let mut checkpoint = LoopCheckpoint {
+        stop: None,
         session_id: request.session_id.clone(),
         turn_id,
         step: 0,
@@ -95,12 +96,14 @@ pub(crate) fn denied_turn(
     reason: &str,
 ) -> LoopCheckpoint {
     LoopCheckpoint {
+        stop: None,
         turn_id,
         step: 0,
         phase: LoopPhase::Failed {
             error: reason.to_owned(),
         },
         ..previous.unwrap_or_else(|| LoopCheckpoint {
+            stop: None,
             session_id: session_id.to_owned(),
             turn_id,
             step: 0,
@@ -136,6 +139,7 @@ pub(crate) fn terminal(phase: &LoopPhase) -> bool {
 
 pub(crate) fn turn_response(checkpoint: &LoopCheckpoint, steps_executed: u32) -> TurnRes {
     TurnRes {
+        stop: checkpoint.stop.clone(),
         session_id: checkpoint.session_id.clone(),
         turn_id: checkpoint.turn_id,
         step: checkpoint.step,

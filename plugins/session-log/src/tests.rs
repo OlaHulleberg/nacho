@@ -319,3 +319,24 @@ fn get_events_before_seq_falls_back_when_storage_ignores_before_seq() {
         .collect();
     assert_eq!(seqs, [10, 11, 12, 13, 14]);
 }
+
+#[test]
+fn sparse_proxy_frames_are_committed_once_during_reattachment() {
+    let store = FakeStore::default();
+    block_on(store.kv_put("sessions", "s", session("s", "Chats"))).expect("meta");
+    for seq in [2, 5, 2, 5, 9] {
+        call(
+            &store,
+            "append_event",
+            &json!({"session_id":"s","kind":"agent_activity","payload":{
+                "seq":seq,"operation_id":"op","event_kind":"agent_activity","kind":"plan"
+            }}),
+        );
+    }
+    let result = call(
+        &store,
+        "get_events",
+        &json!({"session_id":"s","after_seq":0}),
+    );
+    assert_eq!(result["events"].as_array().expect("events").len(), 3);
+}

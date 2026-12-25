@@ -52,3 +52,54 @@ async fn steering_requires_auth_and_retries_do_not_inject_twice() {
     );
     assert!(!state.steer(input).await);
 }
+
+#[tokio::test]
+async fn retiring_a_child_with_unconfirmed_input_does_not_fail_an_earlier_result() {
+    use nacho_contracts::acp_remote::{AcpHarnessLaunchSpec, AcpJsonlDialect};
+    use tokio::sync::mpsc;
+    let script = r#"
+import sys,json
+assert json.loads(next(sys.stdin))['type']=='user'
+assert json.loads(next(sys.stdin))['priority']=='next'
+print(json.dumps({'type':'result','subtype':'success','result':'original'}),flush=True)
+next(sys.stdin)
+"#;
+    let launch = AcpHarnessLaunchSpec {
+        base_args: vec!["-c".into(), script.into()],
+        persistent_stdin_args: vec!["--replay-user-messages".into()],
+        persistent_stdin_turns: true,
+        jsonl_dialect: AcpJsonlDialect::AssistantContentStream,
+        ..Default::default()
+    };
+    let mut req = sample_req("python3", AcpProtocol::CliJsonStream, launch);
+    req.mcp = None;
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (cancel, stop) = oneshot::channel();
+    let _turn = state.register_turn(&req, cancel).await;
+    let input = ExternalSteerReq {
+        session_id: req.session_id.clone(),
+        turn_id: req.turn_id,
+        id: "late".into(),
+        answers: None,
+        prompt: "extra".into(),
+        images: vec![],
+    };
+    assert!(state.steer(input).await);
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        crate::run_harness(&state, &req, &tx, stop),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(reply.answer, "original");
+    assert!(reply.stop.is_none(), "{reply:?}");
+    let receipts = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|v| v["type"] == "input_delivery")
+        .collect::<Vec<_>>();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0]["id"], "late");
+    assert_eq!(receipts[0]["delivered"], false);
+    assert!(state.take_warm_cli(&req.session_id).await.is_none());
+}

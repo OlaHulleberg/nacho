@@ -54,9 +54,11 @@ pub(crate) struct SseContext<'a> {
     pub harness_id: &'a str,
     pub harness_label: &'a str,
     pub model: &'a str,
+    pub resumed: Option<&'a str>,
 }
 
 pub(crate) struct SseTurnOutcome {
+    pub stop: Option<nacho_contracts::agent::TurnStop>,
     pub answer: String,
     pub external_session_id: Option<String>,
     pub prompt_tokens: Option<u32>,
@@ -66,6 +68,8 @@ pub(crate) struct SseTurnOutcome {
 #[derive(Default)]
 struct SseAccum {
     text: String,
+    stop: Option<nacho_contracts::agent::TurnStop>,
+    explicit_tail: bool,
     flushed: Vec<String>,
     prompt_tokens: Option<u32>,
     context_window: Option<u32>,
@@ -84,7 +88,7 @@ impl SseAccum {
     }
 
     fn resolve_answer(self, final_answer: Option<String>) -> String {
-        if self.flushed.is_empty() {
+        if self.explicit_tail || self.flushed.is_empty() {
             return final_answer.unwrap_or(self.text);
         }
         if !self.text.trim().is_empty() {
@@ -128,12 +132,18 @@ pub(crate) async fn parse_and_emit_sse<H: Host>(
         if let Some((answer, ext_id)) = handle_sse_value(host, ctx, &value, &mut acc).await? {
             saw_done = true;
             final_answer = answer;
-            if ext_id.is_some() {
-                external_session_id = ext_id;
-            }
+            external_session_id = ext_id;
+            break;
         }
     }
-    if !saw_done {
+    if !saw_done && store::get::<bool, _>(host, "loop_cancel", ctx.session_id).await? == Some(true)
+    {
+        acc.stop = Some(nacho_contracts::agent::TurnStop {
+            reason: "cancelled".into(),
+            message: "Stopped.".into(),
+            retryable: false,
+        });
+    } else if !saw_done {
         return Err(HostError::new(
             "acp_stream_incomplete",
             "ACP proxy stream closed before completion",
@@ -142,6 +152,7 @@ pub(crate) async fn parse_and_emit_sse<H: Host>(
     let prompt_tokens = acc.prompt_tokens;
     let context_window = acc.context_window;
     Ok(SseTurnOutcome {
+        stop: acc.stop.take(),
         answer: acc.resolve_answer(final_answer),
         external_session_id,
         prompt_tokens,
@@ -155,7 +166,16 @@ async fn handle_sse_value<H: Host>(
     value: &Value,
     acc: &mut SseAccum,
 ) -> Result<Option<(Option<String>, Option<String>)>, HostError> {
+    if value["seq"].is_u64() && value["operation_id"].is_string() {
+        project_frame(host, ctx, value).await;
+    }
     match value.get("type").and_then(Value::as_str) {
+        Some("assistant_snapshot") => {
+            if let Some(text) = value["text"].as_str() {
+                acc.text = text.to_owned();
+            }
+            Ok(None)
+        }
         Some("delta") => {
             if let Some(delta) = value.get("text").and_then(Value::as_str) {
                 acc.text.push_str(delta);
@@ -166,8 +186,12 @@ async fn handle_sse_value<H: Host>(
             acc.flush_segment(value.get("text").and_then(Value::as_str));
             Ok(None)
         }
-        Some("thinking" | "tool_call" | "tool_result") => {
-            if value.get("type").and_then(Value::as_str) == Some("tool_call") {
+        Some("thinking") if value["kind"] == "raw" => Ok(None),
+        Some("thinking" | "tool_call" | "tool_update" | "tool_result") => {
+            if value["type"] == "tool_call"
+                && value["parent_id"].is_null()
+                && value["seq"].is_null()
+            {
                 acc.flush_segment(None);
             }
             emit_activity_event(host, ctx.session_id, ctx.turn_id, value).await;
@@ -179,7 +203,7 @@ async fn handle_sse_value<H: Host>(
         }
         Some("usage") => {
             record_context_usage(value, acc);
-            emit_usage_record(host, ctx, value).await;
+            emit_usage(host, ctx, value).await;
             Ok(None)
         }
         Some("rate_limits") => {
@@ -191,23 +215,74 @@ async fn handle_sse_value<H: Host>(
             }
             Ok(None)
         }
-        Some("done") => {
-            let answer = value
-                .get("answer")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let ext_id = value
-                .get("external_session_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned);
-            Ok(Some((answer, ext_id)))
+        Some("done" | "error") if value["stop_reason"].is_string() || value["type"] == "done" => {
+            Ok(Some(terminal(value, acc)))
         }
         Some("error") => {
             remember_error_session(host, ctx, value).await;
             Err(sse_error(value))
         }
         _ => Ok(None),
+    }
+}
+
+fn terminal(value: &Value, acc: &mut SseAccum) -> (Option<String>, Option<String>) {
+    if let Some(reason) = value["stop_reason"].as_str() {
+        acc.explicit_tail = true;
+        if reason != "end_turn" || value["type"] == "error" {
+            acc.stop = Some(nacho_contracts::agent::TurnStop {
+                reason: reason.into(),
+                message: value["message"].as_str().unwrap_or(reason).into(),
+                retryable: value["retryable"] == true,
+            });
+        }
+    }
+    let answer = value["answer"].as_str().map(str::to_owned);
+    let ext_id = value["external_session_id"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    (answer, ext_id)
+}
+
+async fn emit_usage<H: Host>(host: &H, ctx: &SseContext<'_>, value: &Value) {
+    match crate::usage_delta::records(host, ctx, value).await {
+        Ok(records) => {
+            for record in records {
+                emit_usage_record(host, ctx, &record).await;
+            }
+        }
+        Err(_) => {
+            let mut warning = json!({"type":"activity","kind":"notice","event_kind":"agent_activity",
+                "turn_id":ctx.turn_id,"data":{"severity":"warning","title":"Usage could not be recorded for this turn."}});
+            warning["seq"] = value["seq"].clone();
+            warning["operation_id"] = value["operation_id"].clone();
+            project_frame(host, ctx, &warning).await;
+        }
+    }
+}
+
+async fn project_frame<H: Host>(host: &H, ctx: &SseContext<'_>, frame: &Value) {
+    if frame["type"] == "input_delivery" {
+        let mut receipt = frame.clone();
+        receipt["session_id"] = json!(ctx.session_id);
+        emit_best_effort(host, topics::AGENT_INPUT_DELIVERY, receipt).await;
+    } else if let Some(
+        kind @ ("assistant_message"
+        | "reasoning_summary"
+        | "agent_activity"
+        | "tool_call"
+        | "tool_update"
+        | "tool_result"
+        | "compacted"
+        | "compaction_failed"
+        | "compaction_cancelled"),
+    ) = frame["event_kind"].as_str()
+    {
+        let req = json!({"session_id":ctx.session_id,"kind":kind,"payload":frame});
+        let _ = host
+            .call(nacho_contracts::services::SESSION, "append_event", req)
+            .await;
     }
 }
 
@@ -239,38 +314,26 @@ async fn remember_error_session<H: Host>(host: &H, ctx: &SseContext<'_>, value: 
 }
 
 async fn emit_activity_event<H: Host>(host: &H, session_id: &str, turn_id: u64, value: &Value) {
-    let field = |k: &str| value.get(k).cloned().unwrap_or(Value::Null);
-    match value.get("type").and_then(Value::as_str) {
-        Some("thinking") => {
-            emit_best_effort(
-                host,
-                topics::AGENT_THINKING,
-                json!({ "session_id": session_id, "turn_id": turn_id, "detail": field("detail") }),
-            )
-            .await;
-        }
-        Some("tool_call") => {
-            emit_best_effort(
-                host,
-                topics::AGENT_TOOL_CALL,
-                json!({ "session_id": session_id, "tool": field("tool"), "arguments": field("arguments") }),
-            )
-            .await;
-        }
-        Some("tool_result") => {
-            emit_best_effort(
-                host,
-                topics::AGENT_TOOL_RESULT,
-                json!({ "session_id": session_id, "tool": field("tool"), "output": field("output") }),
-            )
-            .await;
-        }
-        _ => {}
+    if value["source"] == "session_mcp" {
+        return;
     }
+    let topic = match value["type"].as_str() {
+        Some("thinking") => topics::AGENT_THINKING,
+        Some("tool_call") => topics::AGENT_TOOL_CALL,
+        Some("tool_result") => topics::AGENT_TOOL_RESULT,
+        _ => return,
+    };
+    let mut event = value.clone();
+    event["session_id"] = json!(session_id);
+    event["turn_id"] = json!(turn_id);
+    emit_best_effort(host, topic, event).await;
 }
 
 fn record_context_usage(value: &Value, acc: &mut SseAccum) {
-    let input = value.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let input = value
+        .get("input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let cached = value
         .get("cached_input_tokens")
         .and_then(Value::as_u64)
@@ -284,6 +347,9 @@ fn record_context_usage(value: &Value, acc: &mut SseAccum) {
         .and_then(Value::as_u64)
         .filter(|&v| v > 0)
         .or_else(|| {
+            if value["token_scope"] == "session" {
+                return None;
+            }
             let total = if input >= cached.saturating_add(cache_write) {
                 input
             } else {

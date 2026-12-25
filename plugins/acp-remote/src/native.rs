@@ -102,7 +102,7 @@ impl PluginInstance for AcpRemoteNativePlugin {
             let _ = ctx.subscribe(REFRESH_CLOUD_LIST_TOPIC)?;
             let _ = ctx.subscribe(SYNC_STALE_STATUS_TOPIC)?;
             let _ = ctx.subscribe(topics::UI_UPDATED)?;
-            let _ = ctx.subscribe(topics::AGENT_CANCEL_REQUESTED)?;
+            let _ = ctx.intercept(topics::AGENT_CANCEL_REQUESTED, 100)?;
             let host = ContextHost { ctx: ctx.clone() };
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
             api::mount(&host).await.map_err(kernel_error)?;
@@ -170,6 +170,11 @@ impl PluginInstance for AcpRemoteNativePlugin {
     ) -> BoxFuture<'a, Result<InterceptOutcome, KernelError>> {
         let topic = topic.to_owned();
         Box::pin(async move {
+            if topic == topics::AGENT_CANCEL_REQUESTED
+                && let (Ok(ctx), Ok(value)) = (self.context(), request_json(&data))
+            {
+                api::forward_cancel(&ContextHost { ctx }, value).await;
+            }
             if topic != topics::AGENT_PRE_TURN {
                 return Ok(InterceptOutcome::Pass(data));
             }

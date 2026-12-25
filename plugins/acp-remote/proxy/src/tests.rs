@@ -355,7 +355,7 @@ for line in sys.stdin:
             .await
             .unwrap();
     let _ = std::fs::remove_file(&marker);
-    assert_eq!(answer, "recovered");
+    assert_eq!(answer.answer, "recovered");
     let mut saw_restart = false;
     while let Ok(val) = rx.try_recv() {
         if val.get("detail").and_then(serde_json::Value::as_str) == Some("Restarting Mock ACP...") {
@@ -416,9 +416,16 @@ for line in sys.stdin:
     std::fs::remove_file(marker).unwrap();
 }
 
+mod agent_only;
+mod catalog;
+mod compaction;
+#[cfg(unix)]
+mod events;
+#[cfg(unix)]
+mod interactions;
+mod questions;
+#[cfg(unix)]
+mod reconnect;
 mod standby_pool;
 #[cfg(unix)]
 mod steering;
-mod questions;
-mod agent_only;
-mod compaction;

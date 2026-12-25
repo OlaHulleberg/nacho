@@ -40,7 +40,7 @@ for line in sys.stdin:
     elif i == "rpc":
         assert msg["result"] == {"answers":{"when":{"answers":["Now"]},"where":{"answers":["Here"]}}}
         notify("item/completed",item={"type":"agentMessage","text":"Done"})
-        notify("turn/completed",turn={"id":"u"})
+        notify("turn/completed",turn={"id":"u","status":"completed"})
         break
 "#;
 
@@ -52,7 +52,7 @@ async fn next(rx: &mut mpsc::UnboundedReceiver<Value>, kind: &str) -> Value {
         }
         assert!(matches!(
             event["type"].as_str(),
-            Some("status" | "delta" | "input_delivery")
+            Some("status" | "delta" | "input_delivery" | "activity")
         ));
     }
 }
@@ -73,11 +73,7 @@ async fn respond(state: &ProxyState, mut rx: mpsc::UnboundedReceiver<Value>) {
     steer_answer(state, rx, ask).await;
 }
 
-async fn steer_answer(
-    state: &ProxyState,
-    mut rx: mpsc::UnboundedReceiver<Value>,
-    ask: Value,
-) {
+async fn steer_answer(state: &ProxyState, mut rx: mpsc::UnboundedReceiver<Value>, ask: Value) {
     let req = ExternalSteerReq {
         session_id: "sess-1".into(),
         turn_id: 2,
@@ -147,6 +143,8 @@ async fn async_question_is_a_segment_and_rpc_input_is_not_an_approval() {
     })
     .await
     .unwrap();
-    assert_eq!(outcome.unwrap(), "Done");
+    let reply = outcome.unwrap();
+    assert!(reply.stop.is_none());
+    assert_eq!(reply.answer, "Done");
     state.shutdown().await;
 }
