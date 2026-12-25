@@ -27,8 +27,17 @@ struct TestBackend {
     updates: AtomicUsize,
     fail_updates: usize,
     stall_updates: AtomicBool,
+    stalled_drops: AtomicUsize,
     imports: AtomicUsize,
     actions: AtomicUsize,
+}
+
+struct StalledRead<'a>(&'a AtomicUsize);
+
+impl Drop for StalledRead<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, SeqCst);
+    }
 }
 
 impl UiBackend for TestBackend {
@@ -61,6 +70,7 @@ impl UiBackend for TestBackend {
                 return Err("offline".into());
             }
             if self.stall_updates.load(SeqCst) {
+                let _read = StalledRead(&self.stalled_drops);
                 return std::future::pending().await;
             }
             Ok(UiUpdateRes::Unchanged {
@@ -375,6 +385,7 @@ fn unmount_releases_backend_and_stops_polling(cx: &mut TestAppContext) {
         .advance_clock(Duration::from_secs(20));
     cx.run_until_parked();
     settle(cx, |_| Arc::strong_count(&backend) == 1);
+    assert_eq!(backend.stalled_drops.load(SeqCst), 1);
     assert_eq!(backend.updates.load(SeqCst), 1);
 }
 
