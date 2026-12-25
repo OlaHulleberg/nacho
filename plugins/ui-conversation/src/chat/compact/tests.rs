@@ -74,10 +74,14 @@ impl Host for ChatHost {
 }
 
 fn render(host: &ChatHost, viewport: UiViewport) -> Value {
+    render_for(host, viewport, UiFormFactor::Desktop)
+}
+
+fn render_for(host: &ChatHost, viewport: UiViewport, form_factor: UiFormFactor) -> Value {
     let _guard = crate::chat::RENDER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let client = UiClientContext {
         viewport,
-        form_factor: UiFormFactor::Desktop,
+        form_factor,
         ..Default::default()
     };
     let mut stage = std::pin::pin!(stage_with_frame(host, Some(&client)));
@@ -117,6 +121,30 @@ fn empty_chat_keeps_art_composer_extras_and_single_navigation_header() {
         assert_eq!(text.matches(marker).count(), 1, "{marker}");
     }
     assert!(!text.contains("conv-tools"));
+}
+
+#[test]
+fn only_empty_mobile_threads_center_the_intro_with_the_dock() {
+    let empty = ChatHost::default();
+    let active = ChatHost {
+        studio: json!({"selected_session_id":"thread"}),
+        ..Default::default()
+    };
+    for width in [UiViewport::Compact, UiViewport::Medium] {
+        let phone = render_for(&empty, width, UiFormFactor::Mobile);
+        let desktop = render(&empty, width);
+        let hero = |tree: &Value| tree["children"][1]["children"][0]["children"][0].clone();
+        let invite = hero(&phone);
+        let anchored = hero(&desktop);
+        let intro = &invite["children"][0]["style"];
+        assert_eq!(invite["style"]["justify"], "center");
+        assert!(intro["flex_grow"].is_null());
+        assert_eq!(intro["min_viewport_height"], 520);
+        assert_eq!(intro["submit_preview"]["action_id"], "send_prompt");
+        assert_eq!(anchored["children"][0]["style"]["flex_grow"], 1);
+        assert!(invite["children"][1] == anchored["children"][1]);
+        assert!(render_for(&active, width, UiFormFactor::Mobile) == render(&active, width));
+    }
 }
 
 #[test]
