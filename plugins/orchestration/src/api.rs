@@ -78,7 +78,7 @@ async fn dispatch_tasks<H: Host>(
         "delegate_task" => encode(&tasks::delegate_task(host, decode(input)?).await?),
         "_execute_task" => {
             let req: tasks::ExecuteTaskReq = decode(input)?;
-            encode(&tasks::execute_task(host, &req.task_id, req.spawned_async).await?)
+            encode(&tasks::execute_task(host, &req.task_id).await?)
         }
         "task_status" => encode(&tasks::task_status(host, decode(input)?).await?),
         "task_cancel" => encode(&tasks::task_cancel(host, decode(input)?).await?),

@@ -1,7 +1,7 @@
 use nacho_contracts::llm::{PermissionMode, ReasoningEffort, ToolDef};
 use nacho_contracts::orchestration::{
     DelegateTaskReq, LaunchThreadReq, OrchestratorCapabilitiesReq, ReadThreadReq, SendThreadReq,
-    TaskCancelReq, TaskMode, TaskRole, TaskStatusReq, ThreadSendMode, WaitThreadReq,
+    TaskCancelReq, TaskRole, TaskStatusReq, ThreadSendMode, WaitThreadReq,
     WorkspaceIsolation,
 };
 use nacho_contracts::services;
@@ -57,7 +57,7 @@ pub(crate) async fn invoke_tool<H: Host>(
             let summary = format!("Read {} mailbox message(s)", messages.len());
             Ok(ok_json(summary, &json!({ "messages": messages })))
         }
-        "wait_thread" => run_wait_thread(host, request.arguments).await,
+        "wait_thread" => run_wait_thread(host, &request.session_id, request.arguments).await,
         other => Err(HostError::new(
             "unknown_tool",
             format!("orchestration does not provide tool {other}"),
@@ -105,8 +105,6 @@ struct DelegateToolArgs {
     #[serde(default)]
     role: TaskRole,
     #[serde(default)]
-    mode: TaskMode,
-    #[serde(default)]
     isolation: WorkspaceIsolation,
     #[serde(default)]
     provider_id: Option<String>,
@@ -135,7 +133,6 @@ async fn run_delegate<H: Host>(
             task: args.task,
             title: args.title,
             role: args.role,
-            mode: args.mode,
             isolation: args.isolation,
             provider_id: args.provider_id,
             model: args.model,
@@ -238,8 +235,6 @@ async fn run_set_thread_archived<H: Host>(
 struct SendToolArgs {
     thread_id: String,
     message: String,
-    #[serde(default)]
-    wait: bool,
 }
 
 async fn run_send_thread<H: Host>(
@@ -255,7 +250,6 @@ async fn run_send_thread<H: Host>(
             thread_id: args.thread_id,
             message: args.message,
             mode: ThreadSendMode::Queue,
-            wait: args.wait,
         },
         Some(caller_session_id.to_owned()),
     )
@@ -264,10 +258,17 @@ async fn run_send_thread<H: Host>(
     Ok(ok_json(summary, &res))
 }
 
-async fn run_wait_thread<H: Host>(host: &H, arguments: Value) -> Result<InvokeToolRes, HostError> {
+async fn run_wait_thread<H: Host>(
+    host: &H,
+    caller: &str,
+    arguments: Value,
+) -> Result<InvokeToolRes, HostError> {
     let req: WaitThreadReq = decode(arguments)?;
-    let res = threads::wait_thread(host, req).await?;
+    let mut res = threads::wait_thread(host, req).await?;
     let summary = if res.settled {
+        if let Some(result) = tasks::take_child_result(host, caller, &res.thread_id).await {
+            res.summary = Some(result);
+        }
         format!("Thread {} settled", res.thread_id)
     } else {
         format!("Thread {} still running", res.thread_id)
@@ -328,14 +329,13 @@ fn capabilities_tool_def() -> ToolDef {
 fn delegate_tool_def() -> ToolDef {
     ToolDef {
         name: "delegate_task".to_owned(),
-        description: "Spawn a child subagent with its own context and task on any connected harness/provider, model, and reasoning_effort. Call orchestrator_capabilities first to discover valid provider_id, model, and reasoning_effort values. Defaults to isolation 'shared' (same filesystem and runtime as parent); pass isolation 'worktree' for an isolated Git worktree checkout. Mode 'async' (default) wakes you automatically when the child finishes.".to_owned(),
+        description: "Spawn a child subagent with its own context and task on any connected harness/provider, model, and reasoning_effort. Call orchestrator_capabilities first to discover valid provider_id, model, and reasoning_effort values. Defaults to isolation 'shared' (same filesystem and runtime as parent); pass isolation 'worktree' for an isolated Git worktree checkout. Always returns without waiting for the child. Results arrive automatically; use wait_thread with the returned child_session_id only to pause for completion.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "task": { "type": "string", "description": "Clear, self-contained task prompt for the subagent (no parent conversation history is included)." },
                 "title": { "type": "string", "description": "Optional short label for the subagent thread." },
                 "role": { "type": "string", "enum": ["implementation", "research", "review", "design", "test", "general"] },
-                "mode": { "type": "string", "enum": ["async", "wait"], "description": "Default 'async'. Use 'wait' only when this turn strictly needs the result immediately." },
                 "isolation": { "type": "string", "enum": ["shared", "worktree"], "description": "'shared' (default) uses parent workspace and runtime; 'worktree' creates an isolated Git worktree checkout and branch." },
                 "provider_id": { "type": "string", "description": "Optional harness/provider id from orchestrator_capabilities (omit to inherit parent)." },
                 "model": { "type": "string", "description": "Optional model id from orchestrator_capabilities (omit to inherit parent or provider default)." },
@@ -380,13 +380,12 @@ fn task_cancel_def() -> ToolDef {
 fn launch_thread_def() -> ToolDef {
     ToolDef {
         name: "launch_thread".to_owned(),
-        description: "Launch a new independent top-level thread with an optional initial message.".to_owned(),
+        description: "Launch an independent top-level thread with an optional initial message. Returns without waiting for the turn. Use wait_thread to wait for completion.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "title": { "type": "string" },
                 "message": { "type": "string" },
-                "mode": { "type": "string", "enum": ["async", "wait"] },
                 "provider_id": { "type": "string" },
                 "model": { "type": "string" },
                 "reasoning_effort": { "type": "string", "enum": ["off", "low", "medium", "high", "extra"] },
@@ -448,13 +447,12 @@ fn set_thread_archived_def() -> ToolDef {
 fn send_thread_def() -> ToolDef {
     ToolDef {
         name: "send_to_thread".to_owned(),
-        description: "Deliver a message to another thread's mailbox without interrupting it. Idle threads wake with a reminder; running threads see the unread count on their next tool result or message.".to_owned(),
+        description: "Deliver a message to another thread's mailbox without interrupting it or waiting for its turn. Idle threads wake with a reminder; running threads see the unread count on their next tool result or message.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "thread_id": { "type": "string" },
-                "message": { "type": "string" },
-                "wait": { "type": "boolean", "description": "Wait for an idle thread's wake-up turn only. Delivery does not guarantee the message was read." }
+                "message": { "type": "string" }
             },
             "required": ["thread_id", "message"]
         }),
@@ -464,7 +462,7 @@ fn send_thread_def() -> ToolDef {
 fn wait_thread_def() -> ToolDef {
     ToolDef {
         name: "wait_thread".to_owned(),
-        description: "Wait for a thread's active turn (and optionally its delegated child tasks) to finish and return its summary.".to_owned(),
+        description: "Pause for a thread's turn (and optionally its delegated child tasks) to finish and return its summary. To wait for a subagent, pass its child_session_id as thread_id.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
