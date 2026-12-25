@@ -1013,7 +1013,6 @@ pub(crate) async fn resolve_tool_binding<H: Host>(
         thread_id: binding.session_id.clone(),
         message: body,
         mode: ThreadSendMode::Auto,
-        wait: false,
     };
     call_json::<_, _, Value>(host, services::ORCHESTRATION, "send_to_thread", &request)
         .await
