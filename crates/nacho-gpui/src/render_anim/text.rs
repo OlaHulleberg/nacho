@@ -7,7 +7,7 @@ use gpui::{
 };
 use nacho_contracts::ui::{NodeStyle, TextMotion, TextMotionKind, UiNode};
 
-use super::{leaf::REPEAT_FRAME_INTERVAL, offset};
+use super::{MotionMode, UNFOCUSED_REPEAT_FRAME_INTERVAL, offset, repeat_frame_interval};
 use crate::render_content::{text_color, text_element};
 use crate::ui_renderer::{RenderCtx, tone_fg};
 
@@ -161,30 +161,68 @@ struct TextLeaf {
     wake: Option<Task<()>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TextTick {
+    Stop,
+    Frame,
+    Timer(Duration),
+}
+
+pub(super) fn next_tick(spec: &TextMotion, elapsed: Duration, mode: MotionMode) -> TextTick {
+    if mode == MotionMode::Paused || elapsed >= LIMIT {
+        return TextTick::Stop;
+    }
+    match spec.effect {
+        TextMotionKind::TintRise => {
+            let total = Duration::from_millis(
+                u64::from(spec.duration_ms).saturating_add(u64::from(spec.delay_ms)),
+            );
+            let remaining = total.saturating_sub(elapsed);
+            if remaining.is_zero() {
+                return TextTick::Stop;
+            }
+            match mode {
+                MotionMode::Active => TextTick::Frame,
+                MotionMode::Throttled => TextTick::Timer(
+                    remaining
+                        .min(UNFOCUSED_REPEAT_FRAME_INTERVAL)
+                        .max(Duration::from_millis(1)),
+                ),
+                MotionMode::Paused => TextTick::Stop,
+            }
+        }
+        TextMotionKind::TintPulse => {
+            let remaining = LIMIT.saturating_sub(elapsed);
+            let Some(interval) = repeat_frame_interval(mode) else {
+                return TextTick::Stop;
+            };
+            TextTick::Timer(remaining.min(interval).max(Duration::from_millis(1)))
+        }
+    }
+}
+
 impl TextLeaf {
     fn schedule(&mut self, elapsed: Duration, window: &Window, cx: &mut Context<Self>) {
-        if cx.reduce_motion()
-            || !window.is_visible()
-            || !window.is_window_active()
-            || elapsed >= LIMIT
-        {
-            self.wake = None;
-            return;
-        }
-        if self.spec.effect == TextMotionKind::TintRise {
-            if elapsed.as_millis()
-                < u128::from(self.spec.duration_ms) + u128::from(self.spec.delay_ms)
-            {
+        let mode = MotionMode::for_window(window, cx);
+        match next_tick(&self.spec, elapsed, mode) {
+            TextTick::Stop => {
+                self.wake = None;
+            }
+            TextTick::Frame => {
+                self.wake = None;
                 window.request_animation_frame();
             }
-        } else if self.wake.is_none() {
-            self.wake = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(REPEAT_FRAME_INTERVAL).await;
-                let _ = this.update(cx, |leaf, cx| {
-                    leaf.wake = None;
-                    cx.notify();
-                });
-            }));
+            TextTick::Timer(interval) => {
+                if self.wake.is_none() {
+                    self.wake = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(interval).await;
+                        let _ = this.update(cx, |leaf, cx| {
+                            leaf.wake = None;
+                            cx.notify();
+                        });
+                    }));
+                }
+            }
         }
     }
 }
@@ -215,10 +253,16 @@ pub fn mount_text(rctx: &mut RenderCtx<'_, '_>, style: &NodeStyle, node: &UiNode
     let id = SharedString::from(format!("text-motion-{key}"));
     let holder = rctx.window.use_keyed_state(id, rctx.cx, |window, cx| {
         cx.new(|cx| {
-            cx.observe_window_activation(window, |_, _, cx| cx.notify())
-                .detach();
-            cx.observe_window_visibility(window, |_, _, _, cx| cx.notify())
-                .detach();
+            cx.observe_window_activation(window, |leaf: &mut TextLeaf, _, cx| {
+                leaf.wake = None;
+                cx.notify();
+            })
+            .detach();
+            cx.observe_window_visibility(window, |leaf: &mut TextLeaf, _, _, cx| {
+                leaf.wake = None;
+                cx.notify();
+            })
+            .detach();
             TextLeaf {
                 node: node.clone(),
                 base,
