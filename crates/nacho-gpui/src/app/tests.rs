@@ -23,7 +23,9 @@ struct TestBackend {
     keyboard: AtomicBool,
     contexts: Mutex<Vec<UiClientContext>>,
     snapshots: AtomicUsize,
+    fail_first: usize,
     updates: AtomicUsize,
+    fail_updates: usize,
     stall_updates: AtomicBool,
     imports: AtomicUsize,
     actions: AtomicUsize,
@@ -33,7 +35,9 @@ impl UiBackend for TestBackend {
     fn get_ui_snapshot(&self, client: UiClientContext) -> UiFuture<'_, UiSnapshot> {
         self.contexts.lock().unwrap().push(client);
         Box::pin(async {
-            self.snapshots.fetch_add(1, SeqCst);
+            if self.snapshots.fetch_add(1, SeqCst) < self.fail_first {
+                return Err("temporary failure".into());
+            }
             serde_json::from_value(json!({
                 "version": 1,
                 "root": { "type": "column", "children": [
@@ -53,7 +57,9 @@ impl UiBackend for TestBackend {
     ) -> UiFuture<'_, UiUpdateRes> {
         self.contexts.lock().unwrap().push(client);
         Box::pin(async move {
-            self.updates.fetch_add(1, SeqCst);
+            if self.updates.fetch_add(1, SeqCst) < self.fail_updates {
+                return Err("offline".into());
+            }
             if self.stall_updates.load(SeqCst) {
                 return std::future::pending().await;
             }
@@ -108,6 +114,16 @@ fn mount_with(
     cx: &mut TestAppContext,
     backend: TestBackend,
 ) -> (Entity<NachoApp>, Arc<TestBackend>, &mut VisualTestContext) {
+    let (app, backend, cx) = start(cx, backend);
+    settle(cx, |cx| cx.update(|_, cx| app.read(cx).ui.version == 1));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    (app, backend, cx)
+}
+
+fn start(
+    cx: &mut TestAppContext,
+    backend: TestBackend,
+) -> (Entity<NachoApp>, Arc<TestBackend>, &mut VisualTestContext) {
     cx.background_executor.allow_parking();
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -128,10 +144,10 @@ fn mount_with(
         Root::new(view, window, cx)
     });
     let app = app.unwrap();
-    settle(cx, |cx| cx.update(|_, cx| app.read(cx).ui.version == 1));
-    cx.update(|window, cx| window.draw(cx).clear(cx));
     (app, backend, cx)
 }
+
+mod recovery;
 
 #[gpui::test]
 fn keyboard_tracks_inputs_composer_and_dropdown(cx: &mut TestAppContext) {

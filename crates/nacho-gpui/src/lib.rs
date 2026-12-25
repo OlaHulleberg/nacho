@@ -37,6 +37,6 @@ mod voice;
 
 pub use app::NachoApp;
 pub use assets::NachoAssets;
-pub use backend::{UiBackend, UiFuture};
+pub use backend::{RefreshError, UiBackend, UiFuture};
 #[cfg(feature = "desktop")]
 pub use desktop::run;

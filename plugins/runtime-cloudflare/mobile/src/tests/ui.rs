@@ -89,9 +89,10 @@ async fn no_fallback_on_wrong_scope_empty_or_rejected_response() {
         }
     };
     let exercise = async {
-        for _ in 0..5 {
+        for transient in [false, false, false, false, true] {
             let error = worker.client.get_ui_snapshot(&context()).await.unwrap_err();
             assert!(!matches!(error, crate::Error::DeviceUnauthorized));
+            assert_eq!(error.is_transient(), transient);
             assert!(!error.to_string().contains("private"));
         }
     };
@@ -172,6 +173,7 @@ async fn unauthorized_device_requests_report_session_loss() {
                 .unwrap_err(),
         ] {
             assert!(matches!(error, crate::Error::DeviceUnauthorized));
+            assert!(!error.is_transient());
             assert!(!error.to_string().contains("private"));
         }
     };

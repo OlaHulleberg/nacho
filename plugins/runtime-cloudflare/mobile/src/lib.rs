@@ -18,18 +18,46 @@ pub struct Credentials {
 pub struct Client {
     origin: Url,
     http: reqwest::Client,
+    cooldown: http::Cooldown,
 }
 
 #[derive(Debug)]
 pub enum Error {
     DeviceUnauthorized,
+    Timeout,
+    Offline,
+    Http(u16),
+    RetryAfter(std::time::Duration),
     Message(&'static str),
+}
+
+impl Error {
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Timeout | Self::Offline | Self::Http(408 | 500 | 502..=504 | 520..=524))
+    }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::DeviceUnauthorized => "Device access expired or revoked. Pair this phone again.",
+            Self::Timeout => {
+                "Nacho Cloud took too long to respond. Check your connection and retry."
+            }
+            Self::Offline => "Could not reach Nacho Cloud. Check your connection and retry.",
+            Self::Http(status) if self.is_transient() => {
+                return write!(f, "Nacho Cloud is temporarily unavailable (HTTP {status}).");
+            }
+            Self::Http(status) => {
+                return write!(f, "Nacho Cloud rejected the request (HTTP {status}).");
+            }
+            Self::RetryAfter(delay) => {
+                return write!(
+                    f,
+                    "Nacho Cloud is busy. Try again in {}s.",
+                    delay.as_secs_f64().ceil() as u64
+                );
+            }
             Self::Message(message) => message,
         })
     }
@@ -46,6 +74,7 @@ impl Client {
         Ok(Self {
             origin: http::origin(&credentials.origin)?,
             http: http::transport(Some(&credentials.token))?,
+            cooldown: http::Cooldown::default(),
         })
     }
 
@@ -68,7 +97,7 @@ impl Client {
     pub async fn get_ui_snapshot(&self, client: &UiClientContext) -> Result<UiSnapshot> {
         let snapshot = http::json(
             self.ui_request(Method::GET, "/ui/device", client)?,
-            http::Operation::Refresh,
+            http::Operation::Refresh(&self.cooldown),
         )
         .await?;
         check_snapshot(&snapshot)?;
@@ -84,7 +113,7 @@ impl Client {
         if let Some(version) = since {
             request = request.query(&[("since", version)]);
         }
-        let update = http::json(request, http::Operation::Refresh).await?;
+        let update = http::json(request, http::Operation::Refresh(&self.cooldown)).await?;
         if let UiUpdateRes::Snapshot { snapshot } = &update {
             check_snapshot(snapshot)?;
         }
