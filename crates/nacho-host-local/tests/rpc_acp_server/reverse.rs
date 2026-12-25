@@ -409,3 +409,47 @@ async fn declining_a_form_retires_only_that_callback_and_does_not_stop_the_promp
     assert_eq!(end["result"]["stopReason"], "end_turn", "{end}");
     Ok(())
 }
+
+#[tokio::test]
+async fn v1_suspended_turn_rechecks_a_terminal_checkpoint_even_without_another_notice()
+-> TestResult<()> {
+    let (kernel, mut writer, mut reader, session) = connected(true).await?;
+    let cp = json!({"session_id":session,"checkpoint":{
+        "session_id":session,"turn_id":47,"phase":{"phase":"completed"},"stop":{"reason":"max_tokens"}
+    }});
+    kernel
+        .call_service(services::SESSION, "save_checkpoint", Payload::json(&cp)?)
+        .await?;
+    let (end, _) = stdio_call(&mut writer, &mut reader, prompt(&session)).await?;
+    assert_eq!(end["result"]["stopReason"], "max_tokens", "{end}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn v1_suspended_turn_honors_matching_cancelled_without_done() -> TestResult<()> {
+    let (kernel, mut writer, mut reader, session) = connected(true).await?;
+    dialog(&kernel, &session, "a", approval()).await?;
+    writer
+        .write_all(format!("{}\n", prompt(&session)).as_bytes())
+        .await?;
+    let frame = next_stdio_line(&mut reader).await?;
+    assert_eq!(frame["method"], "session/request_permission", "{frame}");
+    for (sid, id) in [(session.clone(), 46), (json!("unrelated"), 47)] {
+        kernel
+            .emit(
+                topics::AGENT_DONE,
+                Payload::json(&json!({"session_id":sid,"turn_id":id,"answer":"unrelated"}))?,
+            )
+            .await?;
+    }
+    let msg = json!({"session_id":session,"turn_id":47});
+    kernel
+        .emit(topics::AGENT_CANCELLED, Payload::json(&msg)?)
+        .await?;
+    let withdrawn = next_stdio_line(&mut reader).await?;
+    assert_eq!(withdrawn["method"], "$/cancel_request", "{withdrawn}");
+    assert_eq!(withdrawn["params"]["requestId"], frame["id"]);
+    let end = next_stdio_line(&mut reader).await?;
+    assert_eq!(end["result"]["stopReason"], "cancelled", "{end}");
+    Ok(())
+}

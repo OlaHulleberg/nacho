@@ -36,23 +36,27 @@ impl AcpConnection {
         let run = self.rpc.session_prompt(input);
         tokio::pin!(run);
         let end = loop {
-            tokio::select! {
+            let terminal = tokio::select! {
                 biased;
-                _=&mut signal, if !cancelled=>{
-                    cancelled=true;
+                _ = &mut signal, if !cancelled => {
+                    cancelled = true;
                     self.cancel_turn(session).await?;
-                    if suspended.is_some(){break Ok(Value::Null);}
+                    suspended.is_some().then_some(Value::Null)
                 }
-                result=&mut run, if suspended.is_none()=>{
-                    let Ok(turn)=result else {break result;};
-                    if cancelled || turn["phase"]["phase"]!="pending_approval" {break Ok(turn);}
-                    suspended=Some(turn["turn_id"].clone());
-                    self.decisions(session,true).await?;
+                result = &mut run, if suspended.is_none() => {
+                    let Ok(turn) = result else { break result };
+                    if cancelled || turn["phase"]["phase"] != "pending_approval" {
+                        break Ok(turn);
+                    }
+                    suspended = Some(turn["turn_id"].clone());
+                    self.reconcile_prompt(session, suspended.as_ref()).await?
                 }
-                event=events.recv()=>{
-                    let state=self.notice(session,&mut cursor,event,suspended.as_ref()).await?;
-                    if let Some(turn)=state {break Ok(turn);}
+                event = events.recv() => {
+                    self.notice(session, &mut cursor, event, suspended.as_ref()).await?
                 }
+            };
+            if let Some(turn) = terminal {
+                break Ok(turn);
             }
         };
         let last = self.history(session, cursor, false).await?;
@@ -82,8 +86,7 @@ impl AcpConnection {
             Err(RecvError::Lagged(_)) => {
                 self.lagged(session);
                 *cursor = self.history(session, *cursor, false).await?;
-                self.decisions(session, suspended.is_some()).await?;
-                return self.terminal_checkpoint(session, suspended).await;
+                return self.reconcile_prompt(session, suspended).await;
             }
             Err(RecvError::Closed) => return Err(failed("Session notifications closed")),
         };
@@ -98,8 +101,14 @@ impl AcpConnection {
         if topic == topics::AGENT_DELTA {
             self.delta(session, data).await?;
         }
-        if topic == topics::AGENT_DONE && Some(&data["turn_id"]) == suspended {
-            return Ok(Some(data.clone()));
+        if Some(&data["turn_id"]) == suspended {
+            match topic {
+                topics::AGENT_DONE => return Ok(Some(data.clone())),
+                topics::AGENT_CANCELLED => {
+                    return Ok(Some(json!({"stop":{"reason":"cancelled"}})));
+                }
+                _ => {}
+            }
         }
         if topic == topics::SESSION_EVENT
             && let Some(seq) = data["seq"].as_u64().filter(|n| *n > *cursor)
@@ -116,6 +125,18 @@ impl AcpConnection {
             }
         }
         Ok(None)
+    }
+
+    async fn reconcile_prompt(
+        &self,
+        session: &str,
+        suspended: Option<&Value>,
+    ) -> Result<Option<Value>> {
+        let terminal = self.terminal_checkpoint(session, suspended).await?;
+        if terminal.is_none() {
+            self.decisions(session, suspended.is_some()).await?;
+        }
+        Ok(terminal)
     }
 
     async fn terminal_checkpoint(
