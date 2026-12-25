@@ -69,7 +69,8 @@ async fn ui_action<H: Host>(
         "set_runtime" | "set_default_runtime" => runtime_action(host, &request).await?,
         "set_project" => set_project(host, &request.payload).await?,
         "download_file" | "open_download" => attachments::download(host, &request.payload).await,
-        "set_attachment_retention"
+        "refresh_devices" | "request_device_revoke" | "cancel_device_revoke" | "confirm_device_revoke"
+        | "set_attachment_retention"
         | "submit_workspace_folder"
         | "request_workspace_removal"
         | "cancel_workspace_removal"

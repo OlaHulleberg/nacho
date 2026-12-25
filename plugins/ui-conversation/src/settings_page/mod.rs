@@ -2,6 +2,7 @@ mod accounts;
 mod appearance;
 mod attachments;
 mod compact;
+mod devices;
 mod permissions;
 mod runtimes;
 mod workspaces;
@@ -30,9 +31,10 @@ use crate::state::StudioState;
 const INDEX: &str = "__index";
 type Section<'a> = (&'a str, &'a str, &'a str, i32);
 
-const SECTIONS: [Section<'static>; 6] = [
+const SECTIONS: [Section<'static>; 7] = [
     ("runtimes", "Runtimes", "cpu", 20),
     ("accounts", "Accounts", "user", 30),
+    ("devices", "Devices", "monitor-smartphone", 35),
     ("workspaces", "Workspaces", "folder", 40),
     ("attachments", "Attachments", "paperclip", 45),
     ("appearance", "Appearance", "monitor", 50),
@@ -182,6 +184,7 @@ async fn pane_content<H: Host>(
     } else {
         vec![match view.current {
             "accounts" => accounts::section(host).await,
+            "devices" => devices::section(host, client_context).await,
             "workspaces" => workspaces::section(view.projects, view.studio, view.mobile),
             "appearance" => appearance::section(view.studio, client_context),
             "attachments" => attachments::section(view.studio),
@@ -203,6 +206,9 @@ pub(crate) async fn action<H: Host>(
     client_context: Option<UiClientContext>,
 ) -> Result<UiActionRes, HostError> {
     match request.action_id.as_str() {
+        "refresh_devices" | "request_device_revoke" | "cancel_device_revoke" | "confirm_device_revoke" => {
+            devices::apply(host, request, client_context.as_ref()).await
+        }
         "set_attachment_retention" => attachments::apply(host, &request.payload).await,
         "submit_workspace_folder" => workspaces::add(host, &request.payload).await,
         "request_workspace_removal" | "cancel_workspace_removal" | "confirm_workspace_removal" => {
@@ -218,10 +224,10 @@ pub(crate) async fn action<H: Host>(
     }
 }
 
-fn sections(extras: &[ExtraSection]) -> Vec<Section<'_>> {
+fn sections(extras: &[ExtraSection], mobile: bool) -> Vec<Section<'_>> {
     let mut entries: Vec<_> = SECTIONS
         .into_iter()
-        .filter(|(id, _, _, _)| !is_replaced(id, extras))
+        .filter(|(id, _, _, _)| !is_replaced(id, extras) && !(mobile && *id == "devices"))
         .collect();
     entries.extend(extras.iter().map(|extra| {
         (
@@ -248,7 +254,7 @@ fn resolve_tab_with_extras(tab: &str, extras: &[ExtraSection]) -> String {
     {
         return tab.to_owned();
     }
-    sections(extras)
+    sections(extras, false)
         .first()
         .map_or("runtimes", |(id, _, _, _)| *id)
         .to_owned()
@@ -260,6 +266,7 @@ fn tab_label(tab: &str, extras: &[ExtraSection]) -> String {
     }
     match tab {
         "accounts" => "Accounts",
+        "devices" => "Devices",
         "workspaces" => "Workspaces",
         "attachments" => "Attachments",
         "appearance" => "Appearance",
@@ -305,7 +312,7 @@ fn settings_nav(view: &NavView<'_>) -> UiNode {
         },
         vec![crate::art::display("Settings", 26, false, None)],
     )];
-    for (id, label, icon, _) in sections(view.extras) {
+    for (id, label, icon, _) in sections(view.extras, view.mobile) {
         items.push(settings_nav_item(
             id,
             label,

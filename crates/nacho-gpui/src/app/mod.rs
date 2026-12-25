@@ -1,6 +1,8 @@
 #[cfg(feature = "desktop")]
 mod desktop;
 mod drafts;
+#[cfg(feature = "desktop")]
+mod ephemeral;
 pub(crate) mod exits;
 pub(crate) mod focus;
 mod preview;
@@ -149,6 +151,8 @@ pub struct NachoApp {
     refresh: RefreshState,
     pub connection: ConnectionStatus,
     pub ui: UiSnapshot,
+    #[cfg(feature = "desktop")]
+    ephemeral: ephemeral::Presentation,
     pub ui_root: Option<Arc<UiNode>>,
     pub(crate) previews: preview::Previews,
     pub frame_action: Option<String>,
@@ -364,6 +368,8 @@ impl NachoApp {
             refresh,
             connection: ConnectionStatus::Connecting,
             ui: UiSnapshot::default(),
+            #[cfg(feature = "desktop")]
+            ephemeral: Default::default(),
             ui_root: None,
             previews: preview::Previews::default(),
             frame_action: None,
@@ -526,6 +532,8 @@ impl Render for NachoApp {
         self.text_playback.begin_frame(now);
         self.drafts.active.clear();
         self.dropdown.mounted = false;
+        #[cfg(feature = "desktop")]
+        self.ephemeral.begin_frame();
         let (content, overlays) = if let Some(root) = self.ui_root.clone() {
             render_ui_root(self, &root, palette, window, cx)
         } else {
@@ -538,6 +546,8 @@ impl Render for NachoApp {
         };
         #[cfg(feature = "desktop")]
         self.sync_voice(cx);
+        #[cfg(feature = "desktop")]
+        self.ephemeral.end_frame(cx);
         let has_overlays = !overlays.is_empty();
         self.frame_action = None;
         let mut root = div()

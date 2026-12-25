@@ -4,6 +4,8 @@ use nacho_contracts::ui::{UiFormFactor, UiViewport};
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
 
+mod devices;
+
 struct SettingsHost;
 
 impl Host for SettingsHost {
@@ -108,6 +110,7 @@ fn narrow_index_lists_ordered_sections_without_rendering_a_detail() {
             [
                 "runtimes",
                 "identity",
+                "devices",
                 "workspaces",
                 "attachments",
                 "appearance",
