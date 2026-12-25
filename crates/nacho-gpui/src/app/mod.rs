@@ -1,6 +1,8 @@
 #[cfg(feature = "desktop")]
 mod desktop;
 mod drafts;
+#[cfg(feature = "desktop")]
+mod ephemeral;
 pub(crate) mod exits;
 pub(crate) mod focus;
 mod preview;
@@ -149,6 +151,8 @@ pub struct NachoApp {
     refresh: RefreshState,
     pub connection: ConnectionStatus,
     pub ui: UiSnapshot,
+    #[cfg(feature = "desktop")]
+    ephemeral: ephemeral::Presentation,
     pub ui_root: Option<Arc<UiNode>>,
     pub(crate) previews: preview::Previews,
     pub frame_action: Option<String>,
@@ -364,6 +368,8 @@ impl NachoApp {
             refresh,
             connection: ConnectionStatus::Connecting,
             ui: UiSnapshot::default(),
+            #[cfg(feature = "desktop")]
+            ephemeral: Default::default(),
             ui_root: None,
             previews: preview::Previews::default(),
             frame_action: None,
@@ -513,19 +519,25 @@ impl NachoApp {
         );
         self.layers.finish(window, &self.focus_handle);
     }
-}
 
-impl Render for NachoApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn begin_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_viewport(window);
         self.sync_decorations(window);
-        let palette = self.palette;
         let now = Instant::now();
         self.exits
             .prune(self.ui_root.as_deref(), now, cx.reduce_motion());
         self.text_playback.begin_frame(now);
         self.drafts.active.clear();
         self.dropdown.mounted = false;
+        #[cfg(feature = "desktop")]
+        self.ephemeral.begin_frame();
+    }
+}
+
+impl Render for NachoApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.begin_frame(window, cx);
+        let palette = self.palette;
         let (content, overlays) = if let Some(root) = self.ui_root.clone() {
             render_ui_root(self, &root, palette, window, cx)
         } else {
@@ -538,6 +550,8 @@ impl Render for NachoApp {
         };
         #[cfg(feature = "desktop")]
         self.sync_voice(cx);
+        #[cfg(feature = "desktop")]
+        self.ephemeral.end_frame(cx);
         let has_overlays = !overlays.is_empty();
         self.frame_action = None;
         let mut root = div()

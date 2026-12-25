@@ -162,6 +162,8 @@ impl NachoApp {
         drafts: Vec<super::drafts::Submission>,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(feature = "desktop")]
+        self.ephemeral.clear(cx);
         let handled = self.try_handle_client_action(&req, cx);
         let Some(transport) = self.backend().filter(|_| !handled) else {
             self.finish_submissions(drafts, false);
@@ -666,7 +668,7 @@ impl NachoApp {
 
     fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
         #[cfg(feature = "desktop")]
-        if self.voice.cancel_native() {
+        if self.ephemeral.clear(cx) || self.voice.cancel_native() {
             cx.notify();
             return true;
         }

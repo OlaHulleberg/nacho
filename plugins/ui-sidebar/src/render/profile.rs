@@ -20,9 +20,10 @@ pub(super) fn dock(
     let expanded = studio.sidebar_open;
     let (title, subtitle, tone) = profile_summary(runtimes, accounts);
     let mut settings = menu_item("settings", "Settings", "sliders-horizontal");
-    settings.active = studio.active_view == "settings";
+    let in_devices = studio.active_view == "settings" && studio.settings_tab == "devices";
+    settings.active = studio.active_view == "settings" && !in_devices;
     settings.payload = json!({"view":"settings","tab":"appearance"});
-    let mut items = vec![settings];
+    let mut items = vec![settings, devices(studio)];
     add_extensions(&mut items, studio, views, accounts);
     let trigger = UiNode::Dropdown {
         id: "sidebar-profile-menu".to_owned(),
@@ -57,6 +58,13 @@ pub(super) fn dock(
         },
         vec![trigger],
     )
+}
+
+fn devices(studio: &StudioState) -> DropdownItem {
+    let mut item = menu_item("devices", "Devices", "monitor-smartphone");
+    item.payload = json!({"view":"settings","tab":"devices"});
+    item.active = studio.active_view == "settings" && studio.settings_tab == "devices";
+    item
 }
 
 fn primary_account(accounts: &ListAccountsRes) -> Option<&AccountProvider> {
@@ -209,6 +217,7 @@ pub(super) fn drawer_items(
     accounts: &ListAccountsRes,
     views: &[ShellViewExt],
     updates: u64,
+    desktop: bool,
 ) -> Vec<DropdownItem> {
     let mut projects = menu_item("workspaces", "Workspaces", "folder");
     projects.payload = json!({"view":"settings","tab":"workspaces"});
@@ -216,6 +225,9 @@ pub(super) fn drawer_items(
     customize.active = studio.active_view == "plugins";
     customize.badge = (updates > 0).then(|| updates.to_string());
     let mut items = vec![projects, customize];
+    if desktop {
+        items.push(devices(studio));
+    }
     add_extensions(&mut items, studio, views, accounts);
     items
 }

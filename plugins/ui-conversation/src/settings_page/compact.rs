@@ -26,7 +26,7 @@ pub(super) fn page(tab: &str, children: Vec<UiNode>) -> UiNode {
 }
 
 pub(super) fn index(view: &NavView<'_>) -> Vec<UiNode> {
-    sections(view.extras)
+    sections(view.extras, view.mobile)
         .chunk_by(|a, b| group_name(a.3) == group_name(b.3))
         .map(|entries| group(view, entries))
         .collect()
@@ -68,6 +68,7 @@ fn hint(view: &NavView<'_>, id: &str) -> Option<String> {
                 ),
         ),
         "accounts" => Some("Manage shared sign-ins".into()),
+        "devices" => Some("Pair a phone or revoke access".into()),
         "workspaces" if view.mobile => Some(match view.projects.projects.len() {
             0 => "No workspaces available".into(),
             1 => "1 workspace".into(),
