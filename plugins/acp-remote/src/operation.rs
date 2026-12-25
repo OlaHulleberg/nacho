@@ -228,18 +228,16 @@ impl Receipt {
         done.lease = None;
         done.phase = if success { "completed" } else { "failed" }.to_owned();
         done.result_ref = success.then(|| format!("/v1/operations/{}", self.operation_id));
-        let current = store::get::<Receipt, _>(host, NAMESPACE, &key)
-            .await
-            .ok()
-            .flatten();
-        let owns_key = current.as_ref().is_none_or(|stored| {
-            stored.operation_id == self.operation_id
-                && stored.turn_id == self.turn_id
-                && stored.owner_epoch <= self.owner_epoch
-        });
-        if owns_key {
-            let expected = current.map_or(Value::Null, |stored| json!(stored));
-            let _ = compare_put(host, &key, expected, json!(done)).await;
+        if !matches!(
+            compare_put(host, &key, json!(self), json!(done)).await,
+            Ok(true)
+        ) {
+            let Ok(current) = store::get::<Receipt, _>(host, NAMESPACE, &key).await else {
+                return;
+            };
+            if current.is_some_and(|owner| owner.operation_id == self.operation_id) {
+                return;
+            }
         }
         self.revoke(host).await;
     }

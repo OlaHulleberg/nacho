@@ -779,6 +779,7 @@ fn warm_sync_refreshes_audio_for_an_existing_model() -> Result<(), HostError> {
 mod complete;
 mod agent_only;
 mod events;
+mod ownership;
 
 #[test]
 fn resume_recovery_refreshes_stale_ephemeral_endpoint_without_replaying_turn() {
