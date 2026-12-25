@@ -817,7 +817,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-host-cf"
-version = "0.1.58"
+version = "0.1.59"
 dependencies = [
  "base64",
  "futures-channel",
@@ -1021,7 +1021,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-boat"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "nacho-boat-client",
  "nacho-contracts",
@@ -1114,7 +1114,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.73"
+version = "0.1.74"
 dependencies = [
  "getrandom",
  "nacho-contracts",
@@ -1148,7 +1148,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-sidebar"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

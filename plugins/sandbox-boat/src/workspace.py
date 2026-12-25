@@ -309,12 +309,197 @@ def verified_successor_delta(request, state):
     raise ValueError("Missing or stale workspace baseline")
 
 
+def value_digest(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        encoded = value.encode()
+        return {"kind": "text", "sha256": digest(encoded), "size": len(encoded)}
+    if isinstance(value, dict) and "binary" in value:
+        return {"kind": "binary", "sha256": value["binary"]}
+    if isinstance(value, dict) and "link" in value:
+        return {"kind": "symlink", "sha256": digest(value["link"].encode())}
+    return {"kind": "unknown", "sha256": digest(json.dumps(value, sort_keys=True).encode())}
+
+
+def safe_git_text(directory, args):
+    result = git_run(directory, args, check=False)
+    if result.returncode != 0:
+        return None
+    return result.stdout.decode(errors="replace").strip() or None
+
+
+def inspect(state):
+    baseline_files = state["files"] if isinstance(state, dict) and isinstance(state.get("files"), dict) else {}
+    vm_revision = state.get("revision") if isinstance(state, dict) else None
+    root_present = root.is_dir()
+    current_files = (
+        snapshot(root, baseline_files if state else None, load_stat_cache() if state else None)
+        if root_present
+        else {}
+    )
+    include_contents = os.environ.get("NACHO_INSPECT_CONTENTS") == "1"
+    max_file_bytes = 256 * 1024
+    max_total_bytes = 2 * 1024 * 1024
+    total_bytes = 0
+    vm_changes = []
+    vm_files = {}
+    omitted_files = {}
+    for name in sorted(baseline_files.keys() | current_files.keys()):
+        before, after = baseline_files.get(name), current_files.get(name)
+        if before == after:
+            continue
+        status_code = "D" if after is None else "A" if before is None else "M"
+        binary = isinstance(before, dict) or isinstance(after, dict)
+        entry = {
+            "path": name,
+            "status": status_code,
+            "binary": binary,
+            "baseline": value_digest(before),
+            "disk": value_digest(after),
+        }
+        if not binary:
+            change = diff(name, before, after)
+            entry["additions"] = change["additions"]
+            entry["deletions"] = change["deletions"]
+            if include_contents:
+                entry["unified"] = change["unified"]
+                if after is not None:
+                    encoded_len = len(after.encode())
+                    if encoded_len <= max_file_bytes and total_bytes + encoded_len <= max_total_bytes:
+                        vm_files[name] = after
+                        total_bytes += encoded_len
+                    else:
+                        omitted_files[name] = "exceeds_export_limit"
+        elif include_contents and after is not None:
+            omitted_files[name] = "binary_or_symlink"
+        vm_changes.append(entry)
+    is_repo = root_present and (root / ".git").exists()
+    branch = safe_git_text(root, ["branch", "--show-current"]) if is_repo else None
+    head = safe_git_text(root, ["rev-parse", "HEAD"]) if is_repo else None
+    print(json.dumps({
+        "baseline_present": state is not None,
+        "root_present": root_present,
+        "vm_revision": vm_revision,
+        "is_repo": is_repo,
+        "branch": branch,
+        "head": head,
+        "baseline_entries": {name: value_digest(val) for name, val in baseline_files.items()},
+        "disk_entries": {name: value_digest(val) for name, val in current_files.items()},
+        "vm_changes": vm_changes,
+        "vm_files": vm_files,
+        "omitted_files": omitted_files,
+    }))
+
+
+def valid_backup_name(name):
+    return (
+        isinstance(name, str)
+        and bool(name)
+        and len(name) <= 128
+        and all(ch.isalnum() or ch in ("-", "_") for ch in name)
+    )
+
+
+def recover_safe(recovery, state, updates):
+    if not root.is_dir():
+        raise ValueError("Missing workspace")
+    files = dict(state["files"]) if isinstance(state, dict) and isinstance(state.get("files"), dict) else {}
+    preserved = recovery.get("preserved_hashes") or {}
+    for name, expected_hash in preserved.items():
+        existing = files.get(name)
+        if not isinstance(existing, str) or digest(existing.encode()) != expected_hash:
+            raise ValueError(f"Workspace conflict: {name}")
+    expected_bases = recovery.get("expected_base_hashes") or {}
+    to_write = {}
+    for name, new in updates.items():
+        current = read(target(root, name))
+        base = files.get(name)
+        if new is None:
+            if current is None:
+                files.pop(name, None)
+            elif current == base:
+                to_write[name] = None
+                files.pop(name, None)
+            else:
+                raise ValueError(f"Workspace conflict: {name}")
+            continue
+        if current == new:
+            files[name] = new
+            continue
+        if current != base:
+            raise ValueError(f"Workspace conflict: {name}")
+        expected_base = expected_bases.get(name)
+        actual_base = digest(base.encode()) if isinstance(base, str) else None
+        if isinstance(base, dict) or actual_base != expected_base:
+            raise ValueError(f"Workspace conflict: {name}")
+        to_write[name] = new
+        files[name] = new
+    apply(root, to_write)
+    return files
+
+
+def recover_fresh_copy(recovery, state, repo, updates, temp):
+    preserve_backup = bool(recovery.get("preserve_backup", True))
+    if not preserve_backup and root.is_dir():
+        base_files = state["files"] if isinstance(state, dict) and isinstance(state.get("files"), dict) else {}
+        if snapshot(root, base_files if state else None) != base_files:
+            raise ValueError("Workspace has uncommitted VM changes; enable preserve_backup or export changes first")
+    directory = temp / "checkout"
+    directory.mkdir()
+    if repo:
+        hydrate(directory, repo)
+    apply(directory, updates)
+    files = snapshot(directory)
+    if preserve_backup and (root.exists() or baseline.exists()):
+        backup_name = recovery.get("backup_name")
+        if not valid_backup_name(backup_name):
+            raise ValueError("Invalid recovery backup name")
+        backup_dir = root.with_name(backup_name)
+        backup_dir.mkdir(exist_ok=False)
+        moved_root = False
+        try:
+            if root.exists():
+                root.replace(backup_dir / "workspace")
+                moved_root = True
+            directory.replace(root)
+        except Exception:
+            if moved_root and not root.exists():
+                (backup_dir / "workspace").replace(root)
+            raise
+        if baseline.exists():
+            baseline.replace(backup_dir / "baseline.json")
+    elif root.exists():
+        old_tmp = temp / "old-workspace"
+        root.replace(old_tmp)
+        try:
+            directory.replace(root)
+        except Exception:
+            old_tmp.replace(root)
+            raise
+    else:
+        directory.replace(root)
+    return files
+
+
 def sync(request, state, temp, revision):
     repo = request["hydration"] or {}
     updates = {**repo.get("untracked_files", {}), **request.get("files", {})}
     updates.update(staged_chunks(request))
     updates.update(dict.fromkeys(request.get("deleted", [])))
-    if request["initial"]:
+    recovery = request.get("recovery")
+    if recovery is not None:
+        actual = state.get("revision") if isinstance(state, dict) else None
+        if actual != recovery.get("expected_vm_revision"):
+            raise ValueError("VM baseline changed during recovery")
+        mode = recovery.get("mode")
+        if mode == "safe_recover":
+            files = recover_safe(recovery, state, updates)
+        elif mode == "fresh_copy":
+            files = recover_fresh_copy(recovery, state, repo, updates, temp)
+        else:
+            raise ValueError(f"Unsupported recovery mode: {mode}")
+    elif request["initial"]:
         if state or (root.exists() and any(root.iterdir())):
             raise ValueError("Workspace already exists without a matching baseline")
         directory = temp / "checkout"
@@ -499,6 +684,8 @@ with root.with_name(".nacho-lock").open("a") as lock:
     saved = json.loads(baseline.read_bytes()) if baseline.exists() else None
     if operation == "changes":
         changes(saved)
+    elif operation == "inspect":
+        inspect(saved)
     elif operation.startswith("reconcile"):
         # Removing the unique manifest under the apply lock fences a delayed submitter.
         discard_staged(operation.removeprefix("reconcile"))

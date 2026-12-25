@@ -111,6 +111,19 @@ pub(super) fn render_action_button(
     node: &UiNode,
     path: &str,
 ) -> AnyElement {
+    #[cfg(feature = "desktop")]
+    if let Some((panel, dismiss)) = rctx.app.transient_panel(node) {
+        let button = action_button(rctx, &dismiss, path);
+        return panel.child(button).into_any_element();
+    }
+    action_button(rctx, node, path)
+}
+
+fn action_button(
+    rctx: &mut RenderCtx<'_, '_>,
+    node: &UiNode,
+    path: &str,
+) -> AnyElement {
     let UiNode::ActionButton {
         id,
         variant,
@@ -255,6 +268,11 @@ fn bind_action_click(
     el.on_click(rctx.cx.listener(move |this, _, window, cx| {
         cx.stop_propagation();
         if this.pending_actions.contains(&base_req.surface_id) {
+            return;
+        }
+        #[cfg(feature = "desktop")]
+        if base_req.payload["ephemeral_image"].is_object() && field_ids.is_empty() {
+            this.toggle_transient(&base_req, cx);
             return;
         }
         let mut req = base_req.clone();

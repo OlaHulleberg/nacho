@@ -95,9 +95,10 @@ fn url(worker: &Value) -> Option<String> {
     ]
     .into_iter()
     .flatten();
-    let url = provision::workers_url(urls.next()?)?;
-    urls.all(|other| provision::workers_url(other).as_ref() == Some(&url))
-        .then_some(url)
+    let first = urls.next()?;
+    let url = provision::workers_url(first)?;
+    let same = |value: &str| value.strip_suffix('/').unwrap_or(value) == url;
+    (same(first) && urls.all(same) && !url.contains(".-") && !url.contains("-.")).then_some(url)
 }
 
 async fn metadata(host: &impl Host, id: &str, command: Command<'_>) -> Result<Value, HostError> {
@@ -142,18 +143,45 @@ fn bindings(worker: &Value) -> Result<bool, HostError> {
         .any(|r| r["name"] == "NACHO_STORAGE" && r["bucket_name"] == "nacho-storage"))
 }
 
+pub(super) async fn verified_worker(
+    host: &impl Host,
+    id: &str,
+) -> Result<Option<(String, bool)>, HostError> {
+    let Some(mut worker) = lookup(host, id).await? else {
+        return Ok(None);
+    };
+    let origin = url(&worker).ok_or_else(foreign)?;
+    if !worker["bindings"].is_array() {
+        worker = deployed_version(host, id).await?;
+    }
+    Ok(Some((origin, bindings(&worker)?)))
+}
+
+pub(super) async fn authenticated_health(
+    host: &impl Host,
+    c: &CloudflareConfig,
+) -> Result<Observation, HostError> {
+    let req = release::health_request(c, 20_000).ok_or_else(foreign)?;
+    let response: HttpResponse = call_json(host, services::HTTP, "request", &req)
+        .await
+        .map_err(|_| network())?;
+    match response.status {
+        401 => {
+            return Err(unchanged(
+                "auth",
+                "Worker authentication failed. Reconnect this desktop.",
+            ));
+        }
+        403 => return Err(unchanged("permission", "Worker access denied.")),
+        500.. => return Err(network()),
+        _ => {}
+    }
+    release::parse_health(response).ok_or_else(foreign)
+}
+
 async fn observe(host: &impl Host, c: &mut CloudflareConfig) -> Result<Value, HostError> {
     if c.enrolled() {
-        let response = send(host, c, "/health", None)
-            .await
-            .map_err(|_| network())?;
-        match response.status {
-            401 => return Err(unchanged("auth", "Worker authentication failed.")),
-            403 => return Err(unchanged("permission", "Worker access denied.")),
-            500.. => return Err(network()),
-            _ => {}
-        }
-        c.observe(release::parse_health(response).ok_or_else(foreign)?);
+        c.observe(authenticated_health(host, c).await?);
         if !sync_capable(c) {
             return Err(foreign());
         }
@@ -210,22 +238,19 @@ pub(super) async fn discover(
         available: None,
         channel: release::default_channel(),
     };
-    let Some(mut worker) = lookup(host, &account.id).await? else {
+    let Some((origin, r2)) = verified_worker(host, &account.id).await? else {
         return Ok(Discovery {
             config,
             summary: Value::Null,
         });
     };
-    config.worker_url = url(&worker).ok_or_else(foreign)?;
-    if !worker["bindings"].is_array() {
-        worker = deployed_version(host, &account.id).await?;
-    }
+    config.worker_url = origin;
     if let Some(old) = saved.filter(|old| old.enrolled() && old.worker_url == config.worker_url) {
         config = old;
         config.account_id = Some(account.id.clone());
         config.deployment_id.get_or_insert(account.id);
     }
-    config.r2 = Some(bindings(&worker)?);
+    config.r2 = Some(r2);
     let summary = observe(host, &mut config).await?;
     Ok(Discovery { config, summary })
 }

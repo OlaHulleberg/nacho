@@ -5050,7 +5050,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-gpui"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -5336,7 +5336,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.70"
+version = "0.1.71"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -5344,6 +5344,8 @@ dependencies = [
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",
+ "png",
+ "qrcodegen",
  "semver",
  "serde",
  "serde_json",
@@ -5377,7 +5379,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-boat"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "nacho-boat-client",
  "nacho-contracts",
@@ -5470,7 +5472,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.73"
+version = "0.1.74"
 dependencies = [
  "getrandom 0.4.4",
  "nacho-contracts",
@@ -5515,7 +5517,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-sidebar"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -6928,6 +6930,12 @@ checksum = "7f6d64c71eb498fe9eae14ce4ec935c555749aef511cca85b5568910d6e48001"
 dependencies = [
  "bytemuck",
 ]
+
+[[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
 
 [[package]]
 name = "quick-error"

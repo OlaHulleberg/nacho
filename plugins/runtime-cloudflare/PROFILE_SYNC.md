@@ -9,10 +9,18 @@ Call `service.runtime.cloudflare` with JSON. The direct methods below return JSO
 | `deploy_new_account` | `{"account_id":"…","device_name":"Desktop"}` | Deployment, enrollment and initial sync |
 | `enroll_existing_account` | `{"account_id":"…","device_name":"Laptop"}` | Device enrollment and initial sync |
 | `sync_now` | `{}` | `{ok, hydrated, last_pull_rev, pushed, summary}` |
-| `list_devices` | `{}` | `{devices}` |
+| `list_devices` | `{}` | `{current_device_id, devices}` |
 | `revoke_device` | `{"device_id":"dev_…"}` | `{ok}` |
 | `search_threads` | `{"q":"…"}` | `{items}` |
 | `set_worker_secret` | `{"name":"BOAT_API_KEY","value":"…"}` | `{ok}` after a CLI secret update via stdin |
+
+## Desktop Devices
+
+Each device has `device_id`, `name`, `hydrated`, `created_at_ms`, `last_seen_ms`, nullable `revoked_at_ms`, and `current`. Pass the returned `current_device_id` alongside `device_id` to guard revocation against an account switch. Listing and revocation require device authentication, not CLI or storage permissions.
+
+The `device_pairing` capability on the onboarding entry enables **Show QR code**. This is a local desktop `ui_action` only, not a direct service method. The in-process host must use `application/vnd.nacho.local-ui+json`, desktop client context, and payload `{"current_device_id":"dev_…"}` from the list. Generic HTTP, plugin callers and older hosts cannot issue a code.
+
+The desktop verifies its CLI account and deployed bindings without signing in, then checks authenticated Worker health and current device status. Pairing requires `device_ui_v1` and `NACHO_STORAGE` backed by `nacho-storage`. It uploads only a five-minute nonce proof to R2 and never falls back to bootstrap. Treat `data.ephemeral_image` (`mime_type`, `data_base64`, `expires_at_ms` in Unix milliseconds) as a one-use credential. Display it privately in memory; never log, cache, sync, or persist it. Discard it on dismissal, expiry, or account change. Dismissing an unused code does not revoke it.
 
 ## Onboarding
 

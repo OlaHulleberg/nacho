@@ -29,18 +29,40 @@ async fn bootstrap(host: &impl Host, c: &CloudflareConfig, name: &str) -> Result
     result
 }
 
+pub(super) struct Challenge {
+    pub id: String,
+    pub nonce: String,
+    pub expires_at_ms: i64,
+}
+
+impl Challenge {
+    pub fn new() -> Result<Self, HostError> {
+        Ok(Self {
+            id: provision::generate_token()?,
+            nonce: provision::generate_token()?,
+            expires_at_ms: release::now_ms() + 300_000,
+        })
+    }
+
+    pub async fn upload(&self, host: &impl Host, c: &CloudflareConfig) -> Result<(), HostError> {
+        let proof = json!({
+            "nonce_sha256": hex_lower(Sha256::digest(self.nonce.as_bytes())),
+            "expires_at_ms": self.expires_at_ms,
+        })
+        .to_string();
+        cli::run(host, account_id(c)?, Command::Challenge(&self.id, &proof)).await?;
+        Ok(())
+    }
+}
+
 async fn enroll(host: &impl Host, c: &CloudflareConfig, input: &Value) -> Result<Value, HostError> {
     let name = input["device_name"].as_str().unwrap_or("Desktop");
     if c.r2 == Some(false) {
         return bootstrap(host, c, name).await;
     }
-    let id = provision::generate_token()?;
-    let nonce = provision::generate_token()?;
-    let proof = json!({"nonce_sha256":hex_lower(Sha256::digest(nonce.as_bytes())),
-        "expires_at_ms":release::now_ms()+300_000})
-    .to_string();
-    cli::run(host, account_id(c)?, Command::Challenge(&id, &proof)).await?;
-    let body = json!({"device_name":name,"challenge_id":id,"nonce":nonce});
+    let challenge = Challenge::new()?;
+    challenge.upload(host, c).await?;
+    let body = json!({"device_name":name,"challenge_id":challenge.id,"nonce":challenge.nonce});
     request(host, c, "/sync/enroll", Some(body)).await
 }
 

@@ -4,6 +4,7 @@ use super::*;
 use crate::host::{HostFuture, block_on};
 use nacho_boat_client::ownership::digest;
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
 use tempfile::TempDir;
@@ -13,6 +14,7 @@ enum Fault {
     InterruptPublication,
     ChangeSession,
     ChangeFile,
+    BumpGenerationOnNextCas,
 }
 
 struct Fixture {
@@ -21,6 +23,7 @@ struct Fixture {
     files: Mutex<BTreeMap<String, String>>,
     git: Mutex<Vec<String>>,
     fault: Mutex<Option<Fault>>,
+    py_envs: Mutex<Vec<(String, BTreeMap<String, String>)>>,
 }
 
 impl Fixture {
@@ -34,6 +37,7 @@ impl Fixture {
             files: Mutex::default(),
             git: Mutex::default(),
             fault: Mutex::default(),
+            py_envs: Mutex::default(),
         }
     }
 
@@ -47,11 +51,40 @@ impl Fixture {
     }
 
     fn run(&self, code: &str) -> Result<Value, HostError> {
+        self.run_with_env(code, json!({}))
+    }
+
+    fn run_with_env(&self, code: &str, env_vars: Value) -> Result<Value, HostError> {
         let req = decode(json!({
             "exec": {"session_id":"shared","code":code,"workspace_deferred":true},
+            "env_vars": env_vars,
             "git_handle": code
         }))?;
         block_on(execute(self, req, decode(json!({}))?, &mut String::new()))
+    }
+
+    fn inspect(&self, include_contents: bool) -> Result<Value, HostError> {
+        let req: recovery::InspectWorkspaceReq = decode(json!({
+            "session_id": "shared",
+            "include_contents": include_contents,
+        }))?;
+        block_on(run_recovery_with_cfg(
+            self,
+            RecoveryAction::Inspect(req),
+            decode(json!({}))?,
+            &mut String::new(),
+        ))
+    }
+
+    fn reconcile_ws(&self, input: Value) -> Result<Value, HostError> {
+        let has_expected = input.get("expected_vm_revision").is_some();
+        let req: recovery::ReconcileWorkspaceReq = decode(input)?;
+        block_on(run_recovery_with_cfg(
+            self,
+            RecoveryAction::Reconcile { req, has_expected },
+            decode(json!({}))?,
+            &mut String::new(),
+        ))
     }
 
     fn cas(&self, input: Value) -> Result<Value, HostError> {
@@ -60,6 +93,11 @@ impl Fixture {
             state["revision"] = json!(digest("newer"));
             state["inputs"] = json!({"fresh": digest("file")});
             state["gh_bridge_revision"] = json!("new-bridge");
+        }
+        if self.trigger(Fault::BumpGenerationOnNextCas) {
+            state["generation"] = json!(1);
+            state["sandbox_id"] = json!("vm-next");
+            return Ok(json!(false));
         }
         if *state != input["expected"] {
             return Ok(json!(false));
@@ -88,13 +126,26 @@ impl Fixture {
             .unwrap();
             json!({"ok":true})
         } else {
-            self.command(body["command"].as_str().unwrap())?
+            let env: BTreeMap<String, String> = body
+                .get("env")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            self.command(body["command"].as_str().unwrap(), &env)?
         };
         Ok(json!({"status":200,"body":response.to_string()}))
     }
 
-    fn command(&self, code: &str) -> Result<Value, HostError> {
+    fn command(&self, code: &str, env: &BTreeMap<String, String>) -> Result<Value, HostError> {
         let root = self.dir.path().join("workspace");
+        if code.contains("NACHO_PY") {
+            let op = code
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(3))
+                .unwrap_or("")
+                .to_owned();
+            self.py_envs.lock().unwrap().push((op, env.clone()));
+        }
         if code == "printf A" {
             fs::write(root.join("tracked"), "dirty").unwrap();
             self.edit("b", "second");
@@ -108,7 +159,8 @@ impl Fixture {
         let mut command = Command::new("sh");
         command
             .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap());
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .envs(env.iter());
         if !code.contains("NACHO_PY") {
             command.current_dir(root);
         }
@@ -303,4 +355,373 @@ fn changing_vfs_bytes_during_staging_releases_claim_without_publishing_bad_hashe
     assert!(host.session.lock().unwrap()["sync"].is_null());
     assert_eq!(host.run("cat path").unwrap()["result"]["stdout"], "new");
     host.check_baseline();
+}
+
+#[test]
+fn third_vm_revision_unwedges_applying_and_recovers_once_input_is_provable() {
+    let host = Fixture::new();
+    host.edit("base", "initial");
+    host.run("true").unwrap();
+    let old = host.session.lock().unwrap().clone();
+    host.edit("b", "second");
+    host.run("printf dirty > b").unwrap();
+    *host.session.lock().unwrap() = old;
+    host.edit("b", "different");
+    let err = host.run("echo ran >> marker").unwrap_err();
+    assert!(
+        err.message.contains("Missing or stale workspace baseline"),
+        "{err:?}"
+    );
+    let first_sync = host.session.lock().unwrap()["sync"].clone();
+    assert_eq!(first_sync["Applying"]["since_ms"], json!(0));
+    let first_epoch = host.session.lock().unwrap()["sync_epoch"].as_u64().unwrap();
+
+    for _ in 0..2 {
+        let err = host.run("echo ran >> marker").unwrap_err();
+        assert!(
+            err.message.contains("Missing or stale workspace baseline"),
+            "{err:?}"
+        );
+    }
+    let after_retries_epoch = host.session.lock().unwrap()["sync_epoch"].as_u64().unwrap();
+    assert!(after_retries_epoch > first_epoch);
+    assert!(host.session.lock().unwrap()["diverged_baseline"].is_object());
+    let root = host.dir.path().join("workspace");
+    assert!(!root.join("marker").exists());
+    assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "dirty");
+
+    host.edit("b", "second");
+    host.edit("c", "third");
+    let result = host.run("echo ran >> marker && cat b c").unwrap();
+    assert_eq!(result["result"]["stdout"], "dirtythird");
+    assert_eq!(fs::read_to_string(root.join("marker")).unwrap(), "ran\n");
+    assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "dirty");
+    assert!(host.session.lock().unwrap()["diverged_baseline"].is_null());
+    host.check_baseline();
+}
+
+#[test]
+fn diverged_baseline_fails_closed_on_subsequent_zero_delta_commands() {
+    let host = Fixture::new();
+    host.edit("base", "initial");
+    host.run("true").unwrap();
+    let old = host.session.lock().unwrap().clone();
+    host.edit("b", "second");
+    host.run("printf dirty > b").unwrap();
+    *host.session.lock().unwrap() = old;
+    host.edit("b", "different");
+    assert!(
+        host.run("touch should-not-run")
+            .unwrap_err()
+            .message
+            .contains("Missing or stale workspace baseline")
+    );
+
+    host.files.lock().unwrap().remove("b");
+    for _ in 0..2 {
+        let err = host.run("touch should-not-run").unwrap_err();
+        assert!(
+            err.message.contains("Unrecognized workspace baseline"),
+            "{err:?}"
+        );
+        assert!(host.session.lock().unwrap()["sync"].is_null());
+        assert!(host.session.lock().unwrap()["diverged_baseline"].is_object());
+    }
+    let root = host.dir.path().join("workspace");
+    assert!(!root.join("should-not-run").exists());
+    assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "dirty");
+
+    host.edit("b", "second");
+    host.edit("c", "third");
+    let result = host.run("cat b c").unwrap();
+    assert_eq!(result["result"]["stdout"], "dirtythird");
+    host.check_baseline();
+}
+
+#[test]
+fn competing_newer_generation_blocks_stale_reconcile_and_recovery() {
+    let host = Fixture::new();
+    host.edit("base", "initial");
+    host.run("true").unwrap();
+    let old = host.session.lock().unwrap().clone();
+    host.edit("b", "second");
+    host.run("printf dirty > b").unwrap();
+    *host.session.lock().unwrap() = old;
+    host.edit("b", "different");
+    let _ = host.run("false").unwrap_err();
+
+    *host.fault.lock().unwrap() = Some(Fault::BumpGenerationOnNextCas);
+    let err = host.run("touch should-not-run").unwrap_err();
+    assert_eq!(err.code, "boat_ownership");
+    assert_eq!(host.session.lock().unwrap()["generation"], json!(1));
+    assert_eq!(host.session.lock().unwrap()["sandbox_id"], json!("vm-next"));
+    assert!(!host.dir.path().join("workspace/should-not-run").exists());
+
+    assert_eq!(host.inspect(false).unwrap_err().code, "boat_ownership");
+    assert_eq!(
+        host.reconcile_ws(json!({
+            "session_id": "shared",
+            "mode": "safe_recover",
+            "expected_vm_revision": Value::Null,
+        }))
+        .unwrap_err()
+        .code,
+        "boat_ownership"
+    );
+}
+
+fn seed_stalled_submitter(host: &Fixture) -> (BoatSessionState, String, String) {
+    let stale_payload = json!({
+        "initial": false,
+        "previous": host.session.lock().unwrap()["revision"],
+        "hydration": Value::Null,
+        "rehydrate": false,
+        "files": {"b": "different"},
+        "chunks": [],
+        "deleted": [],
+    })
+    .to_string();
+    let stale_rev = digest(stale_payload.as_bytes());
+    let stale_key = format!("1x{stale_rev}");
+    fs::write(host.dir.path().join(format!("nacho-{stale_key}.json")), &stale_payload).unwrap();
+    let mut session = host.session.lock().unwrap();
+    session["sync_epoch"] = json!(1);
+    session["sync"] = json!({
+        "Applying": {
+            "since_ms": 0,
+            "revision": stale_rev,
+            "inputs": {"base": digest("initial"), "b": digest("different")},
+            "hydration_signature": Value::Null,
+        }
+    });
+    let stale_bound: BoatSessionState = decode(session.clone()).unwrap();
+    (stale_bound, stale_rev, stale_key)
+}
+
+#[test]
+fn delayed_old_submitter_is_fenced_after_third_revision_recovery() {
+    let host = Fixture::new();
+    host.edit("base", "initial");
+    host.run("true").unwrap();
+    let old = host.session.lock().unwrap().clone();
+    host.edit("b", "second");
+    host.run("printf dirty > b").unwrap();
+    *host.session.lock().unwrap() = old;
+    let (stale_bound, stale_rev, stale_key) = seed_stalled_submitter(&host);
+
+    host.edit("b", "second");
+    host.edit("c", "third");
+    let res = host.run("cat b c").unwrap();
+    assert_eq!(res["result"]["stdout"], "dirtythird");
+    assert!(!host.dir.path().join(format!("nacho-{stale_key}.json")).exists());
+    let recovered_state = host.session.lock().unwrap().clone();
+    host.check_baseline();
+
+    let cfg: BoatConfig = decode(json!({})).unwrap();
+    let err = block_on(sync::apply(
+        &host,
+        &cfg,
+        &stale_bound,
+        ("shared", &stale_rev),
+        &BTreeMap::new(),
+    ))
+    .unwrap_err();
+    assert!(
+        err.message
+            .contains("Workspace sync superseded or staging unavailable"),
+        "{err:?}"
+    );
+    assert_eq!(*host.session.lock().unwrap(), recovered_state);
+    assert_eq!(fs::read_to_string(host.dir.path().join("workspace/b")).unwrap(), "dirty");
+    assert_eq!(fs::read_to_string(host.dir.path().join("workspace/c")).unwrap(), "third");
+}
+
+fn setup_unprovable_dirty_workspace(tag: &str) -> (Fixture, String) {
+    let host = Fixture::new();
+    host.edit("base", "initial");
+    host.run("true").unwrap();
+    let root = host.dir.path().join("workspace");
+    let unknown_rev = digest(tag);
+    fs::write(
+        host.dir.path().join(".nacho-baseline.json"),
+        json!({"revision": unknown_rev, "files": {"base": "initial", "b": "second"}}).to_string(),
+    )
+    .unwrap();
+    fs::write(root.join("b"), "dirty").unwrap();
+    fs::write(root.join("notes.txt"), "vm-only").unwrap();
+    host.edit("b", "different");
+    host.edit("c", "third");
+    assert!(
+        host.run("touch should-not-run")
+            .unwrap_err()
+            .message
+            .contains("Missing or stale workspace baseline")
+    );
+    (host, unknown_rev)
+}
+
+#[test]
+fn inspect_exports_vm_edits_and_reports_concrete_conflicts() {
+    let (host, unknown_rev) = setup_unprovable_dirty_workspace("unprovable-inspect");
+    let inspected = host.inspect(true).unwrap();
+    assert_eq!(inspected["diverged"], json!(true));
+    assert_eq!(inspected["can_safe_recover"], json!(false));
+    assert_eq!(inspected["vm_revision"], json!(unknown_rev));
+    assert_eq!(inspected["vm_files"]["b"], json!("dirty"));
+    assert_eq!(inspected["vm_files"]["notes.txt"], json!("vm-only"));
+    assert_eq!(inspected["conflicts"][0]["path"], json!("b"));
+    assert_eq!(inspected["conflicts"][0]["reason"], json!("vm_dirty_conflict"));
+    assert!(host.reconcile_ws(json!({"session_id": "shared", "mode": "safe_recover"})).is_err());
+    assert!(
+        host.reconcile_ws(json!({
+            "session_id": "shared",
+            "mode": "safe_recover",
+            "expected_vm_revision": digest("wrong"),
+        }))
+        .is_err()
+    );
+}
+
+#[test]
+fn safe_recover_blocks_conflicts_and_recovers_preserving_vm_edits() {
+    let (host, unknown_rev) = setup_unprovable_dirty_workspace("unprovable-safe-recover");
+    let root = host.dir.path().join("workspace");
+    let blocked = host
+        .reconcile_ws(json!({
+            "session_id": "shared",
+            "mode": "safe_recover",
+            "expected_vm_revision": unknown_rev,
+        }))
+        .unwrap();
+    assert_eq!(blocked["ok"], json!(false));
+    assert_eq!(blocked["conflicts"][0]["path"], json!("b"));
+    assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "dirty");
+    assert!(!root.join("c").exists());
+
+    host.edit("b", "second");
+    let recovered = host
+        .reconcile_ws(json!({
+            "session_id": "shared",
+            "mode": "safe_recover",
+            "expected_vm_revision": unknown_rev,
+        }))
+        .unwrap();
+    assert_eq!(recovered["ok"], json!(true));
+    assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "dirty");
+    assert_eq!(fs::read_to_string(root.join("c")).unwrap(), "third");
+    assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "vm-only");
+    host.check_baseline();
+    assert_eq!(host.run("cat b c notes.txt").unwrap()["result"]["stdout"], "dirtythirdvm-only");
+}
+
+#[test]
+fn fresh_copy_recovery_preserves_dirty_backup_and_refuses_silent_reset() {
+    let host = Fixture::new();
+    host.edit("base", "initial");
+    host.run("true").unwrap();
+    let root = host.dir.path().join("workspace");
+    let unknown_rev = digest("unprovable-fresh-copy");
+    fs::write(
+        host.dir.path().join(".nacho-baseline.json"),
+        json!({
+            "revision": unknown_rev,
+            "files": {"base": "initial", "b": "second"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(root.join("b"), "dirty").unwrap();
+    fs::write(root.join("notes.txt"), "vm-only").unwrap();
+    host.edit("b", "different");
+
+    let refused = host
+        .reconcile_ws(json!({
+            "session_id": "shared",
+            "mode": "fresh_copy",
+            "expected_vm_revision": unknown_rev,
+            "preserve_backup": false,
+        }))
+        .unwrap();
+    assert_eq!(refused["ok"], json!(false));
+    assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "dirty");
+    assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "vm-only");
+
+    let recovered = host
+        .reconcile_ws(json!({
+            "session_id": "shared",
+            "mode": "fresh_copy",
+            "expected_vm_revision": unknown_rev,
+            "preserve_backup": true,
+        }))
+        .unwrap();
+    assert_eq!(recovered["ok"], json!(true));
+    let backup_name = Path::new(recovered["backup_path"].as_str().unwrap())
+        .file_name()
+        .unwrap()
+        .to_owned();
+    let backup_dir = host.dir.path().join(backup_name);
+    assert_eq!(
+        fs::read_to_string(backup_dir.join("workspace/b")).unwrap(),
+        "dirty"
+    );
+    assert_eq!(
+        fs::read_to_string(backup_dir.join("workspace/notes.txt")).unwrap(),
+        "vm-only"
+    );
+    assert!(backup_dir.join("baseline.json").exists());
+    assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "different");
+    assert!(!root.join("notes.txt").exists());
+    host.check_baseline();
+    assert_eq!(host.run("cat b").unwrap()["result"]["stdout"], "different");
+}
+
+#[test]
+fn reconcile_inspect_and_recovery_never_leak_credentials() {
+    let host = Fixture::new();
+    host.edit("base", "initial");
+    host.run("true").unwrap();
+    let unknown_rev = digest("secret-check");
+    fs::write(
+        host.dir.path().join(".nacho-baseline.json"),
+        json!({"revision": unknown_rev, "files": {"base": "initial"}}).to_string(),
+    )
+    .unwrap();
+    host.edit("b", "different");
+    let secret = "ngit1_super_secret_token_do_not_leak";
+    let err = host
+        .run_with_env(
+            "touch should-not-run",
+            json!({"NACHO_GIT_CAPABILITY": secret, "GITHUB_TOKEN": secret}),
+        )
+        .unwrap_err();
+    assert!(!err.message.contains(secret));
+
+    host.py_envs.lock().unwrap().clear();
+    let inspected = host.inspect(true).unwrap();
+    assert!(!inspected.to_string().contains(secret));
+
+    host.files.lock().unwrap().remove("b");
+    let zero_delta_err = host
+        .run_with_env("touch should-not-run", json!({"GITHUB_TOKEN": secret}))
+        .unwrap_err();
+    assert!(!zero_delta_err.message.contains(secret));
+
+    let recovered = host
+        .reconcile_ws(json!({
+            "session_id": "shared",
+            "mode": "safe_recover",
+            "expected_vm_revision": unknown_rev,
+        }))
+        .unwrap();
+    assert_eq!(recovered["ok"], json!(true));
+    assert!(!recovered.to_string().contains(secret));
+
+    for (op, env) in host.py_envs.lock().unwrap().iter() {
+        if op == "inspect" || op.starts_with("reconcile") {
+            assert!(
+                !env.values().any(|value| value.contains(secret)),
+                "secret leaked into {op}: {env:?}"
+            );
+        }
+    }
 }

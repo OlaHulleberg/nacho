@@ -15,6 +15,28 @@ fn item<'a>(menu: &'a Value, action_id: &str) -> &'a Value {
 }
 
 #[test]
+fn desktop_devices_opens_the_same_settings_tab_in_both_rails() {
+    let host = FakeHost::default();
+    for (size, id) in [("wide", "sidebar-profile-menu"), ("compact", "rail-more")] {
+        let root = viewport(&host, size);
+        let menu = find(&root, id).unwrap();
+        let devices = menu["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == "nav-devices")
+            .unwrap();
+        assert_eq!(devices["label"], "Devices");
+        assert_eq!(devices["service"], "service.ui.shell");
+        assert_eq!(devices["action_id"], "set_view");
+        assert_eq!(
+            devices["payload"],
+            json!({"view":"settings","tab":"devices"})
+        );
+    }
+}
+
+#[test]
 fn drawer_ignores_but_preserves_collapsed_desktop_sidebar() {
     let host = FakeHost::default();
     host.seed_session("train", "Train timetable", None);

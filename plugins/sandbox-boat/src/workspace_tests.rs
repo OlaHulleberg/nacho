@@ -365,3 +365,71 @@ fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
     }
     out
 }
+
+#[test]
+fn inspect_and_safe_recover_enforce_expected_revision_and_preserve_dirty_edits() {
+    if !python_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    let first = initial_payload(Value::Null, json!({"a.txt": "one", "b.txt": "two"}));
+    run_workspace(&root, &first, &[]).unwrap();
+    let rev = digest_hex(&first.to_string());
+    std::fs::write(root.join("b.txt"), "dirty-b").unwrap();
+    std::fs::write(root.join("extra.txt"), "vm-extra").unwrap();
+
+    let inspected = run_operation(&root, "inspect", &[("NACHO_INSPECT_CONTENTS", "1")]).unwrap();
+    assert_eq!(inspected["vm_revision"], rev);
+    assert_eq!(inspected["vm_files"]["b.txt"], "dirty-b");
+    assert_eq!(inspected["vm_files"]["extra.txt"], "vm-extra");
+
+    let bad_expected = json!({
+        "initial": false, "previous": rev, "hydration": Value::Null, "files": {"c.txt": "three"}, "deleted": [],
+        "recovery": {"mode": "safe_recover", "expected_vm_revision": digest_hex("stale"),
+                     "preserved_hashes": {}, "expected_base_hashes": {"c.txt": Value::Null}}
+    });
+    assert!(run_workspace(&root, &bad_expected, &[]).is_err());
+    assert!(!root.join("c.txt").exists());
+
+    let safe = json!({
+        "initial": false, "previous": rev, "hydration": Value::Null, "files": {"c.txt": "three"}, "deleted": [],
+        "recovery": {"mode": "safe_recover", "expected_vm_revision": rev,
+                     "preserved_hashes": {"a.txt": digest_hex("one"), "b.txt": digest_hex("two")},
+                     "expected_base_hashes": {"c.txt": Value::Null}}
+    });
+    run_workspace(&root, &safe, &[]).unwrap();
+    assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "dirty-b");
+    assert_eq!(std::fs::read_to_string(root.join("c.txt")).unwrap(), "three");
+}
+
+#[test]
+fn fresh_copy_refuses_dirty_without_backup_and_preserves_backup_atomically() {
+    if !python_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    let first = initial_payload(Value::Null, json!({"a.txt": "one", "b.txt": "two"}));
+    run_workspace(&root, &first, &[]).unwrap();
+    let rev = digest_hex(&first.to_string());
+    std::fs::write(root.join("b.txt"), "dirty-b").unwrap();
+
+    let unsafe_fresh = json!({
+        "initial": true, "previous": Value::Null, "hydration": Value::Null, "files": {"a.txt": "fresh"}, "deleted": [],
+        "recovery": {"mode": "fresh_copy", "expected_vm_revision": rev, "preserve_backup": false, "backup_name": Value::Null}
+    });
+    assert!(run_workspace(&root, &unsafe_fresh, &[]).is_err());
+    assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "dirty-b");
+
+    let fresh = json!({
+        "initial": true, "previous": Value::Null, "hydration": Value::Null, "files": {"a.txt": "fresh"}, "deleted": [],
+        "recovery": {"mode": "fresh_copy", "expected_vm_revision": rev, "preserve_backup": true, "backup_name": "workspace-recovery-test"}
+    });
+    run_workspace(&root, &fresh, &[]).unwrap();
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "fresh");
+    assert!(!root.join("b.txt").exists());
+    let backup = dir.path().join("workspace-recovery-test");
+    assert_eq!(std::fs::read_to_string(backup.join("workspace/b.txt")).unwrap(), "dirty-b");
+    assert!(backup.join("baseline.json").exists());
+}

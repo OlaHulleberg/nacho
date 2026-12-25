@@ -1,6 +1,9 @@
+mod devices;
 mod discovery;
 mod enrollment;
+mod pairing;
 pub(crate) use enrollment::{connect, connect_auto};
+pub(crate) use pairing::show_pairing_qr;
 
 use crate::api::{self, CloudflareConfig};
 use crate::cli::{self, Command};
@@ -40,6 +43,9 @@ pub(crate) async fn send(
     body: Option<Value>,
 ) -> Result<HttpResponse, HostError> {
     let mut headers = api::auth_headers(c);
+    if path == "/sync/devices" {
+        headers.insert("cache-control".into(), "no-cache".into());
+    }
     if body.is_some() {
         headers.insert("content-type".into(), "application/json".into());
     }
@@ -134,23 +140,12 @@ pub(crate) async fn dispatch(
         "enroll_existing_account" => enrollment::connect(host, input, false).await?,
         "set_worker_secret" => secret(host, input).await?,
         "sync_now" => profile_sync::run(host, &api::load_config(host).await?).await?,
-        "list_devices" | "revoke_device" | "search_threads" => {
+        "list_devices" => devices::list(host, input).await?,
+        "revoke_device" => devices::revoke(host, input).await?,
+        "search_threads" => {
             let c = api::load_config(host).await?;
-            let (path, body) = match method {
-                "list_devices" => ("/sync/devices".into(), None),
-                "revoke_device" => (
-                    "/sync/devices/revoke".into(),
-                    Some(json!({"device_id":input["device_id"]})),
-                ),
-                _ => (
-                    format!(
-                        "/sync/search?q={}",
-                        query(input["q"].as_str().ok_or_else(invalid)?)
-                    ),
-                    None,
-                ),
-            };
-            request(host, &c, &path, body).await?
+            let query = query(input["q"].as_str().ok_or_else(invalid)?);
+            request(host, &c, &format!("/sync/search?q={query}"), None).await?
         }
         _ => return Ok(None),
     };

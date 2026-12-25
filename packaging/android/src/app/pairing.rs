@@ -9,53 +9,87 @@ static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
     ))
 });
 
+pub(super) enum Pairing {
+    Welcome,
+    Alternatives,
+    Scan(scanner::Scanner),
+    Confirm { origin: String, code: String },
+}
+
 impl Bootstrap {
-    pub(super) fn welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut body = pane("welcome")
-            .px_2()
-            .py_5()
-            .gap_5()
-            .child(img(LOGO.clone()).size(px(76.)).flex_shrink_0())
-            .child(
-                col()
-                    .gap_1()
-                    .child(
-                        note("NACHO CLOUD")
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(ACCENT)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(30.))
-                            .font_weight(FontWeight::BOLD)
-                            .child("Pair this phone"),
-                    ),
-            );
-        if let Some((origin, _)) = &self.pairing {
-            return body.child(note("Check that this address matches Nacho on your desktop. Pair only with a Cloud account you trust."))
+    pub(super) fn welcome(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        if let Pairing::Scan(scanner) = &self.pairing {
+            return scanner.render(window, cx);
+        }
+        let body = self.header(window);
+        let body = match &self.pairing {
+            Pairing::Confirm { origin, .. } => body
+                .child(note("Check that this address matches Nacho on your desktop. Pair only with a Cloud account you trust."))
                 .child(col().bg(rgb(CARD)).rounded_lg().p_4().child(origin.clone()))
                 .child(button("Pair device",true,cx,Self::pair))
-                .child(button("Cancel",false,cx,Self::back));
-        }
-        body = body.child(note(
-            "Use the Nacho pairing helper on your computer to generate a one-time code. Paste it here or import a saved QR image.",
-        ));
-        if self.busy.is_none() {
-            body = body
-                .child(button("Paste pairing code", true, cx, |this, _, cx| {
+                .child(button("Cancel",false,cx,Self::back)),
+            Pairing::Alternatives if self.busy.is_none() => body
+                .child(note("Copy your one-time pairing code or save the QR image to this phone."))
+                .child(button("Paste pairing code", false, cx, |this, _, cx| {
                     if let Some(code) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         this.preview(code);
                     } else {
                         this.error = Some("Copy the pairing code first.".into());
                     }
                 }))
-                .child(button("Import QR image", false, cx, |this, _, cx| {
-                    this.pick(cx)
-                }));
-        }
-        body.child(note(
-            "Your threads and agents run in Nacho Cloud. No local workspace is required.",
-        ))
+                .child(button("Import QR image", false, cx, |this, _, cx| this.pick(cx)))
+                .child(button("Back", false, cx, Self::back).bg(rgb(BG))),
+            Pairing::Welcome if self.busy.is_none() => body
+                .child(note("On your computer, open the account menu at the bottom left of Nacho. Choose Devices → Show QR code for pairing."))
+                .child(col().gap_1()
+                    .child(button("Scan QR code", true, cx, Self::scan)
+                        .flex_row_reverse().gap_2().child(svg().path("icons/qr-code.svg").size(px(20.)).text_color(rgb(BG))))
+                    .child(button("Other ways to pair", false, cx, |this, _, _| {
+                        this.error = None;
+                        this.pairing = Pairing::Alternatives;
+                    }).bg(rgb(BG)).text_color(rgb(MUTED)))),
+            _ => body,
+        };
+        pane("welcome").items_center().px_2().child(body)
+    }
+
+    fn header(&self, window: &Window) -> Div {
+        let compact = window.viewport_size().height < px(540.);
+        let title = if matches!(self.pairing, Pairing::Alternatives) {
+            "Other ways to pair"
+        } else {
+            "Pair this phone"
+        };
+        let header = col()
+            .gap_1()
+            .child(
+                note("NACHO CLOUD")
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(ACCENT)),
+            )
+            .child(
+                div()
+                    .text_size(px(if compact { 23. } else { 29. }))
+                    .font_weight(FontWeight::BOLD)
+                    .child(title),
+            );
+        col()
+            .max_w(px(420.))
+            .flex_none()
+            .gap_5()
+            .py_5()
+            .when(compact, |c| c.gap_3().py_1())
+            .child(
+                col()
+                    .gap_4()
+                    .when(compact, |c| c.flex_row().items_center())
+                    .child(
+                        img(LOGO.clone())
+                            .size(px(if compact { 48. } else { 76. }))
+                            .flex_none(),
+                    )
+                    .child(header),
+            )
     }
 
     pub(super) fn sign_out(&self, origin: &str, cx: &mut Context<Self>) -> impl IntoElement {
@@ -103,10 +137,10 @@ impl Bootstrap {
         .detach();
     }
 
-    fn preview(&mut self, code: String) {
+    pub(super) fn preview(&mut self, code: String) {
         self.error = None;
         match Client::pairing_origin(code.trim()) {
-            Ok(origin) => self.pairing = Some((origin, code)),
+            Ok(origin) => self.pairing = Pairing::Confirm { origin, code },
             Err(e) => self.error = Some(e.to_string()),
         }
     }
@@ -115,7 +149,8 @@ impl Bootstrap {
         if self.busy.is_some() || self.storage.is_none() {
             return;
         }
-        let Some((_, code)) = self.pairing.take() else {
+        let Pairing::Confirm { code, .. } = std::mem::replace(&mut self.pairing, Pairing::Welcome)
+        else {
             return;
         };
         self.busy = Some("Connecting…");

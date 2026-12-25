@@ -210,7 +210,10 @@ async fn expanded_rail<H: Host>(
     .await;
     let views = &slots.extensions.views;
     if input.drawer {
-        let items = profile::drawer_items(input.studio, accounts, views, updates);
+        let desktop = slots.client_context.as_ref().is_some_and(|client| {
+            client.form_factor == nacho_contracts::ui::UiFormFactor::Desktop
+        });
+        let items = profile::drawer_items(input.studio, accounts, views, updates, desktop);
         return drawer::rail(input, top_ext, footer_ext, accounts, items);
     }
     let dock = profile::dock(input.studio, input.runtimes, accounts, views);

@@ -30,7 +30,7 @@ pub(super) struct Desktop {
 }
 
 impl Desktop {
-    fn new(mode: LaunchMode) -> Self {
+    pub(super) fn new(mode: LaunchMode) -> Self {
         Self {
             mode,
             transport: None,
@@ -148,6 +148,7 @@ impl NachoApp {
                         .await
                         .map_err(|e| e.to_string())?,
                 );
+                super::ephemeral::advertise(&transport).await;
                 let client = UiClient::new(transport.clone(), viewport.clone());
                 let snapshot = fetch_initial_snapshot_with_backoff(&client).await;
                 let recovery = crate::transport::recovery_notice(&transport).await;

@@ -10,7 +10,15 @@ pub(super) const SANDBOX_UI: &str = "service.ui.sandboxes";
 fn sandbox_session_method(method: &str) -> bool {
     matches!(
         method,
-        "exec" | "sleep" | "changes" | "read_bytes" | "status" | "probe_usage" | "release_workspace"
+        "exec"
+            | "sleep"
+            | "changes"
+            | "read_bytes"
+            | "status"
+            | "probe_usage"
+            | "release_workspace"
+            | "inspect_workspace"
+            | "reconcile_workspace"
     )
 }
 
@@ -244,5 +252,9 @@ mod tests {
             &json!({"namespace":"vfs:session","key":"a"}),
             false
         ));
+        for method in ["inspect_workspace", "reconcile_workspace"] {
+            assert!(!blocked("service.sandbox.boat", method, &Value::Null, false));
+            assert!(allowed("service.sandbox.boat", method));
+        }
     }
 }

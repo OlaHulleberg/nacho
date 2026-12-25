@@ -21,11 +21,17 @@ pub struct Client {
 }
 
 #[derive(Debug)]
-pub struct Error(&'static str);
+pub enum Error {
+    DeviceUnauthorized,
+    Message(&'static str),
+}
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
+        f.write_str(match self {
+            Self::DeviceUnauthorized => "Device access expired or revoked. Pair this phone again.",
+            Self::Message(message) => message,
+        })
     }
 }
 
@@ -33,7 +39,7 @@ impl std::error::Error for Error {}
 
 type Result<T> = std::result::Result<T, Error>;
 
-const INVALID_RESPONSE: Error = Error("Invalid response from Nacho Cloud.");
+const INVALID_RESPONSE: Error = Error::Message("Invalid response from Nacho Cloud.");
 
 impl Client {
     pub fn new(credentials: Credentials) -> Result<Self> {
@@ -49,9 +55,10 @@ impl Client {
         path: &str,
         client: &UiClientContext,
     ) -> Result<reqwest::RequestBuilder> {
-        let header = serde_json::to_string(client).map_err(|_| Error("Invalid UI context."))?;
+        let header =
+            serde_json::to_string(client).map_err(|_| Error::Message("Invalid UI context."))?;
         if header.len() > 512 || !header.is_ascii() {
-            return Err(Error("Invalid UI context."));
+            return Err(Error::Message("Invalid UI context."));
         }
         Ok(self
             .endpoint(method, path)
@@ -59,7 +66,11 @@ impl Client {
     }
 
     pub async fn get_ui_snapshot(&self, client: &UiClientContext) -> Result<UiSnapshot> {
-        let snapshot = http::json(self.ui_request(Method::GET, "/ui/device", client)?).await?;
+        let snapshot = http::json(
+            self.ui_request(Method::GET, "/ui/device", client)?,
+            http::Operation::Refresh,
+        )
+        .await?;
         check_snapshot(&snapshot)?;
         Ok(snapshot)
     }
@@ -73,7 +84,7 @@ impl Client {
         if let Some(version) = since {
             request = request.query(&[("since", version)]);
         }
-        let update = http::json(request).await?;
+        let update = http::json(request, http::Operation::Refresh).await?;
         if let UiUpdateRes::Snapshot { snapshot } = &update {
             check_snapshot(snapshot)?;
         }
@@ -88,7 +99,7 @@ impl Client {
         let request = self
             .ui_request(Method::POST, "/ui/device/action", client)?
             .json(req);
-        http::json_with_timeout(request, std::time::Duration::from_secs(3_600)).await
+        http::json(request, http::Operation::Action).await
     }
 }
 

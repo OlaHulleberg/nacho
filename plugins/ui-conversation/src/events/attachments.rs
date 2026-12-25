@@ -173,7 +173,7 @@ fn label(output: &Output, expired: bool) -> UiNode {
     )
 }
 
-fn utc_date(timestamp_ms: u64) -> String {
+pub(crate) fn utc_date(timestamp_ms: u64) -> String {
     let days = timestamp_ms / 86_400_000 + 719_468;
     let era = days / 146_097;
     let day = days % 146_097;

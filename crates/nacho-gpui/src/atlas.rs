@@ -3,6 +3,7 @@ mod pixels;
 
 use self::clock::{Clock, Frame, Timeline};
 use self::pixels::Layers;
+use crate::render_anim::MotionMode;
 use crate::ui_renderer::RenderCtx;
 use gpui::{
     AppContext as _, Bounds, Context, Corners, Entity, IntoElement, Pixels, Render, RenderImage,
@@ -126,10 +127,16 @@ impl Player {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe_window_activation(window, |this, _, cx| this.reset(cx))
+        cx.observe_window_activation(window, |this, _, cx| this.reschedule(cx))
             .detach();
-        cx.observe_window_visibility(window, |this, _, _, cx| this.reset(cx))
-            .detach();
+        cx.observe_window_visibility(window, |this, visibility, _, cx| {
+            if visibility.is_visible() {
+                this.reschedule(cx);
+            } else {
+                this.reset(cx);
+            }
+        })
+        .detach();
         cx.on_release_in(window, |this, window, _| this.release(window))
             .detach();
         Self {
@@ -152,6 +159,11 @@ impl Player {
         }
     }
 
+    fn reschedule(&mut self, cx: &mut Context<Self>) {
+        self.wake = None;
+        cx.notify();
+    }
+
     fn reset(&mut self, cx: &mut Context<Self>) {
         self.wake = None;
         self.clock = Clock::default();
@@ -159,20 +171,22 @@ impl Player {
     }
 
     fn advance(&mut self, visible: bool, window: &Window, cx: &mut Context<Self>) -> Frame {
-        let active = visible
-            && window.is_window_active()
-            && window.is_visible()
-            && !cx.reduce_motion()
-            && !self.activity.paused.get();
+        let mode = MotionMode::resolve(
+            visible && window.is_visible() && !self.activity.paused.get(),
+            window.is_window_active(),
+            cx.reduce_motion(),
+        );
         if self.generation != self.activity.generation.get() {
             self.clock = Clock::default();
             self.generation = self.activity.generation.get();
         }
         let now = Instant::now();
-        let (frame, next) = self.clock.sample(&self.timeline, now, active);
+        let (frame, next) = self.clock.sample(&self.timeline, now, mode);
         if self.wake.as_ref().map(|w| w.0) != next {
             self.wake = next.map(|at| {
-                let timer = cx.background_executor().timer(at.duration_since(now));
+                let timer = cx
+                    .background_executor()
+                    .timer(at.saturating_duration_since(now));
                 (
                     at,
                     cx.spawn(async move |this, cx| {

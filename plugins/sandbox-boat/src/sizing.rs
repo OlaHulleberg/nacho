@@ -68,6 +68,33 @@ pub(crate) async fn try_hot_session<H: Host>(
     Ok(Some(existing))
 }
 
+pub(crate) async fn ensure_existing_session_ready<H: Host>(
+    host: &H,
+    cfg: &mut BoatConfig,
+    req: &SessionReadyReq<'_>,
+) -> Result<ReadySession, HostError> {
+    let existing = store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, req.session_id)
+        .await?
+        .ok_or_else(|| HostError::new("boat_missing", "Workspace session unavailable"))?;
+    if existing.generation != cfg.generation {
+        return Err(HostError::new(
+            "boat_ownership",
+            "Workspace generation mismatch",
+        ));
+    }
+    let desired = tier_to_machine(req.compute_tier, &cfg.machine_type);
+    let intent = TierIntent {
+        requested: req.compute_tier,
+        candidates: candidate_machines(desired, &cfg.available_machine_types),
+    };
+    let scope = Scope::new(host, cfg, Some(req.session_id)).await?;
+    let record = scope
+        .inspect(host, cfg, &existing.sandbox_id)
+        .await?
+        .ok_or_else(|| HostError::new("boat_missing", "Workspace VM unavailable"))?;
+    reuse_or_resize_session(host, cfg, existing, req, (&record, &intent)).await
+}
+
 pub(crate) async fn ensure_session_ready<H: Host>(
     host: &H,
     cfg: &mut BoatConfig,

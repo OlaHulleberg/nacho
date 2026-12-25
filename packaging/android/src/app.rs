@@ -2,6 +2,8 @@ mod backend;
 mod controls;
 mod ime;
 mod pairing;
+mod scanner;
+use pairing::Pairing;
 
 use crate::device;
 use backend::DeviceBackend;
@@ -38,13 +40,14 @@ pub fn open(cx: &mut App, storage: Option<PathBuf>) {
 
 struct Session {
     view: Entity<NachoApp>,
+    _revocation: Task<()>,
     origin: String,
 }
 
 struct Bootstrap {
     runtime: Arc<Runtime>,
     storage: Option<PathBuf>,
-    pairing: Option<(String, String)>,
+    pairing: Pairing,
     session: Option<Session>,
     confirm_logout: bool,
     focus: FocusHandle,
@@ -63,7 +66,7 @@ impl Bootstrap {
         let mut app = Self {
             runtime: Arc::new(runtime),
             storage,
-            pairing: None,
+            pairing: Pairing::Welcome,
             session: None,
             confirm_logout: false,
             focus: cx.focus_handle(),
@@ -110,29 +113,57 @@ impl Bootstrap {
                 Some("Could not save login. Revoke this device on desktop and pair again.".into());
             return;
         }
-        let backend = Arc::new(DeviceBackend(client));
+        let (revocation, rejected) = device::Revocation::channel();
+        let backend = Arc::new(DeviceBackend { client, revocation });
         let view = cx.new(|cx| NachoApp::with_backend(self.runtime.clone(), backend, window, cx));
         self.session = Some(Session {
+            _revocation: Self::observe_revocation(view.entity_id(), rejected, window, cx),
             view,
             origin: credentials.origin,
         });
     }
 
+    fn observe_revocation(
+        id: EntityId,
+        rejected: tokio::sync::oneshot::Receiver<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn_in(window, async move |view, cx| {
+            if rejected.await.is_err() {
+                return;
+            }
+            let _ = view.update_in(cx, |this, window, cx| {
+                if this
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.view.entity_id() == id)
+                {
+                    this.logout(window, cx);
+                    this.error.get_or_insert_with(|| {
+                        "Device access expired or revoked. Pair this phone again.".into()
+                    });
+                    cx.notify();
+                }
+            });
+        })
+    }
+
     fn logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.session = None;
+        self.confirm_logout = false;
+        self.error = None;
+        gpui_mobile::hide_keyboard();
         if let Some(root) = &self.storage
             && device::forget(root).is_err()
         {
             self.error = Some("Could not erase login. Clear storage in Android settings.".into());
-            return;
         }
-        self.session = None;
-        self.confirm_logout = false;
-        self.error = None;
         self.focus.focus(window, cx);
     }
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pairing = None;
+        self.reset_pairing(window);
         self.error = None;
         self.confirm_logout = self.session.is_some() && !self.confirm_logout;
         self.focus.focus(window, cx);
