@@ -327,7 +327,42 @@ fn select(host: &DecisionHost, request_id: &str, step_id: &str, option_id: &str)
     )
 }
 
+mod cards;
 mod questions;
+
+#[test]
+fn projected_questionnaire_submits_all_pages_to_its_runtime_in_one_action() {
+    let host = DecisionHost::default();
+    let pending = invoke(&host, "s1", "ask_user", ask_args());
+    let id = pending.pending.unwrap().request_id;
+    {
+        let mut kv = host.kv.lock().unwrap();
+        let record = kv.remove(&("decisions".to_owned(), crate::store::record_key(&id))).unwrap();
+        kv.insert(
+            (crate::projection::NAMESPACE.to_owned(), id.clone()),
+            json!({"runtime_id": "remote", "root_session_id": "s1", "decision": record}),
+        );
+    }
+    let surface = render(&host, "composer_top");
+    let form = &surface["root"]["children"][0]["children"][0]["style"]["local_form"];
+    assert_eq!(form["pages"].as_array().unwrap().len(), 3);
+    assert!(host.decision_actions.lock().unwrap().is_empty());
+    let mut payload = form["submit"]["payload"].clone();
+    payload["answers"] = json!([
+        {"step_id":"scope", "selected":["linux"]},
+        {"step_id":"targets", "selected":["deb"]},
+        {"step_id":"notes", "text":"Ready"}
+    ]);
+    let response = ui_action(&host, form["submit"]["action_id"].as_str().unwrap(), payload.clone());
+    assert_eq!(response["ok"], true);
+    let actions = host.decision_actions.lock().unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0]["runtime_id"], "remote");
+    assert_eq!(actions[0]["decision_id"], id);
+    assert_eq!(actions[0]["action_id"], "resolve");
+    assert_eq!(actions[0]["payload"], payload);
+    assert!(host.loop_resolutions.lock().unwrap().is_empty());
+}
 
 #[test]
 fn cancelling_session_cancels_open_decisions_and_rejects_stale_answers() {
@@ -349,4 +384,32 @@ fn cancelling_session_cancels_open_decisions_and_rejects_stale_answers() {
     assert_eq!(stale["ok"], false);
     assert_eq!(render(&host, "composer_top"), Value::Null);
     assert!(host.loop_resolutions.lock().unwrap().is_empty());
+}
+
+#[test]
+fn dismissing_one_question_resumes_only_its_bound_tool_once() {
+    for (action, status) in [("cancel", "cancelled"), ("decline", "rejected")] {
+        let host = DecisionHost::default();
+        let pending = invoke(&host, "s1", "ask_user", ask_args());
+        let id = pending.pending.unwrap().request_id;
+        invoke_with_call_id(&host, "s1", "ask_user", ask_args(), "other");
+        let resolve = || {
+            run(api::dispatch(
+                &host,
+                services::DECISIONS,
+                "resolve",
+                json!({"request_id":id,"action_id":action}),
+            ))
+        };
+        assert_eq!(resolve().unwrap()["status"], status);
+        assert!(resolve().is_err());
+        let list = list_decisions(&host, Some("s1"), false);
+        assert_eq!(list["decisions"].as_array().unwrap().len(), 1);
+        assert_eq!(list["decisions"][0]["request"]["tool"]["call_id"], "other");
+        let calls = host.loop_resolutions.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["call_id"], "call-ask");
+        assert_eq!(calls[0]["result"]["ok"], false);
+        assert!(host.sent_threads.lock().unwrap().is_empty());
+    }
 }

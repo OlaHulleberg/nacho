@@ -1,0 +1,351 @@
+use super::*;
+use crate::{store, tasks, tools};
+use nacho_contracts::orchestration::WorkState;
+
+#[test]
+fn only_wait_thread_offers_waiting() {
+    let defs = tools::tool_defs();
+    for name in ["delegate_task", "launch_thread", "send_to_thread"] {
+        let def = defs.iter().find(|def| def.name == name).unwrap();
+        let args = &def.parameters["properties"];
+        assert!(args.get("mode").is_none() && args.get("wait").is_none());
+    }
+    assert!(defs.iter().any(|def| def.name == "wait_thread"));
+}
+
+#[test]
+fn legacy_wait_mode_still_spawns_and_wakes_an_idle_parent() {
+    let host = FakeHost::with_executor();
+    let result = invoke(
+        &host,
+        "idle",
+        "delegate_task",
+        json!({"task":"Review", "mode":"wait", "provider_id":"mock"}),
+    );
+    let task = &result["task"];
+    assert_eq!(task["work_state"], "working");
+    assert_eq!(task["delivered"], false);
+    assert!(task["summary"].is_null());
+    assert!(host.run_turns.lock().unwrap().is_empty());
+    assert_eq!(host.spawn_calls.lock().unwrap().len(), 1);
+    flush(&host);
+    let turns = host.run_turns.lock().unwrap();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0].session_id, task["child_session_id"]);
+    assert_eq!(turns[1].session_id, "idle");
+    assert!(turns[1].prompt.contains("Handled: Review"));
+}
+
+#[test]
+fn only_a_settled_parent_wait_consumes_the_child_notification() {
+    let host = FakeHost::with_executor();
+    host.running_sessions.lock().unwrap().push("busy".into());
+    let result = invoke(&host, "busy", "delegate_task", json!({"task":"Design"}));
+    let child = &result["task"]["child_session_id"];
+    let wait = |caller| {
+        invoke(
+            &host,
+            caller,
+            "wait_thread",
+            json!({"thread_id": child, "timeout_ms": 1}),
+        )
+    };
+    assert_eq!(wait("busy")["settled"], false);
+    flush(&host);
+    assert_eq!(host.run_turns.lock().unwrap().len(), 1);
+    assert_eq!(wait("other")["settled"], true);
+    assert_eq!(
+        run(store::load_pending_wakeups(&host, "busy"))
+            .unwrap()
+            .len(),
+        1
+    );
+    let waited = wait("busy");
+    assert_eq!(waited["settled"], true);
+    assert_eq!(waited["summary"], "Handled: Design");
+    assert!(
+        run(store::load_pending_wakeups(&host, "busy"))
+            .unwrap()
+            .is_empty()
+    );
+    host.running_sessions.lock().unwrap().clear();
+    run(tasks::on_session_done(&host, "busy"));
+    flush(&host);
+    assert_eq!(host.run_turns.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn missing_or_rejecting_executor_never_runs_a_child_inline() {
+    for enabled in [false, true] {
+        let host = FakeHost::default();
+        *host.spawn_enabled.lock().unwrap() = enabled;
+        *host.reject_spawn.lock().unwrap() = true;
+        let error = run(api::dispatch(
+            &host,
+            services::ORCHESTRATION,
+            "delegate_task",
+            json!({"parent_session_id":"root", "task":"Work", "mode":"wait"}),
+        ))
+        .unwrap_err();
+        assert!(host.run_turns.lock().unwrap().is_empty());
+        let tasks = run(store::list_tasks(&host)).unwrap();
+        if enabled {
+            assert_eq!(error.code, "spawn_failed");
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].work_state, WorkState::Failed);
+            assert!(tasks[0].delivered);
+        } else {
+            assert_eq!(error.code, "spawn_unavailable");
+            assert!(tasks.is_empty());
+            assert!(host.sessions.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn explicit_wait_covers_a_queued_launch_and_mailbox_wake() {
+    let host = FakeHost::with_executor();
+    let launched = invoke(
+        &host,
+        "root",
+        "launch_thread",
+        json!({"title":"Plan", "message":"Go", "mode":"wait"}),
+    );
+    let id = &launched["session"]["id"];
+    let wait = || {
+        invoke(
+            &host,
+            "root",
+            "wait_thread",
+            json!({"thread_id":id,"timeout_ms":1}),
+        )
+    };
+    assert_eq!(wait()["settled"], false);
+    assert!(host.run_turns.lock().unwrap().is_empty());
+    flush(&host);
+    assert_eq!(wait()["summary"], "Handled: Go");
+    invoke(
+        &host,
+        "root",
+        "send_to_thread",
+        json!({"thread_id":id,"message":"Update","wait":true}),
+    );
+    assert_eq!(wait()["settled"], false);
+    assert_eq!(host.run_turns.lock().unwrap().len(), 1);
+    flush(&host);
+    assert_eq!(wait()["settled"], true);
+    assert_eq!(host.run_turns.lock().unwrap().len(), 2);
+}
+
+fn model_notices(host: &FakeHost, parent: &str) -> Value {
+    run(crate::mailbox::add_notice(
+        host,
+        json!({"session_id":parent,"notices":["existing"]}),
+    ))
+    .unwrap()["notices"]
+        .clone()
+}
+
+fn check_sibling_notice(host: &FakeHost, parent: &str, first: &Value, second: &Value) {
+    let notices = model_notices(host, parent);
+    assert_eq!(notices[0], "existing");
+    let text = notices[1].as_str().unwrap();
+    for task in [&first["task"], &second["task"]] {
+        assert!(text.contains(task["task_id"].as_str().unwrap()));
+        assert!(text.contains(task["child_session_id"].as_str().unwrap()));
+    }
+    assert!(text.contains("completed") && text.contains("failed") && text.contains("task_status"));
+    assert!(!text.contains("private result"));
+    assert_eq!(model_notices(host, parent), json!(["existing"]));
+}
+
+#[test]
+fn live_reminder_batches_siblings_and_only_parent_reads_cancel_the_fallback() {
+    let host = FakeHost::with_executor();
+    let parent = "live";
+    host.running_sessions.lock().unwrap().push(parent.into());
+    let first = invoke(
+        &host,
+        parent,
+        "delegate_task",
+        json!({"task":"private result"}),
+    );
+    let second = invoke(&host, parent, "delegate_task", json!({"task":"Review"}));
+    let failed_child = second["task"]["child_session_id"].as_str().unwrap();
+    host.provider_fail_sessions
+        .lock()
+        .unwrap()
+        .insert(failed_child.into());
+    assert_eq!(model_notices(&host, parent), json!(["existing"]));
+    flush(&host);
+    let events = host.events.lock().unwrap()[parent].clone();
+    assert_eq!(events[2].payload["work_state"], "result_available");
+    assert_eq!(events[3].payload["work_state"], "failed");
+    assert_eq!(model_notices(&host, "other"), json!(["existing"]));
+    check_sibling_notice(&host, parent, &first, &second);
+    let args = json!({"task_id":first["task"]["task_id"]});
+    invoke(&host, "other", "task_status", args.clone());
+    assert_eq!(
+        run(store::load_pending_wakeups(&host, parent))
+            .unwrap()
+            .len(),
+        2
+    );
+    let read = invoke(&host, parent, "task_status", args);
+    assert_eq!(read["task"]["summary"], "Handled: private result");
+    run(tasks::on_session_done(&host, parent));
+    flush(&host);
+    host.running_sessions.lock().unwrap().clear();
+    flush(&host);
+    let turns = host.run_turns.lock().unwrap();
+    assert_eq!(turns.len(), 3);
+    assert!(turns[2].prompt.contains("Provider request failed"));
+    assert!(!turns[2].prompt.contains("private result"));
+    assert!(
+        run(store::load_pending_wakeups(&host, parent))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn stale_receipts_do_not_clear_followup_results() {
+    let host = FakeHost::with_executor();
+    let parent = "followup";
+    host.running_sessions.lock().unwrap().push(parent.into());
+    let result = invoke(&host, parent, "delegate_task", json!({"task":"First"}));
+    let child = result["task"]["child_session_id"].as_str().unwrap();
+    flush(&host);
+    let previous = run(store::find_by_child_session(&host, child))
+        .unwrap()
+        .unwrap();
+    let entries = run(store::load_pending_wakeups(&host, parent)).unwrap();
+    assert!(
+        model_notices(&host, parent)[1]
+            .as_str()
+            .unwrap()
+            .contains("completed")
+    );
+    assert!(!run(store::set_reminded(&host, &entries[0], true)));
+    run(tasks::sync_task_on_turn_start(&host, child));
+    run(tasks::sync_task_on_session_done(
+        &host,
+        child,
+        &json!({"answer":"Second"}),
+    ));
+    run(tasks::acknowledge_result(&host, parent, &previous));
+    assert!(
+        model_notices(&host, parent)[1]
+            .as_str()
+            .unwrap()
+            .contains("completed")
+    );
+    let result = invoke(&host, parent, "wait_thread", json!({"thread_id":child}));
+    assert_eq!(result["summary"], "Second");
+    assert!(
+        run(store::load_pending_wakeups(&host, parent))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn cancellation_is_visible_without_waking_or_restarting_the_parent() {
+    let host = FakeHost::with_executor();
+    let parent = "cancelled";
+    let task = invoke(&host, parent, "delegate_task", json!({"task":"Stop"}));
+    let args = json!({"task_id":task["task"]["task_id"]});
+    let _: Value = call_orch(&host, "task_cancel", args);
+    run(tasks::on_session_done(&host, parent));
+    flush(&host);
+    assert!(host.run_turns.lock().unwrap().is_empty());
+    assert!(
+        model_notices(&host, parent)[1]
+            .as_str()
+            .unwrap()
+            .contains("cancelled")
+    );
+    assert_eq!(model_notices(&host, parent), json!(["existing"]));
+}
+
+#[test]
+fn rejected_wake_releases_the_live_reminder_and_read_prevents_a_retry() {
+    let host = FakeHost::with_executor();
+    let parent = "admission-race";
+    host.fail_sessions.lock().unwrap().insert(parent.into());
+    let result = invoke(&host, parent, "delegate_task", json!({"task":"Review"}));
+    flush(&host);
+    assert_eq!(host.run_turns.lock().unwrap().len(), 2);
+    host.fail_sessions.lock().unwrap().clear();
+    let notice = model_notices(&host, parent);
+    assert!(notice[1].as_str().unwrap().contains("completed"));
+    invoke(
+        &host,
+        parent,
+        "task_status",
+        json!({"task_id":result["task"]["task_id"]}),
+    );
+    flush(&host);
+    assert_eq!(host.run_turns.lock().unwrap().len(), 2);
+    assert_eq!(model_notices(&host, parent), json!(["existing"]));
+}
+
+#[test]
+fn legacy_pending_entries_and_tasks_are_acknowledged_without_rewriting_the_record() {
+    let host = FakeHost::with_executor();
+    let parent = "legacy";
+    host.running_sessions.lock().unwrap().push(parent.into());
+    let result = invoke(&host, parent, "delegate_task", json!({"task":"Review"}));
+    flush(&host);
+    let id = result["task"]["task_id"].as_str().unwrap();
+    let mut kv = host.kv.lock().unwrap();
+    let raw = kv
+        .get_mut(&("orchestration_tasks".into(), id.into()))
+        .unwrap();
+    raw.as_object_mut().unwrap().remove("isolation");
+    raw["extension"] = json!(42);
+    let revision = raw["updated_seq"].as_u64().unwrap();
+    kv.retain(|(ns, _), _| ns != "orchestration_pending");
+    kv.insert(
+        (
+            "orchestration_pending".into(),
+            format!("pending_wakeups:{parent}:{id}"),
+        ),
+        json!({"task_id":id, "updated_seq":revision}),
+    );
+    drop(kv);
+    assert!(
+        model_notices(&host, parent)[1]
+            .as_str()
+            .unwrap()
+            .contains(id)
+    );
+    invoke(&host, parent, "task_status", json!({"task_id":id}));
+    assert!(
+        run(store::load_pending_wakeups(&host, parent))
+            .unwrap()
+            .is_empty()
+    );
+    let kv = host.kv.lock().unwrap();
+    let raw = &kv[&("orchestration_tasks".into(), id.into())];
+    assert_eq!(raw["delivered"], true);
+    assert_eq!(raw["extension"], 42);
+}
+
+#[test]
+fn cancelling_a_subtree_never_enqueues_mail_for_its_cancelled_parent() {
+    let host = FakeHost::with_executor();
+    let task = invoke(&host, "tree", "delegate_task", json!({"task":"Parent"}));
+    let child = task["task"]["child_session_id"].as_str().unwrap();
+    invoke(&host, child, "delegate_task", json!({"task":"Child"}));
+    let result = invoke(
+        &host,
+        "tree",
+        "task_cancel",
+        json!({"task_id":task["task"]["task_id"]}),
+    );
+    assert_eq!(result["cancelled_descendants"], 1);
+    flush(&host);
+    assert!(run(store::list_pending_parents(&host)).unwrap().is_empty());
+    assert!(host.run_turns.lock().unwrap().is_empty());
+}

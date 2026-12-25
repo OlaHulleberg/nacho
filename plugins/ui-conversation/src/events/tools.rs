@@ -5,9 +5,11 @@ use serde_json::{Value, json};
 use crate::nodes::{self, Action};
 
 use super::tool_icons::{self, Icon};
-use super::{ToolIndex, ToolResult, execution};
+use super::{ToolIndex, ToolResult, execution, web};
 
 pub(super) fn tool_call(event: &SessionEvent, tools: &ToolIndex) -> UiNode {
+    let revised = revised_call(event, tools);
+    let event = revised.as_ref().unwrap_or(event);
     let name = tool_name(event);
     let id = if execution::is_exec(name) {
         execution::card_id(event)
@@ -26,8 +28,13 @@ pub(super) fn tool_call(event: &SessionEvent, tools: &ToolIndex) -> UiNode {
         children.push(preview);
     }
     children.extend(tool_body(event, name, result));
+    if event.payload["source"] == "external" {
+        children.extend(activity_details(event, &id, result.is_none()));
+    }
     let (icon, title) = header(event, name, result);
-    let subtitle = tool_subtitle(event, name, result).filter(|text| *text != title);
+    let subtitle = tool_subtitle(event, name, result)
+        .or_else(|| event.payload["progress"].as_str().map(str::to_owned))
+        .filter(|text| *text != title);
     let collapsible = UiNode::Collapsible {
         id: id.clone(),
         title,
@@ -41,6 +48,10 @@ pub(super) fn tool_call(event: &SessionEvent, tools: &ToolIndex) -> UiNode {
     };
     let collapsible = super::stamp(event, collapsible);
     let links = spawned_thread_links(name, result, &id);
+    with_links(collapsible, links)
+}
+
+fn with_links(collapsible: UiNode, links: Vec<UiNode>) -> UiNode {
     if links.is_empty() {
         return collapsible;
     }
@@ -65,18 +76,51 @@ pub(super) fn tool_call(event: &SessionEvent, tools: &ToolIndex) -> UiNode {
     )
 }
 
+pub(super) fn revised_call(event: &SessionEvent, tools: &ToolIndex) -> Option<SessionEvent> {
+    tools.revisions.get(&event.seq).map(|fields| {
+        let mut updated = event.clone();
+        for (&key, &value) in fields {
+            updated.payload[key] = value.clone();
+        }
+        if let Some(text) = tools.streamed.get(&event.seq) {
+            updated.payload["output"] = json!(text);
+        }
+        updated
+    })
+}
+
+fn activity_details(event: &SessionEvent, id: &str, live: bool) -> Vec<UiNode> {
+    let mut nodes = Vec::new();
+    let v = &event.payload;
+    let images = [&v["content"], &v["output"], &v["output"]["content"]];
+    for (i, b) in images
+        .into_iter()
+        .find_map(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if let Some(image) = super::activity::image(&format!("{id}-image-{i}"), b) {
+            nodes.push(image);
+        }
+    }
+    if live && let Some(text) = v["output"].as_str().filter(|s| !s.is_empty()) {
+        nodes.push(UiNode::Code {
+            value: text.into(),
+            language: None,
+        });
+    }
+    nodes
+}
+
 fn tool_body(event: &SessionEvent, name: &str, result: Option<&ToolResult>) -> Vec<UiNode> {
     if execution::is_exec(name) {
         return execution::body(event, name, result);
     }
+    if web::is_web(name) {
+        return web::body(event, name, result);
+    }
     let mut children = match result {
-        Some(item) if name == "web_search" && is_ok(item) && !item.output.trim().is_empty() => {
-            vec![UiNode::Markdown {
-                id: format!("web-search-{}", event.seq),
-                content: item.output.clone(),
-                stream_smooth: false,
-            }]
-        }
         Some(item) => output(item),
         None => Vec::new(),
     };
@@ -215,6 +259,13 @@ fn header(event: &SessionEvent, name: &str, result: Option<&ToolResult>) -> (Ico
     if execution::is_exec(name) {
         return execution::header(event, name);
     }
+    if web::is_web(name) {
+        return web::header(event, name);
+    }
+    if name == "call_mcp_tool" {
+        let title = mcp_wrapper_tool(event).unwrap_or_else(|| raw_name(event));
+        return (tool_icons::EXTENSION, title.to_owned());
+    }
     let Some(icon) = tool_icons::lookup(name) else {
         let raw = raw_name(event);
         let icon = if name != raw || raw.starts_with("mcp_") {
@@ -238,8 +289,7 @@ fn header(event: &SessionEvent, name: &str, result: Option<&ToolResult>) -> (Ico
             return (icon, title);
         }
         "list_files" | "plugin_load_file" => arg_str(event, "path"),
-        "search_files" | "web_search" | "list_threads" => arg_str(event, "query"),
-        "web_fetch" => arg_str(event, "url").and_then(page_target),
+        "search_files" | "list_threads" => arg_str(event, "query"),
         "ask_user" | "launch_thread" | "swarm_title" => arg_str(event, "title"),
         "delegate_task" => arg_str(event, "title").or_else(|| arg_str(event, "task")),
         "orchestrator_capabilities" => arg_str(event, "search"),
@@ -268,14 +318,6 @@ fn header(event: &SessionEvent, name: &str, result: Option<&ToolResult>) -> (Ico
     (icon, title)
 }
 
-fn page_target(url: &str) -> Option<&str> {
-    let address = url.split(['?', '#']).next()?;
-    let address = address.split_once("://").map_or(address, |(_, rest)| rest);
-    let authority = address.split('/').next()?;
-    let start = authority.rfind('@').map_or(0, |index| index + 1);
-    address.get(start..).filter(|text| !text.is_empty())
-}
-
 fn relative_path(path: &str) -> &str {
     let trimmed = path.trim();
     trimmed.strip_prefix("./").unwrap_or(trimmed)
@@ -298,6 +340,14 @@ fn tool_subtitle(
     }
     if execution::is_exec(name) {
         return execution::subtitle(result?);
+    }
+    if web::is_web(name) {
+        return web::subtitle(event, name, result);
+    }
+    if name == "call_mcp_tool"
+        && let Some(server) = mcp_wrapper_server(event)
+    {
+        return Some(server.to_owned());
     }
     let item = result?;
     if !item.summary.is_empty() {
@@ -343,6 +393,44 @@ fn raw_name(event: &SessionEvent) -> &str {
                 "Unknown tool"
             }
         })
+}
+
+pub(super) fn mcp_wrapper_server(event: &SessionEvent) -> Option<&str> {
+    let args = &event.payload["arguments"];
+    let meta = &event.payload["metadata"];
+    [
+        &args["ServerName"],
+        &args["serverName"],
+        &args["server_name"],
+        &args["server"],
+        &meta["ServerName"],
+        &meta["serverName"],
+        &meta["server_name"],
+        &meta["server"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+}
+
+fn mcp_wrapper_tool(event: &SessionEvent) -> Option<&str> {
+    let args = &event.payload["arguments"];
+    [&args["ToolName"], &args["toolName"], &args["tool_name"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+}
+
+pub(super) fn is_bound_mcp_wrapper(event: &SessionEvent) -> bool {
+    if event.payload["source"] != "external" {
+        return false;
+    }
+    matches!(
+        tool_name(event),
+        "call_mcp_tool" | "list_resources" | "read_resource"
+    ) && mcp_wrapper_server(event) == Some("nacho")
 }
 
 pub(super) fn tool_name(event: &SessionEvent) -> &str {

@@ -53,6 +53,21 @@ pub(super) const TOOL: Icon = icon(
     'T',
     "M14 5a4 4 0 0 1-5 5l-4 4a2 2 0 0 1-3-3l4-4a4 4 0 0 1 5-5L8.5 4.5l3 3Z",
 );
+pub(super) const WEB_FETCH: Icon = icon(
+    "Open page",
+    'G',
+    "M14.5 8a6.5 6.5 0 1 1-13 0 6.5 6.5 0 1 1 13 0ZM8 1.5q-5.5 6.5 0 13 5.5-6.5 0-13ZM1.5 8h13",
+);
+pub(super) const WEB_SEARCH: Icon = icon(
+    "Search web",
+    'Q',
+    "M14.5 8a6.5 6.5 0 1 1-13 0 6.5 6.5 0 1 1 13 0ZM11 5 9 9l-4 2 2-4Z",
+);
+pub(super) const WEB_FIND: Icon = icon(
+    "Find in page",
+    'S',
+    "M11.5 6.5a5 5 0 1 1-10 0 5 5 0 1 1 10 0ZM10 10l4.5 4.5",
+);
 
 pub(super) fn lookup(name: &str) -> Option<Icon> {
     ICONS
@@ -102,22 +117,8 @@ const ICONS: &[(&str, Icon)] = &[
             "M11.5 6.5a5 5 0 1 1-10 0 5 5 0 1 1 10 0ZM10 10l4.5 4.5",
         ),
     ),
-    (
-        "web_fetch",
-        icon(
-            "Fetch page",
-            'G',
-            "M14.5 8a6.5 6.5 0 1 1-13 0 6.5 6.5 0 1 1 13 0ZM8 1.5q-5.5 6.5 0 13 5.5-6.5 0-13ZM1.5 8h13",
-        ),
-    ),
-    (
-        "web_search",
-        icon(
-            "Search web",
-            'Q',
-            "M14.5 8a6.5 6.5 0 1 1-13 0 6.5 6.5 0 1 1 13 0ZM11 5 9 9l-4 2 2-4Z",
-        ),
-    ),
+    ("web_fetch", WEB_FETCH),
+    ("web_search", WEB_SEARCH),
     (
         "ask_user",
         icon(

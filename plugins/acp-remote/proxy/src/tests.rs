@@ -365,7 +365,7 @@ for line in sys.stdin:
             .await
             .unwrap();
     let _ = std::fs::remove_file(&marker);
-    assert_eq!(answer, "recovered");
+    assert_eq!(answer.answer, "recovered");
     let mut saw_restart = false;
     while let Ok(val) = rx.try_recv() {
         if val.get("detail").and_then(serde_json::Value::as_str) == Some("Restarting Mock ACP...") {
@@ -426,12 +426,21 @@ for line in sys.stdin:
     std::fs::remove_file(marker).unwrap();
 }
 
+mod agent_only;
+mod catalog;
+mod compaction;
+#[cfg(unix)]
+mod events;
+#[cfg(unix)]
+mod interactions;
+#[cfg(unix)]
+mod prompt_steering;
+mod questions;
+#[cfg(unix)]
+mod reconnect;
 mod standby_pool;
 #[cfg(unix)]
 mod steering;
-mod questions;
-mod agent_only;
-mod compaction;
 
 #[tokio::test]
 async fn acp_prompts_prefix_only_session_new_not_open_or_loaded_sessions() {
@@ -448,7 +457,7 @@ for line in sys.stdin:
     elif method == "session/prompt":
         text = phase + ":" + msg["params"]["prompt"][0]["text"]
         update = {"sessionUpdate":"agent_message_chunk","content":{"text":text}}
-        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":update}}))
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ext","update":update}}))
         result = {"stopReason":"end_turn"}
         phase = "open"
     print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":result}), flush=True)
@@ -463,7 +472,7 @@ for line in sys.stdin:
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let (_cancel, rx) = tokio::sync::oneshot::channel();
         let answer = acp_stdio::run_acp_stdio(&state, &req, &tx, rx).await.unwrap();
-        assert_eq!(answer, expected);
+        assert_eq!(answer.answer, expected);
         req.fresh = false;
         req.turn_id += 1;
     }

@@ -153,6 +153,7 @@ async fn ask_user(kernel: &Kernel) -> Result<InvokeToolRes, Box<dyn Error>> {
 
 fn pending_checkpoint(request_id: String) -> LoopCheckpoint {
     LoopCheckpoint {
+        stop: None,
         session_id: "s1".to_owned(),
         turn_id: 1,
         step: 0,
@@ -386,8 +387,68 @@ async fn ask_user_questionnaire_flows_through_for_you_and_resumes_loop()
     verify_resolved(&kernel).await
 }
 
+#[path = "decisions/local_form.rs"]
+mod local_form;
+
 #[derive(serde::Deserialize)]
 struct ListDecisionsResp {
     #[serde(default)]
     decisions: Vec<nacho_contracts::decision::DecisionRecord>,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_approval_cards_preserve_always_as_primary_and_once_as_secondary()
+-> Result<(), Box<dyn Error>> {
+    let kernel = setup_kernel().await?;
+    let params = |id: &str, action: &str| {
+        json!({"session_id":"s1","params":{
+            "request_id":id,"action":action,"dialog":{"title":"Tool approval","summary":"Edit notes",
+                "kind":{"kind":"approval","actions":[
+                    {"id":"always","style":"primary","accepted":true,"label":"Allow Always"},
+                    {"id":"once","style":"secondary","accepted":true,"label":"Allow Once"},
+                    {"id":"deny","style":"secondary","accepted":false,"label":"Decline"}]}}
+        }})
+    };
+    for choice in ["always", "once", "deny"] {
+        let create = params(choice, "create");
+        let new: Value = call_json(&kernel, services::DECISIONS, "external", &create).await?;
+        assert_eq!(new["status"], "pending");
+        kernel.drain_events().await;
+        let snapshot: Value =
+            call_json(&kernel, services::UI, "get_snapshot", &Value::Null).await?;
+        let req_id = format!("external-{choice}");
+        let always = button(&snapshot, &format!("decision-{req_id}-always"))
+            .ok_or("Missing primary approval")?;
+        let once = button(&snapshot, &format!("decision-{req_id}-once"))
+            .ok_or("Missing one-shot approval")?;
+        assert_eq!(always["label"], "Allow Always");
+        assert_eq!(always["variant"], "primary");
+        assert_eq!(once["label"], "Allow Once");
+        assert_eq!(once["variant"], "secondary");
+        let selected =
+            button(&snapshot, &format!("decision-{req_id}-{choice}")).ok_or("Missing approval")?;
+        let req = action(services::DECISIONS, "resolve", selected["payload"].clone());
+        let res = ui_dispatch(&kernel, req).await?;
+        assert!(res.ok, "{res:?}");
+        let resolved: Value = call_json(
+            &kernel,
+            services::DECISIONS,
+            "external",
+            &params(choice, "status"),
+        )
+        .await?;
+        assert_eq!(resolved["action_id"], choice);
+    }
+    Ok(())
+}
+
+fn button<'a>(node: &'a Value, id: &str) -> Option<&'a Value> {
+    if node["id"] == id {
+        return Some(node);
+    }
+    match node {
+        Value::Object(obj) => obj.values().find_map(|v| button(v, id)),
+        Value::Array(list) => list.iter().find_map(|v| button(v, id)),
+        _ => None,
+    }
 }

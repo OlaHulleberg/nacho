@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use nacho_contracts::agent::{LoopPhase, RunTurnReq, TurnRes};
 use nacho_contracts::llm::{ModelConfig, PermissionMode, ReasoningEffort};
 use nacho_contracts::orchestration::{
-    DelegateTaskReq, LaunchThreadReq, ReadThreadReq, SendThreadReq, TaskMode, TaskRole,
+    DelegateTaskReq, LaunchThreadReq, ReadThreadReq, SendThreadReq, TaskRole,
     ThreadSendMode, WaitThreadReq, WorkspaceIsolation,
 };
 use nacho_contracts::providers::{
@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 
+mod delegation;
 mod mailbox;
 mod wave1;
 
@@ -55,10 +56,18 @@ struct FakeHost {
     run_turns: Mutex<Vec<RunTurnReq>>,
     resolve_requests: Mutex<Vec<Value>>,
     spawn_enabled: Mutex<bool>,
+    reject_spawn: Mutex<bool>,
     spawn_calls: Mutex<Vec<(String, String, Value)>>,
 }
 
 impl FakeHost {
+    fn with_executor() -> Self {
+        Self {
+            spawn_enabled: Mutex::new(true),
+            ..Self::default()
+        }
+    }
+
     fn handle_storage(&self, method: &str, input: Value) -> Result<Value, HostError> {
         match method {
             "kv_get" => {
@@ -333,6 +342,7 @@ impl FakeHost {
             return None;
         }
         let res = TurnRes {
+            stop: None,
             session_id: session_id.to_owned(),
             turn_id: 1,
             step: 1,
@@ -388,6 +398,7 @@ impl FakeHost {
                     payload: json!({ "role": "assistant", "content": &answer }),
                 });
                 let res = TurnRes {
+                    stop: None,
                     session_id: req.session_id,
                     turn_id: 1,
                     step: 1,
@@ -461,12 +472,18 @@ impl Host for FakeHost {
         Box::pin(async { Ok(()) })
     }
 
+    fn has_scheduled_turn(&self, id: &str) -> bool {
+        self.spawn_calls.lock().unwrap().iter().any(|(_, method, input)| {
+            method == "_execute_thread_turn" && input["thread_id"] == id
+        })
+    }
+
     fn can_spawn(&self) -> bool {
         *self.spawn_enabled.lock().unwrap()
     }
 
     fn spawn_call(&self, service: String, method: String, input: Value) -> bool {
-        if !self.can_spawn() {
+        if !self.can_spawn() || *self.reject_spawn.lock().unwrap() {
             return false;
         }
         self.spawn_calls
@@ -615,9 +632,29 @@ fn call_orch<H: Host, T: serde::de::DeserializeOwned>(host: &H, method: &str, bo
     serde_json::from_value(out).unwrap()
 }
 
+fn invoke(host: &FakeHost, id: &str, tool: &str, arguments: Value) -> Value {
+    let out: Value = call_orch(
+        host,
+        "invoke_tool",
+        json!({
+            "session_id": id, "tool_name": tool, "arguments": arguments,
+        }),
+    );
+    assert_eq!(out["ok"], true);
+    serde_json::from_str(out["output"].as_str().unwrap()).unwrap()
+}
+
+fn flush(host: &FakeHost) {
+    let calls = std::mem::take(&mut *host.spawn_calls.lock().unwrap());
+    assert!(!calls.is_empty());
+    for (_, method, input) in calls {
+        let _: Value = call_orch(host, &method, input);
+    }
+}
+
 #[test]
 fn top_level_thread_launch_send_read_and_wait_work_end_to_end() {
-    let host = FakeHost::default();
+    let host = FakeHost::with_executor();
     let launched: nacho_contracts::orchestration::LaunchThreadRes = call_orch(
         &host,
         "launch_thread",
@@ -631,11 +668,12 @@ fn top_level_thread_launch_send_read_and_wait_work_end_to_end() {
             permission_mode: None,
             runtime_id: None,
             project_id: None,
-            mode: TaskMode::Wait,
         })
         .unwrap(),
     );
-    assert!(launched.started);
+    assert!(launched.started && launched.summary.is_none());
+    assert!(host.run_turns.lock().unwrap().is_empty());
+    flush(&host);
     let sent: nacho_contracts::orchestration::SendThreadRes = call_orch(
         &host,
         "send_to_thread",
@@ -644,11 +682,12 @@ fn top_level_thread_launch_send_read_and_wait_work_end_to_end() {
             thread_id: launched.session.id.clone(),
             message: "Proceed to step 2".to_owned(),
             mode: ThreadSendMode::Auto,
-            wait: true,
         })
         .unwrap(),
     );
-    assert!(sent.dispatched);
+    assert!(sent.dispatched && sent.summary.is_none());
+    assert_eq!(host.run_turns.lock().unwrap().len(), 1);
+    flush(&host);
     let read: nacho_contracts::orchestration::ReadThreadRes = call_orch(
         &host,
         "read_thread",

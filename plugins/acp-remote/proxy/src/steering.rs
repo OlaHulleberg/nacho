@@ -43,6 +43,16 @@ pub(crate) struct Steering {
 }
 
 impl Steering {
+    pub fn detached(tx: &mpsc::UnboundedSender<Value>) -> Self {
+        Self {
+            rx: mpsc::channel(1).1,
+            pending: BTreeMap::new(),
+            requests: BTreeMap::new(),
+            turn_id: 0,
+            events: tx.clone(),
+        }
+    }
+
     pub async fn open(
         state: &ProxyState,
         req: &AcpProxyTurnReq,
@@ -80,10 +90,14 @@ impl Steering {
     pub fn receipt(&mut self, wire: &str, delivered: bool) {
         if let Some(id) = self.pending.remove(wire) {
             self.requests.retain(|_, key| key != wire);
-            let _ = self.events.send(json!({
-                "type":"input_delivery","id":id,"turn_id":self.turn_id,"delivered":delivered
-            }));
+            self.delivery(&id, delivered);
         }
+    }
+
+    pub fn delivery(&self, id: &str, delivered: bool) {
+        let _ = self.events.send(json!({
+            "type":"input_delivery","id":id,"turn_id":self.turn_id,"delivered":delivered
+        }));
     }
 
     pub fn rpc_reply(&mut self, value: &Value, acp: bool) -> bool {
@@ -121,6 +135,12 @@ impl Steering {
             }
             return value["state"] == "started" && self.pending.len() < before;
         }
+        if value["type"] == "user"
+            && value["isReplay"] == true
+            && let Some(id) = value["uuid"].as_str()
+        {
+            self.receipt(id, true);
+        }
         if let Some(id) = value["user_message_uuid"].as_str() {
             self.receipt(id, true);
         }
@@ -138,9 +158,7 @@ impl Steering {
     fn reject_unsent(&mut self) {
         self.rx.close();
         while let Ok(req) = self.rx.try_recv() {
-            let _ = self.events.send(json!({
-                "type":"input_delivery","id":req.id,"turn_id":self.turn_id,"delivered":false
-            }));
+            self.delivery(&req.id, false);
         }
     }
 }
@@ -148,6 +166,9 @@ impl Steering {
 impl Drop for Steering {
     fn drop(&mut self) {
         self.reject_unsent();
+        for wire in self.pending.keys().cloned().collect::<Vec<_>>() {
+            self.receipt(&wire, false);
+        }
     }
 }
 

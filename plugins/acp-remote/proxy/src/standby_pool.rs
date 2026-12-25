@@ -51,6 +51,7 @@ pub(crate) struct StandbyLaunchSpec {
     pub session_match_key: String,
     pub handshake_timeout: Duration,
     pub rpc_mcp: Option<StandbyRpcMcp>,
+    pub interactive: bool,
 }
 
 pub(crate) struct StandbyKeyInput<'a> {

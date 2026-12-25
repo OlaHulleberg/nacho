@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use nacho_contracts::acp_remote::{
     AcpAgentOnlySpec, AcpAuthChallengeKind, AcpCodeLoginSpec, AcpHarnessAuthSpec,
     AcpHarnessLaunchSpec, AcpHarnessProfile, AcpHarnessUpdateSpec, AcpImageDelivery,
-    AcpPermissionBinding, AcpProtocol,
+    AcpPermissionBinding, AcpProtocol, AcpSteering,
 };
 use nacho_contracts::llm::PermissionMode;
 use nacho_contracts::services;
@@ -67,6 +67,7 @@ fn launch_spec() -> AcpHarnessLaunchSpec {
             authorization_endpoint: "https://accounts.google.com/o/oauth2/auth".into(),
             redirect_uri: "https://antigravity.google/oauth-callback".into(),
         }),
+        acp_steering: AcpSteering::SupersedingPrompt,
         image_delivery: AcpImageDelivery::AcpPromptBlocks,
         permission_modes: BTreeMap::from([
             (PermissionMode::Supervised, binding.clone()),

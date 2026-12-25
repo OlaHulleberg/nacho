@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 pub(crate) struct Pending {
     next: u64,
     waiting: Vec<u64>,
+    forms: BTreeMap<u64, String>,
     controls: BTreeMap<u64, UiPreview>,
     drafts: BTreeMap<String, (u64, String)>,
 }
@@ -15,6 +16,9 @@ impl TuiState {
     pub(crate) fn begin(&mut self, root: Option<&UiNode>, req: &UiActionReq) -> u64 {
         self.pending.next = self.pending.next.wrapping_add(1);
         let token = self.pending.next;
+        if self.forms.is_pending(&req.surface_id) {
+            self.pending.forms.insert(token, req.surface_id.clone());
+        }
         if let Some(root) = root
             && let Some(preview) =
                 UiPreview::capture(root, req).or_else(|| UiPreview::exit(root, req))
@@ -45,6 +49,9 @@ impl TuiState {
     }
 
     pub(crate) fn finish(&mut self, token: u64, accepted: bool) {
+        if let Some(id) = self.pending.forms.remove(&token) {
+            self.forms.finish(&id);
+        }
         self.pending.controls.remove(&token);
         self.pending.waiting.retain(|id| *id != token);
         self.pending.drafts.retain(|id, (owner, text)| {

@@ -1,5 +1,6 @@
 mod compact;
 mod composer;
+pub(crate) mod followups;
 mod history;
 mod images;
 mod suggest;
@@ -7,9 +8,7 @@ mod suggest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use nacho_contracts::agent::{
-    FollowUpItem, FollowUpListReq, FollowUpListRes, FollowUpMode,
-};
+use nacho_contracts::agent::{FollowUpListReq, FollowUpListRes};
 use nacho_contracts::exec::ExecStreams;
 use nacho_contracts::orchestration::{ListTaskViewsReq, ListTaskViewsRes, TaskView};
 use nacho_contracts::projects::{GitStatusRes, ProjectInfo};
@@ -22,9 +21,9 @@ use nacho_contracts::session::{
 use nacho_contracts::storage::{KvGetReq, KvGetRes};
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
-    Align, Axis, ButtonVariant, DropdownItem, Justify, LayoutTransition, MenuDivider,
-    MenuPlacement, NodeStyle, SuggestGroup, SurfaceBg, TextMotion, TextMotionKind, TextSize,
-    UiActionReq, UiClientContext, UiClientRequest, UiFormFactor, UiMediaRule, UiNode, UiTone,
+    Align, Axis, ButtonVariant, Justify, LayoutTransition, NodeStyle, SuggestGroup, SurfaceBg,
+    TextMotion, TextMotionKind, TextSize, UiActionReq, UiClientContext, UiClientRequest,
+    UiFormFactor, UiMediaRule, UiNode, UiTone,
 };
 use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
 use serde::Deserialize;
@@ -35,7 +34,7 @@ use crate::events;
 use crate::events::subagents;
 use crate::host::{Host, HostError, call_json, join2};
 use crate::manifest::{ID, SERVICE};
-use crate::nodes::{self, Action, Dropdown};
+use crate::nodes::{self, Action};
 use crate::pending::{self, PendingUser};
 use crate::projects::{self, ProjectsView};
 use crate::providers;
@@ -652,7 +651,7 @@ async fn load_stage_extras<H: Host>(
         .await
         .unwrap_or_default();
         let sending = pending::followups::load(host, session_id, &list).await;
-        if let Some(tray) = followup_tray(session_id, list, sending) {
+        if let Some(tray) = followups::tray(session_id, list, sending, inputs.running) {
             composer_top.push(tray);
         }
     }
@@ -665,260 +664,6 @@ async fn load_stage_extras<H: Host>(
         composer_top,
         drawer_nodes,
     })
-}
-
-fn followup_tray(
-    session_id: &str,
-    mut list: FollowUpListRes,
-    sending: Vec<pending::followups::Preview>,
-) -> Option<UiNode> {
-    if list.items.is_empty() && sending.is_empty() {
-        return None;
-    }
-    let mut rows = Vec::new();
-    list.items.retain(|item| {
-        if item.mode != FollowUpMode::Steer {
-            return true;
-        }
-        let preview =
-            pending::followups::preview(&item.content, item.images.len() + item.audio.len() + item.attachments.len());
-        rows.push(nodes::row(
-            8,
-            vec![
-                nodes::bold("Steering…", TextSize::Xs, UiTone::Muted),
-                nodes::text(preview, TextSize::Sm, UiTone::Default),
-            ],
-        ));
-        false
-    });
-    if !list.items.is_empty() {
-        rows.push(queued_followups(session_id, &list));
-    }
-    for preview in sending {
-        let label = match preview.mode {
-            FollowUpMode::Steer => "Steering…",
-            FollowUpMode::Interrupt => "Interrupting…",
-            FollowUpMode::Queue => "Queuing…",
-            FollowUpMode::Hold => "Holding…",
-        };
-        rows.push(nodes::row(
-            8,
-            vec![
-                nodes::bold(label, TextSize::Xs, UiTone::Muted),
-                nodes::text(preview.text, TextSize::Sm, UiTone::Default),
-            ],
-        ));
-    }
-    Some(nodes::boxed(
-        NodeStyle {
-            key: Some("followup-tray".to_owned()),
-            axis: Axis::Vertical,
-            gap: Some(4),
-            ..NodeStyle::default()
-        },
-        rows,
-    ))
-}
-
-fn queued_followups(session_id: &str, list: &FollowUpListRes) -> UiNode {
-    use nacho_contracts::ui::{ActionMatch, ActionPreview, ExitKind, ExitMotion};
-    let action = |id: &str| ActionMatch {
-        service: SERVICE.into(),
-        action_id: id.into(),
-    };
-    let count = list.items.len();
-    let header = nodes::boxed(
-        NodeStyle {
-            key: Some(format!("followup-header-{session_id}-{}", list.paused)),
-            action_preview: Some(Box::new(ActionPreview::Replace {
-                on: vec![action("followup_set_paused")],
-                replacement: UiNode::Spinner {
-                    label: Some(queue_label(!list.paused, count)),
-                    size: Some(14),
-                },
-            })),
-            ..Default::default()
-        },
-        vec![followup_tray_header(session_id, count, list.paused)],
-    );
-    let rows = list
-        .items
-        .iter()
-        .enumerate()
-        .map(|(i, item)| followup_row(session_id, item, i, count))
-        .collect();
-    let queue = nodes::boxed(
-        NodeStyle {
-            key: Some(format!("followup-order-{session_id}")),
-            gap: Some(4),
-            action_preview: Some(Box::new(ActionPreview::Reorder {
-                earlier: Some(action("followup_move_up")),
-                later: Some(action("followup_move_down")),
-            })),
-            ..Default::default()
-        },
-        rows,
-    );
-    nodes::boxed(
-        NodeStyle {
-            key: Some(format!("followup-queued-{session_id}")),
-            gap: Some(4),
-            exit: Some(Box::new(ExitMotion {
-                kind: ExitKind::SlideUp,
-                duration_ms: 140,
-                collapse: true,
-                on: vec![action("followup_clear")],
-            })),
-            ..Default::default()
-        },
-        vec![header, queue],
-    )
-}
-
-fn queue_label(paused: bool, count: usize) -> String {
-    if paused {
-        format!("Paused · {count} queued")
-    } else {
-        format!("Up next · {count}")
-    }
-}
-
-fn followup_tray_header(session_id: &str, count: usize, paused: bool) -> UiNode {
-    let mut actions = Vec::new();
-    if paused {
-        actions.push(
-            Action::new("followup-resume", SERVICE, "followup_set_paused")
-                .label("Resume queue")
-                .payload(json!({ "session_id": session_id, "paused": false }))
-                .build(),
-        );
-    } else {
-        actions.push(
-            Action::new("followup-pause", SERVICE, "followup_set_paused")
-                .icon("pause")
-                .tooltip("Hold queued follow-ups after the current turn")
-                .payload(json!({ "session_id": session_id, "paused": true }))
-                .build(),
-        );
-    }
-    actions.push(
-        Action::new("followup-clear", SERVICE, "followup_clear")
-            .icon("trash-2")
-            .tooltip("Clear queued follow-ups")
-            .payload(json!({ "session_id": session_id }))
-            .build(),
-    );
-    let label = queue_label(paused, count);
-    nodes::justify_row(
-        8,
-        Justify::Between,
-        vec![
-            nodes::bold(label, TextSize::Xs, UiTone::Muted),
-            nodes::row(4, actions),
-        ],
-    )
-}
-
-fn followup_row(session_id: &str, item: &FollowUpItem, index: usize, len: usize) -> UiNode {
-    let preview =
-        pending::followups::preview(&item.content, item.images.len() + item.audio.len() + item.attachments.len());
-    let controls = vec![
-        Action::new(&format!("followup-up-{}", item.id), SERVICE, "followup_move_up")
-            .icon("arrow-up")
-            .tooltip("Move up")
-            .disabled(index == 0)
-            .payload(json!({ "session_id": session_id, "id": item.id }))
-            .build(),
-        Action::new(&format!("followup-down-{}", item.id), SERVICE, "followup_move_down")
-            .icon("arrow-down")
-            .tooltip("Move down")
-            .disabled(index + 1 >= len)
-            .payload(json!({ "session_id": session_id, "id": item.id }))
-            .build(),
-        followup_mode_dropdown(session_id, item),
-        Action::new(&format!("followup-remove-{}", item.id), SERVICE, "followup_remove")
-            .icon("x")
-            .tooltip("Remove from queue")
-            .payload(json!({ "session_id": session_id, "id": item.id }))
-            .build(),
-    ];
-    nodes::boxed(
-        NodeStyle {
-            key: Some(format!("followup-row-{}", item.id)),
-            layout_transition: Some(Box::new(LayoutTransition {
-                duration_ms: 210,
-                on_action: None,
-            })),
-            axis: Axis::Horizontal,
-            gap: Some(8),
-            exit: Some(Box::new(nacho_contracts::ui::ExitMotion {
-                kind: nacho_contracts::ui::ExitKind::SlideUp,
-                duration_ms: 140,
-                collapse: true,
-                on: vec![nacho_contracts::ui::ActionMatch {
-                    service: SERVICE.into(),
-                    action_id: "followup_remove".into(),
-                }],
-            })),
-            ..Default::default()
-        },
-        vec![
-            nodes::boxed(
-                NodeStyle {
-                    flex_grow: Some(1),
-                    ..NodeStyle::default()
-                },
-                vec![nodes::text(preview, TextSize::Sm, UiTone::Default)],
-            ),
-            nodes::row(4, controls),
-        ],
-    )
-}
-
-fn followup_mode_dropdown(session_id: &str, item: &FollowUpItem) -> UiNode {
-    let items = [
-        (FollowUpMode::Queue, "queue", "Queue"),
-        (FollowUpMode::Hold, "hold", "Hold"),
-        (FollowUpMode::Steer, "steer", "Steer"),
-        (
-            FollowUpMode::Interrupt,
-            "interrupt",
-            "Interrupt and replace",
-        ),
-    ]
-    .into_iter()
-    .map(|(mode, id, label)| DropdownItem {
-        id: format!("followup-mode-{}-{id}", item.id),
-        label: label.to_owned(),
-        subtitle: None,
-        icon: None,
-        badge: None,
-        group: None,
-        group_icon: None,
-        subgroup: None,
-        subgroup_icon: None,
-        detail: None,
-        divider: MenuDivider::None,
-        active: item.mode == mode,
-        disabled: false,
-        tone: UiTone::Default,
-        service: SERVICE.to_owned(),
-        plugin_id: ID.to_owned(),
-        action_id: "followup_set_mode".to_owned(),
-        payload: json!({ "session_id": session_id, "id": item.id, "mode": id }),
-        pin: None,
-    })
-    .collect();
-    let label = match item.mode {
-        FollowUpMode::Queue => "Queue",
-        FollowUpMode::Hold => "Hold",
-        FollowUpMode::Steer => "Steer",
-        FollowUpMode::Interrupt => "Interrupt",
-    };
-    Dropdown::new(&format!("followup-mode-{}", item.id), label)
-        .placement(MenuPlacement::Top)
-        .items(items)
-        .build()
 }
 
 struct StageBuildContext {

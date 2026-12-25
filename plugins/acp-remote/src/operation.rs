@@ -67,6 +67,23 @@ async fn deployment<H: Host>(host: &H, grant: &Grant) -> Result<String, HostErro
         .ok_or_else(interrupted)
 }
 
+async fn install_owner(
+    host: &impl Host,
+    key: &str,
+    previous: Option<&Receipt>,
+    next: &Receipt,
+) -> Result<(), HostError> {
+    if previous.is_some_and(|old| old.turn_id > next.turn_id)
+        || !compare_put(host, key, json!(previous), json!(next)).await?
+    {
+        return Err(HostError::new(
+            "operation_superseded",
+            "Another stream already owns this operation",
+        ));
+    }
+    Ok(())
+}
+
 fn continuation_identity(deployment: &str, session: &str, turn: u64, epoch: u64) -> String {
     let key = json!([deployment, session, turn, "recovery", epoch]).to_string();
     hex_lower(Sha256::digest(key.as_bytes()))
@@ -95,7 +112,7 @@ pub(crate) async fn claim_continuation<H: Host>(
         phase: "dispatching".to_owned(),
         result_ref: None,
     };
-    store::put(host, NAMESPACE, &key, &receipt).await?;
+    install_owner(host, &key, Some(previous), &receipt).await?;
     previous.revoke(host).await;
     if !previous.same_lease(&receipt) {
         previous.release(host).await;
@@ -108,12 +125,17 @@ fn identity(deployment: &str, session: &str, turn: u64) -> String {
     hex_lower(Sha256::digest(key.as_bytes()))
 }
 
+fn active_phase(phase: &str) -> bool {
+    matches!(phase, "dispatching" | "reattaching" | "running")
+}
+
 pub(crate) async fn active_turn<H: Host>(host: &H, session_id: &str) -> Option<u64> {
     let key = format!("operation:{session_id}");
     let receipt = store::get::<Value, _>(host, NAMESPACE, &key).await.ok()??;
-    match receipt["phase"].as_str()? {
-        "dispatching" | "reattaching" | "running" => receipt["turn_id"].as_u64(),
-        _ => None,
+    if active_phase(receipt["phase"].as_str()?) {
+        receipt["turn_id"].as_u64()
+    } else {
+        None
     }
 }
 
@@ -173,12 +195,7 @@ pub(crate) async fn claim<H: Host>(
             result_ref: None,
         }
     };
-    let stale_previous = previous
-        .as_ref()
-        .is_some_and(|old| old.turn_id > receipt.turn_id);
-    if !stale_previous {
-        store::put(host, NAMESPACE, &key, &receipt).await?;
-    }
+    install_owner(host, &key, previous.as_ref(), &receipt).await?;
     if let Some(old) = previous {
         if !attach {
             old.revoke(host).await;
@@ -228,18 +245,18 @@ impl Receipt {
         done.lease = None;
         done.phase = if success { "completed" } else { "failed" }.to_owned();
         done.result_ref = success.then(|| format!("/v1/operations/{}", self.operation_id));
-        let current = store::get::<Receipt, _>(host, NAMESPACE, &key)
-            .await
-            .ok()
-            .flatten();
-        let owns_key = current.as_ref().is_none_or(|stored| {
-            stored.operation_id == self.operation_id
-                && stored.turn_id == self.turn_id
-                && stored.owner_epoch <= self.owner_epoch
-        });
-        if owns_key {
-            let expected = current.map_or(Value::Null, |stored| json!(stored));
-            let _ = compare_put(host, &key, expected, json!(done)).await;
+        if !matches!(
+            compare_put(host, &key, json!(self), json!(done)).await,
+            Ok(true)
+        ) {
+            let Ok(current) = store::get::<Receipt, _>(host, NAMESPACE, &key).await else {
+                return;
+            };
+            if current.is_some_and(|owner| {
+                owner.operation_id == self.operation_id && active_phase(&owner.phase)
+            }) {
+                return;
+            }
         }
         self.revoke(host).await;
     }
@@ -281,8 +298,12 @@ impl Receipt {
         endpoint: &AcpHostEndpoint,
         req: &AcpProxyTurnReq,
     ) -> Result<SseTurnOutcome, HostError> {
-        crate::api::set_turn_detail(host, &req.session_id, Some("Reconnecting to Cloud agent..."))
-            .await;
+        crate::api::set_turn_detail(
+            host,
+            &req.session_id,
+            Some("Reconnecting to Cloud agent..."),
+        )
+        .await;
         let path = format!("/v1/operations/{}", self.operation_id);
         let state = self.fetch_operation_state(host, endpoint, &path).await?;
         let body = match state["phase"].as_str() {
@@ -301,7 +322,7 @@ impl Receipt {
                         let recheck = self.fetch_operation_state(host, endpoint, &path).await;
                         match recheck {
                             Ok(ref latest) if latest["phase"].as_str() == Some("terminal") => {
-                                format!("data: {}\n\n", latest["receipt"])
+                                terminal_stream(latest)
                             }
                             _ => return Err(err),
                         }
@@ -309,11 +330,21 @@ impl Receipt {
                     Err(err) => return Err(err),
                 }
             }
-            Some("terminal") => format!("data: {}\n\n", state["receipt"]),
+            Some("terminal") => terminal_stream(&state),
             _ => return Err(interrupted()),
         };
         crate::api::parse_turn(host, endpoint, req, &body).await
     }
+}
+
+fn terminal_stream(state: &Value) -> String {
+    use std::fmt::Write as _;
+    let mut stream = String::new();
+    for frame in state["frames"].as_array().into_iter().flatten() {
+        let _ = writeln!(stream, "data: {frame}\n");
+    }
+    let _ = writeln!(stream, "data: {}\n", state["receipt"]);
+    stream
 }
 
 fn hex_lower(bytes: impl AsRef<[u8]>) -> String {

@@ -669,6 +669,8 @@ pub struct NodeStyle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_preview: Option<Box<ActionPreview>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_form: Option<Box<super::LocalForm>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_family: Option<FontFamily>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub italic: Option<bool>,

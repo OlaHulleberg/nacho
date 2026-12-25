@@ -126,3 +126,104 @@ fn choice_and_final_exit_previews_do_not_answer_the_question() {
     assert!(host.replies.lock().unwrap().is_empty());
     assert_eq!(submit(&host)["ok"], false);
 }
+
+#[test]
+fn dismissed_blocking_question_releases_peer_but_followup_stays_silent() {
+    for (mode, action) in [
+        ("blocking", "cancel"),
+        ("blocking", "decline"),
+        ("follow_up", "cancel"),
+    ] {
+        let host = DecisionHost::default();
+        ask(&host, mode);
+        let dismiss = || {
+            run(api::dispatch(
+                &host,
+                services::DECISIONS,
+                "resolve",
+                json!({"request_id":"question-demo","action_id":action}),
+            ))
+        };
+        let result = if action == "decline" {
+            let button = super::cards::card_action(
+                &host,
+                "question-demo",
+                "Decline",
+                nacho_contracts::ui::ButtonVariant::Ghost,
+            );
+            let response = ui_action(&host, &button.action_id, button.payload);
+            assert_eq!(response["ok"], true);
+            response["data"].clone()
+        } else {
+            dismiss().unwrap()
+        };
+        assert_eq!(
+            result["status"],
+            if action == "cancel" {
+                "cancelled"
+            } else {
+                "rejected"
+            }
+        );
+        assert!(dismiss().is_err());
+        let sent = host.replies.lock().unwrap();
+        if mode == "blocking" {
+            assert_eq!(
+                sent.as_slice(),
+                &[json!({
+                    "session_id":"s1","turn_id":7,"id":"question-demo","answers":{},
+                    "prompt":"","images":[]
+                })]
+            );
+        } else {
+            assert!(sent.is_empty());
+        }
+    }
+}
+
+#[test]
+fn local_custom_answer_reaches_blocked_request_once() {
+    use nacho_contracts::ui::{Forms, LOCAL_FORM, LocalForm, UiNode, find_ui_node};
+
+    let host = DecisionHost::default();
+    ask(&host, "blocking");
+    let surface = render(&host, "composer_top");
+    let card = &surface["root"]["children"][0]["children"][0];
+    let form: LocalForm = serde_json::from_value(card["style"]["local_form"].clone()).unwrap();
+    let children: Vec<UiNode> = serde_json::from_value(card["children"].clone()).unwrap();
+    let mut forms = Forms::default();
+    forms.render(&form, &children).unwrap();
+    let mut req = UiActionReq {
+        surface_id: "decision-option-question-demo-q0-".into(),
+        plugin_id: form.next_id.clone(),
+        service: LOCAL_FORM.into(),
+        action_id: "q0".into(),
+        payload: Value::Null,
+    };
+    assert!(forms.handle(&req).unwrap().is_none());
+    let view = forms.render(&form, &children).unwrap();
+    let field = view
+        .iter()
+        .find_map(|node| {
+            find_ui_node(node, &|item| match item {
+                UiNode::TextInput {
+                    field_id, service, ..
+                } if service == LOCAL_FORM => Some(field_id.clone()),
+                _ => None,
+            })
+        })
+        .unwrap();
+    assert_eq!(field, "decision-question-demo-q0");
+    req.surface_id = field;
+    req.payload = json!({"text":" "});
+    assert!(forms.handle(&req).is_err());
+    assert!(host.replies.lock().unwrap().is_empty());
+    req.payload = json!({"text":" Next week "});
+    let submit = forms.handle(&req).unwrap().unwrap();
+    assert!(forms.handle(&req).unwrap().is_none());
+    let result = ui_action(&host, &submit.action_id, submit.payload);
+    assert_eq!(result["ok"], true);
+    let replies = host.replies.lock().unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["answers"], json!({"q0": "Next week"}));
+}

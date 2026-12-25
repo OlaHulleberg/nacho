@@ -640,6 +640,11 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
         Err(_) if was_cancelled => {
             emit_updated(host).await?;
             encode(&TurnRes {
+                stop: Some(nacho_contracts::agent::TurnStop {
+                    reason: "cancelled".into(),
+                    message: "Stopped.".into(),
+                    retryable: false,
+                }),
                 session_id: request.session_id,
                 turn_id: 0,
                 step: 0,
@@ -1013,9 +1018,22 @@ async fn followups_call<H: Host>(
     let config = load_config(host).await?;
     let action = format!("service/{}/{method}", services::LOOP);
     let url = logical_endpoint(host, &config, &session_id, &action).await?;
-    let value = post_json::<_, _, Value>(host, &config, &url, &input).await?;
-    let applied = decode::<FollowUpApplyRes>(value.clone())?;
+    let value = match post_json::<_, _, Value>(host, &config, &url, &input).await {
+        Ok(value) => value,
+        Err(error) => {
+            crate::followups_cache::schedule_error_refresh(host, &session_id).await;
+            return Err(error);
+        }
+    };
+    let applied = match decode::<FollowUpApplyRes>(value.clone()) {
+        Ok(applied) => applied,
+        Err(error) => {
+            crate::followups_cache::schedule_error_refresh(host, &session_id).await;
+            return Err(error);
+        }
+    };
     if applied.session_id != session_id {
+        crate::followups_cache::schedule_error_refresh(host, &session_id).await;
         return Err(HostError::new(
             "invalid_response",
             "Queue belongs to a different thread",

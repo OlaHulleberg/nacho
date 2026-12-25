@@ -120,6 +120,8 @@ pub fn measure_width(node: &UiNode, state: &TuiState) -> u16 {
             .saturating_add(str_cols(value))
             .saturating_add(2),
         UiNode::Box { style, children } | UiNode::Clickable { style, children, .. } => {
+            let children = style.local_form.as_deref()
+                .map_or(children.as_slice(), |form| state.forms.layout(form, children));
             measure_box_w(style, children, state)
         }
         UiNode::Row { gap, children } => measure_row_w(*gap, children, state),
@@ -247,6 +249,8 @@ pub fn measure_height(node: &UiNode, width: u16, state: &TuiState) -> u16 {
             measure_stack_h(children, 1, avail.saturating_sub(4).max(1), state).saturating_add(2)
         }
         UiNode::Box { style, children } | UiNode::Clickable { style, children, .. } => {
+            let children = style.local_form.as_deref()
+                .map_or(children.as_slice(), |form| state.forms.layout(form, children));
             measure_box_h(style, children, avail, state)
         }
         UiNode::Column { gap, children } => {

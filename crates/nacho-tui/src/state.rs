@@ -169,6 +169,7 @@ pub struct DragSplitState {
 #[derive(Debug, Default)]
 pub struct TuiState {
     pub(crate) pending: crate::pending::Pending,
+    pub forms: nacho_contracts::ui::Forms,
     pub focused_id: Option<String>,
     pub change_actions: BTreeMap<String, ActionSpec>,
     pub inputs: BTreeMap<String, InputBuffer>,

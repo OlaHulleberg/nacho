@@ -182,7 +182,10 @@ fn pending_result(record: &nacho_contracts::decision::DecisionRecord) -> InvokeT
     }
 }
 
-async fn session_display<H: Host>(host: &H, session_id: &str) -> (String, Option<String>) {
+pub(crate) async fn session_display<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> (String, Option<String>) {
     let mut current = session_id.to_owned();
     let mut title = None;
     for _ in 0..16 {

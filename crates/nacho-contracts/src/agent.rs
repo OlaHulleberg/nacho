@@ -40,6 +40,8 @@ pub enum LoopPhase {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoopCheckpoint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<TurnStop>,
     pub session_id: String,
     pub turn_id: u64,
     pub step: u32,
@@ -209,10 +211,28 @@ pub enum FollowUpMode {
     Interrupt,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowUpDelivery {
+    #[default]
+    Waiting,
+    Sending,
+    Declined,
+    Unconfirmed,
+}
+
+impl FollowUpDelivery {
+    pub fn is_waiting(&self) -> bool {
+        *self == Self::Waiting
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FollowUpItem {
     pub id: String,
     pub mode: FollowUpMode,
+    #[serde(default, skip_serializing_if = "FollowUpDelivery::is_waiting")]
+    pub delivery: FollowUpDelivery,
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<crate::llm::ImageAttachment>,
@@ -303,6 +323,8 @@ pub struct ResumeReq {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnRes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<TurnStop>,
     pub session_id: String,
     pub turn_id: u64,
     pub step: u32,
@@ -390,10 +412,20 @@ pub struct ExternalTurnReq {
     pub model_config: ModelConfig,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnStop {
+    pub reason: String,
+    pub message: String,
+    #[serde(default)]
+    pub retryable: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExternalTurnRes {
     #[serde(default)]
     pub answer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<TurnStop>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

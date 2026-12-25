@@ -29,7 +29,7 @@ pub(super) async fn navigate<H: Host>(
     let hits = if ui.search_open {
         index(&sessions, &projects, &query)
     } else {
-        render::search::inline_hit(&sessions, &projects, &query, &ui.pinned_threads, drawer)
+        render::search::inline_hit(&sessions, &projects, &query, &ui, drawer)
     };
     if hits.is_empty() {
         if query != studio.search_query {

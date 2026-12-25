@@ -2,6 +2,8 @@
 mod api;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod ask;
+#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
+mod external;
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 mod guest;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]

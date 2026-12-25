@@ -119,5 +119,8 @@ pub(crate) async fn add_notice(host: &impl Host, input: Value) -> Result<Value, 
     if let Some(text) = notice(host, &payload.session_id).await {
         payload.notices.push(text);
     }
+    if let Some(text) = crate::tasks::completion_reminder(host, &payload.session_id).await {
+        payload.notices.push(text);
+    }
     encode(&payload)
 }

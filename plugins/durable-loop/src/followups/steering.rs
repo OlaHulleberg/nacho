@@ -1,13 +1,13 @@
 use super::*;
 use crate::attachments;
-use nacho_contracts::agent::{ExternalSteerReq, InputDelivery, PreModelMessage};
+use nacho_contracts::agent::{ExternalSteerReq, FollowUpDelivery, InputDelivery, PreModelMessage};
 use nacho_contracts::llm::ChatMessage;
 use nacho_contracts::topics;
 use serde_json::json;
 
 pub(super) enum Target {
     Other,
-    Queue,
+    Waiting,
     Local,
     External {
         service: String,
@@ -31,10 +31,10 @@ pub(super) async fn target(host: &impl Host, req: &FollowUpApplyReq) -> Result<T
     }
     let sid = &req.session_id;
     if !store::status(host, sid).await?.running || store::is_cancelled(host, sid).await {
-        return Ok(Target::Queue);
+        return Ok(Target::Waiting);
     }
     let Some(cp) = store::load(host, sid).await? else {
-        return Ok(Target::Queue);
+        return Ok(Target::Waiting);
     };
     Ok(match cp.phase {
         LoopPhase::PendingExternal { service } => Target::External {
@@ -43,23 +43,23 @@ pub(super) async fn target(host: &impl Host, req: &FollowUpApplyReq) -> Result<T
             vision: cp.supports_vision.unwrap_or(true),
         },
         LoopPhase::PendingModel | LoopPhase::PendingExec { .. } => Target::Local,
-        _ => Target::Queue,
+        _ => Target::Waiting,
     })
 }
 
 impl Target {
     pub(super) fn reserve(&self, state: &mut StoredState, id: &str) -> Result<(), HostError> {
-        match self {
-            Self::Queue => find_mut(state, id)?.mode = FollowUpMode::Queue,
-            Self::External { turn_id, .. } => {
-                let item = find_mut(state, id)?;
-                if item.audio.is_empty() {
-                    state.in_flight.insert(id.to_owned(), *turn_id);
-                } else {
-                    item.mode = FollowUpMode::Queue;
-                }
-            }
-            _ => {}
+        let Self::External { turn_id, .. } = self else {
+            return Ok(());
+        };
+        let already_declined = state.declined.get(id) == Some(turn_id);
+        let item = find_mut(state, id)?;
+        if !item.audio.is_empty() || already_declined {
+            item.delivery = FollowUpDelivery::Declined;
+            state.declined.insert(id.to_owned(), *turn_id);
+        } else {
+            item.delivery = FollowUpDelivery::Sending;
+            state.in_flight.insert(id.to_owned(), *turn_id);
         }
         Ok(())
     }
@@ -84,7 +84,7 @@ impl Target {
             .iter()
             .find(|it| it.id == id)
             .ok_or_else(conflict)?;
-        if item.mode == FollowUpMode::Queue {
+        if item.delivery != FollowUpDelivery::Sending {
             return Ok(result);
         }
         let mut images = item.images.clone();
@@ -94,6 +94,7 @@ impl Target {
             prompt = crate::hooks::text_without_images(&prompt, images.len());
             images.clear();
         }
+        crate::hooks::append_model_notices(host, sid, &mut prompt).await;
         let input = ExternalSteerReq {
             answers: None,
             session_id: sid.clone(),
@@ -150,7 +151,7 @@ async fn after_dispatch(
     load(host, sid).await
 }
 
-async fn notify(host: &impl Host, sid: &str) {
+pub(super) async fn notify(host: &impl Host, sid: &str) {
     let _ = host
         .emit(
             topics::UI_UPDATED,
@@ -170,9 +171,11 @@ pub(crate) async fn receive(host: &impl Host, receipt: InputDelivery) -> Result<
         let index = find_index(state, &receipt.id)?;
         let mut item = state.items.remove(index);
         if receipt.delivered {
+            state.declined.remove(&item.id);
             state.recorded.push((receipt.turn_id, item.clone()));
         } else {
-            item.mode = FollowUpMode::Queue;
+            item.delivery = FollowUpDelivery::Declined;
+            state.declined.insert(item.id.clone(), receipt.turn_id);
             state.items.insert(index, item.clone());
         }
         if !commit(host, sid, snapshot).await? {
@@ -211,21 +214,31 @@ pub(crate) async fn finish(host: &impl Host, cp: &mut LoopCheckpoint) -> Result<
 fn unlock(state: &mut StoredState, through: u64, mode: &Settlement) -> bool {
     let mut changed = false;
     for item in &mut state.items {
-        if item.mode != FollowUpMode::Steer {
-            continue;
+        if item.mode == FollowUpMode::Steer
+            && state.in_flight.get(&item.id).is_some_and(|turn| *turn <= through)
+        {
+            item.mode = FollowUpMode::Hold;
+            item.delivery = FollowUpDelivery::Unconfirmed;
+            changed = true;
         }
-        match state.in_flight.get(&item.id) {
-            Some(turn) if *turn > through => continue,
-            Some(_) => item.mode = FollowUpMode::Hold,
-            None if matches!(mode, Settlement::ExternalOnly) => continue,
-            None if state.paused => item.mode = FollowUpMode::Queue,
-            None => item.mode = FollowUpMode::Hold,
-        }
-        changed = true;
     }
-    let before = state.in_flight.len();
+    let before_flight = state.in_flight.len();
     state.in_flight.retain(|_, turn| *turn > through);
-    changed || before != state.in_flight.len()
+    changed |= before_flight != state.in_flight.len();
+    if !matches!(mode, Settlement::ExternalOnly) {
+        let before_declined = state.declined.len();
+        state.declined.retain(|_, turn| *turn > through);
+        changed |= before_declined != state.declined.len();
+        for item in &mut state.items {
+            if item.delivery == FollowUpDelivery::Declined
+                && !state.declined.contains_key(&item.id)
+            {
+                item.delivery = FollowUpDelivery::Waiting;
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 async fn settle(
@@ -276,6 +289,7 @@ pub(crate) async fn take_local(
             if item.mode != FollowUpMode::Steer || state.in_flight.contains_key(&item.id) {
                 return true;
             }
+            state.declined.remove(&item.id);
             messages.push(PreModelMessage {
                 automation: None,
                 content: item.content.clone(),

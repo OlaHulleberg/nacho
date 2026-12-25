@@ -32,6 +32,7 @@ const KEEPALIVE_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const FLUSH_INTERVAL: Duration = Duration::from_millis(10);
 const CANCEL_CHECK_INTERVAL: Duration = Duration::from_millis(200);
+const ACP_CANCEL_DRAIN: Duration = Duration::from_secs(5);
 const STREAM_NS: &str = "loop_stream";
 const EXEC_STREAM_NS: &str = "exec_stream";
 const CANCEL_NS: &str = "loop_cancel";
@@ -466,7 +467,11 @@ impl StreamTracker {
             && let Some(data) = line.trim().strip_prefix("data:")
             && let Ok(value) = serde_json::from_str::<Value>(data)
         {
-            self.capture_proxy_segment(&value, spec.session_id);
+            if value["seq"].is_u64() {
+                self.capture_frame(&value, spec.session_id);
+            } else {
+                self.capture_proxy_segment(&value, spec.session_id);
+            }
             if let Some(detail) = self.proxy_status.apply(&value)
                 && self.last_proxy_status != detail
             {
@@ -482,6 +487,46 @@ impl StreamTracker {
                     }),
                 });
             }
+        }
+    }
+
+    fn replace_text(&mut self, sid: &str, text: &str) {
+        self.drafts.insert(sid.to_owned(), text.to_owned());
+        self.pending_deltas.insert(sid.to_owned(), String::new());
+    }
+
+    fn capture_frame(&mut self, frame: &Value, sid: &str) {
+        match frame["type"].as_str() {
+            Some("input_delivery" | "question" | "question_closed") => {
+                return self.capture_proxy_segment(frame, sid);
+            }
+            Some("assistant_snapshot") => {
+                self.replace_text(sid, frame["text"].as_str().unwrap_or_default())
+            }
+            Some("assistant_segment") => {
+                self.drafts.remove(sid);
+                self.pending_deltas.remove(sid);
+            }
+            Some("reasoning_summary") => self.proxy_status.reasoning.clear(),
+            _ => {}
+        }
+        if let Some(
+            kind @ ("assistant_message"
+            | "reasoning_summary"
+            | "agent_activity"
+            | "tool_call"
+            | "tool_update"
+            | "tool_result"
+            | "compacted"
+            | "compaction_failed"
+            | "compaction_cancelled"),
+        ) = frame["event_kind"].as_str()
+        {
+            self.pending_segments.push(AppendEventReq {
+                session_id: sid.to_owned(),
+                kind: kind.to_owned(),
+                payload: frame.clone(),
+            });
         }
     }
 
@@ -595,6 +640,10 @@ enum TurnFrame {
         session_id: Option<String>,
         delta: String,
     },
+    AssistantSnapshot {
+        session_id: Option<String>,
+        text: String,
+    },
     ExecOutput(exec::Chunk),
 }
 
@@ -621,6 +670,7 @@ impl ProxyStatusState {
         match val.get("type").and_then(Value::as_str)? {
             "status" => self.apply_status(val),
             "thinking" => self.apply_thinking(val),
+            "tool_call" if val["source"] == "session_mcp" => None,
             "tool_call" => {
                 self.reasoning.clear();
                 let tool = val
@@ -700,7 +750,8 @@ fn format_proxy_tool_status(raw: &str) -> String {
         "edit_file" => "Editing file...".to_owned(),
         "glob" | "list_dir" | "list_files" => "Searching files...".to_owned(),
         "grep" | "search_files" => "Searching code...".to_owned(),
-        "web_search" => "Searching the web...".to_owned(),
+        "web_search" | "webSearch" | "WebSearch" | "search_web" => "Searching the web...".to_owned(),
+        "web_fetch" | "webFetch" | "WebFetch" => "Reading web page...".to_owned(),
         "run_command" => "Running command...".to_owned(),
         "code_exec" => "Running code...".to_owned(),
         other => format!("Running {other}..."),
@@ -783,6 +834,50 @@ where
     }
 }
 
+async fn read_or_flush<S>(
+    stream: &mut S,
+    ctx: Option<&Context>,
+    spec: &StreamSpec<'_>,
+    tracker: &mut StreamTracker,
+    clock: &StreamClock,
+) -> StreamStep<S::Item>
+where
+    S: futures_util::Stream + Unpin,
+{
+    loop {
+        let (timeout, since) = clock.timeout(spec.protocol);
+        let next = next_stream_step(
+            stream,
+            ctx.filter(|_| !spec.passive && clock.stopping.is_none()),
+            spec.session_id,
+            timeout,
+            since,
+        );
+        let Some(ctx) = ctx.filter(|_| tracker.has_pending_output()) else {
+            return next.await;
+        };
+        let wait = FLUSH_INTERVAL.saturating_sub(tracker.last_flush.elapsed());
+        match tokio::time::timeout(wait, next).await {
+            Ok(step) => return step,
+            Err(_) => flush_pending(ctx, tracker).await,
+        }
+    }
+}
+
+struct StreamClock {
+    activity: Instant,
+    stopping: Option<Instant>,
+}
+
+impl StreamClock {
+    fn timeout(&self, protocol: &str) -> (Duration, Instant) {
+        match self.stopping {
+            Some(since) => (ACP_CANCEL_DRAIN, since),
+            None => (stream_idle_timeout(protocol), self.activity),
+        }
+    }
+}
+
 async fn stream_body(
     response: reqwest::Response,
     ctx: Option<Context>,
@@ -790,38 +885,25 @@ async fn stream_body(
 ) -> Result<StreamTracker, KernelError> {
     let mut stream = response.bytes_stream();
     let mut tracker = StreamTracker::new();
-    let idle_timeout = stream_idle_timeout(spec.protocol);
-    let mut last_activity = Instant::now();
+    let mut clock = StreamClock {
+        activity: Instant::now(),
+        stopping: None,
+    };
     loop {
-        let next = next_stream_step(
-            &mut stream,
-            ctx.as_ref().filter(|_| !spec.passive),
-            spec.session_id,
-            idle_timeout,
-            last_activity,
-        );
-        let step = if let Some(ctx) = &ctx && tracker.has_pending_output() {
-            let wait = FLUSH_INTERVAL.saturating_sub(tracker.last_flush.elapsed());
-            let Ok(step) = tokio::time::timeout(wait, next).await else {
-                flush_pending(ctx, &mut tracker).await;
-                continue;
-            };
-            step
-        } else {
-            next.await
-        };
+        let step = read_or_flush(&mut stream, ctx.as_ref(), spec, &mut tracker, &clock).await;
         match step {
             StreamStep::Chunk(next) => {
                 let bytes = next.map_err(http_err)?;
-                last_activity = Instant::now();
+                clock.activity = Instant::now();
                 tracker.push_chunk(&bytes, spec);
-                if let Some(ref ctx) = ctx
-                    && tick_stream(ctx, spec, &mut tracker).await?
-                {
-                    break;
+                let Some(ctx) = &ctx else { continue };
+                if !tick_stream(ctx, spec, &mut tracker).await? {
+                    continue;
                 }
             }
-            StreamStep::Eof | StreamStep::Cancelled => break,
+            StreamStep::Eof => break,
+            StreamStep::Cancelled => {}
+            StreamStep::TimedOut if clock.stopping.is_some() => break,
             StreamStep::TimedOut => {
                 if let Some(ref ctx) = ctx {
                     flush_pending(ctx, &mut tracker).await;
@@ -830,11 +912,15 @@ async fn stream_body(
                     "http_timeout",
                     format!(
                         "stream stalled after {}s without data",
-                        idle_timeout.as_secs()
+                        stream_idle_timeout(spec.protocol).as_secs()
                     ),
                 ));
             }
         }
+        if spec.protocol != "acp-proxy" {
+            break;
+        }
+        clock.stopping.get_or_insert_with(Instant::now);
     }
     if let Some(ref ctx) = ctx {
         tracker.capture_summary(spec.session_id);
@@ -944,12 +1030,19 @@ async fn flush_frames(
                 let sid = event.session_id.clone();
                 let keep_draft = matches!(
                     event.kind.as_str(),
-                    "usage_recorded" | "context_updated" | "reasoning_summary"
-                );
+                    "usage_recorded"
+                        | "context_updated"
+                        | "reasoning_summary"
+                        | "agent_activity"
+                        | "tool_update"
+                ) || event.payload["parent_id"].is_string();
                 if replay.live(ctx, &mut tracker.cursors, &event, live).await? && !keep_draft {
                     exec::clear(ctx, tracker, &event).await?;
                     clear_draft(ctx, tracker, &sid).await?;
                 }
+            }
+            TurnFrame::AssistantSnapshot { session_id, text } => {
+                tracker.replace_text(&target(session_id), &text)
             }
             TurnFrame::Delta { session_id, delta } if !delta.is_empty() => {
                 tracker.push_delta(target(session_id), &delta);
@@ -1170,6 +1263,60 @@ mod tests {
         assert_eq!(req.payload["session_id"], "local");
         assert_eq!(req.payload["event"]["id"], "question-1");
         assert_eq!(tracker.last_proxy_status, "Waiting for your answer...");
+    }
+
+    #[test]
+    fn scoped_proxy_frames_replace_drafts_and_keep_agent_segments_in_order() {
+        let extractor = SseDeltaExtractor::Pointer {
+            pointer: "/text".into(),
+            matches: vec![nacho_contracts::http::SseMatchClause {
+                pointer: "/type".into(),
+                equals: "delta".into(),
+            }],
+        };
+        let spec = StreamSpec {
+            session_id: "s",
+            protocol: "acp-proxy",
+            extractor: Some(&extractor),
+            replay: None,
+            passive: false,
+        };
+        let mut tracker = StreamTracker::new();
+        for value in [
+            json!({"type":"delta","text":"bad"}),
+            json!({"type":"assistant_snapshot","text":"good"}),
+            json!({"type":"activity","event_kind":"agent_activity","kind":"plan"}),
+            json!({"type":"assistant_segment","event_kind":"assistant_message","text":"good"}),
+            json!({"type":"tool_call","event_kind":"tool_call","call_id":"1"}),
+            json!({"type":"tool_result","event_kind":"tool_result","call_id":"1"}),
+            json!({"type":"delta","text":"wrong"}),
+            json!({"type":"assistant_snapshot","text":""}),
+            json!({"type":"delta","text":"café ☀"}),
+            json!({"type":"tool_call","source":"session_mcp"}),
+        ] {
+            let mut frame = value;
+            frame["operation_id"] = json!("o");
+            frame["seq"] = json!(tracker.raw_body.len() + 1);
+            for byte in format!("data: {frame}\r\n\r\n").bytes() {
+                tracker.push_chunk(&[byte], &spec);
+            }
+        }
+        assert_eq!(tracker.drafts["s"], "café ☀");
+        let kinds = tracker
+            .pending_segments
+            .iter()
+            .map(|e| e.kind.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            [
+                "agent_activity",
+                "assistant_message",
+                "tool_call",
+                "tool_result"
+            ]
+        );
+        assert_eq!(tracker.pending_segments[1].payload["text"], "good");
     }
 
     async fn spawn_redirect_pair() -> (u16, tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {

@@ -451,6 +451,9 @@ mod tests_cli;
 #[path = "tests_devices.rs"]
 mod tests_devices;
 
+#[path = "tests_decisions.rs"]
+mod tests_decisions;
+
 #[path = "tests_updates.rs"]
 mod tests_updates;
 
@@ -592,4 +595,122 @@ fn turn_status_probe_reattaches_when_remote_turn_is_still_running() {
         .cloned()
         .expect("expected turn watch from probe");
     assert_eq!(turn_watch["session_id"], "thread-probe-reattach");
+}
+
+#[test]
+fn followup_refresh_polls_while_running_with_only_queued_items() {
+    let host = with_config();
+    {
+        let mut store = host.store.lock().unwrap();
+        store.insert(
+            ("runtime_cf".to_owned(), "followups:s-queue".to_owned()),
+            json!({
+                "session_id": "s-queue",
+                "paused": false,
+                "items": [{ "id": "f1", "mode": "queue", "content": "next" }]
+            }),
+        );
+        store.insert(
+            ("loop_status".to_owned(), "s-queue".to_owned()),
+            json!({ "session_id": "s-queue", "running": true, "step": 1 }),
+        );
+    }
+    *host.http.lock().unwrap() = Some(json!({
+        "status": 200,
+        "headers": {},
+        "body": json!({
+            "session_id": "s-queue",
+            "paused": false,
+            "items": [{ "id": "f1", "mode": "queue", "content": "next" }]
+        }).to_string()
+    }));
+    block_on(crate::followups_cache::refresh_one(&host, "s-queue"));
+    let timers = host.timers.lock().unwrap();
+    assert_eq!(timers.len(), 1);
+    assert_eq!(timers[0]["topic"], crate::followups_cache::REFRESH);
+    assert_eq!(timers[0]["delay_ms"], 1000);
+}
+
+#[test]
+fn followup_apply_error_schedules_refresh() {
+    let host = with_config();
+    *host.http.lock().unwrap() = Some(json!({
+        "status": 404,
+        "headers": {},
+        "body": json!({ "error": { "code": "not_found", "message": "gone" } }).to_string()
+    }));
+    let err = dispatch(
+        &host,
+        "followups_apply",
+        json!({ "session_id": "s-err", "op": { "op": "set_mode", "id": "f1", "mode": "steer" } }),
+    );
+    assert!(err.is_err());
+    let timers = host.timers.lock().unwrap();
+    assert_eq!(timers.len(), 1);
+    assert_eq!(timers[0]["topic"], crate::followups_cache::REFRESH);
+    assert_eq!(timers[0]["payload"]["session_id"], "s-err");
+}
+
+struct RacingRefreshHost {
+    inner: FakeHost,
+    session_id: &'static str,
+    concurrent_value: Value,
+}
+
+impl Host for RacingRefreshHost {
+    fn call<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Value,
+    ) -> HostFuture<'a, Result<Value, HostError>> {
+        Box::pin(async move {
+            if service == services::HTTP && method == "request" {
+                self.inner.store.lock().unwrap().insert(
+                    ("runtime_cf".to_owned(), format!("followups:{}", self.session_id)),
+                    self.concurrent_value.clone(),
+                );
+            }
+            self.inner.call(service, method, input).await
+        })
+    }
+
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        self.inner.emit(topic, data)
+    }
+}
+
+#[test]
+fn stale_followup_refresh_cannot_overwrite_newer_apply() {
+    let inner = with_config();
+    inner.store.lock().unwrap().insert(
+        ("runtime_cf".to_owned(), "followups:s-race".to_owned()),
+        json!({
+            "session_id": "s-race",
+            "paused": false,
+            "items": [{ "id": "f1", "mode": "queue", "content": "old" }]
+        }),
+    );
+    *inner.http.lock().unwrap() = Some(json!({
+        "status": 200,
+        "headers": {},
+        "body": json!({
+            "session_id": "s-race",
+            "paused": false,
+            "items": []
+        }).to_string()
+    }));
+    let newer = json!({
+        "session_id": "s-race",
+        "paused": false,
+        "items": [{ "id": "f1", "mode": "hold", "content": "old" }]
+    });
+    let host = RacingRefreshHost {
+        inner,
+        session_id: "s-race",
+        concurrent_value: newer.clone(),
+    };
+    block_on(crate::followups_cache::refresh_one(&host, "s-race"));
+    let stored = host.inner.stored("runtime_cf", "followups:s-race").unwrap();
+    assert_eq!(stored, newer);
 }

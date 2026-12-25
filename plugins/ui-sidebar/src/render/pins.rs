@@ -2,20 +2,22 @@ use nacho_contracts::ui::{DragSpec, DropSpec};
 
 use super::*;
 
-const CHANNEL: &str = "nacho.ui.sidebar.pinned-threads";
+const PINNED_CHANNEL: &str = "nacho.ui.sidebar.pinned-threads";
+const THREAD_CHANNEL: &str = "nacho.ui.sidebar.threads";
 
 pub(super) fn active_threads<'a>(
     sessions: &'a [SessionMeta],
     projects: &ProjectView,
     query: &str,
-    pins: &[String],
+    ui: &SidebarUiState,
 ) -> (Vec<&'a SessionMeta>, Vec<&'a SessionMeta>) {
-    let order: HashMap<_, _> = pins
+    let order: HashMap<_, _> = ui
+        .pinned_threads
         .iter()
         .enumerate()
         .map(|(i, id)| (id.as_str(), i))
         .collect();
-    let (mut pinned, recent): (Vec<_>, Vec<_>) = sessions
+    let (mut pinned, mut threads): (Vec<_>, Vec<_>) = sessions
         .iter()
         .filter(|session| {
             !session.is_subagent()
@@ -24,34 +26,32 @@ pub(super) fn active_threads<'a>(
         })
         .partition(|session| order.contains_key(session.id.as_str()));
     pinned.sort_unstable_by_key(|session| order[session.id.as_str()]);
-    (pinned, recent)
+    ui.sort_threads(&mut threads);
+    (pinned, threads)
 }
 
 pub(super) fn cards(meta: &ThreadMeta<'_>, input: &ThreadListInput<'_>) -> Vec<UiNode> {
     let query = input.query();
-    let (pinned, recent) = active_threads(
-        input.sessions,
-        input.projects,
-        &query,
-        &input.sidebar_ui.pinned_threads,
-    );
-    if pinned.is_empty() && recent.is_empty() {
+    let (pinned, threads) =
+        active_threads(input.sessions, input.projects, &query, input.sidebar_ui);
+    if pinned.is_empty() && threads.is_empty() {
         return empty_threads(&query);
     }
     let mut children = Vec::new();
-    if !pinned.is_empty() {
-        children.push(heading("Pinned", pinned.len() > 1));
+    let pin_count = pinned.len();
+    if pin_count > 0 {
+        children.push(heading("Pinned", pin_count > 1));
         children.extend(
             pinned
                 .into_iter()
                 .map(|session| thread_card(meta, session, true)),
         );
-        if !recent.is_empty() {
-            children.push(heading("Recent", false));
-        }
+    }
+    if !threads.is_empty() && (pin_count > 0 || threads.len() > 1) {
+        children.push(heading("Threads", pin_count < 2 && threads.len() > 1));
     }
     children.extend(
-        recent
+        threads
             .into_iter()
             .map(|session| thread_card(meta, session, false)),
     );
@@ -82,21 +82,26 @@ fn heading(label: &str, show_drag_hint: bool) -> UiNode {
 }
 
 pub(super) fn drag_style(session: &SessionMeta, pinned: bool) -> NodeStyle {
-    if !pinned {
+    if session.archived {
         return NodeStyle::default();
     }
+    let (channel, action_id) = if pinned {
+        (PINNED_CHANNEL, "reorder_pinned_thread")
+    } else {
+        (THREAD_CHANNEL, "reorder_thread")
+    };
     let payload = json!({"session_id": session.id});
     NodeStyle {
         drag: Some(DragSpec {
-            channel: CHANNEL.into(),
+            channel: channel.into(),
             payload: payload.clone(),
             preview_label: Some(truncate_label(&session.title, 36)),
         }),
         drop: Some(DropSpec {
-            channel: CHANNEL.into(),
+            channel: channel.into(),
             service: SERVICE.into(),
             plugin_id: ID.into(),
-            action_id: "reorder_pinned_thread".into(),
+            action_id: action_id.into(),
             payload,
         }),
         ..Default::default()

@@ -11,12 +11,12 @@ pub(crate) fn inline_hit<'a>(
     sessions: &'a [SessionMeta],
     projects: &'a ProjectView,
     query: &str,
-    pins: &[String],
+    ui: &SidebarUiState,
     drawer: bool,
 ) -> Vec<Match<'a>> {
-    let (pinned, recent) =
-        super::pins::active_threads(sessions, projects, &query.trim().to_lowercase(), pins);
-    if let Some(session) = pinned.into_iter().chain(recent).next() {
+    let (pinned, threads) =
+        super::pins::active_threads(sessions, projects, &query.trim().to_lowercase(), ui);
+    if let Some(session) = pinned.into_iter().chain(threads).next() {
         vec![Match::Thread(session, None)]
     } else if drawer && !query.trim().is_empty() {
         index(sessions, projects, query)

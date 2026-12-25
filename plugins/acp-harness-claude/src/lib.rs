@@ -104,6 +104,8 @@ fn launch_spec() -> AcpHarnessLaunchSpec {
             "--input-format".to_owned(),
             "stream-json".to_owned(),
             "--replay-user-messages".to_owned(),
+            "--permission-prompt-tool".to_owned(),
+            "stdio".to_owned(),
         ],
         ..AcpHarnessLaunchSpec::default()
     }
@@ -158,4 +160,29 @@ fn fast_models() -> Vec<FastModelCandidate> {
         model: "claude-haiku-5-5".to_owned(),
         priority: 800,
     }]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_persistent_runs_route_decisions_over_stdio() {
+        let launch = profile().launch;
+        let has_stdio = |args: &[String]| {
+            args.windows(2)
+                .any(|pair| pair == ["--permission-prompt-tool", "stdio"])
+        };
+        assert!(has_stdio(&launch.persistent_stdin_args));
+        assert!(!has_stdio(&launch.base_args));
+        assert!(!has_stdio(&launch.ephemeral_args));
+        assert_eq!(
+            launch.permission_modes[&PermissionMode::Supervised].args,
+            ["--permission-mode", "default"]
+        );
+        assert_eq!(
+            launch.permission_modes[&PermissionMode::FullAccess].args,
+            ["--permission-mode", "dontAsk"]
+        );
+    }
 }

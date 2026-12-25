@@ -10,13 +10,13 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use nacho_contracts::protocol::{RpcError, RpcNotification, RpcRequest, RpcResponse};
+use nacho_contracts::protocol::{RpcError, RpcRequest, RpcResponse};
 use nacho_contracts::ui::{UiActionReq, UiActionRes, UiClientContext};
 use nacho_contracts::{services, topics};
 use nacho_kernel::{CallClass, DispatchPolicy, Kernel, KernelError, KernelStatus, Payload};
 use rpc_acp::RpcAcpPlugin;
 use serde_json::Value;
-use tokio::sync::broadcast;
+pub(crate) mod wire;
 use tokio::sync::mpsc;
 
 use crate::WasmtimeLoader;
@@ -548,16 +548,11 @@ async fn upgrade(State(state): State<AppState>, ws: WebSocketUpgrade) -> impl In
 
 async fn handle_socket(socket: WebSocket, state: AppState) {
     let (sender, stream) = socket.split();
-    let (outgoing, outbox) = mpsc::channel::<String>(OUTBOX_CAPACITY);
+    let (connection, outbox) = wire::Wire::new(state.kernel, state.rpc);
     let writer = tokio::spawn(write_outbox(sender, outbox));
-    let forwarder = tokio::spawn(forward_notifications(
-        state.rpc.subscribe_notifications(),
-        outgoing.clone(),
-    ));
-    read_requests(state, stream, &outgoing).await;
-    forwarder.abort();
+    read_requests(connection, stream).await;
     writer.abort();
-    let _ = tokio::join!(forwarder, writer);
+    let _ = writer.await;
 }
 
 async fn write_outbox(
@@ -571,69 +566,25 @@ async fn write_outbox(
     }
 }
 
-async fn forward_notifications(
-    mut notifications: broadcast::Receiver<RpcNotification>,
-    outgoing: mpsc::Sender<String>,
-) {
+async fn read_requests(mut wire: wire::Wire, mut stream: SplitStream<WebSocket>) {
+    let outgoing = wire.outgoing.clone();
     loop {
-        match notifications.recv().await {
-            Ok(notification) => {
-                let Ok(text) = serde_json::to_string(&notification) else {
-                    continue;
-                };
-                if outgoing.send(text).await.is_err() {
-                    break;
-                }
+        let response = tokio::select! {
+            _ = outgoing.closed() => break,
+            update = wire.progress() => update,
+            message = stream.next() => match message {
+                Some(Ok(Message::Text(text))) => wire.receive(text.as_bytes(), Some(16)),
+                Some(Ok(Message::Binary(bytes))) => wire.receive(&bytes, Some(16)),
+                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                _ => continue,
             }
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(broadcast::error::RecvError::Closed) => break,
+        };
+        if let Some(text) = response
+            && outgoing.send(text).await.is_err()
+        {
+            break;
         }
     }
-}
-
-async fn read_requests(
-    state: AppState,
-    mut stream: SplitStream<WebSocket>,
-    outgoing: &mpsc::Sender<String>,
-) {
-    let permits = Arc::new(tokio::sync::Semaphore::new(16));
-    let mut tasks = tokio::task::JoinSet::new();
-    loop {
-        let incoming = tokio::select! {
-            _ = outgoing.closed() => break,
-            _ = tasks.join_next(), if !tasks.is_empty() => continue,
-            message = stream.next() => message,
-        };
-        let request = match incoming {
-            Some(Ok(Message::Text(text))) => serde_json::from_str::<RpcRequest>(&text),
-            Some(Ok(Message::Binary(bytes))) => serde_json::from_slice(&bytes),
-            Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-            _ => continue,
-        };
-        let kernel = state.kernel.clone();
-        let channel = outgoing.clone();
-        let Ok(permit) = permits.clone().try_acquire_owned() else {
-            let id = request.ok().and_then(|req| req.id);
-            let response = internal_failure(id, "Too many requests in flight");
-            if let Ok(text) = serde_json::to_string(&response)
-                && outgoing.try_send(text).is_err()
-            {
-                break;
-            }
-            continue;
-        };
-        tasks.spawn(async move {
-            let _permit = permit;
-            let response = match request {
-                Ok(request) => dispatch_via_kernel(&kernel, request).await,
-                Err(error) => parse_error_response(&error.to_string()),
-            };
-            if let Ok(text) = serde_json::to_string(&response) {
-                let _ = channel.send(text).await;
-            }
-        });
-    }
-    tasks.shutdown().await;
 }
 
 fn parse_error_response(detail: &str) -> RpcResponse {

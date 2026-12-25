@@ -550,12 +550,19 @@ fn agent_row_left(entry: &LineageEntry, icons: &AgentIcons, running: bool) -> Ui
         UiTone::Default
     };
     let title = truncate_title(&entry.session.title, 32);
-    left.push(if running {
+    let label = if running {
         nodes::bold(title, TextSize::Sm, title_tone)
     } else {
         nodes::text(title, TextSize::Sm, title_tone)
-    });
-    nodes::row(7, left)
+    };
+    left.push(nodes::single_line(label));
+    nodes::boxed(
+        NodeStyle {
+            flex_grow: Some(1),
+            ..nodes::inline_style(7)
+        },
+        left,
+    )
 }
 
 fn agent_row_right(entry: &LineageEntry, running: bool) -> UiNode {
@@ -574,7 +581,7 @@ fn agent_row_right(entry: &LineageEntry, running: bool) -> UiNode {
     {
         right.push(cancel_task_action(task));
     }
-    nodes::row(6, right)
+    nodes::boxed(nodes::inline_style(6), right)
 }
 
 fn agent_row(entry: &LineageEntry, icons: &AgentIcons, running: bool) -> UiNode {

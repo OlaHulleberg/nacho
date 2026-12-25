@@ -106,7 +106,7 @@ fn drawer_groups_quiet_threads_with_independent_action_menus() {
         .unwrap();
     assert_eq!(rows[1]["children"][0]["value"], "Pinned");
     assert!(find(&rows[2], "thread-a").is_some());
-    assert_eq!(rows[3]["children"][0]["value"], "Recent");
+    assert_eq!(rows[3]["children"][0]["value"], "Threads");
     let thread = find(&rows[4], "thread-b").unwrap();
     assert!(
         thread["children"]

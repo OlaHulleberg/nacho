@@ -408,6 +408,10 @@ pub(crate) async fn next_step<H: Host>(
     Ok(record)
 }
 
+pub(crate) fn can_dismiss_question(record: &DecisionRecord) -> bool {
+    record.request.tool.is_some() || crate::external::is_external(record)
+}
+
 pub(crate) async fn resolve_decision<H: Host>(
     host: &H,
     request_id: &str,
@@ -426,10 +430,43 @@ pub(crate) async fn resolve_decision<H: Host>(
             };
             resolve_approval(host, context, actions, action_id).await
         }
+        DecisionKind::Questionnaire { .. }
+            if can_dismiss_question(&record)
+                && answers.is_empty()
+                && matches!(action_id.as_deref(), Some("cancel" | "decline")) =>
+        {
+            dismiss_question(host, old, record, action_id.as_deref() == Some("decline")).await
+        }
         DecisionKind::Questionnaire { steps, .. } => {
             resolve_questionnaire(host, old, record, steps, answers).await
         }
     }
+}
+
+async fn dismiss_question<H: Host>(
+    host: &H,
+    old: DecisionRecord,
+    mut record: DecisionRecord,
+    declined: bool,
+) -> Result<DecisionRecord, HostError> {
+    let (status, summary) = if declined {
+        (DecisionStatus::Rejected, "Question declined")
+    } else {
+        (DecisionStatus::Cancelled, "Question cancelled")
+    };
+    record.status = status;
+    record.result = Some(DecisionResult {
+        action_id: None,
+        answers: Vec::new(),
+        ok: false,
+        summary: summary.to_owned(),
+        output: "No answer was provided.".to_owned(),
+        data: Value::Null,
+        resolved_at_ms: now_ms(),
+    });
+    save_update(host, &old, &record).await?;
+    emit_record_updated(host, &record).await;
+    Ok(finish_tool_binding(host, record).await)
 }
 
 async fn resolve_questionnaire<H: Host>(
@@ -980,7 +1017,6 @@ pub(crate) async fn resolve_tool_binding<H: Host>(
         thread_id: binding.session_id.clone(),
         message: body,
         mode: ThreadSendMode::Auto,
-        wait: false,
     };
     call_json::<_, _, Value>(host, services::ORCHESTRATION, "send_to_thread", &request)
         .await

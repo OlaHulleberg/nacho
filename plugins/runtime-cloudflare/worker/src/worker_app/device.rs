@@ -36,35 +36,71 @@ impl NachoSessionDo {
             return json_response(&json!({"error":"unauthorized"}), 401);
         }
         self.remember_origin(req);
-        let kernel = self.kernel().await?;
-        let sql = self.state.storage().sql();
-        let studio = storage_do::read_kv::<Value>(&sql, "ui_state", "studio")?.unwrap_or_default();
-        let selected = studio["selected_session_id"].as_str();
-        if !ui.sync(&self.env, &kernel, selected).await? {
-            return json_response(&json!({"error":"unauthorized"}), 401);
-        }
-        let mut response = match (req.method().as_ref(), path) {
-            ("GET", "/ui/device") => self.ui_snapshot(&kernel, req, false).await,
-            ("GET", "/ui/device/update") => self.session_ui_update(&kernel, req).await,
-            ("POST", "/ui/device/action") => {
-                let action: UiActionReq = read_json(req).await?;
-                if let Some(id) = action.payload["session_id"].as_str()
-                    && ui.require(id).is_err()
-                {
-                    return json_response(&json!({"error":"thread_unavailable"}), 403);
-                }
-                let output = kernel
-                    .call_service(services::UI, "dispatch_action", client::input(req, action)?)
-                    .await?;
-                payload_response(output)
+        let mut response = match self.serve_device_ui(ui, path, req).await {
+            Ok(response) => response,
+            Err((_, error)) if error_status(&error) < 500 => return Err(error),
+            Err((stage, _)) => {
+                let mut response = json_response(&json!({"error":"device_ui_unavailable"}), 500)?;
+                response
+                    .headers_mut()
+                    .set("x-nacho-ui-stage", stage)
+                    .map_err(worker_failure)?;
+                response
             }
-            _ => not_found_response().map_err(worker_failure),
-        }?;
+        };
         response
             .headers_mut()
             .set("cache-control", "no-store")
             .map_err(worker_failure)?;
         Ok(response)
+    }
+
+    async fn serve_device_ui(
+        &self,
+        ui: &DeviceUi,
+        path: &str,
+        req: &mut Request,
+    ) -> device_ui::DeviceResult<Response> {
+        let kernel = self.kernel().await.map_err(|err| ("boot", err))?;
+        let sql = self.state.storage().sql();
+        let studio = storage_do::read_kv::<Value>(&sql, "ui_state", "studio")
+            .map_err(|err| ("state", err))?
+            .unwrap_or_default();
+        let selected = studio["selected_session_id"].as_str();
+        if !ui.sync(&self.env, &kernel, selected).await? {
+            return json_response(&json!({"error":"unauthorized"}), 401)
+                .map_err(|err| ("account", err));
+        }
+        match (req.method().as_ref(), path) {
+            ("GET", "/ui/device") => self.ui_snapshot(&kernel, req, false).await,
+            ("GET", "/ui/device/update") => self.session_ui_update(&kernel, req).await,
+            ("POST", "/ui/device/action") => {
+                return self
+                    .device_action(ui, &kernel, req)
+                    .await
+                    .map_err(|err| ("action", err));
+            }
+            _ => not_found_response().map_err(worker_failure),
+        }
+        .map_err(|err| ("render", err))
+    }
+
+    async fn device_action(
+        &self,
+        ui: &DeviceUi,
+        kernel: &Kernel,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        let action: UiActionReq = read_json(req).await?;
+        if let Some(id) = action.payload["session_id"].as_str()
+            && ui.require(id).is_err()
+        {
+            return json_response(&json!({"error":"thread_unavailable"}), 403);
+        }
+        let output = kernel
+            .call_service(services::UI, "dispatch_action", client::input(req, action)?)
+            .await?;
+        payload_response(output)
     }
 
     pub(super) fn owns_name(&self, name: &str) -> bool {
@@ -79,6 +115,18 @@ impl NachoSessionDo {
         let Some(id) = input["session_id"].as_str().filter(|id| self.owns_name(id)) else {
             return not_found_response().map_err(worker_failure);
         };
+        if matches!(
+            input["method"].as_str(),
+            Some("history_tail" | "history_before")
+        ) {
+            let sql = self.state.storage().sql();
+            self.ensure_fast_tables(&sql)?;
+            if input["method"] == "history_tail" {
+                return json_response(&account::root_seq(sql, id)?, 200);
+            }
+            let query = serde_json::from_value(input).map_err(json_failure)?;
+            return events::response(sql, events::EventPoll::device_history(query)?);
+        }
         let kernel = self.kernel().await?;
         match input["method"].as_str() {
             Some("turn_status") => json_response(&self.turns.turn_status(&kernel, id).await?, 200),

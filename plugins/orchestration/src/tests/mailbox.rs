@@ -1,22 +1,10 @@
 use super::*;
 
 fn recipient() -> FakeHost {
-    let host = FakeHost::default();
+    let host = FakeHost::with_executor();
     host.handle_session("create_session", json!({"id":"recipient"}))
         .unwrap();
     host
-}
-
-fn invoke(host: &FakeHost, id: &str, tool: &str, arguments: Value) -> Value {
-    let out: Value = call_orch(
-        host,
-        "invoke_tool",
-        json!({
-            "session_id": id, "tool_name": tool, "arguments": arguments,
-        }),
-    );
-    assert_eq!(out["ok"], true);
-    serde_json::from_str(out["output"].as_str().unwrap()).unwrap()
 }
 
 fn send(host: &FakeHost, sender: &str, body: &str, mode: &str) {
@@ -36,16 +24,7 @@ fn read(host: &FakeHost) -> Value {
     invoke(host, "recipient", "read_mailbox", json!({}))["messages"].clone()
 }
 
-fn flush(host: &FakeHost) {
-    let calls = std::mem::take(&mut *host.spawn_calls.lock().unwrap());
-    assert!(!calls.is_empty());
-    for (_, method, input) in calls {
-        let _: Value = call_orch(host, &method, input);
-    }
-}
-
 fn finish_turn(host: &FakeHost) {
-    *host.spawn_enabled.lock().unwrap() = true;
     run(crate::tasks::on_session_done(host, "recipient"));
     flush(host);
 }
@@ -131,7 +110,10 @@ fn completion_retries_if_the_turn_guard_has_not_been_released_yet() {
 fn idle_wake_mentions_the_whole_unread_count_and_never_injects_the_body() {
     let host = recipient();
     send(&host, "sender", "private one", "auto");
+    assert!(host.run_turns.lock().unwrap().is_empty());
+    flush(&host);
     send(&host, "sender", "private two", "restart");
+    flush(&host);
     assert!(host.cancelled.lock().unwrap().is_empty());
     let turns = host.run_turns.lock().unwrap();
     assert_eq!(turns.len(), 2);
@@ -148,7 +130,6 @@ fn idle_wake_mentions_the_whole_unread_count_and_never_injects_the_body() {
 #[test]
 fn queued_wakes_coalesce_and_recheck_the_mailbox_and_turn_at_execution() {
     let host = recipient();
-    *host.spawn_enabled.lock().unwrap() = true;
     let post = || {
         invoke(
             &host,
@@ -186,6 +167,7 @@ fn racing_turn_admission_does_not_fail_or_duplicate_delivery() {
     let host = recipient();
     host.fail_sessions.lock().unwrap().insert("recipient".into());
     send(&host, "sender", "private", "restart");
+    flush(&host);
     assert_eq!(host.run_turns.lock().unwrap().len(), 1);
     host.fail_sessions.lock().unwrap().clear();
     finish_turn(&host);
@@ -198,8 +180,7 @@ fn racing_turn_admission_does_not_fail_or_duplicate_delivery() {
 
 #[test]
 fn busy_child_keeps_its_execution_guard_and_task_state() {
-    let host = FakeHost::default();
-    *host.spawn_enabled.lock().unwrap() = true;
+    let host = FakeHost::with_executor();
     let task = invoke(
         &host,
         "parent",

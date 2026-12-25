@@ -1,3 +1,7 @@
+mod reminders;
+
+pub(crate) use reminders::completion_reminder;
+
 use std::collections::BTreeMap;
 #[cfg(not(target_os = "wasi"))]
 use std::collections::BTreeSet;
@@ -7,7 +11,7 @@ use std::sync::{LazyLock, Mutex};
 use nacho_contracts::agent::LoopPhase;
 use nacho_contracts::orchestration::{
     DelegateTaskReq, DelegateTaskRes, DelegatedTask, ListTaskViewsReq, ListTaskViewsRes,
-    ListTasksReq, ListTasksRes, TaskCancelReq, TaskCancelRes, TaskMode, TaskRole, TaskStatusReq,
+    ListTasksReq, ListTasksRes, TaskCancelReq, TaskCancelRes, TaskRole, TaskStatusReq,
     TaskStatusRes, TaskView, WorkState, WorkspaceIsolation,
 };
 use nacho_contracts::session::{AppendEventReq, CreateChildSessionReq, SessionMeta};
@@ -64,8 +68,6 @@ impl Drop for WakeGuard {
 #[derive(Debug, Deserialize)]
 pub(crate) struct ExecuteTaskReq {
     pub task_id: String,
-    #[serde(default)]
-    pub spawned_async: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,36 +83,33 @@ pub(crate) async fn delegate_task<H: Host>(
     host: &H,
     request: DelegateTaskReq,
 ) -> Result<DelegateTaskRes, HostError> {
-    let mode = request.mode;
-    let task = create_delegated_task(host, request).await?;
-    let task_id = task.task_id.clone();
+    host.require_spawn()?;
+    let mut task = create_delegated_task(host, request).await?;
     store::save_task(host, &task).await?;
     emit_updated(host, &task).await;
-    if mode == TaskMode::Async && host.can_spawn() {
-        let spawned = host.spawn_call(
-            services::ORCHESTRATION.to_owned(),
-            "_execute_task".to_owned(),
-            json!({ "task_id": &task_id, "spawned_async": true }),
-        );
-        if spawned {
-            return Ok(DelegateTaskRes {
-                task,
-                next: "Subagent started asynchronously. You will be woken automatically when delegated work finishes, or call wait_thread / task_status."
-                    .to_owned(),
-            });
-        }
-    }
-    let mut finished = execute_task(host, &task_id, false).await?;
-    if !finished.delivered
-        && matches!(finished.work_state, WorkState::ResultAvailable | WorkState::Failed)
-    {
-        finished.delivered = true;
-        let _ = store::save_task(host, &finished).await;
+    if !spawn_task(host, &task.task_id) {
+        let error = HostError::new("spawn_failed", "Could not schedule the subagent");
+        task.work_state = WorkState::Failed;
+        task.error = Some(error.message.clone());
+        task.delivered = true;
+        mark_finished(host, &mut task);
+        task.updated_seq = store::next_seq(host).await?;
+        store::save_task(host, &task).await?;
+        emit_updated(host, &task).await;
+        return Err(error);
     }
     Ok(DelegateTaskRes {
-        next: next_hint(finished.work_state),
-        task: finished,
+        task,
+        next: "Subagent started. Continue independent work; results arrive automatically. To pause, call wait_thread with child_session_id as thread_id.".to_owned(),
     })
+}
+
+fn spawn_task(host: &impl Host, task_id: &str) -> bool {
+    host.spawn_call(
+        services::ORCHESTRATION.to_owned(),
+        "_execute_task".to_owned(),
+        json!({ "task_id": task_id }),
+    )
 }
 
 async fn create_delegated_task<H: Host>(
@@ -233,7 +232,6 @@ async fn bind_child_context<H: Host>(
 pub(crate) async fn execute_task<H: Host>(
     host: &H,
     task_id: &str,
-    spawned_async: bool,
 ) -> Result<DelegatedTask, HostError> {
     let mut task = load_required(host, task_id).await?;
     if task.work_state != WorkState::Working {
@@ -256,9 +254,7 @@ pub(crate) async fn execute_task<H: Host>(
     .await
     {
         Ok(resolved) => resolved,
-        Err(error) => {
-            return fail_task(host, &mut task, error.message, spawned_async).await;
-        }
+        Err(error) => return finish_task(host, task, Err(error)).await,
     };
     let prompt = format_subagent_prompt(task.role, &task.task, task.worktree_path.as_deref());
     let _ = store::set_task_executing(host, task_id, true).await;
@@ -280,7 +276,7 @@ pub(crate) async fn execute_task<H: Host>(
     ) {
         return Ok(latest);
     }
-    finish_task(host, latest, outcome, spawned_async).await
+    finish_task(host, latest, outcome).await
 }
 
 async fn persist_start_timestamp<H: Host>(host: &H, task: &mut DelegatedTask) {
@@ -299,7 +295,6 @@ async fn finish_task<H: Host>(
     host: &H,
     mut task: DelegatedTask,
     outcome: Result<nacho_contracts::agent::TurnRes, HostError>,
-    spawned_async: bool,
 ) -> Result<DelegatedTask, HostError> {
     let active_children = store::active_children_of(host, &task.child_session_id)
         .await
@@ -322,7 +317,7 @@ async fn finish_task<H: Host>(
     task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
     store::save_task(host, &task).await?;
     emit_updated(host, &task).await;
-    notify_parent_of_settled(host, &task, spawned_async).await;
+    notify_parent_of_settled(host, &task).await;
     Ok(task)
 }
 
@@ -354,7 +349,13 @@ pub(crate) async fn retry_pending_wakeups<H: Host>(
         host.sleep_ms(request.delay_ms).await;
     }
     let id = &request.parent_session_id;
-    let _ = try_wake_parent_attempt(host, id, request.attempt).await;
+    if matches!(
+        try_wake_parent_attempt(host, id).await,
+        Wake::Running | Wake::Busy
+    ) {
+        schedule_wakeups(host, id, request.attempt.saturating_add(1));
+        return;
+    }
     if !mailbox::wake_pending(host, id).await.unwrap_or(false) {
         return;
     }
@@ -371,18 +372,8 @@ pub(crate) async fn retry_pending_wakeups<H: Host>(
     }
 }
 
-pub(crate) async fn notify_parent_of_settled<H: Host>(
-    host: &H,
-    task: &DelegatedTask,
-    spawned_async: bool,
-) {
-    if task.work_state == WorkState::Cancelled
-        || !matches!(task.work_state, WorkState::ResultAvailable | WorkState::Failed)
-    {
-        return;
-    }
-    let parent_waiting = parent_waiting_for_children(host, &task.parent_session_id).await;
-    if !spawned_async && !parent_waiting {
+async fn notify_parent_of_settled(host: &impl Host, task: &DelegatedTask) {
+    if !matches!(task.work_state, WorkState::ResultAvailable | WorkState::Failed) {
         return;
     }
     let _ = store::enqueue_pending_wakeup(
@@ -395,72 +386,69 @@ pub(crate) async fn notify_parent_of_settled<H: Host>(
     let _ = try_wake_parent(host, &task.parent_session_id).await;
 }
 
-async fn parent_waiting_for_children<H: Host>(host: &H, parent_session_id: &str) -> bool {
-    let Ok(Some(parent_task)) = store::find_by_child_session(host, parent_session_id).await else {
-        return false;
-    };
-    parent_task.work_state == WorkState::WaitingForChildren
+enum Wake {
+    Delivered,
+    Running,
+    Busy,
+    Deferred,
 }
 
 async fn try_wake_parent<H: Host>(host: &H, parent_session_id: &str) -> bool {
-    try_wake_parent_attempt(host, parent_session_id, 0).await
+    let outcome = try_wake_parent_attempt(host, parent_session_id).await;
+    if matches!(outcome, Wake::Busy) {
+        schedule_wakeups(host, parent_session_id, 1);
+    }
+    matches!(outcome, Wake::Delivered)
 }
 
-async fn try_wake_parent_attempt<H: Host>(
-    host: &H,
-    parent_session_id: &str,
-    attempt: u8,
-) -> bool {
-    #[cfg(target_os = "wasi")]
-    let Ok(Some(_guard)) =
-        nacho_sdk::ephemeral::Ephemeral("orchestration_waking").claim(parent_session_id, true)
-    else {
-        return false;
-    };
-    #[cfg(not(target_os = "wasi"))]
-    let Some(_guard) = WakeGuard::try_acquire(parent_session_id) else {
-        return false;
-    };
-    if runtime::is_session_running(host, parent_session_id).await {
-        return false;
-    }
-    if runtime::session_waiting_approval(host, parent_session_id).await {
-        return false;
-    }
+async fn try_wake_parent_attempt(host: &impl Host, parent_session_id: &str) -> Wake {
     let Ok(entries) = store::load_pending_wakeups(host, parent_session_id).await else {
-        return false;
+        return Wake::Deferred;
     };
-    if entries.is_empty() {
-        return false;
+    if entries.is_empty() || runtime::session_waiting_approval(host, parent_session_id).await {
+        return Wake::Deferred;
     }
+    if runtime::is_session_running(host, parent_session_id).await {
+        return Wake::Running;
+    }
+    #[cfg(target_os = "wasi")]
+    let guard = nacho_sdk::ephemeral::Ephemeral("orchestration_waking")
+        .claim(parent_session_id, true)
+        .ok()
+        .flatten();
+    #[cfg(not(target_os = "wasi"))]
+    let guard = WakeGuard::try_acquire(parent_session_id);
+    let Some(_guard) = guard else {
+        return Wake::Busy;
+    };
     let prepared = prepare_wakeup_tasks(host, parent_session_id, &entries).await;
     if prepared.is_empty() {
         prune_stale_pending(host, parent_session_id, &entries).await;
-        return false;
+        return Wake::Deferred;
     }
     let remaining = store::active_children_of(host, parent_session_id)
         .await
         .unwrap_or(0);
     let message = format_completion_notice(&prepared, remaining);
+    let claimed = reminders::reserve_for_wake(host, &entries, &prepared).await;
     let request = ExecuteThreadTurnReq {
-        automation: None,
-        mailbox_wake: false,
         thread_id: parent_session_id.to_owned(),
         message,
         caller_session_id: Some(parent_session_id.to_owned()),
-        provider_id: None,
-        model: None,
-        reasoning_effort: None,
-        permission_mode: None,
+        ..Default::default()
     };
     if let Err(error) = Box::pin(threads::execute_thread_turn(host, request)).await {
-        if is_turn_busy(&error) {
-            schedule_wakeups(host, parent_session_id, attempt.saturating_add(1));
+        for entry in claimed {
+            store::set_reminded(host, entry, false).await;
         }
-        return false;
+        return if is_turn_busy(&error) {
+            Wake::Busy
+        } else {
+            Wake::Deferred
+        };
     }
     finalize_delivery(host, parent_session_id, &prepared).await;
-    true
+    Wake::Delivered
 }
 
 fn is_turn_busy(error: &HostError) -> bool {
@@ -478,6 +466,7 @@ async fn prepare_wakeup_tasks<H: Host>(
             continue;
         };
         if task.parent_session_id != parent_session_id
+            || task.updated_seq != entry.updated_seq
             || task.delivered
             || !matches!(task.work_state, WorkState::ResultAvailable | WorkState::Failed)
         {
@@ -495,13 +484,16 @@ async fn prune_stale_pending<H: Host>(
 ) {
     let mut removable = Vec::new();
     for entry in entries {
-        let Ok(Some(task)) = store::load_task(host, &entry.task_id).await else {
+        let Ok(task) = store::load_task(host, &entry.task_id).await else {
+            continue;
+        };
+        let Some(task) = task else {
             removable.push((entry.task_id.clone(), entry.updated_seq));
             continue;
         };
         if task.delivered
-            || task.work_state == WorkState::Cancelled
-            || !matches!(task.work_state, WorkState::ResultAvailable | WorkState::Failed)
+            || task.updated_seq != entry.updated_seq
+            || store::is_active(task.work_state)
         {
             removable.push((entry.task_id.clone(), entry.updated_seq));
         }
@@ -516,22 +508,21 @@ async fn finalize_delivery<H: Host>(
     parent_session_id: &str,
     delivered: &[DelegatedTask],
 ) {
-    let mut remove_keys = Vec::with_capacity(delivered.len());
+    let mut remove_keys = Vec::new();
     for item in delivered {
-        remove_keys.push((item.task_id.clone(), item.updated_seq));
-        let Ok(Some(mut latest)) = store::load_task(host, &item.task_id).await else {
-            continue;
-        };
-        if latest.delivered
-            || latest.updated_seq != item.updated_seq
-            || !matches!(latest.work_state, WorkState::ResultAvailable | WorkState::Failed)
-        {
-            continue;
+        if store::mark_delivered(host, item).await.unwrap_or(false) {
+            remove_keys.push((item.task_id.clone(), item.updated_seq));
         }
-        latest.delivered = true;
-        let _ = store::save_task(host, &latest).await;
     }
-    let _ = store::remove_pending_wakeups(host, parent_session_id, &remove_keys).await;
+    if !remove_keys.is_empty() {
+        let _ = store::remove_pending_wakeups(host, parent_session_id, &remove_keys).await;
+    }
+}
+
+pub(crate) async fn acknowledge_result(host: &impl Host, caller: &str, task: &DelegatedTask) {
+    if task.parent_session_id == caller && !task.delivered && !store::is_active(task.work_state) {
+        finalize_delivery(host, caller, std::slice::from_ref(task)).await;
+    }
 }
 
 fn format_completion_notice(tasks: &[DelegatedTask], active_siblings: usize) -> String {
@@ -626,25 +617,10 @@ fn mark_finished<H: Host>(host: &H, task: &mut DelegatedTask) {
     }
 }
 
-async fn fail_task<H: Host>(
-    host: &H,
-    task: &mut DelegatedTask,
-    error: String,
-    spawned_async: bool,
-) -> Result<DelegatedTask, HostError> {
-    task.work_state = WorkState::Failed;
-    task.error = Some(error);
-    mark_finished(host, task);
-    task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
-    store::save_task(host, task).await?;
-    emit_updated(host, task).await;
-    notify_parent_of_settled(host, task, spawned_async).await;
-    Ok(task.clone())
-}
-
 pub(crate) async fn task_status<H: Host>(
     host: &H,
     request: TaskStatusReq,
+    reader: Option<&str>,
 ) -> Result<TaskStatusRes, HostError> {
     let mut task = load_required(host, &request.task_id).await?;
     let active_children = store::active_children_of(host, &task.child_session_id).await?;
@@ -657,6 +633,12 @@ pub(crate) async fn task_status<H: Host>(
         task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
         store::save_task(host, &task).await?;
         emit_updated(host, &task).await;
+        if reader != Some(task.parent_session_id.as_str()) {
+            notify_parent_of_settled(host, &task).await;
+        }
+    }
+    if let Some(reader) = reader {
+        acknowledge_result(host, reader, &task).await;
     }
     Ok(TaskStatusRes {
         task,
@@ -681,6 +663,13 @@ pub(crate) async fn task_cancel<H: Host>(
     }
     if store::is_active(task.work_state) {
         cancel_task_record(host, &mut task, request.reason.as_deref()).await;
+        let _ = store::enqueue_pending_wakeup(
+            host,
+            &task.parent_session_id,
+            &task.task_id,
+            task.updated_seq,
+        )
+        .await;
     }
     Ok(TaskCancelRes {
         task,
@@ -777,7 +766,6 @@ async fn cancel_task_record<H: Host>(
     task.error = reason.map(str::to_owned).or_else(|| Some("Cancelled.".to_owned()));
     mark_finished(host, task);
     task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
-    let _ = store::remove_pending_task(host, &task.parent_session_id, &task.task_id).await;
     let _ = store::save_task(host, task).await;
     emit_updated(host, task).await;
 }
@@ -884,15 +872,7 @@ pub(crate) async fn recover_pending<H: Host>(host: &H) -> Result<Value, HostErro
         if store::is_task_claimed(host, &task.task_id).await? {
             continue;
         }
-        if !host.can_spawn() {
-            continue;
-        }
-        let spawned = host.spawn_call(
-            services::ORCHESTRATION.to_owned(),
-            "_execute_task".to_owned(),
-            json!({ "task_id": &task.task_id, "spawned_async": true }),
-        );
-        if spawned {
+        if host.can_spawn() && spawn_task(host, &task.task_id) {
             respawned += 1;
         }
     }
@@ -1032,26 +1012,23 @@ pub(crate) fn turn_busy_error(session_id: &str) -> HostError {
     )
 }
 
-pub(crate) async fn mark_followup_delivered_to_caller<H: Host>(
-    host: &H,
-    session_id: &str,
-    caller_session_id: Option<&str>,
-) {
-    let Ok(Some(mut task)) = store::find_by_child_session(host, session_id).await else {
-        return;
+pub(crate) async fn take_child_result(
+    host: &impl Host,
+    parent: &str,
+    child: &str,
+) -> Option<String> {
+    let task = store::find_by_child_session(host, child).await.ok()??;
+    if task.parent_session_id != parent {
+        return None;
+    }
+    let summary = match task.work_state {
+        WorkState::ResultAvailable => task.summary.clone()?,
+        WorkState::Failed => format!("Subagent failed: {}", task.error.as_deref()?),
+        WorkState::Cancelled => "Subagent cancelled.".to_owned(),
+        _ => return None,
     };
-    if caller_session_id != Some(task.parent_session_id.as_str()) {
-        return;
-    }
-    if !matches!(
-        task.work_state,
-        WorkState::ResultAvailable | WorkState::Failed
-    ) {
-        return;
-    }
-    task.delivered = true;
-    let _ = store::save_task(host, &task).await;
-    let _ = store::remove_pending_task(host, &task.parent_session_id, &task.task_id).await;
+    acknowledge_result(host, parent, &task).await;
+    Some(summary)
 }
 
 pub(crate) async fn sync_task_on_turn_done<H: Host>(
@@ -1079,7 +1056,7 @@ pub(crate) async fn sync_task_on_turn_done<H: Host>(
     task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
     let _ = store::save_task(host, &task).await;
     emit_updated(host, &task).await;
-    notify_parent_of_settled(host, &task, true).await;
+    notify_parent_of_settled(host, &task).await;
 }
 
 pub(crate) async fn sync_task_on_turn_error<H: Host>(
@@ -1109,7 +1086,7 @@ pub(crate) async fn sync_task_on_turn_error<H: Host>(
         return;
     }
     emit_updated(host, &task).await;
-    notify_parent_of_settled(host, &task, true).await;
+    notify_parent_of_settled(host, &task).await;
 }
 
 pub(crate) async fn sync_task_on_session_done<H: Host>(
@@ -1151,7 +1128,7 @@ pub(crate) async fn sync_task_on_session_done<H: Host>(
         return;
     }
     emit_updated(host, &task).await;
-    notify_parent_of_settled(host, &task, true).await;
+    notify_parent_of_settled(host, &task).await;
 }
 
 async fn session_done_phase<H: Host>(
@@ -1183,18 +1160,6 @@ pub(crate) fn role_label(role: TaskRole) -> &'static str {
         TaskRole::Design => "design",
         TaskRole::Test => "test",
         TaskRole::General => "general",
-    }
-}
-
-fn next_hint(state: WorkState) -> String {
-    match state {
-        WorkState::ResultAvailable => "Subagent completed; read summary.".to_owned(),
-        WorkState::WaitingForChildren => {
-            "Subagent finished its turn but still has active delegated children.".to_owned()
-        }
-        WorkState::Working => "Subagent is still working.".to_owned(),
-        WorkState::Cancelled => "Subagent was cancelled.".to_owned(),
-        WorkState::Failed => "Subagent failed; inspect error.".to_owned(),
     }
 }
 

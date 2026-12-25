@@ -13,6 +13,7 @@ struct CheckpointSpec<'a> {
 
 fn set_checkpoint(host: &FakeHost, session_id: &str, spec: CheckpointSpec<'_>) {
     let checkpoint = LoopCheckpoint {
+        stop: None,
         session_id: session_id.to_owned(),
         turn_id: 1,
         step: 1,
@@ -115,7 +116,6 @@ fn base_delegate(parent_session_id: &str) -> DelegateTaskReq {
         task: "Do work".to_owned(),
         title: Some("Work".to_owned()),
         role: TaskRole::Implementation,
-        mode: TaskMode::Wait,
         isolation: WorkspaceIsolation::Shared,
         provider_id: None,
         model: None,
@@ -137,7 +137,7 @@ fn delegate(host: &FakeHost, req: DelegateTaskReq) -> Result<DelegateTaskRes, Ho
 
 #[test]
 fn provider_clamped_permission_elevation_is_rejected() {
-    let host = FakeHost::default();
+    let host = FakeHost::with_executor();
     *host.provider_state.lock().unwrap() = Some(wave_provider_state());
     install_runtimes(&host, &["local"], "local");
     set_checkpoint(

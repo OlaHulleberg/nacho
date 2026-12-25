@@ -138,6 +138,7 @@ impl PluginInstance for FakeExternalLoop {
                 .clone();
             match reply {
                 Ok(answer) => Payload::json(&ExternalTurnRes {
+                    stop: None,
                     answer,
                     prompt_tokens: None,
                     context_window: None,
@@ -373,6 +374,7 @@ async fn verify_failure_and_interrupted_seed(
 
     create_session(kernel, "ext-crash").await?;
     let interrupted = LoopCheckpoint {
+        stop: None,
         session_id: "ext-crash".into(),
         turn_id: 1,
         step: 0,

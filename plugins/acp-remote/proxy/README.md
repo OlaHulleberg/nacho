@@ -1,6 +1,6 @@
 # nacho-acp-proxy
 
-Data-driven HTTP/SSE daemon that runs local or containerized CLI/ACP harnesses with Nacho's session MCP endpoint (`POST /sessions/{id}/mcp`). Most harnesses can disable native tools. Agent-only profiles retain them.
+HTTP/SSE daemon that runs local or containerized harnesses. Each launch profile controls built-in tools, permission modes and routing to Nacho's session MCP endpoint (`POST /sessions/{id}/mcp`).
 
 ## Google Antigravity (`agy`)
 
@@ -18,19 +18,20 @@ The harness does not read credential files, implement Google OAuth, impersonate 
 
 ## Features
 
-- **100% data-driven:** Harness launch specs, tool lockdown, MCP delivery, image delivery, and session cleanup are declared by each `plugins/acp-harness-*` plugin — adding a new CLI harness never requires recompiling this daemon.
+- **Data-driven launch:** Each `plugins/acp-harness-*` plugin supplies launch, delivery and cleanup settings. A new profile can reuse an existing transport. A new wire protocol needs its own decoder.
 - **SSE keepalives:** Emits `: keepalive` comments every 15s so Cloudflare Tunnel and Workers connections stay open through long thinking and Tier-2 sandbox builds.
 - **Warm idle ACP sessions:** Keeps active `AcpStdio` processes warm between turns up to `--idle-timeout` (default 300s / 5 min) for fast follow-ups, while still rotating and revoking per-turn scoped MCP Bearer tokens via `session/close` + `session/load`.
 - **Durable resume:** Returns `external_session_id` to Nacho's Durable Object and accepts it back on subsequent turns so sessions resume cleanly across proxy restarts and VM sleep/wake.
-- **Native image attachments:** Supports ACP `image` content blocks (`vibe-acp`), temp image flags (`codex -i`), and `stream-json` base64 stdin payloads (`claude`).
+- **Native image attachments:** Supports ACP `image` content blocks, thread input items, temporary image files and `stream-json` base64 stdin payloads.
 - **Clean session & temp lifecycle:** Sweeps its own temporary MCP/image files automatically, supports `POST /v1/sessions/{id}/delete` via official ACP `session/delete` or declarative CLI delete args (e.g. `codex delete <id>`), and leaves CLI-internal transcript retention to each CLI's own settings (e.g. set `"cleanupPeriodDays": 7` in `~/.claude/settings.json` for headless boxes).
 
 ## Steering an active turn
 
-Send an authenticated `POST /v1/sessions/{id}/steer` with `{session_id, turn_id, id, prompt, images}`. Use the Nacho turn number and a unique input ID. This never starts a prompt or cancels an active turn. `accepted: true` only admits input to the live driver. The existing turn SSE stream reports `{"type":"input_delivery","id":"…","turn_id":1,"delivered":true}` for a matching receipt. A negative receipt means the input was not consumed; missing evidence is **not** an instruction to resend.
+Send an authenticated `POST /v1/sessions/{id}/steer` with `{session_id, turn_id, id, prompt, images}`. Use the Nacho turn number and a unique input ID. Steering does not cancel the active turn. `accepted: true` only admits input to the live driver. The existing turn SSE stream reports `{"type":"input_delivery","id":"…","turn_id":1,"delivered":true}` for a matching receipt. A negative receipt means the input was not consumed; missing evidence is **not** an instruction to resend.
 
 - Codex: `turn/steer` with the native thread and expected turn; correlate the recorded user item by client ID.
 - Claude Code: send a UUID-tagged, next-priority message on persistent stream-json stdin; wait for command start or a matching prompt UUID, not a replay.
+- Antigravity: update the harness, ACP Remote and proxy together. The harness opts into [steering via a second `session/prompt`](https://antigravity.google/docs/ide/extensions/acp/#work-with-the-agent) on the same session. The previous prompt's `end_turn` without usage signals a handoff, not completion: acknowledge the steer and keep streaming until the new prompt finishes. This confirms handoff to the CLI, not when the model reads the message. An explicit rejection keeps the original prompt running. A competing terminal result with usage or a lost connection leaves the steer unconfirmed rather than automatically resending it.
 - OpenCode: use `_session/steering` only when advertised by ACP. `injected` confirms injection; `promptRequired` leaves the follow-up to Nacho. Plain ACP has no equivalent.
 - Mistral Vibe: interactive sessions use `vibe-app-server` when installed, with `turn/steered` delivery notifications. Older ACP-only installations retain standard prompts without concurrent injection.
 
@@ -39,6 +40,7 @@ Send an authenticated `POST /v1/sessions/{id}/steer` with `{session_id, turn_id,
 When Decisions is available, Nacho opts into `question_mode: "interactive"` for a turn. The proxy sends `question` and `question_closed` events to the existing questionnaire UI. A completed asynchronous message is committed as its own assistant segment even in text-only mode. It does not end the turn.
 
 - Async questions use normal follow-up steering (or queue when the turn has finished). Users can pick a suggestion or write their own answer.
+- **Decline** dismisses just that card. A blocking question gets an empty answer map, an asynchronous one queues nothing, and a form declines without submitting draft fields.
 - Server input requests use the same authenticated steering route with the question ID, empty prompt, and an `answers` map. The proxy checks the active session, turn, and question keys, then answers the original RPC rather than sending a new prompt. Resolution, timeout, and turn teardown clear pending requests. Secret inputs are not supported by the durable inbox.
 
 ## Context compaction
@@ -49,29 +51,49 @@ Compaction makes room in the agent's context window by replacing older history w
 | --- | --- | --- |
 | [Claude Code stream-json](https://code.claude.com/docs/en/agent-sdk/typescript) | system status `compacting` | `system/compact_boundary` or explicit successful `compact_result` |
 | [Codex app-server](https://developers.openai.com/codex/app-server/) | `item/started` for `contextCompaction` | matching `item/completed` (legacy: `thread/compacted`) |
+| Vibe app-server | No separate progress signal required | `session/compacted` with a new session snapshot. `session/contextCleared` is a reset, not a compaction. |
 | [ACP v1](https://agentclientprotocol.com/announcements/session-compaction-stabilized) | opt into `clientCapabilities.session.compaction`; in-progress update or first summary chunk | `compaction_update` with `completed`, by ID |
 
-The proxy flushes preceding text as an assistant segment, reports live progress via `status`, and emits a content-free `{"type":"compacted"}` boundary. Explicit failure or cancellation uses `compaction_failed` or `compaction_cancelled`; the agent may still continue. The local and Worker stream readers append those events in order. The UI also recognizes Nacho's native `compacted` event. No retained summary is copied into chat. Upgrade the proxy, host and conversation plugin together: older or silent harnesses may show no marker. Reconnecting to an operation replays only its receipt, not markers missed while disconnected.
+The proxy flushes preceding text as an assistant segment, reports live progress via `status`, and emits a content-free `{"type":"compacted"}` boundary. Explicit failure or cancellation uses `compaction_failed` or `compaction_cancelled`; the agent may still continue. The local and Worker stream readers append those events in order. The UI also recognizes Nacho's native `compacted` event. No retained summary is copied into chat. Upgrade the proxy, host and conversation plugin together: older or silent harnesses may show no marker. On API 20 the [operation stream](#turn-recovery) replays retained markers as well as the terminal receipt. A receipt alone cannot reconstruct evicted activity.
 
 If a thread appears to stop, distinguish the live status from the terminal event. Codex can retry (`willRetry`) before `turn/completed`; Claude Code must supply a `result`. Partial text or tools alone cannot turn an interruption into success. Check for a failed turn, pending input, or transport loss before retrying manually: tools may already have run. A long quiet operation still has the idle limit below.
 
+## Event stream (API 20)
+
+`POST /v1/turns/stream` translates interactive ACP v1, thread RPC, stream-json and session-server events to SSE. This is Nacho's proxy protocol, **not** the ACP agent endpoint. The pinned wire inventories and reducer tests are in [src/tests](src/tests/catalog.rs).
+
+- `delta` appends to the current draft. `assistant_snapshot` replaces it, including with the empty string. `assistant_segment` commits it before a tool and starts a new draft. A later `segment_revision` activity corrects that segment in place.
+- Match `tool_call`, `tool_update` and `tool_result` by operation and call ID, not name. Merge the fields provided by each update or result. An omitted field does not erase earlier arguments, tool names or progress. Append `output_delta`; replace with `output_snapshot`. Nacho's session MCP log is authoritative for its own executions: frames with `source: "session_mcp"` are not additional tool runs.
+- `done` means the turn ended normally. A stopped turn emits `error` with `stop_reason`, `message`, `retryable` and any partial `answer`. The answer is the **tail**, not a concatenation of previously committed segments. Errors without a stop reason are not typed outcomes. Never infer success from text alone.
+- Usage can carry separate session totals for tokens and cost. Context occupancy is not billable usage. Record only increments since the last observation for that session and model.
+- Interactive requests use the existing session binding and decision UI. Permission modes are unchanged. When a reusable approval is offered, **Allow Always** is preferred; **Allow Once** is a separate choice. The harness determines the available scopes. Existing one-shot-only agent profiles retain their one-shot scope. Ephemeral completions do not open cards.
+
 ## Turn recovery
 
-Authenticated health responses advertise `operations_supported`. API 16 still accepts turns without an ID. To enable recovery, send a unique `operation_id` (1–128 letters, digits, underscores or hyphens) with `POST /v1/turns/stream`. Nacho hashes the deployment, session and turn number and saves the ID before dispatch. The daemon durably claims that ID before launching a harness. A duplicate submission waits for the original terminal frame. Reusing an ID for another session, turn or harness returns HTTP 409.
+Authenticated health responses advertise `operations_supported`. Send a unique `operation_id` (1–128 letters, digits, underscores or hyphens) with the turn. The proxy claims the ID before starting the harness. Reuse for another session, turn or harness returns HTTP 409. Turns without IDs have no durable recovery.
 
-After a disconnect, use the same authorization headers for both reads.
+After a disconnect, keep the original ID and authorization headers. Do not resubmit the prompt. Ownership follows the active attachment: a late exit from a superseded stream cannot revoke its tools.
 
-- `GET /v1/operations/{id}` returns the ID and phase. A terminal response includes the original `done` or `error` frame in `receipt`.
-- `GET /v1/operations/{id}/stream` waits with SSE keepalives and emits only the terminal frame. This avoids replay of tool activity.
-- Treat missing (404), evicted (410) and interrupted operations as interrupted. Never submit the prompt again to recover it.
+To stop a running turn, send `POST /v1/sessions/{id}/cancel` with the matching `x-nacho-turn-id`. A positive acknowledgement means cancellation was requested, not that the stream is closed. Keep reading: the agent may send partial text, pending request cancellations, tool results or usage before the terminal frame.
 
-Keep `NACHO_ACP_STATE_DIR` (default `~/.nacho/acp-proxy`) private and persistent across restarts. One proxy process owns this directory. Its SQLite journal stores session identifiers and terminal answers or errors. On restart, unfinished operations become interrupted. The journal limits active operations to 64, stops an operation after one hour without activity, keeps 256 recent terminal frames up to 1 MiB each and retains IDs for 24 hours, pruning on admission. Oversized frames become explicit errors. Admission returns HTTP 429 at 16,384 retained IDs. Clients must never reuse expired IDs.
+- `GET /v1/operations/{id}` returns the ID and phase. Terminal responses include the original terminal frame in `receipt` and retained activity in `frames`.
+- `GET /v1/operations/{id}/stream` replays retained frames, follows live output and ends with one receipt. Deduplicate by `operation_id` and `seq`, not the text. The terminal receipt is separate from the sequence. Repeated POSTs do not execute another turn. They return only the receipt for legacy clients, or replay activity too if the request contains `"replay_events": true`.
+- Up to 4,096 frames and 2 MiB of activity are retained per operation. A `stream_gap` activity identifies the evicted prefix. Missing (404), evicted (410) and interrupted are not successful completions.
 
-Run the local process reset gate from the repository root on Unix.
+Keep `NACHO_ACP_STATE_DIR` (default `~/.nacho/acp-proxy`) private and persistent across restarts. One proxy owns the SQLite journal. It stores identifiers, terminal answers or errors, and periodic activity snapshots that may include tool inputs and outputs. After restart an unfinished operation is interrupted; a retained draft may be partial. The journal limits active operations to 64, stops an operation after one hour without activity, keeps 256 recent terminal frames up to 1 MiB each and retains IDs for 24 hours, pruning on admission. Oversized receipts become explicit errors. Admission returns HTTP 429 at 16,384 retained IDs. Never reuse expired IDs.
+
+## Protocol fixtures and tests
+
+[wire-tags.json](src/tests/wire-tags.json) pins the ACP v1 schema revision, Codex app-server unions, Claude Code stream and SDK unions, OpenCode ACP translation, and both Vibe transports. When updating a harness, compare the public wire types against the fixture and add a classification and a behavior test for new events. Classification includes deliberate omissions, such as signatures, raw reasoning and channels that were not negotiated. The fixture is not a subscription to every internal event. New unrecognized names are counted per turn without their payloads.
+
+Run from the repository root on Unix with Python 3. The proxy tests include scripted peers and disconnects. The host tests cover the standard agent endpoint, actual decision cards, cancellation and process restarts. No model credentials are needed.
 
 ```sh
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+cargo test --locked --manifest-path plugins/acp-remote/proxy/Cargo.toml
+cargo test --locked -p nacho-host-local --test rpc_acp_server
 cargo build --locked --manifest-path plugins/acp-remote/proxy/Cargo.toml
-NACHO_TEST_PROXY="$PWD/plugins/acp-remote/proxy/target/debug/nacho-acp-proxy" cargo test --locked -p nacho-host-local --test acp_remote_e2e -- --include-ignored
+NACHO_TEST_PROXY="$CARGO_TARGET_DIR/debug/nacho-acp-proxy" cargo test --locked -p nacho-host-local --test acp_remote_e2e -- --include-ignored --test-threads=1
 ```
 
 ## Quick Start: Proxmox LXC + Cloudflare Tunnel (No Tailscale Needed)

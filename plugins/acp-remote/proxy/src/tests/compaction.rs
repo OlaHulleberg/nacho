@@ -7,7 +7,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::sample_req;
 use crate::state::ProxyState;
 
-async fn run(protocol: AcpProtocol, script: &str) -> (Result<String, String>, Vec<Value>) {
+async fn run(protocol: AcpProtocol, script: &str) -> (crate::turn::Outcome, Vec<Value>) {
     let state = ProxyState::try_new(None, 300, false).unwrap();
     let launch = AcpHarnessLaunchSpec {
         base_args: vec!["-u".into(), "-c".into(), script.into()],
@@ -29,10 +29,16 @@ async fn run(protocol: AcpProtocol, script: &str) -> (Result<String, String>, Ve
     (result, std::iter::from_fn(|| rx.try_recv().ok()).collect())
 }
 
+fn successful(result: crate::turn::Outcome) -> String {
+    let reply = result.unwrap();
+    assert!(reply.stop.is_none(), "{reply:?}");
+    reply.answer
+}
+
 fn check_boundary(frames: &[Value]) {
     let transcript: Vec<_> = frames
         .iter()
-        .filter(|f| f["type"] != "status")
+        .filter(|f| f["type"] != "status" && f["kind"] != "retry")
         .map(|f| (f["type"].as_str().unwrap(), f["text"].as_str()))
         .collect();
     assert_eq!(
@@ -83,7 +89,7 @@ notify("turn/completed",turn=dict(id="u",status="completed"))
 "#
     );
     let (result, frames) = run(AcpProtocol::JsonRpcThreadStream, &script).await;
-    assert_eq!(result.unwrap(), "After");
+    assert_eq!(successful(result), "After");
     check_boundary(&frames);
 }
 
@@ -96,7 +102,15 @@ notify("turn/completed",turn=dict(id="u",status="{status}"))
 "#
         );
         let (result, _) = run(AcpProtocol::JsonRpcThreadStream, &script).await;
-        assert!(result.unwrap_err().contains(status));
+        let stop = result.unwrap().stop.unwrap();
+        assert_eq!(
+            stop.reason,
+            if status == "interrupted" {
+                "cancelled"
+            } else {
+                "failed"
+            }
+        );
     }
 }
 
@@ -122,21 +136,23 @@ send(type="result",subtype="success",result="After")
 "#
     );
     let (result, frames) = run(AcpProtocol::CliJsonStream, &script).await;
-    assert_eq!(result.unwrap(), "After");
+    assert_eq!(successful(result), "After");
     check_boundary(&frames);
 }
 
 #[tokio::test]
 async fn cli_requires_successful_result_after_streamed_segments() {
     let (result, _) = run(AcpProtocol::CliJsonStream, CLI).await;
-    assert!(result.unwrap_err().contains("exited before finishing"));
+    let stop = result.unwrap().stop.unwrap();
+    assert_eq!(stop.reason, "failed");
+    assert!(stop.message.contains("exited before"), "{stop:?}");
     let script = format!(
         r#"{CLI}
 send(type="result",subtype="error_during_execution",is_error=True,errors=["limit reached"])
 "#
     );
     let (result, _) = run(AcpProtocol::CliJsonStream, &script).await;
-    assert_eq!(result.unwrap_err(), "limit reached");
+    assert_eq!(result.unwrap().stop.unwrap().message, "limit reached");
 }
 
 #[tokio::test]
@@ -156,10 +172,10 @@ for line in sys.stdin:
         for i in range(2):
             update("compaction_update",compactionId="a",status="completed",summary=[])
         update("agent_message_chunk",content=dict(text="After"))
-    print(json.dumps(dict(id=msg["id"],result=dict(sessionId="s"))))
+    print(json.dumps(dict(id=msg["id"],result=dict(sessionId="s",stopReason="end_turn"))))
 "#;
     let (result, frames) = run(AcpProtocol::AcpStdio, script).await;
-    assert_eq!(result.unwrap(), "After");
+    assert_eq!(successful(result), "After");
     check_boundary(&frames);
 }
 
@@ -176,7 +192,7 @@ send(type="system",subtype="status",status=None,compact_result="failed",compact_
 send(type="result",subtype="success",result="Still running")
 "#;
     let (result, frames) = run(AcpProtocol::CliJsonStream, script).await;
-    assert_eq!(result.unwrap(), "Still running");
+    assert_eq!(successful(result), "Still running");
     assert!(frames.iter().any(|v| v["type"] == "compaction_failed"));
     assert!(frames.iter().all(|v| v["type"] != "compacted"));
     assert!(!format!("{frames:?}").contains("private"));

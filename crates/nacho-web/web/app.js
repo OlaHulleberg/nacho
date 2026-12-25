@@ -581,6 +581,10 @@ export function boot(transport, options = {}) {
     const animate = capturePositions(appEl, frameAction, win);
     frameAction = undefined;
     patchChildren(appEl, [root ? renderNode(root, ctx) : statusView()]);
+    for (const [id, draft] of state.forms) {
+      if (!draft.visible && !state.pendingActions.has(id)) state.forms.delete(id);
+      draft.visible = false;
+    }
     if (state.voice && !Array.from(state.draftKeys.values()).includes(state.voice.key)) state.voice.stop(false);
     animate?.();
     if (state.dropdown && ctx.portalDropdown === null) state.dropdown = null;

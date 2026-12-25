@@ -1,14 +1,18 @@
+mod activity;
 pub(crate) mod attachments;
 mod divider;
 mod execution;
 mod model_switch;
 mod patch;
 pub(crate) mod subagents;
+#[cfg(test)]
+mod tests;
 mod timestamps;
 mod tool_icons;
 pub(crate) mod tool_images;
 mod tools;
 mod turns;
+mod web;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -60,6 +64,8 @@ pub(super) struct ToolResult {
 #[derive(Debug, Default)]
 pub(super) struct ToolIndex<'a> {
     image_results: BTreeMap<u64, &'a SessionEvent>,
+    revisions: BTreeMap<u64, BTreeMap<&'a str, &'a Value>>,
+    streamed: BTreeMap<u64, String>,
     pub(super) results: BTreeMap<u64, ToolResult>,
     pub(super) duplicate_calls: BTreeSet<u64>,
     pub(super) duplicate_ids: BTreeSet<u64>,
@@ -114,6 +120,7 @@ pub(crate) fn build_history(
     let exec_targets = events
         .iter()
         .filter(|e| e.kind == "tool_call" && !tools.duplicate_calls.contains(&e.seq))
+        .filter(|e| !tools::is_bound_mcp_wrapper(e))
         .filter(|e| tools.result(e).is_none() && execution::is_exec(tool_name(e)))
         .map(|e| (event_call_id(e).to_owned(), execution::card_id(e)))
         .collect();
@@ -154,14 +161,30 @@ struct EventRenderState<'a> {
 impl<'a> EventRenderState<'a> {
     fn render_turn(&mut self, turn: &'a [SessionEvent], events: &[SessionEvent], settled: bool) {
         let terminal = turns::terminal(turn);
+        let activity = activity::Activity::collect(turn);
+        let mut reply_at = None;
         for event in turn {
             match event.kind.as_str() {
                 "user_message" => self.apply_user_message(event),
-                "tool_call" => self.record_call(event),
                 "compacted" | "compaction_failed" | "compaction_cancelled" => {
                     self.flush_tools();
                     flush_assistant_turn(&mut self.turn_items, &mut self.nodes);
                     self.nodes.push(stamp(event, divider::compaction(&event.kind)));
+                    reply_at = None;
+                }
+                "tool_call" => {
+                    reply_at = None;
+                    self.record_call(event);
+                }
+                "agent_activity" | "delegated_task_updated" => {
+                    let node = match event.kind.as_str() {
+                        "agent_activity" => activity.node(event),
+                        _ => self.ctx.plan.completion(event.seq, self.ctx.providers),
+                    };
+                    if let Some(node) = node {
+                        self.flush_tools();
+                        self.turn_items.push(stamp(event, node));
+                    }
                 }
                 "assistant_attachment" => self.attachments.record(event),
                 "assistant_message" | "reasoning_summary" => {
@@ -171,11 +194,16 @@ impl<'a> EventRenderState<'a> {
                     }
                     if event.kind == "assistant_message" {
                         let last = terminal.is_some_and(|end| end.seq == event.seq);
-                        self.turn_items.push(assistant_message(event, last, &self.attachments));
+                        if let Some(at) =
+                            self.record_response(event, last, activity.revision(event))
+                        {
+                            reply_at = Some(at);
+                        }
                     }
                 }
                 "cancelled" | "empty_response" | "error" => {
                     self.flush_tools();
+                    reply_at.get_or_insert(self.turn_items.len());
                     let note = match event.kind.as_str() {
                         "cancelled" => cancelled_note(),
                         "empty_response" => empty_response_note(event),
@@ -188,16 +216,38 @@ impl<'a> EventRenderState<'a> {
         }
         self.flush_tools();
         if settled && let Some(end) = terminal {
-            turns::fold(&mut self.turn_items, turn, end);
+            turns::fold(&mut self.turn_items, turn, end, reply_at);
         }
         self.attachments = attachments::Outputs::default();
         flush_assistant_turn(&mut self.turn_items, &mut self.nodes);
     }
 
-    fn record_call(&mut self, event: &'a SessionEvent) {
-        if !self.ctx.tools.duplicate_calls.contains(&event.seq) {
-            self.pending_tools.push(event);
+    fn record_response(
+        &mut self,
+        event: &SessionEvent,
+        last: bool,
+        revision: Option<&str>,
+    ) -> Option<usize> {
+        if revision == Some("") {
+            return None;
         }
+        let text = revision.map_or_else(|| content(&event.payload), str::to_owned);
+        let at = self.turn_items.len();
+        self.turn_items
+            .push(assistant_message(event, last, &self.attachments, text));
+        Some(at)
+    }
+
+    fn record_call(&mut self, event: &'a SessionEvent) {
+        if self.ctx.tools.duplicate_calls.contains(&event.seq) {
+            return;
+        }
+        let revised = tools::revised_call(event, self.ctx.tools);
+        let effective = revised.as_ref().unwrap_or(event);
+        if tools::is_bound_mcp_wrapper(effective) {
+            return;
+        }
+        self.pending_tools.push(event);
     }
 
     fn flush_tools(&mut self) {
@@ -286,9 +336,18 @@ fn build_tool_rows(
 ) -> Vec<UiNode> {
     let mut rows = Vec::new();
     let mut emitted_files = BTreeSet::new();
-    for event in batch {
+    let mut index = 0;
+    while index < batch.len() {
+        let event = batch[index];
         push_group_card(event, ctx, emitted_groups, &mut rows);
         if ctx.plan.hidden_seqs.contains(&event.seq) {
+            index += 1;
+            continue;
+        }
+        if web::is_web(tool_name(event)) {
+            let end = web_run_end(batch, index, ctx);
+            push_web_rows(&batch[index..end], ctx, &mut rows);
+            index = end;
             continue;
         }
         match FileKind::of(event) {
@@ -301,8 +360,35 @@ fn build_tool_rows(
                 push_tool_images(&[event], ctx.tools, &mut rows);
             }
         }
+        index += 1;
     }
     rows
+}
+
+fn web_run_end(batch: &[&SessionEvent], start: usize, ctx: &ToolRunCtx<'_>) -> usize {
+    let mut end = start + 1;
+    while let Some(event) = batch.get(end) {
+        if ctx.plan.first_seq.contains_key(&event.seq)
+            || ctx.plan.hidden_seqs.contains(&event.seq)
+            || !web::is_web(tool_name(event))
+        {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
+fn push_web_rows(run: &[&SessionEvent], ctx: &ToolRunCtx<'_>, rows: &mut Vec<UiNode>) {
+    match run {
+        [] => return,
+        [call] => rows.push(tool_call(call, ctx.tools)),
+        [first, ..] => {
+            let card = web::group(run, ctx.tools);
+            rows.push(timestamps::group(first, run.iter().copied(), card));
+        }
+    }
+    push_tool_images(run, ctx.tools, rows);
 }
 
 fn push_group_card(
@@ -502,33 +588,77 @@ fn file_group_trailing(kind: FileKind, stats: &FileGroupStats) -> String {
     }
 }
 
+fn apply_external_tool<'a>(index: &mut ToolIndex<'a>, event: &'a SessionEvent, seq: u64) {
+    if let Some(patch) = event.payload.as_object() {
+        let fields = index.revisions.entry(seq).or_default();
+        for (key, value) in patch {
+            if key != "timestamp_ms" {
+                fields.insert(key, value);
+            }
+        }
+    }
+    if let Some(text) = event.payload["output_snapshot"].as_str() {
+        index.streamed.insert(seq, text.to_owned());
+    } else if let Some(text) = event.payload["output_delta"].as_str() {
+        index.streamed.entry(seq).or_default().push_str(text);
+    }
+    if event.kind == "tool_result" {
+        let mut result = activity::result(&event.payload);
+        if let Some(output) = index.streamed.remove(&seq)
+            && result.output.is_empty()
+            && event.payload.get("output").is_none()
+        {
+            result.output = output;
+        }
+        index.results.insert(seq, result);
+    }
+}
+
+fn apply_native_result<'a>(index: &mut ToolIndex<'a>, event: &'a SessionEvent, seq: u64) {
+    if let Ok(mut result) = ToolResult::deserialize(&event.payload["result"]) {
+        result.ok = result.ok.or_else(|| event.payload["ok"].as_bool());
+        if is_ok(&result) && event.payload["result"]["images"].is_array() {
+            index.image_results.insert(seq, event);
+        }
+        index.results.insert(seq, result);
+    } else {
+        apply_external_tool(index, event, seq);
+    }
+}
+
 fn collect_tools(events: &[SessionEvent]) -> ToolIndex<'_> {
     let mut index = ToolIndex::default();
-    let mut pending: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut pending: BTreeMap<(&str, Option<&str>), u64> = BTreeMap::new();
     let mut used_ids: BTreeSet<&str> = BTreeSet::new();
     for event in events {
         let id = event_call_id(event);
+        let external = event.payload["source"] == "external";
+        let key = (
+            id,
+            external.then(|| event.payload["operation_id"].as_str().unwrap_or_default()),
+        );
         match event.kind.as_str() {
             "tool_call" => {
-                if !id.is_empty() && pending.contains_key(id) {
+                if !id.is_empty() && pending.contains_key(&key) {
                     index.duplicate_calls.insert(event.seq);
                 } else if !id.is_empty() {
-                    pending.insert(id, event.seq);
+                    pending.insert(key, event.seq);
                     if !used_ids.insert(id) {
                         index.duplicate_ids.insert(event.seq);
                     }
                 }
             }
-            "tool_result" => {
-                if let Some(call_seq) = pending.remove(id)
-                    && let Ok(mut result) = ToolResult::deserialize(&event.payload["result"])
-                {
-                    result.ok = result.ok.or_else(|| event.payload["ok"].as_bool());
-                    let payload = &event.payload["result"];
-                    if is_ok(&result) && payload["images"].is_array() {
-                        index.image_results.insert(call_seq, event);
+            "tool_update" | "tool_result" if event.payload["source"] == "external" => {
+                if let Some(&seq) = pending.get(&key) {
+                    apply_external_tool(&mut index, event, seq);
+                    if event.kind == "tool_result" {
+                        pending.remove(&key);
                     }
-                    index.results.insert(call_seq, result);
+                }
+            }
+            "tool_result" => {
+                if let Some(call_seq) = pending.remove(&key) {
+                    apply_native_result(&mut index, event, call_seq);
                 }
             }
             "cancelled" | "error" | "user_message" => {
@@ -813,9 +943,13 @@ fn user_bubble(
     )
 }
 
-fn assistant_message(event: &SessionEvent, show_actions: bool, files: &attachments::Outputs) -> UiNode {
+fn assistant_message(
+    event: &SessionEvent,
+    show_actions: bool,
+    files: &attachments::Outputs,
+    text: String,
+) -> UiNode {
     let group_id = format!("msg-{}", event.seq);
-    let text = content(&event.payload);
     let markdown = UiNode::Markdown {
         id: format!("assistant-{}", event.seq),
         content: text.clone(),
@@ -963,9 +1097,10 @@ fn error_note(event: &SessionEvent, retryable: bool) -> UiNode {
                 .build(),
         );
     }
+    let (title, tone) = turns::failure(&event.payload);
     UiNode::Card {
-        title: Some("Request failed".to_owned()),
-        tone: UiTone::Danger,
+        title: Some(title.to_owned()),
+        tone,
         children,
     }
 }

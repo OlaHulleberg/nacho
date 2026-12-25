@@ -96,6 +96,7 @@ async fn ui_action<H: Host>(
         "pin_thread" | "unpin_thread" | "reorder_pinned_thread" => {
             pins::change(host, &request).await?
         }
+        "reorder_thread" => pins::reorder_thread(host, &request.payload).await?,
         "regenerate_title" => titles::regenerate(host, &request.payload).await,
         "toggle_archived" => toggle_archived(host).await?,
         "delete_session" => delete_session(host, &request.payload).await?,
@@ -221,7 +222,9 @@ async fn delete_session<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
     if clear_undo {
         ui.undo = None;
     }
-    if ui.unpin(&id).is_some() || clear_undo {
+    let previous_len = ui.thread_order.len();
+    ui.thread_order.retain(|thread| thread != &id);
+    if ui.unpin(&id).is_some() || clear_undo || ui.thread_order.len() != previous_len {
         state::save_sidebar_ui(host, &ui).await?;
     }
     let mut studio = state::load(host).await?;

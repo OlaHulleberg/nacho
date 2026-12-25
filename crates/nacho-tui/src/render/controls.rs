@@ -426,7 +426,7 @@ fn render_text_input(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, buf: &m
     let inner = draw_input_frame(ctx, focused, area, buf);
     draw_input_value(ctx, (field_id, placeholder, *masked, focused), inner, buf);
     let submit = submit_action.as_ref().map(|action_id| ActionSpec {
-        surface_id: focus_id.clone(),
+        surface_id: field_id.clone(),
         service: service.clone(),
         plugin_id: plugin_id.clone(),
         action_id: action_id.clone(),
