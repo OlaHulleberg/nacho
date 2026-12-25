@@ -217,6 +217,45 @@ impl NachoApp {
         app
     }
 
+    pub fn with_session_action(
+        mut self,
+        label: &'static str,
+        icon: &'static str,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    ) -> Self {
+        let on_click = std::rc::Rc::new(on_click);
+        self.pane_state.session_action = Some(Box::new(move |palette| {
+            let click = on_click.clone();
+            h_flex()
+                .id("session-action")
+                .focusable()
+                .tab_stop(true)
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .cursor_pointer()
+                .flex_shrink_0()
+                .h(px(48.))
+                .px(px(14.))
+                .gap_2()
+                .text_sm()
+                .text_color(palette.muted)
+                .hover(move |s| s.bg(palette.hover))
+                .focus_visible(move |s| s.shadow(vec![palette.ring()]))
+                .child(crate::render_controls::render_ui_icon(icon, 18., palette.muted))
+                .child(div().min_w_0().truncate().child(label))
+                .on_click(move |event, window, cx| click(event, window, cx))
+                .into_any_element()
+        }));
+        self
+    }
+
+    pub(crate) fn session_action(&self) -> Option<gpui::AnyElement> {
+        self.pane_state
+            .session_action
+            .as_ref()
+            .map(|render| render(self.palette))
+    }
+
     pub(crate) fn backend(&self) -> Option<UiClient> {
         let backend: Arc<dyn UiBackend> = match &self.session {
             Session::Injected(backend) => backend.clone(),
@@ -722,6 +761,7 @@ fn render_startup(
                 }),
             ),
         );
+        card = card.children(app.session_action());
     } else {
         card = card.child(div().text_xs().text_color(palette.muted).child(
             if app.refresh.applied_gen > 0 {

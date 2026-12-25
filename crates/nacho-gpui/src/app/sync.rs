@@ -704,6 +704,18 @@ impl NachoApp {
                 .any(|state| state.read(cx).focus_handle(cx).is_focused(window))
     }
 
+    pub fn handle_system_back(
+        &mut self,
+        keyboard_visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.prevent_default();
+        if self.navigate_back(keyboard_visible, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
     pub fn navigate_back(
         &mut self,
         keyboard_visible: bool,
@@ -721,7 +733,7 @@ impl NachoApp {
         }
         self.dismiss(cx)
             || self.layers.dismissal().is_some()
-            || self.return_to_primary_pane(window, cx)
+            || self.navigate_panes(window, cx)
     }
 
     fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
@@ -755,6 +767,9 @@ impl NachoApp {
         }
         let key = event.keystroke.key.as_str();
         let escape = key.eq_ignore_ascii_case("escape");
+        if escape && window.default_prevented() && self.injected_backend().is_some() {
+            return;
+        }
         if !escape || !(self.dismiss(cx) || self.return_to_primary_pane(window, cx)) {
             let mods = event.keystroke.modifiers;
             let focused = self.any_text_input_focused(window, cx);

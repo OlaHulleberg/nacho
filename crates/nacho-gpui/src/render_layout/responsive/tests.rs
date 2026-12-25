@@ -453,6 +453,39 @@ fn routes_validate_keys_match_explicit_dismissals_and_forward_back_payloads() {
     assert_eq!(state.selected(), Some("b"));
 }
 
+#[test]
+fn drawer_return_survives_a_late_or_unchanged_selection_without_looping() {
+    let viewport = Viewport {
+        width: 360.,
+        height: 600.,
+        ..Default::default()
+    };
+    let pick = UiActionReq {
+        surface_id: "row".into(),
+        service: "example".into(),
+        plugin_id: "contributor".into(),
+        action_id: "pick".into(),
+        payload: json!({}),
+    };
+    for (before, after) in [("one", "two"), ("one", "one"), ("two", "two")] {
+        let mut state = PaneState::default();
+        state.prepare(&layout("one"), viewport);
+        state.open("a");
+        assert!(!state.handle_action(&pick));
+        state.prepare(&layout(before), viewport);
+        assert_eq!(state.selected(), Some("b"));
+        state.open("c");
+        state.close();
+        assert!(state.restore_drawer());
+        state.prepare(&layout(after), viewport);
+        assert_eq!(state.selected(), Some("a"));
+        state.close();
+        state.prepare(&layout(after), viewport);
+        assert!(!state.restore_drawer());
+        assert_eq!(state.selected(), Some("b"));
+    }
+}
+
 #[gpui::test]
 fn extra_contributors_without_custom_openers_remain_accessible(cx: &mut TestAppContext) {
     let mut tree = serde_json::to_value(layout("one")).unwrap();

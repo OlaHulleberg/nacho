@@ -135,6 +135,12 @@ fn box_children(
             crate::ui_renderer::render_siblings(rctx, children, path, "b", remaining)
         }
     };
+    if style.compact_pane.as_deref().is_some_and(|pane| {
+        pane.placement == Some(nacho_contracts::ui::CompactPlacement::Drawer)
+            || (pane.placement.is_none() && !pane.dismiss_on.is_empty())
+    }) {
+        rendered.extend(rctx.app.session_action());
+    }
     if let Some(fade) = rctx.viewport().compact_fade(style, rctx.palette.canvas) {
         rendered.push(fade);
     }

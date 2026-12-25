@@ -44,6 +44,7 @@ impl UiBackend for Mobile {
 struct Phone {
     app: Entity<NachoApp>,
     bottom: f32,
+    session_action: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 impl Render for Phone {
@@ -87,8 +88,17 @@ fn mount(cx: &mut TestAppContext) -> (Entity<Phone>, &mut VisualTestContext) {
     });
     let mut view = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let app = cx.new(|cx| NachoApp::with_backend(runtime, backend, window, cx));
-        let phone = cx.new(|_| Phone { app, bottom: 24. });
+        let session_action = std::rc::Rc::new(std::cell::Cell::new(false));
+        let clicked = session_action.clone();
+        let app = cx.new(|cx| {
+            NachoApp::with_backend(runtime, backend, window, cx)
+                .with_session_action("Local action", "log-out", move |_, _, _| clicked.set(true))
+        });
+        let phone = cx.new(|_| Phone {
+            app,
+            bottom: 24.,
+            session_action,
+        });
         view = Some(phone.clone());
         Root::new(phone, window, cx)
     });
@@ -147,6 +157,91 @@ fn measure(
         }
         app.composers[key].clone()
     })
+}
+
+fn navigate(
+    app: &Entity<NachoApp>,
+    cx: &mut VisualTestContext,
+    action_id: &str,
+    payload: serde_json::Value,
+) {
+    let req = UiActionReq {
+        surface_id: "navigation".into(),
+        plugin_id: "nacho.ui.shell".into(),
+        service: if action_id == "open" {
+            "client.pane"
+        } else {
+            "service.ui.shell"
+        }
+        .into(),
+        action_id: action_id.into(),
+        payload,
+    };
+    cx.update(|_, cx| app.update(cx, |app, cx| app.dispatch_ui_action(req, cx)));
+    settle(app, cx, "dark");
+}
+
+#[gpui::test]
+fn drawer_footer_runs_only_the_local_session_action(cx: &mut TestAppContext) {
+    let (phone, cx) = mount(cx);
+    let app = cx.update(|_, cx| phone.read(cx).app.clone());
+    navigate(&app, cx, "open", json!({"key":"shell-rail"}));
+    assert!(!cx.update(|_, cx| phone.read(cx).session_action.get()));
+    cx.simulate_click(gpui::point(px(90.), px(867.)), Default::default());
+    assert!(cx.update(|_, cx| phone.read(cx).session_action.get()));
+    assert!(cx.update(|_, cx| app.read(cx).pending_actions.is_empty()));
+}
+
+#[gpui::test]
+fn system_back_retraces_thread_and_settings_navigation_then_propagates(cx: &mut TestAppContext) {
+    let (phone, cx) = mount(cx);
+    let app = cx.update(|_, cx| phone.read(cx).app.clone());
+    let _keys = cx.update(|_, cx| {
+        let view = app.clone();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            if event.keystroke.key == "escape" {
+                view.update(cx, |app, cx| app.handle_system_back(false, window, cx));
+            }
+        })
+    });
+    let back = |cx: &mut VisualTestContext| {
+        let consumed = cx.update(|window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse("escape").unwrap(), cx)
+        });
+        settle(&app, cx, "dark");
+        consumed
+    };
+    let drawer = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            app.read(cx)
+                .layers
+                .dismissal()
+                .is_some_and(|req| req.service == "client.pane")
+        })
+    };
+    assert!(!back(cx));
+    navigate(&app, cx, "open", json!({"key":"shell-rail"}));
+    assert!(drawer(cx));
+    navigate(&app, cx, "select_session", json!({"session_id": THREAD}));
+    assert!(!drawer(cx));
+    assert!(back(cx));
+    assert!(drawer(cx));
+    assert!(back(cx));
+    assert!(!drawer(cx));
+    assert!(!back(cx));
+
+    navigate(&app, cx, "open", json!({"key":"shell-rail"}));
+    navigate(
+        &app,
+        cx,
+        "set_view",
+        json!({"view":"settings","tab":"appearance"}),
+    );
+    assert!(!drawer(cx));
+    assert!(back(cx));
+    assert!(back(cx));
+    assert!(!back(cx));
+    assert!(cx.update(|_, cx| app.read(cx).drafts.active.contains_key("prompt")));
 }
 
 #[gpui::test]
