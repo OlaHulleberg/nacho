@@ -165,3 +165,74 @@ fn local_cancel_after_partial_output_is_not_an_infrastructure_retry() {
     assert_eq!(outcome.answer, "partial");
     assert_eq!(outcome.stop.unwrap().reason, "cancelled");
 }
+
+#[test]
+fn unsequenced_usage_does_not_overwrite_a_replay_cursor_or_suppress_later_snapshots() {
+    let host = FakeHost::default();
+    let emit = |seq: Value, total| {
+        let f = json!({"type":"usage","external_session_id":"sid","seq":seq,
+            "token_scope":"session","input_tokens":total});
+        block_on(crate::usage_delta::records(&host, &context(1), &f)).unwrap()
+    };
+    assert_eq!(emit(Value::Null, 8)[0]["input_tokens"], 8);
+    assert_eq!(emit(Value::Null, 12)[0]["input_tokens"], 4);
+    assert_eq!(emit(json!(6), 16)[0]["input_tokens"], 4);
+    assert_eq!(emit(Value::Null, 20)[0]["input_tokens"], 4);
+    assert!(emit(json!(6), 16).is_empty());
+    assert!(emit(Value::Null, 20).is_empty());
+}
+
+#[test]
+fn fresh_context_does_not_inherit_unknown_totals_from_an_earlier_resume() {
+    let host = FakeHost::default();
+    assert!(usage(&host, 10, json!({"context_used":42})).is_empty());
+    let mut fresh = context(11);
+    fresh.resumed = None;
+    let frame = json!({"type":"usage","external_session_id":"sid","seq":1,
+        "token_scope":"session","input_tokens":12, "cost_scope":"session","reported_cost_usd":1.5});
+    let records = block_on(crate::usage_delta::records(&host, &fresh, &frame)).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["input_tokens"], 12);
+    assert_eq!(records[0]["reported_cost_usd"], 1.5);
+}
+
+#[test]
+fn resumed_session_totals_establish_cost_and_token_baselines_independently() {
+    let host = FakeHost::default();
+    let cost = |n, usd| {
+        usage(
+            &host,
+            n,
+            json!({"cost_scope":"session","reported_cost_usd":usd}),
+        )
+    };
+    let token = |n, total| {
+        usage(
+            &host,
+            n,
+            json!({"token_scope":"session","input_tokens":total,
+        "last":{"input_tokens":3}}),
+        )
+    };
+    assert!(cost(8, 14.0).is_empty());
+    assert_eq!(token(9, 1500)[0]["input_tokens"], 3);
+    assert_eq!(cost(10, 15.0)[0]["reported_cost_usd"], 1.0);
+    assert_eq!(token(11, 1510)[0]["input_tokens"], 10);
+    let fresh = FakeHost::default();
+    assert_eq!(
+        usage(
+            &fresh,
+            1,
+            json!({"token_scope":"session","input_tokens":120})
+        )[0]["input_tokens"],
+        120
+    );
+    assert_eq!(
+        usage(
+            &fresh,
+            2,
+            json!({"cost_scope":"session","reported_cost_usd":0.5})
+        )[0]["reported_cost_usd"],
+        0.5
+    );
+}

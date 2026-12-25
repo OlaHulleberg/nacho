@@ -53,11 +53,9 @@ pub async fn records<H: Host>(
         if !next.is_object() {
             next = json!({});
         }
-        if previous.is_null() || frame["reset"] == true {
-            next["resumed"] = json!(resumed && frame["reset"] != true);
-        }
-        let first_resume = next["resumed"] == true;
-        let result = changes(&mut next, frame, first_resume);
+        let from_start = !resumed || frame["reset"] == true || previous["from_start"] == true;
+        next["from_start"] = json!(from_start);
+        let result = changes(&mut next, frame, !from_start);
         advance(&mut next, ctx.turn_id, frame);
         let write = json!({"namespace":NAMESPACE,"key":key,"expected":previous,"value":next});
         if call_json::<_, _, bool>(host, services::STORAGE, "kv_compare_put", &write).await? {
@@ -73,9 +71,11 @@ fn seen(old: &Value, turn: u64, frame: &Value) -> bool {
         return last > turn;
     }
     let id = frame["operation_id"].as_str().unwrap_or_default();
-    old["sequences"][id]
-        .as_u64()
-        .is_some_and(|seq| seq >= frame["seq"].as_u64().unwrap_or_default())
+    frame["seq"].as_u64().is_some_and(|seq| {
+        old["sequences"][id]
+            .as_u64()
+            .is_some_and(|last| last >= seq)
+    })
 }
 
 fn advance(next: &mut Value, turn: u64, frame: &Value) {
@@ -83,14 +83,16 @@ fn advance(next: &mut Value, turn: u64, frame: &Value) {
         next["sequences"] = json!({});
     }
     next["turn"] = json!(turn);
-    let id = frame["operation_id"].as_str().unwrap_or_default();
-    next["sequences"][id] = json!(frame["seq"].as_u64().unwrap_or_default());
+    if let Some(seq) = frame["seq"].as_u64() {
+        let id = frame["operation_id"].as_str().unwrap_or_default();
+        next["sequences"][id] = json!(seq);
+    }
 }
 
-fn changes(state: &mut Value, frame: &Value, resumed: bool) -> Vec<Value> {
-    let cost = cost_change(state, frame, resumed);
+fn changes(state: &mut Value, frame: &Value, unknown_history: bool) -> Vec<Value> {
+    let cost = cost_change(state, frame, unknown_history);
     let models_known = state["models"].is_object();
-    let mut billed = model_changes(state, frame, resumed && !models_known);
+    let mut billed = model_changes(state, frame, unknown_history && !models_known);
     if !billed.is_empty() {
         reconcile_cost(&mut billed, cost);
         return billed;
@@ -108,7 +110,7 @@ fn changes(state: &mut Value, frame: &Value, resumed: bool) -> Vec<Value> {
             .get("token_baseline")
             .filter(|v| v.is_object())
             .unwrap_or(&state["tokens"]);
-        let tokens = if baseline.is_null() && resumed {
+        let tokens = if baseline.is_null() && unknown_history {
             frame["last"].clone()
         } else {
             difference(frame, baseline)
