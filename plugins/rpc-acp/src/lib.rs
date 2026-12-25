@@ -1,4 +1,7 @@
+mod standard;
 mod ui;
+
+pub use standard::AcpConnection;
 
 use std::collections::BTreeSet;
 use std::sync::{Mutex, MutexGuard};
@@ -40,6 +43,7 @@ struct NewSessionParams {
 
 pub struct RpcAcpPlugin {
     context: Mutex<Option<Context>>,
+    new_session: tokio::sync::Mutex<()>,
     notifications: broadcast::Sender<RpcNotification>,
 }
 
@@ -48,6 +52,7 @@ impl RpcAcpPlugin {
         let (notifications, _) = broadcast::channel(CHANNEL_CAPACITY);
         Self {
             context: Mutex::new(None),
+            new_session: tokio::sync::Mutex::new(()),
             notifications,
         }
     }
@@ -150,6 +155,7 @@ impl RpcAcpPlugin {
 
     async fn session_new(&self, params: Value) -> Result<Value, RpcError> {
         let request: NewSessionParams = decode(params)?;
+        let _allocation = self.new_session.lock().await;
         let id = match request.id {
             Some(id) => id,
             None => self.next_session_id().await?,
@@ -346,6 +352,7 @@ impl PluginInstance for RpcAcpPlugin {
                 topics::AGENT_DONE,
                 topics::AGENT_CANCELLED,
                 topics::SESSION_EVENT,
+                topics::DECISIONS_UPDATED,
                 topics::UI_UPDATED,
                 topics::UI_SLOT_UPDATED,
                 topics::UI_PATCH,

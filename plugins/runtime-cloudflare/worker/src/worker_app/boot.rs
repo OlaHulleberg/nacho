@@ -182,7 +182,7 @@ impl NachoSessionDo {
 
     fn plugins(&self, kernel: &Kernel, restoring: bool) -> Plugins {
         let sql = self.state.storage().sql();
-        let mut plugins = self.base_plugins(kernel, sql.clone());
+        let mut plugins = self.base_plugins(kernel);
         match self.role {
             Role::Pool => {
                 plugins.push(Arc::new(AcpHostBoatNativePlugin::new()));
@@ -202,8 +202,9 @@ impl NachoSessionDo {
         plugins
     }
 
-    fn base_plugins(&self, kernel: &Kernel, sql: worker::SqlStorage) -> Plugins {
-        let storage = DoSqliteStoragePlugin::new(sql, self.hub.clone(), self.env.clone());
+    fn base_plugins(&self, kernel: &Kernel) -> Plugins {
+        let storage =
+            DoSqliteStoragePlugin::new(self.state.clone(), self.hub.clone(), self.env.clone());
         let storage = match self.role {
             Role::Pool => storage.for_pool(),
             Role::Session | Role::DeviceUi => storage.for_session(),

@@ -3,8 +3,6 @@ use std::collections::HashSet;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::cli_stream::StreamCollector;
-
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Phase {
     Running,
@@ -58,38 +56,26 @@ impl Boundaries {
     }
 }
 
-impl StreamCollector {
-    pub fn start_compaction(&mut self, tx: &UnboundedSender<Value>) {
-        self.boundaries.paired = None;
-        self.flush_segment(tx);
-        Phase::Running.emit(tx);
+impl Boundaries {
+    pub(crate) fn start(&mut self) -> Phase {
+        self.paired = None;
+        Phase::Running
     }
 
-    pub fn compacted(&mut self, tx: &UnboundedSender<Value>, signal: Signal, id: Option<&str>) {
-        if self.boundaries.completed(signal, id) {
-            self.flush_segment(tx);
-            self.streamed_partial = false;
-            self.last_context_used = None;
-            Phase::Completed.emit(tx);
-        }
+    pub(crate) fn finish(&mut self, signal: Signal, id: Option<&str>) -> Option<Phase> {
+        self.completed(signal, id).then_some(Phase::Completed)
     }
 
-    pub fn system_message(&mut self, val: &Value, tx: &UnboundedSender<Value>) {
-        if !val["parent_tool_use_id"].is_null() || !val["agent_id"].is_null() {
-            return;
-        }
+    pub(crate) fn system_message(&mut self, val: &Value) -> Option<Phase> {
         let id = val["uuid"].as_str();
         match val["subtype"].as_str() {
-            Some("compact_boundary") => self.compacted(tx, Signal::Boundary, id),
-            Some("status") if val["status"] == "compacting" => self.start_compaction(tx),
-            Some("status") if val["compact_result"] == "success" => {
-                self.compacted(tx, Signal::Status, id);
+            Some("compact_boundary") => self.finish(Signal::Boundary, id),
+            Some("status") if val["status"] == "compacting" => Some(self.start()),
+            Some("status") if val["compact_result"] == "success" => self.finish(Signal::Status, id),
+            Some("status") if val["compact_result"] == "failed" && self.fresh(id) => {
+                Some(Phase::Failed)
             }
-            Some("status") if val["compact_result"] == "failed" && self.boundaries.fresh(id) => {
-                self.flush_segment(tx);
-                Phase::Failed.emit(tx);
-            }
-            _ => {}
+            _ => None,
         }
     }
 }

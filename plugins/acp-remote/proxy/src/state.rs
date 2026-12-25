@@ -4,8 +4,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use nacho_contracts::acp_remote::{AcpMcpBinding, AcpProxyTurnReq};
-use tokio::io::{BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::process::{Child, ChildStdin};
 use tokio::sync::{Mutex, RwLock, Semaphore, oneshot};
 
 use crate::auth::AuthAttemptRecord;
@@ -19,12 +18,14 @@ const COLD_SPAWN_CONCURRENCY: usize = 2;
 const MIN_DAEMON_IDLE_SECS: u64 = 360;
 
 pub(crate) struct WarmAcpProcess {
+    pub projection: Box<crate::vibe_events::Session>,
+    pub children: Box<crate::acp_events::SessionTree>,
     pub supports_audio: bool,
     pub command: String,
     pub match_key: String,
     pub child: Child,
     pub stdin: ChildStdin,
-    pub reader: Lines<BufReader<ChildStdout>>,
+    pub reader: crate::inbox::Inbox,
     pub stderr_buf: Arc<Mutex<String>>,
     pub stderr_task: Option<tokio::task::JoinHandle<()>>,
     pub next_rpc_id: u64,
@@ -68,11 +69,12 @@ impl Drop for WarmAcpProcess {
 }
 
 pub(crate) struct WarmCliProcess {
+    pub session: Option<String>,
     pub command: String,
     pub match_key: String,
     pub child: Child,
     pub stdin: ChildStdin,
-    pub reader: Lines<BufReader<ChildStdout>>,
+    pub reader: crate::inbox::Inbox,
     pub temp_files: Vec<PathBuf>,
 }
 
@@ -99,7 +101,7 @@ pub(crate) struct WarmRpcProcess {
     pub match_key: String,
     pub child: Child,
     pub stdin: ChildStdin,
-    pub reader: Lines<BufReader<ChildStdout>>,
+    pub reader: crate::inbox::Inbox,
     pub next_rpc_id: u64,
     pub open_thread_id: Option<String>,
     pub temp_files: Vec<PathBuf>,
@@ -371,9 +373,10 @@ impl ProxyState {
         guard.get_mut(session_id).and_then(|r| r.warm_acp.take())
     }
 
-    pub(crate) async fn put_warm_acp(&self, session_id: &str, proc: WarmAcpProcess) {
+    pub(crate) async fn put_warm_acp(&self, session_id: &str, mut proc: WarmAcpProcess) {
         let mut guard = self.sessions.lock().await;
         if let Some(entry) = guard.get_mut(session_id) {
+            proc.reader.park();
             entry.warm_acp = Some(proc);
             entry.last_activity = Instant::now();
             evict_excess_warm(&mut guard, session_id);
@@ -385,9 +388,10 @@ impl ProxyState {
         guard.get_mut(session_id).and_then(|r| r.warm_cli.take())
     }
 
-    pub(crate) async fn put_warm_cli(&self, session_id: &str, proc: WarmCliProcess) {
+    pub(crate) async fn put_warm_cli(&self, session_id: &str, mut proc: WarmCliProcess) {
         let mut guard = self.sessions.lock().await;
         if let Some(entry) = guard.get_mut(session_id) {
+            proc.reader.park();
             entry.warm_cli = Some(proc);
             entry.last_activity = Instant::now();
             evict_excess_warm(&mut guard, session_id);
@@ -399,9 +403,10 @@ impl ProxyState {
         guard.get_mut(session_id).and_then(|r| r.warm_rpc.take())
     }
 
-    pub(crate) async fn put_warm_rpc(&self, session_id: &str, proc: WarmRpcProcess) {
+    pub(crate) async fn put_warm_rpc(&self, session_id: &str, mut proc: WarmRpcProcess) {
         let mut guard = self.sessions.lock().await;
         if let Some(entry) = guard.get_mut(session_id) {
+            proc.reader.park();
             entry.warm_rpc = Some(proc);
             entry.last_activity = Instant::now();
             evict_excess_warm(&mut guard, session_id);

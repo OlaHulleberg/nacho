@@ -757,7 +757,11 @@ async fn execute_granted_turn<H: Host>(
         (receipt, outcome)
     };
     active_receipt
-        .finish(host, &proxy_req.session_id, turn_result.is_ok())
+        .finish(
+            host,
+            &proxy_req.session_id,
+            turn_result.as_ref().is_ok_and(|res| res.stop.is_none()),
+        )
         .await;
     turn_result
 }
@@ -987,7 +991,12 @@ async fn finalize_external_turn<H: Host>(
 ) -> Result<Value, HostError> {
     match turn_result {
         Ok(outcome) => {
-            if auth::looks_like_turn_answer_auth_error(&outcome.answer) {
+            if auth::looks_like_turn_answer_auth_error(&outcome.answer)
+                || outcome
+                    .stop
+                    .as_ref()
+                    .is_some_and(|s| auth::looks_like_auth_error(&s.message))
+            {
                 auth::mark_session_expired(host, cfg, &ctx.endpoint.host_id, ctx.harness_id).await;
             }
             if let Some(ext_id) = outcome.external_session_id {
@@ -999,6 +1008,7 @@ async fn finalize_external_turn<H: Host>(
             }
             updates::maybe_schedule_piggyback(host, ctx.endpoint, Some(ctx.harness_id)).await;
             encode(&ExternalTurnRes {
+                stop: outcome.stop,
                 answer: outcome.answer,
                 prompt_tokens: outcome.prompt_tokens,
                 context_window: outcome.context_window,
@@ -1188,6 +1198,7 @@ async fn invoke_proxy_turn_with_refresh<H: Host>(
     check_cancelled(host, &turn.proxy_req.session_id).await?;
     let mut payload = encode(turn.proxy_req)?;
     payload["operation_id"] = json!(turn.receipt.operation_id);
+    payload["replay_events"] = json!(true);
     let body = payload.to_string();
     let response = proxy_stream_detail(
         host,
@@ -1279,6 +1290,7 @@ pub(crate) async fn parse_turn<H: Host>(
         harness_id: &proxy_req.harness.id,
         harness_label: &proxy_req.harness.label,
         model: proxy_req.model.as_deref().unwrap_or(""),
+        resumed: proxy_req.external_session_id.as_deref(),
     };
     stream::parse_and_emit_sse(host, &ctx, body).await
 }

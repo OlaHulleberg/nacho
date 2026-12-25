@@ -22,28 +22,30 @@ const MAX_BYTES: usize = 1024 * 1024;
 #[derive(Deserialize)]
 pub(crate) struct Submission {
     pub operation_id: Option<String>,
+    #[serde(default)]
+    pub replay_events: bool,
     #[serde(flatten)]
     pub request: AcpProxyTurnReq,
 }
 
-type Waiter = watch::Receiver<Option<Value>>;
+use crate::replay::{History, Reader, Sender};
 
 #[derive(Clone, Default)]
 pub(crate) struct Operations(Arc<Mutex<Option<Journal>>>);
 
 pub(crate) enum Entry {
-    New(watch::Sender<Option<Value>>),
-    Running(Waiter),
-    Terminal(Value),
+    New(Sender),
+    Running(Reader),
+    Terminal(Value, Vec<Value>),
 }
 
 struct Journal {
     db: Connection,
-    running: HashMap<String, Waiter>,
+    running: HashMap<String, Reader>,
     _lock: std::fs::File,
 }
 
-fn interrupted() -> Value {
+pub(crate) fn interrupted() -> Value {
     json!({"type":"error","message":"Proxy operation interrupted"})
 }
 
@@ -77,6 +79,10 @@ impl Journal {
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS operations (
             id TEXT PRIMARY KEY, identity TEXT NOT NULL, terminal TEXT, updated INTEGER NOT NULL
+        );
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE IF NOT EXISTS operation_frames (
+            id TEXT PRIMARY KEY REFERENCES operations(id) ON DELETE CASCADE, frames TEXT NOT NULL
         )",
         )?;
         db.execute(
@@ -113,6 +119,9 @@ impl Journal {
             (frame, raw)
         };
         let tx = self.db.transaction().map_err(unavailable)?;
+        if let Some(rx) = self.running.get(id) {
+            save_frames(&tx, id, &rx.borrow().frames())?;
+        }
         let changed = tx.execute(
             "UPDATE operations SET terminal=?, updated=unixepoch() WHERE id=? AND terminal IS NULL",
             params![raw,id],
@@ -127,6 +136,8 @@ impl Journal {
             params![id, MAX_RECEIPTS - 1],
         )
         .map_err(unavailable)?;
+        tx.execute("DELETE FROM operation_frames WHERE id IN (SELECT id FROM operations WHERE terminal='')",[])
+            .map_err(unavailable)?;
         tx.commit().map_err(unavailable)?;
         self.running.remove(id);
         Ok(frame)
@@ -151,8 +162,11 @@ impl Journal {
                 if raw.is_empty() {
                     return Err(StatusCode::GONE);
                 }
+                let frames = load_frames(&self.db, &id)?;
+                let frame = serde_json::from_str(&raw).map_err(unavailable)?;
                 return Ok(Entry::Terminal(
-                    serde_json::from_str(&raw).map_err(unavailable)?,
+                    crate::replay::restore(frame, &frames),
+                    frames,
                 ));
             }
             return Ok(self
@@ -160,7 +174,7 @@ impl Journal {
                 .get(&id)
                 .cloned()
                 .map(Entry::Running)
-                .unwrap_or_else(|| Entry::Terminal(interrupted())));
+                .unwrap_or_else(|| Entry::Terminal(interrupted(), vec![])));
         }
         let key = identity.ok_or(StatusCode::NOT_FOUND)?;
         if self.running.len() >= MAX_ACTIVE {
@@ -183,10 +197,34 @@ impl Journal {
         if inserted == 0 {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
-        let (tx, rx) = watch::channel(None);
+        let (tx, rx) = watch::channel(History::default());
         self.running.insert(id, rx);
         Ok(Entry::New(tx))
     }
+}
+
+fn save_frames(db: &Connection, id: &str, frames: &[Value]) -> Result<(), StatusCode> {
+    let json = serde_json::to_string(frames).map_err(unavailable)?;
+    db.execute(
+        "INSERT OR REPLACE INTO operation_frames (id,frames) VALUES (?,?)",
+        params![id, json],
+    )
+    .map_err(unavailable)?;
+    Ok(())
+}
+
+fn load_frames(db: &Connection, id: &str) -> Result<Vec<Value>, StatusCode> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT frames FROM operation_frames WHERE id=?",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(unavailable)?;
+    raw.map(|s| serde_json::from_str(&s).map_err(unavailable))
+        .transpose()
+        .map(Option::unwrap_or_default)
 }
 
 fn unavailable(error: impl std::fmt::Display) -> StatusCode {
@@ -195,6 +233,12 @@ fn unavailable(error: impl std::fmt::Display) -> StatusCode {
 }
 
 impl Operations {
+    #[cfg(all(test, unix))]
+    pub fn temporary(dir: &std::path::Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let journal = Journal::open_dir(dir)?;
+        Ok(Self(Arc::new(Mutex::new(Some(journal)))))
+    }
+
     async fn with_journal<T: Send + 'static>(
         &self,
         action: impl FnOnce(&mut Journal) -> Result<T, StatusCode> + Send + 'static,
@@ -227,6 +271,12 @@ impl Operations {
             .await
     }
 
+    pub async fn save(&self, id: String, frames: Vec<Value>) {
+        let _ = self
+            .with_journal(move |journal| save_frames(&journal.db, &id, &frames))
+            .await;
+    }
+
     pub async fn finish(&self, id: String, frame: Value) -> Value {
         self.with_journal(move |journal| journal.finish(&id, frame))
             .await
@@ -234,20 +284,23 @@ impl Operations {
     }
 }
 
-pub(crate) fn replay(entry: Entry) -> Response {
+pub(crate) fn replay(entry: Entry, include_events: bool) -> Response {
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let frame = match entry {
-            Entry::Running(mut receiver) => {
-                tokio::select! {
-                    _ = tx.closed() => return,
-                    _ = receiver.changed() => receiver.borrow().clone().unwrap_or_else(interrupted),
+        match entry {
+            Entry::Running(receiver) => crate::replay::follow(receiver, tx, include_events).await,
+            Entry::Terminal(frame, frames) => {
+                if include_events {
+                    for value in frames {
+                        if tx.send(value).is_err() {
+                            return;
+                        }
+                    }
                 }
+                let _ = tx.send(frame);
             }
-            Entry::Terminal(frame) => frame,
-            Entry::New(_) => return,
-        };
-        let _ = tx.send(frame);
+            Entry::New(_) => {}
+        }
     });
     crate::sse_response(rx)
 }
@@ -262,8 +315,9 @@ pub(crate) async fn lookup(
     }
     match state.operations.access(id.clone(), None).await {
         Ok(Entry::Running(_)) => Json(json!({"operation_id":id,"phase":"running"})).into_response(),
-        Ok(Entry::Terminal(frame)) => {
-            Json(json!({"operation_id":id,"phase":"terminal","receipt":frame})).into_response()
+        Ok(Entry::Terminal(frame, frames)) => {
+            Json(json!({"operation_id":id,"phase":"terminal","receipt":frame,"frames":frames}))
+                .into_response()
         }
         Ok(Entry::New(_)) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         Err(code) => code.into_response(),
@@ -279,7 +333,59 @@ pub(crate) async fn attach(
         return crate::unauthorized();
     }
     match state.operations.access(id, None).await {
-        Ok(entry) => replay(entry),
+        Ok(entry) => replay(entry, true),
         Err(code) => code.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn journal_reconnects_live_and_replays_after_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(crate::state::random_hex_secret()?);
+        let mut journal = Journal::open_dir(&dir)?;
+        let id = "op".to_owned();
+        let Entry::New(tx) = journal
+            .access(id.clone(), Some("key".into()))
+            .map_err(|e| e.to_string())?
+        else {
+            return Err("new".into());
+        };
+        let segment = json!({"type":"assistant_segment","seq":1,"text":"before"});
+        let receipt = json!({"type":"input_delivery","seq":2,"delivered":true});
+        tx.send_modify(|h| h.push(segment.clone()));
+        let Entry::Running(rx) = journal
+            .access(id.clone(), None)
+            .map_err(|e| e.to_string())?
+        else {
+            return Err("running".into());
+        };
+        let (writer, mut reader) = mpsc::unbounded_channel();
+        let task = tokio::spawn(crate::replay::follow(rx, writer, true));
+        assert_eq!(reader.recv().await, Some(segment.clone()));
+        tx.send_modify(|h| h.push(receipt.clone()));
+        let end = journal
+            .finish(&id, json!({"type":"done","answer":"tail"}))
+            .map_err(|e| e.to_string())?;
+        tx.send_modify(|h| h.finish(end.clone()));
+        task.await?;
+        assert_eq!(reader.recv().await, Some(receipt.clone()));
+        assert_eq!(reader.recv().await, Some(end.clone()));
+        assert!(reader.recv().await.is_none());
+        drop(journal);
+        let mut journal = Journal::open_dir(&dir)?;
+        let Entry::Terminal(frame, frames) = journal
+            .access(id, Some("key".into()))
+            .map_err(|e| e.to_string())?
+        else {
+            return Err("terminal".into());
+        };
+        assert_eq!(frame, end);
+        assert_eq!(frames, vec![segment, receipt]);
+        drop(journal);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 }

@@ -75,6 +75,7 @@ fn request(max_steps: u32, step_budget: Option<u32>) -> RunTurnReq {
 
 fn checkpoint(max_steps: u32) -> LoopCheckpoint {
     LoopCheckpoint {
+        stop: None,
         session_id: "session".to_owned(),
         turn_id: 1,
         step: 0,

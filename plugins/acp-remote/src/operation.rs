@@ -281,8 +281,12 @@ impl Receipt {
         endpoint: &AcpHostEndpoint,
         req: &AcpProxyTurnReq,
     ) -> Result<SseTurnOutcome, HostError> {
-        crate::api::set_turn_detail(host, &req.session_id, Some("Reconnecting to Cloud agent..."))
-            .await;
+        crate::api::set_turn_detail(
+            host,
+            &req.session_id,
+            Some("Reconnecting to Cloud agent..."),
+        )
+        .await;
         let path = format!("/v1/operations/{}", self.operation_id);
         let state = self.fetch_operation_state(host, endpoint, &path).await?;
         let body = match state["phase"].as_str() {
@@ -301,7 +305,7 @@ impl Receipt {
                         let recheck = self.fetch_operation_state(host, endpoint, &path).await;
                         match recheck {
                             Ok(ref latest) if latest["phase"].as_str() == Some("terminal") => {
-                                format!("data: {}\n\n", latest["receipt"])
+                                terminal_stream(latest)
                             }
                             _ => return Err(err),
                         }
@@ -309,11 +313,21 @@ impl Receipt {
                     Err(err) => return Err(err),
                 }
             }
-            Some("terminal") => format!("data: {}\n\n", state["receipt"]),
+            Some("terminal") => terminal_stream(&state),
             _ => return Err(interrupted()),
         };
         crate::api::parse_turn(host, endpoint, req, &body).await
     }
+}
+
+fn terminal_stream(state: &Value) -> String {
+    use std::fmt::Write as _;
+    let mut stream = String::new();
+    for frame in state["frames"].as_array().into_iter().flatten() {
+        let _ = writeln!(stream, "data: {frame}\n");
+    }
+    let _ = writeln!(stream, "data: {}\n", state["receipt"]);
+    stream
 }
 
 fn hex_lower(bytes: impl AsRef<[u8]>) -> String {

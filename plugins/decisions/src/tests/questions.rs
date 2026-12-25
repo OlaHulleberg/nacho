@@ -126,3 +126,45 @@ fn choice_and_final_exit_previews_do_not_answer_the_question() {
     assert!(host.replies.lock().unwrap().is_empty());
     assert_eq!(submit(&host)["ok"], false);
 }
+
+#[test]
+fn dismissed_blocking_question_releases_peer_but_followup_stays_silent() {
+    for (mode, action) in [
+        ("blocking", "cancel"),
+        ("blocking", "decline"),
+        ("follow_up", "cancel"),
+    ] {
+        let host = DecisionHost::default();
+        ask(&host, mode);
+        let dismiss = || {
+            run(api::dispatch(
+                &host,
+                services::DECISIONS,
+                "resolve",
+                json!({"request_id":"question-demo","action_id":action}),
+            ))
+        };
+        let result = dismiss().unwrap();
+        assert_eq!(
+            result["status"],
+            if action == "cancel" {
+                "cancelled"
+            } else {
+                "rejected"
+            }
+        );
+        assert!(dismiss().is_err());
+        let sent = host.replies.lock().unwrap();
+        if mode == "blocking" {
+            assert_eq!(
+                sent.as_slice(),
+                &[json!({
+                    "session_id":"s1","turn_id":7,"id":"question-demo","answers":{},
+                    "prompt":"","images":[]
+                })]
+            );
+        } else {
+            assert!(sent.is_empty());
+        }
+    }
+}

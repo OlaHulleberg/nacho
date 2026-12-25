@@ -1,3 +1,6 @@
+#[path = "rpc_acp_server/standard.rs"]
+mod standard;
+
 use std::error::Error;
 use std::net::SocketAddr;
 use std::sync::Arc;

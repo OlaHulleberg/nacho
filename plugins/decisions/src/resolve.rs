@@ -426,10 +426,43 @@ pub(crate) async fn resolve_decision<H: Host>(
             };
             resolve_approval(host, context, actions, action_id).await
         }
+        DecisionKind::Questionnaire { .. }
+            if record.request.tool.is_some()
+                && answers.is_empty()
+                && matches!(action_id.as_deref(), Some("cancel" | "decline")) =>
+        {
+            dismiss_question(host, old, record, action_id.as_deref() == Some("decline")).await
+        }
         DecisionKind::Questionnaire { steps, .. } => {
             resolve_questionnaire(host, old, record, steps, answers).await
         }
     }
+}
+
+async fn dismiss_question<H: Host>(
+    host: &H,
+    old: DecisionRecord,
+    mut record: DecisionRecord,
+    declined: bool,
+) -> Result<DecisionRecord, HostError> {
+    let (status, summary) = if declined {
+        (DecisionStatus::Rejected, "Question declined")
+    } else {
+        (DecisionStatus::Cancelled, "Question cancelled")
+    };
+    record.status = status;
+    record.result = Some(DecisionResult {
+        action_id: None,
+        answers: Vec::new(),
+        ok: false,
+        summary: summary.to_owned(),
+        output: "No answer was provided.".to_owned(),
+        data: Value::Null,
+        resolved_at_ms: now_ms(),
+    });
+    save_update(host, &old, &record).await?;
+    emit_record_updated(host, &record).await;
+    Ok(finish_tool_binding(host, record).await)
 }
 
 async fn resolve_questionnaire<H: Host>(

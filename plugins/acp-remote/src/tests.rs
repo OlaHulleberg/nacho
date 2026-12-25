@@ -36,6 +36,7 @@ struct FakeHost {
     pool_error: Mutex<Option<HostError>>,
     kv: Mutex<BTreeMap<(String, String), Value>>,
     emitted: Mutex<Vec<String>>,
+    emitted_data: Mutex<Vec<(String, Value)>>,
     preset: Mutex<Option<nacho_contracts::providers::ProviderPreset>>,
     registered_presets: Mutex<BTreeMap<String, nacho_contracts::providers::ProviderPreset>>,
     provider_calls: Mutex<Vec<String>>,
@@ -536,7 +537,11 @@ impl Host for FakeHost {
         Box::pin(async move { out })
     }
 
-    fn emit<'a>(&'a self, topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        self.emitted_data
+            .lock()
+            .unwrap()
+            .push((topic.to_owned(), data));
         self.emitted.lock().unwrap().push(topic.to_owned());
         Box::pin(async { Ok(()) })
     }
@@ -773,6 +778,7 @@ fn warm_sync_refreshes_audio_for_an_existing_model() -> Result<(), HostError> {
 
 mod complete;
 mod agent_only;
+mod events;
 
 #[test]
 fn resume_recovery_refreshes_stale_ephemeral_endpoint_without_replaying_turn() {
@@ -827,6 +833,7 @@ fn boundary_invalidates_pre_compaction_usage_but_never_finishes_the_turn() {
         harness_id: "a",
         harness_label: "Agent",
         model: "m",
+        resumed: None,
     };
     let prefix = concat!(
         "data: {\"type\":\"usage\",\"context_used\":900,\"context_window\":1000}\n",

@@ -322,7 +322,9 @@ pub(crate) fn parse_cli_rate_limit_event(val: &Value) -> Vec<UsageLimitWindow> {
         .and_then(Value::as_str)
         .unwrap_or("five_hour");
     let (kind, label, dur) = match rate_type {
-        "seven_day" | "weekly" => (UsageWindowKind::Weekly, "Weekly", WEEKLY_MINS),
+        t if t == "weekly" || t == "seven_day" || t.starts_with("seven_day_") => {
+            (UsageWindowKind::Weekly, "Weekly", WEEKLY_MINS)
+        }
         "monthly" => (UsageWindowKind::Monthly, "Monthly", MONTHLY_MINS),
         _ => (UsageWindowKind::Session, "Session", SESSION_DEFAULT_MINS),
     };

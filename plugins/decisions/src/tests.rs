@@ -350,3 +350,69 @@ fn cancelling_session_cancels_open_decisions_and_rejects_stale_answers() {
     assert_eq!(render(&host, "composer_top"), Value::Null);
     assert!(host.loop_resolutions.lock().unwrap().is_empty());
 }
+
+#[test]
+fn dismissing_one_question_resumes_only_its_bound_tool_once() {
+    for (action, status) in [("cancel", "cancelled"), ("decline", "rejected")] {
+        let host = DecisionHost::default();
+        let pending = invoke(&host, "s1", "ask_user", ask_args());
+        let id = pending.pending.unwrap().request_id;
+        invoke_with_call_id(&host, "s1", "ask_user", ask_args(), "other");
+        let resolve = || {
+            run(api::dispatch(
+                &host,
+                services::DECISIONS,
+                "resolve",
+                json!({"request_id":id,"action_id":action}),
+            ))
+        };
+        assert_eq!(resolve().unwrap()["status"], status);
+        assert!(resolve().is_err());
+        let list = list_decisions(&host, Some("s1"), false);
+        assert_eq!(list["decisions"].as_array().unwrap().len(), 1);
+        assert_eq!(list["decisions"][0]["request"]["tool"]["call_id"], "other");
+        let calls = host.loop_resolutions.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["call_id"], "call-ask");
+        assert_eq!(calls[0]["result"]["ok"], false);
+        assert!(host.sent_threads.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn external_approvals_resolve_only_the_bound_request_without_running_a_followup() {
+    let host = DecisionHost::default();
+    let call = |session: &str, request: &str, action: &str| {
+        run(api::dispatch(
+            &host,
+            services::DECISIONS,
+            "external",
+            json!({"session_id":session,"params":{"action":action,"request_id":request,"dialog":{
+            "title":"Tool approval","summary":"Edit notes","kind":{"kind":"approval","actions":[
+                {"id":"always","style":"primary","label":"Allow Always"},
+                {"id":"once","style":"secondary","label":"Allow Once"},
+                {"id":"deny","accepted":false,"label":"Decline"}]}}}}),
+        ))
+    };
+    assert_eq!(call("s1", "wire1", "create").unwrap()["status"], "pending");
+    assert!(call("s2", "wire1", "status").is_err());
+    assert_eq!(call("s1", "wire1", "create").unwrap()["status"], "pending");
+    run(api::dispatch(
+        &host,
+        services::DECISIONS,
+        "resolve",
+        json!({"request_id":"external-wire1","action_id":"always"}),
+    ))
+    .unwrap();
+    assert_eq!(
+        call("s1", "wire1", "status").unwrap()["action_id"],
+        "always"
+    );
+    call("s1", "wire2", "create").unwrap();
+    assert_eq!(
+        call("s1", "wire2", "cancel").unwrap()["status"],
+        "cancelled"
+    );
+    assert!(host.sent_threads.lock().unwrap().is_empty());
+    assert!(host.handler_calls.lock().unwrap().is_empty());
+}

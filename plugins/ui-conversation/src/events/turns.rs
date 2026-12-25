@@ -72,16 +72,40 @@ fn thought_preview(text: &str) -> String {
     tools::compact_snippet(&plain, 160)
 }
 
-pub(super) fn fold(items: &mut Vec<UiNode>, turn: &[SessionEvent], end: &SessionEvent) {
+pub(super) fn failure(payload: &serde_json::Value) -> (&'static str, UiTone) {
+    let title = match payload["stop"]["reason"].as_str() {
+        Some("interrupted") => "Turn interrupted",
+        Some("max_tokens") => "Response truncated at the token limit",
+        Some("max_turn_requests") => "Turn limit reached",
+        Some("max_budget") => "Budget limit reached",
+        Some("context_limit") => "Context limit reached",
+        Some("rate_limit") => "Rate limit reached",
+        Some("refusal") => "Agent declined to continue",
+        Some("skipped") => "Turn skipped",
+        Some("deferred") => "Turn deferred",
+        Some("hook_stopped") => "Turn stopped by a hook",
+        Some("structured_output_limit") => "Structured output retry limit reached",
+        _ => return ("Request failed", UiTone::Danger),
+    };
+    (title, UiTone::Warning)
+}
+
+pub(super) fn fold(
+    items: &mut Vec<UiNode>,
+    turn: &[SessionEvent],
+    end: &SessionEvent,
+    reply_at: Option<usize>,
+) {
     let Some(start) = turn.first() else {
         return;
     };
     if start.kind != "user_message" || items.len() < 2 || super::has_active_tool(items) {
         return;
     }
-    let Some(reply) = items.pop() else {
+    let Some(at) = reply_at.filter(|at| *at > 0 && *at < items.len()) else {
         return;
     };
+    let reply = items.split_off(at);
     let work = UiNode::Collapsible {
         id: format!("turn-work-{}-{}", start.session_id, start.seq),
         title: elapsed(start, end).map_or_else(
@@ -97,9 +121,13 @@ pub(super) fn fold(items: &mut Vec<UiNode>, turn: &[SessionEvent], end: &Session
         children: std::mem::take(items),
     };
     let activity = turn.iter().filter(|e| {
-        matches!(e.kind.as_str(), "tool_call" | "reasoning_summary" | "assistant_message")
+        matches!(
+            e.kind.as_str(),
+            "tool_call" | "reasoning_summary" | "assistant_message" | "agent_activity"
+        )
     });
-    items.extend([timestamps::group(start, activity, work), reply]);
+    items.push(timestamps::group(start, activity, work));
+    items.extend(reply);
 }
 
 fn elapsed(start: &SessionEvent, end: &SessionEvent) -> Option<u64> {

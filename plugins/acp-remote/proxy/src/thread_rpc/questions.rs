@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use crate::cli_stream::StreamCollector;
+use crate::codex_events::CodexEvents;
 
 #[cfg(test)]
 mod tests;
@@ -33,8 +33,9 @@ impl PendingQuestions {
     pub(crate) fn accepts(&self, id: &str, answers: &BTreeMap<String, String>) -> bool {
         self.lock().get(id).is_some_and(|item| {
             item.expires > Instant::now()
-                && item.keys.len() == answers.len()
-                && (0..item.keys.len()).all(|i| answers.contains_key(&format!("q{i}")))
+                && (answers.is_empty()
+                    || (item.keys.len() == answers.len()
+                        && (0..item.keys.len()).all(|i| answers.contains_key(&format!("q{i}")))))
         })
     }
 }
@@ -44,6 +45,7 @@ pub(super) struct Questions {
     pending: Option<PendingQuestions>,
     events: mpsc::UnboundedSender<Value>,
     followups: BTreeSet<String>,
+    published_items: BTreeSet<String>,
     waiting: bool,
 }
 
@@ -58,6 +60,7 @@ impl Questions {
             pending,
             events,
             followups: BTreeSet::new(),
+            published_items: BTreeSet::new(),
             waiting: false,
         }
     }
@@ -77,7 +80,7 @@ impl Questions {
         let _ = self.events.send(json!({"type":"status","detail":detail}));
     }
 
-    pub(super) fn thread_status(&mut self, status: &Value, collector: &mut StreamCollector) {
+    pub(super) fn thread_status(&mut self, status: &Value, collector: &mut CodexEvents) {
         let waiting = status["activeFlags"]
             .as_array()
             .is_some_and(|flags| flags.iter().any(|flag| flag == "waitingOnUserInput"));
@@ -93,7 +96,11 @@ impl Questions {
         }
     }
 
-    pub(super) fn request(&self, val: &Value, collector: &mut StreamCollector) -> Option<()> {
+    pub(super) fn enabled(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(super) fn request(&self, val: &Value, collector: &mut CodexEvents) -> Option<()> {
         let pending = self.pending.as_ref()?;
         let params = &val["params"];
         let questions = params["questions"].as_array()?;
@@ -110,7 +117,6 @@ impl Questions {
             .min(MAX_WAIT_MS);
         let question = build(questions, self.turn, QuestionDelivery::Blocking, Some(ttl))?;
         collector.flush_segment(&self.events);
-        collector.streamed_partial = false;
         pending.lock().insert(
             question.id.clone(),
             Pending {
@@ -128,6 +134,11 @@ impl Questions {
             && let Some(questions) = item["questions"].as_array()
             && let Some(question) = build(questions, self.turn, QuestionDelivery::FollowUp, None)
         {
+            if let Some(id) = nonempty(&item["id"])
+                && !self.published_items.insert(id)
+            {
+                return;
+            }
             self.followups.insert(question.id.clone());
             self.publish(question, false);
         }

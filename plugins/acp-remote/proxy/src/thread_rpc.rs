@@ -6,14 +6,14 @@ use std::time::Duration;
 use nacho_contracts::acp_remote::{AcpMcpBinding, AcpMcpDelivery, AcpProxyTurnReq};
 use nacho_contracts::llm::PermissionMode;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::cli_stream::{
-    StreamCollector, apply_permission_mode, apply_tool_lockdown, effort_str, write_mcp_json_file,
-    write_temp_image,
+    apply_permission_mode, apply_tool_lockdown, effort_str, write_mcp_json_file, write_temp_image,
 };
+use crate::codex_events::CodexEvents;
 use crate::standby_pool::{
     StandbyKeyInput, StandbyLaunchSpec, StandbyProtocol, StandbyRpcMcp, build_standby_identity,
     current_cwd,
@@ -55,6 +55,8 @@ struct RpcTurnIo<'a> {
     cancel_rx: oneshot::Receiver<()>,
     permission_mode: PermissionMode,
     disable_default_tools: bool,
+    early: Vec<Value>,
+    decisions: crate::decisions::Decisions,
 }
 
 pub(crate) async fn run_thread_rpc(
@@ -62,7 +64,7 @@ pub(crate) async fn run_thread_rpc(
     req: &AcpProxyTurnReq,
     tx: &mpsc::UnboundedSender<Value>,
     cancel_rx: oneshot::Receiver<()>,
-) -> Result<String, String> {
+) -> crate::turn::Outcome {
     let loopback = state.loopback_mcp(&req.session_id, req.mcp.as_ref()).await;
     let match_key = rpc_match_key(req, loopback.as_ref());
     let spec = build_rpc_standby_spec(state, req, &match_key).await;
@@ -72,11 +74,14 @@ pub(crate) async fn run_thread_rpc(
         questions: Questions::new(req.turn_id, state.questions(req).await, tx.clone()),
         proc,
         tx,
+        early: Vec::new(),
+        decisions: crate::decisions::Decisions::new(state, req),
         cancel_rx,
         permission_mode: req.permission_mode,
         disable_default_tools: req.ephemeral
             || (req.harness.disable_default_tools && req.mcp.is_some()),
     };
+    io.early = io.proc.reader.wake(tx).await;
     let thread_id = match prepare_with_fallback(state, req, &mut io, origin, &spec).await {
         Ok((id, updated_guard)) => {
             if updated_guard.is_some() {
@@ -90,8 +95,10 @@ pub(crate) async fn run_thread_rpc(
             return Err(err);
         }
     };
+    io.proc.open_thread_id = Some(thread_id.clone());
     let mut steering = crate::steering::Steering::open(state, req, tx, true).await;
     let turn_res = send_rpc_turn(req, &thread_id, &mut io, &mut steering).await;
+    io.decisions.close().await;
     drop(mcp_guard);
     finish_rpc_turn(state, req, io.proc, turn_res).await
 }
@@ -106,6 +113,7 @@ async fn prepare_with_fallback(
     match prepare_rpc_thread(state, req, io, origin, spec).await {
         Ok(id) => Ok((id, None)),
         Err(RpcPrepareErr::StandbyBroken(_)) => {
+            io.early.clear();
             let fresh = spawn_rpc_from_spec(spec)?;
             let broken = std::mem::replace(&mut io.proc, fresh);
             broken.kill_and_reap().await;
@@ -151,7 +159,7 @@ async fn run_rpc_handshake(io: &mut RpcTurnIo<'_>) -> Result<(), String> {
         .map_err(RpcReplyErr::into_message)?;
     send_json_line(
         &mut io.proc.stdin,
-        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} }),
+        &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
     )
     .await
 }
@@ -161,9 +169,11 @@ async fn send_rpc_turn(
     thread_id: &str,
     io: &mut RpcTurnIo<'_>,
     steering: &mut crate::steering::Steering,
-) -> Result<String, String> {
+) -> crate::turn::Outcome {
     let (turn_params, turn_temp_files) = build_turn_params(req, thread_id)?;
-    let _ = io.tx.send(json!({ "type": "status", "detail": "Thinking..." }));
+    let _ = io
+        .tx
+        .send(json!({ "type": "status", "detail": "Thinking..." }));
     let turn_req_id = io.proc.next_id();
     send_rpc(&mut io.proc.stdin, turn_req_id, "turn/start", turn_params).await?;
     let res = read_turn_stream(io, turn_req_id, thread_id, steering).await;
@@ -177,15 +187,15 @@ async fn finish_rpc_turn(
     state: &ProxyState,
     req: &AcpProxyTurnReq,
     mut proc: WarmRpcProcess,
-    turn_res: Result<String, String>,
-) -> Result<String, String> {
+    turn_res: crate::turn::Outcome,
+) -> crate::turn::Outcome {
     if req.ephemeral {
         proc.kill_and_reap().await;
         return turn_res;
     }
     match turn_res {
         Ok(answer) => {
-            if proc.is_alive() {
+            if answer.stop.is_none() && proc.is_alive() {
                 state.put_warm_rpc(&req.session_id, proc).await;
             } else {
                 proc.kill_and_reap().await;
@@ -311,6 +321,7 @@ pub(crate) fn build_rpc_standby_spec_in_cwd(
         session_match_key,
     });
     StandbyLaunchSpec {
+        interactive: req.mcp.is_some() && !req.ephemeral,
         key: identity.key,
         harness_id: req.harness.id.clone(),
         protocol: StandbyProtocol::JsonRpcThreadStream,
@@ -478,7 +489,7 @@ pub(crate) fn spawn_rpc_from_spec(spec: &StandbyLaunchSpec) -> Result<WarmRpcPro
         match_key: spec.session_match_key.clone(),
         child,
         stdin,
-        reader: BufReader::new(stdout).lines(),
+        reader: crate::inbox::Inbox::new(stdout),
         next_rpc_id: 1,
         open_thread_id: None,
         temp_files: launch.temp_files,
@@ -526,7 +537,7 @@ async fn init_rpc_standby(proc: &mut WarmRpcProcess, timeout: Duration) -> Resul
         .map_err(|_| "JSON-RPC standby initialize timed out".to_owned())??;
     send_json_line(
         &mut proc.stdin,
-        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} }),
+        &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
     )
     .await
 }
@@ -569,12 +580,16 @@ async fn try_resume_thread(
     send_rpc(&mut io.proc.stdin, resume_id, "thread/resume", params)
         .await
         .map_err(|msg| map_transport_err(msg, origin))?;
+    io.proc.open_thread_id = Some(ext_id.to_owned());
     match read_rpc_reply(io, resume_id).await {
         Ok(_) => {
             io.proc.open_thread_id = Some(ext_id.to_owned());
             Ok(true)
         }
-        Err(RpcReplyErr::Server(_)) => Ok(false),
+        Err(RpcReplyErr::Server(_)) => {
+            io.proc.open_thread_id = None;
+            Ok(false)
+        }
         Err(RpcReplyErr::Fatal(err)) => Err(map_transport_err(err, origin)),
         Err(RpcReplyErr::Cancelled) => Err(RpcPrepareErr::Fatal("turn cancelled".to_owned())),
     }
@@ -724,15 +739,6 @@ enum RpcLineErr {
     Transport(String),
 }
 
-impl RpcLineErr {
-    fn into_message(self) -> String {
-        match self {
-            Self::Cancelled => "turn cancelled".to_owned(),
-            Self::Transport(msg) => msg,
-        }
-    }
-}
-
 enum RpcReplyErr {
     Server(String),
     Fatal(String),
@@ -758,13 +764,20 @@ async fn read_rpc_reply(io: &mut RpcTurnIo<'_>, target_id: u64) -> Result<Value,
         let Ok(val) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if handle_server_request(io, &val)
-            .await
-            .map_err(RpcReplyErr::Fatal)?
-        {
-            continue;
-        }
-        if val.get("id").and_then(Value::as_u64) == Some(target_id) {
+        if val.get("method").is_some() {
+            if val.get("id").is_some() && val["params"]["turnId"].is_null() {
+                let valid = io
+                    .proc
+                    .open_thread_id
+                    .as_deref()
+                    .is_none_or(|thread| matches_turn(&val, thread, None));
+                handle_server_request(io, &val, valid)
+                    .await
+                    .map_err(RpcReplyErr::Fatal)?;
+            } else {
+                io.early.push(val);
+            }
+        } else if val["id"].as_u64() == Some(target_id) {
             if let Some(err) = val.get("error") {
                 return Err(RpcReplyErr::Server(format_rpc_error(err)));
             }
@@ -797,9 +810,19 @@ async fn steer_turn(
 
 fn matches_turn(val: &Value, thread_id: &str, active: Option<&str>) -> bool {
     let params = &val["params"];
-    let turn = params["turnId"].as_str().or(params["turn"]["id"].as_str());
-    params["threadId"].as_str().is_none_or(|id| id == thread_id)
-        && turn.zip(active).is_none_or(|(left, right)| left == right)
+    let turns = [&params["turnId"], &params["turn"]["id"]];
+    [
+        &params["threadId"],
+        &params["thread"]["id"],
+        &params["conversationId"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .all(|id| id == thread_id)
+        && turns
+            .into_iter()
+            .filter_map(Value::as_str)
+            .all(|id| active.is_none_or(|current| id == current))
 }
 
 fn observe_input(
@@ -830,36 +853,40 @@ async fn next_turn_line(
     io: &mut RpcTurnIo<'_>,
     steering: &mut crate::steering::Steering,
     thread_id: &str,
-    active: Option<&str>,
-) -> Result<String, String> {
+    turn_id: &str,
+) -> Result<String, RpcLineErr> {
     loop {
         let timeout = io.questions.next_timeout();
         tokio::select! {
-            line = next_line_or_cancel(io) => return line.map_err(RpcLineErr::into_message),
-            Some(mut input) = steering.rx.recv(), if active.is_some() => {
+            line = next_line_or_cancel(io) => return line,
+            Some(mut input) = steering.rx.recv() => {
                 if let Some(answers) = input.answers.take() {
                     if let Some(reply) = io.questions.answer(&input.id, answers) {
-                        send_json_line(&mut io.proc.stdin, &reply).await?;
+                        send_json_line(&mut io.proc.stdin, &reply).await.map_err(RpcLineErr::Transport)?;
                     }
-                } else if let Some(turn_id) = active {
-                    steer_turn(io, steering, input, thread_id, turn_id).await?;
+                } else {
+                    steer_turn(io, steering, input, thread_id, turn_id).await.map_err(RpcLineErr::Transport)?;
                 }
             }
             id = questions::expired(timeout) => {
                 if let Some(reply) = io.questions.answer(&id, BTreeMap::new()) {
-                    send_json_line(&mut io.proc.stdin, &reply).await?;
+                    send_json_line(&mut io.proc.stdin, &reply).await.map_err(RpcLineErr::Transport)?;
                 }
             }
         }
     }
 }
 
-fn is_input_request(val: &Value, thread_id: &str, active: Option<&str>) -> bool {
-    val["method"] == "item/tool/requestUserInput"
-        && (val["id"].is_string() || val["id"].is_number())
-        && active.is_some()
-        && val["params"]["threadId"] == thread_id
-        && val["params"]["turnId"].as_str() == active
+async fn before_turn(io: &mut RpcTurnIo<'_>, thread_id: &str) -> Result<CodexEvents, String> {
+    let mut events = CodexEvents::default();
+    for val in std::mem::take(&mut io.early) {
+        if val.get("id").is_some() {
+            handle_server_request(io, &val, false).await?;
+        } else if matches_turn(&val, thread_id, None) {
+            events.before_turn(io.tx, &val);
+        }
+    }
+    Ok(events)
 }
 
 async fn read_turn_stream(
@@ -867,320 +894,163 @@ async fn read_turn_stream(
     turn_req_id: u64,
     thread_id: &str,
     steering: &mut crate::steering::Steering,
-) -> Result<String, String> {
-    let mut collector = StreamCollector::default();
-    let mut active = None::<String>;
-    loop {
-        let line = next_turn_line(io, steering, thread_id, active.as_deref()).await?;
-        let Ok(val) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if is_input_request(&val, thread_id, active.as_deref())
-            && io.questions.request(&val, &mut collector).is_some()
-        {
-            continue;
-        }
-        if handle_server_request(io, &val).await? {
-            continue;
-        }
-        if val.get("id").and_then(Value::as_u64) == Some(turn_req_id) {
-            if let Some(err) = val.get("error") {
-                return Err(format_rpc_error(err));
-            }
-            active = val
-                .pointer("/result/turn/id")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or(active);
-            continue;
-        }
-        if steering.rpc_reply(&val, false) {
-            continue;
-        }
-        if val["method"] == "turn/started"
-            && val["params"]["threadId"] == thread_id
-            && active.is_none()
-        {
-            active = val
-                .pointer("/params/turn/id")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-        }
-        if !matches_turn(&val, thread_id, active.as_deref()) {
-            continue;
-        }
-        observe_input(
-            &mut io.questions,
-            steering,
-            &val,
-            active.as_deref(),
-            thread_id,
-        );
-        if handle_rpc_notification(&val, io.tx, &mut collector, &mut io.questions) {
-            break;
-        }
-    }
-    collector.finish(io.tx)
-}
-
-fn handle_rpc_notification(
-    val: &Value,
-    tx: &mpsc::UnboundedSender<Value>,
-    collector: &mut StreamCollector,
-    questions: &mut Questions,
-) -> bool {
-    let Some(method) = val.get("method").and_then(Value::as_str) else {
-        return false;
-    };
-    let params = val.get("params").unwrap_or(&Value::Null);
-    match method {
-        "turn/started" => {
-            let _ = tx.send(json!({ "type": "status", "detail": "Thinking..." }));
-        }
-        "item/agentMessage/delta" => {
-            if let Some(delta) = params.get("delta").and_then(Value::as_str) {
-                collector.streamed_partial = true;
-                collector.push_delta(delta, tx);
-            }
-        }
-        "item/reasoning/summaryPartAdded"
-        | "item/reasoning/summaryTextDelta"
-        | "item/reasoning/textDelta" => {
-            handle_reasoning_notification(method, params, tx);
-        }
-        "item/started" => handle_item_started(params.get("item"), tx, collector),
-        "item/completed" => handle_item_completed(params.get("item"), tx, collector, questions),
-        "serverRequest/resolved" => questions.resolved(&params["requestId"]),
-        "thread/status/changed" => questions.thread_status(&params["status"], collector),
-        "thread/tokenUsage/updated" => emit_rpc_token_usage(params, tx),
-        "account/rateLimits/updated" => emit_rpc_rate_limits(params, tx),
-        "thread/compacted" => collector.compacted(tx, crate::compaction::Signal::Status, None),
-        "error" if params["willRetry"] == true => {
-            let _ = tx.send(json!({"type":"status", "detail":"Retrying..."}));
-        }
-        "error" => {
-            collector.last_error = rpc_message(params).or_else(|| Some("Agent turn failed".into()));
-        }
-        "turn/completed" => {
-            finish_turn_status(&params["turn"], collector);
-            return true;
-        }
-        _ => {}
-    }
-    false
-}
-
-fn rpc_message(params: &Value) -> Option<String> {
-    params["error"]["message"]
+) -> crate::turn::Outcome {
+    let mut events = before_turn(io, thread_id).await?;
+    let started = read_rpc_reply(io, turn_req_id)
+        .await
+        .map_err(RpcReplyErr::into_message)?;
+    let turn_id = started["turn"]["id"]
         .as_str()
-        .or_else(|| params["message"].as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned)
-}
-
-fn finish_turn_status(turn: &Value, collector: &mut StreamCollector) {
-    let fallback = match turn["status"].as_str() {
-        Some("failed") => Some("Agent turn failed"),
-        Some("interrupted") => Some("Agent turn interrupted"),
-        _ => None,
-    };
-    if let Some(message) = rpc_message(turn) {
-        collector.last_error = Some(message);
-    } else if turn["status"] == "completed" {
-        collector.last_error = None;
-    } else if let Some(message) = fallback {
-        collector.last_error.get_or_insert_with(|| message.to_owned());
+        .ok_or_else(|| "turn/start did not return turn.id".to_owned())?;
+    let mut early = std::collections::VecDeque::from(std::mem::take(&mut io.early));
+    loop {
+        let val = if let Some(val) = early.pop_front() {
+            val
+        } else {
+            let next = next_turn_line(io, steering, thread_id, turn_id).await;
+            match next {
+                Ok(line) => match serde_json::from_str::<Value>(&line) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                },
+                Err(err) => return rpc_interrupted(io, events, thread_id, turn_id, err).await,
+            }
+        };
+        let valid = matches_turn(&val, thread_id, Some(turn_id));
+        if val.get("method").is_some() && val.get("id").is_some() {
+            if valid
+                && val["method"] == "item/tool/requestUserInput"
+                && val["params"]["threadId"] == thread_id
+                && val["params"]["turnId"] == turn_id
+                && io.questions.request(&val, &mut events).is_some()
+            {
+                continue;
+            }
+            handle_server_request(io, &val, valid).await?;
+            continue;
+        }
+        if !valid || steering.rpc_reply(&val, false) {
+            continue;
+        }
+        observe_input(&mut io.questions, steering, &val, Some(turn_id), thread_id);
+        if observe_notification(io, &mut events, &val) {
+            return Ok(events.finish(io.tx, thread_id, &val["params"]["turn"]));
+        }
     }
 }
 
-fn handle_reasoning_notification(method: &str, params: &Value, tx: &mpsc::UnboundedSender<Value>) {
-    if method == "item/reasoning/summaryPartAdded" {
-        let _ = tx.send(json!({ "type": "thinking", "detail": "\n\n", "kind": "summary" }));
-        return;
+fn observe_notification(io: &mut RpcTurnIo<'_>, events: &mut CodexEvents, val: &Value) -> bool {
+    let p = &val["params"];
+    let done = events.observe(io.tx, val);
+    match val["method"].as_str() {
+        Some("serverRequest/resolved") => {
+            io.decisions.cancel(&p["requestId"], false);
+            io.questions.resolved(&p["requestId"]);
+        }
+        Some("thread/status/changed") => io.questions.thread_status(&p["status"], events),
+        Some("item/completed") if p["item"]["type"] == "agentMessage" => {
+            io.questions.message(&p["item"])
+        }
+        _ => {}
     }
-    let Some(delta) = params.get("delta").and_then(Value::as_str) else {
-        return;
+    done
+}
+
+async fn rpc_interrupted(
+    io: &mut RpcTurnIo<'_>,
+    mut events: CodexEvents,
+    thread: &str,
+    turn: &str,
+    error: RpcLineErr,
+) -> crate::turn::Outcome {
+    if let RpcLineErr::Transport(msg) = error {
+        return Ok(events.finish(
+            io.tx,
+            thread,
+            &json!({"status":"failed","error":{"message":msg}}),
+        ));
+    }
+    let id = io.proc.next_id();
+    let params = json!({"threadId":thread,"turnId":turn});
+    let drain = async {
+        let _ = send_rpc(&mut io.proc.stdin, id, "turn/interrupt", params).await;
+        while let Ok(Some(line)) = io.proc.reader.next_line().await {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if matches_turn(&v, thread, Some(turn)) && events.observe(io.tx, &v) {
+                break;
+            }
+        }
     };
-    let kind = if method == "item/reasoning/textDelta" {
-        "raw"
+    let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+    Ok(events.finish(io.tx, thread, &json!({"status":"interrupted"})))
+}
+
+async fn handle_server_request(
+    io: &mut RpcTurnIo<'_>,
+    val: &Value,
+    valid: bool,
+) -> Result<(), String> {
+    let reply = if valid {
+        let automatic = server_reply(val, io.permission_mode, io.disable_default_tools);
+        let native_input = val["method"] == "item/tool/requestUserInput" && io.questions.enabled();
+        if !native_input
+            && crate::requests::codex(&mut io.decisions, val, &automatic, io.disable_default_tools)
+        {
+            return Ok(());
+        }
+        automatic
     } else {
-        "summary"
+        json!({"jsonrpc":"2.0","id":val["id"],"error":{"code":-32602,"message":"Unknown thread or turn"}})
     };
-    let _ = tx.send(json!({ "type": "thinking", "detail": delta, "kind": kind }));
+    send_json_line(&mut io.proc.stdin, &reply).await
 }
 
-fn emit_rpc_token_usage(params: &Value, tx: &mpsc::UnboundedSender<Value>) {
-    let bucket = params
-        .pointer("/tokenUsage/last")
-        .or_else(|| params.pointer("/tokenUsage/total"))
-        .or_else(|| params.get("last"))
-        .or_else(|| params.get("usage"))
-        .unwrap_or(params);
-    let input = first_u64(bucket, &["inputTokens", "input_tokens"]);
-    let cached = first_u64(bucket, &["cachedInputTokens", "cached_input_tokens"]);
-    let output = first_u64(bucket, &["outputTokens", "output_tokens"]);
-    let reasoning = first_u64(bucket, &["reasoningOutputTokens", "reasoning_tokens"]);
-    let context_window = params
-        .pointer("/tokenUsage/modelContextWindow")
-        .or_else(|| params.get("modelContextWindow"))
-        .or_else(|| params.get("contextWindow"))
-        .or_else(|| params.get("context_window"))
-        .and_then(Value::as_u64)
-        .filter(|&v| v > 0);
-    if input == 0 && cached == 0 && output == 0 && reasoning == 0 {
-        return;
-    }
-    let _ = tx.send(json!({
-        "type": "usage",
-        "input_tokens": input,
-        "cached_input_tokens": cached,
-        "cache_write_tokens": 0,
-        "output_tokens": output,
-        "reasoning_tokens": reasoning,
-        "reported_cost_usd": Value::Null,
-        "context_used": (input > 0).then_some(input),
-        "context_window": context_window,
-    }));
-}
-
-fn emit_rpc_rate_limits(params: &Value, tx: &mpsc::UnboundedSender<Value>) {
-    let windows = crate::usage_parse::parse_jsonrpc_rate_limits_windows(params);
-    if !windows.is_empty() {
-        let _ = tx.send(json!({ "type": "rate_limits", "windows": windows }));
-    }
-}
-
-fn first_u64(obj: &Value, keys: &[&str]) -> u64 {
-    keys.iter()
-        .find_map(|key| obj.get(*key).and_then(Value::as_u64))
-        .unwrap_or(0)
-}
-
-fn handle_item_started(
-    item: Option<&Value>,
-    tx: &mpsc::UnboundedSender<Value>,
-    collector: &mut StreamCollector,
-) {
-    let Some(item) = item else {
-        return;
-    };
-    match item.get("type").and_then(Value::as_str) {
-        Some("contextCompaction") => collector.start_compaction(tx),
-        Some("agentMessage") if is_async_message(item) => {
-            collector.flush_segment(tx);
-            collector.streamed_partial = false;
-        }
-        Some("reasoning") => {
-            let _ = tx.send(json!({ "type": "status", "detail": "Thinking..." }));
-        }
-        Some("mcpToolCall") => {
-            collector.flush_segment(tx);
-            let _ = tx.send(json!({
-                "type": "tool_call",
-                "tool": item.get("tool").cloned().unwrap_or(Value::Null),
-                "arguments": item.get("arguments").cloned().unwrap_or(Value::Null),
-            }));
-        }
-        Some("commandExecution") => {
-            collector.flush_segment(tx);
-            let _ = tx.send(json!({
-                "type": "tool_call",
-                "tool": "run_command",
-                "arguments": item.get("command").cloned().unwrap_or(Value::Null),
-            }));
-        }
-        _ => {}
-    }
-}
-
-fn is_async_message(item: &Value) -> bool {
-    item["delivery"] == "async" || item["questions"].is_array()
-}
-
-fn handle_item_completed(
-    item: Option<&Value>,
-    tx: &mpsc::UnboundedSender<Value>,
-    collector: &mut StreamCollector,
-    questions: &mut Questions,
-) {
-    let Some(item) = item else {
-        return;
-    };
-    match item.get("type").and_then(Value::as_str) {
-        Some("contextCompaction") => {
-            collector.compacted(tx, crate::compaction::Signal::Boundary, item["id"].as_str());
-        }
-        Some("mcpToolCall") => {
-            collector.flush_segment(tx);
-            let tool = item.get("tool").cloned().unwrap_or(Value::Null);
-            if let Some(res) = item.get("result") {
-                let _ = tx.send(json!({ "type": "tool_result", "tool": tool, "output": res }));
-            }
-        }
-        Some("agentMessage") => {
-            let had_partial = collector.streamed_partial;
-            collector.streamed_partial = false;
-            let text = item["text"].as_str().unwrap_or_default();
-            if is_async_message(item) {
-                if !had_partial {
-                    collector.flush_segment(tx);
-                    collector.accumulated.push_str(text);
-                }
-                collector.flush_segment(tx);
-                questions.message(item);
-            } else if !had_partial {
-                collector.push_delta(text, tx);
-            }
-        }
-        _ => {}
-    }
-}
-
-async fn handle_server_request(io: &mut RpcTurnIo<'_>, val: &Value) -> Result<bool, String> {
-    let Some(method) = val.get("method").and_then(Value::as_str) else {
-        return Ok(false);
-    };
-    let Some(req_id) = val.get("id") else {
-        return Ok(false);
-    };
-    let reply = build_approval_reply(req_id, method, io.permission_mode, io.disable_default_tools);
-    send_json_line(&mut io.proc.stdin, &reply).await?;
-    Ok(true)
-}
-
-fn build_approval_reply(
-    req_id: &Value,
-    method: &str,
+pub(crate) fn server_reply(
+    val: &Value,
     mode: PermissionMode,
     disable_default_tools: bool,
 ) -> Value {
-    let allow = match method {
-        "item/fileChange/requestApproval" => {
-            !disable_default_tools
-                && matches!(
-                    mode,
-                    PermissionMode::FullAccess
-                        | PermissionMode::Auto
-                        | PermissionMode::AutoAcceptEdits
-                )
+    let method = val["method"].as_str().unwrap_or_default();
+    let id = &val["id"];
+    let auto = matches!(mode, PermissionMode::FullAccess | PermissionMode::Auto);
+    let edit = matches!(
+        method,
+        "item/fileChange/requestApproval" | "applyPatchApproval"
+    );
+    let allow =
+        !disable_default_tools && (auto || (edit && mode == PermissionMode::AutoAcceptEdits));
+    let result = match method {
+        "item/fileChange/requestApproval" | "item/commandExecution/requestApproval" => {
+            json!({"decision":if allow {"accept"} else {"decline"}})
         }
-        "item/commandExecution/requestApproval" => {
-            !disable_default_tools
-                && matches!(mode, PermissionMode::FullAccess | PermissionMode::Auto)
+        "applyPatchApproval" | "execCommandApproval" => {
+            json!({"decision":if allow {"approved"} else {"abort"}})
+        }
+        "item/tool/requestUserInput" => json!({"answers":{}}),
+        "mcpServer/elicitation/request" => {
+            crate::requests::automatic_elicitation(&val["params"], auto)
+        }
+        "item/permissions/requestApproval" => {
+            let permissions = if auto {
+                crate::requests::profile(&val["params"]["permissions"])
+            } else {
+                json!({})
+            };
+            json!({"permissions":permissions,"scope":"turn"})
+        }
+        "item/tool/call" => {
+            json!({"success":false,"contentItems":[{"type":"inputText","text":"Unknown dynamic tool"}]})
+        }
+        "account/chatgptAuthTokens/refresh" | "attestation/generate" => {
+            return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"No external credential provider"}});
         }
         _ => {
-            return json!({
-                "jsonrpc": "2.0", "id": req_id,
-                "error": {"code": -32601, "message": "Unsupported server request"}
-            });
+            return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":format!("Unsupported method: {method}")}});
         }
     };
-    let decision = if allow { "accept" } else { "decline" };
-    json!({
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "result": { "decision": decision },
-    })
+    json!({"jsonrpc":"2.0","id":id,"result":result})
 }
 
 fn format_rpc_error(err: &Value) -> String {
@@ -1192,12 +1062,15 @@ fn format_rpc_error(err: &Value) -> String {
 }
 
 async fn next_line_or_cancel(io: &mut RpcTurnIo<'_>) -> Result<String, RpcLineErr> {
-    tokio::select! {
-        _ = &mut io.cancel_rx => Err(RpcLineErr::Cancelled),
-        res = io.proc.reader.next_line() => match res {
-            Ok(Some(line)) => Ok(line),
-            Ok(None) => Err(RpcLineErr::Transport("JSON-RPC process closed stdout unexpectedly".to_owned())),
-            Err(e) => Err(RpcLineErr::Transport(format!("JSON-RPC stdout read failed: {e}"))),
+    loop {
+        tokio::select! {
+            Some(reply)=io.decisions.next() => send_json_line(&mut io.proc.stdin,&reply).await.map_err(RpcLineErr::Transport)?,
+            _ = &mut io.cancel_rx => return Err(RpcLineErr::Cancelled),
+            res = io.proc.reader.next_line() => return match res {
+                Ok(Some(line)) => Ok(line),
+                Ok(None) => Err(RpcLineErr::Transport("JSON-RPC process closed stdout unexpectedly".to_owned())),
+                Err(e) => Err(RpcLineErr::Transport(format!("JSON-RPC stdout read failed: {e}"))),
+            }
         }
     }
 }

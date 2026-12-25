@@ -122,17 +122,93 @@ async fn append_event<S: Store + Sync>(
 ) -> Result<Value, Fault> {
     if matches!(
         request.kind.as_str(),
-        "user_message" | "assistant_message" | "reasoning_summary" | "tool_call" | "tool_result"
-            | "assistant_attachment" | "cancelled" | "error" | "empty_response"
-            | "compacted" | "compaction_failed" | "compaction_cancelled"
+        "user_message"
+            | "assistant_message"
+            | "reasoning_summary"
+            | "tool_call"
+            | "tool_result"
+            | "assistant_attachment"
+            | "cancelled"
+            | "error"
+            | "empty_response"
+            | "tool_update"
+            | "agent_activity"
+            | "compacted"
+            | "compaction_failed"
+            | "compaction_cancelled"
     ) && let Some(payload) = request.payload.as_object_mut()
     {
-        payload.entry("timestamp_ms").or_insert_with(|| codec::wall_clock_ms().into());
+        payload
+            .entry("timestamp_ms")
+            .or_insert_with(|| codec::wall_clock_ms().into());
     }
-    let event = push_event(store, &request).await?;
+    let event = if let (Some(id), Some(seq)) = (
+        request.payload["operation_id"].as_str(),
+        request.payload["seq"].as_u64(),
+    ) && request.payload["event_kind"] == request.kind
+    {
+        let Some(event) = append_frame_once(store, &request, id, seq).await? else {
+            return Ok(Value::Null);
+        };
+        event
+    } else {
+        push_event(store, &request).await?
+    };
     touch_session(store, &request.session_id).await?;
-    store.emit(topics::SESSION_EVENT, codec::encode(&event)?).await?;
+    store
+        .emit(topics::SESSION_EVENT, codec::encode(&event)?)
+        .await?;
     codec::encode(&event)
+}
+
+async fn append_frame_once<S: Store + Sync>(
+    store: &S,
+    request: &AppendEventReq,
+    id: &str,
+    seq: u64,
+) -> Result<Option<SessionEvent>, Fault> {
+    use nacho_contracts::storage::{KvComparePutReq, KvPutReq, LogAppendReq, LogCompareAppendReq};
+    let namespace = "session_frame_cursor";
+    let key = serde_json::json!([request.session_id, id]).to_string();
+    let mut conflict = None;
+    loop {
+        let expected = store.kv_get(namespace, &key).await?;
+        if expected
+            .as_ref()
+            .and_then(Value::as_u64)
+            .unwrap_or_default()
+            >= seq
+        {
+            return Ok(None);
+        }
+        if conflict.as_ref() == Some(&expected) {
+            return Err(Fault::new("frame_storage", "Event cursor did not advance"));
+        }
+        conflict = Some(expected.clone());
+        let checkpoint = KvComparePutReq {
+            write: KvPutReq {
+                namespace: namespace.to_owned(),
+                key: key.clone(),
+                value: Value::from(seq),
+            },
+            expected,
+        };
+        let append = LogAppendReq {
+            stream: codec::stream(&request.session_id),
+            data: codec::event_record(&request.kind, &request.payload),
+        };
+        let local_seq = store
+            .log_compare_append(LogCompareAppendReq { checkpoint, append })
+            .await?;
+        if local_seq != 0 {
+            return Ok(Some(SessionEvent {
+                seq: local_seq,
+                session_id: request.session_id.clone(),
+                kind: request.kind.clone(),
+                payload: request.payload.clone(),
+            }));
+        }
+    }
 }
 
 async fn get_events<S: Store + Sync>(

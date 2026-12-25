@@ -493,6 +493,7 @@ async fn finish_mock_turn(task: MockTurnTask, full: String) {
     let _ = task.live_tx.send(asst_frame);
     let seq = assistant_ev["seq"].as_u64().unwrap_or(2);
     let turn = TurnRes {
+        stop: None,
         session_id: task.session_id.clone(),
         turn_id: 1,
         step: 1,

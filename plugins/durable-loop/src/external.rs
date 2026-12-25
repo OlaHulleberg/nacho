@@ -172,7 +172,11 @@ async fn finish<H: Host>(
     ctx: ExternalFinish<'_>,
     result: Result<ExternalTurnRes, HostError>,
 ) -> Result<TurnRes, HostError> {
-    if store::is_cancelled(host, &checkpoint.session_id).await {
+    if store::is_cancelled(host, &checkpoint.session_id).await
+        && !result
+            .as_ref()
+            .is_ok_and(|r| r.stop.as_ref().is_some_and(|s| s.reason == "cancelled"))
+    {
         finish_cancelled(host, checkpoint, ctx.service).await?;
         return Ok(machine::turn_response(checkpoint, ctx.steps));
     }
@@ -368,7 +372,12 @@ async fn complete<H: Host>(
     if let Some(window) = res.context_window.filter(|&window| window > 0) {
         checkpoint.context_window = Some(window);
     }
-    machine::set_completed(checkpoint, &answer);
+    checkpoint.stop = res.stop;
+    match checkpoint.stop.clone() {
+        Some(stop) if stop.reason == "cancelled" => machine::set_completed(checkpoint, "Stopped."),
+        Some(stop) => machine::set_failed(checkpoint, &stop.message),
+        None => machine::set_completed(checkpoint, &answer),
+    }
     if !store::commit_external(host, previous, checkpoint).await? {
         return Ok(false);
     }
@@ -382,11 +391,30 @@ async fn complete<H: Host>(
     )
     .await;
     if has_answer {
-        let event = json!({ "role": "assistant", "content": &answer });
+        let mut event = json!({ "role": "assistant", "content": &answer });
+        if checkpoint.stop.is_some() {
+            event["turn_id"] = json!(checkpoint.turn_id);
+            event["stop"] = json!(&checkpoint.stop);
+        }
         store::append(host, &checkpoint.session_id, "assistant_message", event).await?;
     }
     if res.prompt_tokens.is_some() || res.context_window.is_some() {
         store::append_context(host, checkpoint).await;
+    }
+    emit_completion(host, checkpoint, &answer).await?;
+    Ok(true)
+}
+
+async fn emit_completion<H: Host>(
+    host: &H,
+    checkpoint: &LoopCheckpoint,
+    answer: &str,
+) -> Result<(), HostError> {
+    if let Some(stop) = &checkpoint.stop {
+        if stop.reason == "cancelled" {
+            return crate::driver::emit_cancelled(host, checkpoint).await;
+        }
+        return on_failure(host, checkpoint, &stop.message, Some(&stop.reason)).await;
     }
     let payload = json!({
         "session_id": &checkpoint.session_id,
@@ -395,7 +423,7 @@ async fn complete<H: Host>(
     });
     let _ = host.emit(topics::AGENT_DONE, payload).await;
     emit_ui(host, checkpoint).await;
-    Ok(true)
+    Ok(())
 }
 
 fn system_prompt(checkpoint: &LoopCheckpoint) -> Option<String> {
