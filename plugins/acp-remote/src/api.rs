@@ -131,24 +131,26 @@ pub(crate) async fn handle_event<H: Host>(
     if topic == topics::UI_UPDATED {
         return handle_ui_updated(host, &payload).await;
     }
-    if topic == topics::AGENT_CANCEL_REQUESTED {
-        if let Some(session_id) = payload
-            .get("session_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            && let Some(turn_id) = crate::operation::active_turn(host, session_id).await
-            && payload["turn_id"].as_u64().is_none_or(|id| id == turn_id)
-        {
-            let input = json!({ "session_id": session_id, "turn_id": turn_id });
-            let _ = dispatch(host, services::ACP_REMOTE, "cancel_session", input).await;
-        }
-        return Ok(());
-    }
     if cloud::selected(host).await? {
         return Ok(());
     }
     updates::handle_event(host, topic, payload).await
+}
+
+pub(crate) async fn forward_cancel(host: &impl Host, payload: Value) {
+    if let Some(session_id) = payload["session_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        && let Some(turn_id) = crate::operation::active_turn(host, session_id).await
+        && payload["turn_id"].as_u64().is_none_or(|id| id == turn_id)
+    {
+        let req = CancelSession {
+            session_id: session_id.to_owned(),
+            turn_id: Some(turn_id),
+        };
+        let _ = cancel_session(host, req).await;
+    }
 }
 
 async fn handle_ui_updated<H: Host>(host: &H, payload: &Value) -> Result<(), HostError> {
@@ -687,16 +689,7 @@ async fn run_external_turn<H: Host>(
     } else {
         None
     };
-    let mut grant = match crate::grant::acquire(host, &req.session_id, Some(&harness_key)).await {
-        Ok(grant) => grant,
-        Err(err) => {
-            if let Some(receipt) = pending {
-                receipt.revoke(host).await;
-                receipt.release(host).await;
-            }
-            return Err(err);
-        }
-    };
+    let mut grant = crate::grant::acquire(host, &req.session_id, Some(&harness_key)).await?;
     let initial_endpoint = grant.endpoint.clone();
     let result = run_granted_turn(host, req, &mut grant, pending, &harness_key).await;
     crate::grant::release(host, grant.ticket).await;
