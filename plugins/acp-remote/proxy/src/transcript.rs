@@ -267,6 +267,43 @@ fn send_tool(tx: &Events, state: &Value, kind: &str) {
     {
         frame["output"] = frame["content"].clone();
     }
+    if kind == "tool_result" && frame["result"].is_null() {
+        frame["result"] = compat_result(&frame);
+    }
     frame["type"] = json!(kind);
     let _ = tx.send(frame);
+}
+
+fn compat_result(frame: &Value) -> Value {
+    let mut result = json!({"ok": frame["ok"]});
+    if let Some(code) = frame["exit_code"].as_i64() {
+        result["exit_code"] = json!(code);
+    }
+    if let Some(summary) = compat_summary(frame) {
+        result["summary"] = json!(summary);
+    }
+    result
+}
+
+fn compat_summary(frame: &Value) -> Option<String> {
+    if frame["status"].as_str().is_some_and(|s| matches!(s, "failed" | "declined" | "cancelled")) {
+        return frame["status"].as_str().map(str::to_owned);
+    }
+    if frame["kind"] != "webSearch" {
+        return None;
+    }
+    let args = &frame["arguments"];
+    if let Some(pattern) = args["pattern"].as_str().filter(|s| !s.is_empty()) {
+        return Some(format!("Found \"{pattern}\""));
+    }
+    if let Some(url) = args["url"].as_str().filter(|s| !s.is_empty()) {
+        let trimmed = url.split_once("://").map_or(url, |(_, rest)| rest);
+        return Some(trimmed.split(['?', '#']).next().unwrap_or(trimmed).to_owned());
+    }
+    let count = frame["output"].as_array().map_or(0, Vec::len);
+    match count {
+        0 => None,
+        1 => Some("1 result".to_owned()),
+        total => Some(format!("{total} results")),
+    }
 }

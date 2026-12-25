@@ -528,6 +528,7 @@ impl ProxyStatusState {
         match val.get("type").and_then(Value::as_str)? {
             "status" => self.apply_status(val),
             "thinking" => self.apply_thinking(val),
+            "tool_call" if val["source"] == "session_mcp" => None,
             "tool_call" => {
                 self.reasoning.clear();
                 let tool = val
@@ -607,7 +608,8 @@ fn format_proxy_tool_status(raw: &str) -> String {
         "edit_file" => "Editing file...".to_owned(),
         "glob" | "list_dir" | "list_files" => "Searching files...".to_owned(),
         "grep" | "search_files" => "Searching code...".to_owned(),
-        "web_search" => "Searching the web...".to_owned(),
+        "web_search" | "webSearch" | "WebSearch" | "search_web" => "Searching the web...".to_owned(),
+        "web_fetch" | "webFetch" | "WebFetch" => "Reading web page...".to_owned(),
         "run_command" => "Running command...".to_owned(),
         "code_exec" => "Running code...".to_owned(),
         other => format!("Running {other}..."),
