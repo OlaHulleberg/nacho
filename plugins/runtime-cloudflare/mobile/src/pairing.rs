@@ -7,7 +7,7 @@ use serde_json::json;
 #[path = "tests/pairing.rs"]
 mod tests;
 
-const INVALID_PAIR: Error = Error("Invalid pairing code. Generate a new code on desktop.");
+const INVALID_PAIR: Error = Error::Message("Invalid pairing code. Generate a new code on desktop.");
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,7 +70,7 @@ async fn enroll(origin: Url, code: Code) -> Result<Credentials> {
         "challenge_id": code.challenge_id,
         "nonce": code.nonce,
     }));
-    let result: Enrollment = http::json(request).await?;
+    let result: Enrollment = http::json(request, http::Operation::Pairing).await?;
     if !result.device_id.starts_with("dev_") {
         return Err(INVALID_RESPONSE);
     }
@@ -79,12 +79,16 @@ async fn enroll(origin: Url, code: Code) -> Result<Credentials> {
         origin,
         http: http::transport(Some(&token))?,
     };
-    let health: Health = http::json(client.endpoint(Method::GET, "/health")).await?;
+    let health: Health = http::json(
+        client.endpoint(Method::GET, "/health"),
+        http::Operation::Pairing,
+    )
+    .await?;
     if !health.ok
         || health.worker_api < 6
         || !health.capabilities.iter().any(|c| c == "device_ui_v1")
     {
-        return Err(Error(
+        return Err(Error::Message(
             "Update Nacho Cloud on desktop and generate a new pairing code.",
         ));
     }

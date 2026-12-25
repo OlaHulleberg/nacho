@@ -108,6 +108,7 @@ async fn no_retry_or_secret_leak_on_used_or_expired_code() {
             .await;
     };
     let (result, ()) = tokio::join!(enroll(worker.client.origin.clone(), code), serve);
+    assert!(!matches!(result, Err(crate::Error::DeviceUnauthorized)));
     let message = result.err().unwrap().to_string();
     assert!(message.contains("Pair again"));
     assert!(!message.contains("pair-once"));
