@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use nacho_contracts::topics;
 use nacho_contracts::ui::{UiClientContext, UiPatchEvent, UiSlotUpdatedEvent};
@@ -33,20 +33,20 @@ const SUBSCRIBED_TOPICS: [&str; 15] = [
 ];
 
 pub struct ConversationNativePlugin {
-    ctx: Mutex<Option<Context>>,
+    host: Mutex<Option<ContextHost>>,
     cache: Mutex<ConversationCache>,
 }
 
 impl ConversationNativePlugin {
     pub fn new() -> Self {
         Self {
-            ctx: Mutex::new(None),
+            host: Mutex::new(None),
             cache: Mutex::new(ConversationCache::new()),
         }
     }
 
-    fn context(&self) -> Result<Context, KernelError> {
-        self.ctx
+    fn host(&self) -> Result<ContextHost, KernelError> {
+        self.host
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
@@ -113,7 +113,7 @@ impl ConversationNativePlugin {
     }
 
     async fn emit_outcome(&self, outcome: StreamEventOutcome, session_id: Option<String>) {
-        let Ok(ctx) = self.context() else {
+        let Ok(host) = self.host() else {
             return;
         };
         match outcome {
@@ -127,7 +127,7 @@ impl ConversationNativePlugin {
                     kind: Some("stream".to_owned()),
                 };
                 if let Ok(payload) = Payload::json(&event) {
-                    let _ = ctx.emit(topics::UI_SLOT_UPDATED, payload).await;
+                    let _ = host.ctx.emit(topics::UI_SLOT_UPDATED, payload).await;
                 }
             }
             StreamEventOutcome::Patch(op) => {
@@ -137,7 +137,7 @@ impl ConversationNativePlugin {
                     ops: vec![op],
                 };
                 if let Ok(payload) = Payload::json(&event) {
-                    let _ = ctx.emit(topics::UI_PATCH, payload).await;
+                    let _ = host.ctx.emit(topics::UI_PATCH, payload).await;
                 }
             }
         }
@@ -184,11 +184,17 @@ impl Default for ConversationNativePlugin {
     }
 }
 
+#[derive(Clone)]
 struct ContextHost {
     ctx: Context,
+    events: Arc<chat::EventsCache>,
 }
 
 impl Host for ContextHost {
+    fn events_cache(&self) -> &chat::EventsCache {
+        &self.events
+    }
+
     fn call<'a>(
         &'a self,
         service: &'a str,
@@ -264,9 +270,12 @@ impl PluginInstance for ConversationNativePlugin {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .invalidate_full();
-            let host = ContextHost { ctx: ctx.clone() };
+            let host = ContextHost {
+                ctx,
+                events: Arc::default(),
+            };
             api::mount(&host, true).await.map_err(kernel_error)?;
-            *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
+            *self.host.lock().unwrap_or_else(|error| error.into_inner()) = Some(host);
             Ok(())
         })
     }
@@ -285,11 +294,10 @@ impl PluginInstance for ConversationNativePlugin {
 
     fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
-            if let Ok(ctx) = self.context() {
-                let host = ContextHost { ctx };
+            if let Ok(host) = self.host() {
                 subagents::stop_timer(&host).await;
             }
-            *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = None;
+            *self.host.lock().unwrap_or_else(|error| error.into_inner()) = None;
             self.cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -305,8 +313,7 @@ impl PluginInstance for ConversationNativePlugin {
         input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
-            let ctx = self.context()?;
-            let host = ContextHost { ctx };
+            let host = self.host()?;
             let value = request_json(&input)?;
             if service == SERVICE && method == "render_ui" {
                 let client_context = render::client_context(&value).map_err(kernel_error)?;
