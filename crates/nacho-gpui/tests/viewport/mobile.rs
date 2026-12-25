@@ -93,6 +93,9 @@ fn mount(cx: &mut TestAppContext) -> (Entity<Phone>, &mut VisualTestContext) {
         Root::new(phone, window, cx)
     });
     cx.simulate_resize(size(px(412.), px(915.)));
+    cx.run_until_parked();
+    cx.background_executor
+        .advance_clock(Duration::from_millis(50));
     let phone = view.unwrap();
     let app = cx.update(|_, cx| phone.read(cx).app.clone());
     settle(&app, cx, "dark");
