@@ -15,7 +15,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use super::RefreshSignal;
-use crate::backend::UiClient;
+use crate::backend::{RefreshError, UiClient};
 use crate::render_chat_list::{
     VirtualSyncOutcome, apply_patch_to_virtual_scrolls, sync_virtual_scrolls, take_virtual_scrolls,
 };
@@ -74,6 +74,9 @@ fn finish_background<T>(
 
 impl NachoApp {
     pub(super) fn invalidate_snapshot(&mut self) {
+        if self.injected_backend().is_some() {
+            self.refresh.interrupt.send_replace(());
+        }
         self.refresh.applied_gen = self.refresh.snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.refresh.synced_version.store(0, Ordering::SeqCst);
         self.request_update();
@@ -81,6 +84,10 @@ impl NachoApp {
 
     pub fn refresh_snapshot(&mut self, cx: &mut Context<Self>) {
         if self.injected_backend().is_some() {
+            if matches!(self.connection, ConnectionStatus::Error(_)) {
+                self.connection = ConnectionStatus::Connecting;
+                cx.notify();
+            }
             self.invalidate_snapshot();
             return;
         }
@@ -431,6 +438,7 @@ impl NachoApp {
     ) {
         let runtime = Arc::clone(&self.runtime);
         let snapshot_gen = Arc::clone(&self.refresh.snapshot_gen);
+        let mut interrupt = self.refresh.interrupt.subscribe();
         let task = cx.spawn(async move |this, cx| {
             let mut gate = RefreshGate::default();
             let mut polling = None;
@@ -450,30 +458,66 @@ impl NachoApp {
                 };
                 gate.covered_until = Some(Instant::now());
                 let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                let result = run_on_tokio(
-                    &runtime,
-                    async move { transport.get_ui_update(since).await },
-                )
-                .await;
-                let Ok(next) = this.update(cx, |app, cx| {
-                    let changed = app.apply_update_if_newer(seq, result, cx);
-                    if changed {
-                        cx.notify();
+                if interrupt.borrow_and_update().has_changed() {
+                    polling = None;
+                }
+                let read =
+                    run_on_tokio(&runtime, async move { Ok(transport.poll_ui(since).await) });
+                let result = tokio::select! {
+                    biased;
+                    _ = interrupt.changed() => {
+                        polling = None;
+                        continue;
                     }
-                    (app.refresh.window_active && app.injected_backend().is_some()).then(|| {
-                        poll_interval(
-                            &app.connection,
-                            polling,
-                            changed || !app.pending_actions.is_empty(),
-                        )
-                    })
-                }) else {
+                    outcome = read => outcome.unwrap_or_else(|error| Err(error.into())),
+                };
+                let Ok(next) = this.update(cx, |app, cx| app.finish_poll(seq, result, polling, cx))
+                else {
                     break;
                 };
                 polling = next;
             }
         });
         cx.on_release(move |_, _| drop(task)).detach();
+    }
+
+    fn finish_poll(
+        &mut self,
+        seq: u64,
+        result: Result<UiUpdateRes, RefreshError>,
+        previous: Option<Duration>,
+        cx: &mut Context<Self>,
+    ) -> Option<Duration> {
+        let active = self.refresh.window_active && self.injected_backend().is_some();
+        if seq < self.refresh.applied_gen {
+            return (active && self.ui_root.is_some())
+                .then(|| poll_interval(&self.connection, previous, false));
+        }
+        let retry = result
+            .as_ref()
+            .err()
+            .map_or(Some(Duration::ZERO), |error| error.retry_after);
+        if active
+            && self.ui_root.is_none()
+            && previous.is_none()
+            && result.is_err()
+            && let Some(delay) = retry.filter(|delay| *delay <= Duration::from_secs(2))
+        {
+            self.refresh.applied_gen = seq;
+            cx.notify();
+            return Some(delay.max(Duration::from_millis(400)));
+        }
+        let previous = previous.filter(|_| self.connection != ConnectionStatus::Connected);
+        let changed = self.apply_update_if_newer(seq, result.map_err(|e| e.message), cx);
+        if changed {
+            cx.notify();
+        }
+        if !active || self.ui_root.is_none() {
+            return None;
+        }
+        let minimum = retry.filter(|delay| *delay <= Duration::from_secs(300))?;
+        let busy = changed || !self.pending_actions.is_empty();
+        Some(poll_interval(&self.connection, previous, busy).max(minimum))
     }
 
     fn refresh_target(&self) -> Option<(UiClient, Option<u64>)> {

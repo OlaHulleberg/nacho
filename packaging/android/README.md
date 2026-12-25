@@ -8,6 +8,12 @@ After pairing, Android mounts the same [NachoApp](../../crates/nacho-gpui/src/ap
 - [Plugin client context](../../docs/ui-client-context.md): Android reports `android`, `mobile` and `touch` even in a wide window. The coarse viewport class changes with the usable logical width; desktop uses the same breakpoints.
 - [Platform adapter](src/app/backend.rs): [gpui-mobile](https://github.com/itsbalamurali/gpui-mobile/tree/a6d4262a4d2b5cb75faf609b9e325e4df08f78c4) supplies the Android backend, IME, clipboard and document picker. Java glue reports keyboard overlap and whether the Activity is resumed **and** focused. Its signal drives the existing GPUI refresh loop instead of relying on a new surface to emit a window activation callback. The optional embedded-view factories are not packaged.
 
+## Startup and recovery
+
+- The first foreground request loads a full snapshot. A transient read failure gets one retry after 400 ms (or the server’s longer delay up to two seconds), then **Retry**. Longer server backoffs and permanent failures go directly to the error view. The client enforces `Retry-After` for rate limits and temporary failures across manual retries and resume.
+- Once connected, temporary failures retain the current view and retry automatically with backoff. Tap the connection banner to retry manually. Leaving the app cancels an in-flight poll. Return and viewport-breakpoint changes request a full snapshot because a restarted server can reuse an old version number.
+- UI reads negotiate gzip, cap decoded data at 32 MiB and allow 20 seconds without progress, up to 60 seconds total. No automatic retry applies to sending an action or enrolling. If an action times out, check its result before sending it again.
+
 ## Connect
 
 1. Use an R2-backed Nacho Cloud account. On an enrolled desktop with the Cloudflare `cf` CLI signed in, open **Settings → Updates → Check now**. Under **Runtime & tools**, choose **Update** next to **Cloudflare Worker** if available. Wait for the update to finish before generating a code. The Worker must advertise `device_ui_v1` in its authenticated `/health` response; API 6 alone is not sufficient. Installing the APK does not update the Worker.
