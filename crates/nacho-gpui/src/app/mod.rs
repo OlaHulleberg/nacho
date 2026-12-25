@@ -148,6 +148,7 @@ pub struct DropdownState {
 pub struct NachoApp {
     pub runtime: Arc<tokio::runtime::Runtime>,
     session: Session,
+    session_action: Option<Box<dyn Fn(NachoPalette) -> gpui::AnyElement>>,
     refresh: RefreshState,
     pub connection: ConnectionStatus,
     pub ui: UiSnapshot,
@@ -215,6 +216,42 @@ impl NachoApp {
         let app = Self::mount(runtime, Session::Injected(backend), window, cx);
         app.request_update();
         app
+    }
+
+    pub fn with_session_action(
+        mut self,
+        label: &'static str,
+        icon: &'static str,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    ) -> Self {
+        let on_click = std::rc::Rc::new(on_click);
+        self.session_action = Some(Box::new(move |palette| {
+            let click = on_click.clone();
+            h_flex()
+                .id("session-action")
+                .focusable()
+                .tab_stop(true)
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .cursor_pointer()
+                .flex_shrink_0()
+                .h(px(48.))
+                .px(px(14.))
+                .gap_2()
+                .text_sm()
+                .text_color(palette.muted)
+                .hover(move |s| s.bg(palette.hover))
+                .focus_visible(move |s| s.shadow(vec![palette.ring()]))
+                .child(crate::render_controls::render_ui_icon(icon, 18., palette.muted))
+                .child(div().min_w_0().truncate().child(label))
+                .on_click(move |event, window, cx| click(event, window, cx))
+                .into_any_element()
+        }));
+        self
+    }
+
+    pub(crate) fn session_action(&self) -> Option<gpui::AnyElement> {
+        self.session_action.as_ref().map(|render| render(self.palette))
     }
 
     pub(crate) fn backend(&self) -> Option<UiClient> {
@@ -382,6 +419,7 @@ impl NachoApp {
             text_view_tick: 0,
             virtual_scrolls: HashMap::new(),
             pane_state: Default::default(),
+            session_action: None,
             split_ratios: HashMap::new(),
             width_drag: None,
             pending_widths: HashMap::new(),
@@ -740,4 +778,5 @@ fn render_startup(
         .text_color(palette.text)
         .p_6()
         .child(card)
+        .children(app.session_action())
 }

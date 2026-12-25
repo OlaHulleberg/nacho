@@ -115,7 +115,12 @@ impl Bootstrap {
         }
         let (revocation, rejected) = device::Revocation::channel();
         let backend = Arc::new(DeviceBackend { client, revocation });
-        let view = cx.new(|cx| NachoApp::with_backend(self.runtime.clone(), backend, window, cx));
+        let sign_out = cx.listener(Self::request_logout);
+        let view =
+            cx.new(|cx| {
+                NachoApp::with_backend(self.runtime.clone(), backend, window, cx)
+                    .with_session_action("Sign out of Nacho…", "log-out", sign_out)
+            });
         self.session = Some(Session {
             _revocation: Self::observe_revocation(view.entity_id(), rejected, window, cx),
             view,
@@ -149,6 +154,13 @@ impl Bootstrap {
         })
     }
 
+    fn request_logout(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_logout = true;
+        self.focus.focus(window, cx);
+        gpui_mobile::hide_keyboard();
+        cx.notify();
+    }
+
     fn logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.session = None;
         self.confirm_logout = false;
@@ -165,7 +177,7 @@ impl Bootstrap {
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_pairing(window);
         self.error = None;
-        self.confirm_logout = self.session.is_some() && !self.confirm_logout;
+        self.confirm_logout = false;
         self.focus.focus(window, cx);
         gpui_mobile::hide_keyboard();
     }

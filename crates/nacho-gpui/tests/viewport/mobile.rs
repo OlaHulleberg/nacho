@@ -149,6 +149,77 @@ fn measure(
     })
 }
 
+fn navigate(
+    app: &Entity<NachoApp>,
+    cx: &mut VisualTestContext,
+    action_id: &str,
+    payload: serde_json::Value,
+) {
+    let req = UiActionReq {
+        surface_id: "navigation".into(),
+        plugin_id: "nacho.ui.shell".into(),
+        service: if action_id == "open" {
+            "client.pane"
+        } else {
+            "service.ui.shell"
+        }
+        .into(),
+        action_id: action_id.into(),
+        payload,
+    };
+    cx.update(|_, cx| app.update(cx, |app, cx| app.dispatch_ui_action(req, cx)));
+    settle(app, cx, "dark");
+}
+
+#[gpui::test]
+fn system_back_retraces_thread_and_settings_navigation_then_propagates(cx: &mut TestAppContext) {
+    let (phone, cx) = mount(cx);
+    let app = cx.update(|_, cx| phone.read(cx).app.clone());
+    let _keys = cx.update(|_, cx| {
+        let view = app.clone();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            if event.keystroke.key == "escape" {
+                view.update(cx, |app, cx| app.handle_system_back(false, window, cx));
+            }
+        })
+    });
+    let back = |cx: &mut VisualTestContext| {
+        let consumed = cx.update(|window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse("escape").unwrap(), cx)
+        });
+        settle(&app, cx, "dark");
+        consumed
+    };
+    let drawer = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            app.read(cx).layers.dismissal().is_some_and(|req| req.service == "client.pane")
+        })
+    };
+    assert!(!back(cx));
+    navigate(&app, cx, "open", json!({"key":"shell-rail"}));
+    assert!(drawer(cx));
+    navigate(&app, cx, "select_session", json!({"session_id": THREAD}));
+    assert!(!drawer(cx));
+    assert!(back(cx));
+    assert!(drawer(cx));
+    assert!(back(cx));
+    assert!(!drawer(cx));
+    assert!(!back(cx));
+
+    navigate(&app, cx, "open", json!({"key":"shell-rail"}));
+    navigate(
+        &app,
+        cx,
+        "set_view",
+        json!({"view":"settings","tab":"appearance"}),
+    );
+    assert!(!drawer(cx));
+    assert!(back(cx));
+    assert!(back(cx));
+    assert!(!back(cx));
+    assert!(cx.update(|_, cx| app.read(cx).drafts.active.contains_key("prompt")));
+}
+
 #[gpui::test]
 fn empty_mobile_thread_centers_prompt_and_keeps_draft_above_ime(cx: &mut TestAppContext) {
     let (phone, cx) = mount(cx);

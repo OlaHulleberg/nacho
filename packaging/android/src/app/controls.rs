@@ -75,17 +75,17 @@ impl Bootstrap {
         {
             return;
         }
+        if let Some(session) = &self.session
+            && !self.confirm_logout
+        {
+            session.view.update(cx, |view, cx| {
+                view.handle_system_back(ime::height() > 0., window, cx);
+            });
+            return;
+        }
         window.prevent_default();
         cx.stop_propagation();
-        if self.confirm_logout
-            || !self.session.as_ref().is_some_and(|session| {
-                session.view.update(cx, |view, cx| {
-                    view.navigate_back(ime::height() > 0., window, cx)
-                })
-            })
-        {
-            self.back(window, cx);
-        }
+        self.back(window, cx);
         cx.notify();
     }
 }
