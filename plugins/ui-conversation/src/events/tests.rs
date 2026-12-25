@@ -293,3 +293,56 @@ fn sparse_result_keeps_the_initial_tool_and_arguments_and_last_streamed_output()
         }
     }
 }
+
+#[test]
+fn subagent_completions_keep_event_order_snapshots_and_child_links() {
+    let update = |seq, revision, state: &str, preview: &str| {
+        event(
+            seq,
+            "delegated_task_updated",
+            json!({
+                "task_id":"task","child_session_id":"child","parent_session_id":"thread",
+                "title":"Review","revision":revision,"work_state":state,"summary":preview,
+                "timestamp_ms":1000 + seq,"started_at_ms":500,"finished_at_ms":1000
+            }),
+        )
+    };
+    let events = [
+        event(1, "user_message", json!({"content":"start"})),
+        update(2, 1, "working", "not ready"),
+        update(3, 2, "waiting_for_children", "not finished"),
+        event(4, "assistant_message", json!({"content":"before result"})),
+        update(5, 3, "result_available", "first review"),
+        update(6, 3, "result_available", "duplicate"),
+        event(7, "assistant_message", json!({"content":"after result"})),
+        update(8, 4, "working", "followup"),
+        update(9, 5, "failed", "second review"),
+        update(10, 3, "result_available", "stale"),
+        update(11, 6, "cancelled", "stopped"),
+        event(
+            12,
+            "user_message",
+            json!({"content":"[Delegated Subagent Results] internal"}),
+        ),
+    ];
+    for running in [true, false] {
+        let view = render(&events, running);
+        let at = |s: &str| view.find(s).unwrap();
+        assert!(at("before result") < at("Subagent completed"));
+        assert!(at("first review") < at("after result"));
+        assert!(at("after result") < at("Subagent failed"));
+        assert!(at("second review") < at("Subagent cancelled"));
+        assert_eq!(view.matches("select_session").count(), 3);
+        assert!(view.contains(r#""session_id":"child""#));
+        assert!(view.contains(r#""hover_timestamp_ms":1005"#));
+        for hidden in [
+            "not ready",
+            "not finished",
+            "duplicate",
+            "stale",
+            "internal",
+        ] {
+            assert!(!view.contains(hidden), "{hidden}");
+        }
+    }
+}

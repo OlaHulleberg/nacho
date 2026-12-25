@@ -136,3 +136,134 @@ fn explicit_wait_covers_a_queued_launch_and_mailbox_wake() {
     assert_eq!(wait()["settled"], true);
     assert_eq!(host.run_turns.lock().unwrap().len(), 2);
 }
+
+fn model_notices(host: &FakeHost, parent: &str) -> Value {
+    run(crate::mailbox::add_notice(
+        host,
+        json!({"session_id":parent,"notices":["existing"]}),
+    ))
+    .unwrap()["notices"]
+        .clone()
+}
+
+fn check_sibling_notice(host: &FakeHost, parent: &str, first: &Value, second: &Value) {
+    let notices = model_notices(host, parent);
+    assert_eq!(notices[0], "existing");
+    let text = notices[1].as_str().unwrap();
+    for task in [&first["task"], &second["task"]] {
+        assert!(text.contains(task["task_id"].as_str().unwrap()));
+        assert!(text.contains(task["child_session_id"].as_str().unwrap()));
+    }
+    assert!(text.contains("completed") && text.contains("failed") && text.contains("task_status"));
+    assert!(!text.contains("private result"));
+    assert_eq!(model_notices(host, parent), json!(["existing"]));
+}
+
+#[test]
+fn live_reminder_batches_siblings_and_only_parent_reads_cancel_the_fallback() {
+    let host = FakeHost::with_executor();
+    let parent = "live";
+    host.running_sessions.lock().unwrap().push(parent.into());
+    let first = invoke(
+        &host,
+        parent,
+        "delegate_task",
+        json!({"task":"private result"}),
+    );
+    let second = invoke(&host, parent, "delegate_task", json!({"task":"Review"}));
+    let failed_child = second["task"]["child_session_id"].as_str().unwrap();
+    host.provider_fail_sessions
+        .lock()
+        .unwrap()
+        .insert(failed_child.into());
+    assert_eq!(model_notices(&host, parent), json!(["existing"]));
+    flush(&host);
+    let events = host.events.lock().unwrap()[parent].clone();
+    assert_eq!(events[2].payload["work_state"], "result_available");
+    assert_eq!(events[3].payload["work_state"], "failed");
+    assert_eq!(model_notices(&host, "other"), json!(["existing"]));
+    check_sibling_notice(&host, parent, &first, &second);
+    let args = json!({"task_id":first["task"]["task_id"]});
+    invoke(&host, "other", "task_status", args.clone());
+    assert_eq!(
+        run(store::load_pending_wakeups(&host, parent))
+            .unwrap()
+            .len(),
+        2
+    );
+    let read = invoke(&host, parent, "task_status", args);
+    assert_eq!(read["task"]["summary"], "Handled: private result");
+    run(tasks::on_session_done(&host, parent));
+    flush(&host);
+    host.running_sessions.lock().unwrap().clear();
+    flush(&host);
+    let turns = host.run_turns.lock().unwrap();
+    assert_eq!(turns.len(), 3);
+    assert!(turns[2].prompt.contains("Provider request failed"));
+    assert!(!turns[2].prompt.contains("private result"));
+    assert!(
+        run(store::load_pending_wakeups(&host, parent))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn stale_receipts_do_not_clear_followup_results() {
+    let host = FakeHost::with_executor();
+    let parent = "followup";
+    host.running_sessions.lock().unwrap().push(parent.into());
+    let result = invoke(&host, parent, "delegate_task", json!({"task":"First"}));
+    let child = result["task"]["child_session_id"].as_str().unwrap();
+    flush(&host);
+    let previous = run(store::find_by_child_session(&host, child))
+        .unwrap()
+        .unwrap();
+    let entries = run(store::load_pending_wakeups(&host, parent)).unwrap();
+    assert!(
+        model_notices(&host, parent)[1]
+            .as_str()
+            .unwrap()
+            .contains("completed")
+    );
+    assert!(!run(store::set_reminded(&host, &entries[0], true)));
+    run(tasks::sync_task_on_turn_start(&host, child));
+    run(tasks::sync_task_on_session_done(
+        &host,
+        child,
+        &json!({"answer":"Second"}),
+    ));
+    run(tasks::acknowledge_result(&host, parent, &previous));
+    assert!(
+        model_notices(&host, parent)[1]
+            .as_str()
+            .unwrap()
+            .contains("completed")
+    );
+    let result = invoke(&host, parent, "wait_thread", json!({"thread_id":child}));
+    assert_eq!(result["summary"], "Second");
+    assert!(
+        run(store::load_pending_wakeups(&host, parent))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn cancellation_is_visible_without_waking_or_restarting_the_parent() {
+    let host = FakeHost::with_executor();
+    let parent = "cancelled";
+    let task = invoke(&host, parent, "delegate_task", json!({"task":"Stop"}));
+    let args = json!({"task_id":task["task"]["task_id"]});
+    let _: Value = call_orch(&host, "task_cancel", args);
+    run(tasks::on_session_done(&host, parent));
+    flush(&host);
+    assert!(host.run_turns.lock().unwrap().is_empty());
+    assert!(
+        model_notices(&host, parent)[1]
+            .as_str()
+            .unwrap()
+            .contains("cancelled")
+    );
+    assert_eq!(model_notices(&host, parent), json!(["existing"]));
+}

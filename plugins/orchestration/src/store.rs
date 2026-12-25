@@ -25,6 +25,10 @@ pub(crate) struct PendingWakeup {
     pub parent_session_id: String,
     pub task_id: String,
     pub updated_seq: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reminded: bool,
+    #[serde(skip)]
+    key: String,
 }
 
 pub(crate) async fn next_seq<H: Host>(host: &H) -> Result<u64, HostError> {
@@ -267,9 +271,10 @@ pub(crate) async fn load_pending_wakeups<H: Host>(
     let res: KvListRes = call_json(host, services::STORAGE, "kv_list", &req).await?;
     let mut entries = Vec::with_capacity(res.entries.len());
     for entry in res.entries {
-        if let Ok(wakeup) = serde_json::from_value::<PendingWakeup>(entry.value)
+        if let Ok(mut wakeup) = serde_json::from_value::<PendingWakeup>(entry.value)
             && wakeup_parent(&entry.key, &wakeup) == Some(parent_session_id)
         {
+            wakeup.key = entry.key;
             entries.push(wakeup);
         }
     }
@@ -283,51 +288,61 @@ pub(crate) async fn enqueue_pending_wakeup<H: Host>(
     task_id: &str,
     updated_seq: u64,
 ) -> Result<(), HostError> {
-    let key = wakeup_entry_key(parent_session_id, task_id);
-    let get = KvGetReq {
-        namespace: NAMESPACE_PENDING.to_owned(),
-        key: key.clone(),
+    let entry = PendingWakeup {
+        parent_session_id: parent_session_id.to_owned(),
+        task_id: task_id.to_owned(),
+        updated_seq,
+        reminded: false,
+        key: format!(
+            "{}:{updated_seq}",
+            wakeup_entry_key(parent_session_id, task_id)
+        ),
     };
-    let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &get).await?;
-    if let Some(existing) = res
-        .value
-        .and_then(|value| serde_json::from_value::<PendingWakeup>(value).ok())
-        && existing.updated_seq >= updated_seq
-    {
-        return Ok(());
-    }
-    let put = KvPutReq {
-        namespace: NAMESPACE_PENDING.to_owned(),
-        key,
-        value: encode(&PendingWakeup {
-            parent_session_id: parent_session_id.to_owned(),
-            task_id: task_id.to_owned(),
-            updated_seq,
-        })?,
-    };
-    call_void(host, services::STORAGE, "kv_put", &put).await
+    write_wakeup(host, &entry, None).await?;
+    Ok(())
 }
 
-pub(crate) async fn remove_pending_wakeups<H: Host>(
-    host: &H,
+async fn write_wakeup(
+    host: &impl Host,
+    entry: &PendingWakeup,
+    expected: Option<Value>,
+) -> Result<bool, HostError> {
+    let req = KvComparePutReq {
+        expected,
+        write: KvPutReq {
+            namespace: NAMESPACE_PENDING.to_owned(),
+            key: entry.key.clone(),
+            value: encode(entry)?,
+        },
+    };
+    call_json(host, services::STORAGE, "kv_compare_put", &req).await
+}
+
+pub(crate) async fn set_reminded(host: &impl Host, entry: &PendingWakeup, reminded: bool) -> bool {
+    let mut current = entry.clone();
+    current.reminded = !reminded;
+    let Ok(expected) = encode(&current) else {
+        return false;
+    };
+    current.reminded = reminded;
+    write_wakeup(host, &current, Some(expected))
+        .await
+        .unwrap_or(false)
+}
+
+pub(crate) async fn remove_pending_wakeups(
+    host: &impl Host,
     parent_session_id: &str,
     delivered: &[(String, u64)],
 ) -> Result<(), HostError> {
-    for (task_id, seq) in delivered {
-        let key = wakeup_entry_key(parent_session_id, task_id);
-        let get = KvGetReq {
-            namespace: NAMESPACE_PENDING.to_owned(),
-            key: key.clone(),
-        };
-        let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &get).await?;
-        let removable = res
-            .value
-            .and_then(|value| serde_json::from_value::<PendingWakeup>(value).ok())
-            .is_some_and(|existing| existing.updated_seq <= *seq);
-        if removable {
+    for entry in load_pending_wakeups(host, parent_session_id).await? {
+        if delivered
+            .iter()
+            .any(|(id, seq)| id == &entry.task_id && *seq >= entry.updated_seq)
+        {
             let delete = KvDeleteReq {
                 namespace: NAMESPACE_PENDING.to_owned(),
-                key,
+                key: entry.key,
             };
             call_void(host, services::STORAGE, "kv_delete", &delete).await?;
         }
@@ -335,16 +350,21 @@ pub(crate) async fn remove_pending_wakeups<H: Host>(
     Ok(())
 }
 
-pub(crate) async fn remove_pending_task<H: Host>(
-    host: &H,
-    parent_session_id: &str,
-    task_id: &str,
-) -> Result<(), HostError> {
-    let delete = KvDeleteReq {
-        namespace: NAMESPACE_PENDING.to_owned(),
-        key: wakeup_entry_key(parent_session_id, task_id),
+pub(crate) async fn mark_delivered(
+    host: &impl Host,
+    task: &DelegatedTask,
+) -> Result<bool, HostError> {
+    let mut delivered = task.clone();
+    delivered.delivered = true;
+    let req = KvComparePutReq {
+        expected: Some(encode(task)?),
+        write: KvPutReq {
+            namespace: NAMESPACE_TASKS.to_owned(),
+            key: task.task_id.clone(),
+            value: encode(&delivered)?,
+        },
     };
-    call_void(host, services::STORAGE, "kv_delete", &delete).await
+    call_json(host, services::STORAGE, "kv_compare_put", &req).await
 }
 
 pub(crate) async fn list_pending_parents<H: Host>(host: &H) -> Result<Vec<String>, HostError> {

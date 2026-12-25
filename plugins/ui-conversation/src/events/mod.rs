@@ -174,8 +174,12 @@ impl<'a> EventRenderState<'a> {
                     reply_at = None;
                     self.record_call(event);
                 }
-                "agent_activity" => {
-                    if let Some(node) = activity.node(event) {
+                "agent_activity" | "delegated_task_updated" => {
+                    let node = match event.kind.as_str() {
+                        "agent_activity" => activity.node(event),
+                        _ => self.ctx.plan.completion(event.seq, self.ctx.providers),
+                    };
+                    if let Some(node) = node {
                         self.flush_tools();
                         self.turn_items.push(stamp(event, node));
                     }

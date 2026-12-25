@@ -1,3 +1,7 @@
+mod reminders;
+
+pub(crate) use reminders::completion_reminder;
+
 use std::collections::BTreeMap;
 #[cfg(not(target_os = "wasi"))]
 use std::collections::BTreeSet;
@@ -345,7 +349,7 @@ pub(crate) async fn retry_pending_wakeups<H: Host>(
         host.sleep_ms(request.delay_ms).await;
     }
     let id = &request.parent_session_id;
-    let _ = try_wake_parent_attempt(host, id, request.attempt).await;
+    let _ = try_wake_parent_attempt(host, id, Some(request.attempt)).await;
     if !mailbox::wake_pending(host, id).await.unwrap_or(false) {
         return;
     }
@@ -377,13 +381,13 @@ async fn notify_parent_of_settled(host: &impl Host, task: &DelegatedTask) {
 }
 
 async fn try_wake_parent<H: Host>(host: &H, parent_session_id: &str) -> bool {
-    try_wake_parent_attempt(host, parent_session_id, 0).await
+    try_wake_parent_attempt(host, parent_session_id, None).await
 }
 
 async fn try_wake_parent_attempt<H: Host>(
     host: &H,
     parent_session_id: &str,
-    attempt: u8,
+    attempt: Option<u8>,
 ) -> bool {
     #[cfg(target_os = "wasi")]
     let Ok(Some(_guard)) =
@@ -396,6 +400,13 @@ async fn try_wake_parent_attempt<H: Host>(
         return false;
     };
     if runtime::is_session_running(host, parent_session_id).await {
+        if let Some(attempt) = attempt
+            && store::load_pending_wakeups(host, parent_session_id)
+                .await
+                .is_ok_and(|entries| !entries.is_empty())
+        {
+            schedule_wakeups(host, parent_session_id, attempt.saturating_add(1));
+        }
         return false;
     }
     if runtime::session_waiting_approval(host, parent_session_id).await {
@@ -416,20 +427,23 @@ async fn try_wake_parent_attempt<H: Host>(
         .await
         .unwrap_or(0);
     let message = format_completion_notice(&prepared, remaining);
+    let claimed = reminders::reserve_for_wake(host, &entries, &prepared).await;
     let request = ExecuteThreadTurnReq {
-        automation: None,
-        mailbox_wake: false,
         thread_id: parent_session_id.to_owned(),
         message,
         caller_session_id: Some(parent_session_id.to_owned()),
-        provider_id: None,
-        model: None,
-        reasoning_effort: None,
-        permission_mode: None,
+        ..Default::default()
     };
     if let Err(error) = Box::pin(threads::execute_thread_turn(host, request)).await {
+        for entry in claimed {
+            store::set_reminded(host, entry, false).await;
+        }
         if is_turn_busy(&error) {
-            schedule_wakeups(host, parent_session_id, attempt.saturating_add(1));
+            schedule_wakeups(
+                host,
+                parent_session_id,
+                attempt.unwrap_or(0).saturating_add(1),
+            );
         }
         return false;
     }
@@ -452,6 +466,7 @@ async fn prepare_wakeup_tasks<H: Host>(
             continue;
         };
         if task.parent_session_id != parent_session_id
+            || task.updated_seq != entry.updated_seq
             || task.delivered
             || !matches!(task.work_state, WorkState::ResultAvailable | WorkState::Failed)
         {
@@ -474,8 +489,8 @@ async fn prune_stale_pending<H: Host>(
             continue;
         };
         if task.delivered
-            || task.work_state == WorkState::Cancelled
-            || !matches!(task.work_state, WorkState::ResultAvailable | WorkState::Failed)
+            || task.updated_seq != entry.updated_seq
+            || store::is_active(task.work_state)
         {
             removable.push((entry.task_id.clone(), entry.updated_seq));
         }
@@ -490,22 +505,21 @@ async fn finalize_delivery<H: Host>(
     parent_session_id: &str,
     delivered: &[DelegatedTask],
 ) {
-    let mut remove_keys = Vec::with_capacity(delivered.len());
+    let mut remove_keys = Vec::new();
     for item in delivered {
-        remove_keys.push((item.task_id.clone(), item.updated_seq));
-        let Ok(Some(mut latest)) = store::load_task(host, &item.task_id).await else {
-            continue;
-        };
-        if latest.delivered
-            || latest.updated_seq != item.updated_seq
-            || !matches!(latest.work_state, WorkState::ResultAvailable | WorkState::Failed)
-        {
-            continue;
+        if store::mark_delivered(host, item).await.unwrap_or(false) {
+            remove_keys.push((item.task_id.clone(), item.updated_seq));
         }
-        latest.delivered = true;
-        let _ = store::save_task(host, &latest).await;
     }
-    let _ = store::remove_pending_wakeups(host, parent_session_id, &remove_keys).await;
+    if !remove_keys.is_empty() {
+        let _ = store::remove_pending_wakeups(host, parent_session_id, &remove_keys).await;
+    }
+}
+
+pub(crate) async fn acknowledge_result(host: &impl Host, caller: &str, task: &DelegatedTask) {
+    if task.parent_session_id == caller && !task.delivered && !store::is_active(task.work_state) {
+        finalize_delivery(host, caller, std::slice::from_ref(task)).await;
+    }
 }
 
 fn format_completion_notice(tasks: &[DelegatedTask], active_siblings: usize) -> String {
@@ -615,6 +629,7 @@ pub(crate) async fn task_status<H: Host>(
         task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
         store::save_task(host, &task).await?;
         emit_updated(host, &task).await;
+        notify_parent_of_settled(host, &task).await;
     }
     Ok(TaskStatusRes {
         task,
@@ -735,9 +750,15 @@ async fn cancel_task_record<H: Host>(
     task.error = reason.map(str::to_owned).or_else(|| Some("Cancelled.".to_owned()));
     mark_finished(host, task);
     task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
-    let _ = store::remove_pending_task(host, &task.parent_session_id, &task.task_id).await;
     let _ = store::save_task(host, task).await;
     emit_updated(host, task).await;
+    let _ = store::enqueue_pending_wakeup(
+        host,
+        &task.parent_session_id,
+        &task.task_id,
+        task.updated_seq,
+    )
+    .await;
 }
 
 pub(crate) async fn list_tasks<H: Host>(
@@ -994,9 +1015,10 @@ pub(crate) async fn take_child_result(
     let summary = match task.work_state {
         WorkState::ResultAvailable => task.summary.clone()?,
         WorkState::Failed => format!("Subagent failed: {}", task.error.as_deref()?),
+        WorkState::Cancelled => "Subagent cancelled.".to_owned(),
         _ => return None,
     };
-    finalize_delivery(host, parent, &[task]).await;
+    acknowledge_result(host, parent, &task).await;
     Some(summary)
 }
 

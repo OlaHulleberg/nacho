@@ -45,6 +45,7 @@ const TIMER_ARMED_KEY: &str = "timer_armed";
 
 pub(crate) struct GroupPlan {
     pub(crate) groups: Vec<SubagentGroup>,
+    completions: BTreeMap<u64, TaskView>,
     pub(crate) first_seq: BTreeMap<u64, usize>,
     pub(crate) hidden_seqs: BTreeSet<u64>,
     pub(crate) expanded: BTreeSet<String>,
@@ -74,10 +75,12 @@ impl GroupPlan {
         tools: &ToolIndex,
         expanded: &BTreeSet<String>,
     ) -> Self {
-        let by_id = build_task_map(events, tasks);
+        let mut completions = BTreeMap::new();
+        let by_id = build_task_map(events, tasks, &mut completions);
         let by_turn = collect_candidates(events, tools, &by_id);
         let mut plan = Self {
             groups: Vec::new(),
+            completions,
             first_seq: BTreeMap::new(),
             hidden_seqs: BTreeSet::new(),
             expanded: expanded.clone(),
@@ -86,6 +89,11 @@ impl GroupPlan {
             plan.push_group(bucket);
         }
         plan
+    }
+
+    pub(super) fn completion(&self, seq: u64, providers: &ProvidersView) -> Option<UiNode> {
+        let task = self.completions.get(&seq)?;
+        Some(subagent_row(task, providers, 0, Some(seq)))
     }
 
     fn push_group(&mut self, bucket: TurnBucket) {
@@ -114,7 +122,12 @@ impl GroupPlan {
     }
 }
 
-fn build_task_map(events: &[SessionEvent], tasks: &[TaskView]) -> BTreeMap<String, TaskView> {
+fn build_task_map(
+    events: &[SessionEvent],
+    tasks: &[TaskView],
+    completions: &mut BTreeMap<u64, TaskView>,
+) -> BTreeMap<String, TaskView> {
+    let mut revisions = BTreeMap::new();
     let mut by_id: BTreeMap<String, TaskView> = tasks
         .iter()
         .map(|task| (task.task_id.clone(), task.clone()))
@@ -126,8 +139,18 @@ fn build_task_map(events: &[SessionEvent], tasks: &[TaskView]) -> BTreeMap<Strin
         let Ok(view) = serde_json::from_value::<TaskView>(event.payload.clone()) else {
             continue;
         };
-        if view.task_id.trim().is_empty() {
+        if view.task_id.trim().is_empty()
+            || view.child_session_id.trim().is_empty()
+            || view.parent_session_id != event.session_id
+            || revisions
+                .get(&view.task_id)
+                .is_some_and(|last| *last >= view.revision)
+        {
             continue;
+        }
+        revisions.insert(view.task_id.clone(), view.revision);
+        if !is_active_state(view.work_state) {
+            completions.insert(event.seq, view.clone());
         }
         match by_id.get(&view.task_id) {
             Some(existing) if existing.revision >= view.revision => {}
@@ -316,7 +339,7 @@ pub(crate) fn card(
         let rows = group
             .tasks
             .iter()
-            .map(|task| subagent_row(task, providers, now_ms))
+            .map(|task| subagent_row(task, providers, now_ms, None))
             .collect();
         children.push(nodes::boxed(
             NodeStyle {
@@ -497,10 +520,27 @@ pub(crate) fn provider_icon(providers: &ProvidersView, provider_id: Option<&str>
         .unwrap_or_else(|| super::tool_icons::AGENT.svg())
 }
 
-fn subagent_row(task: &TaskView, providers: &ProvidersView, now_ms: u64) -> UiNode {
+fn subagent_row(
+    task: &TaskView,
+    providers: &ProvidersView,
+    now_ms: u64,
+    completion: Option<u64>,
+) -> UiNode {
     let icon = provider_icon(providers, task.provider_id.as_deref());
     let left = row_icon_badge(&icon, state_color(task.work_state));
     let (title, tone) = task_title(task);
+    let (id, title, timestamp) = match completion {
+        Some(seq) => (
+            format!("subagent-completion-{}-{seq}", task.task_id),
+            format!("{} · {title}", completion_label(task.work_state)),
+            task.finished_at_ms,
+        ),
+        None => (
+            format!("subagent-row-{}", task.task_id),
+            title,
+            task.started_at_ms,
+        ),
+    };
     let middle = nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
@@ -516,7 +556,7 @@ fn subagent_row(task: &TaskView, providers: &ProvidersView, now_ms: u64) -> UiNo
     }
     right_children.push(nodes::icon("chevron-right", 13, UiTone::Muted));
     UiNode::Clickable {
-        id: format!("subagent-row-{}", task.task_id),
+        id: id.clone(),
         style: NodeStyle {
             axis: Axis::Horizontal,
             align: Some(Align::Center),
@@ -525,8 +565,8 @@ fn subagent_row(task: &TaskView, providers: &ProvidersView, now_ms: u64) -> UiNo
             padding_x: Some(8),
             padding_y: Some(8),
             radius: Some(8),
-            key: Some(format!("subagent-row-key-{}", task.task_id)),
-            hover_timestamp_ms: task.started_at_ms,
+            key: Some(format!("{id}-key")),
+            hover_timestamp_ms: timestamp,
             ..NodeStyle::default()
         },
         active: false,
@@ -596,6 +636,15 @@ fn status_dot(color: &str) -> UiNode {
         },
         Vec::new(),
     )
+}
+
+fn completion_label(state: WorkState) -> &'static str {
+    match state {
+        WorkState::ResultAvailable => "Subagent completed",
+        WorkState::Failed => "Subagent failed",
+        WorkState::Cancelled => "Subagent cancelled",
+        _ => state_label(state),
+    }
 }
 
 fn state_color(state: WorkState) -> &'static str {
