@@ -38,6 +38,7 @@ pub(super) struct Index {
     pub pending: BTreeMap<String, u64>,
     pub decisions: BTreeMap<String, Vec<KvEntry>>,
     pub live: Value,
+    windows: BTreeMap<String, u64>,
     pub invalid_threads: usize,
     pub decisions_incomplete: bool,
     pub live_unavailable: Option<String>,
@@ -95,6 +96,7 @@ impl Index {
                 .filter(|row| !row.meta.is_subagent())
                 .map(|row| (row.meta.id.clone(), row))
                 .collect();
+            self.windows.retain(|id, _| self.threads.contains_key(id));
         }
         let running = page
             .running
@@ -187,8 +189,16 @@ impl Index {
         }
     }
 
+    pub fn set_window(&mut self, id: String, floor: Value) -> Result<Value, KernelError> {
+        self.require(&id)?;
+        let floor = floor.as_u64().filter(|seq| *seq > 0).ok_or_else(invalid)?;
+        self.windows.insert(id, floor);
+        Ok(json!({"ok":true}))
+    }
+
     pub fn value(&self, namespace: &str, key: &str) -> Option<Value> {
         match namespace {
+            super::WINDOW => self.windows.get(key).copied().map(Value::from),
             "thread_model" => {
                 serde_json::from_str(self.threads.get(key)?.model_json.as_ref()?).ok()
             }

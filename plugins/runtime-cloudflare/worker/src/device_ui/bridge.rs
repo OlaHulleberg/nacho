@@ -42,6 +42,10 @@ impl DeviceUi {
         self.index().require(id)
     }
 
+    pub(crate) fn set_window(&self, id: String, floor: Value) -> Result<Value, KernelError> {
+        self.index().set_window(id, floor)
+    }
+
     pub(crate) fn value(&self, namespace: &str, key: &str) -> Option<Value> {
         self.index().value(namespace, key)
     }

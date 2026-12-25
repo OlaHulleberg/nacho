@@ -7,11 +7,16 @@ import { NachoSessionDo as Session } from "./entry.js";
 export { default, SandboxContainer } from "./entry.js";
 export class NachoSessionDo {
   constructor(ctx, env) {
-    this.owner = new Session(ctx, env);
+    this.restart = () => new Session(ctx, env);
+    this.owner = this.restart();
     this.sql = ctx.storage.sql;
   }
   async fetch(req) {
     const path = new URL(req.url).pathname;
+    if (path === "/restart") {
+      this.owner = this.restart();
+      return Response.json(this.sql.exec("SELECT value FROM kv WHERE namespace='ui_conv_window' AND key='history'").one());
+    }
     if (path === "/fixture") {
       const { fail, queries = [] } = await req.json();
       for (const query of queries) this.sql.exec(query);
@@ -31,7 +36,7 @@ export async function exerciseDeviceRecovery(config) {
   const outboundService = { type: "fetcher", handler: () => new Response(null, { status: 403 }) };
   const mf = new Miniflare({ cf: false, workers: [{ config, dev: { outboundService } }] });
   try {
-    const { device_token } = await enrollDevice(mf, config);
+    const { device_token, device_id } = await enrollDevice(mf, config);
     const ns = await mf.getDurableObjectNamespace("NACHO_SESSION");
     const setup = async (name, fail, ...queries) => {
       const res = await ns.get(ns.idFromName(name)).fetch("https://fixture/fixture", {
@@ -51,14 +56,16 @@ export async function exerciseDeviceRecovery(config) {
       assert.ok(!text.includes("private-fixture-detail") && !text.includes(device_token));
       return JSON.parse(text);
     };
-    await checkRecovery(call, setup);
+    const name = "device-ui/" + device_id;
+    const restart = () => ns.get(ns.idFromName(name)).fetch("https://fixture/restart");
+    await checkRecovery(call, setup, { name, restart });
     console.log("Device UI: isolated pending, live and metadata failures, recovery and redaction passed");
   } finally {
     await mf.dispose();
   }
 }
 
-async function checkRecovery(call, setup) {
+async function checkRecovery(call, setup, device) {
   const path = "/ui/device";
   const account = "account-v1";
   const update = async ({ version }) => {
@@ -108,6 +115,7 @@ async function checkRecovery(call, setup) {
   await setup(account, null, "UPDATE threads SET kind='thread' WHERE session_id='b'", advance);
   const repaired = await update(degraded);
   assert.ok(!includes(repaired, "invalid details") && includes(repaired, "Approve b"));
+  await checkHistoryWindow(call, setup, device, select);
   await setup(account, "/internal/device-ui");
   assert.deepEqual(await call(path, undefined, 500), { error: "device_ui_unavailable" });
   await call(path + "/action", select("a"), 500);
@@ -115,4 +123,34 @@ async function checkRecovery(call, setup) {
   await call(path, undefined, 401);
   await call(path + "/update?since=" + repaired.version, undefined, 401);
   await call(path + "/action", select("a"), 401);
+}
+
+async function checkHistoryWindow(call, setup, device, select) {
+  const path = "/ui/device";
+  const act = input => call(path + "/action", input);
+  const snapshot = async () => JSON.stringify((await call(path)).root);
+  await call("/sessions/history/service/service.session/create_session", { id: "history" });
+  await setup("history", null, `
+    WITH RECURSIVE pages(seq) AS (VALUES(1) UNION ALL SELECT seq+1 FROM pages WHERE seq<384)
+    INSERT INTO logs(stream,seq,data)
+    SELECT 'session:history',seq,json_object(
+      'kind',CASE seq%16 WHEN 1 THEN 'user_message' WHEN 0 THEN 'assistant_message' ELSE 'progress' END,
+      'payload',json_object('content','history-'||seq||'!')) FROM pages
+  `);
+  await setup(device.name, null, "INSERT INTO kv VALUES('ui_conv_window','history','1')");
+  assert.ok((await act(select("history"))).ok);
+  const initial = await snapshot();
+  assert.ok(initial.includes("history-384!") && !initial.includes("history-129!"));
+  const older = await act({
+    surface_id: "", service: "service.ui.conversation", plugin_id: "nacho.ui.conversation",
+    action_id: "load_older_history", payload: { session_id: "history", before_seq: 257 },
+  });
+  assert.equal(older.data.earliest_seq, 129);
+  assert.ok((await snapshot()).includes("history-129!"));
+  await act(select("a"));
+  await act(select("history"));
+  assert.ok((await snapshot()).includes("history-129!"));
+  assert.deepEqual(await (await device.restart()).json(), { value: "1" });
+  const cold = await snapshot();
+  assert.ok(cold.includes("history-384!") && !cold.includes("history-129!"));
 }

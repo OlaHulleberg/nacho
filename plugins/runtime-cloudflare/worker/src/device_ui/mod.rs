@@ -17,6 +17,7 @@ pub(crate) type DeviceResult<T> = Result<T, (&'static str, nacho_kernel::KernelE
 #[cfg(target_arch = "wasm32")]
 use worker::{Env, Request, Response};
 
+pub(crate) const WINDOW: &str = "ui_conv_window";
 #[cfg(target_arch = "wasm32")]
 pub(crate) const PREFIX: &str = "device-ui/";
 #[cfg(target_arch = "wasm32")]
