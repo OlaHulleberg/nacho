@@ -43,6 +43,8 @@ pub(crate) struct BoatSessionState {
     pub sync_epoch: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync: Option<crate::sync::Phase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diverged_baseline: Option<crate::sync::DivergedBaseline>,
 }
 
 impl BoatSessionState {
@@ -51,7 +53,7 @@ impl BoatSessionState {
     }
 }
 
-fn hydration_digest(hydration: &nacho_contracts::exec::RepoHydration) -> String {
+pub(crate) fn hydration_digest(hydration: &nacho_contracts::exec::RepoHydration) -> String {
     let metadata = json!({
         "remote_url": hydration.remote_url,
         "branch": hydration.branch,
@@ -381,6 +383,36 @@ fn fits_inline_deferred(plan: &DeferredPlan) -> bool {
         .map(|path| plan.current.get(path).map_or(0, |item| item.size))
         .fold(0usize, usize::saturating_add);
     total_bytes <= INLINE_SYNC_BYTES
+}
+
+pub(crate) struct StagedVfsIo<'a, H: Host> {
+    pub host: &'a H,
+    pub cfg: &'a BoatConfig,
+    pub session_id: &'a str,
+    pub sandbox_id: &'a str,
+    pub prefix: &'a str,
+}
+
+pub(crate) async fn load_staged_vfs_files<H: Host>(
+    io: &StagedVfsIo<'_, H>,
+    current: &BTreeMap<String, FileFingerprint>,
+    paths: &[String],
+) -> Result<(BTreeMap<String, String>, Vec<String>), HostError> {
+    let plan = DeferredPlan {
+        current: current.clone(),
+        changed: paths.to_vec(),
+        deleted: Vec::new(),
+        hydration_signature: None,
+        rehydrate: false,
+    };
+    let inner = DeferredSyncIo {
+        host: io.host,
+        cfg: io.cfg,
+        session_id: io.session_id,
+        sandbox_id: io.sandbox_id,
+        prefix: io.prefix,
+    };
+    load_deferred_payload(&inner, &plan).await
 }
 
 async fn load_deferred_payload<H: Host>(
