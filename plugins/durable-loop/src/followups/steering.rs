@@ -94,6 +94,7 @@ impl Target {
             prompt = crate::hooks::text_without_images(&prompt, images.len());
             images.clear();
         }
+        crate::hooks::append_model_notices(host, sid, &mut prompt).await;
         let input = ExternalSteerReq {
             answers: None,
             session_id: sid.clone(),

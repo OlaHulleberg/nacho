@@ -267,3 +267,85 @@ fn cancellation_is_visible_without_waking_or_restarting_the_parent() {
     );
     assert_eq!(model_notices(&host, parent), json!(["existing"]));
 }
+
+#[test]
+fn rejected_wake_releases_the_live_reminder_and_read_prevents_a_retry() {
+    let host = FakeHost::with_executor();
+    let parent = "admission-race";
+    host.fail_sessions.lock().unwrap().insert(parent.into());
+    let result = invoke(&host, parent, "delegate_task", json!({"task":"Review"}));
+    flush(&host);
+    assert_eq!(host.run_turns.lock().unwrap().len(), 2);
+    host.fail_sessions.lock().unwrap().clear();
+    let notice = model_notices(&host, parent);
+    assert!(notice[1].as_str().unwrap().contains("completed"));
+    invoke(
+        &host,
+        parent,
+        "task_status",
+        json!({"task_id":result["task"]["task_id"]}),
+    );
+    flush(&host);
+    assert_eq!(host.run_turns.lock().unwrap().len(), 2);
+    assert_eq!(model_notices(&host, parent), json!(["existing"]));
+}
+
+#[test]
+fn legacy_pending_entries_and_tasks_are_acknowledged_without_rewriting_the_record() {
+    let host = FakeHost::with_executor();
+    let parent = "legacy";
+    host.running_sessions.lock().unwrap().push(parent.into());
+    let result = invoke(&host, parent, "delegate_task", json!({"task":"Review"}));
+    flush(&host);
+    let id = result["task"]["task_id"].as_str().unwrap();
+    let mut kv = host.kv.lock().unwrap();
+    let raw = kv
+        .get_mut(&("orchestration_tasks".into(), id.into()))
+        .unwrap();
+    raw.as_object_mut().unwrap().remove("isolation");
+    raw["extension"] = json!(42);
+    let revision = raw["updated_seq"].as_u64().unwrap();
+    kv.retain(|(ns, _), _| ns != "orchestration_pending");
+    kv.insert(
+        (
+            "orchestration_pending".into(),
+            format!("pending_wakeups:{parent}:{id}"),
+        ),
+        json!({"task_id":id, "updated_seq":revision}),
+    );
+    drop(kv);
+    assert!(
+        model_notices(&host, parent)[1]
+            .as_str()
+            .unwrap()
+            .contains(id)
+    );
+    invoke(&host, parent, "task_status", json!({"task_id":id}));
+    assert!(
+        run(store::load_pending_wakeups(&host, parent))
+            .unwrap()
+            .is_empty()
+    );
+    let kv = host.kv.lock().unwrap();
+    let raw = &kv[&("orchestration_tasks".into(), id.into())];
+    assert_eq!(raw["delivered"], true);
+    assert_eq!(raw["extension"], 42);
+}
+
+#[test]
+fn cancelling_a_subtree_never_enqueues_mail_for_its_cancelled_parent() {
+    let host = FakeHost::with_executor();
+    let task = invoke(&host, "tree", "delegate_task", json!({"task":"Parent"}));
+    let child = task["task"]["child_session_id"].as_str().unwrap();
+    invoke(&host, child, "delegate_task", json!({"task":"Child"}));
+    let result = invoke(
+        &host,
+        "tree",
+        "task_cancel",
+        json!({"task_id":task["task"]["task_id"]}),
+    );
+    assert_eq!(result["cancelled_descendants"], 1);
+    flush(&host);
+    assert!(run(store::list_pending_parents(&host)).unwrap().is_empty());
+    assert!(host.run_turns.lock().unwrap().is_empty());
+}

@@ -123,11 +123,7 @@ pub(super) fn fold(
     let activity = turn.iter().filter(|e| {
         matches!(
             e.kind.as_str(),
-            "tool_call"
-                | "reasoning_summary"
-                | "assistant_message"
-                | "agent_activity"
-                | "delegated_task_updated"
+            "tool_call" | "reasoning_summary" | "assistant_message" | "agent_activity"
         )
     });
     items.push(timestamps::group(start, activity, work));

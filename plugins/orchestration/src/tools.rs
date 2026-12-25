@@ -185,8 +185,7 @@ async fn run_status<H: Host>(
     arguments: Value,
 ) -> Result<InvokeToolRes, HostError> {
     let req: TaskStatusReq = decode(arguments)?;
-    let res = tasks::task_status(host, req).await?;
-    tasks::acknowledge_result(host, caller, &res.task).await;
+    let res = tasks::task_status(host, req, Some(caller)).await?;
     let summary = format!("{} state: {:?}", res.task.task_id, res.task.work_state);
     Ok(ok_json(summary, &res))
 }

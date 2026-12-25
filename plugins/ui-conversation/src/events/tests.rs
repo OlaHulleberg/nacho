@@ -301,9 +301,9 @@ fn subagent_completions_keep_event_order_snapshots_and_child_links() {
             seq,
             "delegated_task_updated",
             json!({
-                "task_id":"task","child_session_id":"child","parent_session_id":"thread",
+                "task_id":"task","child_session_id":"child","parent_session_id":"fork-source",
                 "title":"Review","revision":revision,"work_state":state,"summary":preview,
-                "timestamp_ms":1000 + seq,"started_at_ms":500,"finished_at_ms":1000
+                "started_at_ms":500,"finished_at_ms":1000 + seq
             }),
         )
     };

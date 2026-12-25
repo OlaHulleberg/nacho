@@ -141,7 +141,6 @@ fn build_task_map(
         };
         if view.task_id.trim().is_empty()
             || view.child_session_id.trim().is_empty()
-            || view.parent_session_id != event.session_id
             || revisions
                 .get(&view.task_id)
                 .is_some_and(|last| *last >= view.revision)

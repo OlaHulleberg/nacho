@@ -349,7 +349,13 @@ pub(crate) async fn retry_pending_wakeups<H: Host>(
         host.sleep_ms(request.delay_ms).await;
     }
     let id = &request.parent_session_id;
-    let _ = try_wake_parent_attempt(host, id, Some(request.attempt)).await;
+    if matches!(
+        try_wake_parent_attempt(host, id).await,
+        Wake::Running | Wake::Busy
+    ) {
+        schedule_wakeups(host, id, request.attempt.saturating_add(1));
+        return;
+    }
     if !mailbox::wake_pending(host, id).await.unwrap_or(false) {
         return;
     }
@@ -380,48 +386,45 @@ async fn notify_parent_of_settled(host: &impl Host, task: &DelegatedTask) {
     let _ = try_wake_parent(host, &task.parent_session_id).await;
 }
 
-async fn try_wake_parent<H: Host>(host: &H, parent_session_id: &str) -> bool {
-    try_wake_parent_attempt(host, parent_session_id, None).await
+enum Wake {
+    Delivered,
+    Running,
+    Busy,
+    Deferred,
 }
 
-async fn try_wake_parent_attempt<H: Host>(
-    host: &H,
-    parent_session_id: &str,
-    attempt: Option<u8>,
-) -> bool {
-    #[cfg(target_os = "wasi")]
-    let Ok(Some(_guard)) =
-        nacho_sdk::ephemeral::Ephemeral("orchestration_waking").claim(parent_session_id, true)
-    else {
-        return false;
-    };
-    #[cfg(not(target_os = "wasi"))]
-    let Some(_guard) = WakeGuard::try_acquire(parent_session_id) else {
-        return false;
-    };
-    if runtime::is_session_running(host, parent_session_id).await {
-        if let Some(attempt) = attempt
-            && store::load_pending_wakeups(host, parent_session_id)
-                .await
-                .is_ok_and(|entries| !entries.is_empty())
-        {
-            schedule_wakeups(host, parent_session_id, attempt.saturating_add(1));
-        }
-        return false;
+async fn try_wake_parent<H: Host>(host: &H, parent_session_id: &str) -> bool {
+    let outcome = try_wake_parent_attempt(host, parent_session_id).await;
+    if matches!(outcome, Wake::Busy) {
+        schedule_wakeups(host, parent_session_id, 1);
     }
-    if runtime::session_waiting_approval(host, parent_session_id).await {
-        return false;
-    }
+    matches!(outcome, Wake::Delivered)
+}
+
+async fn try_wake_parent_attempt(host: &impl Host, parent_session_id: &str) -> Wake {
     let Ok(entries) = store::load_pending_wakeups(host, parent_session_id).await else {
-        return false;
+        return Wake::Deferred;
     };
-    if entries.is_empty() {
-        return false;
+    if entries.is_empty() || runtime::session_waiting_approval(host, parent_session_id).await {
+        return Wake::Deferred;
     }
+    if runtime::is_session_running(host, parent_session_id).await {
+        return Wake::Running;
+    }
+    #[cfg(target_os = "wasi")]
+    let guard = nacho_sdk::ephemeral::Ephemeral("orchestration_waking")
+        .claim(parent_session_id, true)
+        .ok()
+        .flatten();
+    #[cfg(not(target_os = "wasi"))]
+    let guard = WakeGuard::try_acquire(parent_session_id);
+    let Some(_guard) = guard else {
+        return Wake::Busy;
+    };
     let prepared = prepare_wakeup_tasks(host, parent_session_id, &entries).await;
     if prepared.is_empty() {
         prune_stale_pending(host, parent_session_id, &entries).await;
-        return false;
+        return Wake::Deferred;
     }
     let remaining = store::active_children_of(host, parent_session_id)
         .await
@@ -438,17 +441,14 @@ async fn try_wake_parent_attempt<H: Host>(
         for entry in claimed {
             store::set_reminded(host, entry, false).await;
         }
-        if is_turn_busy(&error) {
-            schedule_wakeups(
-                host,
-                parent_session_id,
-                attempt.unwrap_or(0).saturating_add(1),
-            );
-        }
-        return false;
+        return if is_turn_busy(&error) {
+            Wake::Busy
+        } else {
+            Wake::Deferred
+        };
     }
     finalize_delivery(host, parent_session_id, &prepared).await;
-    true
+    Wake::Delivered
 }
 
 fn is_turn_busy(error: &HostError) -> bool {
@@ -484,7 +484,10 @@ async fn prune_stale_pending<H: Host>(
 ) {
     let mut removable = Vec::new();
     for entry in entries {
-        let Ok(Some(task)) = store::load_task(host, &entry.task_id).await else {
+        let Ok(task) = store::load_task(host, &entry.task_id).await else {
+            continue;
+        };
+        let Some(task) = task else {
             removable.push((entry.task_id.clone(), entry.updated_seq));
             continue;
         };
@@ -617,6 +620,7 @@ fn mark_finished<H: Host>(host: &H, task: &mut DelegatedTask) {
 pub(crate) async fn task_status<H: Host>(
     host: &H,
     request: TaskStatusReq,
+    reader: Option<&str>,
 ) -> Result<TaskStatusRes, HostError> {
     let mut task = load_required(host, &request.task_id).await?;
     let active_children = store::active_children_of(host, &task.child_session_id).await?;
@@ -629,7 +633,12 @@ pub(crate) async fn task_status<H: Host>(
         task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
         store::save_task(host, &task).await?;
         emit_updated(host, &task).await;
-        notify_parent_of_settled(host, &task).await;
+        if reader != Some(task.parent_session_id.as_str()) {
+            notify_parent_of_settled(host, &task).await;
+        }
+    }
+    if let Some(reader) = reader {
+        acknowledge_result(host, reader, &task).await;
     }
     Ok(TaskStatusRes {
         task,
@@ -654,6 +663,13 @@ pub(crate) async fn task_cancel<H: Host>(
     }
     if store::is_active(task.work_state) {
         cancel_task_record(host, &mut task, request.reason.as_deref()).await;
+        let _ = store::enqueue_pending_wakeup(
+            host,
+            &task.parent_session_id,
+            &task.task_id,
+            task.updated_seq,
+        )
+        .await;
     }
     Ok(TaskCancelRes {
         task,
@@ -752,13 +768,6 @@ async fn cancel_task_record<H: Host>(
     task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
     let _ = store::save_task(host, task).await;
     emit_updated(host, task).await;
-    let _ = store::enqueue_pending_wakeup(
-        host,
-        &task.parent_session_id,
-        &task.task_id,
-        task.updated_seq,
-    )
-    .await;
 }
 
 pub(crate) async fn list_tasks<H: Host>(

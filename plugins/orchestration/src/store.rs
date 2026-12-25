@@ -298,34 +298,51 @@ pub(crate) async fn enqueue_pending_wakeup<H: Host>(
             wakeup_entry_key(parent_session_id, task_id)
         ),
     };
-    write_wakeup(host, &entry, None).await?;
-    Ok(())
-}
-
-async fn write_wakeup(
-    host: &impl Host,
-    entry: &PendingWakeup,
-    expected: Option<Value>,
-) -> Result<bool, HostError> {
     let req = KvComparePutReq {
-        expected,
+        expected: None,
         write: KvPutReq {
             namespace: NAMESPACE_PENDING.to_owned(),
             key: entry.key.clone(),
-            value: encode(entry)?,
+            value: encode(&entry)?,
+        },
+    };
+    let _: bool = call_json(host, services::STORAGE, "kv_compare_put", &req).await?;
+    Ok(())
+}
+
+async fn update_flag(
+    host: &impl Host,
+    key: KvGetReq,
+    revision: u64,
+    flag: &str,
+    value: bool,
+) -> Result<bool, HostError> {
+    let stored: KvGetRes = call_json(host, services::STORAGE, "kv_get", &key).await?;
+    let Some(current) = stored.value else {
+        return Ok(false);
+    };
+    if current["updated_seq"] != revision || current[flag].as_bool().unwrap_or(false) == value {
+        return Ok(false);
+    }
+    let mut updated = current.clone();
+    updated[flag] = json!(value);
+    let req = KvComparePutReq {
+        expected: Some(current),
+        write: KvPutReq {
+            namespace: key.namespace,
+            key: key.key,
+            value: updated,
         },
     };
     call_json(host, services::STORAGE, "kv_compare_put", &req).await
 }
 
 pub(crate) async fn set_reminded(host: &impl Host, entry: &PendingWakeup, reminded: bool) -> bool {
-    let mut current = entry.clone();
-    current.reminded = !reminded;
-    let Ok(expected) = encode(&current) else {
-        return false;
+    let key = KvGetReq {
+        namespace: NAMESPACE_PENDING.to_owned(),
+        key: entry.key.clone(),
     };
-    current.reminded = reminded;
-    write_wakeup(host, &current, Some(expected))
+    update_flag(host, key, entry.updated_seq, "reminded", reminded)
         .await
         .unwrap_or(false)
 }
@@ -354,17 +371,11 @@ pub(crate) async fn mark_delivered(
     host: &impl Host,
     task: &DelegatedTask,
 ) -> Result<bool, HostError> {
-    let mut delivered = task.clone();
-    delivered.delivered = true;
-    let req = KvComparePutReq {
-        expected: Some(encode(task)?),
-        write: KvPutReq {
-            namespace: NAMESPACE_TASKS.to_owned(),
-            key: task.task_id.clone(),
-            value: encode(&delivered)?,
-        },
+    let key = KvGetReq {
+        namespace: NAMESPACE_TASKS.to_owned(),
+        key: task.task_id.clone(),
     };
-    call_json(host, services::STORAGE, "kv_compare_put", &req).await
+    update_flag(host, key, task.updated_seq, "delivered", true).await
 }
 
 pub(crate) async fn list_pending_parents<H: Host>(host: &H) -> Result<Vec<String>, HostError> {
