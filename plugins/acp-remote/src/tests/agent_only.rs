@@ -59,6 +59,9 @@ fn agent_only_turn_preserves_native_tools_even_after_stale_ui_action() -> Result
     assert!(turn.mcp.is_some());
     assert_eq!(turn.model.as_deref(), Some("selected"));
     assert_eq!(turn.permission_mode, PermissionMode::Supervised);
-    assert!(!turn.system_prompt.unwrap().contains("instead of built-in"));
+    let prompt = turn.system_prompt.unwrap();
+    assert!(!prompt.contains("instead of built-in"));
+    assert!(prompt.contains("wait_thread") && prompt.contains("child_session_id"));
+    assert!(!prompt.contains("end your turn"));
     Ok(())
 }

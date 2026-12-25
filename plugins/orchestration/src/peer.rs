@@ -39,8 +39,6 @@ pub struct PeerLaunchReq {
     #[serde(default)]
     pub message: Option<String>,
     #[serde(default)]
-    pub wait: bool,
-    #[serde(default)]
     pub model_config: Option<ModelConfig>,
     #[serde(default)]
     pub provider_id: Option<String>,
@@ -58,8 +56,6 @@ pub struct PeerSendReq {
     pub message: String,
     #[serde(default)]
     pub mode: ThreadSendMode,
-    #[serde(default)]
-    pub wait: bool,
     #[serde(default)]
     pub caller_session_id: Option<String>,
     #[serde(default)]

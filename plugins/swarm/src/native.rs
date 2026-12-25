@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use nacho_contracts::{services, topics};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
@@ -9,14 +9,32 @@ use crate::board;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 
+type Spawner = Arc<dyn Fn(BoxFuture<'static, ()>) + Send + Sync>;
+
 pub struct SwarmNativePlugin {
     ctx: Mutex<Option<Context>>,
+    spawner: Option<Spawner>,
 }
 
 impl SwarmNativePlugin {
     pub fn new() -> Self {
         Self {
             ctx: Mutex::new(None),
+            spawner: None,
+        }
+    }
+
+    pub fn with_spawner(spawn: impl Fn(BoxFuture<'static, ()>) + Send + Sync + 'static) -> Self {
+        Self {
+            spawner: Some(Arc::new(spawn)),
+            ..Self::new()
+        }
+    }
+
+    fn host(&self, ctx: Context) -> ContextHost {
+        ContextHost {
+            ctx,
+            spawner: self.spawner.clone(),
         }
     }
 
@@ -37,6 +55,7 @@ impl Default for SwarmNativePlugin {
 
 struct ContextHost {
     ctx: Context,
+    spawner: Option<Spawner>,
 }
 
 impl Host for ContextHost {
@@ -66,23 +85,32 @@ impl Host for ContextHost {
         })
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn can_spawn(&self) -> bool {
-        tokio::runtime::Handle::try_current().is_ok()
+        #[cfg(not(target_arch = "wasm32"))]
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return true;
+        }
+        self.spawner.is_some()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn spawn_call(&self, service: String, method: String, input: Value) -> bool {
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let Ok(payload) = Payload::json(&input) else {
             return false;
         };
         let ctx = self.ctx.clone();
-        handle.spawn(async move {
-            if let Ok(payload) = Payload::json(&input) {
-                let _ = ctx.call_service(&service, &method, payload).await;
-            }
+        let future = Box::pin(async move {
+            let _ = ctx.call_service(&service, &method, payload).await;
         });
-        true
+        if let Some(spawn) = &self.spawner {
+            spawn(future);
+            return true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(future);
+            return true;
+        }
+        false
     }
 }
 
@@ -109,7 +137,7 @@ impl PluginInstance for SwarmNativePlugin {
             let _ = ctx.provide_service(services::SWARM)?;
             let _ = ctx.subscribe(topics::AGENT_DONE)?;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx.clone());
-            let host = ContextHost { ctx };
+            let host = self.host(ctx);
             api::mount(&host).await.map_err(kernel_error)?;
             Ok(())
         })
@@ -118,7 +146,7 @@ impl PluginInstance for SwarmNativePlugin {
     fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             if let Ok(ctx) = self.context() {
-                let host = ContextHost { ctx };
+                let host = self.host(ctx);
                 let _ = api::unmount(&host).await;
             }
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = None;
@@ -134,7 +162,7 @@ impl PluginInstance for SwarmNativePlugin {
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             let ctx = self.context()?;
-            let host = ContextHost { ctx };
+            let host = self.host(ctx);
             let value = request_json(&input)?;
             let output = api::dispatch(&host, service, method, value)
                 .await
@@ -162,7 +190,7 @@ impl PluginInstance for SwarmNativePlugin {
             let Some(session_id) = value.get("session_id").and_then(Value::as_str) else {
                 return Ok(());
             };
-            let host = ContextHost { ctx };
+            let host = self.host(ctx);
             let _ = board::on_session_done(&host, session_id).await;
             Ok(())
         })

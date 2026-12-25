@@ -2,7 +2,7 @@ use nacho_contracts::agent::{AgentSource, TurnRes};
 use nacho_contracts::llm::{PermissionMode, ReasoningEffort};
 use nacho_contracts::orchestration::{
     LaunchThreadReq, LaunchThreadRes, ReadThreadReq, ReadThreadRes, SendThreadReq, SendThreadRes,
-    SetThreadArchivedReq, SetThreadArchivedRes, TaskMode, ThreadSendMode, WaitThreadReq,
+    SetThreadArchivedReq, SetThreadArchivedRes, ThreadSendMode, WaitThreadReq,
     WaitThreadRes,
 };
 use nacho_contracts::session::{
@@ -10,10 +10,10 @@ use nacho_contracts::session::{
     SessionMeta, SetArchivedReq,
 };
 use nacho_contracts::{services, topics};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::host::{Host, HostError, call_json};
+use crate::host::{Host, HostError, call_json, encode};
 use crate::mailbox::{self, Delivery, Message};
 pub(crate) use crate::peer::{
     ListThreadsReq, ListThreadsRes, PeerLaunchReq, PeerSendReq, ThreadEntry,
@@ -25,7 +25,7 @@ use crate::tasks;
 const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30_000;
 const POLL_INTERVAL_MS: u64 = 50;
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub(crate) struct ExecuteThreadTurnReq {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation: Option<nacho_contracts::agent::AutomationSource>,
@@ -156,7 +156,6 @@ async fn launch_peer_thread<H: Host>(
         project_id,
         runtime_id: plan.runtime_id,
         message: plan.message,
-        wait: request.mode == TaskMode::Wait,
         provider_id: resolved.as_ref().map(|item| item.provider_id.clone()),
         context_window: resolved.as_ref().and_then(|item| item.context_window),
         model_config: resolved.map(|item| item.config),
@@ -180,6 +179,9 @@ async fn launch_local_thread<H: Host>(
     plan: LaunchPlan,
 ) -> Result<LaunchThreadRes, HostError> {
     let resolved = resolve_launch_target(host, &request, plan.message.is_some()).await?;
+    if plan.message.is_some() {
+        host.require_spawn()?;
+    }
     let create = CreateSessionReq {
         id: plan.id.clone(),
         title: plan.title,
@@ -218,11 +220,11 @@ async fn launch_local_thread<H: Host>(
         reasoning_effort: request.reasoning_effort,
         permission_mode: request.permission_mode,
     };
-    let summary = dispatch_thread_message(host, turn_req, request.mode == TaskMode::Wait).await?;
+    dispatch_thread_message(host, turn_req)?;
     Ok(LaunchThreadRes {
         session,
         started: true,
-        summary,
+        summary: None,
     })
 }
 
@@ -247,6 +249,7 @@ pub(crate) async fn execute_thread_turn<H: Host>(
     let outcome = run_thread_turn(host, request).await;
     if outcome.as_ref().is_err_and(is_busy_error) {
         mailbox::rearm_wake(host, &id).await?;
+        return Ok(None);
     }
     outcome
 }
@@ -484,7 +487,6 @@ pub(crate) async fn send_to_thread<H: Host>(
             thread_id: request.thread_id,
             message: body,
             mode: request.mode,
-            wait: request.wait,
             caller_session_id,
             fallback_context_window: fallback.as_ref().and_then(|item| item.context_window),
             fallback_model_config: fallback.map(|item| item.config),
@@ -513,13 +515,15 @@ async fn send_to_local_thread<H: Host>(
     caller_session_id: Option<String>,
 ) -> Result<SendThreadRes, HostError> {
     let id = &request.thread_id;
-    let mut response = SendThreadRes {
+    host.require_spawn()?;
+    let response = SendThreadRes {
         thread_id: id.clone(),
         dispatched: true,
         summary: None,
     };
     let direct_input = caller_session_id.is_none()
         && request.mode == ThreadSendMode::Auto
+        && !host.has_scheduled_turn(id)
         && !tasks::followup_task_busy(host, id).await?
         && !runtime::is_session_running(host, id).await;
     let message = if direct_input {
@@ -538,7 +542,6 @@ async fn send_to_local_thread<H: Host>(
         }
         reminder
     };
-    let caller_for_delivery = caller_session_id.clone();
     let turn_req = ExecuteThreadTurnReq {
         automation: request.automation,
         mailbox_wake: !direct_input,
@@ -551,22 +554,7 @@ async fn send_to_local_thread<H: Host>(
         permission_mode: None,
     };
     resolve_thread_model(host, &turn_req).await?;
-    if direct_input {
-        tasks::sync_task_on_turn_start(host, &request.thread_id).await;
-    }
-    let outcome = dispatch_thread_message(host, turn_req, request.wait).await;
-    if !direct_input && outcome.as_ref().is_err_and(is_busy_error) {
-        return Ok(response);
-    }
-    if request.wait {
-        tasks::mark_followup_delivered_to_caller(
-            host,
-            &request.thread_id,
-            caller_for_delivery.as_deref(),
-        )
-        .await;
-    }
-    response.summary = outcome?;
+    dispatch_thread_message(host, turn_req)?;
     Ok(response)
 }
 
@@ -588,7 +576,8 @@ pub(crate) async fn wait_thread<H: Host>(
     let mut running = false;
     let mut active_children = 0_usize;
     for _ in 0..max_polls {
-        running = runtime::is_session_running(host, &request.thread_id).await
+        running = host.has_scheduled_turn(&request.thread_id)
+            || runtime::is_session_running(host, &request.thread_id).await
             || store::has_active_task_for_session(host, &request.thread_id).await?;
         active_children = if request.until_delegated_work_settled {
             store::active_children_of(host, &request.thread_id).await?
@@ -649,36 +638,16 @@ async fn lookup_local_session<H: Host>(
     Ok(res.session)
 }
 
-async fn dispatch_thread_message<H: Host>(
-    host: &H,
-    turn: ExecuteThreadTurnReq,
-    wait: bool,
-) -> Result<Option<String>, HostError> {
-    if !wait && host.can_spawn() {
-        if let Err(error) = resolve_thread_model(host, &turn).await {
-            tasks::sync_task_on_turn_error(host, &turn.thread_id, &error).await;
-            return Err(error);
-        }
-        let spawned = host.spawn_call(
-            services::ORCHESTRATION.to_owned(),
-            "_execute_thread_turn".to_owned(),
-            json!({
-                "thread_id": turn.thread_id,
-                "mailbox_wake": turn.mailbox_wake,
-                "message": turn.message,
-                "automation": turn.automation,
-                "caller_session_id": turn.caller_session_id,
-                "provider_id": turn.provider_id,
-                "model": turn.model,
-                "reasoning_effort": turn.reasoning_effort,
-                "permission_mode": turn.permission_mode
-            }),
-        );
-        if spawned {
-            return Ok(None);
-        }
+fn dispatch_thread_message(host: &impl Host, turn: ExecuteThreadTurnReq) -> Result<(), HostError> {
+    if host.spawn_call(
+        services::ORCHESTRATION.to_owned(),
+        "_execute_thread_turn".to_owned(),
+        encode(&turn)?,
+    ) {
+        Ok(())
+    } else {
+        Err(HostError::new("spawn_failed", "Could not schedule the thread turn"))
     }
-    execute_thread_turn(host, turn).await
 }
 
 async fn resolve_thread_model<H: Host>(
