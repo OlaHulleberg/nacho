@@ -76,7 +76,7 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
         "plugin_id": ID, "service": SERVICE, "priority": 10, "scoped_invalidation": true,
         "metadata": {
             "label": "Cloudflare", "icon": include_str!("../../sandbox-cloudflare/icon.svg"),
-            "runtime_id": RUNTIME_ID, "capabilities": ["account_sync", "worker_secret"]
+            "runtime_id": RUNTIME_ID, "capabilities": ["account_sync", "worker_secret", "device_pairing"]
         }
     });
     let _ = call_void(host, UI_SHELL_SERVICE, "register_slot_provider", &entry).await;
@@ -210,11 +210,16 @@ pub(crate) async fn register_ready_inventory<H: Host>(
     register_target_full(host, RuntimeReadiness::Ready, Some(detail), None, Some(inv)).await
 }
 
+pub(crate) fn local_ui(is_host: bool, content_type: &str) -> bool {
+    is_host && content_type == "application/vnd.nacho.local-ui+json"
+}
+
 pub(crate) async fn dispatch<H: Host>(
     host: &H,
     service: &str,
     method: &str,
     input: Value,
+    local_ui: bool,
 ) -> Result<Value, HostError> {
     if service == crate::manifest::UPDATE_SERVICE {
         return crate::managed::dispatch(host, method, input).await;
@@ -226,6 +231,10 @@ pub(crate) async fn dispatch<H: Host>(
         return render_ui(host, &input).await;
     }
     if method == "ui_action" {
+        if input["action_id"] == "show_pairing_qr" {
+            let desktop = local_ui && input["client_context"]["form_factor"] == "desktop";
+            return pairing_action(host, decode(input)?, desktop).await;
+        }
         return ui_action(host, decode(input)?).await;
     }
     if method == "read_attachment" {
@@ -285,6 +294,23 @@ async fn dispatch_runtime<H: Host>(
         "decision_action" => encode(&crate::decisions::decision_action(host, decode(input)?).await?),
         _ => Err(unknown(SERVICE, method)),
     }
+}
+
+async fn pairing_action(
+    host: &impl Host,
+    request: UiActionReq,
+    desktop: bool,
+) -> Result<Value, HostError> {
+    if !desktop || request.service != SERVICE {
+        return encode(&failed(
+            "Open Devices on this desktop to show a pairing code.".into(),
+        ));
+    }
+    let response = match crate::account::show_pairing_qr(host, &request.payload).await {
+        Ok(data) => done(data),
+        Err(error) => failed(error.message),
+    };
+    encode(&response)
 }
 
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {

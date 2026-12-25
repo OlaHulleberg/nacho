@@ -1,0 +1,383 @@
+use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use sha2::{Digest, Sha256};
+
+const LOCAL: &str = "application/vnd.nacho.local-ui+json";
+const PRIVATE: &str = "sensitive-error-detail";
+
+fn action() -> Value {
+    json!({
+        "service": SERVICE, "plugin_id": crate::manifest::ID, "surface_id":"devices",
+        "action_id":"show_pairing_qr", "payload":{"current_device_id":"dev_test"},
+        "client_context":{"form_factor":"desktop"}
+    })
+}
+
+fn pair(host: &FakeHost, input: Value, caller_host: bool, mime: &str) -> Value {
+    let local = api::local_ui(caller_host, mime);
+    block_on(api::dispatch(host, SERVICE, "ui_action", input, local)).unwrap()
+}
+
+fn device(id: &str, current: bool) -> Value {
+    json!({
+        "device_id":id, "name":"Laptop", "hydrated":true, "created_at_ms":1,
+        "last_seen_ms":2, "revoked_at_ms":null, "current":current
+    })
+}
+
+fn http(status: u16, data: Value) -> Value {
+    json!({"status":status,"headers":{},"body":data.to_string()})
+}
+
+fn fixture() -> FakeHost {
+    let host = with_config();
+    let worker = json!({
+        "name":"nacho-host-cf", "url":worker_url(),
+        "bindings":[
+            {"name":"NACHO_SESSION","class_name":"NachoSessionDo"},
+            {"name":"NACHO_STORAGE","bucket_name":"nacho-storage"}
+        ]
+    });
+    host.shell_responses.lock().unwrap().extend([
+        shell_ok("1.3.0"),
+        identity_response(),
+        shell_ok(&worker.to_string()),
+        shell_ok(PRIVATE),
+    ]);
+    let health =
+        json!({"ok":true,"worker_api":6,"capabilities":["account_sync_v1","device_ui_v1"]});
+    let rows = json!({"devices":[device("dev_test",true)]});
+    host.http_responses
+        .lock()
+        .unwrap()
+        .extend([http(200, health), http(200, rows)]);
+    host
+}
+
+fn denied(result: Value, reason: &str) {
+    assert_eq!(result["ok"], false);
+    assert!(result["data"].is_null());
+    assert!(result["message"].as_str().unwrap().contains(reason));
+    assert!(!result.to_string().contains(PRIVATE));
+    assert!(!result.to_string().contains("ndev_"));
+}
+
+fn no_upload(host: &FakeHost, reason: &str) {
+    denied(pair(host, action(), true, LOCAL), reason);
+    for req in host.shell_requests() {
+        for forbidden in [
+            "cf auth login",
+            "cf deploy",
+            "cf workers secrets",
+            "cf r2 objects put",
+        ] {
+            assert!(!req.command.contains(forbidden));
+        }
+    }
+    assert!(
+        host.http_requests()
+            .iter()
+            .all(|req| req["method"] == "GET")
+    );
+    assert!(host.trace.lock().unwrap().is_empty());
+}
+
+#[test]
+fn pairing_is_not_a_service_method_or_an_untrusted_ui_action() {
+    let host = fixture();
+    assert!(dispatch(&host, "show_pairing_qr", json!({})).is_err());
+    let mut forged = action();
+    forged["content_type"] = json!(LOCAL);
+    forged["caller"] = json!("host");
+    for (caller, mime) in [(false, LOCAL), (true, "application/json"), (true, "")] {
+        denied(pair(&host, forged.clone(), caller, mime), "desktop");
+    }
+    for context in [Value::Null, json!({"form_factor":"mobile"})] {
+        forged["client_context"] = context;
+        denied(pair(&host, forged.clone(), true, LOCAL), "desktop");
+    }
+    for payload in [
+        json!({}),
+        json!({"current_device_id":"dev_test","origin":"forged"}),
+    ] {
+        let mut req = action();
+        req["payload"] = payload;
+        denied(pair(&host, req, true, LOCAL), "Devices");
+    }
+    assert!(host.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn enrollment_and_stale_account_guards_precede_cli_and_http() {
+    no_upload(&FakeHost::default(), "enrollment");
+    let host = fixture();
+    let mut stale = action();
+    stale["payload"]["current_device_id"] = json!("dev_other");
+    denied(pair(&host, stale, true, LOCAL), "changed");
+    let bad = json!({"device_id":"dev_other","current_device_id":"dev_stale"});
+    assert!(dispatch(&host, "revoke_device", bad).is_err());
+    assert!(dispatch(&host, "revoke_device", json!({"device_id":{}})).is_err());
+    for (key, value, reason) in [
+        ("deployment_id", json!("b".repeat(32)), "does not match"),
+        ("account_id", Value::Null, "does not match"),
+        ("api_token", Value::Null, "enrollment"),
+    ] {
+        let mut c = json!(config());
+        c[key] = value;
+        host.store
+            .lock()
+            .unwrap()
+            .insert(("runtime_cf".into(), "config".into()), c);
+        no_upload(&host, reason);
+    }
+    assert!(host.shell_requests().is_empty());
+    assert!(host.http_requests().is_empty());
+}
+
+fn change_cli(host: &FakeHost, index: usize, edit: impl FnOnce(&mut Value)) {
+    let mut replies = host.shell_responses.lock().unwrap();
+    let stdout = &mut replies[index]["stdout"];
+    let mut body: Value = serde_json::from_str(stdout.as_str().unwrap()).unwrap();
+    edit(&mut body);
+    *stdout = json!(body.to_string());
+}
+
+#[test]
+fn pairing_checks_noninteractive_cli_identity_and_live_bindings_before_http() {
+    let old = fixture();
+    old.shell_responses.lock().unwrap()[0] = shell_ok("1.1.0");
+    no_upload(&old, "stable cf 1.x");
+    let host = fixture();
+    host.set_env("CLOUDFLARE_ACCOUNT_ID", &"b".repeat(32));
+    no_upload(&host, "does not match");
+    for (key, value, reason) in [
+        ("tokenValid", json!(false), "Sign in"),
+        ("scopes", json!(["workers:read"]), "write access"),
+        (
+            "accounts",
+            json!([{"name":"other","id":"b".repeat(32)}]),
+            "does not match",
+        ),
+    ] {
+        let host = fixture();
+        change_cli(&host, 1, |row| row[key] = value);
+        no_upload(&host, reason);
+        assert!(host.http_requests().is_empty());
+    }
+    for (key, value, reason) in [
+        (
+            "url",
+            json!(worker_url().replace("acct", "other")),
+            "does not match",
+        ),
+        ("url", json!(format!("{} extra", worker_url())), "verify"),
+        (
+            "bindings",
+            json!([{"name":"NACHO_SESSION","class_name":"NachoSessionDo"},
+             {"name":"NACHO_STORAGE","bucket_name":"wrong"}]),
+            "R2",
+        ),
+    ] {
+        let host = fixture();
+        change_cli(&host, 2, |row| row[key] = value);
+        no_upload(&host, reason);
+        assert!(host.http_requests().is_empty());
+    }
+}
+
+#[test]
+fn old_health_failed_authorization_and_revoked_devices_cannot_pair() {
+    for (index, status, body, reason) in [
+        (0, 401, json!(PRIVATE), "authentication"),
+        (0, 403, json!(PRIVATE), "denied"),
+        (0, 200, json!({"ok":true,"worker_api":5}), "Update"),
+        (
+            0,
+            200,
+            json!({"ok":true,"worker_api":6,"capabilities":["account_sync_v1"]}),
+            "Update",
+        ),
+        (1, 401, json!(PRIVATE), "active device"),
+        (
+            1,
+            200,
+            json!({"devices":[device("dev_other",true)]}),
+            "active device",
+        ),
+    ] {
+        let host = fixture();
+        host.http_responses.lock().unwrap()[index] = http(status, body);
+        no_upload(&host, reason);
+    }
+    let host = fixture();
+    let mut revoked = device("dev_test", true);
+    revoked["revoked_at_ms"] = json!(3);
+    host.http_responses.lock().unwrap()[1] = http(200, json!({"devices":[revoked]}));
+    no_upload(&host, "active device");
+}
+
+#[test]
+fn cli_failures_do_not_return_an_image_or_cli_output() {
+    for (index, exit, reason) in [
+        (0, 127, "not found"),
+        (2, 1, "Worker settings"),
+        (3, 1, "R2 write"),
+    ] {
+        let host = fixture();
+        host.shell_responses.lock().unwrap()[index] = json!({
+            "stdout":PRIVATE,"stderr":format!("permission denied: {PRIVATE}"),"exit_code":exit
+        });
+        denied(pair(&host, action(), true, LOCAL), reason);
+        assert_eq!(host.shell_requests().len(), index + 1);
+        assert!(host.trace.lock().unwrap().is_empty());
+    }
+}
+
+fn decode_image(image: &Value) -> String {
+    assert_eq!(image.as_object().unwrap().len(), 3);
+    assert_eq!(image["mime_type"], "image/png");
+    let bytes = STANDARD
+        .decode(image["data_base64"].as_str().unwrap())
+        .unwrap();
+    let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+        .read_info()
+        .unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let frame = reader.next_frame(&mut pixels).unwrap();
+    assert_eq!((frame.width, frame.height), (300, 300));
+    assert_eq!(frame.color_type, png::ColorType::Grayscale);
+    assert!(pixels.iter().all(|p| matches!(p, 0 | 255)));
+    let side = frame.width as usize;
+    let mut prepared =
+        rqrr::PreparedImage::prepare_from_greyscale(side, side, |x, y| pixels[y * side + x]);
+    let grids = prepared.detect_grids();
+    assert_eq!(grids.len(), 1);
+    let (metadata, raw) = grids[0].decode().unwrap();
+    let modules = metadata.version.to_size();
+    let first = pixels.iter().position(|&p| p == 0).unwrap();
+    let border = first / side;
+    assert_eq!(first % side, border);
+    let width = side - 2 * border;
+    assert_eq!(width % modules, 0);
+    assert!(border >= 4 * (width / modules));
+    for (y, row) in pixels.chunks_exact(side).enumerate() {
+        for (x, &p) in row.iter().enumerate() {
+            if p == 0 {
+                assert!([x, y].iter().all(|v| (border..side - border).contains(v)));
+            }
+        }
+    }
+    raw
+}
+
+fn check_proof(host: &FakeHost, code: &Value, expires: i64) {
+    let commands = host.shell_requests();
+    assert_eq!(commands.len(), 4);
+    let nonce = code["nonce"].as_str().unwrap();
+    let id = code["challenge_id"].as_str().unwrap();
+    for value in [id, nonce] {
+        assert_eq!(value.len(), 64);
+        assert!(value.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+    assert!(id != nonce);
+    assert!(!json!(commands).to_string().contains(nonce));
+    let upload = &commands[3];
+    assert!(upload.command.contains(&format!(
+        "cf r2 objects put nacho/enroll/{id} --bucket-name nacho-storage "
+    )));
+    let (account, body) = upload.stdin.as_deref().unwrap().split_once('\n').unwrap();
+    assert_eq!(account, "a".repeat(32));
+    let digest: String = Sha256::digest(nonce)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let proof: Value = serde_json::from_str(body).unwrap();
+    assert!(proof == json!({"nonce_sha256":digest,"expires_at_ms":expires}));
+}
+
+fn round_trip() -> Value {
+    let host = fixture();
+    let before = crate::release::now_ms();
+    let result = pair(&host, action(), true, LOCAL);
+    let after = crate::release::now_ms();
+    assert_eq!(result["ok"], true);
+    assert!(result["message"].is_null());
+    assert_eq!(result["data"].as_object().unwrap().len(), 1);
+    let image = &result["data"]["ephemeral_image"];
+    let expires = image["expires_at_ms"].as_i64().unwrap();
+    assert!((before..=after).contains(&(expires - 300_000)));
+    let raw = decode_image(image);
+    let code: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(code["origin"], worker_url());
+    assert!(
+        raw == format!(
+            r#"{{"origin":{},"challenge_id":{},"nonce":{}}}"#,
+            code["origin"], code["challenge_id"], code["nonce"]
+        )
+    );
+    check_proof(&host, &code, expires);
+    check_privacy(&host, &result, &code);
+    code
+}
+
+fn check_privacy(host: &FakeHost, result: &Value, code: &Value) {
+    let requests = host.http_requests();
+    assert_eq!(requests.len(), 2);
+    for (req, path) in requests.iter().zip(["/health", "/sync/devices"]) {
+        assert_eq!(req["url"], format!("{}{path}", worker_url()));
+        assert_eq!(req["method"], "GET");
+        assert!(req["body"].is_null());
+        assert!(req["headers"]["authorization"] == "Bearer ndev_test");
+        assert_eq!(req["headers"]["cache-control"], "no-cache");
+    }
+    for secret in [
+        PRIVATE,
+        "ndev_test",
+        code["nonce"].as_str().unwrap(),
+        code["challenge_id"].as_str().unwrap(),
+    ] {
+        assert!(!result.to_string().contains(secret));
+    }
+    assert!(host.trace.lock().unwrap().is_empty());
+    assert!(host.ui_actions.lock().unwrap().is_empty());
+    assert!(host.appended_events.lock().unwrap().is_empty());
+    assert_eq!(host.store.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn qr_round_trips_with_a_white_quiet_zone_and_fresh_five_minute_proof() {
+    let a = round_trip();
+    let b = round_trip();
+    assert!(a["nonce"] != b["nonce"]);
+    assert!(a["challenge_id"] != b["challenge_id"]);
+}
+
+#[test]
+fn list_and_revoke_only_forward_device_metadata_and_do_not_require_cli() {
+    let host = with_config();
+    let mut revoked = device("dev_old", false);
+    revoked["revoked_at_ms"] = json!(4);
+    let expected =
+        json!({"devices":[device("dev_test",true),revoked],"current_device_id":"dev_test"});
+    let mut rows = expected.clone();
+    rows["current_device_id"] = json!("dev_wrong");
+    rows["device_token"] = json!(PRIVATE);
+    rows["devices"][0]["token_hash"] = json!(PRIVATE);
+    rows["devices"][1]["device_token"] = json!(PRIVATE);
+    host.http_responses.lock().unwrap().extend([
+        http(200, rows),
+        http(200, json!({"ok":true,"device_token":PRIVATE})),
+    ]);
+    let listed = dispatch(&host, "list_devices", json!({})).unwrap();
+    assert!(listed == expected);
+    let revoke = json!({"current_device_id":"dev_test","device_id":"dev_old","other":PRIVATE});
+    assert!(dispatch(&host, "revoke_device", revoke).unwrap() == json!({"ok":true}));
+    let requests = host.http_requests();
+    assert_eq!(
+        requests[1]["url"],
+        format!("{}/sync/devices/revoke", worker_url())
+    );
+    let body: Value = serde_json::from_str(requests[1]["body"].as_str().unwrap()).unwrap();
+    assert!(body == json!({"device_id":"dev_old"}));
+    assert!(host.shell_requests().is_empty());
+}
