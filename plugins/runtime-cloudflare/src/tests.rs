@@ -451,6 +451,9 @@ mod tests_cli;
 #[path = "tests_devices.rs"]
 mod tests_devices;
 
+#[path = "tests_decisions.rs"]
+mod tests_decisions;
+
 #[path = "tests_updates.rs"]
 mod tests_updates;
 

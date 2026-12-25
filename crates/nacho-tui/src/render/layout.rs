@@ -34,7 +34,22 @@ pub fn render<'a>(ctx: &mut RenderCtx<'a>, node: &'a UiNode, area: Rect, buf: &m
         return;
     }
     match node {
-        UiNode::Box { style, children } => render_box(ctx, style, children, area, buf),
+        UiNode::Box { style, children } => {
+            if let Some(form) = style.local_form.as_deref()
+                && let Some(page) = ctx.state.forms.render(form, children)
+            {
+                let mut local = RenderCtx {
+                    palette: ctx.palette,
+                    state: ctx.state,
+                    overlays: Vec::new(),
+                    italic: ctx.italic,
+                    parent_bg: ctx.parent_bg,
+                };
+                render_box(&mut local, style, &page, area, buf);
+            } else {
+                render_box(ctx, style, children, area, buf);
+            }
+        }
         UiNode::Clickable { .. } => render_clickable(ctx, node, area, buf),
         UiNode::Scroll { .. } => render_scroll_node(ctx, node, area, buf),
         UiNode::SplitPane {

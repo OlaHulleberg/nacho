@@ -3,6 +3,7 @@ import { leaveSurface, previewMotion } from "./motion.js";
 import { renderLayoutNode } from "./layout.js";
 import { renderContentNode, syncPlayback } from "./content.js";
 import { renderControlNode } from "./controls.js";
+import { bindForm } from "./forms.js";
 import { renderDropdown } from "./dropdown.js";
 import { renderComposer } from "./composer.js";
 
@@ -340,6 +341,9 @@ export function renderNode(node, ctx) {
       const next = preview.project(node);
       if (next) node = next;
     }
+  }
+  if (node.type === "box" && node.style?.local_form) {
+    ({ node, ctx } = bindForm(node, node.style.local_form, ctx));
   }
   const key = nodeKey(node);
   const previous = ctx.draftScope;

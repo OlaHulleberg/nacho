@@ -153,7 +153,15 @@ impl NachoApp {
         .detach();
     }
 
-    pub fn dispatch_ui_action(&mut self, req: UiActionReq, cx: &mut Context<Self>) {
+    pub fn dispatch_ui_action(&mut self, mut req: UiActionReq, cx: &mut Context<Self>) {
+        if req.service == nacho_contracts::ui::LOCAL_FORM {
+            cx.notify();
+            match self.forms.handle(&req) {
+                Ok(Some(submission)) => req = submission,
+                Ok(None) => return,
+                Err(message) => return self.push_toast(message, true, cx),
+            }
+        }
         self.dispatch_with_drafts(req, Vec::new(), cx);
     }
 
@@ -167,6 +175,7 @@ impl NachoApp {
         self.ephemeral.clear(cx);
         let handled = self.try_handle_client_action(&req, cx);
         let Some(transport) = self.backend().filter(|_| !handled) else {
+            self.forms.finish(&req.surface_id);
             self.finish_submissions(drafts, false);
             return;
         };
@@ -246,6 +255,7 @@ impl NachoApp {
     }
 
     fn finish_dispatched_action(&mut self, done: ActionCompletion, cx: &mut Context<Self>) {
+        self.forms.finish(&done.surface_id);
         #[cfg(feature = "desktop")]
         self.voice.action_finished(&done.surface_id, done.accepted);
         self.pending_actions.remove(&done.surface_id);

@@ -160,6 +160,14 @@ Archiving a thread doesn't delete files. A fork that includes the attachment sha
 
 For a rejected input, an action may return `ok: false` with a `message` and `data.invalid_field` naming one submitted field. Web shows the error inline until the next edit if the unmasked field still has the rejected value. Other clients display the message through their usual feedback.
 
+### Local multi-step forms
+Set `style.local_form` on a keyed box to keep edits and navigation in the client. Supply unique `next_id` and `back_id` button IDs, a `submit` action target, a zero-based `initial` index and an ordered `pages` array. Each page has an `id`, an `input` and its own `children`. Put the initial page's children directly in the box instead, with working server actions for older clients. Reuse the navigation IDs on every page.
+
+- `choice`: provide `multiple`, `min`, optional `max`, and `options` with a clickable `id`, submitted `value` and initial `selected` flag. Use a choice action preview for the alternate selected/unselected appearance. One single-choice option may include a `text_input` node to collect a custom, nonempty answer in place of its value. An optional `count_key` identifies a box containing one rich-text selection count.
+- `text`: provide `field_id`, `value`, `required` and optional `max_length`. Bind the field to the Next button and set its Enter action.
+
+Only the last step dispatches `submit`. Its payload includes `answers` in page order, each with `step_id` and either `selected` (option values in display order) or `text` (trimmed, or null). Validate the entire submission in the service. Drafts are client-side, not saved to the host on each edit. Pair the submit target with `exit` for immediate dismissal and rollback on rejection.
+
 ### `NodeStyle` & Enum Values
 - `axis`: `"vertical"` (default) | `"horizontal"`
 - `hover_timestamp_ms`: optional Unix milliseconds on a box or clickable. Desktop and web show the viewer's local date and time alongside controls when a box has a direct horizontal child with a matching `reveal_on_hover_group`. Other timed blocks use a tooltip. Nested blocks can supply their own time; disclosure headers keep their icon labels and action buttons keep their tooltips.

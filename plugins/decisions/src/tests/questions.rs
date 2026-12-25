@@ -126,3 +126,50 @@ fn choice_and_final_exit_previews_do_not_answer_the_question() {
     assert!(host.replies.lock().unwrap().is_empty());
     assert_eq!(submit(&host)["ok"], false);
 }
+
+#[test]
+fn local_custom_answer_reaches_blocked_request_once() {
+    use nacho_contracts::ui::{Forms, LOCAL_FORM, LocalForm, UiNode, find_ui_node};
+
+    let host = DecisionHost::default();
+    ask(&host, "blocking");
+    let surface = render(&host, "composer_top");
+    let card = &surface["root"]["children"][0]["children"][0];
+    let form: LocalForm = serde_json::from_value(card["style"]["local_form"].clone()).unwrap();
+    let children: Vec<UiNode> = serde_json::from_value(card["children"].clone()).unwrap();
+    let mut forms = Forms::default();
+    forms.render(&form, &children).unwrap();
+    let mut req = UiActionReq {
+        surface_id: "decision-option-question-demo-q0-".into(),
+        plugin_id: form.next_id.clone(),
+        service: LOCAL_FORM.into(),
+        action_id: "q0".into(),
+        payload: Value::Null,
+    };
+    assert!(forms.handle(&req).unwrap().is_none());
+    let view = forms.render(&form, &children).unwrap();
+    let field = view
+        .iter()
+        .find_map(|node| {
+            find_ui_node(node, &|item| match item {
+                UiNode::TextInput {
+                    field_id, service, ..
+                } if service == LOCAL_FORM => Some(field_id.clone()),
+                _ => None,
+            })
+        })
+        .unwrap();
+    assert_eq!(field, "decision-question-demo-q0");
+    req.surface_id = field;
+    req.payload = json!({"text":" "});
+    assert!(forms.handle(&req).is_err());
+    assert!(host.replies.lock().unwrap().is_empty());
+    req.payload = json!({"text":" Next week "});
+    let submit = forms.handle(&req).unwrap().unwrap();
+    assert!(forms.handle(&req).unwrap().is_none());
+    let result = ui_action(&host, &submit.action_id, submit.payload);
+    assert_eq!(result["ok"], true);
+    let replies = host.replies.lock().unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["answers"], json!({"q0": "Next week"}));
+}

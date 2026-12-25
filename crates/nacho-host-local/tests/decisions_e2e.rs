@@ -386,6 +386,9 @@ async fn ask_user_questionnaire_flows_through_for_you_and_resumes_loop()
     verify_resolved(&kernel).await
 }
 
+#[path = "decisions/local_form.rs"]
+mod local_form;
+
 #[derive(serde::Deserialize)]
 struct ListDecisionsResp {
     #[serde(default)]

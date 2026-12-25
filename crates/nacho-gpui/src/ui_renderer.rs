@@ -74,6 +74,7 @@ pub fn render_ui_root(
         content.children(drawer).into_any_element(),
         &panes,
     );
+    rctx.app.forms.end_frame();
     (content, rctx.overlays.unwrap_or_default())
 }
 

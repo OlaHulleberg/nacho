@@ -38,6 +38,7 @@
  * @typedef {{
  *   image_patch_atlas?: ImagePatchAtlas,
  *   lightbox_group?: boolean,
+ *   local_form?: LocalForm,
  *   key?: string, layout_transition?: {duration_ms: number, on_action?: string}, submit_preview?: SubmitPreview,
  *   compact_pane?: { primary_selection?: string },
  *   action_preview?: { kind: "navigate", on: ActionMatch[], placeholder: UiNode } | { kind: "choice", group?: string, alternate: UiNode }
@@ -57,6 +58,12 @@
  *   drag?: DragSpec, drop?: DropSpec, resize_width?: WidthResize,
  *   font_family?: "sans" | "serif" | "mono", italic?: boolean, change_action?: string,
  * }} NodeStyle
+ *
+ * @typedef {{ id: string, value: string, selected: boolean, text_input?: TextInputNode }} FormOption
+ * @typedef {{ type: "choice", multiple: boolean, min: number, max: number | null, options: FormOption[], count_key: string | null }} ChoiceInput
+ * @typedef {{ type: "text", field_id: string, value: string, required: boolean, max_length: number | null } | ChoiceInput} FormInput
+ * @typedef {{ id: string, input: FormInput, children?: UiNode[] }} FormPage
+ * @typedef {{ next_id: string, back_id: string, submit: UiActionTarget, initial: number, pages: FormPage[] }} LocalForm
  *
  * @typedef {{ pinned?: boolean, action_id?: string, payload?: unknown }} DropdownPin
  *

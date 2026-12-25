@@ -1,5 +1,6 @@
 mod canvas;
 mod client;
+mod form;
 mod nodes;
 mod patch;
 mod preview;
@@ -8,6 +9,7 @@ mod suggest;
 
 pub use canvas::*;
 pub use client::*;
+pub use form::*;
 pub use nodes::*;
 pub use patch::*;
 pub use preview::*;
