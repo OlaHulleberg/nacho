@@ -408,6 +408,10 @@ pub(crate) async fn next_step<H: Host>(
     Ok(record)
 }
 
+pub(crate) fn can_dismiss_question(record: &DecisionRecord) -> bool {
+    record.request.tool.is_some() || crate::external::is_external(record)
+}
+
 pub(crate) async fn resolve_decision<H: Host>(
     host: &H,
     request_id: &str,
@@ -427,7 +431,7 @@ pub(crate) async fn resolve_decision<H: Host>(
             resolve_approval(host, context, actions, action_id).await
         }
         DecisionKind::Questionnaire { .. }
-            if (record.request.tool.is_some() || crate::external::is_external(&record))
+            if can_dismiss_question(&record)
                 && answers.is_empty()
                 && matches!(action_id.as_deref(), Some("cancel" | "decline")) =>
         {

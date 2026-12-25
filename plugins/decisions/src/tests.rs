@@ -327,6 +327,7 @@ fn select(host: &DecisionHost, request_id: &str, step_id: &str, option_id: &str)
     )
 }
 
+mod cards;
 mod questions;
 
 #[test]
@@ -377,78 +378,4 @@ fn dismissing_one_question_resumes_only_its_bound_tool_once() {
         assert_eq!(calls[0]["result"]["ok"], false);
         assert!(host.sent_threads.lock().unwrap().is_empty());
     }
-}
-
-#[test]
-fn external_approvals_resolve_only_the_bound_request_without_running_a_followup() {
-    let host = DecisionHost::default();
-    let call = |session: &str, request: &str, action: &str| {
-        run(api::dispatch(
-            &host,
-            services::DECISIONS,
-            "external",
-            json!({"session_id":session,"params":{"action":action,"request_id":request,"dialog":{
-            "title":"Tool approval","summary":"Edit notes","kind":{"kind":"approval","actions":[
-                {"id":"always","style":"primary","label":"Allow Always"},
-                {"id":"once","style":"secondary","label":"Allow Once"},
-                {"id":"deny","accepted":false,"label":"Decline"}]}}}}),
-        ))
-    };
-    assert_eq!(call("s1", "wire1", "create").unwrap()["status"], "pending");
-    assert!(call("s2", "wire1", "status").is_err());
-    assert_eq!(call("s1", "wire1", "create").unwrap()["status"], "pending");
-    run(api::dispatch(
-        &host,
-        services::DECISIONS,
-        "resolve",
-        json!({"request_id":"external-wire1","action_id":"always"}),
-    ))
-    .unwrap();
-    assert_eq!(
-        call("s1", "wire1", "status").unwrap()["action_id"],
-        "always"
-    );
-    call("s1", "wire2", "create").unwrap();
-    assert_eq!(
-        call("s1", "wire2", "cancel").unwrap()["status"],
-        "cancelled"
-    );
-    assert!(host.sent_threads.lock().unwrap().is_empty());
-    assert!(host.handler_calls.lock().unwrap().is_empty());
-}
-
-#[test]
-fn external_questions_allow_explicit_dismissal_without_answering_other_requests() {
-    let host = DecisionHost::default();
-    let call = |request: &str, action: &str| {
-        run(api::dispatch(
-            &host,
-            services::DECISIONS,
-            "external",
-            json!({"session_id":"s1","params":{"action":action,"request_id":request,"dialog":{
-            "title":"Question","kind":{"kind":"questionnaire","steps":[
-                {"id":"q","title":"Choose","input":{"type":"text"}}]}}}}),
-        ))
-        .unwrap()
-    };
-    assert_eq!(call("other", "create")["status"], "pending");
-    for (action, status) in [("cancel", "cancelled"), ("decline", "rejected")] {
-        assert_eq!(call(action, "create")["status"], "pending");
-        let resolve = |choice: &str| {
-            run(api::dispatch(
-                &host,
-                services::DECISIONS,
-                "resolve",
-                json!({"request_id":format!("external-{action}"),"action_id":choice}),
-            ))
-        };
-        assert!(resolve("answer").is_err());
-        assert_eq!(resolve(action).unwrap()["status"], status);
-        assert!(resolve(action).is_err());
-        assert_eq!(call(action, "status")["status"], status);
-        assert_eq!(call("other", "status")["status"], "pending");
-    }
-    assert!(host.loop_resolutions.lock().unwrap().is_empty());
-    assert!(host.sent_threads.lock().unwrap().is_empty());
-    assert!(host.handler_calls.lock().unwrap().is_empty());
 }

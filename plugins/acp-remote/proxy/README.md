@@ -39,6 +39,7 @@ Send an authenticated `POST /v1/sessions/{id}/steer` with `{session_id, turn_id,
 When Decisions is available, Nacho opts into `question_mode: "interactive"` for a turn. The proxy sends `question` and `question_closed` events to the existing questionnaire UI. A completed asynchronous message is committed as its own assistant segment even in text-only mode. It does not end the turn.
 
 - Async questions use normal follow-up steering (or queue when the turn has finished). Users can pick a suggestion or write their own answer.
+- **Decline** dismisses just that card. A blocking question gets an empty answer map, an asynchronous one queues nothing, and a form declines without submitting draft fields.
 - Server input requests use the same authenticated steering route with the question ID, empty prompt, and an `answers` map. The proxy checks the active session, turn, and question keys, then answers the original RPC rather than sending a new prompt. Resolution, timeout, and turn teardown clear pending requests. Secret inputs are not supported by the durable inbox.
 
 ## Context compaction

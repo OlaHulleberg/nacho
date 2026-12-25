@@ -144,7 +144,19 @@ fn dismissed_blocking_question_releases_peer_but_followup_stays_silent() {
                 json!({"request_id":"question-demo","action_id":action}),
             ))
         };
-        let result = dismiss().unwrap();
+        let result = if action == "decline" {
+            let button = super::cards::card_action(
+                &host,
+                "question-demo",
+                "Decline",
+                nacho_contracts::ui::ButtonVariant::Ghost,
+            );
+            let response = ui_action(&host, &button.action_id, button.payload);
+            assert_eq!(response["ok"], true);
+            response["data"].clone()
+        } else {
+            dismiss().unwrap()
+        };
         assert_eq!(
             result["status"],
             if action == "cancel" {
