@@ -150,6 +150,8 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
             let _sync = if matches!(
                 action,
                 "sync_now"
+                    | "show_pairing_qr"
+                    | "revoke_device"
                     | "deploy_new_account"
                     | "enroll_existing_account"
                     | "confirm_deploy"
@@ -174,7 +176,8 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
             let session_to_clear = session_for_invalidation(method, &value);
             let clear_all = method == "sign_out" || method == "sleep_all";
             let host = ContextHost { ctx };
-            let output = api::dispatch(&host, service, method, value)
+            let local_ui = api::local_ui(caller.is_host(), &input.content_type);
+            let output = api::dispatch(&host, service, method, value, local_ui)
                 .await
                 .map_err(kernel_error)?;
             if clear_all {

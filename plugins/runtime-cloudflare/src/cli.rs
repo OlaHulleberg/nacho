@@ -139,6 +139,9 @@ cf auth login --browser --no-device --force --use-keyring"#
                 Self::Deploy(..) => {
                     "Cloudflare prebuilt deployment failed. Check Worker permissions and account settings."
                 }
+                Self::Challenge(..) => {
+                    "Could not upload the enrollment proof. Check R2 write access to nacho-storage."
+                }
                 _ => "Cloudflare inventory unavailable.",
             },
         };
@@ -213,7 +216,7 @@ pub(crate) fn finish_output(
     if matches!(command, Command::Version) && !supported_version(result.stdout.trim()) {
         return Err(HostError::new(
             "cloudflare_version",
-            "Install a stable cf 1.x release (1.2.0 or later) to deploy this Worker.",
+            "Install a stable cf 1.x release (1.2.0 or later) and retry.",
         ));
     }
     if matches!(command, Command::Deploy(..)) {

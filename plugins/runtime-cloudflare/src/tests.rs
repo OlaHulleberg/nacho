@@ -432,7 +432,7 @@ fn with_shell(responses: Vec<Value>) -> FakeHost {
 }
 
 fn dispatch(host: &FakeHost, method: &str, input: Value) -> Result<Value, HostError> {
-    block_on(api::dispatch(host, SERVICE, method, input))
+    block_on(api::dispatch(host, SERVICE, method, input, false))
 }
 
 #[test]
@@ -447,6 +447,9 @@ fn unsafe_attachment_routes_never_send_device_credentials() {
 
 #[path = "tests_cli.rs"]
 mod tests_cli;
+
+#[path = "tests_devices.rs"]
+mod tests_devices;
 
 #[path = "tests_updates.rs"]
 mod tests_updates;
