@@ -761,6 +761,7 @@ fn render_startup(
                 }),
             ),
         );
+        card = card.children(app.session_action());
     } else {
         card = card.child(div().text_xs().text_color(palette.muted).child(
             if app.refresh.applied_gen > 0 {
@@ -779,5 +780,4 @@ fn render_startup(
         .text_color(palette.text)
         .p_6()
         .child(card)
-        .children(app.session_action())
 }
