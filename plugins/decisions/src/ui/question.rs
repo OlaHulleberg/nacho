@@ -227,6 +227,11 @@ fn footer(record: &DecisionRecord, step: &DecisionStep, ready: bool, label: &str
         actions.push(button(record, step, "Back", "previous_step", true));
     }
     actions.push(button(record, step, label, "next_step", ready));
+    let mut children = vec![context(record)];
+    if resolve::can_dismiss_question(record) {
+        children.push(decline_button(record));
+    }
+    children.push(line(6, actions));
     boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -234,8 +239,25 @@ fn footer(record: &DecisionRecord, step: &DecisionStep, ready: bool, label: &str
             align: Some(Align::Start),
             ..Default::default()
         },
-        vec![context(record), line(6, actions)],
+        children,
     )
+}
+
+fn decline_button(record: &DecisionRecord) -> UiNode {
+    UiNode::ActionButton {
+        id: format!("decision-decline-{}", record.id),
+        label: Some("Decline".to_owned()),
+        icon: None,
+        tooltip: None,
+        variant: ButtonVariant::Ghost,
+        service: services::DECISIONS.to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "resolve".to_owned(),
+        payload: json!({ "request_id": record.id, "action_id": "decline" }),
+        field_ids: Vec::new(),
+        disabled: record.status == DecisionStatus::Dispatching,
+        loading: false,
+    }
 }
 
 fn requirements(input: &DecisionInput, count: usize) -> (String, bool) {

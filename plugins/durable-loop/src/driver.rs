@@ -658,13 +658,20 @@ pub(crate) async fn on_failure<H: Host>(
     error_code: Option<&str>,
 ) -> Result<(), HostError> {
     crate::followups::steering::release(host, &checkpoint.session_id, checkpoint.turn_id).await?;
-    let event = json!({"role": "system", "content": error});
+    let mut event = json!({"role": "system", "content": error});
+    if let Some(stop) = &checkpoint.stop {
+        event["stop"] = json!(stop);
+        event["turn_id"] = json!(checkpoint.turn_id);
+    }
     store::append(host, &checkpoint.session_id, "error", event).await?;
     let mut payload = json!({
         "session_id": &checkpoint.session_id,
         "turn_id": checkpoint.turn_id,
         "error": error
     });
+    if let Some(stop) = &checkpoint.stop {
+        payload["stop"] = json!(stop);
+    }
     if let Some(code) = error_code.map(str::trim).filter(|code| !code.is_empty()) {
         payload["error_code"] = json!(code);
     }
@@ -947,10 +954,15 @@ pub(crate) async fn cancelled<H: Host>(
     host: &H,
     checkpoint: &mut LoopCheckpoint,
 ) -> Result<(), HostError> {
-    let previous = matches!(checkpoint.phase, LoopPhase::PendingExternal { .. })
-        .then(|| checkpoint.clone());
+    let previous =
+        matches!(checkpoint.phase, LoopPhase::PendingExternal { .. }).then(|| checkpoint.clone());
     crate::followups::steering::finish(host, checkpoint).await?;
     machine::set_completed(checkpoint, "Stopped.");
+    checkpoint.stop = Some(nacho_contracts::agent::TurnStop {
+        reason: "cancelled".into(),
+        message: "Stopped.".into(),
+        retryable: false,
+    });
     if let Some(previous) = previous {
         if !store::commit_external(host, &previous, checkpoint).await? {
             return Ok(());
@@ -958,9 +970,17 @@ pub(crate) async fn cancelled<H: Host>(
     } else {
         store::save(host, checkpoint).await?;
     }
+    emit_cancelled(host, checkpoint).await
+}
+
+pub(crate) async fn emit_cancelled<H: Host>(
+    host: &H,
+    checkpoint: &LoopCheckpoint,
+) -> Result<(), HostError> {
     store::clear_stream(host, &checkpoint.session_id).await;
     store::clear_steer(host, &checkpoint.session_id).await;
     let payload = json!({
+        "stop":&checkpoint.stop,
         "session_id": &checkpoint.session_id,
         "turn_id": checkpoint.turn_id,
         "answer": "Stopped."

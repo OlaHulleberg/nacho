@@ -59,8 +59,14 @@ pub(crate) async fn deliver(
     tool: &DecisionToolBinding,
     mode: QuestionDelivery,
 ) -> Result<(), HostError> {
-    if record.status != DecisionStatus::Resolved {
-        return Ok(());
+    match record.status {
+        DecisionStatus::Resolved => {}
+        DecisionStatus::Cancelled | DecisionStatus::Rejected
+            if mode == QuestionDelivery::Blocking =>
+        {
+            return reply(host, tool, BTreeMap::new()).await;
+        }
+        _ => return Ok(()),
     }
     let DecisionKind::Questionnaire { steps, .. } = &record.request.kind else {
         return Err(HostError::new(

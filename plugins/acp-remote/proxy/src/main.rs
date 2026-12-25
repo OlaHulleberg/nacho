@@ -1,13 +1,19 @@
 mod acp_auth;
+mod acp_events;
 mod agent_session;
 mod acp_stdio;
 mod auth;
 mod auth_parse;
 mod batch;
+mod claude_events;
 mod cli_stream;
+mod codex_events;
 mod compaction;
 mod complete;
+mod decisions;
 mod drain;
+mod forms;
+mod inbox;
 mod integrations;
 mod integrations_parse;
 mod models;
@@ -16,16 +22,22 @@ mod persistent_cli;
 mod probe_cache;
 mod probe_pool;
 mod readiness;
+mod replay;
+mod requests;
+mod session_server;
 mod standby_pool;
 mod state;
 mod steering;
-mod session_server;
+#[cfg(test)]
+mod tests;
 mod thread_rpc;
+mod transcript;
+mod turn;
 mod usage;
 mod usage_parse;
 mod version;
-#[cfg(test)]
-mod tests;
+mod vibe_events;
+mod vibe_patch;
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -53,7 +65,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::state::ProxyState;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const PROXY_API: u32 = 19;
+const PROXY_API: u32 = 20;
 const BUILD_ID: &str = match option_env!("NACHO_ACP_BUILD_ID") {
     Some(value) => value,
     None => concat!("local-", env!("CARGO_PKG_VERSION")),
@@ -236,7 +248,7 @@ async fn run_turn_stream(state: ProxyState, submission: operations::Submission) 
     let operation = if let Some(id) = submission.operation_id {
         match state.operations.access(id.clone(), Some(&req)).await {
             Ok(operations::Entry::New(sender)) => Some((id, sender)),
-            Ok(entry) => return operations::replay(entry),
+            Ok(entry) => return operations::replay(entry, submission.replay_events),
             Err(code) => return code.into_response(),
         }
     } else {
@@ -250,7 +262,8 @@ async fn run_turn_stream(state: ProxyState, submission: operations::Submission) 
         let reader = access.prepare(&task_state, &req.harness, false).await;
         let (frame_tx, frame_rx) = mpsc::unbounded_channel::<Value>();
         let (activity_tx, mut activity_rx) = watch::channel(0_u64);
-        let forwarder = spawn_frame_forwarder(frame_rx, activity_tx, tx.clone());
+        let relay = replay::Forwarder::new(operation.clone(), task_state.operations.clone(), &req);
+        let forwarder = tokio::spawn(relay.run(frame_rx, activity_tx, tx.clone()));
         let run = async {
             reader.as_ref().map_err(Clone::clone)?;
             run_harness(&task_state, &req, &frame_tx, cancel_rx).await
@@ -261,33 +274,18 @@ async fn run_turn_stream(state: ProxyState, submission: operations::Submission) 
             run.await
         };
         drop(frame_tx);
-        let _ = forwarder.await;
-        finish_turn(&task_state, &req, operation, outcome, &tx).await;
+        let draft = forwarder.await.unwrap_or_default();
+        finish_turn(&task_state, &req, operation, draft.finish(outcome), &tx).await;
         drop(reader);
     });
     sse_response(rx)
 }
 
-fn spawn_frame_forwarder(
-    mut frames: mpsc::UnboundedReceiver<Value>,
-    activity: watch::Sender<u64>,
-    tx: mpsc::UnboundedSender<Value>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut sequence = 0_u64;
-        while let Some(frame) = frames.recv().await {
-            let _ = tx.send(frame);
-            sequence = sequence.wrapping_add(1);
-            let _ = activity.send(sequence);
-        }
-    })
-}
-
 async fn run_operation_with_idle_timeout(
-    run: impl Future<Output = Result<String, String>>,
+    run: impl Future<Output = crate::turn::Outcome>,
     activity: &mut watch::Receiver<u64>,
     timeout: Duration,
-) -> Result<String, String> {
+) -> crate::turn::Outcome {
     let mut run = std::pin::pin!(run);
     loop {
         let idle = tokio::time::sleep_until(tokio::time::Instant::now() + timeout);
@@ -313,27 +311,25 @@ async fn run_operation_with_idle_timeout(
 async fn finish_turn(
     state: &ProxyState,
     req: &AcpProxyTurnReq,
-    operation: Option<(String, watch::Sender<Option<Value>>)>,
-    outcome: Result<String, String>,
+    operation: Option<(String, replay::Sender)>,
+    outcome: turn::Outcome,
     tx: &mpsc::UnboundedSender<Value>,
 ) {
     let ext_id = state.external_id(&req.session_id).await;
-    let final_frame = match outcome {
-        Ok(answer) => json!({
-            "type": "done",
-            "answer": answer,
-            "external_session_id": ext_id,
-        }),
-        Err(message) => json!({
-            "type": "error",
-            "message": message,
-            "external_session_id": ext_id,
-        }),
+    let mut final_frame = match outcome {
+        Ok(reply) => reply.frame(),
+        Err(message) if message == "turn cancelled" => {
+            turn::Reply::from_reason(String::new(), "cancelled").frame()
+        }
+        Err(message) => json!({"type":"error", "message":message}),
     };
+    final_frame["external_session_id"] = json!(ext_id);
     state.clear_turn(req).await;
     let frame = if let Some((id, sender)) = operation {
+        final_frame["operation_id"] = json!(id);
+        final_frame["turn_id"] = json!(req.turn_id);
         let frame = state.operations.finish(id, final_frame).await;
-        let _ = sender.send(Some(frame.clone()));
+        sender.send_modify(|history| history.finish(frame.clone()));
         frame
     } else {
         final_frame
@@ -346,7 +342,7 @@ async fn run_harness(
     req: &AcpProxyTurnReq,
     tx: &mpsc::UnboundedSender<Value>,
     cancel: oneshot::Receiver<()>,
-) -> Result<String, String> {
+) -> crate::turn::Outcome {
     if req.harness.launch.agent_only.is_some()
         && (req.ephemeral || req.harness.disable_default_tools || req.session_id.trim().is_empty())
     {
@@ -360,7 +356,9 @@ async fn run_harness(
     }
     match req.harness.protocol {
         AcpProtocol::AcpStdio => acp_stdio::run_acp_stdio(state, req, tx, cancel).await,
-        AcpProtocol::CliJsonStream if !req.audio.is_empty() => Err("Audio is not supported by this CLI".into()),
+        AcpProtocol::CliJsonStream if !req.audio.is_empty() => {
+            Err("Audio is not supported by this CLI".into())
+        }
         AcpProtocol::CliJsonStream => cli_stream::run_cli_stream(state, req, tx, cancel).await,
         AcpProtocol::JsonRpcThreadStream => {
             thread_rpc::run_thread_rpc(state, req, tx, cancel).await

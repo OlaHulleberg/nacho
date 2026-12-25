@@ -640,6 +640,11 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
         Err(_) if was_cancelled => {
             emit_updated(host).await?;
             encode(&TurnRes {
+                stop: Some(nacho_contracts::agent::TurnStop {
+                    reason: "cancelled".into(),
+                    message: "Stopped.".into(),
+                    retryable: false,
+                }),
                 session_id: request.session_id,
                 turn_id: 0,
                 step: 0,

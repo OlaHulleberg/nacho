@@ -8,6 +8,8 @@ use super::tool_icons::{self, Icon};
 use super::{ToolIndex, ToolResult, execution};
 
 pub(super) fn tool_call(event: &SessionEvent, tools: &ToolIndex) -> UiNode {
+    let revised = revised_call(event, tools);
+    let event = revised.as_ref().unwrap_or(event);
     let name = tool_name(event);
     let id = if execution::is_exec(name) {
         execution::card_id(event)
@@ -26,8 +28,13 @@ pub(super) fn tool_call(event: &SessionEvent, tools: &ToolIndex) -> UiNode {
         children.push(preview);
     }
     children.extend(tool_body(event, name, result));
+    if event.payload["source"] == "external" {
+        children.extend(activity_details(event, &id, result.is_none()));
+    }
     let (icon, title) = header(event, name, result);
-    let subtitle = tool_subtitle(event, name, result).filter(|text| *text != title);
+    let subtitle = tool_subtitle(event, name, result)
+        .or_else(|| event.payload["progress"].as_str().map(str::to_owned))
+        .filter(|text| *text != title);
     let collapsible = UiNode::Collapsible {
         id: id.clone(),
         title,
@@ -41,6 +48,10 @@ pub(super) fn tool_call(event: &SessionEvent, tools: &ToolIndex) -> UiNode {
     };
     let collapsible = super::stamp(event, collapsible);
     let links = spawned_thread_links(name, result, &id);
+    with_links(collapsible, links)
+}
+
+fn with_links(collapsible: UiNode, links: Vec<UiNode>) -> UiNode {
     if links.is_empty() {
         return collapsible;
     }
@@ -63,6 +74,43 @@ pub(super) fn tool_call(event: &SessionEvent, tools: &ToolIndex) -> UiNode {
             ),
         ],
     )
+}
+
+fn revised_call(event: &SessionEvent, tools: &ToolIndex) -> Option<SessionEvent> {
+    tools.revisions.get(&event.seq).map(|fields| {
+        let mut updated = event.clone();
+        for (&key, &value) in fields {
+            updated.payload[key] = value.clone();
+        }
+        if let Some(text) = tools.streamed.get(&event.seq) {
+            updated.payload["output"] = json!(text);
+        }
+        updated
+    })
+}
+
+fn activity_details(event: &SessionEvent, id: &str, live: bool) -> Vec<UiNode> {
+    let mut nodes = Vec::new();
+    let v = &event.payload;
+    let images = [&v["content"], &v["output"], &v["output"]["content"]];
+    for (i, b) in images
+        .into_iter()
+        .find_map(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if let Some(image) = super::activity::image(&format!("{id}-image-{i}"), b) {
+            nodes.push(image);
+        }
+    }
+    if live && let Some(text) = v["output"].as_str().filter(|s| !s.is_empty()) {
+        nodes.push(UiNode::Code {
+            value: text.into(),
+            language: None,
+        });
+    }
+    nodes
 }
 
 fn tool_body(event: &SessionEvent, name: &str, result: Option<&ToolResult>) -> Vec<UiNode> {

@@ -131,24 +131,26 @@ pub(crate) async fn handle_event<H: Host>(
     if topic == topics::UI_UPDATED {
         return handle_ui_updated(host, &payload).await;
     }
-    if topic == topics::AGENT_CANCEL_REQUESTED {
-        if let Some(session_id) = payload
-            .get("session_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            && let Some(turn_id) = crate::operation::active_turn(host, session_id).await
-            && payload["turn_id"].as_u64().is_none_or(|id| id == turn_id)
-        {
-            let input = json!({ "session_id": session_id, "turn_id": turn_id });
-            let _ = dispatch(host, services::ACP_REMOTE, "cancel_session", input).await;
-        }
-        return Ok(());
-    }
     if cloud::selected(host).await? {
         return Ok(());
     }
     updates::handle_event(host, topic, payload).await
+}
+
+pub(crate) async fn forward_cancel(host: &impl Host, payload: Value) {
+    if let Some(session_id) = payload["session_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        && let Some(turn_id) = crate::operation::active_turn(host, session_id).await
+        && payload["turn_id"].as_u64().is_none_or(|id| id == turn_id)
+    {
+        let req = CancelSession {
+            session_id: session_id.to_owned(),
+            turn_id: Some(turn_id),
+        };
+        let _ = cancel_session(host, req).await;
+    }
 }
 
 async fn handle_ui_updated<H: Host>(host: &H, payload: &Value) -> Result<(), HostError> {
@@ -687,16 +689,7 @@ async fn run_external_turn<H: Host>(
     } else {
         None
     };
-    let mut grant = match crate::grant::acquire(host, &req.session_id, Some(&harness_key)).await {
-        Ok(grant) => grant,
-        Err(err) => {
-            if let Some(receipt) = pending {
-                receipt.revoke(host).await;
-                receipt.release(host).await;
-            }
-            return Err(err);
-        }
-    };
+    let mut grant = crate::grant::acquire(host, &req.session_id, Some(&harness_key)).await?;
     let initial_endpoint = grant.endpoint.clone();
     let result = run_granted_turn(host, req, &mut grant, pending, &harness_key).await;
     crate::grant::release(host, grant.ticket).await;
@@ -757,7 +750,11 @@ async fn execute_granted_turn<H: Host>(
         (receipt, outcome)
     };
     active_receipt
-        .finish(host, &proxy_req.session_id, turn_result.is_ok())
+        .finish(
+            host,
+            &proxy_req.session_id,
+            turn_result.as_ref().is_ok_and(|res| res.stop.is_none()),
+        )
         .await;
     turn_result
 }
@@ -987,7 +984,12 @@ async fn finalize_external_turn<H: Host>(
 ) -> Result<Value, HostError> {
     match turn_result {
         Ok(outcome) => {
-            if auth::looks_like_turn_answer_auth_error(&outcome.answer) {
+            if auth::looks_like_turn_answer_auth_error(&outcome.answer)
+                || outcome
+                    .stop
+                    .as_ref()
+                    .is_some_and(|s| auth::looks_like_auth_error(&s.message))
+            {
                 auth::mark_session_expired(host, cfg, &ctx.endpoint.host_id, ctx.harness_id).await;
             }
             if let Some(ext_id) = outcome.external_session_id {
@@ -999,6 +1001,7 @@ async fn finalize_external_turn<H: Host>(
             }
             updates::maybe_schedule_piggyback(host, ctx.endpoint, Some(ctx.harness_id)).await;
             encode(&ExternalTurnRes {
+                stop: outcome.stop,
                 answer: outcome.answer,
                 prompt_tokens: outcome.prompt_tokens,
                 context_window: outcome.context_window,
@@ -1188,6 +1191,7 @@ async fn invoke_proxy_turn_with_refresh<H: Host>(
     check_cancelled(host, &turn.proxy_req.session_id).await?;
     let mut payload = encode(turn.proxy_req)?;
     payload["operation_id"] = json!(turn.receipt.operation_id);
+    payload["replay_events"] = json!(true);
     let body = payload.to_string();
     let response = proxy_stream_detail(
         host,
@@ -1279,6 +1283,7 @@ pub(crate) async fn parse_turn<H: Host>(
         harness_id: &proxy_req.harness.id,
         harness_label: &proxy_req.harness.label,
         model: proxy_req.model.as_deref().unwrap_or(""),
+        resumed: proxy_req.external_session_id.as_deref(),
     };
     stream::parse_and_emit_sse(host, &ctx, body).await
 }

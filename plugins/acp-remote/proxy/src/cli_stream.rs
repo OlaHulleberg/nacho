@@ -15,6 +15,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::state::{ProxyState, render_template};
+use crate::turn::{self, Events, Reply};
 
 pub(crate) struct CliSpec {
     pub program: String,
@@ -29,7 +30,7 @@ pub(crate) async fn run_cli_stream(
     req: &AcpProxyTurnReq,
     tx: &mpsc::UnboundedSender<Value>,
     mut cancel_rx: oneshot::Receiver<()>,
-) -> Result<String, String> {
+) -> crate::turn::Outcome {
     if !req.ephemeral && req.harness.launch.persistent_stdin_turns {
         return crate::persistent_cli::run_persistent_cli(state, req, tx, cancel_rx).await;
     }
@@ -403,56 +404,72 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum TurnLifecycle {
-    #[default]
-    Running,
-    Completed,
-}
-
 #[derive(Default)]
 pub(crate) struct StreamCollector {
-    pub accumulated: String,
-    pub final_result: Option<String>,
-    pub last_error: Option<String>,
-    pub lifecycle: TurnLifecycle,
-    pub streamed_partial: bool,
-    pub emitted_segment: bool,
-    pub last_context_used: Option<u64>,
-    pub boundaries: crate::compaction::Boundaries,
+    pub result: Option<Reply>,
+    pub session: Option<String>,
+    pub current: crate::claude_events::ClaudeEvents,
+    thread: crate::codex_events::CodexEvents,
+    thread_end: Option<ThreadEnd>,
+    plain: String,
+}
+
+#[derive(PartialEq)]
+enum ThreadEnd {
+    Framed,
+    Incomplete,
+    FinalItem,
 }
 
 impl StreamCollector {
-    pub(crate) fn push_delta(&mut self, text: &str, tx: &mpsc::UnboundedSender<Value>) {
-        if text.is_empty() {
-            return;
+    pub fn finish(self, tx: &Events, error: Option<String>) -> Reply {
+        if let Some(mut reply) = self.result {
+            if let Some(msg) = error
+                && reply.stop.is_none()
+            {
+                reply = Reply::stopped(reply.answer, "failed", &msg);
+            }
+            return reply;
         }
-        self.accumulated.push_str(text);
-        let _ = tx.send(json!({ "type": "delta", "text": text }));
-    }
-
-    pub(crate) fn flush_segment(&mut self, tx: &mpsc::UnboundedSender<Value>) {
-        let segment = std::mem::take(&mut self.accumulated);
-        if !segment.trim().is_empty() {
-            self.emitted_segment = true;
-            let _ = tx.send(json!({ "type": "assistant_segment", "text": segment }));
+        if error.is_none() && self.thread_end == Some(ThreadEnd::FinalItem) {
+            return self.thread.finish(
+                tx,
+                self.session.as_deref().unwrap_or_default(),
+                &json!({"status":"completed"}),
+            );
         }
+        let msg = error
+            .as_deref()
+            .unwrap_or("Process exited before the turn result");
+        self.interrupted(tx, "failed", msg)
     }
 
-    pub(crate) fn has_output(&self) -> bool {
-        !self.accumulated.is_empty() || self.final_result.is_some() || self.emitted_segment
-    }
-
-    pub(crate) fn finish(mut self, tx: &mpsc::UnboundedSender<Value>) -> Result<String, String> {
-        if let Some(message) = self.last_error.take() {
-            self.flush_segment(tx);
-            return Err(message);
+    fn interrupted(mut self, tx: &Events, reason: &str, message: &str) -> Reply {
+        if let Some(reply) = self.result {
+            return Reply::stopped(reply.answer, reason, message);
         }
-        Ok(self.final_answer())
+        if self.thread_end.is_some() {
+            let session = self.session.as_deref().unwrap_or_default();
+            let end = if reason == "cancelled" {
+                json!({"status":"interrupted"})
+            } else {
+                json!({"status":"failed","error":{"message":message}})
+            };
+            return self.thread.finish(tx, session, &end);
+        }
+        if !self.plain.is_empty() {
+            return Reply::stopped(self.plain, reason, message);
+        }
+        self.current.interrupted(tx, reason, message)
     }
 
-    pub(crate) fn final_answer(self) -> String {
-        self.final_result.unwrap_or(self.accumulated)
+    pub fn resume(&mut self, tx: &Events) {
+        if let Some(reply) = self.result.take()
+            && !reply.answer.is_empty()
+        {
+            let _ = tx.send(json!({"type":"assistant_segment","text":reply.answer}));
+        }
+        self.current = crate::claude_events::ClaudeEvents::default();
     }
 }
 
@@ -462,7 +479,7 @@ async fn execute_cli_spec(
     spec: &CliSpec,
     tx: &mpsc::UnboundedSender<Value>,
     cancel_rx: &mut oneshot::Receiver<()>,
-) -> Result<String, String> {
+) -> crate::turn::Outcome {
     let mut child = spawn_cli_child(req, spec)?;
     let _ = tx.send(json!({ "type": "status", "detail": "Thinking..." }));
     if let Some(payload) = &spec.stdin_payload
@@ -484,30 +501,32 @@ async fn execute_cli_spec(
         let next = tokio::select! {
             _ = &mut *cancel_rx => {
                 let _ = child.kill().await;
-                return Err("turn cancelled".to_owned());
+                return Ok(collector.interrupted(tx,"cancelled",""));
             }
             line = lines.next_line() => line,
         };
         match next {
             Ok(Some(line)) => {
                 process_stream_line(state, req, &line, tx, &mut collector).await;
-                if req.ephemeral && collector.lifecycle == TurnLifecycle::Completed {
-                    let _ = child.kill().await;
+                if req.ephemeral && collector.result.is_some() {
+                    let stopped =
+                        tokio::time::timeout(std::time::Duration::from_millis(300), child.wait())
+                            .await;
+                    if stopped.is_err() {
+                        let _ = child.kill().await;
+                        return Ok(collector.finish(tx, None));
+                    }
                     break;
                 }
             }
             Ok(None) => break,
-            Err(e) => return Err(format!("read error: {e}")),
+            Err(e) => return Ok(collector.finish(tx, Some(format!("read error: {e}")))),
         }
     }
-    if req.harness.launch.jsonl_dialect == AcpJsonlDialect::AssistantContentStream {
-        let _ = child.wait().await;
-        if collector.lifecycle != TurnLifecycle::Completed {
-            collector.last_error = Some(format!("`{}` exited before finishing turn", spec.program));
-        }
-        return collector.finish(tx);
+    if req.harness.launch.jsonl_dialect == AcpJsonlDialect::PlainText {
+        collector.result = Some(Reply::success(std::mem::take(&mut collector.plain)));
     }
-    finish_cli_child(child, &spec.program, collector).await
+    finish_cli_child(child, &spec.program, collector, tx).await
 }
 
 fn spawn_cli_child(req: &AcpProxyTurnReq, spec: &CliSpec) -> Result<tokio::process::Child, String> {
@@ -536,29 +555,21 @@ async fn finish_cli_child(
     mut child: tokio::process::Child,
     program: &str,
     collector: StreamCollector,
-) -> Result<String, String> {
+    tx: &Events,
+) -> crate::turn::Outcome {
     let status = child
         .wait()
         .await
         .map_err(|e| format!("failed waiting for `{program}`: {e}"))?;
-    if !status.success() && !collector.has_output() {
-        return Err(collector
-            .last_error
-            .unwrap_or_else(|| format!("`{program}` exited with status {status}")));
-    }
-    if let Some(err) = collector.last_error.as_ref()
-        && !collector.has_output()
-    {
-        return Err(err.clone());
-    }
-    Ok(collector.final_answer())
+    let error = (!status.success()).then(|| format!("`{program}` exited with status {status}"));
+    Ok(collector.finish(tx, error))
 }
 
 pub(crate) async fn process_stream_line(
     state: &ProxyState,
     req: &AcpProxyTurnReq,
     line: &str,
-    tx: &mpsc::UnboundedSender<Value>,
+    tx: &Events,
     collector: &mut StreamCollector,
 ) {
     let dialect = req.harness.launch.jsonl_dialect;
@@ -567,369 +578,125 @@ pub(crate) async fn process_stream_line(
         return;
     }
     if dialect == AcpJsonlDialect::PlainText {
-        push_plain_line(trimmed, tx, collector);
+        collector.plain.push_str(trimmed);
+        collector.plain.push('\n');
+        let _ = tx.send(json!({"type":"delta","text":format!("{trimmed}\n")}));
         return;
     }
     let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-        push_plain_line(trimmed, tx, collector);
+        turn::notice(tx, "warning", "Ignored a malformed JSON stream frame.");
         return;
     };
-    if !req.ephemeral && let Some(ext_id) = val
-        .get("session_id")
-        .or_else(|| val.get("thread_id"))
-        .and_then(Value::as_str)
-    {
-        state
-            .set_external_id(&req.session_id, ext_id.to_owned())
-            .await;
+    process_json(state, req, &val, tx, collector).await;
+}
+
+pub(crate) fn matches_session(collector: &StreamCollector, val: &Value) -> bool {
+    if val["parent_tool_use_id"].is_string() || val["agent_id"].is_string() {
+        return true;
     }
-    match dialect {
-        AcpJsonlDialect::AssistantContentStream => extract_assistant_stream(&val, tx, collector),
-        AcpJsonlDialect::ThreadItemStream => extract_thread_item(&val, tx, collector),
+    let id = val["session_id"]
+        .as_str()
+        .or_else(|| val["thread_id"].as_str())
+        .filter(|s| !s.is_empty());
+    collector
+        .session
+        .as_deref()
+        .zip(id)
+        .is_none_or(|(left, right)| left == right)
+}
+
+pub(crate) async fn process_json(
+    state: &ProxyState,
+    req: &AcpProxyTurnReq,
+    val: &Value,
+    tx: &Events,
+    collector: &mut StreamCollector,
+) {
+    if collector.result.is_some() || !matches_session(collector, val) {
+        return;
+    }
+    if val["parent_tool_use_id"].is_null()
+        && val["agent_id"].is_null()
+        && let Some(id) = val["session_id"]
+            .as_str()
+            .or_else(|| val["thread_id"].as_str())
+            .filter(|s| !s.is_empty())
+        && collector.session.as_deref() != Some(id)
+    {
+        collector.session = Some(id.to_owned());
+        if !req.ephemeral {
+            state.set_external_id(&req.session_id, id.to_owned()).await;
+        }
+    }
+    match req.harness.launch.jsonl_dialect {
+        AcpJsonlDialect::AssistantContentStream => {
+            if let Some(reply) = collector.current.observe(tx, val) {
+                let follow = val["queued_turn_count"].as_u64().is_some_and(|n| n > 0)
+                    && reply.stop.is_none();
+                collector.result = Some(reply);
+                if follow {
+                    collector.resume(tx);
+                }
+            }
+        }
+        AcpJsonlDialect::ThreadItemStream => thread_item(val, tx, collector),
         AcpJsonlDialect::PlainText => {}
     }
 }
 
-fn push_plain_line(
-    trimmed: &str,
-    tx: &mpsc::UnboundedSender<Value>,
-    collector: &mut StreamCollector,
-) {
-    collector.accumulated.push_str(trimmed);
-    collector.accumulated.push('\n');
-    let _ = tx.send(json!({ "type": "delta", "text": format!("{trimmed}\n") }));
-}
-
-fn extract_assistant_stream(
-    val: &Value,
-    tx: &mpsc::UnboundedSender<Value>,
-    collector: &mut StreamCollector,
-) {
-    match val.get("type").and_then(Value::as_str) {
-        Some("system") => collector.system_message(val, tx),
-        Some("stream_event") => extract_claude_stream_event(val, tx, collector),
-        Some("assistant") => {
-            if let Some(message) = val.get("message") {
-                record_message_context_usage(message, collector);
-            }
-            let Some(items) = val
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_array)
-            else {
-                return;
-            };
-            let had_partial = collector.streamed_partial;
-            collector.streamed_partial = false;
-            for item in items {
-                emit_content_block(item, had_partial, tx, collector);
-            }
-        }
-        Some("rate_limit_event") => {
-            let windows = crate::usage_parse::parse_cli_rate_limit_event(val);
-            if !windows.is_empty() {
-                let _ = tx.send(json!({ "type": "rate_limits", "windows": windows }));
-            }
-        }
-        Some("result") => {
-            collector.lifecycle = TurnLifecycle::Completed;
-            emit_cli_result_usage(val, tx, collector.last_context_used);
-            record_result(val, collector);
-        }
-        _ => {}
-    }
-}
-
-fn record_result(val: &Value, collector: &mut StreamCollector) {
-    let text = val["result"].as_str().filter(|s| !s.trim().is_empty());
-    let subtype = val["subtype"].as_str().unwrap_or_default();
-    if val["is_error"] == true || subtype.starts_with("error_") {
-        let message = text
-            .or_else(|| val["errors"][0].as_str().filter(|s| !s.trim().is_empty()))
-            .or_else(|| (!subtype.is_empty() && subtype != "success").then_some(subtype))
-            .unwrap_or("Agent reported a turn error");
-        collector.last_error = Some(message.to_owned());
-    } else {
-        collector.final_result = text.map(str::to_owned);
-    }
-}
-
-fn record_message_context_usage(message: &Value, collector: &mut StreamCollector) {
-    let Some(usage) = message.get("usage") else {
-        return;
-    };
-    let input = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-    let cached = usage
-        .get("cache_read_input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_write = usage
-        .get("cache_creation_input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let total = input.saturating_add(cached).saturating_add(cache_write);
-    if total > 0 {
-        collector.last_context_used = Some(total);
-    }
-}
-
-fn emit_cli_result_usage(
-    val: &Value,
-    tx: &mpsc::UnboundedSender<Value>,
-    last_context_used: Option<u64>,
-) {
-    let usage = val.get("usage");
-    let model_usage = val.get("modelUsage").and_then(Value::as_object);
-    let model = model_usage
-        .and_then(|map| map.keys().next())
-        .cloned();
-    let (mut input, mut cached, mut cache_write, mut output) = match usage {
-        Some(u) => (
-            u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
-            u.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0),
-            u.get("cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0),
-            u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
-        ),
-        None => (0, 0, 0, 0),
-    };
-    let mut cost = val.get("total_cost_usd").and_then(Value::as_f64);
-    if input == 0 && cached == 0 && cache_write == 0 && output == 0
-        && let Some(map) = model_usage
-    {
-        let mut sum_cost = 0.0;
-        let mut saw_cost = false;
-        for entry in map.values() {
-            input += entry.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
-            cached += entry
-                .get("cacheReadInputTokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            cache_write += entry
-                .get("cacheCreationInputTokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            output += entry.get("outputTokens").and_then(Value::as_u64).unwrap_or(0);
-            if let Some(c) = entry.get("costUSD").and_then(Value::as_f64) {
-                sum_cost += c;
-                saw_cost = true;
-            }
-        }
-        if cost.is_none() && saw_cost {
-            cost = Some(sum_cost);
-        }
-    }
-    if input == 0 && cached == 0 && cache_write == 0 && output == 0 && cost.is_none() {
-        return;
-    }
-    let context_window = model_usage.and_then(extract_model_context_window);
-    let total_input = input.saturating_add(cached).saturating_add(cache_write);
-    let context_used = last_context_used.or_else(|| (total_input > 0).then_some(total_input));
-    let _ = tx.send(json!({
-        "type": "usage",
-        "model": model,
-        "input_tokens": total_input,
-        "cached_input_tokens": cached,
-        "cache_write_tokens": cache_write,
-        "output_tokens": output,
-        "reasoning_tokens": 0,
-        "reported_cost_usd": cost,
-        "context_used": context_used,
-        "context_window": context_window,
-    }));
-}
-
-fn extract_model_context_window(map: &serde_json::Map<String, Value>) -> Option<u64> {
-    map.values()
-        .filter_map(|entry| {
-            entry
-                .get("contextWindow")
-                .or_else(|| entry.get("context_window"))
-                .and_then(Value::as_u64)
-                .filter(|&v| v > 0)
-        })
-        .max()
-}
-
-fn extract_claude_stream_event(
-    val: &Value,
-    tx: &mpsc::UnboundedSender<Value>,
-    collector: &mut StreamCollector,
-) {
-    let Some(event) = val.get("event") else {
-        return;
-    };
-    match event.get("type").and_then(Value::as_str) {
-        Some("message_start") => {
-            if let Some(message) = event.get("message") {
-                record_message_context_usage(message, collector);
-            }
-        }
-        Some("content_block_start") => {
-            let Some(block) = event.get("content_block") else {
-                return;
-            };
-            match block.get("type").and_then(Value::as_str) {
-                Some("tool_use") => {
-                    collector.flush_segment(tx);
-                    let name = block.get("name").cloned().unwrap_or(Value::Null);
-                    let _ = tx.send(json!({
-                        "type": "tool_call",
-                        "tool": name,
-                        "arguments": block.get("input").cloned().unwrap_or(Value::Null),
-                    }));
-                }
-                Some("thinking") => {
-                    let _ = tx.send(json!({ "type": "status", "detail": "Thinking..." }));
-                }
-                _ => {}
-            }
-        }
-        Some("content_block_delta") => {
-            let Some(delta) = event.get("delta") else {
-                return;
-            };
-            match delta.get("type").and_then(Value::as_str) {
-                Some("text_delta") => {
-                    if let Some(text) = delta.get("text").and_then(Value::as_str) {
-                        collector.streamed_partial = true;
-                        collector.push_delta(text, tx);
-                    }
-                }
-                Some("thinking_delta") => {
-                    if let Some(text) = delta.get("thinking").and_then(Value::as_str) {
-                        let _ = tx.send(json!({ "type": "thinking", "detail": text }));
-                    }
-                }
-                _ => {}
-            }
-        }
-        _ => {}
-    }
-}
-
-fn emit_content_block(
-    item: &Value,
-    had_partial: bool,
-    tx: &mpsc::UnboundedSender<Value>,
-    collector: &mut StreamCollector,
-) {
-    match item.get("type").and_then(Value::as_str) {
-        Some("thinking") => {
-            if let Some(text) = item.get("thinking").and_then(Value::as_str) {
-                let _ = tx.send(json!({ "type": "thinking", "detail": text }));
-            }
-        }
-        Some("tool_use") => {
-            collector.flush_segment(tx);
-            let _ = tx.send(json!({
-                "type": "tool_call",
-                "tool": item.get("name").cloned().unwrap_or(Value::Null),
-                "arguments": item.get("input").cloned().unwrap_or(Value::Null),
-            }));
-        }
-        _ => {
-            if !had_partial
-                && let Some(text) = item.get("text").and_then(Value::as_str)
+fn thread_item(v: &Value, tx: &Events, c: &mut StreamCollector) {
+    let session = c.session.as_deref().unwrap_or_default();
+    let kind = v["type"].as_str().unwrap_or_default();
+    if c.thread_end != Some(ThreadEnd::Framed) {
+        c.thread_end = Some(match kind {
+            "thread.started" | "turn.started" => ThreadEnd::Framed,
+            "item.completed"
+                if v["item"]["type"] == "agent_message" && v["item"]["text"].is_string() =>
             {
-                collector.push_delta(text, tx);
+                ThreadEnd::FinalItem
             }
-        }
+            _ => ThreadEnd::Incomplete,
+        });
     }
-}
-
-fn extract_thread_item(
-    val: &Value,
-    tx: &mpsc::UnboundedSender<Value>,
-    collector: &mut StreamCollector,
-) {
-    match val.get("type").and_then(Value::as_str) {
-        Some("turn.started") => {
-            let _ = tx.send(json!({ "type": "status", "detail": "Thinking..." }));
+    match kind {
+        "thread.started" => {}
+        "turn.started" => turn::status(tx, "Thinking..."),
+        "turn.completed" | "turn.failed" => {
+            if !v["usage"].is_null() {
+                c.thread.observe(
+                    tx,
+                    &json!({"method":"thread/tokenUsage/updated","params":{"usage":v["usage"]}}),
+                );
+            }
+            let result = json!({"status":if v["type"]=="turn.failed" {"failed"} else {"completed"},"error":v["error"]});
+            c.result = Some(std::mem::take(&mut c.thread).finish(tx, session, &result));
         }
-        Some("item.started") => {
-            let Some(item) = val.get("item") else {
-                return;
+        "item.started" | "item.updated" | "item.completed" => {
+            let mut item = v["item"].clone();
+            let name = match item["type"].as_str().unwrap_or_default() {
+                "agent_message" => "agentMessage",
+                "command_execution" => "commandExecution",
+                "mcp_tool_call" => "mcpToolCall",
+                "file_change" => "fileChange",
+                "web_search" => "webSearch",
+                "todo_list" => "plan",
+                "reasoning" => "reasoning",
+                name => return turn::unknown(tx, name),
             };
-            match item.get("type").and_then(Value::as_str) {
-                Some("reasoning") => {
-                    let _ = tx.send(json!({ "type": "status", "detail": "Thinking..." }));
-                }
-                Some("mcp_tool_call") => {
-                    collector.flush_segment(tx);
-                    let _ = tx.send(json!({
-                        "type": "tool_call",
-                        "tool": item.get("tool").cloned().unwrap_or(Value::Null),
-                        "arguments": item.get("arguments").cloned().unwrap_or(Value::Null),
-                    }));
-                }
-                Some("command_execution") => {
-                    collector.flush_segment(tx);
-                    let _ = tx.send(json!({
-                        "type": "tool_call",
-                        "tool": "run_command",
-                        "arguments": item.get("command").cloned().unwrap_or(Value::Null),
-                    }));
-                }
-                _ => {}
-            }
-        }
-        Some("error") => {
-            if let Some(msg) = val
-                .get("message")
-                .or_else(|| val.pointer("/error/message"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            {
-                collector.last_error = Some(msg.to_owned());
-            }
-        }
-        Some("turn.failed") => {
-            if let Some(msg) = val
-                .pointer("/error/message")
-                .or_else(|| val.get("message"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            {
-                collector.last_error = Some(msg.to_owned());
-            }
-        }
-        Some("item.completed") => {
-            let Some(item) = val.get("item") else {
-                return;
+            item["type"] = json!(name);
+            item["exitCode"] = item["exit_code"].clone();
+            item["aggregatedOutput"] = item["aggregated_output"].clone();
+            let method = if v["type"] == "item.completed" {
+                "item/completed"
+            } else {
+                "item/started"
             };
-            extract_completed_thread_item(item, tx, collector);
+            c.thread
+                .observe(tx, &json!({"method":method,"params":{"item":item}}));
         }
-        _ => {}
-    }
-}
-
-fn extract_completed_thread_item(
-    item: &Value,
-    tx: &mpsc::UnboundedSender<Value>,
-    collector: &mut StreamCollector,
-) {
-    match item.get("type").and_then(Value::as_str) {
-        Some("reasoning") => {
-            if let Some(text) = item.get("text").and_then(Value::as_str) {
-                let _ = tx.send(json!({ "type": "thinking", "detail": text }));
-            }
+        "error" => {
+            c.thread.observe(tx, &json!({"method":"error","params":v}));
         }
-        Some("mcp_tool_call") => {
-            collector.flush_segment(tx);
-            let tool = item.get("tool").cloned().unwrap_or(Value::Null);
-            let _ = tx.send(json!({
-                "type": "tool_call",
-                "tool": tool,
-                "arguments": item.get("arguments").cloned().unwrap_or(Value::Null),
-            }));
-            if let Some(res) = item.get("result") {
-                let _ = tx.send(json!({ "type": "tool_result", "tool": tool, "output": res }));
-            }
-        }
-        _ => {
-            if let Some(text) = item.get("text").and_then(Value::as_str) {
-                collector.push_delta(text, tx);
-            }
-        }
+        name => turn::unknown(tx, name),
     }
 }

@@ -1,3 +1,6 @@
+#[path = "protocol.rs"]
+mod protocol;
+
 use super::*;
 use std::path::Path;
 use tokio::process::{Child, Command};

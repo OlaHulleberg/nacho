@@ -479,12 +479,15 @@ async fn init_acp_stdio(proc: &mut WarmProbeProcess, timeout: Duration) -> Resul
     proc.write_line(&init).await?;
     let resp = proc
         .wait_matching(timeout, "ACP probe", |v| {
-            v.get("id").and_then(Value::as_u64) == Some(init_id)
+            v.get("method").is_none() && v.get("id").and_then(Value::as_u64) == Some(init_id)
         })
         .await?;
     if let Some(err) = resp.get("error") {
-        return Err(ProbeError::Application(format!("ACP initialize failed: {err}")));
+        return Err(ProbeError::Application(format!(
+            "ACP initialize failed: {err}"
+        )));
     }
+    acp_stdio::validate_version(&resp["result"]).map_err(ProbeError::Application)?;
     proc.init_payload = Some(resp);
     proc.init_observed_at = Some(Instant::now());
     Ok(())
@@ -538,11 +541,13 @@ async fn init_jsonrpc_server(
         })
         .await?;
     if let Some(err) = resp.get("error") {
-        return Err(ProbeError::Application(format!("JSON-RPC initialize failed: {err}")));
+        return Err(ProbeError::Application(format!(
+            "JSON-RPC initialize failed: {err}"
+        )));
     }
     let notif = json!({
         "jsonrpc": "2.0",
-        "method": "notifications/initialized",
+        "method": "initialized",
         "params": {},
     });
     proc.write_line(&notif).await?;

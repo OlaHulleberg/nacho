@@ -43,6 +43,16 @@ pub(crate) struct Steering {
 }
 
 impl Steering {
+    pub fn detached(tx: &mpsc::UnboundedSender<Value>) -> Self {
+        Self {
+            rx: mpsc::channel(1).1,
+            pending: BTreeMap::new(),
+            requests: BTreeMap::new(),
+            turn_id: 0,
+            events: tx.clone(),
+        }
+    }
+
     pub async fn open(
         state: &ProxyState,
         req: &AcpProxyTurnReq,
@@ -121,6 +131,12 @@ impl Steering {
             }
             return value["state"] == "started" && self.pending.len() < before;
         }
+        if value["type"] == "user"
+            && value["isReplay"] == true
+            && let Some(id) = value["uuid"].as_str()
+        {
+            self.receipt(id, true);
+        }
         if let Some(id) = value["user_message_uuid"].as_str() {
             self.receipt(id, true);
         }
@@ -148,6 +164,9 @@ impl Steering {
 impl Drop for Steering {
     fn drop(&mut self) {
         self.reject_unsent();
+        for wire in self.pending.keys().cloned().collect::<Vec<_>>() {
+            self.receipt(&wire, false);
+        }
     }
 }
 

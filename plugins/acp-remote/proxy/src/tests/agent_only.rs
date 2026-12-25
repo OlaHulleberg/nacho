@@ -153,7 +153,8 @@ async fn sends_selected_model_even_if_advertised_current_before_prompt() {
     let (tx, _) = mpsc::unbounded_channel();
     let (_cancel, rx) = oneshot::channel();
     let answer = crate::run_harness(&state, &req, &tx, rx).await.unwrap();
-    assert_eq!(answer, "answer");
+    assert!(answer.stop.is_none());
+    assert_eq!(answer.answer, "answer");
     let dir = crate::agent_session::workspace(Some(&req.session_id)).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
