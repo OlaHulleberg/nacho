@@ -347,35 +347,31 @@ fn retry(d: &Value) -> Option<String> {
     }
 }
 
-fn auth(d: &Value) -> Option<String> {
-    if let Some(err) = d["error"].as_str() {
-        return Some(err.into());
+fn status_description(kind: &str, d: &Value) -> Option<String> {
+    if let Some(error) = d["error"]["message"]
+        .as_str()
+        .or_else(|| d["error"].as_str())
+        .filter(|message| !message.trim().is_empty())
+    {
+        return titled(d, Some(error));
     }
-    if let Some(state) = d["state"].as_str() {
-        return Some(
-            match state {
-                "authenticated" => "Signed in",
-                "unauthenticated" => "Sign-in required",
-                "not_required" => "No sign-in needed",
-                _ => "Sign-in status unknown",
-            }
-            .into(),
-        );
+    if kind == "authentication" {
+        if d["state"] == "unauthenticated" {
+            return titled(d, Some("Sign-in required"));
+        }
+        if d["success"] == false {
+            return titled(d, Some("Sign-in failed"));
+        }
     }
-    if let Some(success) = d["success"].as_bool() {
-        return Some(
-            if success {
-                "Signed in"
-            } else {
-                "Sign-in failed"
-            }
-            .into(),
-        );
+    let severity = d["severity"].as_str().or_else(|| d["level"].as_str());
+    match (severity, d["status"].as_str()) {
+        (Some("warning" | "error"), _)
+        | (
+            _,
+            Some("failed" | "error" | "requires_action" | "Sign-in required" | "Sign-in failed"),
+        ) => basic_description(d),
+        _ => None,
     }
-    if d["isAuthenticating"] == true {
-        return Some("Signing in…".into());
-    }
-    None
 }
 
 fn hook(d: &Value) -> Option<String> {
@@ -406,6 +402,9 @@ fn hook(d: &Value) -> Option<String> {
 }
 
 fn description(kind: &str, d: &Value) -> Option<String> {
+    if matches!(kind, "session_info" | "integration" | "authentication") {
+        return status_description(kind, d);
+    }
     if let Some(text) = d.as_str() {
         return Some(text.into());
     }
@@ -416,7 +415,6 @@ fn description(kind: &str, d: &Value) -> Option<String> {
         }
         "goal" if d["objective"].is_string() => return d["objective"].as_str().map(str::to_owned),
         "retry" => return retry(d),
-        "authentication" if let Some(text) = auth(d) => return Some(text),
         "hook" => return hook(d),
         "function_output" => return Some(output(&d["output"])),
         "cost" if d["amount"].is_number() => {
@@ -442,7 +440,6 @@ fn description(kind: &str, d: &Value) -> Option<String> {
             ));
         }
         "reset" => return Some("Conversation reset".into()),
-        "session_info" if d["subtype"] == "init" => return None,
         "queue" => {
             let n = d["items"]
                 .as_array()
@@ -458,7 +455,6 @@ fn description(kind: &str, d: &Value) -> Option<String> {
 
 fn basic_description(d: &Value) -> Option<String> {
     let read = |key: &str| d[key].as_str().filter(|s| !s.trim().is_empty());
-    let title = read("title").or_else(|| read("name"));
     let detail = [
         "message",
         "description",
@@ -480,6 +476,13 @@ fn basic_description(d: &Value) -> Option<String> {
     ]
     .iter()
     .find_map(|key| read(key));
+    titled(d, detail)
+}
+
+fn titled(d: &Value, detail: Option<&str>) -> Option<String> {
+    let title = ["title", "name"]
+        .into_iter()
+        .find_map(|key| d[key].as_str().filter(|s| !s.trim().is_empty()));
     match (title, detail) {
         (Some(title), Some(detail)) if title != detail => Some(format!("{title} · {detail}")),
         _ => detail.or(title).map(str::to_owned),
