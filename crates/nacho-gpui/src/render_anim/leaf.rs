@@ -9,11 +9,12 @@ use gpui::{
 };
 use gpui_component::h_flex;
 
-use super::ping_pong;
+use super::{MotionMode, ping_pong};
 use crate::ui_renderer::RenderCtx;
 
 pub const REPEAT_MAX_FPS: f32 = 30.0;
 pub const REPEAT_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+pub const UNFOCUSED_REPEAT_FRAME_INTERVAL: Duration = Duration::from_millis(80);
 const PULSE_DURATION_MS: u64 = 1400;
 const SHIMMER_DURATION_MS: u64 = 2200;
 const SHIMMER_HALF_CHARS: f32 = 6.0;
@@ -25,8 +26,16 @@ pub struct SpinnerColors {
     pub highlight: Hsla,
 }
 
-pub fn clamp_repeat_interval(requested: Duration) -> Duration {
-    requested.max(REPEAT_FRAME_INTERVAL)
+pub fn repeat_frame_interval(mode: MotionMode) -> Option<Duration> {
+    match mode {
+        MotionMode::Paused => None,
+        MotionMode::Active => Some(REPEAT_FRAME_INTERVAL),
+        MotionMode::Throttled => Some(UNFOCUSED_REPEAT_FRAME_INTERVAL),
+    }
+}
+
+pub fn clamp_repeat_interval(requested: Duration, mode: MotionMode) -> Option<Duration> {
+    repeat_frame_interval(mode).map(|floor| requested.max(floor))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -79,12 +88,27 @@ impl LeafClock {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn with_frame_delays(frame_delays_ms: Vec<u64>, pulsing: bool) -> Self {
+        let total_ms = frame_delays_ms
+            .iter()
+            .copied()
+            .fold(0_u64, u64::saturating_add);
+        Self {
+            started_at: None,
+            frame_delays_ms,
+            total_ms,
+            spin_duration_ms: 0,
+            pulsing,
+        }
+    }
+
     pub fn reset(&mut self) {
         self.started_at = None;
     }
 
-    pub fn sample(&mut self, now: Instant, animate: bool) -> LeafFrame {
-        if !animate {
+    pub fn sample(&mut self, now: Instant, mode: MotionMode) -> LeafFrame {
+        if mode == MotionMode::Paused {
             self.started_at = None;
             return LeafFrame {
                 frame_index: 0,
@@ -114,7 +138,9 @@ impl LeafClock {
         };
         let needs_tick =
             self.frame_delays_ms.len() > 1 || self.spin_duration_ms > 0 || self.pulsing;
-        let next_delay = needs_tick.then(|| clamp_repeat_interval(frame_delay));
+        let next_delay = needs_tick
+            .then(|| clamp_repeat_interval(frame_delay, mode))
+            .flatten();
         LeafFrame {
             frame_index,
             pulse_opacity,
@@ -167,15 +193,26 @@ impl AnimatedLeaf {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe_window_activation(window, |this, _, cx| this.reset(cx))
+        cx.observe_window_activation(window, |this, _, cx| this.reschedule(cx))
             .detach();
-        cx.observe_window_visibility(window, |this, _, _, cx| this.reset(cx))
-            .detach();
+        cx.observe_window_visibility(window, |this, visibility, _, cx| {
+            if visibility.is_visible() {
+                this.reschedule(cx);
+            } else {
+                this.reset(cx);
+            }
+        })
+        .detach();
         Self {
             visual,
             clock,
             wake: None,
         }
+    }
+
+    fn reschedule(&mut self, cx: &mut Context<Self>) {
+        self.wake = None;
+        cx.notify();
     }
 
     fn reset(&mut self, cx: &mut Context<Self>) {
@@ -184,15 +221,35 @@ impl AnimatedLeaf {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(super) fn test_spin_icon(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let clock = LeafClock::for_spin_icon(SPIN_ICON_DURATION_MS);
+        let visual = LeafVisual::SpinIcon {
+            path: SharedString::from("icons/loader-circle.svg"),
+            size: gpui::px(14.),
+            color: gpui::white(),
+        };
+        Self::new(visual, clock, window, cx)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_wake(&self) -> bool {
+        self.wake.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_started(&self) -> bool {
+        self.clock.started_at.is_some()
+    }
+
     fn schedule_wake(&mut self, delay: Option<Duration>, cx: &mut Context<Self>) {
-        let Some(delay) = delay else {
+        let Some(interval) = delay else {
             self.wake = None;
             return;
         };
         if self.wake.is_some() {
             return;
         }
-        let interval = clamp_repeat_interval(delay);
         self.wake = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(interval).await;
             let _ = this.update(cx, |leaf, cx| {
@@ -237,8 +294,8 @@ impl AnimatedLeaf {
 
 impl Render for AnimatedLeaf {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let animate = !cx.reduce_motion() && window.is_window_active() && window.is_visible();
-        let frame = self.clock.sample(Instant::now(), animate);
+        let mode = MotionMode::for_window(window, cx);
+        let frame = self.clock.sample(Instant::now(), mode);
         self.schedule_wake(frame.next_delay, cx);
         match &self.visual {
             LeafVisual::Spinner {

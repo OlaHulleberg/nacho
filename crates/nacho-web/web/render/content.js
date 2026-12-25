@@ -389,6 +389,8 @@ export function validAtlas(hint) {
   return total <= 30000;
 }
 
+const UNFOCUSED_STILL_SCALE = 2;
+
 /** @param {ImagePatchAtlas["timeline"]} timeline @param {number} index */
 export function nextChange(timeline, index) {
   const current = timeline[index].frame ?? null;
@@ -399,6 +401,11 @@ export function nextChange(timeline, index) {
     if ((timeline[index].frame ?? null) !== current) return { index, delay };
   }
   return null;
+}
+
+/** @param {number | null | undefined} frame @param {number} delay @param {boolean} focused */
+export function atlasHoldDelay(frame, delay, focused) {
+  return frame == null && !focused ? delay * UNFOCUSED_STILL_SCALE : delay;
 }
 
 /** @type {Map<string, {canvas: HTMLCanvasElement, refs: number}>} */
@@ -494,6 +501,8 @@ function player(canvas, img, hint) {
   let atlas;
   /** @type {number | null} */
   let current = null;
+  /** @type {{ index: number, nextIndex: number, delay: number, started: number } | null} */
+  let step = null;
   let timer = 0;
   let visible = false;
   let failed = false;
@@ -529,25 +538,45 @@ function player(canvas, img, hint) {
   }
 
   function inactive() {
-    return document.hidden || !document.hasFocus() || !visible || reduced.matches || !canvas.isConnected ||
+    return document.hidden || !visible || reduced.matches || !canvas.isConnected ||
       !!canvas.closest(".is-solo-stage") || !!document.querySelector('[aria-modal="true"], .n-menu-layer:not([data-exiting]), .n-suggest');
   }
 
   function reset() {
     cancel();
+    step = null;
     if (current !== null) paint(null);
+  }
+
+  /** @param {number} nextIndex @param {number} wait */
+  function arm(nextIndex, wait) {
+    timer = window.setTimeout(() => {
+      timer = 0;
+      step = null;
+      if (inactive()) return reset();
+      paint(hint.timeline[nextIndex].frame ?? null);
+      schedule(nextIndex);
+    }, wait);
   }
 
   /** @param {number} index */
   function schedule(index) {
     const next = index < 0 ? { delay: 100, index: 0 } : nextChange(hint.timeline, index);
     if (!next || failed) return;
-    timer = window.setTimeout(() => {
-      timer = 0;
-      if (inactive()) return reset();
-      paint(hint.timeline[next.index].frame ?? null);
-      schedule(next.index);
-    }, next.delay);
+    step = { index, nextIndex: next.index, delay: next.delay, started: performance.now() };
+    const frame = index < 0 ? null : (hint.timeline[index].frame ?? null);
+    arm(next.index, atlasHoldDelay(frame, next.delay, document.hasFocus()));
+  }
+
+  function reschedule() {
+    if (inactive()) return reset();
+    if (!step) return sync();
+    if (current !== null) return;
+    cancel();
+    const frame = step.index < 0 ? null : (hint.timeline[step.index].frame ?? null);
+    const target = atlasHoldDelay(frame, step.delay, document.hasFocus());
+    const remaining = Math.max(0, target - (performance.now() - step.started));
+    arm(step.nextIndex, remaining);
   }
 
   function sync() {
@@ -569,8 +598,8 @@ function player(canvas, img, hint) {
   observer.observe(img);
   resize.observe(img);
   img.addEventListener("load", sync, options);
-  window.addEventListener("blur", reset, options);
-  window.addEventListener("focus", sync, options);
+  window.addEventListener("blur", reschedule, options);
+  window.addEventListener("focus", reschedule, options);
   document.addEventListener("visibilitychange", sync, options);
   window.addEventListener("resize", () => {
     if (visible && !document.hidden && atlas && !failed) paint(current);

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import { parseInline } from "../markdown.js";
 import { icon, sanitizeSvg } from "../icons.js";
+import { atlasHoldDelay, nextChange } from "../render/content.js";
 
 test("markdown: inline emphasis, code, links and unsafe urls", () => {
   assert.deepEqual(parseInline("a **b** `c` ~~d~~"), [
@@ -50,4 +51,26 @@ test("icons: colored inline svg preserves brand fills, scopes local gradients, a
   assert.equal(unsafePath.attrs.fill, undefined);
   assert.equal(unsafePath.attrs.stroke, undefined);
   assert.equal(unsafePath.attrs["clip-path"], undefined);
+});
+
+test("atlas: unfocused windows stretch still holds without slowing pose frames", () => {
+  const timeline = [
+    { frame: null, hold_ms: 2400 },
+    { frame: 0, hold_ms: 160 },
+    { frame: 1, hold_ms: 160 },
+    { frame: null, hold_ms: 3920 },
+  ];
+  const fromStill = nextChange(timeline, 0);
+  assert.deepEqual(fromStill, { index: 1, delay: 2400 });
+  assert.equal(atlasHoldDelay(null, fromStill.delay, true), 2400);
+  assert.equal(atlasHoldDelay(null, fromStill.delay, false), 4800);
+
+  const fromPose = nextChange(timeline, 1);
+  assert.deepEqual(fromPose, { index: 2, delay: 160 });
+  assert.equal(atlasHoldDelay(0, fromPose.delay, true), 160);
+  assert.equal(atlasHoldDelay(0, fromPose.delay, false), 160);
+
+  const wrappedStill = nextChange(timeline, 3);
+  assert.deepEqual(wrappedStill, { index: 1, delay: 6320 });
+  assert.equal(atlasHoldDelay(null, wrappedStill.delay, false), 12640);
 });

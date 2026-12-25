@@ -1,6 +1,8 @@
 mod leaf;
 mod offset;
 mod press;
+#[cfg(test)]
+mod tests;
 mod text;
 
 pub(crate) use press::ButtonPress;
@@ -8,9 +10,36 @@ pub(crate) use press::ButtonPress;
 pub use text::{TextPlayback, mount_text};
 
 pub use leaf::{
-    REPEAT_MAX_FPS, SpinnerColors, mount_spin_icon_leaf, mount_spinner_leaf,
-    mount_spinner_leaf_colored,
+    REPEAT_MAX_FPS, SpinnerColors, UNFOCUSED_REPEAT_FRAME_INTERVAL, mount_spin_icon_leaf,
+    mount_spinner_leaf, mount_spinner_leaf_colored, repeat_frame_interval,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotionMode {
+    Paused,
+    Throttled,
+    Active,
+}
+
+impl MotionMode {
+    pub fn resolve(visible: bool, active: bool, reduced: bool) -> Self {
+        if reduced || !visible {
+            Self::Paused
+        } else if active {
+            Self::Active
+        } else {
+            Self::Throttled
+        }
+    }
+
+    pub fn for_window(window: &Window, cx: &gpui::App) -> Self {
+        Self::resolve(
+            window.is_visible(),
+            window.is_window_active(),
+            cx.reduce_motion(),
+        )
+    }
+}
 pub use offset::{column_transition, transition};
 
 use std::time::{Duration, Instant};
@@ -198,13 +227,21 @@ pub fn wrap_exit(
         window.request_animation_frame();
     }
     let shifted = Frame(
-        gpui::div().w_full().min_w_0().opacity(frame.opacity).child(el),
+        gpui::div()
+            .w_full()
+            .min_w_0()
+            .opacity(frame.opacity)
+            .child(el),
         point(px(frame.dx), px(frame.dy)),
     )
     .into_element();
     if frame.collapse {
-        gpui_base::MotionReveal::new(SharedString::from(format!("exit-h-{key}")), frame.reveal, shifted)
-            .into_any_element()
+        gpui_base::MotionReveal::new(
+            SharedString::from(format!("exit-h-{key}")),
+            frame.reveal,
+            shifted,
+        )
+        .into_any_element()
     } else {
         shifted
     }
