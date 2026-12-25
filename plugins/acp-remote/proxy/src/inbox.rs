@@ -72,11 +72,11 @@ impl<R: AsyncRead + Unpin + Send + 'static> Inbox<R> {
             loop {
                 tokio::select! {
                     biased;
-                    line=reader.next_line()=>match line {
-                        Ok(Some(line))=>backlog.push(&line),
-                        _=>break,
+                    _ = &mut end => break,
+                    line = reader.next_line() => match line {
+                        Ok(Some(line)) => backlog.push(&line),
+                        _ => break,
                     },
-                    _=&mut end=>break,
                 }
             }
             (reader, backlog)

@@ -172,10 +172,14 @@ async fn idle_reader_drains_full_pipe_and_marks_overflow_before_live_input() {
             .await
             .unwrap();
     }
-    tokio::task::yield_now().await;
     let older = inbox.wake(&tx).await;
-    assert_eq!(older.last().unwrap()["id"], 1200);
     assert_eq!(rx.try_recv().unwrap()["kind"], "stream_gap");
+    let last = older.last().unwrap()["id"].as_u64().unwrap();
+    assert!(last <= 1200);
+    for id in last + 1..=1200 {
+        let line = inbox.next_line().await.unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["id"], id);
+    }
     output.write_all(b"next\n").await.unwrap();
     assert_eq!(inbox.next_line().await.unwrap().unwrap(), "next");
 }
@@ -226,4 +230,164 @@ async fn vibe_without_callbacks_declines_calls_and_replies_to_other_client_metho
     if meth=='turn/start':"#));
     let frames = super::events::simulate_with("vibe", &script, None).await;
     assert_eq!(frames.last().unwrap()["answer"], "ok", "{frames:?}");
+}
+
+#[tokio::test]
+async fn waking_has_priority_over_a_ready_parked_reader() {
+    use tokio::io::AsyncWriteExt;
+    let (mut output, input) = tokio::io::duplex(256);
+    output.write_all(b"{\"id\":99}\n").await.unwrap();
+    let mut inbox = crate::inbox::Inbox::new(input);
+    let (tx, _) = mpsc::unbounded_channel();
+    inbox.park();
+    assert!(inbox.wake(&tx).await.is_empty());
+    assert_eq!(inbox.next_line().await.unwrap().unwrap(), "{\"id\":99}");
+}
+
+#[tokio::test]
+async fn permission_profiles_follow_the_selected_mode_without_enabling_builtin_commands() {
+    use nacho_contracts::llm::PermissionMode;
+    let (binding, _rx, server) = service(true).await;
+    let mut req = super::mock_acp_turn_req("s", "agent", "mock", vec![]);
+    req.mcp = Some(binding);
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let mut broker = Decisions::new(&state, &req);
+    let profile = json!({"network":{"enabled":true},"fileSystem":{"read":["example"]}});
+    let call = json!({"id":15,"method":"item/permissions/requestApproval","params":{"permissions":profile}});
+    let command = json!({"id":16,"method":"item/commandExecution/requestApproval"});
+    for mode in [PermissionMode::Auto, PermissionMode::FullAccess] {
+        let grant = crate::thread_rpc::server_reply(&call, mode, true);
+        assert_eq!(grant["result"]["permissions"], profile);
+        assert_eq!(grant["result"]["scope"], "turn");
+        let builtin = crate::thread_rpc::server_reply(&command, mode, true);
+        assert_eq!(builtin["result"]["decision"], "decline");
+        assert!(!crate::requests::codex(
+            &mut broker,
+            &command,
+            &builtin,
+            true
+        ));
+    }
+    let ask = crate::thread_rpc::server_reply(&call, PermissionMode::Supervised, true);
+    assert_eq!(ask["result"]["permissions"], json!({}));
+    assert!(crate::requests::codex(&mut broker, &call, &ask, true));
+    broker.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn callbacks_during_gap_recovery_are_accepted_and_answered_once() {
+    let (mcp, mut rx, server) = service(false).await;
+    let script = PEER
+        .replace("    if meth=='turn/start':\n        cb=",r#"    if meth=='turn/start':
+        reply(turn={'id':'t'})
+        event('history/entryAdded',sessionId='s',eventId=2,turnId='t')
+        continue
+    if meth=='session/read':
+        cb="#)
+        .replace("        reply(turn={'id':'t'})\n        answer=receive()", r#"        reply(state={'session':{'id':'s'},'eventId':2,'turns':[{'id':'t','status':'running'}],'activeCallbacks':[cb]})
+        answer=receive()"#)
+        .replace("eventId=1,turn=", "eventId=3,turn=");
+    let frames = super::events::simulate_with("vibe", &script, Some(mcp)).await;
+    assert_eq!(frames.last().unwrap()["answer"], "vibe", "{frames:?}");
+    assert_eq!(
+        frames.iter().filter(|f| f["kind"] == "stream_gap").count(),
+        1
+    );
+    assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn session_rollover_does_not_leak_the_previous_draft_or_revise_it_in_place() {
+    for method in ["session/compacted", "session/contextCleared"] {
+        let script = PEER.replace("    if meth=='turn/start':",r#"    if meth=='turn/start':
+        reply(turn={'id':'t'})
+        def message(text):
+            return {'turnId':'t','type':'message','role':'assistant','id':'a','content':[{'type':'text','text':text}]}
+        event('history/entryAdded',sessionId='s',eventId=1,turnId='t',entry=message('before'))
+        event('BOUNDARY',oldSessionId='s',sessionId='new',eventId=1,state={'session':{'id':'new'},'eventId':1,'history':[message('after')]})
+        event('turn/completed',sessionId='new',eventId=2,turn={'id':'t','status':'completed'})
+        break
+    if meth=='turn/start':"#).replace("BOUNDARY",method);
+        let frames = super::events::simulate_with("vibe", &script, None).await;
+        assert_eq!(frames.last().unwrap()["answer"], "after", "{frames:?}");
+        assert!(
+            frames
+                .iter()
+                .any(|f| f["type"] == "assistant_segment" && f["text"] == "before"),
+            "{frames:?}"
+        );
+        assert!(!frames.iter().any(|f| f["kind"] == "segment_revision"));
+        assert_eq!(
+            frames.iter().filter(|f| f["type"] == "compacted").count(),
+            usize::from(method == "session/compacted")
+        );
+    }
+}
+
+const STOP_PEER: &str = r#"
+import sys,json
+def send(**v): print(json.dumps(dict(jsonrpc="2.0",**v)),flush=True)
+for line in sys.stdin:
+    f=json.loads(line)
+    m=f.get("method")
+    if m=="session/prompt":
+        active=f["id"]
+        send(id=401,method="session/request_permission",params=dict(sessionId="s",toolCall=dict(kind="edit",title="Edit"),options=[{"kind":"allow_always","optionId":"remember"}]))
+        form=dict(sessionId="s",mode="form",message="Input",requestedSchema={"type":"object","properties":{"answer":{"type":"integer"}}})
+        send(id="form",method="elicitation/create",params=form)
+    elif m=="session/cancel":
+        send(id="late",method="elicitation/create",params=form)
+        replies={}
+        for _ in range(3):
+            v=json.loads(next(sys.stdin))
+            replies[v["id"]]=v["result"]
+        assert replies=={401:{"outcome":{"outcome":"cancelled"}},"form":{"action":"cancel"},"late":{"action":"cancel"}}
+        send(method="session/update",params=dict(sessionId="s",update=dict(sessionUpdate="agent_message_chunk",content=dict(type="text",text="drained"))))
+        send(id=active,result=dict(stopReason="cancelled"))
+        break
+    elif "id" in f:send(id=f["id"],result=dict(protocolVersion=1,sessionId="s"))
+"#;
+
+#[tokio::test]
+async fn stopping_unblocks_pending_approval_and_forms_before_draining_final_text() {
+    use nacho_contracts::acp_remote::{AcpHarnessLaunchSpec, AcpProtocol};
+    use nacho_contracts::llm::PermissionMode;
+    let (mcp, mut incoming, server) = service(true).await;
+    let launch = AcpHarnessLaunchSpec {
+        base_args: vec!["-c".into(), STOP_PEER.into()],
+        ..Default::default()
+    };
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let mut req = super::sample_req("python3", AcpProtocol::AcpStdio, launch);
+    req.mcp = Some(mcp);
+    req.permission_mode = PermissionMode::Supervised;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (stop, cancel) = tokio::sync::oneshot::channel();
+    let run = crate::run_harness(&state, &req, &tx, cancel);
+    let signal = async {
+        let mut opened = std::collections::HashSet::new();
+        while opened.len() < 2 {
+            let v = incoming.recv().await.unwrap();
+            if v["action"] == "create" {
+                opened.insert(v["request_id"].clone());
+            }
+        }
+        stop.send(()).unwrap();
+        while !opened.is_empty() {
+            let v = incoming.recv().await.unwrap();
+            if v["action"] == "cancel" {
+                assert!(opened.remove(&v["request_id"]));
+            }
+        }
+    };
+    let (reply, ()) =
+        tokio::time::timeout(Duration::from_secs(7), async { tokio::join!(run, signal) })
+            .await
+            .unwrap();
+    server.abort();
+    let reply = reply.unwrap();
+    assert_eq!(reply.stop.unwrap().reason, "cancelled");
+    assert_eq!(reply.answer, "drained");
 }

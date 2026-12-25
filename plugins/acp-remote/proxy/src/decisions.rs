@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use nacho_contracts::acp_remote::{AcpMcpBinding, AcpProxyTurnReq};
@@ -30,6 +30,7 @@ struct Delivery {
 pub struct Decisions {
     client: Option<Client>,
     pending: HashMap<String, Pending>,
+    closing: HashSet<String>,
     tx: mpsc::UnboundedSender<Delivery>,
     rx: mpsc::UnboundedReceiver<Delivery>,
 }
@@ -48,6 +49,7 @@ impl Decisions {
         Self {
             client,
             pending: HashMap::new(),
+            closing: HashSet::new(),
             tx,
             rx,
         }
@@ -128,14 +130,24 @@ impl Decisions {
         None
     }
 
-    pub async fn close(&mut self) {
-        let mut ids = std::collections::HashSet::new();
-        for (_, p) in self.pending.drain() {
+    fn withdraw(&mut self) -> impl Iterator<Item = Encode> + '_ {
+        let closing = &mut self.closing;
+        self.pending.drain().map(move |(_, p)| {
             if let Some(cancel) = p.cancel {
-                ids.insert(p.nonce);
+                closing.insert(p.nonce);
                 let _ = cancel.send(());
             }
-        }
+            p.encode
+        })
+    }
+
+    pub fn cancel_replies(&mut self) -> Vec<Value> {
+        self.withdraw().map(|encode| encode(&Value::Null)).collect()
+    }
+
+    pub async fn close(&mut self) {
+        self.withdraw().for_each(drop);
+        let ids = &mut self.closing;
         if ids.is_empty() {
             return;
         }

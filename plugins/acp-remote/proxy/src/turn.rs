@@ -116,10 +116,32 @@ pub fn usage(frames: &mut mpsc::UnboundedReceiver<Value>) -> Option<TokenUsage> 
         if frame["type"] != "usage" {
             continue;
         }
-        let read = |key: &str| u32::try_from(frame[key].as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
+        let baseline = &frame["token_baseline"];
+        let tokens = |v: &Value, key: &str| v[key].as_u64().unwrap_or_default();
+        let counters = [
+            "input_tokens",
+            "output_tokens",
+            "reasoning_tokens",
+            "cached_input_tokens",
+            "cache_write_tokens",
+        ];
+        let incremental = frame["token_scope"] == "session"
+            && frame["reset"] != true
+            && counters
+                .iter()
+                .all(|key| tokens(&frame, key) >= tokens(baseline, key));
+        let read = |key: &str| {
+            let current = tokens(&frame, key);
+            let previous = if incremental {
+                tokens(baseline, key)
+            } else {
+                0
+            };
+            u32::try_from(current.saturating_sub(previous)).unwrap_or(u32::MAX)
+        };
         usage = Some(TokenUsage {
             prompt_tokens: read("input_tokens"),
-            completion_tokens: read("output_tokens"),
+            completion_tokens: read("output_tokens").saturating_add(read("reasoning_tokens")),
             cache_read: read("cached_input_tokens"),
             cache_write: read("cache_write_tokens"),
         });

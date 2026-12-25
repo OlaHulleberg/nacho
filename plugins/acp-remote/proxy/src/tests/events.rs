@@ -654,3 +654,43 @@ async fn legacy_item_only_scripts_require_a_clean_exit_and_framed_turns_require_
         assert_eq!(reply.stop.is_none(), ok);
     }
 }
+
+#[test]
+fn one_shot_usage_counts_only_new_tokens_and_includes_reasoning() {
+    let usage = |frame| {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(frame).unwrap();
+        crate::turn::usage(&mut rx).unwrap()
+    };
+    let cumulative = usage(json!({"type":"usage","token_scope":"session",
+        "input_tokens":160,"output_tokens":31,"reasoning_tokens":9,"cached_input_tokens":37,"cache_write_tokens":11,
+        "token_baseline":{"input_tokens":130,"output_tokens":26,"reasoning_tokens":4,"cached_input_tokens":21,"cache_write_tokens":9}}));
+    assert_eq!(cumulative.prompt_tokens, 30);
+    assert_eq!(cumulative.completion_tokens, 10);
+    assert_eq!(cumulative.cache_read, 16);
+    assert_eq!(cumulative.cache_write, 2);
+    let turn = usage(
+        json!({"type":"usage","input_tokens":7,"output_tokens":12,"reasoning_tokens":2,"token_baseline":{"input_tokens":1}}),
+    );
+    assert_eq!(turn.prompt_tokens, 7);
+    assert_eq!(turn.completion_tokens, 14);
+    let reset = usage(
+        json!({"type":"usage","token_scope":"session","input_tokens":6,"output_tokens":10,
+        "token_baseline":{"input_tokens":100,"output_tokens":8}}),
+    );
+    assert_eq!(reset.prompt_tokens, 6);
+    assert_eq!(reset.completion_tokens, 10);
+}
+
+#[tokio::test]
+async fn a_real_nonzero_exit_after_a_success_result_is_still_a_failure() {
+    let script = r#"#!/usr/bin/env python3
+import json,sys,os
+next(sys.stdin)
+print(json.dumps({'type':'result','subtype':'success','result':'partial'}),flush=True)
+os._exit(7)
+"#;
+    let frames = simulate("claude", script).await;
+    assert_eq!(frames.last().unwrap()["answer"], "partial");
+    assert_eq!(frames.last().unwrap()["stop_reason"], "failed");
+}

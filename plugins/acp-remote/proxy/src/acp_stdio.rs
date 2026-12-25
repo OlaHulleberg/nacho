@@ -266,7 +266,7 @@ async fn run_acp_attempt(
 
 async fn wake(io: &mut TurnIo<'_>) -> Result<(), AttemptErr> {
     for frame in io.proc.reader.wake(io.tx).await {
-        if !handle_agent_request(io, &frame)
+        if !handle_agent_request(io, &frame, false)
             .await
             .map_err(AttemptErr::Final)?
             && acp_events::preflight(&frame)
@@ -319,7 +319,13 @@ async fn finish_acp_turn(
     result: &Result<crate::turn::Reply, AttemptErr>,
 ) {
     if req.ephemeral {
-        if matches!(result, Err(AttemptErr::Cancelled)) {
+        if matches!(result, Err(AttemptErr::Cancelled))
+            || result
+                .as_ref()
+                .ok()
+                .and_then(|reply| reply.stop.as_ref())
+                .is_some_and(|stop| stop.reason == "cancelled")
+        {
             proc.kill_and_reap().await;
         } else {
             spawn_ephemeral_cleanup(proc, ext_id);
@@ -1337,11 +1343,17 @@ async fn read_until_id(
 ) -> Result<Value, AcpReplyErr> {
     let timeout = io.handshake_timeout;
     loop {
-        let line = next_line_or_cancel(io, timeout, phase).await?;
+        let line = tokio::select! {
+            line = next_line_or_cancel(&mut io.proc, io.cancel_rx, timeout, phase) => line?,
+            Some(reply) = io.decisions.next() => {
+                send_json_line(&mut io.proc.stdin, &reply).await.map_err(AcpReplyErr::Fatal)?;
+                continue;
+            }
+        };
         let Ok(val) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if handle_agent_request(io, &val)
+        if handle_agent_request(io, &val, false)
             .await
             .map_err(AcpReplyErr::Fatal)?
         {
@@ -1406,7 +1418,11 @@ async fn read_prompt_stream(
     let timeout = io.prompt_idle_timeout;
     loop {
         let next = tokio::select! {
-            line = next_line_or_cancel(io, timeout, "ACP session/prompt") => line,
+            line = next_line_or_cancel(&mut io.proc, io.cancel_rx, timeout, "ACP session/prompt") => line,
+            Some(reply) = io.decisions.next() => {
+                send_json_line(&mut io.proc.stdin, &reply).await.map_err(AttemptErr::Final)?;
+                continue;
+            }
             Some(input) = steering.rx.recv() => {
                 steer_session(io, ext_id, steering, input).await?;
                 continue;
@@ -1427,7 +1443,7 @@ async fn read_prompt_stream(
         let Ok(val) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if handle_agent_request(io, &val)
+        if handle_agent_request(io, &val, false)
             .await
             .map_err(AttemptErr::Final)?
             || steering.rpc_reply(&val, true)
@@ -1445,15 +1461,19 @@ async fn cancel_prompt(io: &mut TurnIo<'_>, session: &str, id: u64) -> crate::tu
     let cancel = json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}});
     let mut result = json!({});
     let drain = async {
+        let replies = io.decisions.cancel_replies();
         let _ = send_json_line(&mut io.proc.stdin, &cancel).await;
+        for reply in replies {
+            let _ = send_json_line(&mut io.proc.stdin, &reply).await;
+        }
         while let Ok(Some(line)) = io.proc.reader.next_line().await {
             let Ok(val) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            if val["method"] == "session/request_permission" {
-                let reply = json!({"jsonrpc":"2.0","id":val["id"],"result":{"outcome":{"outcome":"cancelled"}}});
-                let _ = send_json_line(&mut io.proc.stdin, &reply).await;
-            } else if val["id"].as_u64() == Some(id) && val.get("method").is_none() {
+            if handle_agent_request(io, &val, true).await.unwrap_or(false) {
+                continue;
+            }
+            if val["id"].as_u64() == Some(id) && val.get("method").is_none() {
                 result["usage"] = val["result"]["usage"].clone();
                 break;
             } else {
@@ -1468,7 +1488,11 @@ async fn cancel_prompt(io: &mut TurnIo<'_>, session: &str, id: u64) -> crate::tu
         .finish(io.tx, session, &json!({"result":result}))
 }
 
-async fn handle_agent_request(io: &mut TurnIo<'_>, val: &Value) -> Result<bool, String> {
+async fn handle_agent_request(
+    io: &mut TurnIo<'_>,
+    val: &Value,
+    stopping: bool,
+) -> Result<bool, String> {
     let Some(method) = val.get("method").and_then(Value::as_str) else {
         return Ok(false);
     };
@@ -1486,12 +1510,12 @@ async fn handle_agent_request(io: &mut TurnIo<'_>, val: &Value) -> Result<bool, 
     let Some(req_id) = val.get("id") else {
         return Ok(false);
     };
-    if !mismatch && !io.ephemeral && ask(io, val, method) {
+    if !mismatch && !io.ephemeral && !stopping && ask(io, val, method) {
         return Ok(true);
     }
     let reply = if mismatch {
         json!({"jsonrpc":"2.0","id":req_id,"error":{"code":-32602,"message":"Unknown session"}})
-    } else if io.ephemeral && method == "session/request_permission" {
+    } else if (io.ephemeral || stopping) && method == "session/request_permission" {
         json!({"jsonrpc":"2.0","id":req_id,"result":{"outcome":{"outcome":"cancelled"}}})
     } else if method == "elicitation/create" {
         crate::forms::rpc(req_id, json!({"action":"cancel"}))
@@ -1622,34 +1646,32 @@ fn select_permission_option(params: Option<&Value>, allow: bool, once_only: bool
 }
 
 async fn next_line_or_cancel(
-    io: &mut TurnIo<'_>,
+    proc: &mut WarmAcpProcess,
+    cancel: &mut oneshot::Receiver<()>,
     timeout: Duration,
     phase: &str,
 ) -> Result<String, AcpReplyErr> {
-    loop {
-        tokio::select! {
-            Some(reply)=io.decisions.next() => send_json_line(&mut io.proc.stdin,&reply).await.map_err(AcpReplyErr::Fatal)?,
-            _ = &mut io.cancel_rx => return Err(AcpReplyErr::Cancelled),
-            step = tokio::time::timeout(timeout, io.proc.reader.next_line()) => return match step {
-                Ok(Ok(Some(line))) => Ok(line),
-                Ok(Ok(None)) => {
-                    let detail = exit_detail(&mut io.proc).await;
-                    let msg = match detail {
-                        Some(d) => format!("{phase} exited unexpectedly: {d}"),
-                        None => format!("{phase} closed stdout unexpectedly"),
-                    };
-                    Err(AcpReplyErr::Fatal(msg))
-                }
-                Ok(Err(e)) => Err(AcpReplyErr::Fatal(format!("{phase} stdout read failed: {e}"))),
-                Err(_) => {
-                    let detail = last_stderr_line(&io.proc.stderr_buf).await;
-                    let secs = timeout.as_secs();
-                    let msg = match detail {
-                        Some(d) => format!("{phase} timed out after {secs}s: {d}"),
-                        None => format!("{phase} timed out after {secs}s"),
-                    };
-                    Err(AcpReplyErr::Fatal(msg))
-                }
+    tokio::select! {
+        _ = cancel => Err(AcpReplyErr::Cancelled),
+        step = tokio::time::timeout(timeout, proc.reader.next_line()) => match step {
+            Ok(Ok(Some(line))) => Ok(line),
+            Ok(Ok(None)) => {
+                let detail = exit_detail(proc).await;
+                let msg = match detail {
+                    Some(d) => format!("{phase} exited unexpectedly: {d}"),
+                    None => format!("{phase} closed stdout unexpectedly"),
+                };
+                Err(AcpReplyErr::Fatal(msg))
+            }
+            Ok(Err(e)) => Err(AcpReplyErr::Fatal(format!("{phase} stdout read failed: {e}"))),
+            Err(_) => {
+                let detail = last_stderr_line(&proc.stderr_buf).await;
+                let secs = timeout.as_secs();
+                let msg = match detail {
+                    Some(d) => format!("{phase} timed out after {secs}s: {d}"),
+                    None => format!("{phase} timed out after {secs}s"),
+                };
+                Err(AcpReplyErr::Fatal(msg))
             }
         }
     }

@@ -756,7 +756,14 @@ impl RpcReplyErr {
 
 async fn read_rpc_reply(io: &mut RpcTurnIo<'_>, target_id: u64) -> Result<Value, RpcReplyErr> {
     loop {
-        let line = match next_line_or_cancel(io).await {
+        let next = tokio::select! {
+            line = next_line_or_cancel(&mut io.proc, &mut io.cancel_rx) => line,
+            Some(reply) = io.decisions.next() => {
+                send_json_line(&mut io.proc.stdin, &reply).await.map_err(RpcReplyErr::Fatal)?;
+                continue;
+            }
+        };
+        let line = match next {
             Ok(line) => line,
             Err(RpcLineErr::Cancelled) => return Err(RpcReplyErr::Cancelled),
             Err(RpcLineErr::Transport(msg)) => return Err(RpcReplyErr::Fatal(msg)),
@@ -858,7 +865,10 @@ async fn next_turn_line(
     loop {
         let timeout = io.questions.next_timeout();
         tokio::select! {
-            line = next_line_or_cancel(io) => return line,
+            line = next_line_or_cancel(&mut io.proc, &mut io.cancel_rx) => return line,
+            Some(reply) = io.decisions.next() => {
+                send_json_line(&mut io.proc.stdin, &reply).await.map_err(RpcLineErr::Transport)?;
+            }
             Some(mut input) = steering.rx.recv() => {
                 if let Some(answers) = input.answers.take() {
                     if let Some(reply) = io.questions.answer(&input.id, answers) {
@@ -880,6 +890,9 @@ async fn next_turn_line(
 async fn before_turn(io: &mut RpcTurnIo<'_>, thread_id: &str) -> Result<CodexEvents, String> {
     let mut events = CodexEvents::default();
     for val in std::mem::take(&mut io.early) {
+        if val.get("method").is_none() {
+            continue;
+        }
         if val.get("id").is_some() {
             handle_server_request(io, &val, false).await?;
         } else if matches_turn(&val, thread_id, None) {
@@ -1061,16 +1074,16 @@ fn format_rpc_error(err: &Value) -> String {
         .unwrap_or_else(|| format!("RPC error: {err}"))
 }
 
-async fn next_line_or_cancel(io: &mut RpcTurnIo<'_>) -> Result<String, RpcLineErr> {
-    loop {
-        tokio::select! {
-            Some(reply)=io.decisions.next() => send_json_line(&mut io.proc.stdin,&reply).await.map_err(RpcLineErr::Transport)?,
-            _ = &mut io.cancel_rx => return Err(RpcLineErr::Cancelled),
-            res = io.proc.reader.next_line() => return match res {
-                Ok(Some(line)) => Ok(line),
-                Ok(None) => Err(RpcLineErr::Transport("JSON-RPC process closed stdout unexpectedly".to_owned())),
-                Err(e) => Err(RpcLineErr::Transport(format!("JSON-RPC stdout read failed: {e}"))),
-            }
+async fn next_line_or_cancel(
+    proc: &mut WarmRpcProcess,
+    cancel: &mut oneshot::Receiver<()>,
+) -> Result<String, RpcLineErr> {
+    tokio::select! {
+        _ = cancel => Err(RpcLineErr::Cancelled),
+        res = proc.reader.next_line() => match res {
+            Ok(Some(line)) => Ok(line),
+            Ok(None) => Err(RpcLineErr::Transport("JSON-RPC process closed stdout unexpectedly".to_owned())),
+            Err(e) => Err(RpcLineErr::Transport(format!("JSON-RPC stdout read failed: {e}"))),
         }
     }
 }

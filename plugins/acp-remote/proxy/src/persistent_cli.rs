@@ -222,11 +222,7 @@ impl Reader<'_> {
             && value["user_message_uuids"]
                 .as_array()
                 .is_none_or(Vec::is_empty);
-        if unidentified || reply.stop.is_some() || value["queued_turn_count"] == 0 {
-            let _ = proc.child.kill().await;
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(unidentified || reply.stop.is_some() || value["queued_turn_count"] == 0)
     }
 
     async fn idle(&mut self, proc: &mut WarmCliProcess) -> Result<(), String> {
@@ -330,5 +326,8 @@ async fn read_turn_until_result(
             .filter(|s| !s.success())
             .map(|s| format!("Process exited with status {s}"))
     });
+    if reader.steering.has_pending() {
+        let _ = proc.child.kill().await;
+    }
     Ok(reader.collector.finish(tx, error))
 }

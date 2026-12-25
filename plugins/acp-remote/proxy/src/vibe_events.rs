@@ -84,15 +84,13 @@ impl Projection {
             if p["state"]["session"]["id"] != p["sessionId"] || p["state"]["eventId"] != event_id {
                 return Step::Recover;
             }
-            turn::activity(
-                tx,
-                if method == "session/compacted" {
-                    "compaction"
-                } else {
-                    "reset"
-                },
-                &json!({"sessionId":p["sessionId"],"summaryLength":p["summaryLength"]}),
-            );
+            self.transcript.flush(tx);
+            self.transcript.reset(tx);
+            if method == "session/compacted" {
+                crate::compaction::Phase::Completed.emit(tx);
+            } else {
+                turn::activity(tx, "reset", &json!({"sessionId":p["sessionId"]}));
+            }
             self.baseline = Value::Null;
             self.usage = Value::Null;
             self.entries.clear();
@@ -112,7 +110,9 @@ impl Projection {
             if event_id <= self.session.watermark {
                 return Step::Next;
             }
-            if event_id != self.session.watermark + 1 && method != "session/snapshot" {
+            if self.session.watermark.checked_add(1) != Some(event_id)
+                && method != "session/snapshot"
+            {
                 return Step::Recover;
             }
         }
