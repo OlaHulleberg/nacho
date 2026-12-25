@@ -94,7 +94,7 @@ async fn ui_action<H: Host>(
         "set_settings_tab" => set_settings_tab(host, &request.payload).await?,
         "send_prompt" | "send_quick_prompt" | "stop_turn" | "fork_session" | "open_file"
         | "followup_remove" | "followup_clear" | "followup_set_mode"
-        | "followup_set_paused" | "followup_move_up" | "followup_move_down" => {
+        | "followup_set_paused" | "followup_move_up" | "followup_move_down" | "followup_reorder" => {
             thread_action(host, &request).await?
         }
         "browse_plugins" | "set_plugin_search" | "set_plugin_filter" | "set_plugin_tab" | "set_plugin_category"
@@ -167,7 +167,7 @@ async fn thread_action<H: Host>(
         "stop_turn" => stop_turn(host, &request.payload).await,
         "fork_session" => fork_session(host, &request.payload).await,
         "followup_remove" | "followup_clear" | "followup_set_mode"
-        | "followup_set_paused" | "followup_move_up" | "followup_move_down" => {
+        | "followup_set_paused" | "followup_move_up" | "followup_move_down" | "followup_reorder" => {
             turns::followup_action(host, request).await
         }
         _ => open_file(host, &request.payload).await,

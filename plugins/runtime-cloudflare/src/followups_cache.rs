@@ -1,6 +1,6 @@
 use nacho_contracts::agent::{FollowUpApplyRes, FollowUpListReq, FollowUpListRes};
 use nacho_contracts::services;
-use nacho_contracts::storage::KvListRes;
+use nacho_contracts::storage::{KvComparePutReq, KvGetReq, KvGetRes, KvListRes, KvPutReq};
 use nacho_contracts::topics;
 use serde_json::{Value, json};
 
@@ -24,13 +24,25 @@ fn empty(session_id: &str) -> FollowUpListRes {
     }
 }
 
-pub(crate) async fn read<H: Host>(host: &H, session_id: &str) -> FollowUpListRes {
-    store::get::<FollowUpListRes, _>(host, NAMESPACE, &key(session_id))
-        .await
-        .ok()
-        .flatten()
+fn decode_list(session_id: &str, value: Option<&Value>) -> FollowUpListRes {
+    value
+        .and_then(|raw| serde_json::from_value::<FollowUpListRes>(raw.clone()).ok())
         .filter(|list| list.session_id == session_id)
         .unwrap_or_else(|| empty(session_id))
+}
+
+async fn read_raw<H: Host>(host: &H, session_id: &str) -> Result<Option<Value>, HostError> {
+    let request = KvGetReq {
+        namespace: NAMESPACE.to_owned(),
+        key: key(session_id),
+    };
+    let response: KvGetRes = call_json(host, services::STORAGE, "kv_get", &request).await?;
+    Ok(response.value)
+}
+
+pub(crate) async fn read<H: Host>(host: &H, session_id: &str) -> FollowUpListRes {
+    let raw = read_raw(host, session_id).await.ok().flatten();
+    decode_list(session_id, raw.as_ref())
 }
 
 async fn save<H: Host>(host: &H, list: &FollowUpListRes) {
@@ -39,6 +51,27 @@ async fn save<H: Host>(host: &H, list: &FollowUpListRes) {
         return;
     }
     let _ = store::put(host, NAMESPACE, &key(&list.session_id), list).await;
+}
+
+async fn compare_save<H: Host>(
+    host: &H,
+    expected: Option<Value>,
+    list: &FollowUpListRes,
+) -> bool {
+    let Ok(value) = encode(list) else {
+        return false;
+    };
+    let request = KvComparePutReq {
+        expected,
+        write: KvPutReq {
+            namespace: NAMESPACE.to_owned(),
+            key: key(&list.session_id),
+            value,
+        },
+    };
+    call_json(host, services::STORAGE, "kv_compare_put", &request)
+        .await
+        .unwrap_or(false)
 }
 
 pub(crate) async fn store_apply<H: Host>(host: &H, result: &FollowUpApplyRes) {
@@ -51,9 +84,14 @@ pub(crate) async fn store_apply<H: Host>(host: &H, result: &FollowUpApplyRes) {
 }
 
 pub(crate) async fn schedule_refresh(host: &impl Host, session_id: &str) {
-    if read(host, session_id).await.items.is_empty() {
+    let list = read(host, session_id).await;
+    if list.items.is_empty() && !list.paused {
         return;
     }
+    schedule(host, session_id, 250).await;
+}
+
+pub(crate) async fn schedule_error_refresh(host: &impl Host, session_id: &str) {
     schedule(host, session_id, 250).await;
 }
 
@@ -79,7 +117,11 @@ async fn cached_sessions<H: Host>(host: &H) -> Result<Vec<String>, HostError> {
     Ok(response
         .entries
         .into_iter()
-        .filter_map(|entry| entry.key.strip_prefix(PREFIX).map(str::to_owned))
+        .filter_map(|entry| {
+            let sid = entry.key.strip_prefix(PREFIX)?;
+            let list = decode_list(sid, Some(&entry.value));
+            (!list.items.is_empty() || list.paused).then(|| sid.to_owned())
+        })
         .collect())
 }
 
@@ -112,18 +154,17 @@ async fn fetch<H: Host>(
 }
 
 async fn refresh(host: &impl Host, config: &CloudflareConfig, session_id: &str) -> bool {
-    let previous = read(host, session_id).await;
+    let Ok(expected) = read_raw(host, session_id).await else {
+        return false;
+    };
+    let previous = decode_list(session_id, expected.as_ref());
     let Ok(list) = fetch(host, config, session_id).await else {
         return false;
     };
-    if list.session_id != session_id
-        || same(&previous, &list)
-        || !same(&previous, &read(host, session_id).await)
-    {
+    if list.session_id != session_id || same(&previous, &list) {
         return false;
     }
-    save(host, &list).await;
-    true
+    compare_save(host, expected, &list).await
 }
 
 fn same(a: &FollowUpListRes, b: &FollowUpListRes) -> bool {
@@ -144,17 +185,7 @@ pub(crate) async fn refresh_one(host: &impl Host, session_id: &str) {
             )
             .await;
     }
-    if read(host, session_id)
-        .await
-        .items
-        .iter()
-        .any(|item| item.mode == nacho_contracts::agent::FollowUpMode::Steer)
-        && store::get::<Value, _>(host, "loop_status", session_id)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|status| status["running"] == true)
-    {
+    if !read(host, session_id).await.items.is_empty() && is_running(host, session_id).await {
         schedule(host, session_id, 1000).await;
     }
 }

@@ -1,5 +1,6 @@
 use nacho_contracts::agent::{
-    FollowUpApplyReq, FollowUpApplyRes, FollowUpListReq, FollowUpListRes, FollowUpMode, FollowUpOp,
+    FollowUpApplyReq, FollowUpApplyRes, FollowUpDelivery, FollowUpListReq, FollowUpListRes,
+    FollowUpMode, FollowUpOp,
     RunTurnReq, TurnRes,
 };
 use nacho_contracts::file_store::AttachmentRef;
@@ -425,7 +426,14 @@ pub(super) async fn followup_action<H: Host>(
     request: &nacho_contracts::ui::UiActionReq,
 ) -> Result<UiActionRes, HostError> {
     let payload = &request.payload;
-    let Some(session_id) = action_session(host, payload).await? else {
+    let is_reorder = request.action_id == "followup_reorder";
+    let session_payload = if is_reorder { &payload["target"] } else { payload };
+    let has_target = !is_reorder || session_payload["session_id"].as_str().is_some();
+    let Some(session_id) = (if has_target {
+        action_session(host, session_payload).await?
+    } else {
+        None
+    }) else {
         return Ok(failed(
             "Return to the original thread to update this queue.".into(),
         ));
@@ -456,6 +464,11 @@ pub(super) async fn followup_action<H: Host>(
             let id = required_field(payload, "id")?;
             return move_followup(host, &session_id, &id, false).await;
         }
+        "followup_reorder" => {
+            let dragged = required_field(&payload["dragged"], "id")?;
+            let target = required_field(&payload["target"], "id")?;
+            return reorder_followup(host, &session_id, &dragged, &target).await;
+        }
         _ => return Ok(failed("unsupported follow-up action".to_owned())),
     };
     apply_followup(host, &session_id, op).await
@@ -473,12 +486,10 @@ fn required_field(payload: &Value, key: &str) -> Result<String, HostError> {
         .ok_or_else(|| HostError::new("invalid_request", format!("missing {key}")))
 }
 
-async fn move_followup<H: Host>(
+async fn read_movable_followups<H: Host>(
     host: &H,
     session_id: &str,
-    id: &str,
-    up: bool,
-) -> Result<UiActionRes, HostError> {
+) -> Result<Vec<nacho_contracts::agent::FollowUpItem>, HostError> {
     let mut list: FollowUpListRes = runtime::turn_call(
         host,
         session_id,
@@ -488,23 +499,66 @@ async fn move_followup<H: Host>(
         },
     )
     .await?;
-    list.items.retain(|item| item.mode != FollowUpMode::Steer);
-    let Some(index) = list.items.iter().position(|item| item.id == id) else {
+    list.items
+        .retain(|item| item.delivery != FollowUpDelivery::Sending);
+    Ok(list.items)
+}
+
+async fn move_followup<H: Host>(
+    host: &H,
+    session_id: &str,
+    id: &str,
+    up: bool,
+) -> Result<UiActionRes, HostError> {
+    let items = read_movable_followups(host, session_id).await?;
+    let Some(index) = items.iter().position(|item| item.id == id) else {
         return Ok(failed("follow-up is no longer queued".to_owned()));
     };
-    if (up && index == 0) || (!up && index + 1 >= list.items.len()) {
+    if (up && index == 0) || (!up && index + 1 >= items.len()) {
         return Ok(done(json!({ "session_id": session_id })));
     }
     let before_id = if up {
-        Some(list.items[index - 1].id.clone())
+        Some(items[index - 1].id.clone())
     } else {
-        list.items.get(index + 2).map(|item| item.id.clone())
+        items.get(index + 2).map(|item| item.id.clone())
     };
     apply_followup(
         host,
         session_id,
         FollowUpOp::Move {
             id: id.to_owned(),
+            before_id,
+        },
+    )
+    .await
+}
+
+async fn reorder_followup<H: Host>(
+    host: &H,
+    session_id: &str,
+    dragged_id: &str,
+    target_id: &str,
+) -> Result<UiActionRes, HostError> {
+    let items = read_movable_followups(host, session_id).await?;
+    let Some(from) = items.iter().position(|item| item.id == dragged_id) else {
+        return Ok(failed("follow-up is no longer queued".to_owned()));
+    };
+    let Some(to) = items.iter().position(|item| item.id == target_id) else {
+        return Ok(failed("follow-up is no longer queued".to_owned()));
+    };
+    if from == to {
+        return Ok(done(json!({ "session_id": session_id })));
+    }
+    let before_id = if from > to {
+        Some(items[to].id.clone())
+    } else {
+        items.get(to + 1).map(|item| item.id.clone())
+    };
+    apply_followup(
+        host,
+        session_id,
+        FollowUpOp::Move {
+            id: dragged_id.to_owned(),
             before_id,
         },
     )

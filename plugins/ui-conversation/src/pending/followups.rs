@@ -1,51 +1,115 @@
+use std::collections::BTreeMap;
+
 use nacho_contracts::agent::{FollowUpApplyReq, FollowUpListRes, FollowUpMode, FollowUpOp};
 use nacho_contracts::storage::{
     KvCallLease, KvDeleteReq, KvListReq, KvListRes, KvMutation, KvPutReq,
 };
 use nacho_contracts::{services, topics};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::host::{Host, call_json, call_void};
 
 const NAMESPACE: &str = "ui_pending_followups";
+const PREVIEW_MAX_CHARS: usize = 240;
 
-#[derive(Deserialize)]
-pub(crate) struct Preview {
-    pub mode: FollowUpMode,
-    pub text: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PendingKind {
+    Add,
+    SetMode,
 }
 
-pub(crate) fn preview(content: &str, attachment_count: usize) -> String {
+#[derive(Debug, Clone, Deserialize)]
+struct StoredPending {
+    #[serde(default = "default_kind")]
+    kind: PendingKind,
+    mode: FollowUpMode,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    audio: usize,
+    #[serde(default)]
+    files: usize,
+}
+
+fn default_kind() -> PendingKind {
+    PendingKind::Add
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingAdd {
+    pub id: String,
+    pub mode: FollowUpMode,
+    pub text: String,
+    pub audio: usize,
+    pub files: usize,
+}
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct PendingState {
+    pub adding: Vec<PendingAdd>,
+    pub modes: BTreeMap<String, FollowUpMode>,
+}
+
+pub(crate) fn preview(content: &str, files: usize, audio: usize) -> String {
     let text = content.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.chars().count() > 80 {
-        format!("{}…", text.chars().take(79).collect::<String>())
-    } else if text.is_empty() {
-        format!("{attachment_count} attachment(s)")
+    if text.chars().count() > PREVIEW_MAX_CHARS {
+        let head: String = text.chars().take(PREVIEW_MAX_CHARS - 1).collect();
+        return format!("{head}…");
+    }
+    if !text.is_empty() {
+        return text;
+    }
+    if audio > 0 && files == 0 {
+        return "Voice message".to_owned();
+    }
+    let total = files + audio;
+    if total == 1 {
+        "1 attachment".to_owned()
     } else {
-        text
+        format!("{total} attachments")
     }
 }
 
 pub(crate) async fn stage(host: &impl Host, request: &FollowUpApplyReq) -> Option<String> {
-    let FollowUpOp::Add {
-        id: Some(id),
-        mode,
-        content,
-        images,
-        audio,
-        attachments,
-    } = &request.op
-    else {
-        return None;
+    let (key, value) = match &request.op {
+        FollowUpOp::Add {
+            id: Some(id),
+            mode,
+            content,
+            images,
+            audio,
+            attachments,
+        } => {
+            let files = images.len() + attachments.len();
+            let audio_count = audio.len();
+            let text = preview(content, files, audio_count);
+            (
+                format!("{}:add:{id}", request.session_id),
+                json!({
+                    "kind": PendingKind::Add,
+                    "mode": mode,
+                    "text": text,
+                    "audio": audio_count,
+                    "files": files
+                }),
+            )
+        }
+        FollowUpOp::SetMode { id, mode } => (
+            format!("{}:mode:{id}", request.session_id),
+            json!({
+                "kind": PendingKind::SetMode,
+                "mode": mode
+            }),
+        ),
+        _ => return None,
     };
-    let key = format!("{}:{id}", request.session_id);
-    let text = preview(content, images.len() + audio.len() + attachments.len());
     let event = json!({"action":"followups", "session_id":request.session_id});
     let mut write = KvMutation::ephemeral(KvPutReq {
         namespace: NAMESPACE.into(),
         key: key.clone(),
-        value: json!({"mode":mode, "text":text}),
+        value,
     });
     write.lease = Some(KvCallLease {
         on_drop: Some(topics::UI_UPDATED.into()),
@@ -70,24 +134,49 @@ pub(crate) async fn load(
     host: &impl Host,
     session_id: &str,
     confirmed: &FollowUpListRes,
-) -> Vec<Preview> {
+) -> PendingState {
+    let prefix = format!("{session_id}:");
     let req = KvListReq {
         namespace: NAMESPACE.into(),
-        prefix: format!("{session_id}:"),
+        prefix: prefix.clone(),
     };
     let Ok(result) = call_json::<_, _, KvListRes>(host, services::STORAGE, "kv_list", &req).await
     else {
-        return Vec::new();
+        return PendingState::default();
     };
-    result
-        .entries
-        .into_iter()
-        .filter_map(|entry| {
-            let (owner, id) = entry.key.rsplit_once(':')?;
-            if owner != session_id || confirmed.items.iter().any(|item| item.id == id) {
-                return None;
+    let mut state = PendingState::default();
+    for entry in result.entries {
+        let Some(rest) = entry.key.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Ok(stored) = serde_json::from_value::<StoredPending>(entry.value) else {
+            continue;
+        };
+        let id = parse_entry_id(rest);
+        match stored.kind {
+            PendingKind::Add => {
+                if !confirmed.items.iter().any(|item| item.id == id) {
+                    state.adding.push(PendingAdd {
+                        id: id.to_owned(),
+                        mode: stored.mode,
+                        text: stored.text,
+                        audio: stored.audio,
+                        files: stored.files,
+                    });
+                }
             }
-            serde_json::from_value(entry.value).ok()
-        })
-        .collect()
+            PendingKind::SetMode => {
+                if confirmed.items.iter().any(|item| item.id == id) {
+                    state.modes.insert(id.to_owned(), stored.mode);
+                }
+            }
+        }
+    }
+    state
+}
+
+fn parse_entry_id(rest: &str) -> &str {
+    rest.strip_prefix("add:")
+        .or_else(|| rest.strip_prefix("mode:"))
+        .unwrap_or(rest)
 }
