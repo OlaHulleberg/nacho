@@ -79,6 +79,18 @@ impl NachoSessionDo {
         let Some(id) = input["session_id"].as_str().filter(|id| self.owns_name(id)) else {
             return not_found_response().map_err(worker_failure);
         };
+        if matches!(
+            input["method"].as_str(),
+            Some("history_tail" | "history_before")
+        ) {
+            let sql = self.state.storage().sql();
+            self.ensure_fast_tables(&sql)?;
+            if input["method"] == "history_tail" {
+                return json_response(&account::root_seq(sql, id)?, 200);
+            }
+            let query = serde_json::from_value(input).map_err(json_failure)?;
+            return events::response(sql, events::EventPoll::device_history(query)?);
+        }
         let kernel = self.kernel().await?;
         match input["method"].as_str() {
             Some("turn_status") => json_response(&self.turns.turn_status(&kernel, id).await?, 200),
