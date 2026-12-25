@@ -86,6 +86,8 @@ if (config.env.NACHO_STORAGE) {
   const { exerciseRetention } = await import("./retention.mjs");
   await exerciseRetention(config);
 } else {
+  const { exerciseDeviceRecovery } = await import("./device_recovery.mjs");
+  await exerciseDeviceRecovery(structuredClone(config));
   const { exercisePool } = await import("./pool.mjs");
   await exercisePool(structuredClone(config));
   const { exerciseOwnership } = await import("./ownership.mjs");

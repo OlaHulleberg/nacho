@@ -58,7 +58,7 @@ fn event(id: &str, seq: u64) -> SessionEvent {
 fn device(id: &str, windowed: bool) -> Arc<Fixture> {
     let mut fixture = Fixture::default();
     let mut state = page();
-    state.threads.as_mut().unwrap()[0].meta.id = id.to_owned();
+    state.threads.as_mut().unwrap()[0]["id"] = json!(id);
     fixture.index.apply(state);
     fixture.history = Some(Mutex::new(Transcript {
         latest: 1024,

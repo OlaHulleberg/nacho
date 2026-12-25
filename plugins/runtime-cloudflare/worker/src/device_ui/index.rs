@@ -25,7 +25,7 @@ pub(super) struct Page {
     pub rev: u64,
     #[serde(default)]
     pub providers_changed: bool,
-    pub threads: Option<Vec<Thread>>,
+    pub threads: Option<Vec<Value>>,
     pub running: BTreeSet<String>,
     pub pending: Vec<Pending>,
 }
@@ -38,6 +38,9 @@ pub(super) struct Index {
     pub pending: BTreeMap<String, u64>,
     pub decisions: BTreeMap<String, Vec<KvEntry>>,
     pub live: Value,
+    pub invalid_threads: usize,
+    pub decisions_incomplete: bool,
+    pub live_unavailable: Option<String>,
 }
 
 pub(super) fn invalid() -> KernelError {
@@ -68,14 +71,28 @@ pub(crate) fn account_meta(id: &str, mut row: Value) -> Result<SessionMeta, Kern
     Ok(meta)
 }
 
+fn decode_thread(row: Value) -> Option<Thread> {
+    row.get("kind")?;
+    row.get("parent_session_id")?;
+    row.get("forked_from_seq")?;
+    let thread: Thread = serde_json::from_value(row).ok()?;
+    valid_id(&thread.meta.id).then_some(thread)
+}
+
 impl Index {
     pub fn apply(&mut self, page: Page) -> bool {
         let mut changed = self.rev != Some(page.rev);
         self.rev = Some(page.rev);
         if let Some(threads) = page.threads {
+            self.invalid_threads = 0;
             self.threads = threads
                 .into_iter()
-                .filter(|row| valid_id(&row.meta.id) && !row.meta.is_subagent())
+                .filter_map(|row| {
+                    let thread = decode_thread(row);
+                    self.invalid_threads += usize::from(thread.is_none());
+                    thread
+                })
+                .filter(|row| !row.meta.is_subagent())
                 .map(|row| (row.meta.id.clone(), row))
                 .collect();
         }
@@ -96,6 +113,35 @@ impl Index {
         self.running = running;
         self.pending = pending;
         changed
+    }
+
+    pub fn missing_decisions(&self) -> Vec<String> {
+        self.pending
+            .keys()
+            .filter(|id| !self.decisions.contains_key(*id))
+            .cloned()
+            .collect()
+    }
+
+    pub fn finish_refresh(
+        &mut self,
+        selected: Option<&str>,
+        live: Result<Value, KernelError>,
+        changed: bool,
+    ) -> Option<(&'static str, Value)> {
+        let incomplete = self.decisions.len() != self.pending.len();
+        let unavailable = selected.filter(|_| live.is_err()).map(str::to_owned);
+        let notify = changed
+            || self.decisions_incomplete != incomplete
+            || self.live_unavailable != unavailable;
+        self.decisions_incomplete = incomplete;
+        self.live_unavailable = unavailable;
+        let delta = self.replace_live(live.unwrap_or_default());
+        if notify {
+            Some((nacho_contracts::topics::UI_UPDATED, json!({"kind":"state"})))
+        } else {
+            delta
+        }
     }
 
     pub fn require(&self, id: &str) -> Result<(), KernelError> {
