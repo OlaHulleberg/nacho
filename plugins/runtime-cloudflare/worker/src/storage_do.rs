@@ -939,6 +939,9 @@ async fn dispatch(
         }
         "log_append" => Payload::json(&plugin.log_append(input.parse_json()?)?),
         "log_read" => Payload::json(&plugin.log_read(input.parse_json()?)?),
+        "log_tail" if let Some(ui) = &plugin.device_ui => {
+            ui.history_tail(caller.plugin_id(), input.parse_json()?).await
+        }
         other => Err(KernelError::plugin("unknown_method", other)),
     }
 }

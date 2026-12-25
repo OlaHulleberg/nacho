@@ -36,6 +36,7 @@ pub struct OrchestrationNativePlugin {
     ctx: Mutex<Option<Context>>,
     executor: Option<Arc<dyn BackgroundExecutor>>,
     peers: Option<Arc<dyn PeerThreads>>,
+    scheduled: Arc<Mutex<Vec<String>>>,
 }
 
 impl OrchestrationNativePlugin {
@@ -44,6 +45,7 @@ impl OrchestrationNativePlugin {
             ctx: Mutex::new(None),
             executor: None,
             peers: None,
+            scheduled: Arc::default(),
         }
     }
 
@@ -52,6 +54,7 @@ impl OrchestrationNativePlugin {
             ctx: Mutex::new(None),
             executor: Some(executor),
             peers: None,
+            scheduled: Arc::default(),
         }
     }
 
@@ -75,6 +78,7 @@ impl OrchestrationNativePlugin {
             ctx,
             executor: self.executor.clone(),
             peers: self.peers.clone(),
+            scheduled: self.scheduled.clone(),
         }
     }
 }
@@ -89,13 +93,41 @@ struct ContextHost {
     ctx: Context,
     executor: Option<Arc<dyn BackgroundExecutor>>,
     peers: Option<Arc<dyn PeerThreads>>,
+    scheduled: Arc<Mutex<Vec<String>>>,
+}
+
+struct ScheduledTurn {
+    turns: Arc<Mutex<Vec<String>>>,
+    id: String,
+}
+
+impl ScheduledTurn {
+    fn register(turns: &Arc<Mutex<Vec<String>>>, id: &str) -> Self {
+        turns.lock().unwrap_or_else(|e| e.into_inner()).push(id.to_owned());
+        Self { turns: turns.clone(), id: id.to_owned() }
+    }
+}
+
+impl Drop for ScheduledTurn {
+    fn drop(&mut self) {
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = turns.iter().position(|id| *id == self.id) {
+            turns.swap_remove(index);
+        }
+    }
 }
 
 impl ContextHost {
     fn spawn_future(&self, service: String, method: String, input: Value) -> Option<BoxFuture<'static, ()>> {
         let payload = Payload::json(&input).ok()?;
         let ctx = self.ctx.clone();
+        let scheduled = if method == "_execute_thread_turn" {
+            Some(ScheduledTurn::register(&self.scheduled, input["thread_id"].as_str()?))
+        } else {
+            None
+        };
         Some(Box::pin(async move {
+            let _scheduled = scheduled;
             let _ = ctx.call_service(&service, &method, payload).await;
         }))
     }
@@ -126,6 +158,14 @@ impl Host for ContextHost {
             let _ = ctx.emit(topic, payload).await.map_err(host_error)?;
             Ok(())
         })
+    }
+
+    fn has_scheduled_turn(&self, thread_id: &str) -> bool {
+        self.scheduled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|id| id == thread_id)
     }
 
     fn can_spawn(&self) -> bool {

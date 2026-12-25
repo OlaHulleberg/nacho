@@ -14,6 +14,7 @@ pub enum RefreshSignal {
 pub(super) struct RefreshState {
     pub(super) viewport: watch::Sender<UiViewport>,
     pub(super) window_active: bool,
+    pub(super) interrupt: watch::Sender<()>,
     pub(super) notify_tx: mpsc::UnboundedSender<RefreshSignal>,
     pub(super) snapshot_gen: Arc<AtomicU64>,
     pub(super) applied_gen: u64,
@@ -25,6 +26,7 @@ impl RefreshState {
         let (notify_tx, rx) = mpsc::unbounded_channel();
         let state = Self {
             window_active: true,
+            interrupt: watch::Sender::new(()),
             viewport: watch::Sender::new(UiViewport::Unknown),
             notify_tx,
             snapshot_gen: Arc::default(),

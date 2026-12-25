@@ -342,7 +342,6 @@ pub(crate) async fn deliver_prompt<H: Host>(
         thread_id: session_id.to_owned(),
         message: prompt.to_owned(),
         mode: ThreadSendMode::Auto,
-        wait: false,
     };
     let _: Value = call_json(host, services::ORCHESTRATION, "send_to_thread", &request).await?;
     Ok(())

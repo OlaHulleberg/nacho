@@ -5,7 +5,7 @@ mod images;
 mod suggest;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use nacho_contracts::agent::{
     FollowUpItem, FollowUpListReq, FollowUpListRes, FollowUpMode,
@@ -64,6 +64,7 @@ struct CachedEventUi {
 }
 
 struct EventsRenderInputs<'a> {
+    cache: &'a EventsCache,
     running: bool,
     files: &'a BTreeMap<String, usize>,
     providers: &'a providers::ProvidersView,
@@ -99,7 +100,7 @@ fn build_and_store(
         },
         input.running,
     );
-    store_events_cache(CachedEventUi {
+    store_events_cache(input.cache, CachedEventUi {
         session_id: chunk.session_id,
         earliest_seq: chunk.earliest_seq,
         fingerprint: chunk.fingerprint,
@@ -277,13 +278,17 @@ fn providers_fingerprint(view: &providers::ProvidersView) -> u64 {
 #[cfg(test)]
 pub(crate) static RENDER_LOCK: Mutex<()> = Mutex::new(());
 
-fn events_cache() -> &'static Mutex<Vec<CachedEventUi>> {
-    static CACHE: OnceLock<Mutex<Vec<CachedEventUi>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+#[derive(Default)]
+pub(crate) struct EventsCache(Mutex<Vec<CachedEventUi>>);
+
+impl EventsCache {
+    fn entries(&self) -> MutexGuard<'_, Vec<CachedEventUi>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
-fn store_events_cache(entry: CachedEventUi) {
-    let mut guard = events_cache().lock().unwrap_or_else(|e| e.into_inner());
+fn store_events_cache(cache: &EventsCache, entry: CachedEventUi) {
+    let mut guard = cache.entries();
     guard.retain(|existing| existing.session_id != entry.session_id);
     guard.push(entry);
     if guard.len() > MAX_CACHED_SESSIONS {
@@ -293,12 +298,13 @@ fn store_events_cache(entry: CachedEventUi) {
 }
 
 fn replace_cached_events(
+    cache: &EventsCache,
     session_id: &str,
     earliest_seq: u64,
     fingerprint: (usize, u64),
     events: Arc<images::EventBuffer>,
 ) {
-    let mut guard = events_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = cache.entries();
     if let Some(entry) = guard.iter_mut().find(|e| e.session_id == session_id) {
         entry.earliest_seq = earliest_seq;
         entry.fingerprint = fingerprint;
@@ -574,7 +580,7 @@ pub(crate) async fn stage_with_frame_info_preloaded<H: Host>(
         markdown: extras.stream_draft,
         exec: extras.exec_draft.unwrap_or_default(),
     };
-    let (node, frame) = finalize_chat_stage(StageBuildContext {
+    let (node, frame) = finalize_chat_stage(host.events_cache(), StageBuildContext {
         compact: nodes::is_compact(client_context),
         form_factor: client_context.map(|client| client.form_factor).unwrap_or_default(),
         studio,
@@ -964,7 +970,7 @@ fn stage_header(ctx: &StageBuildContext) -> (UiNode, Option<UiNode>) {
     (top, banner)
 }
 
-fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
+fn finalize_chat_stage(cache: &EventsCache, ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
     let sid = ctx.studio.selected_session_id.as_deref();
     let now_ms = subagents::now_ms();
     let subagents_fp =
@@ -998,6 +1004,7 @@ fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
     }
     let earliest_older_seq = ctx.inputs.loaded_events.earliest_older_seq();
     let mut history = ctx.inputs.loaded_events.into_history(&EventsRenderInputs {
+        cache,
         running: ctx.inputs.running && ctx.inputs.pending.is_none(),
         files: &ctx.files,
         providers: &ctx.inputs.providers,
@@ -1265,8 +1272,12 @@ async fn load_sessions<H: Host>(host: &H, sid: Option<&str>) -> Vec<SessionMeta>
         .map_or_else(|_| Vec::new(), |response| response.sessions)
 }
 
-fn cached_events(session_id: &str, tail_fp: Option<(usize, u64)>) -> Option<LoadedEvents> {
-    let guard = events_cache().lock().unwrap_or_else(|e| e.into_inner());
+fn cached_events(
+    cache: &EventsCache,
+    session_id: &str,
+    tail_fp: Option<(usize, u64)>,
+) -> Option<LoadedEvents> {
+    let guard = cache.entries();
     let cached = guard.iter().find(|entry| entry.session_id == session_id)?;
     if tail_fp.is_some() && cached.tail_fp != tail_fp {
         return None;
@@ -1288,11 +1299,12 @@ fn cached_events(session_id: &str, tail_fp: Option<(usize, u64)>) -> Option<Load
 }
 
 fn cached_events_by_raw(
+    cache: &EventsCache,
     session_id: &str,
     fingerprint: (usize, u64),
     tail_fp: Option<(usize, u64)>,
 ) -> Option<LoadedEvents> {
-    let guard = events_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let guard = cache.entries();
     let cached = guard
         .iter()
         .find(|entry| entry.session_id == session_id && entry.fingerprint == fingerprint)?;

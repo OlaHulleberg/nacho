@@ -14,14 +14,6 @@ pub enum TaskRole {
     General,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskMode {
-    #[default]
-    Async,
-    Wait,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkState {
@@ -97,8 +89,6 @@ pub struct DelegateTaskReq {
     pub title: Option<String>,
     #[serde(default)]
     pub role: TaskRole,
-    #[serde(default)]
-    pub mode: TaskMode,
     #[serde(default)]
     pub isolation: WorkspaceIsolation,
     #[serde(default)]
@@ -212,8 +202,6 @@ pub struct LaunchThreadReq {
     pub runtime_id: Option<String>,
     #[serde(default)]
     pub project_id: Option<String>,
-    #[serde(default)]
-    pub mode: TaskMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,8 +248,6 @@ pub struct SendThreadReq {
     pub message: String,
     #[serde(default)]
     pub mode: ThreadSendMode,
-    #[serde(default)]
-    pub wait: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

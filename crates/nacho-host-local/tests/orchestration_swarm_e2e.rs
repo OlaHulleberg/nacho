@@ -67,7 +67,6 @@ async fn verify_orchestration(kernel: &Kernel) {
         json!({
             "task": "Verify orchestration pipeline",
             "role": "research",
-            "mode": "wait",
             "provider_id": "mock",
             "model": "mock-model"
         }),
@@ -75,7 +74,9 @@ async fn verify_orchestration(kernel: &Kernel) {
     .await;
     assert!(delegated_tool.ok);
     let delegated: DelegateTaskRes = serde_json::from_str(&delegated_tool.output).unwrap();
-    assert_eq!(delegated.task.work_state, WorkState::ResultAvailable);
+    assert_eq!(delegated.task.work_state, WorkState::Working);
+    assert!(!delegated.task.delivered);
+    wait_for_thread(kernel, &delegated.task.child_session_id).await;
     let status_tool = invoke_tool(
         kernel,
         "root-e2e",
@@ -88,6 +89,18 @@ async fn verify_orchestration(kernel: &Kernel) {
     verify_threads(kernel).await;
 }
 
+async fn wait_for_thread(kernel: &Kernel, id: &str) {
+    let tool = invoke_tool(
+        kernel,
+        "root-e2e",
+        "wait_thread",
+        json!({ "thread_id": id, "until_delegated_work_settled": true }),
+    )
+    .await;
+    let waited: WaitThreadRes = serde_json::from_str(&tool.output).unwrap();
+    assert!(waited.settled);
+}
+
 async fn verify_threads(kernel: &Kernel) {
     let launched_tool = invoke_tool(
         kernel,
@@ -96,28 +109,27 @@ async fn verify_threads(kernel: &Kernel) {
         json!({
             "title": "Independent thread",
             "message": "Hello from coordinator",
-            "mode": "wait",
             "provider_id": "mock",
             "model": "mock-model"
         }),
     )
     .await;
     let launched: LaunchThreadRes = serde_json::from_str(&launched_tool.output).unwrap();
-    assert!(launched.started);
+    assert!(launched.started && launched.summary.is_none());
+    wait_for_thread(kernel, &launched.session.id).await;
     let sent_tool = invoke_tool(
         kernel,
         "root-e2e",
         "send_to_thread",
         json!({
             "thread_id": &launched.session.id,
-            "message": "Follow-up question",
-            "mode": "auto",
-            "wait": true
+            "message": "Follow-up question"
         }),
     )
     .await;
     let sent: SendThreadRes = serde_json::from_str(&sent_tool.output).unwrap();
-    assert!(sent.dispatched);
+    assert!(sent.dispatched && sent.summary.is_none());
+    wait_for_thread(kernel, &launched.session.id).await;
     let read_tool = invoke_tool(
         kernel,
         "root-e2e",
@@ -127,15 +139,6 @@ async fn verify_threads(kernel: &Kernel) {
     .await;
     let read: ReadThreadRes = serde_json::from_str(&read_tool.output).unwrap();
     verify_mailbox(kernel, &launched.session.id, &read).await;
-    let wait_tool = invoke_tool(
-        kernel,
-        "root-e2e",
-        "wait_thread",
-        json!({ "thread_id": &launched.session.id, "until_delegated_work_settled": true }),
-    )
-    .await;
-    let waited: WaitThreadRes = serde_json::from_str(&wait_tool.output).unwrap();
-    assert!(waited.settled);
     verify_thread_archive(kernel, &launched.session.id, &read).await;
 }
 

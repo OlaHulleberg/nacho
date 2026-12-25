@@ -78,6 +78,7 @@ async fn enroll(origin: Url, code: Code) -> Result<Credentials> {
     let client = Client {
         origin,
         http: http::transport(Some(&token))?,
+        cooldown: http::Cooldown::default(),
     };
     let health: Health = http::json(
         client.endpoint(Method::GET, "/health"),

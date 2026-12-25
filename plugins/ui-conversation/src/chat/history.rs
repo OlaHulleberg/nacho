@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{
-    LoadedEvents, cached_events, cached_events_by_raw, events_cache, fnv1a_64, images,
+    EventsCache, LoadedEvents, cached_events, cached_events_by_raw, fnv1a_64, images,
     replace_cached_events,
 };
 use crate::events;
@@ -285,8 +285,8 @@ struct Prefix {
     fingerprint: Fingerprint,
 }
 
-fn prefix(id: &str, through: Option<u64>) -> Option<Prefix> {
-    let guard = events_cache().lock().unwrap_or_else(|e| e.into_inner());
+fn prefix(cache: &EventsCache, id: &str, through: Option<u64>) -> Option<Prefix> {
+    let guard = cache.entries();
     let cache = guard.iter().find(|entry| entry.session_id == id)?;
     let seq = cache.events.last()?.seq;
     if cache.tail_fp.is_none() || through? <= seq {
@@ -307,7 +307,7 @@ async fn expand_cached_to_floor(
     tail_fp: Option<Fingerprint>,
 ) -> Option<LoadedEvents> {
     let (existing, earliest_seq, fp) = {
-        let guard = events_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let guard = host.events_cache().entries();
         let cached = guard.iter().find(|entry| entry.session_id == id)?;
         if cached.tail_fp != tail_fp || cached.earliest_seq <= desired_floor {
             return None;
@@ -326,7 +326,7 @@ async fn expand_cached_to_floor(
     let new_earliest = older.first().map_or(desired_floor, |ev| ev.seq);
     let next_fp = combine_fp(fp, bytes, hash);
     let merged = Arc::new(images::EventBuffer::prepend(host, older, &existing).await);
-    replace_cached_events(id, new_earliest, next_fp, Arc::clone(&merged));
+    replace_cached_events(host.events_cache(), id, new_earliest, next_fp, Arc::clone(&merged));
     Some(LoadedEvents::Fresh {
         session_id: id.to_owned(),
         earliest_seq: new_earliest,
@@ -382,7 +382,7 @@ async fn refresh(
 ) -> Option<LoadedEvents> {
     let through = tail.as_ref().map(|t| t.seq);
     let tail_fp = tail.map(|t| t.fingerprint);
-    let prefix = prefix(id, through)
+    let prefix = prefix(host.events_cache(), id, through)
         .filter(|p| desired_floor.is_none_or(|floor| floor >= p.earliest_seq));
     if prefix.is_none()
         && let Some(tail_seq) = through.filter(|&seq| seq > INITIAL_TAIL_THRESHOLD)
@@ -399,7 +399,7 @@ async fn refresh(
         if delta.first()?.seq != cursor.checked_add(1)? {
             return None;
         }
-    } else if let Some(cached) = cached_events_by_raw(id, fingerprint, tail_fp) {
+    } else if let Some(cached) = cached_events_by_raw(host.events_cache(), id, fingerprint, tail_fp) {
         return Some(cached);
     }
     let earliest_seq = prefix
@@ -419,7 +419,7 @@ async fn refresh(
 
 pub(super) async fn load_older(host: &impl Host, id: &str, requested_before: u64) -> Option<u64> {
     let cached = {
-        let guard = events_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let guard = host.events_cache().entries();
         guard
             .iter()
             .find(|entry| entry.session_id == id)
@@ -447,7 +447,7 @@ pub(super) async fn load_older(host: &impl Host, id: &str, requested_before: u64
     {
         let next_fp = combine_fp(fp, bytes, hash);
         let merged = images::EventBuffer::prepend(host, older, &existing).await;
-        replace_cached_events(id, new_earliest, next_fp, merged.into());
+        replace_cached_events(host.events_cache(), id, new_earliest, next_fp, merged.into());
     }
     Some(new_earliest)
 }
@@ -459,7 +459,7 @@ pub(super) async fn load(host: &impl Host, id: Option<&str>) -> (LoadedEvents, O
     let (tail, desired_floor) = super::join2(tail(host, id), load_window_floor(host, id)).await;
     let tail_fp = tail.as_ref().map(|tail| tail.fingerprint);
     if tail_fp.is_some()
-        && let Some(cached) = cached_events(id, tail_fp)
+        && let Some(cached) = cached_events(host.events_cache(), id, tail_fp)
     {
         if let Some(floor) = desired_floor
             && cached.earliest_older_seq().is_some_and(|cur| floor < cur)
@@ -471,7 +471,7 @@ pub(super) async fn load(host: &impl Host, id: Option<&str>) -> (LoadedEvents, O
     }
     let Some(loaded) = refresh(host, id, tail, desired_floor).await else {
         return (
-            cached_events(id, None).unwrap_or(LoadedEvents::Empty),
+            cached_events(host.events_cache(), id, None).unwrap_or(LoadedEvents::Empty),
             Some(notice()),
         );
     };
