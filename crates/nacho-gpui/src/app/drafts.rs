@@ -1,11 +1,12 @@
 use super::{ComposerSpec, NachoApp, PendingFile, PendingImage};
 use gpui::{App, Entity, Focusable as _, Window};
 use gpui_component::input::TextareaState;
-use nacho_contracts::ui::{ComposerBinding, UiActionReq};
+use nacho_contracts::ui::{ComposerBinding, Forms, UiActionReq};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub struct Drafts {
+    pub forms: Forms,
     pub(super) submits: HashSet<(String, String)>,
     pub(super) bindings: HashMap<String, Vec<ComposerBinding>>,
     pub(super) fields: HashMap<String, String>,
@@ -104,7 +105,13 @@ impl NachoApp {
         self.dispatch_with_drafts(req, submissions, cx);
     }
 
-    pub(super) fn finish_submissions(&mut self, drafts: Vec<Submission>, accepted: bool) {
+    pub(super) fn finish_submissions(
+        &mut self,
+        surface_id: &str,
+        drafts: Vec<Submission>,
+        accepted: bool,
+    ) {
+        self.drafts.forms.finish(surface_id);
         for draft in drafts {
             self.finish_submission(draft, accepted);
         }

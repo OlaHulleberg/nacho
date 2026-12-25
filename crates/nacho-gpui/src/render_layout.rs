@@ -161,7 +161,7 @@ fn render_box(
     if exit_frame.is_some_and(|f| f.phase == crate::app::exits::ExitPhase::Hidden) {
         return div().into_any_element();
     }
-    let page = style.local_form.as_deref().and_then(|form| rctx.app.forms.render(form, children));
+    let page = style.local_form.as_deref().and_then(|f| rctx.app.drafts.forms.render(f, children));
     let children = page.as_deref().unwrap_or(children);
     let (mut rendered, tooltip_ms) = crate::render_timestamp::box_content(rctx, style, children, |ctx| {
         box_children(ctx, style, children, path)

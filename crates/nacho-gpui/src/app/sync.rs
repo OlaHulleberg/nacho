@@ -156,7 +156,7 @@ impl NachoApp {
     pub fn dispatch_ui_action(&mut self, mut req: UiActionReq, cx: &mut Context<Self>) {
         if req.service == nacho_contracts::ui::LOCAL_FORM {
             cx.notify();
-            match self.forms.handle(&req) {
+            match self.drafts.forms.handle(&req) {
                 Ok(Some(submission)) => req = submission,
                 Ok(None) => return,
                 Err(message) => return self.push_toast(message, true, cx),
@@ -175,8 +175,7 @@ impl NachoApp {
         self.ephemeral.clear(cx);
         let handled = self.try_handle_client_action(&req, cx);
         let Some(transport) = self.backend().filter(|_| !handled) else {
-            self.forms.finish(&req.surface_id);
-            self.finish_submissions(drafts, false);
+            self.finish_submissions(&req.surface_id, drafts, false);
             return;
         };
         let surface_id = req.surface_id.clone();
@@ -255,7 +254,6 @@ impl NachoApp {
     }
 
     fn finish_dispatched_action(&mut self, done: ActionCompletion, cx: &mut Context<Self>) {
-        self.forms.finish(&done.surface_id);
         #[cfg(feature = "desktop")]
         self.voice.action_finished(&done.surface_id, done.accepted);
         self.pending_actions.remove(&done.surface_id);
@@ -280,7 +278,7 @@ impl NachoApp {
             self.ui_root.as_deref(),
             Instant::now(),
         );
-        self.finish_submissions(done.drafts, done.accepted);
+        self.finish_submissions(&done.surface_id, done.drafts, done.accepted);
         cx.notify();
     }
 
