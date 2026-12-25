@@ -427,7 +427,7 @@ pub(crate) async fn resolve_decision<H: Host>(
             resolve_approval(host, context, actions, action_id).await
         }
         DecisionKind::Questionnaire { .. }
-            if record.request.tool.is_some()
+            if (record.request.tool.is_some() || crate::external::is_external(&record))
                 && answers.is_empty()
                 && matches!(action_id.as_deref(), Some("cancel" | "decline")) =>
         {

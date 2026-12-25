@@ -6,6 +6,12 @@ use serde_json::{Value, json};
 use crate::host::{Host, HostError, decode};
 use crate::{ask, resolve};
 
+pub(crate) fn is_external(record: &DecisionRecord) -> bool {
+    record.id.starts_with("external-")
+        && record.request.plugin_id.as_deref() == Some(crate::manifest::ID)
+        && record.request.handler.is_none()
+}
+
 pub(crate) async fn dispatch(host: &impl Host, input: Value) -> Result<Value, HostError> {
     let session = input["session_id"].as_str().unwrap_or_default();
     let params = &input["params"];

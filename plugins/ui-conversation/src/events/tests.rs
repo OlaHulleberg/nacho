@@ -71,10 +71,12 @@ fn independent_sources_and_interleaved_calls_keep_arguments_progress_and_results
     events.push(event(9,"tool_update",json!({"call_id":"a","source":"external","tool":"custom","output_snapshot":"corrected output"})));
     let live = render(&events, true);
     assert!(live.contains("corrected output"));
+    assert!(live.contains("revised.rs"));
     assert!(!live.contains("start here"));
     events.push(event(10,"tool_result",json!({"call_id":"a","source":"external","tool":"custom","ok":true,"status":"completed","output":"first result"})));
     let index = collect_tools(&events);
     assert_eq!(index.results.len(), 3);
+    assert!(render(&events, false).contains("revised.rs"));
     assert_eq!(index.results[&3].output, "first result");
     assert_eq!(index.results[&4].ok, Some(false));
     assert!(index.duplicate_calls.is_empty());
@@ -264,5 +266,30 @@ fn child_status_content_and_revisions_keep_distinct_owners() {
     }
     for s in ["remove me", "first summary", "old content"] {
         assert!(!text.contains(s));
+    }
+}
+
+#[test]
+fn sparse_result_keeps_the_initial_tool_and_arguments_and_last_streamed_output() {
+    let item = |seq, kind, mut data: Value| {
+        data["source"] = json!("external");
+        data["call_id"] = json!("one");
+        event(seq, kind, data)
+    };
+    let events = [
+        item(
+            1,
+            "tool_call",
+            json!({"tool":"inspect_fixture","arguments":{"path":"original.rs"}}),
+        ),
+        item(2, "tool_update", json!({"output_delta":"check "})),
+        item(3, "tool_update", json!({"output_delta":"complete"})),
+        item(4, "tool_result", json!({"ok":true,"status":"completed"})),
+    ];
+    for end in [3, 4] {
+        let view = render(&events[..end], end != 4);
+        for expected in ["original.rs", "inspect_fixture", "check complete"] {
+            assert!(view.contains(expected), "{expected} missing: {view}");
+        }
     }
 }

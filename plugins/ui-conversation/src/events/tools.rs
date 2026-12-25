@@ -77,13 +77,14 @@ fn with_links(collapsible: UiNode, links: Vec<UiNode>) -> UiNode {
 }
 
 fn revised_call(event: &SessionEvent, tools: &ToolIndex) -> Option<SessionEvent> {
-    tools.revisions.get(&event.seq).map(|latest| {
+    tools.revisions.get(&event.seq).map(|fields| {
         let mut updated = event.clone();
-        updated.payload = latest.payload.clone();
+        for (&key, &value) in fields {
+            updated.payload[key] = value.clone();
+        }
         if let Some(text) = tools.streamed.get(&event.seq) {
             updated.payload["output"] = json!(text);
         }
-        updated.payload["timestamp_ms"] = event.payload["timestamp_ms"].clone();
         updated
     })
 }

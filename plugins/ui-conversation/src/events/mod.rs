@@ -63,7 +63,7 @@ pub(super) struct ToolResult {
 #[derive(Debug, Default)]
 pub(super) struct ToolIndex<'a> {
     image_results: BTreeMap<u64, &'a SessionEvent>,
-    revisions: BTreeMap<u64, &'a SessionEvent>,
+    revisions: BTreeMap<u64, BTreeMap<&'a str, &'a Value>>,
     streamed: BTreeMap<u64, String>,
     pub(super) results: BTreeMap<u64, ToolResult>,
     pub(super) duplicate_calls: BTreeSet<u64>,
@@ -541,15 +541,28 @@ fn file_group_trailing(kind: FileKind, stats: &FileGroupStats) -> String {
 }
 
 fn apply_external_tool<'a>(index: &mut ToolIndex<'a>, event: &'a SessionEvent, seq: u64) {
-    index.revisions.insert(seq, event);
+    if let Some(patch) = event.payload.as_object() {
+        let fields = index.revisions.entry(seq).or_default();
+        for (key, value) in patch {
+            if key != "timestamp_ms" {
+                fields.insert(key, value);
+            }
+        }
+    }
     if let Some(text) = event.payload["output_snapshot"].as_str() {
         index.streamed.insert(seq, text.to_owned());
     } else if let Some(text) = event.payload["output_delta"].as_str() {
         index.streamed.entry(seq).or_default().push_str(text);
     }
     if event.kind == "tool_result" {
-        index.streamed.remove(&seq);
-        index.results.insert(seq, activity::result(&event.payload));
+        let mut result = activity::result(&event.payload);
+        if let Some(output) = index.streamed.remove(&seq)
+            && result.output.is_empty()
+            && event.payload.get("output").is_none()
+        {
+            result.output = output;
+        }
+        index.results.insert(seq, result);
     }
 }
 
