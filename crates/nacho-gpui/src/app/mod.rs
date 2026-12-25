@@ -519,13 +519,10 @@ impl NachoApp {
         );
         self.layers.finish(window, &self.focus_handle);
     }
-}
 
-impl Render for NachoApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn begin_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_viewport(window);
         self.sync_decorations(window);
-        let palette = self.palette;
         let now = Instant::now();
         self.exits
             .prune(self.ui_root.as_deref(), now, cx.reduce_motion());
@@ -534,6 +531,13 @@ impl Render for NachoApp {
         self.dropdown.mounted = false;
         #[cfg(feature = "desktop")]
         self.ephemeral.begin_frame();
+    }
+}
+
+impl Render for NachoApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.begin_frame(window, cx);
+        let palette = self.palette;
         let (content, overlays) = if let Some(root) = self.ui_root.clone() {
             render_ui_root(self, &root, palette, window, cx)
         } else {
