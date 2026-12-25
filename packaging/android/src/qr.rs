@@ -46,13 +46,16 @@ fn read(path: &Path) -> Result<String> {
     } else {
         decoded.into_luma8()
     };
+    decode(gray).ok_or("No QR code found. Try a clearer image or paste the code.")
+}
+
+pub fn decode(gray: image::GrayImage) -> Option<String> {
     let mut image = rqrr::PreparedImage::prepare(gray);
     image
         .detect_grids()
         .iter()
         .find_map(|grid| grid.decode().ok())
         .map(|(_, code)| code)
-        .ok_or("No QR code found. Try a clearer image or paste the code.")
 }
 
 #[cfg(test)]

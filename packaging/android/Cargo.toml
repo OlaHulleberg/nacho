@@ -25,6 +25,7 @@ nacho-gpui = { path = "../../crates/nacho-gpui", default-features = false }
 gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", rev = "a6d4262a4d2b5cb75faf609b9e325e4df08f78c4", default-features = false, features = ["clipboard"] }
 android-activity = { version = "0.6.1", features = ["native-activity"] }
 android_logger = "0.15"
+jni = "=0.22.5"
 # GPUI Kit must not open build-host paths for icons in debug APKs.
 rust-embed = { version = "8", features = ["debug-embed"] }
 log = "0.4"

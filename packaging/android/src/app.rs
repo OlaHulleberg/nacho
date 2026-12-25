@@ -2,6 +2,8 @@ mod backend;
 mod controls;
 mod ime;
 mod pairing;
+mod scanner;
+use pairing::Pairing;
 
 use crate::device;
 use backend::DeviceBackend;
@@ -44,7 +46,7 @@ struct Session {
 struct Bootstrap {
     runtime: Arc<Runtime>,
     storage: Option<PathBuf>,
-    pairing: Option<(String, String)>,
+    pairing: Pairing,
     session: Option<Session>,
     confirm_logout: bool,
     focus: FocusHandle,
@@ -63,7 +65,7 @@ impl Bootstrap {
         let mut app = Self {
             runtime: Arc::new(runtime),
             storage,
-            pairing: None,
+            pairing: Pairing::Welcome,
             session: None,
             confirm_logout: false,
             focus: cx.focus_handle(),
@@ -132,7 +134,7 @@ impl Bootstrap {
     }
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pairing = None;
+        self.reset_pairing(window);
         self.error = None;
         self.confirm_logout = self.session.is_some() && !self.confirm_logout;
         self.focus.focus(window, cx);

@@ -11,12 +11,8 @@ After pairing, Android mounts the same [NachoApp](../../crates/nacho-gpui/src/ap
 ## Connect
 
 1. Use an R2-backed Nacho Cloud account. On an enrolled desktop with the Cloudflare `cf` CLI signed in, open **Settings → Updates → Check now**. Under **Runtime & tools**, choose **Update** next to **Cloudflare Worker** if available. Wait for the update to finish before generating a code. The Worker must advertise `device_ui_v1` in its authenticated `/health` response; API 6 alone is not sufficient. Installing the APK does not update the Worker.
-2. Configure providers or remote harnesses on desktop. On your computer, follow the [Nacho pairing helper instructions](../../plugins/runtime-cloudflare/mobile-pair/README.md#issue-a-code). From the repository root, replace both placeholders and run this command in a private terminal to issue a five-minute, single-use code:
-   ```sh
-   python3 plugins/runtime-cloudflare/mobile-pair/pair.py --origin https://nacho-host-cf.YOUR-SUBDOMAIN.workers.dev --account-id YOUR_32_HEX_ACCOUNT_ID
-   ```
-   Add `--qr` for a QR code with local `qrencode`. Do not paste an API key, bootstrap token or device secret.
-3. Choose **Paste pairing code** with the full JSON (`origin`, `challenge_id`, `nonce`) or **Import QR image** with a saved screenshot. Verify the HTTPS origin **before** tapping **Pair device**. Clear the clipboard and remove saved images afterwards.
+2. Configure providers or remote harnesses on desktop. Open the bottom-left account menu and choose **Devices → Show QR code for pairing**. On older desktops, follow the [pairing helper instructions](../../plugins/runtime-cloudflare/mobile-pair/README.md#issue-a-code), install `qrencode`, and add `--qr` to the command to display a five-minute, single-use code.
+3. On the phone, choose **Scan QR code** and allow camera access. Fit the full code inside the frame. Verify that the HTTPS origin matches your desktop **before** tapping **Pair device**. If you cannot use the camera, choose **Other ways to pair → Paste pairing code** with the full JSON (`origin`, `challenge_id`, `nonce`) or **Import QR image** with a saved screenshot. Never use an API key, bootstrap token or device secret. Clear the clipboard and delete saved images afterwards.
 4. Use the menu to search and switch threads, **…** for thread actions, or the profile at the bottom for Settings. The pencil starts a new thread. Check history before resending after an interruption: a request may have reached the server. Reconnecting does not replay the action.
 5. At the root, use Android **Back** to open device sign-out. Signing out deletes the local login, not remote history. Follow [device revocation](../../plugins/runtime-cloudflare/mobile-pair/README.md#cancel-or-revoke) separately for lost devices or exposed codes.
 
@@ -67,4 +63,6 @@ To check picker recovery, open an existing thread without a saved model override
 
 Before release, separately validate an enrolled Worker and a physical ARM64 device: two devices with independent selections, create/switch/archive, configured model, image, streamed response, steer/stop, approval, resume, sign-out and revocation. Check portrait and landscape with the IME open. A desktop driver alone does not establish Worker parity.
 
-QR import uses a saved image, not the camera. The portable renderer supports inline images when enabled by the plugin; desktop file upload/download and microphone capture are not available. Drafts are in memory, not a persistent offline queue. No background service, push notifications, local execution, or deployment runs on the phone.
+Camera access is optional and requested only on **Scan QR code**. Camera2 supplies a bounded square of luminance data to GPUI; the same oriented frame feeds the grayscale preview and the local QR decoder. Scanning saves no frames and sends no requests. Cancel, Back, leaving the app or reading a code closes the camera. Image import uses the system picker and needs no camera permission.
+
+The portable renderer supports inline images when enabled by the plugin; desktop file upload/download and microphone capture are not available. Drafts are in memory, not a persistent offline queue. No background service, push notifications, local execution, or deployment runs on the phone.
