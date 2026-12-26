@@ -181,35 +181,45 @@ fn activity(seq: u64, kind: &str, data: Value) -> SessionEvent {
     event(seq, "agent_activity", json!({"kind":kind,"data":data}))
 }
 
+fn routine_noise_entries() -> Vec<(&'static str, Value)> {
+    vec![
+        ("session_info", json!({"subtype":"status","status":"requesting"})),
+        ("session_info", json!({"status":"requesting"})),
+        ("integration", json!({"method":"startup","params":{"name":"computer","status":"starting"}})),
+        ("integration", json!({"method":"startup","params":{"name":"nacho","status":"ready"}})),
+        ("authentication", json!({"method":"updated","params":{"status":"workspaceRoutingReady"}})),
+        ("authentication", json!({"state":"authenticated"})),
+        ("configuration", json!({"configOptions":[{"id":"model","name":"Model","currentValue":"gemini-4-neon"}]})),
+        ("configuration", json!({"model":"gemini-4-neon","mode":"default"})),
+        ("commands", json!({"availableCommands":[{"name":"goal"},{"name":"compact"}]})),
+        ("mode", json!({"currentModeId":"default"})),
+        ("rate_limits", json!({"utilization":0.25})),
+        ("cost", json!({"amount":0.05,"currency":"EUR"})),
+        ("queue", json!({"count":2})),
+        ("annotation", json!({"phase":"commentary","memoryCitation":{"source":"notes"}})),
+        ("citation", json!({"citation":{"type":"char_location"}})),
+        ("diff", json!({"diff":"diff --git a/a b/a"})),
+        ("tool_summary", json!({"summary":"Ran 2 tools"})),
+        ("suggestion", json!({"suggestion":"Try next"})),
+        ("memory", json!({"message":"Recalled memory"})),
+        ("checkpoint", json!({"message":"Saved checkpoint"})),
+        ("resumed_turn", json!({"status":"completed"})),
+        ("hook", json!({"hook_name":"SessionStart","outcome":"success","exit_code":0,"stdout":"ok"})),
+        ("review", json!({"method":"item/autoApprovalReview/completed","params":{"status":"approved"}})),
+        ("model", json!({"method":"model/verification","params":{"status":"verified"}})),
+        ("task", json!({"subtype":"task_started","task_id":"t1","status":"running","description":"Working"})),
+    ]
+}
+
 #[test]
-fn routine_status_updates_leave_no_live_or_settled_history_rows() {
-    let events = [
-        event(1, "user_message", json!({"content":"hello"})),
-        activity(
-            2,
-            "session_info",
-            json!({"subtype":"status","status":"requesting"}),
-        ),
-        activity(
-            3,
-            "integration",
-            json!({"method":"startup","params":{"name":"example","status":"starting"}}),
-        ),
-        activity(
-            4,
-            "integration",
-            json!({"method":"startup","params":{"name":"example","status":"ready"}}),
-        ),
-        activity(
-            5,
-            "authentication",
-            json!({"method":"updated","params":{"status":"workspaceRoutingReady"}}),
-        ),
-        activity(6, "authentication", json!({"state":"authenticated"})),
-        activity(7, "session_info", json!({"status":"requesting"})),
-        event(8, "assistant_message", json!({"content":"hello back"})),
-    ];
-    let messages = [events[0].clone(), events[7].clone()];
+fn routine_status_and_protocol_noise_leave_no_live_or_settled_history_rows() {
+    let mut events = vec![event(1, "user_message", json!({"content":"hello"}))];
+    for (i, (kind, data)) in routine_noise_entries().into_iter().enumerate() {
+        events.push(activity(i as u64 + 2, kind, data));
+    }
+    let reply = event(events.len() as u64 + 1, "assistant_message", json!({"content":"hello back"}));
+    events.push(reply.clone());
+    let messages = [events[0].clone(), reply];
     for running in [true, false] {
         assert_eq!(render(&events, running), render(&messages, running));
     }
@@ -218,22 +228,14 @@ fn routine_status_updates_leave_no_live_or_settled_history_rows() {
 #[test]
 fn actionable_status_updates_remain_visible() {
     let events = [
-        activity(
-            1,
-            "session_info",
-            json!({"level":"warning","message":"Session expiring"}),
-        ),
-        activity(
-            2,
-            "integration",
-            json!({"method":"startup","params":{"name":"example","status":"failed","error":"Connection refused"}}),
-        ),
+        activity(1, "session_info", json!({"level":"warning","message":"Session expiring"})),
+        activity(2, "integration", json!({"method":"startup","params":{"name":"example","status":"failed","error":"Connection refused"}})),
         activity(3, "authentication", json!({"success":false})),
-        activity(
-            4,
-            "authentication",
-            json!({"method":"login","params":{"title":"Example","status":"Sign-in required"}}),
-        ),
+        activity(4, "authentication", json!({"method":"login","params":{"title":"Example","status":"Sign-in required"}})),
+        activity(5, "hook", json!({"hook_name":"PreToolUse","outcome":"error","exit_code":1,"stderr":"Lint failed"})),
+        activity(6, "review", json!({"method":"autoApprovalReview/strictReviewRequired","params":{"status":"requires_action","message":"Manual review required"}})),
+        activity(7, "model", json!({"error":{"message":"Model unavailable"}})),
+        activity(8, "task", json!({"task_id":"t1","status":"failed","message":"Background task failed"})),
     ];
     let text = render(&events, false);
     for expected in [
@@ -241,13 +243,17 @@ fn actionable_status_updates_remain_visible() {
         "Connection refused",
         "Sign-in failed",
         "Sign-in required",
+        "Lint failed",
+        "Manual review required",
+        "Model unavailable",
+        "Background task failed",
     ] {
         assert!(text.contains(expected), "{expected} missing: {text}");
     }
 }
 
 #[test]
-fn plan_replacements_retries_commands_and_partial_answers_survive_settled_render() {
+fn plan_replacements_retries_notices_and_partial_answers_survive_settled_render() {
     let events = vec![
         event(1, "user_message", json!({"content":"do it"})),
         activity(
@@ -283,13 +289,13 @@ fn plan_replacements_retries_commands_and_partial_answers_survive_settled_render
     let text = render(&events, false);
     for expected in [
         "second",
-        "/compact",
         "Connection restored",
         "partial answer",
         "Response truncated at the token limit",
     ] {
         assert!(text.contains(expected), "{expected} missing: {text}");
     }
+    assert!(!text.contains("/compact"));
     assert!(!text.contains("initial"));
     assert!(!text.contains("retrying later"));
     assert!(!text.contains("Request failed"));

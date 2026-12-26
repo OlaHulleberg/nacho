@@ -53,6 +53,7 @@ impl Activity {
         {
             return Some(node);
         }
+        let label = label(kind)?;
         let text = if let Some(key) = group(kind, data) {
             let summary = self.groups.get(&key)?;
             if summary.last != e.seq {
@@ -62,7 +63,6 @@ impl Activity {
         } else {
             description(kind, data).unwrap_or_default()
         };
-        let label = label(kind)?;
         let severity = data["severity"].as_str().or_else(|| data["level"].as_str());
         let tone = match severity {
             Some("error") => UiTone::Danger,
@@ -262,7 +262,6 @@ fn group(kind: &str, d: &Value) -> Option<String> {
             .as_str()
             .or_else(|| d["plan"]["planId"].as_str())
             .or_else(|| d["plan"]["id"].as_str()),
-        "task" => d["task_id"].as_str(),
         "subagent" => [
             "childSessionId",
             "parent_id",
@@ -283,9 +282,7 @@ fn group(kind: &str, d: &Value) -> Option<String> {
                 d["messageId"].as_str().unwrap_or_default()
             ));
         }
-        "hook" => d["hook_id"].as_str().or_else(|| d["id"].as_str()),
-        "retry" | "diff" | "commands" | "mode" | "configuration" | "goal" | "queue"
-        | "rate_limits" => None,
+        "retry" | "goal" => None,
         _ => return None,
     };
     Some(format!("{kind}:{}", id.unwrap_or_default()))
@@ -295,39 +292,26 @@ fn label(kind: &str) -> Option<&'static str> {
     Some(match kind {
         "plan" => "Plan",
         "goal" => "Goal",
-        "diff" => "Changes",
         "retry" => "Retrying",
         "task" => "Task",
         "subagent" => "Agent",
         "notice" | "stream_gap" => "Notice",
         "content" => "Attachment",
-        "citation" | "annotation" => "References",
         "compaction" => "Context compaction",
         "session_message" => "Message",
         "session_info" => "Session",
-        "mode" => "Mode",
-        "commands" => "Commands",
-        "configuration" => "Configuration",
         "authentication" => "Sign-in",
-        "rate_limits" => "Usage limits",
         "permission_denied" => "Permission declined",
-        "tool_summary" => "Tool summary",
         "hook" => "Hook",
         "review" => "Review",
         "artifact" => "Artifact",
-        "queue" => "Queue",
         "command_output" => "Command output",
         "model" => "Model",
         "reset" => "Conversation reset",
-        "checkpoint" => "Checkpoint",
         "structured_output" => "Structured output",
-        "suggestion" => "Suggestion",
         "reasoning_summary" => "Thought",
-        "memory" => "Memory",
         "integration" => "Integration",
         "function_output" => "Tool output",
-        "cost" => "Usage cost",
-        "resumed_turn" => "Previous turn",
         _ => return None,
     })
 }
@@ -347,6 +331,31 @@ fn retry(d: &Value) -> Option<String> {
     }
 }
 
+fn is_actionable_status(d: &Value) -> bool {
+    let has_error = d["error"]["message"]
+        .as_str()
+        .or_else(|| d["error"].as_str())
+        .is_some_and(|message| !message.trim().is_empty());
+    let severity = d["severity"].as_str().or_else(|| d["level"].as_str());
+    let status = d["status"].as_str().or_else(|| d["outcome"].as_str());
+    let non_zero_exit = d["exit_code"].as_i64().is_some_and(|code| code != 0);
+    has_error
+        || non_zero_exit
+        || matches!(severity, Some("warning" | "error"))
+        || matches!(
+            status,
+            Some(
+                "failed"
+                    | "error"
+                    | "denied"
+                    | "blocked"
+                    | "requires_action"
+                    | "Sign-in required"
+                    | "Sign-in failed"
+            )
+        )
+}
+
 fn status_description(kind: &str, d: &Value) -> Option<String> {
     if let Some(error) = d["error"]["message"]
         .as_str()
@@ -363,35 +372,38 @@ fn status_description(kind: &str, d: &Value) -> Option<String> {
             return titled(d, Some("Sign-in failed"));
         }
     }
-    let severity = d["severity"].as_str().or_else(|| d["level"].as_str());
-    match (severity, d["status"].as_str()) {
-        (Some("warning" | "error"), _)
-        | (
-            _,
-            Some("failed" | "error" | "requires_action" | "Sign-in required" | "Sign-in failed"),
-        ) => basic_description(d),
-        _ => None,
-    }
+    is_actionable_status(d)
+        .then(|| basic_description(d))
+        .flatten()
 }
 
 fn hook(d: &Value) -> Option<String> {
+    if !is_actionable_status(d) {
+        return None;
+    }
     let title = d["eventName"]
         .as_str()
         .or_else(|| d["hook_name"].as_str())
         .unwrap_or_default();
-    let detail = [
-        "statusMessage",
-        "output",
-        "stdout",
-        "stderr",
-        "message",
-        "status",
-        "outcome",
-    ]
-    .into_iter()
-    .filter_map(|k| d[k].as_str())
-    .find(|s| !s.is_empty())
-    .unwrap_or_default();
+    let detail = d["error"]["message"]
+        .as_str()
+        .or_else(|| d["error"].as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            [
+                "statusMessage",
+                "stderr",
+                "output",
+                "stdout",
+                "message",
+                "status",
+                "outcome",
+            ]
+            .into_iter()
+            .filter_map(|k| d[k].as_str())
+            .find(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_default();
     let entries = output(&d["entries"]);
     let text = [title, detail, &entries]
         .into_iter()
@@ -402,7 +414,10 @@ fn hook(d: &Value) -> Option<String> {
 }
 
 fn description(kind: &str, d: &Value) -> Option<String> {
-    if matches!(kind, "session_info" | "integration" | "authentication") {
+    if matches!(
+        kind,
+        "session_info" | "integration" | "authentication" | "review" | "model" | "task"
+    ) {
         return status_description(kind, d);
     }
     if let Some(text) = d.as_str() {
@@ -417,37 +432,10 @@ fn description(kind: &str, d: &Value) -> Option<String> {
         "retry" => return retry(d),
         "hook" => return hook(d),
         "function_output" => return Some(output(&d["output"])),
-        "cost" if d["amount"].is_number() => {
-            return Some(format!("{} {}", d["amount"], output(&d["currency"])));
-        }
-        "rate_limits" if let Some(used) = d["utilization"].as_f64() => {
-            return Some(format!("{:.0}% used", used * 100.0));
-        }
         "notice" if let Some(err) = d["error"]["message"].as_str() => return Some(err.into()),
-        "commands" => return command_names(d),
         "content" => return Some(output(d.get("content").unwrap_or(d))),
-        "configuration" => return configuration(d),
-        "structured_output" | "diff" => return Some(output(d.get("diff").unwrap_or(d))),
-        "annotation" if !d["memoryCitation"].is_null() => {
-            return Some(output(&d["memoryCitation"]));
-        }
-        "annotation" if !d["questions"].is_null() => return Some(output(&d["questions"])),
-        "citation" => {
-            return Some(output(
-                d.get("citations")
-                    .or_else(|| d.get("citation"))
-                    .unwrap_or(d),
-            ));
-        }
+        "structured_output" => return Some(output(d)),
         "reset" => return Some("Conversation reset".into()),
-        "queue" => {
-            let n = d["items"]
-                .as_array()
-                .or_else(|| d.as_array())
-                .map(|a| a.len() as u64)
-                .or_else(|| d["count"].as_u64())?;
-            return Some(format!("{n} queued"));
-        }
         _ => {}
     }
     basic_description(d)
@@ -462,13 +450,9 @@ fn basic_description(d: &Value) -> Option<String> {
         "detail",
         "summary",
         "content",
-        "suggestion",
         "output",
         "reason",
-        "currentModeId",
-        "toModel",
         "status",
-        "review",
         "decision_reason",
         "tool_name",
         "error",
@@ -527,40 +511,6 @@ fn plan(d: &Value) -> Option<String> {
         }
     }
     d["text"].as_str().map(str::to_owned)
-}
-
-fn command_names(d: &Value) -> Option<String> {
-    let list = d
-        .get("availableCommands")
-        .or_else(|| d.get("commands"))
-        .unwrap_or(d)
-        .as_array()?;
-    Some(
-        list.iter()
-            .filter_map(|v| v.as_str().or_else(|| v["name"].as_str()))
-            .map(|name| format!("/{}", name.trim_start_matches('/')))
-            .collect::<Vec<_>>()
-            .join(" · "),
-    )
-}
-
-fn configuration(d: &Value) -> Option<String> {
-    let Some(opts) = d["configOptions"].as_array() else {
-        let values = ["model", "mode", "agent"]
-            .into_iter()
-            .filter_map(|name| d[name].as_str())
-            .collect::<Vec<_>>();
-        return (!values.is_empty()).then(|| values.join(" · "));
-    };
-    Some(
-        opts.iter()
-            .filter_map(|v| {
-                let label = v["name"].as_str().or_else(|| v["id"].as_str())?;
-                Some(format!("{label}: {}", output(&v["currentValue"])))
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n"),
-    )
 }
 
 pub(super) fn image(id: &str, v: &Value) -> Option<UiNode> {
