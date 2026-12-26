@@ -37,6 +37,66 @@ fn legacy_wait_mode_still_spawns_and_wakes_an_idle_parent() {
 }
 
 #[test]
+fn alarm_deadlines_do_not_replay_a_slow_parent_turn() {
+    use std::task::{Context, Waker};
+
+    let host = FakeHost::with_executor();
+    let parent = "alarm";
+    host.running_sessions.lock().unwrap().push(parent.into());
+    for task in ["Design", "Review"] {
+        invoke(&host, parent, "delegate_task", json!({"task": task}));
+    }
+    flush(&host);
+    host.running_sessions.lock().unwrap().clear();
+
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..2 {
+        let mut alarm = Box::pin(tasks::recover_pending(&host));
+        let result = alarm.as_mut().poll(&mut cx);
+        assert!(matches!(result, std::task::Poll::Ready(Ok(_))));
+    }
+    assert_eq!(host.run_turns.lock().unwrap().len(), 2);
+    flush(&host);
+    let turns = host.run_turns.lock().unwrap();
+    assert_eq!(turns.len(), 3);
+    assert_eq!(turns[2].session_id, parent);
+    assert!(turns[2].prompt.contains("Handled: Design"));
+    assert!(turns[2].prompt.contains("Handled: Review"));
+    drop(turns);
+    assert!(run(store::list_pending_parents(&host)).unwrap().is_empty());
+    assert_eq!(
+        run(tasks::recover_pending(&host)).unwrap()["wakeups_retried"],
+        0
+    );
+}
+
+#[test]
+fn rejected_recovery_preserves_results_and_queued_recovery_rechecks_delivery() {
+    let host = FakeHost::with_executor();
+    let parent = "recovery-retry";
+    host.running_sessions.lock().unwrap().push(parent.into());
+    let result = invoke(&host, parent, "delegate_task", json!({"task": "Review"}));
+    flush(&host);
+    host.running_sessions.lock().unwrap().clear();
+
+    let recover = || run(tasks::recover_pending(&host)).unwrap()["wakeups_retried"].clone();
+    *host.reject_spawn.lock().unwrap() = true;
+    assert_eq!(recover(), 0);
+    assert_eq!(run(store::list_pending_parents(&host)).unwrap(), [parent]);
+    *host.reject_spawn.lock().unwrap() = false;
+    assert_eq!(recover(), 1);
+    invoke(
+        &host,
+        parent,
+        "task_status",
+        json!({"task_id": result["task"]["task_id"]}),
+    );
+    flush(&host);
+    assert_eq!(host.run_turns.lock().unwrap().len(), 1);
+    assert_eq!(recover(), 0);
+}
+
+#[test]
 fn only_a_settled_parent_wait_consumes_the_child_notification() {
     let host = FakeHost::with_executor();
     host.running_sessions.lock().unwrap().push("busy".into());

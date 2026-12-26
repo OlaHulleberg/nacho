@@ -440,6 +440,13 @@ impl Host for FakeHost {
         let out = match service {
             services::STORAGE => self.handle_storage(method, input),
             services::SESSION => self.handle_session(method, input),
+            services::LOOP if method == "run_turn" => {
+                let response = self.handle_loop(method, input);
+                return Box::pin(async move {
+                    tokio::task::yield_now().await;
+                    response
+                });
+            }
             services::LOOP => self.handle_loop(method, input),
             services::PROVIDERS => self.handle_providers(method, input),
             services::RUNTIMES
