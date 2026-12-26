@@ -2,19 +2,23 @@ use std::collections::BTreeSet;
 
 use nacho_contracts::orchestration::LaunchThreadRes;
 use nacho_contracts::session::SessionEvent;
-use nacho_contracts::ui::{Align, Axis, BorderSide, NodeStyle, SurfaceBg, UiNode, UiTone};
+use nacho_contracts::ui::{Align, Axis, BorderSide, Justify, NodeStyle, SurfaceBg, UiNode, UiTone};
 use serde_json::json;
 
-use super::subagents::{bold_truncated, disclosure, header, muted_mono, sanitize_single_line};
+use super::subagents::{
+    self, bold_truncated, disclosure, header, muted_mono, sanitize_single_line,
+};
 use super::{ToolIndex, arg_str, is_ok};
 use crate::manifest::ID;
 use crate::nodes;
+use crate::providers::ProvidersView;
 
 pub(super) struct Launch {
     pub seq: u64,
     id: String,
     title: String,
     started: bool,
+    provider_id: Option<String>,
     detail: String,
 }
 
@@ -31,9 +35,10 @@ impl Launch {
         } else {
             &session.title
         };
-        let detail = ["provider_id", "model"]
+        let provider_id = arg_str(event, "provider_id");
+        let detail = provider_id
             .into_iter()
-            .filter_map(|key| arg_str(event, key))
+            .chain(arg_str(event, "model"))
             .collect::<Vec<_>>()
             .join(" · ");
         Some(Self {
@@ -41,16 +46,40 @@ impl Launch {
             title: sanitize_single_line(title, 96),
             id: session.id,
             started: launch.started,
+            provider_id: provider_id.map(str::to_owned),
             detail: sanitize_single_line(&detail, 64),
         })
     }
 
-    fn row(&self) -> UiNode {
+    fn icon(&self, providers: &ProvidersView) -> String {
+        self.provider_id.as_deref().map_or_else(
+            || "message-square-plus".into(),
+            |id| subagents::provider_icon(providers, Some(id)),
+        )
+    }
+
+    fn badge(&self, providers: &ProvidersView) -> UiNode {
+        nodes::boxed(
+            NodeStyle {
+                axis: Axis::Horizontal,
+                width: Some(24),
+                height: Some(24),
+                align: Some(Align::Center),
+                justify: Some(Justify::Center),
+                bg: Some(SurfaceBg::Panel),
+                ..thread_tile()
+            },
+            vec![nodes::icon(&self.icon(providers), 14, UiTone::Default)],
+        )
+    }
+
+    fn row(&self, providers: &ProvidersView) -> UiNode {
         let status = if self.started { "Started" } else { "Created" };
-        let mut text = vec![bold_truncated(self.title.clone(), UiTone::Default)];
-        if !self.detail.is_empty() {
-            text.push(muted_mono(self.detail.clone()));
-        }
+        let subtitle = if self.detail.is_empty() {
+            status.to_owned()
+        } else {
+            format!("{status} · {}", self.detail)
+        };
         UiNode::Clickable {
             id: format!("launched-thread-{}", self.id),
             style: NodeStyle {
@@ -68,14 +97,17 @@ impl Launch {
             action_id: "select_session".into(),
             payload: json!({ "session_id": self.id }),
             children: vec![
-                nodes::badge(status, UiTone::Muted),
+                self.badge(providers),
                 nodes::boxed(
                     NodeStyle {
                         axis: Axis::Vertical,
                         flex_grow: Some(1),
                         ..Default::default()
                     },
-                    text,
+                    vec![
+                        bold_truncated(self.title.clone(), UiTone::Default),
+                        muted_mono(subtitle),
+                    ],
                 ),
                 nodes::icon("arrow-up-right", 14, UiTone::Accent),
             ],
@@ -84,7 +116,20 @@ impl Launch {
     }
 }
 
-pub(super) fn card(event: &SessionEvent, launches: &[Launch], open: &BTreeSet<String>) -> UiNode {
+fn thread_tile() -> NodeStyle {
+    NodeStyle {
+        radius: Some(6),
+        border: Some(BorderSide::All),
+        ..Default::default()
+    }
+}
+
+pub(super) fn card(
+    event: &SessionEvent,
+    launches: &[Launch],
+    providers: &ProvidersView,
+    open: &BTreeSet<String>,
+) -> UiNode {
     let key = format!("launched-threads-group-{}-{}", event.session_id, event.seq);
     let expanded = open.contains(&key);
     let count = match launches.len() {
@@ -94,7 +139,10 @@ pub(super) fn card(event: &SessionEvent, launches: &[Launch], open: &BTreeSet<St
     let mut children = vec![header(
         &key,
         vec![
-            nodes::icon("message-square-plus", 16, UiTone::Accent),
+            subagents::stacked_icons(
+                launches.iter().map(|launch| launch.icon(providers)),
+                thread_tile(),
+            ),
             nodes::badge(count, UiTone::Accent),
             nodes::boxed(
                 NodeStyle {
@@ -115,7 +163,7 @@ pub(super) fn card(event: &SessionEvent, launches: &[Launch], open: &BTreeSet<St
         ],
     )];
     if expanded {
-        children.extend(launches.iter().map(Launch::row));
+        children.extend(launches.iter().map(|launch| launch.row(providers)));
     }
     nodes::boxed(
         NodeStyle {

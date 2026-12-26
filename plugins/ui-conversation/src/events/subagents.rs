@@ -463,14 +463,27 @@ fn subtitle_node(stats: &GroupStats) -> UiNode {
 }
 
 fn icon_cluster(tasks: &[TaskView], providers: &ProvidersView) -> UiNode {
-    let shown: Vec<&TaskView> = tasks.iter().take(MAX_ICONS).collect();
+    let icons = tasks
+        .iter()
+        .map(|task| provider_icon(providers, task.provider_id.as_deref()));
+    stacked_icons(
+        icons,
+        NodeStyle {
+            radius: Some(ICON_SIZE / 2),
+            ..Default::default()
+        },
+    )
+}
+
+pub(super) fn stacked_icons(icons: impl Iterator<Item = String>, tile: NodeStyle) -> UiNode {
     let mut children = Vec::new();
-    for (index, task) in shown.iter().enumerate() {
-        let offset = i16::try_from(index).unwrap_or(0).saturating_mul(ICON_OFFSET);
-        let icon = provider_icon(providers, task.provider_id.as_deref());
-        children.push(icon_tile(&icon, offset, index));
+    for (index, icon) in icons.take(MAX_ICONS).enumerate() {
+        let offset = i16::try_from(index)
+            .unwrap_or(0)
+            .saturating_mul(ICON_OFFSET);
+        children.push(icon_tile(&icon, offset, index, tile.clone()));
     }
-    let count = u16::try_from(shown.len()).unwrap_or(0);
+    let count = u16::try_from(children.len()).unwrap_or(0);
     let step = u16::try_from(ICON_OFFSET).unwrap_or(14);
     nodes::boxed(
         NodeStyle {
@@ -485,7 +498,7 @@ fn icon_cluster(tasks: &[TaskView], providers: &ProvidersView) -> UiNode {
     )
 }
 
-fn icon_tile(icon: &str, offset: i16, index: usize) -> UiNode {
+fn icon_tile(icon: &str, offset: i16, index: usize, tile: NodeStyle) -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -493,7 +506,6 @@ fn icon_tile(icon: &str, offset: i16, index: usize) -> UiNode {
             height: Some(ICON_SIZE),
             align: Some(Align::Center),
             justify: Some(Justify::Center),
-            radius: Some(ICON_SIZE / 2),
             bg: Some(SurfaceBg::Panel),
             position: Some(PositionSpec::Absolute {
                 top: Some(0),
@@ -502,13 +514,13 @@ fn icon_tile(icon: &str, offset: i16, index: usize) -> UiNode {
                 bottom: None,
             }),
             z_index: Some(u16::try_from(index).unwrap_or(0)),
-            ..NodeStyle::default()
+            ..tile
         },
         vec![nodes::icon(icon, 13, UiTone::Default)],
     )
 }
 
-pub(crate) fn provider_icon(providers: &ProvidersView, provider_id: Option<&str>) -> String {
+pub(super) fn provider_icon(providers: &ProvidersView, provider_id: Option<&str>) -> String {
     let Some(id) = provider_id.map(str::trim).filter(|id| !id.is_empty()) else {
         return super::tool_icons::AGENT.svg();
     };

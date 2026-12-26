@@ -325,7 +325,7 @@ impl<'a> EventRenderState<'a> {
             let expanded = plan.expanded.contains(&group.key);
             subagents::card(group, self.ctx.providers, self.ctx.now_ms, expanded)
         } else if let Some(threads) = plan.launches.get(&event.seq) {
-            launched_threads::card(event, threads, &plan.expanded)
+            launched_threads::card(event, threads, self.ctx.providers, &plan.expanded)
         } else {
             return;
         };

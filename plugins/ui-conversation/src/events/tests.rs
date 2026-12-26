@@ -18,8 +18,16 @@ fn render(events: &[SessionEvent], running: bool) -> String {
 }
 
 fn render_expanded(events: &[SessionEvent], running: bool, expanded: &BTreeSet<String>) -> String {
+    let mut state = crate::providers::fallback();
+    state.providers.push(
+        serde_json::from_value(json!({
+            "id":"acp_codex", "label":"Codex", "protocol":"acp", "icon":"mock-codex-logo",
+            "default_base_url":"", "models":["small"], "key_source":"not_required"
+        }))
+        .unwrap(),
+    );
     let providers = ProvidersView {
-        state: crate::providers::fallback(),
+        state,
         voice: Default::default(),
         session_id: Some("thread".into()),
         pinned: Vec::new(),

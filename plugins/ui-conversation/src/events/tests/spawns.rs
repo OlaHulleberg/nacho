@@ -37,7 +37,7 @@ fn launch(seq: u64, id: &str, started: bool) -> [SessionEvent; 2] {
             seq,
             "tool_call",
             json!({"name":"launch_thread","call_id":id,
-            "arguments":{"provider_id":"provider","model":"small"}}),
+            "arguments":{"provider_id":"acp_codex","model":"small"}}),
         ),
         event(
             seq + 1,
@@ -132,16 +132,25 @@ fn thread_card_shows_launch_facts_and_links_once() {
     let rows = settled(events, &[THREADS]);
     let children = &rows[1]["children"];
     assert_eq!(children[0]["id"], THREADS);
-    assert_eq!(children[0]["children"][0]["name"], "message-square-plus");
+    assert_eq!(
+        children[0]["children"][0]["children"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     assert_eq!(children[0]["children"][1]["label"], "2 threads");
     for (index, id, status) in [(1, "peer", "Started"), (2, "draft", "Created")] {
         let row = &children[index];
         assert_eq!(row["service"], "service.ui.shell");
         assert_eq!(row["action_id"], "select_session");
         assert_eq!(row["payload"]["session_id"], id);
-        assert_eq!(row["children"][0]["label"], status);
+        assert_eq!(row["children"][0]["children"][0]["name"], "mock-codex-logo");
+        assert_eq!(
+            row["children"][1]["children"][1]["value"],
+            format!("{status} · acp_codex · small")
+        );
         assert_eq!(row["children"][2]["name"], "arrow-up-right");
-        assert!(row.to_string().contains("provider · small"));
     }
     let view = rows.to_string();
     assert_eq!(view.matches("select_session").count(), 2);
@@ -163,6 +172,35 @@ fn mixed_spawns_toggle_independently() {
                 rows[index].to_string().contains("select_session"),
                 key == open
             );
+        }
+    }
+}
+
+#[test]
+fn thread_logos_follow_each_launch_in_both_disclosure_states() {
+    let mut events = start();
+    events.extend(launch(5, "peer", true));
+    let mut draft = launch(7, "draft", false);
+    draft[0].payload["arguments"] = json!({});
+    events.extend(draft);
+    for open in [false, true] {
+        let rows = settled(events.clone(), if open { &[THREADS] } else { &[] });
+        let card = &rows[1]["children"];
+        assert_eq!(card.as_array().unwrap().len(), if open { 3 } else { 1 });
+        let tiles = &card[0]["children"][0]["children"];
+        for (index, icon) in ["mock-codex-logo", "message-square-plus"]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(tiles[index]["children"][0]["name"], *icon);
+            if open {
+                let badge = &card[index + 1]["children"][0];
+                assert_eq!(badge["children"][0]["name"], *icon);
+                assert_eq!(badge["children"][0]["size"], 14);
+            }
+        }
+        if open {
+            assert_eq!(card[2]["children"][1]["children"][1]["value"], "Created");
         }
     }
 }
