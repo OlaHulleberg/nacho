@@ -302,3 +302,38 @@ async fn get_file_enforces_o_nofollow_on_symlinks() {
         .expect("get symlink");
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn empty_dotfile_and_arbitrary_binary_roundtrip() {
+    let (addr, _dirs) = spawn_with_file_store("binary", None).await;
+    let client = reqwest::Client::new();
+    for (header, name, data) in [
+        (".env", ".env", vec![]),
+        ("%E9%9B%AA.foo", "雪.foo", vec![0, 255, 128, 1]),
+    ] {
+        let att: AttachmentRef = client
+            .post(format!("http://{addr}/files"))
+            .header("x-scope-id", "scope_a")
+            .header("x-file-name", header)
+            .header("content-type", "application/x-anything")
+            .body(data.clone())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(att.name, name);
+        assert_eq!(att.mime_type, "application/x-anything");
+        assert_eq!(att.size_bytes, data.len() as u64);
+        let response = client
+            .get(format!("http://{addr}/files/{}", att.id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.bytes().await.unwrap(), data);
+    }
+}

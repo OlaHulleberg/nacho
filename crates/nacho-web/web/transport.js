@@ -18,6 +18,7 @@ import { icon } from "./icons.js";
  * @typedef {"ready" | "unauthenticated" | "approval-pending" | "blocked"} AuthState
  *
  * @typedef {Object} HostTransport
+ * @property {(file: File, scopeId: string) => Promise<import("./state.js").AttachmentRef>} uploadFile
  * @property {() => Promise<UiSnapshot>} fetchSnapshot
  * @property {(sinceVersion: number) => Promise<UiUpdateRes>} [fetchUpdate]
  * @property {(req: UiActionReq) => Promise<UiActionRes>} dispatchAction
@@ -239,6 +240,31 @@ export class DirectTransport {
       cache: "no-store",
       body: body === undefined ? undefined : JSON.stringify(body),
     });
+    return this.#response(response);
+  }
+
+  /**
+   * @param {File} file
+   * @param {string} scopeId
+   * @returns {Promise<import("./state.js").AttachmentRef>}
+   */
+  async uploadFile(file, scopeId) {
+    const response = await this.#fetch(new URL("files", this.#base), {
+      method: "POST",
+      headers: {
+        ...this.#headers(),
+        "x-scope-id": scopeId,
+        "x-file-name": encodeURIComponent(file.name),
+        "content-type": file.type || "application/octet-stream",
+      },
+      cache: "no-store",
+      body: file,
+    });
+    return this.#response(response);
+  }
+
+  /** @param {Response} response */
+  async #response(response) {
     if (response.status === 401) {
       this.#rejected = this.#token !== "";
       this.#auth = "unauthenticated";

@@ -234,6 +234,17 @@ async fn chunks_enforce_session_metadata_and_exact_ranges() {
             Payload::json(req).unwrap(),
         )
     };
+    let empty = put_bytes(&env, "thread", ".env", &[]).await;
+    assert_eq!(empty.name, ".env");
+    let zero = ReadChunkReq {
+        session_id: "thread".into(),
+        file: empty,
+        offset: 0,
+        length: 0,
+    };
+    let result: ReadBytesRes = read(&zero).await.unwrap().parse_json().unwrap();
+    assert_eq!(result.size_bytes, 0);
+    assert!(result.bytes_base64.is_empty());
     let mut req = ReadChunkReq {
         session_id: "thread".to_owned(),
         file: file.clone(),

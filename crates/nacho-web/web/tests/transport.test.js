@@ -55,3 +55,33 @@ test("direct transport sends the bearer token and maps 401 to the auth prompt", 
   assert.equal(storage.map.has("nacho.token"), false);
   assert.equal(transport.assetUrl("/assets/nacho-logo.png"), "http://host:7420/web/assets/nacho-logo.png");
 });
+
+test("scoped uploads POST raw files and share authentication and error handling", async () => {
+  const calls = [];
+  let status = 200;
+  const transport = new DirectTransport({
+    base: new URL("https://host.invalid/prefix/"),
+    storage: memoryStorage({ "nacho.token": "secret" }),
+    fetchImpl: async (url, init) => {
+      calls.push({url: String(url), ...init});
+      return jsonResponse(status, status === 200 ? {id: "ref"} : "failed");
+    },
+    WebSocketImpl: class {},
+  });
+  for (const file of [new File([], ".env"), new File([Uint8Array.of(0, 255)], "雪 📦.zip", {type: "application/zip"})]) {
+    assert.deepEqual(await transport.uploadFile(file, "thread"), {id: "ref"});
+    const call = calls.at(-1);
+    assert.equal(call.url, "https://host.invalid/prefix/files");
+    assert.equal(call.method, "POST");
+    assert.equal(call.headers.authorization, "Bearer secret");
+    assert.equal(call.headers["x-file-name"], encodeURIComponent(file.name));
+    assert.equal(call.headers["x-scope-id"], "thread");
+    assert.equal(call.headers["content-type"], file.type || "application/octet-stream");
+    assert.equal(call.body, file);
+  }
+  for (status of [413, 401]) {
+    await assert.rejects(transport.uploadFile(new File([], ".env"), "thread"),
+      (error) => error instanceof TransportError && error.status === status);
+  }
+  assert.equal(transport.authState(), "unauthenticated");
+});

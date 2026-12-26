@@ -150,6 +150,7 @@ export function boot(transport, options = {}) {
     inDrawer: false,
     portalDropdown: null,
     dispatch: (req, opts) => dispatch(req, opts),
+    uploadFile: (file, scopeId) => transport.uploadFile(file, scopeId),
     invoke: (req) => transport.dispatchAction(req),
     assetUrl: (path) => transport.assetUrl(path),
     loadThumbnail: (image, req) => loadThumbnail(image, req, transport),

@@ -40,6 +40,7 @@ pub(crate) fn protected_namespace(namespace: &str) -> bool {
             | "session_output_changes"
             | "session_output_copies"
             | "session_output_origins"
+            | crate::input_files::METADATA_NAMESPACE
             | "decisions"
             | "decision_projections"
             | "git_binding"
@@ -236,6 +237,15 @@ mod tests {
                 "{service}.{method}"
             );
         }
+    }
+
+    #[test]
+    fn public_routes_block_attachment_metadata() {
+        let namespace = crate::input_files::METADATA_NAMESPACE;
+        let read = json!({"namespace":namespace,"key":"x"});
+        let write = json!({"write":{"namespace":namespace}});
+        assert!(blocked(services::STORAGE, "kv_get", &read, false));
+        assert!(blocked(services::STORAGE, "kv_compare_put", &write, false));
     }
 
     #[test]
