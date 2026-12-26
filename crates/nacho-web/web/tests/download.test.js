@@ -58,3 +58,15 @@ test("Open handles signed images, decode failures, and oversized or unsafe respo
   assert.deepEqual(opened, [url]);
   assert.deepEqual(saved, [file.name, file.name, file.name]);
 });
+
+test("inline previews accept large images, not equally large files", async () => {
+  const file = { id: "big", name: "big.png", mime_type: "image/png", size_bytes: 5 * 1024 * 1024 };
+  const download = { file, bytes_base64: Buffer.alloc(file.size_bytes).toString("base64") };
+  const doc = { createElement: () => ({ decode: async () => {} }) };
+  const previews = [];
+  const open = () => openDownload(doc, { payload: file }, { download }, { openLightbox: ([entry]) => previews.push(entry) });
+  await open();
+  assert.equal(previews[0].sizeBytes, file.size_bytes);
+  file.mime_type = "application/octet-stream";
+  await assert.rejects(open(), /Invalid/);
+});

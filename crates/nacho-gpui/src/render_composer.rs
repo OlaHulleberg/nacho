@@ -71,7 +71,7 @@ pub fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) 
 
     let shell = composer_shell(focused, field_id, rctx.palette, viewport, rctx.cx);
     let legacy = (*supports_attachments, attachment_hint.as_deref(), pending.as_slice());
-    let box_el = attach_composer_tray(rctx, shell, field_id, scope.is_some(), legacy)
+    let box_el = attach_composer_tray(rctx, shell, field_id, legacy)
         .children(crate::voice::tray(rctx, field_id))
         .child(render_composer_textarea(rctx, &state, field_id, &pending, placeholder));
     let box_el = box_el.child(render_composer_footer(left_nodes, right_nodes, rctx.media_viewport()));
@@ -101,6 +101,8 @@ fn composer_editor(
     let state = rctx
         .app
         .ensure_composer(spec, field_id, rctx.window, rctx.cx);
+    rctx.app
+        .restore_composer(field_id, &state, rctx.window, rctx.cx);
     let rows = composer_rows(rctx.viewport());
     let previous =
         rctx.window
@@ -132,20 +134,16 @@ fn attach_composer_tray(
     rctx: &mut RenderCtx<'_, '_>,
     mut box_el: gpui::Div,
     field_id: &str,
-    scoped: bool,
     legacy: (bool, Option<&str>, &[PendingImage]),
 ) -> gpui::Div {
-    if scoped {
-        let pending_files = rctx
-            .app
-            .composer_files
-            .get(field_id)
-            .cloned()
-            .unwrap_or_default();
-        if !pending_files.is_empty() {
-            box_el = box_el.child(render_composer_file_tray(rctx, field_id, &pending_files));
-        }
-        return box_el;
+    if let Some(pending_files) = rctx
+        .app
+        .composer_files
+        .get(field_id)
+        .filter(|files| !files.is_empty())
+        .cloned()
+    {
+        box_el = box_el.child(render_composer_file_tray(rctx, field_id, &pending_files));
     }
     let (supports_attachments, attachment_hint, pending) = legacy;
     if !pending.is_empty() {

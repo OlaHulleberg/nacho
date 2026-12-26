@@ -82,3 +82,61 @@ test("text areas preserve multiline fields until explicit save", async () => {
   assert.deepEqual(transport.actions[0].payload.fields, { doc: "one\ntwo\n    three" });
   app.destroy();
 });
+
+test("draft replies prepend text and media, deduplicate and submit removable files", async (t) => {
+  const { win, doc } = installFakeDom();
+  const field_id = "message";
+  const send = { type: "action_button", id: "submit", action_id: "send", variant: "circle_send", field_ids: [field_id] };
+  const transport = fakeTransport({ root: {
+    type: "composer", field_id, action_id: "send", attachment_scope: "thread", supports_attachments: true,
+    bottom_left: [], bottom_right: [send],
+  } });
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const app = boot(transport, { root, window: win });
+  await tick();
+  win.flushFrames();
+  const file = { id: "f", name: "plan.txt", size_bytes: 4, mime_type: "text/plain" };
+  const image = { ...file, id: "i", name: "a.png", mime_type: "image/png", data_base64: "YWJjZA==" };
+  const clip = { ...image, id: "audio", name: "voice.wav", mime_type: "audio/wav" };
+  const draft = { field_id, text: "old", images: [image], attachments: [file], audio: [clip] };
+  let accepted = false;
+  transport.dispatchAction = async (req) => {
+    transport.actions.push(req);
+    return req.action_id === "edit" ? { ok: true, data: { composer_draft: draft } } : { ok: accepted };
+  };
+  const edit = () => app.dispatch({ surface_id: "row", action_id: "edit", service: "fixture.ui", plugin_id: "", payload: {} });
+  const revoke = t.mock.method(URL, "revokeObjectURL", () => {});
+  await edit();
+  win.flushFrames();
+  const area = root.querySelector(".n-composer-input");
+  assert.equal(area.value, "old");
+  assert.equal(doc.activeElement, area);
+  assert.equal(root.querySelector(".n-tray-open img").getAttribute("src"), "data:image/png;base64,YWJjZA==");
+  draft.text = "first";
+  draft.attachments = [{ ...file, id: "other" }, file];
+  await edit();
+  win.flushFrames();
+  assert.equal(area.value, "first\n\nold");
+  assert.equal(root.querySelectorAll(".n-tray-open").length, 1);
+  assert.equal(root.querySelectorAll(".n-tray-file").length, 2);
+  root.querySelector(".n-btn-circle-send").click();
+  await tick();
+  await tick();
+  win.flushFrames();
+  assert.deepEqual(transport.actions.at(-1).payload.audio, [clip]);
+  assert.deepEqual(transport.actions.at(-1).payload.attachments, draft.attachments);
+  assert.equal(root.querySelectorAll(".n-tray-file").length, 2);
+  accepted = true;
+  root.querySelector(".n-voice-pill button").click();
+  root.querySelector(".n-tray-file").click();
+  root.querySelector(".n-tray-remove").click();
+  win.flushFrames();
+  assert.equal(revoke.mock.calls.length, 0);
+  area.value = "";
+  area.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  area.dispatchEvent(new FakeEvent("keydown", { key: "Enter", bubbles: true }));
+  await tick();
+  assert.deepEqual(transport.actions.at(-1).payload, { text: "", attachments: [file] });
+  app.destroy();
+});

@@ -2281,6 +2281,23 @@ textarea.n-input-field {
   gap: 8px;
 }
 
+.n-tray-file {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 7px;
+  border-radius: 7px;
+  background: var(--nacho-panel);
+  font-size: 12px;
+}
+
+.n-tray-file span {
+  max-width: 18ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .n-tray-thumb {
   position: relative;
   width: 58px;

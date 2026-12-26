@@ -837,25 +837,23 @@ impl NachoApp {
         true
     }
 
-    fn build_composer_submit_payload(&mut self, ids: &[String], text: String) -> Option<Value> {
+    pub(super) fn build_composer_submit_payload(
+        &mut self,
+        ids: &[String],
+        text: String,
+    ) -> Option<Value> {
         if self.composer_has_uploading_files(ids) || ids.iter().any(|k| self.voice.busy(k)) {
             return None;
         }
         let mut payload = Map::new();
         self.voice.inject(ids, &mut payload);
-        if ids
-            .first()
-            .is_some_and(|id| self.composer_scopes.contains_key(id))
-        {
-            let files = self.collect_composer_files(ids);
-            if !files.is_empty() {
-                payload.insert("attachments".into(), serde_json::to_value(files).ok()?);
-            }
-        } else {
-            let images = self.collect_composer_images(ids);
-            if !images.is_empty() {
-                payload.insert("images".into(), serde_json::to_value(images).ok()?);
-            }
+        let files = self.collect_composer_files(ids);
+        if !files.is_empty() {
+            payload.insert("attachments".into(), serde_json::to_value(files).ok()?);
+        }
+        let images = self.collect_composer_images(ids);
+        if !images.is_empty() {
+            payload.insert("images".into(), serde_json::to_value(images).ok()?);
         }
         if text.is_empty() && payload.is_empty() {
             return None;

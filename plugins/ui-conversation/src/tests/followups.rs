@@ -274,3 +274,101 @@ fn move_followup_allows_waiting_steer_and_skips_sending() {
     assert_eq!(applied[0]["op"]["id"], "w");
     assert!(applied[0]["op"]["before_id"].is_null());
 }
+
+fn media_list() -> serde_json::Value {
+    json!({"session_id":"s1","paused":false,"items":[{
+        "id":"one","mode":"queue","content":"hello",
+        "images":[{"id":"a","name":"a.png","size_bytes":4,"mime_type":"image/png","data_base64":"YWJjZA=="}],
+        "attachments":[
+            {"id":"b","name":"b.png","size_bytes":4,"mime_type":"image/png"},
+            {"id":"c","name":"c.txt","size_bytes":4,"mime_type":"text/plain"}
+        ],
+        "audio":[{"id":"d","name":"d.wav","size_bytes":4,"mime_type":"audio/wav","data_base64":"YWJjZA=="}]
+    }]})
+}
+
+fn assert_media_strip(strip: &serde_json::Value) {
+    assert_eq!(strip[0]["style"]["lightbox_group"], true);
+    let images = strip[0]["children"].as_array().unwrap();
+    assert_eq!(images.len(), 2);
+    for image in images {
+        assert_eq!(image["type"], "image");
+        assert_eq!(image["width"], 24);
+        assert_eq!(image["height"], 24);
+        assert_eq!(image["lightbox"], true);
+    }
+    assert_eq!(images[0]["source"]["kind"], "base64");
+    assert_eq!(images[1]["source"]["kind"], "download");
+    assert_eq!(images[1]["source"]["payload"]["followup_id"], "one");
+    assert_eq!(strip[1]["action_id"], "open_download");
+    assert_eq!(strip[1]["label"], "c.txt");
+}
+
+#[test]
+fn queued_media_groups_only_images_and_keeps_previews_when_sending() {
+    for sending in [false, true] {
+        let mut list: FollowUpListRes = serde_json::from_value(media_list()).unwrap();
+        if sending {
+            list.items[0].delivery = FollowUpDelivery::Sending;
+        }
+        let node = tray("s1", list, PendingState::default(), true).unwrap();
+        let tree = serde_json::to_value(node).unwrap();
+        let row = &tree["children"][0]["children"][0]["children"];
+        assert_media_strip(&row[2]["children"]);
+        if sending {
+            assert_eq!(row.as_array().unwrap().len(), 4);
+            assert_eq!(row[3]["value"], "Steering…");
+        } else {
+            assert!(
+                row[3]["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry["label"] == "Edit")
+            );
+            assert_eq!(row[4]["children"][0]["id"], "followup-edit-one");
+            assert_eq!(row[4]["children"][1]["action_id"], "followup_remove");
+        }
+    }
+}
+
+#[test]
+fn edit_takes_media_but_rejects_sending() {
+    let host = FakeHost::default();
+    host.seed_studio(json!({"selected_session_id":"s1"}));
+    let payload = json!({"session_id":"s1","id":"one"});
+    let mut list = media_list();
+    list["items"][0]["delivery"] = json!("sending");
+    *host.followups_list.lock().unwrap() = list;
+    let error = action(&host, "followup_edit", payload.clone());
+    assert!(!error.ok);
+    assert!(error.message.unwrap().contains("already_sent"));
+    assert!(error.data.get("composer_draft").is_none());
+    *host.followups_list.lock().unwrap() = media_list();
+    let res = action(&host, "followup_edit", payload);
+    assert!(res.ok);
+    let draft = &res.data["composer_draft"];
+    assert_eq!(draft["field_id"], "prompt");
+    assert_eq!(draft["text"], "hello");
+    for key in ["images", "attachments", "audio"] {
+        assert_eq!(draft[key][0]["id"], media_list()["items"][0][key][0]["id"]);
+    }
+    assert_eq!(host.followups_list.lock().unwrap()["items"], json!([]));
+}
+
+#[test]
+fn queued_download_checks_session_and_full_file_membership() {
+    let host = FakeHost::default();
+    host.seed_studio(json!({"selected_session_id":"s1"}));
+    *host.followups_list.lock().unwrap() = media_list();
+    let mut payload = media_list()["items"][0]["attachments"][0].clone();
+    payload["session_id"] = json!("s1");
+    payload["followup_id"] = json!("one");
+    let res = action(&host, "download_file", payload.clone());
+    assert_eq!(res.data["download"]["bytes_base64"], "YWJjZA==");
+    for key in ["session_id", "followup_id", "id", "name", "mime_type"] {
+        let mut forged = payload.clone();
+        forged[key] = json!("other");
+        assert!(!action(&host, "download_file", forged).ok);
+    }
+}

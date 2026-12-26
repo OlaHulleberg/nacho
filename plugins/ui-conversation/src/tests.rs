@@ -281,7 +281,27 @@ impl FakeHost {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(input.clone());
-        let mut list = self.followups_read(input)?;
+        let mut list = self.followups_read(input.clone())?;
+        if input["op"]["op"] == "take" {
+            let items = list["items"]
+                .as_array_mut()
+                .ok_or_else(|| HostError::new("invalid", "Missing items"))?;
+            let index = items
+                .iter()
+                .position(|item| item["id"] == input["op"]["id"])
+                .ok_or_else(|| HostError::new("not_found", "Missing message"))?;
+            if items[index]["delivery"] == "sending" {
+                return Err(HostError::new("already_sent", "Already sent"));
+            }
+            let item = items.remove(index);
+            *self
+                .followups_list
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = list.clone();
+            list["item_id"] = item["id"].clone();
+            list["removed"] = item;
+            return Ok(list);
+        }
         if let Some(obj) = list.as_object_mut() {
             obj.insert("item_id".to_owned(), json!("fu-new"));
         }

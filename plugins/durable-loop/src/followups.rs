@@ -99,6 +99,7 @@ fn response(session_id: &str, state: &StoredState, item_id: Option<String>) -> F
         items: state.items.clone(),
         paused: state.paused,
         item_id,
+        removed: None,
     }
 }
 
@@ -122,14 +123,16 @@ pub(crate) async fn apply<H: Host>(
     for _ in 0..MAX_ATTEMPTS {
         let mut snapshot = load(host, &request.session_id).await?;
         let state = &mut snapshot.state;
-        let item_id = apply_op(state, request.op.clone())?;
+        let mut removed = None;
+        let item_id = apply_op(state, request.op.clone(), &mut removed)?;
         if let Some(id) = &item_id {
             target.reserve(state, id)?;
         }
         if state.items.is_empty() {
             state.paused = false;
         }
-        let result = response(&request.session_id, state, item_id);
+        let mut result = response(&request.session_id, state, item_id);
+        result.removed = removed;
         if commit(host, &request.session_id, snapshot).await? {
             return target.dispatch(host, result).await;
         }
@@ -140,6 +143,7 @@ pub(crate) async fn apply<H: Host>(
 fn ensure_editable(state: &StoredState, op: &FollowUpOp) -> Result<(), HostError> {
     if let FollowUpOp::Edit { id, .. }
     | FollowUpOp::Remove { id }
+    | FollowUpOp::Take { id }
     | FollowUpOp::SetMode { id, .. }
     | FollowUpOp::Move { id, .. } = op
         && state.in_flight.contains_key(id)
@@ -152,7 +156,11 @@ fn ensure_editable(state: &StoredState, op: &FollowUpOp) -> Result<(), HostError
     Ok(())
 }
 
-fn apply_op(state: &mut StoredState, op: FollowUpOp) -> Result<Option<String>, HostError> {
+fn apply_op(
+    state: &mut StoredState,
+    op: FollowUpOp,
+    removed: &mut Option<FollowUpItem>,
+) -> Result<Option<String>, HostError> {
     ensure_editable(state, &op)?;
     match op {
         FollowUpOp::Add {
@@ -191,7 +199,11 @@ fn apply_op(state: &mut StoredState, op: FollowUpOp) -> Result<Option<String>, H
         ),
         FollowUpOp::SetMode { id, mode } => set_mode(state, id, mode),
         FollowUpOp::Move { id, before_id } => move_item(state, id, before_id),
-        FollowUpOp::Remove { id } => remove_item(state, id),
+        FollowUpOp::Remove { id } => remove_item(state, &id).map(|item| Some(item.id)),
+        FollowUpOp::Take { id } => {
+            *removed = Some(remove_item(state, &id)?);
+            Ok(Some(id))
+        }
         FollowUpOp::Clear => {
             state
                 .items
@@ -296,11 +308,10 @@ fn move_item(
     Ok(Some(id))
 }
 
-fn remove_item(state: &mut StoredState, id: String) -> Result<Option<String>, HostError> {
-    let index = find_index(state, &id)?;
-    state.items.remove(index);
-    state.declined.remove(&id);
-    Ok(Some(id))
+fn remove_item(state: &mut StoredState, id: &str) -> Result<FollowUpItem, HostError> {
+    let index = find_index(state, id)?;
+    state.declined.remove(id);
+    Ok(state.items.remove(index))
 }
 
 fn validate_body(body: &FollowUpBody, code: &str) -> Result<(), HostError> {

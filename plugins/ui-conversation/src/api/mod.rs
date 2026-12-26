@@ -93,7 +93,7 @@ async fn ui_action<H: Host>(
         "toggle_subagents_group" => toggle_subagents_group(host, &request.payload).await?,
         "set_settings_tab" => set_settings_tab(host, &request.payload).await?,
         "send_prompt" | "send_quick_prompt" | "stop_turn" | "fork_session" | "open_file"
-        | "followup_remove" | "followup_clear" | "followup_set_mode"
+        | "followup_edit" | "followup_remove" | "followup_clear" | "followup_set_mode"
         | "followup_set_paused" | "followup_move_up" | "followup_move_down" | "followup_reorder" => {
             thread_action(host, &request).await?
         }
@@ -167,7 +167,7 @@ async fn thread_action<H: Host>(
         "send_quick_prompt" => quick_prompt(host, &request.payload).await,
         "stop_turn" => stop_turn(host, &request.payload).await,
         "fork_session" => fork_session(host, &request.payload).await,
-        "followup_remove" | "followup_clear" | "followup_set_mode"
+        "followup_edit" | "followup_remove" | "followup_clear" | "followup_set_mode"
         | "followup_set_paused" | "followup_move_up" | "followup_move_down" | "followup_reorder" => {
             turns::followup_action(host, request).await
         }

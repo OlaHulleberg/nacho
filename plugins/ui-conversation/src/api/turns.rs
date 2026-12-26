@@ -439,6 +439,9 @@ pub(super) async fn followup_action<H: Host>(
         ));
     };
     let op = match request.action_id.as_str() {
+        "followup_edit" => {
+            return edit_followup(host, &session_id, required_field(payload, "id")?).await;
+        }
         "followup_remove" => FollowUpOp::Remove {
             id: required_field(payload, "id")?,
         },
@@ -472,6 +475,33 @@ pub(super) async fn followup_action<H: Host>(
         _ => return Ok(failed("unsupported follow-up action".to_owned())),
     };
     apply_followup(host, &session_id, op).await
+}
+
+async fn edit_followup(
+    host: &impl Host,
+    session_id: &str,
+    id: String,
+) -> Result<UiActionRes, HostError> {
+    let request = FollowUpApplyReq {
+        session_id: session_id.to_owned(),
+        op: FollowUpOp::Take { id },
+    };
+    let result =
+        runtime::turn_call::<FollowUpApplyRes>(host, session_id, "followups_apply", &request).await;
+    state::emit_updated(host).await?;
+    Ok(match result {
+        Err(error) => failure(error),
+        Ok(result) => match result.removed {
+            Some(item) => done(json!({
+                "session_id": session_id, "item_id": item.id,
+                "composer_draft": {
+                    "field_id": "prompt", "text": item.content,
+                    "images": item.images, "attachments": item.attachments, "audio": item.audio,
+                }
+            })),
+            None => failed("Queued message unavailable.".into()),
+        },
+    })
 }
 
 async fn action_session(host: &impl Host, payload: &Value) -> Result<Option<String>, HostError> {

@@ -213,6 +213,16 @@ pub fn from_path(path: &Path, id: String) -> Option<PendingImage> {
     Some(PendingImage { attachment, image })
 }
 
+pub(crate) fn missing_image() -> Arc<Image> {
+    use gpui::AssetSource as _;
+    let icon = crate::assets::NachoAssets
+        .load("icons/image-off.svg")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    Arc::new(Image::from_bytes(ImageFormat::Svg, icon.into_owned()))
+}
+
 pub fn decode_attachment_image(attachment: &ImageAttachment) -> Option<Arc<Image>> {
     let format = image_format_from_mime(&attachment.mime_type)?;
     let bytes = BASE64.decode(attachment.data_base64.trim()).ok()?;

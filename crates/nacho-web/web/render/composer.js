@@ -1,3 +1,4 @@
+import { attachmentUrl } from "./content.js";
 import { voiceControl, voiceTray } from "./voice.js";
 import { cx, h } from "./h.js";
 import { renderChildren } from "./index.js";
@@ -14,6 +15,40 @@ import { handleSuggestKey, renderSuggestMenu, trackSuggest } from "./suggest.js"
  * @typedef {import("../state.js").ClientState} ClientState
  * @typedef {import("../state.js").PendingImage} PendingImage
  */
+
+/**
+ * @typedef {{field_id: string, text: string, images?: import("../types.js").ImageAttachment[], attachments?: import("../state.js").AttachmentRef[], audio?: import("../types.js").AudioAttachment[]}} ComposerDraft
+ */
+
+/**
+ * @template T
+ * @param {T[]} restored
+ * @param {T[] | undefined} staged
+ * @param {(item: T) => string} key
+ */
+function prepend(restored, staged, key) {
+  const seen = new Set();
+  return [...restored, ...(staged ?? [])].filter((item) => {
+    const id = key(item);
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+}
+
+/** @param {ClientState} state @param {ComposerDraft} draft */
+export function applyComposerDraft(state, draft) {
+  const id = state.draftKeys.get(draft.field_id) ?? draft.field_id;
+  const entry = fieldState(state, id);
+  entry.value = [draft.text, entry.value].filter(Boolean).join("\n\n");
+  entry.dirty = true;
+  entry.selection = undefined;
+  entry.revision = (entry.revision ?? 0) + 1;
+  const images = (draft.images ?? []).map((attachment) => ({ attachment, url: attachmentUrl(attachment) ?? "", reading: false }));
+  if (images.length) state.attachments.set(id, prepend(images, state.attachments.get(id), (item) => item.attachment.id));
+  if (draft.attachments?.length) state.files.set(id, prepend(draft.attachments, state.files.get(id), (file) => file.id));
+  if (draft.audio?.length) state.audio.set(id, prepend(draft.audio, state.audio.get(id), (clip) => clip.id));
+}
 
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 export const MAX_ATTACHMENTS = 10;
@@ -72,7 +107,7 @@ async function addFiles(fieldId, files, ctx) {
     const latest = ctx.state.attachments.get(fieldId);
     if (!latest?.includes(item)) return;
     if (data === null) {
-      URL.revokeObjectURL(item.url);
+      if (item.url.startsWith("blob:")) URL.revokeObjectURL(item.url);
       ctx.state.attachments.set(fieldId, latest.filter((other) => other !== item));
       ctx.toast("Could not read " + item.attachment.name + ". Please try again.", "danger");
     } else {
@@ -116,6 +151,7 @@ export function renderComposer(node, ctx) {
   const supports = Boolean(node.supports_attachments);
   ctx.state.composerSupports.set(fieldId, supports);
   const pending = ctx.state.attachments.get(fieldId) ?? [];
+  const attachments = ctx.state.files.get(fieldId) ?? [];
   const audio = ctx.state.audio.get(fieldId) ?? [];
   const hint = node.attachment_hint?.trim() || undefined;
   const groups = node.suggest ?? [];
@@ -128,11 +164,12 @@ export function renderComposer(node, ctx) {
     if (files.some((item) => item.reading)) return;
     const images = files.map((item) => item.attachment);
     if (ctx.state.voice?.key === fieldId) return;
-    if (text === "" && audio.length === 0 && images.length === 0) return;
+    if (text === "" && audio.length === 0 && images.length === 0 && !attachments.length) return;
     const settle = images.length === 0 || supports ? takeDrafts(ctx.state, [fieldId]) : null;
     const target = binding?.target;
     /** @type {Record<string, unknown>} */
     const payload = { ...(target?.payload && typeof target.payload === "object" ? target.payload : {}), text };
+    if (attachments.length) payload.attachments = attachments;
     if (audio.length > 0) payload.audio = audio;
     if (images.length > 0) payload.images = images;
     ctx.armTailFollow();
@@ -153,7 +190,7 @@ export function renderComposer(node, ctx) {
     if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return null;
     const chord = event.key === "Enter" ? "Enter" : event.key === "Tab" ? "Tab" : null;
     if (!chord) return null;
-    if (chord === "Tab" && entry.value.trim() === "" && audio.length === 0 && pending.length === 0) return null;
+    if (chord === "Tab" && entry.value.trim() === "" && audio.length === 0 && pending.length === 0 && !attachments.length) return null;
     return bindings.find((binding) => binding && binding.chord === chord) ?? null;
   };
   /** @param {HTMLTextAreaElement} el */
@@ -170,7 +207,7 @@ export function renderComposer(node, ctx) {
   const syncSend = (el) => {
     const send = el.closest(".n-composer")?.querySelector(".n-btn-circle-send");
     if (!send) return;
-    const empty = pending.some((item) => item.reading) || ctx.state.voice?.key === fieldId || (!el.value.trim() && !pending.length && !audio.length);
+    const empty = pending.some((item) => item.reading) || ctx.state.voice?.key === fieldId || (!el.value.trim() && !pending.length && !audio.length && !attachments.length);
     send.classList.toggle("is-empty", empty);
     send.setAttribute("aria-disabled", String(empty || send.hasAttribute("disabled")));
   };
@@ -234,7 +271,7 @@ export function renderComposer(node, ctx) {
                       mousedown: keepFocus,
                       click: (/** @type {MouseEvent} */ event) => {
                         event.stopPropagation();
-                        URL.revokeObjectURL(item.url);
+                        if (item.url.startsWith("blob:")) URL.revokeObjectURL(item.url);
                         ctx.state.attachments.set(
                           fieldId,
                           (ctx.state.attachments.get(fieldId) ?? []).filter((other) => other !== item),
@@ -252,6 +289,19 @@ export function renderComposer(node, ctx) {
       pending.length > 0 && !supports
         ? h("div", { class: "n-vision-warning", role: "status" }, [icon("triangle-alert", 12), h("span", null, hint ?? "Selected model does not support images")])
         : null,
+      attachments.length ? h("div", { class: "n-tray" }, attachments.map((file) =>
+        h("button", {
+          key: file.id, type: "button", class: "n-tray-file", title: file.name,
+          "aria-label": "Remove " + file.name,
+          on: {
+            mousedown: keepFocus,
+            click: () => {
+              ctx.state.files.set(fieldId, attachments.filter((other) => other !== file));
+              ctx.requestRender();
+            },
+          },
+        }, [icon("file-text", 13), h("span", null, file.name), icon("x", 11)])
+      )) : null,
       voiceTray(ctx, fieldId),
       h("textarea", {
         key: "editor",
