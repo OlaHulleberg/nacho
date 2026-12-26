@@ -91,7 +91,7 @@ fn ignore_event(topic: &str, kind: &str) -> bool {
     let ignored_ui = topic == topics::UI_UPDATED
         && matches!(
             kind,
-            "stream" | "exec_stream" | "status" | "stream_event" | "sync_pull"
+            "stream" | "exec_stream" | "status" | "sync_pull"
         );
     ignored_ui || (!TOPICS.contains(&topic) && topic != watch_topic())
 }
@@ -116,6 +116,14 @@ pub(crate) async fn event(host: &impl Host, topic: &str, data: &Value) {
     let Ok(config) = api::load_config(host).await else {
         return;
     };
+    if topic == topics::UI_UPDATED && kind == "stream_event" {
+        if !config.followups_push()
+            && let Some(sid) = data["session_id"].as_str()
+        {
+            crate::followups_cache::refresh_if_nonempty(host, sid).await;
+        }
+        return;
+    }
     if !enabled(&config) {
         return;
     }

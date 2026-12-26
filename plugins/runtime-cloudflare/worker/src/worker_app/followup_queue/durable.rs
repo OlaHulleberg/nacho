@@ -70,8 +70,9 @@ impl DoFollowUpStore {
     }
     pub(crate) fn write(&self, sid: &str, state: StoredState) -> Result<()> {
         let list = self.transaction(|| self.with(|q| q.save(sid, state)))?;
+        let root = crate::worker_app::turns::session_root(&self.sql, sid);
         self.hub
-            .broadcast_followups(sid, serde_json::to_value(list).map_err(error)?);
+            .broadcast_followups(sid, Some(&root), serde_json::to_value(list).map_err(error)?);
         Ok(())
     }
     pub(crate) fn pending(&self) -> Result<Vec<String>> {

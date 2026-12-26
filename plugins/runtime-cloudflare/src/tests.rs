@@ -806,3 +806,126 @@ fn busy_stream_returns_queued_and_keeps_remote_watch() {
             .any(|w| w["key"] == "turn")
     );
 }
+
+fn queued_host() -> FakeHost {
+    let host = with_config();
+    host.store.lock().unwrap().insert(
+        ("runtime_cf".into(), "followups:queued".into()),
+        json!({"session_id":"queued","rev":1,"paused":false,
+            "items":[{"id":"f","mode":"queue","content":"next"}]}),
+    );
+    let empty = json!({"session_id":"queued","rev":2,"paused":false,"items":[]});
+    *host.http.lock().unwrap() = Some(json!({"status":200,"headers":{},"body":empty.to_string()}));
+    host
+}
+
+fn stream_event(host: &FakeHost) {
+    block_on(api::handle_event(
+        host,
+        nacho_contracts::topics::UI_UPDATED,
+        json!({"kind":"stream_event","session_id":"queued"}),
+    ))
+    .unwrap();
+    assert!(host.timers.lock().unwrap().is_empty());
+}
+
+#[test]
+fn legacy_worker_without_followups_push_refreshes_nonempty_queue_on_stream_event() {
+    let host = queued_host();
+    stream_event(&host);
+    assert_eq!(
+        host.stored("runtime_cf", "followups:queued").unwrap()["items"],
+        json!([])
+    );
+    stream_event(&host);
+    assert_eq!(host.http_requests().len(), 1);
+}
+
+#[test]
+fn capable_worker_with_followups_push_does_not_http_refresh_on_stream_event() {
+    let host = queued_host();
+    let mut config = config();
+    config.observed = Some(crate::release::Observation {
+        capabilities: vec!["followups_push_v1".into()],
+        worker_api: config.worker_api,
+        release: None,
+        observed_at_ms: 0,
+        highest_sequence: 0,
+        manifest_digest: None,
+    });
+    host.store
+        .lock()
+        .unwrap()
+        .insert(("runtime_cf".into(), "config".into()), json!(config));
+    stream_event(&host);
+    assert!(host.http_requests().is_empty());
+}
+
+#[test]
+fn turn_finish_refreshes_nonempty_queue_and_skips_empty_queue() {
+    let host = queued_host();
+    for _ in 0..2 {
+        let guard = crate::cancel::begin_local_turn("queued");
+        block_on(api::finish_local_writer(&host, &config(), "queued", guard));
+        assert_eq!(host.http_requests().len(), 1);
+        assert_eq!(
+            host.stored("runtime_cf", "followups:queued").unwrap()["rev"],
+            2
+        );
+    }
+    assert!(host.timers.lock().unwrap().is_empty());
+}
+
+#[test]
+fn deferred_remote_hint_during_local_writer_reattaches_after_turn_finish() {
+    let host = with_config();
+    let id = "deferred-turn";
+    seed_orphaned_cloud_thread(&host, id);
+    host.store.lock().unwrap().insert(
+        ("runtime_cf".into(), "watch:account".into()),
+        json!({"generation":1,"connected":true,"attempts":0}),
+    );
+    let guard = crate::cancel::begin_local_turn(id);
+    let frame = json!({"type":"changed","session_id":id,"running":true});
+    block_on(api::handle_event(
+        &host,
+        &crate::profile_sync::watch_topic(),
+        json!({"key":"account","generation":1,"kind":"message","data":frame.to_string()}),
+    ))
+    .unwrap();
+    let key = format!("remote_pending:{id}");
+    assert_eq!(host.stored("runtime_cf", &key), Some(json!(true)));
+    assert!(host.watches.lock().unwrap().is_empty());
+    block_on(api::finish_local_writer(&host, &config(), id, guard));
+    assert_eq!(host.stored("runtime_cf", &key), None);
+    assert_eq!(host.stored("loop_status", id).unwrap()["owner"], "remote");
+    assert!(
+        host.watches
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|watch| watch["url"] == format!("{}/sessions/{id}/turn/stream", worker_url()))
+    );
+}
+
+#[test]
+fn store_apply_emits_followups_action_notification_when_state_changes() {
+    let host = with_config();
+    let applied = serde_json::from_value(json!({
+        "session_id":"apply","rev":3,"items":[],"paused":false
+    }))
+    .unwrap();
+    for _ in 0..2 {
+        block_on(crate::followups_cache::store_apply(&host, &applied));
+    }
+    let trace = host.trace.lock().unwrap();
+    assert_eq!(
+        trace
+            .iter()
+            .filter(|(topic, data)| topic == nacho_contracts::topics::UI_UPDATED
+                && data["action"] == "followups"
+                && data["session_id"] == "apply")
+            .count(),
+        1
+    );
+}

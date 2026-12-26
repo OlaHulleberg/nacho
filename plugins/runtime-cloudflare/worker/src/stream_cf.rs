@@ -51,13 +51,21 @@ struct Channel {
 }
 
 impl Channel {
-    fn subscribe(&mut self, snapshot: bool) -> Option<Receiver<SseChunk>> {
+    fn seed_followups(&mut self, sid: &str, state: Value) {
+        if self.followups.get(sid).and_then(|v| v["rev"].as_u64()) <= state["rev"].as_u64() {
+            self.followups.insert(sid.into(), state);
+        }
+    }
+
+    fn subscribe(&mut self, snapshot: bool, initial: Option<Value>) -> Option<Receiver<SseChunk>> {
         let (mut tx, rx) = mpsc::channel(CAPACITY - 1);
         if snapshot {
             let frame = json!({
                 "type":"snapshot", "seq":self.root_seq, "status":self.status,
                 "followups":self.followups,"drafts":self.drafts, "exec_drafts":self.exec_drafts,
             });
+            tx.try_send(Ok(sse_frame(&frame))).ok()?;
+        } else if let Some(frame) = initial {
             tx.try_send(Ok(sse_frame(&frame))).ok()?;
         }
         self.sinks.retain(|tx| !tx.is_closed());
@@ -187,6 +195,35 @@ impl Drop for ActiveTurnGuard {
 }
 
 impl HubState {
+    fn attach_channel(&mut self, session_id: &str) -> Option<&mut Channel> {
+        if self.runs.contains_key(session_id) {
+            return Some(&mut self.runs.get_mut(session_id)?.channel);
+        }
+        if !self.has_active_descendant(session_id) {
+            return None;
+        }
+        if !self.passive.contains_key(session_id) {
+            let (drafts, exec_drafts) = self.aggregate_descendants(session_id);
+            let followups = self
+                .runs
+                .values()
+                .filter(|run| run.root_id == session_id)
+                .flat_map(|run| run.channel.followups.clone())
+                .collect();
+            self.passive.insert(
+                session_id.to_owned(),
+                Channel {
+                    status: json!({"session_id":session_id,"running":false,"step":0,"detail":null}),
+                    drafts,
+                    followups,
+                    exec_drafts,
+                    ..Channel::default()
+                },
+            );
+        }
+        self.passive.get_mut(session_id)
+    }
+
     fn resolve_root(&self, sid: &str) -> Option<String> {
         if let Some(run) = self.runs.get(sid) {
             return Some(run.root_id.clone());
@@ -297,40 +334,33 @@ impl StreamHub {
         self.state().runs.contains_key(session_id)
     }
 
-    pub fn attach(&self, session_id: &str) -> Option<Receiver<SseChunk>> {
-        let mut state = self.state();
-        if state.runs.contains_key(session_id) {
-            return state.runs.get_mut(session_id)?.channel.subscribe(true);
+    pub fn seed_followups(&self, sid: &str, state: Value) {
+        if let Some(channel) = self.state().attach_channel(sid) {
+            channel.seed_followups(sid, state);
         }
-        if !state.has_active_descendant(session_id) {
-            return None;
-        }
-        if !state.passive.contains_key(session_id) {
-            let (drafts, exec_drafts) = state.aggregate_descendants(session_id);
-            let followups = state.runs.values()
-                .filter(|run|run.root_id==session_id)
-                .flat_map(|run|run.channel.followups.clone())
-                .collect();
-            state.passive.insert(
-                session_id.to_owned(),
-                Channel {
-                    status: json!({"session_id":session_id,"running":false,"step":0,"detail":null}),
-                    drafts,
-                    followups,
-                    exec_drafts,
-                    ..Channel::default()
-                },
-            );
-        }
-        state.passive.get_mut(session_id)?.subscribe(true)
     }
 
-    pub fn open(&self, session_id: &str) -> Option<Receiver<SseChunk>> {
+    pub fn attach(&self, session_id: &str) -> Option<Receiver<SseChunk>> {
         self.state()
-            .runs
-            .get_mut(session_id)?
-            .channel
-            .subscribe(false)
+            .attach_channel(session_id)?
+            .subscribe(true, None)
+    }
+
+    pub fn open_with_followups(
+        &self,
+        session_id: &str,
+        initial: Option<Value>,
+    ) -> Option<Receiver<SseChunk>> {
+        let mut hub = self.state();
+        let channel = &mut hub.runs.get_mut(session_id)?.channel;
+        if let Some(state) = initial {
+            channel.seed_followups(session_id, state);
+        }
+        let frame = channel
+            .followups
+            .get(session_id)
+            .map(|state| json!({"type":"followups","session_id":session_id,"state":state}));
+        channel.subscribe(false, frame)
     }
 
     pub fn finish_turn(&self, session_id: &str, terminal: &Value) {
@@ -354,14 +384,15 @@ impl StreamHub {
         }
     }
 
-    pub fn broadcast_followups(&self, sid: &str, state: Value) {
+    pub fn broadcast_followups(&self, sid: &str, root_id: Option<&str>, state: Value) {
         let mut hub = self.state();
         let frame = json!({"type":"followups","session_id":sid,"state":state});
         let update = |channel: &mut Channel| {
-            channel.followups.insert(sid.into(), state.clone());
+            channel.seed_followups(sid, state.clone());
         };
         hub.deliver_root(sid, &frame, update);
-        if let Some(root) = hub.roots.get(sid).cloned().filter(|id| id != sid) {
+        let root = root_id.map(str::to_owned).or_else(|| hub.resolve_root(sid));
+        if let Some(root) = root.filter(|id| id != sid) {
             hub.deliver_root(&root, &frame, update);
         }
     }

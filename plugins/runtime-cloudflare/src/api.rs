@@ -653,7 +653,7 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
         return handoff_external_recovery(host, &config, &request.session_id, turn, caught_up)
             .await;
     }
-    finish_run_turn(host, &config, request.session_id, result).await
+    finish_run_turn(host, &config, request.session_id, result, turn_guard).await
 }
 
 async fn finish_run_turn<H: Host>(
@@ -661,9 +661,10 @@ async fn finish_run_turn<H: Host>(
     config: &CloudflareConfig,
     session_id: String,
     result: Result<(TurnRes, bool), HostError>,
+    turn_guard: cancel::LocalTurnGuard,
 ) -> Result<Value, HostError> {
     let was_cancelled = cancel::is_locally_cancelled(host, &session_id).await;
-    finish_turn_local(host, &session_id).await;
+    finish_local_writer(host, config, &session_id, turn_guard).await;
     let replay = sync_events_if_needed(host, config, &session_id, &result).await;
     match result {
         Ok((turn, _)) => {
@@ -718,6 +719,27 @@ async fn begin_turn_local<H: Host>(host: &H, request: &RunTurnReq) -> Result<(),
     )
     .await;
     emit_updated(host).await
+}
+
+pub(crate) async fn finish_local_writer(
+    host: &impl Host,
+    config: &CloudflareConfig,
+    id: &str,
+    guard: cancel::LocalTurnGuard,
+) {
+    finish_turn_local(host, id).await;
+    drop(guard);
+    let key = format!("remote_pending:{id}");
+    if store::get::<bool, _>(host, NAMESPACE, &key)
+        .await
+        .ok()
+        .flatten()
+        == Some(true)
+    {
+        store::delete(host, NAMESPACE, &key).await;
+        profile_sync::adopt_orphaned(host, config, id).await;
+    }
+    crate::followups_cache::refresh_if_nonempty(host, id).await;
 }
 
 pub(crate) async fn finish_turn_local<H: Host>(host: &H, session_id: &str) {
@@ -1094,7 +1116,7 @@ async fn steer(host: &impl Host, request: SteerReq) -> Result<Value, HostError> 
 
 async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostError> {
     let config = load_config(host).await?;
-    let _turn_guard = cancel::begin_local_turn(&request.session_id);
+    let turn_guard = cancel::begin_local_turn(&request.session_id);
     set_loop_phase(host, &request.session_id, "Resuming in Cloud...").await;
     let result = post_stream(host, &config, &request.session_id, "resume", &request)
         .await
@@ -1102,18 +1124,18 @@ async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostErro
     if let Err(ref error) = result
         && error.code == "turn_busy"
     {
-        drop(_turn_guard);
+        drop(turn_guard);
         profile_sync::busy(host, &config, &request.session_id).await;
         return Err(error.clone());
     }
     if let Ok((ref turn, caught_up)) = result
         && matches!(turn.phase, LoopPhase::PendingExternal { .. })
     {
-        drop(_turn_guard);
+        drop(turn_guard);
         return handoff_external_recovery(host, &config, &request.session_id, turn, caught_up)
             .await;
     }
-    finish_turn_local(host, &request.session_id).await;
+    finish_local_writer(host, &config, &request.session_id, turn_guard).await;
     let replay = sync_events_if_needed(host, &config, &request.session_id, &result).await;
     let (response, _) = result?;
     replay?;

@@ -380,6 +380,22 @@ struct StreamTracker {
 }
 
 impl StreamTracker {
+    fn take_frames(&mut self) -> impl Iterator<Item = TurnFrame> + use<> {
+        let mut terminal = self.terminal.is_some();
+        std::mem::take(&mut self.frames)
+            .into_iter()
+            .filter(move |frame| {
+                if terminal {
+                    return matches!(frame, TurnFrame::Followups { .. });
+                }
+                terminal = matches!(
+                    frame,
+                    TurnFrame::Done { .. } | TurnFrame::Idle | TurnFrame::Error { .. }
+                );
+                true
+            })
+    }
+
     fn new() -> Self {
         let now = Instant::now();
         Self {
@@ -1024,7 +1040,7 @@ async fn flush_frames(
         id.filter(|id| !id.is_empty())
             .unwrap_or_else(|| root.clone())
     };
-    for frame in std::mem::take(&mut tracker.frames) {
+    for frame in tracker.take_frames() {
         match frame {
             TurnFrame::Followups { session_id, state } => {
                 push_followups(ctx, &session_id, state).await?
@@ -1071,9 +1087,6 @@ async fn flush_frames(
                 exec::push(tracker, sid, output);
             }
             _ => {}
-        }
-        if tracker.terminal.is_some() {
-            break;
         }
     }
     Ok(())
@@ -1462,6 +1475,32 @@ mod tests {
             unterminated.turn_response_body(),
             ":\ndata:{\"type\":\"done\",\"seq\":4}\n"
         );
+    }
+
+    #[test]
+    fn post_terminal_followups_survive_in_the_same_chunk() {
+        let spec = StreamSpec {
+            session_id: "s",
+            protocol: "nacho-turn",
+            extractor: None,
+            replay: None,
+            passive: false,
+        };
+        for end in ["done", "idle", "error"] {
+            let mut tracker = StreamTracker::new();
+            let terminal = json!({"type":end});
+            let delta = json!({"type":"delta","delta":"late"});
+            let queue =
+                json!({"type":"followups","session_id":"s","state":{"session_id":"s","rev":2}});
+            let chunk = format!("data: {terminal}\n\ndata: {delta}\n\ndata: {queue}\n\n");
+            tracker.push_chunk(chunk.as_bytes(), &spec);
+            let mut frames = tracker.take_frames();
+            assert!(frames.next().is_some());
+            assert!(
+                matches!(frames.next(), Some(TurnFrame::Followups { state, .. }) if state["rev"] == 2)
+            );
+            assert!(frames.next().is_none());
+        }
     }
 
     #[test]
