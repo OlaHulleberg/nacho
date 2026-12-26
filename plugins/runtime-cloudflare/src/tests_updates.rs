@@ -316,3 +316,25 @@ fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
 
 #[path = "tests_update_recovery.rs"]
 mod recovery;
+
+#[test]
+fn host_without_shell_keeps_ready_worker_and_defers_local_checks() {
+    let host = FakeHost {
+        shell_absent: true,
+        ..Default::default()
+    };
+    set_config(&host, config());
+    block_on(api::mount(&host)).unwrap();
+    for response in [
+        block_on(crate::update::check_worker(&host)).unwrap(),
+        block_on(crate::update::run_update_worker(&host, false)).unwrap(),
+    ] {
+        assert!(response.ok);
+        assert_eq!(response.data["deferred_cli"], true);
+    }
+    assert!(host.shell_requests().is_empty());
+    assert_eq!(
+        host.last_registered().target.readiness,
+        RuntimeReadiness::Ready
+    );
+}

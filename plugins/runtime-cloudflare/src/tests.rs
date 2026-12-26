@@ -40,12 +40,22 @@ struct FakeHost {
     http_requests: Mutex<Vec<Value>>,
     appended_events: Mutex<Vec<Value>>,
     enable_parallel: Mutex<bool>,
+    shell_absent: bool,
     accounts: Mutex<Vec<Value>>,
     ui_actions: Mutex<Vec<(String, Value)>>,
     compute_ui_ok: Mutex<bool>,
 }
 
 impl FakeHost {
+    fn kernel_status(&self) -> Value {
+        let count = *self.active_work.lock().unwrap();
+        let mut status = json!({"active_work_count":count, "is_idle":count == 0});
+        if self.shell_absent {
+            status["active_services"] = json!([services::HTTP]);
+        }
+        status
+    }
+
     fn handle(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
         match (service, method) {
             (services::PROJECTS, "get_session_project" | "get_bound_session_project")
@@ -62,10 +72,7 @@ impl FakeHost {
                 "active_project_id":"local",
                 "projects":[{"id":"local","name":"Other","root_path":"/unrelated"}]
             })),
-            (services::KERNEL_CONTROL, "status") => {
-                let count = *self.active_work.lock().unwrap();
-                Ok(json!({"active_work_count":count, "is_idle":count == 0}))
-            }
+            (services::KERNEL_CONTROL, "status") => Ok(self.kernel_status()),
             (services::KERNEL_CONTROL, "call_parallel") if *self.enable_parallel.lock().unwrap() => {
                 self.handle_parallel(input)
             }

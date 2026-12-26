@@ -2728,6 +2728,7 @@ dependencies = [
  "nacho-web-search-tavily",
  "reqwest 0.13.5",
  "rpc-acp",
+ "rquickjs-sys",
  "rusqlite",
  "rustix",
  "rustls",
@@ -2742,6 +2743,7 @@ dependencies = [
  "tracing-subscriber",
  "wasmtime",
  "wasmtime-wasi",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -2920,7 +2922,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.75"
+version = "0.1.76"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -4252,6 +4254,7 @@ version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a0204d8d85764c3e52c58764a91cfcd962d4f3eeb7cba6f37f570e86d4c3a940"
 dependencies = [
+ "bindgen",
  "cc",
 ]
 
@@ -5803,6 +5806,7 @@ dependencies = [
  "itertools 0.14.0",
  "log",
  "object 0.40.0",
+ "pulley-interpreter",
  "smallvec",
  "target-lexicon",
  "wasmparser",
@@ -5976,6 +5980,15 @@ name = "webpki-root-certs"
 version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
+dependencies = [
+ "rustls-pki-types",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]

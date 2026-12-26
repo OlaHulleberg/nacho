@@ -209,7 +209,34 @@ async fn check_release<H: Host>(host: &H, config: &mut CloudflareConfig) -> Resu
     Ok(())
 }
 
+async fn shell_unavailable(host: &impl Host) -> bool {
+    let Ok(status) = host
+        .call(services::KERNEL_CONTROL, "status", Value::Null)
+        .await
+    else {
+        return false;
+    };
+    status["active_services"]
+        .as_array()
+        .is_some_and(|services| {
+            !services
+                .iter()
+                .any(|service| service == services::SHELL_LOCAL)
+        })
+}
+
+fn deferred_check() -> UiActionRes {
+    UiActionRes {
+        ok: true,
+        message: Some(MISSING_CLI_MESSAGE.into()),
+        data: json!({"deferred_cli":true}),
+    }
+}
+
 pub(crate) async fn check_worker<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    if shell_unavailable(host).await {
+        return Ok(deferred_check());
+    }
     exclusive(host, check(host)).await
 }
 
@@ -256,6 +283,9 @@ pub(crate) async fn run_with_start(
     interactive: bool,
     started: impl FnOnce(),
 ) -> Result<UiActionRes, HostError> {
+    if !interactive && shell_unavailable(host).await {
+        return Ok(deferred_check());
+    }
     exclusive(host, apply(host, interactive, started)).await
 }
 

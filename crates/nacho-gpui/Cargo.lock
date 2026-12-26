@@ -5171,6 +5171,7 @@ dependencies = [
  "tracing-subscriber",
  "wasmtime",
  "wasmtime-wasi",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -5349,7 +5350,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.75"
+version = "0.1.76"
 dependencies = [
  "base64 0.23.1",
  "flate2",
