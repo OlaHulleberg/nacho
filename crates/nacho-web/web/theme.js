@@ -177,10 +177,21 @@ function relativeLuminance(hex) {
  * @param {string} b
  * @returns {number}
  */
-function contrastRatio(a, b) {
+export function contrastRatio(a, b) {
   const la = relativeLuminance(a);
   const lb = relativeLuminance(b);
   return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+
+/** @param {Palette} palette */
+function linkColor(palette) {
+  const { accent, text, canvas, panel, card, userBubble, codeBg } = palette;
+  const surfaces = [canvas, panel, card, userBubble, codeBg];
+  for (let step = 0; step < 10; step++) {
+    const ink = mixHex(accent, text, step / 10);
+    if (surfaces.every((bg) => contrastRatio(ink, bg) >= 5.5)) return ink;
+  }
+  return text;
 }
 
 /**
@@ -269,6 +280,7 @@ export function paletteToCssVars(palette) {
     "--nacho-floating-edge": palette.floatingEdge,
     "--nacho-text": palette.text,
     "--nacho-muted": palette.muted,
+    "--nacho-link": linkColor(palette),
     "--nacho-accent": palette.accent,
     "--nacho-accent-soft": palette.accentSoft,
     "--nacho-accent-hover": palette.accentHover,

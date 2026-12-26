@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { parseInline } from "../markdown.js";
+import { applyThemePatch, contrastRatio, paletteToCssVars } from "../theme.js";
 import { icon, sanitizeSvg } from "../icons.js";
 import { atlasHoldDelay, nextChange } from "../render/content.js";
 
@@ -20,6 +21,24 @@ test("markdown: inline emphasis, code, links and unsafe urls", () => {
   assert.ok(unsafe.every((part) => part.type !== "link"));
   const auto = parseInline("see https://example.com/a?b=1.");
   assert.ok(auto.some((part) => part.type === "link" && part.href === "https://example.com/a?b=1"));
+});
+
+test("markdown: links preserve readable accents and adapt to low contrast themes", () => {
+  for (const mode of ["dark", "light"]) {
+    const base = applyThemePatch({ mode });
+    for (const accent of [base.accent, base.canvas]) {
+      const palette = applyThemePatch({ mode, accent });
+      const vars = paletteToCssVars(palette);
+      assert.equal(vars["--nacho-accent"], accent);
+      const link = vars["--nacho-link"];
+      assert.notEqual(link, palette.text);
+      for (const bg of [palette.canvas, palette.userBubble, palette.codeBg]) {
+        assert.ok(contrastRatio(link, bg) >= 5.5);
+      }
+    }
+  }
+  const warm = applyThemePatch({ accent: "#F0A77C" });
+  assert.equal(paletteToCssVars(warm)["--nacho-link"], warm.accent);
 });
 
 test("icons: colored inline svg preserves brand fills, scopes local gradients, and blocks external urls", () => {

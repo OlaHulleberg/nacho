@@ -23,6 +23,7 @@
   --nacho-text: #f4f5f7;
   --nacho-muted: #9498a4;
   --nacho-accent: #5b76ff;
+  --nacho-link: var(--nacho-accent);
   --nacho-accent-soft: rgba(91, 118, 255, 0.1);
   --nacho-accent-hover: #6f88ff;
   --nacho-accent-pressed: #7d94ff;
@@ -922,17 +923,26 @@ button {
 }
 
 .n-link {
-  color: var(--nacho-accent);
-  text-decoration: underline;
-  text-decoration-color: color-mix(in srgb, var(--nacho-accent) 38%, transparent);
-  text-underline-offset: 2px;
-  overflow-wrap: break-word;
+  color: var(--nacho-link);
+  text-decoration: underline 1px;
+  text-decoration-color: color-mix(in srgb, currentColor 72%, transparent);
+  text-underline-offset: 0.18em;
+  overflow-wrap: anywhere;
 }
 
 @media (any-hover: hover), not all and (pointer: coarse) {
   .n-link:hover {
+    color: color-mix(in srgb, var(--nacho-link) 82%, var(--nacho-text));
     text-decoration-color: currentColor;
+    text-decoration-thickness: 2px;
   }
+}
+
+.n-link:is(:focus-visible, :active) {
+  color: color-mix(in srgb, var(--nacho-link) 70%, var(--nacho-text));
+  text-decoration-color: currentColor;
+  text-decoration-thickness: 2px;
+  outline-color: currentColor;
 }
 
 .n-md-list {

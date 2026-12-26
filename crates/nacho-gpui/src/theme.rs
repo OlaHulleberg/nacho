@@ -49,6 +49,20 @@ pub struct NachoPalette {
 }
 
 impl NachoPalette {
+    fn link_color(self) -> Hsla {
+        let surfaces = [
+            self.canvas,
+            self.panel,
+            self.card,
+            self.user_bubble,
+            self.code_bg,
+        ];
+        (0..10)
+            .map(|step| mix_srgb(self.accent, self.text, step as f32 / 10.0))
+            .find(|ink| surfaces.iter().all(|bg| contrast_ratio(*ink, *bg) >= 5.5))
+            .unwrap_or(self.text)
+    }
+
     pub fn separator(self) -> Hsla {
         self.hairline
     }
@@ -331,6 +345,9 @@ pub fn apply_gpui_theme_with_patch(base_mode: NachoThemeMode, patch: &ThemePatch
         theme.colors.input = palette.border;
         theme.colors.muted = palette.card;
         theme.colors.muted_foreground = palette.muted;
+        theme.colors.link = palette.link_color();
+        theme.colors.link_hover = mix_srgb(theme.colors.link, palette.text, 0.18);
+        theme.colors.link_active = mix_srgb(theme.colors.link, palette.text, 0.30);
         theme.colors.primary = palette.accent;
         theme.colors.primary_hover = palette.accent_hover;
         theme.colors.primary_active = palette.accent_pressed;
@@ -413,5 +430,27 @@ pub(crate) fn best_contrast_ink(bg: Hsla) -> Hsla {
         dark_ink
     } else {
         light_ink
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_retain_readable_accents_and_lift_low_contrast_ones() {
+        for mut palette in [NachoPalette::dark(), NachoPalette::light()] {
+            for accent in [palette.accent, palette.canvas] {
+                palette.accent = accent;
+                let link = palette.link_color();
+                assert_ne!(link, palette.text);
+                for bg in [palette.canvas, palette.user_bubble, palette.code_bg] {
+                    assert!(contrast_ratio(link, bg) >= 5.5);
+                }
+            }
+        }
+        let mut palette = NachoPalette::dark();
+        palette.accent = rgb(0xF0A77C).into();
+        assert_eq!(palette.link_color(), palette.accent);
     }
 }
