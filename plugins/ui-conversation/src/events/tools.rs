@@ -10,14 +10,21 @@ use super::{ToolIndex, ToolResult, execution, web};
 pub(super) fn tool_call(event: &SessionEvent, tools: &ToolIndex) -> UiNode {
     let revised = revised_call(event, tools);
     let event = revised.as_ref().unwrap_or(event);
+    let result = tools.result(event);
+    let succeeded = result.is_none_or(is_ok);
     let name = tool_name(event);
+    if name == "attach_file"
+        && succeeded
+        && result.is_none_or(|item| !item.stopped)
+        && let Some(output) = tools.attachment_results.get(&event.seq)
+    {
+        return output.inline(event.seq);
+    }
     let id = if execution::is_exec(name) {
         execution::card_id(event)
     } else {
         tools.ui_id(event, "tool")
     };
-    let result = tools.result(event);
-    let succeeded = result.is_none_or(is_ok);
     let tone = if succeeded {
         UiTone::Default
     } else {

@@ -28,6 +28,100 @@ fn render(events: &[SessionEvent], running: bool) -> String {
     serde_json::to_string(&history.nodes).unwrap()
 }
 
+fn attach_call(seq: u64, id: &str) -> SessionEvent {
+    event(
+        seq,
+        "tool_call",
+        json!({"name":"attach_file","call_id":id,"arguments":{"path":"dist/chart.png"}}),
+    )
+}
+
+fn attachment(seq: u64, id: &str) -> SessionEvent {
+    event(
+        seq,
+        "assistant_attachment",
+        json!({
+            "session_id":"thread","id":id,"name":"chart.png",
+            "mime_type":"image/png","size_bytes":41879
+        }),
+    )
+}
+
+#[test]
+fn legacy_attachment_is_directly_openable_in_tool_run_and_again_in_final_reply() {
+    let events = [
+        event(1, "user_message", json!({"content":"Make a chart"})),
+        attach_call(2, "chart"),
+        attachment(3, "file"),
+        event(
+            4,
+            "tool_result",
+            json!({"call_id":"chart","result":{"ok":true}}),
+        ),
+        event(5, "assistant_message", json!({"content":"Here it is"})),
+    ];
+    for end in [3, 4] {
+        let live = render(&events[..end], true);
+        for expected in [
+            "tool-run-2",
+            "chart.png",
+            "preview-2-file",
+            "open-2-file",
+            "open_download",
+        ] {
+            assert!(live.contains(expected), "{live}");
+        }
+        for unexpected in ["collapsible", "attach_file", "download_file", "Attachments"] {
+            assert!(!live.contains(unexpected), "{live}");
+        }
+    }
+    let done = render(&events, false);
+    let (work, reply) = done.split_once("Here it is").unwrap();
+    assert!(work.contains("open-2-file"));
+    assert!(!work.contains("tool-chart"));
+    assert!(reply.contains("attachments-5"));
+    assert!(reply.contains("open-5-file"));
+    assert_eq!(done.matches("open_download").count(), 2);
+    assert_eq!(done.matches("download_file").count(), 1);
+}
+
+#[test]
+fn interleaved_attachments_use_call_ids_and_do_not_guess_between_identical_names() {
+    let mut events = [
+        attach_call(1, "a"),
+        attach_call(2, "b"),
+        attachment(3, "second"),
+        attachment(4, "first"),
+    ];
+    assert!(!render(&events, true).contains("open_download"));
+    events[2].payload["call_id"] = json!("b");
+    events[3].payload["call_id"] = json!("a");
+    let live = render(&events, true);
+    assert!(live.contains("open-1-first"));
+    assert!(live.contains("open-2-second"));
+}
+
+#[test]
+fn expired_files_have_no_open_action_and_failed_calls_keep_their_error() {
+    let mut file = attachment(2, "file");
+    file.payload["expires_at_ms"] = json!(1);
+    let events = [
+        attach_call(1, "a"),
+        file,
+        attach_call(3, "b"),
+        event(
+            4,
+            "tool_result",
+            json!({"call_id":"b","result":{"ok":false,"output":"missing file"}}),
+        ),
+    ];
+    let rendered = render(&events, true);
+    assert!(rendered.contains("Expired"));
+    assert!(!rendered.contains("open_download"));
+    assert!(rendered.contains("tool-b"));
+    assert!(rendered.contains("missing file"));
+}
+
 #[test]
 fn independent_sources_and_interleaved_calls_keep_arguments_progress_and_results() {
     let mut events = vec![

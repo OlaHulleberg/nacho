@@ -448,6 +448,21 @@ fn attachments_reject_missing_large_and_escaping_files_without_recording() {
 }
 
 #[test]
+fn attachment_event_identifies_the_invoking_call() {
+    let host = FakeHost::without_project();
+    let request = json!({
+        "session_id": "s1", "tool_name": "attach_file",
+        "arguments": {"path": "docs/readme.md"},
+        "invocation": {"call_id": "attach-1"}
+    });
+    let result = call(&host, "invoke", request).unwrap();
+    assert_eq!(result["ok"], true);
+    let events = host.outputs.lock().unwrap();
+    assert_eq!(events[0]["kind"], "assistant_attachment");
+    assert_eq!(events[0]["payload"]["call_id"], "attach-1");
+}
+
+#[test]
 fn object_outputs_keep_bytes_keys_and_tickets_out_of_history() {
     let host = FakeHost::without_project();
     let res = invoke(&host, "attach_file", json!({"path":"dist/large.bin","source":"container"}));
