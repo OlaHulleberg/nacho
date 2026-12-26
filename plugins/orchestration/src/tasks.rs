@@ -450,7 +450,7 @@ async fn dispatch_parent_wakeup(
         for entry in claimed {
             store::set_reminded(host, entry, false).await;
         }
-        return if is_turn_busy(&error) {
+        return if threads::is_busy_error(&error) {
             Wake::Busy
         } else {
             Wake::Deferred
@@ -461,17 +461,13 @@ async fn dispatch_parent_wakeup(
         return Wake::Deferred;
     }
     if let Err(error) = Box::pin(threads::execute_thread_turn(host, request)).await {
-        if is_turn_busy(&error) {
+        if threads::is_busy_error(&error) {
             rearm_delivery(host, parent_session_id, &committed).await;
             return Wake::Busy;
         }
         return Wake::Deferred;
     }
     Wake::Delivered
-}
-
-fn is_turn_busy(error: &HostError) -> bool {
-    error.code == "turn_busy" || error.message.contains("turn_busy")
 }
 
 async fn prepare_wakeup_tasks<H: Host>(

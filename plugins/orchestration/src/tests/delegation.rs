@@ -527,5 +527,5 @@ fn latest_summary_requests_bounded_tail_and_local_turn_hook_is_used() {
     let reqs = host.get_events_requests.lock().unwrap();
     let last = reqs.last().unwrap();
     assert_eq!(last["limit"], 64);
-    assert!(last["before_seq"].as_u64().is_some());
+    assert_eq!(last["before_seq"], i64::MAX as u64);
 }

@@ -1513,8 +1513,7 @@ impl DurableObject for NachoSessionDo {
             (Vec::new(), outcome.timers)
         };
         let recovering = role == Role::Session;
-        let recover_orch =
-            recovering && !self.orchestration_recovered.replace(true);
+        let recover_orch = recovering && !self.orchestration_recovered.get();
         let intents = if recovering {
             record_resume_timers(&sql, &resume_timers, now)
                 .map_err(|error| worker::Error::RustError(error.to_string()))?
@@ -1529,6 +1528,9 @@ impl DurableObject for NachoSessionDo {
             self.spawn_resume_tasks(kernel.clone(), sql.clone(), intents)
                 .await;
             if !timers.is_empty() || recover_orch {
+                if recover_orch {
+                    self.orchestration_recovered.set(true);
+                }
                 self.state
                     .wait_until(run_alarm_timers(kernel, timers, recover_orch));
             }

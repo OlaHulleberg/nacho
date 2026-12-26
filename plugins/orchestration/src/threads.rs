@@ -331,7 +331,7 @@ async fn turn_answer<H: Host>(host: &H, thread_id: &str, turn: &TurnRes) -> Opti
     }
 }
 
-fn is_busy_error(error: &HostError) -> bool {
+pub(crate) fn is_busy_error(error: &HostError) -> bool {
     error.code == "turn_busy"
         || error.code == "session_busy"
         || error.message.contains("turn_busy")
@@ -411,7 +411,7 @@ pub(crate) async fn read_thread<H: Host>(
 
 const MAX_INLINE_BASE64_BYTES: usize = 1024;
 
-fn sanitize_thread_events(events: &mut [nacho_contracts::session::SessionEvent]) {
+pub fn sanitize_thread_events(events: &mut [nacho_contracts::session::SessionEvent]) {
     for event in events {
         redact_inline_media(&mut event.payload);
     }

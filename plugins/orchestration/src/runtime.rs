@@ -1120,7 +1120,7 @@ pub(crate) async fn latest_summary<H: Host>(host: &H, session_id: &str) -> Optio
     let req = json!({
         "session_id": session_id,
         "after_seq": 0,
-        "before_seq": u64::MAX,
+        "before_seq": i64::MAX as u64,
         "limit": SUMMARY_TAIL_LIMIT,
     });
     let res: GetEventsRes = call_json(host, services::SESSION, "get_events", &req)
