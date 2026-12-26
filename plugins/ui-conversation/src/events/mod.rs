@@ -2,6 +2,7 @@ mod activity;
 pub(crate) mod attachments;
 mod divider;
 mod execution;
+mod launched_threads;
 mod mailbox;
 mod model_switch;
 mod patch;
@@ -184,7 +185,7 @@ fn live_turn(events: &[SessionEvent], tools: &ToolIndex<'_>) -> (Option<u64>, To
 fn render_events(events: &[SessionEvent], ctx: ToolRunCtx<'_>, running: bool) -> Vec<UiNode> {
     let mut state = EventRenderState {
         ctx,
-        emitted_groups: BTreeSet::new(),
+        spawned_items: Vec::new(),
         nodes: Vec::new(),
         turn_items: Vec::new(),
         pending_tools: Vec::new(),
@@ -201,7 +202,7 @@ fn render_events(events: &[SessionEvent], ctx: ToolRunCtx<'_>, running: bool) ->
 
 struct EventRenderState<'a> {
     ctx: ToolRunCtx<'a>,
-    emitted_groups: BTreeSet<usize>,
+    spawned_items: Vec<UiNode>,
     nodes: Vec<UiNode>,
     turn_items: Vec<UiNode>,
     pending_tools: Vec<&'a SessionEvent>,
@@ -259,13 +260,13 @@ impl<'a> EventRenderState<'a> {
             }
         }
         self.flush_tools();
-        turns::finish(
-            &mut self.turn_items,
-            turn,
-            terminal,
-            reply_at,
-            self.ctx.settled,
-        );
+        let (end, reply) = match terminal.zip(reply_at) {
+            Some((end, at)) => (Some(end), self.turn_items.split_off(at)),
+            None => (None, Vec::new()),
+        };
+        turns::finish(&mut self.turn_items, turn, end, self.ctx.settled);
+        self.turn_items.append(&mut self.spawned_items);
+        self.turn_items.extend(reply);
         self.attachments = attachments::Outputs::default();
         flush_assistant_turn(&mut self.turn_items, &mut self.nodes);
     }
@@ -311,19 +312,31 @@ impl<'a> EventRenderState<'a> {
         if tools::is_bound_mcp_wrapper(effective) {
             return;
         }
-        self.pending_tools.push(event);
+        if self.ctx.plan.hidden_seqs.contains(&event.seq) {
+            self.record_spawn(event);
+        } else {
+            self.pending_tools.push(event);
+        }
+    }
+
+    fn record_spawn(&mut self, event: &SessionEvent) {
+        let plan = self.ctx.plan;
+        let card = if let Some(group) = plan.groups.get(&event.seq) {
+            let expanded = plan.expanded.contains(&group.key);
+            subagents::card(group, self.ctx.providers, self.ctx.now_ms, expanded)
+        } else if let Some(threads) = plan.launches.get(&event.seq) {
+            launched_threads::card(event, threads, &plan.expanded)
+        } else {
+            return;
+        };
+        self.spawned_items.push(stamp(event, card));
     }
 
     fn flush_tools(&mut self) {
         if self.pending_tools.is_empty() {
             return;
         }
-        flush_tool_run(
-            &mut self.pending_tools,
-            &self.ctx,
-            &mut self.emitted_groups,
-            &mut self.turn_items,
-        );
+        flush_tool_run(&mut self.pending_tools, &self.ctx, &mut self.turn_items);
     }
 
     fn apply_user_message(&mut self, event: &SessionEvent) {
@@ -373,14 +386,13 @@ struct ToolRunCtx<'a> {
 fn flush_tool_run(
     pending: &mut Vec<&SessionEvent>,
     ctx: &ToolRunCtx<'_>,
-    emitted_groups: &mut BTreeSet<usize>,
     out: &mut Vec<UiNode>,
 ) {
     if pending.is_empty() {
         return;
     }
     let batch = std::mem::take(pending);
-    let rows = build_tool_rows(&batch, ctx, emitted_groups);
+    let rows = build_tool_rows(&batch, ctx);
     if rows.is_empty() {
         return;
     }
@@ -401,20 +413,14 @@ fn flush_tool_run(
 fn build_tool_rows(
     batch: &[&SessionEvent],
     ctx: &ToolRunCtx<'_>,
-    emitted_groups: &mut BTreeSet<usize>,
 ) -> Vec<UiNode> {
     let mut rows = Vec::new();
     let mut emitted_files = BTreeSet::new();
     let mut index = 0;
     while index < batch.len() {
         let event = batch[index];
-        push_group_card(event, ctx, emitted_groups, &mut rows);
-        if ctx.plan.hidden_seqs.contains(&event.seq) {
-            index += 1;
-            continue;
-        }
         if web::is_web(tool_name(event)) {
-            let end = web_run_end(batch, index, ctx);
+            let end = web_run_end(batch, index);
             push_web_rows(&batch[index..end], ctx, &mut rows);
             index = end;
             continue;
@@ -434,13 +440,10 @@ fn build_tool_rows(
     rows
 }
 
-fn web_run_end(batch: &[&SessionEvent], start: usize, ctx: &ToolRunCtx<'_>) -> usize {
+fn web_run_end(batch: &[&SessionEvent], start: usize) -> usize {
     let mut end = start + 1;
     while let Some(event) = batch.get(end) {
-        if ctx.plan.first_seq.contains_key(&event.seq)
-            || ctx.plan.hidden_seqs.contains(&event.seq)
-            || !web::is_web(tool_name(event))
-        {
+        if !web::is_web(tool_name(event)) {
             break;
         }
         end += 1;
@@ -458,25 +461,6 @@ fn push_web_rows(run: &[&SessionEvent], ctx: &ToolRunCtx<'_>, rows: &mut Vec<UiN
         }
     }
     push_tool_images(run, ctx.tools, rows);
-}
-
-fn push_group_card(
-    event: &SessionEvent,
-    ctx: &ToolRunCtx<'_>,
-    emitted_groups: &mut BTreeSet<usize>,
-    rows: &mut Vec<UiNode>,
-) {
-    let Some(index) = ctx.plan.first_seq.get(&event.seq).copied() else {
-        return;
-    };
-    if !emitted_groups.insert(index) {
-        return;
-    }
-    if let Some(group) = ctx.plan.groups.get(index) {
-        let expanded = ctx.plan.expanded.contains(&group.key);
-        let card = subagents::card(group, ctx.providers, ctx.now_ms, expanded);
-        rows.push(stamp(event, card));
-    }
 }
 
 pub(crate) fn has_active_tool(nodes: &[UiNode]) -> bool {
@@ -534,9 +518,7 @@ fn push_file_rows(
     let group: Vec<_> = batch
         .iter()
         .copied()
-        .filter(|event| {
-            !ctx.plan.hidden_seqs.contains(&event.seq) && FileKind::of(event) == Some(kind)
-        })
+        .filter(|event| FileKind::of(event) == Some(kind))
         .collect();
     match group.as_slice() {
         [] => return,
