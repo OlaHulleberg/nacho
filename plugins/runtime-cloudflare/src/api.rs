@@ -200,8 +200,16 @@ pub(crate) async fn register_ready_inventory<H: Host>(
     register_target_full(host, RuntimeReadiness::Ready, Some(detail), None, Some(inv)).await
 }
 
-pub(crate) fn local_ui(is_host: bool, content_type: &str) -> bool {
-    is_host && content_type == "application/vnd.nacho.local-ui+json"
+pub(crate) struct Caller {
+    is_host: bool,
+    local_ui: bool,
+}
+
+pub(crate) fn caller(is_host: bool, content_type: &str) -> Caller {
+    Caller {
+        is_host,
+        local_ui: is_host && content_type == "application/vnd.nacho.local-ui+json",
+    }
 }
 
 pub(crate) async fn dispatch<H: Host>(
@@ -209,7 +217,7 @@ pub(crate) async fn dispatch<H: Host>(
     service: &str,
     method: &str,
     input: Value,
-    local_ui: bool,
+    caller: Caller,
 ) -> Result<Value, HostError> {
     if service == crate::manifest::UPDATE_SERVICE {
         return crate::managed::dispatch(host, method, input).await;
@@ -217,12 +225,18 @@ pub(crate) async fn dispatch<H: Host>(
     if service != SERVICE {
         return Err(unknown(service, method));
     }
+    if method == "adopt_device" {
+        if !caller.is_host {
+            return Err(HostError::new("forbidden_caller", "Only the host can adopt a device."));
+        }
+        return crate::account::adopt_device(host, input).await;
+    }
     if method == "render_ui" {
         return render_ui(host, &input).await;
     }
     if method == "ui_action" {
         if input["action_id"] == "show_pairing_qr" {
-            let desktop = local_ui && input["client_context"]["form_factor"] == "desktop";
+            let desktop = caller.local_ui && input["client_context"]["form_factor"] == "desktop";
             return pairing_action(host, decode(input)?, desktop).await;
         }
         return ui_action(host, decode(input)?).await;
@@ -492,7 +506,30 @@ pub(crate) async fn finish_sign_in<H: Host>(
     })
 }
 
-async fn sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+async fn session_event(host: &impl Host, topic: &str, config: &CloudflareConfig) {
+    let data = json!({"worker_url":config.worker_url,"device_id":config.device_id});
+    let _ = host.emit(topic, data).await;
+}
+
+pub(crate) async fn report_http_status(host: &impl Host, config: &CloudflareConfig, status: u16) {
+    if status == 401 && config.enrolled()
+        && let Ok(Some(saved)) = stored_config(host).await
+        && saved.device_id == config.device_id && saved.worker_url == config.worker_url
+    {
+        session_event(host, crate::manifest::DEVICE_UNAUTHORIZED_TOPIC, config).await;
+    }
+}
+
+async fn restore_local_default(host: &impl Host) -> Result<(), HostError> {
+    if let Ok(list) = host.call(services::RUNTIMES, "list", json!({})).await
+        && list["runtimes"].as_array().is_some_and(|rows| rows.iter().any(|r| r["id"] == LOCAL)) {
+        set_default(host, LOCAL).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let previous = stored_config(host).await.ok().flatten();
     crate::decisions::clear_all(host).await;
     for key in [
         CONFIG_KEY,
@@ -507,7 +544,10 @@ async fn sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     crate::pool::clear_cached_revision(host).await;
     register_account(host, AccountStatus::SignedOut, None, None, "sign_in").await;
     register_target(host, RuntimeReadiness::NeedsAuth, None).await?;
-    set_default(host, LOCAL).await?;
+    if let Some(c) = previous {
+        session_event(host, crate::manifest::SIGNED_OUT_TOPIC, &c).await;
+    }
+    restore_local_default(host).await?;
     emit_sidebar_slots_updated(host).await;
     emit_updated(host).await?;
     Ok(done(json!({ "signed_out": true })))
@@ -863,6 +903,7 @@ where
         delta_extractor: None,
     };
     let resp: HttpResponse = call_json(host, services::HTTP, "request_stream", &stream_req).await?;
+    report_http_status(host, config, resp.status).await;
     if resp.status >= 400 {
         return Err(http_status_error(&stream_url, resp.status, &resp.body));
     }
@@ -1278,7 +1319,9 @@ where
         timeout_ms: Some(post_timeout_ms(url, &body)),
         body: Some(body),
     };
-    call_json(host, services::HTTP, "request", &http_request).await
+    let response: HttpResponse = call_json(host, services::HTTP, "request", &http_request).await?;
+    report_http_status(host, config, response.status).await;
+    Ok(response)
 }
 
 pub(crate) async fn post_json<H, Req, Res>(
@@ -1439,6 +1482,7 @@ async fn integration_settings<H: Host>(
         "" | "status" | "get"
     );
     let response = integration_settings_request(host, &config, &req, &url).await?;
+    report_http_status(host, &config, response.status).await;
     let parsed = serde_json::from_str::<Value>(&response.body).unwrap_or(Value::Null);
     if !(200..300).contains(&response.status) {
         let message = parsed["message"]

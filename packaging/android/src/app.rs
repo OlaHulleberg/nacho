@@ -1,5 +1,6 @@
 mod backend;
 mod controls;
+mod host;
 mod ime;
 mod installer;
 mod pairing;
@@ -8,7 +9,7 @@ mod updates;
 use pairing::Pairing;
 
 use crate::device;
-use backend::DeviceBackend;
+use backend::HostBackend;
 use gpui::{prelude::*, *};
 use gpui_component::{Root, Theme, ThemeMode};
 use nacho_gpui::NachoApp;
@@ -45,7 +46,8 @@ struct Session {
     worker: Option<String>,
     check: Option<Task<()>>,
     view: Entity<NachoApp>,
-    _revocation: Task<()>,
+    _signals: Task<()>,
+    kernel: nacho_kernel::Kernel,
     origin: String,
 }
 
@@ -100,73 +102,87 @@ impl Bootstrap {
     fn mount(
         &mut self,
         credentials: Credentials,
-        save: bool,
+        fresh: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let client = match Client::new(credentials.clone()) {
-            Ok(client) => client,
-            Err(e) => {
-                self.error = Some(e.to_string());
-                return;
-            }
-        };
-        if save
-            && !self
-                .storage
-                .as_deref()
-                .is_some_and(|root| device::save(root, &credentials).is_ok())
-        {
-            self.error =
-                Some("Could not save login. Revoke this device on desktop and pair again.".into());
+        let Some(root) = self.storage.clone() else {
             return;
-        }
-        let (revocation, rejected) = device::Revocation::channel();
-        let backend = Arc::new(DeviceBackend {
-            client: client.clone(),
-            revocation,
-        });
+        };
+        self.busy = Some("Opening Nacho…");
+        let job = self.runtime.spawn(host::start(root, credentials, fresh));
+        cx.spawn_in(window, async move |view, cx| {
+            let result = job.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.busy = None;
+                match result {
+                    Ok(Ok(mounted)) => this.show_session(mounted, window, cx),
+                    Ok(Err(error)) => this.error = Some(error),
+                    Err(_) => this.error = Some("Startup interrupted. Restart Nacho.".into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn show_session(
+        &mut self,
+        mounted: host::Mounted,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host::Mounted {
+            client,
+            kernel,
+            backend,
+            signals,
+            origin,
+            notice,
+        } = mounted;
         let sign_out = cx.listener(Self::request_logout);
         let check = cx.listener(|this, _: &ClickEvent, _, cx| this.check_updates(true, cx));
         let label = self.updates.label();
         let view = cx.new(|cx| {
-            NachoApp::with_backend(self.runtime.clone(), backend, window, cx)
+            NachoApp::with_backend(self.runtime.clone(), Arc::new(backend), window, cx)
                 .with_session_action(label, "refresh-cw", check)
                 .with_session_action("Sign out of Nacho…", "log-out", sign_out)
         });
+        if let Some(notice) = notice {
+            view.update(cx, |app, cx| app.push_toast(notice, true, cx));
+        }
         self.session = Some(Session {
+            kernel,
             client,
             worker: None,
             check: None,
-            _revocation: Self::observe_revocation(view.entity_id(), rejected, window, cx),
+            _signals: Self::observe_session(view.entity_id(), signals, window, cx),
             view,
-            origin: credentials.origin,
+            origin,
         });
-        if save {
-            self.check_worker(false, cx);
-        }
+        self.check_worker(false, cx);
     }
 
-    fn observe_revocation(
+    fn observe_session(
         id: EntityId,
-        rejected: tokio::sync::oneshot::Receiver<()>,
+        signals: tokio::sync::oneshot::Receiver<device::SessionSignal>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<()> {
         cx.spawn_in(window, async move |view, cx| {
-            if rejected.await.is_err() {
+            let Ok(signal) = signals.await else {
                 return;
-            }
+            };
             let _ = view.update_in(cx, |this, window, cx| {
                 if this
                     .session
                     .as_ref()
                     .is_some_and(|s| s.view.entity_id() == id)
                 {
-                    this.logout(window, cx);
-                    this.error.get_or_insert_with(|| {
-                        "Device access expired or revoked. Pair this phone again.".into()
-                    });
+                    let revoked = signal == device::SessionSignal::Unauthorized;
+                    let message = revoked
+                        .then_some("Device access expired or revoked. Pair this phone again.");
+                    this.logout_local(revoked, message, window, cx);
                     cx.notify();
                 }
             });
@@ -181,16 +197,44 @@ impl Bootstrap {
     }
 
     fn logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.session = None;
+        self.logout_local(true, None, window, cx);
+    }
+
+    fn logout_local(
+        &mut self,
+        sign_out: bool,
+        message: Option<&'static str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
         self.confirm_logout = false;
-        self.error = None;
+        self.error = message.map(str::to_owned);
+        self.pairing = Pairing::Welcome;
+        self.busy = Some("Signing out…");
         gpui_mobile::hide_keyboard();
-        if let Some(root) = &self.storage
-            && device::forget(root).is_err()
-        {
-            self.error = Some("Could not erase login. Clear storage in Android settings.".into());
-        }
         self.focus.focus(window, cx);
+        let root = self.storage.clone();
+        let kernel = session.kernel;
+        let job = self.runtime.spawn(async move {
+            host::stop(kernel, sign_out).await;
+            root.is_some_and(|root| device::forget(&root).is_ok())
+        });
+        cx.spawn(async move |view, cx| {
+            let erased = job.await.unwrap_or(false);
+            let _ = view.update(cx, |this, cx| {
+                this.busy = None;
+                if !erased {
+                    this.error =
+                        Some("Could not erase login. Clear storage in Android settings.".into());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {

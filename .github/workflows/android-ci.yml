@@ -11,6 +11,10 @@ on:
       - crates/nacho-gpui/**
       - crates/nacho-contracts/**
       - crates/nacho-host-local/**
+      - crates/nacho-kernel/**
+      - crates/nacho-wit/**
+      - plugins/runtime-cloudflare/Cargo.*
+      - plugins/runtime-cloudflare/src/**
       - plugins/rpc-acp/**
       - assets/**
       - rust-toolchain.toml
@@ -47,6 +51,8 @@ jobs:
           cargo clippy --locked --no-default-features --lib -- -D warnings
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked --no-default-features --lib
+          cargo clippy --locked --no-default-features --features mobile --all-targets -- -D warnings
+          cargo test --locked --no-default-features --features mobile --test mobile_viewport
           cargo test --locked
       - name: Exercise UI plugins
         run: |
@@ -83,7 +89,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Test the Cloud-only kernel and Pulley
-        run: cargo test --locked -p nacho-host-local --no-default-features --features mobile --lib --test cloud_kernel
+        run: |
+          cargo clippy --locked -p nacho-host-local --no-default-features --features mobile --lib --test cloud_kernel -- -D warnings
+          cargo test --locked -p nacho-host-local --no-default-features --features mobile --lib --test cloud_kernel
       - name: Check the mobile host on Android ARM64
         shell: bash
         run: |
@@ -92,7 +100,6 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
           source packaging/android/env.sh
-          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$TOOLS/../sysroot --target=aarch64-linux-android26"
           cargo check --locked -p nacho-host-local --no-default-features --features mobile \
             --target aarch64-linux-android
           cargo tree --locked -p nacho-host-local --no-default-features --features mobile \
@@ -138,8 +145,14 @@ jobs:
             --target aarch64-linux-android --lib -- -D warnings
           cargo tree --locked --manifest-path packaging/android/Cargo.toml --target aarch64-linux-android \
             --edges normal --prefix none > "$RUNNER_TEMP/android-dependencies"
-          grep -q '^nacho-gpui ' "$RUNNER_TEMP/android-dependencies"
-          if grep -E '^(nacho-host-local|nacho-kernel|wasmtime|cpal|gpui_platform) ' "$RUNNER_TEMP/android-dependencies"; then
+          for required in nacho-gpui nacho-host-local nacho-kernel wasmtime; do
+            grep -q "^$required " "$RUNNER_TEMP/android-dependencies"
+          done
+          # GPUI and Wasmtime require rustix transitively; reject direct desktop uses.
+          cargo tree --locked --manifest-path packaging/android/Cargo.toml --target aarch64-linux-android \
+            --edges normal --prefix none --invert rustix --depth 1 > "$RUNNER_TEMP/rustix-users"
+          if grep -E '^(nacho-android|nacho-host-local|nacho-gpui) ' "$RUNNER_TEMP/rustix-users" ||
+             grep -E '^(cpal|gpui_platform|nacho-runtime-local|whisper-rs|cargo-packager-updater|agent-client-protocol|nacho-sandbox-.*|nacho-acp-harness-.*|nacho-acp-host-boat|nacho-voice-.*|nacho-plugin-devtools) ' "$RUNNER_TEMP/android-dependencies"; then
             echo "Desktop-only dependencies must not ship in Android." >&2
             exit 1
           fi

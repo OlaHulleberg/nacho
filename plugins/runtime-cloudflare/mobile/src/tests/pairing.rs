@@ -57,6 +57,7 @@ fn rejects_invalid_challenges_or_injected_secrets_before_network() {
     }
     for token in ["", "bogus", "Bearer ndev_abc", "ndev_a\nx"] {
         let credentials = Credentials {
+            device_id: None,
             origin: "https://host.example".into(),
             token: token.into(),
         };
@@ -83,13 +84,17 @@ async fn enrollment_sends_only_the_challenge_then_authenticates_health() {
             .request("GET /health")
             .await
             .json(json!({
-                "ok":true, "worker_api":6, "capabilities":["account_sync_v1","device_ui_v1"]
+                "ok":true, "worker_api":6, "capabilities":["account_sync_v1"]
             }))
             .await;
     };
     let (result, ()) = tokio::join!(enroll(worker.client.origin.clone(), code), serve);
     let credentials = result.unwrap();
     assert_eq!(credentials.token, token());
+    assert_eq!(
+        credentials.device_id.as_deref(),
+        Some("dev_1234567890abcdef")
+    );
     assert_eq!(
         credentials.origin,
         worker.client.origin.origin().ascii_serialization()
@@ -115,7 +120,7 @@ async fn no_retry_or_secret_leak_on_used_or_expired_code() {
 }
 
 #[tokio::test]
-async fn pairing_rejects_worker_without_device_ui() {
+async fn pairing_rejects_worker_without_account_sync() {
     let worker = Worker::new().await;
     let (_, code) = Code::parse(&valid_code().to_string()).unwrap();
     let serve = async {
@@ -127,7 +132,7 @@ async fn pairing_rejects_worker_without_device_ui() {
         worker
             .request("GET /health")
             .await
-            .json(json!({"ok":true, "worker_api":6, "capabilities":["account_sync_v1"]}))
+            .json(json!({"ok":true, "worker_api":6, "capabilities":["device_ui_v1"]}))
             .await;
     };
     let (result, ()) = tokio::join!(enroll(worker.client.origin.clone(), code), serve);
@@ -138,4 +143,12 @@ async fn pairing_rejects_worker_without_device_ui() {
             .to_string()
             .contains("Update Nacho Cloud")
     );
+}
+
+#[test]
+fn legacy_credentials_round_trip_without_id() {
+    let old = json!({"origin":"https://cloud.example","token":token()});
+    let credentials: Credentials = serde_json::from_value(old.clone()).unwrap();
+    assert!(credentials.device_id.is_none());
+    assert_eq!(serde_json::to_value(credentials).unwrap(), old);
 }

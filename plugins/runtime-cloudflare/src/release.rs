@@ -196,6 +196,7 @@ pub(crate) async fn probe<H: Host>(host: &H, config: &CloudflareConfig) -> Optio
     let resp: HttpResponse = call_json(host, services::HTTP, "request", &req)
         .await
         .ok()?;
+    crate::api::report_http_status(host, config, resp.status).await;
     parse_health(resp)
 }
 

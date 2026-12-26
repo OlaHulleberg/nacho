@@ -242,6 +242,11 @@ pub(super) async fn closed(
     let Some(id) = watch.session.as_deref() else {
         return Ok(());
     };
+    if data["status"] == 401 {
+        store::delete(host, NAMESPACE, "watch:turn").await;
+        api::report_http_status(host, c, 401).await;
+        return Ok(());
+    }
     if data["reason"] == "superseded" {
         store::delete(host, NAMESPACE, "watch:turn").await;
         return Ok(());

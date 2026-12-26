@@ -177,6 +177,7 @@ pub(crate) async fn fetch_deploy_lease<H: Host>(
         timeout_ms: Some(DEPLOY_LEASE_TIMEOUT_MS),
     };
     let response: HttpResponse = call_json(host, services::HTTP, "request", &request).await?;
+    crate::api::report_http_status(host, config, response.status).await;
     if response.status != 200 {
         return Err(HostError::new(
             "cloudflare_http",

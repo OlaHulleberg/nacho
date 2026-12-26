@@ -1,3 +1,5 @@
+mod adopt;
+pub(crate) use adopt::adopt_device;
 mod devices;
 mod discovery;
 mod enrollment;
@@ -49,6 +51,9 @@ pub(crate) async fn send(
     if body.is_some() {
         headers.insert("content-type".into(), "application/json".into());
     }
+    if path == "/sync/devices" && c.device_id.is_none() && let Some(token) = &c.api_token {
+        headers.insert("authorization".into(), format!("Bearer {token}"));
+    }
     let req = HttpRequest {
         url: format!("{}{path}", c.worker_url.trim_end_matches('/')),
         method: if body.is_some() { "POST" } else { "GET" }.into(),
@@ -56,9 +61,17 @@ pub(crate) async fn send(
         body: body.map(|v| v.to_string()),
         timeout_ms: Some(20_000),
     };
-    call_json(host, services::HTTP, "request", &req)
+    let response: HttpResponse = call_json(host, services::HTTP, "request", &req)
         .await
-        .map_err(|_| HostError::new("network", "Worker request failed."))
+        .map_err(|_| HostError::new("network", "Worker request failed."))?;
+    if path != "/sync/enroll" {
+        api::report_http_status(host, c, response.status).await;
+    }
+    Ok(response)
+}
+
+fn unauthorized() -> HostError {
+    HostError::new("device_unauthorized", "Device access expired or revoked (HTTP 401).")
 }
 
 pub(crate) async fn request(
@@ -71,6 +84,7 @@ pub(crate) async fn request(
     let value = serde_json::from_str::<Value>(&response.body);
     match response.status {
         200 => value.map_err(|_| invalid()),
+        401 => Err(unauthorized()),
         409 if value.is_ok_and(|v| v["error"] == "hydrate_required") => Err(HostError::new(
             "hydrate_required",
             "Device needs hydration.",

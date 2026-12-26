@@ -324,6 +324,16 @@ impl NachoApp {
     }
 
     fn observe_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(mut updates) = self.injected_backend().and_then(|b| b.updates()) {
+            let task = cx.spawn_in(window, async move |this, cx| {
+                while updates.changed().await.is_ok() {
+                    if this.update_in(cx, |app, _, _| app.request_update()).is_err() {
+                        break;
+                    }
+                }
+            });
+            cx.on_release(move |_, _| drop(task)).detach();
+        }
         if let Some(mut activity) = self.injected_backend().and_then(|b| b.window_activity()) {
             self.refresh.window_active = *activity.borrow_and_update();
             let task = cx.spawn_in(window, async move |this, cx| {

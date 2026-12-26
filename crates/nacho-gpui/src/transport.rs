@@ -1,17 +1,29 @@
+use nacho_host_local::client::ClientError;
+pub use nacho_host_local::client::UiTransport;
+#[cfg(feature = "desktop")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "desktop")]
 use std::time::Instant;
 
+#[cfg(feature = "desktop")]
 use base64::Engine as _;
+#[cfg(feature = "desktop")]
 use base64::engine::general_purpose::STANDARD as BASE64;
+#[cfg(feature = "desktop")]
 use nacho_contracts::file_store::{AttachmentRef, MAX_FILE_BYTES, PutFileReq};
 use nacho_contracts::services;
 use nacho_kernel::Payload;
+#[cfg(feature = "desktop")]
 use tokio::io::AsyncReadExt;
+#[cfg(feature = "desktop")]
 use tokio::sync::mpsc;
 
-use crate::client::{ClientError, FileUpload, upload_file};
-pub use nacho_host_local::client::{LaunchMode, UiTransport, parse_launch_args};
+#[cfg(feature = "desktop")]
+use crate::client::{FileUpload, upload_file};
+#[cfg(feature = "desktop")]
+pub use nacho_host_local::client::{LaunchMode, parse_launch_args};
 
+#[cfg(feature = "desktop")]
 use crate::app::RefreshSignal;
 use crate::{UiBackend, UiFuture};
 use nacho_contracts::ui::{UiActionReq, UiActionRes, UiClientContext, UiSnapshot, UiUpdateRes};
@@ -62,8 +74,10 @@ impl UiBackend for UiTransport {
 }
 
 pub async fn recovery_notice(transport: &UiTransport) -> Option<String> {
-    let UiTransport::InProcess { kernel } = transport else {
-        return None;
+    let kernel = match transport {
+        UiTransport::InProcess { kernel } => kernel,
+        #[cfg(feature = "desktop")]
+        UiTransport::Remote { .. } => return None,
     };
     let request = kernel.call_service(services::KERNEL_CONTROL, "status", Payload::empty());
     let response = tokio::time::timeout(std::time::Duration::from_secs(1), request)
@@ -83,6 +97,7 @@ pub async fn recovery_notice(transport: &UiTransport) -> Option<String> {
     })
 }
 
+#[cfg(feature = "desktop")]
 pub async fn upload_file_path(
     transport: &UiTransport,
     path: &Path,
@@ -103,6 +118,7 @@ pub async fn upload_file_path(
     .await
 }
 
+#[cfg(feature = "desktop")]
 pub async fn upload_file_bytes(
     transport: &UiTransport,
     file: FileUpload<'_>,
@@ -128,6 +144,7 @@ pub async fn upload_file_bytes(
     }
 }
 
+#[cfg(feature = "desktop")]
 async fn read_file_bounded(path: &Path) -> Result<Vec<u8>, ClientError> {
     let file = tokio::fs::File::open(path)
         .await
@@ -143,6 +160,7 @@ async fn read_file_bounded(path: &Path) -> Result<Vec<u8>, ClientError> {
     Ok(bytes)
 }
 
+#[cfg(feature = "desktop")]
 pub async fn boot_in_process(
     db_path: Option<PathBuf>,
     safe_mode: bool,
@@ -154,6 +172,7 @@ pub async fn boot_in_process(
     .await
 }
 
+#[cfg(feature = "desktop")]
 #[cfg(test)]
 mod tests {
     use super::*;
