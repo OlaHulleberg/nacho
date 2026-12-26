@@ -6,9 +6,6 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-mod reads;
-mod ui;
-
 pub(crate) fn token() -> String {
     format!("ndev_{}", "ab".repeat(32))
 }
@@ -31,7 +28,6 @@ impl Worker {
         let client = Client {
             origin: Url::parse(&format!("http://{address}")).unwrap(),
             http: http::transport(Some(&token())).unwrap(),
-            cooldown: http::Cooldown::default(),
         };
         Self { listener, client }
     }
@@ -55,17 +51,7 @@ impl Worker {
             } else {
                 assert_eq!(headers["authorization"], format!("Bearer {}", token()));
             }
-            if path.contains(" /ui/device") {
-                assert!(headers["accept-encoding"].contains("gzip"));
-                let header = &headers["x-nacho-ui-client"];
-                assert!(header.len() <= 512);
-                assert_eq!(
-                    serde_json::from_str::<Value>(header).unwrap(),
-                    serde_json::json!(ui::context())
-                );
-            } else {
-                assert!(!headers.contains_key("x-nacho-ui-client"));
-            }
+            assert!(!headers.contains_key("x-nacho-ui-client"));
             let body = if path.starts_with("POST ") {
                 assert_eq!(headers["content-type"], "application/json");
                 let mut bytes = vec![0; headers["content-length"].parse().unwrap()];

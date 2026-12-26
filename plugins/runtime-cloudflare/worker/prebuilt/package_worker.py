@@ -23,7 +23,7 @@ def write_json(path, value):
 def stage_project(project, env):
     for name in (
         "package.json", "package-lock.json", "cloudflare.config.ts", "smoke.mjs",
-        "account.mjs", "device_ui.mjs", "device_recovery.mjs", "leases.mjs", "pool.mjs", "ownership.mjs",
+        "account.mjs", "leases.mjs", "pool.mjs", "ownership.mjs",
         "reattach.mjs", "retention.mjs", "git_fixture.mjs",
     ):
         shutil.copyfile(HERE / name, project / name)

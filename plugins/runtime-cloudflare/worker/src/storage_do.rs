@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use worker::{SqlStorage, SqlStorageValue};
 
-use crate::device_ui::access::{self, Operation};
 use crate::storage_overlay::{ProviderOverlay, is_overlay_namespace, PROVIDERS_NAMESPACE};
 use crate::stream_cf::StreamHub;
 
@@ -38,7 +37,6 @@ pub struct DoSqliteStoragePlugin {
     session: bool,
     env: worker::Env,
     overlay: AsyncMutex<ProviderOverlay>,
-    device_ui: Option<std::sync::Arc<crate::device_ui::DeviceUi>>,
 }
 
 #[derive(Deserialize)]
@@ -274,16 +272,7 @@ impl DoSqliteStoragePlugin {
             session: false,
             env,
             overlay: AsyncMutex::new(ProviderOverlay::default()),
-            device_ui: None,
         }
-    }
-
-    pub(crate) fn with_device_ui(
-        mut self,
-        ui: Option<std::sync::Arc<crate::device_ui::DeviceUi>>,
-    ) -> Self {
-        self.device_ui = ui;
-        self
     }
 
     pub(crate) fn for_pool(mut self) -> Self {
@@ -363,11 +352,6 @@ impl DoSqliteStoragePlugin {
         match crate::account::fetch_provider_config(&self.env).await {
             Some(response) => {
                 overlay.apply_response(&response, now);
-                if self.device_ui.is_some()
-                    && let Ok(Some(active)) = read_kv(&self.sql, PROVIDERS_NAMESPACE, "active")
-                {
-                    overlay.put("active", active);
-                }
             }
             None => overlay.record_failure(now),
         }
@@ -530,9 +514,6 @@ impl DoSqliteStoragePlugin {
 
     async fn provider_write(&self, caller: &Caller, req: storage::KvPutReq) -> Result<serde_json::Value, KernelError> {
         if provider_caller(caller) {
-            if self.device_ui.is_some() && req.key == "active" {
-                self.kv_put_sync(req.clone())?;
-            }
             let mut overlay = self.overlay.lock().await;
             overlay.put(&req.key, req.value);
         }
@@ -586,11 +567,6 @@ impl DoSqliteStoragePlugin {
         req: storage::KvGetReq,
     ) -> Result<storage::KvGetRes, KernelError> {
         let mut value = read_kv(&self.sql, &req.namespace, &req.key)?;
-        if value.is_none()
-            && let Some(ui) = &self.device_ui
-        {
-            value = ui.value(&req.namespace, &req.key);
-        }
         match (req.namespace.as_str(), req.key.as_str()) {
             ("runtimes", "default") => value = (!self.pool).then(|| json!("pool")),
             ("sandbox_boat", "config")
@@ -768,18 +744,6 @@ impl DoSqliteStoragePlugin {
         Ok(storage::KvListRes { entries })
     }
 
-    fn check_access(
-        &self,
-        caller: &Caller,
-        namespace: &str,
-        operation: Operation,
-    ) -> Result<(), KernelError> {
-        if access::allowed(self.device_ui.is_some(), caller.plugin_id(), namespace, operation) {
-            return Ok(());
-        }
-        check_namespace(caller, namespace)
-    }
-
     async fn account_kv(&self, path: &str, input: Value) -> Result<Value, KernelError> {
         let result = crate::account::edge::internal(&self.env, path, None, &input)
             .await
@@ -798,12 +762,7 @@ impl DoSqliteStoragePlugin {
         caller: &Caller,
         req: storage::KvGetReq,
     ) -> Result<storage::KvGetRes, KernelError> {
-        self.check_access(caller, &req.namespace, Operation::Get)?;
-        if req.namespace == crate::device_ui::WINDOW
-            && let Some(ui) = &self.device_ui
-        {
-            return Ok(storage::KvGetRes { value: ui.value(&req.namespace, &req.key) });
-        }
+        check_namespace(caller, &req.namespace)?;
         if let Some(path) = crate::storage_overlay::account_path(&req.namespace, &req.key) {
             let result = self.account_kv(path, json!({})).await?;
             return serde_json::from_value(result).map_err(json_failure);
@@ -819,20 +778,9 @@ impl DoSqliteStoragePlugin {
         caller: &Caller,
         req: storage::KvPutReq,
     ) -> Result<serde_json::Value, KernelError> {
-        self.check_access(caller, &req.namespace, Operation::Put)?;
+        check_namespace(caller, &req.namespace)?;
         if let Some(path) = crate::storage_overlay::account_path(&req.namespace, &req.key) {
             return self.account_kv(path, json!({"value":req.value})).await;
-        }
-        if matches!(req.namespace.as_str(), "thread_model" | crate::device_ui::WINDOW)
-            && let Some(ui) = &self.device_ui
-        {
-            if caller.plugin_id() != Some("nacho.ui.conversation") {
-                return Err(KernelError::plugin("forbidden", "Thread setting is private."));
-            }
-            if req.namespace == crate::device_ui::WINDOW {
-                return ui.set_window(req.key, req.value);
-            }
-            return ui.save_model(&self.env, &req).await;
         }
         if self.session && is_overlay_namespace(&req.namespace) {
             return self.provider_write(caller, req).await;
@@ -845,7 +793,7 @@ impl DoSqliteStoragePlugin {
         caller: &Caller,
         req: storage::KvDeleteReq,
     ) -> Result<serde_json::Value, KernelError> {
-        self.check_access(caller, &req.namespace, Operation::Delete)?;
+        check_namespace(caller, &req.namespace)?;
         if self.session && is_overlay_namespace(&req.namespace) {
             return self.provider_delete(caller, req).await;
         }
@@ -857,14 +805,9 @@ impl DoSqliteStoragePlugin {
         caller: &Caller,
         req: storage::KvListReq,
     ) -> Result<storage::KvListRes, KernelError> {
-        self.check_access(caller, &req.namespace, Operation::List)?;
+        check_namespace(caller, &req.namespace)?;
         if self.session && is_overlay_namespace(&req.namespace) {
             return self.provider_list(caller, req).await;
-        }
-        if let Some(ui) = &self.device_ui
-            && let Some(entries) = ui.list(&req.namespace, &req.prefix)
-        {
-            return Ok(entries);
         }
         self.kv_list_sync(req)
     }
@@ -1070,9 +1013,6 @@ async fn dispatch(
             Payload::json(&plugin.log_compare_append(caller, input.parse_json()?)?)
         }
         "log_read" => Payload::json(&plugin.log_read(input.parse_json()?)?),
-        "log_tail" if let Some(ui) = &plugin.device_ui => {
-            ui.history_tail(caller.plugin_id(), input.parse_json()?).await
-        }
         "log_tail" => Payload::json(&plugin.log_tail(input.parse_json()?)?),
         other => Err(KernelError::plugin("unknown_method", other)),
     }

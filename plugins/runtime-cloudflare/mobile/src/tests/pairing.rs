@@ -132,7 +132,7 @@ async fn pairing_rejects_worker_without_account_sync() {
         worker
             .request("GET /health")
             .await
-            .json(json!({"ok":true, "worker_api":6, "capabilities":["device_ui_v1"]}))
+            .json(json!({"ok":true, "worker_api":6, "capabilities":[]}))
             .await;
     };
     let (result, ()) = tokio::join!(enroll(worker.client.origin.clone(), code), serve);

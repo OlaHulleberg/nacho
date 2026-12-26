@@ -75,26 +75,6 @@ impl Updates {
 }
 
 impl Bootstrap {
-    pub(super) fn check_worker(&mut self, manual: bool, cx: &mut Context<Self>) {
-        let Some(session) = &mut self.session else {
-            return;
-        };
-        let task = self.runtime.spawn(updater::worker(session.client.clone()));
-        session.check = Some(cx.spawn(async move |view, cx| {
-            let result = task.await.ok().flatten();
-            let _ = view.update(cx, |this, cx| {
-                if let Some(session) = &mut this.session {
-                    session.worker = match result {
-                        Some(status) if status.newer || manual => Some(status.message),
-                        None if manual => Some("Cloud Worker status unavailable.".into()),
-                        _ => None,
-                    };
-                    cx.notify();
-                }
-            });
-        }));
-    }
-
     pub(super) fn check_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
         if !manual
             && self
@@ -108,7 +88,6 @@ impl Bootstrap {
             return;
         }
         self.updates.last = Some(Instant::now());
-        self.check_worker(manual, cx);
         let Some(local) = self.updates.local.clone() else {
             return;
         };
@@ -197,22 +176,12 @@ impl Bootstrap {
     }
 
     pub(super) fn update_bar(&self, cx: &mut Context<Self>) -> Option<(Div, f32)> {
-        let worker = self.session.as_ref().and_then(|s| s.worker.clone());
         let status = &self.updates.status;
-        let mut content = col().flex_1().gap_0();
-        if worker.is_none() && matches!(status, Status::Idle) {
+        if matches!(status, Status::Idle) {
             return None;
         }
-        let mut height = 8.;
-        if let Some(message) = worker {
-            let lines = if message.len() > 60 { 3 } else { 2 };
-            height += 20. * lines as f32;
-            content = content.child(note(message).line_clamp(lines));
-        }
-        if !matches!(status, Status::Idle) {
-            height += 44.;
-            content = content.child(self.app_status(cx));
-        }
+        let height = 52.;
+        let content = col().flex_1().gap_0().child(self.app_status(cx));
         let bar = div()
             .flex()
             .items_center()
@@ -227,9 +196,6 @@ impl Bootstrap {
                 |bar| {
                     bar.child(button("×", false, cx, |this, _, _| {
                         this.updates.dismiss();
-                        if let Some(session) = &mut this.session {
-                            session.worker = None;
-                        }
                     }))
                 },
             );

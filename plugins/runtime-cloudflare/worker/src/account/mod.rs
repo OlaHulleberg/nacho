@@ -9,7 +9,6 @@ mod index;
 mod routes;
 mod sync;
 mod threads;
-mod ui;
 #[cfg(target_arch = "wasm32")]
 mod watch;
 #[cfg(target_arch = "wasm32")]

@@ -1,5 +1,6 @@
 use super::{controls::*, *};
 use crate::qr;
+use nacho_mobile_client::Client;
 use std::sync::LazyLock;
 
 static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {

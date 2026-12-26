@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { exerciseDeviceUi, rejectDeviceUi } from "./device_ui.mjs";
 
 async function r2Proof(mf, call, device_name) {
   const bucket = await mf.getR2Bucket("NACHO_STORAGE");
@@ -242,7 +241,7 @@ async function rotateBootstrap(mf, options) {
   return token;
 }
 
-export async function exerciseAccount(mf, options, model) {
+export async function exerciseAccount(mf, options) {
   const { NACHO_BOOTSTRAP_TOKEN, NACHO_STORAGE: r2 } = options.workers[0].config.env;
   const call = async (path, auth, input, status = 200, extraHeaders) => {
     const headers = { "x-nacho-device-id": "forged", ...extraHeaders };
@@ -251,9 +250,6 @@ export async function exerciseAccount(mf, options, model) {
       headers, method: input ? "POST" : "GET", body: JSON.stringify(input),
     });
     assert.equal(response.status, status, path);
-    if (path.startsWith("/ui/device") && status === 200) {
-      assert.equal(response.headers.get("cache-control"), "no-store");
-    }
     return response.json();
   };
   await call("/sync/changes", null, undefined, 401);
@@ -275,7 +271,7 @@ export async function exerciseAccount(mf, options, model) {
   const { capabilities } = await call("/health", token);
   for (const name of [
     "account_watch_v1", "turn_watch_v1", "git_smart_http_v1",
-    "cloud_decisions_v1", "integration_settings_v1", "device_ui_v1",
+    "cloud_decisions_v1", "integration_settings_v1",
   ]) assert.ok(capabilities.includes(name), name);
   const batch = {
     config_items: [{ collection: "test", item_key: "a", value_json: "true", updated_at_ms: 1 }],
@@ -341,7 +337,6 @@ export async function exerciseAccount(mf, options, model) {
       assert.equal(update.session_id, "indexed");
       assert.ok(update.rev > rev);
     }
-    await exerciseDeviceUi(call, token, other, model);
     await call("/sync/devices/revoke", other.device_token, { device_id });
     const closed = await bounded(sender.closed);
     assert.equal(closed.code, 4001);
@@ -351,7 +346,6 @@ export async function exerciseAccount(mf, options, model) {
     sender.socket.close();
     receiver.socket.close();
   }
-  await rejectDeviceUi(call, token, other.device_id);
   await call("/health", token, undefined, 401);
   await call("/health", other.device_token);
   return other.device_token;

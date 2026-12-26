@@ -25,7 +25,7 @@ const INITIAL_TARGET_VISIBLE: usize = 10;
 const OLDER_TARGET_VISIBLE: usize = 12;
 const MAX_STEP_RAW_EVENTS: usize = 640;
 const REGROW_THRESHOLD_BYTES: usize = 1024 * 1024;
-const WINDOW_NAMESPACE: &str = "ui_conv_window";
+const WINDOW_NAMESPACE: &str = "ui_conv_history_floor";
 type Fingerprint = (usize, u64);
 
 struct Tail {

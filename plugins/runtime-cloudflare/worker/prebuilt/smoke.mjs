@@ -4,13 +4,11 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { Miniflare } from "miniflare";
 import { exerciseAccount } from "./account.mjs";
-import { deviceModel } from "./device_ui.mjs";
 import { exerciseCloudGit } from "./git_fixture.mjs";
 
 const dir = resolve(".cloudflare/output/v1/workers/default");
 const config = JSON.parse(readFileSync(resolve(dir, "worker.config.json")));
 const bootstrap = randomUUID();
-const model = deviceModel();
 config.env.NACHO_BOOTSTRAP_TOKEN = { type: "text", value: bootstrap };
 config.manifest.modulesRoot = resolve(dir, "bundle");
 delete config.manifest.type;
@@ -35,7 +33,6 @@ function githubJson(body, status = 200) {
 
 function outbound(request) {
   const url = new URL(request.url);
-  if (url.origin === model.origin) return model.fetch(request);
   if (url.hostname !== "api.github.com") {
     return new Response(null, { status: 403 });
   }
@@ -56,7 +53,7 @@ function outbound(request) {
 const mf = new Miniflare(options);
 
 try {
-  const token = await exerciseAccount(mf, options, model);
+  const token = await exerciseAccount(mf, options);
   const headers = { authorization: `Bearer ${token}` };
   const health = "http://localhost/health";
   assert.equal((await mf.dispatchFetch(health)).status, 401);
@@ -67,7 +64,6 @@ try {
   assert.equal(worker_api, 6);
   assert.equal(release.worker_api, worker_api);
   assert.ok(capabilities.includes("account_sync_v1"));
-  assert.ok(capabilities.includes("device_ui_v1"));
   assert.equal(release.min_api, 6);
   assert.ok(release.min_api <= worker_api && release.max_api >= worker_api);
   assert.equal(release.do_schema, 1);
@@ -86,8 +82,6 @@ if (config.env.NACHO_STORAGE) {
   const { exerciseRetention } = await import("./retention.mjs");
   await exerciseRetention(config);
 } else {
-  const { exerciseDeviceRecovery } = await import("./device_recovery.mjs");
-  await exerciseDeviceRecovery(structuredClone(config));
   const { exercisePool } = await import("./pool.mjs");
   await exercisePool(structuredClone(config));
   const { exerciseOwnership } = await import("./ownership.mjs");

@@ -321,15 +321,6 @@ impl StreamHub {
         })
     }
 
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn live(&self, id: &str) -> (Option<String>, Option<ExecStreams>) {
-        let state = self.state();
-        let Some(run) = state.runs.get(id) else {
-            return (None, None);
-        };
-        (run.channel.drafts.get(id).cloned(), run.channel.exec_drafts.get(id).cloned())
-    }
-
     pub fn is_root_session(&self, session_id: &str) -> bool {
         self.state().runs.contains_key(session_id)
     }

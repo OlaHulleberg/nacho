@@ -14,8 +14,6 @@ mod container_cf;
 mod deadline;
 #[cfg(target_arch = "wasm32")]
 mod decisions_bridge;
-#[cfg(any(test, target_arch = "wasm32"))]
-mod device_ui;
 #[cfg(target_arch = "wasm32")]
 mod exec_cf;
 #[cfg(target_arch = "wasm32")]

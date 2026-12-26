@@ -1,14 +1,11 @@
 use crate::{Client, Error, INVALID_RESPONSE, Result};
 use reqwest::{
-    Method, RequestBuilder, Response, Url,
-    header::{AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER},
+    Method, RequestBuilder, Url,
+    header::{AUTHORIZATION, HeaderMap, HeaderValue},
     redirect, retry,
 };
 use serde::de::DeserializeOwned;
-use std::{
-    sync::{Arc, Mutex},
-    time::{Duration, Instant, SystemTime},
-};
+use std::time::Duration;
 
 const INVALID_ORIGIN: Error =
     Error::Message("Use a secure Nacho Cloud origin without a path or credentials.");
@@ -85,125 +82,38 @@ impl Client {
     }
 }
 
-#[derive(Clone, Default)]
-pub(super) struct Cooldown(Arc<Mutex<Option<(Instant, Duration)>>>);
+fn network(error: reqwest::Error) -> Error {
+    if error.is_timeout() {
+        Error::Message("Nacho Cloud timed out. Check your connection and retry.")
+    } else {
+        Error::Message("Could not reach Nacho Cloud. Check your connection and retry.")
+    }
+}
 
-impl Cooldown {
-    fn check(&self) -> Result<()> {
-        let guard = self.0.lock().unwrap_or_else(|err| err.into_inner());
-        if let Some((start, delay)) = *guard
-            && let Some(left) = delay.checked_sub(start.elapsed())
-            && !left.is_zero()
-        {
-            return Err(Error::RetryAfter(left));
+pub(super) async fn json<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
+    let mut response = request
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+        .map_err(network)?;
+    match response.status().as_u16() {
+        200..=299 => {}
+        300..=399 => return Err(Error::Message("Nacho Cloud redirects are not allowed.")),
+        401 | 403 => {
+            return Err(Error::Message(
+                "Access denied. Pair again with a fresh desktop code.",
+            ));
         }
-        Ok(())
-    }
-
-    fn defer(&self, delay: Duration) {
-        let mut guard = self.0.lock().unwrap_or_else(|err| err.into_inner());
-        if guard.is_none_or(|(start, current)| current.saturating_sub(start.elapsed()) < delay) {
-            *guard = Some((Instant::now(), delay));
+        404 => {
+            return Err(Error::Message(
+                "Update Nacho Cloud on desktop to enable device pairing.",
+            ));
         }
+        429 => return Err(Error::Message("Cloud rate limit reached. Try again later.")),
+        status => return Err(Error::Http(status)),
     }
-}
-
-fn retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
-    if let Ok(seconds) = value.parse() {
-        return Some(Duration::from_secs(seconds));
-    }
-    httpdate::parse_http_date(value)
-        .ok()?
-        .duration_since(SystemTime::now())
-        .ok()
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum Operation<'a> {
-    Pairing,
-    Refresh(&'a Cooldown),
-    Action,
-}
-
-const READ_IDLE: Duration = Duration::from_secs(20);
-
-impl Operation<'_> {
-    async fn wait<T>(self, read: impl Future<Output = reqwest::Result<T>>) -> Result<T> {
-        let result = match self {
-            Self::Refresh(_) => tokio::time::timeout(READ_IDLE, read)
-                .await
-                .map_err(|_| Error::Timeout)?,
-            _ => read.await,
-        };
-        result.map_err(|error| self.network(error))
-    }
-
-    fn network(self, err: reqwest::Error) -> Error {
-        match (self, err.is_timeout()) {
-            (Self::Refresh(_), true) => Error::Timeout,
-            (Self::Refresh(_), false) => Error::Offline,
-            (_, true) => {
-                Error::Message("Nacho Cloud timed out. Refresh to check the latest thread state.")
-            }
-            _ => Error::Message(
-                "Lost connection to Nacho Cloud. Refresh to check the latest thread state.",
-            ),
-        }
-    }
-}
-
-async fn response(request: RequestBuilder, operation: Operation<'_>) -> Result<Response> {
-    let seconds = match operation {
-        Operation::Action => 3_600,
-        Operation::Pairing | Operation::Refresh(_) => 60,
-    };
-    if let Operation::Refresh(cooldown) = operation {
-        cooldown.check()?;
-    }
-    let response = operation
-        .wait(request.timeout(Duration::from_secs(seconds)).send())
-        .await?;
-    let status = response.status().as_u16();
-    if let Operation::Refresh(cooldown) = operation
-        && (status == 429 || Error::Http(status).is_transient())
-        && let Some(delay) = retry_after(response.headers())
-        && !delay.is_zero()
-    {
-        cooldown.defer(delay);
-        return Err(Error::RetryAfter(delay));
-    }
-    match status {
-        200..=299 => Ok(response),
-        300..=399 => Err(Error::Message("Nacho Cloud redirects are not allowed.")),
-        401 if !matches!(operation, Operation::Pairing) => Err(Error::DeviceUnauthorized),
-        403 if !matches!(operation, Operation::Pairing) => {
-            Err(Error::Message("Access denied by Nacho Cloud."))
-        }
-        401 | 403 => Err(Error::Message(
-            "Access denied. Pair again with a fresh desktop code.",
-        )),
-        404 => Err(Error::Message(
-            "Update Nacho Cloud on desktop to enable this device UI.",
-        )),
-        409 => Err(Error::Message(
-            "Thread is busy. Refresh before sending another turn.",
-        )),
-        413 => Err(Error::Message(
-            "Request too large. Try sending a smaller attachment.",
-        )),
-        429 => Err(Error::Message("Cloud rate limit reached. Try again later.")),
-        _ => Err(Error::Http(status)),
-    }
-}
-
-pub(super) async fn json<T: DeserializeOwned>(
-    request: RequestBuilder,
-    operation: Operation<'_>,
-) -> Result<T> {
-    let mut response = response(request, operation).await?;
     let mut data = Vec::new();
-    while let Some(chunk) = operation.wait(response.chunk()).await? {
+    while let Some(chunk) = response.chunk().await.map_err(network)? {
         if data.len() + chunk.len() > 32 * 1024 * 1024 {
             return Err(Error::Message("Cloud response is too large."));
         }

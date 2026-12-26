@@ -13,7 +13,7 @@ use backend::HostBackend;
 use gpui::{prelude::*, *};
 use gpui_component::{Root, Theme, ThemeMode};
 use nacho_gpui::NachoApp;
-use nacho_mobile_client::{Client, Credentials};
+use nacho_mobile_client::Credentials;
 use std::{path::PathBuf, sync::Arc};
 use tokio::runtime::Runtime;
 
@@ -42,9 +42,6 @@ pub fn open(cx: &mut App, storage: Option<PathBuf>) {
 }
 
 struct Session {
-    client: Client,
-    worker: Option<String>,
-    check: Option<Task<()>>,
     view: Entity<NachoApp>,
     _signals: Task<()>,
     kernel: nacho_kernel::Kernel,
@@ -133,7 +130,6 @@ impl Bootstrap {
         cx: &mut Context<Self>,
     ) {
         let host::Mounted {
-            client,
             kernel,
             backend,
             signals,
@@ -153,14 +149,10 @@ impl Bootstrap {
         }
         self.session = Some(Session {
             kernel,
-            client,
-            worker: None,
-            check: None,
             _signals: Self::observe_session(view.entity_id(), signals, window, cx),
             view,
             origin,
         });
-        self.check_worker(false, cx);
     }
 
     fn observe_session(
