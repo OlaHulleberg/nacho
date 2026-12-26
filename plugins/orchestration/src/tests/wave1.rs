@@ -27,6 +27,7 @@ fn set_checkpoint(host: &FakeHost, session_id: &str, spec: CheckpointSpec<'_>) {
             max_tokens: None,
             reasoning_effort: spec.reasoning,
             reasoning_effort_value: None,
+            service_tier: None,
             account_id: spec.account.map(str::to_owned),
             permission_mode: spec.permission,
         },
@@ -88,6 +89,7 @@ fn wave_provider_state() -> ProviderStateRes {
         active_account_id: None,
         active_reasoning_effort: Some(ReasoningEffort::Medium),
         active_reasoning_effort_value: None,
+        active_service_tier: None,
         active_reasoning_options: Vec::new(),
         active_reasoning_levels: vec![
             ReasoningEffort::Low,

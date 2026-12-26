@@ -328,3 +328,53 @@ fn codex_permission_profiles_keep_auto_mode_independent_of_builtin_tools() {
         json!({"scope":"session","permissions":{"network":network}})
     );
 }
+
+#[test]
+fn speed_catalog_uses_native_tiers_then_legacy_fallback() {
+    let page = json!({"data":[
+        {"model":"a","defaultServiceTier":"priority","additionalSpeedTiers":["fast"],
+         "serviceTiers":[{"id":"priority","name":"Fast","description":"more usage"},
+                         {"id":"priority"},{"id":"turbo","name":"Turbo"}]},
+        {"model":"b","serviceTiers":[],"additionalSpeedTiers":["fast"]},
+        {"model":"c","serviceTiers":[{},{"id":"default"}]}
+    ]});
+    let mut models = Vec::new();
+    crate::models::append_jsonrpc_model_list_page(&page, &mut Default::default(), &mut models);
+    let tiers = &models[0].service_tiers;
+    assert_eq!(tiers.len(), 3);
+    assert_eq!(tiers[0].id, "default");
+    assert!(!tiers[0].is_default);
+    assert!(tiers[1].is_default);
+    assert_eq!(tiers[1].id, "priority");
+    assert_eq!(tiers[1].description, "more usage");
+    assert_eq!(tiers[2].label, "Turbo");
+    assert!(models[1].service_tiers[0].is_default);
+    assert_eq!(models[1].service_tiers[1].id, "fast");
+    assert!(models[2].service_tiers.is_empty());
+}
+
+#[test]
+fn control_speed_is_opt_in_and_reports_fallback() {
+    let init = json!({"response":{"response":{"models":[
+        {"value":"a","supportsFastMode":true},
+        {"value":"b","supportsFastMode":false},
+        {"value":"c"}
+    ]}}});
+    let catalog = crate::models::parse_control_initialize_catalog(&init);
+    assert_eq!(catalog.models[0].service_tiers[1].id, "fast");
+    assert!(
+        catalog.models[1..]
+            .iter()
+            .all(|m| m.service_tiers.is_empty())
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    crate::speed::report_control_fallback(&tx, &json!({"type":"result","fast_mode_state":"on"}));
+    assert!(rx.try_recv().is_err());
+    crate::speed::report_control_fallback(
+        &tx,
+        &json!({
+            "type":"result","fast_mode_state":"off","fast_mode_disabled_reason":"extra_usage_disabled"
+        }),
+    );
+    assert!(rx.try_recv().unwrap().to_string().contains("credits"));
+}

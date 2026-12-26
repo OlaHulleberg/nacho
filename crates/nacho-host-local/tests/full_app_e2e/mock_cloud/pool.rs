@@ -60,6 +60,7 @@ fn catalog(models: &[(&str, &str)]) -> AcpDiscoveredCatalog {
         models: models
             .iter()
             .map(|(id, label)| AcpDiscoveredModel {
+                service_tiers: Vec::new(),
                 supports_audio: false,
                 id: (*id).to_owned(),
                 label: (*label).to_owned(),
@@ -84,15 +85,26 @@ fn all_harnesses() -> Vec<AcpHarnessProfile> {
     ]
 }
 
+fn tier(id: &str, label: &str, is_default: bool) -> nacho_contracts::providers::ServiceTier {
+    nacho_contracts::providers::ServiceTier {
+        id: id.into(),
+        label: label.into(),
+        description: String::new(),
+        is_default,
+    }
+}
+
 fn all_catalogs() -> BTreeMap<String, AcpDiscoveredCatalog> {
+    let mut primary = catalog(&[
+        ("gpt-6-luna", "GPT-6 Luna"),
+        ("gpt-6.3-astra", "GPT-6.3 Astra"),
+    ]);
+    primary.models[0].service_tiers = vec![
+        tier("default", "Standard", true),
+        tier("priority", "Fast", false),
+    ];
     BTreeMap::from([
-        (
-            "codex".to_owned(),
-            catalog(&[
-                ("gpt-6-luna", "GPT-6 Luna"),
-                ("gpt-6.3-astra", "GPT-6.3 Astra"),
-            ]),
-        ),
+        ("codex".to_owned(), primary),
         (
             "claude".to_owned(),
             catalog(&[

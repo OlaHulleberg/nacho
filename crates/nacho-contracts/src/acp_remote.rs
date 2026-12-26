@@ -815,6 +815,8 @@ pub struct AcpMcpBinding {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpDiscoveredModel {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_tiers: Vec<crate::providers::ServiceTier>,
     #[serde(default)]
     pub supports_audio: bool,
     pub id: String,
@@ -949,6 +951,8 @@ pub struct AcpProxyTurnReq {
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_config_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

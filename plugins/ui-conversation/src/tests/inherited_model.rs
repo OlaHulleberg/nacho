@@ -83,3 +83,56 @@ fn pinned_id_is_not_a_protocol_even_when_missing_or_disabled() {
         assert_eq!(shown.ready, ready);
     }
 }
+
+#[test]
+fn speed_picker_tracks_thread_not_reasoning_or_other_threads() {
+    let mut provider = preset("chosen", true);
+    provider["model_service_tiers"] = json!({"model":[
+        {"id":"default","label":"Standard","is_default":true},
+        {"id":"rapid","label":"Rapid","description":"Uses more credits"}
+    ]});
+    let app = host(vec![provider], true);
+    assert!(super::render(&app).contains("composer-speed-1"));
+    let mut request = json!({
+        "session_id":"thread","provider_id":"chosen","model":"model","service_tier":"rapid"
+    });
+    assert!(super::action(&app, "set_service_tier", request.clone()).ok);
+    let shown = block_on(thread_state(&app, Some("thread"))).unwrap();
+    assert_eq!(shown.active_service_tier.as_deref(), Some("rapid"));
+    assert!(
+        crate::providers::model_trigger_labels(&shown)
+            .1
+            .unwrap()
+            .contains("Rapid")
+    );
+    let other = block_on(thread_state(&app, Some("other"))).unwrap();
+    assert!(other.active_service_tier.is_none());
+    assert!(
+        super::action(
+            &app,
+            "set_reasoning",
+            json!({
+                "session_id":"thread", "reasoning_effort":"low"
+            })
+        )
+        .ok
+    );
+    let config = block_on(resolve_for_session(&app, Some("thread"))).config;
+    assert_eq!(config.service_tier.as_deref(), Some("rapid"));
+    assert_eq!(
+        config.reasoning_effort,
+        Some(nacho_contracts::llm::ReasoningEffort::Low)
+    );
+    request["service_tier"] = json!("default");
+    assert!(super::action(&app, "set_service_tier", request.clone()).ok);
+    let config = block_on(resolve_for_session(&app, Some("thread"))).config;
+    assert_eq!(config.service_tier.as_deref(), Some("default"));
+    request["service_tier"] = json!("stale");
+    assert!(!super::action(&app, "set_service_tier", request).ok);
+}
+
+#[test]
+fn speed_picker_hidden_without_capability() {
+    let app = host(vec![preset("chosen", true)], true);
+    assert!(!super::render(&app).contains("composer-speed-"));
+}

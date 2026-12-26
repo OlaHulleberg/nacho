@@ -174,6 +174,9 @@ pub(crate) fn build_thread_model_json(
         "model": cfg.model,
         "reasoning_effort": cfg.reasoning_effort,
     });
+    if let Some(ref tier) = cfg.service_tier {
+        value["service_tier"] = json!(tier);
+    }
     if let Some(ref native) = cfg.reasoning_effort_value {
         value["reasoning_effort_value"] = json!(native);
     }

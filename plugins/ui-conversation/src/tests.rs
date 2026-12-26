@@ -235,6 +235,7 @@ impl FakeHost {
                 if method == "select_model" {
                     state["active_provider_id"] = input["provider_id"].clone();
                     state["active_model"] = input["model"].clone();
+                    state["active_service_tier"] = input["service_tier"].clone();
                 }
                 if method == "set_reasoning"
                     || !input["reasoning_effort"].is_null()
@@ -502,6 +503,7 @@ impl FakeHost {
             "config": {
                 "provider": input.get("provider_id").unwrap_or(&state["active_provider_id"]),
                 "model": input.get("model").unwrap_or(&state["active_model"]),
+                "service_tier": if input.is_null() { &state["active_service_tier"] } else { &input["service_tier"] },
                 "reasoning_effort": input.get("reasoning_effort").filter(|v| !v.is_null()).unwrap_or(&state["active_reasoning_effort"]),
                 "reasoning_effort_value": input.get("reasoning_effort_value").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| state["active_reasoning_effort_value"].clone()),
                 "base_url": null,

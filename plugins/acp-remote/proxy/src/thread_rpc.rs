@@ -706,6 +706,9 @@ fn build_turn_params(
     if let Some(model) = req.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         obj.insert("model".to_owned(), Value::String(model.to_owned()));
     }
+    if let Some(tier) = &req.service_tier {
+        obj.insert("serviceTier".to_owned(), Value::String(tier.clone()));
+    }
     let native = req
         .reasoning_effort_value
         .as_deref()
@@ -1111,4 +1114,26 @@ async fn send_json_line(stdin: &mut ChildStdin, msg: &Value) -> Result<(), Strin
         .flush()
         .await
         .map_err(|e| format!("failed flushing RPC line: {e}"))
+}
+
+#[test]
+fn turn_speed_is_independent_of_effort_and_can_reset_to_standard() -> Result<(), String> {
+    use nacho_contracts::acp_remote::AcpProtocol;
+
+    let mut req =
+        crate::tests::sample_req("test", AcpProtocol::JsonRpcThreadStream, Default::default());
+    req.reasoning_effort_value = Some("high".into());
+    assert!(
+        build_turn_params(&req, "id")?
+            .0
+            .get("serviceTier")
+            .is_none()
+    );
+    for id in ["priority", "default"] {
+        req.service_tier = Some(id.into());
+        let (params, _) = build_turn_params(&req, "id")?;
+        assert_eq!(params["serviceTier"], id);
+        assert_eq!(params["effort"], "high");
+    }
+    Ok(())
 }

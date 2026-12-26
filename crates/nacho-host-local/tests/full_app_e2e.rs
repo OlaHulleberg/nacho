@@ -62,6 +62,38 @@ async fn select_codex_and_send(driver: &AppDriver, prompt: &str) -> Result<Value
         .await
 }
 
+#[tokio::test]
+async fn discovered_speed_reaches_model_config_and_resets_on_switch() -> Result<(), String> {
+    let driver = AppDriver::start_hermetic(HermeticConfig::default()).await?;
+    driver.complete_cloud_onboarding().await?;
+    ensure_cloud_acp_ready(&driver).await?;
+    select_codex(&driver).await?;
+    let service = "service.ui.conversation";
+    let mut request = json!({
+        "provider_id": "acp_codex", "model": "gpt-6-luna", "service_tier": "priority"
+    });
+    for tier in ["priority", "default"] {
+        request["service_tier"] = json!(tier);
+        let result = driver
+            .act(service, "set_service_tier", request.clone())
+            .await?;
+        assert_eq!(result["ok"], true, "{result}");
+        let config = driver
+            .call(services::PROVIDERS, "resolve_model", Value::Null)
+            .await?;
+        assert_eq!(config["config"]["service_tier"], tier);
+    }
+    let other = json!({"provider_id": "acp_codex", "model": "gpt-6.3-astra"});
+    driver.act(service, "set_model", other).await?;
+    let config = driver
+        .call(services::PROVIDERS, "resolve_model", Value::Null)
+        .await?;
+    assert!(config["config"]["service_tier"].is_null());
+    let stale = driver.act(service, "set_service_tier", request).await?;
+    assert_eq!(stale["ok"], false);
+    driver.assert_invariants()
+}
+
 #[test]
 fn dispatch_policy_classifies_cloud_pool_operation_as_long_running() {
     let policy = default_host_dispatch_policy();

@@ -630,6 +630,7 @@ fn sample_turn() -> ExternalTurnReq {
             max_tokens: None,
             reasoning_effort: None,
             reasoning_effort_value: None,
+            service_tier: None,
             permission_mode: None,
         },
     }
@@ -851,4 +852,31 @@ fn boundary_invalidates_pre_compaction_usage_but_never_finishes_the_turn() {
         assert_eq!(result.prompt_tokens, expected);
         assert_eq!(result.context_window, Some(1000));
     }
+}
+
+#[test]
+fn proxy_only_receives_speed_from_the_selected_models_catalog() -> Result<(), HostError> {
+    let catalog = crate::host::decode(serde_json::json!({
+        "models": [{"id":"selected","label":"Selected","service_tiers":[
+            {"id":"priority","label":"Fast"}
+        ]}]
+    }))?;
+    for (model, expected) in [("selected", Some("priority")), ("other", None)] {
+        let host = setup_configured_host(sample_harness());
+        block_on(crate::models::save_cached_catalog(
+            &host, "http", "demo-cli", &catalog,
+        ))?;
+        let mut req = sample_turn();
+        req.model_config.model = model.into();
+        req.model_config.service_tier = Some("priority".into());
+        block_on(api::dispatch(
+            &host,
+            services::ACP_REMOTE,
+            "run_external_turn",
+            encode(&req)?,
+        ))?;
+        let turn = host.last_proxy_req.lock().unwrap().take().unwrap();
+        assert_eq!(turn.service_tier.as_deref(), expected);
+    }
+    Ok(())
 }

@@ -101,6 +101,7 @@ pub(crate) fn probe_catalog(
         for id in ids {
             let default = if id == &harness.id { &harness.label } else { id };
             catalog.models.push(AcpDiscoveredModel {
+                service_tiers: Vec::new(),
                 id: id.clone(),
                 label: harness.model_labels.get(id).unwrap_or(default).clone(),
                 reasoning_levels: harness.model_reasoning_levels.get(id).cloned().unwrap_or_default(),
@@ -540,6 +541,7 @@ fn extract_model_option(
             }
         });
         catalog.models.push(AcpDiscoveredModel {
+            service_tiers: Vec::new(),
             supports_audio: false,
             id: id.to_owned(),
             label,
@@ -648,6 +650,7 @@ fn extract_legacy_acp_models(
             }
         });
         catalog.models.push(AcpDiscoveredModel {
+            service_tiers: Vec::new(),
             supports_audio: false,
             id: id.to_owned(),
             label,
@@ -737,6 +740,7 @@ pub(crate) fn parse_control_initialize_catalog(resp: &Value) -> AcpDiscoveredCat
             })
             .unwrap_or_default();
         models.push(AcpDiscoveredModel {
+            service_tiers: crate::speed::control_tiers(item, &resp["response"]["response"]),
             supports_audio: false,
             id: id.to_owned(),
             label,
@@ -926,6 +930,7 @@ fn parse_jsonrpc_model_item(
         })
         .unwrap_or_default();
     Some(AcpDiscoveredModel {
+        service_tiers: crate::speed::rpc_tiers(item),
         supports_audio: item["inputModalities"].as_array().is_some_and(|inputs| {
             inputs.iter().any(|kind| kind == "audio")
         }),

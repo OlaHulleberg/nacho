@@ -24,6 +24,8 @@ pub(crate) struct ActiveChoice {
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     #[serde(default)]
     pub permission_mode: PermissionMode,
 }
@@ -43,6 +45,8 @@ pub(crate) struct ProviderConfig {
     pub fetched_reasoning_options: BTreeMap<String, Vec<ReasoningOption>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fetched_audio: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fetched_service_tiers: BTreeMap<String, Vec<nacho_contracts::providers::ServiceTier>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fetched_vision: BTreeMap<String, bool>,
     pub models_synced: bool,

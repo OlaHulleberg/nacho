@@ -2,7 +2,7 @@ use nacho_contracts::llm::{PermissionMode, ReasoningEffort, ReasoningOption};
 use nacho_contracts::runtime::RuntimeReadiness;
 use nacho_contracts::ui::{
     Align, Axis, ButtonVariant, ComposerBinding, DropdownAction, DropdownItem, DropdownPin,
-    DropdownSidePanel, Justify, MenuDivider, MenuPlacement, NodeStyle, SubmitPreview, SuggestGroup,
+    DropdownSegmentOption, DropdownSegmentPicker, DropdownSidePanel, Justify, MenuDivider, MenuPlacement, NodeStyle, SubmitPreview, SuggestGroup,
     OverflowMode, TextSize, UiActionTarget, UiFormFactor, UiMediaRule, UiNode, UiTone,
 };
 use serde_json::json;
@@ -663,7 +663,48 @@ pub(crate) fn reasoning_side_panel(providers: &ProvidersView) -> Option<Dropdown
         title: "Current model".to_owned(),
         subtitle: Some(providers::active_model_display(&providers.state)),
         items,
-        footer_picker: None,
+        footer_picker: speed_picker(providers),
+    })
+}
+
+fn speed_picker(providers: &ProvidersView) -> Option<DropdownSegmentPicker> {
+    let state = &providers.state;
+    let tiers = providers::service_tiers(state);
+    if tiers.len() < 2 {
+        return None;
+    }
+    let active = providers::selected_tier_index(state);
+    let options = tiers
+        .iter()
+        .enumerate()
+        .map(|(index, tier)| {
+            let icon = match index {
+                0 => "clock",
+                1 => "zap",
+                _ => "sparkles",
+            };
+            DropdownSegmentOption {
+                id: format!("composer-speed-{index}"),
+                label: tier.label.clone(),
+                description: tier.description.clone(),
+                icon: icon.into(),
+                active: active == index,
+                disabled: false,
+                service: SERVICE.into(),
+                plugin_id: ID.into(),
+                action_id: "set_service_tier".into(),
+                payload: json!({
+                    "session_id": providers.session_id,
+                    "provider_id": state.active_provider_id,
+                    "model": state.active_model,
+                    "service_tier": tier.id,
+                }),
+            }
+        })
+        .collect();
+    Some(DropdownSegmentPicker {
+        title: "Speed · Fast may cost more".into(),
+        options,
     })
 }
 

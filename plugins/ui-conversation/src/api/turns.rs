@@ -629,6 +629,7 @@ async fn prepare_session<H: Host>(
         model: resolved.config.model.clone(),
         reasoning_effort: resolved.config.reasoning_effort,
         reasoning_effort_value: resolved.config.reasoning_effort_value.clone(),
+        service_tier: resolved.config.service_tier.clone(),
     };
     providers::save_thread_model(host, &session_id, &thread_model).await?;
     studio.selected_session_id = Some(session_id.clone());

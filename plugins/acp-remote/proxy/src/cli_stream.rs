@@ -135,6 +135,9 @@ pub(crate) fn apply_model_and_effort_args(req: &AcpProxyTurnReq, args: &mut Vec<
         args.push(flag.to_owned());
         args.push(model.to_owned());
     }
+    if req.harness.launch.jsonl_dialect == AcpJsonlDialect::AssistantContentStream {
+        crate::speed::control_args(req.service_tier.as_deref(), args);
+    }
     let native = req
         .reasoning_effort_value
         .as_deref()
@@ -630,6 +633,9 @@ pub(crate) async fn process_json(
     }
     match req.harness.launch.jsonl_dialect {
         AcpJsonlDialect::AssistantContentStream => {
+            if req.service_tier.as_deref() == Some("fast") {
+                crate::speed::report_control_fallback(tx, val);
+            }
             if let Some(reply) = collector.current.observe(tx, val) {
                 let follow = val["queued_turn_count"].as_u64().is_some_and(|n| n > 0)
                     && reply.stop.is_none();

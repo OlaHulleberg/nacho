@@ -45,6 +45,7 @@ pub(crate) fn fallback() -> ProviderStateRes {
         active_account_id: None,
         active_reasoning_effort: None,
         active_reasoning_effort_value: None,
+        active_service_tier: None,
         active_reasoning_levels: Vec::new(),
         active_reasoning_options: Vec::new(),
         active_permission_mode: Default::default(),
@@ -70,6 +71,8 @@ pub(crate) struct ThreadModel {
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
 }
 
 pub(crate) async fn load_thread_model<H: Host>(
@@ -141,6 +144,7 @@ async fn load_subagent_model<H: Host>(host: &H, session_id: &str) -> Option<Thre
         model,
         reasoning_effort: task.reasoning_effort,
         reasoning_effort_value: None,
+        service_tier: None,
     })
 }
 
@@ -189,7 +193,37 @@ fn overlay_needs_resolve(
             || options.is_empty() && choice.reasoning_effort_value.is_some())
 }
 
-fn apply_overlay_reasoning(state: &mut ProviderStateRes, choice: &ThreadModel) {
+pub(crate) fn service_tiers(
+    state: &ProviderStateRes,
+) -> &[nacho_contracts::providers::ServiceTier] {
+    state
+        .providers
+        .iter()
+        .find(|preset| preset.id == state.active_provider_id)
+        .and_then(|preset| preset.model_service_tiers.get(&state.active_model))
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+pub(crate) fn selected_tier_index(state: &ProviderStateRes) -> usize {
+    let tiers = service_tiers(state);
+    tiers
+        .iter()
+        .position(|tier| Some(&tier.id) == state.active_service_tier.as_ref())
+        .or_else(|| tiers.iter().position(|tier| tier.is_default))
+        .unwrap_or_default()
+}
+
+fn apply_overlay_options(state: &mut ProviderStateRes, choice: &ThreadModel) {
+    state.active_service_tier = choice
+        .service_tier
+        .as_ref()
+        .filter(|id| {
+            service_tiers(state)
+                .iter()
+                .any(|tier| tier.id == id.as_str())
+        })
+        .cloned();
     state.active_reasoning_effort = choice.reasoning_effort;
     state.active_reasoning_effort_value = selected_option_value(
         &state.active_reasoning_options,
@@ -213,7 +247,7 @@ fn overlay_levels(options: &[ReasoningOption]) -> Vec<ReasoningEffort> {
 async fn overlay_model<H: Host>(host: &H, state: &mut ProviderStateRes, choice: ThreadModel) {
     let same_provider = state.active_provider_id == choice.provider_id;
     if same_provider && state.active_model == choice.model {
-        apply_overlay_reasoning(state, &choice);
+        apply_overlay_options(state, &choice);
         return;
     }
     if !same_provider {
@@ -260,7 +294,7 @@ async fn overlay_model<H: Host>(host: &H, state: &mut ProviderStateRes, choice: 
     state.active_reasoning_options = options;
     state.active_provider_id = choice.provider_id.clone();
     state.active_model = choice.model.clone();
-    apply_overlay_reasoning(state, &choice);
+    apply_overlay_options(state, &choice);
 }
 
 async fn resolve_choice<H: Host>(host: &H, choice: &ThreadModel) -> Option<ResolveModelRes> {
@@ -406,7 +440,15 @@ pub(crate) fn model_trigger_labels(state: &ProviderStateRes) -> (String, Option<
     let effort = (state.active_reasoning_effort.is_some()
         || state.active_reasoning_effort_value.is_some())
     .then(|| selected_reasoning_label(state));
-    (active_model_display(state), effort)
+    let index = selected_tier_index(state);
+    let subtitle = match service_tiers(state).get(index) {
+        Some(tier) if index > 0 => Some(match effort {
+            Some(label) => format!("{label} · {}", tier.label),
+            None => tier.label.clone(),
+        }),
+        _ => effort,
+    };
+    (active_model_display(state), subtitle)
 }
 
 pub(crate) fn active_provider_icon(state: &ProviderStateRes) -> Option<String> {
@@ -559,6 +601,7 @@ async fn fallback_resolve<H: Host>(host: &H) -> Resolved {
             max_tokens: None,
             reasoning_effort: state.active_reasoning_effort,
             reasoning_effort_value: state.active_reasoning_effort_value.clone(),
+            service_tier: state.active_service_tier.clone(),
             account_id: state.active_account_id,
             permission_mode: None,
         },
@@ -587,6 +630,7 @@ fn not_ready() -> Resolved {
             max_tokens: None,
             reasoning_effort: None,
             reasoning_effort_value: None,
+            service_tier: None,
             account_id: None,
             permission_mode: None,
         },

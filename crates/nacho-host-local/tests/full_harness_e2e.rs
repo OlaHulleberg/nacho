@@ -471,6 +471,7 @@ async fn token_by_token_sse_streaming_emits_live_deltas_and_clears_draft()
             max_tokens: None,
             reasoning_effort: None,
             reasoning_effort_value: None,
+            service_tier: None,
             account_id: None,
             permission_mode: None,
         },

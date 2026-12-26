@@ -1058,6 +1058,7 @@ fn build_proxy_turn_req(
         harness,
         mcp: meta.mcp,
         idle_timeout_secs: cfg.idle_timeout_secs,
+        service_tier: models::selected_tier(cat, &req.model_config),
         model: meta.selected_model,
         reasoning_effort: req.model_config.reasoning_effort,
         reasoning_effort_value: req.model_config.reasoning_effort_value,
@@ -1992,6 +1993,7 @@ pub(crate) fn preset_for_harness(
         model_reasoning_levels,
         model_reasoning_options,
         model_audio,
+        model_service_tiers: catalog.map(models::service_tiers).unwrap_or_default(),
         model_vision,
         supported_permission_modes: resolve_harness_permission_modes(harness, catalog),
     }
