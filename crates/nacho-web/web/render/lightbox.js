@@ -1,10 +1,12 @@
 import { h, cx } from "./h.js";
+import { clickDownload, downloadBlob } from "../downloads.js";
 import { icon } from "../icons.js";
 import { formatBytes } from "./content.js";
 import { LightboxViewport, MAX_SCALE, wheelFactor } from "../lightbox.js";
 
 /**
  * @typedef {import("../lightbox.js").Command} Command
+ * @typedef {import("../state.js").LightboxEntry} LightboxEntry
  * @typedef {import("../state.js").LightboxState} LightboxState
  * @typedef {import("./index.js").RenderCtx} RenderCtx
  */
@@ -13,6 +15,7 @@ import { LightboxViewport, MAX_SCALE, wheelFactor } from "../lightbox.js";
 export function lightboxCommand(ctx, command) {
   const box = ctx.state.lightbox;
   if (!box) return;
+  dismissMenu(box, ctx);
   const count = box.entries.length;
   if (command === "close") {
     box.binding?.dispose();
@@ -103,7 +106,16 @@ function bind(root, box, ctx) {
     root.dataset.failed = String(!view.width || !view.height);
     resize();
   };
+  /** @param {MouseEvent} event */
+  const contextmenu = (event) => {
+    if (!view.ready || !(event.target instanceof Element) || !event.target.closest(".n-lightbox-frame img")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    box.menu = { x: event.clientX, y: event.clientY };
+    ctx.requestRender();
+  };
   const cancel = () => {
+    dismissMenu(box, ctx);
     for (const id of view.pointers.keys()) {
       if (root.hasPointerCapture(id)) root.releasePointerCapture(id);
     }
@@ -119,6 +131,7 @@ function bind(root, box, ctx) {
   const wheel = (event) => {
     event.preventDefault();
     event.stopPropagation();
+    dismissMenu(box, ctx);
     view.zoomAt(view.scale * wheelFactor(event.deltaY, event.deltaMode, view.stageHeight), point(event));
     paint();
   };
@@ -126,6 +139,7 @@ function bind(root, box, ctx) {
   observer.observe(stage);
   image.addEventListener("load", loaded);
   image.addEventListener("error", loaded);
+  root.addEventListener("contextmenu", contextmenu);
   root.addEventListener("wheel", wheel, { passive: false });
   window.addEventListener("blur", cancel);
   const detach = bindPointers(root, view, point, paint, (command) => lightboxCommand(ctx, command));
@@ -138,6 +152,7 @@ function bind(root, box, ctx) {
       observer.disconnect();
       image.removeEventListener("load", loaded);
       image.removeEventListener("error", loaded);
+      root.removeEventListener("contextmenu", contextmenu);
       root.removeEventListener("wheel", wheel);
       window.removeEventListener("blur", cancel);
       if (pending) window.cancelAnimationFrame(pending);
@@ -245,5 +260,130 @@ export function lightbox(box, ctx) {
       h("span", { "aria-hidden": "true" }),
       button("fit", "maximize", "Fit (0)"),
     ]),
+    imageMenu(box, ctx),
   ]);
+}
+
+const MENU_MARGIN = 8;
+
+/** @param {LightboxState} box @param {RenderCtx} ctx */
+function dismissMenu(box, ctx) {
+  if (!box.menu) return;
+  box.menu = null;
+  ctx.requestRender();
+}
+
+/** @param {LightboxState} box @param {RenderCtx} ctx */
+function imageMenu(box, ctx) {
+  const { menu, view } = box;
+  if (!menu) return null;
+  const entry = box.entries[box.index];
+  /** @param {MouseEvent} event */
+  const close = (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    dismissMenu(box, ctx);
+  };
+  /** @param {HTMLElement} card */
+  const position = (card) => {
+    const left = Math.min(menu.x, window.innerWidth - card.offsetWidth - MENU_MARGIN);
+    const top = Math.min(menu.y, window.innerHeight - card.offsetHeight - MENU_MARGIN);
+    card.style.left = `${Math.max(MENU_MARGIN, left)}px`;
+    card.style.top = `${Math.max(MENU_MARGIN, top)}px`;
+  };
+  /** @param {string} name @param {string} label @param {() => void} run */
+  const row = (name, label, run) => h("button", {
+    class: "n-ctx-item", type: "button", role: "menuitem",
+    on: { click: (event) => { close(event); run(); } },
+  }, [icon(name, 13), h("span", { class: "n-ctx-label" }, label)]);
+  return h("div", { class: "n-lightbox-chrome n-lightbox-menu-layer" }, [
+    h("div", { class: "n-menu-backdrop", on: { click: close, contextmenu: close } }),
+    h("div", {
+      class: "n-ctx", role: "menu",
+      hooks: {
+        create: (card) => {
+          position(card);
+          if (!ctx.viewport.coarse) card.querySelector("button")?.focus({ preventScroll: true });
+        },
+        update: position,
+      },
+    }, [
+      row("copy", "Copy image", () => copyImage(entry, view, ctx)),
+      row("download", "Save image…", () => saveImage(entry, document, ctx)),
+    ]),
+  ]);
+}
+
+/** @param {string} src */
+async function imageBlob(src) {
+  const response = await fetch(src, { referrerPolicy: "no-referrer" });
+  if (!response.ok) throw new Error("Image unavailable");
+  return response.blob();
+}
+
+/** @param {string} src @param {Document} doc @param {LightboxViewport} view @returns {Promise<Blob>} */
+async function toPngBlob(src, doc, view) {
+  const blob = await imageBlob(src);
+  if (blob.type === "image/png") return blob;
+  const url = URL.createObjectURL(blob);
+  try {
+    const image = doc.createElement("img");
+    image.src = url;
+    await image.decode();
+    const canvas = doc.createElement("canvas");
+    canvas.width = image.naturalWidth || view.width;
+    canvas.height = image.naturalHeight || view.height;
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("Canvas unavailable");
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    return await new Promise((resolve, reject) => {
+      canvas.toBlob((png) => png ? resolve(png) : reject(new Error("PNG encoding failed")), "image/png");
+    });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+/** @param {LightboxEntry} entry @param {LightboxViewport} view @param {RenderCtx} ctx */
+async function copyImage(entry, view, ctx) {
+  try {
+    if (!window.isSecureContext || typeof ClipboardItem === "undefined" || !navigator.clipboard?.write) {
+      throw new Error("Clipboard unavailable");
+    }
+    const png = toPngBlob(entry.src, document, view);
+    const write = navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
+    await Promise.all([write, png]);
+    ctx.toast("Copied to clipboard");
+  } catch {
+    ctx.toast("Couldn't copy image.", "danger");
+  }
+}
+
+/** @param {string} name @param {string} mimeType */
+function lightboxFilename(name, mimeType) {
+  const clean = (name.split(/[\\/]/).pop() ?? "").replace(/[:\x00-\x1f\x7f-\x9f]/g, "")
+    .replaceAll("..", "_").trim().replace(/^[.\s]+/, "") || "image";
+  const known = clean.match(/\.(png|jpe?g|webp|gif|svg)$/i)?.[0];
+  const ext = known ?? new Map([
+    ["image/jpeg", ".jpg"], ["image/jpg", ".jpg"], ["image/webp", ".webp"],
+    ["image/gif", ".gif"], ["image/svg+xml", ".svg"],
+  ]).get(mimeType.split(";")[0]) ?? ".png";
+  const stem = known ? clean.slice(0, -known.length) : clean;
+  const encoder = new TextEncoder();
+  const { read } = encoder.encodeInto(stem, new Uint8Array(200 - ext.length));
+  return stem.slice(0, read) + ext;
+}
+
+/** @param {LightboxEntry} entry @param {Document} doc @param {RenderCtx} ctx */
+async function saveImage(entry, doc, ctx) {
+  try {
+    const blob = await imageBlob(entry.src);
+    downloadBlob(doc, blob, lightboxFilename(entry.name, blob.type));
+  } catch (error) {
+    if (error instanceof TypeError && /^https:\/\//i.test(entry.src)) {
+      clickDownload(doc, entry.src, lightboxFilename(entry.name, ""), true);
+    } else {
+      ctx.toast("Couldn't save image.", "danger");
+    }
+  }
 }

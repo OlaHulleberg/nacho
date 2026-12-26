@@ -147,7 +147,7 @@ impl LightboxViewport {
         self.ready() && (limits.x > 0. || limits.y > 0.)
     }
 
-    fn contains(&self, point: Vec2) -> bool {
+    pub(super) fn contains(&self, point: Vec2) -> bool {
         let half = self.natural.scaled(self.scale() * 0.5);
         let local = point - self.pan;
         self.ready()

@@ -729,7 +729,11 @@ impl NachoApp {
             self.keyboard(false);
             return true;
         }
-        if self.lightbox.is_some() {
+        if let Some(state) = &mut self.lightbox {
+            if state.dismiss_menu() {
+                cx.notify();
+                return true;
+            }
             self.close_lightbox(cx);
             return true;
         }

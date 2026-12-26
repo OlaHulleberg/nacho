@@ -1,13 +1,14 @@
 mod controls;
 mod input;
+mod menu;
 mod viewport;
 
 use std::{sync::Arc, time::Duration};
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, Context, CursorStyle, InteractiveElement as _,
-    IntoElement, ObjectFit, ParentElement as _, RenderImage, Styled as _, StyledImage as _, Window,
-    div, img, prelude::FluentBuilder as _, px,
+    IntoElement, ObjectFit, ParentElement as _, Pixels, Point, RenderImage, Styled as _,
+    StyledImage as _, Window, div, img, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
@@ -23,6 +24,7 @@ pub struct LightboxState {
     images: Vec<LightboxEntry>,
     index: usize,
     viewport: LightboxViewport,
+    menu: Option<Point<Pixels>>,
 }
 
 impl LightboxState {
@@ -30,13 +32,19 @@ impl LightboxState {
         Self {
             index: index.min(images.len().saturating_sub(1)),
             images,
+            menu: None,
             viewport: LightboxViewport::default(),
         }
+    }
+
+    pub fn dismiss_menu(&mut self) -> bool {
+        self.menu.take().is_some()
     }
 
     pub fn step(&mut self, delta: isize) {
         let count = self.images.len() as isize;
         if count > 1 {
+            self.menu = None;
             self.index = (self.index as isize + delta).rem_euclid(count) as usize;
             self.viewport = LightboxViewport::default();
         }
@@ -79,6 +87,10 @@ impl LightboxState {
                 )
                 .into_any_element()
         };
+        let menu = self
+            .menu
+            .filter(|_| self.viewport.ready())
+            .map(|pos| menu::overlay(pos, (entry, decoded.clone()), palette, size, cx));
         input::overlay(cx, self.viewport.dragging())
             .track_focus(&layer.scope)
             .child(layer.boundary(false))
@@ -94,6 +106,7 @@ impl LightboxState {
                     .child(self.frame(entry, decoded, palette)),
             )
             .children(self.controls(entry, palette, cx))
+            .children(menu)
             .child(layer.boundary(true))
             .into_any_element()
     }

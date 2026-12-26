@@ -16,6 +16,7 @@ fn chrome(cx: &mut Context<NachoApp>) -> Div {
     h_flex()
         .items_center()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_mouse_up(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| this.cancel_lightbox_gesture(cx)),

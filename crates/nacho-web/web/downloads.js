@@ -110,16 +110,21 @@ function save(doc, { file, remote, raw }) {
     return;
   }
   const bytes = Uint8Array.from(raw, (ch) => ch.charCodeAt(0));
+  downloadBlob(doc, bytes, file.name);
+}
+
+/** @param {Document} doc @param {BlobPart} bytes @param {string} name */
+export function downloadBlob(doc, bytes, name) {
   const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
   try {
-    clickDownload(doc, url, file.name, false);
+    clickDownload(doc, url, name, false);
   } finally {
     setTimeout(() => URL.revokeObjectURL(url), 30000);
   }
 }
 
 /** @param {Document} doc @param {string} url @param {string} name @param {boolean} remote */
-function clickDownload(doc, url, name, remote) {
+export function clickDownload(doc, url, name, remote) {
   const link = doc.createElement("a");
   link.href = url;
   link.download = name;

@@ -7,7 +7,7 @@
  * @typedef {{ id: string, name: string, mime_type: string, size_bytes: number }} AttachmentRef
  * @typedef {{ attachment: ImageAttachment, url: string, reading?: boolean }} PendingImage
  * @typedef {{ src: string, name: string, sizeBytes?: number }} LightboxEntry
- * @typedef {{ entries: LightboxEntry[], index: number, view: import("./lightbox.js").LightboxViewport, binding?: { paint: () => void, dispose: () => void } }} LightboxState
+ * @typedef {{ entries: LightboxEntry[], index: number, view: import("./lightbox.js").LightboxViewport, menu?: { x: number, y: number } | null, binding?: { paint: () => void, dispose: () => void } }} LightboxState
  * @typedef {{ id: string, items: DropdownItem[], x: number, y: number }} ContextMenuState
  * @typedef {{ id: string, query: string, highlight: number, reveal?: boolean, preview?: boolean, inDrawer?: boolean, settings?: boolean, limit?: number }} OpenDropdown
  * @typedef {{ id: number, message: string, tone: "default" | "danger", pause: () => void, resume: () => void }} Toast
