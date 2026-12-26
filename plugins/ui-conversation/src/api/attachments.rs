@@ -9,6 +9,12 @@ pub(super) async fn download(
     use crate::{host::call_json, runtime};
     use nacho_contracts::file_store::{FileDownload, ReadOutputFileReq};
 
+    if payload.get("followup_id").is_some() {
+        return match followup_download(host, payload).await {
+            Some(download) => super::done(serde_json::json!({"download":download})),
+            None => super::failed("Queued file unavailable.".into()),
+        };
+    }
     if payload.get("history_image").is_some() {
         return match crate::events::tool_images::download(host, payload).await {
             Some(download) => super::done(serde_json::json!({"download":download})),
@@ -58,6 +64,66 @@ pub(super) async fn download(
             "File unavailable. Check this thread’s runtime connection and try again.".into(),
         ),
     }
+}
+
+async fn followup_download(
+    host: &impl crate::host::Host,
+    payload: &Value,
+) -> Option<nacho_contracts::file_store::FileDownload> {
+    use nacho_contracts::agent::{FollowUpListReq, FollowUpListRes};
+    use nacho_contracts::file_store::{
+        DownloadContent, FileDownload, INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES,
+        MAX_INLINE_OUTPUT_BYTES, ReadBytesRes,
+    };
+    let session_id = payload["session_id"].as_str()?;
+    let item_id = payload["followup_id"].as_str()?;
+    let selected = crate::state::load(host).await.ok()?.selected_session_id;
+    if selected.as_deref() != Some(session_id) {
+        return None;
+    }
+    let file = AttachmentRef::deserialize(payload).ok()?;
+    let limit = if INLINE_IMAGE_MIMES.contains(&file.mime_type.to_ascii_lowercase().as_str()) {
+        MAX_INLINE_IMAGE_BYTES
+    } else {
+        MAX_INLINE_OUTPUT_BYTES
+    };
+    if file.size_bytes > limit {
+        return None;
+    }
+    let list: FollowUpListRes = crate::runtime::turn_call(
+        host,
+        session_id,
+        "followups_read",
+        &FollowUpListReq {
+            session_id: session_id.into(),
+        },
+    )
+    .await
+    .ok()?;
+    if !list
+        .items
+        .iter()
+        .any(|item| item.id == item_id && item.attachments.contains(&file))
+    {
+        return None;
+    }
+    let read: ReadBytesRes = crate::host::call_json(
+        host,
+        nacho_contracts::services::FILE_STORE,
+        "read_bytes",
+        &serde_json::json!({"id": file.id, "session_id": session_id, "max_bytes": file.size_bytes}),
+    )
+    .await
+    .ok()?;
+    if read.size_bytes != file.size_bytes
+        || read.bytes_base64.len() as u64 != file.size_bytes.div_ceil(3) * 4
+    {
+        return None;
+    }
+    Some(FileDownload {
+        file,
+        content: DownloadContent::BytesBase64(read.bytes_base64),
+    })
 }
 
 pub(super) fn prompt_attachments(payload: &Value) -> Vec<AttachmentRef> {

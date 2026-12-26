@@ -50,6 +50,7 @@ impl Drop for TerminalGuard {
 
 enum Notice {
     Toast(String),
+    ComposerDraft(serde_json::Value),
     Finished(u64, bool),
 }
 
@@ -130,6 +131,7 @@ async fn poll_next(
         }
         Some(msg) = toast_rx.recv() => {
             match msg {
+                Notice::ComposerDraft(draft) => restore_draft(state, &draft),
                 Notice::Toast(text) => state.set_toast(text),
                 Notice::Finished(token, accepted) => state.finish(token, accepted),
             }
@@ -293,6 +295,30 @@ fn handle_term_event(
     }
 }
 
+fn restore_draft(state: &mut TuiState, draft: &serde_json::Value) {
+    let Some(field) = draft["field_id"].as_str() else {
+        return;
+    };
+    let buffer = state.ensure_input(field, "");
+    if let Some(text) = draft["text"].as_str().filter(|text| !text.is_empty()) {
+        let existing = buffer.text().to_owned();
+        buffer.clear();
+        buffer.insert_str(text);
+        if !existing.is_empty() {
+            buffer.insert_str("\n\n");
+            buffer.insert_str(&existing);
+        }
+    }
+    state.focused_id = Some(format!("composer:{field}"));
+    if ["images", "attachments", "audio"].iter().any(|key| {
+        draft[*key]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    }) {
+        state.set_toast("Attachments aren’t editable in the terminal.");
+    }
+}
+
 fn spawn_action(
     token: u64,
     transport: UiTransport,
@@ -307,9 +333,14 @@ fn spawn_action(
             return;
         }
         let accepted = match transport.dispatch_ui_action(&req).await {
-            Ok(res) => {
+            Ok(mut res) => {
                 if let Some(msg) = res.message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
                     let _ = toast_tx.send(Notice::Toast(msg.to_owned()));
+                }
+                if res.ok
+                    && let Some(draft) = res.data.get_mut("composer_draft")
+                {
+                    let _ = toast_tx.send(Notice::ComposerDraft(draft.take()));
                 }
                 res.ok
             }

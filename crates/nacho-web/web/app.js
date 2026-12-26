@@ -11,6 +11,7 @@ import { handleDropdownKey } from "./render/dropdown.js";
 import { spinner, syncPlayback } from "./render/content.js";
 import { RefreshGate } from "./transport.js";
 import { DARK, applyTheme, applyThemePatch } from "./theme.js";
+import { applyComposerDraft } from "./render/composer.js";
 import { createClientState, fieldState, markInvalidField } from "./state.js";
 import { isTextEntry, matchKeybinding } from "./keybindings.js";
 import { readViewport, trackButtonTouches, trackViewport } from "./mobile.js";
@@ -481,6 +482,13 @@ export function boot(transport, options = {}) {
           toast("Couldn't retrieve this file. Please try again.", "danger");
           return false;
         }
+      }
+      const draft = /** @type {{composer_draft?: import("./render/composer.js").ComposerDraft} | null} */ (outcome.res?.data)?.composer_draft;
+      if (outcome.res?.ok && draft?.field_id) {
+        applyComposerDraft(state, draft);
+        schedule(true);
+        const target = doc.querySelector('textarea[data-field="' + CSS.escape(draft.field_id) + '"]');
+        if (target instanceof HTMLTextAreaElement) target.focus();
       }
       if (sent && !unchanged) {
         if (outcome.res?.ok) await fetchAndApply(true);

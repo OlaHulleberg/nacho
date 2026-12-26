@@ -23,7 +23,7 @@ pub fn suggested_download_name(req: &UiActionReq) -> Option<&str> {
 pub fn is_image_download(req: &UiActionReq) -> bool {
     req.payload["mime_type"]
         .as_str()
-        .is_some_and(|mime| INLINE_IMAGE_MIMES.contains(&mime))
+        .is_some_and(|mime| INLINE_IMAGE_MIMES.contains(&mime.to_ascii_lowercase().as_str()))
         && matches!(
             req.payload["size_bytes"].as_u64(),
             Some(1..=MAX_INLINE_IMAGE_BYTES)
@@ -109,7 +109,14 @@ async fn write(
     let size = download.file.size_bytes;
     match download.content {
         DownloadContent::BytesBase64(encoded) => {
-            if size > MAX_INLINE_OUTPUT_BYTES || encoded.len() != 4 * (size as usize).div_ceil(3) {
+            let limit = if INLINE_IMAGE_MIMES
+                .contains(&download.file.mime_type.to_ascii_lowercase().as_str())
+            {
+                MAX_INLINE_IMAGE_BYTES
+            } else {
+                MAX_INLINE_OUTPUT_BYTES
+            };
+            if size > limit || encoded.len() != 4 * (size as usize).div_ceil(3) {
                 return Err(invalid());
             }
             let bytes = STANDARD.decode(encoded).map_err(|_| invalid())?;
@@ -282,5 +289,30 @@ impl UiTransport {
         let download = self.request_download(req, context).await?;
         tokio::fs::create_dir_all(&dir).await.map_err(io_error)?;
         save_unique(&dir, download).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nacho_contracts::file_store::AttachmentRef;
+
+    #[tokio::test]
+    async fn only_images_can_exceed_inline_output_limit() {
+        let size = MAX_INLINE_OUTPUT_BYTES + 1;
+        let mut download = FileDownload {
+            file: AttachmentRef {
+                id: "file".into(),
+                name: "image.png".into(),
+                size_bytes: size,
+                mime_type: "image/png".into(),
+            },
+            content: DownloadContent::BytesBase64(STANDARD.encode(vec![0; size as usize])),
+        };
+        let mut bytes = Vec::new();
+        assert!(write(&mut bytes, download.clone()).await.is_ok());
+        assert_eq!(bytes.len() as u64, size);
+        download.file.mime_type = "text/plain".into();
+        assert!(write(&mut bytes, download).await.is_err());
     }
 }

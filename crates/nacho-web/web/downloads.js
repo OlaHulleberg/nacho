@@ -10,7 +10,7 @@ const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp
 /** @param {unknown} request @returns {boolean} */
 function canPreview(request) {
   const file = /** @type {FileInfo | null} */ (request);
-  return !!file && IMAGE_TYPES.has(file.mime_type ?? "") &&
+  return !!file && IMAGE_TYPES.has(file.mime_type?.toLowerCase() ?? "") &&
     Number.isSafeInteger(file.size_bytes) && file.size_bytes > 0 && file.size_bytes <= 10 * 1024 * 1024;
 }
 
@@ -35,7 +35,7 @@ function checkedDownload(request, data) {
     if (url.protocol !== "https:" || url.username || url.password) throw new Error("Unsafe download");
     return { file, remote: url.href };
   }
-  if (typeof encoded !== "string" || file.size_bytes > 4 * 1024 * 1024 ||
+  if (typeof encoded !== "string" || (!canPreview(file) && file.size_bytes > 4 * 1024 * 1024) ||
       encoded.length !== 4 * Math.ceil(file.size_bytes / 3)) throw new Error("Invalid download");
   const raw = atob(encoded);
   if (raw.length !== file.size_bytes) throw new Error("Incomplete download");
