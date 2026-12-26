@@ -10,6 +10,7 @@ use crate::api::append_url_path;
 use crate::grant::Grant;
 use crate::host::{Host, HostError, call_json};
 use crate::manifest::{MCP_TOKENS_NAMESPACE, NAMESPACE};
+use crate::route::TurnRoute;
 use crate::store;
 use crate::stream::{self, SseTurnOutcome};
 
@@ -17,6 +18,8 @@ use crate::stream::{self, SseTurnOutcome};
 pub(crate) struct Receipt {
     pub operation_id: String,
     turn_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    route: Option<TurnRoute>,
     resource: String,
     generation: u64,
     lease: Option<u64>,
@@ -103,6 +106,7 @@ pub(crate) async fn claim_continuation<H: Host>(
     let resource = ticket["vm"].as_str().unwrap_or(&grant.endpoint.host_id);
     let receipt = Receipt {
         operation_id: id,
+        route: TurnRoute::new(grant),
         turn_id: req.turn_id,
         resource: resource.to_owned(),
         generation: ticket["generation"].as_u64().unwrap_or(0),
@@ -129,14 +133,25 @@ fn active_phase(phase: &str) -> bool {
     matches!(phase, "dispatching" | "reattaching" | "running")
 }
 
-pub(crate) async fn active_turn<H: Host>(host: &H, session_id: &str) -> Option<u64> {
-    let key = format!("operation:{session_id}");
-    let receipt = store::get::<Value, _>(host, NAMESPACE, &key).await.ok()??;
-    if active_phase(receipt["phase"].as_str()?) {
-        receipt["turn_id"].as_u64()
-    } else {
-        None
+#[derive(Deserialize)]
+pub(crate) struct ActiveTurn {
+    pub turn_id: u64,
+    phase: String,
+    route: Option<TurnRoute>,
+}
+
+impl ActiveTurn {
+    pub fn endpoint(self) -> Option<AcpHostEndpoint> {
+        self.route?.endpoint()
     }
+}
+
+pub(crate) async fn active_turn<H: Host>(host: &H, session_id: &str) -> Option<ActiveTurn> {
+    let key = format!("operation:{session_id}");
+    store::get::<ActiveTurn, _>(host, NAMESPACE, &key)
+        .await
+        .ok()?
+        .filter(|turn| active_phase(&turn.phase))
 }
 
 pub(crate) async fn pending<H: Host>(
@@ -178,6 +193,7 @@ pub(crate) async fn claim<H: Host>(
             return Err(interrupted());
         }
         old.owner_epoch += 1;
+        old.route = TurnRoute::new(grant);
         old.lease = ticket["operation_id"].as_u64();
         old.generation = ticket["generation"].as_u64().unwrap_or(0);
         old.phase = "reattaching".to_owned();
@@ -185,6 +201,7 @@ pub(crate) async fn claim<H: Host>(
     } else {
         Receipt {
             operation_id: id,
+            route: TurnRoute::new(grant),
             turn_id: req.turn_id,
             resource: resource.to_owned(),
             generation: ticket["generation"].as_u64().unwrap_or(0),
@@ -206,6 +223,12 @@ pub(crate) async fn claim<H: Host>(
 }
 
 impl Receipt {
+    pub fn refresh_route(&self, grant: &Grant) {
+        if let Some(route) = &self.route {
+            route.refresh(grant);
+        }
+    }
+
     fn same_lease(&self, other: &Self) -> bool {
         self.lease == other.lease
             && self.resource == other.resource
@@ -243,6 +266,7 @@ impl Receipt {
         let key = format!("operation:{session}");
         let mut done = self.clone();
         done.lease = None;
+        done.route = None;
         done.phase = if success { "completed" } else { "failed" }.to_owned();
         done.result_ref = success.then(|| format!("/v1/operations/{}", self.operation_id));
         if !matches!(
@@ -347,7 +371,7 @@ fn terminal_stream(state: &Value) -> String {
     stream
 }
 
-fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+pub(crate) fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
     use std::fmt::Write as _;
     let bytes = bytes.as_ref();
     let mut out = String::with_capacity(bytes.len() * 2);

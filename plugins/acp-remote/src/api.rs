@@ -142,14 +142,18 @@ pub(crate) async fn forward_cancel(host: &impl Host, payload: Value) {
         .as_str()
         .map(str::trim)
         .filter(|id| !id.is_empty())
-        && let Some(turn_id) = crate::operation::active_turn(host, session_id).await
-        && payload["turn_id"].as_u64().is_none_or(|id| id == turn_id)
+        && let Some(turn) = crate::operation::active_turn(host, session_id).await
+        && payload["turn_id"].as_u64().is_none_or(|id| id == turn.turn_id)
     {
         let req = CancelSession {
             session_id: session_id.to_owned(),
-            turn_id: Some(turn_id),
+            turn_id: Some(turn.turn_id),
         };
-        let _ = cancel_session(host, req).await;
+        if let Some(endpoint) = turn.endpoint() {
+            post_cancel(host, req, endpoint).await;
+        } else {
+            let _ = cancel_session(host, req).await;
+        }
     }
 }
 
@@ -925,15 +929,15 @@ fn is_recoverable_infra_error(err: &HostError) -> bool {
 
 async fn refresh_grant_endpoint<H: Host>(
     host: &H,
-    grant: &mut crate::grant::Grant,
-    session_id: &str,
-    harness_key: &str,
+    turn: &mut ProxyTurnExec<'_>,
 ) -> Result<(), HostError> {
-    let old_ticket = grant.ticket.take();
-    crate::grant::release(host, old_ticket).await;
-    let refreshed = crate::grant::acquire_refreshed(host, session_id, Some(harness_key)).await?;
-    grant.ticket = refreshed.ticket;
-    grant.endpoint = refreshed.endpoint;
+    let sid = &turn.proxy_req.session_id;
+    crate::grant::release(host, turn.grant.ticket.take()).await;
+    let refreshed = crate::grant::acquire_refreshed(host, sid, Some(turn.harness_key)).await?;
+    turn.grant.ticket = refreshed.ticket;
+    turn.grant.endpoint = refreshed.endpoint;
+    turn.grant.expires_at_ms = refreshed.expires_at_ms;
+    turn.receipt.refresh_route(turn.grant);
     Ok(())
 }
 
@@ -951,15 +955,7 @@ async fn recover_with_refresh<H: Host>(
                 && is_recoverable_infra_error(&err)
                 && err.code != "acp_host_interrupted" =>
         {
-            if refresh_grant_endpoint(
-                host,
-                turn.grant,
-                &turn.proxy_req.session_id,
-                turn.harness_key,
-            )
-            .await
-            .is_err()
-            {
+            if refresh_grant_endpoint(host, turn).await.is_err() {
                 return Err(err);
             }
             turn.receipt
@@ -1208,13 +1204,7 @@ async fn invoke_proxy_turn_with_refresh<H: Host>(
             recover_on_stream_err(host, turn, parsed).await
         }
         Err(ProxyStreamError::PreFirstByte(_)) if turn.grant.endpoint.ephemeral => {
-            refresh_grant_endpoint(
-                host,
-                turn.grant,
-                &turn.proxy_req.session_id,
-                turn.harness_key,
-            )
-            .await?;
+            refresh_grant_endpoint(host, turn).await?;
             invoke_proxy_turn_once(host, turn, body).await
         }
         Err(err) => recover_on_stream_err(host, turn, Err(err.into_host_error())).await,
@@ -1369,13 +1359,28 @@ async fn steer_external_turn(
     input: nacho_contracts::agent::ExternalSteerReq,
 ) -> Result<Value, HostError> {
     let sid = &input.session_id;
-    if crate::operation::active_turn(host, sid).await != Some(input.turn_id) {
-        return Ok(json!({"accepted":false}));
-    }
-    let Ok(grant) = crate::grant::acquire(host, sid, None).await else {
+    let Some(turn) = crate::operation::active_turn(host, sid)
+        .await
+        .filter(|turn| turn.turn_id == input.turn_id)
+    else {
         return Ok(json!({"accepted":false}));
     };
-    let result = post_steer(host, &grant.endpoint, input).await;
+    let cached = turn.endpoint();
+    if let Some(endpoint) = &cached {
+        match post_steer(host, endpoint, &input).await {
+            Err(err) if err.code == "steer_unauthorized" => {}
+            result => return result.map_err(|err| crate::grant::redact(endpoint, err)),
+        }
+    }
+    let grant = if cached.is_some() {
+        crate::grant::acquire_refreshed(host, sid, None).await
+    } else {
+        crate::grant::acquire(host, sid, None).await
+    };
+    let Ok(grant) = grant else {
+        return Ok(json!({"accepted":false}));
+    };
+    let result = post_steer(host, &grant.endpoint, &input).await;
     crate::grant::release(host, grant.ticket).await;
     result.map_err(|err| crate::grant::redact(&grant.endpoint, err))
 }
@@ -1383,7 +1388,7 @@ async fn steer_external_turn(
 async fn post_steer(
     host: &impl Host,
     endpoint: &AcpHostEndpoint,
-    input: nacho_contracts::agent::ExternalSteerReq,
+    input: &nacho_contracts::agent::ExternalSteerReq,
 ) -> Result<Value, HostError> {
     let sid = &input.session_id;
     let mut headers = endpoint.headers.clone();
@@ -1392,12 +1397,15 @@ async fn post_steer(
         method: "POST".into(),
         url: append_url_path(&endpoint.endpoint_url, &format!("/v1/sessions/{sid}/steer")),
         headers,
-        body: Some(encode(&input)?.to_string()),
+        body: Some(encode(input)?.to_string()),
         timeout_ms: Some(15_000),
     };
     let res: HttpResponse = call_json(host, services::HTTP, "request", &request).await?;
     if matches!(res.status, 404 | 405) {
         return Ok(json!({"accepted":false}));
+    }
+    if res.status == 401 {
+        return Err(HostError::new("steer_unauthorized", "Steering returned HTTP 401"));
     }
     if res.status != 200 {
         return Err(HostError::new(
@@ -1411,6 +1419,11 @@ async fn post_steer(
 async fn cancel_session<H: Host>(host: &H, req: CancelSession) -> Result<Value, HostError> {
     let cfg = load_config(host).await?;
     let endpoint = resolve_active_endpoint(host, &cfg, Some(&req.session_id)).await?;
+    post_cancel(host, req, endpoint).await;
+    Ok(Value::Null)
+}
+
+async fn post_cancel(host: &impl Host, req: CancelSession, endpoint: AcpHostEndpoint) {
     let url = append_url_path(
         &endpoint.endpoint_url,
         &format!("/v1/sessions/{}/cancel", req.session_id),
@@ -1424,10 +1437,9 @@ async fn cancel_session<H: Host>(host: &H, req: CancelSession) -> Result<Value, 
         url,
         headers,
         body: Some("{}".to_owned()),
-        timeout_ms: Some(15_000),
+        timeout_ms: Some(3_000),
     };
     let _ = call_json::<_, _, HttpResponse>(host, services::HTTP, "request", &http_req).await;
-    Ok(Value::Null)
 }
 
 async fn delete_session<H: Host>(host: &H, req: AcpSessionReq) -> Result<Value, HostError> {

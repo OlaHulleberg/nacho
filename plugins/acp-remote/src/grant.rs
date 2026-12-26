@@ -13,6 +13,7 @@ use crate::{models, updates};
 pub(crate) struct Grant {
     pub deployment_id: Option<String>,
     pub endpoint: AcpHostEndpoint,
+    pub expires_at_ms: Option<u64>,
     pub ticket: Option<Value>,
     pub harness: Option<AcpHarnessProfile>,
     pub catalog: Option<AcpDiscoveredCatalog>,

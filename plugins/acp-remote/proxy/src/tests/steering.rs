@@ -103,3 +103,66 @@ next(sys.stdin)
     assert_eq!(receipts[0]["delivered"], false);
     assert!(state.take_warm_cli(&req.session_id).await.is_none());
 }
+
+fn early_input(req: &nacho_contracts::acp_remote::AcpProxyTurnReq, id: &str) -> ExternalSteerReq {
+    ExternalSteerReq {
+        answers: None,
+        session_id: req.session_id.clone(),
+        turn_id: req.turn_id,
+        id: id.into(),
+        prompt: id.into(),
+        images: vec![],
+    }
+}
+
+#[tokio::test]
+async fn early_steers_are_bounded_and_drained_once_in_order() {
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let req = sample_req("python3", AcpProtocol::AcpStdio, Default::default());
+    for i in 0..16 {
+        assert!(state.steer(early_input(&req, &i.to_string())).await);
+    }
+    assert!(state.steer(early_input(&req, "0")).await);
+    assert!(!state.steer(early_input(&req, "overflow")).await);
+    let (cancel, _rx) = oneshot::channel();
+    let _turn = state.register_turn(&req, cancel).await;
+    let mut inbox = state.take_inbox(&req).await.unwrap();
+    for i in 0..16 {
+        assert_eq!(inbox.try_recv().unwrap().id, i.to_string());
+    }
+    assert!(state.steer(early_input(&req, "0")).await);
+    assert!(inbox.try_recv().is_err());
+    state.clear_turn(&req).await;
+    assert!(!state.steer(early_input(&req, "late")).await);
+}
+
+#[tokio::test]
+async fn stopping_or_reaping_discards_early_steers() {
+    for stop in [true, false] {
+        let state = ProxyState::try_new(None, 300, false).unwrap();
+        let req = sample_req("python3", AcpProtocol::AcpStdio, Default::default());
+        assert!(state.steer(early_input(&req, "stale")).await);
+        if stop {
+            state.stop_session(&req.session_id).await;
+        } else {
+            let mut sessions = state.sessions.lock().await;
+            sessions.get_mut(&req.session_id).unwrap().idle_timeout = std::time::Duration::ZERO;
+            drop(sessions);
+            state.reap_idle().await;
+        }
+        let (cancel, _rx) = oneshot::channel();
+        let _turn = state.register_turn(&req, cancel).await;
+        assert!(state.take_inbox(&req).await.unwrap().try_recv().is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_steers_never_reach_a_late_registration() {
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let req = sample_req("python3", AcpProtocol::AcpStdio, Default::default());
+    assert!(state.steer(early_input(&req, "expired")).await);
+    tokio::time::advance(std::time::Duration::from_secs(11)).await;
+    let (cancel, _rx) = oneshot::channel();
+    let _turn = state.register_turn(&req, cancel).await;
+    assert!(state.take_inbox(&req).await.unwrap().try_recv().is_err());
+}

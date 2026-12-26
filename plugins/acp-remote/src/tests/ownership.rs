@@ -1,6 +1,10 @@
 use super::{block_on, mcp_token_count, sample_turn, setup_ephemeral_host};
 use crate::{grant, operation, stream};
 
+async fn active_id(host: &super::FakeHost, sid: &str) -> Option<u64> {
+    Some(operation::active_turn(host, sid).await?.turn_id)
+}
+
 #[test]
 fn stale_streams_cannot_revoke_the_reattached_turns_tools() {
     for late_success in [false, true] {
@@ -28,10 +32,10 @@ fn stale_streams_cannot_revoke_the_reattached_turns_tools() {
             assert_eq!(active.operation_id, original.operation_id);
             assert_eq!(mcp_token_count(&host), 1);
             original.finish(&host, sid, late_success).await;
-            assert_eq!(operation::active_turn(&host, sid).await, Some(req.turn_id));
+            assert_eq!(active_id(&host, sid).await, Some(req.turn_id));
             assert_eq!(mcp_token_count(&host), 1);
             active.finish(&host, sid, !late_success).await;
-            assert_eq!(operation::active_turn(&host, sid).await, None);
+            assert_eq!(active_id(&host, sid).await, None);
             assert_eq!(mcp_token_count(&host), 0);
             stream::mint_mcp_binding(
                 &host,
@@ -71,10 +75,7 @@ fn superseded_operations_still_clean_up_only_their_own_late_bindings() {
         }
         assert_eq!(mcp_token_count(&host), 2);
         old.finish(&host, sid, false).await;
-        assert_eq!(
-            operation::active_turn(&host, sid).await,
-            Some(next_req.turn_id)
-        );
+        assert_eq!(active_id(&host, sid).await, Some(next_req.turn_id));
         assert_eq!(mcp_token_count(&host), 1);
         active.finish(&host, sid, true).await;
         assert_eq!(mcp_token_count(&host), 0);
@@ -136,10 +137,7 @@ fn an_older_turn_cannot_revoke_or_overwrite_a_newer_active_operation() {
         let stale = operation::claim(&host, &req, &delayed, None).await;
         assert_eq!(mcp_token_count(&host), 1);
         assert!(stale.is_err());
-        assert_eq!(
-            operation::active_turn(&host, sid).await,
-            Some(current.turn_id)
-        );
+        assert_eq!(active_id(&host, sid).await, Some(current.turn_id));
         active.finish(&host, sid, true).await;
         assert_eq!(mcp_token_count(&host), 0);
     });
@@ -176,7 +174,7 @@ fn resume_without_a_grant_does_not_take_the_live_streams_tools() {
         .unwrap_err();
         assert_eq!(error.code, "probe_failed");
         assert_eq!(mcp_token_count(&host), 1);
-        assert_eq!(operation::active_turn(&host, sid).await, Some(req.turn_id));
+        assert_eq!(active_id(&host, sid).await, Some(req.turn_id));
         owner.finish(&host, sid, true).await;
         assert_eq!(mcp_token_count(&host), 0);
     });

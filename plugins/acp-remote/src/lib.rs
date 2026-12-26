@@ -7,6 +7,7 @@ mod integrations;
 mod manifest;
 mod models;
 mod operation;
+mod route;
 mod semver;
 mod store;
 mod stream;
