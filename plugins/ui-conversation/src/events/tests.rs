@@ -83,11 +83,77 @@ fn independent_sources_and_interleaved_calls_keep_arguments_progress_and_results
     assert!(index.duplicate_ids.contains(&3));
 }
 
+fn activity(seq: u64, kind: &str, data: Value) -> SessionEvent {
+    event(seq, "agent_activity", json!({"kind":kind,"data":data}))
+}
+
+#[test]
+fn routine_status_updates_leave_no_live_or_settled_history_rows() {
+    let events = [
+        event(1, "user_message", json!({"content":"hello"})),
+        activity(
+            2,
+            "session_info",
+            json!({"subtype":"status","status":"requesting"}),
+        ),
+        activity(
+            3,
+            "integration",
+            json!({"method":"startup","params":{"name":"example","status":"starting"}}),
+        ),
+        activity(
+            4,
+            "integration",
+            json!({"method":"startup","params":{"name":"example","status":"ready"}}),
+        ),
+        activity(
+            5,
+            "authentication",
+            json!({"method":"updated","params":{"status":"workspaceRoutingReady"}}),
+        ),
+        activity(6, "authentication", json!({"state":"authenticated"})),
+        activity(7, "session_info", json!({"status":"requesting"})),
+        event(8, "assistant_message", json!({"content":"hello back"})),
+    ];
+    let messages = [events[0].clone(), events[7].clone()];
+    for running in [true, false] {
+        assert_eq!(render(&events, running), render(&messages, running));
+    }
+}
+
+#[test]
+fn actionable_status_updates_remain_visible() {
+    let events = [
+        activity(
+            1,
+            "session_info",
+            json!({"level":"warning","message":"Session expiring"}),
+        ),
+        activity(
+            2,
+            "integration",
+            json!({"method":"startup","params":{"name":"example","status":"failed","error":"Connection refused"}}),
+        ),
+        activity(3, "authentication", json!({"success":false})),
+        activity(
+            4,
+            "authentication",
+            json!({"method":"login","params":{"title":"Example","status":"Sign-in required"}}),
+        ),
+    ];
+    let text = render(&events, false);
+    for expected in [
+        "Session expiring",
+        "Connection refused",
+        "Sign-in failed",
+        "Sign-in required",
+    ] {
+        assert!(text.contains(expected), "{expected} missing: {text}");
+    }
+}
+
 #[test]
 fn plan_replacements_retries_commands_and_partial_answers_survive_settled_render() {
-    let activity = |seq, kind: &str, data: Value| {
-        event(seq, "agent_activity", json!({"kind":kind,"data":data}))
-    };
     let events = vec![
         event(1, "user_message", json!({"content":"do it"})),
         activity(
