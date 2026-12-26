@@ -187,11 +187,11 @@ fn symlinked_input_directory_is_rejected() {
 
 #[test]
 fn metadata_survives_missing_r2_fields_and_unicode() {
-    let mut file = part("雪📦.zip", &[0, 255]).file;
+    let mut file = part("雪📦\x7f.zip", &[0, 255]).file;
     file.mime_type = "application/x-任意".into();
     let raw = encode_metadata(&file).unwrap();
-    assert!(raw.is_ascii());
-    assert!(raw.contains("\\u96EA\\uD83D\\uDCE6"));
+    assert!(raw.bytes().all(|byte| (0x20..0x7f).contains(&byte)));
+    assert!(raw.contains("\\u96EA\\uD83D\\uDCE6\\u007F"));
     let fields = std::collections::HashMap::from([(METADATA_KEY.to_owned(), raw)]);
     let meta = decode_metadata(&fields);
     assert_eq!(meta.as_ref(), Some(&file));

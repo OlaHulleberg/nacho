@@ -34,7 +34,7 @@ fn encode_metadata(file: &AttachmentRef) -> Result<String, KernelError> {
     let raw = serde_json::to_string(file).map_err(|_| failed("Invalid attachment metadata"))?;
     let mut encoded = String::with_capacity(raw.len());
     for unit in raw.encode_utf16() {
-        if unit < 128 {
+        if (0x20..0x7f).contains(&unit) {
             encoded.push(unit as u8 as char);
         } else {
             write!(encoded, "\\u{unit:04X}").map_err(|_| failed("Invalid attachment metadata"))?;

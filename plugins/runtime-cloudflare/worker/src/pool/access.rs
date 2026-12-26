@@ -40,6 +40,7 @@ pub(crate) fn protected_namespace(namespace: &str) -> bool {
             | "session_output_changes"
             | "session_output_copies"
             | "session_output_origins"
+            | crate::input_files::METADATA_NAMESPACE
             | "decisions"
             | "decision_projections"
             | "git_binding"
@@ -277,6 +278,14 @@ mod tests {
             ),
             ("kv_get", json!({"namespace":"workspace_pending","key":"x"})),
             ("kv_get", json!({"namespace":"loop_status","key":"x"})),
+            (
+                "kv_get",
+                json!({"namespace":crate::input_files::METADATA_NAMESPACE,"key":"x"}),
+            ),
+            (
+                "kv_compare_put",
+                json!({"write":{"namespace":crate::input_files::METADATA_NAMESPACE}}),
+            ),
         ] {
             assert!(
                 blocked(services::STORAGE, method, &input, false),
