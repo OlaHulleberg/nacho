@@ -111,6 +111,53 @@ fn run_operation(
     serde_json::from_str(&text).map_err(|_| text.into_owned())
 }
 
+#[cfg(unix)]
+#[test]
+fn import_confines_streamed_bytes_and_removes_incomplete_files() {
+    if !python_available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    std::os::unix::fs::symlink(temp.path(), root.join("link")).unwrap();
+    let script = concat!(r#"
+import http.client, io, os
+class Connection:
+    def __init__(self, host, port, timeout):
+        assert host == 'unit.invalid'
+    def request(self, method, path):
+        assert method == 'GET' and path == '/file/test'
+    def getresponse(self):
+        data = bytes(range(256)) * 2048
+        response = io.BytesIO(data[:-1] if os.getenv('TRUNCATE') else data)
+        response.status = 200
+        response.getheader = lambda key: str(len(data))
+        return response
+    def close(self):
+        pass
+http.client.HTTPSConnection = Connection
+"#, include_str!("workspace.py"));
+    let run = |path: &str, truncate: bool| {
+        let request = json!({"path":path,"url":"https://unit.invalid/file/test",
+            "object":{"size_bytes":524288}});
+        Command::new("python3").args(["-I", "-c", script]).arg(&root).arg("import_file")
+            .env("NACHO_UPLOAD", request.to_string())
+            .env("TRUNCATE", if truncate { "1" } else { "" })
+            .output().unwrap().status.success()
+    };
+    assert!(!run("link/escape", false));
+    assert!(!run("../escape", false));
+    assert!(!temp.path().join("escape").exists());
+    assert!(!run("partial", true));
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    assert!(run("in/file", false));
+    assert!(!run("in/file", false));
+    let bytes = std::fs::read(root.join("in/file")).unwrap();
+    assert_eq!(bytes.len(), 524288);
+    assert!(bytes.iter().enumerate().all(|(i, &b)| b == i as u8));
+}
+
 fn initial_payload(hydration: Value, files: Value) -> Value {
     json!({
         "initial": true,

@@ -130,10 +130,16 @@ pub(crate) async fn launch_thread<H: Host>(
         runtime_id,
         message,
     };
-    if host.has_peer_threads() {
-        return launch_peer_thread(host, request, plan).await;
+    let caller = request.caller_session_id.clone();
+    let launched = if host.has_peer_threads() {
+        launch_peer_thread(host, request, plan).await?
+    } else {
+        launch_local_thread(host, request, plan).await?
+    };
+    if let Some(caller) = caller.filter(|id| !id.is_empty()) {
+        crate::transfer::record_launch(host, &caller, &launched.session).await?;
     }
-    launch_local_thread(host, request, plan).await
+    Ok(launched)
 }
 
 async fn launch_peer_thread<H: Host>(

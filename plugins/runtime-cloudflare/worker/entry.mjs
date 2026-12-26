@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import workerDefault, { NachoSessionDo } from "./build/index.js";
-import { handleAttachment, storeContainerFile } from "./attachments.mjs";
+import { handleAttachment, storeContainerFile, importContainerFile } from "./attachments.mjs";
 import { handleGhProxy } from "./gh_proxy.mjs";
 import { handleGitProxy } from "./git_proxy.mjs";
 
@@ -313,7 +313,8 @@ export class SandboxContainer extends DurableObject {
       await this.ctx.storage.deleteAlarm();
       return Response.json({ ok: true, state: "sleeping" });
     }
-    const attachment = url.pathname === "/__sandbox/attachment";
+    const importing = url.pathname === "/__sandbox/import-file";
+    const attachment = importing || url.pathname === "/__sandbox/attachment";
     if (attachment && !this.ctx.container?.running) return new Response(null, {status: 409});
     const container = attachment ? this.ctx.container : await this.ensureRunning();
     const port = container.getTcpPort(SANDBOX_PORT);
@@ -325,7 +326,7 @@ export class SandboxContainer extends DurableObject {
     }, RENEW_INTERVAL_MS);
     try {
       const response = attachment
-        ? await storeContainerFile(port, this.r2Bucket(), proxied)
+        ? await (importing ? importContainerFile : storeContainerFile)(port, this.r2Bucket(), proxied)
         : await port.fetch(proxied);
       if (url.pathname === "/hydrate" && response.ok) {
         this.hydrated = true;

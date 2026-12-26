@@ -649,6 +649,64 @@ def upload_output(fd, info):
     print(json.dumps(dict(size_bytes=info.st_size, etags=etags)))
 
 
+def download_file(output, request):
+    import http.client
+
+    size = request["object"]["size_bytes"]
+    url = urllib.parse.urlsplit(request["url"])
+    if url.scheme != "https" or not url.hostname or "@" in url.netloc or url.query or url.fragment:
+        raise ValueError("Invalid file endpoint")
+    if not 0 <= size <= 512 * 1024 * 1024:
+        raise ValueError("Invalid file size")
+    conn = http.client.HTTPSConnection(url.hostname, url.port, timeout=60)
+    try:
+        conn.request("GET", url.path)
+        response = conn.getresponse()
+        if response.status != 200 or response.getheader("Content-Length") != str(size):
+            raise ValueError("File unavailable")
+        remaining = size
+        while remaining:
+            chunk = response.read(min(remaining, 128 * 1024))
+            if not chunk:
+                raise ValueError("Incomplete file")
+            output.write(chunk)
+            remaining -= len(chunk)
+    finally:
+        conn.close()
+
+
+def import_file():
+    import secrets
+
+    request = json.loads(os.environ["NACHO_UPLOAD"])
+    path = request["path"]
+    parts = path.split("/")
+    if len(path) > 1024 or "\\" in path or ":" in path or any(not p or p.startswith(".") for p in parts):
+        raise ValueError("Invalid workspace path")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    parent = os.open(root, flags)
+    try:
+        for part in parts[:-1]:
+            try:
+                os.mkdir(part, 0o700, dir_fd=parent)
+            except FileExistsError:
+                pass
+            child = os.open(part, flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        temp = ".import-" + secrets.token_hex(16)
+        fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+        try:
+            with os.fdopen(fd, "wb") as output:
+                download_file(output, request)
+            os.link(temp, parts[-1], src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+        finally:
+            os.unlink(temp, dir_fd=parent)
+    finally:
+        os.close(parent)
+    print(json.dumps(dict(size_bytes=request["object"]["size_bytes"])))
+
+
 def read_bytes():
     parts = os.environ["NACHO_READ_PATH"].split("/")
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -678,6 +736,9 @@ def read_bytes():
 root.parent.mkdir(parents=True, exist_ok=True)
 with root.with_name(".nacho-lock").open("a") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
+    if operation == "import_file":
+        import_file()
+        sys.exit(0)
     if operation in ("read_bytes", "upload_output"):
         read_bytes()
         sys.exit(0)

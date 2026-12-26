@@ -483,7 +483,7 @@ pub(crate) async fn workspace_command<H: Host>(
     env: &BTreeMap<String, String>,
 ) -> Result<String, HostError> {
     let script = include_str!("workspace.py");
-    let (python, timeout) = if operation == "upload_output" {
+    let (python, timeout) = if matches!(operation, "upload_output" | "import_file") {
         ("python3 -I", 540)
     } else {
         ("python3", 180)

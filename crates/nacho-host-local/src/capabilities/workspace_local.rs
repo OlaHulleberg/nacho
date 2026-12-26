@@ -1,5 +1,7 @@
 #[path = "workspace_bytes.rs"]
 mod binary;
+#[path = "workspace_copy.rs"]
+mod copy;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -242,6 +244,10 @@ impl PluginInstance for LocalWorkspacePlugin {
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             match service {
+                services::FS_LOCAL if method == "copy_bytes" => {
+                    tokio::task::spawn_blocking(move || copy::run(input))
+                        .await.map_err(|e| KernelError::plugin("fs_io", e.to_string()))?
+                }
                 services::FS_LOCAL => self.dispatch_fs(method, input),
                 services::SHELL_LOCAL => self.dispatch_shell(method, input).await,
                 services::GIT_LOCAL => self.dispatch_git(method, input).await,

@@ -31,6 +31,7 @@ use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 
 mod delegation;
+mod transfer;
 mod mailbox;
 mod wave1;
 

@@ -127,6 +127,19 @@ impl PluginInstance for SandboxBoatNativePlugin {
         })
     }
 
+    fn invoke_service_with_caller<'a>(
+        &'a self,
+        caller: &'a nacho_kernel::Caller,
+        service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        if method == "import_file" && caller.plugin_id() != Some("nacho.cf.exec") {
+            return Box::pin(async { Err(KernelError::plugin("forbidden", "Private file transfer")) });
+        }
+        self.invoke_service(service, method, input)
+    }
+
     fn invoke_service<'a>(
         &'a self,
         service: &'a str,

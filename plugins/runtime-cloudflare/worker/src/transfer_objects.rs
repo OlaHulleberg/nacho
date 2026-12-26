@@ -1,0 +1,57 @@
+use nacho_contracts::file_store::{MAX_OUTPUT_FILE_BYTES, OutputObject};
+use serde_json::Value;
+
+pub(crate) fn belongs_to(object: &OutputObject, owner: &str) -> bool {
+    let prefix = format!("nacho/outputs/v1/{owner}/");
+    object.size_bytes <= MAX_OUTPUT_FILE_BYTES
+        && !object.etag.is_empty()
+        && object
+            .key
+            .strip_prefix(&prefix)
+            .is_some_and(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+pub(crate) fn published(mut meta: Value, id: &str, now: u64) -> Option<OutputObject> {
+    let object: OutputObject = serde_json::from_value(meta["object"].take()).ok()?;
+    (meta["id"] == id
+        && meta["deleting"] != true
+        && meta["size_bytes"] == object.size_bytes
+        && meta["expires_at_ms"].as_u64()? > now)
+        .then_some(object)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reject_cross_owner_oversize_or_malformed_snapshots() {
+        let mut object = OutputObject {
+            key: format!("nacho/outputs/v1/owner/{}", "1".repeat(64)),
+            etag: "a".into(),
+            size_bytes: MAX_OUTPUT_FILE_BYTES,
+        };
+        assert!(belongs_to(&object, "owner"));
+        assert!(!belongs_to(&object, "other"));
+        object.size_bytes += 1;
+        assert!(!belongs_to(&object, "owner"));
+        object.size_bytes = 0;
+        object.key.push_str("/../other");
+        assert!(!belongs_to(&object, "owner"));
+    }
+
+    #[test]
+    fn only_live_matching_output_metadata_can_be_imported() {
+        let mut row = json!({"id":"artifact","size_bytes":2,"expires_at_ms":12,
+            "object":{"size_bytes":2,"key":"key","etag":"tag"}});
+        assert!(published(row.clone(), "artifact", 11).is_some());
+        assert!(published(row.clone(), "other", 11).is_none());
+        assert!(published(row.clone(), "artifact", 12).is_none());
+        row["deleting"] = json!(true);
+        assert!(published(row.clone(), "artifact", 11).is_none());
+        row["deleting"] = json!(false);
+        row["size_bytes"] = json!(1);
+        assert!(published(row, "artifact", 11).is_none());
+    }
+}

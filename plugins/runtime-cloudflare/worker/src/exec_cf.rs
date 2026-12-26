@@ -30,6 +30,7 @@ use crate::workspace_ops;
 mod isolate_cf;
 mod javascript;
 mod outputs;
+mod transfer;
 
 use isolate_cf::{ShellIsolateOutcome, ShellOutcome, ShellRunFlags};
 
@@ -117,6 +118,7 @@ struct SessionShellCtx {
 }
 
 pub struct CfExecRouterPlugin {
+    peers: std::sync::Arc<crate::peer_threads::CfPeerThreads>,
     tickets: crate::output_ticket::Tickets,
     env: Env,
     hub: StreamHub,
@@ -253,8 +255,10 @@ impl CfExecRouterPlugin {
         hub: StreamHub,
         tickets: crate::output_ticket::Tickets,
         sql: worker::SqlStorage,
+        peers: std::sync::Arc<crate::peer_threads::CfPeerThreads>,
     ) -> Self {
         Self {
+            peers,
             tickets,
             env,
             hub,
@@ -823,6 +827,9 @@ impl PluginInstance for CfExecRouterPlugin {
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         if caller.plugin_id() == Some("nacho.codemode") && method == "javascript" {
             return Box::pin(javascript::execute(self, input));
+        }
+        if caller.plugin_id() == Some("nacho.orchestration") && method == "transfer_thread_file" {
+            return Box::pin(transfer::run(self, input));
         }
         if caller.plugin_id() == Some("nacho.tools.core") {
             match method {

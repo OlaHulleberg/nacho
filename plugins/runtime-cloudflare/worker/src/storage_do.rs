@@ -137,6 +137,7 @@ fn namespace_allowed(caller: &Caller, namespace: &str) -> bool {
         );
     }
     match caller.plugin_id() {
+        Some("nacho.orchestration") => lower == "orchestration_launchers",
         Some("nacho.tools.core") => matches!(
             lower.as_str(),
             "tool_outputs_v1" | "tool_output_due" | "session_output_changes"

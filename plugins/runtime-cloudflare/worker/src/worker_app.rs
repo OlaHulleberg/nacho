@@ -554,6 +554,7 @@ pub struct NachoSessionDo {
     origin: Arc<std::sync::OnceLock<String>>,
     automations: Arc<nacho_automations::AutomationsNativePlugin>,
     kernel: std::cell::OnceCell<Kernel>,
+    exec: std::cell::OnceCell<Arc<CfExecRouterPlugin>>,
     boot: LeaseLock,
     alarms: Arc<alarm::Owner>,
     resume_inflight: Rc<RefCell<BTreeSet<String>>>,
@@ -1202,6 +1203,13 @@ impl NachoSessionDo {
         }
         self.remember_origin(req);
         let kernel = self.kernel().await?;
+        if path == "/internal/orchestration/file" {
+            let exec = self.exec.get().ok_or_else(|| KernelError::plugin("unavailable", "No workspace"))?;
+            return match exec.receive_file(body_payload(req).await?).await {
+                Ok(value) => json_response(&value, 200),
+                Err(error) => crate::peer_threads::error_json(error),
+            };
+        }
         let ctx = crate::peer_threads::InternalContext {
             state: &self.state,
             env: &self.env,
@@ -1439,6 +1447,7 @@ impl DurableObject for NachoSessionDo {
             origin,
             automations,
             kernel: std::cell::OnceCell::new(),
+            exec: std::cell::OnceCell::new(),
             boot: LeaseLock::default(),
             alarms: Arc::new(alarm::Owner::new(
                 state.as_ref(),

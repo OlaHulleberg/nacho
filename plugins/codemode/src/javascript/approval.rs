@@ -5,7 +5,7 @@ use nacho_contracts::exec::ExecResult;
 fn requires_approval(mode: PermissionMode, name: &str) -> bool {
     match name {
         "write_file" | "edit_file" | "workspace_commit" => mode == PermissionMode::Supervised,
-        "run_command" | "code_exec" => mode != PermissionMode::FullAccess,
+        "run_command" | "code_exec" | "transfer_thread_file" => mode != PermissionMode::FullAccess,
         _ => false,
     }
 }
@@ -110,6 +110,8 @@ mod tests {
         assert!(!requires_approval(AutoAcceptEdits, "write_file"));
         assert!(requires_approval(AutoAcceptEdits, "run_command"));
         assert!(!requires_approval(FullAccess, "run_command"));
+        assert!(requires_approval(AutoAcceptEdits, "transfer_thread_file"));
+        assert!(!requires_approval(FullAccess, "transfer_thread_file"));
         assert!(inherit(Supervised, &mut json!({"permission_mode":"full_access"})).is_err());
         let mut args = json!({});
         inherit(Auto, &mut args).unwrap();

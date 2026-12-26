@@ -4,6 +4,7 @@ mod exec;
 mod gh_bridge;
 mod git_env;
 mod hydrate;
+mod import;
 mod state;
 mod storage;
 #[cfg(test)]
@@ -55,6 +56,7 @@ pub fn router(state: AppState) -> Router {
         .route("/changes", get(changes::get_changes))
         .route("/read-bytes", post(binary::read))
         .route("/stream-file", post(binary::stream_file))
+        .route("/import-file", post(import::receive))
         .route("/storage/export", get(storage::export_scope))
         .route("/storage/import", storage_import)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))

@@ -35,6 +35,8 @@ mod mcp_route;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod peer_threads;
 #[cfg(any(test, target_arch = "wasm32"))]
+mod transfer_objects;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod pool;
 #[cfg(target_arch = "wasm32")]
 mod output_ticket;
