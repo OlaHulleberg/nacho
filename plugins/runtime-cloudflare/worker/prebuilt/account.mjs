@@ -404,7 +404,13 @@ export async function exerciseTurnWatch(mf, request, streams, options) {
   });
   const session_id = "watched";
   const path = "/sessions/" + session_id + "/turn/stream";
-  const idle = async () => assert.equal(await bounded((await observe(path)).text()), 'data: {"type":"idle"}\n\n');
+  const idle = async () => {
+    const events = frames(await bounded((await observe(path)).text()));
+    assert.deepEqual(events, [
+      { type: "followups", session_id, state: { session_id, items: [], paused: false, rev: 0 } },
+      { type: "idle" },
+    ]);
+  };
   await idle();
   const input = { session_id, prompt: "Streaming test", model_config: { provider: "acp:codex", model: "codex" } };
   const turn = await request(path, input);

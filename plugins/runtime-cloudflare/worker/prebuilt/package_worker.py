@@ -10,7 +10,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from verify import OUTPUT, PINS, WORKER, check_neutral, check_output, require, sha256
+from verify import OUTPUT, PINS, WORKER, check_neutral, check_output, js_inputs, require, sha256
 
 HERE = Path(__file__).resolve().parent
 IMAGE = "cf-sandbox-image.tar.gz"
@@ -29,9 +29,9 @@ def stage_project(project, env):
         shutil.copyfile(HERE / name, project / name)
     helper = WORKER.parent.parent / "github" / "sandbox" / "git_access.py"
     shutil.copyfile(helper, project / "git_access.py")
-    (project / "build").mkdir()
-    for name in ("entry.mjs", "attachments.mjs", "git_proxy.mjs", "gh_proxy.mjs", "build/index.js", "build/index_bg.wasm", "build/package.json"):
+    for name in (*js_inputs(), "build/index_bg.wasm", "build/package.json"):
         check_neutral(WORKER / name)
+        (project / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(WORKER / name, project / name)
     subprocess.run(["npm", "ci", "--ignore-scripts", "--no-fund", "--no-audit"], cwd=project, env=env, check=True)
     cf = project / "node_modules/.bin/cf"
