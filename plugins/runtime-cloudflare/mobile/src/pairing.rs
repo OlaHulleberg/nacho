@@ -48,27 +48,11 @@ pub struct Health {
     pub ok: bool,
     pub worker_api: u32,
     pub capabilities: Vec<String>,
-    pub version: Option<String>,
-    pub release: Option<Release>,
-}
-
-#[derive(Deserialize)]
-pub struct Release {
-    pub sequence: u64,
-    pub git_sha: String,
-    pub build_id: String,
-    pub tag: String,
-    pub min_api: u32,
-    pub max_api: u32,
 }
 
 impl Client {
     pub async fn health(&self) -> Result<Health> {
-        http::json(
-            self.endpoint(Method::GET, "/health"),
-            http::Operation::Pairing,
-        )
-        .await
+        http::json(self.endpoint(Method::GET, "/health")).await
     }
 
     pub fn pairing_origin(code: &str) -> Result<String> {
@@ -90,7 +74,7 @@ async fn enroll(origin: Url, code: Code) -> Result<Credentials> {
         "challenge_id": code.challenge_id,
         "nonce": code.nonce,
     }));
-    let result: Enrollment = http::json(request, http::Operation::Pairing).await?;
+    let result: Enrollment = http::json(request).await?;
     if !result.device_id.starts_with("dev_") {
         return Err(INVALID_RESPONSE);
     }
@@ -98,7 +82,6 @@ async fn enroll(origin: Url, code: Code) -> Result<Credentials> {
     let client = Client {
         origin,
         http: http::transport(Some(&token))?,
-        cooldown: http::Cooldown::default(),
     };
     let health = client.health().await?;
     if !health.ok

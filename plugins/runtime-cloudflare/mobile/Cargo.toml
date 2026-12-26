@@ -2,21 +2,17 @@
 
 [package]
 name = "nacho-mobile-client"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 publish = false
 
 [dependencies]
-httpdate = "1"
-nacho-contracts = { path = "../../../crates/nacho-contracts" }
-reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-webpki-roots", "json", "gzip"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-webpki-roots", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["time"] }
 
 [dev-dependencies]
-flate2 = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time", "sync", "test-util"] }
 
 [lints.clippy]

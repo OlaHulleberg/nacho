@@ -58,8 +58,6 @@ use stream_cf::{StreamHub, sse_frame};
 #[cfg(target_arch = "wasm32")]
 mod boot;
 mod client;
-#[cfg(target_arch = "wasm32")]
-mod device;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod events;
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -416,7 +414,7 @@ fn attach_public_origin(req: &mut Request, path: &str) -> worker::Result<()> {
         .headers()
         .get("x-nacho-device-id")?
         .is_some();
-    let scoped = path.starts_with("/sessions/") || crate::device_ui::is_path(path);
+    let scoped = path.starts_with("/sessions/");
     if !authorized_device || !scoped || path.ends_with("/mcp") {
         return Ok(());
     }
@@ -523,15 +521,12 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
                 "pool_revisions_v1", "boat_inventory_v1", "pool_busy_v1",
                 "account_sync_v1", "account_watch_v1", "turn_watch_v1",
                 "pause_resume_updates_v1","cloud_updates_v1", "git_smart_http_v1", "cloud_decisions_v1",
-                "integration_settings_v1", "device_ui_v1", "followups_push_v1"
+                "integration_settings_v1", "followups_push_v1"
             ],
             "worker_api": WORKER_API_VERSION,
             "release": release(),
             "version": env!("CARGO_PKG_VERSION"),
         }));
-    }
-    if crate::device_ui::is_path(&path) {
-        return crate::device_ui::route(&env, req).await;
     }
     let Some(name) = object_name(&path) else {
         return not_found_response();
@@ -550,7 +545,6 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
 #[derive(Clone)]
 pub struct NachoSessionDo {
     role: Role,
-    device_ui: Option<Arc<crate::device_ui::DeviceUi>>,
     account_ready: std::cell::Cell<bool>,
     fast_tables_ready: std::cell::Cell<bool>,
     last_turn: Rc<std::cell::Cell<Option<u64>>>,
@@ -1153,22 +1147,21 @@ impl NachoSessionDo {
         }
         Ok(())
     }
-    fn role_owner(state: &State, env: &Env) -> (Role, Option<String>) {
-        let owner = state.id().name().and_then(|name| {
-            name.strip_prefix(crate::device_ui::PREFIX)
-                .map(str::to_owned)
-        });
-        let role = if owner.is_some() {
-            Role::DeviceUi
-        } else {
-            Role::of(state, env)
-        };
+    fn owns_name(&self, name: &str) -> bool {
+        self.env
+            .durable_object(SESSION_BINDING)
+            .and_then(|ns| ns.id_from_name(name).map(|id| id == self.state.id()))
+            .unwrap_or(false)
+    }
+
+    fn role_owner(state: &State, env: &Env) -> Role {
+        let role = Role::of(state, env);
         if role == Role::Account
             && let Ok(pair) = worker::worker_sys::WebSocketRequestResponsePair::new("ping", "pong")
         {
             state.set_websocket_auto_response(&pair);
         }
-        (role, owner)
+        role
     }
     fn update_context(&self) -> pool::updates::pause::Context {
         pool::updates::pause::Context {
@@ -1368,8 +1361,8 @@ impl NachoSessionDo {
         if let Some(response) = webhooks::dispatch(self, req).await {
             return response;
         }
-        if let Some(response) = self.device_route(&path, req).await {
-            return response;
+        if self.role == Role::Session && path == "/internal/output-ticket" {
+            return crate::output_ticket::resolve(&self.state, req);
         }
         if path.starts_with("/internal/orchestration/") {
             return self.dispatch_orchestration_internal(&path, req).await;
@@ -1410,7 +1403,7 @@ impl NachoSessionDo {
     }
 
     fn remember_origin(&self, req: &Request) {
-        if !matches!(self.role, Role::Session | Role::DeviceUi) {
+        if self.role != Role::Session {
             return;
         }
         let Ok(Some(raw)) = req.headers().get(PUBLIC_ORIGIN_HEADER) else {
@@ -1539,7 +1532,7 @@ impl NachoSessionDo {
 #[cfg(target_arch = "wasm32")]
 impl DurableObject for NachoSessionDo {
     fn new(state: State, env: Env) -> Self {
-        let (role, owner) = Self::role_owner(&state, &env);
+        let role = Self::role_owner(&state, &env);
         let state = Arc::new(state);
         let hub = StreamHub::default();
 
@@ -1558,12 +1551,6 @@ impl DurableObject for NachoSessionDo {
         );
         Self {
             role,
-            device_ui: owner.map(|device| {
-                Arc::new(crate::device_ui::DeviceUi::new(
-                    crate::peer_threads::CfPeerThreads::new(state.clone(), env.clone(), origin.clone()),
-                    device,
-                ))
-            }),
             account_ready: Default::default(),
             fast_tables_ready: Default::default(),
             last_turn: last_turn.clone(),
