@@ -105,6 +105,7 @@ async fn run_next(
             return Ok(None);
         };
     let request = RunTurnReq {
+        queue_if_busy: false,
         automation,
         agent: None,
         session_id: session_id.to_owned(),

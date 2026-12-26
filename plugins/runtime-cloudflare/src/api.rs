@@ -141,19 +141,9 @@ pub(crate) async fn handle_event<H: Host>(
     topic: &str,
     data: Value,
 ) -> Result<(), HostError> {
-    if topic == crate::followups_cache::REFRESH {
-        if let Some(id) = data["session_id"].as_str() {
-            crate::followups_cache::refresh_one(host, id).await;
-        }
+    if topic == topics::FOLLOWUPS_UPDATED {
+        crate::followups_cache::push(host, data).await;
         return Ok(());
-    }
-    if topic == topics::UI_UPDATED
-        && data["kind"] == "status"
-        && let Some(id) = data["session_id"].as_str()
-        && let Ok(Some(status)) = store::get::<Value, _>(host, "loop_status", id).await
-        && status["running"] == false
-    {
-        crate::followups_cache::schedule_refresh(host, id).await;
     }
     profile_sync::event(host, topic, &data).await;
     if topic == CLEAR_UPDATE_NOTICE_TOPIC {
@@ -640,7 +630,15 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
     let turn_guard = cancel::begin_local_turn(&request.session_id);
     begin_turn_local(host, &request).await?;
     require_compatible_worker(host, &config, &request.session_id).await?;
-    let result = run_turn_synced(host, &config, &request).await;
+    let result = match run_turn_synced(host, &config, &request).await {
+        Ok(None) => {
+            drop(turn_guard);
+            profile_sync::busy(host, &config, &request.session_id).await;
+            return Ok(json!({"session_id":request.session_id,"queued":true}));
+        }
+        Ok(Some(turn)) => Ok(turn),
+        Err(error) => Err(error),
+    };
     if let Err(ref error) = result
         && error.code == "turn_busy"
     {
@@ -701,7 +699,7 @@ async fn run_turn_synced<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     request: &RunTurnReq,
-) -> Result<(TurnRes, bool), HostError> {
+) -> Result<Option<(TurnRes, bool)>, HostError> {
     crate::input_files::stage(host, config, &request.session_id, &request.attachments).await?;
     let _ = sync::sync_project_workspace(host, config, &request.session_id).await;
     if cancel::is_locally_cancelled(host, &request.session_id).await {
@@ -724,7 +722,7 @@ async fn begin_turn_local<H: Host>(host: &H, request: &RunTurnReq) -> Result<(),
 
 pub(crate) async fn finish_turn_local<H: Host>(host: &H, session_id: &str) {
     cancel::clear_local_cancel(host, session_id).await;
-    crate::followups_cache::schedule_refresh(host, session_id).await;
+
     store::delete(host, "loop_pending_user", session_id).await;
     store::delete(host, "loop_stream", session_id).await;
     store::delete(host, "exec_stream", session_id).await;
@@ -749,7 +747,7 @@ async fn execute_turn_with_recovery<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     request: &RunTurnReq,
-) -> Result<(TurnRes, bool), HostError> {
+) -> Result<Option<(TurnRes, bool)>, HostError> {
     let mut result = post_stream(host, config, &request.session_id, "turn", request).await;
     let resume_req = ResumeReq {
         session_id: request.session_id.clone(),
@@ -822,7 +820,7 @@ async fn post_stream<H, Req>(
     session_id: &str,
     action: &str,
     request: &Req,
-) -> Result<(TurnRes, bool), HostError>
+) -> Result<Option<(TurnRes, bool)>, HostError>
 where
     H: Host,
     Req: Serialize,
@@ -850,7 +848,17 @@ where
         .headers
         .get("x-nacho-replay-caught-up")
         .is_some_and(|v| v == "1");
-    parse_stream_turn(&resp.body).map(|turn| (turn, caught_up))
+    if resp.status == 202 && action == "turn" {
+        let body: Value = serde_json::from_str(&resp.body)
+            .map_err(|e| HostError::new("queued", e.to_string()))?;
+        let applied: FollowUpApplyRes = decode(body["followups"].clone())?;
+        if body["queued"] != true || applied.session_id != session_id {
+            return Err(HostError::new("queued", "Invalid queued response"));
+        }
+        crate::followups_cache::store_apply(host, &applied).await;
+        return Ok(None);
+    }
+    parse_stream_turn(&resp.body).map(|turn| Some((turn, caught_up)))
 }
 
 fn forbidden_reason(body: &str) -> Option<String> {
@@ -1061,29 +1069,18 @@ async fn followups_call<H: Host>(
     }
     let action = format!("service/{}/{method}", services::LOOP);
     let url = logical_endpoint(host, &config, &session_id, &action).await?;
-    let value = match post_json::<_, _, Value>(host, &config, &url, &input).await {
-        Ok(value) => value,
-        Err(error) => {
-            crate::followups_cache::schedule_error_refresh(host, &session_id).await;
-            return Err(error);
-        }
-    };
-    let applied = match decode::<FollowUpApplyRes>(value.clone()) {
-        Ok(applied) => applied,
-        Err(error) => {
-            crate::followups_cache::schedule_error_refresh(host, &session_id).await;
-            return Err(error);
-        }
-    };
+    let value = post_json::<_, _, Value>(host, &config, &url, &input).await?;
+    let applied = decode::<FollowUpApplyRes>(value.clone())?;
     if applied.session_id != session_id {
-        crate::followups_cache::schedule_error_refresh(host, &session_id).await;
         return Err(HostError::new(
             "invalid_response",
             "Queue belongs to a different thread",
         ));
     }
     crate::followups_cache::store_apply(host, &applied).await;
-    crate::followups_cache::schedule_refresh(host, &session_id).await;
+    if applied.started {
+        profile_sync::adopt_orphaned(host, &config, &session_id).await;
+    }
     Ok(value)
 }
 
@@ -1099,7 +1096,9 @@ async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostErro
     let config = load_config(host).await?;
     let _turn_guard = cancel::begin_local_turn(&request.session_id);
     set_loop_phase(host, &request.session_id, "Resuming in Cloud...").await;
-    let result = post_stream(host, &config, &request.session_id, "resume", &request).await;
+    let result = post_stream(host, &config, &request.session_id, "resume", &request)
+        .await
+        .and_then(|res| res.ok_or_else(|| HostError::new("resume", "Missing turn")));
     if let Err(ref error) = result
         && error.code == "turn_busy"
     {

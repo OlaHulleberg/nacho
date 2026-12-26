@@ -66,6 +66,9 @@ mod webhooks;
 mod events;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod fast_sql;
+mod followup_queue;
+#[cfg(target_arch = "wasm32")]
+mod followups;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod turns;
 #[cfg(target_arch = "wasm32")]
@@ -544,6 +547,7 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
 
 #[cfg(target_arch = "wasm32")]
 #[durable_object]
+#[derive(Clone)]
 pub struct NachoSessionDo {
     role: Role,
     device_ui: Option<Arc<crate::device_ui::DeviceUi>>,
@@ -554,9 +558,9 @@ pub struct NachoSessionDo {
     orchestration_recovered: std::cell::Cell<bool>,
     origin: Arc<std::sync::OnceLock<String>>,
     automations: Arc<nacho_automations::AutomationsNativePlugin>,
-    kernel: std::cell::OnceCell<Kernel>,
-    exec: std::cell::OnceCell<Arc<CfExecRouterPlugin>>,
-    boot: LeaseLock,
+    kernel: Rc<std::cell::OnceCell<Kernel>>,
+    exec: Rc<std::cell::OnceCell<Arc<CfExecRouterPlugin>>>,
+    boot: Rc<LeaseLock>,
     alarms: Arc<alarm::Owner>,
     resume_inflight: Rc<RefCell<BTreeSet<String>>>,
     updates: Rc<pool::updates::Coordinator>,
@@ -867,13 +871,13 @@ impl NachoSessionDo {
             ("GET", "turn/stream") => Ok(Some(turns::sse_response(self.hub.attach(session_id))?)),
             ("GET", "events") => Ok(Some(self.fast_events(session_id, req)?)),
             ("GET", "turn/status") => self.fast_turn_status(session_id, req),
-            ("POST", "service/service.loop/followups_read") if self.role == Role::Session => {
-                let body: nacho_contracts::agent::FollowUpListReq = read_json(req).await?;
-                let sql = self.state.storage().sql();
-                self.ensure_fast_tables(&sql)?;
-                let list = fast_sql::followups_read(&sql, &body.session_id)?;
-                Ok(Some(json_response(&list, 200)?))
-            }
+            (
+                "POST",
+                "service/service.loop/followups_read" | "service/service.loop/followups_apply",
+            ) if self.role == Role::Session => self
+                .fast_followups(session_id, endpoint, req)
+                .await
+                .map(Some),
             ("GET", "workspace/manifest") => {
                 let sql = self.state.storage().sql();
                 self.ensure_fast_tables(&sql)?;
@@ -1461,9 +1465,9 @@ impl DurableObject for NachoSessionDo {
             orchestration_recovered: std::cell::Cell::new(false),
             origin,
             automations,
-            kernel: std::cell::OnceCell::new(),
-            exec: std::cell::OnceCell::new(),
-            boot: LeaseLock::default(),
+            kernel: Default::default(),
+            exec: Default::default(),
+            boot: Rc::new(LeaseLock::default()),
             alarms: Arc::new(alarm::Owner::new(
                 state.as_ref(),
                 &env,

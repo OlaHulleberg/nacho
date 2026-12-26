@@ -29,12 +29,23 @@ pub(crate) struct ScheduledTurn {
 pub(crate) struct TurnHost {
     state: SendWrapper<Arc<State>>,
     env: Env,
-    hub: StreamHub,
+    pub(super) hub: StreamHub,
+    pub(super) queue: Arc<followup_queue::DoFollowUpStore>,
+    pub(super) engine: Arc<nacho_durable_loop::DurableLoopNativePlugin>,
 }
 
 impl TurnHost {
     pub(crate) fn new(state: Arc<State>, env: Env, hub: StreamHub) -> Self {
+        let queue = Arc::new(followup_queue::DoFollowUpStore::new(
+            state.storage(),
+            hub.clone(),
+        ));
+        let engine = Arc::new(nacho_durable_loop::DurableLoopNativePlugin::with_store(
+            queue.clone(),
+        ));
         Self {
+            queue,
+            engine,
             state: SendWrapper::new(state),
             env,
             hub,
@@ -49,7 +60,7 @@ impl TurnHost {
         self.state().storage().sql()
     }
 
-    fn wait_until(&self, future: impl Future<Output = ()> + 'static) {
+    pub(super) fn wait_until(&self, future: impl Future<Output = ()> + 'static) {
         self.state.wait_until(future);
     }
 }
@@ -158,6 +169,12 @@ impl TurnHost {
             .hub
             .try_begin_logical_turn(&turn.session_id, &root_id, seq)
         else {
+            if endpoint == "turn/stream"
+                && let Ok(request) = turn.payload.parse_json::<RunTurnReq>()
+                && request.queue_if_busy
+            {
+                return self.queue_busy(request);
+            }
             return json_response(&json!({"error":"turn_busy"}), 409);
         };
         let stream = if endpoint.ends_with("/stream") {
@@ -323,10 +340,14 @@ impl TurnHost {
         self.hub
             .finish_turn_with_meta(&session_id, frame, done_meta);
         drop(guard);
+        if output.is_ok() && self.ready(&session_id) {
+            self.start_followup_turn(kernel.clone(), session_id.clone());
+        }
         drop(heartbeat);
         crate::busy::finish_turn(&self.env, &session_id).await;
         let _ = notify.send(output);
-        let still_running = is_recovering_status(&sql, &session_id);
+        let still_running =
+            self.hub.is_root_session(&session_id) || is_recovering_status(&sql, &session_id);
         let end = account::Publication {
             running: Some(still_running),
             kind,
@@ -393,7 +414,7 @@ impl TurnHost {
     }
 }
 
-fn is_recovering_status(sql: &SqlStorage, session_id: &str) -> bool {
+pub(super) fn is_recovering_status(sql: &SqlStorage, session_id: &str) -> bool {
     crate::storage_do::read_kv::<Value>(sql, "loop_status", session_id)
         .ok()
         .flatten()

@@ -87,6 +87,8 @@ pub struct AgentSource {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunTurnReq {
+    #[serde(default)]
+    pub queue_if_busy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation: Option<AutomationSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -251,6 +253,8 @@ pub struct FollowUpListReq {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FollowUpListRes {
+    #[serde(default)]
+    pub rev: u64,
     pub session_id: String,
     #[serde(default)]
     pub items: Vec<FollowUpItem>,
@@ -312,6 +316,12 @@ pub struct FollowUpApplyReq {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FollowUpApplyRes {
+    #[serde(default)]
+    pub rev: u64,
+    #[serde(default)]
+    pub started: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub already_dispatched: Option<bool>,
     pub session_id: String,
     pub items: Vec<FollowUpItem>,
     pub paused: bool,

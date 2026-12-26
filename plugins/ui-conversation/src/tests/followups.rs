@@ -70,6 +70,7 @@ fn has_spinner(node: &UiNode) -> bool {
 #[test]
 fn tray_header_visibility_rules() {
     let single = FollowUpListRes {
+        rev: 0,
         session_id: "s1".to_owned(),
         items: vec![item("a", FollowUpMode::Queue, FollowUpDelivery::Waiting, "one")],
         paused: false,
@@ -79,6 +80,7 @@ fn tray_header_visibility_rules() {
     assert!(!texts.iter().any(|t| t == "Up next" || t == "Paused"));
 
     let single_paused = FollowUpListRes {
+        rev: 0,
         session_id: "s1".to_owned(),
         items: vec![item("a", FollowUpMode::Queue, FollowUpDelivery::Waiting, "one")],
         paused: true,
@@ -92,6 +94,7 @@ fn tray_header_visibility_rules() {
     assert!(paused_texts.iter().any(|t| t == "Resume"));
 
     let two = FollowUpListRes {
+        rev: 0,
         session_id: "s1".to_owned(),
         items: vec![
             item("a", FollowUpMode::Queue, FollowUpDelivery::Waiting, "one"),
@@ -108,6 +111,7 @@ fn tray_header_visibility_rules() {
 #[test]
 fn tray_pending_set_mode_overlays_mode_and_spinner() {
     let list = FollowUpListRes {
+        rev: 0,
         session_id: "s1".to_owned(),
         items: vec![item("a", FollowUpMode::Queue, FollowUpDelivery::Waiting, "hello")],
         paused: false,
@@ -129,6 +133,7 @@ fn tray_pending_set_mode_overlays_mode_and_spinner() {
 #[test]
 fn tray_delivery_notices_and_sending_state() {
     let list = FollowUpListRes {
+        rev: 0,
         session_id: "s1".to_owned(),
         items: vec![
             item("a", FollowUpMode::Steer, FollowUpDelivery::Sending, "sending"),
@@ -164,6 +169,7 @@ fn tray_delivery_notices_and_sending_state() {
     assert!(declined_steer.disabled);
 
     let paused_declined = FollowUpListRes {
+        rev: 0,
         session_id: "s1".to_owned(),
         items: vec![item("c", FollowUpMode::Steer, FollowUpDelivery::Declined, "declined")],
         paused: true,
@@ -183,6 +189,7 @@ fn tray_delivery_notices_and_sending_state() {
 #[test]
 fn tray_idle_disables_steer_and_labels_interrupt_send_now() {
     let list = FollowUpListRes {
+        rev: 0,
         session_id: "s1".to_owned(),
         items: vec![item("a", FollowUpMode::Queue, FollowUpDelivery::Waiting, "later")],
         paused: false,

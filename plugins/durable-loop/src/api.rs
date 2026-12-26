@@ -3,10 +3,9 @@ use nacho_contracts::agent::{
     ResumeReq, RunTurnReq, SteerReq, SteerRes,
 };
 use nacho_contracts::services;
+#[cfg(target_arch = "wasm32")]
 use nacho_contracts::timer::ScheduleTimerReq;
-use nacho_contracts::tools::{
-    CancelTurnReq, TurnStatusReq, TurnStatusRes,
-};
+use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
 use nacho_contracts::topics;
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde_json::{Value, json};
@@ -178,15 +177,20 @@ async fn run_followups<H: Host>(host: &H, request: ResumeReq) -> Result<Value, H
 }
 
 async fn schedule_followup_resume<H: Host>(host: &H, session_id: &str) {
-    let request = ScheduleTimerReq {
-        timer_id: Some(format!("followup-resume:{session_id}")),
-        delay_ms: 50,
-        topic: FOLLOWUP_RESUME_TOPIC.to_owned(),
-        payload: json!({ "session_id": session_id }),
-        owner_plugin_id: crate::manifest::ID.to_owned(),
-    };
-    if let Ok(payload) = encode(&request) {
-        let _ = host.call(services::TIMER, "schedule", payload).await;
+    #[cfg(not(target_arch = "wasm32"))]
+    host.spawn_followups(session_id.to_owned());
+    #[cfg(target_arch = "wasm32")]
+    {
+        let request = ScheduleTimerReq {
+            timer_id: Some(format!("followup-resume:{session_id}")),
+            delay_ms: 50,
+            topic: FOLLOWUP_RESUME_TOPIC.to_owned(),
+            payload: json!({ "session_id": session_id }),
+            owner_plugin_id: crate::manifest::ID.to_owned(),
+        };
+        if let Ok(payload) = encode(&request) {
+            let _ = host.call(services::TIMER, "schedule", payload).await;
+        }
     }
 }
 

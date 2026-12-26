@@ -257,6 +257,7 @@ fn external_model() -> ModelConfig {
 
 fn turn_req(session_id: &str, prompt: &str) -> RunTurnReq {
     RunTurnReq {
+        queue_if_busy: false,
         automation: None,
         agent: None,
         session_id: session_id.into(),
@@ -532,7 +533,7 @@ async fn wasm_registry_keeps_audio_for_history_and_external_turn() -> Result<(),
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn unconfirmed_steer_is_held_without_automatic_replay() -> Result<(), Box<dyn Error>> {
+async fn unconfirmed_steer_drains_as_the_next_turn() -> Result<(), Box<dyn Error>> {
     let (kernel, _) = boot_full_kernel_with_options(None, true).await?;
     let ext = Arc::new(FakeExternalLoop {
         complete_after_steer: Some(Notify::new()),
@@ -564,7 +565,9 @@ async fn unconfirmed_steer_is_held_without_automatic_replay() -> Result<(), Box<
         tokio::try_join!(run, controls)
     })
     .await??;
-    assert_eq!(ext.take_requests().len(), 1);
+    let requests = ext.take_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].prompt, "redirect");
     let queue: Value = call_json(
         &kernel,
         services::RUNTIMES,
@@ -572,7 +575,6 @@ async fn unconfirmed_steer_is_held_without_automatic_replay() -> Result<(), Box<
         &json!({"session_id":sid}),
     )
     .await?;
-    assert_eq!(queue["items"][0]["mode"], "hold");
-    assert_eq!(queue["items"][0]["content"], "redirect");
+    assert_eq!(queue["items"], json!([]));
     Ok(())
 }

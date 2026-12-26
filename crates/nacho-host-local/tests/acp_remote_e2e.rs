@@ -544,6 +544,7 @@ async fn run_e2e_loop_turn(
         services::LOOP,
         "run_turn",
         &RunTurnReq {
+            queue_if_busy: false,
             automation: None,
             agent: None,
             session_id: session_id.to_owned(),

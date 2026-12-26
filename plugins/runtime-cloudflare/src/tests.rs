@@ -602,7 +602,7 @@ fn turn_status_probe_reattaches_when_remote_turn_is_still_running() {
 }
 
 #[test]
-fn followup_refresh_polls_while_running_with_only_queued_items() {
+fn followup_refresh_does_not_poll_while_running() {
     let host = with_config();
     {
         let mut store = host.store.lock().unwrap();
@@ -630,13 +630,11 @@ fn followup_refresh_polls_while_running_with_only_queued_items() {
     }));
     block_on(crate::followups_cache::refresh_one(&host, "s-queue"));
     let timers = host.timers.lock().unwrap();
-    assert_eq!(timers.len(), 1);
-    assert_eq!(timers[0]["topic"], crate::followups_cache::REFRESH);
-    assert_eq!(timers[0]["delay_ms"], 1000);
+    assert!(timers.is_empty());
 }
 
 #[test]
-fn followup_apply_error_schedules_refresh() {
+fn followup_apply_error_does_not_poll() {
     let host = with_config();
     *host.http.lock().unwrap() = Some(json!({
         "status": 404,
@@ -650,9 +648,7 @@ fn followup_apply_error_schedules_refresh() {
     );
     assert!(err.is_err());
     let timers = host.timers.lock().unwrap();
-    assert_eq!(timers.len(), 1);
-    assert_eq!(timers[0]["topic"], crate::followups_cache::REFRESH);
-    assert_eq!(timers[0]["payload"]["session_id"], "s-err");
+    assert!(timers.is_empty());
 }
 
 struct RacingRefreshHost {
@@ -763,4 +759,50 @@ fn pending_external_recovery_turn_keeps_local_status_running() {
     let status = host.stored("loop_status", "thread-recover").unwrap();
     assert_eq!(status["running"], true);
     assert_eq!(status["owner"], "remote");
+}
+
+#[test]
+fn pushed_empty_revision_prevents_stale_resurrection() {
+    let host = with_config();
+    let fresh = json!({"session_id":"s","rev":12,"items":[],"paused":false});
+    block_on(api::handle_event(
+        &host,
+        nacho_contracts::topics::FOLLOWUPS_UPDATED,
+        fresh.clone(),
+    ))
+    .unwrap();
+    let stale = json!({"session_id":"s","rev":11,"items":[{"id":"a","mode":"queue","content":"old"}],"paused":false});
+    block_on(crate::followups_cache::push(&host, stale.clone()));
+    block_on(crate::followups_cache::store_apply(
+        &host,
+        &serde_json::from_value(stale).unwrap(),
+    ));
+    assert_eq!(host.stored("runtime_cf", "followups:s"), Some(fresh));
+}
+
+#[test]
+fn busy_stream_returns_queued_and_keeps_remote_watch() {
+    let host = with_config();
+    host.store
+        .lock()
+        .unwrap()
+        .insert(("runtime_threads".into(), "s".into()), json!("cloudflare"));
+    host.store.lock().unwrap().insert(
+        ("ui_state".into(), "studio".into()),
+        json!({"selected_session_id":"s","active_view":"chat"}),
+    );
+    let state = json!({"session_id":"s","items":[{"id":"a","mode":"steer","content":"go"}],"rev":9,"paused":false});
+    *host.http.lock().unwrap() = Some(
+        json!({"status":202,"body":json!({"queued":true,"followups":state}).to_string(),"headers":{}}),
+    );
+    let result=dispatch(&host,"run_turn",json!({"session_id":"s","prompt":"go","queue_if_busy":true,"model_config":{"provider":"p","model":"m"}})).unwrap();
+    assert_eq!(result["queued"], true);
+    assert_eq!(host.stored("runtime_cf", "followups:s"), Some(state));
+    assert!(
+        host.watches
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|w| w["key"] == "turn")
+    );
 }

@@ -80,3 +80,20 @@ fn corrected_drafts_survive_activity_child_tools_and_reattachment() {
     );
     assert!(next(&mut hub.attach("s").unwrap())["drafts"]["s"].is_null());
 }
+
+#[test]
+fn followups_reach_active_and_passive_subscribers_and_reconnect() {
+    let hub = StreamHub::default();
+    let _guard = hub.try_begin_logical_turn("child", "root", 0).unwrap();
+    let mut active = hub.open("child").unwrap();
+    let mut passive = hub.attach("root").unwrap();
+    next(&mut passive);
+    let state = json!({"session_id":"child","rev":5,"items":[]});
+    hub.broadcast_followups("child", state.clone());
+    assert_eq!(next(&mut active)["state"], state);
+    assert_eq!(next(&mut passive)["state"], state);
+    assert_eq!(
+        next(&mut hub.attach("child").unwrap())["followups"]["child"],
+        state
+    );
+}

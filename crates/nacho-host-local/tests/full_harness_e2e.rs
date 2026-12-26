@@ -456,6 +456,7 @@ async fn token_by_token_sse_streaming_emits_live_deltas_and_clears_draft()
     )
     .await?;
     let turn_req = RunTurnReq {
+        queue_if_busy: false,
         automation: None,
         agent: None,
         session_id: "s-sse".to_owned(),

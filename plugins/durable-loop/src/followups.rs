@@ -18,20 +18,24 @@ pub(crate) mod steering;
 
 const NAMESPACE: &str = "loop_followups";
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct StoredState {
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StoredState {
     #[serde(default)]
-    next_id: u64,
+    pub rev: u64,
     #[serde(default)]
-    paused: bool,
+    pub released: std::collections::BTreeMap<String, u64>,
     #[serde(default)]
-    items: Vec<FollowUpItem>,
+    pub next_id: u64,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub items: Vec<FollowUpItem>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    in_flight: std::collections::BTreeMap<String, u64>,
+    pub in_flight: std::collections::BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    declined: std::collections::BTreeMap<String, u64>,
+    pub declined: std::collections::BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    recorded: Vec<(u64, FollowUpItem)>,
+    pub recorded: Vec<(u64, FollowUpItem)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -48,53 +52,85 @@ pub(crate) fn session_lock(session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
 
 const MAX_ATTEMPTS: usize = 16;
 
-struct Snapshot {
-    expected: Option<serde_json::Value>,
-    state: StoredState,
+pub use crate::host::HostFuture;
+
+pub struct Snapshot {
+    pub expected: Option<serde_json::Value>,
+    pub state: StoredState,
 }
 
-async fn load(host: &impl Host, session_id: &str) -> Result<Snapshot, HostError> {
-    let request = KvGetReq {
-        namespace: NAMESPACE.to_owned(),
-        key: session_id.to_owned(),
-    };
-    let response: KvGetRes = call_json(host, services::STORAGE, "kv_get", &request).await?;
-    let mut state = match &response.value {
-        Some(value) => StoredState::deserialize(value)
-            .map_err(|error| HostError::new("followups_decode", error.to_string()))?,
-        None => StoredState::default(),
-    };
-    if state.items.is_empty() {
-        state.paused = false;
+pub trait FollowUpStore: Send + Sync {
+    fn load<'a>(&'a self, sid: &'a str) -> HostFuture<'a, Result<Snapshot, HostError>>;
+    fn commit<'a>(
+        &'a self,
+        sid: &'a str,
+        snapshot: Snapshot,
+    ) -> HostFuture<'a, Result<bool, HostError>>;
+}
+
+async fn load(host: &impl Host, sid: &str) -> Result<Snapshot, HostError> {
+    let kv = KvFollowUpStore(host);
+    host.followups().unwrap_or(&kv).load(sid).await
+}
+
+async fn commit(host: &impl Host, sid: &str, mut snapshot: Snapshot) -> Result<bool, HostError> {
+    snapshot.state.rev += 1;
+    let kv = KvFollowUpStore(host);
+    host.followups().unwrap_or(&kv).commit(sid, snapshot).await
+}
+
+struct KvFollowUpStore<'a, H>(&'a H);
+impl<H: Host> FollowUpStore for KvFollowUpStore<'_, H> {
+    fn load<'a>(&'a self, session_id: &'a str) -> HostFuture<'a, Result<Snapshot, HostError>> {
+        Box::pin(async move {
+            let host = self.0;
+            let request = KvGetReq {
+                namespace: NAMESPACE.to_owned(),
+                key: session_id.to_owned(),
+            };
+            let response: KvGetRes = call_json(host, services::STORAGE, "kv_get", &request).await?;
+            let mut state = match &response.value {
+                Some(value) => StoredState::deserialize(value)
+                    .map_err(|error| HostError::new("followups_decode", error.to_string()))?,
+                None => StoredState::default(),
+            };
+            if state.items.is_empty() {
+                state.paused = false;
+            }
+            Ok(Snapshot {
+                expected: response.value,
+                state,
+            })
+        })
     }
-    Ok(Snapshot {
-        expected: response.value,
-        state,
-    })
+    fn commit<'a>(
+        &'a self,
+        session_id: &'a str,
+        snapshot: Snapshot,
+    ) -> HostFuture<'a, Result<bool, HostError>> {
+        Box::pin(async move {
+            let host = self.0;
+            let request = KvComparePutReq {
+                expected: snapshot.expected,
+                write: KvPutReq {
+                    namespace: NAMESPACE.to_owned(),
+                    key: session_id.to_owned(),
+                    value: encode(&snapshot.state)?,
+                },
+            };
+            call_json(host, services::STORAGE, "kv_compare_put", &request).await
+        })
+    }
 }
-
-async fn commit(
-    host: &impl Host,
-    session_id: &str,
-    snapshot: Snapshot,
-) -> Result<bool, HostError> {
-    let request = KvComparePutReq {
-        expected: snapshot.expected,
-        write: KvPutReq {
-            namespace: NAMESPACE.to_owned(),
-            key: session_id.to_owned(),
-            value: encode(&snapshot.state)?,
-        },
-    };
-    call_json(host, services::STORAGE, "kv_compare_put", &request).await
-}
-
 fn conflict() -> HostError {
     HostError::new("queue_busy", "The follow-up queue changed. Please retry.")
 }
 
 fn response(session_id: &str, state: &StoredState, item_id: Option<String>) -> FollowUpApplyRes {
     FollowUpApplyRes {
+        rev: state.rev,
+        started: false,
+        already_dispatched: None,
         session_id: session_id.to_owned(),
         items: state.items.clone(),
         paused: state.paused,
@@ -109,6 +145,7 @@ pub(crate) async fn list<H: Host>(
 ) -> Result<FollowUpListRes, HostError> {
     let state = load(host, &request.session_id).await?.state;
     Ok(FollowUpListRes {
+        rev: state.rev,
         session_id: request.session_id,
         items: state.items,
         paused: state.paused,
@@ -123,16 +160,10 @@ pub(crate) async fn apply<H: Host>(
     for _ in 0..MAX_ATTEMPTS {
         let mut snapshot = load(host, &request.session_id).await?;
         let state = &mut snapshot.state;
-        let mut removed = None;
-        let item_id = apply_op(state, request.op.clone(), &mut removed)?;
-        if let Some(id) = &item_id {
-            target.reserve(state, id)?;
+        let result = state.apply(&request.session_id, request.op.clone(), &target)?;
+        if result.rev == state.rev {
+            return Ok(result);
         }
-        if state.items.is_empty() {
-            state.paused = false;
-        }
-        let mut result = response(&request.session_id, state, item_id);
-        result.removed = removed;
         if commit(host, &request.session_id, snapshot).await? {
             return target.dispatch(host, result).await;
         }
@@ -236,11 +267,12 @@ fn add_item(
 ) -> Result<Option<String>, HostError> {
     validate_body(&body, "empty_followup")?;
     state.next_id = state.next_id.saturating_add(1);
-    let id = id
+    let mut id = id
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| format!("fu-{}", state.next_id));
-    if state.items.iter().any(|item| item.id == id) {
-        return Err(HostError::new("id_exists", "follow-up id already exists"));
+    while state.items.iter().any(|item| item.id == id) {
+        state.next_id += 1;
+        id = format!("fu-{}", state.next_id);
     }
     let item = FollowUpItem {
         id: id.clone(),
@@ -266,6 +298,7 @@ fn edit_item(
     body: FollowUpBody,
 ) -> Result<Option<String>, HostError> {
     validate_body(&body, "empty_followup")?;
+    state.released.remove(&id);
     let item = find_mut(state, &id)?;
     item.content = body.content;
     item.images = body.images;
@@ -280,6 +313,7 @@ fn set_mode(
     mode: FollowUpMode,
 ) -> Result<Option<String>, HostError> {
     let index = find_index(state, &id)?;
+    state.released.remove(&id);
     state.items[index].mode = mode;
     state.items[index].delivery = FollowUpDelivery::Waiting;
     if mode == FollowUpMode::Interrupt {
@@ -315,7 +349,11 @@ fn remove_item(state: &mut StoredState, id: &str) -> Result<FollowUpItem, HostEr
 }
 
 fn validate_body(body: &FollowUpBody, code: &str) -> Result<(), HostError> {
-    if body.content.trim().is_empty() && body.images.is_empty() && body.audio.is_empty() && body.attachments.is_empty() {
+    if body.content.trim().is_empty()
+        && body.images.is_empty()
+        && body.audio.is_empty()
+        && body.attachments.is_empty()
+    {
         return Err(HostError::new(code, "follow-up message is empty"));
     }
     Ok(())
@@ -342,6 +380,13 @@ pub(crate) async fn take_next(
     session_id: &str,
 ) -> Result<Option<(FollowUpItem, LoopCheckpoint)>, HostError> {
     for _ in 0..MAX_ATTEMPTS {
+        if !load(host, session_id).await?.state.runnable() {
+            return Ok(None);
+        }
+        store::require_local(host, session_id).await?;
+        let Some(checkpoint) = store::load(host, session_id).await? else {
+            return Ok(None);
+        };
         let mut snapshot = load(host, session_id).await?;
         let state = &mut snapshot.state;
         if state.paused {
@@ -352,13 +397,12 @@ pub(crate) async fn take_next(
         }) else {
             return Ok(None);
         };
-        store::require_local(host, session_id).await?;
-        let Some(checkpoint) = store::load(host, session_id).await? else {
-            return Ok(None);
-        };
         let item = state.items.remove(index);
+        state.released.remove(&item.id);
         state.declined.remove(&item.id);
         if item.mode != FollowUpMode::Interrupt
+            && (host.followups().is_none()
+                || matches!(checkpoint.phase, LoopPhase::PendingApproval { .. }))
             && !matches!(checkpoint.phase, LoopPhase::Idle)
             && !crate::machine::terminal(&checkpoint.phase)
         {
@@ -405,4 +449,43 @@ pub(crate) async fn pause_pending(host: &impl Host, session_id: &str) -> Result<
         }
     }
     Err(conflict())
+}
+
+pub use steering::Target;
+impl StoredState {
+    pub fn runnable(&self) -> bool {
+        !self.paused
+            && self
+                .items
+                .iter()
+                .any(|it| it.mode != FollowUpMode::Hold && !self.in_flight.contains_key(&it.id))
+    }
+    pub fn apply(
+        &mut self,
+        sid: &str,
+        op: FollowUpOp,
+        target: &Target,
+    ) -> Result<FollowUpApplyRes, HostError> {
+        if let FollowUpOp::Add { id: Some(id), .. } = &op
+            && self.items.iter().any(|it| it.id == *id)
+        {
+            let mut res = response(sid, self, Some(id.clone()));
+            res.already_dispatched = Some(self.in_flight.contains_key(id));
+            return Ok(res);
+        }
+        let mut removed = None;
+        let id = apply_op(self, op, &mut removed)?;
+        if let Some(id) = &id {
+            target.reserve(self, id)?;
+        }
+        self.released
+            .retain(|id, _| self.items.iter().any(|it| it.id == *id));
+        if self.items.is_empty() {
+            self.paused = false;
+        }
+        let mut result = response(sid, self, id);
+        result.rev += 1;
+        result.removed = removed;
+        Ok(result)
+    }
 }

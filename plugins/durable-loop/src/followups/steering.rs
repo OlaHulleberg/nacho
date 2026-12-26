@@ -5,7 +5,7 @@ use nacho_contracts::llm::ChatMessage;
 use nacho_contracts::topics;
 use serde_json::json;
 
-pub(super) enum Target {
+pub enum Target {
     Other,
     Waiting,
     Local,
@@ -52,6 +52,7 @@ impl Target {
         let Self::External { turn_id, .. } = self else {
             return Ok(());
         };
+        state.released.remove(id);
         let already_declined = state.declined.get(id) == Some(turn_id);
         let item = find_mut(state, id)?;
         if !item.audio.is_empty() || already_declined {
@@ -64,7 +65,7 @@ impl Target {
         Ok(())
     }
 
-    pub(super) async fn dispatch(
+    pub(crate) async fn dispatch(
         &self,
         host: &impl Host,
         result: FollowUpApplyRes,
@@ -134,10 +135,7 @@ async fn rejected(
         .await;
     Ok(match outcome {
         Ok(value) => value["accepted"] == false,
-        Err(err) => matches!(
-            err.code.as_str(),
-            "unknown" | "unknown_method" | "service_not_found"
-        ),
+        Err(_) => true,
     })
 }
 
@@ -176,25 +174,19 @@ pub(crate) async fn receive(host: &impl Host, receipt: InputDelivery) -> Result<
     for _ in 0..MAX_ATTEMPTS {
         let mut snapshot = load(host, sid).await?;
         let state = &mut snapshot.state;
-        if state.in_flight.remove(&receipt.id) != Some(receipt.turn_id) {
+        let Some(item) = state.receipt(&receipt)? else {
             return Ok(());
-        }
-        let index = find_index(state, &receipt.id)?;
-        let mut item = state.items.remove(index);
-        if receipt.delivered {
-            state.declined.remove(&item.id);
-            state.recorded.push((receipt.turn_id, item.clone()));
-        } else {
-            item.delivery = FollowUpDelivery::Declined;
-            state.declined.insert(item.id.clone(), receipt.turn_id);
-            state.items.insert(index, item.clone());
-        }
+        };
         if !commit(host, sid, snapshot).await? {
             continue;
         }
         if receipt.delivered {
-            let mut payload =
-                attachments::user_payload(&item.content, &item.images, &item.audio, &item.attachments);
+            let mut payload = attachments::user_payload(
+                &item.content,
+                &item.images,
+                &item.audio,
+                &item.attachments,
+            );
             payload["steer_id"] = json!(item.id);
             payload["turn_id"] = json!(receipt.turn_id);
             store::append(host, sid, "user_message", payload).await?;
@@ -226,10 +218,15 @@ fn unlock(state: &mut StoredState, through: u64, mode: &Settlement) -> bool {
     let mut changed = false;
     for item in &mut state.items {
         if item.mode == FollowUpMode::Steer
-            && state.in_flight.get(&item.id).is_some_and(|turn| *turn <= through)
+            && state
+                .in_flight
+                .get(&item.id)
+                .is_some_and(|turn| *turn <= through)
         {
-            item.mode = FollowUpMode::Hold;
-            item.delivery = FollowUpDelivery::Unconfirmed;
+            if let Some(turn) = state.in_flight.get(&item.id) {
+                state.released.insert(item.id.clone(), *turn);
+            }
+            item.delivery = FollowUpDelivery::Waiting;
             changed = true;
         }
     }
@@ -241,8 +238,7 @@ fn unlock(state: &mut StoredState, through: u64, mode: &Settlement) -> bool {
         state.declined.retain(|_, turn| *turn > through);
         changed |= before_declined != state.declined.len();
         for item in &mut state.items {
-            if item.delivery == FollowUpDelivery::Declined
-                && !state.declined.contains_key(&item.id)
+            if item.delivery == FollowUpDelivery::Declined && !state.declined.contains_key(&item.id)
             {
                 item.delivery = FollowUpDelivery::Waiting;
                 changed = true;
@@ -301,6 +297,7 @@ pub(crate) async fn take_local(
                 return true;
             }
             state.declined.remove(&item.id);
+            state.released.remove(&item.id);
             messages.push(PreModelMessage {
                 automation: None,
                 content: item.content.clone(),
@@ -322,4 +319,39 @@ pub(crate) async fn take_local(
         }
     }
     Err(conflict())
+}
+
+impl StoredState {
+    pub fn settle_turn(&mut self, through: u64) -> bool {
+        unlock(self, through, &Settlement::Release)
+    }
+}
+
+impl StoredState {
+    pub fn receipt(&mut self, receipt: &InputDelivery) -> Result<Option<FollowUpItem>, HostError> {
+        let late = receipt.delivered
+            && !self.in_flight.contains_key(&receipt.id)
+            && self.released.get(&receipt.id) == Some(&receipt.turn_id)
+            && self
+                .items
+                .iter()
+                .any(|it| it.id == receipt.id && it.delivery == FollowUpDelivery::Waiting);
+        if !late && self.in_flight.get(&receipt.id) != Some(&receipt.turn_id) {
+            return Ok(None);
+        }
+        self.in_flight.remove(&receipt.id);
+        self.released.remove(&receipt.id);
+        let index = find_index(self, &receipt.id)?;
+        let mut item = self.items.remove(index);
+        if receipt.delivered {
+            self.declined.remove(&item.id);
+            self.recorded.push((receipt.turn_id, item.clone()));
+        } else {
+            item.delivery = FollowUpDelivery::Declined;
+            self.declined.insert(item.id.clone(), receipt.turn_id);
+            self.items.insert(index, item.clone());
+        }
+
+        Ok(Some(item))
+    }
 }

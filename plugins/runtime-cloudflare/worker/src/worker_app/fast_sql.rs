@@ -1,8 +1,7 @@
-use nacho_contracts::agent::{FollowUpItem, FollowUpListRes};
 use nacho_contracts::session::SessionMeta;
 use nacho_contracts::tools::TurnStatusRes;
 use nacho_kernel::KernelError;
-use serde::Deserialize;
+
 use serde_json::{Value, json};
 
 const MAX_ANCESTRY_DEPTH: usize = 16;
@@ -43,30 +42,6 @@ pub(crate) fn is_descendant_subagent(
         current_id = parent.to_owned();
     }
     Ok(false)
-}
-
-pub(crate) fn followups_read(
-    sql: &impl FastSql,
-    session_id: &str,
-) -> Result<FollowUpListRes, KernelError> {
-    #[derive(Default, Deserialize)]
-    struct StoredFollowUps {
-        #[serde(default)]
-        paused: bool,
-        #[serde(default)]
-        items: Vec<FollowUpItem>,
-    }
-    let stored = match sql.read_kv_json("loop_followups", session_id)? {
-        Some(value) => serde_json::from_value::<StoredFollowUps>(value)
-            .map_err(|err| KernelError::Serialization(err.to_string()))?,
-        None => StoredFollowUps::default(),
-    };
-    let paused = !stored.items.is_empty() && stored.paused;
-    Ok(FollowUpListRes {
-        session_id: session_id.to_owned(),
-        items: stored.items,
-        paused,
-    })
 }
 
 pub(crate) fn idle_turn_status(
@@ -249,22 +224,5 @@ mod tests {
         assert!(!is_descendant_subagent(&sql, "root", "top").unwrap());
         assert!(!is_descendant_subagent(&sql, "root", "missing").unwrap());
         assert!(!is_descendant_subagent(&sql, "root", "loop-a").unwrap());
-    }
-
-    #[test]
-    fn followups_read_clears_paused_when_empty_and_preserves_items() {
-        let sql = MemSql::default();
-        sql.insert(
-            "loop_followups",
-            "s1",
-            json!({"paused": true, "items": []}),
-        );
-        let empty = followups_read(&sql, "s1").unwrap();
-        assert!(!empty.paused);
-        assert!(empty.items.is_empty());
-
-        let missing = followups_read(&sql, "s2").unwrap();
-        assert_eq!(missing.session_id, "s2");
-        assert!(!missing.paused);
     }
 }

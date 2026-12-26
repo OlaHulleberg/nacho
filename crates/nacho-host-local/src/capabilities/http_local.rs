@@ -154,7 +154,7 @@ impl LocalHttpPlugin {
             log_http_server_error(&req.method, &req.url, status);
         }
         let mut headers = collect_headers(response.headers());
-        if !(200..300).contains(&status) {
+        if !(200..300).contains(&status) || (status == 202 && req.protocol == "nacho-turn") {
             let body = response.text().await.map_err(|err| {
                 log_http_failure(&req.method, &req.url, &err);
                 http_err(err)
@@ -620,6 +620,10 @@ impl StreamTracker {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum TurnFrame {
     Snapshot(snapshot::Snapshot),
+    Followups {
+        session_id: String,
+        state: Value,
+    },
     Done {
         #[serde(default)]
         seq: Option<u64>,
@@ -997,6 +1001,17 @@ async fn flush_pending(ctx: &Context, tracker: &mut StreamTracker) {
     }
 }
 
+async fn push_followups(ctx: &Context, id: &str, state: Value) -> Result<(), KernelError> {
+    if state["session_id"] == id {
+        ctx.emit(
+            nacho_contracts::topics::FOLLOWUPS_UPDATED,
+            Payload::json(&state)?,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 async fn flush_frames(
     ctx: &Context,
     tracker: &mut StreamTracker,
@@ -1010,6 +1025,9 @@ async fn flush_frames(
     };
     for frame in std::mem::take(&mut tracker.frames) {
         match frame {
+            TurnFrame::Followups { session_id, state } => {
+                push_followups(ctx, &session_id, state).await?
+            }
             TurnFrame::Snapshot(snapshot) => snapshot.apply(ctx, tracker, replay).await?,
             TurnFrame::Done { seq, has_children } => {
                 tracker.caught_up = seq.is_some_and(|done_seq| {

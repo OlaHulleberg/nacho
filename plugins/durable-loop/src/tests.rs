@@ -61,6 +61,7 @@ fn model_config() -> ModelConfig {
 
 fn request(max_steps: u32, step_budget: Option<u32>) -> RunTurnReq {
     RunTurnReq {
+        queue_if_busy: false,
         automation: None,
         agent: None,
         session_id: "session".to_owned(),

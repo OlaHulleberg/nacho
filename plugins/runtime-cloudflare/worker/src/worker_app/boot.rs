@@ -8,7 +8,6 @@ use nacho_acp_remote::AcpRemoteNativePlugin;
 use nacho_catalog_models_dev::CatalogModelsDevNativePlugin;
 use nacho_codemode::CodeModeNativePlugin;
 use nacho_commands::CommandsNativePlugin;
-use nacho_durable_loop::DurableLoopNativePlugin;
 use nacho_decisions::DecisionsNativePlugin;
 use nacho_github::GithubNativePlugin;
 use nacho_kernel::{BoxFuture, PluginInstance};
@@ -193,7 +192,7 @@ impl NachoSessionDo {
             Arc::new(WebSearchTavilyNativePlugin::new()),
             Arc::new(WebSearchNativePlugin::new()),
             Arc::new(CommandsNativePlugin::new()),
-            Arc::new(DurableLoopNativePlugin::new()),
+            self.turns.engine.clone(),
             Arc::new(orchestration),
             Arc::new(SwarmNativePlugin::with_spawner(move |fut| swarm_executor.spawn(fut))),
             Arc::new(ProvidersNativePlugin::new()),
@@ -330,6 +329,9 @@ impl NachoSessionDo {
         if self.role == Role::DeviceUi {
             let _ = crate::device_ui::register_status(&kernel).await;
             hydrate_session_providers(&kernel).await;
+        }
+        if self.role == Role::Session {
+            self.turns.recover_queues(&kernel)?;
         }
         tracing::debug!("cloud kernel booted");
         Ok(kernel)
