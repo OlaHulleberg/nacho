@@ -215,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn public_routes_block_credentials_and_internal_state() {
+    fn public_routes_block_credentials_and_private_services() {
         for (service, method) in [
             (services::FILE_STORE, "resolve_for_session"),
             (services::FILE_STORE, "read_bytes"),
@@ -234,6 +234,10 @@ mod tests {
                 "{service}.{method}"
             );
         }
+    }
+
+    #[test]
+    fn public_routes_block_internal_state() {
         for (method, input) in [
             (
                 "kv_get",
