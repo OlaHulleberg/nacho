@@ -64,6 +64,7 @@ pub(super) struct ToolResult {
 #[derive(Debug, Default)]
 pub(super) struct ToolIndex<'a> {
     image_results: BTreeMap<u64, &'a SessionEvent>,
+    attachment_results: BTreeMap<u64, attachments::Output>,
     revisions: BTreeMap<u64, BTreeMap<&'a str, &'a Value>>,
     streamed: BTreeMap<u64, String>,
     pub(super) results: BTreeMap<u64, ToolResult>,
@@ -628,7 +629,7 @@ fn apply_native_result<'a>(index: &mut ToolIndex<'a>, event: &'a SessionEvent, s
 
 fn collect_tools(events: &[SessionEvent]) -> ToolIndex<'_> {
     let mut index = ToolIndex::default();
-    let mut pending: BTreeMap<(&str, Option<&str>), u64> = BTreeMap::new();
+    let mut pending = BTreeMap::new();
     let mut used_ids: BTreeSet<&str> = BTreeSet::new();
     for event in events {
         let id = event_call_id(event);
@@ -642,29 +643,36 @@ fn collect_tools(events: &[SessionEvent]) -> ToolIndex<'_> {
                 if !id.is_empty() && pending.contains_key(&key) {
                     index.duplicate_calls.insert(event.seq);
                 } else if !id.is_empty() {
-                    pending.insert(key, event.seq);
+                    pending.insert(key, event);
                     if !used_ids.insert(id) {
                         index.duplicate_ids.insert(event.seq);
                     }
                 }
             }
-            "tool_update" | "tool_result" if event.payload["source"] == "external" => {
-                if let Some(&seq) = pending.get(&key) {
-                    apply_external_tool(&mut index, event, seq);
+            "assistant_attachment" => {
+                if let Some((seq, output)) =
+                    attachments::Output::match_call(event, pending.values().copied())
+                {
+                    index.attachment_results.insert(seq, output);
+                }
+            }
+            "tool_update" | "tool_result" if external => {
+                if let Some(call) = pending.get(&key) {
+                    apply_external_tool(&mut index, event, call.seq);
                     if event.kind == "tool_result" {
                         pending.remove(&key);
                     }
                 }
             }
             "tool_result" => {
-                if let Some(call_seq) = pending.remove(&key) {
-                    apply_native_result(&mut index, event, call_seq);
+                if let Some(call) = pending.remove(&key) {
+                    apply_native_result(&mut index, event, call.seq);
                 }
             }
             "cancelled" | "error" | "user_message" => {
-                for (_, call_seq) in std::mem::take(&mut pending) {
+                for (_, call) in std::mem::take(&mut pending) {
                     index.results.insert(
-                        call_seq,
+                        call.seq,
                         ToolResult {
                             stopped: event.kind == "cancelled",
                             ok: (event.kind != "cancelled").then_some(false),

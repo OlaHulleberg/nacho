@@ -314,6 +314,13 @@ pub(crate) async fn attach(
     let mut payload = encode(&file)?;
     payload["expires_at_ms"] = json!(expires);
     payload["session_id"] = json!(req.session_id);
+    if let Some(id) = request
+        .invocation
+        .as_ref()
+        .and_then(|inv| inv.call_id.as_ref())
+    {
+        payload["call_id"] = json!(id);
+    }
     let event = AppendEventReq {
         session_id: req.session_id,
         kind: "assistant_attachment".into(),

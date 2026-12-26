@@ -15,8 +15,8 @@ use crate::nodes::{self, Action, Dropdown};
 #[derive(Default)]
 pub(super) struct Outputs(Vec<Output>);
 
-#[derive(Deserialize)]
-struct Output {
+#[derive(Debug, Deserialize)]
+pub(super) struct Output {
     session_id: String,
     expires_at_ms: Option<u64>,
     #[serde(skip)]
@@ -25,20 +25,49 @@ struct Output {
     file: AttachmentRef,
 }
 
-impl Outputs {
-    pub(super) fn record(&mut self, event: &SessionEvent) {
-        let Ok(mut output) = Output::deserialize(&event.payload) else {
-            return;
-        };
+impl Output {
+    fn parse(event: &SessionEvent) -> Option<Self> {
+        let mut output = Self::deserialize(&event.payload).ok()?;
         output.timestamp_ms = super::timestamps::time(event);
         let file = &output.file;
-        if !output.session_id.is_empty()
+        (!output.session_id.is_empty()
             && !file.id.is_empty()
             && !file.name.trim().is_empty()
             && file.name.len() <= 200
             && !file.name.chars().any(char::is_control)
-            && file.size_bytes <= MAX_OUTPUT_FILE_BYTES
-            && !self.0.iter().any(|known| known.file.id == file.id)
+            && file.size_bytes <= MAX_OUTPUT_FILE_BYTES)
+            .then_some(output)
+    }
+
+    pub(super) fn match_call<'a>(
+        event: &SessionEvent,
+        pending: impl Iterator<Item = &'a SessionEvent>,
+    ) -> Option<(u64, Self)> {
+        let output = Self::parse(event)?;
+        let id = super::event_call_id(event);
+        let mut calls = pending.filter(|call| {
+            if super::tool_name(call) != "attach_file" {
+                return false;
+            }
+            if !id.is_empty() {
+                return super::event_call_id(call) == id;
+            }
+            super::arg_str(call, "path").and_then(|path| path.rsplit('/').next())
+                == Some(output.file.name.as_str())
+        });
+        let call = calls.next()?;
+        calls.next().is_none().then_some((call.seq, output))
+    }
+
+    pub(super) fn inline(&self, seq: u64) -> UiNode {
+        card(seq, self, Placement::Tool)
+    }
+}
+
+impl Outputs {
+    pub(super) fn record(&mut self, event: &SessionEvent) {
+        if let Some(output) = Output::parse(event)
+            && !self.0.iter().any(|known| known.file.id == output.file.id)
         {
             self.0.push(output);
         }
@@ -55,7 +84,11 @@ impl Outputs {
                 nodes::bold("Attachments", TextSize::Sm, UiTone::Muted),
             ],
         )];
-        children.extend(self.0.iter().map(|file| card(reply, file)));
+        children.extend(
+            self.0
+                .iter()
+                .map(|file| card(reply.seq, file, Placement::Reply)),
+        );
         Some(nodes::boxed(
             NodeStyle {
                 key: Some(format!("attachments-{}", reply.seq)),
@@ -79,7 +112,12 @@ pub(crate) fn size(bytes: u64) -> String {
     }
 }
 
-fn card(reply: &SessionEvent, output: &Output) -> UiNode {
+enum Placement {
+    Tool,
+    Reply,
+}
+
+fn card(seq: u64, output: &Output, placement: Placement) -> UiNode {
     let file = &output.file;
     let expired = output
         .expires_at_ms
@@ -89,17 +127,18 @@ fn card(reply: &SessionEvent, output: &Output) -> UiNode {
         "size_bytes": file.size_bytes, "mime_type": file.mime_type,
         "expires_at_ms": output.expires_at_ms
     });
-    let preview = thumbnail(reply.seq, file, expired, &payload);
+    let preview = thumbnail(seq, file, expired, &payload);
     let controls = if expired {
         nodes::icon("clock", 16, UiTone::Muted)
     } else {
-        actions(reply.seq, file, payload)
+        actions(seq, file, payload, placement)
     };
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
             align: Some(Align::Center),
             bg: Some(SurfaceBg::Card),
+            max_width: Some(440),
             hover_timestamp_ms: output.timestamp_ms,
             border: Some(BorderSide::All),
             gap: Some(10),
@@ -191,12 +230,19 @@ pub(crate) fn utc_date(timestamp_ms: u64) -> String {
     )
 }
 
-fn actions(seq: u64, file: &AttachmentRef, payload: Value) -> UiNode {
+fn actions(seq: u64, file: &AttachmentRef, payload: Value, placement: Placement) -> UiNode {
     let key = format!("{seq}-{}", file.id);
     let open = Action::new(&format!("open-{key}"), SERVICE, "open_download")
-        .variant(ButtonVariant::SplitPrimary)
         .label("Open")
-        .tooltip(&format!("Open {}", file.name))
+        .tooltip(&format!("Open {}", file.name));
+    if matches!(placement, Placement::Tool) {
+        return open
+            .variant(ButtonVariant::Primary)
+            .payload(payload)
+            .build();
+    }
+    let open = open
+        .variant(ButtonVariant::SplitPrimary)
         .payload(payload.clone())
         .build();
     let download = DropdownItem {
