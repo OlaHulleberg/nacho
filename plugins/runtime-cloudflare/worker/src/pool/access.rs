@@ -240,6 +240,15 @@ mod tests {
     }
 
     #[test]
+    fn public_routes_block_attachment_metadata() {
+        let namespace = crate::input_files::METADATA_NAMESPACE;
+        let read = json!({"namespace":namespace,"key":"x"});
+        let write = json!({"write":{"namespace":namespace}});
+        assert!(blocked(services::STORAGE, "kv_get", &read, false));
+        assert!(blocked(services::STORAGE, "kv_compare_put", &write, false));
+    }
+
+    #[test]
     fn public_routes_block_internal_state() {
         for (method, input) in [
             (
@@ -278,14 +287,6 @@ mod tests {
             ),
             ("kv_get", json!({"namespace":"workspace_pending","key":"x"})),
             ("kv_get", json!({"namespace":"loop_status","key":"x"})),
-            (
-                "kv_get",
-                json!({"namespace":crate::input_files::METADATA_NAMESPACE,"key":"x"}),
-            ),
-            (
-                "kv_compare_put",
-                json!({"write":{"namespace":crate::input_files::METADATA_NAMESPACE}}),
-            ),
         ] {
             assert!(
                 blocked(services::STORAGE, method, &input, false),
