@@ -221,14 +221,13 @@ pub(crate) async fn commit<H: Host>(
     host: &H,
     session_id: &str,
     changes: BTreeMap<String, String>,
-    deleted: Vec<String>,
+    deleted: BTreeSet<String>,
 ) -> Result<CommitReport, HostError> {
     let mut modified = Vec::with_capacity(changes.len());
     for (path, content) in &changes {
         write(host, session_id, path, content).await?;
         modified.push(path.clone());
     }
-    let deleted = deleted.into_iter().collect::<BTreeSet<_>>();
     for path in &deleted {
         remove(host, session_id, path).await?;
     }

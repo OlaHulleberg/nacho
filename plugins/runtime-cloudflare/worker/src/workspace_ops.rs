@@ -188,22 +188,43 @@ impl FingerprintCache {
 pub(crate) fn validate_commit_paths(
     files: &BTreeMap<String, String>,
     deleted_files: &[String],
-) -> Result<ExecWorkspaceRes, KernelError> {
-    let mut modified = Vec::with_capacity(files.len());
+) -> Result<(), KernelError> {
     for path in files.keys() {
         validate_workspace_path(path)?;
-        modified.push(path.clone());
     }
-    let mut deleted = Vec::with_capacity(deleted_files.len());
-    for path in deleted_files {
-        validate_workspace_path(path)?;
-        deleted.push(path.clone());
+    validate_workspace_paths(deleted_files)
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CommitAction {
+    Apply,
+    Unchanged,
+    Conflict,
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn sha256_hex(text: &str) -> String {
+    let mut hash = String::with_capacity(64);
+    for byte in Sha256::digest(text) {
+        let _ = write!(hash, "{byte:02x}");
     }
-    Ok(ExecWorkspaceRes {
-        modified,
-        deleted,
-        ..ExecWorkspaceRes::default()
-    })
+    hash
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) fn commit_action(
+    current: Option<&str>,
+    desired: Option<&str>,
+    expected: Option<&str>,
+) -> CommitAction {
+    if current == desired {
+        CommitAction::Unchanged
+    } else if current.map(sha256_hex).as_deref() == expected {
+        CommitAction::Apply
+    } else {
+        CommitAction::Conflict
+    }
 }
 
 fn slice_lines(content: &str, start: Option<u32>, end: Option<u32>) -> (String, u32) {
@@ -260,6 +281,20 @@ fn diff_counts(old_text: &str, new_text: &str) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guarded_commit_requires_matching_base_or_already_applied_change() {
+        use CommitAction::*;
+        let expected = Some("cae662172fd450bb0cd710a769079c05bfc5d8e35efa6576edc7d0377afdd4a2");
+        for desired in [Some("new"), None] {
+            assert_eq!(commit_action(Some("base"), desired, expected), Apply);
+            assert_eq!(commit_action(Some("other"), desired, expected), Conflict);
+            assert_eq!(commit_action(Some("other"), desired, None), Conflict);
+            assert_eq!(commit_action(desired, desired, expected), Unchanged);
+        }
+        assert_eq!(commit_action(None, Some("new"), None), Apply);
+        assert_eq!(commit_action(None, Some("new"), expected), Conflict);
+    }
 
     #[test]
     fn workspace_path_validation_rejects_traversal_and_absolute_paths() {

@@ -8,6 +8,7 @@ description = "Give agents a workspace to edit files and run code."
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+sha2 = "0.11"
 nacho-contracts = { path = "../../crates/nacho-contracts" }
 nacho-sdk = { path = "../../crates/nacho-sdk" }
 nacho-kernel = { path = "../../crates/nacho-kernel", optional = true }

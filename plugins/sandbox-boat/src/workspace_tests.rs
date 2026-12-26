@@ -480,3 +480,115 @@ fn fresh_copy_refuses_dirty_without_backup_and_preserves_backup_atomically() {
     assert_eq!(std::fs::read_to_string(backup.join("workspace/b.txt")).unwrap(), "dirty-b");
     assert!(backup.join("baseline.json").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn sync_changes_only_reports_changed_regular_text_and_real_deletions() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    let files = json!({
+        "keep":"same", "edit":"before", "remove":"gone", "binary":"text",
+        "link":"text", "dangling":"text", "oversized":"text"
+    });
+    let initial = initial_payload(Value::Null, files);
+    run_workspace(&root, &initial, &[]).unwrap();
+    for dir in [
+        "target",
+        ".git",
+        "node_modules",
+        "dist",
+        "build",
+        ".wrangler",
+    ] {
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("ignored"), "generated").unwrap();
+    }
+    for (path, target) in [("link", "keep"), ("dangling", "missing")] {
+        fs::remove_file(root.join(path)).unwrap();
+        symlink(target, root.join(path)).unwrap();
+    }
+    fs::write(root.join("binary"), b"x\0y").unwrap();
+    fs::write(root.join("oversized"), vec![b'x'; 512 * 1024 + 1]).unwrap();
+    fs::remove_file(root.join("remove")).unwrap();
+    fs::write(root.join("edit"), "after").unwrap();
+    fs::write(root.join("new"), "created").unwrap();
+    let delta = run_operation(&root, "sync_changes", &[]).unwrap();
+    assert_eq!(delta["revision"], digest_hex(&initial.to_string()));
+    assert_eq!(delta["files"], json!({"edit":"after","new":"created"}));
+    assert_eq!(delta["deleted_files"], json!(["remove"]));
+    let raw = fs::read(temp.path().join(".nacho-stat-cache.json")).unwrap();
+    let cache: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(cache["keep"][4], "$B");
+    assert!(cache["binary"][4]["binary"].is_string());
+    assert_eq!(run_operation(&root, "sync_changes", &[]).unwrap(), delta);
+}
+
+#[test]
+fn capped_changes_do_not_become_deletions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    let initial = initial_payload(Value::Null, json!({"a":"","b":"","c":"","d":"","e":""}));
+    run_workspace(&root, &initial, &[]).unwrap();
+    for name in ["a", "b", "c", "d", "e"] {
+        std::fs::write(root.join(name), vec![b'x'; 512 * 1024]).unwrap();
+    }
+    let delta = run_operation(&root, "sync_changes", &[]).unwrap();
+    assert_eq!(delta["files"].as_object().unwrap().len(), 4);
+    assert_eq!(delta["deleted_files"], json!([]));
+}
+
+#[test]
+fn baseline_only_verifies_disk_preserves_mtime_and_prunes_only_changed_cache_entries() {
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    let initial = initial_payload(Value::Null, json!({"a":"old","b":"same","c":"delete"}));
+    run_workspace(&root, &initial, &[]).unwrap();
+    run_operation(&root, "sync_changes", &[]).unwrap();
+    fs::write(root.join("a"), "after").unwrap();
+    let modified = || fs::metadata(root.join("a")).unwrap().modified().unwrap();
+    let before = modified();
+    let mut update = json!({
+        "initial":false,"hydration":null,"baseline_only":true,
+        "previous":digest_hex(&initial.to_string()),
+        "baseline_hashes":{"a":digest_hex("wrong")},"deleted":["c"]
+    });
+    let err = run_workspace(&root, &update, &[]).unwrap_err();
+    assert!(err.contains("Workspace conflict: a"));
+    update["baseline_hashes"]["a"] = json!(digest_hex("after"));
+    let err = run_workspace(&root, &update, &[]).unwrap_err();
+    assert!(err.contains("Workspace conflict: c"));
+    fs::remove_file(root.join("c")).unwrap();
+    run_workspace(&root, &update, &[]).unwrap();
+    assert_eq!(modified(), before);
+    let raw = fs::read(temp.path().join(".nacho-stat-cache.json")).unwrap();
+    let cache: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(cache["b"][4], "$B");
+    assert_eq!(cache.as_object().unwrap().len(), 1);
+    let delta = run_operation(&root, "sync_changes", &[]).unwrap();
+    assert_eq!(delta["files"], json!({}));
+    assert_eq!(delta["deleted_files"], json!([]));
+}
+
+#[test]
+fn baseline_only_rejects_even_a_provable_legacy_successor() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    let initial = initial_payload(Value::Null, json!({"a":"same"}));
+    run_workspace(&root, &initial, &[]).unwrap();
+    let mut update = json!({
+        "initial":false,"hydration":null,"baseline_only":true,
+        "previous":digest_hex(&initial.to_string()),
+        "baseline_hashes":{"a":digest_hex("same")},"deleted":[],
+        "files":{"a":"same"}
+    });
+    run_workspace(&root, &update, &[]).unwrap();
+    update["files"]["b"] = json!("other");
+    let err = run_workspace(&root, &update, &[]).unwrap_err();
+    assert!(err.contains("Missing or stale workspace baseline"));
+    assert!(!root.join("b").exists());
+}

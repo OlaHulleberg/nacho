@@ -209,6 +209,7 @@ impl Host for FakeHost {
 
 fn empty_exec() -> ExecResult {
     ExecResult {
+        workspace_committed: false,
         stdout: String::new(),
         stderr: String::new(),
         exit_code: 0,
@@ -252,4 +253,49 @@ fn run_rejects_unsafe_changes() {
     );
     let run = json!({"session_id": "s", "code": "print(1)"});
     assert!(call(&host, services::CODEMODE, "run", run).is_err());
+}
+
+#[test]
+fn committed_result_reports_paths_without_replaying_changes() -> Result<(), HostError> {
+    let host = FakeHost::default();
+    *host.exec.lock().unwrap_or_else(|e| e.into_inner()) = Some(ExecResult {
+        workspace_committed: true,
+        file_changes: BTreeMap::from([("a".into(), "old".into())]),
+        deleted_files: vec!["b".into()],
+        ..empty_exec()
+    });
+    let run = json!({"session_id":"s","code":"true"});
+    let result = call(&host, services::CODEMODE, "run", run)?;
+    assert_eq!(result["files_modified"], json!(["a"]));
+    assert_eq!(result["files_deleted"], json!(["b"]));
+    assert!(
+        host.store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn fallback_commit_only_accepts_matching_or_idempotent_changes() -> Result<(), HostError> {
+    let host = FakeHost::default();
+    let initial = json!({"session_id":"s","files":{"a":"edit","b":"edit","c":"same"}});
+    call(&host, services::WORKSPACE, "commit", initial)?;
+    let guarded = json!({
+        "session_id":"s","files":{"a":"vm","c":"same","d":"new"},
+        "deleted_files":["b","absent"],
+        "expected_hashes":{"a":null,"b":"stale","c":null,"d":null,"absent":"old"}
+    });
+    let report = call(&host, services::WORKSPACE, "commit", guarded)?;
+    assert_eq!(report["modified"], json!(["c", "d"]));
+    assert_eq!(report["deleted"], json!(["absent"]));
+    for path in ["a", "b"] {
+        let read = json!({"session_id":"s","path":path});
+        assert_eq!(
+            call(&host, services::WORKSPACE, "read_file", read)?["content"],
+            "edit"
+        );
+    }
+    Ok(())
 }

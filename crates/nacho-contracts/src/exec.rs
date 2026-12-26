@@ -75,6 +75,8 @@ fn default_timeout_ms() -> u64 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecResult {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_committed: bool,
     pub stdout: String,
     pub stderr: String,
     pub exit_code: i32,
@@ -119,6 +121,8 @@ pub struct CodeModeRunRes {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExecWorkspaceReq {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub expected_hashes: BTreeMap<String, Option<String>>,
     pub session_id: String,
     pub op: String,
     #[serde(default)]

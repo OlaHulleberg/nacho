@@ -14,6 +14,7 @@ use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde_json::{Value, json};
 
 mod cloud;
+mod post_exec;
 #[cfg(test)]
 mod sync_tests;
 
@@ -365,13 +366,18 @@ fn is_hot_retry_error(err: &HostError) -> bool {
     false
 }
 
+struct CommandOutput {
+    command: BoatCommandRes,
+    delta: post_exec::PostExecDelta,
+}
+
 async fn execute_in_lease<H: Host>(
     host: &H,
     cfg: &BoatConfig,
     session: &mut BoatSessionState,
     req: &SandboxExecReq,
     sandbox_id: &str,
-) -> Result<(BoatCommandRes, Option<PendingToolCall>), HostError> {
+) -> Result<(CommandOutput, Option<PendingToolCall>), HostError> {
     let git = git_access::begin(host, req, sandbox_id, session.generation).await?;
     let access = git.as_ref().map(|item| &item.res);
     let inner = run_workspace_command(host, cfg, session, req, access).await;
@@ -392,7 +398,7 @@ async fn run_workspace_command<H: Host>(
     session: &mut BoatSessionState,
     req: &SandboxExecReq,
     access: Option<&nacho_contracts::workspace_git::WorkspaceGitAccessRes>,
-) -> Result<BoatCommandRes, HostError> {
+) -> Result<CommandOutput, HostError> {
     let sandbox_id = session.sandbox_id.clone();
     let env = hydrate::merged_env(&req.env_vars, access);
     let inputs = crate::bootstrap::BootstrapInputs {
@@ -410,7 +416,11 @@ async fn run_workspace_command<H: Host>(
         "env": env,
         "timeoutSeconds": timeout_secs,
     });
-    client::run_command(host, cfg, &sandbox_id, cmd_body).await
+    let command = client::run_command(host, cfg, &sandbox_id, cmd_body).await?;
+    let delta = post_exec::post_exec_sync(host, cfg, session, req)
+        .await
+        .unwrap_or_default();
+    Ok(CommandOutput { command, delta })
 }
 
 fn helper_path_command(code: &str, env: &BTreeMap<String, String>) -> String {
@@ -439,10 +449,14 @@ fn build_exec_response(
     session_id: &str,
     cfg: &BoatConfig,
     session: &BoatSessionState,
-    cmd_res: BoatCommandRes,
+    output: CommandOutput,
     pending: Option<PendingToolCall>,
 ) -> Result<Value, HostError> {
     let machine = sizing::active_machine_type(session, cfg);
+    let CommandOutput {
+        command: cmd_res,
+        delta,
+    } = output;
     let usage = usage_delta(machine, &cmd_res);
     let result = ExecResult {
         stdout: cmd_res.stdout,
@@ -454,8 +468,9 @@ fn build_exec_response(
         exit_code: cmd_res
             .exit_code
             .unwrap_or(if cmd_res.timed_out { 124 } else { 0 }),
-        file_changes: BTreeMap::new(),
-        deleted_files: Vec::new(),
+        file_changes: delta.file_changes,
+        deleted_files: delta.deleted_files,
+        workspace_committed: delta.workspace_committed,
         backend_used: format!("boat-{machine}"),
         pending,
     };
