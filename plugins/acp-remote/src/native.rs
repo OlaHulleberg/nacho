@@ -73,6 +73,32 @@ impl Host for ContextHost {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn dispatch_cancel(ctx: Context, value: Value) {
+    let task = nacho_kernel::dispatch::in_plugin_scope(ID, async move {
+        api::forward_cancel(&ContextHost { ctx }, value).await;
+    });
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn(task);
+    } else {
+        let _ = std::thread::Builder::new().spawn(move || {
+            if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                runtime.block_on(task);
+            }
+        });
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn dispatch_cancel(ctx: Context, value: Value) {
+    wasm_bindgen_futures::spawn_local(async move {
+        api::forward_cancel(&ContextHost { ctx }, value).await;
+    });
+}
+
 impl PluginInstance for AcpRemoteNativePlugin {
     fn icon(&self) -> Option<&'static str> {
         Some(include_str!("../icon.svg"))
@@ -173,7 +199,7 @@ impl PluginInstance for AcpRemoteNativePlugin {
             if topic == topics::AGENT_CANCEL_REQUESTED
                 && let (Ok(ctx), Ok(value)) = (self.context(), request_json(&data))
             {
-                api::forward_cancel(&ContextHost { ctx }, value).await;
+                dispatch_cancel(ctx, value);
             }
             if topic != topics::AGENT_PRE_TURN {
                 return Ok(InterceptOutcome::Pass(data));

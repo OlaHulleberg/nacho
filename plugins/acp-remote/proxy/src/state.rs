@@ -1,9 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use nacho_contracts::acp_remote::{AcpMcpBinding, AcpProxyTurnReq};
+use nacho_contracts::agent::ExternalSteerReq;
+use tokio::time::Instant as SteerInstant;
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{Mutex, RwLock, Semaphore, oneshot};
 
@@ -148,6 +150,29 @@ fn max_warm_procs() -> usize {
 }
 
 impl SessionRecord {
+    fn reap_steers(&mut self) {
+        self.early.retain(|(at, _)| at.elapsed() < STEER_TTL);
+    }
+
+    fn steer(&mut self, req: ExternalSteerReq) -> bool {
+        if let Some(active) = self.active_turn.as_mut() {
+            return active.admit(req);
+        }
+        if req.answers.is_some() || self.last_turn.is_some_and(|id| req.turn_id <= id) {
+            return false;
+        }
+        self.reap_steers();
+        if self.early.iter().any(|(_, old)| old.turn_id == req.turn_id && old.id == req.id) {
+            return true;
+        }
+        if self.early.len() >= STEER_CAPACITY {
+            return false;
+        }
+        self.last_activity = Instant::now();
+        self.early.push_back((SteerInstant::now(), req));
+        true
+    }
+
     fn has_warm(&self) -> bool {
         self.warm_acp.is_some() || self.warm_cli.is_some() || self.warm_rpc.is_some()
     }
@@ -189,7 +214,35 @@ pub(crate) struct ActiveTurn {
     inbox: Option<crate::steering::Inbox>,
 }
 
+const MAX_SESSIONS_FOR_EARLY_STEER: usize = 256;
+const STEER_CAPACITY: usize = 16;
+const STEER_TTL: Duration = Duration::from_secs(10);
+
+impl ActiveTurn {
+    fn admit(&mut self, req: ExternalSteerReq) -> bool {
+        if self.turn_id != req.turn_id || self.cancel_tx.is_none() {
+            return false;
+        }
+        if let Some(answers) = &req.answers
+            && !self.questions.accepts(&req.id, answers)
+        {
+            return false;
+        }
+        if self.admitted.contains(&req.id) {
+            return true;
+        }
+        let id = req.id.clone();
+        if self.steering.try_send(req).is_err() {
+            return false;
+        }
+        self.admitted.insert(id);
+        true
+    }
+}
+
 pub(crate) struct SessionRecord {
+    early: VecDeque<(SteerInstant, ExternalSteerReq)>,
+    last_turn: Option<u64>,
     pub external_session_id: Option<String>,
     pub idle_timeout: Duration,
     pub last_activity: Instant,
@@ -476,15 +529,21 @@ impl ProxyState {
         }
         entry.last_activity = Instant::now();
         entry.active_mcp = req.mcp.clone();
-        let (steering, inbox) = tokio::sync::mpsc::channel(16);
-        entry.active_turn = Some(ActiveTurn {
+        let (steering, inbox) = tokio::sync::mpsc::channel(STEER_CAPACITY);
+        let mut active = ActiveTurn {
             turn_id: req.turn_id,
             cancel_tx: Some(cancel_tx),
             steering,
             admitted: HashSet::new(),
             questions: Default::default(),
             inbox: Some(inbox),
-        });
+        };
+        entry.reap_steers();
+        for (_, input) in entry.early.drain(..) {
+            active.admit(input);
+        }
+        entry.last_turn = Some(req.turn_id);
+        entry.active_turn = Some(active);
         access
     }
 
@@ -568,31 +627,18 @@ impl ProxyState {
             .then(|| turn.questions.clone())
     }
 
-    pub(crate) async fn steer(&self, req: nacho_contracts::agent::ExternalSteerReq) -> bool {
+    pub(crate) async fn steer(&self, req: ExternalSteerReq) -> bool {
         let mut sessions = self.sessions.lock().await;
-        let Some(active) = sessions
-            .get_mut(&req.session_id)
-            .and_then(|s| s.active_turn.as_mut())
-        else {
-            return false;
+        let entry = match sessions.get_mut(&req.session_id) {
+            Some(entry) => entry,
+            None => {
+                if req.answers.is_some() || sessions.len() >= MAX_SESSIONS_FOR_EARLY_STEER {
+                    return false;
+                }
+                sessions.entry(req.session_id.clone()).or_insert_with(|| new_record(STEER_TTL))
+            }
         };
-        if active.turn_id != req.turn_id || active.cancel_tx.is_none() {
-            return false;
-        }
-        if let Some(answers) = &req.answers
-            && !active.questions.accepts(&req.id, answers)
-        {
-            return false;
-        }
-        if active.admitted.contains(&req.id) {
-            return true;
-        }
-        let id = req.id.clone();
-        if active.steering.try_send(req).is_err() {
-            return false;
-        }
-        active.admitted.insert(id);
-        true
+        entry.steer(req)
     }
 
     pub(crate) async fn cancel_session(&self, session_id: &str, turn_id: Option<u64>) -> bool {
@@ -612,6 +658,7 @@ impl ProxyState {
         let mut guard = self.sessions.lock().await;
         self.command_jobs.remove_session(session_id);
         let mut entry = guard.remove(session_id)?;
+        entry.early.clear();
         if let Some(active) = entry.active_turn.as_mut()
             && let Some(tx) = active.cancel_tx.take()
         {
@@ -644,6 +691,7 @@ impl ProxyState {
         self.command_jobs.reap(now);
         let mut guard = self.sessions.lock().await;
         guard.retain(|_, rec| {
+            rec.reap_steers();
             rec.active_turn.is_some() || now.duration_since(rec.last_activity) < rec.idle_timeout
         });
         let empty = guard.is_empty();
@@ -734,6 +782,8 @@ fn new_record(idle_timeout: Duration) -> SessionRecord {
         external_session_id: None,
         idle_timeout,
         last_activity: Instant::now(),
+        early: Default::default(),
+        last_turn: None,
         active_turn: None,
         active_mcp: None,
         warm_acp: None,

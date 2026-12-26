@@ -54,6 +54,7 @@ struct FakeHost {
     stream_queue: Mutex<Vec<Result<HttpResponse, HostError>>>,
     recover_terminal: Mutex<bool>,
     operation_responses: Mutex<Vec<Result<HttpResponse, HostError>>>,
+    last_control: Mutex<Option<nacho_contracts::http::HttpRequest>>,
     http_requests: Mutex<Vec<(String, Option<Value>)>>,
     models_response: Mutex<Option<HttpResponse>>,
     models_batch_response: Mutex<Option<HttpResponse>>,
@@ -289,7 +290,7 @@ impl FakeHost {
         assert_eq!(req.method, "POST");
         assert_eq!(req.headers["authorization"], "Bearer proxy-secret");
         encode(&HttpResponse {
-            status: 200,
+            status: if req.url.starts_with("https://expired.example.com") { 401 } else { 200 },
             headers: BTreeMap::new(),
             body: r#"{"accepted":true}"#.into(),
         })
@@ -298,6 +299,9 @@ impl FakeHost {
     fn handle_http_request(&self, input: Value) -> Result<Value, HostError> {
         let req: nacho_contracts::http::HttpRequest = serde_json::from_value(input).unwrap();
         self.record_http_request(&req);
+        if req.url.ends_with("/cancel") || req.url.ends_with("/steer") {
+            *self.last_control.lock().unwrap() = Some(req.clone());
+        }
         if let Some(res) = self.queued_operation_response(&req.url) {
             return res;
         }
@@ -781,6 +785,7 @@ mod complete;
 mod agent_only;
 mod events;
 mod ownership;
+mod controls;
 
 #[test]
 fn resume_recovery_refreshes_stale_ephemeral_endpoint_without_replaying_turn() {
