@@ -13,7 +13,7 @@ use nacho_contracts::runtime::{
 };
 use nacho_contracts::services;
 use nacho_contracts::session::{
-    CheckpointGetReq, CheckpointGetRes, GetEventsReq, GetEventsRes,
+    CheckpointGetReq, CheckpointGetRes, GetEventsRes,
 };
 use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
 use serde_json::{Value, json};
@@ -1073,6 +1073,9 @@ pub(crate) async fn run_session_turn<H: Host>(
     match call_json::<_, _, TurnRes>(host, services::RUNTIMES, "run_turn", &request).await {
         Ok(turn) => Ok(turn),
         Err(error) if service_unavailable(&error) => {
+            if let Some(fut) = host.run_local_turn(request.clone()) {
+                return fut.await;
+            }
             call_json(host, services::LOOP, "run_turn", &request).await
         }
         Err(error) => Err(error),
@@ -1111,12 +1114,15 @@ pub(crate) async fn try_is_session_running<H: Host>(
     .map(|res| res.running)
 }
 
+const SUMMARY_TAIL_LIMIT: usize = 64;
+
 pub(crate) async fn latest_summary<H: Host>(host: &H, session_id: &str) -> Option<String> {
-    let req = GetEventsReq {
-        session_id: session_id.to_owned(),
-        after_seq: 0,
-        limit: None,
-    };
+    let req = json!({
+        "session_id": session_id,
+        "after_seq": 0,
+        "before_seq": u64::MAX,
+        "limit": SUMMARY_TAIL_LIMIT,
+    });
     let res: GetEventsRes = call_json(host, services::SESSION, "get_events", &req)
         .await
         .ok()?;

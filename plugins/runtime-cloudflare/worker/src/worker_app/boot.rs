@@ -99,6 +99,8 @@ fn ui_plugins() -> Plugins {
 
 struct WorkerExecutor {
     state: SendWrapper<Arc<State>>,
+    kernel: Kernel,
+    turns: turns::TurnHost,
 }
 
 impl BackgroundExecutor for WorkerExecutor {
@@ -115,6 +117,22 @@ impl BackgroundExecutor for WorkerExecutor {
 
     fn now_ms(&self) -> u64 {
         js_sys::Date::now() as u64
+    }
+
+    fn run_local_turn(
+        &self,
+        request: nacho_contracts::agent::RunTurnReq,
+    ) -> Option<BoxFuture<'static, Result<nacho_contracts::agent::TurnRes, KernelError>>> {
+        let turns = self.turns.clone();
+        let kernel = self.kernel.clone();
+        Some(Box::pin(async move {
+            let session_id = request.session_id.clone();
+            let payload = Payload::json(&request)?;
+            let output = turns
+                .run_logical_turn(&kernel, &session_id, "run_turn", payload)
+                .await?;
+            output.parse_json()
+        }))
     }
 }
 
@@ -145,6 +163,8 @@ impl NachoSessionDo {
     fn session_plugins(&self, kernel: &Kernel) -> Plugins {
         let executor: Arc<dyn BackgroundExecutor> = Arc::new(WorkerExecutor {
             state: SendWrapper::new(self.state.clone()),
+            kernel: kernel.clone(),
+            turns: self.turns.clone(),
         });
         let swarm_executor = executor.clone();
         let orchestration = if self.role == Role::Session {

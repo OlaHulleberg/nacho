@@ -551,6 +551,7 @@ pub struct NachoSessionDo {
     fast_tables_ready: std::cell::Cell<bool>,
     last_turn: Rc<std::cell::Cell<Option<u64>>>,
     vfs_tracker_ready: std::cell::Cell<bool>,
+    orchestration_recovered: std::cell::Cell<bool>,
     origin: Arc<std::sync::OnceLock<String>>,
     automations: Arc<nacho_automations::AutomationsNativePlugin>,
     kernel: std::cell::OnceCell<Kernel>,
@@ -1436,6 +1437,7 @@ impl DurableObject for NachoSessionDo {
             fast_tables_ready: Default::default(),
             last_turn: last_turn.clone(),
             vfs_tracker_ready: std::cell::Cell::new(false),
+            orchestration_recovered: std::cell::Cell::new(false),
             origin,
             automations,
             kernel: std::cell::OnceCell::new(),
@@ -1511,22 +1513,24 @@ impl DurableObject for NachoSessionDo {
             (Vec::new(), outcome.timers)
         };
         let recovering = role == Role::Session;
+        let recover_orch =
+            recovering && !self.orchestration_recovered.replace(true);
         let intents = if recovering {
             record_resume_timers(&sql, &resume_timers, now)
                 .map_err(|error| worker::Error::RustError(error.to_string()))?
         } else {
             Vec::new()
         };
-        if !timers.is_empty() || !intents.is_empty() || recovering {
+        if !timers.is_empty() || !intents.is_empty() || recover_orch {
             let kernel = self
                 .load_kernel(true)
                 .await
                 .map_err(|e| worker::Error::RustError(e.to_string()))?;
             self.spawn_resume_tasks(kernel.clone(), sql.clone(), intents)
                 .await;
-            if !timers.is_empty() || recovering {
+            if !timers.is_empty() || recover_orch {
                 self.state
-                    .wait_until(run_alarm_timers(kernel, timers, recovering));
+                    .wait_until(run_alarm_timers(kernel, timers, recover_orch));
             }
         }
         if role == Role::Pool && outcome.idle_maintenance {

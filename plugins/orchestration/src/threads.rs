@@ -228,6 +228,13 @@ async fn launch_local_thread<H: Host>(
     })
 }
 
+pub(crate) async fn validate_thread_turn<H: Host>(
+    host: &H,
+    request: &ExecuteThreadTurnReq,
+) -> Result<(), HostError> {
+    resolve_thread_model(host, request).await.map(|_| ())
+}
+
 pub(crate) async fn execute_thread_turn<H: Host>(
     host: &H,
     mut request: ExecuteThreadTurnReq,
@@ -391,14 +398,46 @@ pub(crate) async fn read_thread<H: Host>(
         after_seq: request.after_seq,
         limit: Some(request.limit.unwrap_or(50).min(200)),
     };
-    let events_res: GetEventsRes =
+    let mut events_res: GetEventsRes =
         call_json(host, services::SESSION, "get_events", &events_req).await?;
+    sanitize_thread_events(&mut events_res.events);
     let running = runtime::is_session_running(host, &request.thread_id).await;
     Ok(ReadThreadRes {
         session: session_res.session,
         events: events_res.events,
         running,
     })
+}
+
+const MAX_INLINE_BASE64_BYTES: usize = 1024;
+
+fn sanitize_thread_events(events: &mut [nacho_contracts::session::SessionEvent]) {
+    for event in events {
+        redact_inline_media(&mut event.payload);
+    }
+}
+
+fn redact_inline_media(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                if matches!(key.as_str(), "data_base64" | "bytes_base64")
+                    && let Some(raw) = val.as_str()
+                    && raw.len() > MAX_INLINE_BASE64_BYTES
+                {
+                    *val = Value::String(format!("[omitted {key}: {} bytes]", raw.len()));
+                } else {
+                    redact_inline_media(val);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_inline_media(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub(crate) async fn set_thread_archived<H: Host>(
