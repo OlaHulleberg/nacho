@@ -10,6 +10,14 @@ use nacho_gpui::{UiBackend, UiFuture};
 
 struct Mobile(UiTransport);
 
+async fn drain(transport: &UiTransport) {
+    match transport {
+        UiTransport::InProcess { kernel } => kernel.drain_events().await,
+        #[cfg(feature = "desktop")]
+        UiTransport::Remote { .. } => unreachable!(),
+    }
+}
+
 impl UiBackend for Mobile {
     fn client_context(&self, viewport: UiViewport) -> UiClientContext {
         UiClientContext {
@@ -37,7 +45,11 @@ impl UiBackend for Mobile {
         req: UiActionReq,
         client: UiClientContext,
     ) -> UiFuture<'_, UiActionRes> {
-        UiBackend::dispatch_ui_action(&self.0, req, client)
+        Box::pin(async move {
+            let result = UiBackend::dispatch_ui_action(&self.0, req, client).await?;
+            drain(&self.0).await;
+            Ok(result)
+        })
     }
 }
 
@@ -77,11 +89,7 @@ fn mount(cx: &mut TestAppContext) -> (Entity<Phone>, &mut VisualTestContext) {
             payload: json!({}),
         };
         assert!(backend.dispatch_ui_action(&action).await.unwrap().ok);
-        match &backend {
-            UiTransport::InProcess { kernel } => kernel.drain_events().await,
-            #[cfg(feature = "desktop")]
-            UiTransport::Remote { .. } => unreachable!(),
-        }
+        drain(&backend).await;
         backend
     })));
     cx.update(|cx| {
