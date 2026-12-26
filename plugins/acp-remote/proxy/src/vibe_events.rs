@@ -163,7 +163,7 @@ impl Projection {
             "turn/started" if p["turn"]["id"] == self.turn => turn::status(tx, "Thinking..."),
             "turn/steered" | "turn/completed" | "turn/started" => {}
             "turn/queueUpdated" => turn::activity(tx, "queue", &p["queue"]),
-            "session/statsUpdated" => self.stats(p),
+            "session/statsUpdated" => self.stats(tx, p),
             "session/childSessionUpdated" => turn::activity(tx, "subagent", &p["childSession"]),
             "artifacts/created" | "artifacts/updated" | "artifacts/dismissed" => turn::activity(
                 tx,
@@ -380,8 +380,21 @@ impl Projection {
             .tool(tx, entry["toolCallId"].as_str().unwrap_or(id), patch);
     }
 
-    fn stats(&mut self, p: &Value) {
+    fn stats(&mut self, tx: &Events, p: &Value) {
         let s = &p["stats"];
+        let used = s["contextTokens"]
+            .as_u64()
+            .or_else(|| self.session.session["contextUsage"]["totalTokens"].as_u64());
+        let previous = (
+            self.usage["context_used"].as_u64(),
+            self.usage["context_window"].as_u64(),
+        );
+        let window = p["contextWindow"].as_u64().or(previous.1);
+        if let Some(tokens) = used
+            && previous != (used, window)
+        {
+            turn::context(tx, tokens, window);
+        }
         let last = json!({"input_tokens":s["lastTurnPromptTokens"],"output_tokens":s["lastTurnCompletionTokens"],
             "cached_input_tokens":s["lastTurnCachedTokens"]});
         let total = json!({"inputTokens":s["sessionPromptTokens"],"outputTokens":s["sessionCompletionTokens"],
@@ -395,8 +408,8 @@ impl Projection {
         } else {
             last
         };
-        self.usage["context_used"] = s["contextTokens"].clone();
-        self.usage["context_window"] = p["contextWindow"].clone();
+        self.usage["context_used"] = json!(used);
+        self.usage["context_window"] = json!(window);
     }
 
     pub fn finish(mut self, tx: &Events, t: &Value) -> (Session, Reply) {

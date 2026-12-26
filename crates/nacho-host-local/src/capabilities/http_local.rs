@@ -512,6 +512,7 @@ impl StreamTracker {
         }
         if let Some(
             kind @ ("assistant_message"
+            | "context_updated"
             | "reasoning_summary"
             | "agent_activity"
             | "tool_call"
@@ -1310,6 +1311,7 @@ mod tests {
             json!({"type":"delta","text":"wrong"}),
             json!({"type":"assistant_snapshot","text":""}),
             json!({"type":"delta","text":"café ☀"}),
+            json!({"type":"context_updated","event_kind":"context_updated","prompt_tokens":42}),
             json!({"type":"tool_call","source":"session_mcp"}),
         ] {
             let mut frame = value;
@@ -1331,7 +1333,8 @@ mod tests {
                 "agent_activity",
                 "assistant_message",
                 "tool_call",
-                "tool_result"
+                "tool_result",
+                "context_updated"
             ]
         );
         assert_eq!(tracker.pending_segments[1].payload["text"], "good");

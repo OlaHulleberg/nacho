@@ -377,25 +377,49 @@ fn format_context_usage(tokens: u64, window: Option<u64>) -> String {
     }
 }
 
-fn resolve_context_label(loaded: &LoadedEvents, fallback: String) -> String {
-    loaded
-        .latest_context()
-        .map_or(fallback, |(tokens, window)| format_context_usage(tokens, window))
+fn resolve_context_label(
+    live: Option<(u64, Option<u64>)>,
+    (tokens, window): (Option<u64>, Option<u64>),
+) -> String {
+    if let Some((used, limit)) = live {
+        return format_context_usage(used, limit.or(window));
+    }
+    tokens.map_or_else(
+        || "Enter to send".into(),
+        |used| format_context_usage(used, window),
+    )
 }
 
-async fn context_label<H: Host>(host: &H, sid: Option<&str>) -> String {
-    let Some(id) = sid else { return "0% context".into() };
+async fn context_label<H: Host>(host: &H, sid: Option<&str>) -> (Option<u64>, Option<u64>) {
+    let Some(id) = sid else {
+        return (Some(0), None);
+    };
     let Ok(data) = host
         .call(services::SESSION, "get_checkpoint", json!({"session_id": id}))
         .await
     else {
-        return "Enter to send".into();
+        return (None, None);
     };
     let checkpoint = &data["checkpoint"];
-    let Some(tokens) = checkpoint["prompt_usage"]["prompt_tokens"].as_u64() else {
-        return "Enter to send".into();
-    };
-    format_context_usage(tokens, checkpoint["context_window"].as_u64())
+    (
+        checkpoint["prompt_usage"]["prompt_tokens"].as_u64(),
+        checkpoint["context_window"].as_u64(),
+    )
+}
+
+#[test]
+fn live_context_uses_checkpoint_window_until_harness_reports_one() {
+    let baseline = (Some(10), Some(100));
+    assert_eq!(
+        resolve_context_label(Some((20, None)), baseline),
+        "20% context"
+    );
+    assert_eq!(
+        resolve_context_label(Some((20, Some(50))), baseline),
+        "40% context"
+    );
+    assert_eq!(resolve_context_label(None, baseline), "10% context");
+    assert_eq!(resolve_context_label(None, (None, None)), "Enter to send");
 }
 
 struct StageInputs {
@@ -495,7 +519,7 @@ async fn load_stage_inputs<H: Host>(
     } else {
         TurnStatus::default()
     };
-    let context = resolve_context_label(&loaded_events, context);
+    let context = resolve_context_label(loaded_events.latest_context(), context);
     let (task_views, expanded_groups) = match preloaded {
         Some(pair) => pair,
         None => {

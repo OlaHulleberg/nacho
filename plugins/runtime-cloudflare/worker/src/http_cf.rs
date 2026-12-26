@@ -446,18 +446,7 @@ async fn capture_frame(ctx: &Context, sid: &str, value: &Value, state: &mut Prox
         Some("reasoning_summary") => state.status.reasoning.clear(),
         _ => {}
     }
-    if let Some(
-        kind @ ("assistant_message"
-        | "reasoning_summary"
-        | "agent_activity"
-        | "tool_call"
-        | "tool_update"
-        | "tool_result"
-        | "compacted"
-        | "compaction_failed"
-        | "compaction_cancelled"),
-    ) = value["event_kind"].as_str()
-    {
+    if let Some(kind) = crate::stream_cf::proxy_event_kind(value) {
         append_segment(ctx, sid, kind, value.clone()).await;
     }
     if let Some(detail) = state.status.apply(value) {

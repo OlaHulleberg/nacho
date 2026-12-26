@@ -110,6 +110,10 @@ pub fn unknown(tx: &Events, name: &str) {
     }
 }
 
+pub fn context(tx: &Events, prompt_tokens: u64, context_window: Option<u64>) {
+    let _ = tx.send(json!({"type":"context_updated","prompt_tokens":prompt_tokens,"context_window":context_window}));
+}
+
 pub fn usage(frames: &mut mpsc::UnboundedReceiver<Value>) -> Option<TokenUsage> {
     let mut usage = None;
     while let Ok(frame) = frames.try_recv() {

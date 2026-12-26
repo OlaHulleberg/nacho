@@ -155,3 +155,36 @@ async fn verify_lookup(http: &reqwest::Client, lookup: String, first: &[Value]) 
         &first[..first.len() - 1]
     );
 }
+
+#[tokio::test]
+async fn context_only_replays_after_restart_without_starting_a_draft() {
+    use crate::operations::{Entry, Operations};
+    use tokio::sync::{mpsc, watch};
+    let dir = std::env::temp_dir().join(crate::state::random_hex_secret().unwrap());
+    let store = Operations::temporary(&dir).unwrap();
+    let req = super::mock_acp_turn_req("sid", "agent", "python3", vec![]);
+    let id = "context".to_owned();
+    let Entry::New(stream) = store.access(id.clone(), Some(&req)).await.unwrap() else {
+        panic!("missing writer")
+    };
+    let forwarder = crate::replay::Forwarder::new(Some((id.clone(), stream)), store, &req);
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (out, mut live) = mpsc::unbounded_channel();
+    crate::turn::context(&tx, 12, None);
+    drop(tx);
+    let draft = forwarder.run(rx, watch::channel(0).0, out).await;
+    assert!(draft.finish(Err("lost".into())).is_err());
+    let frame = live.try_recv().unwrap();
+    assert_eq!(frame["event_kind"], "context_updated");
+    assert_eq!(frame["operation_id"], id);
+    assert_eq!(frame["seq"], 1);
+    assert_eq!(frame["turn_id"], req.turn_id);
+    let store = Operations::temporary(&dir).unwrap();
+    let Entry::Terminal(receipt, replay) = store.access(id, Some(&req)).await.unwrap() else {
+        panic!("turn resubmitted")
+    };
+    assert_eq!(replay, [frame]);
+    assert!(receipt["stop_reason"].is_null());
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -236,3 +236,22 @@ fn resumed_session_totals_establish_cost_and_token_baselines_independently() {
         0.5
     );
 }
+
+#[test]
+fn replay_projects_context_without_billing() {
+    let host = FakeHost::default();
+    let frame = json!({"type":"context_updated","event_kind":"context_updated","operation_id":"op",
+        "seq":1,"prompt_tokens":42,"context_window":100,"input_tokens":42});
+    let empty = json!({"type":"context_updated","prompt_tokens":0,"context_window":0});
+    let body = format!(
+        "data: {frame}\n\ndata: {empty}\n\ndata: {{\"type\":\"done\",\"answer\":\"ok\"}}\n\n"
+    );
+    let result = block_on(parse_and_emit_sse(&host, &context(1), &body)).unwrap();
+    assert_eq!(result.prompt_tokens, Some(42));
+    assert_eq!(result.context_window, Some(100));
+    assert!(host.emitted_data.lock().unwrap().is_empty());
+    assert_eq!(
+        host.appended.lock().unwrap()[0],
+        json!({"session_id":"s","kind":"context_updated","payload":frame})
+    );
+}

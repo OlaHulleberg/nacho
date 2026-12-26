@@ -4895,7 +4895,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
@@ -5062,7 +5062,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-gpui"
-version = "0.1.44"
+version = "0.1.45"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -5485,7 +5485,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.82"
+version = "0.1.83"
 dependencies = [
  "getrandom 0.4.4",
  "nacho-contracts",

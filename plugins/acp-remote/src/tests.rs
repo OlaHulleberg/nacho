@@ -35,6 +35,7 @@ struct FakeHost {
     pool_projection: Mutex<Value>,
     pool_error: Mutex<Option<HostError>>,
     kv: Mutex<BTreeMap<(String, String), Value>>,
+    appended: Mutex<Vec<Value>>,
     emitted: Mutex<Vec<String>>,
     emitted_data: Mutex<Vec<(String, Value)>>,
     preset: Mutex<Option<nacho_contracts::providers::ProviderPreset>>,
@@ -494,6 +495,10 @@ impl Host for FakeHost {
             self.remote_calls.lock().unwrap().push(method.to_owned());
         }
         let out = match (service, method) {
+            (services::SESSION, "append_event") => {
+                self.appended.lock().unwrap().push(input);
+                Ok(Value::Null)
+            }
             (services::RUNTIMES, "pool_operation") => self.pool_operation(input),
             (services::RUNTIMES, "acp_grant") => self.warm_grant(input),
             (services::RUNTIMES, "acp_release") => {

@@ -99,3 +99,14 @@ fn followups_reach_active_and_passive_subscribers_and_reconnect() {
         state
     );
 }
+
+#[test]
+fn proxy_context_updates_keep_live_drafts() {
+    let mut channel = Channel::default();
+    channel.apply_delta("s", "partial", false);
+    let frame = json!({"event_kind":"context_updated","type":"context_updated","prompt_tokens":18});
+    let kind = proxy_event_kind(&frame).unwrap();
+    assert_eq!(kind, "context_updated");
+    channel.apply_event("s", &json!({"kind":kind,"payload":frame}), true);
+    assert_eq!(channel.drafts["s"], "partial");
+}
