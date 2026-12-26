@@ -61,10 +61,12 @@ impl CfExecRouterPlugin {
     async fn transfer_local(&self, req: &Request, root: &str) -> Result<Payload, KernelError> {
         let t = &req.transfer;
         let caller = self.workspace_session_id(&req.caller).await;
-        let (source, target) = match t.direction {
-            Direction::Push => (&caller, &t.thread_id),
-            Direction::Pull => (&t.thread_id, &caller),
-        };
+        let (source, target) = crate::transfer_objects::local_endpoints(
+            t.direction,
+            t.source,
+            (&req.caller, &caller),
+            &t.thread_id,
+        );
         let bucket = self.env.bucket("NACHO_STORAGE").map_err(|_| denied())?;
         let object = self.export(source, t, root).await?;
         let result = self.import(root, target, &t.destination, &object).await;
@@ -115,6 +117,21 @@ impl CfExecRouterPlugin {
         }
     }
 
+    async fn ensure_container(&self, target: &str) -> Result<(), KernelError> {
+        let hydration =
+            read_kv::<nacho_contracts::exec::RepoHydration>(&self.sql, "repo_hydration", target)?;
+        let init = json!({"session_id":target, "backend":"container","language":"shell",
+            "code":":","workspace_deferred":true,"hydration":hydration,"timeout_ms":120000});
+        let ready = handle_exec(self, Payload::json(&init)?).await?;
+        if ready.exit_code != 0 {
+            return Err(plugin_err(
+                "sandbox_unavailable",
+                "Could not hydrate target sandbox",
+            ));
+        }
+        Ok(())
+    }
+
     async fn export(
         &self,
         id: &str,
@@ -123,6 +140,9 @@ impl CfExecRouterPlugin {
     ) -> Result<OutputObject, KernelError> {
         if t.source == TransferSource::Output {
             return self.output_object(id, &t.source_path, object_owner);
+        }
+        if t.source == TransferSource::Container {
+            self.ensure_container(id).await?;
         }
         let input = json!({"session_id":id,"path":t.source_path,
             "container":t.source == TransferSource::Container});
@@ -165,17 +185,7 @@ impl CfExecRouterPlugin {
         object: &OutputObject,
     ) -> Result<(), KernelError> {
         self.check_object(object_owner, object)?;
-        let hydration =
-            read_kv::<nacho_contracts::exec::RepoHydration>(&self.sql, "repo_hydration", target)?;
-        let init = json!({"session_id":target, "backend":"container","language":"shell",
-            "code":":","workspace_deferred":true,"hydration":hydration,"timeout_ms":120000});
-        let ready = handle_exec(self, Payload::json(&init)?).await?;
-        if ready.exit_code != 0 {
-            return Err(plugin_err(
-                "sandbox_unavailable",
-                "Could not hydrate target sandbox",
-            ));
-        }
+        self.ensure_container(target).await?;
         let mut body = json!({"session_id":target,"path":path,"object":object});
         match sandbox_service(self, target).await?.as_deref() {
             Some("service.sandbox.cloudflare") | None => {

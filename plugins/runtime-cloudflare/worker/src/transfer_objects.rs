@@ -1,6 +1,20 @@
 use nacho_contracts::file_store::{MAX_OUTPUT_FILE_BYTES, OutputObject};
 use nacho_contracts::session::SessionMeta;
+use nacho_orchestration::{Direction, TransferSource};
 use serde_json::Value;
+
+pub(crate) fn local_endpoints<'a>(
+    direction: Direction,
+    source: TransferSource,
+    (caller_logical, caller_workspace): (&'a str, &'a str),
+    child: &'a str,
+) -> (&'a str, &'a str) {
+    match (direction, source) {
+        (Direction::Push, TransferSource::Output) => (caller_logical, child),
+        (Direction::Push, _) => (caller_workspace, child),
+        (Direction::Pull, _) => (child, caller_workspace),
+    }
+}
 
 pub(crate) fn isolated_child(
     target: &SessionMeta,
@@ -51,6 +65,37 @@ mod tests {
         child.archived = true;
         assert!(!isolated_child(&child, "parent", "child", "child"));
         Ok(())
+    }
+
+    #[test]
+    fn shared_parent_pushing_output_uses_logical_session_and_container_uses_workspace() {
+        assert_eq!(
+            local_endpoints(
+                Direction::Push,
+                TransferSource::Output,
+                ("sub-shared", "root"),
+                "sub-sandbox",
+            ),
+            ("sub-shared", "sub-sandbox")
+        );
+        assert_eq!(
+            local_endpoints(
+                Direction::Push,
+                TransferSource::Container,
+                ("sub-shared", "root"),
+                "sub-sandbox",
+            ),
+            ("root", "sub-sandbox")
+        );
+        assert_eq!(
+            local_endpoints(
+                Direction::Pull,
+                TransferSource::Output,
+                ("sub-shared", "root"),
+                "sub-sandbox",
+            ),
+            ("sub-sandbox", "root")
+        );
     }
 
     #[test]

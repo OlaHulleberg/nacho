@@ -439,14 +439,44 @@ impl WorkspaceGitPlugin {
         }
     }
 
+    fn resolve_info_binding(
+        &self,
+        db: &Db,
+        req: &WorkspaceGitInfoReq,
+    ) -> Result<Option<BindingRow>, GitError> {
+        let session = req.session_id.trim();
+        if !session.is_empty() {
+            if let Some(binding) = db.load_binding_for_workspace(session)? {
+                return Ok(Some(binding));
+            }
+            let sql = self.state.storage().sql();
+            let workspace = read_kv::<Value>(&sql, "orchestration_workspace", session)
+                .ok()
+                .flatten()
+                .and_then(|value| {
+                    value["root_session_id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                });
+            if let Some(workspace) = workspace
+                && workspace != session
+                && let Some(binding) = db.load_binding_for_workspace(&workspace)?
+            {
+                return Ok(Some(binding));
+            }
+        }
+        let root = req.root_session_id.trim();
+        if !root.is_empty() && root != session {
+            return db.load_binding_for_workspace(root);
+        }
+        Ok(None)
+    }
+
     async fn info(&self, req: WorkspaceGitInfoReq) -> Result<WorkspaceGitInfoRes, GitError> {
         let db = self.db();
-        let session = if req.session_id.trim().is_empty() {
-            req.root_session_id.as_str()
-        } else {
-            req.session_id.as_str()
-        };
-        let Some(binding) = db.load_binding_for_workspace(session)? else {
+        let Some(binding) = self.resolve_info_binding(&db, &req)? else {
             return Ok(WorkspaceGitInfoRes::default());
         };
         let rt = self.fetch_runtime_auth().await;
@@ -457,7 +487,7 @@ impl WorkspaceGitPlugin {
         let _ = ensure_tables(&sql);
         let hydration: Option<nacho_contracts::exec::RepoHydration> =
             read_kv(&sql, "repo_hydration", &binding.workspace_session_id)
-                .or_else(|_| read_kv(&sql, "repo_hydration", session))
+                .or_else(|_| read_kv(&sql, "repo_hydration", &binding.session_id))
                 .ok()
                 .flatten();
         let remote_url = self
