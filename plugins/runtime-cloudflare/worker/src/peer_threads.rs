@@ -16,7 +16,7 @@ use nacho_contracts::agent::{LoopCheckpoint, RunTurnReq};
 #[cfg(target_arch = "wasm32")]
 use nacho_contracts::orchestration::{
     LaunchThreadRes, ReadThreadReq, ReadThreadRes, SendThreadRes, SetThreadArchivedReq,
-    SetThreadArchivedRes, WaitThreadReq, WaitThreadRes,
+    SetThreadArchivedRes, ThreadActivity, WaitThreadReq, WaitThreadRes,
 };
 #[cfg(target_arch = "wasm32")]
 use nacho_contracts::providers::ResolveModelRes;
@@ -505,8 +505,7 @@ impl PeerThreads for CfPeerThreads {
                     summary_truncated: false,
                     thread_id: req.thread_id,
                     settled: true,
-                    running: false,
-                    active_children: 0,
+                    activity: ThreadActivity::default(),
                     summary: None,
                 });
             }
@@ -933,8 +932,7 @@ async fn handle_wait(ctx: &InternalContext<'_>, mut req: WaitThreadReq) -> Resul
             summary_truncated: false,
             thread_id: req.thread_id,
             settled: true,
-            running: false,
-            active_children: 0,
+            activity: ThreadActivity::default(),
             summary: None,
         }));
     }
@@ -949,8 +947,10 @@ async fn handle_wait(ctx: &InternalContext<'_>, mut req: WaitThreadReq) -> Resul
             ),
             thread_id: req.thread_id,
             settled: false,
-            running: true,
-            active_children: 0,
+            activity: ThreadActivity {
+                running: true,
+                active_children: 0,
+            },
             summary,
         }));
     };

@@ -315,10 +315,16 @@ pub struct WaitThreadRes {
     pub summary_truncated: bool,
     pub thread_id: String,
     pub settled: bool,
-    pub running: bool,
-    pub active_children: usize,
+    #[serde(flatten)]
+    pub activity: ThreadActivity,
     #[serde(default)]
     pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ThreadActivity {
+    pub running: bool,
+    pub active_children: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

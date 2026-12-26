@@ -2,7 +2,7 @@ use nacho_contracts::agent::{AgentSource, TurnRes};
 use nacho_contracts::llm::{PermissionMode, ReasoningEffort};
 use nacho_contracts::orchestration::{
     LaunchThreadReq, LaunchThreadRes, ReadThreadReq, ReadThreadRes, SendThreadReq, SendThreadRes,
-    SetThreadArchivedReq, SetThreadArchivedRes, ThreadSendMode, WaitThreadReq,
+    SetThreadArchivedReq, SetThreadArchivedRes, ThreadActivity, ThreadSendMode, WaitThreadReq,
     WaitThreadRes,
 };
 use nacho_contracts::session::{
@@ -599,19 +599,7 @@ pub(crate) async fn wait_thread<H: Host>(
             0
         };
         if !running && active_children == 0 {
-            let mut summary = runtime::latest_summary(host, &request.thread_id).await;
-            return Ok(WaitThreadRes {
-                summary_truncated: limits::cap_summary(
-                    &mut summary,
-                    request.full,
-                    request.max_chars,
-                ),
-                thread_id: request.thread_id,
-                settled: true,
-                running: false,
-                active_children: 0,
-                summary,
-            });
+            break;
         }
         host.sleep_ms(POLL_INTERVAL_MS).await;
     }
@@ -619,9 +607,11 @@ pub(crate) async fn wait_thread<H: Host>(
     Ok(WaitThreadRes {
         summary_truncated: limits::cap_summary(&mut summary, request.full, request.max_chars),
         thread_id: request.thread_id,
-        settled: false,
-        running,
-        active_children,
+        settled: !running && active_children == 0,
+        activity: ThreadActivity {
+            running,
+            active_children,
+        },
         summary,
     })
 }
