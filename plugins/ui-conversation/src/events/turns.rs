@@ -1,5 +1,5 @@
 use nacho_contracts::session::SessionEvent;
-use nacho_contracts::ui::{NodeStyle, UiNode, UiTone};
+use nacho_contracts::ui::{LabelHandoff, NodeStyle, UiNode, UiTone};
 
 use super::{timestamps, tool_icons, tools};
 
@@ -90,24 +90,34 @@ pub(super) fn failure(payload: &serde_json::Value) -> (&'static str, UiTone) {
     (title, UiTone::Warning)
 }
 
-pub(super) fn fold(
+pub(super) fn finish(
     items: &mut Vec<UiNode>,
     turn: &[SessionEvent],
-    end: &SessionEvent,
+    end: Option<&SessionEvent>,
     reply_at: Option<usize>,
+    settled: bool,
 ) {
-    let Some(start) = turn.first() else {
+    let Some(start) = turn.first().filter(|e| e.kind == "user_message") else {
         return;
     };
-    if start.kind != "user_message" || items.len() < 2 || super::has_active_tool(items) {
+    let count = end.and(reply_at).unwrap_or(items.len());
+    if count == 0 {
         return;
     }
+    let id = format!("turn-work-{}-{}", start.session_id, start.seq);
+    if !settled {
+        mark_steps(&mut items[..count], &id);
+        return;
+    }
+    let Some(end) = end.filter(|_| !super::has_active_tool(items)) else {
+        return;
+    };
     let Some(at) = reply_at.filter(|at| *at > 0 && *at < items.len()) else {
         return;
     };
     let reply = items.split_off(at);
     let work = UiNode::Collapsible {
-        id: format!("turn-work-{}-{}", start.session_id, start.seq),
+        id,
         title: elapsed(start, end).map_or_else(
             || "Worked".into(),
             |ms| format!("Worked for {}", duration(ms)),
@@ -130,6 +140,26 @@ pub(super) fn fold(
     items.extend(reply);
 }
 
+fn mark_steps(steps: &mut [UiNode], id: &str) {
+    for (index, node) in steps.iter_mut().enumerate() {
+        let marker = Some(Box::new(LabelHandoff {
+            target_id: id.to_owned(),
+            duration_ms: 260,
+        }));
+        if let UiNode::Box { style, .. } = node {
+            style.key.get_or_insert_with(|| format!("{id}-step-{index}"));
+            style.label_handoff = marker;
+        } else {
+            let style = NodeStyle {
+                key: Some(format!("{id}-step-{index}")),
+                label_handoff: marker,
+                ..Default::default()
+            };
+            *node = crate::nodes::boxed(style, vec![node.clone()]);
+        }
+    }
+}
+
 fn elapsed(start: &SessionEvent, end: &SessionEvent) -> Option<u64> {
     timestamps::time(end)?.checked_sub(timestamps::time(start)?)
 }
@@ -142,7 +172,7 @@ fn duration(ms: u64) -> String {
         let tenths = (ms + 50) / 100;
         return format!("{}s", tenths as f64 / 10.0);
     }
-    let total = ms.saturating_add(500) / 1000;
+    let total = ms / 1000;
     match (total / 3600, total / 60 % 60, total % 60) {
         (0, 0, s) => format!("{s}s"),
         (0, m, s) => format!("{m}m {s}s"),

@@ -1948,6 +1948,39 @@ button {
   font-weight: 500;
 }
 
+.n-coll[data-folding] {
+  position: relative;
+  overflow: clip;
+  padding-bottom: var(--fold-space);
+}
+
+.n-coll[data-folding] > .n-coll-head > .n-coll-left {
+  opacity: var(--fold-in);
+  translate: 0 calc((1 - var(--fold-in)) * 5px);
+}
+
+.n-coll[data-folding] > .n-coll-head .n-coll-chevron {
+  transition: none;
+  transform: rotate(calc(var(--fold-turn) * 90deg));
+}
+
+.n-fold-rows {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: var(--fold-out);
+  translate: 0 calc((var(--fold-out) - 1) * 5px);
+}
+
+.n-fold-rows > * {
+  position: absolute;
+  width: 100%;
+}
+
+.n-fold-rows .n-anim {
+  animation: none;
+}
+
 .n-coll-sub {
   color: var(--nacho-muted);
 }

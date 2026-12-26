@@ -303,7 +303,8 @@ async fn verify_pending(
     assert_eq!(draft.matches("\"id\":\"user-pending\"").count(), 1);
     assert_eq!(draft.matches("\"id\":\"composer-preview-text\"").count(), 1);
     assert!(draft.contains("\"key\":\"user-turn-pending\""));
-    assert!(draft.contains(PROMPT) && draft.contains("Starting..."));
+    assert!(draft.contains(PROMPT) && draft.contains("Working…"));
+    assert!(draft.contains("conversation-activity"));
     assert_eq!(read(kernel, "loop_pending_user").await?["prompt"], PROMPT);
     let transcript = call(
         kernel,
@@ -332,6 +333,30 @@ async fn verify_user(
     Ok(())
 }
 
+async fn verify_thinking(
+    kernel: &Kernel,
+    rx: &mut broadcast::Receiver<RpcNotification>,
+    tx: &mpsc::Sender<Value>,
+    version: &mut u64,
+) -> Result<()> {
+    for (detail, label) in [
+        ("Thinking...", "Thinking..."),
+        ("Thinking: Choosing colors", "Choosing colors"),
+    ] {
+        tx.send(json!({
+            "type":"status",
+            "status":{"session_id":SID,"running":true,"step":1,"detail":detail}
+        }))
+        .await?;
+        notification(rx, topics::UI_UPDATED, "status").await?;
+        let live = update(kernel, version).await?;
+        assert!(live.contains("conversation-activity"));
+        let expected = format!("\"label\":\"{label}\"");
+        assert_eq!(live.matches(&expected).count(), 1);
+    }
+    Ok(())
+}
+
 async fn verify_stream(
     kernel: &Kernel,
     rx: &mut broadcast::Receiver<RpcNotification>,
@@ -339,12 +364,15 @@ async fn verify_stream(
     version: &mut u64,
     followups: mpsc::Receiver<FollowUp>,
 ) -> Result<()> {
+    verify_thinking(kernel, rx, tx, version).await?;
     for (delta, text) in [("gold", "gold"), (" sky", "gold sky")] {
         tx.send(json!({"type":"delta","delta":delta})).await?;
         notification(rx, topics::AGENT_DELTA, "").await?;
         notification(rx, topics::UI_UPDATED, "stream").await?;
         let live = update(kernel, version).await?;
         assert!(live.contains("assistant-live-stream"));
+        assert!(live.contains("conversation-activity"));
+        assert!(!live.contains("\"label\":\"Choosing colors\""));
         assert!(live.contains("\"key\":\"reply-live\""));
         assert!(live.contains(&format!("\"content\":\"{text}\"")));
     }
@@ -367,6 +395,7 @@ async fn verify_command(
     notification(rx, topics::UI_UPDATED, "stream_event").await?;
     let running = update(kernel, version).await?;
     assert!(running.contains("$ echo hello"));
+    assert!(running.contains("conversation-activity"));
     verify_command_chunks(kernel, rx, tx, version).await?;
     verify_command_result(kernel, rx, tx, version).await
 }
@@ -455,14 +484,18 @@ async fn verify_stream_title(
     Ok(())
 }
 
-async fn verify_finish(kernel: &Kernel, version: &mut u64) -> Result<()> {
-    let final_view = update(kernel, version).await?;
+fn assert_finished_view(final_view: &str) {
+    assert!(!final_view.contains("conversation-activity"));
     assert!(final_view.contains("\"key\":\"reply-4\""));
     assert_eq!(final_view.matches("\"id\":\"user-").count(), 1);
     assert!(final_view.contains("\"id\":\"assistant-4\"") && final_view.contains("gold sky"));
     assert!(
         !final_view.contains("assistant-live-stream") && !final_view.contains("exec-live-stream")
     );
+}
+
+async fn verify_finish(kernel: &Kernel, version: &mut u64) -> Result<()> {
+    assert_finished_view(&update(kernel, version).await?);
     assert!(read(kernel, "loop_pending_user").await?.is_null());
     assert!(!send(kernel.clone(), "reject this turn").await?.ok);
     assert!(!update(kernel, version).await?.contains("reject this turn"));

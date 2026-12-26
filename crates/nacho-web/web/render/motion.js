@@ -1,3 +1,5 @@
+import { captureLabels } from "./handoff.js";
+
 /**
  * @typedef {import("../types.js").UiNode} UiNode
  * @typedef {import("../types.js").UiActionReq} UiActionReq
@@ -154,7 +156,9 @@ function move(el, x, y, duration, crossing) {
  * @param {Window} win
  */
 export function capturePositions(container, action, win) {
-  if (win.matchMedia("(prefers-reduced-motion: reduce)").matches) return null;
+  const preference = win.matchMedia("(prefers-reduced-motion: reduce)");
+  if (preference.matches) return null;
+  const handoff = captureLabels(container, win, preference);
   const before = targets(container).map((target) => ({ ...target, rect: target.measure.getBoundingClientRect() }));
   return () => {
     const after = targets(container);
@@ -180,6 +184,7 @@ export function capturePositions(container, action, win) {
       const crossing = y < 0 && rising.has(parent) && Boolean(parent?.hasAttribute("data-reorder"));
       move(el, x, y, duration, crossing);
     }
+    handoff();
   };
 }
 

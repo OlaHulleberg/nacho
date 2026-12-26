@@ -41,6 +41,9 @@ pub(crate) async fn surface_with_frame<H: Host>(
             (node, Some(cached))
         }
     };
+    if frame.is_none() {
+        chat::clock::stop(host).await;
+    }
     Ok((wrap_surface(root), frame))
 }
 

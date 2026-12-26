@@ -1,3 +1,5 @@
+mod activity;
+pub(crate) mod clock;
 mod compact;
 mod composer;
 pub(crate) mod followups;
@@ -592,6 +594,7 @@ pub(crate) async fn stage_with_frame_info_preloaded<H: Host>(
         composer_top: extras.composer_top,
         drawer_nodes: extras.drawer_nodes,
     });
+    clock::sync(host, activity::clock(&frame).as_ref()).await;
     Ok((node, frame, info))
 }
 
@@ -812,12 +815,19 @@ pub(crate) fn assemble_stage_from_frame(frame: &CachedChatFrame) -> UiNode {
     if let Some(row) = &frame.banner {
         main.push(row.clone());
     }
+    let tail = frame
+        .live
+        .markdown
+        .as_deref()
+        .map(live_draft)
+        .or_else(|| activity::thinking(frame));
     let mut body = vec![stream(
         frame.session_id.as_deref(),
         frame.history.with_output(&frame.live.exec),
-        &frame.live,
+        tail,
         frame.earliest_older_seq,
     )];
+    body.extend(activity::row(frame));
     body.extend(frame.dock.iter().cloned());
     main.push(nodes::boxed(NodeStyle { flex_grow: Some(1), ..Default::default() }, body));
     nodes::stage(vec![
@@ -1386,30 +1396,27 @@ fn right_actions(git: &GitStatusRes, drawer_open: bool) -> UiNode {
 
 
 fn preview_stream(session_id: Option<&str>) -> UiNode {
-    let live = LiveDraftState {
-        phase: LivePhase::Running,
-        detail: Some("Starting...".to_owned()),
-        markdown: None,
-        exec: ExecStreams::default(),
-    };
-    stream(session_id, vec![events::preview_message()], &live, None)
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            flex_grow: Some(1),
+            ..Default::default()
+        },
+        vec![
+            stream(session_id, vec![events::preview_message()], None, None),
+            activity::starting(),
+        ],
+    )
 }
 
 fn stream(
     session_id: Option<&str>,
     mut children: Vec<UiNode>,
-    live: &LiveDraftState,
+    tail: Option<UiNode>,
     earliest_older_seq: Option<u64>,
 ) -> UiNode {
-    let mut live_items = Vec::new();
-    if let Some(text) = live.markdown.as_deref() {
-        live_items.push(live_draft(text));
-    }
-    if live.phase == LivePhase::Running && !events::has_active_tool(&children) {
-        live_items.push(running_row(live.markdown.is_some(), live.detail.as_deref()));
-    }
-    if !live_items.is_empty() {
-        append_live_items(&mut children, live_items);
+    if let Some(item) = tail {
+        append_live_item(&mut children, item);
     }
     key_messages(&mut children);
     if let Some(before_seq) = earliest_older_seq {
@@ -1486,7 +1493,7 @@ fn key_messages(history: &mut [UiNode]) {
     }
 }
 
-fn append_live_items(children: &mut Vec<UiNode>, live_items: Vec<UiNode>) {
+fn append_live_item(children: &mut Vec<UiNode>, item: UiNode) {
     if let Some(UiNode::Box {
         style,
         children: last_children,
@@ -1494,7 +1501,7 @@ fn append_live_items(children: &mut Vec<UiNode>, live_items: Vec<UiNode>) {
         && style.gap == Some(6)
         && style.hover_group.is_none()
     {
-        last_children.extend(live_items);
+        last_children.push(item);
         return;
     }
     children.push(nodes::boxed(
@@ -1503,7 +1510,7 @@ fn append_live_items(children: &mut Vec<UiNode>, live_items: Vec<UiNode>) {
             gap: Some(6),
             ..NodeStyle::default()
         },
-        live_items,
+        vec![item],
     ));
 }
 
@@ -1524,21 +1531,6 @@ fn live_draft(text: &str) -> UiNode {
             stream_smooth: true,
         }],
     )
-}
-
-fn running_row(streaming: bool, detail: Option<&str>) -> UiNode {
-    let label = if streaming {
-        "Streaming..."
-    } else {
-        detail
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Thinking...")
-    };
-    UiNode::Spinner {
-        label: Some(label.to_owned()),
-        size: None,
-    }
 }
 
 fn dock(composer: ComposerData<'_>, composer_top: Vec<UiNode>) -> UiNode {

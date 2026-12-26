@@ -701,7 +701,7 @@ impl ProxyStatusState {
 
     fn apply_thinking(&mut self, val: &Value) -> Option<String> {
         if val.get("kind").and_then(Value::as_str) == Some("raw") {
-            return None;
+            return Some("Thinking...".to_owned());
         }
         let delta = val.get("detail").and_then(Value::as_str)?;
         if delta.is_empty() {
@@ -714,7 +714,7 @@ impl ProxyStatusState {
         } else {
             self.reasoning.push_str(delta);
         }
-        proxy_reasoning_label(&self.reasoning)
+        proxy_reasoning_label(&self.reasoning).map(|label| format!("Thinking: {label}"))
     }
 }
 
@@ -1317,6 +1317,20 @@ mod tests {
             ]
         );
         assert_eq!(tracker.pending_segments[1].payload["text"], "good");
+    }
+
+    #[test]
+    fn proxy_thinking_is_identifiable_without_exposing_raw_text() {
+        let mut state = ProxyStatusState::default();
+        let raw = json!({"type":"thinking","kind":"raw","detail":"hidden"});
+        assert_eq!(state.apply(&raw).as_deref(), Some("Thinking..."));
+        assert!(state.reasoning.is_empty());
+        let summary = json!({"type":"thinking","kind":"summary","detail":"Checking types"});
+        assert_eq!(state.apply(&summary).as_deref(), Some("Thinking: Checking types"));
+        assert_eq!(state.reasoning, "Checking types");
+        let tool = json!({"type":"tool_call","tool":"run_command"});
+        assert_eq!(state.apply(&tool).as_deref(), Some("Running command..."));
+        assert!(state.reasoning.is_empty());
     }
 
     async fn spawn_redirect_pair() -> (u16, tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {

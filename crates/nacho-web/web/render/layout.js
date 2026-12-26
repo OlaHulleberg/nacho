@@ -685,6 +685,10 @@ function renderBox(node, ctx) {
   const role = ctx.layout.roles.get(node);
   const children = node.children ?? [];
   const first = children[0];
+  if (style.label_handoff) {
+    styled.attrs["data-handoff-to"] = style.label_handoff.target_id;
+    styled.attrs["data-handoff-ms"] = String(style.label_handoff.duration_ms);
+  }
   if (style.position?.kind === "relative" && first?.type === "box" && first.style?.position?.kind === "absolute" && first.children?.[0]?.type === "image") {
     styled.classes.push("n-illustrated");
   }
