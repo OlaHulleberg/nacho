@@ -5062,7 +5062,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-gpui"
-version = "0.1.47"
+version = "0.1.48"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -5350,7 +5350,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.76"
+version = "0.1.77"
 dependencies = [
  "base64 0.23.1",
  "flate2",
