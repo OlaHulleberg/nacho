@@ -35,5 +35,6 @@ pub use transfer::{Direction, FileTransfer, TransferSource};
 pub use native::{BackgroundExecutor, OrchestrationNativePlugin, PeerThreads};
 #[cfg(feature = "native")]
 pub use peer::{ListThreadsReq, ListThreadsRes, PeerLaunchReq, PeerSendReq, ThreadEntry};
-#[cfg(feature = "native")]
-pub use threads::sanitize_thread_events;
+
+pub mod limits;
+pub use limits::sanitize_thread_events;

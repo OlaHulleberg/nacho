@@ -24,8 +24,8 @@ use nacho_contracts::providers::ResolveModelRes;
 use nacho_contracts::services;
 #[cfg(target_arch = "wasm32")]
 use nacho_contracts::session::{
-    CheckpointGetReq, CheckpointGetRes, CreateSessionReq, GetEventsReq, GetEventsRes,
-    GetSessionReq, GetSessionRes, SessionMeta,
+    CheckpointGetReq, CheckpointGetRes, CreateSessionReq, GetEventsRes, GetSessionReq,
+    GetSessionRes, SessionMeta,
 };
 #[cfg(target_arch = "wasm32")]
 use nacho_kernel::{BoxFuture, Kernel, Payload};
@@ -426,6 +426,7 @@ impl PeerThreads for CfPeerThreads {
             let client = CfPeerThreads { state, env, origin };
             if client.is_self_object(&req.thread_id)? {
                 return Ok(ReadThreadRes {
+                    page: Default::default(),
                     session: None,
                     events: Vec::new(),
                     running: false,
@@ -501,6 +502,7 @@ impl PeerThreads for CfPeerThreads {
             let client = CfPeerThreads { state, env, origin };
             if client.is_self_object(&req.thread_id)? {
                 return Ok(WaitThreadRes {
+                    summary_truncated: false,
                     thread_id: req.thread_id,
                     settled: true,
                     running: false,
@@ -723,27 +725,21 @@ async fn handle_read(
         )
         .await?
         .parse_json()?;
-    let events_req = GetEventsReq {
-        session_id: req.thread_id.clone(),
-        after_seq: req.after_seq,
-        limit: Some(req.limit.unwrap_or(50).min(200)),
-    };
-    let mut events_res: GetEventsRes = kernel
-        .call_service(
-            services::SESSION,
-            "get_events",
-            Payload::json(&events_req)?,
-        )
-        .await?
-        .parse_json()?;
-    nacho_orchestration::sanitize_thread_events(&mut events_res.events);
+    let (page, events) = nacho_orchestration::limits::thread_page(&req, |query| async move {
+        kernel
+            .call_service(services::SESSION, "get_events", Payload::json(&query)?)
+            .await?
+            .parse_json()
+    })
+    .await?;
     let running = turns
         .turn_status(kernel, &req.thread_id)
         .await
         .is_ok_and(|status| status.running);
     Ok(json!(ReadThreadRes {
         session: session_res.session,
-        events: events_res.events,
+        page,
+        events,
         running,
     }))
 }
@@ -934,6 +930,7 @@ async fn wait_for_active_turn(
 async fn handle_wait(ctx: &InternalContext<'_>, mut req: WaitThreadReq) -> Result<Value, KernelError> {
     if !session_exists(ctx.kernel, &req.thread_id).await? {
         return Ok(json!(WaitThreadRes {
+            summary_truncated: false,
             thread_id: req.thread_id,
             settled: true,
             running: false,
@@ -943,8 +940,13 @@ async fn handle_wait(ctx: &InternalContext<'_>, mut req: WaitThreadReq) -> Resul
     }
     let max_ms = req.timeout_ms.unwrap_or(30_000).min(120_000);
     let Some(remaining_ms) = wait_for_active_turn(ctx, &req.thread_id, max_ms).await else {
-        let summary = latest_event_summary(ctx.kernel, &req.thread_id).await;
+        let mut summary = latest_event_summary(ctx.kernel, &req.thread_id).await;
         return Ok(json!(WaitThreadRes {
+            summary_truncated: nacho_orchestration::limits::cap_summary(
+                &mut summary,
+                req.full,
+                req.max_chars
+            ),
             thread_id: req.thread_id,
             settled: false,
             running: true,

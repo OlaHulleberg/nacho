@@ -125,7 +125,8 @@ async fn load_swarm<H: Host>(
             board_id: None,
             after_seq: 0,
             limit: Some(40),
-            advance_cursor: false,
+            full: true,
+            ..Default::default()
         };
         if let Ok(res) = call_json::<_, _, SwarmReadRes>(host, services::SWARM, "read", &req).await
             && res.board.is_some()
@@ -149,7 +150,8 @@ async fn load_swarm<H: Host>(
         board_id: Some(first.board_id.clone()),
         after_seq: 0,
         limit: Some(40),
-        advance_cursor: false,
+        full: true,
+        ..Default::default()
     };
     match call_json::<_, _, SwarmReadRes>(host, services::SWARM, "read", &read_req).await {
         Ok(res) => (res.board.or(Some(first)), res.messages),

@@ -18,7 +18,7 @@ use nacho_contracts::runtime::{
 };
 use nacho_contracts::services;
 use nacho_contracts::session::{
-    AppendEventReq, CreateChildSessionReq, CreateSessionReq, GetEventsReq, GetEventsRes,
+    AppendEventReq, CreateChildSessionReq, CreateSessionReq, GetEventsQuery, GetEventsRes,
     GetSessionReq, GetSessionRes, ListSessionsRes, SessionEvent, SessionKind, SessionMeta,
 };
 use nacho_contracts::storage::{
@@ -31,6 +31,7 @@ use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 
 mod delegation;
+mod history;
 mod transfer;
 mod mailbox;
 mod wave1;
@@ -280,18 +281,7 @@ impl FakeHost {
                 let sessions = self.sessions.lock().unwrap().values().cloned().collect();
                 Ok(serde_json::to_value(ListSessionsRes { sessions }).unwrap())
             }
-            "get_events" => {
-                self.get_events_requests.lock().unwrap().push(input.clone());
-                let req: GetEventsReq = serde_json::from_value(input).unwrap();
-                let events = self
-                    .events
-                    .lock()
-                    .unwrap()
-                    .get(&req.session_id)
-                    .cloned()
-                    .unwrap_or_default();
-                Ok(serde_json::to_value(GetEventsRes { events }).unwrap())
-            }
+            "get_events" => Ok(self.get_events(input)),
             "get_checkpoint" => {
                 let sid = input["session_id"].as_str().unwrap_or_default();
                 let checkpoint = self.checkpoints.lock().unwrap().get(sid).cloned();
@@ -300,6 +290,29 @@ impl FakeHost {
             "append_event" => Ok(self.append_event(input)),
             _ => Err(HostError::new("unknown_method", method)),
         }
+    }
+
+    fn get_events(&self, input: Value) -> Value {
+        self.get_events_requests.lock().unwrap().push(input.clone());
+        let query: GetEventsQuery = serde_json::from_value(input).unwrap();
+        let req = query.req;
+        let mut events = self
+            .events
+            .lock()
+            .unwrap()
+            .get(&req.session_id)
+            .cloned()
+            .unwrap_or_default();
+        events.retain(|e| {
+            e.seq > req.after_seq && query.before_seq.is_none_or(|n| e.seq < n)
+        });
+        let limit = req.limit.unwrap();
+        if query.before_seq.is_some() {
+            events.drain(..events.len().saturating_sub(limit));
+        } else {
+            events.truncate(limit);
+        }
+        serde_json::to_value(GetEventsRes { events }).unwrap()
     }
 
     fn insert_session(&self, meta: SessionMeta) -> Value {
@@ -742,8 +755,9 @@ fn top_level_thread_launch_send_read_and_wait_work_end_to_end() {
         "read_thread",
         serde_json::to_value(ReadThreadReq {
             thread_id: launched.session.id.clone(),
-            after_seq: 0,
+            after_seq: Some(0),
             limit: Some(10),
+            ..Default::default()
         })
         .unwrap(),
     );
@@ -755,6 +769,7 @@ fn top_level_thread_launch_send_read_and_wait_work_end_to_end() {
             thread_id: launched.session.id,
             until_delegated_work_settled: true,
             timeout_ms: Some(100),
+            ..Default::default()
         })
         .unwrap(),
     );

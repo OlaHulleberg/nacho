@@ -57,9 +57,15 @@ pub(crate) async fn invoke_tool<H: Host>(
             Ok(ok_json(format!("Transferred {} bytes", receipt["size_bytes"]), &receipt))
         }
         "read_mailbox" => {
-            let messages = crate::mailbox::read(host, &request.session_id).await?;
-            let summary = format!("Read {} mailbox message(s)", messages.len());
-            Ok(ok_json(summary, &json!({ "messages": messages })))
+            let res =
+                crate::mailbox::read_page(host, &request.session_id, decode(request.arguments)?)
+                    .await?;
+            let summary = format!(
+                "Read {} mailbox message(s); {} remaining",
+                res.messages.len(),
+                res.remaining
+            );
+            Ok(ok_json(summary, &res))
         }
         "wait_thread" => run_wait_thread(host, &request.session_id, request.arguments).await,
         other => Err(HostError::new(
@@ -231,7 +237,17 @@ async fn run_list_threads<H: Host>(host: &H, arguments: Value) -> Result<InvokeT
 async fn run_read_thread<H: Host>(host: &H, arguments: Value) -> Result<InvokeToolRes, HostError> {
     let req: ReadThreadReq = decode(arguments)?;
     let res = threads::read_thread(host, req).await?;
-    let summary = format!("Read {} events from thread", res.events.len());
+    let page = &res.page;
+    let mut summary = format!("Read {} events", page.returned);
+    if page.truncation.truncated {
+        summary.push_str(" (truncated)");
+    }
+    if let Some(n) = page.next_before_seq {
+        summary.push_str(&format!("; before_seq={n}"));
+    }
+    if let Some(n) = page.next_after_seq {
+        summary.push_str(&format!("; after_seq={n}"));
+    }
     Ok(ok_json(summary, &res))
 }
 
@@ -277,10 +293,12 @@ async fn run_wait_thread<H: Host>(
     arguments: Value,
 ) -> Result<InvokeToolRes, HostError> {
     let req: WaitThreadReq = decode(arguments)?;
+    let (full, max_chars) = (req.full, req.max_chars);
     let mut res = threads::wait_thread(host, req).await?;
     let summary = if res.settled {
         if let Some(result) = tasks::take_child_result(host, caller, &res.thread_id).await {
             res.summary = Some(result);
+            res.summary_truncated = crate::limits::cap_summary(&mut res.summary, full, max_chars);
         }
         format!("Thread {} settled", res.thread_id)
     } else {
@@ -290,7 +308,7 @@ async fn run_wait_thread<H: Host>(
 }
 
 fn ok_json<T: serde::Serialize>(summary: String, value: &T) -> InvokeToolRes {
-    let output = serde_json::to_string_pretty(value).unwrap_or_default();
+    let output = serde_json::to_string(value).unwrap_or_default();
     InvokeToolRes {
         ok: true,
         summary,
@@ -319,8 +337,14 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
         crate::transfer::definition(),
         ToolDef {
             name: "read_mailbox".to_owned(),
-            description: "Read all unread messages sent to this thread, oldest first, and mark them as read.".to_owned(),
-            parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            description: "Read own inbox oldest first (20, max 500; 2000 chars each, 50 KiB). Only complete messages are removed. Use peek=true to retain all, limit=1 full=true to recover a preview, or 0 to disable either size cap.".to_owned(),
+            parameters: json!({ "type": "object", "properties": {
+                "peek": { "type": "boolean", "default": false },
+                "full": { "type": "boolean", "default": false },
+                "max_chars": { "type": "integer", "minimum": 0, "default": 2000 },
+                "max_bytes": { "type": "integer", "minimum": 0, "default": 51200 },
+                "limit": { "type": "integer", "default": 20, "maximum": 500 }
+            }, "additionalProperties": false }),
         },
         wait_thread_def(),
     ]
@@ -365,10 +389,12 @@ fn delegate_tool_def() -> ToolDef {
 fn task_status_def() -> ToolDef {
     ToolDef {
         name: "task_status".to_owned(),
-        description: "Check the state and final summary of a delegated subagent by task_id.".to_owned(),
+        description: "Check the state and final summary of a delegated subagent by task_id. Summary: 8000 chars; override with max_chars (0 unlimited) or full=true.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
+                "full": { "type": "boolean", "default": false },
+                "max_chars": { "type": "integer", "minimum": 0, "default": 8000 },
                 "task_id": { "type": "string" }
             },
             "required": ["task_id"]
@@ -415,12 +441,12 @@ fn launch_thread_def() -> ToolDef {
 fn list_threads_def() -> ToolDef {
     ToolDef {
         name: "list_threads".to_owned(),
-        description: "List top-level Nacho threads (set include_subagents=true to also include delegated subagents).".to_owned(),
+        description: "List top-level Nacho threads (default 50, max 500; set include_subagents=true to also include delegated subagents).".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "query": { "type": "string" },
-                "limit": { "type": "integer" },
+                "limit": { "type": "integer", "default": 50, "maximum": 500 },
                 "include_subagents": { "type": "boolean" }
             }
         }),
@@ -430,13 +456,17 @@ fn list_threads_def() -> ToolDef {
 fn read_thread_def() -> ToolDef {
     ToolDef {
         name: "read_thread".to_owned(),
-        description: "Read recent messages and tool events from another thread by thread_id.".to_owned(),
+        description: "Newest 20 events ascending (limit up to 500). Page older with before_seq or forward with after_seq (0 starts at oldest), both exclusive. Defaults: 4000 message / 1500 other chars, 50 KiB per page. Override max_chars or max_bytes (0 unlimited); full=true disables both size caps.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "thread_id": { "type": "string" },
                 "after_seq": { "type": "integer" },
-                "limit": { "type": "integer" }
+                "before_seq": { "type": "integer" },
+                "full": { "type": "boolean", "default": false },
+                "max_chars": { "type": "integer", "minimum": 0 },
+                "max_bytes": { "type": "integer", "minimum": 0, "default": 51200 },
+                "limit": { "type": "integer", "default": 20, "maximum": 500 }
             },
             "required": ["thread_id"]
         }),
@@ -476,12 +506,14 @@ fn send_thread_def() -> ToolDef {
 fn wait_thread_def() -> ToolDef {
     ToolDef {
         name: "wait_thread".to_owned(),
-        description: "Pause for a thread's turn (and optionally its delegated child tasks) to finish and return its summary. To wait for a subagent, pass its child_session_id as thread_id.".to_owned(),
+        description: "Pause for a thread's turn (and optionally its delegated child tasks) to finish and return its summary. To wait for a subagent, pass its child_session_id as thread_id. Summary: 8000 chars; override with max_chars (0 unlimited) or full=true.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "thread_id": { "type": "string" },
                 "until_delegated_work_settled": { "type": "boolean" },
+                "full": { "type": "boolean", "default": false },
+                "max_chars": { "type": "integer", "minimum": 0, "default": 8000 },
                 "timeout_ms": { "type": "integer" }
             },
             "required": ["thread_id"]

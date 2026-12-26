@@ -37,6 +37,7 @@ async fn mcp_appends_current_unread_count_until_the_recipient_reads() -> Result<
     let read = tool(addr, "recipient", "read_mailbox", json!({})).await?;
     assert_eq!(read.len(), 1);
     let mail: Value = serde_json::from_str(read[0]["text"].as_str().ok_or("missing messages")?)?;
+    assert_eq!(mail["remaining"], 0);
     assert_eq!(mail["messages"][0]["message"], "private 1");
     assert_eq!(mail["messages"][1]["message"], "private 2");
     assert_eq!(tool(addr, "recipient", "list_threads", json!({})).await?.len(), 1);

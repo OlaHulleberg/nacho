@@ -279,7 +279,10 @@ impl Route<'_> {
             ("POST", "/internal/threads/list") => Some(
                 body(self.req, 4096).await.and_then(|input: Value| {
                     let query = input["query"].as_str();
-                    let limit = input["limit"].as_u64().unwrap_or(50) as usize;
+                    let limit = input["limit"].as_u64().map_or(
+                        nacho_orchestration::limits::LIST_THREADS_DEFAULT_LIMIT,
+                        |n| n as usize,
+                    );
                     let include_subagents = input["include_subagents"] == true;
                     db.list_threads(query, limit, include_subagents, edge::now())
                 }),

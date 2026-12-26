@@ -110,13 +110,19 @@ pub struct DelegateTaskRes {
     pub next: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TaskStatusReq {
+    #[serde(default)]
+    pub full: bool,
+    #[serde(default)]
+    pub max_chars: Option<usize>,
     pub task_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskStatusRes {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summary_truncated: bool,
     pub task: DelegatedTask,
     pub active_children: usize,
 }
@@ -213,17 +219,48 @@ pub struct LaunchThreadRes {
     pub summary: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReadThreadReq {
-    pub thread_id: String,
     #[serde(default)]
-    pub after_seq: u64,
+    pub full: bool,
+    #[serde(default)]
+    pub max_chars: Option<usize>,
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_seq: Option<u64>,
     #[serde(default)]
     pub limit: Option<usize>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReadThreadPage {
+    pub returned: usize,
+    pub has_older: bool,
+    pub has_newer: bool,
+    pub next_before_seq: Option<u64>,
+    pub next_after_seq: Option<u64>,
+    #[serde(flatten)]
+    pub truncation: ThreadTruncation,
+    pub truncated_strings: usize,
+    pub omitted_chars: usize,
+    pub bytes: usize,
+    pub budget_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ThreadTruncation {
+    pub truncated: bool,
+    pub omitted_events: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadThreadRes {
+    #[serde(default)]
+    pub page: ReadThreadPage,
     pub session: Option<SessionMeta>,
     pub events: Vec<SessionEvent>,
     pub running: bool,
@@ -259,8 +296,12 @@ pub struct SendThreadRes {
     pub summary: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WaitThreadReq {
+    #[serde(default)]
+    pub full: bool,
+    #[serde(default)]
+    pub max_chars: Option<usize>,
     pub thread_id: String,
     #[serde(default)]
     pub until_delegated_work_settled: bool,
@@ -270,6 +311,8 @@ pub struct WaitThreadReq {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WaitThreadRes {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summary_truncated: bool,
     pub thread_id: String,
     pub settled: bool,
     pub running: bool,
