@@ -14,7 +14,24 @@ async fn cloud_kernel_activates_every_plugin_without_desktop_services()
     let db = dir.join("host.sqlite");
     let (kernel, _rpc) = boot_cloud_kernel(&db, &dir.join("files"), &dir.join("cache")).await?;
     assert!(db.is_file());
-    let status = kernel.status();
+    assert_mobile_services(kernel.status());
+    assert!(!kernel.has_plugin("nacho.runtime.local"));
+    assert!(!kernel.has_plugin("nacho.host.workspace-local"));
+    let response = kernel
+        .call_service(
+            "service.update_provider.worker",
+            "check",
+            Payload::json(&json!({"id":"worker","background":true}))?,
+        )
+        .await?;
+    let check: ManagedUpdateRes = response.parse_json()?;
+    assert!(check.ok);
+    assert_eq!(check.outcome, ManagedUpdateOutcome::Skipped);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+fn assert_mobile_services(status: nacho_kernel::KernelStatus) {
     for plugin in &status.plugins {
         assert_eq!(plugin.state, PluginState::Active, "{plugin:?}");
         for required in &plugin.requires {
@@ -58,18 +75,4 @@ async fn cloud_kernel_activates_every_plugin_without_desktop_services()
             "{service}"
         );
     }
-    assert!(!kernel.has_plugin("nacho.runtime.local"));
-    assert!(!kernel.has_plugin("nacho.host.workspace-local"));
-    let response = kernel
-        .call_service(
-            "service.update_provider.worker",
-            "check",
-            Payload::json(&json!({"id":"worker","background":true}))?,
-        )
-        .await?;
-    let check: ManagedUpdateRes = response.parse_json()?;
-    assert!(check.ok);
-    assert_eq!(check.outcome, ManagedUpdateOutcome::Skipped);
-    std::fs::remove_dir_all(dir)?;
-    Ok(())
 }

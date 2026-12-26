@@ -89,7 +89,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Test the Cloud-only kernel and Pulley
-        run: cargo test --locked -p nacho-host-local --no-default-features --features mobile --lib --test cloud_kernel
+        run: |
+          cargo clippy --locked -p nacho-host-local --no-default-features --features mobile --lib --test cloud_kernel -- -D warnings
+          cargo test --locked -p nacho-host-local --no-default-features --features mobile --lib --test cloud_kernel
       - name: Check the mobile host on Android ARM64
         shell: bash
         run: |
