@@ -92,6 +92,7 @@ impl FakeHost {
                 let req: SandboxExecReq = serde_json::from_value(input).unwrap();
                 encode(&SandboxExecRes {
                     result: ExecResult {
+                        workspace_committed: false,
                         stdout: format!("ran on {service}: {}", req.exec.code),
                         stderr: String::new(),
                         exit_code: 0,

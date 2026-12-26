@@ -114,6 +114,7 @@ fn run_wasm(code: &str) -> Result<ExecResult, KernelError> {
         stderr_text.push_str(&message);
     }
     Ok(ExecResult {
+        workspace_committed: false,
         stdout: capture(&stdout),
         stderr: stderr_text,
         exit_code,
@@ -168,6 +169,7 @@ fn run_script(request: &ExecRequest) -> ExecResult {
     };
     let (file_changes, deleted_files) = workspace.diff();
     ExecResult {
+        workspace_committed: false,
         stdout,
         stderr,
         exit_code,

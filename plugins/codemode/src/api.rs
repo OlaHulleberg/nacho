@@ -10,8 +10,8 @@ use nacho_contracts::workspace::{
     ReadFileRes, ReadFilesReq, ReadFilesRes, SnapshotReq, SnapshotRes, WriteFileReq,
 };
 use serde::Deserialize;
-use std::collections::BTreeMap;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::vfs;
@@ -70,6 +70,7 @@ pub(crate) async fn dispatch_with<H: Host>(
     defer_workspace: bool,
 ) -> Result<Value, HostError> {
     match (service, method) {
+        (services::WORKSPACE, "commit") => commit(host, input).await,
         (services::WORKSPACE, "read_file") => read_file(host, input).await,
         (services::WORKSPACE, "read_files") => read_files(host, input).await,
         (services::WORKSPACE, "write_file") => write_file(host, input).await,
@@ -369,25 +370,79 @@ async fn run<H: Host>(
     commit_result(host, session, result).await
 }
 
+async fn commit(host: &impl Host, mut input: Value) -> Result<Value, HostError> {
+    if let Some(fields) = input.as_object_mut() {
+        fields.insert("op".into(), json!("commit"));
+    }
+    let mut req: ExecWorkspaceReq = decode(input)?;
+    req.session_id = resolve_workspace_session_id(host, &req.session_id).await;
+    encode(&commit_workspace(host, req).await?)
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let mut hash = String::with_capacity(64);
+    for byte in Sha256::digest(text) {
+        let _ = write!(hash, "{byte:02x}");
+    }
+    hash
+}
+
+async fn commit_workspace(
+    host: &impl Host,
+    mut req: ExecWorkspaceReq,
+) -> Result<ExecWorkspaceRes, HostError> {
+    if let Some(response) = exec_workspace(host, &req).await? {
+        return Ok(response);
+    }
+    let mut response = ExecWorkspaceRes::default();
+    let mut deletes: BTreeSet<_> = req.deleted_files.into_iter().collect();
+    for (path, expected) in req.expected_hashes {
+        let desired = req.files.get(&path);
+        if desired.is_none() && !deletes.contains(&path) {
+            continue;
+        }
+        let current = vfs::read(host, &req.session_id, &path).await?;
+        if current.as_ref() == desired {
+            if desired.is_some() {
+                response.modified.push(path.clone());
+            } else {
+                response.deleted.push(path.clone());
+            }
+        } else if current.as_deref().map(sha256_hex) == expected {
+            continue;
+        }
+        req.files.remove(&path);
+        deletes.remove(&path);
+    }
+    let report = vfs::commit(host, &req.session_id, req.files, deletes).await?;
+    response.modified.extend(report.modified);
+    response.deleted.extend(report.deleted);
+    Ok(response)
+}
+
 async fn commit_result(
     host: &impl Host,
     session: String,
     result: ExecResult,
 ) -> Result<Value, HostError> {
-    let commit_req = ExecWorkspaceReq {
-        session_id: session.clone(),
-        op: "commit".to_owned(),
-        files: result.file_changes.clone(),
-        deleted_files: result.deleted_files.clone(),
-        ..ExecWorkspaceReq::default()
-    };
-    let report = if let Some(response) = exec_workspace(host, &commit_req).await? {
-        vfs::CommitReport {
-            modified: response.modified,
-            deleted: response.deleted,
+    let report = if result.workspace_committed {
+        ExecWorkspaceRes {
+            modified: result.file_changes.into_keys().collect(),
+            deleted: result.deleted_files,
+            ..ExecWorkspaceRes::default()
         }
     } else {
-        vfs::commit(host, &session, result.file_changes, result.deleted_files).await?
+        let req = ExecWorkspaceReq {
+            session_id: session,
+            op: "commit".to_owned(),
+            files: result.file_changes,
+            deleted_files: result.deleted_files,
+            ..ExecWorkspaceReq::default()
+        };
+        commit_workspace(host, req).await?
     };
     encode(&CodeModeRunRes {
         stdout: result.stdout,

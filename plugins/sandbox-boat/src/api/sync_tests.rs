@@ -12,6 +12,8 @@ use tempfile::TempDir;
 #[derive(PartialEq, Eq)]
 enum Fault {
     InterruptPublication,
+    FailCommit,
+    ConcurrentEdit,
     ChangeSession,
     ChangeFile,
     BumpGenerationOnNextCas,
@@ -175,6 +177,9 @@ impl Fixture {
         if method == "read_files" && self.trigger(Fault::ChangeFile) {
             self.edit("path", "new");
         }
+        if method == "commit" {
+            return self.commit(input);
+        }
         let files = self.files.lock().unwrap();
         let mut result = json!({"files":{}});
         if method == "fingerprints" {
@@ -189,6 +194,31 @@ impl Fixture {
             }
         }
         result
+    }
+
+    fn commit(&self, input: Value) -> Value {
+        let req: nacho_contracts::exec::ExecWorkspaceReq = decode(input).unwrap();
+        if self.trigger(Fault::ConcurrentEdit) {
+            self.edit("tracked", "concurrent");
+        }
+        let mut files = self.files.lock().unwrap();
+        let mut modified = Vec::new();
+        let mut deleted = Vec::new();
+        for (path, text) in req.files {
+            let current = files.get(&path);
+            if current == Some(&text) || current.map(digest) == req.expected_hashes[&path] {
+                files.insert(path.clone(), text);
+                modified.push(path);
+            }
+        }
+        for path in req.deleted_files {
+            let current = files.get(&path);
+            if current.is_none() || current.map(digest) == req.expected_hashes[&path] {
+                files.remove(&path);
+                deleted.push(path);
+            }
+        }
+        json!({"modified":modified,"deleted":deleted})
     }
 
     fn check_baseline(&self) {
@@ -218,6 +248,9 @@ impl Host for Fixture {
                 (services::STORAGE, "kv_get") => Ok(json!({"value":*self.session.lock().unwrap()})),
                 (services::STORAGE, "kv_compare_put") => self.cas(input),
                 (services::HTTP, "request") => self.http(input),
+                (services::WORKSPACE, "commit") if self.trigger(Fault::FailCommit) => {
+                    Err(HostError::new("transient", "commit unavailable"))
+                }
                 (services::WORKSPACE, _) => Ok(self.workspace(method, input)),
                 (services::WORKSPACE_GIT, _) => {
                     self.git.lock().unwrap().push(method.into());
@@ -267,7 +300,8 @@ fn failed_publication_recovers_before_planning_a_different_delta() {
 fn hot_sync_error_is_not_retried_with_a_redeemed_handle() {
     let host = Fixture::new();
     host.edit("tracked", "base");
-    host.run("printf dirty > tracked").unwrap();
+    host.run("true").unwrap();
+    fs::write(host.dir.path().join("workspace/tracked"), "dirty").unwrap();
     host.git.lock().unwrap().clear();
     host.edit("tracked", "conflict");
     let err = host.run("false").unwrap_err();
@@ -303,7 +337,8 @@ fn legacy_lost_publication_requires_a_proven_successor_and_keeps_vm_edits() {
     host.run("true").unwrap();
     let previous = host.session.lock().unwrap().clone();
     host.edit("b", "second");
-    host.run("printf dirty > b").unwrap();
+    host.run("true").unwrap();
+    fs::write(host.dir.path().join("workspace/b"), "dirty").unwrap();
     *host.session.lock().unwrap() = previous;
     host.edit("c", "third");
     let result = host.run("cat b c").unwrap();
@@ -364,7 +399,8 @@ fn third_vm_revision_unwedges_applying_and_recovers_once_input_is_provable() {
     host.run("true").unwrap();
     let old = host.session.lock().unwrap().clone();
     host.edit("b", "second");
-    host.run("printf dirty > b").unwrap();
+    host.run("true").unwrap();
+    fs::write(host.dir.path().join("workspace/b"), "dirty").unwrap();
     *host.session.lock().unwrap() = old;
     host.edit("b", "different");
     let err = host.run("echo ran >> marker").unwrap_err();
@@ -407,7 +443,8 @@ fn diverged_baseline_fails_closed_on_subsequent_zero_delta_commands() {
     host.run("true").unwrap();
     let old = host.session.lock().unwrap().clone();
     host.edit("b", "second");
-    host.run("printf dirty > b").unwrap();
+    host.run("true").unwrap();
+    fs::write(host.dir.path().join("workspace/b"), "dirty").unwrap();
     *host.session.lock().unwrap() = old;
     host.edit("b", "different");
     assert!(
@@ -445,7 +482,8 @@ fn competing_newer_generation_blocks_stale_reconcile_and_recovery() {
     host.run("true").unwrap();
     let old = host.session.lock().unwrap().clone();
     host.edit("b", "second");
-    host.run("printf dirty > b").unwrap();
+    host.run("true").unwrap();
+    fs::write(host.dir.path().join("workspace/b"), "dirty").unwrap();
     *host.session.lock().unwrap() = old;
     host.edit("b", "different");
     let _ = host.run("false").unwrap_err();
@@ -505,7 +543,8 @@ fn delayed_old_submitter_is_fenced_after_third_revision_recovery() {
     host.run("true").unwrap();
     let old = host.session.lock().unwrap().clone();
     host.edit("b", "second");
-    host.run("printf dirty > b").unwrap();
+    host.run("true").unwrap();
+    fs::write(host.dir.path().join("workspace/b"), "dirty").unwrap();
     *host.session.lock().unwrap() = old;
     let (stale_bound, stale_rev, stale_key) = seed_stalled_submitter(&host);
 
@@ -724,4 +763,82 @@ fn reconcile_inspect_and_recovery_never_leak_credentials() {
             );
         }
     }
+}
+
+#[test]
+fn command_rewrite_refreshes_workspace_and_accepts_follow_up_edit() {
+    let host = Fixture::new();
+    host.edit("tracked", "before");
+    host.edit("removed", "old");
+    host.run("true").unwrap();
+    host.py_envs.lock().unwrap().clear();
+    let result = host
+        .run_with_env(
+            "printf after > tracked; printf new > created; rm removed",
+            json!({"GITHUB_TOKEN":"do-not-leak"}),
+        )
+        .unwrap();
+    let changes = json!({"tracked":"after","created":"new"});
+    assert_eq!(result["result"]["workspace_committed"], true);
+    assert_eq!(result["result"]["file_changes"], changes);
+    assert_eq!(result["result"]["deleted_files"], json!(["removed"]));
+    assert_eq!(json!(*host.files.lock().unwrap()), changes);
+    host.check_baseline();
+    {
+        let calls = host.py_envs.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "sync_changes");
+        assert!(calls.iter().all(|(_, env)| env.is_empty()));
+    }
+    host.edit("tracked", "third");
+    let next = host.run("cat tracked created; test ! -e removed").unwrap();
+    assert_eq!(next["result"]["stdout"], "thirdnew");
+    assert_eq!(next["result"]["exit_code"], 0);
+    host.check_baseline();
+}
+
+#[test]
+fn concurrent_edit_is_not_published_or_advanced() {
+    let host = Fixture::new();
+    host.edit("tracked", "before");
+    *host.fault.lock().unwrap() = Some(Fault::ConcurrentEdit);
+    let result = host.run("printf vm > tracked; printf kept > new").unwrap();
+    assert_eq!(result["result"]["file_changes"], json!({"new":"kept"}));
+    assert_eq!(host.files.lock().unwrap()["tracked"], "concurrent");
+    let err = host.run("true").unwrap_err();
+    assert!(err.message.contains("Workspace conflict: tracked"));
+    assert_eq!(
+        fs::read_to_string(host.dir.path().join("workspace/tracked")).unwrap(),
+        "vm"
+    );
+}
+
+#[test]
+fn transient_commit_failure_keeps_command_and_retries_vm_delta() {
+    let host = Fixture::new();
+    host.edit("tracked", "before");
+    *host.fault.lock().unwrap() = Some(Fault::FailCommit);
+    let result = host.run("printf after > tracked; cat tracked").unwrap();
+    assert_eq!(result["result"]["stdout"], "after");
+    assert_eq!(result["result"]["file_changes"], json!({}));
+    host.check_baseline();
+    let retry = host.run("cat tracked; exit 9").unwrap();
+    assert_eq!(retry["result"]["exit_code"], 9);
+    assert_eq!(retry["result"]["stdout"], "after");
+    assert_eq!(retry["result"]["file_changes"], json!({"tracked":"after"}));
+    host.check_baseline();
+}
+
+#[test]
+fn post_exec_interrupted_publication_reconciles_before_next_edit() {
+    let host = Fixture::new();
+    host.edit("tracked", "before");
+    host.run("true").unwrap();
+    *host.fault.lock().unwrap() = Some(Fault::InterruptPublication);
+    let result = host.run("printf after > tracked").unwrap();
+    assert_eq!(result["result"]["workspace_committed"], true);
+    assert_eq!(host.files.lock().unwrap()["tracked"], "after");
+    host.edit("tracked", "next");
+    assert_eq!(host.run("cat tracked").unwrap()["result"]["stdout"], "next");
+    host.check_baseline();
 }

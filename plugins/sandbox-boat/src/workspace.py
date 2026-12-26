@@ -12,6 +12,10 @@ import sys
 import tempfile
 import urllib.parse
 
+SKIP_DIRS = {".git", "target", "node_modules", "dist", "build", ".wrangler"}
+MAX_SYNC_FILE_BYTES = 512 * 1024
+MAX_TOTAL_SYNC_BYTES = 2 * 1024 * 1024
+
 root = Path(sys.argv[1])
 operation = sys.argv[2]
 baseline = root.with_name(".nacho-baseline.json")
@@ -63,6 +67,73 @@ def save_stat_cache(entries):
         pass
 
 
+def cached_read(path, rel, st, old_files, cache, next_cache):
+    sig = [st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+    cached = cache.get(rel)
+    if isinstance(cached, list) and len(cached) == 5 and cached[:4] == sig:
+        marker = cached[4]
+        if marker == "$B" and rel in old_files:
+            next_cache[rel] = cached
+            return old_files[rel]
+        if isinstance(marker, dict) and "binary" in marker:
+            next_cache[rel] = cached
+            return marker
+    value = read(path)
+    if old_files.get(rel) == value:
+        next_cache[rel] = sig + ["$B"]
+    elif isinstance(value, dict) and "binary" in value:
+        next_cache[rel] = sig + [value]
+    return value
+
+
+def is_valid_sync_path(name):
+    parts = name.split("/")
+    return (
+        "\\" not in name and os.fsencode(name).decode(errors="replace") == name
+        and not any(p in ("", ".", "..", ".git") for p in parts)
+        and SKIP_DIRS.isdisjoint(parts[:-1])
+    )
+
+
+def sync_changes(state):
+    if not state or not root.is_dir():
+        print(json.dumps(dict(revision=None, files={}, deleted_files=[])))
+        return
+    old = state["files"]
+    cache, next_cache = load_stat_cache(), {}
+    seen_or_skipped = set()
+    files = {}
+    total = 0
+    for folder, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        for entry in names:
+            path = Path(folder) / entry
+            name = str(path.relative_to(root))
+            seen_or_skipped.add(name)
+            if not is_valid_sync_path(name):
+                continue
+            try:
+                st = os.lstat(path)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_SYNC_FILE_BYTES:
+                    continue
+                value = cached_read(path, name, st, old, cache, next_cache)
+            except OSError:
+                continue
+            if not isinstance(value, str) or value == old.get(name):
+                continue
+            size = len(value.encode())
+            if size <= MAX_SYNC_FILE_BYTES and total + size <= MAX_TOTAL_SYNC_BYTES:
+                files[name] = value
+                total += size
+    save_stat_cache(next_cache)
+    deleted = [
+        name for name, before in old.items()
+        if isinstance(before, str) and name not in seen_or_skipped
+        and is_valid_sync_path(name) and not os.path.lexists(root / name)
+    ]
+    print(json.dumps(dict(revision=state["revision"], files=files, deleted_files=deleted)))
+
+
 def snapshot(directory, old_files=None, cache=None):
     def fail(error):
         raise error
@@ -70,7 +141,7 @@ def snapshot(directory, old_files=None, cache=None):
     files = {}
     next_cache = {} if cache is not None else None
     for folder, dirs, names in os.walk(directory, onerror=fail):
-        dirs[:] = [d for d in dirs if d not in (".git", "target", "node_modules", "dist", "build")]
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
         for name in names + [d for d in dirs if (Path(folder) / d).is_symlink()]:
             path = Path(folder) / name
             if name == ".git":
@@ -83,27 +154,7 @@ def snapshot(directory, old_files=None, cache=None):
                 files[rel] = read(path)
                 continue
             st = os.lstat(path)
-            sig = [st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
-            cached = cache.get(rel)
-            val = None
-            hit = False
-            if isinstance(cached, list) and len(cached) == 5 and cached[:4] == sig:
-                marker = cached[4]
-                if marker == "$B" and rel in old_files:
-                    val = old_files[rel]
-                    next_cache[rel] = cached
-                    hit = True
-                elif isinstance(marker, dict) and "binary" in marker:
-                    val = marker
-                    next_cache[rel] = cached
-                    hit = True
-            if not hit:
-                val = read(path)
-                if old_files.get(rel) == val:
-                    next_cache[rel] = sig + ["$B"]
-                elif isinstance(val, dict) and "binary" in val:
-                    next_cache[rel] = sig + [val]
-            files[rel] = val
+            files[rel] = cached_read(path, rel, st, old_files, cache, next_cache)
     if next_cache is not None:
         save_stat_cache(next_cache)
     return files
@@ -300,7 +351,8 @@ def discard_staged(key):
 def verified_successor_delta(request, state):
     # Older controllers could lose one completed sync. Only skip inputs if the
     # exact predecessor + matching subset hashes to the committed VM revision.
-    if not request.get("rehydrate") and not request.get("chunks") and not request.get("deleted"):
+    if (not request.get("rehydrate") and not request.get("chunks")
+            and not request.get("deleted") and not request.get("baseline_only")):
         files = request["files"]
         synced = {k: v for k, v in files.items() if state["files"].get(k) == v}
         candidate = json.dumps({**request, "files": synced}, ensure_ascii=False, separators=(",", ":"))
@@ -482,12 +534,27 @@ def recover_fresh_copy(recovery, state, repo, updates, temp):
     return files
 
 
+def baseline_updates(request):
+    updates = {}
+    for name, expected in request["baseline_hashes"].items():
+        current = read(target(root, name))
+        if not isinstance(current, str) or digest(current.encode()) != expected:
+            raise ValueError(f"Workspace conflict: {name}")
+        updates[name] = current
+    for name in request["deleted"]:
+        if read(target(root, name)) is not None:
+            raise ValueError(f"Workspace conflict: {name}")
+        updates[name] = None
+    return updates
+
+
 def sync(request, state, temp, revision):
     repo = request["hydration"] or {}
     updates = {**repo.get("untracked_files", {}), **request.get("files", {})}
     updates.update(staged_chunks(request))
     updates.update(dict.fromkeys(request.get("deleted", [])))
     recovery = request.get("recovery")
+    baseline_only = request.get("baseline_only")
     if recovery is not None:
         actual = state.get("revision") if isinstance(state, dict) else None
         if actual != recovery.get("expected_vm_revision"):
@@ -514,17 +581,15 @@ def sync(request, state, temp, revision):
         if state["revision"] != request["previous"]:
             updates = verified_successor_delta(request, state)
         files = state["files"]
-        for name, new in updates.items():
-            current = read(target(root, name))
-            if current != files.get(name) and current != new:
-                raise ValueError(f"Workspace conflict: {name}")
-        apply(root, updates)
-        for name, value in updates.items():
-            if value is None:
-                files.pop(name, None)
-            else:
-                files[name] = value
-        if request.get("rehydrate") and repo and (root / ".git").exists():
+        if baseline_only:
+            updates = baseline_updates(request)
+        else:
+            for name, new in updates.items():
+                current = read(target(root, name))
+                if current != files.get(name) and current != new:
+                    raise ValueError(f"Workspace conflict: {name}")
+            apply(root, updates)
+        if not baseline_only and request.get("rehydrate") and repo and (root / ".git").exists():
             remote = clean_remote(os.environ.get("NACHO_GIT_REMOTE_URL")) or clean_remote(
                 repo.get("remote_url")
             )
@@ -532,11 +597,23 @@ def sync(request, state, temp, revision):
             if origin:
                 set_origin(root, origin)
             checkout_repo(root, repo)
-    ensure_git_defaults(root)
+        for name, value in updates.items():
+            if value is None:
+                files.pop(name, None)
+            else:
+                files[name] = value
+    if not baseline_only:
+        ensure_git_defaults(root)
     saved = temp / "baseline.json"
     saved.write_text(json.dumps({"revision": revision, "files": files}))
     saved.replace(baseline)
-    stat_cache.unlink(missing_ok=True)
+    if baseline_only:
+        cache = load_stat_cache()
+        for name in updates:
+            cache.pop(name, None)
+        save_stat_cache(cache)
+    else:
+        stat_cache.unlink(missing_ok=True)
 
 
 def diff(name, before, after):
@@ -745,6 +822,8 @@ with root.with_name(".nacho-lock").open("a") as lock:
     saved = json.loads(baseline.read_bytes()) if baseline.exists() else None
     if operation == "changes":
         changes(saved)
+    elif operation == "sync_changes":
+        sync_changes(saved)
     elif operation == "inspect":
         inspect(saved)
     elif operation.startswith("reconcile"):

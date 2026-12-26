@@ -739,3 +739,19 @@ pub(crate) async fn collect_changes<H: Host>(
     }
     Ok(changes)
 }
+
+#[derive(Deserialize)]
+pub(crate) struct SyncChanges {
+    pub revision: Option<String>,
+    pub files: BTreeMap<String, String>,
+    pub deleted_files: Vec<String>,
+}
+
+pub(crate) async fn collect_sync_changes(
+    host: &impl Host,
+    cfg: &BoatConfig,
+    sandbox_id: &str,
+) -> Result<SyncChanges, HostError> {
+    let raw = workspace_command(host, cfg, sandbox_id, "sync_changes", &BTreeMap::new()).await?;
+    serde_json::from_str(&raw).map_err(|err| HostError::new("boat_changes", err.to_string()))
+}

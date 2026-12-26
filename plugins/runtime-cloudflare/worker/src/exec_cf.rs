@@ -239,6 +239,7 @@ fn is_javascript(language: &str) -> bool {
 
 fn error_exec_result(stderr: String, backend: &str) -> ExecResult {
     ExecResult {
+        workspace_committed: false,
         stdout: String::new(),
         stderr,
         exit_code: 1,
@@ -641,6 +642,7 @@ impl CfExecRouterPlugin {
                     return self.run_container(req, event_session_id).await;
                 }
                 return Ok(ExecResult {
+                    workspace_committed: false,
                     stdout: String::new(),
                     stderr: format!(
                         "cf-shell: {missing}: requires full Linux sandbox/container (none active in sandbox pool). Configure Boat.dev or Cloudflare Containers in Settings -> Sandboxes, or use Tier 1 isolate tools."

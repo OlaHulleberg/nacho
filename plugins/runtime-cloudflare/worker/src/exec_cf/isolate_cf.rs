@@ -740,12 +740,37 @@ async fn workspace_commit(
     session: &str,
     request: &ExecWorkspaceReq,
 ) -> Result<ExecWorkspaceRes, KernelError> {
-    let response = workspace_ops::validate_commit_paths(&request.files, &request.deleted_files)?;
-    for (path, content) in &request.files {
-        write_vfs_file(ctx, session, path, content.clone()).await?;
-    }
-    for path in &request.deleted_files {
-        delete_vfs_file(ctx, session, path).await?;
+    use workspace_ops::CommitAction;
+
+    workspace_ops::validate_commit_paths(&request.files, &request.deleted_files)?;
+    let mut response = ExecWorkspaceRes::default();
+    let writes = request.files.iter().map(|(path, text)| (path, Some(text)));
+    let deletes = request.deleted_files.iter().map(|path| (path, None));
+    for (path, desired) in writes.chain(deletes) {
+        let action = if let Some(expected) = request.expected_hashes.get(path) {
+            let current = read_vfs_file(ctx, session, path).await?;
+            workspace_ops::commit_action(
+                current.as_deref(),
+                desired.map(String::as_str),
+                expected.as_deref(),
+            )
+        } else {
+            CommitAction::Apply
+        };
+        if action == CommitAction::Conflict {
+            continue;
+        }
+        if let Some(content) = desired {
+            if action == CommitAction::Apply {
+                write_vfs_file(ctx, session, path, content.clone()).await?;
+            }
+            response.modified.push(path.clone());
+        } else {
+            if action == CommitAction::Apply {
+                delete_vfs_file(ctx, session, path).await?;
+            }
+            response.deleted.push(path.clone());
+        }
     }
     Ok(response)
 }
