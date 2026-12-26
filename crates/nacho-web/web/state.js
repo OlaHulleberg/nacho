@@ -8,7 +8,7 @@
  * @typedef {{ src: string, name: string, sizeBytes?: number }} LightboxEntry
  * @typedef {{ entries: LightboxEntry[], index: number, view: import("./lightbox.js").LightboxViewport, binding?: { paint: () => void, dispose: () => void } }} LightboxState
  * @typedef {{ id: string, items: DropdownItem[], x: number, y: number }} ContextMenuState
- * @typedef {{ id: string, query: string, highlight: number, reveal?: boolean, preview?: boolean, inDrawer?: boolean }} OpenDropdown
+ * @typedef {{ id: string, query: string, highlight: number, reveal?: boolean, preview?: boolean, inDrawer?: boolean, settings?: boolean, limit?: number }} OpenDropdown
  * @typedef {{ id: number, message: string, tone: "default" | "danger", pause: () => void, resume: () => void }} Toast
  * @typedef {{ channel: string, payload: unknown }} DragState
  * @typedef {{ trigger: string, start: number, query: string }} SuggestToken
