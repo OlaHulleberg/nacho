@@ -714,3 +714,49 @@ fn stale_followup_refresh_cannot_overwrite_newer_apply() {
     let stored = host.inner.stored("runtime_cf", "followups:s-race").unwrap();
     assert_eq!(stored, newer);
 }
+
+#[test]
+fn pending_external_recovery_turn_keeps_local_status_running() {
+    let host = with_config();
+    {
+        let mut store = host.store.lock().unwrap();
+        store.insert(
+            ("runtime_threads".to_owned(), "thread-recover".to_owned()),
+            json!("cloudflare"),
+        );
+        store.insert(
+            ("ui_state".to_owned(), "studio".to_owned()),
+            json!({"active_view": "chat", "selected_session_id": "thread-recover"}),
+        );
+    }
+    let turn = nacho_contracts::agent::TurnRes {
+        session_id: "thread-recover".to_owned(),
+        turn_id: 1,
+        step: 1,
+        phase: nacho_contracts::agent::LoopPhase::PendingExternal {
+            service: "service.acp_remote".to_owned(),
+        },
+        steps_executed: 1,
+        stop: None,
+    };
+    let done = json!({ "type": "done", "turn": turn });
+    *host.http.lock().unwrap() = Some(json!({
+        "status": 200,
+        "headers": { "x-nacho-replay-caught-up": "1" },
+        "body": format!("data: {done}\n\n")
+    }));
+    let res = dispatch(
+        &host,
+        "resume",
+        json!({"session_id": "thread-recover"}),
+    )
+    .unwrap();
+    let decoded: nacho_contracts::agent::TurnRes = serde_json::from_value(res).unwrap();
+    assert!(matches!(
+        decoded.phase,
+        nacho_contracts::agent::LoopPhase::PendingExternal { .. }
+    ));
+    let status = host.stored("loop_status", "thread-recover").unwrap();
+    assert_eq!(status["running"], true);
+    assert_eq!(status["owner"], "remote");
+}

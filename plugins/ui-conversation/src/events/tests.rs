@@ -625,3 +625,23 @@ fn bound_mcp_wrapper_rows_are_hidden_while_third_party_mcp_and_search_web_render
     assert!(!rendered.contains("MCP Tool wait_thread"), "{rendered}");
     assert!(!rendered.contains("\"trailing\":\"running\""), "{rendered}");
 }
+
+#[test]
+fn unfinished_tools_render_stopped_when_turn_is_settled() {
+    let events = vec![
+        event(1, "user_message", json!({"content":"inspect project"})),
+        event(2, "tool_call", json!({"call_id":"r1","name":"read_file","arguments":{"path":"a.rs"}})),
+        event(3, "tool_call", json!({"call_id":"r2","name":"read_file","arguments":{"path":"b.rs"}})),
+        event(4, "tool_call", json!({"call_id":"c1","name":"run_command","arguments":{"command":"ls","description":"Inspect project"}})),
+        event(5, "tool_call", json!({"call_id":"w1","name":"web_search","arguments":{"query":"one"}})),
+        event(6, "tool_call", json!({"call_id":"w2","name":"web_search","arguments":{"query":"two"}})),
+    ];
+    let active = render(&events, true);
+    assert!(active.contains("\"trailing\":\"running\""), "{active}");
+    assert!(active.contains("\"live\":true"), "{active}");
+
+    let settled = render(&events, false);
+    assert!(!settled.contains("\"trailing\":\"running\""), "{settled}");
+    assert!(!settled.contains("\"live\":true"), "{settled}");
+    assert!(settled.contains("\"trailing\":\"stopped\""), "{settled}");
+}
