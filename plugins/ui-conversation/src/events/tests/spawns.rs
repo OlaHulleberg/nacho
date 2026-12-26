@@ -79,6 +79,13 @@ fn delegated_card_sits_between_work_and_reply() {
     let row = &rows[1]["children"][1]["children"][0];
     assert_eq!(row["action_id"], "select_session");
     assert_eq!(row["payload"]["session_id"], "child");
+    let tile = &rows[1]["children"][0]["children"][0]["children"][0]["children"][0];
+    assert_eq!(tile["children"][0]["size"], 13);
+    assert!(tile["style"]["z_index"].is_null());
+    let badge = &row["children"][0]["children"];
+    assert_eq!(badge[0]["children"][0]["size"], 14);
+    assert_eq!(badge[1]["style"]["width"], 8);
+    assert!(badge[1]["style"]["z_index"].is_null());
     assert_eq!(rows.as_array().unwrap().len(), 3);
 }
 
@@ -193,8 +200,10 @@ fn thread_logos_follow_each_launch_in_both_disclosure_states() {
             .enumerate()
         {
             assert_eq!(tiles[index]["children"][0]["name"], *icon);
+            assert!(tiles[index]["style"]["z_index"].is_null());
             if open {
                 let badge = &card[index + 1]["children"][0];
+                assert!(badge["style"]["z_index"].is_null());
                 assert_eq!(badge["children"][0]["name"], *icon);
                 assert_eq!(badge["children"][0]["size"], 14);
             }

@@ -215,10 +215,8 @@ fn render_box(
         Some((frame, handle)) => frame.child(out).child(handle).into_any_element(),
         None => out,
     };
-    let out = wrap_z_index(
-        crate::render_anim::transition(out, style, children, rctx),
-        style.z_index,
-    );
+    let out = crate::render_anim::transition(out, style, children, rctx);
+    let out = wrap_z_index(out, style.z_index, rctx.layer_base);
     if let (Some(key), Some(frame)) = (style.key.as_deref(), exit_frame) {
         return crate::render_anim::wrap_exit(out, key, frame, rctx.window);
     }
@@ -246,9 +244,9 @@ fn styled_box(rctx: &mut RenderCtx<'_, '_>, style: &NodeStyle, fill_frame: bool)
     crate::render_anim::handoff::source(el, style, rctx)
 }
 
-fn wrap_z_index(el: AnyElement, z_index: Option<u16>) -> AnyElement {
-    match z_index {
-        Some(z) => deferred(el).with_priority(usize::from(z)).into_any_element(),
+fn wrap_z_index(el: AnyElement, z_index: Option<u16>, layer_base: usize) -> AnyElement {
+    match z_index.and_then(|z| crate::layers::content_priority(layer_base, z)) {
+        Some(priority) => deferred(el).with_priority(priority).into_any_element(),
         None => el,
     }
 }
@@ -333,7 +331,12 @@ fn render_overlay(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> An
     if fresh {
         layer.start.focus(rctx.window, rctx.cx);
     }
+    let priority = crate::layers::overlay_priority(rctx.overlay_depth);
+    let parent = std::mem::replace(&mut rctx.layer_base, priority);
+    rctx.overlay_depth += 1;
     let rendered = render_children(rctx, children, path, "ov");
+    rctx.overlay_depth -= 1;
+    rctx.layer_base = parent;
     if layer.start.is_focused(rctx.window)
         && let Some(input) = field.and_then(|key| rctx.app.text_inputs.get(key))
     {
@@ -355,14 +358,14 @@ fn render_overlay(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> An
     let layer = backdrop
         .child(layer.boundary(false))
         .child(content)
-        .child(layer.boundary(true))
-        .into_any_element();
+        .child(layer.boundary(true));
+    let layer = deferred(layer).with_priority(priority).into_any_element();
     match (rctx.overlays.as_mut(), layer_at) {
         (Some(overlays), Some(at)) => {
             overlays.insert(at, layer);
             div().into_any_element()
         }
-        _ => deferred(layer).with_priority(200).into_any_element(),
+        _ => layer,
     }
 }
 
@@ -513,7 +516,7 @@ fn render_clickable(
     let el = crate::render_dnd::attach_drag_and_drop(rctx, el, style, id).children(rendered);
     let anim = style.animation.as_ref().filter(|a| rctx.virtual_row.is_none() || a.repeat);
     let out = apply_animation(el, SharedString::from(format!("anim-click-{id}-{path}")), anim);
-    wrap_z_index(out, style.z_index)
+    wrap_z_index(out, style.z_index, rctx.layer_base)
 }
 
 fn apply_hover_groups<E: gpui::InteractiveElement + gpui::Styled>(
@@ -595,6 +598,7 @@ pub fn render_context_menu_overlay(
     };
     div()
         .id("context-menu-backdrop")
+        .occlude()
         .absolute()
         .inset_0()
         .on_mouse_down(

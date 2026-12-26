@@ -481,7 +481,7 @@ pub(super) fn stacked_icons(icons: impl Iterator<Item = String>, tile: NodeStyle
         let offset = i16::try_from(index)
             .unwrap_or(0)
             .saturating_mul(ICON_OFFSET);
-        children.push(icon_tile(&icon, offset, index, tile.clone()));
+        children.push(icon_tile(&icon, offset, tile.clone()));
     }
     let count = u16::try_from(children.len()).unwrap_or(0);
     let step = u16::try_from(ICON_OFFSET).unwrap_or(14);
@@ -498,7 +498,7 @@ pub(super) fn stacked_icons(icons: impl Iterator<Item = String>, tile: NodeStyle
     )
 }
 
-fn icon_tile(icon: &str, offset: i16, index: usize, tile: NodeStyle) -> UiNode {
+fn icon_tile(icon: &str, offset: i16, tile: NodeStyle) -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -513,7 +513,6 @@ fn icon_tile(icon: &str, offset: i16, index: usize, tile: NodeStyle) -> UiNode {
                 right: None,
                 bottom: None,
             }),
-            z_index: Some(u16::try_from(index).unwrap_or(0)),
             ..tile
         },
         vec![nodes::icon(icon, 13, UiTone::Default)],
@@ -655,7 +654,6 @@ fn status_dot(color: &str) -> UiNode {
                 right: Some(-1),
                 bottom: Some(-1),
             }),
-            z_index: Some(2),
             colors: Some(NodeColors {
                 bg: Some(color.to_owned()),
                 ..NodeColors::default()

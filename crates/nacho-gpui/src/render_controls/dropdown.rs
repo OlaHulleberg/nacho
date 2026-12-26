@@ -13,6 +13,7 @@ use nacho_contracts::ui::{
 };
 
 use crate::app::{DropdownOpenOpts, NachoApp};
+use crate::layers::dropdown_priority;
 use crate::render_anim::{ButtonPress, Surface, reveal};
 use crate::render_layout::responsive::Viewport;
 use crate::theme::NachoPalette;
@@ -75,7 +76,7 @@ pub(super) fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path:
     let opens_up = matches!(placement, MenuPlacement::Top);
     let popup = (is_open || closing).then(|| {
         let menu = render_dropdown_menu(rctx, node, path, trigger_bounds, searchable);
-        render_dropdown_anchor(menu, opens_up, rctx.viewport())
+        render_dropdown_anchor(menu, opens_up, rctx.viewport(), dropdown_priority(rctx.layer_base))
     });
     let mut container = v_flex()
         .min_w(px(if rctx.viewport().tight() { 40. } else { 0. }))
@@ -96,6 +97,7 @@ pub(crate) fn render_dropdown_anchor(
     menu: AnyElement,
     opens_up: bool,
     viewport: Viewport,
+    priority: usize,
 ) -> AnyElement {
     let anchor = if opens_up {
         Anchor::BottomLeft
@@ -115,7 +117,7 @@ pub(crate) fn render_dropdown_anchor(
                     .snap_to_window_with_margin(viewport.popup_margin())
                     .child(menu),
             )
-            .with_priority(10),
+            .with_priority(priority),
         )
         .into_any_element()
 }
@@ -997,7 +999,12 @@ mod tests {
                 .flex_shrink_0()
                 .into_any_element();
             let menu = menu_content(menu, content, viewport);
-            render_dropdown_anchor(menu.into_any_element(), true, viewport)
+            render_dropdown_anchor(
+                menu.into_any_element(),
+                true,
+                viewport,
+                dropdown_priority(0),
+            )
         }
     }
 
