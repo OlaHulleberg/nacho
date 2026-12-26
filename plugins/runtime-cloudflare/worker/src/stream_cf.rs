@@ -291,11 +291,16 @@ impl StreamHub {
         }
         if !state.passive.contains_key(session_id) {
             let (drafts, exec_drafts) = state.aggregate_descendants(session_id);
+            let followups = state.runs.values()
+                .filter(|run|run.root_id==session_id)
+                .flat_map(|run|run.channel.followups.clone())
+                .collect();
             state.passive.insert(
                 session_id.to_owned(),
                 Channel {
                     status: json!({"session_id":session_id,"running":false,"step":0,"detail":null}),
                     drafts,
+                    followups,
                     exec_drafts,
                     ..Channel::default()
                 },

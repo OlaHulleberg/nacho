@@ -86,8 +86,10 @@ fn followups_reach_active_and_passive_subscribers_and_reconnect() {
     let hub = StreamHub::default();
     let _guard = hub.try_begin_logical_turn("child", "root", 0).unwrap();
     let mut active = hub.open("child").unwrap();
+    hub.broadcast_followups("child",json!({"session_id":"child","rev":4}));
+    next(&mut active);
     let mut passive = hub.attach("root").unwrap();
-    next(&mut passive);
+    assert_eq!(next(&mut passive)["followups"]["child"]["rev"],4);
     let state = json!({"session_id":"child","rev":5,"items":[]});
     hub.broadcast_followups("child", state.clone());
     assert_eq!(next(&mut active)["state"], state);

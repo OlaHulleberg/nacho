@@ -126,3 +126,25 @@ fn settlement_and_late_delivery_survive_rehydration() {
     assert!(restored.items.is_empty());
     assert_eq!(restored.recorded[0].1.content, "go");
 }
+
+#[test]
+fn metadata_mutations_leave_media_in_place() {
+    let mut q = queue();
+    apply(
+        &mut q,
+        r#"{"op":"add","id":"a","mode":"queue","content":"old"}"#,
+    );
+    let edited = apply(
+        &mut q,
+        r#"{"op":"edit","id":"a","content":"new","images":[{"id":"im","name":"img.png","mime_type":"image/png","size_bytes":3,"data_base64":"AAAA"}]}"#,
+    );
+    apply(
+        &mut q,
+        r#"{"op":"add","id":"b","mode":"queue","content":"other"}"#,
+    );
+    q.db.execute_batch("CREATE TRIGGER immutable BEFORE INSERT ON followup_bodies BEGIN SELECT RAISE(ABORT,'body rewritten'); END;").unwrap();
+    apply(&mut q, r#"{"op":"move","id":"b","before_id":"a"}"#);
+    apply(&mut q, r#"{"op":"set_mode","id":"a","mode":"hold"}"#);
+    let taken = apply(&mut q, r#"{"op":"take","id":"a"}"#);
+    assert_eq!(taken.removed.unwrap().images, edited.items[0].images);
+}

@@ -42,7 +42,15 @@ impl NachoSessionDo {
             op: op
                 .ok_or_else(|| KernelError::plugin("invalid_request", "Missing queue operation"))?,
         };
-        let result = self.turns.enqueue(body)?;
+        let result = match self.turns.enqueue(body) {
+            Err(KernelError::Plugin { code, message }) if code == "already_sent" => {
+                return json_response(
+                    &json!({"error":code,"message":message,"already_dispatched":true}),
+                    409,
+                );
+            }
+            result => result?,
+        };
         if result.started {
             self.kick(sid);
         }
@@ -86,16 +94,21 @@ impl TurnHost {
         })
     }
 
+    pub(super) fn settle_queue(&self, sid: &str) -> Result<(), KernelError> {
+        if turns::is_recovering_status(&self.sql(), sid) {
+            return Ok(());
+        }
+        let mut state = self.queue.state(sid)?;
+        if state.settle_turn(u64::MAX) {
+            state.rev += 1;
+            self.queue.write(sid, state)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn recover_queues(&self, kernel: &Kernel) -> Result<(), KernelError> {
         for sid in self.queue.pending()? {
-            if turns::is_recovering_status(&self.sql(), &sid) {
-                continue;
-            }
-            let mut state = self.queue.state(&sid)?;
-            if state.settle_turn(u64::MAX) {
-                state.rev += 1;
-                self.queue.write(&sid, state)?;
-            }
+            self.settle_queue(&sid)?;
             if self.ready(&sid) {
                 self.start_followup_turn(kernel.clone(), sid);
             }
@@ -151,10 +164,9 @@ impl TurnHost {
             return Ok(res);
         }
         state.rev = res.rev;
-        let runnable = state.runnable();
         self.queue.write(sid, state)?;
         if !active {
-            res.started = runnable;
+            res.started = self.ready(sid);
         } else if mode == Some(FollowUpMode::Interrupt) {
             let host = self.clone();
             let id = sid.to_owned();

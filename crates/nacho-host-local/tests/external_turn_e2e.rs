@@ -578,3 +578,20 @@ async fn unconfirmed_steer_drains_as_the_next_turn() -> Result<(), Box<dyn Error
     assert_eq!(queue["items"], json!([]));
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_queue_starts_an_external_turn_without_another_request() -> Result<(), Box<dyn Error>> {
+    let (kernel, _) = boot_full_kernel_with_options(None, true).await?;
+    let ext = Arc::new(FakeExternalLoop::answering("answer"));
+    kernel.register_plugin(ext.clone(), Payload::empty()).await?;
+    let sid = "idle-queue";
+    create_session(&kernel, sid).await?;
+    run_external_turn(&kernel, sid, "original").await?;
+    ext.hold.store(true, Ordering::Relaxed);
+    let input = json!({"session_id":sid,"op":{"op":"add","mode":"queue","content":"next"}});
+    let _: Value = call_json(&kernel, services::LOOP, "followups_apply", &input).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), ext.started.notified()).await?;
+    ext.cancelled.notify_one();
+    assert_eq!(ext.take_requests()[1].prompt, "next");
+    Ok(())
+}

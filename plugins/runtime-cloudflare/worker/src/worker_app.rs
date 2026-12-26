@@ -868,7 +868,16 @@ impl NachoSessionDo {
         req: &mut Request,
     ) -> Result<Option<Response>, KernelError> {
         match (req.method().as_ref(), endpoint) {
-            ("GET", "turn/stream") => Ok(Some(turns::sse_response(self.hub.attach(session_id))?)),
+            ("GET", "turn/stream") => {
+                let rx = self.hub.attach(session_id);
+                let idle = if rx.is_none() && self.role == Role::Session {
+                    self.ensure_fast_tables(&self.turns.sql())?;
+                    Some(self.turns.queue.list(session_id)?)
+                } else {
+                    None
+                };
+                turns::sse_response(rx, idle).map(Some)
+            }
             ("GET", "events") => Ok(Some(self.fast_events(session_id, req)?)),
             ("GET", "turn/status") => self.fast_turn_status(session_id, req),
             (
