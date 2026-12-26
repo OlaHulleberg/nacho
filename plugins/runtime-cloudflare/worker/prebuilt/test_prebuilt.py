@@ -5,9 +5,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from package_worker import restore
-from verify import DEFAULT, OUTPUT, check_output
+from package_worker import restore, stage_project
+from verify import DEFAULT, OUTPUT, PINS, WORKER, check_output
 
 
 class ReleaseTest(unittest.TestCase):
@@ -32,6 +33,27 @@ class ReleaseTest(unittest.TestCase):
             if "image" in variant:
                 assets.add(variant["image"]["asset"])
         self.assertEqual({path.name for path in self.dist.iterdir()}, assets)
+
+    def test_stage_generated_glue(self):
+        with patch("package_worker.subprocess.run"), patch(
+            "package_worker.subprocess.check_output", return_value=PINS["cf"]
+        ):
+            stage_project(self.root, {})
+        snippets = list((WORKER / "build/snippets").rglob("*.js"))
+        self.assertTrue(snippets)
+        for source in [WORKER / "build/index_bg.js", *snippets]:
+            with self.subTest(source=source):
+                staged = self.root / source.relative_to(WORKER)
+                self.assertEqual(staged.read_bytes(), source.read_bytes())
+
+    def test_missing_generated_glue_in_source_map(self):
+        self.unpack("isolate")
+        path = self.root / DEFAULT / "bundle/entry.js.map"
+        source_map = json.loads(path.read_bytes())
+        source_map["sourcesContent"].remove((WORKER / "build/index_bg.js").read_text())
+        path.write_text(json.dumps(source_map))
+        with self.assertRaisesRegex(ValueError, "Unexpected source map inputs"):
+            check_output(self.root, "isolate")
 
     def test_worker_contract(self):
         self.unpack("r2")

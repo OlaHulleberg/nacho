@@ -15,6 +15,14 @@ CONTAINER_CONFIG = OUTPUT / f"containers/{CONTAINER}/container.config.json"
 CLASSES = {"NACHO_SESSION": "NachoSessionDo", "SANDBOX_CONTAINER": "SandboxContainer"}
 
 
+def js_inputs():
+    yield from ("entry.mjs", "attachments.mjs", "git_proxy.mjs", "gh_proxy.mjs")
+    yield "build/index.js"
+    yield "build/index_bg.js"
+    for snippet in sorted((WORKER / "build/snippets").glob("*/inline*.js")):
+        yield snippet.relative_to(WORKER)
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -137,13 +145,8 @@ def check_output(root, variant):
     require(exports and {item.split()[-1] for item in exports[1].split(",")} ==
             {*CLASSES.values(), "default"}, "Missing Worker entrypoint or Durable Object export")
     source_map = json.loads((bundle / "entry.js.map").read_bytes())
-    require(sorted(source_map["sourcesContent"]) == sorted([
-        (WORKER / "entry.mjs").read_text(),
-        (WORKER / "attachments.mjs").read_text(),
-        (WORKER / "git_proxy.mjs").read_text(),
-        (WORKER / "gh_proxy.mjs").read_text(),
-        (WORKER / "build/index.js").read_text(),
-    ]), "Unexpected source map inputs")
+    expected_sources = sorted((WORKER / name).read_text() for name in js_inputs())
+    require(sorted(source_map["sourcesContent"]) == expected_sources, "Unexpected source map inputs")
     for path in files:
         check_neutral(root / path)
     tag = check_container(root / CONTAINER_CONFIG) if variant == "container" else None
