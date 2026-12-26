@@ -154,6 +154,7 @@ async fn ask_user(kernel: &Kernel) -> Result<InvokeToolRes, Box<dyn Error>> {
 fn pending_checkpoint(request_id: String) -> LoopCheckpoint {
     LoopCheckpoint {
         stop: None,
+        pre_model_step: None,
         session_id: "s1".to_owned(),
         turn_id: 1,
         step: 0,

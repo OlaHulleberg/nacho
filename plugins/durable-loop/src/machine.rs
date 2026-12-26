@@ -65,6 +65,7 @@ pub(crate) fn new_turn(previous: Option<LoopCheckpoint>, request: &RunTurnReq) -
     answer_pending_calls(&mut messages, NO_RESULT_INTERRUPTED);
     let mut checkpoint = LoopCheckpoint {
         stop: None,
+        pre_model_step: None,
         session_id: request.session_id.clone(),
         turn_id,
         step: 0,
@@ -97,6 +98,7 @@ pub(crate) fn denied_turn(
 ) -> LoopCheckpoint {
     LoopCheckpoint {
         stop: None,
+        pre_model_step: None,
         turn_id,
         step: 0,
         phase: LoopPhase::Failed {
@@ -104,6 +106,7 @@ pub(crate) fn denied_turn(
         },
         ..previous.unwrap_or_else(|| LoopCheckpoint {
             stop: None,
+            pre_model_step: None,
             session_id: session_id.to_owned(),
             turn_id,
             step: 0,

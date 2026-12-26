@@ -376,6 +376,7 @@ async fn verify_failure_and_interrupted_seed(
     create_session(kernel, "ext-crash").await?;
     let interrupted = LoopCheckpoint {
         stop: None,
+        pre_model_step: None,
         session_id: "ext-crash".into(),
         turn_id: 1,
         step: 0,

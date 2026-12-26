@@ -189,6 +189,7 @@ pub(crate) async fn commit_pre_model<H: Host>(
             tool_call_id: None,
         });
     }
+    checkpoint.pre_model_step = Some(checkpoint.step);
     store::save(host, checkpoint).await
 }
 
