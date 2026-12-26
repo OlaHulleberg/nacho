@@ -249,3 +249,32 @@ fn busy_peer_rearms_only_if_mail_has_not_been_read_in_the_meantime() {
         assert_eq!(host.run_turns.lock().unwrap().len(), usize::from(!drained));
     }
 }
+
+#[test]
+fn previews_and_budget_omissions_remain_unread_in_order() {
+    let host = recipient();
+    host.running_sessions
+        .lock()
+        .unwrap()
+        .push("recipient".into());
+    let long = "大".repeat(3000);
+    for body in ["first", "second", &long, "last"] {
+        send(&host, "sender", body, "auto");
+    }
+    let mail = |args| invoke(&host, "recipient", "read_mailbox", args);
+    let peek = mail(json!({"peek":true,"full":true}));
+    assert_eq!(peek["remaining"], 4);
+    assert_eq!(peek["messages"][2]["message"], long);
+    assert_eq!(mail(json!({"max_bytes":1}))["remaining"], 4);
+    assert_eq!(mail(json!({"limit":1}))["remaining"], 3);
+    let preview = mail(json!({}));
+    assert_eq!(preview["messages"][0]["message"], "second");
+    assert_eq!(preview["page"]["omitted_chars"], 1000);
+    assert_eq!(preview["remaining"], 2);
+    assert!(run(crate::mailbox::wake_pending(&host, "recipient")).unwrap());
+    let recovered = mail(json!({"limit":1,"full":true}));
+    assert_eq!(recovered["messages"][0]["message"], long);
+    assert_eq!(recovered["remaining"], 1);
+    assert_eq!(mail(json!({"full":true}))["remaining"], 0);
+    assert!(!run(crate::mailbox::wake_pending(&host, "recipient")).unwrap());
+}

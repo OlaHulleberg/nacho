@@ -97,6 +97,12 @@ pub struct SwarmPostRes {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SwarmReadReq {
     #[serde(default)]
+    pub full: bool,
+    #[serde(default)]
+    pub max_chars: Option<usize>,
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+    #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
     pub board_id: Option<String>,
@@ -109,13 +115,29 @@ pub struct SwarmReadReq {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SwarmReadPage {
+    pub returned: usize,
+    pub has_more: bool,
+    pub next_after_seq: Option<u64>,
+    pub truncated: bool,
+    pub truncated_strings: usize,
+    pub omitted_chars: usize,
+    pub bytes: usize,
+    pub budget_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SwarmReadRes {
+    #[serde(default)]
+    pub page: SwarmReadPage,
     pub board: Option<SwarmBoard>,
     pub messages: Vec<SwarmMessage>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SwarmStatusReq {
+    #[serde(default)]
+    pub full: bool,
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]

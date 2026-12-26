@@ -684,6 +684,11 @@ pub(crate) async fn task_status<H: Host>(
         acknowledge_result(host, reader, &task).await;
     }
     Ok(TaskStatusRes {
+        summary_truncated: crate::limits::cap_summary(
+            &mut task.summary,
+            request.full,
+            request.max_chars,
+        ),
         task,
         active_children,
     })

@@ -99,8 +99,94 @@ pub(crate) async fn claim_wake(host: &impl Host, session_id: &str) -> Result<Opt
     .await
 }
 
-pub(crate) async fn read(host: &impl Host, session_id: &str) -> Result<Vec<Message>, HostError> {
-    update(host, session_id, |inbox| std::mem::take(inbox).messages).await
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct ReadArgs {
+    limit: Option<usize>,
+    max_chars: Option<usize>,
+    max_bytes: Option<usize>,
+    full: bool,
+    peek: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ReadMailboxRes {
+    pub remaining: usize,
+    page: MailPage,
+    pub messages: Vec<Message>,
+}
+
+#[derive(Serialize)]
+struct MailPage {
+    returned: usize,
+    truncated: bool,
+    omitted_chars: usize,
+    bytes: usize,
+    budget_bytes: Option<usize>,
+}
+
+pub(crate) async fn read_page(
+    host: &impl Host,
+    session_id: &str,
+    args: ReadArgs,
+) -> Result<ReadMailboxRes, HostError> {
+    update(host, session_id, |inbox| inbox.read_page(&args)).await
+}
+
+impl Inbox {
+    fn read_page(&mut self, args: &ReadArgs) -> ReadMailboxRes {
+        use crate::limits::{
+            DEFAULT_MAX_BYTES, MAILBOX_DEFAULT_LIMIT, MAILBOX_DEFAULT_MAX_CHARS, MAILBOX_MAX_LIMIT,
+            truncate,
+        };
+        let count = args
+            .limit
+            .unwrap_or(MAILBOX_DEFAULT_LIMIT)
+            .clamp(1, MAILBOX_MAX_LIMIT);
+        let mut budget = nacho_sdk::output::ArrayBudget::new(if args.full {
+            0
+        } else {
+            args.max_bytes.unwrap_or(DEFAULT_MAX_BYTES)
+        });
+        let mut messages = Vec::new();
+        let mut omitted_chars = 0;
+        for mut mail in self.messages.iter().take(count).cloned() {
+            let cut = if args.full {
+                0
+            } else {
+                truncate(
+                    &mut mail.message,
+                    args.max_chars.unwrap_or(MAILBOX_DEFAULT_MAX_CHARS),
+                )
+            };
+            if !budget.include(&mail, false) {
+                break;
+            }
+            messages.push(mail);
+            if cut > 0 {
+                omitted_chars = cut;
+                break;
+            }
+        }
+        let returned = messages.len();
+        let truncated = omitted_chars > 0 || returned < self.messages.len();
+        if !args.peek {
+            self.messages
+                .drain(..returned - usize::from(omitted_chars > 0));
+        }
+        self.wake_pending = !self.messages.is_empty();
+        ReadMailboxRes {
+            remaining: self.messages.len(),
+            page: MailPage {
+                returned,
+                truncated,
+                omitted_chars,
+                bytes: budget.bytes,
+                budget_bytes: budget.limit,
+            },
+            messages,
+        }
+    }
 }
 
 fn reminder(count: usize) -> String {

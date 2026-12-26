@@ -493,8 +493,9 @@ fn read_thread_redacts_large_inline_base64_payloads() {
         &host,
         ReadThreadReq {
             thread_id: "media-thread".into(),
-            after_seq: 0,
+            after_seq: Some(0),
             limit: Some(10),
+            ..Default::default()
         },
     ))
     .unwrap();

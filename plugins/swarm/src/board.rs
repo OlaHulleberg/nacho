@@ -4,8 +4,8 @@ use nacho_contracts::agent::AgentSource;
 use nacho_contracts::session::{CreateChildSessionReq, SessionMeta};
 use nacho_contracts::swarm::{
     ListSwarmsRes, SwarmAddReq, SwarmAddRes, SwarmBoard, SwarmKillReq, SwarmKillRes, SwarmMember,
-    SwarmMemberState, SwarmMessage, SwarmPostReq, SwarmPostRes, SwarmReadReq, SwarmReadRes,
-    SwarmStatusReq, SwarmStatusRes, SwarmTitleReq,
+    SwarmMemberState, SwarmMessage, SwarmPostReq, SwarmPostRes, SwarmReadPage, SwarmReadReq,
+    SwarmReadRes, SwarmStatusReq, SwarmStatusRes, SwarmTitleReq,
 };
 use nacho_contracts::{services, topics};
 use serde::Deserialize;
@@ -14,6 +14,12 @@ use serde_json::json;
 use crate::host::{Host, HostError, call_json};
 use crate::runtime;
 use crate::store;
+
+const DEFAULT_LIMIT: usize = 20;
+const MAX_LIMIT: usize = 500;
+const DEFAULT_MAX_BYTES: usize = 50 * 1024;
+const DEFAULT_BODY_CHARS: usize = 2_000;
+const BRIEF_CHARS: usize = 200;
 
 const COORDINATOR: &str = "coordinator";
 const MAX_COPIES: u32 = 12;
@@ -181,8 +187,10 @@ pub(crate) async fn read_board<H: Host>(
     else {
         return Ok(SwarmReadRes::default());
     };
-    let limit = request.limit.unwrap_or(50).min(200);
-    let messages = store::read_messages(host, &board.board_id, request.after_seq, Some(limit)).await?;
+    let limit = request.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let mut messages =
+        store::read_messages(host, &board.board_id, request.after_seq, Some(limit + 1)).await?;
+    let mut page = cap_messages(&mut messages, &request, limit);
     if request.advance_cursor
         && let Some(sid) = request.session_id.as_deref()
         && let Some(last_seq) = messages.last().map(|msg| msg.seq)
@@ -200,10 +208,58 @@ pub(crate) async fn read_board<H: Host>(
         .await?;
     }
     refresh_coordinator_state(host, &mut board).await;
+    if !request.full {
+        cap_briefs(&mut board, &mut page);
+    }
     Ok(SwarmReadRes {
+        page,
         board: Some(board),
         messages,
     })
+}
+
+fn cap_messages(
+    messages: &mut Vec<SwarmMessage>,
+    req: &SwarmReadReq,
+    limit: usize,
+) -> SwarmReadPage {
+    let mut budget = nacho_sdk::output::ArrayBudget::new(if req.full {
+        0
+    } else {
+        req.max_bytes.unwrap_or(DEFAULT_MAX_BYTES)
+    });
+    let mut page = SwarmReadPage::default();
+    for msg in messages.iter_mut().take(limit) {
+        let omitted = if req.full {
+            0
+        } else {
+            nacho_sdk::output::truncate(&mut msg.body, req.max_chars.unwrap_or(DEFAULT_BODY_CHARS))
+        };
+        if !budget.include(msg, page.returned == 0) {
+            break;
+        }
+        page.returned += 1;
+        page.omitted_chars += omitted;
+        page.truncated_strings += usize::from(omitted > 0);
+    }
+    page.has_more = page.returned < messages.len();
+    page.truncated = page.omitted_chars > 0 || page.returned < limit.min(messages.len());
+    page.bytes = budget.bytes;
+    page.budget_bytes = budget.limit;
+    messages.truncate(page.returned);
+    if page.has_more {
+        page.next_after_seq = messages.last().map(|m| m.seq);
+    }
+    page
+}
+
+fn cap_briefs(board: &mut SwarmBoard, page: &mut SwarmReadPage) {
+    for member in &mut board.members {
+        let omitted = nacho_sdk::output::truncate(&mut member.brief, BRIEF_CHARS);
+        page.omitted_chars += omitted;
+        page.truncated_strings += usize::from(omitted > 0);
+        page.truncated |= omitted > 0;
+    }
 }
 
 pub(crate) async fn status<H: Host>(
@@ -221,6 +277,9 @@ pub(crate) async fn status<H: Host>(
     };
     refresh_coordinator_state(host, &mut board).await;
     let messages = store::read_messages(host, &board.board_id, 0, None).await?;
+    if !request.full {
+        cap_briefs(&mut board, &mut SwarmReadPage::default());
+    }
     Ok(SwarmStatusRes {
         board: Some(board),
         message_count: messages.len(),

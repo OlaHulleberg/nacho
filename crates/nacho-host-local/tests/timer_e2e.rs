@@ -101,6 +101,7 @@ async fn timer_wakes_a_thread_only_when_code_requests_it() {
     }
     let mail = tool(&kernel, "read_mailbox", json!({})).await;
     assert_eq!(mail["messages"].as_array().unwrap().len(), 1, "{mail}");
+    assert_eq!(mail["remaining"], 0);
     assert_eq!(mail["messages"][0]["message"], "New headline");
     let threads = tool(&kernel, "list_threads", json!({"query":"Review headlines"})).await;
     assert_eq!(threads["threads"].as_array().unwrap().len(), 1, "{threads}");
