@@ -69,6 +69,12 @@ pub(crate) struct PendingDeployLease {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DeployLeaseState {
     #[serde(default)]
+    pub active_pause_phase: Option<String>,
+    #[serde(default)]
+    pub progress: Option<String>,
+    #[serde(default)]
+    pub conflicting_turns: Option<u64>,
+    #[serde(default)]
     pub active: Option<DeployLease>,
     #[serde(default)]
     pub pending: Option<PendingDeployLease>,
@@ -84,14 +90,14 @@ pub(crate) enum AcquireOutcome {
     AlreadyCurrent,
     Held(String),
     Busy(String),
+    Cancelled(String),
 }
 
 pub(crate) fn cloud_updates(config: &CloudflareConfig) -> bool {
-    config.observed.as_ref().is_some_and(|obs| {
-        obs.capabilities
-            .iter()
-            .any(|cap| cap == CLOUD_UPDATES_CAP)
-    })
+    config
+        .observed
+        .as_ref()
+        .is_some_and(|obs| obs.capabilities.iter().any(|cap| cap == CLOUD_UPDATES_CAP))
 }
 
 fn lease_url(config: &CloudflareConfig) -> String {
@@ -102,7 +108,10 @@ fn lease_url(config: &CloudflareConfig) -> String {
 }
 
 fn active_lease(state: &DeployLeaseState, now: i64) -> Option<&DeployLease> {
-    state.active.as_ref().filter(|lease| lease.expires_at_ms > now)
+    state
+        .active
+        .as_ref()
+        .filter(|lease| lease.expires_at_ms > now)
 }
 
 fn lease_message(lease: &DeployLease) -> String {
@@ -124,7 +133,7 @@ pub(crate) fn pending_lease_message(state: &DeployLeaseState, now: i64) -> Optio
         .pending
         .as_ref()
         .filter(|pending| pending.expires_at_ms > now)
-        .map(|_| "Queued — waiting for active turn to finish…".to_owned())
+        .map(|_| "Update deferred while threads are busy.".to_owned())
 }
 
 pub(crate) async fn cached_deploy_lease<H: Host>(host: &H) -> Option<DeployLeaseState> {
@@ -221,7 +230,10 @@ fn acquired_outcome(body: &Value) -> Result<AcquireOutcome, HostError> {
                 .as_u64()
                 .or_else(|| body["state"]["active"]["lease_id"].as_u64())
                 .ok_or_else(|| {
-                    HostError::new("cloudflare_decode", "Deploy lease response missing lease_id.")
+                    HostError::new(
+                        "cloudflare_decode",
+                        "Deploy lease response missing lease_id.",
+                    )
                 })?;
             Ok(AcquireOutcome::Acquired(lease_id))
         }
@@ -252,12 +264,11 @@ fn conflict_outcome(body: &Value, url: &str) -> Result<AcquireOutcome, HostError
                 .unwrap_or("Worker update deferred until idle.")
                 .to_owned(),
         )),
-        Some("build_already_attempted") => Err(blocked()),
-        _ => Err(crate::api::http_status_error(
-            url,
-            409,
-            &body.to_string(),
+        Some("update_cancelled") => Ok(AcquireOutcome::Cancelled(
+            message.unwrap_or("Update cancelled.").to_owned(),
         )),
+        Some("build_already_attempted") => Err(blocked()),
+        _ => Err(crate::api::http_status_error(url, 409, &body.to_string())),
     }
 }
 
@@ -267,14 +278,24 @@ pub(crate) async fn acquire_deploy_lease<H: Host>(
     target: &Target,
     interactive: bool,
 ) -> Result<AcquireOutcome, HostError> {
-    let request = serde_json::json!({
+    let mut request = serde_json::json!({
         "action": "acquire",
         "device_name": local_device_name(host, config).await,
         "target_build_id": target.release.build_id,
         "target_sequence": target.release.sequence,
         "interactive": interactive,
-        "wait_ms": if interactive { 25_000 } else { 15_000 },
+        "wait_ms": 0,
     });
+    if pause_active(
+        interactive,
+        config
+            .observed
+            .as_ref()
+            .map(|o| o.capabilities.as_slice())
+            .unwrap_or_default(),
+    ) {
+        request["pause_active"] = Value::Bool(true);
+    }
     let response = post_lease(host, config, &request).await?;
     let body = serde_json::from_str::<Value>(&response.body).unwrap_or_default();
     save_body_state(host, &body).await;
@@ -338,6 +359,7 @@ pub(crate) struct Record {
 }
 
 pub(crate) const BUSY: &str = "cloudflare_busy";
+pub(crate) const CANCELLED: &str = "cloudflare_cancelled";
 
 pub(crate) async fn locally_busy<H: Host>(host: &H) -> bool {
     let status = host
@@ -539,4 +561,15 @@ impl Record {
         let key = format!("deployment:{}", self.account_id);
         store::put(host, NAMESPACE, &key, self).await
     }
+}
+
+pub(crate) fn pause_active(interactive: bool, caps: &[String]) -> bool {
+    interactive && caps.iter().any(|cap| cap == "pause_resume_updates_v1")
+}
+#[test]
+fn only_interactive_capable_workers_pause() {
+    let caps = ["pause_resume_updates_v1".to_owned()];
+    assert!(pause_active(true, &caps));
+    assert!(!pause_active(false, &caps));
+    assert!(!pause_active(true, &[]));
 }

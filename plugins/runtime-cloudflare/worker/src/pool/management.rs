@@ -82,10 +82,7 @@ fn patch(
     Ok(Some(change))
 }
 
-pub(super) async fn manage(
-    runtime: &Runtime<'_>,
-    request: Value,
-) -> Result<Response, KernelError> {
+pub(super) async fn manage(runtime: &Runtime<'_>, request: Value) -> Result<Response, KernelError> {
     let service = request["service"].as_str().unwrap_or_default();
     let method = request["method"].as_str().unwrap_or_default();
     let input = &request["input"];
@@ -159,6 +156,17 @@ async fn invoke_pool(
             .set_policy(service, input.clone(), sql, runtime.env)
             .await;
     }
+    if matches!(method, "force_pause_update" | "cancel_update") {
+        return updates::pause::Context::from_runtime(runtime)
+            .control(method)
+            .await;
+    }
+    if matches!(service, PROXY_UPDATES | HARNESS_UPDATES)
+        && input["background"] == true
+        && method == "apply"
+    {
+        return background(runtime, sql, service, method, input).await;
+    }
     if updates::manual_target(service, method, input).is_some() {
         return runtime
             .updates
@@ -167,13 +175,8 @@ async fn invoke_pool(
     }
     let mut value = invoke_managed(runtime.kernel, runtime.owner, service, method, input).await?;
     if matches!(service, PROXY_UPDATES | HARNESS_UPDATES) && method == "list" {
+        add_conflicts(runtime, service, &mut value);
         value = runtime.updates.overlay_list(service, value, sql);
-    }
-    if service == PROXY_UPDATES
-        && method == "check"
-        && value["outcome"] == "applied"
-    {
-        runtime.updates.spawn_queued_proxy_update(runtime);
     }
     if matches!(service, PROXY_UPDATES | HARNESS_UPDATES) && matches!(method, "check" | "dismiss") {
         crate::account::notify_pool_changed(runtime.env).await;
@@ -214,4 +217,43 @@ async fn respond(kernel: &Kernel, request: &Value, result: Value) -> Result<Resp
         return json_response(&json!({"result":result,"acp_projection":projection}), 200);
     }
     json_response(&result, 200)
+}
+
+fn add_conflicts(runtime: &Runtime<'_>, service: &str, value: &mut Value) {
+    if let Some(items) = value.as_array_mut() {
+        for item in items {
+            if let Some(target) = updates::manual_target(service, "apply", item) {
+                item["conflicting_turns"] = json!(
+                    runtime
+                        .turn_gate
+                        .conflicting_turns(&target, updates::pause::now())
+                        .len()
+                );
+            }
+        }
+    }
+}
+
+async fn background(
+    runtime: &Runtime<'_>,
+    sql: &SqlStorage,
+    service: &str,
+    method: &str,
+    input: &Value,
+) -> Result<Value, KernelError> {
+    let target = updates::manual_target(service, "apply", input).ok_or_else(invalid)?;
+    if !runtime
+        .turn_gate
+        .conflicting_turns(&target, updates::pause::now())
+        .is_empty()
+        || updates::current(sql)?.is_some()
+        || runtime.updates.is_busy()
+    {
+        return Ok(json!({"ok":true,"outcome":"deferred_busy"}));
+    }
+    let result = invoke_managed(runtime.kernel, runtime.owner, service, method, input).await;
+    if result.is_ok() {
+        crate::account::notify_pool_changed(runtime.env).await;
+    }
+    result
 }

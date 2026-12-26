@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+pub const HARNESS_UPDATES: &str = "service.update_provider.harnesses";
 
 use nacho_contracts::acp_remote::{
     AcpAuthStatus, AcpHarnessIntegrations, AcpHarnessProfile, AcpHarnessVersionStatus,
@@ -53,6 +54,7 @@ pub(crate) struct ComputeView {
     pub providers: Option<ProviderStateRes>,
     pub runtimes: Option<ListRuntimesRes>,
     pub sandboxes: Option<ListSandboxesRes>,
+    pub updates: Vec<nacho_contracts::managed_updates::ManagedUpdate>,
     pub acp: Option<ListAcpRemoteRes>,
     pub rows: Vec<ComputeRow>,
 }
@@ -241,6 +243,11 @@ async fn load_with<H: Host>(
             _ => load_sequential(host, list_input).await,
         };
     let mut view = build_view(engine, providers, runtimes, sandboxes, acp);
+    if view.acp.is_some() {
+        view.updates = call_json(host, HARNESS_UPDATES, "list", &json!({"cached_only":true}))
+            .await
+            .unwrap_or_default();
+    }
     view.apply_host_check(host_check);
     view
 }
@@ -321,6 +328,7 @@ pub(crate) fn build_view(
         runtimes,
         sandboxes,
         acp,
+        updates: Vec::new(),
         rows,
     }
 }

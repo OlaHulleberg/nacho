@@ -4,144 +4,178 @@ use std::rc::Rc;
 
 use futures_channel::oneshot;
 
+use super::updates::UpdateTarget;
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ActiveTurnInfo {
+    pub session_id: String,
+    pub root_id: String,
+    pub harness_id: Option<String>,
+    pub last_seen_ms: u64,
+}
+
 #[derive(Default)]
 struct State {
-    active: BTreeMap<String, u64>,
-    drain_waiters: Vec<oneshot::Sender<()>>,
-    barrier_waiters: Vec<oneshot::Sender<()>>,
+    active: BTreeMap<String, ActiveTurnInfo>,
+    waiters: Vec<(UpdateTarget, oneshot::Sender<()>)>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct TurnGate {
     state: Rc<RefCell<State>>,
+    #[cfg(target_arch = "wasm32")]
+    sql: std::cell::OnceCell<worker::SqlStorage>,
 }
-
-impl State {
-    fn prune(&mut self, now: u64) {
-        self.active
-            .retain(|_, seen| crate::busy::recent(Some(*seen), now));
-    }
-
-    fn wake_drain_if_idle(&mut self) {
-        if self.active.is_empty() {
-            for waiter in self.drain_waiters.drain(..) {
-                let _ = waiter.send(());
-            }
-        }
-    }
-}
-
 impl TurnGate {
-    pub(crate) fn record_turn(&self, session_id: &str, now: u64) {
-        let key = session_id.trim();
-        if key.is_empty() {
-            return;
+    #[cfg(target_arch = "wasm32")]
+    pub fn restore(&self, sql: worker::SqlStorage) -> Result<bool, nacho_kernel::KernelError> {
+        if self.sql.get().is_some() {
+            return Ok(false);
         }
-        let mut state = self.state.borrow_mut();
-        state.prune(now);
-        state.active.insert(key.to_owned(), now);
-    }
-
-    pub(crate) fn finish_turn(&self, session_id: &str, now: u64) -> bool {
-        let mut state = self.state.borrow_mut();
-        let key = session_id.trim();
-        if !key.is_empty() {
-            state.active.remove(key);
+        use crate::worker_app::worker_failure;
+        crate::storage_do::ensure_tables(&sql)?;
+        sql.exec(crate::update_sql::PAUSED, vec![])
+            .map_err(worker_failure)?;
+        sql.exec(crate::update_sql::ACTIVE, vec![])
+            .map_err(worker_failure)?;
+        let rows: Vec<ActiveTurnInfo> = sql
+            .exec("SELECT * FROM active_turns", vec![])
+            .and_then(|c| c.to_array())
+            .map_err(worker_failure)?;
+        let _ = self.sql.set(sql);
+        for row in rows {
+            self.state
+                .borrow_mut()
+                .active
+                .insert(row.session_id.clone(), row);
         }
-        state.prune(now);
-        state.wake_drain_if_idle();
-        state.active.is_empty()
+        Ok(true)
     }
-
-    pub(crate) fn has_active_turns(&self, now: u64) -> bool {
+    fn prune(&self, now: u64) {
         let mut state = self.state.borrow_mut();
-        state.prune(now);
-        state.wake_drain_if_idle();
-        !state.active.is_empty()
-    }
-
-    pub(crate) fn is_session_active(&self, session_id: &str, now: u64) -> bool {
-        let key = session_id.trim();
-        if key.is_empty() {
-            return false;
+        let count = state.active.len();
+        state
+            .active
+            .retain(|_, t| crate::busy::recent(Some(t.last_seen_ms), now));
+        #[cfg(target_arch = "wasm32")]
+        if count != state.active.len()
+            && let Some(sql) = self.sql.get()
+        {
+            let _ = sql.exec(
+                "DELETE FROM active_turns WHERE last_seen_ms<=?",
+                vec![(now.saturating_sub(crate::busy::TTL_MS) as i64).into()],
+            );
         }
-        let mut state = self.state.borrow_mut();
-        state.prune(now);
-        state.wake_drain_if_idle();
-        state.active.contains_key(key)
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = count;
+        let State { active, waiters } = &mut *state;
+        for (_, tx) in waiters.extract_if(.., |(target, tx)| {
+            tx.is_canceled()
+                || !active
+                    .values()
+                    .any(|t| target.conflicts(t.harness_id.as_deref()))
+        }) {
+            let _ = tx.send(());
+        }
     }
-
-    #[cfg(test)]
-    pub(crate) fn active_count(&self, now: u64) -> usize {
-        let mut state = self.state.borrow_mut();
-        state.prune(now);
-        state.wake_drain_if_idle();
-        state.active.len()
+    pub fn record_turn(&self, info: ActiveTurnInfo) -> Result<(), nacho_kernel::KernelError> {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(sql) = self.sql.get() {
+            sql.exec(
+                crate::update_sql::RECORD,
+                vec![
+                    info.session_id.clone().into(),
+                    info.root_id.clone().into(),
+                    info.harness_id.clone().unwrap_or_default().into(),
+                    (info.last_seen_ms as i64).into(),
+                ],
+            )
+            .map_err(crate::worker_app::worker_failure)?;
+        }
+        let now = info.last_seen_ms;
+        self.state
+            .borrow_mut()
+            .active
+            .insert(info.session_id.clone(), info);
+        self.prune(now);
+        Ok(())
     }
-
-    pub(crate) fn subscribe_idle(&self, now: u64) -> Option<oneshot::Receiver<()>> {
-        let mut state = self.state.borrow_mut();
-        state.prune(now);
-        if state.active.is_empty() {
+    pub fn finish_turn(&self, id: &str, now: u64) -> Result<bool, nacho_kernel::KernelError> {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(sql) = self.sql.get() {
+            sql.exec(crate::update_sql::FINISH, vec![id.into()])
+                .map_err(crate::worker_app::worker_failure)?;
+        }
+        self.state.borrow_mut().active.remove(id);
+        Ok(!self.has_active_turns(now))
+    }
+    pub fn end_grace(&self) {
+        for (_, tx) in self.state.borrow_mut().waiters.drain(..) {
+            let _ = tx.send(());
+        }
+    }
+    pub fn has_active_turns(&self, now: u64) -> bool {
+        self.prune(now);
+        !self.state.borrow().active.is_empty()
+    }
+    pub fn conflicting_turns(&self, target: &UpdateTarget, now: u64) -> Vec<ActiveTurnInfo> {
+        self.prune(now);
+        self.state
+            .borrow()
+            .active
+            .values()
+            .filter(|t| target.conflicts(t.harness_id.as_deref()))
+            .cloned()
+            .collect()
+    }
+    pub fn subscribe_target_idle(
+        &self,
+        target: &UpdateTarget,
+        now: u64,
+    ) -> Option<oneshot::Receiver<()>> {
+        if self.conflicting_turns(target, now).is_empty() {
             return None;
         }
-        let (sender, receiver) = oneshot::channel();
-        state.drain_waiters.push(sender);
-        Some(receiver)
-    }
-
-    pub(crate) fn subscribe_barrier(&self) -> oneshot::Receiver<()> {
-        let (sender, receiver) = oneshot::channel();
-        self.state.borrow_mut().barrier_waiters.push(sender);
-        receiver
-    }
-
-    pub(crate) fn wake_barrier(&self) {
-        let waiters = std::mem::take(&mut self.state.borrow_mut().barrier_waiters);
-        for waiter in waiters {
-            let _ = waiter.send(());
-        }
+        let (tx, rx) = oneshot::channel();
+        self.state.borrow_mut().waiters.push((target.clone(), tx));
+        Some(rx)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn finish_turn_clears_busy_immediately_and_wakes_drain_waiter() {
+    fn scope_and_wake() {
         let gate = TurnGate::default();
-        gate.record_turn("s1", 1_000);
-        gate.record_turn("s2", 1_100);
-        assert!(gate.has_active_turns(1_200));
-        assert!(gate.is_session_active("s1", 1_200));
-        assert!(!gate.is_session_active("s3", 1_200));
-        assert_eq!(gate.active_count(1_200), 2);
-        let mut waiter = gate.subscribe_idle(1_200).expect("waiter");
-        assert!(!gate.finish_turn("s1", 1_300));
-        assert_eq!(waiter.try_recv(), Ok(None));
-        assert!(gate.finish_turn("s2", 1_400));
-        assert!(!gate.has_active_turns(1_400));
-        assert_eq!(waiter.try_recv(), Ok(Some(())));
-        assert!(gate.subscribe_idle(1_400).is_none());
-    }
-
-    #[test]
-    fn crashed_turn_expires_after_ttl_fallback() {
-        let gate = TurnGate::default();
-        gate.record_turn("s1", 1_000);
-        let mut waiter = gate.subscribe_idle(1_000).expect("waiter");
-        assert!(gate.has_active_turns(1_000 + crate::busy::TTL_MS - 1));
-        assert!(!gate.has_active_turns(1_000 + crate::busy::TTL_MS));
-        assert_eq!(waiter.try_recv(), Ok(Some(())));
-    }
-
-    #[test]
-    fn barrier_waiters_wake_when_released() {
-        let gate = TurnGate::default();
-        let mut waiter = gate.subscribe_barrier();
-        assert_eq!(waiter.try_recv(), Ok(None));
-        gate.wake_barrier();
-        assert_eq!(waiter.try_recv(), Ok(Some(())));
+        for id in ["native", "codex", "claude"] {
+            gate.record_turn(ActiveTurnInfo {
+                session_id: id.into(),
+                root_id: "root".into(),
+                harness_id: (id != "native").then(|| id.into()),
+                last_seen_ms: 100,
+            })
+            .unwrap();
+        }
+        let codex = UpdateTarget::Harness("codex".into());
+        for (target, n) in [
+            (&codex, 1),
+            (&UpdateTarget::Proxy, 2),
+            (&UpdateTarget::AllHarnesses, 2),
+            (&UpdateTarget::Worker, 3),
+        ] {
+            assert_eq!(gate.conflicting_turns(target, 101).len(), n);
+        }
+        let mut rx = gate.subscribe_target_idle(&codex, 101).unwrap();
+        assert!(!gate.finish_turn("claude", 102).unwrap());
+        assert_eq!(rx.try_recv(), Ok(None));
+        assert!(!gate.finish_turn("codex", 102).unwrap());
+        assert_eq!(rx.try_recv(), Ok(Some(())));
+        let mut interrupted = gate
+            .subscribe_target_idle(&UpdateTarget::Worker, 103)
+            .unwrap();
+        gate.end_grace();
+        assert_eq!(interrupted.try_recv(), Ok(Some(())));
+        assert!(gate.has_active_turns(104));
+        assert!(!gate.has_active_turns(100 + crate::busy::TTL_MS));
     }
 }

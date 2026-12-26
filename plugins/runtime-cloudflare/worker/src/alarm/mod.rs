@@ -346,6 +346,11 @@ impl Owner {
             .run(TRANSITION_LEASE_MS, async {
                 let mut schedule = self.load().await?;
                 let key = format!("{}/{timer_id}", request.owner_plugin_id);
+                if request.topic == "runtime.update.watchdog"
+                    && schedule.timers.get(&key).is_some_and(|timer| timer.at <= now() + delay_ms)
+                {
+                    return Ok(());
+                }
                 if !schedule.timers.contains_key(&key)
                     && schedule
                         .timers

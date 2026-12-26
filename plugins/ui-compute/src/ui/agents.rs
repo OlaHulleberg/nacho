@@ -544,7 +544,7 @@ fn harness_row(
                 auth_text: &auth_text,
                 checked_note: checked_note.as_deref(),
             };
-            harness_expanded_panel(acp, harness, &auth_view, version, host_ready)
+            harness_expanded_panel(acp, harness, &auth_view, version, view)
         }),
     )
 }
@@ -596,7 +596,7 @@ fn multi_provider_harness_row(
         expanded.then(|| {
             let mut rows =
                 integrations::multi_provider_section(view, ui_state, harness, &host_label);
-            if let Some(version_row) = harness_version_row(harness, version, host_ready) {
+            if let Some(version_row) = harness_version_row(harness, version, view) {
                 rows.push(version_row);
             }
             append_harness_settings_rows(&mut rows, acp, harness);
@@ -670,7 +670,9 @@ fn harness_row_trailing(
             label: Some("Signing in...".to_owned()),
             size: Some(14),
         }),
-        HarnessAuthControl::SignedOut { host_ready } => Some(harness_sign_in_btn(harness, host_ready)),
+        HarnessAuthControl::SignedOut { host_ready } => {
+            Some(harness_sign_in_btn(harness, host_ready))
+        }
     }
 }
 
@@ -704,10 +706,10 @@ fn harness_expanded_panel(
     harness: &AcpHarnessProfile,
     auth: &HarnessAuthView<'_>,
     version: Option<&AcpHarnessVersionStatus>,
-    host_ready: bool,
+    view: &ComputeView,
 ) -> UiNode {
     let mut rows = vec![harness_auth_row(harness, auth)];
-    if let Some(version_row) = harness_version_row(harness, version, host_ready) {
+    if let Some(version_row) = harness_version_row(harness, version, view) {
         rows.push(version_row);
     }
     append_harness_settings_rows(&mut rows, acp, harness);
@@ -741,7 +743,7 @@ fn harness_update_trailing(version: Option<&AcpHarnessVersionStatus>) -> Option<
 fn harness_version_row(
     harness: &AcpHarnessProfile,
     version: Option<&AcpHarnessVersionStatus>,
-    _host_ready: bool,
+    view: &ComputeView,
 ) -> Option<UiNode> {
     if harness.update.is_none() && version.is_none() {
         return None;
@@ -759,7 +761,13 @@ fn harness_version_row(
         lines.push(text(msg, TextSize::Xs, version_summary_tone(version)));
     }
     let mut children = vec![vcol(2, lines)];
-    if let Some(action) = action {
+    if let Some(item) = view
+        .updates
+        .iter()
+        .find(|i| i.id == harness.id && i.remote_auto_update == Some(true))
+    {
+        children.extend(update_controls(item));
+    } else if let Some(action) = action {
         children.push(action);
     }
     Some(hrow(12, Justify::Between, children))
@@ -1056,4 +1064,68 @@ pub(crate) fn onboarding_rows(snapshot: ListAcpRemoteRes) -> Vec<UiNode> {
         rows.push(hrow(12, Justify::Between, vec![identity, control]));
     }
     rows
+}
+
+fn update_controls(item: &nacho_contracts::managed_updates::ManagedUpdate) -> Vec<UiNode> {
+    let mut nodes = Vec::new();
+    let button = |action: &str, label: &str, tip: &str| {
+        Btn::ui(format!("cli-{}-{action}", item.id), action)
+            .label(label)
+            .tooltip(tip)
+            .payload(json!({"id":item.id}))
+            .build()
+    };
+    if let Some(phase) = item.active_pause_phase.as_deref() {
+        nodes.push(text(
+            item.message.as_deref().unwrap_or(phase),
+            TextSize::Xs,
+            UiTone::Accent,
+        ));
+        if phase == "pausing" && item.can_force_pause == Some(true) {
+            nodes.push(button(
+                "force_pause_update",
+                "Pause now",
+                "Pause immediately",
+            ));
+        }
+        if phase == "pausing" && item.can_cancel == Some(true) {
+            nodes.push(button(
+                "cancel_update",
+                "Cancel",
+                "Cancel and resume threads",
+            ));
+        }
+    } else if item.can_apply && item.conflicting_turns.unwrap_or_default() > 0 {
+        nodes.push(button(
+            "apply_cli_update",
+            "Pause & Update",
+            "Pause affected threads at a step boundary, install and automatically resume",
+        ));
+    } else if item.can_apply {
+        nodes.push(button("apply_cli_update", "Update", "Update CLI"));
+    }
+    nodes
+}
+
+#[test]
+fn pause_controls_follow_phase() {
+    let mut item = nacho_contracts::managed_updates::ManagedUpdate {
+        id: "cli".into(),
+        conflicting_turns: Some(1),
+        can_apply: true,
+        status: nacho_contracts::managed_updates::UpdateStatus::Available,
+        ..Default::default()
+    };
+    let render = |item| json!(update_controls(&item)).to_string();
+    assert!(render(item.clone()).contains("Pause & Update"));
+    item.status = nacho_contracts::managed_updates::UpdateStatus::Updating;
+    item.active_pause_phase = Some("pausing".into());
+    item.can_force_pause = Some(true);
+    item.can_cancel = Some(true);
+    let ui = render(item.clone());
+    for label in ["Pause now", "Cancel", "force_pause_update", "cancel_update"] {
+        assert!(ui.contains(label));
+    }
+    item.active_pause_phase = Some("updating".into());
+    assert!(!render(item).contains("cancel_update"));
 }

@@ -22,8 +22,7 @@ pub(crate) const TIMEOUT_MESSAGE: &str = "Worker update timed out. Check the dep
 const ACTIVE_UPDATE: &str = "active_worker_update";
 const CLEAR_NOTICE_DELAY_MS: u64 = 6_000;
 const MAX_SIDEBAR_ERROR_CHARS: usize = 96;
-pub(crate) const MISSING_CLI_MESSAGE: &str =
-    "Waiting for a device signed in to Cloudflare CLI";
+pub(crate) const MISSING_CLI_MESSAGE: &str = "Waiting for a device signed in to Cloudflare CLI";
 
 pub(crate) fn lacks_local_deploy_cli(code: &str) -> bool {
     matches!(
@@ -320,35 +319,46 @@ async fn apply(
                 "worker_api": updated.config.worker_api,
             }),
         }),
-        Err(err) if err.code == crate::rollout::BUSY => {
-            mark_deferred(host, &err.message).await;
-            refresh_registered_inventory(host, Some(&config)).await;
-            emit_sidebar_slots_updated(host).await;
-            Ok(UiActionRes {
-                ok: true,
-                message: Some(err.message),
-                data: json!({"deferred_busy":true}),
-            })
-        }
-        Err(err) if !interactive && lacks_local_deploy_cli(&err.code) => {
-            mark_deferred(host, MISSING_CLI_MESSAGE).await;
-            refresh_registered_inventory(host, Some(&config)).await;
-            emit_sidebar_slots_updated(host).await;
-            Ok(UiActionRes {
-                ok: false,
-                message: Some(err.message),
-                data: json!({"error_code": err.code}),
-            })
-        }
-        Err(err) => {
-            restore_after_failed_update(host, &config, &err.message).await;
-            Ok(UiActionRes {
-                ok: false,
-                message: Some(err.message),
-                data: json!({"error_code": err.code}),
-            })
-        }
+        Err(err) => apply_error(host, &config, interactive, err).await,
     }
+}
+
+async fn apply_error(
+    host: &impl Host,
+    config: &CloudflareConfig,
+    interactive: bool,
+    err: HostError,
+) -> Result<UiActionRes, HostError> {
+    if matches!(
+        err.code.as_str(),
+        crate::rollout::BUSY | crate::rollout::CANCELLED
+    ) {
+        let key = if err.code == crate::rollout::CANCELLED {
+            "cancelled"
+        } else {
+            "deferred_busy"
+        };
+        mark_deferred(host, &err.message).await;
+        refresh_registered_inventory(host, Some(config)).await;
+        emit_sidebar_slots_updated(host).await;
+        return Ok(UiActionRes {
+            ok: true,
+            message: Some(err.message),
+            data: json!({ key: true }),
+        });
+    }
+    if !interactive && lacks_local_deploy_cli(&err.code) {
+        mark_deferred(host, MISSING_CLI_MESSAGE).await;
+        refresh_registered_inventory(host, Some(config)).await;
+        emit_sidebar_slots_updated(host).await;
+    } else {
+        restore_after_failed_update(host, config, &err.message).await;
+    }
+    Ok(UiActionRes {
+        ok: false,
+        message: Some(err.message),
+        data: json!({"error_code": err.code}),
+    })
 }
 
 fn same_deployment(previous: &CloudflareConfig, next: &CloudflareConfig) -> bool {
@@ -359,7 +369,9 @@ fn same_deployment(previous: &CloudflareConfig, next: &CloudflareConfig) -> bool
 }
 
 async fn still_selected<H: Host>(host: &H, config: &CloudflareConfig) -> bool {
-    load_config(host).await.is_ok_and(|saved| same_deployment(&saved, config))
+    load_config(host)
+        .await
+        .is_ok_and(|saved| same_deployment(&saved, config))
 }
 
 async fn deploy_and_persist<H: Host>(
@@ -405,7 +417,7 @@ async fn persist_ready<H: Host>(host: &H, config: &CloudflareConfig) -> Result<(
         ));
     }
     store::put(host, NAMESPACE, CONFIG_KEY, config).await?;
-    crate::profile_sync::schedule_pull(host,config).await;
+    crate::profile_sync::schedule_pull(host, config).await;
     let inv = api::cached_inventory(host, config).await;
     let _ = store::put(host, NAMESPACE, INVENTORY_KEY, &inv).await;
     register_ready_inventory(host, config, inv).await?;

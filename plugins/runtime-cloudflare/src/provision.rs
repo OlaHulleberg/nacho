@@ -13,7 +13,7 @@ use crate::identity;
 use crate::manifest::{NAMESPACE, PENDING_CONFIG_KEY};
 use crate::release::{self, Observation, Release, Target};
 use crate::rollout::{
-    AcquireOutcome, BUSY, Outcome, Record, acquire_deploy_lease, finish_deploy_lease,
+    AcquireOutcome, BUSY, CANCELLED, Outcome, Record, acquire_deploy_lease, finish_deploy_lease,
 };
 
 pub(crate) const REQUIRED_WORKER_API: u32 = 6;
@@ -77,7 +77,12 @@ pub(crate) async fn update_existing<H: Host>(
         });
     };
     let files = stage_files(host, &mut config, &account_id, bundle).await?;
-    if crate::rollout::cloud_updates(&config) {
+    if crate::rollout::cloud_updates(&config)
+        || config
+            .observed
+            .as_ref()
+            .is_some_and(|o| crate::rollout::pause_active(interactive, &o.capabilities))
+    {
         return deploy_with_lease(
             host,
             config,
@@ -125,6 +130,7 @@ async fn deploy_with_lease<H: Host>(
         AcquireOutcome::Held(message) | AcquireOutcome::Busy(message) => {
             Err(HostError::new(BUSY, message))
         }
+        AcquireOutcome::Cancelled(message) => Err(HostError::new(CANCELLED, message)),
         AcquireOutcome::Acquired(lease_id) => {
             let output = cli::deploy_verified(host, &deploy.account_id, &deploy.files).await;
             verify_leased(
@@ -332,7 +338,8 @@ async fn verify<H: Host>(
     record: &mut Record,
     output: Result<(), HostError>,
 ) -> Result<(), HostError> {
-    let observed = confirm_deployed_health(host, config, &record.target.release, output.is_ok()).await;
+    let observed =
+        confirm_deployed_health(host, config, &record.target.release, output.is_ok()).await;
     if let Some(mut current) = observed.clone()
         && current.release.as_ref() == Some(&record.target.release)
     {

@@ -315,11 +315,19 @@ pub(crate) async fn pool_request<Req: Serialize, Res: DeserializeOwned>(
     url: &str,
     input: &Req,
 ) -> Result<Res, String> {
+    object_request(env, SANDBOX_POOL_OBJECT, url, input).await
+}
+pub(crate) async fn object_request<Req: Serialize, Res: DeserializeOwned>(
+    env: &Env,
+    name: &str,
+    url: &str,
+    input: &Req,
+) -> Result<Res, String> {
     let ns = env
         .durable_object(SESSION_BINDING)
         .map_err(|e| e.to_string())?;
     let stub = ns
-        .id_from_name(SANDBOX_POOL_OBJECT)
+        .id_from_name(name)
         .map_err(|e| e.to_string())?
         .get_stub()
         .map_err(|e| e.to_string())?;
