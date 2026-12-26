@@ -60,7 +60,7 @@ async fn ui_action<H: Host>(
     let request = action.request;
     let response = match request.action_id.as_str() {
         "refresh_models" | "sync_stale_models" | "set_model" | "set_reasoning"
-        | "set_permission_mode" | "toggle_pin_model" => provider_action(host, &request).await?,
+        | "set_service_tier" | "set_permission_mode" | "toggle_pin_model" => provider_action(host, &request).await?,
         "retry_history" => {
             state::emit_center_updated(host).await?;
             done(Value::Null)
@@ -135,6 +135,7 @@ async fn provider_action<H: Host>(
         "refresh_models" => refresh_models(host, &request.payload).await,
         "sync_stale_models" => sync_stale_models(host, &request.payload).await,
         "set_reasoning" => set_reasoning(host, &request.payload).await,
+        "set_service_tier" => set_service_tier(host, &request.payload).await,
         "set_permission_mode" => set_permission_mode(host, &request.payload).await,
         "toggle_pin_model" => toggle_pin_model(host, &request.payload).await,
         _ => set_model(host, &request.payload).await,
@@ -339,6 +340,7 @@ async fn persist_selection<H: Host>(
             model: selected.active_model.clone(),
             reasoning_effort: selected.active_reasoning_effort,
             reasoning_effort_value: selected.active_reasoning_effort_value.clone(),
+            service_tier: selected.active_service_tier.clone(),
         };
         providers::save_thread_model(host, id, &model).await?;
     }
@@ -350,6 +352,7 @@ async fn persist_selection<H: Host>(
         "model": selected.active_model,
         "reasoning_effort": selected.active_reasoning_effort,
         "reasoning_effort_value": selected.active_reasoning_effort_value,
+        "service_tier": selected.active_service_tier,
     })))
 }
 
@@ -381,13 +384,16 @@ async fn set_model<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, Ho
         return Ok(failed("missing model".to_owned()));
     };
     let session = selection_session(host, payload).await?;
+    let state = providers::thread_state(host, session.as_deref()).await?;
+    let service_tier = state.active_service_tier.filter(|_| {
+        state.active_provider_id == provider_id && state.active_model == model
+    });
     let (reasoning_effort, reasoning_effort_value) = if payload.get("reasoning_effort").is_some()
         || payload.get("reasoning_effort_value").is_some()
     {
         let request = decode::<SetReasoningReq>(payload.clone())?;
         (request.reasoning_effort, request.reasoning_effort_value)
     } else {
-        let state = providers::thread_state(host, session.as_deref()).await?;
         (
             state.active_reasoning_effort,
             state.active_reasoning_effort_value,
@@ -398,9 +404,41 @@ async fn set_model<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, Ho
         model,
         reasoning_effort,
         reasoning_effort_value,
+        service_tier,
         account_id: None,
     };
     let selected = select_default(host, &request).await?;
+    persist_selection(host, session.as_deref(), selected).await
+}
+
+async fn set_service_tier<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let session = selection_session(host, payload).await?;
+    let mut selected = providers::thread_state(host, session.as_deref()).await?;
+    let tier = state::payload_string(payload, "service_tier");
+    if !selected.ready
+        || payload["provider_id"] != selected.active_provider_id
+        || payload["model"] != selected.active_model
+        || !providers::service_tiers(&selected)
+            .iter()
+            .any(|t| Some(&t.id) == tier.as_ref())
+    {
+        return Ok(failed(
+            "Speed unavailable. Refresh models and try again.".into(),
+        ));
+    }
+    if session.is_some() {
+        selected.active_service_tier = tier;
+    } else {
+        let request = SelectModelReq {
+            provider_id: selected.active_provider_id,
+            model: selected.active_model,
+            account_id: selected.active_account_id,
+            reasoning_effort: selected.active_reasoning_effort,
+            reasoning_effort_value: selected.active_reasoning_effort_value,
+            service_tier: tier,
+        };
+        selected = select_default(host, &request).await?;
+    }
     persist_selection(host, session.as_deref(), selected).await
 }
 
@@ -412,14 +450,15 @@ async fn set_reasoning<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes
         None => None,
     };
     let global = providers::get_state(host).await;
-    let selected = if let Some(choice) = choice
+    let mut selected = if let Some(choice) = &choice
         && (choice.provider_id != global.active_provider_id || choice.model != global.active_model)
     {
         select_default(
             host,
             &SelectModelReq {
-                provider_id: choice.provider_id,
-                model: choice.model,
+                provider_id: choice.provider_id.clone(),
+                model: choice.model.clone(),
+                service_tier: None,
                 reasoning_effort: request.reasoning_effort,
                 reasoning_effort_value: request.reasoning_effort_value,
                 account_id: None,
@@ -429,6 +468,9 @@ async fn set_reasoning<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes
     } else {
         call_json(host, services::PROVIDERS, "set_reasoning", &request).await?
     };
+    if let Some(choice) = choice {
+        selected.active_service_tier = choice.service_tier;
+    }
     persist_selection(host, session.as_deref(), selected).await
 }
 

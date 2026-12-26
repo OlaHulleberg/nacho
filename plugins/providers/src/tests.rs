@@ -273,6 +273,7 @@ fn preset(id: &str, requires_key: bool) -> ProviderPreset {
         masked_key: None,
         model_reasoning_levels: Default::default(),
         model_reasoning_options: Default::default(),
+        model_service_tiers: Default::default(),
         model_audio: Default::default(),
         model_vision: Default::default(),
         supported_permission_modes: Vec::new(),
@@ -333,4 +334,40 @@ fn refreshed_preset_replaces_stale_audio_for_the_same_model() -> Result<(), Host
         assert_eq!(resolved["supports_audio"], supported);
     }
     Ok(())
+}
+
+#[test]
+fn speed_is_model_scoped_and_refresh_can_revoke_it() {
+    let host = FakeHost::default();
+    let mut provider = preset("speed", false);
+    provider.model_service_tiers.insert(
+        "m-one".into(),
+        vec![nacho_contracts::providers::ServiceTier {
+            id: "rapid".into(),
+            label: "Rapid".into(),
+            description: String::new(),
+            is_default: false,
+        }],
+    );
+    register(&host, provider.clone());
+    let request = json!({"provider_id": "speed", "model": "m-one", "service_tier": "rapid"});
+    let selected = dispatch(&host, "select_model", request.clone());
+    assert_eq!(selected["active_service_tier"], "rapid");
+    dispatch(&host, "set_reasoning", json!({}));
+    let resolve = |value| dispatch(&host, "resolve_model", value)["config"]["service_tier"].clone();
+    assert_eq!(resolve(Value::Null), "rapid");
+    assert_eq!(resolve(request.clone()), "rapid");
+    assert_eq!(
+        resolve(json!({"provider_id":"speed","model":"m-one"})),
+        Value::Null
+    );
+    assert_eq!(
+        resolve(json!({"model":"m-two","service_tier":"rapid"})),
+        Value::Null
+    );
+    provider.model_service_tiers.clear();
+    register(&host, provider);
+    assert_eq!(resolve(Value::Null), Value::Null);
+    assert_eq!(resolve(request.clone()), Value::Null);
+    assert!(block_on(api::dispatch(&host, SERVICE, "select_model", request)).is_err());
 }

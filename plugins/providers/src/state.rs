@@ -176,13 +176,15 @@ fn choose_active(stored: Option<&ActiveChoice>, lookup: &AccountLookup<'_>) -> A
         && let Some(preset) = respond_account(lookup, &choice.provider_id, account_id.as_deref())
         && is_connected(&preset)
     {
-        return choice_for(
+        let mut active = choice_for(
             &preset,
             Some(&choice.model),
             account_id,
             reasoning,
             perm_mode,
         );
+        active.service_tier = supported_tier(&preset, &active.model, choice.service_tier.as_ref());
+        return active;
     }
     for provider_id in lookup.registered.keys() {
         let Ok(account_id) = lookup.select(provider_id, None) else {
@@ -201,6 +203,7 @@ fn choose_active(stored: Option<&ActiveChoice>, lookup: &AccountLookup<'_>) -> A
         account_id: None,
         reasoning_effort: reasoning.effort,
         reasoning_effort_value: reasoning.value,
+        service_tier: None,
         permission_mode: perm_mode,
     }
 }
@@ -283,8 +286,20 @@ fn choice_for(
         account_id,
         reasoning_effort: reasoning.effort,
         reasoning_effort_value: reasoning.value,
+        service_tier: None,
         permission_mode,
     }
+}
+
+pub(crate) fn supported_tier(
+    preset: &ProviderPreset,
+    model: &str,
+    requested: Option<&String>,
+) -> Option<String> {
+    let tiers = preset.model_service_tiers.get(model)?;
+    requested
+        .filter(|id| tiers.iter().any(|tier| tier.id == id.as_str()))
+        .cloned()
 }
 
 fn selected_option_value(
@@ -369,6 +384,7 @@ pub(crate) fn build(loaded: &LoadedState) -> ProviderStateRes {
         active_account_id: loaded.active.account_id.clone(),
         active_reasoning_effort,
         active_reasoning_effort_value,
+        active_service_tier: loaded.active.service_tier.clone(),
         active_reasoning_levels,
         active_reasoning_options,
         active_permission_mode,

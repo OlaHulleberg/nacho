@@ -180,6 +180,7 @@ impl FakeHost {
             max_tokens: None,
             reasoning_effort: reasoning,
             reasoning_effort_value: None,
+            service_tier: None,
             permission_mode: Some(perm),
             account_id: req.account_id,
         };
@@ -542,6 +543,7 @@ fn unready_resolve(
             max_tokens: None,
             reasoning_effort,
             reasoning_effort_value: None,
+            service_tier: None,
             permission_mode,
             account_id: None,
         },
@@ -591,6 +593,7 @@ fn provider_preset(
         masked_key: None,
         model_reasoning_levels,
         model_reasoning_options: Default::default(),
+        model_service_tiers: Default::default(),
         model_audio: Default::default(),
         model_vision: BTreeMap::new(),
         supported_permission_modes: Vec::new(),

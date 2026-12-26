@@ -362,6 +362,30 @@ fn harness_id_from_list_req(input: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+pub(crate) fn selected_tier(
+    catalog: Option<&AcpDiscoveredCatalog>,
+    config: &nacho_contracts::llm::ModelConfig,
+) -> Option<String> {
+    let requested = config.service_tier.as_ref()?;
+    let model = catalog?.models.iter().find(|m| m.id == config.model)?;
+    model
+        .service_tiers
+        .iter()
+        .find(|t| &t.id == requested)
+        .map(|t| t.id.clone())
+}
+
+pub(crate) fn service_tiers(
+    catalog: &AcpDiscoveredCatalog,
+) -> BTreeMap<String, Vec<nacho_contracts::providers::ServiceTier>> {
+    catalog
+        .models
+        .iter()
+        .filter(|m| !m.service_tiers.is_empty())
+        .map(|m| (m.id.clone(), m.service_tiers.clone()))
+        .collect()
+}
+
 fn catalog_to_list_models_value(catalog: &AcpDiscoveredCatalog) -> Value {
     let mut models = Vec::with_capacity(catalog.models.len());
     let mut labels = BTreeMap::new();
@@ -382,6 +406,7 @@ fn catalog_to_list_models_value(catalog: &AcpDiscoveredCatalog) -> Value {
         "model_labels": labels,
         "reasoning_levels": reasoning,
         "reasoning_options": reasoning_options,
+        "service_tiers": service_tiers(catalog),
         "audio": audio,
         "vision": vision,
     })

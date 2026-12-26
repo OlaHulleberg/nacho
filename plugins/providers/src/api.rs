@@ -106,6 +106,7 @@ async fn sync_registered_preset_state<H: Host>(
         if let Ok(Some(mut cfg)) = store::load_config(host, &preset.id, None).await
             && !cfg.fetched_models.is_empty()
             && (cfg.fetched_models != preset.models
+                || cfg.fetched_service_tiers != preset.model_service_tiers
                 || cfg.fetched_labels != preset.model_labels
                 || cfg.fetched_reasoning != preset.model_reasoning_levels
                 || cfg.fetched_reasoning_options != preset.model_reasoning_options
@@ -168,6 +169,7 @@ async fn save_provider<H: Host>(
         &ActiveChoice {
             provider_id: preset.id.clone(),
             model,
+            service_tier: None,
             account_id,
             reasoning_effort: loaded.active.reasoning_effort,
             reasoning_effort_value: loaded.active.reasoning_effort_value.clone(),
@@ -202,6 +204,7 @@ pub(crate) async fn migrate_stale_active<H: Host>(
             &ActiveChoice {
                 provider_id: provider_id.to_owned(),
                 model: first.clone(),
+                service_tier: None,
                 account_id: active.account_id,
                 reasoning_effort: active.reasoning_effort,
                 reasoning_effort_value: active.reasoning_effort_value,
@@ -231,6 +234,10 @@ async fn select_model<H: Host>(
     }
     let model = presets::non_empty(Some(request.model.as_str()))
         .ok_or_else(|| HostError::new("invalid_model", "model must not be empty"))?;
+    let service_tier = state::supported_tier(preset, &model, request.service_tier.as_ref());
+    if request.service_tier.is_some() && service_tier.is_none() {
+        return Err(HostError::new("unsupported_tier", "Unsupported speed for this model."));
+    }
     remember_model(host, preset, account_id.as_deref(), &model).await?;
     let reasoning_effort = request.reasoning_effort.or_else(|| {
         if request.reasoning_effort_value.is_some() {
@@ -254,6 +261,7 @@ async fn select_model<H: Host>(
             account_id,
             reasoning_effort,
             reasoning_effort_value,
+            service_tier,
             permission_mode: loaded.active.permission_mode,
         },
     )
@@ -304,12 +312,9 @@ async fn set_reasoning<H: Host>(
     store::save_active(
         host,
         &ActiveChoice {
-            provider_id: loaded.active.provider_id,
-            model: loaded.active.model,
-            account_id: loaded.active.account_id,
             reasoning_effort,
             reasoning_effort_value,
-            permission_mode: loaded.active.permission_mode,
+            ..loaded.active
         },
     )
     .await?;
@@ -334,12 +339,8 @@ async fn set_permission_mode<H: Host>(
     store::save_active(
         host,
         &ActiveChoice {
-            provider_id: loaded.active.provider_id,
-            model: loaded.active.model,
-            account_id: loaded.active.account_id,
-            reasoning_effort: loaded.active.reasoning_effort,
-            reasoning_effort_value: loaded.active.reasoning_effort_value.clone(),
             permission_mode: request.mode,
+            ..loaded.active
         },
     )
     .await?;
@@ -366,6 +367,7 @@ fn resolve_request_value(
 }
 
 async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRes, HostError> {
+    let use_active = input.is_null();
     let override_req = serde_json::from_value::<ResolveModelReq>(input).unwrap_or_default();
     let loaded = state::load(host).await?;
     let built = state::build(&loaded);
@@ -394,13 +396,15 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
         &loaded,
     );
     let reasoning_effort_value = resolve_request_value(&override_req, preset, &built, &model);
-    let config = model_config(
+    let mut config = model_config(
         preset,
         account_config.as_ref(),
         &model,
         account_id,
         reasoning_effort,
     );
+    let tier = if use_active { &built.active_service_tier } else { &override_req.service_tier };
+    config.service_tier = state::supported_tier(preset, &model, tier.as_ref());
     let catalog_caps = resolve_catalog_caps(host, &loaded, &built, &preset.id, &config).await;
     let resolved = finalize_resolved_model(
         &loaded,
@@ -519,6 +523,7 @@ fn unready_resolve(model: String, reasoning_effort: Option<ReasoningEffort>) -> 
             max_tokens: None,
             reasoning_effort,
             reasoning_effort_value: None,
+            service_tier: None,
             permission_mode: Some(PermissionMode::default()),
             account_id: None,
         },
@@ -639,6 +644,7 @@ fn next_connected_choice(
         .map(|preset| ActiveChoice {
             provider_id: preset.id.clone(),
             model: presets::first_model(preset),
+            service_tier: None,
             account_id: None,
             reasoning_effort: loaded.active.reasoning_effort,
             reasoning_effort_value: loaded.active.reasoning_effort_value.clone(),
@@ -716,6 +722,7 @@ fn model_config(
         max_tokens: None,
         reasoning_effort,
         reasoning_effort_value: None,
+        service_tier: None,
         permission_mode: None,
         account_id,
     }

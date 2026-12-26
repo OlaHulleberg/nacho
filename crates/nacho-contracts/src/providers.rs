@@ -66,6 +66,16 @@ pub enum KeySource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceTier {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FastModelCandidate {
     pub model: String,
     pub priority: u16,
@@ -106,6 +116,8 @@ pub struct ProviderPreset {
     pub model_vision: BTreeMap<String, bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_audio: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_service_tiers: BTreeMap<String, Vec<ServiceTier>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supported_permission_modes: Vec<PermissionMode>,
 }
@@ -131,6 +143,8 @@ pub struct ProviderStateRes {
     pub active_reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_reasoning_effort_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_service_tier: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_reasoning_levels: Vec<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -167,6 +181,8 @@ pub struct SelectModelReq {
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
 }
@@ -211,6 +227,8 @@ pub struct ResolveModelReq {
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<PermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

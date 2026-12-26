@@ -19,6 +19,9 @@ pub(crate) fn respond(
             preset.model_reasoning_options.insert(k.clone(), v.clone());
         }
         preset.model_audio.extend(cfg.fetched_audio.clone());
+        if !cfg.fetched_models.is_empty() {
+            preset.model_service_tiers.clone_from(&cfg.fetched_service_tiers);
+        }
         for (k, v) in &cfg.fetched_vision {
             preset.model_vision.insert(k.clone(), *v);
         }

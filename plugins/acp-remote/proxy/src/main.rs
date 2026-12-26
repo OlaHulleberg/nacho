@@ -25,6 +25,7 @@ mod readiness;
 mod replay;
 mod requests;
 mod session_server;
+mod speed;
 mod standby_pool;
 mod state;
 mod steering;

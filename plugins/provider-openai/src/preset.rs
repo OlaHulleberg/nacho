@@ -53,6 +53,7 @@ pub(crate) fn preset() -> ProviderPreset {
         masked_key: None,
         model_reasoning_levels,
         model_reasoning_options: BTreeMap::new(),
+        model_service_tiers: Default::default(),
         model_audio: BTreeMap::from([("gpt-audio".to_owned(), true)]),
         model_vision,
         supported_permission_modes: Vec::new(),

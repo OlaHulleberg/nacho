@@ -74,6 +74,7 @@ async fn submit<H: Host>(
         mcp: None,
         permission_mode: PermissionMode::Supervised,
         model: selected_turn_model(&harness, &config.model),
+        service_tier: crate::models::selected_tier(Some(&catalog), &config),
         reasoning_effort: config.reasoning_effort,
         reasoning_effort_value: config.reasoning_effort_value,
         mode_config_id: catalog

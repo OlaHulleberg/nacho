@@ -785,6 +785,7 @@ fn mock_model_config(
         max_tokens: None,
         reasoning_effort,
         reasoning_effort_value: None,
+        service_tier: None,
         account_id: None,
         permission_mode,
     }

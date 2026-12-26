@@ -83,6 +83,7 @@ impl Host for UsageFakeHost {
                         max_tokens: None,
                         reasoning_effort: None,
                         reasoning_effort_value: None,
+                        service_tier: None,
                         permission_mode: None,
                         account_id: None,
                     },

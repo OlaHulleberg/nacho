@@ -74,6 +74,7 @@ pub(crate) fn request(model: &str, base_url: Option<&str>) -> CompleteReq {
             max_tokens: None,
             reasoning_effort: None,
             reasoning_effort_value: None,
+            service_tier: None,
             account_id: None,
             permission_mode: None,
         },

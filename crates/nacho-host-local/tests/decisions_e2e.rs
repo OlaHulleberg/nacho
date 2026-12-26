@@ -183,6 +183,7 @@ fn pending_checkpoint(request_id: String) -> LoopCheckpoint {
             max_tokens: None,
             reasoning_effort: None,
             reasoning_effort_value: None,
+            service_tier: None,
             account_id: None,
             permission_mode: None,
         },
