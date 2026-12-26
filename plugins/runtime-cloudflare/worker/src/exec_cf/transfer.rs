@@ -1,5 +1,5 @@
 use nacho_contracts::file_store::OutputObject;
-use nacho_contracts::session::GetSessionRes;
+use nacho_contracts::session::{GetSessionRes, SessionMeta};
 use nacho_kernel::{KernelError, Payload};
 use nacho_orchestration::{Direction, FileTransfer, TransferSource};
 use serde::Deserialize;
@@ -24,6 +24,59 @@ fn denied() -> KernelError {
 }
 
 impl CfExecRouterPlugin {
+    async fn session(&self, id: &str) -> Result<Option<SessionMeta>, KernelError> {
+        let ctx = self.mounted_ctx().ok_or_else(denied)?;
+        let res: GetSessionRes = ctx
+            .call_service(
+                nacho_contracts::services::SESSION,
+                "get_session",
+                Payload::json(&json!({"id":id}))?,
+            )
+            .await?
+            .parse_json()?;
+        Ok(res.session)
+    }
+
+    async fn local_subagent_root(&self, req: &Request) -> Result<Option<String>, KernelError> {
+        let peer = &req.transfer.thread_id;
+        if !req.transfer.valid() || peer == &req.caller {
+            return Err(denied());
+        }
+        let Some(target) = self.session(peer).await? else {
+            return Ok(None);
+        };
+        let workspace = self.workspace_session_id(peer).await;
+        if !crate::transfer_objects::isolated_child(&target, &req.caller, peer, &workspace) {
+            return Err(denied());
+        }
+        let root = crate::worker_app::turns::session_root(&self.sql, &req.caller);
+        if !self.peers.is_self_object(&root)? {
+            return Err(denied());
+        }
+        let row = crate::account::get_thread(&self.env, &root).await;
+        check_account_thread(&root, row.as_ref())?;
+        Ok(Some(root))
+    }
+
+    async fn transfer_local(&self, req: &Request, root: &str) -> Result<Payload, KernelError> {
+        let t = &req.transfer;
+        let caller = self.workspace_session_id(&req.caller).await;
+        let (source, target) = crate::transfer_objects::local_endpoints(
+            t.direction,
+            t.source,
+            (&req.caller, &caller),
+            &t.thread_id,
+        );
+        let bucket = self.env.bucket("NACHO_STORAGE").map_err(|_| denied())?;
+        let object = self.export(source, t, root).await?;
+        let result = self.import(root, target, &t.destination, &object).await;
+        if t.source != TransferSource::Output {
+            bucket.delete(&object.key).await.map_err(worker_failure)?;
+        }
+        result?;
+        Payload::json(&object.size_bytes)
+    }
+
     async fn authorize_transfer(&self, req: &Request, receiving: bool) -> Result<(), KernelError> {
         let peer = &req.transfer.thread_id;
         let local = if receiving { peer } else { &req.caller };
@@ -34,17 +87,9 @@ impl CfExecRouterPlugin {
         {
             return Err(denied());
         }
-        let ctx = self.mounted_ctx().ok_or_else(denied)?;
-        let session: GetSessionRes = ctx
-            .call_service(
-                nacho_contracts::services::SESSION,
-                "get_session",
-                Payload::json(&json!({"id":local}))?,
-            )
+        let session = self
+            .session(local)
             .await?
-            .parse_json()?;
-        let session = session
-            .session
             .filter(|s| s.id == *local && !s.archived && !s.is_subagent())
             .ok_or_else(denied)?;
         if receiving {
@@ -67,14 +112,37 @@ impl CfExecRouterPlugin {
                     .await?;
                 Ok(json!(object.size_bytes))
             }
-            (Direction::Pull, None) => Ok(json!(self.export(&t.thread_id, t).await?)),
+            (Direction::Pull, None) => Ok(json!(self.export(&t.thread_id, t, &t.thread_id).await?)),
             _ => Err(denied()),
         }
     }
 
-    async fn export(&self, id: &str, t: &FileTransfer) -> Result<OutputObject, KernelError> {
+    async fn ensure_container(&self, target: &str) -> Result<(), KernelError> {
+        let hydration =
+            read_kv::<nacho_contracts::exec::RepoHydration>(&self.sql, "repo_hydration", target)?;
+        let init = json!({"session_id":target, "backend":"container","language":"shell",
+            "code":":","workspace_deferred":true,"hydration":hydration,"timeout_ms":120000});
+        let ready = handle_exec(self, Payload::json(&init)?).await?;
+        if ready.exit_code != 0 {
+            return Err(plugin_err(
+                "sandbox_unavailable",
+                "Could not hydrate target sandbox",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn export(
+        &self,
+        id: &str,
+        t: &FileTransfer,
+        object_owner: &str,
+    ) -> Result<OutputObject, KernelError> {
         if t.source == TransferSource::Output {
-            return self.output_object(id, &t.source_path);
+            return self.output_object(id, &t.source_path, object_owner);
+        }
+        if t.source == TransferSource::Container {
+            self.ensure_container(id).await?;
         }
         let input = json!({"session_id":id,"path":t.source_path,
             "container":t.source == TransferSource::Container});
@@ -84,12 +152,17 @@ impl CfExecRouterPlugin {
             .ok_or_else(|| plugin_err("unavailable", "Object storage required"))
     }
 
-    fn output_object(&self, session: &str, id: &str) -> Result<OutputObject, KernelError> {
+    fn output_object(
+        &self,
+        session: &str,
+        id: &str,
+        object_owner: &str,
+    ) -> Result<OutputObject, KernelError> {
         let key = format!("{session}:{id}");
         let meta = read_kv::<Value>(&self.sql, "tool_outputs_v1", &key)?.ok_or_else(denied)?;
         let object = crate::transfer_objects::published(meta, id, js_sys::Date::now() as u64)
             .ok_or_else(denied)?;
-        self.check_object(session, &object)?;
+        self.check_object(object_owner, &object)?;
         Ok(object)
     }
 
@@ -106,23 +179,13 @@ impl CfExecRouterPlugin {
 
     async fn import(
         &self,
-        source: &str,
+        object_owner: &str,
         target: &str,
         path: &str,
         object: &OutputObject,
     ) -> Result<(), KernelError> {
-        self.check_object(source, object)?;
-        let hydration =
-            read_kv::<nacho_contracts::exec::RepoHydration>(&self.sql, "repo_hydration", target)?;
-        let init = json!({"session_id":target, "backend":"container","language":"shell",
-            "code":":","workspace_deferred":true,"hydration":hydration,"timeout_ms":120000});
-        let ready = handle_exec(self, Payload::json(&init)?).await?;
-        if ready.exit_code != 0 {
-            return Err(plugin_err(
-                "sandbox_unavailable",
-                "Could not hydrate target sandbox",
-            ));
-        }
+        self.check_object(object_owner, object)?;
+        self.ensure_container(target).await?;
         let mut body = json!({"session_id":target,"path":path,"object":object});
         match sandbox_service(self, target).await?.as_deref() {
             Some("service.sandbox.cloudflare") | None => {
@@ -164,6 +227,9 @@ pub(super) async fn run(
             .to_owned();
         t.source = TransferSource::Container;
     }
+    if let Some(root) = plugin.local_subagent_root(&req).await? {
+        return plugin.transfer_local(&req, &root).await;
+    }
     plugin.authorize_transfer(&req, false).await?;
     let t = &req.transfer;
     let peer = &t.thread_id;
@@ -172,7 +238,10 @@ pub(super) async fn run(
     let mut body = json!({"caller":req.caller,"transfer":t});
     let bucket = plugin.env.bucket("NACHO_STORAGE").map_err(|_| denied())?;
     let (source, object) = match t.direction {
-        Direction::Push => (&req.caller, plugin.export(&req.caller, t).await?),
+        Direction::Push => (
+            &req.caller,
+            plugin.export(&req.caller, t, &req.caller).await?,
+        ),
         Direction::Pull => (peer, plugin.peers.post_session(peer, ROUTE, &body).await?),
     };
     plugin.check_object(source, &object)?;

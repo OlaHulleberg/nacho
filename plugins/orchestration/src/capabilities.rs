@@ -68,7 +68,7 @@ fn isolation_modes_for(runtime_id: Option<&str>) -> Vec<WorkspaceIsolation> {
         .filter(|id| !id.is_empty())
         .is_some_and(|id| id != "local");
     if non_local {
-        vec![WorkspaceIsolation::Shared]
+        vec![WorkspaceIsolation::Shared, WorkspaceIsolation::Sandbox]
     } else {
         vec![WorkspaceIsolation::Shared, WorkspaceIsolation::Worktree]
     }

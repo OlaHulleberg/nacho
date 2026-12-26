@@ -343,14 +343,14 @@ fn capabilities_tool_def() -> ToolDef {
 fn delegate_tool_def() -> ToolDef {
     ToolDef {
         name: "delegate_task".to_owned(),
-        description: "Spawn a child subagent with its own context and task on any connected harness/provider, model, and reasoning_effort. Call orchestrator_capabilities first to discover valid provider_id, model, and reasoning_effort values. Defaults to isolation 'shared' (same filesystem and runtime as parent); pass isolation 'worktree' for an isolated Git worktree checkout. Always returns without waiting for the child. Results arrive automatically; use wait_thread with the returned child_session_id only to pause for completion.".to_owned(),
+        description: "Spawn a child subagent with its own context and task on any connected harness/provider, model, and reasoning_effort. Call orchestrator_capabilities first to discover valid provider_id, model, and reasoning_effort values. Defaults to isolation 'shared' (same filesystem and runtime as parent); pass isolation 'worktree' for a local Git worktree or 'sandbox' for a clean cloud clone without uncommitted parent edits. Always returns without waiting for the child. Results arrive automatically; use wait_thread with the returned child_session_id only to pause for completion.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "task": { "type": "string", "description": "Clear, self-contained task prompt for the subagent (no parent conversation history is included)." },
                 "title": { "type": "string", "description": "Optional short label for the subagent thread." },
                 "role": { "type": "string", "enum": ["implementation", "research", "review", "design", "test", "general"] },
-                "isolation": { "type": "string", "enum": ["shared", "worktree"], "description": "'shared' (default) uses parent workspace and runtime; 'worktree' creates an isolated Git worktree checkout and branch." },
+                "isolation": { "type": "string", "enum": ["shared", "worktree", "sandbox"], "description": "'shared' (default) uses parent workspace and runtime; 'worktree' creates an isolated Git worktree checkout and branch; 'sandbox' starts a clean cloud clone without uncommitted parent edits." },
                 "provider_id": { "type": "string", "description": "Optional harness/provider id from orchestrator_capabilities (omit to inherit parent)." },
                 "model": { "type": "string", "description": "Optional model id from orchestrator_capabilities (omit to inherit parent or provider default)." },
                 "reasoning_effort": { "type": "string", "enum": ["off", "low", "medium", "high", "extra"], "description": "Optional reasoning/thinking level override." },

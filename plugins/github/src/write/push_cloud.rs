@@ -96,7 +96,7 @@ async fn resolve_cloud_facts<H: Host>(
     args: PushArgs,
 ) -> Result<CloudFacts, HostError> {
     let root_session_id = super::session_display(host, session_id).await.0;
-    let info = load_info(host, &root_session_id, &root_session_id).await?;
+    let info = load_info(host, session_id, &root_session_id).await?;
     let (owner, repo) = bound_repo(&info)?;
     validate_repo(&owner, &repo)?;
     let branch = resolve_branch(&info, args)?;
@@ -182,7 +182,7 @@ pub(crate) async fn prepare<H: Host>(
         .unwrap_or_else(|| ZERO_OID.to_owned());
     let proof = load_proof(
         host,
-        &facts.root_session_id,
+        (&facts.info.workspace_session_id, &facts.root_session_id),
         Some(old.clone()),
         &facts.source_sha,
         &facts.branch,
@@ -315,14 +315,14 @@ async fn repo_metadata<H: Host>(
 
 async fn load_proof<H: Host>(
     host: &H,
-    session_id: &str,
+    (workspace_session_id, root_session_id): (&str, &str),
     old_oid: Option<String>,
     new_oid: &str,
     branch: &str,
 ) -> Result<WorkspaceGitProofRes, HostError> {
     let request = WorkspaceGitProofReq {
-        session_id: session_id.to_owned(),
-        root_session_id: session_id.to_owned(),
+        session_id: workspace_session_id.to_owned(),
+        root_session_id: root_session_id.to_owned(),
         old_oid,
         new_oid: new_oid.to_owned(),
         branch: Some(branch.to_owned()),
@@ -373,7 +373,7 @@ async fn verify_execute_workspace<H: Host>(
             .unwrap_or_else(|| ZERO_OID.to_owned());
         let proof = load_proof(
             host,
-            &cloud.root_session_id,
+            (&cloud.workspace_session_id, &cloud.root_session_id),
             Some(old.clone()),
             &spec.source_sha,
             &spec.branch,

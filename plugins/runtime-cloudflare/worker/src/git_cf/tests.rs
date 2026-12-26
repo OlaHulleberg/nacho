@@ -32,7 +32,7 @@ fn bind(db: &Db, session: &str, origin: &str, now: i64) -> u64 {
 
 fn mint(
     db: &Db,
-    session: &str,
+    (root, session): (&str, &str),
     kind: &str,
     deadline: Option<u64>,
     now: i64,
@@ -43,7 +43,7 @@ fn mint(
             PendingInvocation {
                 session_id: session,
                 logical_session_id: session,
-                root_session_id: session,
+                root_session_id: root,
                 workspace_session_id: session,
                 kind,
                 turn_id: Some("turn-1"),
@@ -65,7 +65,7 @@ fn mint(
             &RedeemTarget {
                 provider_id: "cloudflare",
                 provider_service: "service.sandbox.cloudflare",
-                instance_id: "instance-1",
+                instance_id: session,
                 instance_generation: 7,
                 boot_id: Some("boot-1"),
             },
@@ -97,10 +97,30 @@ fn permit_for<'a>(invocation_id: &'a str, old_oid: &'a str, new_oid: &'a str, no
 }
 
 #[test]
+fn sandbox_capability_pins_only_the_child_workspace() {
+    let db = memory();
+    for session in ["parent", "child"] {
+        bind(&db, session, "https://github.com/octocat/demo.git", 1);
+    }
+    mint(&db, ("parent", "parent"), "user", None, 2);
+    let (_, capability, _) = mint(&db, ("parent", "child"), "user", None, 3);
+    let (row, binding) = db.verify_capability(&capability, 4).unwrap();
+    assert_eq!(row.root_session_id, "parent");
+    assert_eq!(row.workspace_session_id, "child");
+    let binding = binding.unwrap();
+    assert_eq!(binding.session_id, "child");
+    assert_eq!(binding.instance_id, "child");
+    assert_eq!(
+        db.load_binding("parent").unwrap().unwrap().instance_id,
+        "parent"
+    );
+}
+
+#[test]
 fn capability_is_single_audience_bound_and_expires() {
     let db = memory();
     bind(&db, "root", "https://github.com/octocat/demo.git", 1);
-    let (handle, capability, invocation_id) = mint(&db, "root", "user", Some(1000), 10);
+    let (handle, capability, invocation_id) = mint(&db, ("root", "root"), "user", Some(1000), 10);
     assert!(valid_handle_shape(&handle));
     assert!(valid_capability_shape(&capability));
     assert_ne!(capability, handle);
@@ -134,7 +154,7 @@ fn capability_is_single_audience_bound_and_expires() {
 fn permit_claim_is_exact_tuple_single_use_and_expires() {
     let db = memory();
     bind(&db, "root", "https://github.com/octocat/demo.git", 1);
-    let (_, _, invocation_id) = mint(&db, "root", "user", Some(100_000), 1);
+    let (_, _, invocation_id) = mint(&db, ("root", "root"), "user", Some(100_000), 1);
     let old_oid = "1111111111111111111111111111111111111111";
     let new_oid = "2222222222222222222222222222222222222222";
     let permit = db
@@ -162,7 +182,7 @@ fn permit_claim_is_exact_tuple_single_use_and_expires() {
     assert_eq!(claimed.permit_id, permit.permit_id);
     assert_eq!(claimed.state, "claimed");
     assert_eq!(db.claim_permit(claim(21)).unwrap_err().status, 403);
-    let (_, _, second_invocation) = mint(&db, "root", "dispatch", Some(1_000_000), 30);
+    let (_, _, second_invocation) = mint(&db, ("root", "root"), "dispatch", Some(1_000_000), 30);
     db.issue_permit(NewPermit {
         authorization: "thread_grant",
         ..permit_for(&second_invocation, old_oid, new_oid, 40)

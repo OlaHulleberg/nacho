@@ -47,7 +47,7 @@ pub(crate) fn definition() -> ToolDef {
         parameters: json!({
             "type":"object","additionalProperties":false,
             "properties":{
-                "thread_id":{"type":"string","description":"Exact launched thread ID or local child_session_id"},
+                "thread_id":{"type":"string","description":"Exact launched thread ID or child_session_id (local or sandboxed)"},
                 "direction":{"enum":["push","pull"],"type":"string"},
                 "source":{"enum":["workspace","container","attachment","output"],"type":"string"},
                 "source_path":{"type":"string","description":"Relative source path, user attachment ID (push only), or attach_file output ID from assistant_attachment events"},
@@ -129,13 +129,17 @@ async fn authorize(host: &impl Host, caller: &str, peer: &str) -> Result<(), Hos
     let grant: KvGetRes = call_json(host, services::STORAGE, "kv_get", &key).await?;
     let row = grant.value.unwrap_or_default();
     let launched = row["caller"] == caller && row["owner_created"] == owner.created_at_ms;
-    if host.has_peer_threads() {
-        return launched.then_some(()).ok_or_else(denied);
+    let cloud = host.has_peer_threads();
+    if cloud && launched {
+        return Ok(());
     }
     let target = session(host, peer).await?;
     if target.is_subagent() {
         if target.parent_session_id.as_deref() != Some(caller) {
             return Err(denied());
+        }
+        if cloud {
+            return Ok(());
         }
     } else if !launched || row["created"] != target.created_at_ms {
         return Err(denied());

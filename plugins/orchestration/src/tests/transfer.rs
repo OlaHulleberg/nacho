@@ -85,3 +85,36 @@ fn only_direct_launcher_can_transfer_and_grants_do_not_survive_target_recreation
         .created_at_ms += 1;
     assert_eq!(error("a"), "transfer_denied");
 }
+
+#[test]
+fn cloud_parent_can_push_and_pull_direct_child_without_launcher() {
+    let host = FakeHost {
+        cloud: true,
+        ..FakeHost::default()
+    };
+    for id in ["parent", "other"] {
+        host.handle_session("create_session", json!({"id":id}))
+            .unwrap();
+    }
+    host.handle_session(
+        "create_child_session",
+        json!({
+            "id":"worker", "parent_session_id":"parent", "title":"Worker"
+        }),
+    )
+    .unwrap();
+    for direction in ["push", "pull"] {
+        let mut req = push();
+        req["direction"] = json!(direction);
+        assert_eq!(
+            run(transfer(&host, "parent", req.clone())).unwrap()["size_bytes"],
+            42
+        );
+        for caller in ["other", "worker"] {
+            assert_eq!(
+                run(transfer(&host, caller, req.clone())).unwrap_err().code,
+                "transfer_denied"
+            );
+        }
+    }
+}

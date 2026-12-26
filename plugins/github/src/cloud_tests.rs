@@ -21,6 +21,7 @@ use crate::host::{Host, HostError, HostFuture};
 
 struct CloudHost {
     kv: Mutex<BTreeMap<(String, String), Value>>,
+    sessions: Mutex<BTreeMap<String, Value>>,
     view: Mutex<GithubCloudAccountView>,
     authority_fail: Mutex<bool>,
     authority_calls: Mutex<Vec<(String, Value)>>,
@@ -37,6 +38,7 @@ impl CloudHost {
     fn new() -> Self {
         Self {
             kv: Mutex::new(BTreeMap::new()),
+            sessions: Mutex::new(BTreeMap::new()),
             view: Mutex::new(GithubCloudAccountView {
                 connected: true,
                 auth_mode: Some(GithubAuthMode::Token),
@@ -107,7 +109,17 @@ impl CloudHost {
             services::TOOLS | "service.ui.shell" | services::ACCOUNTS | services::DECISIONS => {
                 Ok(Value::Null)
             }
-            services::SESSION if method == "get_session" => Ok(json!({"session": null})),
+            services::SESSION if method == "get_session" => {
+                let id = input["id"].as_str().unwrap_or_default();
+                let session = self
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                Ok(json!({"session": session}))
+            }
             services::RUNTIMES if method == "list" => Ok(json!({"runtimes": [], "default_runtime_id": "local"})),
             _ => Err(HostError::new("service_not_found", format!("{service}.{method}"))),
         }
@@ -425,4 +437,85 @@ fn managed_cloud_push_ask_waits_for_approval_and_executes_once_on_accept() {
         .unwrap()
         .clone();
     assert_eq!(stored["state"], "succeeded");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn sandboxed_subagent_push_proves_and_pushes_against_child_workspace() {
+    let host = CloudHost::new();
+    let new_sha = configure_push_fixture(&host, true);
+    host.sessions.lock().unwrap().insert(
+        "sub-sandbox".into(),
+        json!({
+            "id": "sub-sandbox",
+            "title": "Worker",
+            "kind": "subagent",
+            "parent_session_id": "root"
+        }),
+    );
+    host.sessions.lock().unwrap().insert(
+        "root".into(),
+        json!({"id": "root", "title": "Root", "kind": "root"}),
+    );
+    host.workspace_git_info.lock().unwrap()["workspace_session_id"] = json!("sub-sandbox");
+    host.enqueue_api(200, repo_response());
+    host.enqueue_api(404, json!({"message": "Not Found"}));
+    let pending = dispatch(
+        &host,
+        services::GITHUB,
+        "invoke_tool",
+        json!(InvokeToolReq {
+            session_id: "sub-sandbox".into(),
+            tool_name: "github_push".into(),
+            arguments: json!({}),
+            invocation: Some(nacho_contracts::tools::ToolInvocation {
+                turn_id: Some(1),
+                call_id: Some("call-sub-push".into()),
+                external: false,
+            }),
+        }),
+    )
+    .unwrap();
+    let tool: nacho_contracts::tools::InvokeToolRes = serde_json::from_value(pending).unwrap();
+    let request_id = tool.pending.expect("pending approval").request_id;
+    host.enqueue_api(200, repo_response());
+    host.enqueue_api(404, json!({"message": "Not Found"}));
+    host.enqueue_api(200, ref_response(&new_sha));
+    let resolved = dispatch(
+        &host,
+        services::GITHUB,
+        "resolve_decision",
+        json!({"request_id": request_id, "action_id": "accept"}),
+    )
+    .unwrap();
+    assert_eq!(resolved["ok"], true);
+    let calls = host.workspace_git_calls.lock().unwrap();
+    let infos: Vec<&Value> = calls
+        .iter()
+        .filter(|(method, _)| method == "info")
+        .map(|(_, input)| input)
+        .collect();
+    assert_eq!(infos.len(), 2);
+    for info in infos {
+        assert_eq!(info["session_id"], "sub-sandbox");
+        assert_eq!(info["root_session_id"], "root");
+    }
+    let proofs: Vec<&Value> = calls
+        .iter()
+        .filter(|(method, _)| method == "prove")
+        .map(|(_, input)| input)
+        .collect();
+    assert_eq!(proofs.len(), 2);
+    for proof in proofs {
+        assert_eq!(proof["session_id"], "sub-sandbox");
+        assert_eq!(proof["root_session_id"], "root");
+    }
+    let push = calls
+        .iter()
+        .find(|(method, _)| method == "push_exact")
+        .map(|(_, input)| input)
+        .unwrap();
+    assert_eq!(push["session_id"], "sub-sandbox");
+    assert_eq!(push["workspace_session_id"], "sub-sandbox");
+    assert_eq!(push["root_session_id"], "root");
 }

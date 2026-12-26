@@ -39,6 +39,7 @@ pub enum WorkspaceIsolation {
     #[default]
     Shared,
     Worktree,
+    Sandbox,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

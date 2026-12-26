@@ -314,7 +314,11 @@ impl CfPeerThreads {
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn caller_project_id(env: &Env, sql: &SqlStorage, root_id: &str) -> Option<String> {
+pub(crate) async fn caller_project_id(
+    env: &Env,
+    sql: &SqlStorage,
+    root_id: &str,
+) -> Option<String> {
     if let Ok(Some(id)) = read_kv::<String>(sql, "project_sessions", root_id)
         && !id.trim().is_empty()
     {
@@ -337,7 +341,7 @@ async fn caller_project_id(env: &Env, sql: &SqlStorage, root_id: &str) -> Option
 }
 
 #[cfg(target_arch = "wasm32")]
-fn collect_caller_bootstrap(
+pub(crate) fn collect_caller_bootstrap(
     sql: &SqlStorage,
     root_id: &str,
     project_id: Option<&str>,
@@ -599,18 +603,29 @@ fn apply_launch_metadata(sql: &SqlStorage, body: &PeerLaunchBody, created: u64) 
         write_rows(sql, &rows)?;
     }
     if let Some(ref binding) = body.bootstrap.git_binding {
-        let db = GitDb::from_sql(sql.clone());
-        let _ = db.initialize();
-        let now = js_sys::Date::now().max(0.0) as i64;
-        let _ = db.upsert_binding(UpsertBinding {
-            session_id: &body.thread_id,
-            workspace_session_id: &body.thread_id,
-            project_id: &binding.project_id,
-            origin: &binding.origin,
-            repo_id: binding.repo_id,
-            now,
-        });
+        upsert_peer_binding(sql, &body.thread_id, binding)?;
     }
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn upsert_peer_binding(
+    sql: &SqlStorage,
+    target_session_id: &str,
+    binding: &PeerGitBinding,
+) -> Result<(), KernelError> {
+    let db = GitDb::from_sql(sql.clone());
+    db.initialize()
+        .map_err(|e| KernelError::plugin(e.code, e.message))?;
+    db.upsert_binding(UpsertBinding {
+        session_id: target_session_id,
+        workspace_session_id: target_session_id,
+        project_id: &binding.project_id,
+        origin: &binding.origin,
+        repo_id: binding.repo_id,
+        now: js_sys::Date::now().max(0.0) as i64,
+    })
+    .map_err(|e| KernelError::plugin(e.code, e.message))?;
     Ok(())
 }
 
@@ -982,6 +997,21 @@ async fn latest_event_summary(kernel: &Kernel, session_id: &str) -> Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_inherits_only_the_bound_remote() -> serde_json::Result<()> {
+        let parent: RepoHydration = serde_json::from_value(json!({
+            "remote_url":"old", "branch":"feature", "commit":"abc", "patch":"diff",
+            "bundle_base64":"bundle", "untracked_files":{"notes":"draft"}
+        }))?;
+        let clean =
+            sanitize_inherited_hydration(Some("https://github.com/org/repo"), Some(&parent));
+        assert_eq!(
+            json!(clean),
+            json!({"remote_url":"https://github.com/org/repo"})
+        );
+        Ok(())
+    }
 
     #[test]
     fn archive_requires_an_exact_live_top_level_account_thread() {

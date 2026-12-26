@@ -26,6 +26,7 @@ use crate::container_cf::{
 use crate::sandbox_cf;
 use crate::stream_cf::StreamHub;
 use crate::workspace_ops;
+use crate::{peer_threads, storage_do, worker_app::turns};
 
 mod isolate_cf;
 mod javascript;
@@ -563,6 +564,43 @@ impl CfExecRouterPlugin {
         }
     }
 
+    async fn bootstrap_sandbox_workspace(&self, input: Payload) -> Result<Payload, KernelError> {
+        #[derive(serde::Deserialize)]
+        struct BootstrapRequest {
+            parent_session_id: String,
+            child_session_id: String,
+        }
+
+        let req: BootstrapRequest = input.parse_json()?;
+        let child = &req.child_session_id;
+        if req.parent_session_id.trim().is_empty()
+            || child.trim().is_empty()
+            || child == &req.parent_session_id
+            || !turns::session_meta(&self.sql, child).is_some_and(|m| m.is_subagent())
+        {
+            return Err(plugin_err(
+                "invalid_request",
+                "Expected a parent and a subagent session",
+            ));
+        }
+        let source = self.workspace_session_id(&req.parent_session_id).await;
+        let project = peer_threads::caller_project_id(&self.env, &self.sql, &source).await;
+        let bootstrap =
+            peer_threads::collect_caller_bootstrap(&self.sql, &source, project.as_deref());
+        storage_do::ensure_tables(&self.sql)?;
+        if let Some(hydration) = &bootstrap.repo_hydration {
+            storage_do::write_rows(&self.sql, &[("repo_hydration", child, json!(hydration))])?;
+        }
+        if let Some(binding) = &bootstrap.git_binding {
+            peer_threads::upsert_peer_binding(&self.sql, child, binding)?;
+        }
+        Payload::json(&json!({
+            "bootstrapped": true,
+            "has_hydration": bootstrap.repo_hydration.is_some(),
+            "has_git_binding": bootstrap.git_binding.is_some(),
+        }))
+    }
+
     async fn mint_git_handle(
         &self,
         req: &ExecRequest,
@@ -578,7 +616,7 @@ impl CfExecRouterPlugin {
         let payload = json!({
             "session_id": workspace_session_id,
             "workspace_session_id": workspace_session_id,
-            "root_session_id": "",
+            "root_session_id": turns::session_root(&self.sql, logical_session_id),
             "logical_session_id": logical_session_id,
             "kind": "user",
             "turn_id": invocation.and_then(|value| value.turn_id),
@@ -828,8 +866,14 @@ impl PluginInstance for CfExecRouterPlugin {
         if caller.plugin_id() == Some("nacho.codemode") && method == "javascript" {
             return Box::pin(javascript::execute(self, input));
         }
-        if caller.plugin_id() == Some("nacho.orchestration") && method == "transfer_thread_file" {
-            return Box::pin(transfer::run(self, input));
+        if caller.plugin_id() == Some("nacho.orchestration") {
+            match method {
+                "transfer_thread_file" => return Box::pin(transfer::run(self, input)),
+                "bootstrap_sandbox_workspace" => {
+                    return Box::pin(self.bootstrap_sandbox_workspace(input));
+                }
+                _ => {}
+            }
         }
         if caller.plugin_id() == Some("nacho.tools.core") {
             match method {
