@@ -198,7 +198,12 @@ pub fn wrap_composer(
     }
     let mut wrap = v_flex().w_full();
     if let Some(menu) = render_suggest_menu(rctx, field_id) {
-        wrap = wrap.child(render_dropdown_anchor(menu, true, rctx.viewport()));
+        wrap = wrap.child(render_dropdown_anchor(
+            menu,
+            true,
+            rctx.viewport(),
+            crate::layers::dropdown_priority(rctx.layer_base),
+        ));
     }
     capture_suggest_keys(wrap.child(composer), field_id, rctx.cx).into_any_element()
 }

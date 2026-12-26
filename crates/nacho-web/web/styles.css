@@ -112,6 +112,7 @@ button {
 }
 
 .n-app {
+  isolation: isolate;
   display: flex;
   flex-direction: column;
   width: 100%;
@@ -415,6 +416,7 @@ button {
 }
 
 .n-scroll {
+  isolation: isolate;
   width: 100%;
   min-height: 0;
   overflow-x: hidden;

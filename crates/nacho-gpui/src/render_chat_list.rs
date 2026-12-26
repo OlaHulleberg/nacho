@@ -533,6 +533,8 @@ pub fn render_virtual_scroll(
     let list_id = args.id.to_owned();
     let row_state = list_state.clone();
     let cancel_motion = trackpad.clone();
+    let layer_base = rctx.layer_base;
+    let overlay_depth = rctx.overlay_depth;
     let list_el = list(list_state.clone(), move |ix, window, cx| {
         let Some(row) = rows.get(ix) else {
             return div().into_any_element();
@@ -541,6 +543,8 @@ pub fn render_virtual_scroll(
             list_id: &list_id,
             state: &row_state,
             since: starts.get(&ix).copied(),
+            layer_base,
+            overlay_depth,
             row,
             ix,
             total,
@@ -669,6 +673,8 @@ fn target_to_req(scroll_id: &str, target: &UiActionTarget) -> UiActionReq {
 }
 
 struct RowRenderSpec<'a> {
+    layer_base: usize,
+    overlay_depth: usize,
     list_id: &'a str,
     state: &'a ListState,
     since: Option<Instant>,
@@ -695,6 +701,8 @@ fn render_virtual_row(
         hover_timestamp_ms: None,
         inline_timestamp: None,
         virtual_row: Some((spec.state.clone(), spec.ix)),
+        layer_base: spec.layer_base,
+        overlay_depth: spec.overlay_depth,
         overlays: None,
     };
     let row_path = format!("vscroll-{}-row-{}", spec.list_id, spec.ix);

@@ -18,6 +18,8 @@ pub struct RenderCtx<'a, 'b> {
     pub hover_timestamp_ms: Option<u64>,
     pub inline_timestamp: Option<crate::render_timestamp::InlineTimestamp>,
     pub virtual_row: Option<(gpui::ListState, usize)>,
+    pub layer_base: usize,
+    pub overlay_depth: usize,
     pub overlays: Option<Vec<AnyElement>>,
 }
 
@@ -47,6 +49,8 @@ pub fn render_ui_root(
         hover_timestamp_ms: None,
         inline_timestamp: None,
         virtual_row: None,
+        layer_base: 0,
+        overlay_depth: 0,
         overlays: Some(Vec::new()),
     };
     let drawer = render_drawer(&mut rctx, &panes);
@@ -67,7 +71,12 @@ pub fn render_ui_root(
         }
     }
     if !rctx.titlebar.inline() {
-        content = content.children(rctx.titlebar.controls(palette, rctx.window.is_maximized()));
+        content = content.children(
+            rctx.titlebar
+                .controls(palette, rctx.window.is_maximized())
+                .into_iter()
+                .map(|control| gpui::deferred(control).with_priority(crate::layers::CHROME_OFFSET)),
+        );
     }
     let content = with_navigation(
         &mut rctx,

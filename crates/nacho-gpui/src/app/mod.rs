@@ -35,6 +35,7 @@ use self::refresh_gate::RefreshState;
 use crate::UiBackend;
 use crate::assets::resolve_icon_path;
 use crate::backend::UiClient;
+use crate::layers;
 use crate::lightbox::LightboxState;
 use crate::media::{PendingFile, PendingImage};
 use crate::render_chat_list::VirtualScrollEntry;
@@ -591,63 +592,81 @@ impl NachoApp {
         #[cfg(feature = "desktop")]
         self.ephemeral.begin_frame();
     }
+
+    fn render_content(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (gpui::AnyElement, Vec<gpui::AnyElement>) {
+        if let Some(root) = self.ui_root.clone() {
+            render_ui_root(self, &root, self.palette, window, cx)
+        } else {
+            let fallback = match &self.session {
+                #[cfg(feature = "desktop")]
+                Session::Desktop(desktop) => desktop.render_startup(self, window, cx),
+                _ => render_startup(self, self.palette, window, cx).into_any_element(),
+            };
+            (fallback, Vec::new())
+        }
+    }
 }
 
 impl Render for NachoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.begin_frame(window, cx);
         let palette = self.palette;
-        let (content, overlays) = if let Some(root) = self.ui_root.clone() {
-            render_ui_root(self, &root, palette, window, cx)
-        } else {
-            let fallback = match &self.session {
-                #[cfg(feature = "desktop")]
-                Session::Desktop(desktop) => desktop.render_startup(self, window, cx),
-                _ => render_startup(self, palette, window, cx).into_any_element(),
-            };
-            (fallback, Vec::new())
-        };
+        let (content, overlays) = self.render_content(window, cx);
         #[cfg(feature = "desktop")]
         self.sync_voice(cx);
         #[cfg(feature = "desktop")]
         self.ephemeral.end_frame(cx);
         let has_overlays = !overlays.is_empty();
         self.frame_action = None;
-        let mut root = div()
-            .relative()
-            .size_full()
-            .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::on_root_key_down))
-            .child(content)
-            .children(overlays)
-            .children(self.previews.indicator(palette));
+        let mut root =
+            div()
+                .relative()
+                .size_full()
+                .track_focus(&self.focus_handle)
+                .on_key_down(cx.listener(Self::on_root_key_down))
+                .child(content)
+                .children(overlays)
+                .children(self.previews.indicator(palette).map(|el| {
+                    gpui::deferred(el).with_priority(layers::PREVIEW_INDICATOR_PRIORITY)
+                }));
         if self.width_drag.is_some() {
-            root = root.child(crate::render_layout::resize::drag_layer(cx));
+            root = root.child(
+                gpui::deferred(crate::render_layout::resize::drag_layer(cx))
+                    .with_priority(layers::WIDTH_DRAG_PRIORITY),
+            );
         }
         root.text_style().font_fallbacks = Some(crate::theme::emoji::fallbacks());
         if let Some(menu) = self.open_context_menu.clone() {
-            root = root.child(crate::render_layout::render_context_menu_overlay(
+            let menu = crate::render_layout::render_context_menu_overlay(
                 &menu,
                 palette,
                 cx,
                 self.pane_state.viewport,
-            ));
+            );
+            root = root.child(gpui::deferred(menu).with_priority(layers::CONTEXT_MENU_PRIORITY));
         }
         if let Some(lb) = &mut self.lightbox {
             let (layer, fresh) = self.layers.mount("image-lightbox", None, window, cx);
             if fresh {
                 layer.start.focus(window, cx);
             }
-            root = root.child(lb.render(palette, &layer, window, cx));
+            root = root.child(
+                gpui::deferred(lb.render(palette, &layer, window, cx))
+                    .with_priority(layers::LIGHTBOX_PRIORITY),
+            );
         }
         self.sync_layers(has_overlays, window, cx);
-        root = root.children(self.connection_banner(palette, cx));
+        root = root.children(
+            self.connection_banner(palette, cx)
+                .map(|el| gpui::deferred(el).with_priority(layers::CONNECTION_BANNER_PRIORITY)),
+        );
         if !self.toasts.is_empty() {
-            root = root.child(render_toasts_overlay(
-                &self.toasts,
-                palette,
-                self.pane_state.viewport,
-            ));
+            let toasts = render_toasts_overlay(&self.toasts, palette, self.pane_state.viewport);
+            root = root.child(gpui::deferred(toasts).with_priority(layers::TOASTS_PRIORITY));
         }
         root
     }

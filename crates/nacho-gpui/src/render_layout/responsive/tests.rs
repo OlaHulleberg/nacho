@@ -506,3 +506,69 @@ fn extra_contributors_without_custom_openers_remain_accessible(cx: &mut TestAppC
         });
     }
 }
+
+fn stacked_layout(z: u16, dialog: bool) -> UiNode {
+    let mut root = serde_json::to_value(layout("one")).unwrap();
+    root["children"][1]["children"][0]["style"]["z_index"] = json!(z);
+    if dialog {
+        root["children"].as_array_mut().unwrap().push(json!({
+            "type":"overlay", "id":"dialog", "children":[
+                {"type":"box","style":{"width":340,"align":"start"},"children":[
+                    {"type":"dropdown","id":"choices","label":"Choose","variant":"icon","icon":"list",
+                     "items":[{"id":"next","label":"Next","service":"client.pane",
+                               "action_id":"open","payload":{"key":"c"}}]}
+                ]}
+            ]
+        }));
+    }
+    serde_json::from_value(root).unwrap()
+}
+
+fn assert_primary(view: &Entity<NachoApp>, cx: &mut VisualTestContext) {
+    cx.update(|_, cx| assert_eq!(view.read(cx).pane_state.selected(), Some("b")));
+}
+
+#[gpui::test]
+fn context_menu_and_lightbox_block_elevated_content(cx: &mut TestAppContext) {
+    for z in [1, u16::MAX] {
+        let (view, cx) = mount(cx, stacked_layout(z, false));
+        let button = point(px(20.), px(20.));
+        cx.update(|_, cx| {
+            view.update(cx, |app, cx| {
+                app.open_context_menu("menu".into(), point(px(80.), px(200.)), vec![], cx);
+            });
+        });
+        cx.simulate_click(button, Default::default());
+        cx.update(|_, cx| assert!(view.read(cx).open_context_menu.is_none()));
+        assert_primary(&view, cx);
+
+        let image = crate::media::LightboxEntry {
+            name: "test.png".into(),
+            size_bytes: 0,
+            image: Arc::new(gpui::Image::from_bytes(
+                gpui::ImageFormat::Png,
+                include_bytes!("../../../../../assets/icons/32x32.png").to_vec(),
+            )),
+        };
+        cx.update(|_, cx| view.update(cx, |app, cx| app.open_lightbox(vec![image], 0, cx)));
+        cx.simulate_click(button, Default::default());
+        assert_primary(&view, cx);
+        cx.update(|_, cx| view.update(cx, |app, cx| app.close_lightbox(cx)));
+        cx.simulate_click(button, Default::default());
+        cx.update(|_, cx| assert_eq!(view.read(cx).pane_state.selected(), Some("a")));
+    }
+}
+
+#[gpui::test]
+fn overlay_blocks_elevated_content_but_accepts_dropdown_selection(cx: &mut TestAppContext) {
+    for z in [1, u16::MAX] {
+        let (view, cx) = mount(cx, stacked_layout(z, true));
+        cx.simulate_click(point(px(340.), px(20.)), Default::default());
+        assert_primary(&view, cx);
+        cx.simulate_click(point(px(25.), px(25.)), Default::default());
+        cx.update(|_, cx| assert_eq!(view.read(cx).dropdown.id.as_deref(), Some("choices")));
+        assert_primary(&view, cx);
+        cx.simulate_click(point(px(80.), px(80.)), Default::default());
+        cx.update(|_, cx| assert_eq!(view.read(cx).pane_state.selected(), Some("c")));
+    }
+}

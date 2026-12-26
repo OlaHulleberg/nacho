@@ -184,7 +184,7 @@ Only the last step dispatches `submit`. Its payload includes `answers` in page o
 - Positioning & layering:
   - `position`: `{ "kind": "relative" }` or `{ "kind": "absolute", "top": -24, "left": 16 }` (`top`/`right`/`bottom`/`left` are optional signed `i16` px offsets).
   - `overflow`: `"auto"` (default) | `"visible"` | `"hidden"` | `"scroll_x"` | `"scroll_y"`.
-  - `z_index`: optional `u16` (renders through GPUI `deferred().with_priority(z)`).
+  - `z_index`: optional `u16` scoped to the current layer. Zero uses sibling order. Content cannot paint above dropdowns, drawers, overlays, context menus, the lightbox, banners, or toasts.
   - `opacity`: optional `u8` (`0..=100`).
   - `shadow`: `"none"` | `"sm"` | `"md"` | `"lg"`.
 - Generic drag-and-drop (on any `box` or `clickable`):

@@ -8,6 +8,7 @@ use gpui_component::{h_flex, v_flex};
 use nacho_contracts::ui::{CompactPlacement, UiActionTarget};
 
 use super::Pane;
+use crate::layers::DRAWER_BASE;
 use crate::render_controls::render_ui_icon;
 use crate::ui_renderer::{RenderCtx, render_node};
 
@@ -50,7 +51,9 @@ pub(crate) fn render_drawer(
         layer.scope.focus(rctx.window, rctx.cx);
     }
     rctx.app.pane_state.media_width = width;
+    let parent = std::mem::replace(&mut rctx.layer_base, DRAWER_BASE);
     let content = render_node(rctx, pane.node, &id);
+    rctx.layer_base = parent;
     rctx.app.pane_state.media_width = rctx.viewport().width;
     let panel = v_flex()
         .absolute()
@@ -62,15 +65,17 @@ pub(crate) fn render_drawer(
         .occlude()
         .bg(rctx.palette.panel)
         .child(content);
+    let drawer = div()
+        .absolute()
+        .inset_0()
+        .track_focus(&layer.scope)
+        .child(layer.boundary(false))
+        .child(panel)
+        .child(scrim(rctx, pane, width, offset))
+        .child(layer.boundary(true));
     Some(
-        div()
-            .absolute()
-            .inset_0()
-            .track_focus(&layer.scope)
-            .child(layer.boundary(false))
-            .child(panel)
-            .child(scrim(rctx, pane, width, offset))
-            .child(layer.boundary(true))
+        gpui::deferred(drawer)
+            .with_priority(DRAWER_BASE)
             .into_any_element(),
     )
 }

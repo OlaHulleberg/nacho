@@ -5,6 +5,7 @@ mod backend;
 #[cfg(feature = "desktop")]
 mod client;
 mod keybindings;
+mod layers;
 mod lightbox;
 mod media;
 #[cfg(feature = "desktop")]
