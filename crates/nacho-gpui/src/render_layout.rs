@@ -176,7 +176,6 @@ fn render_box(
     let el = styled_box(rctx, style, resize.is_some());
     let el = crate::render_anim::preview::disclosure(el, style, &mut rendered, path, rctx);
     let el = rctx.titlebar.inset(el, style);
-    let el = crate::render_anim::handoff::source(el, style, rctx);
     let has_scroll = matches!(
         style.overflow,
         Some(OverflowMode::ScrollX | OverflowMode::ScrollY)
@@ -226,7 +225,7 @@ fn render_box(
     out
 }
 
-fn styled_box(rctx: &RenderCtx<'_, '_>, style: &NodeStyle, fill_frame: bool) -> Div {
+fn styled_box(rctx: &mut RenderCtx<'_, '_>, style: &NodeStyle, fill_frame: bool) -> Div {
     let viewport = rctx.viewport();
     let mut el = apply_node_style(div().flex().min_w_0(), style, rctx.palette);
     el = apply_custom_hover(el, style.colors.as_ref());
@@ -243,7 +242,8 @@ fn styled_box(rctx: &RenderCtx<'_, '_>, style: &NodeStyle, fill_frame: bool) -> 
         el = el.w_full();
     }
     let el = viewport.fit_box(el, style);
-    apply_hover_groups(el, style, viewport)
+    let el = apply_hover_groups(el, style, viewport);
+    crate::render_anim::handoff::source(el, style, rctx)
 }
 
 fn wrap_z_index(el: AnyElement, z_index: Option<u16>) -> AnyElement {

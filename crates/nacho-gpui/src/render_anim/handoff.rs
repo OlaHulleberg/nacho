@@ -15,14 +15,14 @@ use crate::ui_renderer::{RenderCtx, render_children};
 const MAX_ROWS: usize = 4;
 const MAX_HEIGHT: f32 = 120.;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Group {
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     duration: Duration,
     since: Option<Instant>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Handoffs {
     previous: HashMap<String, Group>,
     current: HashMap<String, Group>,
@@ -57,6 +57,7 @@ pub(crate) fn source(el: Div, style: &NodeStyle, rctx: &mut RenderCtx<'_, '_>) -
     }
     let group = rctx
         .app
+        .exits
         .handoffs
         .current
         .entry(spec.target_id.clone())
@@ -82,7 +83,7 @@ pub(crate) fn frame(rctx: &mut RenderCtx<'_, '_>, id: &str, count: usize) -> Opt
     if rctx.cx.reduce_motion() {
         return None;
     }
-    let fold = rctx.app.handoffs.advance(id, count, Instant::now())?;
+    let fold = rctx.app.exits.handoffs.advance(id, count, Instant::now())?;
     rctx.window.request_animation_frame();
     Some(fold)
 }

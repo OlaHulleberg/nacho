@@ -172,7 +172,6 @@ pub struct NachoApp {
     pub masked_text_inputs: HashSet<String>,
     pub activity: crate::atlas::Activity,
     pub text_playback: crate::render_anim::TextPlayback,
-    pub handoffs: crate::render_anim::handoff::Handoffs,
     pub layers: focus::Layers,
     pub drafts: drafts::Drafts,
     pub voice: crate::voice::Voice,
@@ -432,7 +431,6 @@ impl NachoApp {
             masked_text_inputs: HashSet::new(),
             activity: Default::default(),
             text_playback: Default::default(),
-            handoffs: Default::default(),
             layers: Default::default(),
             drafts: Default::default(),
             voice: Default::default(),
@@ -579,7 +577,7 @@ impl NachoApp {
         self.exits
             .prune(self.ui_root.as_deref(), now, cx.reduce_motion());
         self.text_playback.begin_frame(now);
-        self.handoffs.begin_frame();
+        self.exits.handoffs.begin_frame();
         self.drafts.active.clear();
         self.dropdown.mounted = false;
         #[cfg(feature = "desktop")]
