@@ -242,8 +242,7 @@ impl TurnHost {
         if let Some(mut status) = storage_do::read_kv::<Value>(&sql, "loop_status", id)?
             && (status["running"] == true || status["paused_for_update"] == true)
         {
-            status["running"] = json!(false);
-            status["paused_for_update"] = json!(false);
+            approval_resume::prepare_restart_status(&mut status, method);
             storage_do::write_rows(&sql, &[("loop_status", id, status)])?;
         }
         let turn = Turn {

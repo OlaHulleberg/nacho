@@ -176,6 +176,31 @@ pub(crate) fn load_intents(
     Ok(out)
 }
 
+pub(crate) fn prepare_restart_status(status: &mut Value, method: &str) {
+    status["running"] = json!(false);
+    if method != "resume" || status["external"] != true {
+        status["paused_for_update"] = json!(false);
+    }
+}
+
+#[test]
+fn only_external_resume_keeps_the_update_continuation_signal() {
+    for (method, external, keep) in [
+        ("run_followups", true, false),
+        ("run_turn", false, false),
+        ("resume", false, false),
+        ("resume", true, true),
+    ] {
+        let mut status = json!({"running":true,"paused_for_update":true,"external":external});
+        prepare_restart_status(&mut status, method);
+        assert_eq!(status["running"], false);
+        assert_eq!(status["paused_for_update"], keep);
+    }
+    let mut restart = json!({"running":true,"external":true});
+    prepare_restart_status(&mut restart, "resume");
+    assert_ne!(restart["paused_for_update"], true);
+}
+
 pub(crate) fn restart_method(intent: &Value, current_turn: u64) -> &'static str {
     match intent["method"].as_str() {
         Some("run_turn") if intent["turn_id"].as_u64() == Some(current_turn) => "run_turn",
