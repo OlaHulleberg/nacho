@@ -5,6 +5,7 @@ mod math;
 mod render;
 mod shortcuts;
 mod store;
+mod updates;
 
 #[cfg(not(feature = "native"))]
 mod guest;
@@ -15,5 +16,7 @@ mod native;
 #[cfg(feature = "native")]
 pub use native::UsageNativePlugin;
 
+#[cfg(test)]
+mod limits_tests;
 #[cfg(test)]
 mod tests;
