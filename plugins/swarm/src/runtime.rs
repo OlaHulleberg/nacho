@@ -168,6 +168,7 @@ pub(crate) async fn run_session_turn<H: Host>(
     agent: Option<nacho_contracts::agent::AgentSource>,
 ) -> Result<TurnRes, HostError> {
     let request = RunTurnReq {
+        queue_if_busy: false,
         automation: None,
         agent,
         session_id: session_id.to_owned(),

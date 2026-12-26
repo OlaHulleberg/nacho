@@ -1,6 +1,6 @@
+use crate::followups::{FollowUpStore, Target};
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -18,14 +18,42 @@ use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 use crate::store;
 
 pub struct DurableLoopNativePlugin {
+    store: Option<Arc<dyn FollowUpStore>>,
     ctx: Mutex<Option<Context>>,
     #[cfg(not(target_arch = "wasm32"))]
     session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl DurableLoopNativePlugin {
+    pub fn with_store(store: Arc<dyn FollowUpStore>) -> Self {
+        Self {
+            store: Some(store),
+            ..Self::new()
+        }
+    }
+    fn host(&self, ctx: Context) -> ContextHost {
+        ContextHost {
+            ctx,
+            store: self.store.clone(),
+        }
+    }
+    pub async fn dispatch_external(
+        &self,
+        target: Target,
+        result: nacho_contracts::agent::FollowUpApplyRes,
+    ) -> Result<(), KernelError> {
+        let host = self.host(self.context()?);
+        target.dispatch(&host, result).await.map_err(kernel_error)?;
+        Ok(())
+    }
+    pub async fn interrupt(&self, sid: &str) -> Result<(), KernelError> {
+        crate::driver::request_cancel(&self.host(self.context()?), sid)
+            .await
+            .map_err(kernel_error)
+    }
     pub fn new() -> Self {
         Self {
+            store: None,
             ctx: Mutex::new(None),
             #[cfg(not(target_arch = "wasm32"))]
             session_locks: Mutex::new(HashMap::new()),
@@ -83,10 +111,25 @@ impl Default for DurableLoopNativePlugin {
 }
 
 struct ContextHost {
+    store: Option<Arc<dyn FollowUpStore>>,
     ctx: Context,
 }
 
 impl Host for ContextHost {
+    fn followups(&self) -> Option<&dyn FollowUpStore> {
+        self.store.as_deref()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_followups(&self, id: String) {
+        let ctx = self.ctx.clone();
+        tokio::spawn(async move {
+            if let Ok(input) = Payload::json(&serde_json::json!({"session_id":id})) {
+                let _ = ctx
+                    .call_service(services::LOOP, "run_followups", input)
+                    .await;
+            }
+        });
+    }
     fn call<'a>(
         &'a self,
         service: &'a str,
@@ -134,7 +177,7 @@ impl PluginInstance for DurableLoopNativePlugin {
         _config: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
-            let host = ContextHost { ctx };
+            let host = self.host(ctx);
             store::reset_stale_running(&host).await;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(host.ctx.clone());
             let _ = host
@@ -150,7 +193,7 @@ impl PluginInstance for DurableLoopNativePlugin {
     fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             if let Ok(ctx) = self.context() {
-                let host = ContextHost { ctx };
+                let host = self.host(ctx);
                 let _ = api::unmount(&host).await;
             }
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = None;
@@ -165,9 +208,7 @@ impl PluginInstance for DurableLoopNativePlugin {
     ) -> BoxFuture<'a, Result<InterceptOutcome, KernelError>> {
         Box::pin(async move {
             if topic == nacho_contracts::topics::AGENT_INPUT_DELIVERY {
-                let host = ContextHost {
-                    ctx: self.context()?,
-                };
+                let host = self.host(self.context()?);
                 crate::followups::steering::receive(&host, data.parse_json()?)
                     .await
                     .map_err(kernel_error)?;
@@ -183,7 +224,7 @@ impl PluginInstance for DurableLoopNativePlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let ctx = self.context()?;
-            let host = ContextHost { ctx };
+            let host = self.host(ctx);
             let value = request_json(&data)?;
             #[cfg(not(target_arch = "wasm32"))]
             let _guard = self.session_guard("resolve_tool_approval", &value).await?;
@@ -201,7 +242,7 @@ impl PluginInstance for DurableLoopNativePlugin {
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             let ctx = self.context()?;
-            let host = ContextHost { ctx };
+            let host = self.host(ctx);
             let value = request_json(&input)?;
             #[cfg(not(target_arch = "wasm32"))]
             let _guard = self.session_guard(method, &value).await?;

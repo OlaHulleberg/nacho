@@ -201,6 +201,7 @@ impl RpcAcpPlugin {
             )
             .await;
         let turn = RunTurnReq {
+            queue_if_busy: false,
             automation: None,
             agent: None,
             session_id: request.session_id,

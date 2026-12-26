@@ -639,6 +639,7 @@ fn build_turn_req(
     agent: Option<AgentSource>,
 ) -> RunTurnReq {
     RunTurnReq {
+        queue_if_busy: false,
         automation: None,
         agent,
         session_id: session_id.to_owned(),

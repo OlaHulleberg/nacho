@@ -4,6 +4,8 @@ use std::collections::BTreeSet;
 #[derive(serde::Deserialize)]
 pub(super) struct Snapshot {
     seq: u64,
+    #[serde(default)]
+    followups: BTreeMap<String, Value>,
     status: TurnStatusRes,
     #[serde(default)]
     drafts: BTreeMap<String, String>,
@@ -21,6 +23,9 @@ impl Snapshot {
         let root = &replay.request.session_id;
         if self.status.session_id != *root {
             return Err(KernelError::plugin("snapshot", "Unexpected session"));
+        }
+        for (id, state) in self.followups {
+            push_followups(ctx, &id, state).await?;
         }
         let (_, cursor) = replay.read_until(ctx, root, Some(self.seq)).await?;
         tracker.cursors.insert(root.clone(), cursor);

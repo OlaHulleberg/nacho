@@ -1,7 +1,6 @@
 use nacho_contracts::agent::{
     FollowUpApplyReq, FollowUpApplyRes, FollowUpDelivery, FollowUpListReq, FollowUpListRes,
-    FollowUpMode, FollowUpOp,
-    RunTurnReq, TurnRes,
+    FollowUpMode, FollowUpOp, RunTurnReq,
 };
 use nacho_contracts::file_store::AttachmentRef;
 use nacho_contracts::llm::{AudioAttachment, ImageAttachment};
@@ -147,6 +146,22 @@ fn prompt_text(payload: &Value) -> Option<String> {
     }
 }
 
+async fn queue_on_running(host: &impl Host, id: &str) -> bool {
+    if runtime::stored_owner(host, id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|owner| owner != runtime::DEFAULT_ID)
+    {
+        let req = json!({"namespace":"loop_status","key":id});
+        return host
+            .call(services::STORAGE, "kv_get", req)
+            .await
+            .is_ok_and(|v| v["value"]["running"] == true);
+    }
+    crate::chat::turn_running(host, Some(id)).await
+}
+
 async fn run_prompt<H: Host>(
     host: &H,
     payload: &Value,
@@ -172,7 +187,7 @@ async fn run_prompt<H: Host>(
         ));
     }
     if let Some(session_id) = selected_ref
-        && (mode.is_some() || crate::chat::turn_running(host, selected_ref).await)
+        && (mode.is_some() || queue_on_running(host, session_id).await)
     {
         if !input.images.is_empty() || !input.audio.is_empty() {
             let model = providers::resolve_for_session(host, selected_ref).await;
@@ -302,6 +317,7 @@ async fn dispatch_prompt<H: Host>(
     }
     let (session_id, after_seq) = published?;
     let request = RunTurnReq {
+        queue_if_busy: true,
         automation: None,
         agent: None,
         session_id,
@@ -373,9 +389,9 @@ async fn dispatch_turn<H: Host>(
     after_seq: u64,
 ) -> Result<UiActionRes, HostError> {
     let session_id = &request.session_id;
-    let result = runtime::turn_call::<TurnRes>(host, session_id, "run_turn", request).await;
+    let result = runtime::turn_call::<Value>(host, session_id, "run_turn", request).await;
     match result {
-        Ok(turn) => Ok(done(encode(&turn)?)),
+        Ok(turn) => Ok(done(turn)),
         Err(error) if runtime::turn_rejected(&error) => Ok(failure(error)),
         Err(error) => Ok(turn_failure(host, session_id, after_seq, error).await),
     }

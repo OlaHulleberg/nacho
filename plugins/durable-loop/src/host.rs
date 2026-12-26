@@ -6,13 +6,13 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 #[derive(Debug, Clone)]
-pub(crate) struct HostError {
+pub struct HostError {
     pub code: String,
     pub message: String,
 }
 
 impl HostError {
-    pub(crate) fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             code: code.into(),
             message: message.into(),
@@ -21,12 +21,18 @@ impl HostError {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub(crate) trait Host: Sync {
+    fn followups(&self) -> Option<&dyn crate::followups::FollowUpStore> {
+        None
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_followups(&self, _id: String) {}
+
     fn call<'a>(
         &'a self,
         service: &'a str,

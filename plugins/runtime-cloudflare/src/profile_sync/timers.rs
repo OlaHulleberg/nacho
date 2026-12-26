@@ -7,7 +7,7 @@ pub(super) const RECONCILE: &str = "runtime_cloudflare.profile_sync_reconcile";
 pub(super) const ACCOUNT_RETRY: &str = "runtime_cloudflare.account_retry";
 pub(super) const TURN_RETRY: &str = "runtime_cloudflare.turn_retry";
 pub(crate) const TOPICS: [&str; 9] = [
-    crate::followups_cache::REFRESH,
+    topics::FOLLOWUPS_UPDATED,
     nacho_contracts::file_store::OUTPUT_CHANGES,
     topics::UI_UPDATED,
     topics::GITHUB_UPDATED,
@@ -100,6 +100,7 @@ async fn handle_update(host: &impl Host, config: &CloudflareConfig, topic: &str,
     if topic == topics::UI_UPDATED {
         let _ = watch::reconcile(host, config).await;
         if kind == "state" {
+            crate::followups_cache::selected(host, false).await;
             let _ = replay::catch_up_selected(host, config).await;
         }
     }
@@ -124,7 +125,7 @@ pub(crate) async fn event(host: &impl Host, topic: &str, data: &Value) {
         }
         PULL => {
             let _ = run_background(host, &config).await;
-            crate::followups_cache::refresh_cached(host, &config).await;
+
             schedule_pull(host, &config).await;
         }
         RECONCILE => {

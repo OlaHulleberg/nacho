@@ -14,7 +14,9 @@ mod driver;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod external;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
-mod followups;
+pub mod followups;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+pub use host::HostError;
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 mod guest;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]

@@ -15,6 +15,7 @@ struct SteerHost {
     fake: FakeHost,
     accept: AtomicBool,
     steer_calls: AtomicUsize,
+    spawns: AtomicUsize,
     prompt: Mutex<Value>,
 }
 
@@ -24,12 +25,16 @@ impl SteerHost {
             fake: FakeHost::default(),
             accept: AtomicBool::new(accept),
             steer_calls: AtomicUsize::new(0),
+            spawns: AtomicUsize::new(0),
             prompt: Mutex::default(),
         }
     }
 }
 
 impl Host for SteerHost {
+    fn spawn_followups(&self, _id: String) {
+        self.spawns.fetch_add(1, Ordering::Relaxed);
+    }
     fn call<'a>(
         &'a self,
         service: &'a str,
@@ -234,7 +239,7 @@ fn external_audio_steer_keeps_mode_and_marks_declined() {
 }
 
 #[test]
-fn release_keeps_unsent_steer_and_holds_unconfirmed_in_flight_steer() {
+fn release_keeps_unsent_steer_and_requeues_unconfirmed_in_flight_steer() {
     let host = SteerHost::new(true);
     let unsent = apply(&host, json!({"op":"add","mode":"steer","content":"unsent"}));
     let unsent_id = unsent.item_id.unwrap();
@@ -253,8 +258,8 @@ fn release_keeps_unsent_steer_and_holds_unconfirmed_in_flight_steer() {
     let inflight_item = after.items.iter().find(|it| it.id == inflight_id).unwrap();
     assert_eq!(unsent_item.mode, FollowUpMode::Steer);
     assert_eq!(unsent_item.delivery, FollowUpDelivery::Waiting);
-    assert_eq!(inflight_item.mode, FollowUpMode::Hold);
-    assert_eq!(inflight_item.delivery, FollowUpDelivery::Unconfirmed);
+    assert_eq!(inflight_item.mode, FollowUpMode::Steer);
+    assert_eq!(inflight_item.delivery, FollowUpDelivery::Waiting);
 }
 
 #[test]
@@ -317,4 +322,53 @@ fn take_rejects_in_flight_messages() {
     .unwrap_err();
     assert_eq!(error.code, "already_sent");
     assert_eq!(list(&host).items.len(), 1);
+}
+
+#[test]
+fn finished_unconfirmed_steer_drains_without_a_timer() {
+    let host = SteerHost::new(true);
+    seed_external_turn(&host, 7);
+    apply(&host, json!({"op":"add","mode":"steer","content":"next"}));
+    let mut cp = block_on(store::load(&host, "session")).unwrap().unwrap();
+    cp.phase = LoopPhase::Completed {
+        answer: "done".into(),
+    };
+    block_on(followups::steering::finish(&host, &mut cp)).unwrap();
+    block_on(store::save(&host, &cp)).unwrap();
+    block_on(store::finish_turn(&host, "session"));
+    assert_eq!(list(&host).items[0].delivery, FollowUpDelivery::Waiting);
+    host.fake
+        .completions
+        .lock()
+        .unwrap()
+        .push_back(response("answer", vec![]));
+    let turn = block_on(driver::run_followups(&host, "session"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn.turn_id, 8);
+    assert!(list(&host).items.is_empty());
+    assert!(host.fake.timers.lock().unwrap().is_empty());
+}
+
+#[test]
+fn interrupt_requests_cancel_without_pausing_and_idle_add_spawns() {
+    let host = SteerHost::new(true);
+    apply(&host, json!({"op":"add","mode":"queue","content":"later"}));
+    assert_eq!(host.spawns.load(Ordering::Relaxed), 1);
+    assert!(host.fake.timers.lock().unwrap().is_empty());
+    seed_external_turn(&host, 7);
+    let res = apply(
+        &host,
+        json!({"op":"add","mode":"interrupt","content":"now"}),
+    );
+    assert!(block_on(store::is_cancelled(&host, "session")));
+    assert!(!res.paused);
+    assert_eq!(
+        block_on(followups::take_next(&host, "session"))
+            .unwrap()
+            .unwrap()
+            .0
+            .content,
+        "now"
+    );
 }

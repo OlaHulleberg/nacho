@@ -71,6 +71,7 @@ pub mod topics {
     pub const AGENT_INPUT_DELIVERY: &str = "agent.input_delivery";
     pub const AGENT_CANCEL_REQUESTED: &str = "agent.cancel_requested";
     pub const AGENT_CANCELLED: &str = "agent.cancelled";
+    pub const FOLLOWUPS_UPDATED: &str = "followups.updated";
     pub const UI_UPDATED: &str = "ui.updated";
     pub const UPDATES_CHANGED: &str = "updates.changed";
     pub const UI_SLOT_UPDATED: &str = "ui.slot_updated";

@@ -1079,6 +1079,7 @@ pub(crate) async fn run_session_turn<H: Host>(
     source: TurnSource,
 ) -> Result<TurnRes, HostError> {
     let request = RunTurnReq {
+        queue_if_busy: false,
         automation: source.automation,
         agent: source.agent,
         session_id: session_id.to_owned(),

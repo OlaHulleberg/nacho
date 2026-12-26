@@ -51,7 +51,10 @@ pub(crate) fn turn_rejected(error: &HostError) -> bool {
         || error.message.starts_with("plugin error [turn_busy]:")
 }
 
-async fn stored_owner(host: &impl Host, session_id: &str) -> Result<Option<String>, HostError> {
+pub(crate) async fn stored_owner(
+    host: &impl Host,
+    session_id: &str,
+) -> Result<Option<String>, HostError> {
     let request = KvGetReq {
         namespace: "runtime_threads".into(),
         key: session_id.into(),

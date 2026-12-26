@@ -29,12 +29,23 @@ pub(crate) struct ScheduledTurn {
 pub(crate) struct TurnHost {
     state: SendWrapper<Arc<State>>,
     env: Env,
-    hub: StreamHub,
+    pub(super) hub: StreamHub,
+    pub(super) queue: Arc<followup_queue::DoFollowUpStore>,
+    pub(super) engine: Arc<nacho_durable_loop::DurableLoopNativePlugin>,
 }
 
 impl TurnHost {
     pub(crate) fn new(state: Arc<State>, env: Env, hub: StreamHub) -> Self {
+        let queue = Arc::new(followup_queue::DoFollowUpStore::new(
+            state.storage(),
+            hub.clone(),
+        ));
+        let engine = Arc::new(nacho_durable_loop::DurableLoopNativePlugin::with_store(
+            queue.clone(),
+        ));
         Self {
+            queue,
+            engine,
             state: SendWrapper::new(state),
             env,
             hub,
@@ -49,7 +60,7 @@ impl TurnHost {
         self.state().storage().sql()
     }
 
-    fn wait_until(&self, future: impl Future<Output = ()> + 'static) {
+    pub(super) fn wait_until(&self, future: impl Future<Output = ()> + 'static) {
         self.state.wait_until(future);
     }
 }
@@ -158,10 +169,16 @@ impl TurnHost {
             .hub
             .try_begin_logical_turn(&turn.session_id, &root_id, seq)
         else {
+            if endpoint == "turn/stream"
+                && let Ok(request) = turn.payload.parse_json::<RunTurnReq>()
+                && request.queue_if_busy
+            {
+                return self.queue_busy(request);
+            }
             return json_response(&json!({"error":"turn_busy"}), 409);
         };
         let stream = if endpoint.ends_with("/stream") {
-            Some(sse_response(self.hub.open(&turn.session_id))?)
+            Some(sse_response(self.hub.open(&turn.session_id), None)?)
         } else {
             None
         };
@@ -316,6 +333,9 @@ impl TurnHost {
             run_loop_frame(&kernel, method, payload),
         )
         .await;
+        if let Err(err) = self.settle_queue(&session_id) {
+            tracing::error!("follow-up settlement failed: {err}");
+        }
         let done_meta = stream_cf::DoneMeta {
             seq: account::root_seq(sql.clone(), &session_id).unwrap_or_default(),
             has_children: session_id == root_id && has_other_sessions(&sql, &root_id),
@@ -323,10 +343,14 @@ impl TurnHost {
         self.hub
             .finish_turn_with_meta(&session_id, frame, done_meta);
         drop(guard);
+        if (method != "run_followups" || output.is_ok()) && self.ready(&session_id) {
+            self.start_followup_turn(kernel.clone(), session_id.clone());
+        }
         drop(heartbeat);
         crate::busy::finish_turn(&self.env, &session_id).await;
         let _ = notify.send(output);
-        let still_running = is_recovering_status(&sql, &session_id);
+        let still_running =
+            self.hub.is_root_session(&session_id) || is_recovering_status(&sql, &session_id);
         let end = account::Publication {
             running: Some(still_running),
             kind,
@@ -393,7 +417,7 @@ impl TurnHost {
     }
 }
 
-fn is_recovering_status(sql: &SqlStorage, session_id: &str) -> bool {
+pub(super) fn is_recovering_status(sql: &SqlStorage, session_id: &str) -> bool {
     crate::storage_do::read_kv::<Value>(sql, "loop_status", session_id)
         .ok()
         .flatten()
@@ -448,7 +472,10 @@ async fn run_loop_frame(
     (frame, output)
 }
 
-pub(super) fn sse_response(rx: Option<Receiver<SseChunk>>) -> Result<Response, KernelError> {
+pub(super) fn sse_response(
+    rx: Option<Receiver<SseChunk>>,
+    idle: Option<nacho_contracts::agent::FollowUpListRes>,
+) -> Result<Response, KernelError> {
     let mut response = match rx {
         Some(rx) => Response::from_stream(stream::unfold(rx, |mut rx| async move {
             let chunk = crate::deadline::within(SSE_KEEPALIVE_SECS * 1000, rx.next())
@@ -456,7 +483,16 @@ pub(super) fn sse_response(rx: Option<Receiver<SseChunk>>) -> Result<Response, K
                 .unwrap_or_else(|| Some(Ok(b": keepalive\n\n".to_vec())))?;
             Some((chunk, rx))
         })),
-        None => Response::from_bytes(sse_frame(&json!({"type":"idle"}))),
+        None => {
+            let mut bytes = Vec::new();
+            if let Some(state) = idle {
+                bytes = sse_frame(&json!({
+                    "type":"followups","session_id":state.session_id,"state":state
+                }));
+            }
+            bytes.extend(sse_frame(&json!({"type":"idle"})));
+            Response::from_bytes(bytes)
+        }
     }
     .map_err(worker_failure)?;
     let headers = response.headers_mut();

@@ -28,6 +28,7 @@ struct Channel {
     root_seq: u64,
     has_child_events: bool,
     status: Value,
+    followups: BTreeMap<String, Value>,
     drafts: BTreeMap<String, String>,
     exec_drafts: BTreeMap<String, ExecStreams>,
     sinks: Vec<Sender<SseChunk>>,
@@ -39,7 +40,7 @@ impl Channel {
         if snapshot {
             let frame = json!({
                 "type":"snapshot", "seq":self.root_seq, "status":self.status,
-                "drafts":self.drafts, "exec_drafts":self.exec_drafts,
+                "followups":self.followups,"drafts":self.drafts, "exec_drafts":self.exec_drafts,
             });
             tx.try_send(Ok(sse_frame(&frame))).ok()?;
         }
@@ -241,6 +242,7 @@ impl StreamHub {
             ..Channel::default()
         };
         if let Some(passive) = state.passive.remove(session_id) {
+            channel.followups = passive.followups;
             channel.sinks = passive.sinks;
             channel.drafts = passive.drafts;
             channel.exec_drafts = passive.exec_drafts;
@@ -289,11 +291,16 @@ impl StreamHub {
         }
         if !state.passive.contains_key(session_id) {
             let (drafts, exec_drafts) = state.aggregate_descendants(session_id);
+            let followups = state.runs.values()
+                .filter(|run|run.root_id==session_id)
+                .flat_map(|run|run.channel.followups.clone())
+                .collect();
             state.passive.insert(
                 session_id.to_owned(),
                 Channel {
                     status: json!({"session_id":session_id,"running":false,"step":0,"detail":null}),
                     drafts,
+                    followups,
                     exec_drafts,
                     ..Channel::default()
                 },
@@ -328,6 +335,18 @@ impl StreamHub {
                 );
             }
             run.channel.send(&terminal);
+        }
+    }
+
+    pub fn broadcast_followups(&self, sid: &str, state: Value) {
+        let mut hub = self.state();
+        let frame = json!({"type":"followups","session_id":sid,"state":state});
+        let update = |channel: &mut Channel| {
+            channel.followups.insert(sid.into(), state.clone());
+        };
+        hub.deliver_root(sid, &frame, update);
+        if let Some(root) = hub.roots.get(sid).cloned().filter(|id| id != sid) {
+            hub.deliver_root(&root, &frame, update);
         }
     }
 
