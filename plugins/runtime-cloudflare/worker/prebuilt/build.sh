@@ -5,8 +5,8 @@ destination="${1:?pass a new directory for the release assets}"
 destination="$(realpath -m "$destination")"
 cd "$(dirname "$0")/.."
 
-if [[ "$(worker-build --version 2>/dev/null || true)" != "0.9.0" ]]; then
-  cargo install --locked --version 0.9.0 worker-build
+if [[ "$(worker-build --version 2>/dev/null || true)" != "0.10.0" ]]; then
+  cargo install --locked --version 0.10.0 worker-build
 fi
 node --test prebuilt/test_attachments.mjs
 worker-build --release

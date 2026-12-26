@@ -3,11 +3,11 @@
 Run `plugins/runtime-cloudflare/worker/prebuilt/build.sh /tmp/nacho-release` from
 the repository root on Linux with Rust and the wasm32-unknown-unknown target,
 Node 26.15.1, npm, Python 3.11+, gzip and Docker. Choose a new output directory.
-The script installs worker-build 0.9.0 if necessary. It runs the locked npm
+The script installs worker-build 0.10.0 if necessary. It runs the locked npm
 toolchain in a disposable directory with a clean home and no account credentials.
 
 For a local check without Docker, run these commands from the Worker directory
-with worker-build 0.9.0 installed.
+with worker-build 0.10.0 installed.
 
 ```sh
 worker-build --release
