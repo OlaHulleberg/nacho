@@ -1,10 +1,10 @@
 use nacho_contracts::services;
 use nacho_contracts::storage::{
-    KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq, LogAppendReq, LogAppendRes, LogReadReq,
-    LogReadRes,
+    KvComparePutReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq, LogAppendReq,
+    LogAppendRes, LogReadReq, LogReadRes,
 };
 use nacho_contracts::swarm::{SwarmBoard, SwarmMessage};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 
@@ -21,18 +21,18 @@ pub(crate) async fn next_board_id<H: Host>(
         namespace: NS_META.to_owned(),
         key: SEQ_KEY.to_owned(),
     };
-    let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await?;
-    let next = res
-        .value
-        .and_then(|value| value.as_u64())
-        .unwrap_or(0)
-        .saturating_add(1);
-    let put = KvPutReq {
-        namespace: NS_META.to_owned(),
-        key: SEQ_KEY.to_owned(),
-        value: json!(next),
+    let next = loop {
+        let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await?;
+        let next = res
+            .value
+            .as_ref()
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .saturating_add(1);
+        if compare_put(host, &req, res.value, json!(next)).await? {
+            break next;
+        }
     };
-    call_void(host, services::STORAGE, "kv_put", &put).await?;
     let mut hash: u32 = 0x811c_9dc5;
     for byte in coordinator_session_id.as_bytes() {
         hash ^= u32::from(*byte);
@@ -42,13 +42,59 @@ pub(crate) async fn next_board_id<H: Host>(
     Ok(format!("swarm-{tag}-{next}"))
 }
 
-pub(crate) async fn save_board<H: Host>(host: &H, board: &SwarmBoard) -> Result<(), HostError> {
-    let put = KvPutReq {
-        namespace: NS_BOARDS.to_owned(),
-        key: board.board_id.clone(),
-        value: encode(board)?,
+async fn compare_put(
+    host: &impl Host,
+    key: &KvGetReq,
+    expected: Option<Value>,
+    value: Value,
+) -> Result<bool, HostError> {
+    let write = KvPutReq {
+        namespace: key.namespace.clone(),
+        key: key.key.clone(),
+        value,
     };
-    call_void(host, services::STORAGE, "kv_put", &put).await
+    call_json(
+        host,
+        services::STORAGE,
+        "kv_compare_put",
+        &KvComparePutReq { write, expected },
+    )
+    .await
+}
+
+fn board_key(board_id: &str) -> KvGetReq {
+    KvGetReq {
+        namespace: NS_BOARDS.to_owned(),
+        key: board_id.to_owned(),
+    }
+}
+
+pub(crate) async fn create_board(host: &impl Host, board: &SwarmBoard) -> Result<(), HostError> {
+    if compare_put(host, &board_key(&board.board_id), None, encode(board)?).await? {
+        Ok(())
+    } else {
+        Err(HostError::new("conflict", "swarm board already exists"))
+    }
+}
+
+pub(crate) async fn update_board<T>(
+    host: &impl Host,
+    board_id: &str,
+    update: impl Fn(&mut SwarmBoard) -> Result<T, HostError>,
+) -> Result<(SwarmBoard, T), HostError> {
+    let key = board_key(board_id);
+    loop {
+        let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &key).await?;
+        let expected = res
+            .value
+            .ok_or_else(|| HostError::new("swarm_not_found", "no active swarm board"))?;
+        let mut board = decode(expected.clone())?;
+        let result = update(&mut board)?;
+        let value = encode(&board)?;
+        if value == expected || compare_put(host, &key, Some(expected), value).await? {
+            return Ok((board, result));
+        }
+    }
 }
 
 pub(crate) async fn bind_session<H: Host>(
@@ -82,10 +128,7 @@ pub(crate) async fn load_board<H: Host>(
     host: &H,
     board_id: &str,
 ) -> Result<Option<SwarmBoard>, HostError> {
-    let req = KvGetReq {
-        namespace: NS_BOARDS.to_owned(),
-        key: board_id.to_owned(),
-    };
+    let req = board_key(board_id);
     let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await?;
     match res.value {
         Some(value) => Ok(Some(decode(value)?)),
