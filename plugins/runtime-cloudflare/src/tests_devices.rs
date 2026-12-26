@@ -199,7 +199,7 @@ fn old_health_failed_authorization_and_revoked_devices_cannot_pair() {
         (
             0,
             200,
-            json!({"ok":true,"worker_api":6,"capabilities":["device_ui_v1"]}),
+            json!({"ok":true,"worker_api":6,"capabilities":[]}),
             "Update",
         ),
         (1, 401, json!(PRIVATE), "active device"),

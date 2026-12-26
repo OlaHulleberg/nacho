@@ -1,4 +1,3 @@
-use nacho_mobile_client::{Client, Health, Release};
 use reqwest::Client as Http;
 use serde::{Deserialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -9,8 +8,6 @@ const MANIFEST: &str =
     "https://github.com/OlaHulleberg/nacho/releases/download/android-latest/latest.json";
 const APK: &str =
     "https://github.com/OlaHulleberg/nacho/releases/download/android-latest/Nacho-arm64.apk";
-const BUNDLE: &str =
-    "https://github.com/OlaHulleberg/nacho/releases/download/cf-worker-latest/cf-build-output.json";
 const LIMIT: u64 = 256 * 1024 * 1024;
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -58,30 +55,6 @@ impl Latest {
     }
 }
 
-#[derive(Deserialize)]
-struct Bundle {
-    release: Release,
-}
-
-pub struct WorkerStatus {
-    pub newer: bool,
-    pub message: String,
-}
-
-fn compare(health: Health, bundle: Bundle) -> Option<WorkerStatus> {
-    let current = health.release?.sequence;
-    let latest = bundle.release.sequence;
-    let newer = latest > current;
-    let message = if newer {
-        format!(
-            "Cloud Worker + plugins #{current} → #{latest} · Auto-deploys when an enrolled desktop with Cloudflare CLI is online."
-        )
-    } else {
-        format!("Cloud Worker + plugins #{current} up to date.")
-    };
-    health.ok.then_some(WorkerStatus { newer, message })
-}
-
 fn public_client() -> Result<Http> {
     Http::builder()
         .use_rustls_tls()
@@ -103,12 +76,6 @@ async fn metadata<T: DeserializeOwned>(http: &Http, url: &str) -> Option<T> {
         data.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&data).ok()
-}
-
-pub async fn worker(client: Client) -> Option<WorkerStatus> {
-    let http = public_client().ok()?;
-    let (health, bundle) = tokio::join!(client.health(), metadata(&http, BUNDLE));
-    compare(health.ok()?, bundle?)
 }
 
 async fn manifest(http: &Http, local: &Installed) -> Result<Option<Latest>> {

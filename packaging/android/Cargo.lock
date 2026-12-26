@@ -4137,14 +4137,11 @@ dependencies = [
 
 [[package]]
 name = "nacho-mobile-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
- "httpdate",
- "nacho-contracts",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -4392,7 +4389,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.84"
+version = "0.1.85"
 dependencies = [
  "getrandom 0.4.4",
  "nacho-contracts",

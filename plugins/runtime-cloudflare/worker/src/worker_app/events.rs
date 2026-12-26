@@ -29,26 +29,6 @@ pub(super) struct EventPoll {
 }
 
 impl EventPoll {
-    pub(super) fn device_history(
-        query: nacho_contracts::session::GetEventsQuery,
-    ) -> Result<Self, KernelError> {
-        let Some(before) = query.before_seq.filter(|n| i64::try_from(*n).is_ok()) else {
-            return Err(KernelError::plugin(
-                "invalid_history",
-                "Expected an upper sequence.",
-            ));
-        };
-        Ok(Self {
-            session_id: query.req.session_id,
-            child: None,
-            after_seq: query.req.after_seq.min(before),
-            before_seq: Some(before),
-            limit: Some(query.req.limit.unwrap_or(100).min(128)),
-            max_bytes: Some(2 * 1024 * 1024),
-            may_have_children: false,
-        })
-    }
-
     fn id(&self) -> &str {
         self.child.as_deref().unwrap_or(&self.session_id)
     }

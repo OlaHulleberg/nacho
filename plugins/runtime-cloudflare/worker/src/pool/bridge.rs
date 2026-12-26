@@ -62,7 +62,6 @@ pub(crate) struct Bridge {
     origin: Arc<OnceLock<String>>,
     kernel: Kernel,
     turns: crate::worker_app::turns::TurnHost,
-    device_ui: Option<Arc<crate::device_ui::DeviceUi>>,
 }
 
 impl Bridge {
@@ -77,13 +76,7 @@ impl Bridge {
             origin,
             kernel,
             turns,
-            device_ui: None,
         }
-    }
-
-    pub(crate) fn with_device_ui(mut self, ui: Option<Arc<crate::device_ui::DeviceUi>>) -> Self {
-        self.device_ui = ui;
-        self
     }
 
     async fn request(&self, path: &str, input: &Value) -> Result<Value, KernelError> {
@@ -183,18 +176,6 @@ impl Bridge {
         method: &str,
         input: Value,
     ) -> Result<Payload, KernelError> {
-        if let Some(ui) = &self.device_ui
-            && matches!(
-                method,
-                "run_turn" | "resume" | "cancel_turn" | "turn_status"
-                    | "followups_apply" | "followups_read" | "decision_action"
-            )
-        {
-            if method == "decision_action" && caller.plugin_id() != Some("nacho.decisions") {
-                return Err(KernelError::plugin("forbidden", "Invalid decision caller."));
-            }
-            return ui.runtime(method, input).await;
-        }
         if let Some(result) = self.runtimes(method, input.clone()).await? {
             return Ok(result);
         }

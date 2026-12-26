@@ -1,4 +1,4 @@
-use super::{Client, Credentials, HostBackend, device};
+use super::{Credentials, HostBackend, device};
 use nacho_contracts::{
     runtime::{ListRuntimesRes, RuntimeReadiness},
     services,
@@ -46,7 +46,6 @@ impl PluginInstance for device::Observer {
 }
 
 pub(super) struct Mounted {
-    pub client: Client,
     pub kernel: Kernel,
     pub backend: HostBackend,
     pub signals: oneshot::Receiver<device::SessionSignal>,
@@ -107,7 +106,6 @@ pub(super) async fn start(
     mut credentials: Credentials,
     fresh: bool,
 ) -> Result<Mounted, String> {
-    let client = Client::new(credentials.clone()).map_err(|e| e.to_string())?;
     if fresh {
         device::forget(&root).map_err(|_| "Could not reset private storage.")?;
         device::save(&root, &credentials)
@@ -143,7 +141,6 @@ pub(super) async fn start(
     };
     let notice = recovery_notice(&transport).await;
     Ok(Mounted {
-        client,
         kernel,
         backend: HostBackend { transport, updates },
         signals,
