@@ -1,6 +1,6 @@
 export const DRAWER_BREAKPOINT = 768;
 export const SPLIT_BREAKPOINT = 640;
-export const GRID_MIN_CELL = 160;
+export const GRID_MIN_CELL = 300;
 export const LONG_PRESS_MS = 500;
 const LONG_PRESS_SLOP = 10;
 const SWIPE_DISTANCE = 56;
