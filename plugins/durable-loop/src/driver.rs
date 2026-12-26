@@ -376,21 +376,13 @@ async fn drive<H: Host>(
     budget: Option<u32>,
 ) -> Result<TurnRes, HostError> {
     let mut steps = 0;
-    let mut last_pre_model_step = None;
     let mut compact_failed = false;
     while !machine::terminal(&checkpoint.phase) && within_budget(budget, steps) {
         if store::is_cancelled(host, &checkpoint.session_id).await {
             cancelled(host, &mut checkpoint).await?;
             break;
         }
-        if !step_once(
-            host,
-            &mut checkpoint,
-            &mut last_pre_model_step,
-            &mut compact_failed,
-        )
-        .await?
-        {
+        if !step_once(host, &mut checkpoint, &mut compact_failed).await? {
             break;
         }
         steps += 1;
@@ -410,13 +402,10 @@ fn within_budget(budget: Option<u32>, steps: u32) -> bool {
 async fn step_once<H: Host>(
     host: &H,
     checkpoint: &mut LoopCheckpoint,
-    last_pre_model_step: &mut Option<u32>,
     compact_failed: &mut bool,
 ) -> Result<bool, HostError> {
     match checkpoint.phase.clone() {
-        LoopPhase::PendingModel => {
-            model_step(host, checkpoint, last_pre_model_step, compact_failed).await?
-        }
+        LoopPhase::PendingModel => model_step(host, checkpoint, compact_failed).await?,
         LoopPhase::PendingExec { call_id, .. } => match pending_exec(checkpoint, &call_id) {
             Ok(call) => exec_step(host, checkpoint, call).await?,
             Err(error) => abandon_call(host, checkpoint, error).await?,
@@ -456,12 +445,10 @@ fn prompt_usage(request: &CompleteReq, response: &CompleteRes) -> Option<PromptU
 async fn prepare_pre_model<H: Host>(
     host: &H,
     checkpoint: &mut LoopCheckpoint,
-    last_pre_model_step: &mut Option<u32>,
 ) -> Result<(), HostError> {
-    if *last_pre_model_step == Some(checkpoint.step) {
+    if checkpoint.pre_model_step == Some(checkpoint.step) {
         return Ok(());
     }
-    *last_pre_model_step = Some(checkpoint.step);
     let pending = hooks::collect_pre_model(host, checkpoint).await?;
     if !pending.is_empty() {
         hooks::commit_pre_model(host, checkpoint, pending).await?;
@@ -473,11 +460,10 @@ async fn prepare_pre_model<H: Host>(
 async fn model_step<H: Host>(
     host: &H,
     checkpoint: &mut LoopCheckpoint,
-    last_pre_model_step: &mut Option<u32>,
     compact_failed: &mut bool,
 ) -> Result<(), HostError> {
     compact::compact_if_needed(host, checkpoint, compact_failed).await;
-    prepare_pre_model(host, checkpoint, last_pre_model_step).await?;
+    prepare_pre_model(host, checkpoint).await?;
     store::set_detail(host, &checkpoint.session_id, checkpoint.step, "Thinking...").await;
     emit_thinking(host, checkpoint).await;
     store::clear_stream(host, &checkpoint.session_id).await;
@@ -494,9 +480,7 @@ async fn model_step<H: Host>(
     let result = call_json::<_, _, CompleteRes>(host, services::LLM, "complete", &request).await;
     store::clear_stream(host, &checkpoint.session_id).await;
     match result {
-        Ok(response) => {
-            finish_model_response(host, checkpoint, &request, response, last_pre_model_step).await
-        }
+        Ok(response) => finish_model_response(host, checkpoint, &request, response).await,
         Err(error) => recover_model_error(host, checkpoint, error).await,
     }
 }
@@ -506,13 +490,12 @@ async fn finish_model_response<H: Host>(
     checkpoint: &mut LoopCheckpoint,
     request: &CompleteReq,
     response: CompleteRes,
-    last_pre_model_step: &mut Option<u32>,
 ) -> Result<(), HostError> {
     emit_model_usage(host, checkpoint, &response).await;
     let usage = prompt_usage(request, &response);
     let advance = machine::accept_model(checkpoint, response);
     checkpoint.prompt_usage = usage.or(checkpoint.prompt_usage);
-    persist_model(host, checkpoint, advance, last_pre_model_step).await?;
+    persist_model(host, checkpoint, advance).await?;
     if usage.is_some() {
         store::append_context(host, checkpoint).await;
     }
@@ -546,7 +529,6 @@ async fn persist_model<H: Host>(
     host: &H,
     checkpoint: &mut LoopCheckpoint,
     advance: Advance,
-    last_pre_model_step: &mut Option<u32>,
 ) -> Result<(), HostError> {
     if store::is_cancelled(host, &checkpoint.session_id).await {
         return stop_after_model(host, checkpoint, advance).await;
@@ -555,7 +537,7 @@ async fn persist_model<H: Host>(
     match advance {
         Advance::Exec(Some(text)) => on_assistant_prelude(host, checkpoint, text).await,
         Advance::Exec(None) => Ok(()),
-        Advance::Done(answer) => on_done(host, checkpoint, answer, last_pre_model_step).await,
+        Advance::Done(answer) => on_done(host, checkpoint, answer).await,
         Advance::Failed(error) => on_failure(host, checkpoint, &error, None).await,
     }
 }
@@ -610,7 +592,6 @@ async fn on_done<H: Host>(
     host: &H,
     checkpoint: &mut LoopCheckpoint,
     answer: String,
-    last_pre_model_step: &mut Option<u32>,
 ) -> Result<(), HostError> {
     if !answer.trim().is_empty() {
         let event = json!({"role": "assistant", "content": &answer});
@@ -618,9 +599,8 @@ async fn on_done<H: Host>(
     }
     if !store::is_cancelled(host, &checkpoint.session_id).await
         && checkpoint.step < checkpoint.max_steps
-        && *last_pre_model_step != Some(checkpoint.step)
+        && checkpoint.pre_model_step != Some(checkpoint.step)
     {
-        *last_pre_model_step = Some(checkpoint.step);
         let pending = hooks::collect_pre_model(host, checkpoint).await?;
         let follow_up = pending.iter().any(|message| {
             message.visible || message.continuation == PreModelContinuation::FollowUp

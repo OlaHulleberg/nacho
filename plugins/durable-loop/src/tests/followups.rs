@@ -81,6 +81,7 @@ fn seed_external_turn(host: &SteerHost, turn_id: u64) {
     block_on(store::start_turn(host, "session"));
     let cp = LoopCheckpoint {
         stop: None,
+        pre_model_step: None,
         session_id: "session".to_owned(),
         turn_id,
         step: 1,

@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nacho_contracts::agent::{
     LoopCheckpoint, LoopPhase, PreModelMessage, PreModelPayload, PreTurnPayload, ResumeReq,
@@ -40,6 +41,7 @@ use crate::host::{Host, HostError, HostFuture, decode, encode};
 use crate::store;
 
 mod pairing;
+mod pre_model;
 mod safety;
 
 fn model_config() -> ModelConfig {
@@ -78,6 +80,7 @@ fn request(max_steps: u32, step_budget: Option<u32>) -> RunTurnReq {
 fn checkpoint(max_steps: u32) -> LoopCheckpoint {
     LoopCheckpoint {
         stop: None,
+        pre_model_step: None,
         session_id: "session".to_owned(),
         turn_id: 1,
         step: 0,
@@ -127,6 +130,8 @@ struct FakeHost {
     extra_tools: Vec<String>,
     prompt_sections: Vec<SystemPromptSection>,
     model_notices: Vec<String>,
+    block_completion: AtomicBool,
+    pre_model_hook: Option<fn(&mut PreModelPayload)>,
     pre_model_inject: Mutex<VecDeque<Vec<PreModelMessage>>>,
     user_append_fails: Mutex<bool>,
     later_pre_turn_interceptor_fails: Mutex<bool>,
@@ -504,6 +509,11 @@ impl Host for FakeHost {
         method: &'a str,
         input: Value,
     ) -> HostFuture<'a, Result<Value, HostError>> {
+        if (service, method) == (services::LLM, "complete")
+            && self.block_completion.swap(false, Ordering::Relaxed)
+        {
+            return Box::pin(std::future::pending());
+        }
         let result = self.handle(service, method, input);
         Box::pin(async move { result })
     }
@@ -575,14 +585,19 @@ impl FakeHost {
             return serde_json::to_value(payload).unwrap_or(data);
         }
         if topic == topics::AGENT_PRE_MODEL
-            && let Some(extra) = self
+            && let Ok(mut payload) = serde_json::from_value::<PreModelPayload>(data.clone())
+        {
+            if let Some(hook) = self.pre_model_hook {
+                hook(&mut payload);
+            }
+            if let Some(extra) = self
                 .pre_model_inject
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .pop_front()
-            && let Ok(mut payload) = serde_json::from_value::<PreModelPayload>(data.clone())
-        {
-            payload.messages.extend(extra);
+            {
+                payload.messages.extend(extra);
+            }
             return serde_json::to_value(payload).unwrap_or(data);
         }
         data
