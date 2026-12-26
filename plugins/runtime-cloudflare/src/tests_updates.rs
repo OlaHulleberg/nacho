@@ -80,7 +80,10 @@ fn signed_bundle(seq: u64) -> (String, String) {
         "tools": {"cf": "1.3.0"}, "variants": {}
     })
     .to_string();
-    let sums = format!("{}  cf-build-output.json", hex_lower(Sha256::digest(&index)));
+    let sums = format!(
+        "{}  cf-build-output.json",
+        hex_lower(Sha256::digest(&index))
+    );
     (sums, index)
 }
 
@@ -118,7 +121,11 @@ fn verified_release_cache_re_verifies_on_digest_url_or_policy_change_and_rejects
     .into();
     assert!(block_on(crate::update::check_worker(&host)).unwrap().ok);
     assert_eq!(host.shell_requests().len(), 3);
-    assert!(host.http_requests()[9]["headers"].get("if-none-match").is_none());
+    assert!(
+        host.http_requests()[9]["headers"]
+            .get("if-none-match")
+            .is_none()
+    );
 
     host.set_env("CLOUDFLARE_ACCOUNT_ID", &"c".repeat(32));
     let mismatch = block_on(crate::update::check_worker(&host)).unwrap();
@@ -348,7 +355,11 @@ fn interactive_busy_worker_uses_pause_lease_when_advertised() {
     ]);
     let mut cfg = cloud_config();
     let capability = "pause_resume_updates_v1";
-    cfg.observed.as_mut().unwrap().capabilities.push(capability.into());
+    cfg.observed
+        .as_mut()
+        .unwrap()
+        .capabilities
+        .push(capability.into());
     set_config(&host, cfg);
     *host.active_work.lock().unwrap() = 1;
     let mut responses = update_prefix(&sums, &index, &archive);
@@ -365,7 +376,8 @@ fn interactive_busy_worker_uses_pause_lease_when_advertised() {
         &host,
         "apply",
         json!({"id":"worker","background":false}),
-    )).unwrap();
+    ))
+    .unwrap();
     assert_eq!(result["outcome"], "applied", "{result}");
     let requests = finish_requests(&host);
     assert_eq!(requests[0]["pause_active"], true);
@@ -383,10 +395,47 @@ fn lease_overlay_exposes_controls_only_during_grace() {
             ..Default::default()
         };
         block_on(crate::rollout::save_deploy_lease(&host, &state)).unwrap();
-        let list = block_on(crate::managed::dispatch(&host, "list", json!({"cached_only":true}))).unwrap();
+        let list = block_on(crate::managed::dispatch(
+            &host,
+            "list",
+            json!({"cached_only":true}),
+        ))
+        .unwrap();
         assert_eq!(list[0]["active_pause_phase"], phase);
         assert_eq!(list[0]["can_force_pause"], phase == "pausing");
         assert_eq!(list[0]["can_cancel"], phase == "pausing");
         assert_eq!(list[0]["message"], format!("{phase} progress"));
     }
+}
+
+#[test]
+fn cancelled_worker_pause_returns_skipped_without_failing() {
+    let (sums, index, archive) = lease_bundle();
+    let host = with_shell(vec![identity_response(), shell_ok(""), shell_ok("1.2.0")]);
+    let mut cfg = cloud_config();
+    let capability = "pause_resume_updates_v1";
+    cfg.observed
+        .as_mut()
+        .unwrap()
+        .capabilities
+        .push(capability.into());
+    set_config(&host, cfg);
+    let mut responses = update_prefix(&sums, &index, &archive);
+    let mut health: Value = serde_json::from_str(&health_body(1)).unwrap();
+    health["capabilities"] = json!(["cloud_updates_v1", capability]);
+    responses[3] = http_ok(health);
+    responses.push(json!({
+        "status": 409,
+        "headers": {},
+        "body": json!({"error": "update_cancelled", "message": "Update cancelled."}).to_string()
+    }));
+    *host.http_responses.lock().unwrap() = responses.into();
+    let result = block_on(crate::managed::dispatch(
+        &host,
+        "apply",
+        json!({"id": "worker", "background": false}),
+    ))
+    .unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["outcome"], "skipped", "{result}");
 }

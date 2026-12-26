@@ -170,10 +170,12 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(None));
         assert!(!gate.finish_turn("codex", 102).unwrap());
         assert_eq!(rx.try_recv(), Ok(Some(())));
-        let mut interrupted=gate.subscribe_target_idle(&UpdateTarget::Worker,103).unwrap();
- gate.end_grace();
- assert_eq!(interrupted.try_recv(),Ok(Some(())));
- assert!(gate.has_active_turns(104));
+        let mut interrupted = gate
+            .subscribe_target_idle(&UpdateTarget::Worker, 103)
+            .unwrap();
+        gate.end_grace();
+        assert_eq!(interrupted.try_recv(), Ok(Some(())));
+        assert!(gate.has_active_turns(104));
         assert!(!gate.has_active_turns(100 + crate::busy::TTL_MS));
     }
 }

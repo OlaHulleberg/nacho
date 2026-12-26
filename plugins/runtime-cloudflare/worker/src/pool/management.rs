@@ -82,10 +82,7 @@ fn patch(
     Ok(Some(change))
 }
 
-pub(super) async fn manage(
-    runtime: &Runtime<'_>,
-    request: Value,
-) -> Result<Response, KernelError> {
+pub(super) async fn manage(runtime: &Runtime<'_>, request: Value) -> Result<Response, KernelError> {
     let service = request["service"].as_str().unwrap_or_default();
     let method = request["method"].as_str().unwrap_or_default();
     let input = &request["input"];
@@ -165,7 +162,8 @@ async fn invoke_pool(
             .await;
     }
     if matches!(service, PROXY_UPDATES | HARNESS_UPDATES)
-        && (method == "check" || input["background"] == true && method == "apply")
+        && input["background"] == true
+        && method == "apply"
     {
         return background(runtime, sql, service, method, input).await;
     }
@@ -180,7 +178,7 @@ async fn invoke_pool(
         add_conflicts(runtime, service, &mut value);
         value = runtime.updates.overlay_list(service, value, sql);
     }
-    if matches!(service, PROXY_UPDATES | HARNESS_UPDATES) && method == "dismiss" {
+    if matches!(service, PROXY_UPDATES | HARNESS_UPDATES) && matches!(method, "check" | "dismiss") {
         crate::account::notify_pool_changed(runtime.env).await;
     }
     Ok(value)

@@ -239,11 +239,11 @@ impl TurnHost {
             vec![id.into()],
         )
         .map_err(worker_failure)?;
-        if method == "resume"
-            && let Some(mut status) = storage_do::read_kv::<Value>(&sql, "loop_status", id)?
-            && status["running"] == true
+        if let Some(mut status) = storage_do::read_kv::<Value>(&sql, "loop_status", id)?
+            && (status["running"] == true || status["paused_for_update"] == true)
         {
             status["running"] = json!(false);
+            status["paused_for_update"] = json!(false);
             storage_do::write_rows(&sql, &[("loop_status", id, status)])?;
         }
         let turn = Turn {

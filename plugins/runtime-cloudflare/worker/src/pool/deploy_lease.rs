@@ -2,7 +2,7 @@ use nacho_kernel::KernelError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::updates::{self,Kv};
+use super::updates::{self, Kv};
 
 pub(crate) const LEASE_TTL_MS: u64 = 360_000;
 
@@ -140,10 +140,7 @@ pub(super) fn read_state<S: Kv>(store: &S) -> Result<DeployLeaseState, KernelErr
         .unwrap_or_default())
 }
 
-pub(super) fn write_state<S: Kv>(
-    store: &S,
-    state: &DeployLeaseState,
-) -> Result<(), KernelError> {
+pub(super) fn write_state<S: Kv>(store: &S, state: &DeployLeaseState) -> Result<(), KernelError> {
     store.put(NAMESPACE, LEASE_KEY, &state_json(state))
 }
 
@@ -164,7 +161,10 @@ pub(crate) fn has_barrier<S: Kv>(store: &S, now: u64) -> bool {
 fn blocked_failed_build(state: &DeployLeaseState, target_build_id: &str) -> bool {
     state.last_rollout.as_ref().is_some_and(|rollout| {
         rollout.target_build_id == target_build_id
-            && matches!(rollout.outcome.as_str(), "deploy_failed" | "health_mismatch")
+            && matches!(
+                rollout.outcome.as_str(),
+                "deploy_failed" | "health_mismatch"
+            )
     })
 }
 
@@ -241,8 +241,7 @@ fn apply_acquire(
         let body = json!({"status": "already_current"});
         return (respond(200, body, state), false);
     }
-    if !input["interactive"].as_bool().unwrap_or(false)
-        && blocked_failed_build(state, target_build)
+    if !input["interactive"].as_bool().unwrap_or(false) && blocked_failed_build(state, target_build)
     {
         let body = json!({
             "error": "build_already_attempted",
@@ -326,22 +325,28 @@ async fn pool_is_busy(runtime: &super::Runtime<'_>, now: u64) -> Result<bool, Ke
 }
 
 #[cfg(target_arch = "wasm32")]
+enum Prepared {
+    Skipped,
+    Ready(String, updates::ActiveGuard),
+    Cancelled,
+}
+
+#[cfg(target_arch = "wasm32")]
 async fn prepare_worker(
     runtime: &super::Runtime<'_>,
     pause: &updates::pause::Context,
     ctx: &DeployContext<'_>,
     state: &DeployLeaseState,
     input: &Value,
-) -> Result<Option<(String, updates::ActiveGuard)>, KernelError> {
+) -> Result<Prepared, KernelError> {
     if input["action"] != "acquire"
         || input["pause_active"] != true
         || input["interactive"] != true
         || updates::current(&pause.sql)?.is_some()
         || runtime.updates.is_busy()
-        || state.active.is_some()
         || apply_post(&mut state.clone(), ctx, input, false).0.body["status"] != "acquired"
     {
-        return Ok(None);
+        return Ok(Prepared::Skipped);
     }
     let guard = runtime
         .updates
@@ -349,8 +354,8 @@ async fn prepare_worker(
         .ok_or_else(|| KernelError::plugin("busy", "Update in progress"))?;
     let id = pause.start(updates::UpdateTarget::Worker).await?;
     match pause.pause(&id).await {
-        Ok(true) => Ok(Some((id, guard))),
-        Ok(false) => Err(KernelError::plugin("update_cancelled", "Update cancelled.")),
+        Ok(true) => Ok(Prepared::Ready(id, guard)),
+        Ok(false) => Ok(Prepared::Cancelled),
         Err(e) => {
             pause.resume_paused_for_update(&id).await?;
             Err(e)
@@ -377,11 +382,18 @@ async fn evaluate_post(
         now: updates::pause::now(),
         device_id,
     };
-    let ticket = prepare_worker(runtime, &pause, &ctx, &state, input).await?;
-    if ticket.is_some() {
-        ctx.now = updates::pause::now();
-        state = read_state(sql)?;
-    }
+    let ticket = match prepare_worker(runtime, &pause, &ctx, &state, input).await? {
+        Prepared::Skipped => None,
+        Prepared::Ready(id, guard) => {
+            ctx.now = updates::pause::now();
+            state = read_state(sql)?;
+            Some((id, guard))
+        }
+        Prepared::Cancelled => {
+            let body = json!({"error": "update_cancelled", "message": "Update cancelled."});
+            return Ok((respond(409, body, &read_state(sql)?), false));
+        }
+    };
     let (decision, changed) = apply_post(&mut state, &ctx, input, busy && ticket.is_none());
     if changed {
         write_state(sql, &state)?;
@@ -471,7 +483,12 @@ pub(super) async fn dispatch(
 mod tests {
     use super::*;
 
-    fn context<'a>(build_id: &'a str, sequence: u64, now: u64, device: &'a str) -> DeployContext<'a> {
+    fn context<'a>(
+        build_id: &'a str,
+        sequence: u64,
+        now: u64,
+        device: &'a str,
+    ) -> DeployContext<'a> {
         DeployContext {
             build_id,
             sequence,
@@ -497,7 +514,12 @@ mod tests {
     fn granted() -> (DeployLeaseState, u64) {
         let mut state = DeployLeaseState::default();
         let ctx = context("cf-1", 1, 1_000, "dev-a");
-        let (decision, _) = apply_post(&mut state, &ctx, &acquire("Laptop", "cf-2", 2, false), false);
+        let (decision, _) = apply_post(
+            &mut state,
+            &ctx,
+            &acquire("Laptop", "cf-2", 2, false),
+            false,
+        );
         assert_eq!(decision.status, 200);
         let id = state.active.as_ref().unwrap().lease_id;
         (state, id)
@@ -507,19 +529,31 @@ mod tests {
     fn finish_is_fenced_by_device_and_lease_id() {
         let (mut state, lease_id) = granted();
         let wrong_device = context("cf-1", 1, 2_000, "dev-b");
-        let (decision, changed) =
-            apply_post(&mut state, &wrong_device, &finish(lease_id, "verified"), false);
+        let (decision, changed) = apply_post(
+            &mut state,
+            &wrong_device,
+            &finish(lease_id, "verified"),
+            false,
+        );
         assert_eq!(decision.status, 409);
         assert_eq!(decision.body["error"], "stale_lease");
         assert!(!changed);
         assert!(state.active.is_some());
         let same_device = context("cf-1", 1, 2_000, "dev-a");
-        let (decision, _) =
-            apply_post(&mut state, &same_device, &finish(lease_id + 1, "verified"), false);
+        let (decision, _) = apply_post(
+            &mut state,
+            &same_device,
+            &finish(lease_id + 1, "verified"),
+            false,
+        );
         assert_eq!(decision.body["error"], "stale_lease");
         assert!(state.active.is_some());
-        let (decision, changed) =
-            apply_post(&mut state, &same_device, &finish(lease_id, "verified"), false);
+        let (decision, changed) = apply_post(
+            &mut state,
+            &same_device,
+            &finish(lease_id, "verified"),
+            false,
+        );
         assert_eq!(decision.status, 200);
         assert_eq!(decision.body["status"], "finished");
         assert!(changed);
@@ -534,28 +568,33 @@ mod tests {
         let (decision, _) = apply_post(&mut state, &ctx, &finish(lease_id, "verified"), false);
         assert_eq!(decision.body["status"], "finished");
         assert_eq!(state.highest_sequence, 2);
-        let (decision, changed) = apply_post(&mut state, &ctx, &finish(lease_id, "verified"), false);
+        let (decision, changed) =
+            apply_post(&mut state, &ctx, &finish(lease_id, "verified"), false);
         assert_eq!(decision.status, 200);
         assert_eq!(decision.body["status"], "already_verified");
         assert!(!changed);
-        let (decision, _) = apply_post(&mut state, &ctx, &acquire("Laptop", "cf-2", 2, true), false);
+        let (decision, _) =
+            apply_post(&mut state, &ctx, &acquire("Laptop", "cf-2", 2, true), false);
         assert_eq!(decision.body["status"], "already_current");
     }
 
     #[test]
     fn lease_finish_releases_paused_threads_for_every_outcome() {
-        for outcome in ["verified","deploy_failed","health_mismatch"] {
-            let (mut state,id)=granted();
-            let mut active=updates::DurableUpdateState::new(
-                updates::UpdateTarget::Worker,1000,2,"cf-1".into()
+        for outcome in ["verified", "deploy_failed", "health_mismatch"] {
+            let (mut state, id) = granted();
+            let mut active = updates::DurableUpdateState::new(
+                updates::UpdateTarget::Worker,
+                1000,
+                2,
+                "cf-1".into(),
             );
-            active.lease_id=Some(id);
-            active.phase=updates::UpdatePhase::Updating;
-            let ctx=context("cf-1",1,2000,"dev-a");
-            let (decision,changed)=apply_post(&mut state,&ctx,&finish(id,outcome),false);
+            active.lease_id = Some(id);
+            active.phase = updates::UpdatePhase::Updating;
+            let ctx = context("cf-1", 1, 2000, "dev-a");
+            let (decision, changed) = apply_post(&mut state, &ctx, &finish(id, outcome), false);
             assert!(changed);
-            assert_eq!(decision.status,200);
-            assert!(active.recover(2000,"cf-1",state.active.map(|v|v.lease_id),false));
+            assert_eq!(decision.status, 200);
+            assert!(active.recover(2000, "cf-1", state.active.map(|v| v.lease_id), false));
             active.begin_resume(3);
             assert!(!active.blocks(None));
             assert!(!active.blocks(Some("codex")));

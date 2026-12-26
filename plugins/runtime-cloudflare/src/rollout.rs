@@ -90,6 +90,7 @@ pub(crate) enum AcquireOutcome {
     AlreadyCurrent,
     Held(String),
     Busy(String),
+    Cancelled(String),
 }
 
 pub(crate) fn cloud_updates(config: &CloudflareConfig) -> bool {
@@ -107,7 +108,10 @@ fn lease_url(config: &CloudflareConfig) -> String {
 }
 
 fn active_lease(state: &DeployLeaseState, now: i64) -> Option<&DeployLease> {
-    state.active.as_ref().filter(|lease| lease.expires_at_ms > now)
+    state
+        .active
+        .as_ref()
+        .filter(|lease| lease.expires_at_ms > now)
 }
 
 fn lease_message(lease: &DeployLease) -> String {
@@ -226,7 +230,10 @@ fn acquired_outcome(body: &Value) -> Result<AcquireOutcome, HostError> {
                 .as_u64()
                 .or_else(|| body["state"]["active"]["lease_id"].as_u64())
                 .ok_or_else(|| {
-                    HostError::new("cloudflare_decode", "Deploy lease response missing lease_id.")
+                    HostError::new(
+                        "cloudflare_decode",
+                        "Deploy lease response missing lease_id.",
+                    )
                 })?;
             Ok(AcquireOutcome::Acquired(lease_id))
         }
@@ -257,12 +264,11 @@ fn conflict_outcome(body: &Value, url: &str) -> Result<AcquireOutcome, HostError
                 .unwrap_or("Worker update deferred until idle.")
                 .to_owned(),
         )),
-        Some("build_already_attempted") => Err(blocked()),
-        _ => Err(crate::api::http_status_error(
-            url,
-            409,
-            &body.to_string(),
+        Some("update_cancelled") => Ok(AcquireOutcome::Cancelled(
+            message.unwrap_or("Update cancelled.").to_owned(),
         )),
+        Some("build_already_attempted") => Err(blocked()),
+        _ => Err(crate::api::http_status_error(url, 409, &body.to_string())),
     }
 }
 
@@ -353,6 +359,7 @@ pub(crate) struct Record {
 }
 
 pub(crate) const BUSY: &str = "cloudflare_busy";
+pub(crate) const CANCELLED: &str = "cloudflare_cancelled";
 
 pub(crate) async fn locally_busy<H: Host>(host: &H) -> bool {
     let status = host

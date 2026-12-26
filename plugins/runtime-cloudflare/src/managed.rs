@@ -127,7 +127,9 @@ fn response(
     }
     let outcome = match method {
         _ if !action.ok => Outcome::Failed,
-        _ if action.data["deferred_cli"] == true => Outcome::Skipped,
+        _ if action.data["deferred_cli"] == true || action.data["cancelled"] == true => {
+            Outcome::Skipped
+        }
         _ if action.data["deferred_busy"] == true => Outcome::DeferredBusy,
         "check" if action.data["available"].is_null() => Outcome::UpToDate,
         "apply" if action.data["changed"] == false => Outcome::UpToDate,
