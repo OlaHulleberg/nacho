@@ -19,6 +19,10 @@ mod turns;
 #[cfg(target_os = "wasi")]
 #[path = "guest_turns.rs"]
 mod turns;
+#[cfg(not(target_os = "wasi"))]
+pub(crate) use turns::LocalTurnGuard;
+#[cfg(target_os = "wasi")]
+pub(crate) type LocalTurnGuard = Option<nacho_sdk::ephemeral::Lease>;
 pub(crate) use turns::{begin_local_turn, has_active_turns};
 use turns::{is_local_turn_active, should_probe_remote};
 

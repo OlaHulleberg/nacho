@@ -50,7 +50,16 @@ pub(super) async fn hint(host: &impl Host, id: &str, running: bool) -> Result<bo
         return Ok(false);
     }
     let old = status(host, id).await?;
-    if old["owner"] == "local" && old["running"] == true || local_writer(host, id, &old).await {
+    if local_writer(host, id, &old).await {
+        let key = format!("remote_pending:{id}");
+        if running {
+            store::put_ephemeral(host, NAMESPACE, &key, &true).await?;
+        } else {
+            store::delete(host, NAMESPACE, &key).await;
+        }
+        return Ok(false);
+    }
+    if old["owner"] == "local" && old["running"] == true {
         return Ok(false);
     }
     let root = crate::profile_sync::root_session_id(host, id).await?;
@@ -219,6 +228,7 @@ async fn finish_terminal(
         store::delete(host, NAMESPACE, "watch:turn").await;
         emit_pull(host).await?;
     }
+    crate::followups_cache::refresh_if_nonempty(host, id).await;
     let _ = crate::decisions::reconcile_root(host, c, id).await;
     Ok(())
 }
@@ -262,6 +272,7 @@ pub(crate) async fn busy(host: &impl Host, c: &CloudflareConfig, id: &str) {
     {
         return;
     }
+    store::delete(host, NAMESPACE, &format!("remote_pending:{id}")).await;
     let root = crate::profile_sync::root_session_id(host, id)
         .await
         .unwrap_or_else(|_| id.to_owned());
@@ -270,6 +281,13 @@ pub(crate) async fn busy(host: &impl Host, c: &CloudflareConfig, id: &str) {
     {
         watch.stop(host, TURN).await;
     }
+    mark_remote_running(host, id).await;
+    let _ = reconcile(host, c).await;
+    crate::followups_cache::refresh_if_nonempty(host, id).await;
+    let _ = emit_pull(host).await;
+}
+
+async fn mark_remote_running(host: &impl Host, id: &str) {
     let mut running = json!({"owner":"remote","running":true,"step":0});
     if let Ok(old) = status(host, id).await
         && let Some(detail) = old["detail"]
@@ -279,6 +297,4 @@ pub(crate) async fn busy(host: &impl Host, c: &CloudflareConfig, id: &str) {
         running["detail"] = json!(detail);
     }
     let _ = store::put(host, "loop_status", id, &running).await;
-    let _ = reconcile(host, c).await;
-    let _ = emit_pull(host).await;
 }

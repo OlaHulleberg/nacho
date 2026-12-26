@@ -73,7 +73,9 @@ pub(crate) async fn store_apply<H: Host>(host: &H, result: &FollowUpApplyRes) {
         items: result.items.clone(),
         paused: result.paused,
     };
-    merge(host, &list).await;
+    if merge(host, &list).await {
+        notify(host, &list.session_id).await;
+    }
 }
 
 async fn merge(host: &impl Host, list: &FollowUpListRes) -> bool {
@@ -178,6 +180,12 @@ async fn refresh(host: &impl Host, config: &CloudflareConfig, session_id: &str) 
 
 fn same(a: &FollowUpListRes, b: &FollowUpListRes) -> bool {
     a.paused == b.paused && a.items == b.items
+}
+
+pub(crate) async fn refresh_if_nonempty(host: &impl Host, session_id: &str) {
+    if !read(host, session_id).await.items.is_empty() {
+        refresh_one(host, session_id).await;
+    }
 }
 
 pub(crate) async fn refresh_one(host: &impl Host, session_id: &str) {

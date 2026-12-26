@@ -80,6 +80,14 @@ pub(crate) struct Observation {
 }
 
 impl Observation {
+    pub fn followups_push(&self) -> bool {
+        self.compatible()
+            && self
+                .capabilities
+                .iter()
+                .any(|cap| cap == "followups_push_v1")
+    }
+
     pub fn boat_inventory(&self) -> bool {
         self.compatible()
             && self.capabilities.iter().any(|cap| cap == "pool_revisions_v1")
@@ -104,6 +112,12 @@ impl Observation {
 }
 
 impl CloudflareConfig {
+    pub fn followups_push(&self) -> bool {
+        self.observed
+            .as_ref()
+            .is_some_and(Observation::followups_push)
+    }
+
     pub fn managed_pool(&self) -> bool {
         self.observed.as_ref().is_some_and(|obs| {
             obs.capabilities
