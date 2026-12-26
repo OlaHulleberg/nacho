@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-proxy"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "axum",
  "base64",

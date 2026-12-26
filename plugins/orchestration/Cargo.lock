@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-orchestration"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "getrandom",
  "nacho-contracts",
