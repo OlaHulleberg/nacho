@@ -651,3 +651,98 @@ fn unfinished_tools_render_stopped_when_turn_is_settled() {
     assert!(!settled.contains("\"live\":true"), "{settled}");
     assert!(settled.contains("\"trailing\":\"stopped\""), "{settled}");
 }
+
+const MAIL_REMINDER: &str =
+    "You have 1 unread message in your mailbox. Use read_mailbox when ready.";
+
+#[test]
+fn mailbox_wakeups_render_as_timestamped_non_user_blocks() {
+    let deferred = json!({"content": MAIL_REMINDER, "images": [], "audio": [], "attachments": []});
+    let direct = json!({
+        "content": MAIL_REMINDER.replace("1 unread message", "12 unread messages"),
+        "agent": {"session_id": "peer", "title": "Reviewer"}
+    });
+    let structured = json!({
+        "source": "mailbox_wakeup", "content": "New mail", "agent": {"session_id": "peer"}
+    });
+    for (mut payload, subtitle) in [
+        (deferred, "1 unread message"),
+        (direct, "Reviewer · 12 unread messages"),
+        (structured, "peer"),
+    ] {
+        payload["timestamp_ms"] = json!(1234);
+        let ui = render(&[event(7, "user_message", payload)], false);
+        for expected in [
+            r#""key":"mailbox-wake-7""#,
+            r#""title":"Mailbox wakeup""#,
+            &format!(r#""subtitle":"{subtitle}""#),
+            r#"aria-label=\"Mailbox\""#,
+            r#""hover_timestamp_ms":1234"#,
+            "mailbox-wake-thread-7-text",
+        ] {
+            assert!(ui.contains(expected), "{ui}");
+        }
+        for unexpected in [
+            "user-turn-",
+            "user_bubble",
+            r#""justify":"end""#,
+            r#""title":"Agent""#,
+            "msg-copy-",
+        ] {
+            assert!(!ui.contains(unexpected), "{ui}");
+        }
+    }
+}
+
+#[test]
+fn mailbox_detection_rejects_prose_invalid_counts_and_extra_payloads() {
+    let quote = event(
+        1,
+        "user_message",
+        json!({"content": format!("Explain: {MAIL_REMINDER}")}),
+    );
+    assert!(render(&[quote], false).contains("user_bubble"));
+    for invalid in [
+        "0 unread messages",
+        "01 unread message",
+        "1 unread messages",
+        "2 unread message",
+    ] {
+        let text = MAIL_REMINDER.replace("1 unread message", invalid);
+        assert!(!mailbox::is_wakeup(&event(
+            1,
+            "user_message",
+            json!({"content": text})
+        )));
+    }
+    for field in ["automation", "images", "audio", "attachments"] {
+        let mut payload = json!({"content": MAIL_REMINDER});
+        payload[field] = if field == "automation" {
+            json!({})
+        } else {
+            json!([{}])
+        };
+        assert!(!mailbox::is_wakeup(&event(1, "user_message", payload)));
+    }
+    let source = json!({"source": "mailbox_wakeup"});
+    assert!(!mailbox::is_wakeup(&event(1, "assistant_message", source)));
+}
+
+#[test]
+fn mailbox_wakeup_neither_switches_models_nor_offers_retry() {
+    let events = [
+        event(
+            1,
+            "user_message",
+            json!({"content":"Hi","model":{"model":"first"}}),
+        ),
+        event(
+            2,
+            "user_message",
+            json!({"content":MAIL_REMINDER,"model":{"model":"second"}}),
+        ),
+        event(3, "error", json!({"content":"Failed"})),
+    ];
+    assert!(!render(&events, false).contains("arrow-right"));
+    assert!(retry_source(&events, 3).is_none());
+}

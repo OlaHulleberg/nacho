@@ -38,6 +38,7 @@ pub(super) const FILES: Icon = icon(
     'F',
     "M5.5 10V3q0-1.5 1.5-1.5h4l3 3V10q0 1.5-1.5 1.5H7Q5.5 11.5 5.5 10ZM2 5v7.5q0 2 2 2h6",
 );
+pub(super) const MAIL: Icon = icon("Mailbox", 'M', "M2 4h12v8H2ZM2 4l6 4.5L14 4");
 pub(super) const AGENT: Icon = icon(
     "Delegate task",
     'A',

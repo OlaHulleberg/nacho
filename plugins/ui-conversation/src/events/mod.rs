@@ -2,6 +2,7 @@ mod activity;
 pub(crate) mod attachments;
 mod divider;
 mod execution;
+mod mailbox;
 mod model_switch;
 mod patch;
 pub(crate) mod subagents;
@@ -30,6 +31,7 @@ use crate::manifest::SERVICE;
 use crate::nodes::{self, Action};
 use crate::providers::ProvidersView;
 
+pub(crate) use self::mailbox::is_wakeup as is_mailbox_wakeup;
 use self::timestamps::stamp;
 use self::tools::{arg_str, is_ok, tool_call, tool_name};
 
@@ -326,6 +328,10 @@ impl<'a> EventRenderState<'a> {
 
     fn apply_user_message(&mut self, event: &SessionEvent) {
         if is_internal_wakeup(event) {
+            return;
+        }
+        if mailbox::is_wakeup(event) {
+            self.nodes.push(stamp(event, mailbox::render(event)));
             return;
         }
         if let Some(current) = model_switch::extract(event) {
@@ -790,7 +796,7 @@ pub(crate) fn is_internal_wakeup(event: &SessionEvent) -> bool {
             .starts_with("[Delegated Subagent Results]")
 }
 
-fn content(payload: &Value) -> String {
+pub(super) fn content(payload: &Value) -> String {
     payload
         .get("content")
         .and_then(Value::as_str)
@@ -1136,6 +1142,7 @@ pub(crate) fn retry_source(events: &[SessionEvent], seq: u64) -> Option<&Session
         && failure.seq == seq
         && prompt.kind == "user_message"
         && !is_internal_wakeup(prompt)
+        && !mailbox::is_wakeup(prompt)
         && prompt.session_id == failure.session_id)
         .then_some(prompt)
 }

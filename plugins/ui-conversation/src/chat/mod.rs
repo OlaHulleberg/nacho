@@ -155,7 +155,10 @@ impl LoadedEvents {
 
     fn has_user_after(&self, seq: u64) -> bool {
         let recorded = |event: &SessionEvent| {
-            event.seq > seq && event.kind == "user_message" && !events::is_internal_wakeup(event)
+            event.seq > seq
+                && event.kind == "user_message"
+                && !events::is_internal_wakeup(event)
+                && !events::is_mailbox_wakeup(event)
         };
         match self {
             Self::Empty => false,
