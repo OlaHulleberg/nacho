@@ -8,6 +8,7 @@ use tokio::process::{Child, ChildStdin};
 use tokio::sync::{Mutex, RwLock, Semaphore, oneshot};
 
 use crate::auth::AuthAttemptRecord;
+use crate::command_jobs::{CommandJobs, MCP_FOREGROUND_CUTOFF, MCP_BACKGROUND_TIMEOUT};
 use crate::integrations::WarmIntegrationDaemon;
 use crate::probe_cache::ProbeCache;
 use crate::probe_pool::ProbePool;
@@ -199,8 +200,16 @@ pub(crate) struct SessionRecord {
     pub warm_rpc: Option<WarmRpcProcess>,
 }
 
+#[derive(Clone)]
+pub(crate) struct McpRouteEntry {
+    pub binding: AcpMcpBinding,
+    pub logical_session_id: String,
+}
+
+pub(crate) type McpContext = McpRouteEntry;
+
 pub(crate) struct McpRouteGuard {
-    routes: Arc<StdMutex<HashMap<String, AcpMcpBinding>>>,
+    routes: Arc<StdMutex<HashMap<String, McpRouteEntry>>>,
     route_id: String,
 }
 
@@ -222,6 +231,9 @@ pub(crate) struct ProxyState {
     pub instance_generation: String,
     pub operations: crate::operations::Operations,
     pub admission: Arc<tokio::sync::RwLock<()>>,
+    pub command_jobs: CommandJobs,
+    pub mcp_foreground_cutoff: Duration,
+    pub mcp_client: reqwest::Client,
     pub http_client: reqwest::Client,
     pub sessions: Arc<Mutex<HashMap<String, SessionRecord>>>,
     pub auth_attempts: Arc<Mutex<HashMap<String, Arc<Mutex<AuthAttemptRecord>>>>>,
@@ -232,7 +244,7 @@ pub(crate) struct ProxyState {
     pub standby_procs: StandbyPool,
     pub cold_spawn_sem: Arc<Semaphore>,
     command_locks: Arc<StdMutex<HashMap<String, Arc<RwLock<()>>>>>,
-    mcp_routes: Arc<StdMutex<HashMap<String, AcpMcpBinding>>>,
+    mcp_routes: Arc<StdMutex<HashMap<String, McpRouteEntry>>>,
     pub drain_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub last_global_activity: Arc<Mutex<Instant>>,
 }
@@ -252,12 +264,14 @@ impl ProxyState {
         };
         let cold_spawn_sem = Arc::new(Semaphore::new(COLD_SPAWN_CONCURRENCY));
         let command_locks: Arc<StdMutex<HashMap<String, Arc<RwLock<()>>>>> = Arc::default();
-        let http_client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(120))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let client = |timeout| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(15))
+                .timeout(timeout)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|err| err.to_string())
+        };
         Ok(Self {
             token,
             idle_timeout,
@@ -268,7 +282,10 @@ impl ProxyState {
             instance_generation: random_hex_secret()?,
             operations: Default::default(),
             admission: Arc::default(),
-            http_client,
+            http_client: client(MCP_FOREGROUND_CUTOFF)?,
+            mcp_client: client(MCP_BACKGROUND_TIMEOUT)?,
+            command_jobs: CommandJobs::default(),
+            mcp_foreground_cutoff: MCP_FOREGROUND_CUTOFF,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             auth_attempts: Arc::new(Mutex::new(HashMap::new())),
             integration_daemons: Arc::new(Mutex::new(HashMap::new())),
@@ -282,6 +299,12 @@ impl ProxyState {
             drain_task: Arc::default(),
             last_global_activity: Arc::new(Mutex::new(Instant::now())),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_mcp_foreground_cutoff(mut self, cutoff: Duration) -> Self {
+        self.mcp_foreground_cutoff = cutoff;
+        self
     }
 
     pub(crate) async fn set_listen_port(&self, port: u16) {
@@ -306,19 +329,27 @@ impl ProxyState {
         })
     }
 
-    pub(crate) fn bind_mcp_route(&self, route_id: &str, mcp: AcpMcpBinding) -> McpRouteGuard {
+    pub(crate) fn bind_mcp_route(
+        &self,
+        route_id: &str,
+        session_id: &str,
+        mcp: AcpMcpBinding,
+    ) -> McpRouteGuard {
         let mut map = self
             .mcp_routes
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        map.insert(route_id.to_owned(), mcp);
+        map.insert(route_id.to_owned(), McpRouteEntry {
+            binding: mcp,
+            logical_session_id: session_id.to_owned(),
+        });
         McpRouteGuard {
             routes: Arc::clone(&self.mcp_routes),
             route_id: route_id.to_owned(),
         }
     }
 
-    pub(crate) async fn active_mcp(&self, session_id: &str) -> Option<AcpMcpBinding> {
+    pub(crate) async fn mcp_context(&self, session_id: &str) -> Option<McpContext> {
         if let Some(mcp) = self
             .sessions
             .lock()
@@ -326,7 +357,10 @@ impl ProxyState {
             .get(session_id)
             .and_then(|s| s.active_mcp.clone())
         {
-            return Some(mcp);
+            return Some(McpContext {
+                binding: mcp,
+                logical_session_id: session_id.to_owned(),
+            });
         }
         self.mcp_routes
             .lock()
@@ -576,6 +610,7 @@ impl ProxyState {
 
     pub(crate) async fn stop_session(&self, session_id: &str) -> Option<SessionRecord> {
         let mut guard = self.sessions.lock().await;
+        self.command_jobs.remove_session(session_id);
         let mut entry = guard.remove(session_id)?;
         if let Some(active) = entry.active_turn.as_mut()
             && let Some(tx) = active.cancel_tx.take()
@@ -606,6 +641,7 @@ impl ProxyState {
 
     pub(crate) async fn reap_idle(&self) -> bool {
         let now = Instant::now();
+        self.command_jobs.reap(now);
         let mut guard = self.sessions.lock().await;
         guard.retain(|_, rec| {
             rec.active_turn.is_some() || now.duration_since(rec.last_activity) < rec.idle_timeout
@@ -622,7 +658,9 @@ impl ProxyState {
         self.probe_pool.reap_idle(self.daemon_idle_timeout).await;
         self.standby_procs.reap_idle(self.daemon_idle_timeout).await;
         sweep_stale_temp_files(self.idle_timeout);
-        if self.exit_on_idle && empty && !auth_busy && !self.commands_busy() {
+        if self.exit_on_idle && empty && !auth_busy && !self.commands_busy()
+            && !self.command_jobs.has_running()
+        {
             let last = *self.last_global_activity.lock().await;
             return now.duration_since(last) >= self.idle_timeout;
         }
@@ -633,6 +671,7 @@ impl ProxyState {
         self.sessions.lock().await.values().any(|rec| rec.active_turn.is_some())
             || self.reap_expired_auth_attempts(Instant::now()).await
             || self.commands_busy()
+            || self.command_jobs.has_running()
     }
 
     fn commands_busy(&self) -> bool {

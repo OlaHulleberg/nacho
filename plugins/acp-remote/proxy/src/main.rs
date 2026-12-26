@@ -8,6 +8,7 @@ mod batch;
 mod claude_events;
 mod cli_stream;
 mod codex_events;
+mod command_jobs;
 mod compaction;
 mod complete;
 mod decisions;
@@ -16,6 +17,7 @@ mod forms;
 mod inbox;
 mod integrations;
 mod integrations_parse;
+mod mcp_gateway;
 mod models;
 mod operations;
 mod persistent_cli;
@@ -66,7 +68,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::state::ProxyState;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const PROXY_API: u32 = 20;
+const PROXY_API: u32 = 21;
 const BUILD_ID: &str = match option_env!("NACHO_ACP_BUILD_ID") {
     Some(value) => value,
     None => concat!("local-", env!("CARGO_PKG_VERSION")),
@@ -224,6 +226,7 @@ async fn health(State(state): State<ProxyState>, headers: HeaderMap, uri: Uri) -
         "auth_supported": true,
         "models_supported": true,
         "proxy_api": PROXY_API,
+        "command_watch_supported": true,
         "operations_supported": true,
         "active_sessions": state.active_count().await,
         "detected_harnesses": state::detect_harnesses(bins),
@@ -711,39 +714,7 @@ async fn forward_internal_mcp(
     if !is_bearer_match(&headers, &state.internal_secret) {
         return unauthorized();
     }
-    let Some(mcp) = state.active_mcp(&session_id).await else {
-        return unauthorized();
-    };
-    let req = state
-        .http_client
-        .post(&mcp.url)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ACCEPT, "application/json, text/event-stream")
-        .header(header::AUTHORIZATION, format!("Bearer {}", mcp.token))
-        .body(body);
-    match req.send().await {
-        Ok(resp) => {
-            let status = StatusCode::from_u16(resp.status().as_u16())
-                .unwrap_or(StatusCode::BAD_GATEWAY);
-            let content_type = resp
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("application/json")
-                .to_owned();
-            let bytes = resp.bytes().await.unwrap_or_default();
-            Response::builder()
-                .status(status)
-                .header(header::CONTENT_TYPE, content_type)
-                .body(Body::from(bytes))
-                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
-        }
-        Err(err) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": format!("mcp upstream failed: {err}") })),
-        )
-            .into_response(),
-    }
+    mcp_gateway::handle(state, session_id, body).await
 }
 
 pub(crate) fn is_authorized(state: &ProxyState, headers: &HeaderMap) -> bool {

@@ -134,3 +134,11 @@ The VM needs Linux, Python 3.8 or newer, curl and permission to install a system
 API 16 adds a build ID and per-process generation to authenticated health. The host checks those values, the version and API against the hosted route. A healthy compatible process is reused. A changed SHA-256 pin or incompatible API triggers staging. Unpinned downloads require the adjacent release manifest and checksum file. An explicit SHA-256 pin also supports standalone binaries. Published builds use the first 12 characters of the Git commit as their build ID.
 
 The installer runs the candidate on an ephemeral loopback port before requesting an authenticated drain. Busy proxies reject the drain and stay online. After switching `current`, the installer checks for a new generation with the expected identity. On failure it switches back to `previous`, verifies recovery and reports the failed upgrade. CLI credentials and session data stay in the existing home directory.
+
+## Background commands (API 21)
+
+After 120 seconds, a pending MCP `run_command` returns a job ID and
+`watch_command` arguments. Watch from the same session instead of rerunning
+the command. Each watch waits up to 60 seconds (default 30; 0 polls).
+Completed results are held in memory for up to 10 minutes. The handoff
+does not extend the command's execution budget.

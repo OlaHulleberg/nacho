@@ -36,6 +36,8 @@ mod kernel_control_cf;
 #[cfg(target_arch = "wasm32")]
 mod mcp_cf;
 #[cfg(any(test, target_arch = "wasm32"))]
+mod mcp_reply;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod mcp_route;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod peer_threads;
