@@ -23,7 +23,13 @@ pub(super) async fn dispatch<H: Host>(
     if let Some(runtime) = cloud::runtime(host).await? {
         if matches!(
             method,
-            "list" | "check" | "apply" | "dismiss" | "set_policy"
+            "list"
+                | "check"
+                | "apply"
+                | "dismiss"
+                | "set_policy"
+                | "force_pause_update"
+                | "cancel_update"
         ) {
             return cloud::forward(host, &runtime, UPDATE_SERVICE, method, input).await;
         }

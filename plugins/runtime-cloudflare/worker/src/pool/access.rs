@@ -1,8 +1,8 @@
 use nacho_contracts::services;
 use serde_json::{Value, json};
 
-use super::updates::{HARNESS_UPDATES, PROXY_UPDATES};
 pub(super) use super::updates::ACP_UI;
+use super::updates::{HARNESS_UPDATES, PROXY_UPDATES};
 
 pub(super) const HOST: &str = "service.acp_host.boat";
 pub(super) const SANDBOX_UI: &str = "service.ui.sandboxes";
@@ -141,8 +141,7 @@ pub(super) fn allowed(service: &str, method: &str) -> bool {
             method,
             "list" | "set_strategy" | "set_budget" | "reset_usage" | "probe_usage"
         ),
-        PROXY_UPDATES => matches!(method, "list" | "check" | "apply" | "set_policy"),
-        HARNESS_UPDATES => matches!(method, "list" | "check" | "apply" | "dismiss" | "set_policy"),
+        PROXY_UPDATES | HARNESS_UPDATES => update_allowed(service, method),
         ACP_UI | SANDBOX_UI => matches!(method, "render_ui" | "ui_action"),
         "service.sandbox.boat" => {
             sandbox_session_method(method)
@@ -304,4 +303,11 @@ mod tests {
             assert!(allowed("service.sandbox.boat", method));
         }
     }
+}
+
+fn update_allowed(service: &str, method: &str) -> bool {
+    matches!(
+        method,
+        "list" | "check" | "apply" | "force_pause_update" | "cancel_update" | "set_policy"
+    ) || (service == HARNESS_UPDATES && method == "dismiss")
 }

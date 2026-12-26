@@ -204,6 +204,26 @@ async fn dispatch_agent_action<H: Host>(
         "test_api_provider" => agent_actions::test_api_provider(host, &req.payload).await?,
         "clear_api_provider" => agent_actions::clear_api_provider(host, &req.payload).await?,
         "check_cli_updates" => agent_actions::check_cli_updates(host).await?,
+        "force_pause_update" | "cancel_update" | "apply_cli_update" => {
+            let method = if req.action_id == "apply_cli_update" {
+                "apply"
+            } else {
+                &req.action_id
+            };
+            let result = crate::host::call_json::<_, _, Value>(
+                host,
+                model::HARNESS_UPDATES,
+                method,
+                &req.payload,
+            )
+            .await?;
+            emit_updated(host).await?;
+            if result["ok"] == true {
+                ok_res(None)
+            } else {
+                failed("Update action failed".into())
+            }
+        }
         "update_cli_harness" => agent_actions::update_cli_harness(host, &req.payload).await?,
         _ => return Ok(None),
     };

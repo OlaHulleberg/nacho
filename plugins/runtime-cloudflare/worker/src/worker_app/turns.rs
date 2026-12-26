@@ -11,6 +11,8 @@ use nacho_contracts::session::{
 use nacho_contracts::tools::CancelTurnReq;
 use stream_cf::SseChunk;
 
+#[path = "intents.rs"]
+mod intents;
 struct Turn {
     session_id: String,
     root_id: String,
@@ -27,6 +29,7 @@ pub(crate) struct ScheduledTurn {
 
 #[derive(Clone)]
 pub(crate) struct TurnHost {
+    alarms: SendWrapper<Arc<alarm::Owner>>,
     state: SendWrapper<Arc<State>>,
     env: Env,
     pub(super) hub: StreamHub,
@@ -35,7 +38,12 @@ pub(crate) struct TurnHost {
 }
 
 impl TurnHost {
-    pub(crate) fn new(state: Arc<State>, env: Env, hub: StreamHub) -> Self {
+    pub(crate) fn new(
+        state: Arc<State>,
+        env: Env,
+        hub: StreamHub,
+        alarms: Arc<alarm::Owner>,
+    ) -> Self {
         let queue = Arc::new(followup_queue::DoFollowUpStore::new(
             state.storage(),
             hub.clone(),
@@ -46,6 +54,7 @@ impl TurnHost {
         Self {
             queue,
             engine,
+            alarms: SendWrapper::new(alarms),
             state: SendWrapper::new(state),
             env,
             hub,
@@ -177,6 +186,8 @@ impl TurnHost {
             }
             return json_response(&json!({"error":"turn_busy"}), 409);
         };
+        self.persist(&turn.session_id, turn.method, &turn.payload, "queued_turn")
+            .await?;
         let stream = if endpoint.ends_with("/stream") {
             let initial = self
                 .queue
@@ -226,6 +237,8 @@ impl TurnHost {
                     "Another turn is already running on this thread.",
                 )
             })?;
+        self.persist(session_id, "run_turn", &payload, "queued_launch")
+            .await?;
         ensure_session_meta(kernel, session_id, None).await;
         let meta = session_meta(&sql, session_id);
         let start = account::Publication {
@@ -301,6 +314,8 @@ impl TurnHost {
         let (tx, rx) = oneshot::channel();
         let kernel = kernel.clone();
         let host = self.clone();
+        self.persist(&turn.session_id, turn.method, &turn.payload, "queued_turn")
+            .await?;
         host.execute_turn(kernel, turn, guard, tx).await;
         rx.await
             .map_err(|_| KernelError::plugin("worker", "turn cancelled"))?
@@ -325,8 +340,16 @@ impl TurnHost {
         let meta = session_meta(&sql, &session_id);
         let kind: Option<SessionKind> = meta.as_ref().map(|meta| meta.kind);
         let parent_session_id = meta.and_then(|meta| meta.parent_session_id);
-        crate::busy::gate_turn(&self.env, &session_id, &root_id).await;
-        let heartbeat = crate::busy::heartbeat(&self.env, session_id.clone());
+        let gate = match self.admission(&session_id, &root_id).await {
+            Ok(Some(body)) => body,
+            result => {
+                let frame = json!({"type":"idle","paused_for_update":true,"detail":"Queued — waiting for runtime update…"});
+                self.hub.finish_turn(&session_id, &frame);
+                let _ = notify.send(result.and_then(|_| Payload::json(&frame)));
+                return;
+            }
+        };
+        let heartbeat = crate::busy::heartbeat(&self.env, session_id.clone(), gate);
         let start = account::Publication {
             running: Some(true),
             fallback_title,
@@ -339,21 +362,17 @@ impl TurnHost {
             run_loop_frame(&kernel, method, payload),
         )
         .await;
+        let paused = self.finish_intent(&session_id).unwrap_or(true);
         if let Err(err) = self.settle_queue(&session_id) {
             tracing::error!("follow-up settlement failed: {err}");
         }
-        let done_meta = stream_cf::DoneMeta {
-            seq: account::root_seq(sql.clone(), &session_id).unwrap_or_default(),
-            has_children: session_id == root_id && has_other_sessions(&sql, &root_id),
-        };
-        self.hub
-            .finish_turn_with_meta(&session_id, frame, done_meta);
+        self.complete_frame(&session_id, &root_id, frame);
         drop(guard);
-        if (method != "run_followups" || output.is_ok()) && self.ready(&session_id) {
-            self.start_followup_turn(kernel.clone(), session_id.clone());
-        }
         drop(heartbeat);
         crate::busy::finish_turn(&self.env, &session_id).await;
+        if !paused && (method != "run_followups" || output.is_ok()) && self.ready(&session_id) {
+            self.start_followup_turn(kernel.clone(), session_id.clone());
+        }
         let _ = notify.send(output);
         let still_running =
             self.hub.is_root_session(&session_id) || is_recovering_status(&sql, &session_id);
@@ -366,6 +385,14 @@ impl TurnHost {
         account::publish(self.env.clone(), sql, session_id, end).await;
     }
 
+    fn complete_frame(&self, id: &str, root: &str, frame: Value) {
+        let sql = self.sql();
+        let done = stream_cf::DoneMeta {
+            seq: account::root_seq(sql.clone(), id).unwrap_or_default(),
+            has_children: id == root && has_other_sessions(&sql, root),
+        };
+        self.hub.finish_turn_with_meta(id, frame, done);
+    }
     pub(crate) async fn turn_status(
         &self,
         kernel: &Kernel,
@@ -403,6 +430,7 @@ impl TurnHost {
     ) -> Result<Value, KernelError> {
         let sql = self.sql();
         crate::approval_resume::remove_intent(&sql, session_id);
+        self.stop_update(kernel, session_id).await?;
         let req = CancelTurnReq {
             session_id: session_id.to_owned(),
         };

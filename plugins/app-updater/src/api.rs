@@ -239,6 +239,9 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostErr
         "update_plugin" => update_action(host, Mode::Plugin(field("id"))).await,
         "check_updates" => update_action(host, Mode::Check).await,
         "retry_runtime" => update_action(host, Mode::RetryRuntime(field("key"))).await,
+        "force_pause_update" | "cancel_update" => {
+            pause_control(host, &field("key"), &req.action_id).await
+        }
         "apply_component" => update_action(host, Mode::ApplyComponent(field("key"))).await,
         "install_update" => update_action(host, Mode::Install(field("version"))).await,
         "dismiss_banner" => action_dismiss(host, &req.payload).await?,
@@ -475,4 +478,17 @@ fn unknown(service: &str, method: &str) -> HostError {
         "unknown_method",
         format!("unsupported call {service}.{method}"),
     )
+}
+
+async fn pause_control<H: Host>(host: &H, key: &str, method: &str) -> UiActionRes {
+    let entries = crate::managed::list(host, true, None).await;
+    let Some(entry) = entries.iter().find(|e| e.key() == key) else {
+        return failed("Update no longer available".into());
+    };
+    let result = crate::managed::request(host, entry, method, false).await;
+    emit_updated(host).await;
+    match result {
+        Ok(_) => ok_res(None),
+        Err(e) => failed(e),
+    }
 }

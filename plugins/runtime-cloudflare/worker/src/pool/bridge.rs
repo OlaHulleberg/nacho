@@ -2,12 +2,12 @@ use super::Runtime;
 use super::ledger;
 use crate::sandbox_cf::{SANDBOX_POOL_OBJECT, pool_request};
 use crate::worker_app::{json_response, worker_failure};
-use std::sync::{Arc, OnceLock};
 use nacho_contracts::services;
 use nacho_kernel::{
     BoxFuture, Caller, Context, Kernel, KernelError, Manifest, Payload, PluginInstance,
 };
 use serde_json::{Value, json};
+use std::sync::{Arc, OnceLock};
 use worker::{Env, Response};
 
 pub(crate) fn connection(env: &Env, saved: Option<Value>) -> Option<Value> {
@@ -35,18 +35,6 @@ pub(crate) fn connection(env: &Env, saved: Option<Value>) -> Option<Value> {
 
 pub(crate) async fn grant(runtime: &Runtime<'_>, input: Value) -> Result<Response, KernelError> {
     let sql = runtime.state.storage().sql();
-    let now = js_sys::Date::now() as u64;
-    let in_flight = input["session_id"]
-        .as_str()
-        .is_some_and(|id| runtime.turn_gate.is_session_active(id, now));
-    super::updates::wait_for_barriers(
-        runtime.updates,
-        runtime.turn_gate,
-        &sql,
-        input["harness_id"].as_str(),
-        in_flight,
-    )
-    .await;
     let revision = ledger::revision(&sql)?;
     let mut result: Value = runtime
         .kernel
