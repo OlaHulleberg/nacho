@@ -133,6 +133,8 @@ impl Boundary {
             let settle = async {
                 loop {
                     let notified = self.idle.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
                     if self.count.load(Ordering::SeqCst) == 0 {
                         break;
                     }
