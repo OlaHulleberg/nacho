@@ -788,7 +788,12 @@ impl Db {
                 let lower = name.to_ascii_lowercase();
                 matches!(
                     lower.as_str(),
-                    "content-type" | "etag" | "link" | "x-ratelimit-remaining" | "x-ratelimit-reset"
+                    "content-type"
+                        | "content-disposition"
+                        | "etag"
+                        | "link"
+                        | "x-ratelimit-remaining"
+                        | "x-ratelimit-reset"
                 )
                 .then(|| (lower, value.clone()))
             })

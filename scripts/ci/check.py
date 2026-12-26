@@ -41,6 +41,7 @@ def check_crate(directory, quick):
         rust(*args)
     if directory == WORKER:
         run("node", "--test", f"{WORKER}/prebuilt/test_attachments.mjs")
+        run("node", "--test", f"{WORKER}/prebuilt/test_gh_proxy.mjs")
 
 
 def plugin_dirs(paths):

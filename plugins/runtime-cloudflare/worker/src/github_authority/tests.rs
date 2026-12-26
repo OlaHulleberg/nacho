@@ -14,6 +14,7 @@ use super::db::Db;
 use super::host::{AuthorityHost, HostError, HostFuture};
 use super::service;
 
+mod api;
 mod hooks;
 
 struct FakeHost {
@@ -32,11 +33,11 @@ impl FakeHost {
     }
 
     fn enqueue(&self, status: u16, body: Value) {
-        self.responses.lock().unwrap().push_back(HttpResponse {
-            status,
-            headers: BTreeMap::new(),
-            body: body.to_string(),
-        });
+        self.enqueue_response(status, BTreeMap::new(), body.to_string());
+    }
+
+    fn enqueue_response(&self, status: u16, headers: BTreeMap<String, String>, body: String) {
+        self.responses.lock().unwrap().push_back(HttpResponse { status, headers, body });
     }
 
     fn handle(&self, service_name: &str, method: &str, input: Value) -> Result<Value, HostError> {
@@ -152,6 +153,7 @@ fn api_request_enforces_paths_body_limits_and_generation_cas() {
         "/repos/a/b\nX: y",
     ] {
         let req = GithubAuthorityApiReq {
+            accept: None,
             method: "GET".to_owned(),
             relative_path: path.to_owned(),
             body: None,
@@ -163,6 +165,7 @@ fn api_request_enforces_paths_body_limits_and_generation_cas() {
     }
     host.enqueue(200, json!({"ok": true}));
     let req = GithubAuthorityApiReq {
+        accept: None,
         method: "GET".to_owned(),
         relative_path: "/repos/octocat/demo".to_owned(),
         body: None,
@@ -175,6 +178,7 @@ fn api_request_enforces_paths_body_limits_and_generation_cas() {
     let sent = host.requests.lock().unwrap().pop().unwrap();
     assert_eq!(sent["url"], "https://api.github.com/repos/octocat/demo");
     let stale = GithubAuthorityApiReq {
+        accept: None,
         method: "GET".to_owned(),
         relative_path: "/user".to_owned(),
         body: None,

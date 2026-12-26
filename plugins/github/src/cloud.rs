@@ -160,6 +160,7 @@ pub(crate) async fn api_request<H: Host>(
     body: Option<&Value>,
 ) -> Result<HttpResponse, HostError> {
     let req = GithubAuthorityApiReq {
+        accept: None,
         method: method.to_owned(),
         relative_path: relative_path.to_owned(),
         body: body.cloned(),
@@ -183,7 +184,7 @@ pub(crate) async fn api_request<H: Host>(
     Ok(HttpResponse {
         status: response.status,
         headers: response.headers,
-        body: response.body.unwrap_or_default(),
+        body: response.body.or(response.body_base64).unwrap_or_default(),
     })
 }
 

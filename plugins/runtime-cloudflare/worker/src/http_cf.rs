@@ -45,16 +45,6 @@ fn build_headers(map: &BTreeMap<String, String>) -> Result<Headers, KernelError>
     Ok(headers)
 }
 
-fn is_binary_content_type(headers: &BTreeMap<String, String>) -> bool {
-    headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-        .map(|(_, value)| value.to_ascii_lowercase())
-        .is_some_and(|ct| {
-            ct.starts_with("application/wasm") || ct.starts_with("application/octet-stream")
-        })
-}
-
 fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -147,7 +137,7 @@ impl CfHttpPlugin {
             let mut response = Self::fetch_raw(&spec, &signal).await?;
             let status = response.status_code();
             let headers = collect_headers(response.headers());
-            let body = if is_binary_content_type(&headers) {
+            let body = if crate::http_body::response_body_is_binary(&headers, &req.headers, status) {
                 let bytes = response.bytes().await.map_err(request_failure)?;
                 encode_base64(&bytes)
             } else {

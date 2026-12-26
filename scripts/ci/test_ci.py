@@ -47,6 +47,7 @@ class Selection(unittest.TestCase):
         plan = commands([f"{worker}/src/alarm/schedule.rs"])
         self.assertIn(f"cargo test --manifest-path {worker}/Cargo.toml --locked", plan)
         self.assertIn(f"node --test {worker}/prebuilt/test_attachments.mjs", plan)
+        self.assertIn(f"node --test {worker}/prebuilt/test_gh_proxy.mjs", plan)
         self.assertIn("--target wasm32-unknown-unknown", " ".join(plan))
 
     def test_ci_edits_smoke_test_all_manifests(self):
@@ -56,6 +57,7 @@ class Selection(unittest.TestCase):
             self.assertEqual(sum(cmd.startswith("cargo metadata ") for cmd in plan),
                              len(plugin_dirs(None)) + 1)
             self.assertIn("node --test plugins/runtime-cloudflare/worker/prebuilt/test_attachments.mjs", plan)
+            self.assertIn("node --test plugins/runtime-cloudflare/worker/prebuilt/test_gh_proxy.mjs", plan)
             self.assertFalse(any("--workspace" in cmd or cmd.startswith("sudo ") for cmd in plan))
 
     def test_host_manifest_selects_gpui(self):

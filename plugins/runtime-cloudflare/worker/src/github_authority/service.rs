@@ -13,6 +13,9 @@ use nacho_contracts::github::{
 };
 
 use crate::github_policy::{effective_cloud_policy, validate_github_repo_policy};
+use crate::http_body::{
+    accept_wants_binary, header_value, is_binary_content_type, is_json_content_type,
+};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::{services, topics};
 use serde::Deserialize;
@@ -190,18 +193,100 @@ fn valid_identity(value: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
 }
 
-fn request_headers(token: Option<&str>, has_body: bool) -> BTreeMap<String, String> {
+fn normalize_accept(raw: Option<&str>) -> Result<String> {
+    let accept = raw
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(ACCEPT_HEADER);
+    if accept.len() > 1024 || accept.chars().any(char::is_control) {
+        return Err(invalid("Invalid GitHub Accept header."));
+    }
+    Ok(accept.to_owned())
+}
+
+fn request_headers(token: Option<&str>, has_body: bool, accept: &str) -> BTreeMap<String, String> {
     let mut headers = BTreeMap::new();
     if let Some(token) = token {
         headers.insert("authorization".to_owned(), format!("Bearer {token}"));
     }
-    headers.insert("accept".to_owned(), ACCEPT_HEADER.to_owned());
+    headers.insert("accept".to_owned(), accept.to_owned());
     headers.insert("x-github-api-version".to_owned(), API_VERSION.to_owned());
     headers.insert("user-agent".to_owned(), USER_AGENT.to_owned());
     if has_body {
         headers.insert("content-type".to_owned(), "application/json".to_owned());
     }
     headers
+}
+
+fn serialize_body(body: Option<&Value>) -> Result<Option<String>> {
+    let serialized = body
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| invalid("Invalid GitHub API request body."))?;
+    if serialized
+        .as_ref()
+        .is_some_and(|text| text.len() > MAX_BODY_BYTES)
+    {
+        return Err(AuthorityError::new(
+            413,
+            "payload_too_large",
+            "GitHub API request body exceeds the limit.",
+        ));
+    }
+    Ok(serialized)
+}
+
+struct GitHubApiCall<'a> {
+    method: &'a str,
+    relative_path: &'a str,
+    token: Option<&'a str>,
+    body: Option<String>,
+    accept: &'a str,
+}
+
+struct GitHubCallResult {
+    response: HttpResponse,
+    followed_redirect: bool,
+}
+
+async fn send_github_request<H: AuthorityHost>(host: &H, req: HttpRequest) -> Result<HttpResponse> {
+    let value = host
+        .call(
+            services::HTTP,
+            "request_no_redirect",
+            serde_json::to_value(&req).map_err(|_| invalid("Invalid HTTP request."))?,
+        )
+        .await
+        .map_err(host_failure)?;
+    serde_json::from_value(value)
+        .map_err(|_| host_failure(HostError::new("http", "Invalid HTTP response.")))
+}
+
+impl GitHubApiCall<'_> {
+    fn into_request(self) -> HttpRequest {
+        HttpRequest {
+            method: self.method.to_owned(),
+            url: format!("{API_BASE}{}", self.relative_path),
+            headers: request_headers(self.token, self.body.is_some(), self.accept),
+            body: self.body,
+            timeout_ms: Some(15_000),
+        }
+    }
+}
+
+fn redirect_rejected() -> AuthorityError {
+    AuthorityError::new(
+        502,
+        "github_redirect_rejected",
+        "GitHub API redirect was rejected.",
+    )
+}
+
+fn reject_redirect(response: HttpResponse) -> Result<HttpResponse> {
+    if (300..400).contains(&response.status) {
+        return Err(redirect_rejected());
+    }
+    Ok(response)
 }
 
 async fn github_call<H: AuthorityHost>(
@@ -211,45 +296,79 @@ async fn github_call<H: AuthorityHost>(
     token: Option<&str>,
     body: Option<&Value>,
 ) -> Result<HttpResponse> {
-    let serialized = match body {
-        Some(value) => Some(
-            serde_json::to_string(value)
-                .map_err(|_| invalid("Invalid GitHub API request body."))?,
-        ),
-        None => None,
+    let call = GitHubApiCall {
+        method,
+        relative_path,
+        token,
+        body: serialize_body(body)?,
+        accept: ACCEPT_HEADER,
     };
-    if serialized.as_ref().is_some_and(|text| text.len() > MAX_BODY_BYTES) {
-        return Err(AuthorityError::new(
-            413,
-            "payload_too_large",
-            "GitHub API request body exceeds the limit.",
-        ));
-    }
+    reject_redirect(send_github_request(host, call.into_request()).await?)
+}
+
+fn valid_asset_url(url: &str) -> bool {
+    let Some((host, path)) = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split_once('/'))
+    else {
+        return false;
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+    ) && !path.is_empty()
+        && !path.starts_with('?')
+        && url.len() <= 8192
+        && !url
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '\\' | '#'))
+}
+
+async fn follow_asset_redirect<H: AuthorityHost>(
+    host: &H,
+    response: &HttpResponse,
+    accept: &str,
+) -> Result<HttpResponse> {
+    let location = header_value(&response.headers, "location")
+        .filter(|url| valid_asset_url(url))
+        .ok_or_else(redirect_rejected)?;
     let req = HttpRequest {
-        method: method.to_owned(),
-        url: format!("{API_BASE}{relative_path}"),
-        headers: request_headers(token, serialized.is_some()),
-        body: serialized,
+        method: "GET".to_owned(),
+        url: location.to_owned(),
+        headers: BTreeMap::from([
+            ("accept".to_owned(), accept.to_owned()),
+            ("user-agent".to_owned(), USER_AGENT.to_owned()),
+        ]),
+        body: None,
         timeout_ms: Some(15_000),
     };
-    let value = host
-        .call(
-            services::HTTP,
-            "request_no_redirect",
-            serde_json::to_value(&req).map_err(|_| invalid("Invalid HTTP request."))?,
-        )
-        .await
-        .map_err(host_failure)?;
-    let response: HttpResponse =
-        serde_json::from_value(value).map_err(|_| host_failure(HostError::new("http", "Invalid HTTP response.")))?;
-    if (300..400).contains(&response.status) {
+    let target = reject_redirect(send_github_request(host, req).await?)?;
+    if !(200..300).contains(&target.status) {
         return Err(AuthorityError::new(
             502,
-            "github_redirect_rejected",
-            "GitHub API redirect was rejected.",
+            "github_asset_download_failed",
+            "GitHub asset download failed.",
         ));
     }
-    Ok(response)
+    Ok(target)
+}
+
+async fn github_api_call<H: AuthorityHost>(
+    host: &H,
+    call: GitHubApiCall<'_>,
+) -> Result<GitHubCallResult> {
+    let GitHubApiCall { method, accept, .. } = call;
+    let response = send_github_request(host, call.into_request()).await?;
+    let followed_redirect = response.status == 302 && method == "GET";
+    let response = if followed_redirect {
+        follow_asset_redirect(host, &response, accept).await?
+    } else {
+        reject_redirect(response)?
+    };
+    Ok(GitHubCallResult {
+        response,
+        followed_redirect,
+    })
 }
 
 fn parse_json_body(response: &HttpResponse) -> Option<Value> {
@@ -920,20 +1039,33 @@ fn validate_relative_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_body(body: Option<&Value>) -> Result<()> {
-    if let Some(value) = body {
-        let size = serde_json::to_vec(value)
-            .map(|bytes| bytes.len())
-            .map_err(|_| invalid("Invalid GitHub API request body."))?;
-        if size > MAX_BODY_BYTES {
-            return Err(AuthorityError::new(
-                413,
-                "payload_too_large",
-                "GitHub API request body exceeds the limit.",
-            ));
-        }
+fn build_api_response(
+    result: GitHubCallResult,
+    binary_requested: bool,
+) -> Result<GithubAuthorityApiRes> {
+    let GitHubCallResult {
+        response,
+        followed_redirect,
+    } = result;
+    let binary_success = binary_requested && (200..300).contains(&response.status);
+    if binary_success && !followed_redirect && is_json_content_type(&response.headers) {
+        return Err(AuthorityError::new(
+            502,
+            "github_binary_not_negotiated",
+            "GitHub API returned JSON metadata instead of the requested binary asset.",
+        ));
     }
-    Ok(())
+    let (body, body_base64) = if binary_success || is_binary_content_type(&response.headers) {
+        (None, Some(response.body))
+    } else {
+        ((!response.body.is_empty()).then_some(response.body), None)
+    };
+    Ok(GithubAuthorityApiRes {
+        status: response.status,
+        headers: Db::filtered_api_headers(&response.headers),
+        body,
+        body_base64,
+    })
 }
 
 pub(crate) async fn api_request<H: AuthorityHost>(
@@ -944,23 +1076,22 @@ pub(crate) async fn api_request<H: AuthorityHost>(
     required_expected(req.expected_generation, req.expected_policy_revision)?;
     let method = validate_method(&req.method)?;
     validate_relative_path(&req.relative_path)?;
-    validate_body(req.body.as_ref())?;
+    let accept = normalize_accept(req.accept.as_deref())?;
+    let body = serialize_body(req.body.as_ref())?;
     let row = db.load()?;
     check_expected(&row, req.expected_generation, req.expected_policy_revision)?;
     let token = active_token(host, db).await?;
-    let response = github_call(
-        host,
+    let call = GitHubApiCall {
         method,
-        &req.relative_path,
-        Some(&token),
-        req.body.as_ref(),
+        relative_path: &req.relative_path,
+        token: Some(&token),
+        body,
+        accept: &accept,
+    };
+    build_api_response(
+        github_api_call(host, call).await?,
+        accept_wants_binary(&accept),
     )
-    .await?;
-    Ok(GithubAuthorityApiRes {
-        status: response.status,
-        headers: Db::filtered_api_headers(&response.headers),
-        body: (!response.body.is_empty()).then_some(response.body),
-    })
 }
 
 pub(crate) async fn upstream_auth<H: AuthorityHost>(

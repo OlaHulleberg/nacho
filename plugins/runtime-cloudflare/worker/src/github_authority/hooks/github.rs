@@ -25,6 +25,7 @@ impl<H: AuthorityHost> Client<'_, H> {
     async fn request(&self, method: &str, suffix: &str, body: Option<Value>) -> Result<Value> {
         let change = self.change;
         let req = GithubAuthorityApiReq {
+            accept: None,
             method: method.into(),
             relative_path: format!("/repos/{}/hooks{suffix}", change.repository),
             body,
