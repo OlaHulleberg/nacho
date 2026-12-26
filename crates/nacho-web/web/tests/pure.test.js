@@ -5,6 +5,18 @@ import { parseInline } from "../markdown.js";
 import { applyThemePatch, contrastRatio, paletteToCssVars } from "../theme.js";
 import { icon, sanitizeSvg } from "../icons.js";
 import { atlasHoldDelay, nextChange } from "../render/content.js";
+import { effectiveGridColumns } from "../render/layout.js";
+
+test("grid: two columns collapse on phones and fit on tablets", () => {
+  assert.equal(effectiveGridColumns(2, 390), 1);
+  assert.equal(effectiveGridColumns(2, 640), 2);
+});
+
+test("grid: three columns step down one at a time", () => {
+  assert.equal(effectiveGridColumns(3, 500), 1);
+  assert.equal(effectiveGridColumns(3, 640), 2);
+  assert.equal(effectiveGridColumns(3, 900), 3);
+});
 
 test("markdown: inline emphasis, code, links and unsafe urls", () => {
   assert.deepEqual(parseInline("a **b** `c` ~~d~~"), [

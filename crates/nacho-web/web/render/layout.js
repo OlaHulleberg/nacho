@@ -269,7 +269,7 @@ export function initialSplitRatio(pct) {
  */
 export function effectiveGridColumns(columns, viewportWidth) {
   const count = Math.max(1, columns);
-  return viewportWidth / count < GRID_MIN_CELL ? 1 : count;
+  return Math.max(1, Math.min(count, Math.floor(viewportWidth / GRID_MIN_CELL)));
 }
 
 /**
