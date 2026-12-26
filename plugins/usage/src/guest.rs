@@ -12,7 +12,9 @@ struct WasmHost {
 }
 
 #[derive(Default)]
-struct UsagePlugin;
+struct UsagePlugin {
+    updates: crate::updates::RecordUpdates,
+}
 
 impl Host for WasmHost {
     fn call<'a>(
@@ -74,15 +76,15 @@ impl NachoPlugin for UsagePlugin {
     ) -> Result<Payload, PluginError> {
         let value = request_json(&input)?;
         let host = WasmHost { ctx };
-        let output =
-            poll_once(api::dispatch(&host, service, method, value))?.map_err(plugin_error)?;
+        let output = poll_once(api::dispatch(&host, &self.updates, service, method, value))?
+            .map_err(plugin_error)?;
         Payload::json(&output)
     }
 
     fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
         let value = request_json(&data)?;
         let host = WasmHost { ctx };
-        poll_once(api::on_event(&host, topic, value))?.map_err(plugin_error)
+        poll_once(api::on_event(&host, &self.updates, topic, value))?.map_err(plugin_error)
     }
 }
 

@@ -58,9 +58,9 @@ fn limits_heading(data: &UsageRenderData<'_>) -> UiNode {
             service: nacho_contracts::services::USAGE.to_owned(),
             plugin_id: ID.to_owned(),
             action_id: "refresh".to_owned(),
-            payload: json!({ "force": true }),
+            payload: json!({ "force": true, "defer": true }),
             field_ids: Vec::new(),
-            disabled: false,
+            disabled: refreshing,
             loading: refreshing,
         });
     }
@@ -138,9 +138,9 @@ fn empty_limits_state(data: &UsageRenderData<'_>) -> UiNode {
                 service: nacho_contracts::services::USAGE.to_owned(),
                 plugin_id: ID.to_owned(),
                 action_id: "refresh".to_owned(),
-                payload: json!({ "force": true }),
+                payload: json!({ "force": true, "defer": true }),
                 field_ids: Vec::new(),
-                disabled: false,
+                disabled: refreshing,
                 loading: refreshing,
             }],
         ),

@@ -8,7 +8,7 @@ use nacho_contracts::providers::ProviderStateRes;
 use nacho_contracts::services;
 use nacho_contracts::timer::{CancelOwnerTimersReq, ScheduleTimerReq};
 use nacho_contracts::topics;
-use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSlotUpdatedEvent, UiSurface};
+use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSurface};
 use nacho_contracts::usage::{
     READ_USAGE_LIMITS_METHOD, ReadUsageLimitsReq, UsageLimitSnapshot, UsageLimitsRes, UsageRecord,
 };
@@ -21,6 +21,7 @@ use crate::manifest::{
 use crate::math;
 use crate::render::{self, UsageRenderData};
 use crate::store::{self, CachedLimits, UsagePeriod, UsageTab, UsageViewState};
+use crate::updates::{RecordUpdates, emit_slot_updated, emit_usage_updated};
 
 const LIMITS_AUTO_REFRESH_TTL_MS: u64 = 5 * 60 * 1_000;
 const DEFER_REFRESH_DELAY_MS: u64 = 0;
@@ -66,13 +67,13 @@ pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
 
 pub(crate) async fn on_event<H: Host>(
     host: &H,
+    updates: &RecordUpdates,
     topic: &str,
     data: Value,
 ) -> Result<(), HostError> {
     if topic == topics::USAGE_RECORDED {
         if let Ok(record) = serde_json::from_value::<UsageRecord>(data) {
-            store::append_record(host, record).await?;
-            notify_usage_view(host).await;
+            updates.recorded(host, record).await?;
         }
         return Ok(());
     }
@@ -88,19 +89,26 @@ pub(crate) async fn on_event<H: Host>(
                 .unwrap_or(false),
         };
         let silent = data.get("auto").and_then(Value::as_bool).unwrap_or(true);
-        let _ = perform_refresh_limits(host, &req, silent).await;
+        if perform_refresh_limits(host, &req, silent).await.is_err() {
+            finish_refresh_error(host, silent).await?;
+        }
         return Ok(());
     }
     if topic == topics::USAGE_UPDATED
         && data.get("origin").and_then(Value::as_str) != Some(ID)
     {
-        emit_slot_updated(host).await;
+        if data["replayed"] == true && data["session_id"].is_string() {
+            updates.invalidate(host).await;
+        } else {
+            emit_slot_updated(host).await;
+        }
     }
     Ok(())
 }
 
 pub(crate) async fn dispatch<H: Host>(
     host: &H,
+    updates: &RecordUpdates,
     service: &str,
     method: &str,
     input: Value,
@@ -122,9 +130,7 @@ pub(crate) async fn dispatch<H: Host>(
             })
         }
         "record_usage" => {
-            let rec: UsageRecord = decode(input)?;
-            store::append_record(host, rec).await?;
-            notify_usage_view(host).await;
+            updates.recorded(host, decode(input)?).await?;
             Ok(json!({ "ok": true }))
         }
         "get_summary" => get_summary_rpc(host).await,
@@ -161,7 +167,11 @@ async fn render_ui<H: Host>(host: &H) -> Result<Value, HostError> {
         );
         (labels, envs, summary)
     };
-    let filtered_snapshots = filter_snapshots(&cached_limits.snapshots, &state);
+    let mut filtered_snapshots = cached_limits.snapshots;
+    filtered_snapshots.retain(|s| {
+        state.env_filter.as_ref().is_none_or(|env| s.host_id == *env)
+            && state.provider_filter.as_ref().is_none_or(|p| s.source_id == *p)
+    });
     let root = render::render_page(&UsageRenderData {
         state: &state,
         snapshots: &filtered_snapshots,
@@ -255,10 +265,6 @@ async fn action_set_tab<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
     let mut state = store::load_state(host).await;
     state.tab = tab;
     store::save_state(host, &state).await?;
-    if tab == UsageTab::Limits {
-        let cached_limits = store::load_limits(host).await;
-        maybe_schedule_open_limits_refresh(host, &mut state, &cached_limits, now_ms()).await;
-    }
     emit_slot_updated(host).await;
     Ok(ok_res(json!({ "tab": tab })))
 }
@@ -330,7 +336,11 @@ async fn schedule_limits_refresh_timer<H: Host>(
     auto: bool,
 ) -> bool {
     let req = ScheduleTimerReq {
-        timer_id: Some(REFRESH_LIMITS_TOPIC.to_owned()),
+        timer_id: Some(if auto {
+            REFRESH_LIMITS_TOPIC.to_owned()
+        } else {
+            format!("{REFRESH_LIMITS_TOPIC}.manual")
+        }),
         delay_ms: DEFER_REFRESH_DELAY_MS,
         topic: REFRESH_LIMITS_TOPIC.to_owned(),
         payload: json!({
@@ -354,9 +364,13 @@ async fn maybe_schedule_open_limits_refresh<H: Host>(
     if !auto_refresh_due(state, cached, now) {
         return;
     }
-    if schedule_limits_refresh_timer(host, None, true, true).await {
-        state.auto_refreshed_at_ms = Some(now);
-        state.refreshing_since_ms = Some(now);
+    let previous = state.clone();
+    state.auto_refreshed_at_ms = Some(now);
+    state.refreshing_since_ms = Some(now);
+    if store::save_state(host, state).await.is_err() {
+        *state = previous;
+    } else if !schedule_limits_refresh_timer(host, None, true, true).await {
+        *state = previous;
         let _ = store::save_state(host, state).await;
     }
 }
@@ -377,6 +391,22 @@ async fn action_refresh<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
             .and_then(Value::as_bool)
             .unwrap_or(true),
     };
+    if is_deferred_refresh(payload) && req.harness_id.is_none() {
+        let mut state = store::load_state(host).await;
+        let now = now_ms();
+        if state.is_refreshing(now) {
+            return Ok(ok_res(json!({ "refreshing": true })));
+        }
+        state.refreshing_since_ms = Some(now);
+        state.auto_refreshed_at_ms = Some(now);
+        state.status_message = None;
+        state.status_is_error = false;
+        store::save_state(host, &state).await?;
+        if schedule_limits_refresh_timer(host, None, req.force, false).await {
+            emit_slot_updated(host).await;
+            return Ok(ok_res(json!({ "refreshing": true })));
+        }
+    }
     let res = perform_refresh_limits(host, &req, false).await?;
     Ok(ok_res(json!({ "snapshots": res.snapshots.len() })))
 }
@@ -429,7 +459,8 @@ async fn perform_refresh_limits<H: Host>(
             state.status_message = None;
             state.status_is_error = false;
             store::save_state(host, &state).await?;
-            notify_usage_view(host).await;
+            emit_slot_updated(host).await;
+            emit_usage_updated(host).await;
             Ok(UsageLimitsRes {
                 snapshots: incoming,
             })
@@ -770,28 +801,6 @@ fn collect_env_options(records: &[UsageRecord], snapshots: &[UsageLimitSnapshot]
     set.into_iter().collect()
 }
 
-fn filter_snapshots(
-    snapshots: &[UsageLimitSnapshot],
-    state: &UsageViewState,
-) -> Vec<UsageLimitSnapshot> {
-    snapshots
-        .iter()
-        .filter(|s| {
-            state
-                .env_filter
-                .as_deref()
-                .is_none_or(|env| s.host_id == env)
-        })
-        .filter(|s| {
-            state
-                .provider_filter
-                .as_deref()
-                .is_none_or(|p| s.source_id == p)
-        })
-        .cloned()
-        .collect()
-}
-
 fn filter_records(records: &[UsageRecord], state: &UsageViewState) -> Vec<UsageRecord> {
     records
         .iter()
@@ -809,26 +818,6 @@ fn filter_records(records: &[UsageRecord], state: &UsageViewState) -> Vec<UsageR
         })
         .cloned()
         .collect()
-}
-
-async fn notify_usage_view<H: Host>(host: &H) {
-    emit_slot_updated(host).await;
-    let _ = host
-        .emit(topics::USAGE_UPDATED, json!({ "origin": ID }))
-        .await;
-}
-
-async fn emit_slot_updated<H: Host>(host: &H) {
-    let event = UiSlotUpdatedEvent {
-        plugin_id: Some(ID.to_owned()),
-        surface_id: Some("nacho.ui.shell.window-root".to_owned()),
-        slot_id: Some(VIEW_SLOT.to_owned()),
-        session_id: None,
-        kind: Some("usage_updated".to_owned()),
-    };
-    if let Ok(payload) = serde_json::to_value(&event) {
-        let _ = host.emit(topics::UI_SLOT_UPDATED, payload).await;
-    }
 }
 
 fn ok_res(data: Value) -> UiActionRes {

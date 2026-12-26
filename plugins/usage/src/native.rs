@@ -10,12 +10,14 @@ use crate::manifest::{ID, PROVIDES, REFRESH_LIMITS_TOPIC, REQUIRES, VERSION};
 
 pub struct UsageNativePlugin {
     ctx: Mutex<Option<Context>>,
+    updates: crate::updates::RecordUpdates,
 }
 
 impl UsageNativePlugin {
     pub fn new() -> Self {
         Self {
             ctx: Mutex::new(None),
+            updates: crate::updates::RecordUpdates::default(),
         }
     }
 
@@ -122,7 +124,7 @@ impl PluginInstance for UsageNativePlugin {
             let ctx = self.context()?;
             let host = ContextHost { ctx };
             let value = request_json(&input)?;
-            let output = api::dispatch(&host, service, method, value)
+            let output = api::dispatch(&host, &self.updates, service, method, value)
                 .await
                 .map_err(kernel_error)?;
             Payload::json(&output)
@@ -138,7 +140,7 @@ impl PluginInstance for UsageNativePlugin {
             let ctx = self.context()?;
             let host = ContextHost { ctx };
             let value = request_json(&data)?;
-            api::on_event(&host, topic, value)
+            api::on_event(&host, &self.updates, topic, value)
                 .await
                 .map_err(kernel_error)
         })
