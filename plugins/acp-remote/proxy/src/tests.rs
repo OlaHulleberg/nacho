@@ -435,6 +435,7 @@ mod compaction;
 mod events;
 #[cfg(unix)]
 mod interactions;
+mod mcp_long_command;
 #[cfg(unix)]
 mod prompt_steering;
 mod questions;

@@ -207,6 +207,20 @@ async fn append_model_notices(kernel: &Kernel, session_id: &str, reply: &mut Val
     }
 }
 
+fn standard_tool_structured(res: &InvokeToolRes, ok: bool) -> Value {
+    let mut structured = json!({"ok": ok, "summary": res.summary});
+    if let Some(code) = res.exit_code {
+        structured["exit_code"] = json!(code);
+    }
+    if let Some(backend) = &res.backend_used {
+        structured["backend_used"] = json!(backend);
+    }
+    if let Some(pending) = &res.pending {
+        structured["pending"] = json!(pending);
+    }
+    structured
+}
+
 async fn invoke_standard_tool(
     kernel: &Kernel,
     session_id: &str,
@@ -237,13 +251,14 @@ async fn invoke_standard_tool(
     let text = tool_reply_text(&res);
     let ok = res.ok && res.pending.is_none();
     let result_val = serde_json::to_value(&res).unwrap_or_else(|_| json!({ "ok": ok }));
+    let structured = standard_tool_structured(&res, ok);
     let mut content = vec![json!({ "type": "text", "text": text })];
     if ok {
         content.extend(res.images.into_iter().map(|image| {
             json!({ "type": "image", "mimeType": image.mime_type, "data": image.data_base64 })
         }));
     }
-    let reply = json!({ "content": content, "isError": !ok });
+    let reply = json!({ "content": content, "isError": !ok, "structuredContent": structured });
     Ok((reply, ok, result_val))
 }
 
@@ -437,4 +452,21 @@ fn mcp_tool_error(message: &str) -> Value {
         "content": [{ "type": "text", "text": message }],
         "isError": true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_keeps_exit_status_without_copying_output() -> Result<(), serde_json::Error> {
+        let res = serde_json::from_value(json!({
+            "ok": false, "summary": "failed", "output": "stderr", "exit_code": 7
+        }))?;
+        assert_eq!(
+            standard_tool_structured(&res, false),
+            json!({"ok": false, "summary": "failed", "exit_code": 7})
+        );
+        Ok(())
+    }
 }

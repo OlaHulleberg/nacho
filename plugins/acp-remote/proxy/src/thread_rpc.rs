@@ -219,7 +219,7 @@ fn bind_rpc_mcp_route(
     }
     let route_id = proc.mcp_route_id.as_deref()?;
     let mcp = req.mcp.as_ref()?;
-    Some(state.bind_mcp_route(route_id, mcp.clone()))
+    Some(state.bind_mcp_route(route_id, &req.session_id, mcp.clone()))
 }
 
 pub(crate) fn rpc_match_key(req: &AcpProxyTurnReq, mcp: Option<&AcpMcpBinding>) -> String {

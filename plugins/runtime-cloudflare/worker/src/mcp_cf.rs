@@ -237,13 +237,14 @@ async fn invoke_standard_tool(
     let text = tool_reply_text(&res);
     let ok = res.ok && res.pending.is_none();
     let result_val = serde_json::to_value(&res).unwrap_or_else(|_| json!({ "ok": ok }));
+    let structured = crate::mcp_reply::standard_tool_structured(&res, ok);
     let mut content = vec![json!({ "type": "text", "text": text })];
     if ok {
         content.extend(res.images.into_iter().map(|image| {
             json!({ "type": "image", "mimeType": image.mime_type, "data": image.data_base64 })
         }));
     }
-    let reply = json!({ "content": content, "isError": !ok });
+    let reply = json!({ "content": content, "isError": !ok, "structuredContent": structured });
     Ok((reply, ok, result_val))
 }
 
