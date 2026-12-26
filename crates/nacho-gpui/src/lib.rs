@@ -24,8 +24,10 @@ mod suggest;
 mod theme;
 mod titlebar;
 mod trackpad;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "host")]
 mod transport;
+#[cfg(feature = "host")]
+pub use transport::{UiTransport, recovery_notice};
 mod ui_renderer;
 #[cfg(feature = "desktop")]
 mod voice;

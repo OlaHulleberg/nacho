@@ -63,6 +63,10 @@ pub trait UiBackend: Send + Sync + 'static {
         }
     }
 
+    fn updates(&self) -> Option<watch::Receiver<u64>> {
+        None
+    }
+
     fn window_activity(&self) -> Option<watch::Receiver<bool>> {
         None
     }

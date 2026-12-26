@@ -77,8 +77,10 @@ fn mount(cx: &mut TestAppContext) -> (Entity<Phone>, &mut VisualTestContext) {
             payload: json!({}),
         };
         assert!(backend.dispatch_ui_action(&action).await.unwrap().ok);
-        if let UiTransport::InProcess { kernel } = &backend {
-            kernel.drain_events().await;
+        match &backend {
+            UiTransport::InProcess { kernel } => kernel.drain_events().await,
+            #[cfg(feature = "desktop")]
+            UiTransport::Remote { .. } => unreachable!(),
         }
         backend
     })));

@@ -11,6 +11,8 @@ use std::fmt;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Credentials {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
     pub origin: String,
     pub token: String,
 }

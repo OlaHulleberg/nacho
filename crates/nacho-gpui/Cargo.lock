@@ -5157,6 +5157,7 @@ dependencies = [
  "nacho-web-search-tavily",
  "reqwest 0.13.5",
  "rpc-acp",
+ "rquickjs-sys",
  "rusqlite",
  "rustix",
  "rustls",
@@ -5350,7 +5351,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.76"
+version = "0.1.77"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -7603,6 +7604,7 @@ version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a0204d8d85764c3e52c58764a91cfcd962d4f3eeb7cba6f37f570e86d4c3a940"
 dependencies = [
+ "bindgen",
  "cc",
 ]
 
@@ -9776,6 +9778,7 @@ dependencies = [
  "itertools 0.14.0",
  "log",
  "object",
+ "pulley-interpreter",
  "smallvec",
  "target-lexicon",
  "wasmparser",

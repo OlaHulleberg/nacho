@@ -1,12 +1,19 @@
 use std::fmt;
+#[cfg(feature = "desktop")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(feature = "desktop")]
 use nacho_contracts::protocol::{RpcRequest, RpcResponse};
+#[cfg(feature = "desktop")]
 use reqwest::{RequestBuilder, Url};
+#[cfg(feature = "desktop")]
 use serde::Serialize;
+#[cfg(feature = "desktop")]
 use serde::de::DeserializeOwned;
+#[cfg(feature = "desktop")]
 use serde_json::Value;
 
+#[cfg(feature = "desktop")]
 use super::EndpointKind;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +57,7 @@ impl From<nacho_kernel::KernelError> for ClientError {
     }
 }
 
+#[cfg(feature = "desktop")]
 pub(super) fn http_url(raw: &str) -> Option<Url> {
     let mut url = Url::parse(raw).ok()?;
     match url.scheme() {
@@ -60,18 +68,21 @@ pub(super) fn http_url(raw: &str) -> Option<Url> {
     Some(url)
 }
 
+#[cfg(feature = "desktop")]
 pub struct NachoClient {
     pub(super) http: reqwest::Client,
     next_id: AtomicU64,
     bearer: Option<(Url, String)>,
 }
 
+#[cfg(feature = "desktop")]
 impl Default for NachoClient {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(feature = "desktop")]
 impl NachoClient {
     pub fn new() -> Self {
         Self { http: reqwest::Client::new(), next_id: AtomicU64::new(1), bearer: None }
@@ -115,6 +126,7 @@ impl NachoClient {
     }
 }
 
+#[cfg(feature = "desktop")]
 pub async fn send_json<R: DeserializeOwned>(request: RequestBuilder) -> Result<R, ClientError> {
     let response = request.send().await?;
     let status = response.status();
@@ -125,6 +137,7 @@ pub async fn send_json<R: DeserializeOwned>(request: RequestBuilder) -> Result<R
     Ok(serde_json::from_str(&body)?)
 }
 
+#[cfg(feature = "desktop")]
 pub fn build_rpc_request(id: u64, method: &str, params: Value) -> RpcRequest {
     RpcRequest {
         jsonrpc: "2.0".to_owned(),
@@ -134,6 +147,7 @@ pub fn build_rpc_request(id: u64, method: &str, params: Value) -> RpcRequest {
     }
 }
 
+#[cfg(feature = "desktop")]
 pub fn parse_rpc_response<T: DeserializeOwned>(resp: RpcResponse) -> Result<T, ClientError> {
     if let Some(err) = resp.error {
         return Err(ClientError::Rpc { code: err.code, message: err.message });

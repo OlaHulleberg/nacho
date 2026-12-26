@@ -166,6 +166,10 @@ pub(super) async fn event(
         Some("closed") if key == TURN => turn::closed(host, c, watch, data).await?,
         Some("closed") => {
             store::delete(host, NAMESPACE, "watch:account").await;
+            if data["status"] == 401 {
+                api::report_http_status(host, c, 401).await;
+                return Ok(());
+            }
             timers::schedule_pull(host, c).await;
             if data["code"] != 4001
                 && !matches!(data["status"].as_u64(), Some(401 | 403 | 404 | 426))

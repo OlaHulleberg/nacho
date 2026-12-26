@@ -157,6 +157,7 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
                     | "confirm_deploy"
                     | "reconnect_existing"
                     | "sign_out"
+                    | "adopt_device"
             ) {
                 Some(self.sync_lock.lock().await)
             } else {
@@ -174,10 +175,10 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
                 return Ok(update_out);
             }
             let session_to_clear = session_for_invalidation(method, &value);
-            let clear_all = method == "sign_out" || method == "sleep_all";
+            let clear_all = matches!(method, "adopt_device" | "sign_out" | "sleep_all");
             let host = ContextHost { ctx };
-            let local_ui = api::local_ui(caller.is_host(), &input.content_type);
-            let output = api::dispatch(&host, service, method, value, local_ui)
+            let caller = api::caller(caller.is_host(), &input.content_type);
+            let output = api::dispatch(&host, service, method, value, caller)
                 .await
                 .map_err(kernel_error)?;
             if clear_all {

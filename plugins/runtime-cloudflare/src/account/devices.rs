@@ -17,7 +17,7 @@ pub(super) struct List {
     devices: Vec<Device>,
 }
 
-fn valid_device_id(id: &str) -> bool {
+pub(crate) fn valid_device_id(id: &str) -> bool {
     id.strip_prefix("dev_").is_some_and(|s| {
         !s.is_empty()
             && s.len() <= 128

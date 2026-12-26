@@ -9,7 +9,7 @@ Do not use `/releases/latest` for Android. Creation and updates explicitly set `
 
 ## Compatibility gate
 
-This integration is a draft, not a release candidate. Before signing, verify the target Worker advertises `device_ui_v1` and complete the [shared renderer and paired-device acceptance checks](../packaging/android/README.md#parity-checks-and-limits). API 6 alone is insufficient. The APK workflow does not deploy the Worker. Verification of the superseded standalone Android chat client does not count toward this gate.
+This integration is a draft, not a release candidate. Before signing, verify the target Worker advertises `account_sync_v1` and complete the [shared renderer and paired-device acceptance checks](../packaging/android/README.md#parity-checks-and-limits). API 6 alone is insufficient. Exercise legacy credential migration, offline warm boot, sign-out, authenticated revocation and the APK self-updater. Older APKs still need `device_ui_v1`. The APK workflow does not deploy the Worker. Verification of the superseded standalone Android chat client does not count toward this gate.
 
 ## Before the first release
 

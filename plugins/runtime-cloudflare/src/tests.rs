@@ -440,7 +440,7 @@ fn with_shell(responses: Vec<Value>) -> FakeHost {
 }
 
 fn dispatch(host: &FakeHost, method: &str, input: Value) -> Result<Value, HostError> {
-    block_on(api::dispatch(host, SERVICE, method, input, false))
+    block_on(api::dispatch(host, SERVICE, method, input, api::caller(true, "")))
 }
 
 #[test]

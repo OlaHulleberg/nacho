@@ -101,6 +101,7 @@ pub fn default_host_dispatch_policy() -> DispatchPolicy {
 
 fn runtime_prefix_policy(mut policy: DispatchPolicy) -> DispatchPolicy {
     for method in [
+        "adopt_device",
         "pool_operation",
         "sync_now",
         "discover_account",

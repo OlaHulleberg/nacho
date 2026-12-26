@@ -95,7 +95,7 @@ impl Bootstrap {
     pub(super) fn sign_out(&self, origin: &str, cx: &mut Context<Self>) -> impl IntoElement {
         pane("logout").child(heading("Sign out of Nacho?").flex_none())
             .child(origin.to_owned())
-            .child(note("Signing out removes this phone’s saved login. Cloud threads and running turns are not deleted. Revoke the device separately on desktop."))
+            .child(note("Signing out removes this phone’s saved login, local threads and files. Cloud threads and running turns are not deleted. Revoke the device separately on desktop."))
             .child(button("Sign out",true,cx,Self::logout))
             .child(button("Cancel",false,cx,Self::back))
     }

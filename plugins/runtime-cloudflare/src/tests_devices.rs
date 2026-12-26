@@ -14,7 +14,7 @@ fn action() -> Value {
 }
 
 fn pair(host: &FakeHost, input: Value, caller_host: bool, mime: &str) -> Value {
-    let local = api::local_ui(caller_host, mime);
+    let local = api::caller(caller_host, mime);
     block_on(api::dispatch(host, SERVICE, "ui_action", input, local)).unwrap()
 }
 
@@ -44,8 +44,7 @@ fn fixture() -> FakeHost {
         shell_ok(&worker.to_string()),
         shell_ok(PRIVATE),
     ]);
-    let health =
-        json!({"ok":true,"worker_api":6,"capabilities":["account_sync_v1","device_ui_v1"]});
+    let health = json!({"ok":true,"worker_api":6,"capabilities":["account_sync_v1"]});
     let rows = json!({"devices":[device("dev_test",true)]});
     host.http_responses
         .lock()
@@ -79,7 +78,13 @@ fn no_upload(host: &FakeHost, reason: &str) {
             .iter()
             .all(|req| req["method"] == "GET")
     );
-    assert!(host.trace.lock().unwrap().is_empty());
+    assert!(
+        host.trace
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(topic, _)| topic == crate::manifest::DEVICE_UNAUTHORIZED_TOPIC)
+    );
 }
 
 #[test]
@@ -194,7 +199,7 @@ fn old_health_failed_authorization_and_revoked_devices_cannot_pair() {
         (
             0,
             200,
-            json!({"ok":true,"worker_api":6,"capabilities":["account_sync_v1"]}),
+            json!({"ok":true,"worker_api":6,"capabilities":["device_ui_v1"]}),
             "Update",
         ),
         (1, 401, json!(PRIVATE), "active device"),
@@ -229,7 +234,13 @@ fn cli_failures_do_not_return_an_image_or_cli_output() {
         });
         denied(pair(&host, action(), true, LOCAL), reason);
         assert_eq!(host.shell_requests().len(), index + 1);
-        assert!(host.trace.lock().unwrap().is_empty());
+        assert!(
+            host.trace
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(topic, _)| topic == crate::manifest::DEVICE_UNAUTHORIZED_TOPIC)
+        );
     }
 }
 
@@ -338,7 +349,13 @@ fn check_privacy(host: &FakeHost, result: &Value, code: &Value) {
     ] {
         assert!(!result.to_string().contains(secret));
     }
-    assert!(host.trace.lock().unwrap().is_empty());
+    assert!(
+        host.trace
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(topic, _)| topic == crate::manifest::DEVICE_UNAUTHORIZED_TOPIC)
+    );
     assert!(host.ui_actions.lock().unwrap().is_empty());
     assert!(host.appended_events.lock().unwrap().is_empty());
     assert_eq!(host.store.lock().unwrap().len(), 1);
@@ -380,4 +397,210 @@ fn list_and_revoke_only_forward_device_metadata_and_do_not_require_cli() {
     let body: Value = serde_json::from_str(requests[1]["body"].as_str().unwrap()).unwrap();
     assert!(body == json!({"device_id":"dev_old"}));
     assert!(host.shell_requests().is_empty());
+}
+
+fn adoption() -> Value {
+    json!({"worker_url":"https://Cloud.Example/","api_token":format!("ndev_{}", "b".repeat(64)), "device_id":"dev_phone"})
+}
+
+fn healthy() -> Value {
+    http(
+        200,
+        json!({"ok":true,"worker_api":6,"capabilities":["account_sync_v1"]}),
+    )
+}
+
+#[test]
+fn adoption_is_host_only_even_through_ui_action() {
+    let host = FakeHost::default();
+    let caller = api::caller(false, LOCAL);
+    let err = block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "adopt_device",
+        adoption(),
+        caller,
+    ))
+    .unwrap_err();
+    assert_eq!(err.code, "forbidden_caller");
+    let mut forged = action();
+    forged["action_id"] = json!("adopt_device");
+    forged["payload"] = adoption();
+    let _ = dispatch(&host, "ui_action", forged);
+    assert!(host.http_requests().is_empty());
+    assert!(host.config().is_none());
+}
+
+#[test]
+fn adoption_validates_before_network() {
+    let host = FakeHost::default();
+    for url in [
+        "http://a.example",
+        "https://127.0.0.1",
+        "https://a",
+        "https://a.localhost",
+        "https://a.internal",
+        "https://a.example:0",
+        "https://a.example/path",
+        "https://a.example?",
+        "https://a.example#",
+        "https://x@a.example",
+        "https://bad-.example",
+    ] {
+        let mut input = adoption();
+        input["worker_url"] = json!(url);
+        assert_eq!(
+            dispatch(&host, "adopt_device", input).unwrap_err().code,
+            "invalid_device"
+        );
+    }
+    for key in ["api_token", "device_id"] {
+        let mut input = adoption();
+        input[key] = json!("ndev_invalid");
+        assert_eq!(
+            dispatch(&host, "adopt_device", input).unwrap_err().code,
+            "invalid_device"
+        );
+    }
+    assert!(host.http_requests().is_empty());
+}
+
+#[test]
+fn adoption_enrolls_and_preserves_config_on_transient_initial_sync() {
+    for legacy in [true, false] {
+        let host = FakeHost::default();
+        let mut input = adoption();
+        if legacy {
+            input["device_id"] = Value::Null;
+            host.http_responses
+                .lock()
+                .unwrap()
+                .push_back(http(200, json!({"devices":[device("dev_phone",true)]})));
+        }
+        host.http_responses
+            .lock()
+            .unwrap()
+            .extend([healthy(), http(503, json!(PRIVATE))]);
+        let result = dispatch(&host, "adopt_device", input.clone()).unwrap();
+        assert_eq!(result["device_id"], "dev_phone");
+        assert_eq!(result["ok"], true);
+        assert!(result["sync"].is_null() && result["sync_error"].is_string());
+        assert!(!result.to_string().contains("ndev_"));
+        let config = host.config().unwrap();
+        assert_eq!(
+            config.deployment_id.as_deref(),
+            Some("https://cloud.example")
+        );
+        assert_eq!(
+            host.stored("service.runtimes", "default"),
+            Some(json!("cloudflare"))
+        );
+        let first = &host.http_requests()[0];
+        assert_eq!(
+            first["headers"]["authorization"],
+            format!("Bearer {}", input["api_token"].as_str().unwrap())
+        );
+        let path = if legacy { "/sync/devices" } else { "/health" };
+        assert_eq!(first["url"], format!("https://cloud.example{path}"));
+    }
+}
+
+#[test]
+fn adoption_failure_does_not_leave_credentials() {
+    for (responses, legacy, code) in [
+        (vec![http(401, Value::Null)], false, "device_unauthorized"),
+        (vec![http(401, Value::Null)], true, "device_unauthorized"),
+        (vec![http(403, Value::Null)], true, "permission"),
+        (vec![], true, "network"),
+        (
+            vec![http(
+                200,
+                json!({"devices":[device("dev_a",true),device("dev_b",true)]}),
+            )],
+            true,
+            "invalid_device",
+        ),
+        (
+            vec![http(
+                200,
+                json!({"ok":true,"worker_api":6,"capabilities":[]}),
+            )],
+            false,
+            "worker_upgrade",
+        ),
+        (
+            vec![healthy(), http(401, Value::Null)],
+            false,
+            "device_unauthorized",
+        ),
+    ] {
+        let host = FakeHost::default();
+        host.http_responses.lock().unwrap().extend(responses);
+        let mut input = adoption();
+        if legacy {
+            input["device_id"] = Value::Null;
+        }
+        assert_eq!(
+            dispatch(&host, "adopt_device", input).unwrap_err().code,
+            code
+        );
+        assert!(host.config().is_none());
+    }
+}
+
+#[test]
+fn sign_out_only_defaults_to_registered_local() {
+    for local in [false, true] {
+        let host = with_config();
+        if local {
+            host.register(json!({"target":{"id":"local"}})).unwrap();
+        }
+        dispatch(&host, "sign_out", json!({})).unwrap();
+        assert_eq!(
+            host.stored("service.runtimes", "default"),
+            local.then(|| json!("local"))
+        );
+        assert!(host.trace.lock().unwrap().contains(&(
+            crate::manifest::SIGNED_OUT_TOPIC.into(),
+            json!({"device_id":"dev_test","worker_url":worker_url()})
+        )));
+    }
+}
+
+#[test]
+fn only_matching_enrolled_401_revokes() {
+    let host = with_config();
+    for status in [403, 500, 200] {
+        block_on(api::report_http_status(&host, &config(), status));
+    }
+    let mut stale = config();
+    stale.worker_url.push('x');
+    block_on(api::report_http_status(&host, &stale, 401));
+    stale = config();
+    stale.device_id = Some("dev_other".into());
+    block_on(api::report_http_status(&host, &stale, 401));
+    stale = config();
+    stale.api_token = None;
+    block_on(api::report_http_status(&host, &stale, 401));
+    host.http_responses
+        .lock()
+        .unwrap()
+        .extend([http(401, Value::Null), http(401, Value::Null)]);
+    block_on(crate::account::send(&host, &config(), "/sync/enroll", None)).unwrap();
+    assert!(host.trace.lock().unwrap().is_empty());
+    let err = block_on(crate::account::request(
+        &host,
+        &config(),
+        "/sync/devices",
+        None,
+    ))
+    .unwrap_err();
+    assert_eq!(err.code, "device_unauthorized");
+    assert_eq!(
+        *host.trace.lock().unwrap(),
+        vec![(
+            crate::manifest::DEVICE_UNAUTHORIZED_TOPIC.into(),
+            json!({"device_id":"dev_test","worker_url":worker_url()})
+        )]
+    );
 }
