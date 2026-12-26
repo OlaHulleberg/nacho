@@ -255,3 +255,21 @@ fn release_keeps_unsent_steer_and_holds_unconfirmed_in_flight_steer() {
     assert_eq!(inflight_item.mode, FollowUpMode::Hold);
     assert_eq!(inflight_item.delivery, FollowUpDelivery::Unconfirmed);
 }
+
+#[test]
+fn failed_attachment_resolution_declines_external_steer_without_leaving_it_in_flight() {
+    let host = SteerHost::new(true);
+    seed_external_turn(&host, 42);
+    let op = json!({"op":"add","mode":"steer","content":"read","attachments":[{
+        "id":"att_missing","name":"file.zip","size_bytes":3,"mime_type":"application/zip"
+    }]});
+    let result = block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "followups_apply",
+        json!({"session_id":"session","op":op}),
+    ));
+    assert_eq!(result.unwrap_err().code, "attachment_failed");
+    assert_eq!(host.steer_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(list(&host).items[0].delivery, FollowUpDelivery::Declined);
+}

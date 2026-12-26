@@ -273,6 +273,11 @@ impl NachoSessionDo {
         sql: worker::SqlStorage,
         restoring: bool,
     ) {
+        plugins.push(Arc::new(crate::input_files::FileStore::new(
+            self.env.clone(),
+            self.state.id().to_string(),
+            crate::output_ticket::Tickets::new(&self.state, self.origin.clone()),
+        )));
         plugins.extend(ui_plugins());
         plugins.push(Arc::new(DecisionsNativePlugin::new()));
         plugins.push(Arc::new(crate::decisions_bridge::DecisionsBridgePlugin::new(

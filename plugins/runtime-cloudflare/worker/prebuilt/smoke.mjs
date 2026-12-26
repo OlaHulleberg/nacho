@@ -98,6 +98,35 @@ if (config.env.NACHO_STORAGE) {
   await exerciseLeases(config, randomUUID());
 }
 
+async function exerciseInputs(request, session_id) {
+  const partBytes = 5 * 1024 * 1024;
+  const bytes = Buffer.alloc(2 * partBytes + 73, Buffer.from([0x50, 0x4b, 0, 0xff, 0x80]));
+  const file = {id: "att_archive", name: "example.zip", mime_type: "application/octet-stream", size_bytes: bytes.length};
+  const input = {session_id, file, bytes_base64: "!!!!"};
+  const rejected = await request("attachments", input, 500);
+  assert.match(rejected.error, /attachment/i);
+  if (!config.env.NACHO_STORAGE) return;
+  let pending = null;
+  for (let offset = 0; offset < bytes.length; offset += partBytes) {
+    const bytes_base64 = bytes.subarray(offset, offset + partBytes).toString("base64");
+    const receipt = await request("attachments", {session_id, file, pending, bytes_base64});
+    if (offset + partBytes >= bytes.length) {
+      assert.deepEqual(receipt.complete, file);
+    } else {
+      pending = receipt.continue;
+      assert.equal(pending.etags.length, 1 + offset / partBytes);
+    }
+  }
+  const bucket = await mf.getR2Bucket("NACHO_STORAGE");
+  const {objects} = await bucket.list({prefix: "nacho/inputs/v1/"});
+  assert.equal(objects.length, 1);
+  const object = await bucket.get(objects[0].key);
+  assert.deepEqual(JSON.parse(object.customMetadata.attachment), file);
+  const hash = value => createHash("sha256").update(value).digest("hex");
+  assert.equal(hash(Buffer.from(await object.arrayBuffer())), hash(bytes));
+  await request("service/service.file_store/resolve_for_session", {session_id, id: file.id}, 403);
+}
+
 async function exerciseWorkspace(headers) {
   const session = "manifest";
   const request = async (action, body, status = 200) => {
@@ -133,6 +162,7 @@ async function exerciseWorkspace(headers) {
   assert.deepEqual(await snapshot(), {a:"abc",b:"ü"});
   await exerciseIsolateReuse(request, session);
   await request("service/service.session/create_session", {id: session});
+  await exerciseInputs(request, session);
   const attached = await request("service/service.tools/invoke", {
     session_id: session, tool_name: "attach_file", arguments: {path: "b"},
   });
@@ -206,6 +236,7 @@ async function exerciseWorkspace(headers) {
   if (config.env.NACHO_STORAGE) {
     const bucket = await mf.getR2Bucket("NACHO_STORAGE");
     assert.equal((await bucket.list({prefix: "nacho/outputs/v1/"})).objects.length, 0);
+    assert.equal((await bucket.list({prefix: "nacho/inputs/v1/"})).objects.length, 0);
     assert.equal((await mf.dispatchFetch(retained.download_url)).status, 404);
   }
   const gone = await mf.dispatchFetch("http://localhost/sessions/manifest/service/service.tools/read_attachment", {
