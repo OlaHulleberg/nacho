@@ -409,3 +409,123 @@ fn cancelling_a_subtree_never_enqueues_mail_for_its_cancelled_parent() {
     assert!(run(store::list_pending_parents(&host)).unwrap().is_empty());
     assert!(host.run_turns.lock().unwrap().is_empty());
 }
+
+#[test]
+fn mid_turn_failure_commits_delivery_while_turn_busy_rearms() {
+    let host = FakeHost::with_executor();
+    let parent = "crash-parent";
+    host.provider_fail_sessions
+        .lock()
+        .unwrap()
+        .insert(parent.into());
+    let first = invoke(&host, parent, "delegate_task", json!({"task":"Work"}));
+    flush(&host);
+    let task_id = first["task"]["task_id"].as_str().unwrap();
+    let stored = run(store::load_task(&host, task_id)).unwrap().unwrap();
+    assert!(stored.delivered);
+    assert!(
+        run(store::load_pending_wakeups(&host, parent))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        run(tasks::recover_pending(&host)).unwrap()["wakeups_retried"],
+        0
+    );
+
+    let busy_parent = "busy-parent";
+    host.fail_sessions
+        .lock()
+        .unwrap()
+        .insert(busy_parent.into());
+    let second = invoke(&host, busy_parent, "delegate_task", json!({"task":"Retry"}));
+    flush(&host);
+    let busy_id = second["task"]["task_id"].as_str().unwrap();
+    let busy_task = run(store::load_task(&host, busy_id)).unwrap().unwrap();
+    assert!(!busy_task.delivered);
+    assert_eq!(
+        run(store::load_pending_wakeups(&host, busy_parent))
+            .unwrap()
+            .len(),
+        1
+    );
+    host.fail_sessions.lock().unwrap().clear();
+    assert_eq!(
+        run(tasks::recover_pending(&host)).unwrap()["wakeups_retried"],
+        1
+    );
+    flush(&host);
+    let delivered = run(store::load_task(&host, busy_id)).unwrap().unwrap();
+    assert!(delivered.delivered);
+    assert!(
+        run(store::load_pending_wakeups(&host, busy_parent))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn read_thread_redacts_large_inline_base64_payloads() {
+    let host = FakeHost::with_executor();
+    host.insert_session(SessionMeta {
+        id: "media-thread".into(),
+        title: "Screenshots".into(),
+        title_source: Default::default(),
+        parent_session_id: None,
+        forked_from_seq: None,
+        kind: SessionKind::Thread,
+        archived: false,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    });
+    let big = "A".repeat(2048);
+    let small = "tiny-base64";
+    host.append_event(json!({
+        "session_id": "media-thread",
+        "kind": "tool_result",
+        "payload": {
+            "content": "screenshot captured",
+            "data_base64": big,
+            "nested": [{ "bytes_base64": "B".repeat(2048), "small": { "data_base64": small } }]
+        }
+    }));
+    let res = run(crate::threads::read_thread(
+        &host,
+        ReadThreadReq {
+            thread_id: "media-thread".into(),
+            after_seq: 0,
+            limit: Some(10),
+        },
+    ))
+    .unwrap();
+    let payload = &res.events[0].payload;
+    assert_eq!(payload["content"], "screenshot captured");
+    assert_eq!(payload["data_base64"], "[omitted data_base64: 2048 bytes]");
+    assert_eq!(
+        payload["nested"][0]["bytes_base64"],
+        "[omitted bytes_base64: 2048 bytes]"
+    );
+    assert_eq!(payload["nested"][0]["small"]["data_base64"], small);
+}
+
+#[test]
+fn latest_summary_requests_bounded_tail_and_local_turn_hook_is_used() {
+    let host = FakeHost::with_executor();
+    *host.use_local_turn.lock().unwrap() = true;
+    let launched = invoke(
+        &host,
+        "root",
+        "launch_thread",
+        json!({"title":"Local","message":"Ping"}),
+    );
+    let session_id = launched["session"]["id"].as_str().unwrap();
+    flush(&host);
+    assert_eq!(host.local_turns.lock().unwrap().len(), 1);
+    assert_eq!(host.local_turns.lock().unwrap()[0].session_id, session_id);
+    let summary = run(crate::runtime::latest_summary(&host, session_id));
+    assert_eq!(summary.as_deref(), Some("Handled: Ping"));
+    let reqs = host.get_events_requests.lock().unwrap();
+    let last = reqs.last().unwrap();
+    assert_eq!(last["limit"], 64);
+    assert_eq!(last["before_seq"], i64::MAX as u64);
+}

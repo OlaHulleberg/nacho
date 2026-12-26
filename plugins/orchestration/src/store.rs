@@ -378,6 +378,17 @@ pub(crate) async fn mark_delivered(
     update_flag(host, key, task.updated_seq, "delivered", true).await
 }
 
+pub(crate) async fn unmark_delivered(
+    host: &impl Host,
+    task: &DelegatedTask,
+) -> Result<bool, HostError> {
+    let key = KvGetReq {
+        namespace: NAMESPACE_TASKS.to_owned(),
+        key: task.task_id.clone(),
+    };
+    update_flag(host, key, task.updated_seq, "delivered", false).await
+}
+
 pub(crate) async fn list_pending_parents<H: Host>(host: &H) -> Result<Vec<String>, HostError> {
     let req = KvListReq {
         namespace: NAMESPACE_PENDING.to_owned(),

@@ -65,6 +65,13 @@ pub(crate) trait Host: Sync {
         false
     }
 
+    fn run_local_turn<'a>(
+        &'a self,
+        _request: nacho_contracts::agent::RunTurnReq,
+    ) -> Option<HostFuture<'a, Result<nacho_contracts::agent::TurnRes, HostError>>> {
+        None
+    }
+
     fn sleep_ms<'a>(&'a self, _ms: u64) -> HostFuture<'a, ()> {
         Box::pin(async {})
     }

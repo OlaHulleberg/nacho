@@ -18,6 +18,12 @@ pub trait BackgroundExecutor: Send + Sync + 'static {
     fn spawn(&self, fut: BoxFuture<'static, ()>);
     fn sleep_ms(&self, ms: u64) -> BoxFuture<'static, ()>;
     fn now_ms(&self) -> u64;
+    fn run_local_turn(
+        &self,
+        _request: nacho_contracts::agent::RunTurnReq,
+    ) -> Option<BoxFuture<'static, Result<nacho_contracts::agent::TurnRes, KernelError>>> {
+        None
+    }
 }
 
 pub trait PeerThreads: Send + Sync + 'static {
@@ -206,6 +212,14 @@ impl Host for ContextHost {
             let _ = (service, method, input);
             false
         }
+    }
+
+    fn run_local_turn<'a>(
+        &'a self,
+        request: nacho_contracts::agent::RunTurnReq,
+    ) -> Option<HostFuture<'a, Result<nacho_contracts::agent::TurnRes, HostError>>> {
+        let fut = self.executor.as_ref()?.run_local_turn(request)?;
+        Some(Box::pin(async move { fut.await.map_err(host_error) }))
     }
 
     fn sleep_ms<'a>(&'a self, ms: u64) -> HostFuture<'a, ()> {

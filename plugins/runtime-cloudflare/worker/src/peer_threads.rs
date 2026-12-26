@@ -710,7 +710,7 @@ async fn handle_read(
         after_seq: req.after_seq,
         limit: Some(req.limit.unwrap_or(50).min(200)),
     };
-    let events_res: GetEventsRes = kernel
+    let mut events_res: GetEventsRes = kernel
         .call_service(
             services::SESSION,
             "get_events",
@@ -718,6 +718,7 @@ async fn handle_read(
         )
         .await?
         .parse_json()?;
+    nacho_orchestration::sanitize_thread_events(&mut events_res.events);
     let running = turns
         .turn_status(kernel, &req.thread_id)
         .await
@@ -947,11 +948,12 @@ async fn handle_wait(ctx: &InternalContext<'_>, mut req: WaitThreadReq) -> Resul
 
 #[cfg(target_arch = "wasm32")]
 async fn latest_event_summary(kernel: &Kernel, session_id: &str) -> Option<String> {
-    let req = GetEventsReq {
-        session_id: session_id.to_owned(),
-        after_seq: 0,
-        limit: None,
-    };
+    let req = json!({
+        "session_id": session_id,
+        "after_seq": 0,
+        "before_seq": i64::MAX as u64,
+        "limit": 64,
+    });
     let payload = Payload::json(&req).ok()?;
     let res: GetEventsRes = kernel
         .call_service(services::SESSION, "get_events", payload)
