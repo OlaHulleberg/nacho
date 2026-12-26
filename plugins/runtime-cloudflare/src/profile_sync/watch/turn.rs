@@ -274,7 +274,14 @@ pub(crate) async fn busy(host: &impl Host, c: &CloudflareConfig, id: &str) {
     {
         watch.stop(host, TURN).await;
     }
-    let running = json!({"owner":"remote","running":true,"step":0});
+    let mut running = json!({"owner":"remote","running":true,"step":0});
+    if let Ok(old) = status(host, id).await
+        && let Some(detail) = old["detail"]
+            .as_str()
+            .filter(|text| *text != "Starting in Cloud..." && *text != "Resuming in Cloud...")
+    {
+        running["detail"] = json!(detail);
+    }
     let _ = store::put(host, "loop_status", id, &running).await;
     let _ = reconcile(host, c).await;
     let _ = emit_pull(host).await;

@@ -123,18 +123,23 @@ pub(crate) fn build_history(
         plan: &plan,
         providers,
         now_ms: sub.now_ms,
+        settled: !running,
     };
     let mut nodes = render_events(events, ctx, running);
     if !files.is_empty() {
         nodes.push(changed_files(files));
     }
-    let exec_targets = events
-        .iter()
-        .filter(|e| e.kind == "tool_call" && !tools.duplicate_calls.contains(&e.seq))
-        .filter(|e| !tools::is_bound_mcp_wrapper(e))
-        .filter(|e| tools.result(e).is_none() && execution::is_exec(tool_name(e)))
-        .map(|e| (event_call_id(e).to_owned(), execution::card_id(e)))
-        .collect();
+    let exec_targets = if running {
+        events
+            .iter()
+            .filter(|e| e.kind == "tool_call" && !tools.duplicate_calls.contains(&e.seq))
+            .filter(|e| !tools::is_bound_mcp_wrapper(e))
+            .filter(|e| tools.result(e).is_none() && execution::is_exec(tool_name(e)))
+            .map(|e| (event_call_id(e).to_owned(), execution::card_id(e)))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
     let (started_ms, tool_activity) = if running {
         live_turn(events, &tools)
     } else {
@@ -186,8 +191,8 @@ fn render_events(events: &[SessionEvent], ctx: ToolRunCtx<'_>, running: bool) ->
     };
     let mut turns = events.chunk_by(|_, next| next.kind != "user_message").peekable();
     while let Some(turn) = turns.next() {
-        let settled = !running || turns.peek().is_some();
-        state.render_turn(turn, events, settled);
+        state.ctx.settled = !running || turns.peek().is_some();
+        state.render_turn(turn, events);
     }
     state.nodes
 }
@@ -203,7 +208,7 @@ struct EventRenderState<'a> {
 }
 
 impl<'a> EventRenderState<'a> {
-    fn render_turn(&mut self, turn: &'a [SessionEvent], events: &[SessionEvent], settled: bool) {
+    fn render_turn(&mut self, turn: &'a [SessionEvent], events: &[SessionEvent]) {
         let terminal = turns::terminal(turn);
         let activity = activity::Activity::collect(turn);
         let mut reply_at = None;
@@ -246,22 +251,37 @@ impl<'a> EventRenderState<'a> {
                     }
                 }
                 "cancelled" | "empty_response" | "error" => {
-                    self.flush_tools();
-                    reply_at.get_or_insert(self.turn_items.len());
-                    let note = match event.kind.as_str() {
-                        "cancelled" => cancelled_note(),
-                        "empty_response" => empty_response_note(event),
-                        _ => error_note(event, retry_source(events, event.seq).is_some()),
-                    };
-                    self.turn_items.push(stamp(event, note));
+                    self.record_note(event, events, &mut reply_at);
                 }
                 _ => {}
             }
         }
         self.flush_tools();
-        turns::finish(&mut self.turn_items, turn, terminal, reply_at, settled);
+        turns::finish(
+            &mut self.turn_items,
+            turn,
+            terminal,
+            reply_at,
+            self.ctx.settled,
+        );
         self.attachments = attachments::Outputs::default();
         flush_assistant_turn(&mut self.turn_items, &mut self.nodes);
+    }
+
+    fn record_note(
+        &mut self,
+        event: &'a SessionEvent,
+        events: &[SessionEvent],
+        reply_at: &mut Option<usize>,
+    ) {
+        self.flush_tools();
+        reply_at.get_or_insert(self.turn_items.len());
+        let note = match event.kind.as_str() {
+            "cancelled" => cancelled_note(),
+            "empty_response" => empty_response_note(event),
+            _ => error_note(event, retry_source(events, event.seq).is_some()),
+        };
+        self.turn_items.push(stamp(event, note));
     }
 
     fn record_response(
@@ -341,6 +361,7 @@ struct ToolRunCtx<'a> {
     plan: &'a subagents::GroupPlan,
     providers: &'a ProvidersView,
     now_ms: u64,
+    settled: bool,
 }
 
 fn flush_tool_run(
@@ -398,7 +419,7 @@ fn build_tool_rows(
             }
             Some(_) => {}
             None => {
-                rows.push(tool_call(event, ctx.tools));
+                rows.push(tool_call(event, ctx.tools, ctx.settled));
                 push_tool_images(&[event], ctx.tools, &mut rows);
             }
         }
@@ -424,9 +445,9 @@ fn web_run_end(batch: &[&SessionEvent], start: usize, ctx: &ToolRunCtx<'_>) -> u
 fn push_web_rows(run: &[&SessionEvent], ctx: &ToolRunCtx<'_>, rows: &mut Vec<UiNode>) {
     match run {
         [] => return,
-        [call] => rows.push(tool_call(call, ctx.tools)),
+        [call] => rows.push(tool_call(call, ctx.tools, ctx.settled)),
         [first, ..] => {
-            let card = web::group(run, ctx.tools);
+            let card = web::group(run, ctx.tools, ctx.settled);
             rows.push(timestamps::group(first, run.iter().copied(), card));
         }
     }
@@ -513,9 +534,9 @@ fn push_file_rows(
         .collect();
     match group.as_slice() {
         [] => return,
-        [call] => rows.push(tool_call(call, ctx.tools)),
+        [call] => rows.push(tool_call(call, ctx.tools, ctx.settled)),
         [first, ..] => {
-            let card = file_group(&group, ctx.tools, kind);
+            let card = file_group(&group, ctx.tools, kind, ctx.settled);
             rows.push(timestamps::group(first, group.iter().copied(), card));
         }
     }
@@ -540,18 +561,23 @@ struct FileGroupStats {
 }
 
 impl FileGroupStats {
-    fn collect(group: &[&SessionEvent], tools: &ToolIndex) -> Self {
+    fn collect(group: &[&SessionEvent], tools: &ToolIndex, settled: bool) -> Self {
         let mut stats = Self::default();
         for event in group {
-            stats.record(event, tools);
+            stats.record(event, tools, settled);
         }
         stats
     }
 
-    fn record(&mut self, event: &SessionEvent, tools: &ToolIndex) {
+    fn record(&mut self, event: &SessionEvent, tools: &ToolIndex, settled: bool) {
         let result = tools.result(event);
         match result {
-            None if self.status == GroupStatus::Complete => self.status = GroupStatus::Running,
+            None if settled && self.status != GroupStatus::Failed => {
+                self.status = GroupStatus::Stopped
+            }
+            None if !settled && self.status == GroupStatus::Complete => {
+                self.status = GroupStatus::Running
+            }
             None => {}
             Some(item) => {
                 if !is_ok(item) {
@@ -574,13 +600,18 @@ impl FileGroupStats {
     }
 }
 
-fn file_group(group: &[&SessionEvent], tools: &ToolIndex, kind: FileKind) -> UiNode {
-    let stats = FileGroupStats::collect(group, tools);
+fn file_group(
+    group: &[&SessionEvent],
+    tools: &ToolIndex,
+    kind: FileKind,
+    settled: bool,
+) -> UiNode {
+    let stats = FileGroupStats::collect(group, tools, settled);
     let id = group.first().map_or_else(
         || "tool-rw-group-group".to_owned(),
         |e| tools.ui_id(e, "tool-rw-group"),
     );
-    let children = group.iter().map(|e| tool_call(e, tools)).collect();
+    let children = group.iter().map(|e| tool_call(e, tools, settled)).collect();
     let subtitle = (!stats.names.is_empty()).then(|| summarize_names(&stats.names));
     let tone = if stats.status == GroupStatus::Failed {
         UiTone::Danger

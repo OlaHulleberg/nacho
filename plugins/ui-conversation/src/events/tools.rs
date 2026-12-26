@@ -7,7 +7,7 @@ use crate::nodes::{self, Action};
 use super::tool_icons::{self, Icon};
 use super::{ToolIndex, ToolResult, execution, web};
 
-pub(super) fn tool_call(event: &SessionEvent, tools: &ToolIndex) -> UiNode {
+pub(super) fn tool_call(event: &SessionEvent, tools: &ToolIndex, settled: bool) -> UiNode {
     let revised = revised_call(event, tools);
     let event = revised.as_ref().unwrap_or(event);
     let result = tools.result(event);
@@ -46,11 +46,11 @@ pub(super) fn tool_call(event: &SessionEvent, tools: &ToolIndex) -> UiNode {
         id: id.clone(),
         title,
         subtitle,
-        trailing: Some(tool_trailing(name, result)),
+        trailing: Some(tool_trailing(name, result, settled)),
         icon: Some(icon.svg()),
         tone,
         default_open: false,
-        live: result.is_none(),
+        live: !settled && result.is_none(),
         children,
     };
     let collapsible = super::stamp(event, collapsible);
@@ -366,9 +366,13 @@ fn tool_subtitle(
     item.file_path.clone()
 }
 
-fn tool_trailing(name: &str, result: Option<&ToolResult>) -> String {
+fn tool_trailing(name: &str, result: Option<&ToolResult>, settled: bool) -> String {
     let Some(item) = result else {
-        return "running".to_owned();
+        return if settled {
+            "stopped".to_owned()
+        } else {
+            "running".to_owned()
+        };
     };
     if item.stopped {
         return "stopped".into();

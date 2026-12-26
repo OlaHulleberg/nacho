@@ -1420,9 +1420,14 @@ async fn read_prompt_stream(
         };
         let line = match next {
             Ok(line) => line,
-            Err(AcpReplyErr::Cancelled) => return Ok(cancel_prompt(io, ext_id, target_id).await),
+            Err(AcpReplyErr::Cancelled) => {
+                return Ok(cancel_prompt(io, ext_id, steering.active_id(target_id)).await);
+            }
             Err(err @ AcpReplyErr::Authentication) => return Err(err.into_attempt_err()),
             Err(AcpReplyErr::Fatal(msg) | AcpReplyErr::Server(msg)) => {
+                if let Some(reply) = steering.prior_reply() {
+                    return Ok(io.events.take_turn().finish(io.tx, ext_id, &reply));
+                }
                 return io
                     .events
                     .take_turn()
@@ -1433,6 +1438,9 @@ async fn read_prompt_stream(
         let Ok(val) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        if val.get("method").is_some() && io.events.tree.owns(&val, ext_id) {
+            steering.observe_progress(&mut target_id, &val);
+        }
         if handle_agent_request(io, &val, false)
             .await
             .map_err(AttemptErr::Final)?

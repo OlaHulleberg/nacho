@@ -108,14 +108,14 @@ pub(super) fn body(
     }]
 }
 
-pub(super) fn group(events: &[&SessionEvent], tools: &ToolIndex) -> UiNode {
+pub(super) fn group(events: &[&SessionEvent], tools: &ToolIndex, settled: bool) -> UiNode {
     let mut stats = WebGroupStats::default();
     let mut children = Vec::with_capacity(events.len());
     for event in events {
         let revised = tools::revised_call(event, tools);
         let effective = revised.as_ref().unwrap_or(event);
-        stats.record(effective, tools.result(event));
-        children.push(tools::tool_call(event, tools));
+        stats.record(effective, tools.result(event), settled);
+        children.push(tools::tool_call(event, tools, settled));
     }
     let id = events.first().map_or_else(
         || "tool-web-group".to_owned(),
@@ -151,9 +151,14 @@ struct WebGroupStats {
 }
 
 impl WebGroupStats {
-    fn record(&mut self, event: &SessionEvent, result: Option<&ToolResult>) {
+    fn record(&mut self, event: &SessionEvent, result: Option<&ToolResult>, settled: bool) {
         match result {
-            None if self.status == GroupStatus::Complete => self.status = GroupStatus::Running,
+            None if settled && self.status != GroupStatus::Failed => {
+                self.status = GroupStatus::Stopped
+            }
+            None if !settled && self.status == GroupStatus::Complete => {
+                self.status = GroupStatus::Running
+            }
             None => {}
             Some(item) => {
                 if !is_ok(item) {

@@ -145,11 +145,56 @@ finish(original)
 }
 
 #[tokio::test]
+async fn handoff_with_usage_confirms_on_progress_and_continues() {
+    let script = r#"
+second = followup("one")
+finish(original, usage=dict(inputTokens=20,outputTokens=5))
+text("After")
+finish(second, usage=dict(inputTokens=30,outputTokens=10))
+"#;
+    let events = exercise(AcpSteering::SupersedingPrompt, false, script, &["one"]).await;
+    assert_eq!(events, ["Before", "one:true", "After", "BeforeAfter"]);
+}
+
+#[tokio::test]
+async fn handoff_with_usage_confirms_on_direct_second_reply() {
+    let script = r#"
+second = followup("one")
+finish(original, usage=dict(inputTokens=20,outputTokens=5))
+finish(second, usage=dict(inputTokens=30,outputTokens=10))
+"#;
+    let events = exercise(AcpSteering::SupersedingPrompt, false, script, &["one"]).await;
+    assert_eq!(events, ["Before", "one:true", "Before"]);
+}
+
+#[tokio::test]
+async fn handoff_with_usage_followed_by_error_declines_and_keeps_original() {
+    let script = r#"
+second = followup("one")
+finish(original, usage=dict(inputTokens=20,outputTokens=5))
+send(id=second, error=dict(code=-32603,message="Busy"))
+"#;
+    let events = exercise(AcpSteering::SupersedingPrompt, false, script, &["one"]).await;
+    assert_eq!(events, ["Before", "one:false", "Before"]);
+}
+
+#[tokio::test]
+async fn reordered_replies_with_usage_on_original_still_confirm_handoff() {
+    let script = r#"
+second = followup("one")
+finish(second, usage=dict(inputTokens=30,outputTokens=10))
+text("After")
+finish(original, usage=dict(inputTokens=20,outputTokens=5))
+"#;
+    let events = exercise(AcpSteering::SupersedingPrompt, false, script, &["one"]).await;
+    assert_eq!(events, ["Before", "After", "one:true", "BeforeAfter"]);
+}
+
+#[tokio::test]
 async fn final_usage_racing_a_steer_is_not_a_delivery_receipt() {
     let script = r#"
 followup("one")
 finish(original, usage=dict(inputTokens=20,outputTokens=5))
-next(sys.stdin)
 "#;
     let events = exercise(AcpSteering::SupersedingPrompt, false, script, &["one"]).await;
     assert_eq!(events, ["Before", "Before"]);
