@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::Command;
 
 use super::*;
-use crate::attachment_upload::PendingUpload;
+use crate::attachment_upload::{PendingUpload, UploadResult};
 use nacho_contracts::file_store::MAX_INLINE_IMAGE_BYTES;
 
 const ZIP: &str = "UEsDBBQAAAAAAAAAIQAwccWzBAAAAAQAAAAIAAAAZGF0YS5iaW7/AIABUEsBAhQDFAAAAAAAAAAhADBxxbMEAAAABAAAAAgAAAAAAAAAAAAAAIABAAAAAGRhdGEuYmluUEsFBgAAAAABAAEANgAAACoAAAAAAA==";
@@ -23,6 +23,16 @@ fn part(name: &str, bytes: &[u8]) -> UploadPart {
         bytes_base64: STANDARD.encode(bytes),
         pending: None,
     }
+}
+
+#[test]
+fn completion_receipt_confirms_the_reference_without_echoing_bytes() {
+    let upload = part("example.zip", &STANDARD.decode(ZIP).unwrap());
+    let result = UploadResult::Complete(upload.file.clone());
+    assert_eq!(
+        serde_json::to_value(result).unwrap(),
+        serde_json::json!({"complete":upload.file})
+    );
 }
 
 #[test]

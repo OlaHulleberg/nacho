@@ -1,5 +1,19 @@
 use super::*;
 
+impl FakeHost {
+    pub(super) fn file_store(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        match method {
+            "get_meta" => self
+                .files
+                .get(input["id"].as_str().unwrap())
+                .cloned()
+                .ok_or_else(|| HostError::new("not_found", "missing attachment")),
+            "read_bytes" => Ok(json!({"bytes_base64":"/wA=", "size_bytes":2})),
+            _ => Err(HostError::new("unknown", "unknown file store method")),
+        }
+    }
+}
+
 fn remote() -> (FakeHost, Value, Value) {
     let mut host = FakeHost::default();
     register(

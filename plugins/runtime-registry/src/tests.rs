@@ -33,14 +33,7 @@ impl FakeHost {
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
             (services::STORAGE, "kv_list") => self.kv_list(input),
             (services::KERNEL_CONTROL, "status") => self.kernel_status(),
-            (services::FILE_STORE, "get_meta") => self
-                .files
-                .get(input["id"].as_str().unwrap())
-                .cloned()
-                .ok_or_else(|| HostError::new("not_found", "missing attachment")),
-            (services::FILE_STORE, "read_bytes") => {
-                Ok(json!({"bytes_base64":"/wA=", "size_bytes":2}))
-            }
+            (services::FILE_STORE, _) => self.file_store(method, input),
             ("service.runtime.echo", _) => Ok(input),
             ("service.runtime.remote", "pool_operation") => Ok(input),
             ("service.runtime.remote", "run_turn" | "resume") => {
