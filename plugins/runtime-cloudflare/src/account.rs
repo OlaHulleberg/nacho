@@ -71,7 +71,7 @@ pub(crate) async fn send(
 }
 
 fn unauthorized() -> HostError {
-    HostError::new("device_unauthorized", "Device access expired or revoked.")
+    HostError::new("device_unauthorized", "Device access expired or revoked (HTTP 401).")
 }
 
 pub(crate) async fn request(
