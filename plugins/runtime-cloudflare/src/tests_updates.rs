@@ -250,9 +250,7 @@ fn finish_requests(host: &FakeHost) -> Vec<Value> {
                 .is_some_and(|url| url.ends_with("/pool/deploy-lease"))
                 && request["method"] == "POST"
         })
-        .filter_map(|request| {
-            serde_json::from_str::<Value>(request["body"].as_str()?).ok()
-        })
+        .filter_map(|request| serde_json::from_str::<Value>(request["body"].as_str()?).ok())
         .collect()
 }
 
@@ -287,21 +285,21 @@ fn cloud_updates_acquires_lease_deploys_and_finishes_verified() {
     assert_eq!(requests[0]["target_build_id"], "build-2");
     assert_eq!(requests[0]["target_sequence"], 2);
     assert_eq!(requests[0]["interactive"], false);
-    assert_eq!(requests[0]["wait_ms"], 15_000);
-    assert!(requests[0]["device_name"]
-        .as_str()
-        .is_some_and(|name| !name.is_empty()));
+    assert_eq!(requests[0]["wait_ms"], 0);
+    assert!(
+        requests[0]["device_name"]
+            .as_str()
+            .is_some_and(|name| !name.is_empty())
+    );
     assert_eq!(requests[1]["action"], "finish");
     assert_eq!(requests[1]["lease_id"], 7);
     assert_eq!(requests[1]["outcome"], "verified");
-    assert!(
-        host.http_requests()
-            .iter()
-            .all(|request| !request["url"]
-                .as_str()
-                .unwrap_or_default()
-                .ends_with("/pool/busy"))
-    );
+    assert!(host.http_requests().iter().all(|request| {
+        !request["url"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with("/pool/busy")
+    }));
 }
 
 fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
@@ -337,4 +335,58 @@ fn host_without_shell_keeps_ready_worker_and_defers_local_checks() {
         host.last_registered().target.readiness,
         RuntimeReadiness::Ready
     );
+}
+
+#[test]
+fn interactive_busy_worker_uses_pause_lease_when_advertised() {
+    let (sums, index, archive) = lease_bundle();
+    let host = with_shell(vec![
+        identity_response(),
+        shell_ok(""),
+        shell_ok("1.2.0"),
+        shell_ok(""),
+    ]);
+    let mut cfg = cloud_config();
+    let capability = "pause_resume_updates_v1";
+    cfg.observed.as_mut().unwrap().capabilities.push(capability.into());
+    set_config(&host, cfg);
+    *host.active_work.lock().unwrap() = 1;
+    let mut responses = update_prefix(&sums, &index, &archive);
+    let mut health: Value = serde_json::from_str(&health_body(1)).unwrap();
+    health["capabilities"] = json!(["cloud_updates_v1", capability]);
+    responses[3] = http_ok(health);
+    responses.extend([
+        lease_acquire_response(),
+        http_ok(health_body(2)),
+        lease_finish_response("verified"),
+    ]);
+    *host.http_responses.lock().unwrap() = responses.into();
+    let result = block_on(crate::managed::dispatch(
+        &host,
+        "apply",
+        json!({"id":"worker","background":false}),
+    )).unwrap();
+    assert_eq!(result["outcome"], "applied", "{result}");
+    let requests = finish_requests(&host);
+    assert_eq!(requests[0]["pause_active"], true);
+    assert!(requests[1].get("pause_active").is_none());
+}
+
+#[test]
+fn lease_overlay_exposes_controls_only_during_grace() {
+    let host = with_config();
+    set_config(&host, cloud_config());
+    for phase in ["pausing", "updating", "resuming"] {
+        let state = crate::rollout::DeployLeaseState {
+            active_pause_phase: Some(phase.into()),
+            progress: Some(format!("{phase} progress")),
+            ..Default::default()
+        };
+        block_on(crate::rollout::save_deploy_lease(&host, &state)).unwrap();
+        let list = block_on(crate::managed::dispatch(&host, "list", json!({"cached_only":true}))).unwrap();
+        assert_eq!(list[0]["active_pause_phase"], phase);
+        assert_eq!(list[0]["can_force_pause"], phase == "pausing");
+        assert_eq!(list[0]["can_cancel"], phase == "pausing");
+        assert_eq!(list[0]["message"], format!("{phase} progress"));
+    }
 }

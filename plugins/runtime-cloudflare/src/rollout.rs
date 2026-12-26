@@ -69,6 +69,12 @@ pub(crate) struct PendingDeployLease {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DeployLeaseState {
     #[serde(default)]
+    pub active_pause_phase: Option<String>,
+    #[serde(default)]
+    pub progress: Option<String>,
+    #[serde(default)]
+    pub conflicting_turns: Option<u64>,
+    #[serde(default)]
     pub active: Option<DeployLease>,
     #[serde(default)]
     pub pending: Option<PendingDeployLease>,
@@ -87,11 +93,10 @@ pub(crate) enum AcquireOutcome {
 }
 
 pub(crate) fn cloud_updates(config: &CloudflareConfig) -> bool {
-    config.observed.as_ref().is_some_and(|obs| {
-        obs.capabilities
-            .iter()
-            .any(|cap| cap == CLOUD_UPDATES_CAP)
-    })
+    config
+        .observed
+        .as_ref()
+        .is_some_and(|obs| obs.capabilities.iter().any(|cap| cap == CLOUD_UPDATES_CAP))
 }
 
 fn lease_url(config: &CloudflareConfig) -> String {
@@ -124,7 +129,7 @@ pub(crate) fn pending_lease_message(state: &DeployLeaseState, now: i64) -> Optio
         .pending
         .as_ref()
         .filter(|pending| pending.expires_at_ms > now)
-        .map(|_| "Queued — waiting for active turn to finish…".to_owned())
+        .map(|_| "Update deferred while threads are busy.".to_owned())
 }
 
 pub(crate) async fn cached_deploy_lease<H: Host>(host: &H) -> Option<DeployLeaseState> {
@@ -267,14 +272,24 @@ pub(crate) async fn acquire_deploy_lease<H: Host>(
     target: &Target,
     interactive: bool,
 ) -> Result<AcquireOutcome, HostError> {
-    let request = serde_json::json!({
+    let mut request = serde_json::json!({
         "action": "acquire",
         "device_name": local_device_name(host, config).await,
         "target_build_id": target.release.build_id,
         "target_sequence": target.release.sequence,
         "interactive": interactive,
-        "wait_ms": if interactive { 25_000 } else { 15_000 },
+        "wait_ms": 0,
     });
+    if pause_active(
+        interactive,
+        config
+            .observed
+            .as_ref()
+            .map(|o| o.capabilities.as_slice())
+            .unwrap_or_default(),
+    ) {
+        request["pause_active"] = Value::Bool(true);
+    }
     let response = post_lease(host, config, &request).await?;
     let body = serde_json::from_str::<Value>(&response.body).unwrap_or_default();
     save_body_state(host, &body).await;
@@ -539,4 +554,15 @@ impl Record {
         let key = format!("deployment:{}", self.account_id);
         store::put(host, NAMESPACE, &key, self).await
     }
+}
+
+pub(crate) fn pause_active(interactive: bool, caps: &[String]) -> bool {
+    interactive && caps.iter().any(|cap| cap == "pause_resume_updates_v1")
+}
+#[test]
+fn only_interactive_capable_workers_pause() {
+    let caps = ["pause_resume_updates_v1".to_owned()];
+    assert!(pause_active(true, &caps));
+    assert!(!pause_active(false, &caps));
+    assert!(!pause_active(true, &[]));
 }

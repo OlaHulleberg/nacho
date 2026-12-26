@@ -2,11 +2,10 @@ use nacho_kernel::KernelError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::updates::Kv;
+use super::updates::{self,Kv};
 
 pub(crate) const LEASE_TTL_MS: u64 = 360_000;
-pub(crate) const PENDING_TTL_MS: u64 = 45_000;
-const MAX_WAIT_MS: u64 = 25_000;
+
 pub(super) const NAMESPACE: &str = "pool_updates";
 pub(super) const LEASE_KEY: &str = "deploy_lease";
 
@@ -148,20 +147,6 @@ pub(super) fn write_state<S: Kv>(
     store.put(NAMESPACE, LEASE_KEY, &state_json(state))
 }
 
-pub(crate) fn has_active_lease<S: Kv>(store: &S, now: u64) -> bool {
-    read_state(store)
-        .ok()
-        .and_then(|state| state.active)
-        .is_some_and(|lease| lease.expires_at_ms > now)
-}
-
-pub(crate) fn has_pending_lease<S: Kv>(store: &S, now: u64) -> bool {
-    read_state(store)
-        .ok()
-        .and_then(|state| state.pending)
-        .is_some_and(|lease| lease.expires_at_ms > now)
-}
-
 pub(crate) fn has_barrier<S: Kv>(store: &S, now: u64) -> bool {
     let Ok(state) = read_state(store) else {
         return false;
@@ -241,37 +226,6 @@ fn grant_lease(
     (respond(200, body, state), true)
 }
 
-fn queue_pending(
-    state: &mut DeployLeaseState,
-    ctx: &DeployContext<'_>,
-    input: &Value,
-    target_build: &str,
-    target_sequence: u64,
-) -> (LeaseDecision, bool) {
-    let device_name = input["device_name"].as_str().unwrap_or("Unknown device");
-    let replace = state.pending.as_ref().is_none_or(|pending| {
-        pending.expires_at_ms <= ctx.now
-            || pending.device_id == ctx.device_id
-            || target_sequence > pending.target_sequence
-    });
-    if replace {
-        state.pending = Some(PendingDeployLease {
-            device_id: ctx.device_id.to_owned(),
-            device_name: device_name.to_owned(),
-            target_build_id: target_build.to_owned(),
-            target_sequence,
-            requested_at_ms: ctx.now,
-            expires_at_ms: ctx.now + PENDING_TTL_MS,
-        });
-    }
-    let body = json!({
-        "error": "pool_busy",
-        "queued": true,
-        "message": "Queued — waiting for active turn to finish…"
-    });
-    (respond(409, body, state), replace)
-}
-
 fn apply_acquire(
     state: &mut DeployLeaseState,
     ctx: &DeployContext<'_>,
@@ -300,7 +254,14 @@ fn apply_acquire(
         return response;
     }
     if pool_busy {
-        return queue_pending(state, ctx, input, target_build, target_sequence);
+        return (
+            respond(
+                409,
+                json!({"error":"pool_busy","outcome":"deferred_busy","message":"Update deferred while threads are busy."}),
+                state,
+            ),
+            false,
+        );
     }
     grant_lease(state, ctx, input, target_build, target_sequence)
 }
@@ -312,9 +273,10 @@ fn apply_finish(
 ) -> (LeaseDecision, bool) {
     let lease_id = input["lease_id"].as_u64().unwrap_or_default();
     let outcome = input["outcome"].as_str().unwrap_or_default();
-    let matches = state.active.as_ref().is_some_and(|lease| {
-        lease.device_id == ctx.device_id && lease.lease_id == lease_id
-    });
+    let matches = state
+        .active
+        .as_ref()
+        .is_some_and(|lease| lease.device_id == ctx.device_id && lease.lease_id == lease_id);
     if matches && let Some(lease) = state.active.take() {
         if outcome == "verified" {
             state.highest_sequence = state.highest_sequence.max(lease.target_sequence);
@@ -364,30 +326,37 @@ async fn pool_is_busy(runtime: &super::Runtime<'_>, now: u64) -> Result<bool, Ke
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn wait_for_pool_idle(runtime: &super::Runtime<'_>, wait_ms: u64) {
-    use std::time::Duration;
-
-    let deadline = js_sys::Date::now() as u64 + wait_ms.min(MAX_WAIT_MS);
-    loop {
-        let now = js_sys::Date::now() as u64;
-        if now >= deadline {
-            return;
+async fn prepare_worker(
+    runtime: &super::Runtime<'_>,
+    pause: &updates::pause::Context,
+    ctx: &DeployContext<'_>,
+    state: &DeployLeaseState,
+    input: &Value,
+) -> Result<Option<(String, updates::ActiveGuard)>, KernelError> {
+    if input["action"] != "acquire"
+        || input["pause_active"] != true
+        || input["interactive"] != true
+        || updates::current(&pause.sql)?.is_some()
+        || runtime.updates.is_busy()
+        || state.active.is_some()
+        || apply_post(&mut state.clone(), ctx, input, false).0.body["status"] != "acquired"
+    {
+        return Ok(None);
+    }
+    let guard = runtime
+        .updates
+        .begin(updates::UpdateTarget::Worker)
+        .ok_or_else(|| KernelError::plugin("busy", "Update in progress"))?;
+    let id = pause.start(updates::UpdateTarget::Worker).await?;
+    match pause.pause(&id).await {
+        Ok(true) => Ok(Some((id, guard))),
+        Ok(false) => Err(KernelError::plugin("update_cancelled", "Update cancelled.")),
+        Err(e) => {
+            pause.resume_paused_for_update(&id).await?;
+            Err(e)
         }
-        if !pool_is_busy(runtime, now).await.unwrap_or(true) {
-            return;
-        }
-        let remaining = deadline.saturating_sub(now);
-        if runtime.updates.wait_if_blocking(None, false, remaining).await {
-            continue;
-        }
-        if let Some(receiver) = runtime.turn_gate.subscribe_idle(now) {
-            let _ = crate::deadline::within(remaining, receiver).await;
-            continue;
-        }
-        worker::Delay::from(Duration::from_millis(remaining.min(250))).await;
     }
 }
-
 #[cfg(target_arch = "wasm32")]
 async fn evaluate_post(
     runtime: &super::Runtime<'_>,
@@ -396,23 +365,40 @@ async fn evaluate_post(
     device_id: &str,
     input: &Value,
 ) -> Result<(LeaseDecision, bool), KernelError> {
-    let now = js_sys::Date::now() as u64;
-    let pool_busy = if input["action"] == "acquire" {
-        pool_is_busy(runtime, now).await?
-    } else {
-        false
-    };
+    let pause = updates::pause::Context::from_runtime(runtime);
+    let acquire = input["action"] == "acquire";
+    let busy = acquire
+        && (pool_is_busy(runtime, updates::pause::now()).await?
+            || updates::current(sql)?.is_some());
     let mut state = read_state(sql)?;
-    let ctx = DeployContext {
+    let mut ctx = DeployContext {
         build_id: build.0,
         sequence: build.1,
-        now,
+        now: updates::pause::now(),
         device_id,
     };
-    let (decision, changed) = apply_post(&mut state, &ctx, input, pool_busy);
+    let ticket = prepare_worker(runtime, &pause, &ctx, &state, input).await?;
+    if ticket.is_some() {
+        ctx.now = updates::pause::now();
+        state = read_state(sql)?;
+    }
+    let (decision, changed) = apply_post(&mut state, &ctx, input, busy && ticket.is_none());
     if changed {
         write_state(sql, &state)?;
-        let _ = crate::account::notify_pool_changed(runtime.env).await;
+    }
+    if let Some((id, _guard)) = ticket {
+        if let Some(mut a) = updates::current(sql)?.filter(|a| a.update_id == id)
+            && let Some(lease) = decision.body["lease_id"].as_u64()
+        {
+            a.lease_id = Some(lease);
+            a.save(sql)?;
+        } else {
+            pause.resume_paused_for_update(&id).await?;
+        }
+    }
+    if changed {
+        pause.reconcile(false).await?;
+        crate::account::notify_pool_changed(runtime.env).await;
     }
     Ok((decision, changed))
 }
@@ -435,22 +421,7 @@ async fn handle_post(
         .flatten()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "unknown".to_owned());
-    let (mut decision, mut changed) = evaluate_post(runtime, sql, build, &device_id, &input).await?;
-    let wait_ms = input["wait_ms"].as_u64().unwrap_or_default().min(MAX_WAIT_MS);
-    if input["action"] == "acquire"
-        && decision.status == 409
-        && decision.body["queued"] == true
-        && wait_ms > 0
-    {
-        wait_for_pool_idle(runtime, wait_ms).await;
-        let (retry_decision, retry_changed) =
-            evaluate_post(runtime, sql, build, &device_id, &input).await?;
-        decision = retry_decision;
-        changed |= retry_changed;
-    }
-    if changed && !has_barrier(sql, js_sys::Date::now() as u64) {
-        runtime.turn_gate.wake_barrier();
-    }
+    let (decision, _) = evaluate_post(runtime, sql, build, &device_id, &input).await?;
     json_response(&decision.body, decision.status)
 }
 
@@ -471,12 +442,25 @@ pub(super) async fn dispatch(
             let mut state = read_state(&sql)?;
             if reconcile(&mut state, build_id, sequence, now) {
                 write_state(&sql, &state)?;
-                if !has_barrier(&sql, now) {
-                    runtime.turn_gate.wake_barrier();
-                }
                 let _ = crate::account::notify_pool_changed(runtime.env).await;
             }
-            json_response(&state, 200)
+            updates::pause::Context::from_runtime(runtime)
+                .reconcile(false)
+                .await?;
+            let mut value = json!(state);
+            value["conflicting_turns"] = json!(
+                runtime
+                    .turn_gate
+                    .conflicting_turns(&updates::UpdateTarget::Worker, now)
+                    .len()
+            );
+            if let Some(a) =
+                updates::current(&sql)?.filter(|a| a.target == updates::UpdateTarget::Worker)
+            {
+                value["active_pause_phase"] = json!(a.phase);
+                value["progress"] = json!(a.message("Worker"));
+            }
+            json_response(&value, 200)
         }
         "POST" => handle_post(runtime, &sql, (build_id, sequence), req).await,
         _ => json_response(&json!({"error": "not_found"}), 404),
@@ -559,38 +543,46 @@ mod tests {
     }
 
     #[test]
-    fn busy_acquire_queues_pending_barrier_and_promotes_when_idle() {
-        let mut state = DeployLeaseState::default();
-        let ctx = context("cf-1", 1, 1_000, "dev-a");
-        let (decision, changed) =
-            apply_post(&mut state, &ctx, &acquire("Laptop", "cf-2", 2, true), true);
-        assert_eq!(decision.status, 409);
-        assert_eq!(decision.body["error"], "pool_busy");
-        assert_eq!(decision.body["queued"], true);
-        assert!(changed);
-        let pending = state.pending.as_ref().expect("pending lease");
-        assert_eq!(pending.target_build_id, "cf-2");
-        assert_eq!(pending.expires_at_ms, 1_000 + PENDING_TTL_MS);
-
-        let idle_ctx = context("cf-1", 1, 2_000, "dev-a");
-        let (decision, changed) =
-            apply_post(&mut state, &idle_ctx, &acquire("Laptop", "cf-2", 2, true), false);
-        assert_eq!(decision.status, 200);
-        assert_eq!(decision.body["status"], "acquired");
-        assert!(changed);
-        assert!(state.pending.is_none());
-        assert_eq!(state.active.as_ref().unwrap().target_build_id, "cf-2");
+    fn lease_finish_releases_paused_threads_for_every_outcome() {
+        for outcome in ["verified","deploy_failed","health_mismatch"] {
+            let (mut state,id)=granted();
+            let mut active=updates::DurableUpdateState::new(
+                updates::UpdateTarget::Worker,1000,2,"cf-1".into()
+            );
+            active.lease_id=Some(id);
+            active.phase=updates::UpdatePhase::Updating;
+            let ctx=context("cf-1",1,2000,"dev-a");
+            let (decision,changed)=apply_post(&mut state,&ctx,&finish(id,outcome),false);
+            assert!(changed);
+            assert_eq!(decision.status,200);
+            assert!(active.recover(2000,"cf-1",state.active.map(|v|v.lease_id),false));
+            active.begin_resume(3);
+            assert!(!active.blocks(None));
+            assert!(!active.blocks(Some("codex")));
+        }
     }
 
     #[test]
-    fn reconcile_expires_stale_pending_deploy_barrier() {
+    fn busy_background_never_queues() {
         let mut state = DeployLeaseState::default();
-        let ctx = context("cf-1", 1, 1_000, "dev-a");
-        let _ = apply_post(&mut state, &ctx, &acquire("Laptop", "cf-2", 2, false), true);
-        assert!(state.pending.is_some());
-        assert!(!reconcile(&mut state, "cf-1", 1, 1_000 + PENDING_TTL_MS - 1));
-        assert!(state.pending.is_some());
-        assert!(reconcile(&mut state, "cf-1", 1, 1_000 + PENDING_TTL_MS));
-        assert!(state.pending.is_none());
+        let ctx = context("old", 1, 100, "dev");
+        let (decision, _) = apply_post(&mut state, &ctx, &acquire("dev", "new", 2, false), true);
+        assert_eq!(decision.body["outcome"], "deferred_busy");
+        assert!(state.pending.is_none() && state.active.is_none());
+    }
+    #[test]
+    fn restart_or_expiry_releases_update() {
+        for (build, now) in [("cf-2", 2000), ("cf-1", LEASE_TTL_MS + 2000)] {
+            let (mut state, id) = granted();
+            let mut a = updates::DurableUpdateState::new(
+                updates::UpdateTarget::Worker,
+                1000,
+                1,
+                "cf-1".into(),
+            );
+            a.lease_id = Some(id);
+            assert!(reconcile(&mut state, build, 1, now));
+            assert!(a.recover(now, build, state.active.map(|l| l.lease_id), false));
+        }
     }
 }

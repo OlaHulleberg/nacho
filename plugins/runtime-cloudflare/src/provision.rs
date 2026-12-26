@@ -77,7 +77,12 @@ pub(crate) async fn update_existing<H: Host>(
         });
     };
     let files = stage_files(host, &mut config, &account_id, bundle).await?;
-    if crate::rollout::cloud_updates(&config) {
+    if crate::rollout::cloud_updates(&config)
+        || config
+            .observed
+            .as_ref()
+            .is_some_and(|o| crate::rollout::pause_active(interactive, &o.capabilities))
+    {
         return deploy_with_lease(
             host,
             config,

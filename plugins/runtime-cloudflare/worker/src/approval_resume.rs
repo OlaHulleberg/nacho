@@ -130,8 +130,9 @@ pub(crate) fn save_intent(
     now: i64,
 ) -> Result<(), nacho_kernel::KernelError> {
     ensure_table(sql)?;
-    let text = serde_json::to_string(payload)
-        .map_err(|_| nacho_kernel::KernelError::plugin("approval_resume", "Invalid resume intent."))?;
+    let text = serde_json::to_string(payload).map_err(|_| {
+        nacho_kernel::KernelError::plugin("approval_resume", "Invalid resume intent.")
+    })?;
     sql.exec(
         "INSERT INTO approval_resume_intents(session_id,payload,created_at_ms) VALUES(?,?,?) ON CONFLICT(session_id) DO UPDATE SET payload=excluded.payload",
         vec![session_id.into(), text.into(), now.into()],
@@ -173,4 +174,25 @@ pub(crate) fn load_intents(
         }
     }
     Ok(out)
+}
+
+pub(crate) fn restart_method(intent: &Value, current_turn: u64) -> &'static str {
+    match intent["method"].as_str() {
+        Some("run_turn") if intent["turn_id"].as_u64() == Some(current_turn) => "run_turn",
+        Some("run_followups") => "run_followups",
+        _ => "resume",
+    }
+}
+#[cfg(test)]
+#[test]
+fn launch_replays_until_first_checkpoint_then_resumes() {
+    let row = json!({"method":"run_turn","turn_id":42,"payload":{"prompt":"start"}});
+    for phase in ["pausing", "updating"] {
+        let mut stored = row.clone();
+        stored["phase"] = json!(phase);
+        let restored: Value = serde_json::from_str(&stored.to_string()).unwrap();
+        assert_eq!(restart_method(&restored, 42), "run_turn");
+        assert_eq!(restored["payload"]["prompt"], "start");
+        assert_eq!(restart_method(&restored, 43), "resume");
+    }
 }

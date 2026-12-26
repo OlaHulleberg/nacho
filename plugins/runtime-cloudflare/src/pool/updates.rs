@@ -31,8 +31,13 @@ pub(super) async fn route<H: Host>(
     else {
         return Ok(None);
     };
-    if input["method"] == "set_policy" {
-        return forward_update_call(host, cfg, service, input).await.map(Some);
+    if matches!(
+        input["method"].as_str(),
+        Some("set_policy" | "force_pause_update" | "cancel_update")
+    ) {
+        return forward_update_call(host, cfg, service, input)
+            .await
+            .map(Some);
     }
     if input["method"] != "list" {
         mark_stale(host, cfg, service).await;
@@ -58,7 +63,10 @@ pub(crate) async fn forward_update_call<H: Host>(
 ) -> Result<Value, HostError> {
     let base = cfg.worker_url.trim_end_matches('/');
     let result = crate::pool::manage_read(host, cfg, base, input.clone()).await?;
-    if input["method"] == "set_policy" {
+    if matches!(
+        input["method"].as_str(),
+        Some("set_policy" | "force_pause_update" | "cancel_update")
+    ) {
         mark_stale(host, cfg, service).await;
     }
     Ok(result)

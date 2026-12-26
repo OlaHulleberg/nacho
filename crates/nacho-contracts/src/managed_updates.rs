@@ -31,6 +31,14 @@ pub struct ManagedUpdate {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_auto_update: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_pause_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_force_pause: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_cancel: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflicting_turns: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

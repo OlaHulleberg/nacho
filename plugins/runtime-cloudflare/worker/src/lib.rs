@@ -6,6 +6,8 @@ mod alarm;
 mod approval_resume;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod busy;
+#[cfg(any(test,target_arch="wasm32"))]
+mod update_sql;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod container_cf;
 #[cfg(any(test, target_arch = "wasm32"))]

@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
 #[cfg(target_arch = "wasm32")]
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 #[cfg(target_arch = "wasm32")]
 use std::collections::BTreeSet;
 #[cfg(target_arch = "wasm32")]
@@ -60,8 +60,6 @@ mod boot;
 mod client;
 #[cfg(target_arch = "wasm32")]
 mod device;
-#[cfg(target_arch = "wasm32")]
-mod webhooks;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod events;
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -71,6 +69,8 @@ mod followup_queue;
 mod followups;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod turns;
+#[cfg(target_arch = "wasm32")]
+mod webhooks;
 #[cfg(target_arch = "wasm32")]
 use boot::Role;
 
@@ -522,7 +522,7 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
             "capabilities": [
                 "pool_revisions_v1", "boat_inventory_v1", "pool_busy_v1",
                 "account_sync_v1", "account_watch_v1", "turn_watch_v1",
-                "cloud_updates_v1", "git_smart_http_v1", "cloud_decisions_v1",
+                "pause_resume_updates_v1","cloud_updates_v1", "git_smart_http_v1", "cloud_decisions_v1",
                 "integration_settings_v1", "device_ui_v1", "followups_push_v1"
             ],
             "worker_api": WORKER_API_VERSION,
@@ -606,12 +606,18 @@ async fn bind_repo_id(
     if value.is_null() {
         return Ok(None);
     }
-    let id = value["id"]
-        .as_u64()
-        .ok_or_else(|| KernelError::plugin("github_repo_identity_invalid", "Invalid repository identity."))?;
-    let full_name = value["full_name"]
-        .as_str()
-        .ok_or_else(|| KernelError::plugin("github_repo_identity_invalid", "Invalid repository identity."))?;
+    let id = value["id"].as_u64().ok_or_else(|| {
+        KernelError::plugin(
+            "github_repo_identity_invalid",
+            "Invalid repository identity.",
+        )
+    })?;
+    let full_name = value["full_name"].as_str().ok_or_else(|| {
+        KernelError::plugin(
+            "github_repo_identity_invalid",
+            "Invalid repository identity.",
+        )
+    })?;
     let expected = format!("{}/{}", parsed.owner, parsed.repo);
     if !full_name.eq_ignore_ascii_case(&expected) {
         return Err(KernelError::plugin(
@@ -727,9 +733,10 @@ impl NachoSessionDo {
             return pool::usage_request(kernel, self.state.as_ref(), value);
         }
         let target = match (service, method) {
-            (services::SESSION, "create_session" | "set_title" | "set_archived" | "delete_session") => {
-                Some("id")
-            }
+            (
+                services::SESSION,
+                "create_session" | "set_title" | "set_archived" | "delete_session",
+            ) => Some("id"),
             (services::SESSION, "append_event") | (services::LOOP, "run_turn" | "resume") => {
                 Some("session_id")
             }
@@ -906,9 +913,7 @@ impl NachoSessionDo {
                 let ack = workspace_commit::stage(&sql, session_id, batch)?;
                 Ok(Some(json_response(&ack, 200)?))
             }
-            ("POST", "workspace/commit") => {
-                Ok(Some(self.commit_workspace(session_id, req).await?))
-            }
+            ("POST", "workspace/commit") => Ok(Some(self.commit_workspace(session_id, req).await?)),
             _ => Ok(None),
         }
     }
@@ -1096,72 +1101,167 @@ impl NachoSessionDo {
         }
     }
 
+    async fn fire_updates(
+        &self,
+        sql: SqlStorage,
+        due: Vec<ScheduleTimerReq>,
+        now: u64,
+    ) -> worker::Result<()> {
+        let role = self.role;
+        let (resume_timers, mut timers) = if role == Role::Session {
+            due.into_iter()
+                .partition(|timer| approval_resume::is_resume_timer(&timer.topic))
+        } else {
+            (Vec::new(), due)
+        };
+        let watchdog = timers.iter().any(|t| t.topic == "runtime.update.watchdog");
+        timers.retain(|t| t.topic != "runtime.update.watchdog");
+        if role == Role::Pool {
+            self.update_context()
+                .reconcile(true)
+                .await
+                .map_err(|e| worker::Error::RustError(e.to_string()))?;
+        }
+        let recovering = role == Role::Session;
+        let recover_orch = recovering && !self.orchestration_recovered.get();
+        let intents = if recovering {
+            record_resume_timers(&sql, &resume_timers, now)
+                .map_err(|error| worker::Error::RustError(error.to_string()))?
+        } else {
+            Vec::new()
+        };
+        if !timers.is_empty() || !intents.is_empty() || recover_orch || watchdog && recovering {
+            let kernel = self
+                .load_kernel(true)
+                .await
+                .map_err(|e| worker::Error::RustError(e.to_string()))?;
+            if watchdog && recovering {
+                self.turns
+                    .watchdog(&kernel)
+                    .await
+                    .map_err(|e| worker::Error::RustError(e.to_string()))?;
+            }
+            self.spawn_resume_tasks(kernel.clone(), sql.clone(), intents)
+                .await;
+            if !timers.is_empty() || recover_orch {
+                if recover_orch {
+                    self.orchestration_recovered.set(true);
+                }
+                self.state
+                    .wait_until(run_alarm_timers(kernel, timers, recover_orch));
+            }
+        }
+        Ok(())
+    }
+    fn role_owner(state: &State, env: &Env) -> (Role, Option<String>) {
+        let owner = state.id().name().and_then(|name| {
+            name.strip_prefix(crate::device_ui::PREFIX)
+                .map(str::to_owned)
+        });
+        let role = if owner.is_some() {
+            Role::DeviceUi
+        } else {
+            Role::of(state, env)
+        };
+        if role == Role::Account
+            && let Ok(pair) = worker::worker_sys::WebSocketRequestResponsePair::new("ping", "pong")
+        {
+            state.set_websocket_auto_response(&pair);
+        }
+        (role, owner)
+    }
+    fn update_context(&self) -> pool::updates::pause::Context {
+        pool::updates::pause::Context {
+            sql: self.state.storage().sql(),
+            env: self.env.clone(),
+            gate: self.turn_gate.clone(),
+            alarms: self.alarms.clone(),
+            coord: self.updates.clone(),
+        }
+    }
+    fn notify_activity(&self) {
+        let env = self.env.clone();
+        self.state.wait_until(async move {
+            crate::account::notify_pool_changed(&env).await;
+        });
+    }
     async fn dispatch_pool_turn(
         &self,
         path: &str,
         req: &mut Request,
     ) -> Result<Option<Response>, KernelError> {
         match path {
-            "/internal/turn-gate" => {
-                let body: Value = read_json(req).await.unwrap_or_default();
-                let session_id = body["session_id"].as_str().unwrap_or_default();
-                let root_id = body["root_id"].as_str().unwrap_or_default();
-                let now = js_sys::Date::now() as u64;
-                let allow_draining = self.turn_gate.is_session_active(session_id, now)
-                    || (!root_id.is_empty()
-                        && root_id != session_id
-                        && self.turn_gate.is_session_active(root_id, now));
-                let sql = self.state.storage().sql();
-                pool::updates::wait_for_barriers(
-                    &self.updates,
-                    &self.turn_gate,
-                    &sql,
-                    None,
-                    allow_draining,
-                )
-                .await;
-                let entered = js_sys::Date::now() as u64;
-                self.turn_gate.record_turn(session_id, entered);
-                self.last_turn.set(Some(entered));
-                self.alarms.note_turn_heartbeat(entered).await;
-                json_response(&true, 200).map(Some)
-            }
-            "/internal/turn-heartbeat" => {
-                let now = js_sys::Date::now() as u64;
-                let body: Value = read_json(req).await.unwrap_or_default();
-                if let Some(session_id) = body["session_id"].as_str() {
-                    self.turn_gate.record_turn(session_id, now);
+            "/internal/update-status" | "/internal/update-unqueue" => {
+                let body: Value = read_json(req).await?;
+                let ctx = self.update_context();
+                let active = pool::updates::current(&ctx.sql)?;
+                if path.ends_with("unqueue")
+                    && let Some(a) = &active
+                {
+                    ctx.unqueue(
+                        body["session_id"].as_str().unwrap_or_default(),
+                        &a.update_id,
+                    )?;
                 }
-                self.last_turn.set(Some(now));
-                self.alarms.note_turn_heartbeat(now).await;
-                json_response(&true, 200).map(Some)
+                json_response(&json!({"active":active.is_some_and(|a|a.phase!=pool::updates::UpdatePhase::Resuming && a.update_id==body["update_id"])}),200).map(Some)
+            }
+            "/internal/turn-gate" | "/internal/turn-heartbeat" => {
+                let body: Value = read_json(req).await?;
+                let heartbeat = path.ends_with("heartbeat");
+                let result = self.update_context().admit(&body, heartbeat)?;
+                if result["admitted"] == true {
+                    if !heartbeat {
+                        self.notify_activity();
+                    }
+                    let now = js_sys::Date::now() as u64;
+                    self.last_turn.set(Some(now));
+                    self.alarms.note_turn_heartbeat(now).await;
+                }
+                json_response(&if heartbeat { json!(true) } else { result }, 200).map(Some)
             }
             "/internal/turn-end" => {
                 let now = js_sys::Date::now() as u64;
                 let body: Value = read_json(req).await.unwrap_or_default();
                 let session_id = body["session_id"].as_str().unwrap_or_default();
-                if self.turn_gate.finish_turn(session_id, now) {
+                let idle = self.turn_gate.finish_turn(session_id, now)?;
+                self.update_context().progress()?;
+                if idle {
                     self.last_turn.set(None);
                     self.alarms.clear_turn_heartbeat().await;
-                    let sql = self.state.storage().sql();
-                    if pool::deploy_lease::has_pending_lease(&sql, now) {
-                        let env = self.env.clone();
-                        self.state.wait_until(async move {
-                            let _ = crate::account::notify_pool_changed(&env).await;
-                        });
-                    }
                 }
+                self.notify_activity();
                 json_response(&true, 200).map(Some)
             }
             _ => Ok(None),
         }
     }
 
+    async fn session_update(
+        &self,
+        path: &str,
+        req: &mut Request,
+    ) -> Result<Option<Response>, KernelError> {
+        if req.method() == worker::Method::Post
+            && matches!(path, "/internal/update-pause" | "/internal/update-resume")
+        {
+            let body: Value = read_json(req).await?;
+            let kernel = self.kernel().await?;
+            let ok = self
+                .turns
+                .update_endpoint(&kernel, &body, path.ends_with("pause"))
+                .await?;
+            return json_response(&json!({"ok":ok}), 200).map(Some);
+        }
+        Ok(None)
+    }
     async fn dispatch_pool_internal(
         &self,
         path: &str,
         req: &mut Request,
     ) -> Result<Option<Response>, KernelError> {
+        if self.role == Role::Session {
+            return self.session_update(path, req).await;
+        }
         if self.role != Role::Pool {
             return Ok(None);
         }
@@ -1242,6 +1342,27 @@ impl NachoSessionDo {
         crate::peer_threads::dispatch_internal(&ctx, path, req).await
     }
 
+    async fn github(&self, path: &str, req: &mut Request) -> Result<Response, KernelError> {
+        if self.role != Role::Ui {
+            return not_found_response().map_err(worker_failure);
+        }
+        let kernel = self.kernel().await?;
+        crate::github_authority::http::dispatch_internal(&self.state, &self.env, &kernel, path, req)
+            .await
+    }
+    async fn git_route(&self, path: &str, req: &mut Request) -> Result<Response, KernelError> {
+        if self.role != Role::Session {
+            return not_found_response().map_err(worker_failure);
+        }
+        let kernel = if path == "/internal/git/intent" {
+            Some(self.kernel().await?)
+        } else {
+            None
+        };
+        crate::git_cf::http::dispatch_internal(&self.state, &self.env, kernel.as_ref(), path, req)
+            .await
+            .map_err(worker_failure)
+    }
     async fn dispatch(&self, req: &mut Request) -> Result<Response, KernelError> {
         let path = req.path();
         if let Some(response) = webhooks::dispatch(self, req).await {
@@ -1254,37 +1375,10 @@ impl NachoSessionDo {
             return self.dispatch_orchestration_internal(&path, req).await;
         }
         if path.starts_with("/internal/git/") {
-            if self.role != Role::Session {
-                return not_found_response().map_err(worker_failure);
-            }
-            let kernel = if path == "/internal/git/intent" {
-                Some(self.kernel().await?)
-            } else {
-                None
-            };
-            return crate::git_cf::http::dispatch_internal(
-                &self.state,
-                &self.env,
-                kernel.as_ref(),
-                &path,
-                req,
-            )
-            .await
-            .map_err(worker_failure);
+            return self.git_route(&path, req).await;
         }
         if path.starts_with("/internal/github/") {
-            if self.role != Role::Ui {
-                return not_found_response().map_err(worker_failure);
-            }
-            let kernel = self.kernel().await?;
-            return crate::github_authority::http::dispatch_internal(
-                &self.state,
-                &self.env,
-                &kernel,
-                &path,
-                req,
-            )
-            .await;
+            return self.github(&path, req).await;
         }
         if let Some(response) = self.dispatch_pool_internal(&path, req).await? {
             return Ok(response);
@@ -1445,24 +1539,19 @@ impl NachoSessionDo {
 #[cfg(target_arch = "wasm32")]
 impl DurableObject for NachoSessionDo {
     fn new(state: State, env: Env) -> Self {
-        let owner = state.id().name().and_then(|name| {
-            name.strip_prefix(crate::device_ui::PREFIX).map(str::to_owned)
-        });
-        let role = if owner.is_some() {
-            Role::DeviceUi
-        } else {
-            Role::of(&state, &env)
-        };
-        if role == Role::Account
-            && let Ok(pair) = worker::worker_sys::WebSocketRequestResponsePair::new("ping", "pong")
-        {
-            state.set_websocket_auto_response(&pair);
-        }
+        let (role, owner) = Self::role_owner(&state, &env);
         let state = Arc::new(state);
         let hub = StreamHub::default();
-        let turns = turns::TurnHost::new(state.clone(), env.clone(), hub.clone());
+
         let last_turn = Rc::new(std::cell::Cell::new(None));
         let turn_heartbeat = Arc::new(AtomicU64::new(0));
+        let alarms = Arc::new(alarm::Owner::new(
+            state.as_ref(),
+            &env,
+            role == Role::Pool,
+            turn_heartbeat,
+        ));
+        let turns = turns::TurnHost::new(state.clone(), env.clone(), hub.clone(), alarms.clone());
         let origin = Arc::default();
         let automations = Arc::new(
             nacho_automations::AutomationsNativePlugin::new().with_origin(Arc::clone(&origin)),
@@ -1485,15 +1574,10 @@ impl DurableObject for NachoSessionDo {
             kernel: Default::default(),
             exec: Default::default(),
             boot: Rc::new(LeaseLock::default()),
-            alarms: Arc::new(alarm::Owner::new(
-                state.as_ref(),
-                &env,
-                role == Role::Pool,
-                turn_heartbeat,
-            )),
+            alarms,
             resume_inflight: Rc::new(RefCell::new(BTreeSet::new())),
             updates: Rc::new(pool::updates::Coordinator::default()),
-            turn_gate: Rc::new(pool::turn_gate::TurnGate::default()),
+            turn_gate: Default::default(),
             hub,
             turns,
             state,
@@ -1534,6 +1618,11 @@ impl DurableObject for NachoSessionDo {
         }
         let now = js_sys::Date::now() as u64;
         let sql = self.state.storage().sql();
+        if self.role == Role::Pool {
+            self.turn_gate
+                .restore(sql.clone())
+                .map_err(|e| worker::Error::RustError(e.to_string()))?;
+        }
         let updates = self.updates.clone();
         let role = self.role;
         let outcome = self
@@ -1547,37 +1636,7 @@ impl DurableObject for NachoSessionDo {
             })
             .await
             .map_err(|e| worker::Error::RustError(e.to_string()))?;
-        let (resume_timers, timers) = if role == Role::Session {
-            outcome
-                .timers
-                .into_iter()
-                .partition(|timer| approval_resume::is_resume_timer(&timer.topic))
-        } else {
-            (Vec::new(), outcome.timers)
-        };
-        let recovering = role == Role::Session;
-        let recover_orch = recovering && !self.orchestration_recovered.get();
-        let intents = if recovering {
-            record_resume_timers(&sql, &resume_timers, now)
-                .map_err(|error| worker::Error::RustError(error.to_string()))?
-        } else {
-            Vec::new()
-        };
-        if !timers.is_empty() || !intents.is_empty() || recover_orch {
-            let kernel = self
-                .load_kernel(true)
-                .await
-                .map_err(|e| worker::Error::RustError(e.to_string()))?;
-            self.spawn_resume_tasks(kernel.clone(), sql.clone(), intents)
-                .await;
-            if !timers.is_empty() || recover_orch {
-                if recover_orch {
-                    self.orchestration_recovered.set(true);
-                }
-                self.state
-                    .wait_until(run_alarm_timers(kernel, timers, recover_orch));
-            }
-        }
+        self.fire_updates(sql.clone(), outcome.timers, now).await?;
         if role == Role::Pool && outcome.idle_maintenance {
             self.spawn_pool_maintenance(sql, now).await?;
         }
@@ -1585,7 +1644,24 @@ impl DurableObject for NachoSessionDo {
     }
     async fn fetch(&self, mut req: Request) -> worker::Result<Response> {
         if self.role == Role::Account {
-            return account::dispatch(self.state.as_ref(), &self.env, &mut req, &self.account_ready).await;
+            return account::dispatch(
+                self.state.as_ref(),
+                &self.env,
+                &mut req,
+                &self.account_ready,
+            )
+            .await;
+        }
+        if self.role == Role::Pool
+            && self
+                .turn_gate
+                .restore(self.state.storage().sql())
+                .map_err(|e| worker::Error::RustError(e.to_string()))?
+        {
+            let ctx = self.update_context();
+            self.state.wait_until(async move {
+                let _ = ctx.reconcile(true).await;
+            });
         }
         match self.dispatch(&mut req).await {
             Ok(response) => Ok(response),

@@ -13,16 +13,27 @@ pub(crate) fn lease_busy(
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) async fn gate_turn(env: &worker::Env, session_id: &str, root_id: &str) {
-    let body = serde_json::json!({"session_id": session_id, "root_id": root_id});
-    let pool = crate::sandbox_cf::pool_request::<_, bool>(
-        env,
-        "https://nacho.internal/internal/turn-gate",
-        &body,
-    );
-    let _ = crate::deadline::within(65_000, pool).await;
+pub fn timer(id: &str, delay_ms: u64) -> nacho_contracts::timer::ScheduleTimerReq {
+    nacho_contracts::timer::ScheduleTimerReq {
+        timer_id: Some(format!("update:{id}")),
+        delay_ms,
+        owner_plugin_id: "nacho.runtime".into(),
+        topic: "runtime.update.watchdog".into(),
+        payload: serde_json::json!({"session_id":id}),
+    }
 }
-
+#[cfg(target_arch = "wasm32")]
+pub async fn try_gate_turn(
+    env: &worker::Env,
+    body: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    crate::deadline::within(
+        5000,
+        crate::sandbox_cf::pool_request(env, "https://nacho.internal/internal/turn-gate", body),
+    )
+    .await?
+    .ok()
+}
 #[cfg(target_arch = "wasm32")]
 pub(crate) async fn finish_turn(env: &worker::Env, session_id: &str) {
     let body = serde_json::json!({"session_id": session_id});
@@ -38,6 +49,7 @@ pub(crate) async fn finish_turn(env: &worker::Env, session_id: &str) {
 pub(crate) fn heartbeat(
     env: &worker::Env,
     session_id: String,
+    body: serde_json::Value,
 ) -> futures_channel::oneshot::Sender<()> {
     use futures_util::future::select;
     use std::time::Duration;
@@ -46,7 +58,6 @@ pub(crate) fn heartbeat(
     let (stop, stopped) = futures_channel::oneshot::channel();
     wasm_bindgen_futures::spawn_local(async move {
         let pulse = async {
-            let body = serde_json::json!({"session_id": &session_id});
             loop {
                 let pool = crate::sandbox_cf::pool_request::<_, bool>(
                     &env,
