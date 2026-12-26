@@ -1,5 +1,6 @@
 mod complete;
 mod managed;
+mod pause;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -260,6 +261,7 @@ pub(crate) async fn dispatch<H: Host>(
             | "run_external_turn"
             | "resume_external_turn"
             | "steer_external_turn"
+            | "pause_session"
             | "delete_session"
     ) && let Some(runtime) = cloud::runtime(host).await?
     {
@@ -316,6 +318,7 @@ async fn dispatch_remote<H: Host>(
     input: Value,
 ) -> Result<Value, HostError> {
     match method {
+        "pause_session" => pause::pause_session(host, decode(input)?).await,
         "steer_external_turn" => steer_external_turn(host, decode(input)?).await,
         "complete" => complete::complete(host, decode(input)?).await,
         "register_host" | "unregister_host" | "set_host_enabled" | "register_harness"
@@ -753,13 +756,22 @@ async fn execute_granted_turn<H: Host>(
         let outcome = invoke_proxy_turn_with_refresh(host, &mut turn).await;
         (receipt, outcome)
     };
-    active_receipt
-        .finish(
-            host,
-            &proxy_req.session_id,
-            turn_result.as_ref().is_ok_and(|res| res.stop.is_none()),
-        )
-        .await;
+    if turn_result
+        .as_ref()
+        .is_ok_and(stream::SseTurnOutcome::paused)
+    {
+        active_receipt
+            .finish_paused(host, &proxy_req.session_id)
+            .await;
+    } else if !active_receipt.is_paused() {
+        active_receipt
+            .finish(
+                host,
+                &proxy_req.session_id,
+                turn_result.as_ref().is_ok_and(|res| res.stop.is_none()),
+            )
+            .await;
+    }
     turn_result
 }
 
@@ -848,31 +860,34 @@ async fn resume_attached_turn<H: Host>(
     crate::operation::Receipt,
     Result<stream::SseTurnOutcome, HostError>,
 ) {
-    let recovered = {
-        let mut turn = ProxyTurnExec {
-            grant: ctx.grant,
-            harness_key: ctx.harness_key,
-            proxy_req,
-            receipt: &receipt,
+    if !receipt.is_paused() {
+        let recovered = {
+            let mut turn = ProxyTurnExec {
+                grant: ctx.grant,
+                harness_key: ctx.harness_key,
+                proxy_req,
+                receipt: &receipt,
+            };
+            recover_with_refresh(host, &mut turn).await
         };
-        recover_with_refresh(host, &mut turn).await
-    };
-    let Err(err) = recovered else {
-        return (receipt, recovered);
-    };
-    if err.code != "acp_host_interrupted" || (proxy_req.prompt.trim().is_empty() && proxy_req.audio.is_empty()) {
-        return (receipt, Err(err));
+        let Err(err) = recovered else {
+            return (receipt, recovered);
+        };
+        if err.code != "acp_host_interrupted"
+            || (proxy_req.prompt.trim().is_empty() && proxy_req.audio.is_empty())
+        {
+            return (receipt, Err(err));
+        }
     }
     if let Err(cancel_err) = check_cancelled(host, &proxy_req.session_id).await {
         return (receipt, Err(cancel_err));
     }
-    let ext_id =
-        load_stored_ext_session(host, ctx.session_key, &proxy_req.harness.id, false).await;
     let next_receipt =
         match crate::operation::claim_continuation(host, proxy_req, ctx.grant, &receipt).await {
             Ok(next) => next,
             Err(claim_err) => return (receipt, Err(claim_err)),
         };
+    let ext_id = load_stored_ext_session(host, ctx.session_key, &proxy_req.harness.id, false).await;
     let mcp = stream::mint_mcp_binding(
         host,
         ctx.cfg.mcp_public_base_url.as_deref(),
@@ -996,12 +1011,16 @@ async fn finalize_external_turn<H: Host>(
                 let _ = store::put(host, NAMESPACE, ctx.session_key, &rec).await;
             }
             updates::maybe_schedule_piggyback(host, ctx.endpoint, Some(ctx.harness_id)).await;
-            encode(&ExternalTurnRes {
+            let mut response = encode(&ExternalTurnRes {
                 stop: outcome.stop,
                 answer: outcome.answer,
                 prompt_tokens: outcome.prompt_tokens,
                 context_window: outcome.context_window,
-            })
+            })?;
+            if response["stop"]["reason"] == "paused_for_update" {
+                response["stop"]["detail"] = json!("Paused for runtime update");
+            }
+            Ok(response)
         }
         Err(err) => {
             if err.code != "acp_proxy_http" && auth::looks_like_auth_error(&err.message) {

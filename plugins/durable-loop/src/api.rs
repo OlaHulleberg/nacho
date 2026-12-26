@@ -52,12 +52,40 @@ pub(crate) async fn dispatch<H: Host>(
             let response = driver::resolve_pending_tool(host, decode(input)?).await?;
             encode(&response)
         }
-        "cancel_turn" => cancel_turn(host, decode(input)?).await,
-        "turn_status" => turn_status(host, decode(input)?).await,
+        "pause_for_update" | "clear_pause" | "cancel_turn" | "turn_status" => {
+            turn_control(host, method, input).await
+        }
         "ui_action" => stop_action(host, decode(input)?).await,
         "describe" => describe(),
         _ => Err(unknown(service, method)),
     }
+}
+
+async fn turn_control(host: &impl Host, method: &str, input: Value) -> Result<Value, HostError> {
+    match method {
+        "cancel_turn" => cancel_turn(host, decode(input)?).await,
+        "turn_status" => turn_status(host, decode(input)?).await,
+        _ => update_pause(host, method, input).await,
+    }
+}
+
+async fn update_pause(host: &impl Host, method: &str, input: Value) -> Result<Value, HostError> {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        session_id: String,
+        update_id: Option<String>,
+    }
+    let req: Request = decode(input)?;
+    if method == "clear_pause" {
+        store::clear_pause(host, &req.session_id).await?;
+    } else {
+        let id = req
+            .update_id
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| HostError::new("invalid_update", "Missing update_id"))?;
+        store::pause_for_update(host, &req.session_id, id).await?;
+    }
+    Ok(Value::Null)
 }
 
 pub(crate) const ENGINE_ICON_SVG: &str = include_str!("../icon.svg");
@@ -218,6 +246,7 @@ async fn turn_status<H: Host>(host: &H, request: TurnStatusReq) -> Result<Value,
             ..TurnStatusRes::default()
         });
     let mut response = encode(&status)?;
+    response["paused_for_update"] = json!(store::paused(host, &request.session_id).await);
     if status.running && cfg!(not(target_arch = "wasm32")) {
         response["cancel_action"] = encode(&UiActionReq {
             service: services::LOOP.into(),

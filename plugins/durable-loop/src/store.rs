@@ -28,8 +28,10 @@ const CHECKPOINTS_NS: &str = "checkpoints";
 pub(crate) struct LoopStatus {
     #[serde(default)]
     pub running: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub external: bool,
+    #[serde(default)]
+    pub paused_for_update: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<bool>,
     #[serde(default)]
     pub step: u32,
     #[serde(default)]
@@ -147,7 +149,8 @@ pub(crate) async fn start_turn<H: Host>(host: &H, session_id: &str) {
     clear_external_recovery(host, session_id).await;
     let status = LoopStatus {
         running: true,
-        external: false,
+        external: None,
+        paused_for_update: false,
         step: 0,
         detail: Some("Thinking...".to_owned()),
         owner: Some("loop".to_owned()),
@@ -159,6 +162,7 @@ pub(crate) async fn start_turn<H: Host>(host: &H, session_id: &str) {
 pub(crate) async fn set_detail<H: Host>(host: &H, session_id: &str, step: u32, detail: &str) {
     let mut status = load_status(host, session_id).await;
     status.running = true;
+    status.paused_for_update = false;
     status.step = step;
     status.detail = Some(detail.to_owned());
     status.owner = Some("loop".to_owned());
@@ -168,7 +172,8 @@ pub(crate) async fn set_detail<H: Host>(host: &H, session_id: &str, step: u32, d
 pub(crate) async fn resume_external<H: Host>(host: &H, session: &str) -> Result<(), HostError> {
     let mut status = load_status(host, session).await;
     status.running = true;
-    status.external = true;
+    status.paused_for_update = false;
+    status.external = Some(true);
     status.detail = None;
     status.owner = Some("loop".to_owned());
     status.recovery_attempt = None;
@@ -183,7 +188,8 @@ pub(crate) async fn mark_external_recovering<H: Host>(
 ) {
     let mut status = load_status(host, session_id).await;
     status.running = true;
-    status.external = true;
+    status.paused_for_update = false;
+    status.external = Some(true);
     status.detail = Some(detail.to_owned());
     status.owner = Some("loop".to_owned());
     status.recovery_attempt = Some(attempt);
@@ -229,6 +235,7 @@ async fn compare_checkpoint(
 pub(crate) async fn resume_turn<H: Host>(host: &H, session_id: &str, step: u32) {
     let mut status = load_status(host, session_id).await;
     status.running = true;
+    status.paused_for_update = false;
     status.step = step;
     let _ = put_status(host, session_id, &status).await;
 }
@@ -236,19 +243,21 @@ pub(crate) async fn resume_turn<H: Host>(host: &H, session_id: &str, step: u32) 
 pub(crate) async fn touch<H: Host>(host: &H, checkpoint: &LoopCheckpoint) {
     let mut status = load_status(host, &checkpoint.session_id).await;
     status.running = true;
+    status.paused_for_update = false;
     status.step = checkpoint.step;
     let _ = put_status(host, &checkpoint.session_id, &status).await;
 }
 
 pub(crate) async fn finish_turn<H: Host>(host: &H, session_id: &str) {
     let mut status = load_status(host, session_id).await;
-    if status.recovery_attempt.is_some() {
+    if status.paused_for_update || status.recovery_attempt.is_some() {
         return;
     }
     clear_stream(host, session_id).await;
     clear_cancel(host, session_id).await;
     status.running = false;
-    status.external = false;
+    status.external = None;
+    status.paused_for_update = false;
     status.detail = None;
     status.recovery_attempt = None;
     let _ = put_status(host, session_id, &status).await;
@@ -260,7 +269,8 @@ pub(crate) async fn finish_turn_force<H: Host>(host: &H, session_id: &str) {
     clear_cancel(host, session_id).await;
     let mut status = load_status(host, session_id).await;
     status.running = false;
-    status.external = false;
+    status.external = None;
+    status.paused_for_update = false;
     status.detail = None;
     status.recovery_attempt = None;
     let _ = put_status(host, session_id, &status).await;
@@ -454,7 +464,7 @@ pub(crate) async fn reset_stale_running<H: Host>(host: &H) {
             }
             if status.owner.as_deref() == Some("loop")
                 || (status.detail.is_none() && !has_inline_claim)
-                || (status.external
+                || (status.external == Some(true)
                     && !has_inline_claim
                     && status.owner.is_none()
                     && load(host, &entry.key).await.ok().flatten().is_some_and(|cp| {
@@ -465,7 +475,8 @@ pub(crate) async fn reset_stale_running<H: Host>(host: &H) {
                     }))
             {
                 status.running = false;
-                status.external = false;
+                status.external = None;
+                status.paused_for_update = false;
                 status.detail = None;
                 status.recovery_attempt = None;
                 let _ = crate::followups::steering::release(host, &entry.key, u64::MAX).await;
@@ -599,4 +610,72 @@ async fn save_inbox<H: Host>(
         value,
     };
     call_void(host, services::STORAGE, "kv_put", &req).await
+}
+
+const PAUSE_NS: &str = "loop_pause";
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PauseState {
+    update_id: String,
+    reason: String,
+}
+
+pub(crate) async fn pause_for_update(
+    host: &impl Host,
+    session: &str,
+    update_id: String,
+) -> Result<(), HostError> {
+    let state = PauseState {
+        update_id,
+        reason: "paused_for_update".into(),
+    };
+    let request = KvPutReq {
+        namespace: PAUSE_NS.into(),
+        key: session.into(),
+        value: crate::host::encode(&state)?,
+    };
+    call_void(host, services::STORAGE, "kv_put", &request).await
+}
+
+pub(crate) async fn clear_pause(host: &impl Host, session: &str) -> Result<(), HostError> {
+    let request = KvDeleteReq {
+        namespace: PAUSE_NS.into(),
+        key: session.into(),
+    };
+    call_void(host, services::STORAGE, "kv_delete", &request).await
+}
+
+pub(crate) async fn is_pause_requested(host: &impl Host, session: &str) -> Result<bool, HostError> {
+    let request = KvGetReq {
+        namespace: PAUSE_NS.into(),
+        key: session.into(),
+    };
+    let response: KvGetRes = call_json(host, services::STORAGE, "kv_get", &request).await?;
+    Ok(response.value.is_some())
+}
+
+pub(crate) async fn paused(host: &impl Host, session: &str) -> bool {
+    load_status(host, session).await.paused_for_update
+}
+
+pub(crate) async fn mark_paused(
+    host: &impl Host,
+    checkpoint: &LoopCheckpoint,
+) -> Result<(), HostError> {
+    let session = &checkpoint.session_id;
+    let status = LoopStatus {
+        paused_for_update: true,
+        external: matches!(
+            checkpoint.phase,
+            nacho_contracts::agent::LoopPhase::PendingExternal { .. }
+        )
+        .then_some(true),
+        step: checkpoint.step,
+        detail: Some("Paused for update — resuming automatically…".into()),
+        owner: Some("loop".into()),
+        ..Default::default()
+    };
+    let notice = json!({"kind":"notice","data":{"severity":"info","message":"Paused for runtime update — resuming automatically."}});
+    append(host, session, "agent_activity", notice).await?;
+    put_status(host, session, &status).await
 }

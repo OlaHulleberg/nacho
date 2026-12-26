@@ -1480,7 +1480,7 @@ async fn cancel_prompt(io: &mut TurnIo<'_>, session: &str, id: u64) -> crate::tu
             }
         }
     };
-    let _ = tokio::time::timeout(EPHEMERAL_CLEANUP_TIMEOUT, drain).await;
+    let _ = tokio::time::timeout(crate::pause::DRAIN, drain).await;
     result["stopReason"] = json!("cancelled");
     io.events
         .take_turn()

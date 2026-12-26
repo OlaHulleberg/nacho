@@ -281,7 +281,7 @@ impl Stream<'_> {
                 }
             }
         };
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), drain).await;
+        let _ = tokio::time::timeout(crate::pause::DRAIN, drain).await;
         json!({"status":"interrupted","local_cancel":true})
     }
 

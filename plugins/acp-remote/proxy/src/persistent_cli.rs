@@ -264,7 +264,21 @@ impl Reader<'_> {
                 _=&mut *cancel=>{
                     let request = json!({"type":"control_request","request_id":crate::steering::uuid()?,
                         "request":{"subtype":"interrupt","cancel_queued":true}});
-                    let _=write_turn_line(proc,&format!("{request}\n")).await;
+                    let drain = async {
+                        write_turn_line(proc,&format!("{request}\n")).await?;
+                        while let Ok(Some(line)) = proc.reader.next_line().await {
+                            if let Ok(value) = serde_json::from_str::<Value>(&line)
+                                && self.frame(proc,&value).await? && value["type"]=="result" {
+                                break;
+                            }
+                        }
+                        Ok::<_,String>(())
+                    };
+                    let _ = tokio::time::timeout(crate::pause::DRAIN,drain).await;
+                    if let Some(reply) = self.collector.result.take() {
+                        self.collector.result=Some(crate::turn::Reply::from_reason(reply.answer,"cancelled"));
+                        return Ok(());
+                    }
                     self.collector.result=Some(self.collector.current.interrupted(self.tx,"cancelled",""));
                     return Ok(());
                 }

@@ -41,6 +41,7 @@ use crate::host::{Host, HostError, HostFuture, decode, encode};
 use crate::store;
 
 mod pairing;
+mod pause;
 mod pre_model;
 mod safety;
 
@@ -116,6 +117,7 @@ fn tool_call(id: &str, arguments: &str) -> ToolCall {
 
 #[derive(Default)]
 struct FakeHost {
+    pause_in_exec: AtomicBool,
     resolved_model: Option<ModelConfig>,
     checkpoint: Mutex<Option<LoopCheckpoint>>,
     checkpoint_save_fails: Mutex<bool>,
@@ -354,6 +356,9 @@ impl FakeHost {
     }
 
     fn run_code(&self) -> Result<Value, HostError> {
+        if self.pause_in_exec.swap(false, Ordering::Relaxed) {
+            pause::request_pause(self);
+        }
         let result = self
             .execs
             .lock()

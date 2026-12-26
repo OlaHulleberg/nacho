@@ -17,13 +17,22 @@ pub(crate) async fn handle(state: ProxyState, route_key: String, body: Bytes) ->
     };
     let request = serde_json::from_slice::<Value>(&body).unwrap_or_default();
     let method = request["method"].as_str();
+    let Ok(guard) = state
+        .enter_mcp(&context.logical_session_id, method == Some("tools/call"))
+        .await
+    else {
+        return rpc_result(
+            &request["id"],
+            json!({"content":[{"type":"text","text":"Session paused for runtime update; will resume shortly."}],"isError":true}),
+        );
+    };
     if method == Some("tools/call")
         && let Some(id) = request.get("id")
     {
         let params = &request["params"];
         let args = &params["arguments"];
         match params["name"].as_str() {
-            Some(RUN_COMMAND) => return run(state, context, body, id, args).await,
+            Some(RUN_COMMAND) => return run(state, (context, guard), body, id, args).await,
             Some(WATCH_COMMAND) => {
                 return watch(&state, &context.logical_session_id, id, args).await;
             }
@@ -115,7 +124,7 @@ fn inject_watch(reply: &UpstreamReply) -> Option<Value> {
 
 async fn run(
     state: ProxyState,
-    context: McpContext,
+    (context, guard): (McpContext, Option<crate::pause::Guard>),
     body: Bytes,
     id: &Value,
     args: &Value,
@@ -130,6 +139,7 @@ async fn run(
     let rx = job.state.subscribe();
     let task = job.clone();
     tokio::spawn(async move {
+        let _guard = guard;
         task.finish(post(&state.mcp_client, &context.binding, body).await);
     });
     let cutoff = state.mcp_foreground_cutoff.as_millis() as u64;

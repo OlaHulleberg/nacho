@@ -454,3 +454,11 @@ pub(crate) fn random_bytes_32() -> Option<[u8; 32]> {
     arr.copy_to(&mut buf);
     Some(buf)
 }
+
+impl SseTurnOutcome {
+    pub fn paused(&self) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(|s| s.reason == "paused_for_update")
+    }
+}
