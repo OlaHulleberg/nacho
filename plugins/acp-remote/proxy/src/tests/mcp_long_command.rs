@@ -68,7 +68,7 @@ impl Stub {
         let binding = AcpMcpBinding {
             server_name: "nacho".into(),
             token: "upstream".into(),
-            url: format!("http://127.0.0.1:{port}/"),
+            url: format!("http://localhost:{port}/"),
         };
         let cutoff = if slow { 5 } else { 3000 };
         let state = ProxyState::try_new(None, 60, true)
@@ -405,7 +405,7 @@ async fn stdio_agent_runs_fast_slow_watch_fast_in_one_streamed_turn() {
     req.mcp = Some(stub.binding);
     let stream = state
         .http_client
-        .post(format!("http://127.0.0.1:{port}/v1/turns/stream"))
+        .post(format!("http://localhost:{port}/v1/turns/stream"))
         .header("content-type", "application/json")
         .body(serde_json::to_vec(&req).unwrap())
         .timeout(Duration::from_secs(12))
