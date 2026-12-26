@@ -551,9 +551,11 @@ pub struct NachoSessionDo {
     fast_tables_ready: std::cell::Cell<bool>,
     last_turn: Rc<std::cell::Cell<Option<u64>>>,
     vfs_tracker_ready: std::cell::Cell<bool>,
+    orchestration_recovered: std::cell::Cell<bool>,
     origin: Arc<std::sync::OnceLock<String>>,
     automations: Arc<nacho_automations::AutomationsNativePlugin>,
     kernel: std::cell::OnceCell<Kernel>,
+    exec: std::cell::OnceCell<Arc<CfExecRouterPlugin>>,
     boot: LeaseLock,
     alarms: Arc<alarm::Owner>,
     resume_inflight: Rc<RefCell<BTreeSet<String>>>,
@@ -735,6 +737,9 @@ impl NachoSessionDo {
         if let Some(id) = id
             && self.owns_name(&id)
         {
+            if method == "delete_session" {
+                crate::input_files::clear_root(&self.env, &self.state.id().to_string()).await?;
+            }
             self.index_thread(&id, method == "delete_session");
         }
         payload_response(output)
@@ -1202,6 +1207,13 @@ impl NachoSessionDo {
         }
         self.remember_origin(req);
         let kernel = self.kernel().await?;
+        if path == "/internal/orchestration/file" {
+            let exec = self.exec.get().ok_or_else(|| KernelError::plugin("unavailable", "No workspace"))?;
+            return match exec.receive_file(body_payload(req).await?).await {
+                Ok(value) => json_response(&value, 200),
+                Err(error) => crate::peer_threads::error_json(error),
+            };
+        }
         let ctx = crate::peer_threads::InternalContext {
             state: &self.state,
             env: &self.env,
@@ -1388,6 +1400,16 @@ impl NachoSessionDo {
             "turn" | "turn/stream" | "resume" | "resume/stream" => {
                 self.turns.start_turn(kernel, session_id, endpoint, req).await
             }
+            "attachments" if self.role == Role::Session => {
+                let part: crate::attachment_upload::UploadPart = read_json(req).await?;
+                let logical = turns::resolve_logical(kernel, session_id, &part.session_id).await?;
+                if logical != part.session_id {
+                    return json_response(&json!({"error":"invalid_session"}), 400);
+                }
+                let owner = self.state.id().to_string();
+                let receipt = crate::input_files::stage(&self.env, &owner, part).await?;
+                json_response(&receipt, 200)
+            }
             "compute/sleep" => self.compute_sleep(kernel, session_id).await,
             "mcp" => self.handle_mcp(kernel, session_id, req).await,
             "ui/action" => self.ui_action(kernel, req).await,
@@ -1436,9 +1458,11 @@ impl DurableObject for NachoSessionDo {
             fast_tables_ready: Default::default(),
             last_turn: last_turn.clone(),
             vfs_tracker_ready: std::cell::Cell::new(false),
+            orchestration_recovered: std::cell::Cell::new(false),
             origin,
             automations,
             kernel: std::cell::OnceCell::new(),
+            exec: std::cell::OnceCell::new(),
             boot: LeaseLock::default(),
             alarms: Arc::new(alarm::Owner::new(
                 state.as_ref(),
@@ -1511,22 +1535,26 @@ impl DurableObject for NachoSessionDo {
             (Vec::new(), outcome.timers)
         };
         let recovering = role == Role::Session;
+        let recover_orch = recovering && !self.orchestration_recovered.get();
         let intents = if recovering {
             record_resume_timers(&sql, &resume_timers, now)
                 .map_err(|error| worker::Error::RustError(error.to_string()))?
         } else {
             Vec::new()
         };
-        if !timers.is_empty() || !intents.is_empty() || recovering {
+        if !timers.is_empty() || !intents.is_empty() || recover_orch {
             let kernel = self
                 .load_kernel(true)
                 .await
                 .map_err(|e| worker::Error::RustError(e.to_string()))?;
             self.spawn_resume_tasks(kernel.clone(), sql.clone(), intents)
                 .await;
-            if !timers.is_empty() || recovering {
+            if !timers.is_empty() || recover_orch {
+                if recover_orch {
+                    self.orchestration_recovered.set(true);
+                }
                 self.state
-                    .wait_until(run_alarm_timers(kernel, timers, recovering));
+                    .wait_until(run_alarm_timers(kernel, timers, recover_orch));
             }
         }
         if role == Role::Pool && outcome.idle_maintenance {

@@ -1,0 +1,179 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::Command;
+
+use super::*;
+use crate::attachment_upload::{PendingUpload, UploadResult};
+use nacho_contracts::file_store::MAX_INLINE_IMAGE_BYTES;
+
+const ZIP: &str = "UEsDBBQAAAAAAAAAIQAwccWzBAAAAAQAAAAIAAAAZGF0YS5iaW7/AIABUEsBAhQDFAAAAAAAAAAhADBxxbMEAAAABAAAAAgAAAAAAAAAAAAAAIABAAAAAGRhdGEuYmluUEsFBgAAAAABAAEANgAAACoAAAAAAA==";
+
+fn part(name: &str, bytes: &[u8]) -> UploadPart {
+    UploadPart {
+        session_id: "thread".to_owned(),
+        file: AttachmentRef {
+            id: format!("att_{}", std::process::id()),
+            name: name.to_owned(),
+            mime_type: "application/octet-stream".to_owned(),
+            size_bytes: bytes.len() as u64,
+        },
+        bytes_base64: STANDARD.encode(bytes),
+        pending: None,
+    }
+}
+
+#[test]
+fn completion_receipt_confirms_the_reference_without_echoing_bytes() {
+    let upload = part("example.zip", &STANDARD.decode(ZIP).unwrap());
+    let result = UploadResult::Complete(upload.file.clone());
+    assert_eq!(
+        serde_json::to_value(result).unwrap(),
+        serde_json::json!({"complete":upload.file})
+    );
+}
+
+#[test]
+fn bad_parts_cannot_complete_an_attachment() {
+    let mut req = part("bad", &[1, 2, 3]);
+    req.bytes_base64 = "####".into();
+    assert!(decode_part(&req).is_err());
+    req.bytes_base64 = "AQI=".into();
+    assert!(decode_part(&req).is_err());
+    req.file.size_bytes = MAX_FILE_BYTES + 1;
+    assert!(decode_part(&req).is_err());
+    req.file.size_bytes = 2;
+    req.pending = Some(PendingUpload {
+        upload_id: "upload".into(),
+        etags: vec!["a".into()],
+    });
+    assert!(decode_part(&req).is_err());
+    assert_eq!(decode_part(&part("empty", &[])).unwrap(), Vec::<u8>::new());
+}
+
+#[test]
+fn storage_and_destinations_are_confined_to_owner_session_and_id() {
+    let key = object_key("owner", "thread", "att_1");
+    assert_ne!(key, object_key("other", "thread", "att_1"));
+    assert_ne!(key, object_key("owner", "other", "att_1"));
+    assert_ne!(key, object_key("owner", "thread", "att_2"));
+    let file = part("../../dir/$(touch foo);test.zip", &[]).file;
+    let path = destination(&key, file).session_path.unwrap();
+    assert!(path.starts_with("/tmp/nacho-input-"));
+    assert_eq!(Path::new(&path).components().count(), 4);
+    assert!(!path.contains(['$', ';', ' ']));
+}
+
+fn download(target: &ResolveForSessionRes, data: Vec<u8>) -> bool {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/file/ticket", server.local_addr().unwrap());
+    let req = sandbox_request("thread", &url, target).unwrap();
+    assert_eq!(req.backend, ExecBackendHint::Container);
+    assert_eq!(req.session_id, "thread");
+    assert!(req.workspace_files.is_empty());
+    let address = server.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut client, _) = server.accept().unwrap();
+        let mut request = [0; 4096];
+        let n = client.read(&mut request).unwrap();
+        if n == 0 {
+            return false;
+        }
+        assert!(request[..n].starts_with(b"GET /file/ticket "));
+        write!(
+            client,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            data.len()
+        )
+        .unwrap();
+        client.write_all(&data).unwrap();
+        true
+    });
+    let output = Command::new("sh")
+        .args(["-c", &req.code])
+        .env("no_proxy", "*")
+        .output()
+        .unwrap();
+    let _ = std::net::TcpStream::connect(address);
+    let requested = handle.join().unwrap();
+    if output.status.success() {
+        assert!(requested);
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            target.session_path.as_deref().unwrap()
+        );
+    }
+    output.status.success()
+}
+
+#[test]
+fn staged_zip_and_large_binary_reach_reported_linux_paths_byte_for_byte() {
+    let large = (0..MAX_INLINE_IMAGE_BYTES + 4097)
+        .map(|i| i as u8)
+        .collect();
+    for (name, data) in [
+        ("example.zip", STANDARD.decode(ZIP).unwrap()),
+        ("large.png", large),
+    ] {
+        let mut req = part(name, &[]);
+        req.file.size_bytes = data.len() as u64;
+        let mut staged = Vec::new();
+        for (number, chunk) in data.chunks(PART_BYTES as usize).enumerate() {
+            req.pending = (number > 0).then(|| PendingUpload {
+                upload_id: "upload".into(),
+                etags: vec!["etag".into(); number],
+            });
+            req.bytes_base64 = STANDARD.encode(chunk);
+            let wire = serde_json::to_vec(&req).unwrap();
+            let received = serde_json::from_slice(&wire).unwrap();
+            staged.extend(decode_part(&received).unwrap());
+        }
+        let key = object_key("owner", &req.session_id, &req.file.id);
+        let target = destination(&key, req.file.clone());
+        let input = nacho_durable_loop::attachments::ResolvedAttachmentInput {
+            attachment: req.file,
+            resolved: Some(target.clone()),
+            bytes: None,
+        };
+        let (suffix, images) =
+            nacho_durable_loop::attachments::resolve_turn_attachments(&[input], true, 0).unwrap();
+        assert!(images.is_empty());
+        let path = Path::new(target.session_path.as_ref().unwrap());
+        assert!(download(&target, staged));
+        assert!(suffix.starts_with(&format!("[Attachments: {} (", path.display())));
+        assert_eq!(
+            Sha256::digest(std::fs::read(path).unwrap()),
+            Sha256::digest(&data)
+        );
+        assert!(!download(&target, vec![1]));
+        assert_eq!(std::fs::read(path).unwrap(), data);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_input_directory_is_rejected() {
+    use std::os::unix::fs::symlink;
+    let file = part("unsafe.zip", &[0]).file;
+    let key = object_key("symlink", "thread", &file.id);
+    let target = destination(&key, file);
+    let directory = Path::new(target.session_path.as_ref().unwrap())
+        .parent()
+        .unwrap();
+    let outside = directory.with_extension("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::set_permissions(
+        &outside,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    symlink(&outside, directory).unwrap();
+    let written = download(&target, vec![0]);
+    std::fs::remove_file(directory).unwrap();
+    std::fs::remove_dir(outside).unwrap();
+    assert!(!written);
+}

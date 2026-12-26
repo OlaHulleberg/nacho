@@ -1,13 +1,13 @@
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use nacho_contracts::file_store::{
     AttachmentMeta, AttachmentRef, DeleteFileReq, GetMetaReq, MAX_FILE_BYTES, PutFileReq,
-    ReadBytesReq, ReadBytesRes, ResolveForSessionReq, ResolveForSessionRes, ResolveLocalReq,
-    ResolveLocalRes,
+    ReadBytesReq, ReadBytesRes, ReadChunkReq, ResolveForSessionReq, ResolveForSessionRes,
+    ResolveLocalReq, ResolveLocalRes,
 };
 use nacho_kernel::{Context, KernelError, Payload};
 use serde_json::json;
@@ -44,6 +44,7 @@ pub(crate) async fn dispatch(
             let req: ResolveForSessionReq = input.parse_json()?;
             Payload::json(&resolve_for_session(ctx, root_dir, req).await?)
         }
+        "read_chunk" => Payload::json(&read_chunk(ctx, root_dir, input.parse_json()?).await?),
         "read_bytes" => {
             let req: ReadBytesReq = input.parse_json()?;
             Payload::json(&read_bytes(ctx, root_dir, req).await?)
@@ -137,6 +138,44 @@ async fn resolve_for_session(
         name: local.name,
         mime_type: local.mime_type,
         size_bytes: local.size_bytes,
+    })
+}
+
+async fn read_chunk(
+    ctx: &Context,
+    root_dir: &Path,
+    req: ReadChunkReq,
+) -> Result<ReadBytesRes, KernelError> {
+    let file = req.file;
+    validate_token(&file.id, "id")?;
+    let meta = storage::get_meta(ctx, &file.id).await?;
+    if req.session_id.trim().is_empty()
+        || (meta.scope_id != req.session_id && meta.scope_id != "default")
+        || meta.id != file.id
+        || meta.name != file.name
+        || meta.mime_type != file.mime_type
+        || meta.size_bytes != file.size_bytes
+        || meta.size_bytes > MAX_FILE_BYTES
+        || req.offset > meta.size_bytes
+        || req.length > meta.size_bytes - req.offset
+    {
+        return Err(KernelError::plugin(
+            "invalid_input",
+            "Invalid attachment scope, metadata or range",
+        ));
+    }
+    let path = confine_stored_path(root_dir, &meta.scope_id, &meta.id, &meta.name)?;
+    let mut source = open_regular_nofollow(&path)?;
+    let io_error = |err: std::io::Error| KernelError::plugin("io_error", err.to_string());
+    if source.metadata().map_err(io_error)?.len() != meta.size_bytes {
+        return Err(KernelError::plugin("io_error", "Attachment size changed"));
+    }
+    let mut bytes = vec![0; req.length as usize];
+    source.seek(SeekFrom::Start(req.offset)).map_err(io_error)?;
+    source.read_exact(&mut bytes).map_err(io_error)?;
+    Ok(ReadBytesRes {
+        bytes_base64: STANDARD.encode(bytes),
+        size_bytes: req.length,
     })
 }
 

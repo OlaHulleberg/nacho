@@ -503,7 +503,7 @@ function menuRows(model, ctx, picker = false) {
       currentGroup = group;
     }
     rows.push(picker
-      ? pickerItem(item, () => chooseItem(item, ctx), pinButton(item, ctx, 18), open?.preview && index === highlight)
+      ? pickerItem(item, () => chooseItem(item, ctx), pinButton(item, ctx, 16), open?.preview && index === highlight)
       : menuItem(item, index, index === highlight, preview, ctx));
   });
   if (picker && open && model.filtered.length > limit) {
@@ -776,8 +776,8 @@ function positionMenu(menu, node) {
  * @param {() => void} close
  */
 function renderPicker(node, model, ctx, close) {
-  const actions = model.railActions.map((action) => headerActionButton(action, ctx, 18));
-  if (model.headerAction) actions.unshift(headerActionButton(model.headerAction, ctx, 18));
+  const actions = model.railActions.map((action) => headerActionButton(action, ctx, 15));
+  if (model.headerAction) actions.unshift(headerActionButton(model.headerAction, ctx, 15));
   const rows = menuRows(model, ctx, true);
   for (const item of model.footer) rows.push(pickerItem(item, () => chooseItem(item, ctx)));
   const panel = model.sidePanel;

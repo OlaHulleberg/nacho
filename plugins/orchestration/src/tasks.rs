@@ -436,22 +436,38 @@ async fn try_wake_parent_attempt(host: &impl Host, parent_session_id: &str) -> W
         caller_session_id: Some(parent_session_id.to_owned()),
         ..Default::default()
     };
-    if let Err(error) = Box::pin(threads::execute_thread_turn(host, request)).await {
+    dispatch_parent_wakeup(host, parent_session_id, &prepared, claimed, request).await
+}
+
+async fn dispatch_parent_wakeup(
+    host: &impl Host,
+    parent_session_id: &str,
+    prepared: &[DelegatedTask],
+    claimed: Vec<&store::PendingWakeup>,
+    request: ExecuteThreadTurnReq,
+) -> Wake {
+    if let Err(error) = threads::validate_thread_turn(host, &request).await {
         for entry in claimed {
             store::set_reminded(host, entry, false).await;
         }
-        return if is_turn_busy(&error) {
+        return if threads::is_busy_error(&error) {
             Wake::Busy
         } else {
             Wake::Deferred
         };
     }
-    finalize_delivery(host, parent_session_id, &prepared).await;
+    let committed = finalize_delivery(host, parent_session_id, prepared).await;
+    if committed.is_empty() {
+        return Wake::Deferred;
+    }
+    if let Err(error) = Box::pin(threads::execute_thread_turn(host, request)).await {
+        if threads::is_busy_error(&error) {
+            rearm_delivery(host, parent_session_id, &committed).await;
+            return Wake::Busy;
+        }
+        return Wake::Deferred;
+    }
     Wake::Delivered
-}
-
-fn is_turn_busy(error: &HostError) -> bool {
-    error.code == "turn_busy" || error.message.contains("turn_busy")
 }
 
 async fn prepare_wakeup_tasks<H: Host>(
@@ -506,21 +522,42 @@ async fn finalize_delivery<H: Host>(
     host: &H,
     parent_session_id: &str,
     delivered: &[DelegatedTask],
-) {
+) -> Vec<DelegatedTask> {
     let mut remove_keys = Vec::new();
+    let mut committed = Vec::new();
     for item in delivered {
         if store::mark_delivered(host, item).await.unwrap_or(false) {
             remove_keys.push((item.task_id.clone(), item.updated_seq));
+            committed.push(item.clone());
         }
     }
     if !remove_keys.is_empty() {
         let _ = store::remove_pending_wakeups(host, parent_session_id, &remove_keys).await;
     }
+    committed
+}
+
+async fn rearm_delivery<H: Host>(
+    host: &H,
+    parent_session_id: &str,
+    committed: &[DelegatedTask],
+) {
+    for item in committed {
+        if store::unmark_delivered(host, item).await.unwrap_or(false) {
+            let _ = store::enqueue_pending_wakeup(
+                host,
+                parent_session_id,
+                &item.task_id,
+                item.updated_seq,
+            )
+            .await;
+        }
+    }
 }
 
 pub(crate) async fn acknowledge_result(host: &impl Host, caller: &str, task: &DelegatedTask) {
     if task.parent_session_id == caller && !task.delivered && !store::is_active(task.work_state) {
-        finalize_delivery(host, caller, std::slice::from_ref(task)).await;
+        let _ = finalize_delivery(host, caller, std::slice::from_ref(task)).await;
     }
 }
 

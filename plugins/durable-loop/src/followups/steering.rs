@@ -88,7 +88,20 @@ impl Target {
             return Ok(result);
         }
         let mut images = item.images.clone();
-        let suffix = attachments::resolve(host, sid, &item.attachments, *vision, &mut images).await;
+        let declined = InputDelivery {
+            session_id: sid.clone(),
+            turn_id: *turn_id,
+            id: id.to_owned(),
+            delivered: false,
+        };
+        let suffix =
+            match attachments::resolve(host, sid, &item.attachments, *vision, &mut images).await {
+                Ok(suffix) => suffix,
+                Err(error) => {
+                    receive(host, declined).await?;
+                    return Err(error);
+                }
+            };
         let mut prompt = attachments::append_attachment_suffix(&item.content, &suffix);
         if !vision && !images.is_empty() {
             prompt = crate::hooks::text_without_images(&prompt, images.len());
@@ -103,31 +116,29 @@ impl Target {
             prompt,
             images,
         };
-        let outcome = host
-            .call(service, "steer_external_turn", encode(&input)?)
-            .await;
-        let rejected = match outcome {
-            Ok(value) => value["accepted"] == false,
-            Err(err) => matches!(
-                err.code.as_str(),
-                "unknown" | "unknown_method" | "service_not_found"
-            ),
-        };
-        if rejected {
-            receive(
-                host,
-                InputDelivery {
-                    session_id: sid.clone(),
-                    turn_id: *turn_id,
-                    id: id.to_owned(),
-                    delivered: false,
-                },
-            )
-            .await?;
+        if rejected(host, service, &input).await? {
+            receive(host, declined).await?;
         }
         let current = after_dispatch(host, sid, id, *turn_id).await?;
         Ok(response(sid, &current.state, result.item_id))
     }
+}
+
+async fn rejected(
+    host: &impl Host,
+    service: &str,
+    input: &ExternalSteerReq,
+) -> Result<bool, HostError> {
+    let outcome = host
+        .call(service, "steer_external_turn", encode(input)?)
+        .await;
+    Ok(match outcome {
+        Ok(value) => value["accepted"] == false,
+        Err(err) => matches!(
+            err.code.as_str(),
+            "unknown" | "unknown_method" | "service_not_found"
+        ),
+    })
 }
 
 async fn after_dispatch(

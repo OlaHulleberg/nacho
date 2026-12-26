@@ -39,6 +39,7 @@
  *   image_patch_atlas?: ImagePatchAtlas,
  *   lightbox_group?: boolean,
  *   local_form?: LocalForm,
+ *   label_handoff?: {target_id: string, duration_ms: number},
  *   key?: string, layout_transition?: {duration_ms: number, on_action?: string}, submit_preview?: SubmitPreview,
  *   compact_pane?: { primary_selection?: string },
  *   action_preview?: { kind: "navigate", on: ActionMatch[], placeholder: UiNode } | { kind: "choice", group?: string, alternate: UiNode }

@@ -31,6 +31,7 @@ use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 
 mod delegation;
+mod transfer;
 mod mailbox;
 mod wave1;
 
@@ -54,6 +55,9 @@ struct FakeHost {
     pending_sessions: Mutex<BTreeSet<String>>,
     emitted: Mutex<Vec<(String, Value)>>,
     run_turns: Mutex<Vec<RunTurnReq>>,
+    local_turns: Mutex<Vec<RunTurnReq>>,
+    use_local_turn: Mutex<bool>,
+    get_events_requests: Mutex<Vec<Value>>,
     resolve_requests: Mutex<Vec<Value>>,
     spawn_enabled: Mutex<bool>,
     reject_spawn: Mutex<bool>,
@@ -275,6 +279,7 @@ impl FakeHost {
                 Ok(serde_json::to_value(ListSessionsRes { sessions }).unwrap())
             }
             "get_events" => {
+                self.get_events_requests.lock().unwrap().push(input.clone());
                 let req: GetEventsReq = serde_json::from_value(input).unwrap();
                 let events = self
                     .events
@@ -499,6 +504,21 @@ impl Host for FakeHost {
             .unwrap()
             .push((service, method, input));
         true
+    }
+
+    fn run_local_turn<'a>(
+        &'a self,
+        request: RunTurnReq,
+    ) -> Option<HostFuture<'a, Result<TurnRes, HostError>>> {
+        if !*self.use_local_turn.lock().unwrap() {
+            return None;
+        }
+        self.local_turns.lock().unwrap().push(request.clone());
+        let input = serde_json::to_value(request).unwrap();
+        let out = self.handle_loop("run_turn", input).map(|val| {
+            serde_json::from_value::<TurnRes>(val).unwrap()
+        });
+        Some(Box::pin(async move { out }))
     }
 }
 

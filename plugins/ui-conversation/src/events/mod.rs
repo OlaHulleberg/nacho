@@ -93,8 +93,18 @@ pub(crate) struct SubagentsInput<'a> {
     pub(crate) now_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ToolActivity {
+    #[default]
+    None,
+    Running,
+    WaitingForInput,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct History {
+    pub started_ms: Option<u64>,
+    pub tool_activity: ToolActivity,
     pub nodes: Vec<UiNode>,
     pub exec_targets: BTreeMap<String, String>,
 }
@@ -130,10 +140,43 @@ pub(crate) fn build_history(
     } else {
         BTreeMap::new()
     };
+    let (started_ms, tool_activity) = if running {
+        live_turn(events, &tools)
+    } else {
+        (None, ToolActivity::None)
+    };
     History {
+        started_ms,
+        tool_activity,
         nodes,
         exec_targets,
     }
+}
+
+fn live_turn(events: &[SessionEvent], tools: &ToolIndex<'_>) -> (Option<u64>, ToolActivity) {
+    let mut activity = ToolActivity::None;
+    let mut pending = BTreeSet::new();
+    for event in events.iter().rev() {
+        match event.kind.as_str() {
+            "user_message" if event.payload["steer_id"].is_null() => {
+                return (timestamps::time(event), activity);
+            }
+            "tool_pending" => {
+                pending.insert(event_call_id(event));
+            }
+            "tool_call" if !tools.duplicate_calls.contains(&event.seq)
+                && tools.result(event).is_none() =>
+            {
+                if pending.contains(event_call_id(event)) {
+                    activity = ToolActivity::WaitingForInput;
+                } else if activity == ToolActivity::None {
+                    activity = ToolActivity::Running;
+                }
+            }
+            _ => {}
+        }
+    }
+    (None, activity)
 }
 
 fn render_events(events: &[SessionEvent], ctx: ToolRunCtx<'_>, running: bool) -> Vec<UiNode> {
@@ -214,9 +257,13 @@ impl<'a> EventRenderState<'a> {
             }
         }
         self.flush_tools();
-        if self.ctx.settled && let Some(end) = terminal {
-            turns::fold(&mut self.turn_items, turn, end, reply_at);
-        }
+        turns::finish(
+            &mut self.turn_items,
+            turn,
+            terminal,
+            reply_at,
+            self.ctx.settled,
+        );
         self.attachments = attachments::Outputs::default();
         flush_assistant_turn(&mut self.turn_items, &mut self.nodes);
     }

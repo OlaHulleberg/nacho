@@ -130,10 +130,16 @@ pub(crate) async fn launch_thread<H: Host>(
         runtime_id,
         message,
     };
-    if host.has_peer_threads() {
-        return launch_peer_thread(host, request, plan).await;
+    let caller = request.caller_session_id.clone();
+    let launched = if host.has_peer_threads() {
+        launch_peer_thread(host, request, plan).await?
+    } else {
+        launch_local_thread(host, request, plan).await?
+    };
+    if let Some(caller) = caller.filter(|id| !id.is_empty()) {
+        crate::transfer::record_launch(host, &caller, &launched.session).await?;
     }
-    launch_local_thread(host, request, plan).await
+    Ok(launched)
 }
 
 async fn launch_peer_thread<H: Host>(
@@ -226,6 +232,13 @@ async fn launch_local_thread<H: Host>(
         started: true,
         summary: None,
     })
+}
+
+pub(crate) async fn validate_thread_turn<H: Host>(
+    host: &H,
+    request: &ExecuteThreadTurnReq,
+) -> Result<(), HostError> {
+    resolve_thread_model(host, request).await.map(|_| ())
 }
 
 pub(crate) async fn execute_thread_turn<H: Host>(
@@ -324,7 +337,7 @@ async fn turn_answer<H: Host>(host: &H, thread_id: &str, turn: &TurnRes) -> Opti
     }
 }
 
-fn is_busy_error(error: &HostError) -> bool {
+pub(crate) fn is_busy_error(error: &HostError) -> bool {
     error.code == "turn_busy"
         || error.code == "session_busy"
         || error.message.contains("turn_busy")
@@ -391,14 +404,46 @@ pub(crate) async fn read_thread<H: Host>(
         after_seq: request.after_seq,
         limit: Some(request.limit.unwrap_or(50).min(200)),
     };
-    let events_res: GetEventsRes =
+    let mut events_res: GetEventsRes =
         call_json(host, services::SESSION, "get_events", &events_req).await?;
+    sanitize_thread_events(&mut events_res.events);
     let running = runtime::is_session_running(host, &request.thread_id).await;
     Ok(ReadThreadRes {
         session: session_res.session,
         events: events_res.events,
         running,
     })
+}
+
+const MAX_INLINE_BASE64_BYTES: usize = 1024;
+
+pub fn sanitize_thread_events(events: &mut [nacho_contracts::session::SessionEvent]) {
+    for event in events {
+        redact_inline_media(&mut event.payload);
+    }
+}
+
+fn redact_inline_media(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                if matches!(key.as_str(), "data_base64" | "bytes_base64")
+                    && let Some(raw) = val.as_str()
+                    && raw.len() > MAX_INLINE_BASE64_BYTES
+                {
+                    *val = Value::String(format!("[omitted {key}: {} bytes]", raw.len()));
+                } else {
+                    redact_inline_media(val);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_inline_media(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub(crate) async fn set_thread_archived<H: Host>(

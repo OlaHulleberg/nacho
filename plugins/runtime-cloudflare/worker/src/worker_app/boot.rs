@@ -99,6 +99,8 @@ fn ui_plugins() -> Plugins {
 
 struct WorkerExecutor {
     state: SendWrapper<Arc<State>>,
+    kernel: Kernel,
+    turns: turns::TurnHost,
 }
 
 impl BackgroundExecutor for WorkerExecutor {
@@ -115,6 +117,22 @@ impl BackgroundExecutor for WorkerExecutor {
 
     fn now_ms(&self) -> u64 {
         js_sys::Date::now() as u64
+    }
+
+    fn run_local_turn(
+        &self,
+        request: nacho_contracts::agent::RunTurnReq,
+    ) -> Option<BoxFuture<'static, Result<nacho_contracts::agent::TurnRes, KernelError>>> {
+        let turns = self.turns.clone();
+        let kernel = self.kernel.clone();
+        Some(Box::pin(async move {
+            let session_id = request.session_id.clone();
+            let payload = Payload::json(&request)?;
+            let output = turns
+                .run_logical_turn(&kernel, &session_id, "run_turn", payload)
+                .await?;
+            output.parse_json()
+        }))
     }
 }
 
@@ -145,25 +163,26 @@ impl NachoSessionDo {
     fn session_plugins(&self, kernel: &Kernel) -> Plugins {
         let executor: Arc<dyn BackgroundExecutor> = Arc::new(WorkerExecutor {
             state: SendWrapper::new(self.state.clone()),
+            kernel: kernel.clone(),
+            turns: self.turns.clone(),
         });
         let swarm_executor = executor.clone();
-        let orchestration = if self.role == Role::Session {
-            let peers = Arc::new(crate::peer_threads::CfPeerThreads::new(
-                self.state.clone(),
-                self.env.clone(),
-                self.origin.clone(),
-            ));
-            OrchestrationNativePlugin::with_executor(executor).with_peer_threads(peers)
-        } else {
-            OrchestrationNativePlugin::with_executor(executor)
-        };
+        let peers = Arc::new(crate::peer_threads::CfPeerThreads::new(
+            self.state.clone(), self.env.clone(), self.origin.clone(),
+        ));
+        let mut orchestration = OrchestrationNativePlugin::with_executor(executor);
+        if self.role == Role::Session {
+            orchestration = orchestration.with_peer_threads(peers.clone());
+        }
+        let exec = self.exec.get_or_init(|| Arc::new(CfExecRouterPlugin::new(
+            self.env.clone(),
+            self.hub.clone(),
+            crate::output_ticket::Tickets::new(&self.state, self.origin.clone()),
+            self.state.storage().sql(),
+            peers,
+        )));
         vec![
-            Arc::new(CfExecRouterPlugin::new(
-                self.env.clone(),
-                self.hub.clone(),
-                crate::output_ticket::Tickets::new(&self.state, self.origin.clone()),
-                self.state.storage().sql(),
-            )),
+            exec.clone(),
             Arc::new(CfStreamBridgePlugin::new(kernel.clone(), self.hub.clone())),
             Arc::new(SessionLogNativePlugin::new()),
             Arc::new(LlmNativePlugin::new()),
@@ -254,6 +273,11 @@ impl NachoSessionDo {
         sql: worker::SqlStorage,
         restoring: bool,
     ) {
+        plugins.push(Arc::new(crate::input_files::FileStore::new(
+            self.env.clone(),
+            self.state.id().to_string(),
+            crate::output_ticket::Tickets::new(&self.state, self.origin.clone()),
+        )));
         plugins.extend(ui_plugins());
         plugins.push(Arc::new(DecisionsNativePlugin::new()));
         plugins.push(Arc::new(crate::decisions_bridge::DecisionsBridgePlugin::new(

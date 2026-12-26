@@ -137,6 +137,7 @@ fn namespace_allowed(caller: &Caller, namespace: &str) -> bool {
         );
     }
     match caller.plugin_id() {
+        Some("nacho.orchestration") => lower == "orchestration_launchers",
         Some("nacho.tools.core") => matches!(
             lower.as_str(),
             "tool_outputs_v1" | "tool_output_due" | "session_output_changes"
@@ -987,6 +988,48 @@ impl DoSqliteStoragePlugin {
             .collect::<Result<Vec<_>, KernelError>>()?;
         Ok(storage::LogReadRes { entries })
     }
+
+    fn log_tail(&self, req: storage::LogTailQuery) -> Result<storage::LogReadRes, KernelError> {
+        let limit = req.tail.limit.min(MAX_LOG_LIMIT);
+        let Some(through) = req
+            .before_seq
+            .map_or(Some(i64::MAX as u64), |seq| seq.checked_sub(1))
+        else {
+            return Ok(storage::LogReadRes {
+                entries: Vec::new(),
+            });
+        };
+        if limit == 0 || through == 0 {
+            return Ok(storage::LogReadRes {
+                entries: Vec::new(),
+            });
+        }
+        let cursor = i64::try_from(through).unwrap_or(i64::MAX);
+        let sql = if req.sequence_only {
+            "SELECT seq, 'null' AS data FROM logs WHERE stream = ? AND seq <= ? ORDER BY seq DESC LIMIT ?"
+        } else {
+            "SELECT seq, data FROM logs WHERE stream = ? AND seq <= ? ORDER BY seq DESC LIMIT ?"
+        };
+        let mut rows: Vec<LogRow> = self.rows(
+            sql,
+            vec![
+                req.tail.stream.into(),
+                cursor.into(),
+                (limit as i64).into(),
+            ],
+        )?;
+        rows.reverse();
+        let entries = rows
+            .into_iter()
+            .map(|row| {
+                Ok(storage::LogEntry {
+                    seq: row.seq as u64,
+                    data: decode(&row.data)?,
+                })
+            })
+            .collect::<Result<Vec<_>, KernelError>>()?;
+        Ok(storage::LogReadRes { entries })
+    }
 }
 
 async fn dispatch(
@@ -1030,6 +1073,7 @@ async fn dispatch(
         "log_tail" if let Some(ui) = &plugin.device_ui => {
             ui.history_tail(caller.plugin_id(), input.parse_json()?).await
         }
+        "log_tail" => Payload::json(&plugin.log_tail(input.parse_json()?)?),
         other => Err(KernelError::plugin("unknown_method", other)),
     }
 }

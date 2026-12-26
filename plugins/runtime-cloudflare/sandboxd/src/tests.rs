@@ -4,6 +4,9 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use crate::router;
+
+#[path = "transfer_tests.rs"]
+mod transfer;
 use crate::state::AppState;
 
 async fn call_json(app: &axum::Router, method: Method, uri: &str, body: Option<Value>) -> (StatusCode, Value) {

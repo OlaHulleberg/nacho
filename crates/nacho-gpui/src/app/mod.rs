@@ -577,6 +577,7 @@ impl NachoApp {
         self.exits
             .prune(self.ui_root.as_deref(), now, cx.reduce_motion());
         self.text_playback.begin_frame(now);
+        self.exits.handoffs.begin_frame();
         self.drafts.active.clear();
         self.dropdown.mounted = false;
         #[cfg(feature = "desktop")]

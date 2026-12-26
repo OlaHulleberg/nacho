@@ -38,6 +38,7 @@ pub struct ExitEntry {
 
 #[derive(Debug, Default)]
 pub struct Exits {
+    pub(crate) handoffs: crate::render_anim::handoff::Handoffs,
     entries: HashMap<String, ExitEntry>,
 }
 

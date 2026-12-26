@@ -1948,6 +1948,39 @@ button {
   font-weight: 500;
 }
 
+.n-coll[data-folding] {
+  position: relative;
+  overflow: clip;
+  padding-bottom: var(--fold-space);
+}
+
+.n-coll[data-folding] > .n-coll-head > .n-coll-left {
+  opacity: var(--fold-in);
+  translate: 0 calc((1 - var(--fold-in)) * 5px);
+}
+
+.n-coll[data-folding] > .n-coll-head .n-coll-chevron {
+  transition: none;
+  transform: rotate(calc(var(--fold-turn) * 90deg));
+}
+
+.n-fold-rows {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: var(--fold-out);
+  translate: 0 calc((var(--fold-out) - 1) * 5px);
+}
+
+.n-fold-rows > * {
+  position: absolute;
+  width: 100%;
+}
+
+.n-fold-rows .n-anim {
+  animation: none;
+}
+
 .n-coll-sub {
   color: var(--nacho-muted);
 }
@@ -3228,7 +3261,6 @@ textarea.n-input-field {
   height: calc(var(--n-vvh, 100dvh) - max(16px, env(safe-area-inset-top)));
   max-height: none;
   padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
-  border-radius: 22px 22px 0 0;
   container-type: size;
 }
 
@@ -3237,23 +3269,24 @@ textarea.n-input-field {
 }
 
 .n-picker button {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
   min-width: 48px;
   min-height: 48px;
-  padding: 0;
-  border: 0;
-  border-radius: 12px;
-  background: transparent;
-  cursor: pointer;
   touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
 }
 
-.n-picker button:disabled {
-  cursor: default;
-  opacity: .45;
+.n-picker-current,
+.n-picker-choice,
+.n-picker-more {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
 }
 
 .n-picker-head {
@@ -3261,7 +3294,8 @@ textarea.n-input-field {
   display: flex;
   flex: none;
   align-items: center;
-  padding: 16px 8px 8px 16px;
+  padding: 12px 6px 0;
+  border-bottom: 1px solid var(--n-rule);
   touch-action: pan-x;
 }
 
@@ -3273,32 +3307,24 @@ textarea.n-input-field {
 }
 
 .n-picker .n-picker-current {
-  display: flex;
   flex: 1;
   min-width: 0;
-  align-items: center;
-  padding-right: 8px;
-  text-align: left;
-  font-size: 16px;
-  font-weight: 600;
+  gap: 6px;
+  font-weight: 500;
 }
 
-.n-picker-current .n-menu-sub {
-  font-size: 13px;
-  font-weight: 500;
+.n-picker-current .n-dd-trigger-left {
+  flex-wrap: wrap;
+  row-gap: 0;
 }
 
 .n-picker .n-menu-search {
   height: 48px;
-  margin: 0 12px 4px;
-  padding: 0 0 0 14px;
-  border: 0;
-  border-radius: 14px;
-  background: var(--nacho-control);
+  padding: 0 6px 0 16px;
 }
 
 .n-picker .n-menu-search:focus-within {
-  box-shadow: inset 0 0 0 2px var(--nacho-accent);
+  border-color: var(--nacho-accent);
 }
 
 .n-picker .n-menu-search-input:focus-visible {
@@ -3311,32 +3337,29 @@ textarea.n-input-field {
 }
 
 .n-picker .n-menu-count:last-child {
-  margin-right: 16px;
+  margin-right: 10px;
 }
 
-.n-picker-filters {
-  display: flex;
-  flex: none;
-  gap: 6px;
-  padding: 2px 12px 6px;
-  overflow-x: auto;
+.n-picker .n-picker-filters {
+  gap: 0;
+  padding: 0 6px;
   overscroll-behavior-x: contain;
-  border-bottom: 1px solid var(--n-rule);
 }
 
-.n-picker-filters button {
-  flex: none;
-  padding: 0 14px;
-  border-block: 5px solid transparent;
-  border-radius: 24px;
-  background: var(--nacho-control) padding-box;
+.n-picker .n-rail-tab {
+  width: auto;
+  gap: 6px;
+  padding-inline: 4px;
+  border: 6px solid transparent;
+  border-radius: 13px;
+  background-clip: padding-box;
+  white-space: nowrap;
   font-weight: 500;
-  font-size: 14px;
 }
 
-.n-picker-filters [aria-pressed="true"] {
-  background-color: var(--nacho-accent);
-  color: var(--nacho-accent-ink);
+.n-picker .n-rail-tab.is-active::after {
+  left: calc(50% - 8px);
+  bottom: -6px;
 }
 
 .n-picker .n-menu-list,
@@ -3344,20 +3367,17 @@ textarea.n-input-field {
   flex: 1;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 6px 8px 12px;
 }
 
 .n-picker .n-menu-group {
   flex: none;
-  font-size: 13px;
-  padding-block: 10px 6px;
+  font-size: 12px;
 }
 
 .n-picker .n-menu-item {
   flex: none;
   gap: 0;
   padding: 0;
-  border-radius: 14px;
 }
 
 .n-picker .n-menu-item.is-highlight {
@@ -3368,23 +3388,38 @@ textarea.n-input-field {
 .n-picker .n-picker-choice {
   flex: 1;
   min-width: 0;
-  min-height: 54px;
-  padding: 10px 12px;
-  gap: 12px;
-  text-align: left;
 }
 
-.n-picker-choice .n-menu-label,
-.n-picker-choice .n-menu-sub {
+.n-picker-choice:disabled {
+  opacity: .45;
+  cursor: default;
+}
+
+.n-picker-copy {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  align-items: center;
+}
+
+.n-picker-copy .n-menu-text {
+  flex-basis: auto;
+}
+
+.n-picker-copy :is(.n-menu-label, .n-menu-sub, .n-menu-badge) {
   white-space: normal;
   overflow-wrap: anywhere;
-  font-size: 15px;
-  line-height: 20px;
 }
 
-.n-picker-choice .n-menu-sub {
-  font-size: 13px;
-  line-height: 17px;
+.n-picker-copy .n-menu-label {
+  font-size: 14px;
+  line-height: 18px;
+}
+
+.n-picker-copy .n-menu-badge {
+  max-width: 100%;
 }
 
 .n-picker .n-seg-bar {
@@ -3399,15 +3434,11 @@ textarea.n-input-field {
   content: none;
 }
 
-.n-picker .n-menu-pin .n-icon {
-  scale: 1;
-}
-
 .n-picker .n-picker-more,
 .n-picker .n-menu-empty {
-  padding: 16px;
-  font-size: 15px;
+  justify-content: center;
   text-align: center;
+  color: var(--nacho-muted);
 }
 
 @container (height < 340px) {
@@ -3424,7 +3455,12 @@ textarea.n-input-field {
     overscroll-behavior: contain;
   }
 
-  .n-picker .n-menu-search {
+  .n-picker-current .n-dd-trigger-left {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+
+.n-picker .n-menu-search {
     position: sticky;
     top: 0;
     z-index: 1;

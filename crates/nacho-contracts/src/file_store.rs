@@ -115,6 +115,14 @@ pub struct ResolveForSessionRes {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadChunkReq {
+    pub session_id: String,
+    pub file: AttachmentRef,
+    pub offset: u64,
+    pub length: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadBytesReq {
     pub id: String,
     pub max_bytes: u64,

@@ -254,6 +254,10 @@ fn render_collapsible(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -
     };
     let palette = rctx.palette;
     let open = rctx.app.is_disclosure_open(id, *default_open);
+    if !open && let Some(fold) = crate::render_anim::handoff::frame(rctx, id, children.len()) {
+        let header = render_collapsible_header(rctx, node, path, fold.turn);
+        return fold.render(header, children, path, rctx);
+    }
     let collapsing = !open && !rctx.cx.reduce_motion() && rctx.app.is_disclosure_collapsing(id);
     let progress = crate::render_anim::reveal_progress(
         format!("disclosure-{id}-{path}"),

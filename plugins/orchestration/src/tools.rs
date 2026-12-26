@@ -52,6 +52,10 @@ pub(crate) async fn invoke_tool<H: Host>(
         "read_thread" => run_read_thread(host, request.arguments).await,
         "set_thread_archived" => run_set_thread_archived(host, request.arguments).await,
         "send_to_thread" => run_send_thread(host, &request.session_id, request.arguments).await,
+        "transfer_thread_file" => {
+            let receipt = crate::transfer::run(host, &request.session_id, request.arguments).await?;
+            Ok(ok_json(format!("Transferred {} bytes", receipt["size_bytes"]), &receipt))
+        }
         "read_mailbox" => {
             let messages = crate::mailbox::read(host, &request.session_id).await?;
             let summary = format!("Read {} mailbox message(s)", messages.len());
@@ -312,6 +316,7 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
         read_thread_def(),
         set_thread_archived_def(),
         send_thread_def(),
+        crate::transfer::definition(),
         ToolDef {
             name: "read_mailbox".to_owned(),
             description: "Read all unread messages sent to this thread, oldest first, and mark them as read.".to_owned(),

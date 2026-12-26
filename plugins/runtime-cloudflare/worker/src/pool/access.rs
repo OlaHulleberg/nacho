@@ -33,6 +33,8 @@ pub(crate) fn protected_namespace(namespace: &str) -> bool {
         "github"
             | "automation_listeners"
             | "tool_outputs_v1"
+            | "peer_launcher"
+            | "orchestration_launchers"
             | "tool_output_due"
             | "session_frame_cursor"
             | "session_output_changes"
@@ -53,7 +55,7 @@ pub(crate) fn protected_namespace(namespace: &str) -> bool {
 
 pub(crate) fn blocked(service: &str, method: &str, input: &Value, pool: bool) -> bool {
     match service {
-        services::GITHUB_AUTHORITY | services::WORKSPACE_GIT => true,
+        services::GITHUB_AUTHORITY | services::WORKSPACE_GIT | services::FILE_STORE => true,
         services::GITHUB => matches!(
             method,
             "configure"
@@ -215,8 +217,10 @@ mod tests {
     }
 
     #[test]
-    fn public_routes_block_credentials_and_internal_state() {
+    fn public_routes_block_credentials_and_private_services() {
         for (service, method) in [
+            (services::FILE_STORE, "resolve_for_session"),
+            (services::FILE_STORE, "read_bytes"),
             (services::PROVIDERS, "get_state"),
             (services::PROVIDERS, "resolve_model"),
             (services::STORAGE, "providers_overlay_refresh"),
@@ -232,6 +236,10 @@ mod tests {
                 "{service}.{method}"
             );
         }
+    }
+
+    #[test]
+    fn public_routes_block_internal_state() {
         for (method, input) in [
             (
                 "kv_get",
@@ -256,6 +264,8 @@ mod tests {
                 json!({"write":{"namespace":"automation_listeners"}}),
             ),
             ("kv_list", json!({"namespace":"tool_outputs_v1"})),
+            ("kv_put", json!({"namespace":"peer_launcher"})),
+            ("kv_compare_put", json!({"write":{"namespace":"orchestration_launchers"}})),
             ("kv_get", json!({"namespace":"github","key":"config"})),
             (
                 "kv_put",

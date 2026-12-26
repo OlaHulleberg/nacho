@@ -16,9 +16,9 @@ pub(crate) async fn prepare(
     let Some(session) = input["session_id"].as_str().map(str::to_owned) else {
         return Ok(());
     };
+    let inline = method == "run_turn" && input["supports_vision"] != false;
     let body = match method {
-        "run_turn" if input["supports_vision"] != false => input,
-        "steer" => input,
+        "run_turn" | "steer" => input,
         "followups_apply" if matches!(input["op"]["op"].as_str(), Some("add" | "edit")) => {
             &mut input["op"]
         }
@@ -37,8 +37,10 @@ pub(crate) async fn prepare(
         if images.iter().any(|img| img.id == file.id) {
             continue;
         }
-        if images.len() < MAX_INLINE_IMAGES
-            && let Some(image) = read_image(host, &session, &file).await
+        let meta = checked_meta(host, &session, &file).await?;
+        if inline
+            && images.len() < MAX_INLINE_IMAGES
+            && let Some(image) = read_image(host, meta).await
         {
             images.push(image);
         } else {
@@ -56,26 +58,33 @@ fn mime(raw: &str) -> &str {
     raw.split(';').next().unwrap_or_default().trim()
 }
 
-async fn read_image(
+async fn checked_meta(
     host: &impl Host,
     session: &str,
     file: &AttachmentRef,
-) -> Option<ImageAttachment> {
-    let kind = mime(&file.mime_type).to_ascii_lowercase();
-    if !(1..=MAX_INLINE_IMAGE_BYTES).contains(&file.size_bytes)
-        || !INLINE_IMAGE_MIMES.contains(&kind.as_str())
-    {
-        return None;
-    }
+) -> Result<AttachmentMeta, HostError> {
     let req = GetMetaReq {
         id: file.id.clone(),
     };
-    let meta: AttachmentMeta = call_json(host, FILE_STORE, "get_meta", &req).await.ok()?;
+    let meta: AttachmentMeta = call_json(host, FILE_STORE, "get_meta", &req).await?;
     if meta.id != file.id
         || (meta.scope_id != session && meta.scope_id != "default")
         || meta.name != file.name
         || meta.size_bytes != file.size_bytes
-        || !mime(&meta.mime_type).eq_ignore_ascii_case(&kind)
+        || !mime(&meta.mime_type).eq_ignore_ascii_case(mime(&file.mime_type))
+    {
+        return Err(HostError::new(
+            "invalid_attachment",
+            "Attachment scope or metadata mismatch",
+        ));
+    }
+    Ok(meta)
+}
+
+async fn read_image(host: &impl Host, meta: AttachmentMeta) -> Option<ImageAttachment> {
+    let kind = mime(&meta.mime_type).to_ascii_lowercase();
+    if !(1..=MAX_INLINE_IMAGE_BYTES).contains(&meta.size_bytes)
+        || !INLINE_IMAGE_MIMES.contains(&kind.as_str())
     {
         return None;
     }

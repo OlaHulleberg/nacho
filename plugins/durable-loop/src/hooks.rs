@@ -162,7 +162,7 @@ pub(crate) async fn commit_pre_model<H: Host>(
             checkpoint.supports_vision.unwrap_or(true),
             &mut msg.images,
         )
-        .await;
+        .await?;
         let content = attachments::append_attachment_suffix(&msg.content, &suffix);
         let (kind, mut payload) = if msg.visible {
             let user = attachments::user_payload(&msg.content, &msg.images, &msg.audio, &msg.attachments);

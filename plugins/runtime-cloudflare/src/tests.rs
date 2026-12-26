@@ -70,6 +70,7 @@ impl FakeHost {
                 self.handle_parallel(input)
             }
             (services::STORAGE, _) => self.handle_storage(method, input),
+            (services::FILE_STORE, "read_chunk") => tests_attachments::read_chunk(input),
             (services::SESSION, "append_event") => {
                 self.appended_events
                     .lock()
@@ -447,6 +448,9 @@ fn unsafe_attachment_routes_never_send_device_credentials() {
 
 #[path = "tests_cli.rs"]
 mod tests_cli;
+
+#[path = "tests_attachments.rs"]
+mod tests_attachments;
 
 #[path = "tests_devices.rs"]
 mod tests_devices;

@@ -474,6 +474,16 @@ mod wasm {
         Ok(status(env, session_id).await)
     }
 
+    pub async fn import_file(env: &Env, session_id: &str, body: Value) -> Result<(), String> {
+        let stub = container_stub(env, session_id)?;
+        let request = build_request(session_id, Method::Post, "/__sandbox/import-file", Some(body.to_string()))?;
+        match stub_fetch(&stub, request).await?.status_code() {
+            200 => Ok(()),
+            409 => Err("Destination exists or is not a safe workspace path".into()),
+            _ => Err("Could not import file into the Linux sandbox".into()),
+        }
+    }
+
     pub async fn snapshot_output(env: &Env, session_id: &str, path: &str, key: &str) -> Result<(), String> {
         let stub = container_stub(env, session_id)?;
         let body = serde_json::json!({"key":key, "path":path}).to_string();

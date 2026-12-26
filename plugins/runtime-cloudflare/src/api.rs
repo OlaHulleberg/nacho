@@ -609,7 +609,9 @@ async fn sync_events_if_needed<H: Host>(
     session_id: &str,
     result: &Result<(TurnRes, bool), HostError>,
 ) -> Result<(), HostError> {
-    if matches!(result, Ok((_, true))) {
+    if matches!(result, Ok((_, true)))
+        || matches!(result, Err(error) if error.code == "attachment_upload")
+    {
         return Ok(());
     }
     sync_remote_events(host, config, session_id).await
@@ -700,6 +702,7 @@ async fn run_turn_synced<H: Host>(
     config: &CloudflareConfig,
     request: &RunTurnReq,
 ) -> Result<(TurnRes, bool), HostError> {
+    crate::input_files::stage(host, config, &request.session_id, &request.attachments).await?;
     let _ = sync::sync_project_workspace(host, config, &request.session_id).await;
     if cancel::is_locally_cancelled(host, &request.session_id).await {
         return Err(HostError::new("cancelled", "Stopped before cloud dispatch"));
@@ -1050,6 +1053,12 @@ async fn followups_call<H: Host>(
         return encode(&list);
     }
     let config = load_config(host).await?;
+    if matches!(input["op"]["op"].as_str(), Some("add" | "edit"))
+        && let Some(files) = input["op"].get("attachments")
+    {
+        let files: Vec<_> = decode(files.clone())?;
+        crate::input_files::stage(host, &config, &session_id, &files).await?;
+    }
     let action = format!("service/{}/{method}", services::LOOP);
     let url = logical_endpoint(host, &config, &session_id, &action).await?;
     let value = match post_json::<_, _, Value>(host, &config, &url, &input).await {
@@ -1080,6 +1089,7 @@ async fn followups_call<H: Host>(
 
 async fn steer(host: &impl Host, request: SteerReq) -> Result<Value, HostError> {
     let config = load_config(host).await?;
+    crate::input_files::stage(host, &config, &request.session_id, &request.attachments).await?;
     let action = format!("service/{}/steer", services::LOOP);
     let url = logical_endpoint(host, &config, &request.session_id, &action).await?;
     post_json(host, &config, &url, &request).await

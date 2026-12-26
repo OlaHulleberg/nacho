@@ -202,7 +202,7 @@ pub(crate) fn parse_peer_error(status: u16, body: &str) -> KernelError {
     KernelError::plugin("peer_error", format!("Peer thread returned HTTP {status}"))
 }
 
-fn check_archive_target(id: &str, thread: Option<&Value>) -> Result<(), KernelError> {
+pub(crate) fn check_account_thread(id: &str, thread: Option<&Value>) -> Result<(), KernelError> {
     let Some(thread) = thread.filter(|row| row["session_id"] == id && row["deleted"] == false) else {
         return Err(KernelError::plugin(
             "thread_not_found",
@@ -235,7 +235,7 @@ impl CfPeerThreads {
         }
     }
 
-    fn is_self_object(&self, thread_id: &str) -> Result<bool, KernelError> {
+    pub(crate) fn is_self_object(&self, thread_id: &str) -> Result<bool, KernelError> {
         let ns = self
             .env
             .durable_object(SESSION_BINDING)
@@ -449,7 +449,7 @@ impl PeerThreads for CfPeerThreads {
                 ));
             }
             let target = account::get_thread(&client.env, &req.thread_id).await;
-            check_archive_target(&req.thread_id, target.as_ref())?;
+            check_account_thread(&req.thread_id, target.as_ref())?;
             client
                 .post_session(&req.thread_id, "/internal/orchestration/archive", &json!(req))
                 .await
@@ -561,7 +561,7 @@ pub(crate) async fn dispatch_internal(
 }
 
 #[cfg(target_arch = "wasm32")]
-fn error_json(error: KernelError) -> Result<Response, KernelError> {
+pub(crate) fn error_json(error: KernelError) -> Result<Response, KernelError> {
     let (status, code, message) = match error {
         KernelError::Plugin { code, message } => {
             let status = match code.as_str() {
@@ -578,13 +578,16 @@ fn error_json(error: KernelError) -> Result<Response, KernelError> {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn apply_launch_metadata(sql: &SqlStorage, body: &PeerLaunchBody) -> Result<(), KernelError> {
+fn apply_launch_metadata(sql: &SqlStorage, body: &PeerLaunchBody, created: u64) -> Result<(), KernelError> {
     ensure_tables(sql)?;
     let mut rows: Vec<(&str, &str, Value)> = Vec::new();
     if let Some(ref project_id) = body.project_id
         && !project_id.trim().is_empty()
     {
         rows.push(("project_sessions", &body.thread_id, json!(project_id.trim())));
+    }
+    if let Some(agent) = &body.agent {
+        rows.push(("peer_launcher", &body.thread_id, json!({"caller":agent.session_id, "created":created})));
     }
     if let Some(ref model_json) = body.model_json {
         rows.push(("thread_model", &body.thread_id, model_json.clone()));
@@ -651,7 +654,7 @@ async fn handle_launch(
         .await?
         .parse_json()?;
     let sql = ctx.state.storage().sql();
-    apply_launch_metadata(&sql, &body)?;
+    apply_launch_metadata(&sql, &body, session.created_at_ms)?;
     let Some(message) = body.message else {
         account::publish(
             ctx.env.clone(),
@@ -710,7 +713,7 @@ async fn handle_read(
         after_seq: req.after_seq,
         limit: Some(req.limit.unwrap_or(50).min(200)),
     };
-    let events_res: GetEventsRes = kernel
+    let mut events_res: GetEventsRes = kernel
         .call_service(
             services::SESSION,
             "get_events",
@@ -718,6 +721,7 @@ async fn handle_read(
         )
         .await?
         .parse_json()?;
+    nacho_orchestration::sanitize_thread_events(&mut events_res.events);
     let running = turns
         .turn_status(kernel, &req.thread_id)
         .await
@@ -947,11 +951,12 @@ async fn handle_wait(ctx: &InternalContext<'_>, mut req: WaitThreadReq) -> Resul
 
 #[cfg(target_arch = "wasm32")]
 async fn latest_event_summary(kernel: &Kernel, session_id: &str) -> Option<String> {
-    let req = GetEventsReq {
-        session_id: session_id.to_owned(),
-        after_seq: 0,
-        limit: None,
-    };
+    let req = json!({
+        "session_id": session_id,
+        "after_seq": 0,
+        "before_seq": i64::MAX as u64,
+        "limit": 64,
+    });
     let payload = Payload::json(&req).ok()?;
     let res: GetEventsRes = kernel
         .call_service(services::SESSION, "get_events", payload)
@@ -983,16 +988,16 @@ mod tests {
         let mut row = json!({
             "session_id": "helper", "kind": "thread", "runtime_id": "cloudflare", "deleted": false
         });
-        assert!(check_archive_target("helper", Some(&row)).is_ok());
-        assert!(check_archive_target("helper", None).is_err());
-        assert!(check_archive_target("help", Some(&row)).is_err());
+        assert!(check_account_thread("helper", Some(&row)).is_ok());
+        assert!(check_account_thread("helper", None).is_err());
+        assert!(check_account_thread("help", Some(&row)).is_err());
         row["deleted"] = json!(true);
-        assert!(check_archive_target("helper", Some(&row)).is_err());
+        assert!(check_account_thread("helper", Some(&row)).is_err());
         row["deleted"] = json!(false);
         row["kind"] = json!("subagent");
-        assert!(check_archive_target("helper", Some(&row)).is_err());
+        assert!(check_account_thread("helper", Some(&row)).is_err());
         row["kind"] = json!("thread");
         row["runtime_id"] = json!("other");
-        assert!(check_archive_target("helper", Some(&row)).is_err());
+        assert!(check_account_thread("helper", Some(&row)).is_err());
     }
 }

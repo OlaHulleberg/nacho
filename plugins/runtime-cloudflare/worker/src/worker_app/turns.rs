@@ -80,7 +80,7 @@ pub(crate) fn session_root(sql: &SqlStorage, session_id: &str) -> String {
     current
 }
 
-async fn resolve_logical(
+pub(super) async fn resolve_logical(
     kernel: &Kernel,
     path_id: &str,
     requested: &str,

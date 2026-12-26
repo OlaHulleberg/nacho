@@ -220,3 +220,47 @@ async fn escaping_symlinks_are_rejected_on_upload_and_resolve() {
         .await;
     assert!(resolved.is_err());
 }
+
+#[tokio::test]
+async fn chunks_enforce_session_metadata_and_exact_ranges() {
+    use nacho_contracts::file_store::{ReadBytesRes, ReadChunkReq};
+
+    let env = setup_env("chunks").await;
+    let file = put_bytes(&env, "thread", "archive.zip", &[80, 75, 0, 255, 128]).await;
+    let read = |req: &ReadChunkReq| {
+        env.kernel.call_service(
+            services::FILE_STORE,
+            "read_chunk",
+            Payload::json(req).unwrap(),
+        )
+    };
+    let mut req = ReadChunkReq {
+        session_id: "thread".to_owned(),
+        file: file.clone(),
+        offset: 2,
+        length: 3,
+    };
+    let result: ReadBytesRes = read(&req).await.unwrap().parse_json().unwrap();
+    assert_eq!(result.size_bytes, 3);
+    assert_eq!(STANDARD.decode(result.bytes_base64).unwrap(), [0, 255, 128]);
+    req.session_id = "foreign".into();
+    assert!(read(&req).await.is_err());
+    req.session_id = "thread".into();
+    req.length = u64::MAX;
+    assert!(read(&req).await.is_err());
+    req.length = 3;
+    req.file.name = "wrong.zip".into();
+    assert!(read(&req).await.is_err());
+    req.file = file;
+    fs::write(
+        env.root_dir
+            .join("thread")
+            .join(&req.file.id)
+            .join("archive.zip"),
+        [1],
+    )
+    .unwrap();
+    assert!(read(&req).await.is_err());
+    req.file = put_bytes(&env, "default", "shared", &[0; 5]).await;
+    assert!(read(&req).await.is_ok());
+}
