@@ -6,7 +6,7 @@ import { FakeEvent, installFakeDom } from "./fake-dom.js";
 
 const center = { x: 0, y: 0 };
 
-test("history gallery thumbnails open the selected upload with zoom, pan and navigation", async () => {
+async function gallery(t) {
   const { win, doc } = installFakeDom();
   const root = doc.createElement("div");
   doc.body.appendChild(root);
@@ -15,6 +15,7 @@ test("history gallery thumbnails open the selected upload with zoom, pan and nav
   }));
   const snapshot = { root: { type: "image_gallery", id: "gallery", images, thumb_size: 72 } };
   const app = boot(fakeTransport(snapshot), { root, window: win });
+  t.after(() => app.destroy());
   await tick();
   win.flushFrames();
   const thumbs = root.querySelectorAll(".n-thumb");
@@ -31,6 +32,17 @@ test("history gallery thumbnails open the selected upload with zoom, pan and nav
   Object.assign(image, { naturalWidth: 4000, naturalHeight: 3000 });
   image.dispatchEvent(new FakeEvent("load"));
   win.flushFrames();
+  const context = (target = image) => {
+    const event = new FakeEvent("contextmenu", { bubbles: true, clientX: 42, clientY: 51 });
+    target.dispatchEvent(event);
+    win.flushFrames();
+    return event;
+  };
+  return { win, doc, root, app, box, stage, context };
+}
+
+test("history gallery thumbnails open the selected upload with zoom, pan and navigation", async (t) => {
+  const { win, box } = await gallery(t);
   win.dispatchEvent(new FakeEvent("keydown", { key: "1" }));
   win.flushFrames();
   assert.equal(box.view.scale, 1);
@@ -41,7 +53,6 @@ test("history gallery thumbnails open the selected upload with zoom, pan and nav
   win.flushFrames();
   assert.equal(box.index, 0);
   assert.deepEqual(box.view.pan, center);
-  app.destroy();
 });
 
 test("grouped previews reuse the loaded original while navigating", async () => {
@@ -77,4 +88,88 @@ test("grouped previews reuse the loaded original while navigating", async () => 
   assert.equal(app.state.lightbox.index, 0);
   assert.deepEqual(transport.actions.map((req) => req.action_id), ["download_file", "download_file"]);
   app.destroy();
+});
+
+test("image menu ignores the stage and dismisses before the lightbox", async (t) => {
+  const { win, app, root, box, stage, context } = await gallery(t);
+  assert.equal(context(stage).defaultPrevented, false);
+  assert.equal(root.querySelector(".n-ctx"), null);
+  assert.equal(context().defaultPrevented, true);
+  assert.deepEqual(box.menu, { x: 42, y: 51 });
+  assert.deepEqual(root.querySelectorAll(".n-ctx-item").map((row) => row.textContent), ["Copy image", "Save image…"]);
+  root.querySelector(".n-menu-backdrop").click();
+  win.flushFrames();
+  assert.equal(root.querySelector(".n-ctx"), null);
+  assert.equal(app.state.lightbox, box);
+  context();
+  const escape = () => {
+    win.dispatchEvent(new FakeEvent("keydown", { key: "Escape" }));
+    win.flushFrames();
+  };
+  escape();
+  assert.equal(app.state.lightbox, box);
+  assert.equal(box.menu, null);
+  escape();
+  assert.equal(app.state.lightbox, null);
+});
+
+test("gallery navigation clears the image menu", async (t) => {
+  const { win, box, root, context } = await gallery(t);
+  context();
+  win.dispatchEvent(new FakeEvent("keydown", { key: "ArrowLeft" }));
+  win.flushFrames();
+  assert.equal(box.index, 0);
+  assert.equal(box.menu, null);
+  assert.equal(root.querySelector(".n-ctx"), null);
+});
+
+test("Save image downloads the original bytes as binary", async (t) => {
+  const { doc, box, root, context } = await gallery(t);
+  box.entries[1].name = "../.te:st";
+  let blob, link;
+  doc.body.addEventListener("click", (event) => {
+    if (event.target.tagName === "A") link = event.target;
+  });
+  t.mock.method(URL, "createObjectURL", (file) => { blob = file; return "blob:test"; });
+  const timer = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (fn, ms) => ms === 30000 ? undefined : timer(fn, ms));
+  context();
+  root.querySelectorAll(".n-ctx-item")[1].click();
+  assert.equal(box.menu, null);
+  await tick();
+  assert.equal(link.download, "test.png");
+  assert.equal(link.href, "blob:test");
+  assert.equal(blob.type, "application/octet-stream");
+  assert.equal(await blob.text(), "abcd");
+});
+
+test("Copy image writes a PNG promise during the click and reports the result", async (t) => {
+  const { win, app, root, box, context } = await gallery(t);
+  win.isSecureContext = true;
+  const writes = [];
+  const clipboard = { write: async ([item]) => {
+    writes.push(item.data);
+    await item.data["image/png"];
+    if (writes.length > 1) throw new Error("Denied");
+  } };
+  globalThis.ClipboardItem = class { constructor(data) { this.data = data; } };
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: clipboard });
+  t.after(() => {
+    delete globalThis.ClipboardItem;
+    delete navigator.clipboard;
+  });
+  context();
+  root.querySelector(".n-ctx-item").click();
+  assert.equal(box.menu, null);
+  assert.equal(writes.length, 1);
+  const png = writes[0]["image/png"];
+  assert.ok(png instanceof Promise);
+  assert.equal((await png).type, "image/png");
+  await tick();
+  assert.equal(app.state.toasts.at(-1).message, "Copied to clipboard");
+  context();
+  root.querySelector(".n-ctx-item").click();
+  await tick();
+  assert.equal(app.state.toasts.at(-1).message, "Couldn't copy image.");
+  assert.equal(app.state.toasts.at(-1).tone, "danger");
 });

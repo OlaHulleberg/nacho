@@ -1,7 +1,7 @@
 use gpui::{
     Context, CursorStyle, Div, InteractiveElement as _, KeystrokeEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point, ScrollEvent,
-    Styled as _, Window, div, px,
+    Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use super::viewport::{Gesture, STEP, Vec2};
@@ -18,7 +18,7 @@ pub(super) enum Command {
     Fit,
 }
 
-fn centered(position: Point<Pixels>, window: &Window) -> Vec2 {
+pub(super) fn centered(position: Point<Pixels>, window: &Window) -> Vec2 {
     let size = window.viewport_size();
     Vec2::new(
         f32::from(position.x - size.width * 0.5),
@@ -26,13 +26,13 @@ fn centered(position: Point<Pixels>, window: &Window) -> Vec2 {
     )
 }
 
-fn consume(window: &mut Window, cx: &mut Context<NachoApp>) {
+pub(super) fn consume(window: &mut Window, cx: &mut Context<NachoApp>) {
     window.prevent_default();
     cx.stop_propagation();
 }
 
 pub(super) fn overlay(cx: &mut Context<NachoApp>, dragging: bool) -> Div {
-    let overlay = div()
+    div()
         .absolute()
         .inset_0()
         .occlude()
@@ -44,6 +44,18 @@ pub(super) fn overlay(cx: &mut Context<NachoApp>, dragging: bool) -> Div {
                     state
                         .viewport
                         .press(centered(event.position, window), event.click_count == 2);
+                    cx.notify();
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                consume(window, cx);
+                if let Some(state) = &mut this.lightbox {
+                    state.menu = (state.viewport.ready()
+                        && state.viewport.contains(centered(event.position, window)))
+                    .then_some(event.position);
                     cx.notify();
                 }
             }),
@@ -75,12 +87,8 @@ pub(super) fn overlay(cx: &mut Context<NachoApp>, dragging: bool) -> Div {
         }))
         .on_pinch(cx.listener(|this, event: &PinchEvent, window, cx| {
             this.zoom_lightbox((1. + event.delta).max(0.01), event.position, window, cx);
-        }));
-    if dragging {
-        overlay.cursor(CursorStyle::ClosedHand)
-    } else {
-        overlay
-    }
+        }))
+        .when(dragging, |overlay| overlay.cursor(CursorStyle::ClosedHand))
 }
 
 impl NachoApp {
@@ -121,6 +129,7 @@ impl NachoApp {
     ) {
         consume(window, cx);
         if let Some(state) = &mut self.lightbox {
+            state.menu = None;
             let view = &mut state.viewport;
             view.zoom_at(view.scale() * factor, centered(point, window));
             cx.notify();
@@ -149,6 +158,15 @@ impl NachoApp {
             _ => return,
         };
         consume(window, cx);
+        if matches!(command, Command::Close)
+            && self
+                .lightbox
+                .as_mut()
+                .is_some_and(super::LightboxState::dismiss_menu)
+        {
+            cx.notify();
+            return;
+        }
         self.lightbox_command(command, cx);
     }
 
@@ -156,6 +174,7 @@ impl NachoApp {
         let Some(state) = &mut self.lightbox else {
             return;
         };
+        state.menu = None;
         let view = &mut state.viewport;
         let center = Vec2::default();
         match command {

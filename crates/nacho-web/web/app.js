@@ -616,6 +616,12 @@ export function boot(transport, options = {}) {
       return;
     }
     if (state.lightbox) {
+      if (event.key === "Escape" && state.lightbox.menu) {
+        state.lightbox.menu = null;
+        event.preventDefault();
+        schedule(true);
+        return;
+      }
       const command = lightboxKey(event);
       if (command) {
         event.preventDefault();
