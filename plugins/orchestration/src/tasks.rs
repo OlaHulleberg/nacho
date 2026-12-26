@@ -383,7 +383,7 @@ async fn notify_parent_of_settled(host: &impl Host, task: &DelegatedTask) {
         task.updated_seq,
     )
     .await;
-    let _ = try_wake_parent(host, &task.parent_session_id).await;
+    try_wake_parent(host, &task.parent_session_id).await;
 }
 
 enum Wake {
@@ -393,12 +393,11 @@ enum Wake {
     Deferred,
 }
 
-async fn try_wake_parent<H: Host>(host: &H, parent_session_id: &str) -> bool {
+pub(crate) async fn try_wake_parent(host: &impl Host, parent_session_id: &str) {
     let outcome = try_wake_parent_attempt(host, parent_session_id).await;
     if matches!(outcome, Wake::Busy) {
         schedule_wakeups(host, parent_session_id, 1);
     }
-    matches!(outcome, Wake::Delivered)
 }
 
 async fn try_wake_parent_attempt(host: &impl Host, parent_session_id: &str) -> Wake {
@@ -878,7 +877,13 @@ pub(crate) async fn recover_pending<H: Host>(host: &H) -> Result<Value, HostErro
     }
     let mut wakeups_retried = 0_usize;
     for parent in store::list_pending_parents(host).await? {
-        if try_wake_parent(host, &parent).await {
+        if host.can_spawn()
+            && host.spawn_call(
+                services::ORCHESTRATION.to_owned(),
+                "_wake_parent".to_owned(),
+                Value::String(parent),
+            )
+        {
             wakeups_retried += 1;
         }
     }

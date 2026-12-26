@@ -40,6 +40,7 @@ pub(crate) async fn dispatch<H: Host>(
         | "list_tasks"
         | "list_task_views"
         | "recover_pending"
+        | "_wake_parent"
         | "_retry_pending_wakeups" => dispatch_tasks(host, method, input).await,
         "launch_thread"
         | "_execute_thread_turn"
@@ -91,6 +92,11 @@ async fn dispatch_tasks<H: Host>(
             encode(&tasks::list_task_views(host, req).await?)
         }
         "recover_pending" => tasks::recover_pending(host).await,
+        "_wake_parent" => {
+            let parent: String = decode(input)?;
+            tasks::try_wake_parent(host, &parent).await;
+            Ok(Value::Null)
+        }
         "_retry_pending_wakeups" => {
             let req: tasks::RetryPendingWakeupsReq = decode(input)?;
             tasks::retry_pending_wakeups(host, req).await;
