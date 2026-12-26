@@ -39,7 +39,7 @@ cp "$CARGO_TARGET_DIR/$target/$mode/libnacho_android.so" "$work/lib/arm64-v8a/"
     -o "$work/base.apk" "$work/res.zip"
 javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$platform:$tools/core-lambda-stubs.jar" \
     -d "$work/classes" "$src"/android/java/dev/gpui/mobile/{GpuiInputActivity,GpuiPathPicker}.java \
-    "$src/packages/clipboard/java/dev/gpui/mobile/GpuiClipboard.java" java/{GpuiPlatformView,NachoActivity,QrCamera}.java
+    "$src/packages/clipboard/java/dev/gpui/mobile/GpuiClipboard.java" java/{ApkInstaller,GpuiPlatformView,NachoActivity,QrCamera}.java
 jar cf "$work/classes.jar" -C "$work/classes" .
 "$tools/d8" --min-api 26 --lib "$platform" --output "$work" "$work/classes.jar"
 (cd "$work"; zip -q -0 base.apk classes.dex lib/arm64-v8a/libnacho_android.so accesskit-notice.txt)

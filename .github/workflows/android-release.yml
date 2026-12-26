@@ -204,6 +204,17 @@ jobs:
               raise SystemExit("Invalid versionCode or signed APK digest")
           files = {apk: signed, apk + ".sha256": f"{digest}  {apk}\n".encode()}
 
+          files["latest.json"] = json.dumps({
+              "package": "app.getnacho.android",
+              "version_code": code,
+              "version_name": env["VERSION_NAME"],
+              "sha256": digest,
+              "size": len(signed),
+              "git_sha": env["GITHUB_SHA"],
+              "apk_url": f"https://github.com/{repo}/releases/download/{tag}/{apk}",
+              "min_worker_api": 6,
+          }).encode()
+
           def request(method, url, data=None, content_type="application/json"):
               if isinstance(data, dict):
                   data = json.dumps(data).encode()
@@ -251,11 +262,13 @@ jobs:
               if asset["state"] != "uploaded" or asset["digest"] != expected:
                   raise SystemExit("Release asset failed server-side digest verification")
 
-          # Keep both live downloads in place until both replacement uploads succeed.
+          # Stage all assets first. Promote the manifest last.
           staged = {}
           for name, data in files.items():
               remove(name + ".next")
               mime = "application/vnd.android.package-archive" if name == apk else "text/plain"
+              if name == "latest.json":
+                  mime = "application/json"
               staged[name] = request("POST", f"{upload}?name={name}.next", data, mime)
               verify(staged[name], data)
 

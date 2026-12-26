@@ -40,6 +40,23 @@ public final class NachoActivity extends GpuiInputActivity {
         camera.visible(resumed && focused);
     }
 
+    @SuppressWarnings("deprecation")
+    public String installedApp() throws Exception {
+        android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+        long code = android.os.Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
+        return new org.json.JSONObject()
+                .put("package", getPackageName()).put("version_code", code)
+                .put("version_name", info.versionName).put("cache", getCacheDir().getPath()).toString();
+    }
+
+    public boolean allowInstall() {
+        return ApkInstaller.allowed(this);
+    }
+
+    public void installUpdate() throws Exception {
+        ApkInstaller.install(this);
+    }
+
     public void scanQr(long id, boolean start) {
         runOnUiThread(() -> {
             if (start) camera.start(id);
