@@ -8,6 +8,7 @@ on:
       - "plugins/*/Cargo.toml"
       - "plugins/plugin-repos/worker/**"
       - ".github/workflows/publish-plugins.yml"
+      - "scripts/plan-plugin-catalog.sh"
     tags:
       - "plugins-v*"
   workflow_dispatch:
@@ -62,15 +63,7 @@ jobs:
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-          mkdir -p target/merge
-          if gh release download "$TAG" -p repo-index.json -O target/merge/existing-index.json 2>/dev/null; then
-            echo "Loaded existing index from release $TAG"
-          elif curl -fsSL "https://repo.nachoapp.dev/index.json" -o target/merge/existing-index.json 2>/dev/null; then
-            echo "Loaded existing index from repo.nachoapp.dev"
-          elif [ -f plugins/plugin-repos/worker/repo-index.json ]; then
-            cp plugins/plugin-repos/worker/repo-index.json target/merge/existing-index.json
-            echo "Loaded baseline index from repo"
-          fi
+          bash scripts/plan-plugin-catalog.sh "$TAG"
 
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.rebuild_all }}" = "true" ]; then
             PLUGINS="$(bash scripts/detect-changed-plugins.sh --all)"
@@ -176,12 +169,12 @@ jobs:
           fi
 
       - uses: actions/setup-node@v7
-        if: steps.sign.outputs.changed == 'true' || steps.plan.outputs.worker_changed == 'true'
+        if: steps.sign.outputs.changed == 'true' || steps.plan.outputs.worker_changed == 'true' || steps.plan.outputs.catalog_stale == 'true'
         with:
           node-version: "26.15.1"
 
       - name: Deploy repo.nachoapp.dev Cloudflare Worker
-        if: steps.sign.outputs.changed == 'true' || steps.plan.outputs.worker_changed == 'true'
+        if: steps.sign.outputs.changed == 'true' || steps.plan.outputs.worker_changed == 'true' || steps.plan.outputs.catalog_stale == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

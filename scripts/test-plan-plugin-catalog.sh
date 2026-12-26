@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp"
+ln -s "$root/rust-toolchain.toml" .
+mkdir -p plugins/plugin-repos/worker plugins/example artifacts
+ln -s "$root/plugins/plugin-repos/publisher" plugins/plugin-repos/publisher
+cat > plugins/example/Cargo.toml <<'EOF'
+[package]
+name = "example"
+version = "1.0.0"
+[lib]
+crate-type = ["cdylib"]
+EOF
+export NACHO_REPO_SIGNING_KEY
+NACHO_REPO_SIGNING_KEY=$(printf '%064d' 1)
+export GITHUB_OUTPUT="$tmp/output"
+
+build_index() {
+  cargo run --manifest-path plugins/plugin-repos/publisher/Cargo.toml --release -- build-index \
+    --plugins-dir plugins --artifacts-dir artifacts --release-base-url https://example.org \
+    --changed-out changed --removed-out removed "$@"
+}
+
+build_index --out hosted.json
+cp hosted.json plugins/plugin-repos/worker/repo-index.json
+echo wasm > artifacts/example.wasm
+build_index --out release.json
+rm artifacts/example.wasm
+
+gh() { cp release.json "${!#}"; }
+curl() { [[ -f hosted.json ]] && cp hosted.json "${!#}"; }
+export -f gh curl
+
+check_retry() {
+  : > "$GITHUB_OUTPUT"
+  bash "$root/scripts/plan-plugin-catalog.sh" plugins-latest
+  grep -qx "catalog_stale=$1" "$GITHUB_OUTPUT"
+  baseline=target/merge/existing-index.json
+  cmp release.json "$baseline"
+  candidates=$(bash "$root/scripts/detect-changed-plugins.sh" --bumped "$baseline")
+  [[ -z "$candidates" ]]
+  build_index --merge-index "$baseline" --out retry.json
+  [[ ! -s changed && ! -s removed ]]
+}
+
+check_retry true
+cp release.json hosted.json
+check_retry false
+rm hosted.json
+check_retry true
+
+sed -i 's/1\.0\.0/2.0.0/' release.json
+if bash "$root/scripts/plan-plugin-catalog.sh" plugins-latest; then
+  echo "Accepted a tampered release index" >&2
+  exit 1
+fi
