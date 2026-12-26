@@ -366,3 +366,63 @@ fn cancellation_while_running_preserves_the_drained_partial_once() {
     }
     assert!(host.timers.lock().unwrap().is_empty());
 }
+
+fn pause_external(host: &RecoveryHost) {
+    super::pause::request_pause(&host.inner.fake);
+    *host.inner.ext_reply.lock().unwrap() = Some(Ok(ExternalTurnRes {
+        stop: Some(nacho_contracts::agent::TurnStop {
+            reason: "paused_for_update".into(),
+            message: "Paused for runtime update".into(),
+            retryable: true,
+        }),
+        ..Default::default()
+    }));
+    let first = block_on(driver::run_turn(host, request(5, None))).unwrap();
+    assert_eq!(
+        first.phase,
+        LoopPhase::PendingExternal {
+            service: EXT_SERVICE.into()
+        }
+    );
+    assert_eq!(recovery_checkpoint(host, "session").phase, first.phase);
+    super::pause::check_pause(&host.inner.fake, true);
+}
+
+#[test]
+fn external_update_pause_preserves_inputs() {
+    let host = RecoveryHost::default();
+    super::pause::seed_inputs(&host.inner.fake);
+    pause_external(&host);
+    super::pause::check_inputs(&host.inner.fake);
+}
+
+#[test]
+fn external_update_pause_preserves_checkpoint_and_resumes_without_user_input() {
+    let host = RecoveryHost::default();
+    pause_external(&host);
+    host.resume_replies
+        .lock()
+        .unwrap()
+        .push(Ok(ExternalTurnRes {
+            answer: "done".into(),
+            ..Default::default()
+        }));
+    assert!(matches!(
+        super::pause::resume(&host).phase,
+        LoopPhase::Completed { .. }
+    ));
+    assert!(!block_on(store::is_pause_requested(&host, "session")).unwrap());
+    let requests = host.resume_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].prompt,
+        "Your turn was briefly paused for a runtime update. All completed tool calls and workspace changes were preserved. Continue directly from where you left off without repeating completed work."
+    );
+    assert_eq!(
+        event_kinds(&host.inner.fake)
+            .iter()
+            .filter(|k| *k == "user_message")
+            .count(),
+        1
+    );
+}

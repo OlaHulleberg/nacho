@@ -999,7 +999,7 @@ async fn rpc_interrupted(
             }
         }
     };
-    let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+    let _ = tokio::time::timeout(crate::pause::DRAIN, drain).await;
     Ok(events.finish(io.tx, thread, &json!({"status":"interrupted"})))
 }
 

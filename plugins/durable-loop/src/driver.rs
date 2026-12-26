@@ -55,7 +55,7 @@ pub(crate) async fn run_followups<H: Host>(
     session_id: &str,
 ) -> Result<Option<TurnRes>, HostError> {
     store::require_local(host, session_id).await?;
-    if store::status(host, session_id).await?.running {
+    if store::status(host, session_id).await?.running || store::paused(host, session_id).await {
         return Ok(None);
     }
     let Some(response) = run_next(host, session_id, false).await? else {
@@ -341,10 +341,12 @@ async fn resume_once<H: Host>(host: &H, request: ResumeReq) -> Result<TurnRes, H
         if store::is_actively_running(host, &request.session_id).await? {
             return Err(compact::busy(&request.session_id));
         }
-        store::resume_external(host, &checkpoint.session_id).await?;
         let result = external::resume(host, &mut checkpoint, &service).await;
         store::finish_turn(host, &request.session_id).await;
         return result;
+    }
+    if store::paused(host, &checkpoint.session_id).await {
+        store::clear_pause(host, &checkpoint.session_id).await?;
     }
     store::resume_turn(host, &checkpoint.session_id, checkpoint.step).await;
     emit_ui(host, &checkpoint).await;
@@ -357,10 +359,13 @@ pub(crate) async fn request_cancel(host: &impl Host, session_id: &str) -> Result
     let recovering = store::is_recovering(host, session_id).await;
     external::cancel_recovery(host, session_id).await;
     store::cancel(host, session_id).await?;
+    store::clear_pause(host, session_id).await?;
+    let paused = store::paused(host, session_id).await;
     let checkpoint = store::load(host, session_id).await?;
     let turn_id = checkpoint.as_ref().map_or(0, |cp| cp.turn_id);
     if let Some(mut checkpoint) = checkpoint
-        && (matches!(checkpoint.phase, LoopPhase::PendingApproval { .. })
+        && (paused
+            || matches!(checkpoint.phase, LoopPhase::PendingApproval { .. })
             || (recovering && matches!(checkpoint.phase, LoopPhase::PendingExternal { .. })))
     {
         cancelled(host, &mut checkpoint).await?;
@@ -378,20 +383,25 @@ async fn drive<H: Host>(
 ) -> Result<TurnRes, HostError> {
     let mut steps = 0;
     let mut compact_failed = false;
-    while !machine::terminal(&checkpoint.phase) && within_budget(budget, steps) {
+    while !machine::terminal(&checkpoint.phase) {
         if store::is_cancelled(host, &checkpoint.session_id).await {
             cancelled(host, &mut checkpoint).await?;
             break;
         }
-        if !step_once(host, &mut checkpoint, &mut compact_failed).await? {
+        if store::is_pause_requested(host, &checkpoint.session_id).await? {
+            store::mark_paused(host, &checkpoint).await?;
+            break;
+        }
+        if steps > 0 {
+            store::touch(host, &checkpoint).await;
+            emit_ui(host, &checkpoint).await;
+        }
+        if !within_budget(budget, steps)
+            || !step_once(host, &mut checkpoint, &mut compact_failed).await?
+        {
             break;
         }
         steps += 1;
-        if machine::terminal(&checkpoint.phase) {
-            break;
-        }
-        store::touch(host, &checkpoint).await;
-        emit_ui(host, &checkpoint).await;
     }
     Ok(machine::turn_response(&checkpoint, steps))
 }

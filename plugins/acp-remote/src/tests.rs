@@ -14,7 +14,7 @@ use nacho_contracts::services;
 use nacho_contracts::storage::{
     KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture, encode};
@@ -29,6 +29,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 
 #[derive(Default)]
 struct FakeHost {
+    proxy_api: Mutex<Option<u64>>,
     remote_calls: Mutex<Vec<String>>,
     pool_inputs: Mutex<Vec<Value>>,
     pool_raw_response: Mutex<Option<Value>>,
@@ -300,6 +301,26 @@ impl FakeHost {
     fn handle_http_request(&self, input: Value) -> Result<Value, HostError> {
         let req: nacho_contracts::http::HttpRequest = serde_json::from_value(input).unwrap();
         self.record_http_request(&req);
+        if let Some(api) = *self.proxy_api.lock().unwrap() {
+            let body = if req.url.ends_with("/health") {
+                json!({"proxy_api":api})
+            } else {
+                *self.last_control.lock().unwrap() = Some(req.clone());
+                json!({"paused":true,"cancelled":true})
+            };
+            return encode(&HttpResponse {
+                status: 200,
+                headers: Default::default(),
+                body: body.to_string(),
+            });
+        }
+        self.handle_proxy_request(req)
+    }
+
+    fn handle_proxy_request(
+        &self,
+        req: nacho_contracts::http::HttpRequest,
+    ) -> Result<Value, HostError> {
         if req.url.ends_with("/cancel") || req.url.ends_with("/steer") {
             *self.last_control.lock().unwrap() = Some(req.clone());
         }

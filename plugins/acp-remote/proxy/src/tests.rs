@@ -437,6 +437,8 @@ mod events;
 mod interactions;
 mod mcp_long_command;
 #[cfg(unix)]
+mod pause;
+#[cfg(unix)]
 mod prompt_steering;
 mod questions;
 #[cfg(unix)]

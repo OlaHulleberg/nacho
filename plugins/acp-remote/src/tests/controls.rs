@@ -176,3 +176,107 @@ mod cancel {
             });
     }
 }
+
+#[test]
+fn pause_session_uses_active_turn_and_falls_back_to_scoped_cancel() {
+    for version in [20, 21, 22] {
+        let host = pool_host();
+        block_on(async {
+            let req = sample_turn();
+            let sid = &req.session_id;
+            let grant = grant::acquire(&host, sid, Some("demo-cli")).await.unwrap();
+            let _owner = operation::claim(&host, &req, &grant, None).await.unwrap();
+            *host.proxy_api.lock().unwrap() = Some(version);
+            let result = api::dispatch(
+                &host,
+                services::ACP_REMOTE,
+                "pause_session",
+                json!({"session_id":sid,"grace_ms":720,"force":true}),
+            )
+            .await
+            .unwrap();
+            let control = host.last_control.lock().unwrap().clone().unwrap();
+            assert_eq!(control.method, "POST");
+            if version < 21 {
+                assert!(control.url.ends_with("/sess-42/cancel"));
+                assert_eq!(control.headers["x-nacho-turn-id"], "3");
+                assert_eq!(result["cancelled"], true);
+            } else {
+                assert!(control.url.ends_with("/sess-42/pause"));
+                let body: Value = serde_json::from_str(&control.body.unwrap()).unwrap();
+                assert_eq!(body, json!({"turn_id":3,"grace_ms":720,"force":true}));
+                assert_eq!(result["paused"], true);
+            }
+        });
+    }
+}
+
+#[test]
+fn paused_receipt_resumes_stored_session_without_attaching() {
+    let host = pool_host();
+    let mut req = sample_turn();
+    let key = ("acp_remote".into(), format!("operation:{}", req.session_id));
+    *host.stream_response.lock().unwrap() = Some(nacho_contracts::http::HttpResponse {
+        status: 200,
+        headers: Default::default(),
+        body: format!(
+            "data: {}\n\n",
+            json!({"type":"error","stop_reason":"paused_for_update","retryable":true,"message":"Paused for runtime update","external_session_id":"saved-session"})
+        ),
+    });
+    let paused = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "run_external_turn",
+        json!(req),
+    ))
+    .unwrap();
+    assert_eq!(paused["stop"]["reason"], "paused_for_update");
+    assert_eq!(paused["stop"]["retryable"], true);
+    assert_eq!(paused["stop"]["detail"], "Paused for runtime update");
+    let receipt = host.kv.lock().unwrap()[&key].clone();
+    assert_eq!(receipt["phase"], "paused_for_update");
+    assert_released(&host, &receipt);
+    *host.stream_response.lock().unwrap() = None;
+    req.fresh = false;
+    req.prompt = "Continue directly".into();
+    block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "resume_external_turn",
+        json!(req),
+    ))
+    .unwrap();
+    assert!(
+        !host
+            .http_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(url, _)| url.contains("/v1/operations/"))
+    );
+    let next = host.last_proxy_req.lock().unwrap().clone().unwrap();
+    assert_eq!(next.external_session_id.as_deref(), Some("saved-session"));
+    assert!(next.mcp.is_some());
+    let after = host.kv.lock().unwrap()[&key].clone();
+    assert_ne!(after["operation_id"], receipt["operation_id"]);
+    assert_eq!(after["phase"], "completed");
+}
+
+fn assert_released(host: &FakeHost, receipt: &Value) {
+    assert!(receipt["lease"].is_null());
+    assert!(
+        host.kv
+            .lock()
+            .unwrap()
+            .keys()
+            .all(|(_, k)| !k.starts_with("nmcp_"))
+    );
+    assert!(
+        host.remote_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m == "acp_release")
+    );
+}

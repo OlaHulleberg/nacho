@@ -173,6 +173,9 @@ pub(crate) async fn claim<H: Host>(
     pending: Option<Receipt>,
 ) -> Result<(Receipt, bool), HostError> {
     let key = format!("operation:{}", req.session_id);
+    if let Some(receipt) = pending.as_ref().filter(|r| r.is_paused()) {
+        return Ok((receipt.clone(), true));
+    }
     let resume = pending.is_some();
     let previous: Option<Receipt> = match pending {
         Some(old) => Some(old),
@@ -262,13 +265,27 @@ impl Receipt {
         }
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.phase == "paused_for_update"
+    }
+
+    pub async fn finish_paused(&self, host: &impl Host, session: &str) {
+        self.finish_as(host, session, "paused_for_update").await;
+    }
+
     pub async fn finish<H: Host>(&self, host: &H, session: &str, success: bool) {
+        self.finish_as(host, session, if success { "completed" } else { "failed" })
+            .await;
+    }
+
+    async fn finish_as(&self, host: &impl Host, session: &str, phase: &str) {
         let key = format!("operation:{session}");
         let mut done = self.clone();
         done.lease = None;
         done.route = None;
-        done.phase = if success { "completed" } else { "failed" }.to_owned();
-        done.result_ref = success.then(|| format!("/v1/operations/{}", self.operation_id));
+        done.phase = phase.to_owned();
+        done.result_ref =
+            (phase == "completed").then(|| format!("/v1/operations/{}", self.operation_id));
         if !matches!(
             compare_put(host, &key, json!(self), json!(done)).await,
             Ok(true)

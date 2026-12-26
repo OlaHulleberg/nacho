@@ -20,6 +20,7 @@ mod integrations_parse;
 mod mcp_gateway;
 mod models;
 mod operations;
+mod pause;
 mod persistent_cli;
 mod probe_cache;
 mod probe_pool;
@@ -68,7 +69,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::state::ProxyState;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const PROXY_API: u32 = 21;
+const PROXY_API: u32 = 22;
 const BUILD_ID: &str = match option_env!("NACHO_ACP_BUILD_ID") {
     Some(value) => value,
     None => concat!("local-", env!("CARGO_PKG_VERSION")),
@@ -202,6 +203,7 @@ pub(crate) fn router(state: ProxyState) -> Router {
         .route("/v1/usage/limits/batch", post(batch::usage_limits_batch))
         .route("/internal/mcp/{session_id}", post(forward_internal_mcp))
         .layer(axum::middleware::from_fn_with_state(state.clone(), drain::admit))
+        .route("/v1/sessions/{session_id}/pause", post(pause::submit))
         .route("/health", get(health))
         .route("/v1/drain", post(drain::begin))
         .route("/v1/drain/abort", post(drain::abort))
@@ -260,7 +262,7 @@ async fn run_turn_stream(state: ProxyState, submission: operations::Submission) 
     };
     let (tx, rx) = mpsc::unbounded_channel::<Value>();
     let (cancel_tx, cancel_rx) = oneshot::channel();
-    let access = state.register_turn(&req, cancel_tx).await;
+    let (access, boundary) = state.register_turn(&req, cancel_tx).await;
     let task_state = state.clone();
     tokio::spawn(async move {
         let reader = access.prepare(&task_state, &req.harness, false).await;
@@ -270,7 +272,13 @@ async fn run_turn_stream(state: ProxyState, submission: operations::Submission) 
         let forwarder = tokio::spawn(relay.run(frame_rx, activity_tx, tx.clone()));
         let run = async {
             reader.as_ref().map_err(Clone::clone)?;
-            run_harness(&task_state, &req, &frame_tx, cancel_rx).await
+            boundary
+                .run(
+                    &task_state,
+                    &req,
+                    run_harness(&task_state, &req, &frame_tx, cancel_rx),
+                )
+                .await
         };
         let outcome = if operation.is_some() {
             run_operation_with_idle_timeout(run, &mut activity_rx, OPERATION_IDLE_TIMEOUT).await
@@ -279,8 +287,8 @@ async fn run_turn_stream(state: ProxyState, submission: operations::Submission) 
         };
         drop(frame_tx);
         let draft = forwarder.await.unwrap_or_default();
-        finish_turn(&task_state, &req, operation, draft.finish(outcome), &tx).await;
         drop(reader);
+        finish_turn(&task_state, &req, operation, draft.finish(outcome), &tx).await;
     });
     sse_response(rx)
 }

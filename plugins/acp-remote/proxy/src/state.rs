@@ -206,7 +206,11 @@ fn evict_excess_warm(sessions: &mut HashMap<String, SessionRecord>, keep_session
 }
 
 pub(crate) struct ActiveTurn {
-    turn_id: u64,
+    pub turn_id: u64,
+    pub in_flight_mcp: Arc<std::sync::atomic::AtomicUsize>,
+    pub mcp_idle: Arc<tokio::sync::Notify>,
+    pub pause_armed: Arc<std::sync::atomic::AtomicBool>,
+    pub pause_tx: Option<oneshot::Sender<crate::pause::PauseReq>>,
     pub cancel_tx: Option<oneshot::Sender<()>>,
     steering: crate::steering::Sender,
     questions: crate::thread_rpc::PendingQuestions,
@@ -513,7 +517,7 @@ impl ProxyState {
         &self,
         req: &AcpProxyTurnReq,
         cancel_tx: oneshot::Sender<()>,
-    ) -> CommandAccess {
+    ) -> (CommandAccess, crate::pause::Boundary) {
         let access = CommandAccess::acquire(self, &req.harness, false).await;
         let mut guard = self.sessions.lock().await;
         let session_idle = Duration::from_secs(req.idle_timeout_secs.max(60)).min(self.idle_timeout);
@@ -533,6 +537,10 @@ impl ProxyState {
         let mut active = ActiveTurn {
             turn_id: req.turn_id,
             cancel_tx: Some(cancel_tx),
+            in_flight_mcp: Default::default(),
+            mcp_idle: Default::default(),
+            pause_armed: Default::default(),
+            pause_tx: None,
             steering,
             admitted: HashSet::new(),
             questions: Default::default(),
@@ -543,8 +551,9 @@ impl ProxyState {
             active.admit(input);
         }
         entry.last_turn = Some(req.turn_id);
+        let boundary = crate::pause::Boundary::new(&mut active);
         entry.active_turn = Some(active);
-        access
+        (access, boundary)
     }
 
     pub(crate) async fn evict_warm_for_harness(&self, harness_id: &str) {

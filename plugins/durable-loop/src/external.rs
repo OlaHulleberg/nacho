@@ -90,7 +90,13 @@ pub(crate) async fn resume<H: Host>(
     checkpoint: &mut LoopCheckpoint,
     service: &str,
 ) -> Result<TurnRes, HostError> {
-    let mut prompt = continuation_prompt(checkpoint);
+    let mut prompt = if store::paused(host, &checkpoint.session_id).await {
+        store::clear_pause(host, &checkpoint.session_id).await?;
+        "Your turn was briefly paused for a runtime update. All completed tool calls and workspace changes were preserved. Continue directly from where you left off without repeating completed work.".to_owned()
+    } else {
+        continuation_prompt(checkpoint)
+    };
+    store::resume_external(host, &checkpoint.session_id).await?;
     crate::hooks::append_model_notices(host, &checkpoint.session_id, &mut prompt).await;
     let req = ExternalTurnReq {
         session_id: checkpoint.session_id.clone(),
@@ -180,6 +186,24 @@ async fn finish<H: Host>(
         finish_cancelled(host, checkpoint, ctx.service).await?;
         return Ok(machine::turn_response(checkpoint, ctx.steps));
     }
+    if result.as_ref().is_ok_and(|res| {
+        res.stop
+            .as_ref()
+            .is_some_and(|s| s.reason == "paused_for_update")
+    }) {
+        cancel_recovery(host, &checkpoint.session_id).await;
+        store::mark_paused(host, checkpoint).await?;
+        return Ok(machine::turn_response(checkpoint, ctx.steps));
+    }
+    finalize_result(host, checkpoint, ctx, result).await
+}
+
+async fn finalize_result<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+    ctx: ExternalFinish<'_>,
+    result: Result<ExternalTurnRes, HostError>,
+) -> Result<TurnRes, HostError> {
     let previous = checkpoint.clone();
     checkpoint.step += ctx.steps;
     match result {
