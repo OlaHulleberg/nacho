@@ -11,6 +11,7 @@ use nacho_contracts::providers::{KeySource, ProviderPreset, ProviderStateRes, Re
 use nacho_contracts::runtime::{
     GetThreadRuntimeReq, ListRuntimesRes, SetThreadRuntimeReq, ThreadRuntimeRes,
 };
+use nacho_contracts::sandbox::SandboxSessionReq;
 use nacho_contracts::services;
 use nacho_contracts::session::{
     CheckpointGetReq, CheckpointGetRes, GetEventsRes,
@@ -18,7 +19,7 @@ use nacho_contracts::session::{
 use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
 use serde_json::{Value, json};
 
-use crate::host::{Host, HostError, call_json, service_unavailable};
+use crate::host::{Host, HostError, call_json, call_void, service_unavailable};
 
 const DEFAULT_MAX_STEPS: u32 = 128;
 const LOCAL_RUNTIME_ID: &str = "local";
@@ -946,21 +947,43 @@ pub(crate) fn validate_isolation(
     isolation: WorkspaceIsolation,
     runtime_id: Option<&str>,
 ) -> Result<(), HostError> {
-    if isolation != WorkspaceIsolation::Worktree {
-        return Ok(());
+    let runtime = runtime_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or(LOCAL_RUNTIME_ID);
+    match isolation {
+        WorkspaceIsolation::Sandbox if runtime == LOCAL_RUNTIME_ID => Err(HostError::new(
+            "sandbox_unsupported_runtime",
+            "Sandbox isolation requires a remote runtime. Use worktree locally.",
+        )),
+        WorkspaceIsolation::Worktree if runtime != LOCAL_RUNTIME_ID => Err(HostError::new(
+            "worktree_unsupported_runtime",
+            format!("Worktree isolation requires a local runtime. Use sandbox on {runtime}."),
+        )),
+        _ => Ok(()),
     }
-    let Some(runtime_id) = runtime_id.map(str::trim).filter(|id| !id.is_empty()) else {
-        return Ok(());
-    };
-    if runtime_id == LOCAL_RUNTIME_ID {
-        return Ok(());
+}
+
+pub(crate) async fn bootstrap_sandbox_workspace(
+    host: &impl Host,
+    parent_session_id: &str,
+    child_session_id: &str,
+) -> Result<(), HostError> {
+    let req = json!({"parent_session_id": parent_session_id, "child_session_id": child_session_id});
+    call_void(host, services::EXEC, "bootstrap_sandbox_workspace", &req).await
+}
+
+pub(crate) async fn cleanup_sandbox(
+    host: &impl Host,
+    isolation: WorkspaceIsolation,
+    child_session_id: &str,
+) {
+    if isolation == WorkspaceIsolation::Sandbox {
+        let req = SandboxSessionReq {
+            session_id: child_session_id.to_owned(),
+        };
+        let _ = call_void(host, services::SANDBOXES, "sleep_compute", &req).await;
     }
-    Err(HostError::new(
-        "worktree_unsupported_runtime",
-        format!(
-            "Worktree isolation is currently supported only on local workspaces (target runtime is `{runtime_id}`). Use isolation `shared` on remote runtimes."
-        ),
-    ))
 }
 
 pub(crate) async fn resolve_runtime_id<H: Host>(

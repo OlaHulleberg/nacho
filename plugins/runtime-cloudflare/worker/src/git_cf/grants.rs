@@ -382,7 +382,7 @@ impl Db {
             ],
         )?;
         self.set_binding_target(TargetUpdate {
-            session_id: &row.root_session_id,
+            session_id: &row.workspace_session_id,
             provider_id: target.provider_id,
             provider_service: target.provider_service,
             instance_id: target.instance_id,
@@ -430,8 +430,8 @@ impl Db {
             return Err(GitError::denied("Cloud Git capability expired."));
         }
         let binding = self
-            .load_binding(&row.root_session_id)?
-            .or(self.load_binding(&row.workspace_session_id)?);
+            .load_binding(&row.workspace_session_id)?
+            .or(self.load_binding(&row.root_session_id)?);
         if let Some(binding) = binding {
             if binding.binding_generation != row.binding_generation
                 || binding.owner != row.owner

@@ -37,6 +37,8 @@ mod wave1;
 
 #[derive(Default)]
 struct FakeHost {
+    cloud: bool,
+    sandbox_calls: Mutex<Vec<(String, Value)>>,
     kv: Mutex<BTreeMap<(String, String), Value>>,
     sessions: Mutex<BTreeMap<String, SessionMeta>>,
     events: Mutex<BTreeMap<String, Vec<SessionEvent>>>,
@@ -436,6 +438,10 @@ impl FakeHost {
 }
 
 impl Host for FakeHost {
+    fn has_peer_threads(&self) -> bool {
+        self.cloud
+    }
+
     fn call<'a>(
         &'a self,
         service: &'a str,
@@ -443,6 +449,19 @@ impl Host for FakeHost {
         input: Value,
     ) -> HostFuture<'a, Result<Value, HostError>> {
         let out = match service {
+            services::EXEC if method == "transfer_thread_file" && self.cloud => Ok(json!(42)),
+            _ if matches!(
+                (service, method),
+                (services::EXEC, "bootstrap_sandbox_workspace")
+                    | (services::SANDBOXES, "sleep_compute")
+            ) =>
+            {
+                self.sandbox_calls
+                    .lock()
+                    .unwrap()
+                    .push((method.into(), input));
+                Ok(Value::Null)
+            }
             services::STORAGE => self.handle_storage(method, input),
             services::SESSION => self.handle_session(method, input),
             services::LOOP if method == "run_turn" => {

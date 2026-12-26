@@ -92,7 +92,7 @@ pub(crate) async fn delegate_task<H: Host>(
         task.work_state = WorkState::Failed;
         task.error = Some(error.message.clone());
         task.delivered = true;
-        mark_finished(host, &mut task);
+        mark_finished(host, &mut task).await;
         task.updated_seq = store::next_seq(host).await?;
         store::save_task(host, &task).await?;
         emit_updated(host, &task).await;
@@ -125,7 +125,11 @@ async fn create_delegated_task<H: Host>(
     let child_session_id = format!("sub-{tag}-{seq}");
     let title = task_title(request.title.as_deref(), request.role, prompt_body);
     create_child_session(host, &child_session_id, &title, &request.parent_session_id).await?;
-    store::bind_workspace_root(host, &child_session_id, &request.parent_session_id).await?;
+    if request.isolation == WorkspaceIsolation::Sandbox {
+        store::bind_self_workspace_root(host, &child_session_id).await?;
+    } else {
+        store::bind_workspace_root(host, &child_session_id, &request.parent_session_id).await?;
+    }
     let (worktree_path, worktree_branch) = bind_child_context(
         host,
         &request,
@@ -213,20 +217,22 @@ async fn bind_child_context<H: Host>(
     task_id: &str,
     child_session_id: &str,
 ) -> Result<(Option<String>, Option<String>), HostError> {
-    runtime::bind_project(host, Some(&request.parent_session_id), child_session_id, None).await;
+    let parent = &request.parent_session_id;
+    runtime::bind_project(host, Some(parent), child_session_id, None).await;
     runtime::bind_runtime_id(host, child_session_id, runtime_id).await;
-    if request.isolation != WorkspaceIsolation::Worktree {
-        return Ok((None, None));
+    match request.isolation {
+        WorkspaceIsolation::Shared => Ok((None, None)),
+        WorkspaceIsolation::Sandbox => {
+            runtime::bootstrap_sandbox_workspace(host, parent, child_session_id)
+                .await
+                .map(|()| (None, None))
+        }
+        WorkspaceIsolation::Worktree => {
+            runtime::create_worktree(host, parent, task_id, child_session_id, runtime_id)
+                .await
+                .map(|(path, branch)| (Some(path), Some(branch)))
+        }
     }
-    let (path, branch) = runtime::create_worktree(
-        host,
-        &request.parent_session_id,
-        task_id,
-        child_session_id,
-        runtime_id,
-    )
-    .await?;
-    Ok((Some(path), Some(branch)))
 }
 
 pub(crate) async fn execute_task<H: Host>(
@@ -256,7 +262,7 @@ pub(crate) async fn execute_task<H: Host>(
         Ok(resolved) => resolved,
         Err(error) => return finish_task(host, task, Err(error)).await,
     };
-    let prompt = format_subagent_prompt(task.role, &task.task, task.worktree_path.as_deref());
+    let prompt = format_subagent_prompt(&task);
     let _ = store::set_task_executing(host, task_id, true).await;
     let source = runtime::TurnSource {
         automation: None,
@@ -313,7 +319,7 @@ async fn finish_task<H: Host>(
     if task.summary.is_none() && task.work_state == WorkState::ResultAvailable {
         task.summary = runtime::latest_summary(host, &task.child_session_id).await;
     }
-    mark_finished(host, &mut task);
+    mark_finished(host, &mut task).await;
     task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
     store::save_task(host, &task).await?;
     emit_updated(host, &task).await;
@@ -640,7 +646,7 @@ fn apply_phase(task: &mut DelegatedTask, phase: &LoopPhase, active_children: usi
     }
 }
 
-fn mark_finished<H: Host>(host: &H, task: &mut DelegatedTask) {
+async fn mark_finished<H: Host>(host: &H, task: &mut DelegatedTask) {
     if !matches!(
         task.work_state,
         WorkState::ResultAvailable | WorkState::Failed | WorkState::Cancelled
@@ -651,6 +657,7 @@ fn mark_finished<H: Host>(host: &H, task: &mut DelegatedTask) {
     if now > 0 {
         task.finished_at_ms = Some(now);
     }
+    runtime::cleanup_sandbox(host, task.isolation, &task.child_session_id).await;
 }
 
 pub(crate) async fn task_status<H: Host>(
@@ -665,7 +672,7 @@ pub(crate) async fn task_status<H: Host>(
         if task.summary.is_none() {
             task.summary = runtime::latest_summary(host, &task.child_session_id).await;
         }
-        mark_finished(host, &mut task);
+        mark_finished(host, &mut task).await;
         task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
         store::save_task(host, &task).await?;
         emit_updated(host, &task).await;
@@ -800,7 +807,7 @@ async fn cancel_task_record<H: Host>(
     .await;
     task.work_state = WorkState::Cancelled;
     task.error = reason.map(str::to_owned).or_else(|| Some("Cancelled.".to_owned()));
-    mark_finished(host, task);
+    mark_finished(host, task).await;
     task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
     let _ = store::save_task(host, task).await;
     emit_updated(host, task).await;
@@ -967,8 +974,10 @@ fn task_title(explicit: Option<&str>, role: TaskRole, task: &str) -> String {
     format!("[{}] {}", role_label(role), snippet.trim())
 }
 
-fn format_subagent_prompt(role: TaskRole, task: &str, worktree_path: Option<&str>) -> String {
-    let isolation_note = match worktree_path {
+fn format_subagent_prompt(task: &DelegatedTask) -> String {
+    let isolation_note = match task.worktree_path.as_deref() {
+        _ if task.isolation == WorkspaceIsolation::Sandbox =>
+            "\nWorkspace: isolated clean-clone sandbox. Push a branch, use attach_file, or give the parent a path to pull with transfer_thread_file.".to_owned(),
         Some(path) => format!("\nWorkspace: isolated Git worktree at {path}"),
         None => String::new(),
     };
@@ -976,9 +985,10 @@ fn format_subagent_prompt(role: TaskRole, task: &str, worktree_path: Option<&str
         "[Delegated Subagent · Role: {}]{}\n\
          Complete this task directly using the available tools. Do not delegate further unless \
          explicitly required. End with a concise summary of findings, changes, and verification.\n\n\
-         Task:\n{task}",
-        role_label(role),
-        isolation_note
+         Task:\n{}",
+        role_label(task.role),
+        isolation_note,
+        task.task
     )
 }
 
@@ -1094,7 +1104,7 @@ pub(crate) async fn sync_task_on_turn_done<H: Host>(
         task.summary = runtime::latest_summary(host, session_id).await;
     }
     task.delivered = false;
-    mark_finished(host, &mut task);
+    mark_finished(host, &mut task).await;
     task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
     let _ = store::save_task(host, &task).await;
     emit_updated(host, &task).await;
@@ -1122,7 +1132,7 @@ pub(crate) async fn sync_task_on_turn_error<H: Host>(
     task.summary = None;
     task.error = Some(error.message.clone());
     task.delivered = false;
-    mark_finished(host, &mut task);
+    mark_finished(host, &mut task).await;
     task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
     if store::save_task(host, &task).await.is_err() {
         return;
@@ -1164,7 +1174,7 @@ pub(crate) async fn sync_task_on_session_done<H: Host>(
         task.summary = runtime::latest_summary(host, session_id).await;
     }
     task.delivered = false;
-    mark_finished(host, &mut task);
+    mark_finished(host, &mut task).await;
     task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
     if store::save_task(host, &task).await.is_err() {
         return;

@@ -175,3 +175,131 @@ fn provider_clamped_permission_elevation_is_rejected() {
     assert_eq!(unsupported.code, "invalid_permission_mode");
     assert!(host.sessions.lock().unwrap().is_empty());
 }
+
+#[test]
+fn isolation_modes_match_runtime_validation() {
+    use WorkspaceIsolation::{Sandbox, Worktree};
+    for (runtime, allowed, denied, error) in [
+        ("local", Worktree, Sandbox, "sandbox_unsupported_runtime"),
+        (
+            "cloudflare",
+            Sandbox,
+            Worktree,
+            "worktree_unsupported_runtime",
+        ),
+    ] {
+        let host = FakeHost::default();
+        install_runtimes(&host, &[runtime], runtime);
+        let caps: Value = call_orch(&host, "orchestrator_capabilities", json!({}));
+        assert_eq!(caps["isolation_modes"], json!(["shared", allowed]));
+        assert!(crate::runtime::validate_isolation(allowed, Some(runtime)).is_ok());
+        let err = crate::runtime::validate_isolation(denied, Some(runtime)).unwrap_err();
+        assert_eq!(err.code, error);
+    }
+}
+
+fn sandbox_task(host: &FakeHost) -> nacho_contracts::orchestration::DelegatedTask {
+    *host.provider_state.lock().unwrap() = Some(wave_provider_state());
+    install_runtimes(host, &["cloudflare"], "cloudflare");
+    let mut req = base_delegate("parent");
+    req.isolation = WorkspaceIsolation::Sandbox;
+    delegate(host, req).unwrap().task
+}
+
+#[test]
+fn sandbox_owns_workspace_but_retains_parent_task_lineage() {
+    let host = FakeHost::with_executor();
+    let task = sandbox_task(&host);
+    let child = &task.child_session_id;
+    assert_eq!(
+        run(crate::store::resolve_workspace_root(&host, child)).unwrap(),
+        *child
+    );
+    assert_eq!(
+        *host.sandbox_calls.lock().unwrap(),
+        vec![(
+            "bootstrap_sandbox_workspace".into(),
+            json!({"parent_session_id":"parent","child_session_id":child})
+        )]
+    );
+    let nested = delegate(&host, base_delegate(child)).unwrap().task;
+    assert_eq!(
+        run(crate::store::resolve_workspace_root(
+            &host,
+            &nested.child_session_id
+        ))
+        .unwrap(),
+        *child
+    );
+    let views: Value = call_orch(
+        &host,
+        "list_task_views",
+        json!({"root_session_id":"parent"}),
+    );
+    assert_eq!(views["tasks"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn sandbox_sleeps_only_after_children_finish() {
+    let host = FakeHost::with_executor();
+    let task = sandbox_task(&host);
+    let nested = delegate(&host, base_delegate(&task.child_session_id))
+        .unwrap()
+        .task;
+    host.sandbox_calls.lock().unwrap().clear();
+    run(crate::tasks::sync_task_on_session_done(
+        &host,
+        &task.child_session_id,
+        &json!({"answer":"ok"}),
+    ));
+    let status = || call_orch::<_, Value>(&host, "task_status", json!({"task_id":task.task_id}));
+    assert_eq!(status()["task"]["work_state"], "waiting_for_children");
+    let _: Value = call_orch(&host, "task_cancel", json!({"task_id":nested.task_id}));
+    assert!(host.sandbox_calls.lock().unwrap().is_empty());
+    assert_eq!(status()["task"]["work_state"], "result_available");
+    assert_eq!(
+        *host.sandbox_calls.lock().unwrap(),
+        vec![(
+            "sleep_compute".into(),
+            json!({"session_id":task.child_session_id})
+        )]
+    );
+}
+
+#[test]
+fn sandbox_sleeps_on_success_failure_and_cancellation() {
+    for outcome in ["success", "failure", "cancel"] {
+        let host = FakeHost::with_executor();
+        let task = sandbox_task(&host);
+        let child = &task.child_session_id;
+        host.sandbox_calls.lock().unwrap().clear();
+        match outcome {
+            "success" => run(crate::tasks::sync_task_on_session_done(
+                &host,
+                child,
+                &json!({"answer":"ok"}),
+            )),
+            "failure" => run(crate::tasks::sync_task_on_turn_error(
+                &host,
+                child,
+                &HostError::new("test", "failed"),
+            )),
+            _ => {
+                let _: Value = call_orch(&host, "task_cancel", json!({"task_id":task.task_id}));
+            }
+        }
+        assert_eq!(
+            *host.sandbox_calls.lock().unwrap(),
+            vec![("sleep_compute".into(), json!({"session_id":child}))]
+        );
+    }
+}
+
+#[test]
+fn local_isolation_never_sleeps_compute() {
+    let host = FakeHost::default();
+    for isolation in [WorkspaceIsolation::Shared, WorkspaceIsolation::Worktree] {
+        run(crate::runtime::cleanup_sandbox(&host, isolation, "child"));
+    }
+    assert!(host.sandbox_calls.lock().unwrap().is_empty());
+}

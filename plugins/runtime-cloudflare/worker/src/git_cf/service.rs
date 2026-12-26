@@ -732,10 +732,14 @@ impl WorkspaceGitPlugin {
         let turn_text = command
             .invocation
             .and_then(|value| value.turn_id.map(|turn| turn.to_string()));
+        let root = crate::worker_app::turns::session_root(
+            &self.state.storage().sql(),
+            &command.binding.session_id,
+        );
         let pending = PendingInvocation {
             session_id: &command.binding.session_id,
             logical_session_id: command.logical_session_id,
-            root_session_id: &command.binding.session_id,
+            root_session_id: &root,
             workspace_session_id: &command.binding.workspace_session_id,
             kind: command.kind,
             turn_id: turn_text.as_deref(),
@@ -799,10 +803,14 @@ impl WorkspaceGitPlugin {
         req: &WorkspaceGitPushReq,
         now: i64,
     ) -> Result<String, GitError> {
+        let root = crate::worker_app::turns::session_root(
+            &self.state.storage().sql(),
+            &plan.binding.session_id,
+        );
         let pending = PendingInvocation {
             session_id: &plan.binding.session_id,
             logical_session_id: &plan.logical,
-            root_session_id: &plan.binding.session_id,
+            root_session_id: &root,
             workspace_session_id: &plan.binding.workspace_session_id,
             kind: "dispatch",
             turn_id: None,

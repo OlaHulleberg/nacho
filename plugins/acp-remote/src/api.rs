@@ -1097,7 +1097,7 @@ fn enrich_system_prompt(
         ));
     }
     hints.push(format!(
-        "Cross-harness subagent tools live in the `{}` MCP server: call `orchestrator_capabilities` once to inspect connected harnesses, models, reasoning levels, and runtimes, then use `delegate_task` (with optional `provider_id`, `model`, `reasoning_effort`, and `isolation: \"shared\" | \"worktree\"`), `task_status`, and `task_cancel`. Delegation is always asynchronous. Continue independent work; Nacho delivers results automatically. To pause for a child, explicitly call `wait_thread` with its `child_session_id` as `thread_id`.",
+        "Cross-harness subagent tools live in the `{}` MCP server: call `orchestrator_capabilities` once to inspect connected harnesses, models, reasoning levels, and runtimes, then use `delegate_task` (with optional `provider_id`, `model`, `reasoning_effort`, and `isolation: \"shared\" | \"worktree\" | \"sandbox\"`), `task_status`, and `task_cancel`. Delegation is always asynchronous. Continue independent work; Nacho delivers results automatically. To pause for a child, explicitly call `wait_thread` with its `child_session_id` as `thread_id`.",
         binding.server_name
     ));
     let hint = hints.join("\n\n");

@@ -452,19 +452,33 @@ pub(crate) async fn resolve_workspace_root<H: Host>(
     Ok(current)
 }
 
-pub(crate) async fn bind_workspace_root<H: Host>(
-    host: &H,
+pub(crate) async fn bind_workspace_root(
+    host: &impl Host,
     child_session_id: &str,
     parent_session_id: &str,
-) -> Result<String, HostError> {
+) -> Result<(), HostError> {
     let root = resolve_workspace_root(host, parent_session_id).await?;
+    put_workspace_root(host, child_session_id, &root).await
+}
+
+pub(crate) async fn bind_self_workspace_root(
+    host: &impl Host,
+    child_session_id: &str,
+) -> Result<(), HostError> {
+    put_workspace_root(host, child_session_id, child_session_id).await
+}
+
+async fn put_workspace_root(
+    host: &impl Host,
+    child_session_id: &str,
+    root: &str,
+) -> Result<(), HostError> {
     let put = KvPutReq {
         namespace: NAMESPACE_WORKSPACE.to_owned(),
         key: child_session_id.to_owned(),
         value: json!({ "root_session_id": root }),
     };
-    call_void(host, services::STORAGE, "kv_put", &put).await?;
-    Ok(root)
+    call_void(host, services::STORAGE, "kv_put", &put).await
 }
 
 fn view_key(task_id: &str) -> String {
