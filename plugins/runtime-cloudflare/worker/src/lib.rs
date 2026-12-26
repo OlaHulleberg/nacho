@@ -19,6 +19,8 @@ mod exec_cf;
 #[cfg(target_arch = "wasm32")]
 mod http_cf;
 #[cfg(any(test, target_arch = "wasm32"))]
+mod http_body;
+#[cfg(any(test, target_arch = "wasm32"))]
 #[path = "../../src/attachment_upload.rs"]
 mod attachment_upload;
 #[cfg(any(test, target_arch = "wasm32"))]

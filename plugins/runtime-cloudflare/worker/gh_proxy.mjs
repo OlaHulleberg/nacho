@@ -148,7 +148,33 @@ function errorFromSession(result) {
   if (result.status === 409) return errorResponse(409, code, message);
   if (result.status === 404) return errorResponse(404, code, message);
   if (result.status === 400 || result.status === 413) return errorResponse(result.status, code, message);
+  if (result.status === 502 && ["github_binary_not_negotiated", "github_asset_download_failed"].includes(code)) {
+    return errorResponse(502, code, message);
+  }
   return errorResponse(502, "git_authority_unavailable", message);
+}
+
+function acceptsBinary(accept) {
+  return accept.split(",").some(item =>
+    item.split(";", 1)[0].trim().toLowerCase() === "application/octet-stream"
+  );
+}
+
+function decodeBase64(value) {
+  if (value === "") return new Uint8Array();
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(value) || value.length % 4 !== 0) {
+    return null;
+  }
+  try {
+    const binary = atob(value);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) {
+      bytes[index] = binary.charCodeAt(index);
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
 }
 
 export async function handleGhProxy(request, env) {
@@ -174,9 +200,11 @@ export async function handleGhProxy(request, env) {
     if (raw.error) return raw.error;
     body = raw.value;
   }
+  const accept = (request.headers.get("accept") || "").trim() || "application/vnd.github+json";
   const result = await sessionCall(env, parsed.session, "/internal/git/gh", {
     capability,
     method,
+    accept,
     path: parsed.path + url.search,
     body,
   });
@@ -196,9 +224,19 @@ export async function handleGhProxy(request, env) {
     }
   }
   headers.set("cache-control", "no-store");
-  const bodyText = typeof value.body === "string" ? value.body : null;
-  return new Response(method === "HEAD" ? null : bodyText, {
-    status: value.status,
-    headers,
-  });
+  const nullBody = method === "HEAD" || [204, 205, 304].includes(value.status);
+  const bodyBase64 = typeof value.body_base64 === "string" ? value.body_base64 : null;
+  if (!nullBody && acceptsBinary(accept) && value.status >= 200 && value.status < 300 && bodyBase64 === null) {
+    return errorResponse(502, "github_binary_not_negotiated", "GitHub API returned JSON metadata instead of the requested binary asset.");
+  }
+  let responseBody = typeof value.body === "string" ? value.body : null;
+  if (nullBody) {
+    responseBody = null;
+  } else if (bodyBase64 !== null) {
+    responseBody = decodeBase64(bodyBase64);
+    if (responseBody === null) {
+      return errorResponse(502, "git_authority_unavailable", "Cloud GitHub API returned invalid base64.");
+    }
+  }
+  return new Response(responseBody, { status: value.status, headers });
 }

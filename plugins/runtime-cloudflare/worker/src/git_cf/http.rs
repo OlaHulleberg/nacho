@@ -69,6 +69,8 @@ struct GhReq {
     method: String,
     path: String,
     #[serde(default)]
+    accept: Option<String>,
+    #[serde(default)]
     body: Option<String>,
 }
 
@@ -211,6 +213,12 @@ fn map_ui_error(status: u16, value: &Value) -> GitError {
         404 => GitError::new(404, "not_found", message),
         409 => GitError::conflict(message),
         413 => GitError::new(413, "payload_too_large", message),
+        502 if value["error"] == "github_binary_not_negotiated" => {
+            GitError::new(502, "github_binary_not_negotiated", message)
+        }
+        502 if value["error"] == "github_asset_download_failed" => {
+            GitError::new(502, "github_asset_download_failed", message)
+        }
         _ => GitError::new(status.max(400), "git_authority_unavailable", message),
     }
 }
@@ -567,6 +575,7 @@ async fn verify_remote_ref(
 ) -> Result<(), GitError> {
     let relative_path = github_ref_api_path(&req.owner, &req.repo, &req.ref_name)?;
     let api_req = GithubAuthorityApiReq {
+        accept: None,
         method: "GET".to_owned(),
         relative_path,
         body: None,
@@ -893,6 +902,26 @@ async fn require_gh_write_policy(
     }
 }
 
+fn gh_authority_request(
+    req: GhReq,
+    method: String,
+    upstream: UpstreamAuthInfo,
+    body: Option<Value>,
+) -> GithubAuthorityApiReq {
+    GithubAuthorityApiReq {
+        accept: req.accept,
+        method: if method == "HEAD" {
+            "GET".to_owned()
+        } else {
+            method
+        },
+        relative_path: req.path,
+        body,
+        expected_generation: Some(upstream.credential_generation),
+        expected_policy_revision: Some(upstream.policy_revision),
+    }
+}
+
 async fn handle_gh(
     server: &ServerContext<'_>,
     input: Value,
@@ -937,17 +966,7 @@ async fn handle_gh(
     if write {
         require_gh_write_policy(server, &req.path).await?;
     }
-    let api_req = GithubAuthorityApiReq {
-        method: if method == "HEAD" {
-            "GET".to_owned()
-        } else {
-            method
-        },
-        relative_path: req.path.clone(),
-        body,
-        expected_generation: Some(upstream.credential_generation),
-        expected_policy_revision: Some(upstream.policy_revision),
-    };
+    let api_req = gh_authority_request(req, method, upstream, body);
     let payload = serde_json::to_value(&api_req)
         .map_err(|_| GitError::bad_request("Invalid GitHub API request."))?;
     let value = ui_json(server.env, "/internal/github/api-request", payload).await?;
