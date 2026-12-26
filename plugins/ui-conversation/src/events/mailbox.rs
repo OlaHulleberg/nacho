@@ -1,6 +1,6 @@
 use nacho_contracts::agent::AgentSource;
 use nacho_contracts::session::SessionEvent;
-use nacho_contracts::ui::{Axis, NodeStyle, TextSize, UiNode, UiTone};
+use nacho_contracts::ui::{Axis, Justify, NodeStyle, TextSize, UiNode, UiTone};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -74,13 +74,22 @@ pub(super) fn render(event: &SessionEvent) -> UiNode {
         }],
         id,
     };
-    nodes::boxed(
+    let reminder = nodes::boxed(
         NodeStyle {
-            key: Some(format!("mailbox-wake-{}", event.seq)),
             axis: Axis::Vertical,
-            animation: Some(nodes::fade_in()),
+            max_width: Some(560),
             ..NodeStyle::default()
         },
         vec![fold],
+    );
+    nodes::boxed(
+        NodeStyle {
+            key: Some(format!("mailbox-wake-{}", event.seq)),
+            axis: Axis::Horizontal,
+            justify: Some(Justify::End),
+            animation: Some(nodes::fade_in()),
+            ..NodeStyle::default()
+        },
+        vec![reminder],
     )
 }

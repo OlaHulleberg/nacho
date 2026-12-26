@@ -678,12 +678,18 @@ fn mailbox_wakeups_render_as_timestamped_non_user_blocks() {
     ] {
         payload["timestamp_ms"] = json!(1234);
         let ui = render(&[event(7, "user_message", payload)], false);
+        let nodes: Value = serde_json::from_str(&ui).unwrap();
+        let row = &nodes[0];
+        let style = &row["style"];
+        assert_eq!(style["key"], "mailbox-wake-7");
+        assert_eq!(style["axis"], "horizontal");
+        assert_eq!(style["justify"], "end");
+        assert_eq!(style["hover_timestamp_ms"], 1234);
+        assert_eq!(row["children"][0]["style"]["max_width"], 560);
         for expected in [
-            r#""key":"mailbox-wake-7""#,
             r#""title":"Mailbox wakeup""#,
             &format!(r#""subtitle":"{subtitle}""#),
             r#"aria-label=\"Mailbox\""#,
-            r#""hover_timestamp_ms":1234"#,
             "mailbox-wake-thread-7-text",
         ] {
             assert!(ui.contains(expected), "{ui}");
@@ -691,7 +697,6 @@ fn mailbox_wakeups_render_as_timestamped_non_user_blocks() {
         for unexpected in [
             "user-turn-",
             "user_bubble",
-            r#""justify":"end""#,
             r#""title":"Agent""#,
             "msg-copy-",
         ] {
