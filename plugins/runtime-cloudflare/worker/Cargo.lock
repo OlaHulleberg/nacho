@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.54"
+version = "0.1.55"
 dependencies = [
  "getrandom",
  "js-sys",
@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-codemode"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "gloo-timers",
  "nacho-contracts",
@@ -800,7 +800,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-durable-loop"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "js-sys",
  "nacho-contracts",
@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-github"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "base64",
  "getrandom",
@@ -830,7 +830,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-host-cf"
-version = "0.1.65"
+version = "0.1.66"
 dependencies = [
  "base64",
  "futures-channel",
@@ -909,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-orchestration"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "getrandom",
  "nacho-contracts",
@@ -1035,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-boat"
-version = "0.1.27"
+version = "0.1.28"
 dependencies = [
  "nacho-boat-client",
  "nacho-contracts",
@@ -1078,7 +1078,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-swarm"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -1128,7 +1128,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.79"
+version = "0.1.80"
 dependencies = [
  "getrandom",
  "nacho-contracts",
@@ -1184,7 +1184,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-workbench"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
