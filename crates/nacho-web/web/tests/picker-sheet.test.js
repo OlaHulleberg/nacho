@@ -63,6 +63,20 @@ test("phone picker keeps the keyboard closed until search and preserves filters 
   app.destroy();
 });
 
+test("pinned choices keep their source, badge and subtitle when grouped together", async () => {
+  const { app, find, click } = await mount(320, [
+    { ...choices[1], subgroup: "Local", badge: "v2", subtitle: "Fast" },
+  ]);
+  assert.equal(find(".n-picker-choice .n-menu-badge").textContent, "v2");
+  assert.equal(find(".n-picker-choice .n-menu-sub").textContent, "Fast · Local");
+  assert.equal(find(".n-picker-current .n-dd-trigger-sub").textContent, "High");
+  click(".n-picker-current");
+  assert.equal(find(".n-picker-settings .n-menu-side-sub").textContent, "One");
+  click(".n-picker-current");
+  assert.equal(find(".n-picker-choice .n-menu-label").textContent, "Two");
+  app.destroy();
+});
+
 test("a phone can browse past the initial limit, refresh in place, and dismiss explicitly", async () => {
   const items = Array.from({ length: 101 }, (_, i) => ({ ...choices[0], id: String(i), active: false }));
   const { app, find, click, transport } = await mount(320, items);
