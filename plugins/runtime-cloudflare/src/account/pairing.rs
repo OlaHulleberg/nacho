@@ -68,9 +68,7 @@ async fn verify_device(host: &impl Host, c: &CloudflareConfig) -> Result<(), Hos
             }
         })?;
     if !health.compatible()
-        || !["account_sync_v1", "device_ui_v1"]
-            .iter()
-            .all(|required| health.capabilities.iter().any(|cap| cap == required))
+        || !health.capabilities.iter().any(|cap| cap == "account_sync_v1")
     {
         return Err(upgrade());
     }

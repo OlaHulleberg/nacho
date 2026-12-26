@@ -165,6 +165,7 @@ pub(super) async fn authenticated_health(
     let response: HttpResponse = call_json(host, services::HTTP, "request", &req)
         .await
         .map_err(|_| network())?;
+    api::report_http_status(host, c, response.status).await;
     match response.status {
         401 => {
             return Err(unchanged(

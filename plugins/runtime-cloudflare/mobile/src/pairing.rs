@@ -103,13 +103,14 @@ async fn enroll(origin: Url, code: Code) -> Result<Credentials> {
     let health = client.health().await?;
     if !health.ok
         || health.worker_api < 6
-        || !health.capabilities.iter().any(|c| c == "device_ui_v1")
+        || !health.capabilities.iter().any(|c| c == "account_sync_v1")
     {
         return Err(Error::Message(
             "Update Nacho Cloud on desktop and generate a new pairing code.",
         ));
     }
     Ok(Credentials {
+        device_id: Some(result.device_id),
         origin: client.origin.origin().ascii_serialization(),
         token,
     })

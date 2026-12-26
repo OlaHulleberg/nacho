@@ -2,7 +2,7 @@
 pub mod acp_stdio;
 mod auth;
 pub mod capabilities;
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 pub mod client;
 pub mod diagnostics;
 pub mod files;

@@ -1,4 +1,6 @@
+#[cfg(feature = "desktop")]
 use std::path::Path;
+#[cfg(feature = "desktop")]
 use std::sync::Arc;
 
 use nacho_contracts::services;
@@ -6,9 +8,12 @@ use nacho_contracts::ui::{UiActionReq, UiActionRes, UiClientContext, UiSnapshot,
 use nacho_kernel::{Kernel, Payload};
 use serde::de::DeserializeOwned;
 use serde_json::json;
+#[cfg(feature = "desktop")]
 use tokio::sync::broadcast::error::RecvError;
 
-use super::{ClientError, EndpointKind, NachoClient};
+use super::ClientError;
+#[cfg(feature = "desktop")]
+use super::{EndpointKind, NachoClient};
 use crate::ui_client;
 
 #[derive(Clone)]
@@ -16,6 +21,7 @@ pub enum UiTransport {
     InProcess {
         kernel: Kernel,
     },
+    #[cfg(feature = "desktop")]
     Remote {
         client: Arc<NachoClient>,
         endpoint: EndpointKind,
@@ -56,6 +62,7 @@ impl UiTransport {
                 let req = ui_client::request(json!({ "include_surfaces": false }), context);
                 query(kernel, "get_snapshot", req).await
             }
+            #[cfg(feature = "desktop")]
             Self::Remote { client, endpoint } => client.ui(endpoint, context).snapshot().await,
         }
     }
@@ -82,6 +89,7 @@ impl UiTransport {
                 let req = ui_client::request(ui_client::update_request(since), context);
                 query(kernel, "get_update", req).await
             }
+            #[cfg(feature = "desktop")]
             Self::Remote { client, endpoint } => client.ui(endpoint, context).update(since).await,
         }
     }
@@ -107,11 +115,13 @@ impl UiTransport {
             Self::InProcess { kernel } => {
                 decode(crate::server::dispatch_client_action(kernel, req, context).await?)
             }
+            #[cfg(feature = "desktop")]
             Self::Remote { client, endpoint } => client.ui(endpoint, context).action(req).await,
         }
     }
 }
 
+#[cfg(feature = "desktop")]
 pub async fn boot_in_process(
     db_path: Option<&Path>,
     safe_mode: bool,

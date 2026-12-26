@@ -1,28 +1,53 @@
-use nacho_mobile_client::{Credentials, Error};
-use std::sync::Mutex;
+use nacho_mobile_client::Credentials;
 use std::{
     fs,
     io::{self, Write},
     os::unix::fs::OpenOptionsExt,
     path::Path,
+    sync::Mutex,
 };
 use tokio::sync::oneshot;
 
-pub struct Revocation(Mutex<Option<oneshot::Sender<()>>>);
+pub const UNAUTHORIZED: &str = "runtime_cloudflare.device_unauthorized";
+pub const SIGNED_OUT: &str = "runtime_cloudflare.signed_out";
 
-impl Revocation {
-    pub fn channel() -> (Self, oneshot::Receiver<()>) {
+#[derive(Debug, PartialEq, Eq)]
+pub enum SessionSignal {
+    Unauthorized,
+    SignedOut,
+}
+
+pub struct Observer {
+    origin: String,
+    id: String,
+    tx: Mutex<Option<oneshot::Sender<SessionSignal>>>,
+}
+
+impl Observer {
+    pub fn channel(origin: &str, id: &str) -> (Self, oneshot::Receiver<SessionSignal>) {
         let (tx, rx) = oneshot::channel();
-        (Self(Mutex::new(Some(tx))), rx)
+        (
+            Self {
+                origin: origin.into(),
+                id: id.into(),
+                tx: Mutex::new(Some(tx)),
+            },
+            rx,
+        )
     }
 
-    pub fn report(&self, error: Error) -> String {
-        if matches!(error, Error::DeviceUnauthorized)
-            && let Some(tx) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
-        {
-            let _ = tx.send(());
+    pub fn report(&self, topic: &str, data: &serde_json::Value) {
+        if data["worker_url"] != self.origin || data["device_id"] != self.id {
+            return;
         }
-        error.to_string()
+        let signal = match topic {
+            UNAUTHORIZED => SessionSignal::Unauthorized,
+            SIGNED_OUT => SessionSignal::SignedOut,
+            _ => return,
+        };
+        if let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(signal);
+        }
     }
 }
 
@@ -64,7 +89,19 @@ fn remove(path: &Path) -> io::Result<()> {
 
 pub fn forget(root: &Path) -> io::Result<()> {
     remove(&root.join("device.tmp"))?;
-    remove(&root.join(FILE))
+    remove(&root.join(FILE))?;
+    clear_profile(root)
+}
+
+pub fn clear_profile(root: &Path) -> io::Result<()> {
+    let profile = root.join("nacho");
+    for name in ["nacho.sqlite", "nacho.sqlite-wal", "nacho.sqlite-shm"] {
+        remove(&profile.join(name))?;
+    }
+    match fs::remove_dir_all(profile.join("files")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 #[cfg(test)]
@@ -75,16 +112,30 @@ mod tests {
     #[test]
     fn rejection_is_typed_and_scoped_to_one_mount() {
         use oneshot::error::TryRecvError;
-        let (old, listener) = Revocation::channel();
+        use serde_json::json;
+        let data = json!({"worker_url":"https://a.example","device_id":"dev_1"});
+        let open = || Observer::channel("https://a.example", "dev_1");
+        let (old, listener) = open();
         drop(listener);
-        let (current, mut listener) = Revocation::channel();
-        old.report(Error::DeviceUnauthorized);
-        current.report(Error::Message("401 Unauthorized"));
+        let (current, mut listener) = open();
+        old.report(UNAUTHORIZED, &data);
+        current.report("401", &data);
+        current.report(
+            UNAUTHORIZED,
+            &json!({"worker_url":"https://a.example","device_id":"dev_2"}),
+        );
+        current.report(
+            SIGNED_OUT,
+            &json!({"worker_url":"https://b.example","device_id":"dev_1"}),
+        );
         assert_eq!(listener.try_recv(), Err(TryRecvError::Empty));
-        current.report(Error::DeviceUnauthorized);
-        current.report(Error::DeviceUnauthorized);
-        assert_eq!(listener.try_recv(), Ok(()));
+        current.report(UNAUTHORIZED, &data);
+        current.report(SIGNED_OUT, &data);
+        assert_eq!(listener.try_recv(), Ok(SessionSignal::Unauthorized));
         assert_eq!(listener.try_recv(), Err(TryRecvError::Closed));
+        let (current, mut listener) = open();
+        current.report(SIGNED_OUT, &data);
+        assert_eq!(listener.try_recv(), Ok(SessionSignal::SignedOut));
     }
 
     #[test]
@@ -93,6 +144,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         assert!(load(&root).unwrap().is_none());
         let mut credentials = Credentials {
+            device_id: None,
             origin: "https://cloud.example".into(),
             token: "first".into(),
         };
@@ -103,7 +155,20 @@ mod tests {
         save(&root, &credentials).unwrap();
         assert_eq!(load(&root).unwrap().unwrap().token, "second");
         fs::write(root.join("device.tmp"), b"partial").unwrap();
+        let profile = root.join("nacho");
+        fs::create_dir_all(profile.join("files")).unwrap();
+        fs::create_dir_all(profile.join("wasm-cache")).unwrap();
+        for name in [
+            "nacho.sqlite",
+            "nacho.sqlite-wal",
+            "nacho.sqlite-shm",
+            "files/item",
+        ] {
+            fs::write(profile.join(name), b"private").unwrap();
+        }
         forget(&root).unwrap();
+        assert_eq!(fs::read_dir(&profile).unwrap().count(), 1);
+        assert!(profile.join("wasm-cache").is_dir());
         forget(&root).unwrap();
         assert!(load(&root).unwrap().is_none());
         fs::remove_dir(root).unwrap();

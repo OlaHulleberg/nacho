@@ -1,5 +1,7 @@
 use nacho_contracts::services;
 
+pub(crate) const DEVICE_UNAUTHORIZED_TOPIC: &str = "runtime_cloudflare.device_unauthorized";
+pub(crate) const SIGNED_OUT_TOPIC: &str = "runtime_cloudflare.signed_out";
 pub(crate) const ID: &str = "nacho.runtime.cloudflare";
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const SERVICE: &str = "service.runtime.cloudflare";

@@ -81,11 +81,11 @@ impl NachoPlugin for RuntimeCloudflarePlugin {
                 .map_err(plugin_error)?;
         }
         let host = WasmHost { ctx };
-        let local_ui = api::local_ui(
+        let caller = api::caller(
             caller.is_some_and(|caller| caller.is_host()),
             &input.content_type,
         );
-        let output = poll_once(api::dispatch(&host, service, method, value, local_ui))?
+        let output = poll_once(api::dispatch(&host, service, method, value, caller))?
             .map_err(plugin_error)?;
         Payload::json(&output)
     }
