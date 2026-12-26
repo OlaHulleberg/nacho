@@ -24,23 +24,28 @@ export function isPickerSheet(node, ctx) {
  * @param {boolean} [highlight]
  */
 export function pickerItem(item, select, pin = null, highlight = false) {
-  const meta = [item.subtitle, item.badge, item.pin?.pinned && (item.subgroup || item.group)]
-    .filter(Boolean).join(" · ");
+  const source = item.pin?.pinned ? item.subgroup || item.group : null;
+  const badge = item.badge?.trim() || source;
+  const subtitle = [item.subtitle?.trim(), source !== badge && source].filter(Boolean).join(" · ");
   return h("div", {
     key: item.id,
-    class: cx("n-menu-item", item.active && "is-active", highlight && "is-highlight", item.tone === "danger" && "is-danger"),
+    class: cx("n-menu-item", item.active && "is-active", highlight && "is-highlight",
+      (item.active || item.tone === "accent") && "is-accent", item.tone === "danger" && "is-danger"),
   }, [
     h("button", {
       type: "button", class: "n-picker-choice", disabled: item.disabled,
       "aria-pressed": String(Boolean(item.active)),
       on: { click: item.disabled ? undefined : select },
     }, [
-      item.icon ? icon(item.icon, 18, { class: "n-menu-icon" }) : null,
-      h("span", { class: "n-menu-text" }, [
-        h("span", { class: "n-menu-label" }, item.label),
-        meta ? h("span", { class: "n-menu-sub" }, meta) : null,
+      item.icon ? icon(item.icon, 15, { class: "n-menu-icon" }) : null,
+      h("span", { class: "n-picker-copy" }, [
+        h("span", { class: "n-menu-text" }, [
+          h("span", { class: "n-menu-label" }, item.label),
+          subtitle ? h("span", { class: "n-menu-sub" }, subtitle) : null,
+        ]),
+        badge ? h("span", { class: "n-menu-badge" }, badge) : null,
       ]),
-      item.active ? icon("check", 18, { class: "n-menu-check" }) : null,
+      item.active ? icon("check", 15, { class: "n-menu-check" }) : null,
     ]),
     pin,
   ]);
@@ -64,16 +69,17 @@ function filters(node, model, ctx) {
     resetResults(ctx);
   };
   const groups = [{ name: null, icon: "layout-grid" }, ...model.groups];
-  return h("div", { class: "n-picker-filters n-scrollbar" }, groups.map(({ name, icon: glyph }) => {
+  return h("div", { class: "n-rail n-picker-filters n-scrollbar" }, groups.map(({ name, icon: glyph }) => {
     const active = model.selectedGroup === name;
     return h("button", {
-      key: name ?? "", type: "button", "aria-pressed": String(active),
+      key: name ?? "", type: "button", class: cx("n-rail-tab", active && "is-active"),
+      "aria-pressed": String(active),
       hooks: { create: (el) => { if (active) el.scrollIntoView({ inline: "nearest", block: "nearest" }); } },
       on: { click: (event) => {
         event.currentTarget.scrollIntoView({ inline: "nearest", block: "nearest" });
         choose(name);
       } },
-    }, [glyph ? icon(glyph, 16) : null, name ?? "All"]);
+    }, [glyph ? icon(glyph, 14) : null, name ?? "All"]);
   }));
 }
 
@@ -86,7 +92,7 @@ function search(model, ctx) {
     resetResults(ctx);
   };
   return h("div", { class: "n-menu-search" }, [
-    icon("search", 18),
+    icon("search", 15),
     h("input", {
       type: "search", class: "n-menu-search-input", placeholder: model.placeholder,
       "aria-label": model.placeholder, autocomplete: "off", autocapitalize: "off", spellcheck: "false",
@@ -95,14 +101,14 @@ function search(model, ctx) {
     }),
     h("span", { class: "n-menu-count", role: "status" }, String(model.filtered.length)),
     model.query ? h("button", {
-      type: "button", "aria-label": "Clear search",
+      type: "button", class: "n-menu-header-btn", "aria-label": "Clear search",
       on: { click: (event) => {
         const input = event.currentTarget.parentElement.querySelector("input");
         input.value = "";
         input.focus({ preventScroll: true });
         update("");
       } },
-    }, icon("x", 18)) : null,
+    }, icon("x", 16)) : null,
   ]);
 }
 
@@ -117,7 +123,6 @@ export function pickerSheet(node, model, ctx, parts) {
   const expanded = Boolean(panel && ctx.state.dropdown?.settings);
   const active = panel?.items?.find((item) => item.active)?.label;
   const title = panel?.subtitle || node.label;
-  const caption = expanded ? "Back to list" : active || panel?.title;
   const toggle = () => {
     if (ctx.state.dropdown) ctx.state.dropdown.settings = !expanded;
     ctx.requestRender();
@@ -147,14 +152,17 @@ export function pickerSheet(node, model, ctx, parts) {
           "aria-label": panel ? [expanded ? "Back to list" : panel.title, title, active].filter(Boolean).join(", ") : undefined,
           on: { click: panel ? toggle : undefined },
         }, [
-          h("span", { class: "n-menu-text" }, [
-            caption ? h("span", { class: "n-menu-sub" }, caption) : null,
-            h("span", { class: "n-truncate" }, title),
-          ]),
-          panel ? icon(expanded ? "chevron-up" : "chevron-down", 16) : null,
+          expanded ? [icon("chevron-left", 15), "Back to list"] : [
+            node.icon ? icon(node.icon, 15, { class: "n-dd-trigger-icon" }) : null,
+            h("span", { class: "n-dd-trigger-left" }, [
+              h("span", { class: "n-truncate" }, title),
+              panel ? h("span", { class: "n-dd-trigger-sub n-truncate" }, active || panel.title) : null,
+            ]),
+            panel ? icon("chevron-down", 13, { class: "n-dd-chevron" }) : null,
+          ],
         ]),
         ...parts.actions,
-        h("button", { type: "button", "aria-label": "Close", on: { click: parts.close } }, icon("x", 21)),
+        h("button", { type: "button", class: "n-menu-header-btn", "aria-label": "Close", on: { click: parts.close } }, icon("x", 17)),
       ]),
       h("div", { class: "n-menu-main", hidden: expanded }, [
         search(model, ctx),
@@ -165,8 +173,11 @@ export function pickerSheet(node, model, ctx, parts) {
         ]),
       ]),
       expanded && panel ? h("div", { class: "n-picker-settings n-scrollbar" }, [
-        h("div", { class: "n-menu-group" }, panel.title),
-        parts.settings,
+        h("div", { class: "n-menu-side-head" }, [
+          h("span", { class: "n-menu-side-title" }, panel.title),
+          h("span", { class: "n-menu-side-sub" }, title),
+        ]),
+        h("div", { class: "n-menu-side-list" }, parts.settings),
       ]) : null,
     ]),
   ]);
