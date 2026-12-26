@@ -142,6 +142,7 @@ async fn worker_get<H: Host>(
         timeout_ms: Some(20_000),
     };
     let response: HttpResponse = call_json(host, services::HTTP, "request", &request).await?;
+    api::report_http_status(host, config, response.status).await;
     if !(200..300).contains(&response.status) {
         return Err(HostError::new(
             "cloudflare_http",
@@ -170,7 +171,9 @@ async fn worker_post<H: Host>(
         body: Some(serialized),
         timeout_ms: Some(timeout_ms),
     };
-    call_json(host, services::HTTP, "request", &request).await
+    let response: HttpResponse = call_json(host, services::HTTP, "request", &request).await?;
+    api::report_http_status(host, config, response.status).await;
+    Ok(response)
 }
 
 async fn fetch_roots<H: Host>(

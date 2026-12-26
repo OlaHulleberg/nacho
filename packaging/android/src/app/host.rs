@@ -110,6 +110,8 @@ pub(super) async fn start(
     let client = Client::new(credentials.clone()).map_err(|e| e.to_string())?;
     if fresh {
         device::forget(&root).map_err(|_| "Could not reset private storage.")?;
+        device::save(&root, &credentials)
+            .map_err(|_| "Could not save login. Revoke this device on desktop and pair again.")?;
     }
     let profile = root.join("nacho");
     let db = profile.join("nacho.sqlite");

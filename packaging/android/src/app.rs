@@ -179,7 +179,10 @@ impl Bootstrap {
                     .as_ref()
                     .is_some_and(|s| s.view.entity_id() == id)
                 {
-                    this.logout_local(signal == device::SessionSignal::Unauthorized, window, cx);
+                    let revoked = signal == device::SessionSignal::Unauthorized;
+                    let message = revoked
+                        .then_some("Device access expired or revoked. Pair this phone again.");
+                    this.logout_local(revoked, message, window, cx);
                     cx.notify();
                 }
             });
@@ -194,15 +197,21 @@ impl Bootstrap {
     }
 
     fn logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.logout_local(true, window, cx);
+        self.logout_local(true, None, window, cx);
     }
 
-    fn logout_local(&mut self, sign_out: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn logout_local(
+        &mut self,
+        sign_out: bool,
+        message: Option<&'static str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.session.take() else {
             return;
         };
         self.confirm_logout = false;
-        self.error = None;
+        self.error = message.map(str::to_owned);
         self.pairing = Pairing::Welcome;
         self.busy = Some("Signing out…");
         gpui_mobile::hide_keyboard();
