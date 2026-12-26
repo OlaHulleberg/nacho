@@ -20,8 +20,9 @@ def materialize(url, path, size):
         temp = "." + secrets.token_hex(16)
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=root)
         try:
-            with os.fdopen(fd, "wb") as output, urllib.request.urlopen(url, timeout=90) as source:
-                if source.status != 200 or int(source.headers["Content-Length"]) != size:
+            with os.fdopen(fd, "wb") as output, urllib.request.urlopen(url, timeout=300) as source:
+                length = source.headers.get("Content-Length")
+                if source.status != 200 or (length is not None and int(length) != size):
                     raise ValueError("Unexpected attachment response")
                 remaining = size
                 while remaining:
@@ -30,6 +31,8 @@ def materialize(url, path, size):
                         raise EOFError("Truncated attachment")
                     output.write(block)
                     remaining -= len(block)
+                if length is None and source.read(1):
+                    raise ValueError("Oversized attachment")
             os.replace(temp, name, src_dir_fd=root, dst_dir_fd=root)
         except BaseException:
             os.unlink(temp, dir_fd=root)

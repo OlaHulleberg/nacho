@@ -80,6 +80,18 @@ fn all_cloud_inputs_wait_for_upload_and_send_only_refs() {
 fn large_non_inline_image_is_split_without_gaps_or_duplicate_bytes() {
     let size = MAX_INLINE_IMAGE_BYTES + 73;
     let file = json!({"id":"a","name":"large.png","mime_type":"image/png","size_bytes":size});
+    check_parts(file, size);
+}
+
+#[test]
+fn multipart_zip_and_empty_dotfile_use_extended_timeout() {
+    for (name, size) in [("雪.zip", 8_400_000), (".env", 0)] {
+        let file = json!({"id":"z","name":name,"mime_type":"application/zip","size_bytes":size});
+        check_parts(file, size);
+    }
+}
+
+fn check_parts(file: Value, size: u64) {
     let host = with_config();
     let mut responses = host.http_responses.lock().unwrap();
     for i in 1..size.div_ceil(PART_BYTES) {
@@ -92,12 +104,16 @@ fn large_non_inline_image_is_split_without_gaps_or_duplicate_bytes() {
     drop(responses);
     dispatch(&host, "run_turn", request("run_turn", "", &file)).unwrap();
     let mut offset = 0;
+    let mut count = 0;
     for request in host
         .http_requests()
         .iter()
         .filter(|req| req["url"].as_str().unwrap().ends_with("/attachments"))
     {
+        count += 1;
+        assert_eq!(request["timeout_ms"], 300_000);
         let body: Value = serde_json::from_str(request["body"].as_str().unwrap()).unwrap();
+        assert_eq!(body["file"], file);
         let bytes = STANDARD
             .decode(body["bytes_base64"].as_str().unwrap())
             .unwrap();
@@ -109,6 +125,7 @@ fn large_non_inline_image_is_split_without_gaps_or_duplicate_bytes() {
         );
         offset += bytes.len();
     }
+    assert_eq!(count, size.div_ceil(PART_BYTES).max(1));
     assert_eq!(offset as u64, size);
 }
 

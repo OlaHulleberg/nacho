@@ -66,10 +66,11 @@ fn storage_and_destinations_are_confined_to_owner_session_and_id() {
     assert!(!path.contains(['$', ';', ' ']));
 }
 
-fn download(target: &ResolveForSessionRes, data: Vec<u8>) -> bool {
+fn download(target: &ResolveForSessionRes, data: Vec<u8>, with_length: bool) -> bool {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/file/ticket", server.local_addr().unwrap());
     let req = sandbox_request("thread", &url, target).unwrap();
+    assert_eq!(req.timeout_ms, 300_000);
     assert_eq!(req.backend, ExecBackendHint::Container);
     assert_eq!(req.session_id, "thread");
     assert!(req.workspace_files.is_empty());
@@ -82,12 +83,16 @@ fn download(target: &ResolveForSessionRes, data: Vec<u8>) -> bool {
             return false;
         }
         assert!(request[..n].starts_with(b"GET /file/ticket "));
-        write!(
-            client,
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-            data.len()
-        )
-        .unwrap();
+        if with_length {
+            write!(
+                client,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                data.len()
+            )
+            .unwrap();
+        } else {
+            client.write_all(b"HTTP/1.0 200 OK\r\n\r\n").unwrap();
+        }
         client.write_all(&data).unwrap();
         true
     });
@@ -113,9 +118,11 @@ fn staged_zip_and_large_binary_reach_reported_linux_paths_byte_for_byte() {
     let large = (0..MAX_INLINE_IMAGE_BYTES + 4097)
         .map(|i| i as u8)
         .collect();
-    for (name, data) in [
-        ("example.zip", STANDARD.decode(ZIP).unwrap()),
-        ("large.png", large),
+    for (name, data, with_length) in [
+        ("example.zip", STANDARD.decode(ZIP).unwrap(), true),
+        ("large.png", large, false),
+        (".env", vec![], false),
+        ("雪📦.bin", vec![0, 255, 128], false),
     ] {
         let mut req = part(name, &[]);
         req.file.size_bytes = data.len() as u64;
@@ -141,13 +148,13 @@ fn staged_zip_and_large_binary_reach_reported_linux_paths_byte_for_byte() {
             nacho_durable_loop::attachments::resolve_turn_attachments(&[input], true, 0).unwrap();
         assert!(images.is_empty());
         let path = Path::new(target.session_path.as_ref().unwrap());
-        assert!(download(&target, staged));
+        assert!(download(&target, staged, with_length));
         assert!(suffix.starts_with(&format!("[Attachments: {} (", path.display())));
         assert_eq!(
             Sha256::digest(std::fs::read(path).unwrap()),
             Sha256::digest(&data)
         );
-        assert!(!download(&target, vec![1]));
+        assert!(!download(&target, vec![1], with_length));
         assert_eq!(std::fs::read(path).unwrap(), data);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(path.parent().unwrap()).unwrap();
@@ -172,8 +179,80 @@ fn symlinked_input_directory_is_rejected() {
     )
     .unwrap();
     symlink(&outside, directory).unwrap();
-    let written = download(&target, vec![0]);
+    let written = download(&target, vec![0], true);
     std::fs::remove_file(directory).unwrap();
     std::fs::remove_dir(outside).unwrap();
     assert!(!written);
+}
+
+#[test]
+fn metadata_survives_missing_r2_fields_and_unicode() {
+    let mut file = part("雪📦.zip", &[0, 255]).file;
+    file.mime_type = "application/x-任意".into();
+    let raw = encode_metadata(&file).unwrap();
+    assert!(raw.is_ascii());
+    assert!(raw.contains("\\u96EA\\uD83D\\uDCE6"));
+    let fields = std::collections::HashMap::from([(METADATA_KEY.to_owned(), raw)]);
+    let meta = decode_metadata(&fields);
+    assert_eq!(meta.as_ref(), Some(&file));
+    assert!(head_is_valid(2, meta.clone(), &file));
+    assert!(head_is_valid(2, None, &file));
+    assert!(!head_is_valid(1, None, &file));
+    assert!(!head_is_valid(2, Some(part("other", &[1, 2]).file), &file));
+    assert_eq!(
+        stored_metadata(2, meta, || Err(failed("unexpected lookup"))).unwrap(),
+        file
+    );
+    assert!(stored_metadata(1, None, || Ok(Some(file))).is_err());
+    assert!(stored_metadata(2, None, || Ok(None)).is_err());
+}
+
+#[test]
+fn hidden_names_survive_except_directory_components() {
+    for name in ["", ".", "..", ".env", ".gitignore", "...", ".🧰"] {
+        let target = destination("key", part(name, &[]).file);
+        let expected = match name {
+            "" | "." | ".." => "file",
+            ".🧰" => "._",
+            _ => name,
+        };
+        assert!(Path::new(&target.session_path.unwrap()).ends_with(expected));
+    }
+}
+
+#[test]
+fn sqlite_fallback_and_cleanup_are_scoped_to_owner() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute("CREATE TABLE kv (namespace TEXT, key TEXT, value TEXT)", [])
+        .unwrap();
+    let file = part(".env", &[]).file;
+    let raw = serde_json::to_string(&file).unwrap();
+    for owner in ["owner", "owner2"] {
+        let key = object_key(owner, "thread", &file.id);
+        db.execute(
+            "INSERT INTO kv VALUES (?, ?, ?)",
+            [METADATA_NAMESPACE, &key, &raw],
+        )
+        .unwrap();
+    }
+    let lookup = |owner| {
+        use rusqlite::OptionalExtension;
+        let key = object_key(owner, "thread", &file.id);
+        stored_metadata(0, None, || {
+            let raw: Option<String> = db
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=? AND key=?",
+                    [METADATA_NAMESPACE, &key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .unwrap();
+            Ok(raw.map(|raw| serde_json::from_str(&raw).unwrap()))
+        })
+    };
+    assert_eq!(lookup("owner").unwrap(), file);
+    db.execute(CLEAR_METADATA, [METADATA_NAMESPACE, &prefix("owner")])
+        .unwrap();
+    assert!(lookup("owner").is_err());
+    assert_eq!(lookup("owner2").unwrap(), file);
 }

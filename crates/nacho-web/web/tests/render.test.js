@@ -140,3 +140,52 @@ test("draft replies prepend text and media, deduplicate and submit removable fil
   assert.deepEqual(transport.actions.at(-1).payload, { text: "", attachments: [file] });
   app.destroy();
 });
+
+test("scoped composer accepts arbitrary files, reserves slots and sends only completed refs", async () => {
+  const { win, doc } = installFakeDom();
+  const send = { type: "action_button", id: "submit", action_id: "send", variant: "circle_send", field_ids: ["msg"] };
+  const transport = fakeTransport({ root: {
+    type: "composer", field_id: "msg", action_id: "send", attachment_scope: "thread",
+    supports_attachments: false, bottom_right: [send],
+  } });
+  const refs = [];
+  const gate = Promise.withResolvers();
+  transport.uploadFile = async (file, scope) => {
+    assert.equal(scope, "thread");
+    const ref = { id: String(refs.length), name: file.name, mime_type: file.type, size_bytes: file.size };
+    refs.push(ref);
+    await gate.promise;
+    return ref;
+  };
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const app = boot(transport, { root, window: win });
+  await tick();
+  win.flushFrames();
+  const area = root.querySelector(".n-composer-input");
+  const input = root.querySelector(".n-file-input");
+  assert.ok(!input.hasAttribute("accept"));
+  assert.ok(!root.querySelector(".n-attach").hasAttribute("disabled"));
+  input.files = [new File([], ".env"), {name: "too-big", size: 50 * 1024 * 1024 + 1}];
+  input.dispatchEvent(new FakeEvent("change"));
+  const zip = {name: "雪.zip", type: "application/zip", size: 8_400_000};
+  area.dispatchEvent(new FakeEvent("paste", {clipboardData: {files: [zip]}}));
+  const files = Array.from({length: 9}, (_, i) => ({ name: "raw" + i, size: 50 * 1024 * 1024, type: "weird/custom" }));
+  root.querySelector(".n-composer").dispatchEvent(new FakeEvent("drop", {dataTransfer: {files}}));
+  assert.deepEqual([...app.state.uploading.values()], [10]);
+  area.value = "inspect";
+  area.dispatchEvent(new FakeEvent("input", {bubbles: true}));
+  const enter = () => area.dispatchEvent(new FakeEvent("keydown", {key: "Enter", bubbles: true}));
+  enter();
+  root.querySelector(".n-btn-circle-send").dispatchEvent(new FakeEvent("click"));
+  assert.equal(transport.actions.length, 0);
+  gate.resolve();
+  await tick();
+  win.flushFrames();
+  assert.equal(app.state.uploading.size, 0);
+  assert.deepEqual(refs.map((ref) => ref.name), [".env", "雪.zip", ...files.slice(0, 8).map((file) => file.name)]);
+  enter();
+  await tick();
+  assert.deepEqual(transport.actions[0].payload, {text: "inspect", attachments: refs});
+  app.destroy();
+});

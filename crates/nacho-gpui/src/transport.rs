@@ -180,5 +180,19 @@ mod tests {
         assert_eq!(uploaded.mime_type, "image/png");
         assert_eq!(uploaded.size_bytes, 9);
         assert!(uploaded.id.starts_with("att_"));
+        for (name, bytes) in [(".env", vec![]), ("🧰.custom", vec![0, 255, 1])] {
+            let mime_type = "application/x-custom";
+            let size = bytes.len() as u64;
+            let file = FileUpload {
+                scope_id: "default",
+                name,
+                mime_type,
+                bytes,
+            };
+            let uploaded = upload_file_bytes(&transport, file).await.unwrap();
+            assert_eq!(uploaded.name, name);
+            assert_eq!(uploaded.mime_type, mime_type);
+            assert_eq!(uploaded.size_bytes, size);
+        }
     }
 }

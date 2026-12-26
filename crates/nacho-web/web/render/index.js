@@ -35,6 +35,7 @@ import { renderComposer } from "./composer.js";
  *   version: number,
  *   inDrawer: boolean,
  *   portalDropdown: DropdownNode | null,
+ *   uploadFile: import("../transport.js").HostTransport["uploadFile"],
  *   invoke: import("../transport.js").HostTransport["dispatchAction"],
  *   dispatch: (req: UiActionReq, opts?: { background?: boolean }) => Promise<boolean | void>,
  *   assetUrl: (path: string) => string,

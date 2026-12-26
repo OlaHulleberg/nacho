@@ -51,6 +51,7 @@ export function applyComposerDraft(state, draft) {
 }
 
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+export const MAX_FILE_BYTES = 50 * 1024 * 1024;
 export const MAX_ATTACHMENTS = 10;
 const ACCEPTED_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 const LINE_HEIGHT = 20;
@@ -119,12 +120,43 @@ async function addFiles(fieldId, files, ctx) {
 }
 
 /**
+ * @param {string} fieldId
+ * @param {string} scope
+ * @param {File[]} files
+ * @param {RenderCtx} ctx
+ */
+async function uploadFiles(fieldId, scope, files, ctx) {
+  const { state, requestRender, toast } = ctx;
+  const pending = state.uploading.get(fieldId) ?? 0;
+  const used = pending + (state.files.get(fieldId)?.length ?? 0) + (state.attachments.get(fieldId)?.length ?? 0);
+  const accepted = files.filter((file) => file.size <= MAX_FILE_BYTES).slice(0, Math.max(0, MAX_ATTACHMENTS - used));
+  if (accepted.length < files.length) toast("Attach up to 10 files per message, each up to 50 MiB.", "danger");
+  if (!accepted.length) return;
+  state.uploading.set(fieldId, pending + accepted.length);
+  requestRender();
+  for (const file of accepted) {
+    try {
+      const ref = await ctx.uploadFile(file, scope);
+      state.files.set(fieldId, [...(state.files.get(fieldId) ?? []), ref]);
+    } catch {
+      toast("Could not upload " + file.name + ". Please try again.", "danger");
+    } finally {
+      const remaining = (state.uploading.get(fieldId) ?? 1) - 1;
+      if (remaining) state.uploading.set(fieldId, remaining);
+      else state.uploading.delete(fieldId);
+      requestRender();
+    }
+  }
+}
+
+/**
+ * @param {boolean} scoped
  * @param {DataTransfer | null} transfer
  * @returns {File[]}
  */
-function imageFiles(transfer) {
+function transferFiles(scoped, transfer) {
   if (!transfer) return [];
-  return Array.from(transfer.files).filter((file) => file.type.startsWith("image/"));
+  return Array.from(transfer.files).filter((file) => scoped || file.type.startsWith("image/"));
 }
 
 /**
@@ -148,6 +180,11 @@ export function renderComposer(node, ctx) {
     : node.field_id;
   ctx.state.draftKeys.set(node.field_id, fieldId);
   const entry = fieldState(ctx.state, fieldId);
+  const scope = node.attachment_scope;
+  const scoped = Boolean(scope);
+  const attach = (/** @type {File[]} */ files) => scope
+    ? uploadFiles(fieldId, scope, files, ctx)
+    : addFiles(fieldId, files, ctx);
   const supports = Boolean(node.supports_attachments);
   ctx.state.composerSupports.set(fieldId, supports);
   const pending = ctx.state.attachments.get(fieldId) ?? [];
@@ -159,6 +196,8 @@ export function renderComposer(node, ctx) {
   const track = (/** @type {Event} */ event) => trackSuggest(/** @type {HTMLTextAreaElement} */ (event.currentTarget), fieldId, groups, ctx);
   /** @param {ComposerSubmitBinding | null} binding */
   const submit = async (binding = null) => {
+    if (ctx.state.uploading.has(fieldId)) return;
+    const attachments = ctx.state.files.get(fieldId) ?? [];
     const text = entry.value.trim();
     const files = ctx.state.attachments.get(fieldId) ?? [];
     if (files.some((item) => item.reading)) return;
@@ -207,7 +246,7 @@ export function renderComposer(node, ctx) {
   const syncSend = (el) => {
     const send = el.closest(".n-composer")?.querySelector(".n-btn-circle-send");
     if (!send) return;
-    const empty = pending.some((item) => item.reading) || ctx.state.voice?.key === fieldId || (!el.value.trim() && !pending.length && !audio.length && !attachments.length);
+    const empty = ctx.state.uploading.has(fieldId) || pending.some((item) => item.reading) || ctx.state.voice?.key === fieldId || (!el.value.trim() && !pending.length && !audio.length && !attachments.length);
     send.classList.toggle("is-empty", empty);
     send.setAttribute("aria-disabled", String(empty || send.hasAttribute("disabled")));
   };
@@ -234,11 +273,11 @@ export function renderComposer(node, ctx) {
           if (!(event.relatedTarget instanceof Node) || !target.contains(event.relatedTarget)) target.classList.remove("is-drop");
         },
         drop: (/** @type {DragEvent} */ event) => {
-          const files = imageFiles(event.dataTransfer);
+          const files = transferFiles(scoped, event.dataTransfer);
           /** @type {Element} */ (event.currentTarget).classList.remove("is-drop");
           if (files.length === 0) return;
           event.preventDefault();
-          void addFiles(fieldId, files, ctx);
+          void attach(files);
         },
       },
     },
@@ -296,12 +335,13 @@ export function renderComposer(node, ctx) {
           on: {
             mousedown: keepFocus,
             click: () => {
-              ctx.state.files.set(fieldId, attachments.filter((other) => other !== file));
+              ctx.state.files.set(fieldId, (ctx.state.files.get(fieldId) ?? []).filter((other) => other !== file));
               ctx.requestRender();
             },
           },
         }, [icon("file-text", 13), h("span", null, file.name), icon("x", 11)])
       )) : null,
+      ctx.state.uploading.has(fieldId) ? h("div", { role: "status" }, "Uploading files…") : null,
       voiceTray(ctx, fieldId),
       h("textarea", {
         key: "editor",
@@ -354,10 +394,10 @@ export function renderComposer(node, ctx) {
               }
             : undefined,
           paste: (/** @type {ClipboardEvent} */ event) => {
-            const files = imageFiles(event.clipboardData);
+            const files = transferFiles(scoped, event.clipboardData);
             if (files.length === 0) return;
             event.preventDefault();
-            void addFiles(fieldId, files, ctx);
+            void attach(files);
           },
         },
         hooks: { create: sync, update: sync },
@@ -367,7 +407,7 @@ export function renderComposer(node, ctx) {
           h("input", {
             type: "file",
             class: "n-file-input",
-            accept: ACCEPTED_TYPES.join(","),
+            accept: scoped ? undefined : ACCEPTED_TYPES.join(","),
             multiple: true,
             tabindex: "-1",
             "aria-hidden": "true",
@@ -377,7 +417,7 @@ export function renderComposer(node, ctx) {
                 const input = /** @type {HTMLInputElement} */ (event.currentTarget);
                 const files = Array.from(input.files ?? []);
                 input.value = "";
-                if (files.length > 0) void addFiles(fieldId, files, ctx);
+                if (files.length > 0) void attach(files);
               },
             },
           }),
@@ -386,9 +426,9 @@ export function renderComposer(node, ctx) {
             {
               type: "button",
               class: cx("n-btn", "n-btn-icon", "is-icon-only", "n-attach"),
-              title: hint ?? "Attach images",
-              "aria-label": hint ?? "Attach images",
-              disabled: !supports,
+              title: scoped ? "Attach files" : hint ?? "Attach images",
+              "aria-label": scoped ? "Attach files" : hint ?? "Attach images",
+              disabled: !(scoped || supports),
               on: {
                 mousedown: keepFocus,
                 click: (/** @type {MouseEvent} */ event) => {

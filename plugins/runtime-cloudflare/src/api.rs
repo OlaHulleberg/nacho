@@ -1216,6 +1216,13 @@ pub(crate) fn get_timeout_ms(url: &str) -> Option<u64> {
 }
 
 fn post_timeout_ms(url: &str, body: &str) -> u64 {
+    if url
+        .split(['?', '#'])
+        .next()
+        .is_some_and(|path| path.ends_with("/attachments"))
+    {
+        return 300_000;
+    }
     if url.ends_with("/pool/manage") {
         let request = serde_json::from_str::<Value>(body).unwrap_or_default();
         if !matches!(

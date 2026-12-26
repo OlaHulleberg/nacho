@@ -742,7 +742,12 @@ impl NachoSessionDo {
             && self.owns_name(&id)
         {
             if method == "delete_session" {
-                crate::input_files::clear_root(&self.env, &self.state.id().to_string()).await?;
+                crate::input_files::clear_root(
+                    &self.env,
+                    &self.state.id().to_string(),
+                    &self.state.storage().sql(),
+                )
+                .await?;
             }
             self.index_thread(&id, method == "delete_session");
         }
@@ -1420,7 +1425,9 @@ impl NachoSessionDo {
                     return json_response(&json!({"error":"invalid_session"}), 400);
                 }
                 let owner = self.state.id().to_string();
-                let receipt = crate::input_files::stage(&self.env, &owner, part).await?;
+                let receipt =
+                    crate::input_files::stage(&self.env, &owner, &self.state.storage().sql(), part)
+                        .await?;
                 json_response(&receipt, 200)
             }
             "compute/sleep" => self.compute_sleep(kernel, session_id).await,

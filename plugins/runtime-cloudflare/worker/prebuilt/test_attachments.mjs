@@ -152,3 +152,19 @@ test("part grants can only write bounded parts to the pinned upload", async () =
   assert.equal((await handleAttachment(new Request(link), env)).status, 404);
   assert.equal(calls, 1);
 });
+
+test("input tickets stream empty dotfiles and multipart binary objects without custom metadata", async () => {
+  const key = "nacho/inputs/v1/" + owner + "/thread/file";
+  for (const [name, size] of [[".env", 0], ["雪📦.zip", 8_400_000]]) {
+    const data = Uint8Array.from({length: size}, (_, i) => i);
+    const grant = {name, read: {key, size_bytes: size, etag: "stored"}};
+    const bucket = {async get(id) {
+      assert.equal(id, key);
+      return {size, etag: "stored", httpEtag: '"stored"', body: new Response(data).body};
+    }};
+    const response = await handleAttachment(new Request(link), environment(bucket, grant));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-disposition"), "attachment; filename*=UTF-8''" + encodeURIComponent(name));
+    assert.deepEqual(await response.bytes(), data);
+  }
+});

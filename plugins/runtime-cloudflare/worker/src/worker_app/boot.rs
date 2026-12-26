@@ -275,6 +275,7 @@ impl NachoSessionDo {
         plugins.push(Arc::new(crate::input_files::FileStore::new(
             self.env.clone(),
             self.state.id().to_string(),
+            sql.clone(),
             crate::output_ticket::Tickets::new(&self.state, self.origin.clone()),
         )));
         plugins.extend(ui_plugins());

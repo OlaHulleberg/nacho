@@ -59,9 +59,16 @@ impl NachoApp {
                 break;
             }
             let Ok(meta) = std::fs::metadata(path) else {
+                self.push_toast(format!("Could not access {}", path.display()), true, cx);
                 continue;
             };
-            if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FILE_BYTES {
+            if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+                let reason = if meta.is_file() {
+                    "exceeds 50 MiB"
+                } else {
+                    "not a file"
+                };
+                self.push_toast(format!("Skipped {}: {reason}", path.display()), true, cx);
                 continue;
             }
             let name = path

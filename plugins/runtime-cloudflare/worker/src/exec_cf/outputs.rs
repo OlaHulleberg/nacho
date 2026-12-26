@@ -170,7 +170,8 @@ async fn container(
                         .execute()
                         .await
                         .map_err(|_| failed())?
-                        .ok_or_else(failed)
+                        .ok_or_else(failed)?;
+                    verified_head(bucket, key, 0).await
                 }
                 Ok(receipt) => complete(bucket, key, upload, receipt).await,
                 Err(err) => {
@@ -225,12 +226,21 @@ async fn complete(
         .enumerate()
         .map(|(i, etag)| UploadedPart::new((i + 1) as u16, etag));
     match upload.complete(parts).await {
-        Ok(object) if object.size() == receipt.size_bytes => Ok(object),
-        _ => {
+        Ok(_) => verified_head(bucket, key, receipt.size_bytes).await,
+        Err(_) => {
             if let Ok(pending) = bucket.resume_multipart_upload(key, id) {
                 let _ = pending.abort().await;
             }
             Err(failed())
         }
     }
+}
+
+async fn verified_head(bucket: &Bucket, key: &str, size: u64) -> Result<Object, KernelError> {
+    bucket
+        .head(key)
+        .await
+        .map_err(|_| failed())?
+        .filter(|object| object.size() == size)
+        .ok_or_else(failed)
 }

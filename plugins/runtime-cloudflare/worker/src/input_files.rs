@@ -24,6 +24,46 @@ fn failed(message: &str) -> KernelError {
     KernelError::plugin("attachment_failed", message)
 }
 
+pub(crate) const METADATA_KEY: &str = "attachment";
+pub(crate) const METADATA_NAMESPACE: &str = "input_attachment_meta";
+
+const CLEAR_METADATA: &str = "DELETE FROM kv WHERE namespace = ? AND instr(key, ?) = 1";
+
+fn encode_metadata(file: &AttachmentRef) -> Result<String, KernelError> {
+    use std::fmt::Write;
+    let raw = serde_json::to_string(file).map_err(|_| failed("Invalid attachment metadata"))?;
+    let mut encoded = String::with_capacity(raw.len());
+    for unit in raw.encode_utf16() {
+        if unit < 128 {
+            encoded.push(unit as u8 as char);
+        } else {
+            write!(encoded, "\\u{unit:04X}").map_err(|_| failed("Invalid attachment metadata"))?;
+        }
+    }
+    Ok(encoded)
+}
+
+fn decode_metadata(fields: &std::collections::HashMap<String, String>) -> Option<AttachmentRef> {
+    serde_json::from_str(fields.get(METADATA_KEY)?).ok()
+}
+
+fn stored_metadata(
+    size: u64,
+    r2_meta: Option<AttachmentRef>,
+    fallback: impl FnOnce() -> Result<Option<AttachmentRef>, KernelError>,
+) -> Result<AttachmentRef, KernelError> {
+    let file = match r2_meta {
+        Some(file) => Some(file),
+        None => fallback()?,
+    };
+    file.filter(|file| file.size_bytes == size)
+        .ok_or_else(|| failed("Missing or inconsistent attachment metadata"))
+}
+
+fn head_is_valid(size: u64, r2_meta: Option<AttachmentRef>, file: &AttachmentRef) -> bool {
+    size == file.size_bytes && r2_meta.is_none_or(|meta| meta == *file)
+}
+
 fn digest(value: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(value.as_bytes()))
 }
@@ -85,8 +125,10 @@ fn destination(key: &str, file: AttachmentRef) -> ResolveForSessionRes {
             _ => '_',
         })
         .collect::<String>();
-    let name = name.trim_start_matches('.');
-    let name = if name.is_empty() { "file" } else { name };
+    let name = match name.as_str() {
+        "" | "." | ".." => "file",
+        name => name,
+    };
     ResolveForSessionRes {
         session_path: Some(format!("/tmp/nacho-input-{directory}/{name}")),
         name: file.name,
@@ -110,7 +152,7 @@ fn sandbox_request(
         language: "shell".to_owned(),
         backend: ExecBackendHint::Container,
         workspace_deferred: true,
-        timeout_ms: 120_000,
+        timeout_ms: 300_000,
         workspace_files: Default::default(),
         compute_tier: None,
         hydration: None,

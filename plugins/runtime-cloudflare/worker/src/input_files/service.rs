@@ -9,7 +9,7 @@ use nacho_contracts::services;
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde::Deserialize;
 use serde_json::json;
-use worker::Env;
+use worker::{Env, SqlStorage};
 
 use super::{destination, failed, object_key, r2, sandbox_request};
 use crate::output_ticket::Tickets;
@@ -17,6 +17,7 @@ use crate::output_ticket::Tickets;
 pub(crate) struct FileStore {
     env: Env,
     owner: String,
+    sql: SqlStorage,
     tickets: Tickets,
     ctx: Mutex<Option<Context>>,
 }
@@ -29,10 +30,11 @@ struct Read {
 }
 
 impl FileStore {
-    pub(crate) fn new(env: Env, owner: String, tickets: Tickets) -> Self {
+    pub(crate) fn new(env: Env, owner: String, sql: SqlStorage, tickets: Tickets) -> Self {
         Self {
             env,
             owner,
+            sql,
             tickets,
             ctx: Mutex::new(None),
         }
@@ -48,7 +50,7 @@ impl FileStore {
             .await
             .map_err(|_| failed("Could not access attachment storage"))?
             .ok_or_else(|| failed("Attachment was not staged for this session"))?;
-        let file = r2::metadata(&object)?;
+        let file = r2::metadata(&self.sql, &key, &object)?;
         let read = OutputObject {
             key: key.clone(),
             etag: object.etag(),
@@ -82,10 +84,7 @@ impl FileStore {
             .call_service(services::EXEC, "exec", req)
             .await?
             .parse_json()?;
-        if result.exit_code != 0
-            || result.pending.is_some()
-            || result.stdout.lines().last() != target.session_path.as_deref()
-        {
+        if result.exit_code != 0 || result.stdout.lines().last() != target.session_path.as_deref() {
             return Err(failed(
                 "Could not download attachment into the Linux sandbox",
             ));
@@ -96,12 +95,12 @@ impl FileStore {
     async fn read(&self, req: Read) -> Result<ReadBytesRes, KernelError> {
         let key = object_key(&self.owner, &req.file.session_id, &req.file.id);
         let object = r2::bucket(&self.env)?
-            .get(key)
+            .get(&key)
             .execute()
             .await
             .map_err(|_| failed("Could not read attachment"))?
             .ok_or_else(|| failed("Attachment was not staged for this session"))?;
-        let file = r2::metadata(&object)?;
+        let file = r2::metadata(&self.sql, &key, &object)?;
         if file.size_bytes > req.max_bytes.min(MAX_INLINE_IMAGE_BYTES) {
             return Err(failed("Attachment exceeds inline limit"));
         }
