@@ -26,6 +26,10 @@ mod tests;
 mod threads;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod tools;
+#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
+mod transfer;
+#[cfg(feature = "native")]
+pub use transfer::{Direction, FileTransfer, TransferSource};
 
 #[cfg(feature = "native")]
 pub use native::{BackgroundExecutor, OrchestrationNativePlugin, PeerThreads};

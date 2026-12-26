@@ -28,6 +28,28 @@ export async function storeContainerFile(port, bucket, request) {
   return Response.json({ok: true});
 }
 
+export async function importContainerFile(port, bucket, request) {
+  const {object: {key, size_bytes: size, etag}, path} = await request.json();
+  if (!bucket || !OUTPUT_KEY.test(key) || !Number.isSafeInteger(size) || size < 0 || size > LIMIT) {
+    return failure();
+  }
+  const object = await bucket.get(key);
+  if (!object || object.size !== size || object.etag !== etag) {
+    await object?.body?.cancel();
+    return failure();
+  }
+  const headers = {"content-type": "application/octet-stream", "x-file-size": String(size)};
+  const url = "http://sandbox.internal/import-file?path=" + encodeURIComponent(path);
+  if (!size) {
+    await object.body.cancel();
+    return port.fetch(new Request(url, {method: "POST", headers}));
+  }
+  const {readable, writable} = new FixedLengthStream(size);
+  const result = port.fetch(new Request(url, {method: "POST", headers, body: readable, duplex: "half"}));
+  const [response] = await Promise.all([result, object.body.pipeTo(writable)]);
+  return response;
+}
+
 async function resolve(env, owner, token) {
   if (!/^[a-f0-9]{64}$/.test(token)) return null;
   const ns = env.NACHO_SESSION;

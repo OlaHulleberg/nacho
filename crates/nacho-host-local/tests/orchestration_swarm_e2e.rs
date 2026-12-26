@@ -59,6 +59,9 @@ async fn tool_names(kernel: &Kernel) -> Vec<String> {
     tools.tools.into_iter().map(|t| t.name).collect()
 }
 
+#[path = "orchestration/transfer.rs"]
+mod transfer;
+
 async fn verify_orchestration(kernel: &Kernel) {
     let delegated_tool = invoke_tool(
         kernel,

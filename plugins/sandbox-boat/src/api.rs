@@ -89,7 +89,7 @@ pub(crate) async fn dispatch<H: Host>(
         "exec" => exec(host, decode(input)?).await,
         "status" => status(host, decode(input)?).await,
         "sleep" => sleep(host, decode(input)?).await,
-        "read_bytes" | "upload_output" => transfer(host, method, input).await,
+        "read_bytes" | "upload_output" | "import_file" => transfer(host, method, input).await,
         "changes" | "release_workspace" | "inspect_workspace" | "reconcile_workspace" => {
             dispatch_workspace(host, method, input).await
         }
@@ -546,7 +546,7 @@ async fn transfer(
     input: Value,
 ) -> Result<Value, HostError> {
     let req: nacho_contracts::workspace::ReadFileReq = decode(input.clone())?;
-    if method == "upload_output" && !cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
+    if method != "read_bytes" && !cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
         return Err(unknown(SERVICE, method));
     }
     let session = store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, &req.session_id)
@@ -561,7 +561,7 @@ async fn transfer(
         return Err(HostError::new("boat_sleeping", "Resume the workspace before attaching files"));
     }
     let mut env = BTreeMap::from([("NACHO_READ_PATH".to_owned(), req.path)]);
-    if method == "upload_output" {
+    if method != "read_bytes" {
         env.insert("NACHO_UPLOAD".to_owned(), input.to_string());
     }
     let raw = hydrate::workspace_command(host, &cfg, &session.sandbox_id, method, &env).await?;

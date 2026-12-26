@@ -33,6 +33,8 @@ pub(crate) fn protected_namespace(namespace: &str) -> bool {
         "github"
             | "automation_listeners"
             | "tool_outputs_v1"
+            | "peer_launcher"
+            | "orchestration_launchers"
             | "tool_output_due"
             | "session_frame_cursor"
             | "session_output_changes"
@@ -256,6 +258,8 @@ mod tests {
                 json!({"write":{"namespace":"automation_listeners"}}),
             ),
             ("kv_list", json!({"namespace":"tool_outputs_v1"})),
+            ("kv_put", json!({"namespace":"peer_launcher"})),
+            ("kv_compare_put", json!({"write":{"namespace":"orchestration_launchers"}})),
             ("kv_get", json!({"namespace":"github","key":"config"})),
             (
                 "kv_put",

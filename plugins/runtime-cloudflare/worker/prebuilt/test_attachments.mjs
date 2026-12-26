@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { handleAttachment, storeContainerFile } from "../attachments.mjs";
+import { createHash } from "node:crypto";
+import { handleAttachment, storeContainerFile, importContainerFile } from "../attachments.mjs";
 
 const owner = "a".repeat(64);
 const token = "b".repeat(64);
@@ -26,6 +27,51 @@ function environment(bucket, grant) {
     },
   };
 }
+
+test("two sandboxes exchange private R2 snapshots with exact SHA-256 parity", async t => {
+  globalThis.FixedLengthStream = class extends TransformStream { constructor() { super(); } };
+  t.after(() => delete globalThis.FixedLengthStream);
+  const digest = data => createHash("sha256").update(data).digest("hex");
+  const objects = new Map();
+  const bucket = {
+    async put(key, stream) {
+      objects.set(key, await new Response(stream).bytes());
+    },
+    async get(key) {
+      const data = objects.get(key);
+      return {size: data.length, etag: digest(data), body: new Response(data).body};
+    },
+  };
+  const sandbox = files => ({async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname === "/stream-file") {
+      const data = files[(await request.json()).path];
+      return new Response(data, {headers: {"content-length": data.length}});
+    }
+    assert.equal(url.pathname, "/import-file");
+    const data = await request.bytes();
+    assert.equal(request.headers.get("x-file-size"), String(data.length));
+    files[url.searchParams.get("path")] = data;
+    return new Response(null);
+  }});
+  const copy = async (from, to, path, dest, key) => {
+    const response = await storeContainerFile(sandbox(from), bucket, Response.json({key, path}));
+    assert.equal(response.status, 200);
+    const object = {key, size_bytes: from[path].length, etag: digest(from[path])};
+    const send = object => importContainerFile(sandbox(to), bucket, Response.json({object, path:dest}));
+    assert.equal((await send({...object, etag:"stale"})).status, 404);
+    assert.equal((await send({...object, size_bytes:object.size_bytes+1})).status, 404);
+    assert.equal((await send({...object, key:"not-an-output"})).status, 404);
+    assert.equal((await send(object)).status, 200);
+    assert.equal(digest(to[dest]), digest(from[path]));
+  };
+  const judge = {input: Uint8Array.from({length: 8 * 1024 * 1024 + 301}, (_, i) => i)};
+  const worker = {};
+  await copy(judge, worker, "input", "private/a & b", key);
+  worker.result = worker["private/a & b"].reverse();
+  await copy(worker, judge, "result", "result.bin", key.replace(owner, token));
+  assert.notEqual(digest(judge.input), digest(judge["result.bin"]));
+});
 
 function generated() {
   let left = size;

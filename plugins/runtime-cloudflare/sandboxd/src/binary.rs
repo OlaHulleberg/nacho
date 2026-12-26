@@ -19,8 +19,8 @@ pub(crate) struct Request {
 fn open(root: &Path, path: &str) -> std::io::Result<File> {
     use rustix::fs::{Mode, OFlags, openat};
 
-    let mut file = File::open(root)?;
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let mut file: File = rustix::fs::open(root, flags | OFlags::DIRECTORY, Mode::empty())?.into();
     for part in path.split('/') {
         if part.is_empty() || part.starts_with('.') || part.contains('\\') {
             return Err(std::io::ErrorKind::InvalidInput.into());

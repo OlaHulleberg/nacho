@@ -8,11 +8,11 @@ use nacho_contracts::projects::LocalFsReadReq;
 use nacho_kernel::{KernelError, Payload};
 
 #[cfg(unix)]
-fn open(root: &Path, path: &str) -> std::io::Result<File> {
+pub(super) fn open(root: &Path, path: &str) -> std::io::Result<File> {
     use rustix::fs::{Mode, OFlags, openat};
 
-    let mut file = File::open(root)?;
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let mut file: File = rustix::fs::open(root, flags | OFlags::DIRECTORY, Mode::empty())?.into();
     for part in path.split('/') {
         if part.is_empty() || part.starts_with('.') || part.contains('\\') {
             return Err(std::io::ErrorKind::InvalidInput.into());
@@ -23,7 +23,7 @@ fn open(root: &Path, path: &str) -> std::io::Result<File> {
 }
 
 #[cfg(not(unix))]
-fn open(root: &Path, path: &str) -> std::io::Result<File> {
+pub(super) fn open(root: &Path, path: &str) -> std::io::Result<File> {
     let base = root.canonicalize()?;
     let target = base.join(path);
     if !target.starts_with(&base) || target.canonicalize()? != target {

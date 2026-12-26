@@ -167,23 +167,22 @@ impl NachoSessionDo {
             turns: self.turns.clone(),
         });
         let swarm_executor = executor.clone();
-        let orchestration = if self.role == Role::Session {
-            let peers = Arc::new(crate::peer_threads::CfPeerThreads::new(
-                self.state.clone(),
-                self.env.clone(),
-                self.origin.clone(),
-            ));
-            OrchestrationNativePlugin::with_executor(executor).with_peer_threads(peers)
-        } else {
-            OrchestrationNativePlugin::with_executor(executor)
-        };
+        let peers = Arc::new(crate::peer_threads::CfPeerThreads::new(
+            self.state.clone(), self.env.clone(), self.origin.clone(),
+        ));
+        let mut orchestration = OrchestrationNativePlugin::with_executor(executor);
+        if self.role == Role::Session {
+            orchestration = orchestration.with_peer_threads(peers.clone());
+        }
+        let exec = self.exec.get_or_init(|| Arc::new(CfExecRouterPlugin::new(
+            self.env.clone(),
+            self.hub.clone(),
+            crate::output_ticket::Tickets::new(&self.state, self.origin.clone()),
+            self.state.storage().sql(),
+            peers,
+        )));
         vec![
-            Arc::new(CfExecRouterPlugin::new(
-                self.env.clone(),
-                self.hub.clone(),
-                crate::output_ticket::Tickets::new(&self.state, self.origin.clone()),
-                self.state.storage().sql(),
-            )),
+            exec.clone(),
             Arc::new(CfStreamBridgePlugin::new(kernel.clone(), self.hub.clone())),
             Arc::new(SessionLogNativePlugin::new()),
             Arc::new(LlmNativePlugin::new()),
