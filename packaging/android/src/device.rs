@@ -171,6 +171,6 @@ mod tests {
         assert!(profile.join("wasm-cache").is_dir());
         forget(&root).unwrap();
         assert!(load(&root).unwrap().is_none());
-        fs::remove_dir(root).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 }
