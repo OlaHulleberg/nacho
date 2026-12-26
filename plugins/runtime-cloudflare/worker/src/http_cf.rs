@@ -559,7 +559,7 @@ impl ProxyStatusState {
 
     fn apply_thinking(&mut self, val: &Value) -> Option<String> {
         if val.get("kind").and_then(Value::as_str) == Some("raw") {
-            return None;
+            return Some("Thinking...".to_owned());
         }
         let delta = val.get("detail").and_then(Value::as_str)?;
         if delta.is_empty() {
@@ -572,7 +572,7 @@ impl ProxyStatusState {
         } else {
             self.reasoning.push_str(delta);
         }
-        proxy_reasoning_label(&self.reasoning)
+        proxy_reasoning_label(&self.reasoning).map(|label| format!("Thinking: {label}"))
     }
 }
 

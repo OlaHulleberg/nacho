@@ -235,7 +235,7 @@ function renderCollapsible(node, ctx) {
     ctx.requestRender();
   };
   const children = node.children ?? [];
-  return h("div", { class: cx("n-coll", open && "is-open") }, [
+  return h("div", { class: cx("n-coll", open && "is-open"), "data-label-id": titleOnly && !open ? node.id : undefined }, [
     h(
       "button",
       {

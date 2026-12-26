@@ -14,7 +14,8 @@ use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 use crate::render;
 
 const SLOT_ID: &str = "center_stage";
-const SUBSCRIBED_TOPICS: [&str; 15] = [
+const SUBSCRIBED_TOPICS: [&str; 16] = [
+    chat::clock::TICK,
     topics::AGENT_DELTA,
     topics::EXEC_OUTPUT,
     topics::SESSION_EVENT,
@@ -285,6 +286,13 @@ impl PluginInstance for ConversationNativePlugin {
         topic: &'a str,
         payload: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
+        if topic == chat::clock::TICK {
+            return Box::pin(async move {
+                let host = self.host()?;
+                chat::clock::tick(&host).await;
+                Ok(())
+            });
+        }
         let (outcome, session_id) = self.classify_event(topic, &payload);
         Box::pin(async move {
             self.emit_outcome(outcome, session_id).await;
@@ -295,6 +303,7 @@ impl PluginInstance for ConversationNativePlugin {
     fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             if let Ok(host) = self.host() {
+                chat::clock::stop(&host).await;
                 subagents::stop_timer(&host).await;
             }
             *self.host.lock().unwrap_or_else(|error| error.into_inner()) = None;

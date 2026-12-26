@@ -580,6 +580,12 @@ impl<'de> Deserialize<'de> for ActionPreview {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelHandoff {
+    pub target_id: String,
+    pub duration_ms: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubmitPreview {
     pub service: String,
@@ -664,6 +670,8 @@ pub struct NodeStyle {
     pub key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout_transition: Option<Box<LayoutTransition>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_handoff: Option<Box<LabelHandoff>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submit_preview: Option<Box<SubmitPreview>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

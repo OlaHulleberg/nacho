@@ -20,6 +20,7 @@ use crate::chat::RENDER_LOCK;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::SERVICE;
 
+mod activity;
 mod followups;
 mod history;
 mod inherited_model;
@@ -27,6 +28,7 @@ mod remote;
 
 #[derive(Default)]
 struct FakeHost {
+    events_cache: crate::chat::EventsCache,
     voice: Option<Value>,
     activity: Mutex<Value>,
     store: Mutex<BTreeMap<(String, String), Value>>,
@@ -55,6 +57,7 @@ struct FakeHost {
     calls: Mutex<Vec<String>>,
     emitted: Mutex<Vec<(String, Value)>>,
     running: Mutex<bool>,
+    turn_detail: Option<String>,
     steers: Mutex<Vec<Value>>,
     runtime_steers: Mutex<Vec<Value>>,
     runtime_followups: Mutex<Vec<Value>>,
@@ -298,7 +301,7 @@ impl FakeHost {
         match method {
             "turn_status" => {
                 let running = *self.running.lock().unwrap_or_else(|e| e.into_inner());
-                Ok(json!({ "session_id": "", "running": running, "step": 1, "detail": null }))
+                Ok(json!({ "session_id": "", "running": running, "step": 1, "detail": self.turn_detail }))
             }
             "steer" => {
                 let mut steers = self.steers.lock().unwrap_or_else(|e| e.into_inner());
@@ -618,6 +621,10 @@ impl FakeHost {
 }
 
 impl Host for FakeHost {
+    fn events_cache(&self) -> &crate::chat::EventsCache {
+        &self.events_cache
+    }
+
     fn call<'a>(
         &'a self,
         service: &'a str,

@@ -176,6 +176,7 @@ fn render_box(
     let el = styled_box(rctx, style, resize.is_some());
     let el = crate::render_anim::preview::disclosure(el, style, &mut rendered, path, rctx);
     let el = rctx.titlebar.inset(el, style);
+    let el = crate::render_anim::handoff::source(el, style, rctx);
     let has_scroll = matches!(
         style.overflow,
         Some(OverflowMode::ScrollX | OverflowMode::ScrollY)
