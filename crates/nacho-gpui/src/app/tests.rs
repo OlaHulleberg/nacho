@@ -430,3 +430,33 @@ fn a_late_completion_cannot_undo_a_newer_selection(cx: &mut TestAppContext) {
         });
     });
 }
+
+#[gpui::test]
+fn restored_drafts_merge_before_current_text_and_submit_both_media_types(cx: &mut TestAppContext) {
+    let (view, _, cx) = mount(cx);
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            let key = app.drafts.active["editor"].clone();
+            let editor = app.composers[&key].clone();
+            editor.update(cx, |field, cx| field.set_value("existing", window, cx));
+            for text in ["second", "first"] {
+                let draft = json!({
+                    "field_id":"editor", "text":text,
+                    "images":[{"id":"i","name":"i.png","mime_type":"image/png","size_bytes":4,"data_base64":"YWJjZA=="}],
+                    "attachments":[{"id":text,"name":"a.txt","mime_type":"text/plain","size_bytes":4}],
+                    "audio":[{"id":"clip","name":"a.wav","mime_type":"audio/wav","size_bytes":4,"data_base64":"YWJjZA=="}]
+                });
+                app.drafts.queue_restore(serde_json::from_value(draft).unwrap());
+                app.restore_composer(&key, &editor, window, cx);
+            }
+            let text = editor.read(cx).value().to_string();
+            assert_eq!(text, "first\n\nsecond\n\nexisting");
+            let payload = app.build_composer_submit_payload(&[key], text).unwrap();
+            assert_eq!(payload["images"].as_array().unwrap().len(), 1);
+            assert_eq!(payload["attachments"][0]["id"], "first");
+            assert_eq!(payload["attachments"][1]["id"], "second");
+            #[cfg(feature = "desktop")]
+            assert_eq!(payload["audio"].as_array().unwrap().len(), 1);
+        });
+    });
+}

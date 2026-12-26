@@ -146,6 +146,7 @@ async fn verify_threads(kernel: &Kernel) {
 }
 
 async fn verify_mailbox(kernel: &Kernel, id: &str, read: &ReadThreadRes) {
+    assert_eq!(read.page.returned, read.events.len());
     let prompts: Vec<_> = read.events.iter().filter(|e| e.kind == "user_message").collect();
     assert_eq!(prompts.len(), 2);
     assert_eq!(prompts[0].payload["content"], "Hello from coordinator");
@@ -154,6 +155,7 @@ async fn verify_mailbox(kernel: &Kernel, id: &str, read: &ReadThreadRes) {
     assert!(!wake.contains("Follow-up question"));
     let inbox = invoke_tool(kernel, id, "read_mailbox", json!({})).await;
     let mail: Value = serde_json::from_str(&inbox.output).unwrap();
+    assert_eq!(mail["remaining"], 0);
     assert_eq!(mail["messages"][0]["message"], "Follow-up question");
     assert_eq!(mail["messages"][0]["agent"]["session_id"], "root-e2e");
     for prompt in prompts {
@@ -229,6 +231,7 @@ async fn verify_swarm(kernel: &Kernel) {
     assert_eq!(posted.message.mentions, vec!["worker-1", "worker-2"]);
     let read_swarm = invoke_tool(kernel, "root-e2e", "swarm_read", json!({})).await;
     let swarm_feed: SwarmReadRes = serde_json::from_str(&read_swarm.output).unwrap();
+    assert_eq!(swarm_feed.page.returned, swarm_feed.messages.len());
     assert!(swarm_feed.messages.len() >= 3);
     let kill_tool = invoke_tool(kernel, "root-e2e", "swarm_kill", json!({ "name": "worker-2" })).await;
     let killed: SwarmKillRes = serde_json::from_str(&kill_tool.output).unwrap();

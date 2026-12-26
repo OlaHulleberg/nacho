@@ -36,7 +36,19 @@ impl Host for TestHost {
                 }
                 "cancel_turn" => Ok(Value::Null),
                 "log_append" => Ok(json!({"seq":4})),
-                "log_read" => Ok(json!({"entries":[]})),
+                "log_read" => {
+                    let entries = self.board.lock().unwrap()["entries"].clone();
+                    let after = input["after_seq"].as_u64().unwrap_or_default();
+                    let limit = input["limit"].as_u64().unwrap_or(1000);
+                    let rows: Vec<_> = entries
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|row| row["seq"].as_u64().unwrap() > after)
+                        .take(limit as usize)
+                        .collect();
+                    Ok(json!({"entries":rows}))
+                }
                 _ => Err(HostError::new("unexpected_method", method)),
             }
         })
@@ -104,4 +116,83 @@ fn sibling_completion_overlaps_kill() {
 fn completions_after_kill() {
     check_completion("worker-2", false);
     check_completion("worker-1", false);
+}
+
+fn history_host(size: usize, body: &str) -> TestHost {
+    let entries: Vec<_> = (1..=size)
+        .map(|seq| json!({"seq":seq,"data":{"body":body}}))
+        .collect();
+    let mut member = worker("reader");
+    member["brief"] = json!("b".repeat(301));
+    TestHost {
+        board: Mutex::new(json!({
+            "board_id":"board", "title":"test", "coordinator_session_id":"owner",
+            "members":[member], "next_seq":size+1, "entries":entries
+        })),
+    }
+}
+
+#[test]
+fn swarm_pages_bound_counts_and_preserve_full_storage() {
+    let host = history_host(501, &"a".repeat(2100));
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut req = SwarmReadReq {
+                session_id: Some("reader".into()),
+                ..Default::default()
+            };
+            let first = read_board(&host, req.clone()).await.unwrap();
+            assert_eq!(first.page.returned, 20);
+            assert!(first.page.has_more);
+            assert_eq!(first.page.next_after_seq, Some(20));
+            assert_eq!(first.page.truncated_strings, 21);
+            assert!(first.messages[0].body.contains("truncated 100"));
+            assert!(
+                first.board.unwrap().members[0]
+                    .brief
+                    .contains("truncated 101")
+            );
+            req.full = true;
+            req.limit = Some(999);
+            let full = read_board(&host, req).await.unwrap();
+            assert_eq!(full.messages.len(), 500);
+            assert_eq!(full.messages[0].body.len(), 2100);
+            assert_eq!(full.board.unwrap().members[0].brief.len(), 301);
+            let mut status_req = SwarmStatusReq {
+                session_id: Some("reader".into()),
+                ..Default::default()
+            };
+            for full in [false, true] {
+                status_req.full = full;
+                let board = status(&host, status_req.clone())
+                    .await
+                    .unwrap()
+                    .board
+                    .unwrap();
+                assert_eq!(board.members[0].brief.contains("truncated"), !full);
+            }
+        });
+}
+
+#[test]
+fn budget_advances_only_through_included_messages() {
+    let host = history_host(5, &"x".repeat(500));
+    let req = SwarmReadReq {
+        session_id: Some("reader".into()),
+        after_seq: 1,
+        max_bytes: Some(700),
+        advance_cursor: true,
+        ..Default::default()
+    };
+    let page = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(read_board(&host, req))
+        .unwrap();
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.page.next_after_seq, Some(2));
+    assert_eq!(page.board.unwrap().members[0].last_read_seq, 2);
+    assert_eq!(host.board.lock().unwrap()["members"][0]["last_read_seq"], 2);
 }

@@ -2,18 +2,18 @@ use nacho_contracts::agent::{AgentSource, TurnRes};
 use nacho_contracts::llm::{PermissionMode, ReasoningEffort};
 use nacho_contracts::orchestration::{
     LaunchThreadReq, LaunchThreadRes, ReadThreadReq, ReadThreadRes, SendThreadReq, SendThreadRes,
-    SetThreadArchivedReq, SetThreadArchivedRes, ThreadSendMode, WaitThreadReq,
+    SetThreadArchivedReq, SetThreadArchivedRes, ThreadActivity, ThreadSendMode, WaitThreadReq,
     WaitThreadRes,
 };
 use nacho_contracts::session::{
-    CreateSessionReq, GetEventsReq, GetEventsRes, GetSessionReq, GetSessionRes, ListSessionsRes,
-    SessionMeta, SetArchivedReq,
+    CreateSessionReq, GetSessionReq, GetSessionRes, ListSessionsRes, SessionMeta, SetArchivedReq,
 };
 use nacho_contracts::{services, topics};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, encode};
+use crate::limits;
 use crate::mailbox::{self, Delivery, Message};
 pub(crate) use crate::peer::{
     ListThreadsReq, ListThreadsRes, PeerLaunchReq, PeerSendReq, ThreadEntry,
@@ -360,7 +360,10 @@ pub(crate) async fn list_threads<H: Host>(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_lowercase);
-    let limit = request.limit.unwrap_or(50).min(200);
+    let limit = request
+        .limit
+        .unwrap_or(limits::LIST_THREADS_DEFAULT_LIMIT)
+        .clamp(1, limits::LIST_THREADS_MAX_LIMIT);
     let mut threads = Vec::new();
     for session in list.sessions {
         if !request.include_subagents && session.is_subagent() {
@@ -399,51 +402,17 @@ pub(crate) async fn read_thread<H: Host>(
     {
         return result;
     }
-    let events_req = GetEventsReq {
-        session_id: request.thread_id.clone(),
-        after_seq: request.after_seq,
-        limit: Some(request.limit.unwrap_or(50).min(200)),
-    };
-    let mut events_res: GetEventsRes =
-        call_json(host, services::SESSION, "get_events", &events_req).await?;
-    sanitize_thread_events(&mut events_res.events);
+    let (page, events) = limits::thread_page(&request, |query| async move {
+        call_json(host, services::SESSION, "get_events", &query).await
+    })
+    .await?;
     let running = runtime::is_session_running(host, &request.thread_id).await;
     Ok(ReadThreadRes {
         session: session_res.session,
-        events: events_res.events,
+        page,
+        events,
         running,
     })
-}
-
-const MAX_INLINE_BASE64_BYTES: usize = 1024;
-
-pub fn sanitize_thread_events(events: &mut [nacho_contracts::session::SessionEvent]) {
-    for event in events {
-        redact_inline_media(&mut event.payload);
-    }
-}
-
-fn redact_inline_media(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            for (key, val) in map.iter_mut() {
-                if matches!(key.as_str(), "data_base64" | "bytes_base64")
-                    && let Some(raw) = val.as_str()
-                    && raw.len() > MAX_INLINE_BASE64_BYTES
-                {
-                    *val = Value::String(format!("[omitted {key}: {} bytes]", raw.len()));
-                } else {
-                    redact_inline_media(val);
-                }
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                redact_inline_media(item);
-            }
-        }
-        _ => {}
-    }
 }
 
 pub(crate) async fn set_thread_archived<H: Host>(
@@ -630,23 +599,19 @@ pub(crate) async fn wait_thread<H: Host>(
             0
         };
         if !running && active_children == 0 {
-            let summary = runtime::latest_summary(host, &request.thread_id).await;
-            return Ok(WaitThreadRes {
-                thread_id: request.thread_id,
-                settled: true,
-                running: false,
-                active_children: 0,
-                summary,
-            });
+            break;
         }
         host.sleep_ms(POLL_INTERVAL_MS).await;
     }
-    let summary = runtime::latest_summary(host, &request.thread_id).await;
+    let mut summary = runtime::latest_summary(host, &request.thread_id).await;
     Ok(WaitThreadRes {
+        summary_truncated: limits::cap_summary(&mut summary, request.full, request.max_chars),
         thread_id: request.thread_id,
-        settled: false,
-        running,
-        active_children,
+        settled: !running && active_children == 0,
+        activity: ThreadActivity {
+            running,
+            active_children,
+        },
         summary,
     })
 }

@@ -16,7 +16,37 @@ pub struct Drafts {
     next_pending: u64,
     pub edited: HashSet<String>,
     refocus: HashSet<String>,
+    pending_restore: HashMap<String, ComposerDraftRestore>,
     replaced: HashMap<String, Entity<TextareaState>>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct ComposerDraftRestore {
+    field_id: String,
+    text: String,
+    images: Vec<nacho_contracts::llm::ImageAttachment>,
+    attachments: Vec<nacho_contracts::file_store::AttachmentRef>,
+    #[cfg(feature = "desktop")]
+    audio: Vec<nacho_contracts::llm::AudioAttachment>,
+}
+
+fn prepend<T>(existing: &mut Vec<T>, mut incoming: Vec<T>, id: impl Fn(&T) -> &str) {
+    if incoming.is_empty() {
+        return;
+    }
+    incoming.append(existing);
+    let mut seen = HashSet::new();
+    incoming.retain(|item| seen.insert(id(item).to_owned()));
+    *existing = incoming;
+}
+
+fn merge_text(first: String, current: &str) -> String {
+    match (first.is_empty(), current.is_empty()) {
+        (true, _) => current.into(),
+        (_, true) => first,
+        _ => format!("{first}\n\n{current}"),
+    }
 }
 
 pub(super) struct Submission {
@@ -37,6 +67,71 @@ impl ComposerSpec<'_> {
 }
 
 impl NachoApp {
+    pub(crate) fn restore_composer(
+        &mut self,
+        key: &str,
+        editor: &Entity<TextareaState>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(draft) = self.drafts.pending_restore.remove(key) else {
+            return;
+        };
+        self.drafts.edited.insert(key.into());
+        if !draft.text.is_empty() {
+            editor.update(cx, |state, cx| {
+                let mut prefix = draft.text;
+                if !state.value().is_empty() {
+                    prefix.push_str("\n\n");
+                }
+                state.set_selected_range(0..0, cx);
+                state.insert(prefix, window, cx);
+            });
+        }
+        let images = draft
+            .images
+            .into_iter()
+            .map(|attachment| {
+                let image = crate::media::decode_attachment_image(&attachment)
+                    .unwrap_or_else(crate::media::missing_image);
+                PendingImage { attachment, image }
+            })
+            .collect();
+        let files = draft
+            .attachments
+            .into_iter()
+            .map(|file| PendingFile {
+                local_id: format!("restored-{}", file.id),
+                mime_type: file.mime_type.clone(),
+                name: file.name.clone(),
+                size_bytes: file.size_bytes,
+                uploading: false,
+                attachment: Some(file),
+                preview: None,
+            })
+            .collect();
+        prepend(
+            self.composer_attachments.entry(key.into()).or_default(),
+            images,
+            |item| &item.attachment.id,
+        );
+        prepend(
+            self.composer_files.entry(key.into()).or_default(),
+            files,
+            |item| {
+                item.attachment
+                    .as_ref()
+                    .map_or(&item.local_id, |file| &file.id)
+            },
+        );
+        #[cfg(feature = "desktop")]
+        prepend(
+            self.voice.clips.entry(key.into()).or_default(),
+            draft.audio,
+            |clip| &clip.id,
+        );
+    }
+
     pub fn local_fields(&self, ids: &[String]) -> Vec<String> {
         ids.iter()
             .filter_map(|id| self.drafts.active.get(id).cloned())
@@ -154,6 +249,19 @@ impl NachoApp {
 }
 
 impl Drafts {
+    pub(super) fn queue_restore(&mut self, draft: ComposerDraftRestore) {
+        let Some(key) = self.active.get(&draft.field_id) else {
+            return;
+        };
+        let pending = self.pending_restore.entry(key.clone()).or_default();
+        pending.text = merge_text(draft.text, &pending.text);
+        prepend(&mut pending.images, draft.images, |image| &image.id);
+        prepend(&mut pending.attachments, draft.attachments, |file| &file.id);
+        #[cfg(feature = "desktop")]
+        prepend(&mut pending.audio, draft.audio, |clip| &clip.id);
+        self.refocus.insert(key.clone());
+    }
+
     pub fn focus_editor(
         &mut self,
         key: &str,

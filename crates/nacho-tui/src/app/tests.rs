@@ -77,3 +77,14 @@ async fn quit_is_processed_while_refresh_is_blocked() {
         .await
         .unwrap();
 }
+
+#[test]
+fn draft_preserves_current_text_and_notifies_about_media() {
+    let mut state = TuiState::default();
+    state.ensure_input("field", "").insert_str("existing");
+    let draft = serde_json::json!({"field_id":"field","text":"new","audio":[{}]});
+    restore_draft(&mut state, &draft);
+    assert_eq!(state.input_text("field"), "new\n\nexisting");
+    assert_eq!(state.focused_id.as_deref(), Some("composer:field"));
+    assert!(state.toast.is_some());
+}

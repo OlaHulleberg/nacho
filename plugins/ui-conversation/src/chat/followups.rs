@@ -1,8 +1,11 @@
 use nacho_contracts::agent::{FollowUpDelivery, FollowUpItem, FollowUpListRes, FollowUpMode};
+use nacho_contracts::file_store::{
+    AttachmentRef, INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, MAX_INLINE_OUTPUT_BYTES,
+};
 use nacho_contracts::ui::{
-    ActionMatch, ActionPreview, Align, Axis, ButtonVariant, DragSpec, DropdownItem, DropSpec,
-    ExitKind, ExitMotion, Justify, LayoutTransition, MenuDivider, MenuPlacement, NodeStyle,
-    ScrollMode, SurfaceBg, TextSize, UiNode, UiTone,
+    ActionMatch, ActionPreview, Align, Axis, ButtonVariant, DragSpec, DropSpec, DropdownItem,
+    ExitKind, ExitMotion, ImageFit, ImageSourceSpec, Justify, LayoutTransition, MenuDivider,
+    MenuPlacement, NodeStyle, ScrollMode, SurfaceBg, TextSize, UiNode, UiTone,
 };
 use serde_json::json;
 
@@ -217,14 +220,14 @@ fn confirmed_row(
         leading_node(&state),
         text_column(&text, row_notice(ctx, item, &state), state.mode),
     ];
-    if let Some(hint) = attachment_hint(files, audio) {
+    if let Some(hint) = media_strip(ctx.session_id, item) {
         children.push(hint);
     }
     if state.sending {
         children.push(nodes::text("Steering…", TextSize::Xs, UiTone::Muted));
     } else {
         children.push(mode_dropdown(ctx, item, state.mode));
-        children.push(remove_reveal(ctx.session_id, &item.id, &hover_group));
+        children.push(row_actions_reveal(ctx.session_id, &item.id, &hover_group));
     }
     let style = row_style(ctx, &item.id, &hover_group, &text, !state.sending);
     nodes::boxed(style, children)
@@ -273,7 +276,10 @@ fn row_style(
             kind: ExitKind::SlideDown,
             duration_ms: 140,
             collapse: true,
-            on: vec![action_match("followup_remove")],
+            on: vec![
+                action_match("followup_edit"),
+                action_match("followup_remove"),
+            ],
         })),
         drag,
         drop,
@@ -367,6 +373,92 @@ fn row_notice(ctx: &RowContext<'_>, item: &FollowUpItem, state: &RowState) -> Op
     }
 }
 
+fn media_strip(session_id: &str, item: &FollowUpItem) -> Option<UiNode> {
+    let mut images = item
+        .images
+        .iter()
+        .map(|image| {
+            thumbnail(
+                format!("followup-{}-{}", item.id, image.id),
+                &image.name,
+                ImageSourceSpec::Base64 {
+                    mime_type: image.mime_type.clone(),
+                    data_base64: image.data_base64.clone(),
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut parts = Vec::new();
+    for file in &item.attachments {
+        let payload = json!({
+            "session_id": session_id, "followup_id": item.id,
+            "id": file.id, "name": file.name, "size_bytes": file.size_bytes, "mime_type": file.mime_type
+        });
+        let id = format!("followup-file-{}-{}", item.id, file.id);
+        if INLINE_IMAGE_MIMES.contains(&file.mime_type.to_ascii_lowercase().as_str())
+            && (1..=MAX_INLINE_IMAGE_BYTES).contains(&file.size_bytes)
+        {
+            images.push(thumbnail(
+                id,
+                &file.name,
+                ImageSourceSpec::Download {
+                    service: SERVICE.into(),
+                    plugin_id: ID.into(),
+                    payload,
+                },
+            ));
+        } else {
+            parts.push(file_chip(&id, file, payload));
+        }
+    }
+    if !images.is_empty() {
+        parts.insert(
+            0,
+            nodes::boxed(
+                NodeStyle {
+                    axis: Axis::Horizontal,
+                    align: Some(Align::Center),
+                    gap: Some(4),
+                    lightbox_group: Some(true),
+                    ..NodeStyle::default()
+                },
+                images,
+            ),
+        );
+    }
+    parts.extend(attachment_hint(0, item.audio.len()));
+    (!parts.is_empty()).then(|| horizontal(4, parts))
+}
+
+fn thumbnail(id: String, name: &str, source: ImageSourceSpec) -> UiNode {
+    UiNode::Image {
+        id,
+        source,
+        width: Some(24),
+        height: Some(24),
+        radius: Some(5),
+        fit: ImageFit::Cover,
+        alt: Some(name.into()),
+        lightbox: true,
+    }
+}
+
+fn file_chip(id: &str, file: &AttachmentRef, payload: serde_json::Value) -> UiNode {
+    let mut name = file.name.chars().take(14).collect::<String>();
+    if name != file.name {
+        name.push('…');
+    }
+    let size = crate::events::attachments::size(file.size_bytes);
+    Action::new(id, SERVICE, "open_download")
+        .icon("file-text")
+        .label(&name)
+        .tooltip(&format!("{} · {size}", file.name))
+        .variant(ButtonVariant::CompactIcon)
+        .disabled(file.size_bytes > MAX_INLINE_OUTPUT_BYTES)
+        .payload(payload)
+        .build()
+}
+
 fn attachment_hint(files: usize, audio: usize) -> Option<UiNode> {
     if files == 0 && audio == 0 {
         return None;
@@ -391,19 +483,35 @@ fn attachment_hint(files: usize, audio: usize) -> Option<UiNode> {
     Some(horizontal(6, parts))
 }
 
-fn remove_reveal(session_id: &str, item_id: &str, hover_group: &str) -> UiNode {
-    let button = Action::new(&format!("followup-remove-{item_id}"), SERVICE, "followup_remove")
-        .icon("x")
-        .tooltip("Remove from queue")
-        .variant(ButtonVariant::CompactIcon)
-        .payload(json!({ "session_id": session_id, "id": item_id }))
-        .build();
+fn row_actions_reveal(session_id: &str, item_id: &str, hover_group: &str) -> UiNode {
+    let edit = Action::new(
+        &format!("followup-edit-{item_id}"),
+        SERVICE,
+        "followup_edit",
+    )
+    .icon("pencil")
+    .tooltip("Edit message")
+    .variant(ButtonVariant::CompactIcon)
+    .payload(json!({ "session_id": session_id, "id": item_id }))
+    .build();
+    let remove = Action::new(
+        &format!("followup-remove-{item_id}"),
+        SERVICE,
+        "followup_remove",
+    )
+    .icon("x")
+    .tooltip("Remove from queue")
+    .variant(ButtonVariant::CompactIcon)
+    .payload(json!({ "session_id": session_id, "id": item_id }))
+    .build();
     nodes::boxed(
         NodeStyle {
+            axis: Axis::Horizontal,
+            gap: Some(2),
             reveal_on_hover_group: Some(hover_group.to_owned()),
             ..NodeStyle::default()
         },
-        vec![button],
+        vec![edit, remove],
     )
 }
 
@@ -536,8 +644,20 @@ fn mode_menu_item(session_id: &str, item_id: &str, spec: ModeMenuSpec<'_>) -> Dr
 }
 
 fn append_manage_items(items: &mut Vec<DropdownItem>, ctx: &RowContext<'_>, item_id: &str) {
-    let has_reorder = ctx.movable_len > 1;
-    if has_reorder {
+    items.push(manage_item(
+        ctx.session_id,
+        item_id,
+        ManageSpec {
+            suffix: "edit",
+            label: "Edit",
+            icon: "pencil",
+            action_id: "followup_edit",
+            divider: MenuDivider::Before,
+            disabled: false,
+            tone: UiTone::Default,
+        },
+    ));
+    if ctx.movable_len > 1 {
         let pos = ctx.movable_pos.unwrap_or(0);
         items.push(manage_item(
             ctx.session_id,
@@ -547,7 +667,7 @@ fn append_manage_items(items: &mut Vec<DropdownItem>, ctx: &RowContext<'_>, item
                 label: "Move up",
                 icon: "arrow-up",
                 action_id: "followup_move_up",
-                divider: MenuDivider::Before,
+                divider: MenuDivider::None,
                 disabled: pos == 0,
                 tone: UiTone::Default,
             },
@@ -574,11 +694,7 @@ fn append_manage_items(items: &mut Vec<DropdownItem>, ctx: &RowContext<'_>, item
             label: "Remove",
             icon: "x",
             action_id: "followup_remove",
-            divider: if has_reorder {
-                MenuDivider::None
-            } else {
-                MenuDivider::Before
-            },
+            divider: MenuDivider::None,
             disabled: false,
             tone: UiTone::Danger,
         },

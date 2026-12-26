@@ -173,3 +173,18 @@ test("Copy image writes a PNG promise during the click and reports the result", 
   assert.equal(app.state.toasts.at(-1).message, "Couldn't copy image.");
   assert.equal(app.state.toasts.at(-1).tone, "danger");
 });
+
+test("compact grouped image clicks open the original", async () => {
+  const { win, doc } = installFakeDom();
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const image = { type: "image", id: "small", width: 24, height: 24, lightbox: true, fit: "cover",
+    source: { kind: "base64", mime_type: "image/png", data_base64: "YWJjZA==" } };
+  const app = boot(fakeTransport({ root: { type: "box", style: { lightbox_group: true }, children: [image] } }), { root, window: win });
+  await tick();
+  win.flushFrames();
+  root.querySelector(".n-thumb").click();
+  win.flushFrames();
+  assert.equal(app.state.lightbox.entries[0].src, "data:image/png;base64,YWJjZA==");
+  app.destroy();
+});

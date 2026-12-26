@@ -240,7 +240,7 @@ impl Db {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_lowercase);
-        let max = limit.clamp(1, 200);
+        let max = limit.clamp(1, nacho_orchestration::limits::LIST_THREADS_MAX_LIMIT);
         let rows = self.rows(
             "SELECT * FROM threads WHERE deleted=0 ORDER BY updated_at_ms DESC",
             vec![],

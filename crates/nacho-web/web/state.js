@@ -4,6 +4,7 @@
  *
  * @typedef {{ value: string, dirty: boolean, error?: string, revision?: number, selection?: [number, number, "forward" | "backward" | "none"] }} FieldState
  * @typedef {{ pinned: boolean, tail: boolean, count: number, nearStartFired: boolean, nearEndFired: boolean, nearStartKey: string | null, nearStartAt: number }} ScrollState
+ * @typedef {{ id: string, name: string, mime_type: string, size_bytes: number }} AttachmentRef
  * @typedef {{ attachment: ImageAttachment, url: string, reading?: boolean }} PendingImage
  * @typedef {{ src: string, name: string, sizeBytes?: number }} LightboxEntry
  * @typedef {{ entries: LightboxEntry[], index: number, view: import("./lightbox.js").LightboxViewport, menu?: { x: number, y: number } | null, binding?: { paint: () => void, dispose: () => void } }} LightboxState
@@ -34,6 +35,7 @@
  *   drawer: DrawerSlot | null,
  *   voice: import("./render/voice.js").VoiceSession | null,
  *   audio: Map<string, import("./types.js").AudioAttachment[]>,
+ *   files: Map<string, AttachmentRef[]>,
  *   attachments: Map<string, PendingImage[]>,
  *   composerSupports: Map<string, boolean>,
  *   pendingActions: Set<string>,
@@ -66,6 +68,7 @@ export function createClientState() {
     drawer: null,
     audio: new Map(),
     voice: null,
+    files: new Map(),
     attachments: new Map(),
     composerSupports: new Map(),
     pendingActions: new Set(),
@@ -145,24 +148,26 @@ export function composersAcceptImages(state, fieldIds) {
  * @param {string[]} fieldIds
  */
 export function takeDrafts(state, fieldIds) {
-  /** @type {{id: string, entry: FieldState, saved: FieldState, images: PendingImage[], audio: import("./types.js").AudioAttachment[]}[]} */
+  /** @type {{id: string, entry: FieldState, saved: FieldState, images: PendingImage[], files: AttachmentRef[], audio: import("./types.js").AudioAttachment[]}[]} */
   const drafts = [];
   for (const id of fieldIds) {
     if (!state.composerSupports.has(id)) continue;
     const entry = fieldState(state, id);
     const images = state.attachments.get(id) ?? [];
-    drafts.push({ id, entry, saved: { ...entry }, images, audio: state.audio.get(id) ?? [] });
+    drafts.push({ id, entry, saved: { ...entry }, images, files: state.files.get(id) ?? [], audio: state.audio.get(id) ?? [] });
+    state.files.delete(id);
     state.audio.delete(id);
     Object.assign(entry, { value: "", dirty: false, selection: undefined, revision: (entry.revision ?? 0) + 1 });
     state.attachments.delete(id);
     if (state.suggest?.fieldId === id) state.suggest = null;
   }
   return (/** @type {boolean} */ accepted) => {
-    for (const { id, entry, saved, images, audio } of drafts) {
+    for (const { id, entry, saved, images, files, audio } of drafts) {
       if (accepted) {
-        for (const item of images) URL.revokeObjectURL(item.url);
+        for (const item of images) if (item.url.startsWith("blob:")) URL.revokeObjectURL(item.url);
       } else {
         if (!entry.dirty && entry.revision === (saved.revision ?? 0) + 1) Object.assign(entry, saved);
+        if (files.length) state.files.set(id, [...files, ...(state.files.get(id) ?? [])]);
         if (audio.length) state.audio.set(id, [...audio, ...(state.audio.get(id) ?? [])]);
         if (images.length) state.attachments.set(id, [...images, ...(state.attachments.get(id) ?? [])]);
       }

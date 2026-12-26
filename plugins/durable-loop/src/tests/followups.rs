@@ -274,3 +274,47 @@ fn failed_attachment_resolution_declines_external_steer_without_leaving_it_in_fl
     assert_eq!(host.steer_calls.load(Ordering::Relaxed), 0);
     assert_eq!(list(&host).items[0].delivery, FollowUpDelivery::Declined);
 }
+
+#[test]
+fn take_returns_only_the_removed_item_and_resets_pause() {
+    let host = FakeHost::default();
+    let add = || {
+        apply(
+            &host,
+            json!({"op":"add","mode":"queue","content":"keep me"}),
+        )
+    };
+    let id = add().item_id.unwrap();
+    apply(&host, json!({"op":"set_paused","paused":true}));
+    let result = apply(&host, json!({"op":"take","id":id}));
+    let removed = result.removed.unwrap();
+    assert_eq!(removed.id, id);
+    assert_eq!(removed.content, "keep me");
+    assert!(!result.paused);
+    assert!(list(&host).items.is_empty());
+    let next = add().item_id.unwrap();
+    assert!(
+        apply(&host, json!({"op":"remove","id":next}))
+            .removed
+            .is_none()
+    );
+}
+
+#[test]
+fn take_rejects_in_flight_messages() {
+    let host = SteerHost::new(true);
+    seed_external_turn(&host, 7);
+    let queued = apply(
+        &host,
+        json!({"op":"add","mode":"steer","content":"sending"}),
+    );
+    let error = block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "followups_apply",
+        json!({"session_id":"session","op":{"op":"take","id":queued.item_id}}),
+    ))
+    .unwrap_err();
+    assert_eq!(error.code, "already_sent");
+    assert_eq!(list(&host).items.len(), 1);
+}

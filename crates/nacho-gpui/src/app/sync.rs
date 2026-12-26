@@ -40,6 +40,7 @@ struct ActionCompletion {
     seq: u64,
     result: Option<Result<UiUpdateRes, String>>,
     toast: Option<(String, bool)>,
+    restore: Option<super::drafts::ComposerDraftRestore>,
     drafts: Vec<super::drafts::Submission>,
     accepted: bool,
 }
@@ -187,8 +188,7 @@ impl NachoApp {
         };
         let surface_id = req.surface_id.clone();
         let action_id = req.action_id.clone();
-        let track_pending = drafts.is_empty();
-        let token = self.begin_dispatched_action(&req, track_pending, cx);
+        let token = self.begin_dispatched_action(&req, drafts.is_empty(), cx);
         let runtime = Arc::clone(&self.runtime);
         let snapshot_gen = Arc::clone(&self.refresh.snapshot_gen);
         let synced_version = Arc::clone(&self.refresh.synced_version);
@@ -203,23 +203,20 @@ impl NachoApp {
                 let snapshot_started = Instant::now();
                 let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 let since = non_zero_version(synced_version.load(Ordering::SeqCst));
+                let restore = extract_composer_draft(&res);
                 let update = match res {
                     Ok(_) if accepted => Some(transport.get_ui_update(since).await),
                     Ok(_) => None,
                     Err(err) => Some(Err(err)),
                 };
-                Ok((seq, update, toast, accepted, snapshot_started))
+                Ok((seq, update, toast, restore, accepted, snapshot_started))
             })
             .await;
-            let (seq, result, toast, accepted, snapshot_started) = outcome.unwrap_or_else(|err| {
-                (
-                    gen_for_err.fetch_add(1, Ordering::SeqCst) + 1,
-                    Some(Err(err)),
-                    None,
-                    false,
-                    Instant::now(),
-                )
-            });
+            let (seq, result, toast, restore, accepted, snapshot_started) =
+                outcome.unwrap_or_else(|err| {
+                    let seq = gen_for_err.fetch_add(1, Ordering::SeqCst) + 1;
+                    (seq, Some(Err(err)), None, None, false, Instant::now())
+                });
             let _ = notify_tx.send(RefreshSignal::ActionFinished { snapshot_started });
             let _ = this.update(cx, |this, cx| {
                 this.finish_dispatched_action(
@@ -230,6 +227,7 @@ impl NachoApp {
                         seq,
                         result,
                         toast,
+                        restore,
                         drafts,
                         accepted,
                     },
@@ -273,6 +271,9 @@ impl NachoApp {
         let submitted = self.previews.finish(done.token);
         if submitted && !done.accepted && self.frame_action.is_none() {
             self.frame_action = Some(done.action_id);
+        }
+        if let Some(draft) = done.restore {
+            self.drafts.queue_restore(draft);
         }
         if let Some(result) = done.result {
             self.apply_update_if_newer(done.seq, result, cx);
@@ -819,6 +820,13 @@ async fn next_refresh(
         signal = rx.recv() => signal,
         _ = executor.timer(delay) => Some(RefreshSignal::Event(Instant::now())),
     }
+}
+
+fn extract_composer_draft(
+    res: &Result<UiActionRes, String>,
+) -> Option<super::drafts::ComposerDraftRestore> {
+    let out = res.as_ref().ok().filter(|out| out.ok)?;
+    serde::Deserialize::deserialize(out.data.get("composer_draft")?).ok()
 }
 
 fn extract_action_toast(res: &Result<UiActionRes, String>) -> Option<(String, bool)> {

@@ -148,30 +148,18 @@ async fn run_post<H: Host>(
     Ok(ok_json(summary, &res))
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct ReadArgs {
-    #[serde(default)]
-    board_id: Option<String>,
-    #[serde(default)]
-    after_seq: u64,
-    #[serde(default)]
-    limit: Option<usize>,
-}
-
 async fn run_read<H: Host>(
     host: &H,
     session_id: &str,
     arguments: Value,
 ) -> Result<InvokeToolRes, HostError> {
-    let args: ReadArgs = serde_json::from_value(arguments).unwrap_or_default();
+    let args: SwarmReadReq = serde_json::from_value(arguments).unwrap_or_default();
     let res = board::read_board(
         host,
         SwarmReadReq {
             session_id: Some(session_id.to_owned()),
-            board_id: args.board_id,
-            after_seq: args.after_seq,
-            limit: args.limit,
             advance_cursor: true,
+            ..args
         },
     )
     .await?;
@@ -181,23 +169,17 @@ async fn run_read<H: Host>(
     ))
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct StatusArgs {
-    #[serde(default)]
-    board_id: Option<String>,
-}
-
 async fn run_status<H: Host>(
     host: &H,
     session_id: &str,
     arguments: Value,
 ) -> Result<InvokeToolRes, HostError> {
-    let args: StatusArgs = serde_json::from_value(arguments).unwrap_or_default();
+    let args: SwarmStatusReq = serde_json::from_value(arguments).unwrap_or_default();
     let res = board::status(
         host,
         SwarmStatusReq {
             session_id: Some(session_id.to_owned()),
-            board_id: args.board_id,
+            ..args
         },
     )
     .await?;
@@ -228,7 +210,7 @@ async fn run_kill<H: Host>(
 }
 
 fn ok_json<T: serde::Serialize>(summary: String, value: &T) -> InvokeToolRes {
-    let output = serde_json::to_string_pretty(value).unwrap_or_default();
+    let output = serde_json::to_string(value).unwrap_or_default();
     InvokeToolRes {
         ok: true,
         summary,
@@ -306,13 +288,16 @@ fn post_def() -> ToolDef {
 fn read_def() -> ToolDef {
     ToolDef {
         name: "swarm_read".to_owned(),
-        description: "Read messages from the shared swarm message board.".to_owned(),
+        description: "Read up to 20 board messages (max 500), continuing with after_seq. Defaults: 2000 chars per body, 200 per brief, 50 KiB of messages. Set max_chars or max_bytes to 0 for unlimited bodies or bytes; full=true removes all size caps.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "board_id": { "type": "string" },
                 "after_seq": { "type": "integer" },
-                "limit": { "type": "integer" }
+                "limit": { "type": "integer", "default": 20, "maximum": 500 },
+                "max_chars": { "type": "integer", "default": 2000, "minimum": 0 },
+                "max_bytes": { "type": "integer", "default": 51200, "minimum": 0 },
+                "full": { "type": "boolean", "default": false }
             }
         }),
     }
@@ -321,11 +306,12 @@ fn read_def() -> ToolDef {
 fn status_def() -> ToolDef {
     ToolDef {
         name: "swarm_status".to_owned(),
-        description: "Inspect the swarm roster, member states (waiting, working, stopped, killed), and message count.".to_owned(),
+        description: "Inspect the swarm roster, member states (waiting, working, stopped, killed), and message count. Briefs are limited to 200 chars unless full=true.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "board_id": { "type": "string" }
+                "board_id": { "type": "string" },
+                "full": { "type": "boolean", "default": false }
             }
         }),
     }
