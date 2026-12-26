@@ -1,6 +1,7 @@
 import { cx, h, px } from "./h.js";
 import { icon } from "../icons.js";
 import { toneDot } from "../theme.js";
+import { isPickerSheet, pickerItem, pickerSheet } from "./picker-sheet.js";
 import { keepFocus } from "./controls.js";
 import { DRAWER_BREAKPOINT, swipeHandlers } from "../mobile.js";
 
@@ -209,7 +210,7 @@ function triggerDropdownAction(action, ctx, event) {
  * @param {RenderCtx} ctx
  * @returns {VElement}
  */
-function headerActionButton(action, ctx) {
+function headerActionButton(action, ctx, size = 13) {
   const pending = ctx.state.pendingActions.has(action.id);
   const spinning = pending && Boolean(action.spin_while_pending);
   return h(
@@ -225,7 +226,7 @@ function headerActionButton(action, ctx) {
         click: (/** @type {MouseEvent} */ event) => triggerDropdownAction(action, ctx, event),
       },
     },
-    icon(action.icon, 13),
+    icon(action.icon, size),
   );
 }
 
@@ -296,7 +297,7 @@ function toggleDropdown(node, ctx, inDrawer) {
   ctx.state.dropdown = { id: node.id, inDrawer, query: "", highlight: 0, reveal: true };
   const initial = dropdownModel(node, ctx.state);
   const visible = initial.filtered.slice(0, VISIBLE_LIMIT);
-  const active = visible.findIndex((item) => item.active && !item.disabled);
+  const active = isPickerSheet(node, ctx) ? -1 : visible.findIndex((item) => item.active && !item.disabled);
   ctx.state.dropdown.highlight = active >= 0 ? active : Math.max(0, visible.findIndex((item) => !item.disabled));
   ctx.requestRender();
   const onOpen = node.on_open_action ?? null;
@@ -323,7 +324,10 @@ export function renderDropdown(node, ctx) {
       toggleDropdown(node, ctx, inDrawer);
     },
   };
-  const common = { title: label || undefined, type: "button", "data-dd-trigger": node.id, "aria-haspopup": "listbox", "aria-expanded": String(open), on };
+  const common = {
+    title: label || undefined, type: "button", "data-dd-trigger": node.id,
+    "aria-haspopup": isPickerSheet(node, ctx) ? "dialog" : "listbox", "aria-expanded": String(open), on,
+  };
   if (node.variant === "split_menu") {
     return h("button", { ...common, class: "n-btn n-btn-split-menu", "aria-label": label }, icon("chevron-down", 14));
   }
@@ -390,6 +394,43 @@ function detailLine(item, above) {
   ]);
 }
 
+/** @param {DropdownItem} item @param {RenderCtx} ctx */
+function pinButton(item, ctx, size = 12) {
+  const pin = item.pin;
+  if (!pin) return null;
+  return h(
+    "button",
+    {
+      type: "button",
+      class: cx("n-menu-pin", pin.pinned && "is-pinned"),
+      title: pin.pinned ? "Unpin" : "Pin",
+      "aria-label": pin.pinned ? `Unpin ${item.label}` : `Pin ${item.label}`,
+      on: {
+        mousedown: keepFocus,
+        click: (/** @type {MouseEvent} */ event) => {
+          event.stopPropagation();
+          void ctx.dispatch({
+            surface_id: `pin-${item.id}`,
+            plugin_id: item.plugin_id ?? "",
+            service: item.service ?? "",
+            action_id: pin.action_id ?? "",
+            payload: pin.payload ?? null,
+          });
+        },
+      },
+    },
+    icon("star", size),
+  );
+}
+
+/** @param {DropdownItem} item @param {RenderCtx} ctx */
+function chooseItem(item, ctx) {
+  if (ctx.state.dropdown?.inDrawer) ctx.closeDrawers();
+  ctx.state.dropdown = null;
+  ctx.requestRender();
+  void ctx.dispatch(itemRequest(item, item.id));
+}
+
 /**
  * @param {DropdownItem} item
  * @param {number} index
@@ -403,7 +444,6 @@ function menuItem(item, index, highlighted, preview, ctx) {
   const accent = item.active || item.tone === "accent";
   const badge = item.badge?.trim();
   const subtitle = item.subtitle?.trim();
-  const pin = item.pin;
   return h(
     "div",
     {
@@ -425,10 +465,7 @@ function menuItem(item, index, highlighted, preview, ctx) {
         } : undefined,
         click: item.disabled ? undefined : (/** @type {MouseEvent} */ event) => {
           event.stopPropagation();
-          if (ctx.state.dropdown?.inDrawer) ctx.closeDrawers();
-          ctx.state.dropdown = null;
-          ctx.requestRender();
-          void ctx.dispatch(itemRequest(item, item.id));
+          chooseItem(item, ctx);
         },
       },
     },
@@ -437,31 +474,7 @@ function menuItem(item, index, highlighted, preview, ctx) {
       h("span", { class: "n-menu-text" }, [h("span", { class: "n-menu-label" }, item.label), subtitle ? h("span", { class: "n-menu-sub" }, subtitle) : null]),
       badge ? h("span", { class: "n-menu-badge" }, badge) : null,
       item.active ? icon("check", 13, { class: "n-menu-check" }) : null,
-      pin
-        ? h(
-            "button",
-            {
-              type: "button",
-              class: cx("n-menu-pin", pin.pinned && "is-pinned"),
-              title: pin.pinned ? "Unpin" : "Pin",
-              "aria-label": pin.pinned ? `Unpin ${item.label}` : `Pin ${item.label}`,
-              on: {
-                mousedown: keepFocus,
-                click: (/** @type {MouseEvent} */ event) => {
-                  event.stopPropagation();
-                  void ctx.dispatch({
-                    surface_id: `pin-${item.id}`,
-                    plugin_id: item.plugin_id ?? "",
-                    service: item.service ?? "",
-                    action_id: pin.action_id ?? "",
-                    payload: pin.payload ?? null,
-                  });
-                },
-              },
-            },
-            icon("star", 12),
-          )
-        : null,
+      pinButton(item, ctx),
     ],
   );
 }
@@ -471,14 +484,16 @@ function menuItem(item, index, highlighted, preview, ctx) {
  * @param {RenderCtx} ctx
  * @returns {VChild[]}
  */
-function menuRows(model, ctx) {
-  const highlight = ctx.state.dropdown?.highlight ?? -1;
+function menuRows(model, ctx, picker = false) {
+  const open = ctx.state.dropdown;
+  const limit = picker ? open?.limit ?? VISIBLE_LIMIT : VISIBLE_LIMIT;
+  const highlight = open?.highlight ?? -1;
   const preview = model.filtered.some((item) => item.detail);
   /** @type {VChild[]} */
   const rows = [];
   /** @type {string | null} */
   let currentGroup = null;
-  model.filtered.slice(0, VISIBLE_LIMIT).forEach((item, index) => {
+  model.filtered.slice(0, limit).forEach((item, index) => {
     const divider = item.divider === "before";
     if (divider && rows.length > 0) rows.push(h("div", { class: "n-menu-divider", role: "separator" }));
     const { group, icon: headerIcon } = rowSection(item);
@@ -487,9 +502,19 @@ function menuRows(model, ctx) {
       if (group) rows.push(h("div", { class: "n-menu-group" }, [headerIcon ? icon(headerIcon, 12) : null, h("span", { class: "n-truncate" }, group)]));
       currentGroup = group;
     }
-    rows.push(menuItem(item, index, index === highlight, preview, ctx));
+    rows.push(picker
+      ? pickerItem(item, () => chooseItem(item, ctx), pinButton(item, ctx, 18), open?.preview && index === highlight)
+      : menuItem(item, index, index === highlight, preview, ctx));
   });
-  if (model.filtered.length > VISIBLE_LIMIT) {
+  if (picker && open && model.filtered.length > limit) {
+    rows.push(h("button", {
+      class: "n-picker-more", type: "button",
+      on: { click: () => {
+        open.limit = limit + VISIBLE_LIMIT;
+        ctx.requestRender();
+      } },
+    }, `Show more (${model.filtered.length - limit} remaining)`));
+  } else if (!picker && model.filtered.length > VISIBLE_LIMIT) {
     rows.push(h("div", { class: "n-menu-more" }, `Type to filter ${model.filtered.length - VISIBLE_LIMIT} more…`));
   }
   return rows;
@@ -746,23 +771,46 @@ function positionMenu(menu, node) {
 
 /**
  * @param {DropdownNode} node
+ * @param {DropdownModel} model
+ * @param {RenderCtx} ctx
+ * @param {() => void} close
+ */
+function renderPicker(node, model, ctx, close) {
+  const actions = model.railActions.map((action) => headerActionButton(action, ctx, 18));
+  if (model.headerAction) actions.unshift(headerActionButton(model.headerAction, ctx, 18));
+  const rows = menuRows(model, ctx, true);
+  for (const item of model.footer) rows.push(pickerItem(item, () => chooseItem(item, ctx)));
+  const panel = model.sidePanel;
+  const settings = (panel?.items ?? []).map((item) =>
+    pickerItem(item, () => { void ctx.dispatch(itemRequest(item, item.id)); }),
+  );
+  const footer = panel?.footer_picker;
+  if (footer?.options?.length) settings.push(sideFooterPicker(footer, ctx, settings.length > 0));
+  return pickerSheet(node, model, ctx, { close, actions, rows, settings });
+}
+
+/**
+ * @param {DropdownNode} node
  * @param {RenderCtx} ctx
  * @returns {VElement}
  */
 export function renderDropdownMenu(node, ctx) {
   const model = dropdownModel(node, ctx.state);
-  const sheet = ctx.viewport.width < DRAWER_BREAKPOINT;
-  const width = menuWidth(node.variant, model);
   const open = ctx.state.dropdown;
-  if (open && (open.highlight >= Math.min(model.filtered.length, VISIBLE_LIMIT) || model.filtered[open.highlight]?.disabled)) {
-    open.highlight = Math.max(0, model.filtered.slice(0, VISIBLE_LIMIT).findIndex((item) => !item.disabled));
+  const picker = isPickerSheet(node, ctx);
+  const limit = picker ? open?.limit ?? VISIBLE_LIMIT : VISIBLE_LIMIT;
+  if (open && (open.highlight >= Math.min(model.filtered.length, limit) || model.filtered[open.highlight]?.disabled)) {
+    open.highlight = Math.max(0, model.filtered.slice(0, limit).findIndex((item) => !item.disabled));
   }
-  const above = sheet || node.placement === "top";
-  const detail = open?.preview ? detailLine(model.filtered[open.highlight], above) : null;
   const close = () => {
     ctx.state.dropdown = null;
     ctx.requestRender();
   };
+  if (picker) return renderPicker(node, model, ctx, close);
+  const sheet = ctx.viewport.width < DRAWER_BREAKPOINT;
+  const width = menuWidth(node.variant, model);
+  const above = sheet || node.placement === "top";
+  const detail = open?.preview ? detailLine(model.filtered[open.highlight], above) : null;
   const animation = node.menu_animation;
   return h("div", { key: `menu-${node.id}`, class: cx("n-menu-layer", sheet && "is-sheet") }, [
     h("div", { class: "n-menu-backdrop", on: { click: close, contextmenu: (/** @type {MouseEvent} */ event) => { event.preventDefault(); close(); } } }),
@@ -804,7 +852,10 @@ export function handleDropdownKey(node, ctx, event) {
   const open = ctx.state.dropdown;
   if (!open || open.id !== node.id) return false;
   const model = dropdownModel(node, ctx.state);
-  const count = Math.min(model.filtered.length, VISIBLE_LIMIT);
+  const picker = isPickerSheet(node, ctx);
+  if (picker && event.key !== "Escape" && ((open.settings && model.sidePanel) ||
+      (event.target instanceof Element && event.target.closest("button")))) return false;
+  const count = Math.min(model.filtered.length, picker ? open.limit ?? VISIBLE_LIMIT : VISIBLE_LIMIT);
   if (event.key === "Escape") {
     ctx.state.dropdown = null;
   } else if ((event.key === "ArrowDown" || event.key === "ArrowUp") && count > 0) {

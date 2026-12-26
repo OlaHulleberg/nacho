@@ -3212,6 +3212,224 @@ textarea.n-input-field {
   min-height: 44px;
 }
 
+/* Pinned pickers use one vertical scroll area, including on landscape phones. */
+.n-picker {
+  bottom: var(--n-keyboard, 0px);
+  height: calc(var(--n-vvh, 100dvh) - max(16px, env(safe-area-inset-top)));
+  max-height: none;
+  padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+  border-radius: 22px 22px 0 0;
+  container-type: size;
+}
+
+.n-sheet.n-picker:focus-visible {
+  outline: none;
+}
+
+.n-picker button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 48px;
+  min-height: 48px;
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.n-picker button:disabled {
+  cursor: default;
+  opacity: .45;
+}
+
+.n-picker-head {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  padding: 16px 8px 8px 16px;
+  touch-action: pan-x;
+}
+
+.n-picker-head .n-sheet-handle {
+  position: absolute;
+  top: 8px;
+  left: calc(50% - 18px);
+  margin: 0;
+}
+
+.n-picker .n-picker-current {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  padding-right: 8px;
+  text-align: left;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.n-picker-current .n-menu-sub {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.n-picker .n-menu-search {
+  height: 48px;
+  margin: 0 12px 4px;
+  padding: 0 0 0 14px;
+  border: 0;
+  border-radius: 14px;
+  background: var(--nacho-control);
+}
+
+.n-picker .n-menu-search:focus-within {
+  box-shadow: inset 0 0 0 2px var(--nacho-accent);
+}
+
+.n-picker .n-menu-search-input:focus-visible {
+  outline: none;
+}
+
+.n-picker .n-menu-search-input {
+  height: 100%;
+  font-size: 16px;
+}
+
+.n-picker .n-menu-count:last-child {
+  margin-right: 16px;
+}
+
+.n-picker-filters {
+  display: flex;
+  flex: none;
+  gap: 6px;
+  padding: 2px 12px 6px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  border-bottom: 1px solid var(--n-rule);
+}
+
+.n-picker-filters button {
+  flex: none;
+  padding: 0 14px;
+  border-block: 5px solid transparent;
+  border-radius: 24px;
+  background: var(--nacho-control) padding-box;
+  font-weight: 500;
+  font-size: 14px;
+}
+
+.n-picker-filters [aria-pressed="true"] {
+  background-color: var(--nacho-accent);
+  color: var(--nacho-accent-ink);
+}
+
+.n-picker .n-menu-list,
+.n-picker-settings {
+  flex: 1;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px 8px 12px;
+}
+
+.n-picker .n-menu-group {
+  flex: none;
+  font-size: 13px;
+  padding-block: 10px 6px;
+}
+
+.n-picker .n-menu-item {
+  flex: none;
+  gap: 0;
+  padding: 0;
+  border-radius: 14px;
+}
+
+.n-picker .n-menu-item.is-highlight {
+  outline: 2px solid var(--nacho-accent);
+  outline-offset: -2px;
+}
+
+.n-picker .n-picker-choice {
+  flex: 1;
+  min-width: 0;
+  min-height: 54px;
+  padding: 10px 12px;
+  gap: 12px;
+  text-align: left;
+}
+
+.n-picker-choice .n-menu-label,
+.n-picker-choice .n-menu-sub {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: 15px;
+  line-height: 20px;
+}
+
+.n-picker-choice .n-menu-sub {
+  font-size: 13px;
+  line-height: 17px;
+}
+
+.n-picker .n-seg-bar {
+  flex-wrap: wrap;
+}
+
+.n-picker .n-menu-pin:not(.is-pinned) {
+  color: var(--nacho-muted);
+}
+
+.n-picker .n-menu-pin::after {
+  content: none;
+}
+
+.n-picker .n-menu-pin .n-icon {
+  scale: 1;
+}
+
+.n-picker .n-picker-more,
+.n-picker .n-menu-empty {
+  padding: 16px;
+  font-size: 15px;
+  text-align: center;
+}
+
+@container (height < 340px) {
+  .n-picker-head {
+    padding-block: 4px;
+  }
+
+  .n-picker-head .n-sheet-handle {
+    display: none;
+  }
+
+  .n-picker .n-menu-main {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .n-picker .n-menu-search {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+  }
+
+  .n-picker .n-menu-list {
+    flex: none;
+    overflow: visible;
+  }
+
+  .n-picker .n-menu-item {
+    scroll-margin-top: 52px;
+  }
+}
+
 .n-ctx {
   position: fixed;
   top: 0;
