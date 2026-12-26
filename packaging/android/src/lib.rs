@@ -8,6 +8,7 @@ mod platform;
 mod qr;
 #[cfg(any(test, target_os = "android"))]
 mod scan;
+pub mod updater;
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]

@@ -90,8 +90,10 @@ fn mount(cx: &mut TestAppContext) -> (Entity<Phone>, &mut VisualTestContext) {
     let (_, cx) = cx.add_window_view(|window, cx| {
         let session_action = std::rc::Rc::new(std::cell::Cell::new(false));
         let clicked = session_action.clone();
+        let reset = session_action.clone();
         let app = cx.new(|cx| {
             NachoApp::with_backend(runtime, backend, window, cx)
+                .with_session_action("Reset action", "refresh-cw", move |_, _, _| reset.set(false))
                 .with_session_action("Local action", "log-out", move |_, _, _| clicked.set(true))
         });
         let phone = cx.new(|_| Phone {
@@ -189,6 +191,8 @@ fn drawer_footer_runs_only_the_local_session_action(cx: &mut TestAppContext) {
     assert!(!cx.update(|_, cx| phone.read(cx).session_action.get()));
     cx.simulate_click(gpui::point(px(90.), px(867.)), Default::default());
     assert!(cx.update(|_, cx| phone.read(cx).session_action.get()));
+    cx.simulate_click(gpui::point(px(90.), px(819.)), Default::default());
+    assert!(!cx.update(|_, cx| phone.read(cx).session_action.get()));
     assert!(cx.update(|_, cx| app.read(cx).pending_actions.is_empty()));
 }
 

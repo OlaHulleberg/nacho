@@ -3147,9 +3147,12 @@ dependencies = [
  "nacho-contracts",
  "nacho-gpui",
  "nacho-mobile-client",
+ "reqwest",
  "rqrr",
  "rust-embed",
+ "serde",
  "serde_json",
+ "sha2",
  "tokio",
 ]
 

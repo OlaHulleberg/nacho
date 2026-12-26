@@ -44,13 +44,33 @@ struct Enrollment {
 }
 
 #[derive(Deserialize)]
-struct Health {
-    ok: bool,
-    worker_api: u32,
-    capabilities: Vec<String>,
+pub struct Health {
+    pub ok: bool,
+    pub worker_api: u32,
+    pub capabilities: Vec<String>,
+    pub version: Option<String>,
+    pub release: Option<Release>,
+}
+
+#[derive(Deserialize)]
+pub struct Release {
+    pub sequence: u64,
+    pub git_sha: String,
+    pub build_id: String,
+    pub tag: String,
+    pub min_api: u32,
+    pub max_api: u32,
 }
 
 impl Client {
+    pub async fn health(&self) -> Result<Health> {
+        http::json(
+            self.endpoint(Method::GET, "/health"),
+            http::Operation::Pairing,
+        )
+        .await
+    }
+
     pub fn pairing_origin(code: &str) -> Result<String> {
         let (url, _) = Code::parse(code)?;
         Ok(url.origin().ascii_serialization())
@@ -80,11 +100,7 @@ async fn enroll(origin: Url, code: Code) -> Result<Credentials> {
         http: http::transport(Some(&token))?,
         cooldown: http::Cooldown::default(),
     };
-    let health: Health = http::json(
-        client.endpoint(Method::GET, "/health"),
-        http::Operation::Pairing,
-    )
-    .await?;
+    let health = client.health().await?;
     if !health.ok
         || health.worker_api < 6
         || !health.capabilities.iter().any(|c| c == "device_ui_v1")

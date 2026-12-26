@@ -1,5 +1,6 @@
 mod http;
 mod pairing;
+pub use pairing::{Health, Release};
 #[cfg(test)]
 mod tests;
 

@@ -6,7 +6,7 @@ use nacho_mobile_client::{Client, Error};
 use std::{ffi::c_void, sync::LazyLock};
 use tokio::sync::watch;
 
-static ACTIVE: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
+pub(super) static ACTIVE: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
 
 #[unsafe(export_name = "Java_app_getnacho_android_NachoActivity_windowActive")]
 extern "system" fn window_active(_: *mut c_void, _: *mut c_void, active: u8) {

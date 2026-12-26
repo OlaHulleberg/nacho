@@ -1,8 +1,10 @@
 mod backend;
 mod controls;
 mod ime;
+mod installer;
 mod pairing;
 mod scanner;
+mod updates;
 use pairing::Pairing;
 
 use crate::device;
@@ -39,12 +41,16 @@ pub fn open(cx: &mut App, storage: Option<PathBuf>) {
 }
 
 struct Session {
+    client: Client,
+    worker: Option<String>,
+    check: Option<Task<()>>,
     view: Entity<NachoApp>,
     _revocation: Task<()>,
     origin: String,
 }
 
 struct Bootstrap {
+    updates: updates::Updates,
     runtime: Arc<Runtime>,
     storage: Option<PathBuf>,
     pairing: Pairing,
@@ -65,6 +71,7 @@ impl Bootstrap {
     ) -> Self {
         let mut app = Self {
             runtime: Arc::new(runtime),
+            updates: updates::Updates::new(cx),
             storage,
             pairing: Pairing::Welcome,
             session: None,
@@ -86,6 +93,7 @@ impl Bootstrap {
             }
             None => app.error = Some("Private storage unavailable. Restart Nacho to pair.".into()),
         }
+        app.check_updates(false, cx);
         app
     }
 
@@ -114,18 +122,29 @@ impl Bootstrap {
             return;
         }
         let (revocation, rejected) = device::Revocation::channel();
-        let backend = Arc::new(DeviceBackend { client, revocation });
+        let backend = Arc::new(DeviceBackend {
+            client: client.clone(),
+            revocation,
+        });
         let sign_out = cx.listener(Self::request_logout);
-        let view =
-            cx.new(|cx| {
-                NachoApp::with_backend(self.runtime.clone(), backend, window, cx)
-                    .with_session_action("Sign out of Nacho…", "log-out", sign_out)
-            });
+        let check = cx.listener(|this, _: &ClickEvent, _, cx| this.check_updates(true, cx));
+        let label = self.updates.label();
+        let view = cx.new(|cx| {
+            NachoApp::with_backend(self.runtime.clone(), backend, window, cx)
+                .with_session_action(label, "refresh-cw", check)
+                .with_session_action("Sign out of Nacho…", "log-out", sign_out)
+        });
         self.session = Some(Session {
+            client,
+            worker: None,
+            check: None,
             _revocation: Self::observe_revocation(view.entity_id(), rejected, window, cx),
             view,
             origin: credentials.origin,
         });
+        if save {
+            self.check_worker(false, cx);
+        }
     }
 
     fn observe_revocation(

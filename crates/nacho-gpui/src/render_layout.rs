@@ -139,7 +139,7 @@ fn box_children(
         pane.placement == Some(nacho_contracts::ui::CompactPlacement::Drawer)
             || (pane.placement.is_none() && !pane.dismiss_on.is_empty())
     }) {
-        rendered.extend(rctx.app.session_action());
+        rendered.extend(rctx.app.session_actions());
     }
     if let Some(fade) = rctx.viewport().compact_fade(style, rctx.palette.canvas) {
         rendered.push(fade);

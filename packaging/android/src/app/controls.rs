@@ -99,12 +99,16 @@ impl Render for Bootstrap {
             .text_color(rgb(FG))
             .text_size(px(16.))
             .track_focus(&self.focus);
-        let insets = ime::insets();
+        let mut insets = ime::insets();
         root = root
             .pt(insets.top)
             .pb(insets.bottom)
             .pl(insets.left)
             .pr(insets.right);
+        if let Some((bar, height)) = self.update_bar(cx) {
+            root = root.gap_0().child(bar);
+            insets.top += px(height);
+        }
         let content = match &self.session {
             Some(session) if self.confirm_logout => {
                 self.sign_out(&session.origin, cx).into_any_element()
@@ -113,13 +117,20 @@ impl Render for Bootstrap {
                 session
                     .view
                     .update(cx, |view, cx| view.set_viewport_insets(insets, cx));
-                return root.child(session.view.clone());
+                return root.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(session.view.clone()),
+                );
             }
             None => self.welcome(window, cx).into_any_element(),
         };
         root.child(
             col()
-                .size_full()
+                .flex_1()
+                .min_h_0()
                 .p_3()
                 .child(content)
                 .when_some(self.busy, |view, busy| {

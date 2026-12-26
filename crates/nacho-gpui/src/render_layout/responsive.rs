@@ -262,6 +262,8 @@ impl Viewport {
     }
 }
 
+type SessionAction = Box<dyn Fn(crate::theme::NachoPalette) -> AnyElement>;
+
 #[derive(Default)]
 pub struct PaneState {
     insets: Edges<Pixels>,
@@ -273,7 +275,7 @@ pub struct PaneState {
     primary: Option<String>,
     selection: Option<String>,
     drawer_origin: Option<String>,
-    pub(crate) session_action: Option<Box<dyn Fn(crate::theme::NachoPalette) -> AnyElement>>,
+    pub(crate) session_actions: Vec<SessionAction>,
 }
 
 #[derive(Clone, Copy)]
