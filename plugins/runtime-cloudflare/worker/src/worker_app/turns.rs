@@ -178,7 +178,13 @@ impl TurnHost {
             return json_response(&json!({"error":"turn_busy"}), 409);
         };
         let stream = if endpoint.ends_with("/stream") {
-            Some(sse_response(self.hub.open(&turn.session_id), None)?)
+            let initial = self
+                .queue
+                .list(&turn.session_id)
+                .ok()
+                .map(|list| json!(list));
+            let rx = self.hub.open_with_followups(&turn.session_id, initial);
+            Some(sse_response(rx, None)?)
         } else {
             None
         };

@@ -523,7 +523,7 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
                 "pool_revisions_v1", "boat_inventory_v1", "pool_busy_v1",
                 "account_sync_v1", "account_watch_v1", "turn_watch_v1",
                 "cloud_updates_v1", "git_smart_http_v1", "cloud_decisions_v1",
-                "integration_settings_v1", "device_ui_v1"
+                "integration_settings_v1", "device_ui_v1", "followups_push_v1"
             ],
             "worker_api": WORKER_API_VERSION,
             "release": release(),
@@ -874,14 +874,15 @@ impl NachoSessionDo {
     ) -> Result<Option<Response>, KernelError> {
         match (req.method().as_ref(), endpoint) {
             ("GET", "turn/stream") => {
-                let rx = self.hub.attach(session_id);
-                let idle = if rx.is_none() && self.role == Role::Session {
+                let idle = if self.role == Role::Session {
                     self.ensure_fast_tables(&self.turns.sql())?;
-                    Some(self.turns.queue.list(session_id)?)
+                    let list = self.turns.queue.list(session_id)?;
+                    self.hub.seed_followups(session_id, json!(list));
+                    Some(list)
                 } else {
                     None
                 };
-                turns::sse_response(rx, idle).map(Some)
+                turns::sse_response(self.hub.attach(session_id), idle).map(Some)
             }
             ("GET", "events") => Ok(Some(self.fast_events(session_id, req)?)),
             ("GET", "turn/status") => self.fast_turn_status(session_id, req),

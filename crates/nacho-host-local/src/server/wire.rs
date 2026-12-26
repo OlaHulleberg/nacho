@@ -32,10 +32,12 @@ impl Wire {
         )
     }
 
+    #[cfg(feature = "desktop")]
     pub(crate) fn input_closed(&self) {
         self.connection.input_closed();
     }
 
+    #[cfg(feature = "desktop")]
     pub(crate) fn idle(&self) -> bool {
         self.tasks.is_empty()
     }

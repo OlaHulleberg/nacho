@@ -1,6 +1,8 @@
+#[cfg(feature = "desktop")]
 pub mod acp_stdio;
 mod auth;
 pub mod capabilities;
+#[cfg(feature = "desktop")]
 pub mod client;
 pub mod diagnostics;
 pub mod files;
@@ -11,17 +13,24 @@ mod ui_client;
 pub mod wasm;
 mod web;
 
+#[cfg(feature = "desktop")]
 pub use acp_stdio::{ACP_PROTOCOL_VERSION, serve_stdio, serve_stdio_lines};
+#[cfg(feature = "desktop")]
+pub use capabilities::LocalWorkspacePlugin;
 pub use capabilities::{
-    KernelControlPlugin, LocalEnvPlugin, LocalHttpPlugin, LocalWasmExecPlugin,
-    LocalWorkspacePlugin, SqliteStoragePlugin,
+    KernelControlPlugin, LocalEnvPlugin, LocalHttpPlugin, LocalWasmExecPlugin, SqliteStoragePlugin,
 };
 pub use diagnostics::{DiagnosticLogLayer, default_log_path, init_tracing, init_tracing_default};
 pub use files::default_file_staging_dir;
+#[cfg(feature = "mobile")]
+pub use server::boot_cloud_kernel;
+#[cfg(feature = "desktop")]
 pub use server::{
     FileStoreDirs, HostBootOverrides, boot_full_kernel, boot_full_kernel_with_options,
-    boot_full_kernel_with_overrides, boot_full_kernel_with_policy, build_router,
-    build_router_with_staging_dir, build_router_with_token, default_host_dispatch_policy,
-    dispatch_ui_action, serve, serve_with_token,
+    boot_full_kernel_with_overrides, boot_full_kernel_with_policy,
 };
-pub use wasm::WasmtimeLoader;
+pub use server::{
+    build_router, build_router_with_staging_dir, build_router_with_token,
+    default_host_dispatch_policy, dispatch_ui_action, serve, serve_with_token,
+};
+pub use wasm::{WasmTargetMode, WasmtimeLoader};

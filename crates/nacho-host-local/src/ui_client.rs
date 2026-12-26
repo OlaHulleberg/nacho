@@ -1,5 +1,6 @@
 use axum::http::HeaderMap;
 use nacho_contracts::ui::{UiClientContext, UiClientRequest, UiUpdateReq};
+#[cfg(feature = "desktop")]
 use reqwest::RequestBuilder;
 
 const HEADER: &str = "x-nacho-ui-client";
@@ -40,6 +41,7 @@ pub(crate) fn from_headers(headers: &HeaderMap) -> Option<UiClientContext> {
     serde_json::from_str(raw).ok().filter(valid)
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn with_header(
     request: RequestBuilder,
     client: Option<&UiClientContext>,
