@@ -867,6 +867,7 @@ fn proxy_only_receives_speed_from_the_selected_models_catalog() -> Result<(), Ho
             &host, "http", "demo-cli", &catalog,
         ))?;
         let mut req = sample_turn();
+        req.model_config.provider = "acp:demo-cli".into();
         req.model_config.model = model.into();
         req.model_config.service_tier = Some("priority".into());
         block_on(api::dispatch(
