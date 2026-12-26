@@ -94,28 +94,22 @@ pub(super) fn finish(
     items: &mut Vec<UiNode>,
     turn: &[SessionEvent],
     end: Option<&SessionEvent>,
-    reply_at: Option<usize>,
     settled: bool,
 ) {
     let Some(start) = turn.first().filter(|e| e.kind == "user_message") else {
         return;
     };
-    let count = end.and(reply_at).unwrap_or(items.len());
-    if count == 0 {
+    if items.is_empty() {
         return;
     }
     let id = format!("turn-work-{}-{}", start.session_id, start.seq);
     if !settled {
-        mark_steps(&mut items[..count], &id);
+        mark_steps(items, &id);
         return;
     }
     let Some(end) = end.filter(|_| !super::has_active_tool(items)) else {
         return;
     };
-    let Some(at) = reply_at.filter(|at| *at > 0 && *at < items.len()) else {
-        return;
-    };
-    let reply = items.split_off(at);
     let work = UiNode::Collapsible {
         id,
         title: elapsed(start, end).map_or_else(
@@ -137,7 +131,6 @@ pub(super) fn finish(
         )
     });
     items.push(timestamps::group(start, activity, work));
-    items.extend(reply);
 }
 
 fn mark_steps(steps: &mut [UiNode], id: &str) {

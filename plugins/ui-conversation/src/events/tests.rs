@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
+mod spawns;
+
 use super::*;
 
 fn event(seq: u64, kind: &str, payload: Value) -> SessionEvent {
@@ -12,6 +14,10 @@ fn event(seq: u64, kind: &str, payload: Value) -> SessionEvent {
 }
 
 fn render(events: &[SessionEvent], running: bool) -> String {
+    render_expanded(events, running, &BTreeSet::new())
+}
+
+fn render_expanded(events: &[SessionEvent], running: bool, expanded: &BTreeSet<String>) -> String {
     let providers = ProvidersView {
         state: crate::providers::fallback(),
         voice: Default::default(),
@@ -21,7 +27,7 @@ fn render(events: &[SessionEvent], running: bool) -> String {
     };
     let sub = SubagentsInput {
         tasks: &[],
-        expanded: &BTreeSet::new(),
+        expanded,
         now_ms: 1000,
     };
     let history = build_history(events, &BTreeMap::new(), &providers, sub, running);

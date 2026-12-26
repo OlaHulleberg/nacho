@@ -14,8 +14,8 @@ use nacho_contracts::ui::{
 };
 use serde_json::{Value, json};
 
-use super::ToolIndex;
 use super::tools::{is_ok, tool_name};
+use super::{ToolIndex, launched_threads};
 use crate::host::{Host, HostError, call_json, call_void};
 use crate::manifest::{ID, SERVICE};
 use crate::nodes;
@@ -44,9 +44,9 @@ const TIMER_STATE: nacho_sdk::ephemeral::Ephemeral =
 const TIMER_ARMED_KEY: &str = "timer_armed";
 
 pub(crate) struct GroupPlan {
-    pub(crate) groups: Vec<SubagentGroup>,
+    pub(super) groups: BTreeMap<u64, SubagentGroup>,
     completions: BTreeMap<u64, TaskView>,
-    pub(crate) first_seq: BTreeMap<u64, usize>,
+    pub(super) launches: BTreeMap<u64, Vec<launched_threads::Launch>>,
     pub(crate) hidden_seqs: BTreeSet<u64>,
     pub(crate) expanded: BTreeSet<String>,
 }
@@ -64,6 +64,7 @@ struct Candidate {
 
 #[derive(Default)]
 struct TurnBucket {
+    launches: Vec<launched_threads::Launch>,
     candidates: Vec<Candidate>,
     capability_seqs: Vec<u64>,
 }
@@ -79,9 +80,9 @@ impl GroupPlan {
         let by_id = build_task_map(events, tasks, &mut completions);
         let by_turn = collect_candidates(events, tools, &by_id);
         let mut plan = Self {
-            groups: Vec::new(),
+            groups: BTreeMap::new(),
             completions,
-            first_seq: BTreeMap::new(),
+            launches: BTreeMap::new(),
             hidden_seqs: BTreeSet::new(),
             expanded: expanded.clone(),
         };
@@ -97,6 +98,11 @@ impl GroupPlan {
     }
 
     fn push_group(&mut self, bucket: TurnBucket) {
+        if let Some(first) = bucket.launches.first() {
+            self.hidden_seqs
+                .extend(bucket.launches.iter().map(|launch| launch.seq));
+            self.launches.insert(first.seq, bucket.launches);
+        }
         let Some(first) = bucket.candidates.first() else {
             return;
         };
@@ -116,9 +122,7 @@ impl GroupPlan {
         for seq in bucket.capability_seqs {
             self.hidden_seqs.insert(seq);
         }
-        let index = self.groups.len();
-        self.first_seq.insert(first_seq, index);
-        self.groups.push(SubagentGroup { key, tasks });
+        self.groups.insert(first_seq, SubagentGroup { key, tasks });
     }
 }
 
@@ -186,6 +190,11 @@ fn collect_candidates(
                 by_turn.entry(turn).or_default().capability_seqs.push(event.seq);
             }
             continue;
+        }
+        if name == "launch_thread"
+            && let Some(launch) = launched_threads::Launch::resolve(event, tools)
+        {
+            by_turn.entry(turn).or_default().launches.push(launch);
         }
         if name != "delegate_task" {
             continue;
@@ -357,13 +366,7 @@ pub(crate) fn card(
         NodeStyle {
             axis: Axis::Vertical,
             key: Some(format!("{}-card", group.key)),
-            action_preview: Some(Box::new(nacho_contracts::ui::ActionPreview::Disclosure {
-                on: nacho_contracts::ui::ActionMatch {
-                    service: SERVICE.into(),
-                    action_id: "toggle_subagents_group".into(),
-                },
-                expanded,
-            })),
+            action_preview: disclosure(expanded),
             gap: Some(6),
             padding_y: Some(2),
             ..NodeStyle::default()
@@ -408,8 +411,22 @@ fn header_row(
         14,
         UiTone::Muted,
     ));
+    header(&group.key, vec![left, nodes::row(8, right_children)])
+}
+
+pub(super) fn disclosure(expanded: bool) -> Option<Box<nacho_contracts::ui::ActionPreview>> {
+    Some(Box::new(nacho_contracts::ui::ActionPreview::Disclosure {
+        on: nacho_contracts::ui::ActionMatch {
+            service: SERVICE.into(),
+            action_id: "toggle_subagents_group".into(),
+        },
+        expanded,
+    }))
+}
+
+pub(super) fn header(key: &str, children: Vec<UiNode>) -> UiNode {
     UiNode::Clickable {
-        id: group.key.clone(),
+        id: key.into(),
         style: NodeStyle {
             axis: Axis::Horizontal,
             align: Some(Align::Center),
@@ -424,8 +441,8 @@ fn header_row(
         service: SERVICE.to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "toggle_subagents_group".to_owned(),
-        payload: json!({ "key": &group.key }),
-        children: vec![left, nodes::row(8, right_children)],
+        payload: json!({ "key": key }),
+        children,
         context_menu: Vec::new(),
     }
 }
@@ -694,7 +711,7 @@ fn state_label(state: WorkState) -> &'static str {
     }
 }
 
-fn sanitize_single_line(text: &str, max_chars: usize) -> String {
+pub(super) fn sanitize_single_line(text: &str, max_chars: usize) -> String {
     let cleaned: String = text
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
@@ -707,7 +724,7 @@ fn sanitize_single_line(text: &str, max_chars: usize) -> String {
     format!("{prefix}…")
 }
 
-fn bold_truncated(value: String, tone: UiTone) -> UiNode {
+pub(super) fn bold_truncated(value: String, tone: UiTone) -> UiNode {
     UiNode::RichText {
         value,
         size: TextSize::Sm,
@@ -721,14 +738,14 @@ fn bold_truncated(value: String, tone: UiTone) -> UiNode {
     }
 }
 
-fn muted_mono(value: String) -> UiNode {
+pub(super) fn muted_mono(value: String) -> UiNode {
     UiNode::RichText {
         value,
         size: TextSize::Xs,
         tone: UiTone::Muted,
         bold: false,
         mono: true,
-        truncate: false,
+        truncate: true,
         color: None,
         size_px: None,
         weight: None,
