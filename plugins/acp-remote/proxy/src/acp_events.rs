@@ -242,8 +242,14 @@ impl AcpEvents {
     }
 
     fn usage_update(&mut self, tx: &Events, u: &Value) {
+        let previous = (self.used, self.window);
         self.used = u["used"].as_u64().or(self.used);
         self.window = u["size"].as_u64().or(self.window);
+        if let Some(used) = self.used
+            && previous != (self.used, self.window)
+        {
+            turn::context(tx, used, self.window);
+        }
         if u["cost"]["currency"]
             .as_str()
             .unwrap_or("USD")

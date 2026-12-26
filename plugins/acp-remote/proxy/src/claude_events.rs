@@ -61,7 +61,7 @@ impl ClaudeEvents {
 
     fn stream(&mut self, tx: &Events, parent: &str, e: &Value) {
         if e["type"] == "message_start" {
-            self.context(parent, &e["message"]);
+            self.context(tx, parent, &e["message"]);
             self.serial += 1;
             let id = e["message"]["id"]
                 .as_str()
@@ -162,15 +162,16 @@ impl ClaudeEvents {
         }
     }
 
-    fn context(&mut self, parent: &str, msg: &Value) {
+    fn context(&mut self, tx: &Events, parent: &str, msg: &Value) {
         if !parent.is_empty() {
             return;
         }
         let used = counters(&msg["usage"])["input_tokens"]
             .as_u64()
             .unwrap_or_default();
-        if used > 0 {
+        if used > 0 && self.used != Some(used) {
             self.used = Some(used);
+            turn::context(tx, used, None);
         }
     }
 
@@ -182,7 +183,7 @@ impl ClaudeEvents {
         }
         self.revise(tx, parent, v);
         let msg = &v["message"];
-        self.context(parent, msg);
+        self.context(tx, parent, msg);
         self.serial += 1;
         let fallback = format!("full-{}", self.serial);
         let id = msg["id"]

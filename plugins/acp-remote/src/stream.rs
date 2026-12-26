@@ -201,18 +201,17 @@ async fn handle_sse_value<H: Host>(
             acc.prompt_tokens = None;
             Ok(None)
         }
+        Some("context_updated") => {
+            record_context(acc, value, value["prompt_tokens"].as_u64());
+            Ok(None)
+        }
         Some("usage") => {
             record_context_usage(value, acc);
             emit_usage(host, ctx, value).await;
             Ok(None)
         }
         Some("rate_limits") => {
-            if let Some(raw_windows) = value.get("windows")
-                && let Ok(windows) =
-                    serde_json::from_value::<Vec<UsageLimitWindow>>(raw_windows.clone())
-            {
-                usage::record_passive_limits(host, ctx.host_id, ctx.harness_id, windows).await;
-            }
+            record_rate_limits(host, ctx, value).await;
             Ok(None)
         }
         Some("done" | "error") if value["stop_reason"].is_string() || value["type"] == "done" => {
@@ -245,6 +244,14 @@ fn terminal(value: &Value, acc: &mut SseAccum) -> (Option<String>, Option<String
     (answer, ext_id)
 }
 
+async fn record_rate_limits<H: Host>(host: &H, ctx: &SseContext<'_>, value: &Value) {
+    if let Some(raw_windows) = value.get("windows")
+        && let Ok(windows) = serde_json::from_value::<Vec<UsageLimitWindow>>(raw_windows.clone())
+    {
+        usage::record_passive_limits(host, ctx.host_id, ctx.harness_id, windows).await;
+    }
+}
+
 async fn emit_usage<H: Host>(host: &H, ctx: &SseContext<'_>, value: &Value) {
     match crate::usage_delta::records(host, ctx, value).await {
         Ok(records) => {
@@ -269,6 +276,7 @@ async fn project_frame<H: Host>(host: &H, ctx: &SseContext<'_>, frame: &Value) {
         emit_best_effort(host, topics::AGENT_INPUT_DELIVERY, receipt).await;
     } else if let Some(
         kind @ ("assistant_message"
+        | "context_updated"
         | "reasoning_summary"
         | "agent_activity"
         | "tool_call"
@@ -356,19 +364,15 @@ fn record_context_usage(value: &Value, acc: &mut SseAccum) {
                 input.saturating_add(cached).saturating_add(cache_write)
             };
             (total > 0).then_some(total)
-        })
-        .and_then(|v| u32::try_from(v).ok());
-    if prompt.is_some() {
-        acc.prompt_tokens = prompt;
-    }
-    let window = value
-        .get("context_window")
-        .and_then(Value::as_u64)
-        .filter(|&v| v > 0)
-        .and_then(|v| u32::try_from(v).ok());
-    if window.is_some() {
-        acc.context_window = window;
-    }
+        });
+    record_context(acc, value, prompt);
+}
+
+fn record_context(acc: &mut SseAccum, value: &Value, tokens: Option<u64>) {
+    let window = value["context_window"].as_u64();
+    let positive = |n| u32::try_from(n).ok().filter(|&v| v > 0);
+    acc.prompt_tokens = tokens.and_then(positive).or(acc.prompt_tokens);
+    acc.context_window = window.and_then(positive).or(acc.context_window);
 }
 
 async fn emit_usage_record<H: Host>(host: &H, ctx: &SseContext<'_>, value: &Value) {

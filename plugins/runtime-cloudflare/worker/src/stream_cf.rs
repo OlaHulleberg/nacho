@@ -12,6 +12,22 @@ pub use bridge::CfStreamBridgePlugin;
 #[cfg(test)]
 mod tests;
 
+pub fn proxy_event_kind(value: &Value) -> Option<&str> {
+    match value["event_kind"].as_str()? {
+        kind @ ("assistant_message"
+        | "context_updated"
+        | "reasoning_summary"
+        | "agent_activity"
+        | "tool_call"
+        | "tool_update"
+        | "tool_result"
+        | "compacted"
+        | "compaction_failed"
+        | "compaction_cancelled") => Some(kind),
+        _ => None,
+    }
+}
+
 const CAPACITY: usize = 256;
 const MAX_EXEC_BYTES: usize = 16_384;
 pub type SseChunk = Result<Vec<u8>, worker::Error>;

@@ -211,7 +211,7 @@ impl Forwarder {
             let persist = (first && draft.started)
                 || matches!(
                     frame["type"].as_str(),
-                    Some("input_delivery" | "assistant_segment" | "usage")
+                    Some("input_delivery" | "assistant_segment" | "usage" | "context_updated")
                 );
             dirty = self.operation.is_some();
             self.forward(&tx, frame);
@@ -287,7 +287,9 @@ impl Forwarder {
                 frame["event_kind"] = json!("assistant_message");
             }
             Some("activity") => frame["event_kind"] = json!("agent_activity"),
-            Some("compacted" | "compaction_failed" | "compaction_cancelled") => {
+            Some(
+                "context_updated" | "compacted" | "compaction_failed" | "compaction_cancelled",
+            ) => {
                 frame["event_kind"] = frame["type"].clone();
             }
             Some("tool_call" | "tool_update" | "tool_result") => {

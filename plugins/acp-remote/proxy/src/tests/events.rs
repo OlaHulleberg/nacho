@@ -764,3 +764,97 @@ fn bound_mcp_wrapper_calls_are_classified_as_session_mcp() {
     assert!(crate::replay::is_bound_tool(&nacho_resources, "nacho"));
     assert!(!crate::replay::is_bound_tool(&external_mcp, "nacho"));
 }
+
+fn contexts(f: impl FnOnce(&Events)) -> Vec<(u64, Option<u64>)> {
+    capture(f)
+        .iter()
+        .filter(|v| v["type"] == "context_updated")
+        .map(|v| {
+            (
+                v["prompt_tokens"].as_u64().unwrap(),
+                v["context_window"].as_u64(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn acp_cost_and_repeated_usage_do_not_repeat_context() {
+    let updates = contexts(|tx| {
+        let mut events = AcpEvents::default();
+        for mut update in [
+            json!({"used":10}),
+            json!({"size":100}),
+            json!({"used":10}),
+            json!({"cost":{"amount":0.5}}),
+        ] {
+            update["sessionUpdate"] = json!("usage_update");
+            events.observe(
+                tx,
+                "s",
+                &json!({"method":"session/update","params":{"sessionId":"s","update":update}}),
+            );
+        }
+    });
+    assert_eq!(updates, [(10, None), (10, Some(100))]);
+}
+
+#[test]
+fn claude_full_message_does_not_repeat_stream_context() {
+    let updates = contexts(|tx| {
+        let mut events = ClaudeEvents::default();
+        let message = json!({"id":"m","usage":{"input_tokens":5,"cache_read_input_tokens":7}});
+        events.observe(
+            tx,
+            &json!({"type":"stream_event","event":{"type":"message_start","message":message}}),
+        );
+        events.observe(tx, &json!({"type":"assistant","message":message}));
+        events.observe(
+            tx,
+            &json!({"type":"assistant","message":{"id":"n","usage":{"input_tokens":14}}}),
+        );
+    });
+    assert_eq!(updates, [(12, None), (14, None)]);
+}
+
+#[test]
+fn codex_reports_last_context_not_session_totals() {
+    let updates = contexts(|tx| {
+        let mut events = CodexEvents::default();
+        for last in [
+            json!({"totalTokens":12,"inputTokens":10}),
+            json!({"totalTokens":12}),
+            json!({"input_tokens":15}),
+        ] {
+            events.observe(
+                tx,
+                &json!({"method":"thread/tokenUsage/updated","params":{"tokenUsage":{
+                "last":last,"total":{"totalTokens":400},"modelContextWindow":100}}}),
+            );
+        }
+    });
+    assert_eq!(updates, [(12, Some(100)), (15, Some(100))]);
+}
+
+#[test]
+fn vibe_context_retains_window_across_sparse_stats() {
+    use crate::vibe_events::{Projection, Session};
+    let updates = contexts(|tx| {
+        let mut session = Session::default();
+        session.adopt(&json!({"session":{"id":"s","contextUsage":{"totalTokens":7}}}));
+        let mut events = Projection::new(session, "t");
+        let mut steering = crate::steering::Steering::detached(tx);
+        for params in [
+            json!({"contextWindow":100,"stats":{}}),
+            json!({"stats":{"contextTokens":7}}),
+            json!({"stats":{"contextTokens":12}}),
+        ] {
+            events.observe(
+                tx,
+                &json!({"method":"session/statsUpdated","params":params}),
+                &mut steering,
+            );
+        }
+    });
+    assert_eq!(updates, [(7, Some(100)), (12, Some(100))]);
+}

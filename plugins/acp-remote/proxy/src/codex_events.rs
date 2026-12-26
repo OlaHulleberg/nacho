@@ -90,12 +90,21 @@ impl CodexEvents {
                 self.transcript
                     .tool(tx, id, json!({"progress":p["message"]}))
             }
-            "thread/tokenUsage/updated" => self.tokens = p.clone(),
+            "thread/tokenUsage/updated" => self.update_tokens(tx, p),
             "account/rateLimits/updated" => rate_limits(tx, p),
             "error" => self.error(tx, p),
             _ => activity(tx, method, p),
         }
         false
+    }
+
+    fn update_tokens(&mut self, tx: &Events, p: &Value) {
+        if let Some((used, window)) = context_snapshot(p)
+            && context_snapshot(&self.tokens) != Some((used, window))
+        {
+            turn::context(tx, used, window);
+        }
+        self.tokens = p.clone();
     }
 
     fn error(&mut self, tx: &Events, p: &Value) {
@@ -429,6 +438,20 @@ fn counters(v: &Value) -> Value {
         "reasoning_tokens":reasoning})
 }
 
+fn context_snapshot(p: &Value) -> Option<(u64, Option<u64>)> {
+    let usage = p.get("tokenUsage").unwrap_or(p);
+    let last = usage.get("last").or_else(|| p.get("usage")).unwrap_or(p);
+    let used = last["totalTokens"]
+        .as_u64()
+        .or_else(|| last["inputTokens"].as_u64())
+        .or_else(|| last["input_tokens"].as_u64())?;
+    let window = usage["modelContextWindow"]
+        .as_u64()
+        .or_else(|| p["contextWindow"].as_u64())
+        .or_else(|| p["context_window"].as_u64());
+    Some((used, window))
+}
+
 fn emit_usage(tx: &Events, thread: &str, p: &Value, baseline: Value) {
     if p.is_null() {
         return;
@@ -444,16 +467,10 @@ fn emit_usage(tx: &Events, thread: &str, p: &Value, baseline: Value) {
         frame["last"] = last.clone();
     }
     frame["external_session_id"] = json!(thread);
-    frame["context_used"] = usage["last"]
-        .get("totalTokens")
-        .unwrap_or(&last["input_tokens"])
-        .clone();
-    frame["context_window"] = usage
-        .get("modelContextWindow")
-        .or_else(|| p.get("contextWindow"))
-        .or_else(|| p.get("context_window"))
-        .cloned()
-        .unwrap_or_default();
+    if let Some((used, window)) = context_snapshot(p) {
+        frame["context_used"] = json!(used);
+        frame["context_window"] = json!(window);
+    }
     frame["type"] = json!("usage");
     let _ = tx.send(frame);
 }
