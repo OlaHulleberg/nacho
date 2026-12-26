@@ -1,0 +1,75 @@
+use super::*;
+
+fn remote() -> (FakeHost, Value, Value) {
+    let mut host = FakeHost::default();
+    register(
+        &host,
+        target(
+            "remote",
+            "echo",
+            "service.runtime.echo",
+            50,
+            RuntimeReadiness::Ready,
+        ),
+    );
+    let image = json!({"id":"i","name":"i.png","size_bytes":2,"mime_type":"image/png"});
+    let zip =
+        json!({"id":"z","name":"z.zip","size_bytes":2,"mime_type":"application/octet-stream"});
+    for mut file in [image.clone(), zip.clone()] {
+        file["scope_id"] = json!("s");
+        file["created_at_ms"] = json!(0);
+        host.files.insert(file["id"].as_str().unwrap().into(), file);
+    }
+    (host, image, zip)
+}
+
+#[test]
+fn remote_turn_keeps_non_inline_references_for_transport() {
+    let (host, image, zip) = remote();
+    let mut input = json!({
+        "session_id":"s", "prompt":"inspect", "model_config":{"provider":"p","model":"m"},
+        "attachments":[image,zip]
+    });
+    let result = ok(&host, "run_turn", input.clone());
+    assert_eq!(result["attachments"], json!([zip]));
+    assert_eq!(result["images"][0]["data_base64"], "/wA=");
+    input["supports_vision"] = json!(false);
+    assert_eq!(ok(&host, "run_turn", input.clone()), input);
+    let steer = json!({"session_id":"s","content":"read","attachments":[image,zip]});
+    assert_eq!(ok(&host, "steer", steer.clone()), steer);
+    for op in ["add", "edit"] {
+        let apply = json!({"session_id":"s","op":{"op":op,"attachments":[image,zip]}});
+        assert_eq!(ok(&host, "followups_apply", apply.clone()), apply);
+    }
+}
+
+#[test]
+fn remote_cannot_forward_foreign_or_forged_references() {
+    let (host, _, mut zip) = remote();
+    let send = |session: &str, file: &Value| {
+        call(
+            &host,
+            "steer",
+            json!({
+                "session_id":session,"content":"","attachments":[file]
+            }),
+        )
+    };
+    assert_eq!(send("other", &zip).unwrap_err().code, "invalid_attachment");
+    zip["size_bytes"] = json!(42);
+    assert_eq!(send("s", &zip).unwrap_err().code, "invalid_attachment");
+    zip["id"] = json!("missing");
+    assert!(send("s", &zip).is_err());
+}
+
+#[test]
+fn vision_limit_keeps_the_overflow_image_for_staging() {
+    use nacho_contracts::file_store::MAX_INLINE_IMAGES;
+    let (host, image, _) = remote();
+    let inline = json!({"id":"other","name":"other.png","mime_type":"image/png","size_bytes":2,"data_base64":"/wA="});
+    let input = json!({
+        "session_id":"s","prompt":"read","model_config":{"provider":"p","model":"m"},
+        "images":vec![inline; MAX_INLINE_IMAGES],"attachments":[image]
+    });
+    assert_eq!(ok(&host, "run_turn", input.clone()), input);
+}

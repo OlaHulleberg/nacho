@@ -735,6 +735,9 @@ impl NachoSessionDo {
         if let Some(id) = id
             && self.owns_name(&id)
         {
+            if method == "delete_session" {
+                crate::input_files::clear_root(&self.env, &self.state.id().to_string()).await?;
+            }
             self.index_thread(&id, method == "delete_session");
         }
         payload_response(output)
@@ -1387,6 +1390,16 @@ impl NachoSessionDo {
         match endpoint {
             "turn" | "turn/stream" | "resume" | "resume/stream" => {
                 self.turns.start_turn(kernel, session_id, endpoint, req).await
+            }
+            "attachments" if self.role == Role::Session => {
+                let part: crate::attachment_upload::UploadPart = read_json(req).await?;
+                let logical = turns::resolve_logical(kernel, session_id, &part.session_id).await?;
+                if logical != part.session_id {
+                    return json_response(&json!({"error":"invalid_session"}), 400);
+                }
+                let owner = self.state.id().to_string();
+                let receipt = crate::input_files::stage(&self.env, &owner, part).await?;
+                json_response(&receipt, 200)
             }
             "compute/sleep" => self.compute_sleep(kernel, session_id).await,
             "mcp" => self.handle_mcp(kernel, session_id, req).await,

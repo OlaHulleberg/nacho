@@ -6,6 +6,10 @@ mod profile_sync;
 mod api;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod archive;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod attachment_upload;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod input_files;
 #[cfg(feature = "native")]
 mod cache;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]

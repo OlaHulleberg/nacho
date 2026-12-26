@@ -27,6 +27,7 @@ use nacho_contracts::tools::{
 use nacho_contracts::topics;
 use serde_json::{Value, json};
 
+mod attachments;
 mod auto_compact_tests;
 mod compact_tests;
 mod compaction_expiry;

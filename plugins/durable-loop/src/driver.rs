@@ -202,7 +202,7 @@ async fn start_admitted_turn(
         request.supports_vision.unwrap_or(true),
         &mut request.images,
     )
-    .await;
+    .await?;
     let original_prompt = request.prompt;
     request.prompt = attachments::append_attachment_suffix(&original_prompt, &suffix);
     let mut checkpoint = machine::new_turn(previous, &request);

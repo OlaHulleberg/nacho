@@ -2,12 +2,12 @@ use nacho_contracts::file_store::{AttachmentRef, ReadBytesRes, ResolveForSession
 use nacho_contracts::llm::ImageAttachment;
 
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
-use nacho_contracts::file_store::{ReadBytesReq, ResolveForSessionReq};
+use nacho_contracts::file_store::ResolveForSessionReq;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 use nacho_contracts::services;
 
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
-use crate::host::{Host, call_json};
+use crate::host::{Host, HostError, call_json};
 
 pub use nacho_contracts::file_store::{MAX_INLINE_IMAGE_BYTES, MAX_INLINE_IMAGES};
 
@@ -66,10 +66,7 @@ pub fn resolve_turn_attachments(
     items: &[ResolvedAttachmentInput],
     supports_vision: bool,
     existing_images: usize,
-) -> (String, Vec<ImageAttachment>) {
-    if items.is_empty() {
-        return (String::new(), Vec::new());
-    }
+) -> Result<(String, Vec<ImageAttachment>), String> {
     let mut entries = Vec::new();
     let mut images = Vec::new();
     for item in items {
@@ -77,31 +74,27 @@ pub fn resolve_turn_attachments(
             images.push(image);
             continue;
         }
-        entries.push(attachment_entry(item));
+        entries.push(attachment_entry(item)?);
     }
     let suffix = if entries.is_empty() {
         String::new()
     } else {
         format!("[Attachments: {}]", entries.join(", "))
     };
-    (suffix, images)
+    Ok((suffix, images))
 }
 
-fn attachment_entry(item: &ResolvedAttachmentInput) -> String {
+fn attachment_entry(item: &ResolvedAttachmentInput) -> Result<String, String> {
     let attachment = &item.attachment;
     let size = format_file_size(attachment.size_bytes);
     let session_path = item
         .resolved
         .as_ref()
+        .filter(|res| res.size_bytes == attachment.size_bytes && res.name == attachment.name)
         .and_then(|res| res.session_path.as_deref())
-        .filter(|path| !path.trim().is_empty());
-    match session_path {
-        Some(path) => format!("{path} ({size}, {})", attachment.mime_type),
-        None => format!(
-            "{} (id: {}, {size}, {})",
-            attachment.name, attachment.id, attachment.mime_type
-        ),
-    }
+        .filter(|path| !path.trim().is_empty())
+        .ok_or_else(|| format!("No matching session file for {}", attachment.name))?;
+    Ok(format!("{session_path} ({size}, {})", attachment.mime_type))
 }
 
 fn inline_image(
@@ -135,16 +128,17 @@ pub(crate) async fn resolve<H: Host>(
     attachments: &[AttachmentRef],
     supports_vision: bool,
     images: &mut Vec<ImageAttachment>,
-) -> String {
+) -> Result<String, HostError> {
     let mut items = Vec::with_capacity(attachments.len());
     let mut planned_images = images.len();
     for attachment in attachments {
         let bytes = if needs_inline_image_bytes(attachment, supports_vision, planned_images) {
-            read_one(host, &attachment.id).await.filter(|b| {
-                b.size_bytes > 0
-                    && b.size_bytes <= MAX_INLINE_IMAGE_BYTES
-                    && !b.bytes_base64.is_empty()
-            })
+            read_one(host, session_id, &attachment.id)
+                .await
+                .filter(|b| {
+                    b.size_bytes == attachment.size_bytes
+                        && b.bytes_base64.len() as u64 == b.size_bytes.div_ceil(3) * 4
+                })
         } else {
             None
         };
@@ -152,7 +146,7 @@ pub(crate) async fn resolve<H: Host>(
             planned_images += 1;
             None
         } else {
-            resolve_one(host, session_id, &attachment.id).await
+            Some(resolve_one(host, session_id, attachment).await?)
         };
         items.push(ResolvedAttachmentInput {
             attachment: attachment.clone(),
@@ -160,9 +154,10 @@ pub(crate) async fn resolve<H: Host>(
             bytes,
         });
     }
-    let (suffix, inline) = resolve_turn_attachments(&items, supports_vision, images.len());
+    let (suffix, inline) = resolve_turn_attachments(&items, supports_vision, images.len())
+        .map_err(|message| HostError::new("attachment_failed", message))?;
     images.extend(inline);
-    suffix
+    Ok(suffix)
 }
 
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
@@ -195,23 +190,29 @@ pub(crate) fn user_payload(
 async fn resolve_one<H: Host>(
     host: &H,
     session_id: &str,
-    id: &str,
-) -> Option<ResolveForSessionRes> {
+    file: &AttachmentRef,
+) -> Result<ResolveForSessionRes, HostError> {
     let req = ResolveForSessionReq {
-        id: id.to_owned(),
+        id: file.id.clone(),
         session_id: session_id.to_owned(),
     };
     call_json(host, services::FILE_STORE, "resolve_for_session", &req)
         .await
-        .ok()
+        .map_err(|error| {
+            HostError::new(
+                "attachment_failed",
+                format!("Could not resolve {}: {}", file.name, error.message),
+            )
+        })
 }
 
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
-async fn read_one<H: Host>(host: &H, id: &str) -> Option<ReadBytesRes> {
-    let req = ReadBytesReq {
-        id: id.to_owned(),
-        max_bytes: MAX_INLINE_IMAGE_BYTES,
-    };
+async fn read_one<H: Host>(host: &H, session_id: &str, id: &str) -> Option<ReadBytesRes> {
+    let req = serde_json::json!({
+        "id": id,
+        "session_id": session_id,
+        "max_bytes": MAX_INLINE_IMAGE_BYTES,
+    });
     call_json(host, services::FILE_STORE, "read_bytes", &req)
         .await
         .ok()

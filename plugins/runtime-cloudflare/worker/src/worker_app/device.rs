@@ -211,6 +211,7 @@ impl NachoSessionDo {
         )
         .await?;
         if deleted {
+            crate::input_files::clear_root(&self.env, &self.state.id().to_string()).await?;
             crate::decisions_bridge::delete_root(&self.env, id).await;
         }
         payload_response(output)
