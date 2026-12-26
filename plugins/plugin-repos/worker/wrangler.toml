@@ -8,7 +8,7 @@ routes = [
 ]
 
 [build]
-command = "(command -v worker-build >/dev/null 2>&1 || cargo install -q worker-build@^0.10) && worker-build --release"
+command = '([ "$(worker-build --version 2>/dev/null || true)" = "0.10.0" ] || cargo install -q --locked --version 0.10.0 worker-build) && worker-build --release'
 
 [observability]
 enabled = true

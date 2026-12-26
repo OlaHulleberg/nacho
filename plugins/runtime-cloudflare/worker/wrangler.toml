@@ -4,7 +4,7 @@ compatibility_date = "2026-11-01"
 compatibility_flags = ["nodejs_compat"]
 
 [build]
-command = "(command -v worker-build >/dev/null 2>&1 || cargo install -q worker-build) && worker-build --release"
+command = '([ "$(worker-build --version 2>/dev/null || true)" = "0.10.0" ] || cargo install -q --locked --version 0.10.0 worker-build) && worker-build --release'
 
 [observability]
 enabled = true
