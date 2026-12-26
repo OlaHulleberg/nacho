@@ -71,6 +71,37 @@ jobs:
           cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
           cargo test --locked
 
+  mobile-host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: 3
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the Cloud-only kernel and Pulley
+        run: cargo test --locked -p nacho-host-local --no-default-features --features mobile --lib --test cloud_kernel
+      - name: Check the mobile host on Android ARM64
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-linux-android
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          source packaging/android/env.sh
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$TOOLS/../sysroot --target=aarch64-linux-android26"
+          cargo check --locked -p nacho-host-local --no-default-features --features mobile \
+            --target aarch64-linux-android
+          cargo tree --locked -p nacho-host-local --no-default-features --features mobile \
+            --target aarch64-linux-android --edges normal --prefix none > "$RUNNER_TEMP/mobile-host-dependencies"
+          if grep -E '^(nacho-runtime-local|whisper-rs|cargo-packager-updater|agent-client-protocol|nacho-sandbox-.*|nacho-acp-harness-.*|nacho-acp-host-boat) ' "$RUNNER_TEMP/mobile-host-dependencies"; then
+            echo "Desktop capabilities must not ship in the mobile host." >&2
+            exit 1
+          fi
+
   debug:
     runs-on: ubuntu-24.04
     timeout-minutes: 60

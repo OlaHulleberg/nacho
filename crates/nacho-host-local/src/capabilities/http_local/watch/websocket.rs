@@ -14,20 +14,9 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const PING_INTERVAL: Duration = Duration::from_secs(25);
 const PONG_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn build_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-    rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|err| err.to_string())
-    .map(|builder| Arc::new(builder.with_root_certificates(roots).with_no_client_auth()))
-}
-
 fn connector() -> Result<Connector, KernelError> {
     static TLS: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
-    match TLS.get_or_init(build_tls_config) {
+    match TLS.get_or_init(tls::websocket) {
         Ok(config) => Ok(Connector::Rustls(Arc::clone(config))),
         Err(err) => Err(KernelError::plugin("http", err.clone())),
     }

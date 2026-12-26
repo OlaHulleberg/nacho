@@ -1,3 +1,4 @@
+use crate::WasmTargetMode;
 use std::collections::BTreeMap;
 
 use nacho_contracts::exec::{ExecRequest, ExecResult};
@@ -13,17 +14,24 @@ const BACKEND: &str = "local-wasm";
 const FUEL: u64 = 1_000_000;
 const MAX_OUTPUT: usize = 1 << 20;
 
-pub struct LocalWasmExecPlugin;
+pub struct LocalWasmExecPlugin {
+    mode: WasmTargetMode,
+}
 
 impl LocalWasmExecPlugin {
     pub fn new() -> Self {
-        Self
+        Self::with_target_mode(WasmTargetMode::Auto)
+    }
+
+    pub fn with_target_mode(mode: WasmTargetMode) -> Self {
+        Self { mode }
     }
 
     async fn execute(&self, input: Payload) -> Result<Payload, KernelError> {
         let request: ExecRequest = input.parse_json()?;
+        let mode = self.mode;
         let result = match request.language.as_str() {
-            "wat" | "wasm" => tokio::task::spawn_blocking(move || run_wasm(&request.code))
+            "wat" | "wasm" => tokio::task::spawn_blocking(move || run_wasm(&request.code, mode))
                 .await
                 .map_err(|e| KernelError::plugin("wasm", e.to_string()))??,
             "nacho-script" | "js" | "shell" => run_script(&request),
@@ -92,8 +100,9 @@ impl PluginInstance for LocalWasmExecPlugin {
     }
 }
 
-fn run_wasm(code: &str) -> Result<ExecResult, KernelError> {
+fn run_wasm(code: &str, mode: WasmTargetMode) -> Result<ExecResult, KernelError> {
     let mut config = Config::new();
+    mode.configure(&mut config).map_err(wasm_err)?;
     config.consume_fuel(true);
     let engine = Engine::new(&config).map_err(wasm_err)?;
     let module = Module::new(&engine, code.as_bytes()).map_err(wasm_err)?;
@@ -305,6 +314,17 @@ mod tests {
             invocation: None,
             git_handle: None,
         }
+    }
+
+    #[cfg(feature = "mobile")]
+    #[test]
+    fn pulley_executes_core_module() -> Result<(), KernelError> {
+        let result = run_wasm(
+            r#"(module (func (export "main") (result i32) i32.const 7))"#,
+            WasmTargetMode::Pulley,
+        )?;
+        assert_eq!(result.exit_code, 7);
+        Ok(())
     }
 
     #[test]

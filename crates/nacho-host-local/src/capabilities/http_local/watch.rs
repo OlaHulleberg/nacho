@@ -142,6 +142,7 @@ impl LocalHttpPlugin {
     }
 
     pub(super) fn watch(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
+        self.client()?;
         let req: HttpWatchReq = input.parse_json()?;
         let id = watch_id(caller, &req.key)?;
         let streams = lock(&self.active_turn_streams);
@@ -182,6 +183,9 @@ impl LocalHttpPlugin {
     }
 
     fn arm(&self, active: &mut Active, id: WatchId, spec: Spec, ctx: Context) {
+        let Ok(client) = self.client.clone() else {
+            return;
+        };
         let session = spec.session().map(str::to_owned);
         let previous = session
             .as_deref()
@@ -202,7 +206,6 @@ impl LocalHttpPlugin {
             let _ = old.cancel.send("superseded");
         }
         let active = Arc::downgrade(&self.watches.active);
-        let client = self.client.clone();
         tokio::spawn(async move {
             let events = transport::Events::new(ctx, &id, generation);
             let run = async {

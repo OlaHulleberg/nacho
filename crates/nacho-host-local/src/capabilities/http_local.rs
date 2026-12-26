@@ -1,6 +1,7 @@
 mod exec;
 mod replay;
 mod snapshot;
+mod tls;
 mod watch;
 use replay::Replay;
 pub(crate) use watch::WatchStage;
@@ -39,7 +40,7 @@ const CANCEL_NS: &str = "loop_cancel";
 const MAX_EXEC_STREAM_BYTES: usize = 16_384;
 
 pub struct LocalHttpPlugin {
-    client: reqwest::Client,
+    client: Result<reqwest::Client, String>,
     ctx: Mutex<Option<Context>>,
     watches: watch::Watches,
     active_turn_streams: Arc<Mutex<HashMap<String, usize>>>,
@@ -47,20 +48,34 @@ pub struct LocalHttpPlugin {
 
 impl LocalHttpPlugin {
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-            .tcp_nodelay(true)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
-            .http2_keep_alive_while_idle(true)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let client = tls::http().and_then(|builder| {
+            builder
+                .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+                .tcp_nodelay(true)
+                .pool_idle_timeout(Duration::from_secs(90))
+                .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+                .http2_keep_alive_while_idle(true)
+                .build()
+                .map_err(|err| err.to_string())
+        });
+        #[cfg(not(any(target_os = "android", feature = "mobile")))]
+        let client = client.or_else(|_| {
+            reqwest::Client::builder()
+                .build()
+                .map_err(|err| err.to_string())
+        });
         Self {
             client,
             ctx: Mutex::new(None),
             watches: watch::Watches::default(),
             active_turn_streams: Arc::default(),
         }
+    }
+
+    fn client(&self) -> Result<&reqwest::Client, KernelError> {
+        self.client
+            .as_ref()
+            .map_err(|err| KernelError::plugin("http", err.clone()))
     }
 
     fn context(&self) -> Option<Context> {
@@ -73,7 +88,7 @@ impl LocalHttpPlugin {
     async fn request(&self, input: Payload) -> Result<Payload, KernelError> {
         let request: HttpRequest = input.parse_json()?;
         let mut builder = Self::build_request(
-            &self.client,
+            self.client()?,
             &request.method,
             &request.url,
             &request.headers,
@@ -119,8 +134,13 @@ impl LocalHttpPlugin {
             "content-type".to_owned(),
             format!("multipart/form-data; boundary={boundary}"),
         );
-        let mut builder =
-            Self::build_request(&self.client, &request.method, &request.url, &headers, None)?;
+        let mut builder = Self::build_request(
+            self.client()?,
+            &request.method,
+            &request.url,
+            &headers,
+            None,
+        )?;
         builder = builder.body(body);
         if let Some(ms) = request.timeout_ms.filter(|&v| v > 0) {
             builder = builder.timeout(Duration::from_millis(ms));
@@ -169,7 +189,7 @@ impl LocalHttpPlugin {
             session_id: &req.session_id,
             protocol: &req.protocol,
             extractor: req.delta_extractor.as_ref(),
-            replay: Replay::for_stream(&self.client, &req),
+            replay: Replay::for_stream(self.client()?, &req),
             passive: false,
         };
         let tracker = stream_body(response, self.context(), &spec).await?;
@@ -191,7 +211,7 @@ impl LocalHttpPlugin {
     async fn send_stream(&self, req: &mut HttpStreamReq) -> Result<reqwest::Response, KernelError> {
         let header_timeout = stream_header_timeout(&req.protocol);
         let send_fut = Self::build_request(
-            &self.client,
+            self.client()?,
             &req.method,
             &req.url,
             &req.headers,
@@ -264,6 +284,7 @@ impl PluginInstance for LocalHttpPlugin {
         _config: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
+            self.client()?;
             ctx.provide_service(services::HTTP)?;
             ctx.subscribe(topics::PLUGIN_DEACTIVATED)?;
             *self
@@ -335,7 +356,7 @@ impl PluginInstance for LocalHttpPlugin {
                         .context()
                         .ok_or_else(|| KernelError::plugin("http", "Not mounted"))?;
                     let replay = Replay {
-                        client: &self.client,
+                        client: self.client()?,
                         request: input.parse_json()?,
                     };
                     replay.catch_up(&ctx).await?;

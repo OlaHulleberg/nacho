@@ -16,16 +16,19 @@ use nacho_contracts::{services, topics};
 use nacho_kernel::{CallClass, DispatchPolicy, Kernel, KernelError, KernelStatus, Payload};
 use rpc_acp::RpcAcpPlugin;
 use serde_json::Value;
+mod plugins;
 pub(crate) mod wire;
 use tokio::sync::mpsc;
 
 use crate::WasmtimeLoader;
 use crate::auth::WsTicketStore;
 use crate::capabilities::{
-    KernelControlPlugin, LocalAppUpdatePlugin, LocalBrowserAuthPlugin, LocalEnvPlugin,
-    LocalHttpPlugin, LocalTimerPlugin, LocalWasmExecPlugin, LocalWorkspacePlugin,
+    KernelControlPlugin, LocalEnvPlugin, LocalHttpPlugin, LocalTimerPlugin, LocalWasmExecPlugin,
     SqliteStoragePlugin,
 };
+
+#[cfg(feature = "desktop")]
+use crate::capabilities::{LocalAppUpdatePlugin, LocalBrowserAuthPlugin, LocalWorkspacePlugin};
 
 const PARSE_ERROR: i32 = -32700;
 const INTERNAL_ERROR: i32 = -32603;
@@ -161,12 +164,14 @@ pub(crate) struct AppState {
     pub(crate) file_staging_dir: PathBuf,
 }
 
+#[cfg(feature = "desktop")]
 pub async fn boot_full_kernel(
     db_path: Option<&Path>,
 ) -> Result<(Kernel, Arc<RpcAcpPlugin>), KernelError> {
     boot_full_kernel_with_options(db_path, false).await
 }
 
+#[cfg(feature = "desktop")]
 pub async fn boot_full_kernel_with_options(
     db_path: Option<&Path>,
     safe_mode: bool,
@@ -189,6 +194,7 @@ pub struct HostBootOverrides {
     pub disable_file_store: bool,
 }
 
+#[cfg(feature = "desktop")]
 pub async fn boot_full_kernel_with_policy(
     db_path: Option<&Path>,
     safe_mode: bool,
@@ -197,6 +203,7 @@ pub async fn boot_full_kernel_with_policy(
     boot_full_kernel_with_overrides(db_path, safe_mode, policy, HostBootOverrides::default()).await
 }
 
+#[cfg(feature = "desktop")]
 pub async fn boot_full_kernel_with_overrides(
     db_path: Option<&Path>,
     safe_mode: bool,
@@ -204,12 +211,79 @@ pub async fn boot_full_kernel_with_overrides(
     overrides: HostBootOverrides,
 ) -> Result<(Kernel, Arc<RpcAcpPlugin>), KernelError> {
     let loader = Arc::new(WasmtimeLoader::new(tokio::runtime::Handle::current())?);
+    boot_kernel(
+        db_path,
+        safe_mode,
+        policy,
+        Profile::Desktop(overrides),
+        loader,
+    )
+    .await
+}
+
+#[cfg(feature = "mobile")]
+pub async fn boot_cloud_kernel(
+    db_path: &Path,
+    files_dir: &Path,
+    wasm_cache_dir: &Path,
+) -> Result<(Kernel, Arc<RpcAcpPlugin>), KernelError> {
+    let loader = Arc::new(WasmtimeLoader::with_cache_dir(
+        tokio::runtime::Handle::current(),
+        Some(wasm_cache_dir.to_owned()),
+    )?);
+    let dirs = FileStoreDirs {
+        root: files_dir.to_owned(),
+        staging: files_dir.join("staging"),
+    };
+    boot_kernel(
+        Some(db_path),
+        false,
+        default_host_dispatch_policy(),
+        Profile::Cloud(dirs),
+        loader,
+    )
+    .await
+}
+
+enum Profile {
+    #[cfg(feature = "desktop")]
+    Desktop(HostBootOverrides),
+    #[cfg(feature = "mobile")]
+    Cloud(FileStoreDirs),
+}
+
+impl Profile {
+    fn into_options(self) -> (bool, HostBootOverrides) {
+        match self {
+            #[cfg(feature = "desktop")]
+            Self::Desktop(overrides) => (true, overrides),
+            #[cfg(feature = "mobile")]
+            Self::Cloud(dirs) => (
+                false,
+                HostBootOverrides {
+                    file_store_dirs: Some(dirs),
+                    ..Default::default()
+                },
+            ),
+        }
+    }
+}
+
+async fn boot_kernel(
+    db_path: Option<&Path>,
+    safe_mode: bool,
+    policy: DispatchPolicy,
+    profile: Profile,
+    loader: Arc<WasmtimeLoader>,
+) -> Result<(Kernel, Arc<RpcAcpPlugin>), KernelError> {
     let kernel = Kernel::with_loader_and_policy(
         Arc::clone(&loader) as Arc<dyn nacho_kernel::PluginLoader>,
         policy,
     );
-    let kernel_control = mount_host_capabilities(&kernel, db_path, loader, overrides).await?;
-    mount_standard_plugins(&kernel).await?;
+    let (desktop, overrides) = profile.into_options();
+    let kernel_control =
+        mount_host_capabilities(&kernel, db_path, loader, overrides, desktop).await?;
+    mount_standard_plugins(&kernel, desktop).await?;
     let rpc = Arc::new(RpcAcpPlugin::new());
     kernel
         .register_plugin(
@@ -274,6 +348,7 @@ async fn mount_host_capabilities(
     db_path: Option<&Path>,
     loader: Arc<WasmtimeLoader>,
     overrides: HostBootOverrides,
+    _desktop: bool,
 ) -> Result<Arc<KernelControlPlugin>, KernelError> {
     let storage = mount_storage(kernel, db_path).await?;
     if !overrides.disable_file_store {
@@ -297,22 +372,28 @@ async fn mount_host_capabilities(
         .env_plugin
         .unwrap_or_else(|| Arc::new(LocalEnvPlugin::new()));
     kernel.register_plugin(env_plugin, Payload::empty()).await?;
-    let workspace_plugin = overrides
-        .workspace_plugin
-        .unwrap_or_else(|| Arc::new(LocalWorkspacePlugin::new()));
-    kernel
-        .register_plugin(workspace_plugin, Payload::empty())
-        .await?;
-    kernel
-        .register_plugin(Arc::new(LocalBrowserAuthPlugin::new()), Payload::empty())
-        .await?;
+    #[cfg(feature = "desktop")]
+    if _desktop {
+        let workspace_plugin = overrides
+            .workspace_plugin
+            .unwrap_or_else(|| Arc::new(LocalWorkspacePlugin::new()));
+        kernel
+            .register_plugin(workspace_plugin, Payload::empty())
+            .await?;
+        kernel
+            .register_plugin(Arc::new(LocalBrowserAuthPlugin::new()), Payload::empty())
+            .await?;
+    }
     let timers = Arc::new(LocalTimerPlugin::new(kernel.clone()));
     kernel
         .register_plugin(timers.clone(), Payload::empty())
         .await?;
-    kernel
-        .register_plugin(Arc::new(LocalAppUpdatePlugin::new()), Payload::empty())
-        .await?;
+    #[cfg(feature = "desktop")]
+    if _desktop {
+        kernel
+            .register_plugin(Arc::new(LocalAppUpdatePlugin::new()), Payload::empty())
+            .await?;
+    }
     let kernel_control = Arc::new(KernelControlPlugin::with_loader(
         kernel.clone(),
         loader,
@@ -329,68 +410,8 @@ async fn mount_host_capabilities(
     Ok(kernel_control)
 }
 
-fn standard_plugins() -> Vec<Arc<dyn nacho_kernel::PluginInstance>> {
-    vec![
-        Arc::new(session_log::SessionLogNativePlugin::new()),
-        Arc::new(llm::LlmNativePlugin::new()),
-        Arc::new(nacho_codemode::CodeModeNativePlugin::new()),
-        Arc::new(nacho_projects::ProjectsNativePlugin::new()),
-        Arc::new(nacho_tools_core::ToolsCoreNativePlugin::new()),
-        Arc::new(nacho_web_search_exa::WebSearchExaNativePlugin::new()),
-        Arc::new(nacho_web_search_tavily::WebSearchTavilyNativePlugin::new()),
-        Arc::new(nacho_web_search::WebSearchNativePlugin::new()),
-        Arc::new(nacho_commands::CommandsNativePlugin::new()),
-        Arc::new(nacho_durable_loop::DurableLoopNativePlugin::new()),
-        Arc::new(nacho_orchestration::OrchestrationNativePlugin::new()),
-        Arc::new(nacho_automations::AutomationsNativePlugin::new()),
-        Arc::new(nacho_swarm::SwarmNativePlugin::new()),
-        Arc::new(nacho_ui_registry::UiRegistryNativePlugin::new()),
-        Arc::new(nacho_providers::ProvidersNativePlugin::new()),
-        Arc::new(nacho_voice_superwhisper::VoicePlugin::default()),
-        Arc::new(nacho_catalog_models_dev::CatalogModelsDevNativePlugin::new()),
-        Arc::new(nacho_provider_anthropic::ProviderAnthropicNativePlugin::new()),
-        Arc::new(nacho_provider_deepseek::ProviderDeepseekNativePlugin::new()),
-        Arc::new(nacho_provider_openai::ProviderOpenaiNativePlugin::new()),
-        Arc::new(nacho_provider_openrouter::ProviderOpenrouterNativePlugin::new()),
-        Arc::new(nacho_provider_gemini::ProviderGeminiNativePlugin::new()),
-        Arc::new(nacho_provider_ollama::ProviderOllamaNativePlugin::new()),
-        Arc::new(nacho_provider_alibaba_token_plan::ProviderAlibabaTokenPlanNativePlugin::new()),
-        Arc::new(nacho_provider_opencode_go::ProviderOpencodeGoNativePlugin::new()),
-        Arc::new(nacho_accounts::AccountsNativePlugin::new()),
-        Arc::new(nacho_plugin_repos::PluginReposNativePlugin::for_startup()),
-        Arc::new(nacho_plugin_devtools::PluginDevtoolsNativePlugin::new()),
-        Arc::new(nacho_runtime_registry::RuntimeRegistryNativePlugin::new()),
-        Arc::new(nacho_runtime_local::RuntimeLocalNativePlugin::new()),
-        Arc::new(nacho_ui_theme_obsidian::ThemeObsidianNativePlugin::new()),
-        Arc::new(nacho_ui_shell::ShellNativePlugin::new()),
-        Arc::new(nacho_voice_local::VoicePlugin::default()),
-        Arc::new(nacho_decisions::DecisionsNativePlugin::new()),
-        Arc::new(nacho_github::GithubNativePlugin::new()),
-        Arc::new(nacho_runtime_cloudflare::RuntimeCloudflareNativePlugin::new()),
-        Arc::new(nacho_sandbox_registry::SandboxRegistryNativePlugin::new()),
-        Arc::new(nacho_sandbox_cloudflare::SandboxCloudflareNativePlugin::new()),
-        Arc::new(nacho_sandbox_boat::SandboxBoatNativePlugin::new()),
-        Arc::new(nacho_acp_remote::AcpRemoteNativePlugin::new()),
-        Arc::new(nacho_acp_host_boat::AcpHostBoatNativePlugin::new()),
-        Arc::new(nacho_acp_harness_claude::AcpHarnessClaudePlugin::new()),
-        Arc::new(nacho_acp_harness_codex::AcpHarnessCodexPlugin::new()),
-        Arc::new(nacho_acp_harness_opencode::AcpHarnessOpencodePlugin::new()),
-        Arc::new(nacho_acp_harness_vibe::AcpHarnessVibePlugin::new()),
-        Arc::new(nacho_acp_harness_agy::AcpHarnessAgyPlugin::new()),
-        Arc::new(nacho_agents_md::AgentsMd::default()),
-        Arc::new(nacho_thread_titles::ThreadTitlesNativePlugin::new()),
-        Arc::new(nacho_ui_compute::UiComputeNativePlugin::new()),
-        Arc::new(nacho_ui_onboarding::UiOnboardingNativePlugin::new()),
-        Arc::new(nacho_ui_sidebar::SidebarNativePlugin::new()),
-        Arc::new(nacho_ui_conversation::ConversationNativePlugin::new()),
-        Arc::new(nacho_ui_workbench::WorkbenchNativePlugin::new()),
-        Arc::new(nacho_plugin_usage::UsageNativePlugin::new()),
-        Arc::new(nacho_app_updater::AppUpdaterNativePlugin::new()),
-    ]
-}
-
-async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
-    for plugin in standard_plugins() {
+async fn mount_standard_plugins(kernel: &Kernel, desktop: bool) -> Result<(), KernelError> {
+    for plugin in plugins::standard(desktop) {
         kernel.register_plugin(plugin, Payload::empty()).await?;
     }
     Ok(())

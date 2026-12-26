@@ -488,6 +488,40 @@ fn configure_disk_cache(config: &mut Config, cache_dir: Option<PathBuf>) {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WasmTargetMode {
+    #[default]
+    Auto,
+    Native,
+    Pulley,
+}
+
+impl WasmTargetMode {
+    pub(crate) fn configure(self, config: &mut Config) -> wasmtime::Result<&'static str> {
+        if self == Self::Pulley || (self == Self::Auto && !native_available()) {
+            config.target("pulley64")?;
+            Ok("pulley64")
+        } else {
+            Ok("native")
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn native_available() -> bool {
+    static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NATIVE.get_or_init(|| {
+        Engine::new(&Config::new())
+            .and_then(|engine| wasmtime::Module::new(&engine, "(module (func (export \"probe\")))"))
+            .is_ok()
+    })
+}
+
+#[cfg(not(target_os = "android"))]
+fn native_available() -> bool {
+    true
+}
+
 pub struct WasmtimeLoader {
     engine: Engine,
     linker: Arc<Linker<HostState>>,
@@ -504,10 +538,25 @@ impl WasmtimeLoader {
         handle: tokio::runtime::Handle,
         cache_dir: Option<PathBuf>,
     ) -> Result<Self, KernelError> {
+        Self::with_target_mode(handle, cache_dir, WasmTargetMode::Auto)
+    }
+
+    pub fn is_pulley(&self) -> bool {
+        self.engine.is_pulley()
+    }
+
+    pub fn with_target_mode(
+        handle: tokio::runtime::Handle,
+        cache_dir: Option<PathBuf>,
+        mode: WasmTargetMode,
+    ) -> Result<Self, KernelError> {
         let mut config = Config::new();
+        let target = mode
+            .configure(&mut config)
+            .map_err(|e| KernelError::Loader(e.to_string()))?;
         config.wasm_component_model(true);
         config.epoch_interruption(true);
-        configure_disk_cache(&mut config, cache_dir);
+        configure_disk_cache(&mut config, cache_dir.map(|path| path.join(target)));
 
         let engine = Engine::new(&config).map_err(|e| KernelError::Loader(e.to_string()))?;
         let mut linker = Linker::new(&engine);
@@ -717,5 +766,40 @@ fn trap_to_kernel_err(e: wasmtime::Error) -> KernelError {
     KernelError::Plugin {
         code: "wasm_trap".into(),
         message: e.to_string(),
+    }
+}
+
+#[cfg(all(test, feature = "mobile"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pulley_component_runs_with_isolated_cache() -> wasmtime::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pulley-{}", std::process::id()));
+        let loader = WasmtimeLoader::with_target_mode(
+            tokio::runtime::Handle::current(),
+            Some(dir.clone()),
+            WasmTargetMode::Pulley,
+        )
+        .map_err(wasmtime::Error::new)?;
+        assert!(loader.is_pulley());
+        let component = Component::new(
+            &loader.engine,
+            r#"
+            (component
+                (core module $m (func (export "answer") (result i32) i32.const 42))
+                (core instance $i (instantiate $m))
+                (func (export "answer") (result u32) (canon lift (core func $i "answer"))))
+        "#,
+        )?;
+        let mut store = Store::new(&loader.engine, ());
+        store.set_epoch_deadline(500);
+        let instance = Linker::new(&loader.engine).instantiate(&mut store, &component)?;
+        let answer = instance.get_typed_func::<(), (u32,)>(&mut store, "answer")?;
+        assert_eq!(answer.call(&mut store, ())?, (42,));
+        assert!(dir.join("pulley64").is_dir());
+        assert!(!dir.join("native").exists());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 }

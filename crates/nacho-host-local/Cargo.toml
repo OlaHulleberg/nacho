@@ -5,16 +5,44 @@ edition.workspace = true
 license.workspace = true
 description = "Local Wasmtime host runtime for Nacho with live WASM Component hot-swapping."
 
+[[bin]]
+name = "nacho-host-local"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[features]
+default = ["desktop"]
+desktop = [
+    "dep:agent-client-protocol",
+    "dep:cargo-packager-updater",
+    "dep:rustix",
+    "dep:nacho-voice-superwhisper",
+    "dep:nacho-voice-local",
+    "dep:nacho-plugin-devtools",
+    "dep:nacho-runtime-local",
+    "dep:nacho-sandbox-boat",
+    "dep:nacho-sandbox-cloudflare",
+    "dep:nacho-sandbox-registry",
+    "dep:nacho-acp-host-boat",
+    "dep:nacho-acp-harness-claude",
+    "dep:nacho-acp-harness-codex",
+    "dep:nacho-acp-harness-opencode",
+    "dep:nacho-acp-harness-vibe",
+    "dep:nacho-acp-harness-agy",
+]
+mobile = ["wasmtime/pulley", "dep:rquickjs-sys"]
+
 [dependencies]
-agent-client-protocol = { version = "5.9", features = ["stdio"] }
+webpki-roots = "1"
+agent-client-protocol = { optional = true, version = "5.9", features = ["stdio"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 base64 = "0.23"
-cargo-packager-updater = "0.2"
+cargo-packager-updater = { version = "0.2", optional = true }
 futures-util = "0.3"
 getrandom = "0.4"
 llm = { path = "../../plugins/llm", features = ["native"] }
-nacho-voice-superwhisper = { path = "../../plugins/voice-superwhisper", features = ["native"] }
-nacho-voice-local = { path = "../../plugins/voice-local", features = ["native"] }
+nacho-voice-superwhisper = { optional = true, path = "../../plugins/voice-superwhisper", features = ["native"] }
+nacho-voice-local = { optional = true, path = "../../plugins/voice-local", features = ["native"] }
 nacho-accounts = { path = "../../plugins/accounts", features = ["native"] }
 nacho-app-updater = { path = "../../plugins/app-updater", features = ["native"] }
 nacho-automations = { path = "../../plugins/automations", features = ["native"] }
@@ -26,7 +54,7 @@ nacho-github = { path = "../../plugins/github", features = ["native"] }
 nacho-decisions = { path = "../../plugins/decisions", features = ["native"] }
 nacho-kernel = { workspace = true }
 nacho-orchestration = { path = "../../plugins/orchestration", features = ["native"] }
-nacho-plugin-devtools = { path = "../../plugins/plugin-devtools", features = ["native"] }
+nacho-plugin-devtools = { optional = true, path = "../../plugins/plugin-devtools", features = ["native"] }
 nacho-plugin-repos = { path = "../../plugins/plugin-repos", features = ["native"] }
 nacho-projects = { path = "../../plugins/projects", features = ["native"] }
 nacho-provider-alibaba-token-plan = { path = "../../plugins/provider-alibaba-token-plan", features = ["native"] }
@@ -40,18 +68,18 @@ nacho-provider-openrouter = { path = "../../plugins/provider-openrouter", featur
 nacho-providers = { path = "../../plugins/providers", features = ["native"] }
 nacho-catalog-models-dev = { path = "../../plugins/catalog-models-dev", features = ["native"] }
 nacho-runtime-cloudflare = { path = "../../plugins/runtime-cloudflare", features = ["native"] }
-nacho-runtime-local = { path = "../../plugins/runtime-local", features = ["native"] }
+nacho-runtime-local = { optional = true, path = "../../plugins/runtime-local", features = ["native"] }
 nacho-runtime-registry = { path = "../../plugins/runtime-registry", features = ["native"] }
-nacho-sandbox-boat = { path = "../../plugins/sandbox-boat", features = ["native"] }
-nacho-sandbox-cloudflare = { path = "../../plugins/sandbox-cloudflare", features = ["native"] }
-nacho-sandbox-registry = { path = "../../plugins/sandbox-registry", features = ["native"] }
+nacho-sandbox-boat = { optional = true, path = "../../plugins/sandbox-boat", features = ["native"] }
+nacho-sandbox-cloudflare = { optional = true, path = "../../plugins/sandbox-cloudflare", features = ["native"] }
+nacho-sandbox-registry = { optional = true, path = "../../plugins/sandbox-registry", features = ["native"] }
 nacho-acp-remote = { path = "../../plugins/acp-remote", features = ["native"] }
-nacho-acp-host-boat = { path = "../../plugins/acp-host-boat", features = ["native"] }
-nacho-acp-harness-claude = { path = "../../plugins/acp-harness-claude", features = ["native"] }
-nacho-acp-harness-codex = { path = "../../plugins/acp-harness-codex", features = ["native"] }
-nacho-acp-harness-opencode = { path = "../../plugins/acp-harness-opencode", features = ["native"] }
-nacho-acp-harness-vibe = { path = "../../plugins/acp-harness-vibe", features = ["native"] }
-nacho-acp-harness-agy = { path = "../../plugins/acp-harness-agy", features = ["native"] }
+nacho-acp-host-boat = { optional = true, path = "../../plugins/acp-host-boat", features = ["native"] }
+nacho-acp-harness-claude = { optional = true, path = "../../plugins/acp-harness-claude", features = ["native"] }
+nacho-acp-harness-codex = { optional = true, path = "../../plugins/acp-harness-codex", features = ["native"] }
+nacho-acp-harness-opencode = { optional = true, path = "../../plugins/acp-harness-opencode", features = ["native"] }
+nacho-acp-harness-vibe = { optional = true, path = "../../plugins/acp-harness-vibe", features = ["native"] }
+nacho-acp-harness-agy = { optional = true, path = "../../plugins/acp-harness-agy", features = ["native"] }
 nacho-swarm = { path = "../../plugins/swarm", features = ["native"] }
 nacho-tools-core = { path = "../../plugins/tools-core", features = ["native"] }
 nacho-web-search = { path = "../../plugins/web-search", features = ["native"] }
@@ -88,7 +116,10 @@ wasmtime-wasi = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs"], optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+rquickjs-sys = { version = "0.15", features = ["bindgen"], optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
