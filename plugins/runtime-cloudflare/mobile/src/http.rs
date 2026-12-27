@@ -46,7 +46,7 @@ fn valid_label(label: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-fn authorization(token: &str) -> Result<HeaderValue> {
+pub(super) fn authorization(token: &str) -> Result<HeaderValue> {
     if !token
         .strip_prefix("ndev_")
         .is_some_and(|value| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()))

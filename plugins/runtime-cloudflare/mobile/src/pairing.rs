@@ -69,7 +69,8 @@ impl Client {
 async fn enroll(origin: Url, code: Code) -> Result<Credentials> {
     let mut url = origin.clone();
     url.set_path("/sync/enroll");
-    let request = http::transport(None)?.post(url).json(&json!({
+    let http = http::transport(None)?;
+    let request = http.post(url).json(&json!({
         "device_name": "Nacho Android",
         "challenge_id": code.challenge_id,
         "nonce": code.nonce,
@@ -79,11 +80,10 @@ async fn enroll(origin: Url, code: Code) -> Result<Credentials> {
         return Err(INVALID_RESPONSE);
     }
     let token = result.device_token;
-    let client = Client {
-        origin,
-        http: http::transport(Some(&token))?,
-    };
-    let health = client.health().await?;
+    let request = http
+        .get(origin.join("/health").map_err(|_| INVALID_RESPONSE)?)
+        .header(reqwest::header::AUTHORIZATION, http::authorization(&token)?);
+    let health: Health = http::json(request).await?;
     if !health.ok
         || health.worker_api < 6
         || !health.capabilities.iter().any(|c| c == "account_sync_v1")
@@ -94,7 +94,7 @@ async fn enroll(origin: Url, code: Code) -> Result<Credentials> {
     }
     Ok(Credentials {
         device_id: Some(result.device_id),
-        origin: client.origin.origin().ascii_serialization(),
+        origin: origin.origin().ascii_serialization(),
         token,
     })
 }

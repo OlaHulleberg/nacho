@@ -26,19 +26,48 @@ pub(super) struct Challenge {
     pub expires_at_ms: i64,
 }
 
+pub(super) const CHALLENGE_TTL_MS: i64 = 300_000;
+
+pub(super) fn challenge_key(challenge_id: &str) -> Result<String> {
+    if !(16..=128).contains(&challenge_id.len())
+        || !challenge_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(INVALID);
+    }
+    Ok(format!("nacho/enroll/{challenge_id}"))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct IssueChallenge {
+    pub challenge_id: String,
+    pub nonce_sha256: String,
+}
+
+impl IssueChallenge {
+    pub fn validate(&self) -> Result<String> {
+        let key = challenge_key(&self.challenge_id)?;
+        if self.nonce_sha256.len() == 64
+            && self
+                .nonce_sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            Ok(key)
+        } else {
+            Err(INVALID)
+        }
+    }
+}
+
 impl Enroll {
     pub fn challenge_key(&self) -> Result<Option<String>> {
         let Self::R2 { challenge_id, .. } = self else {
             return Ok(None);
         };
-        if !(16..=128).contains(&challenge_id.len())
-            || !challenge_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        {
-            return Err(INVALID);
-        }
-        Ok(Some(format!("nacho/enroll/{challenge_id}")))
+        challenge_key(challenge_id).map(Some)
     }
 
     fn name(&self) -> Result<&str> {

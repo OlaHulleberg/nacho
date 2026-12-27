@@ -49,15 +49,29 @@ async fn verify_owner(host: &impl Host, c: &CloudflareConfig) -> Result<(), Host
         return Err(mismatch());
     }
     if !r2 {
-        return Err(HostError::new(
-            "no_r2",
-            "Pairing requires the Worker's NACHO_STORAGE R2 binding to nacho-storage.",
-        ));
+        return Err(no_r2());
     }
     Ok(())
 }
 
-async fn verify_device(host: &impl Host, c: &CloudflareConfig) -> Result<(), HostError> {
+fn no_r2() -> HostError {
+    HostError::new(
+        "no_r2",
+        "Pairing requires the Worker's NACHO_STORAGE R2 binding to nacho-storage.",
+    )
+}
+
+fn device_auth() -> HostError {
+    HostError::new(
+        "device_auth",
+        "Could not verify this desktop as an active device. Refresh Devices or reconnect.",
+    )
+}
+
+async fn pairing_health(
+    host: &impl Host,
+    c: &CloudflareConfig,
+) -> Result<release::Observation, HostError> {
     let health = discovery::authenticated_health(host, c)
         .await
         .map_err(|err| {
@@ -68,17 +82,85 @@ async fn verify_device(host: &impl Host, c: &CloudflareConfig) -> Result<(), Hos
             }
         })?;
     if !health.compatible()
-        || !health.capabilities.iter().any(|cap| cap == "account_sync_v1")
+        || !health
+            .capabilities
+            .iter()
+            .any(|cap| cap == "account_sync_v1")
     {
         return Err(upgrade());
     }
-    devices::verified_devices(host, c).await.map_err(|_| {
-        HostError::new(
-            "device_auth",
-            "Could not verify this desktop as an active device. Refresh Devices or reconnect.",
-        )
-    })?;
+    Ok(health)
+}
+
+async fn verify_device(host: &impl Host, c: &CloudflareConfig) -> Result<(), HostError> {
+    pairing_health(host, c).await?;
+    devices::verified_devices(host, c)
+        .await
+        .map_err(|_| device_auth())?;
     Ok(())
+}
+
+async fn refresh_capabilities(host: &impl Host, c: &mut CloudflareConfig) -> Result<(), HostError> {
+    use crate::manifest::{CONFIG_KEY, NAMESPACE};
+    let health = pairing_health(host, c).await?;
+    c.observe(health);
+    let saved = crate::store::get::<Value, _>(host, NAMESPACE, CONFIG_KEY)
+        .await?
+        .filter(|v| {
+            v["device_id"].as_str() == c.device_id.as_deref()
+                && v["worker_url"] == c.worker_url
+                && v["api_token"].as_str() == c.api_token.as_deref()
+        })
+        .ok_or_else(|| {
+            HostError::new(
+                "device_changed",
+                "This desktop's enrollment changed. Reopen Devices and try again.",
+            )
+        })?;
+    if saved["observed"].is_null() {
+        let mut updated = saved.clone();
+        updated["observed"] = json!(c.observed);
+        updated["worker_api"] = json!(c.worker_api);
+        updated["available"] = json!(c.available);
+        let req = json!({"namespace":NAMESPACE,"key":CONFIG_KEY,"expected":saved,"value":updated});
+        let _ = host.call(services::STORAGE, "kv_compare_put", req).await;
+    }
+    Ok(())
+}
+
+async fn issue_via_worker(
+    host: &impl Host,
+    c: &CloudflareConfig,
+    challenge: &mut Challenge,
+) -> Result<bool, HostError> {
+    let response = send(
+        host,
+        c,
+        "/sync/enroll/challenge",
+        Some(challenge.proof_body()),
+    )
+    .await?;
+    let failure = || {
+        HostError::new(
+            "cloudflare_sync",
+            "Could not create a pairing code. Try again.",
+        )
+    };
+    let body = serde_json::from_str::<Value>(&response.body).unwrap_or_default();
+    match response.status {
+        200 => {
+            let now = release::now_ms();
+            challenge.expires_at_ms = body["expires_at_ms"]
+                .as_i64()
+                .filter(|&expiry| expiry > now && expiry <= now + 360_000)
+                .ok_or_else(failure)?;
+            Ok(true)
+        }
+        404 => Ok(false),
+        409 if body["error"] == "no_r2" => Err(no_r2()),
+        401 => Err(device_auth()),
+        _ => Err(failure()),
+    }
 }
 
 pub(crate) async fn show_pairing_qr(host: &impl Host, input: &Value) -> Result<Value, HostError> {
@@ -91,13 +173,27 @@ pub(crate) async fn show_pairing_qr(host: &impl Host, input: &Value) -> Result<V
             "Reopen Devices before requesting a pairing code.",
         ));
     }
-    let c = devices::desktop(host, input).await?;
+    let mut c = devices::desktop(host, input).await?;
+    if c.observed.is_none() {
+        refresh_capabilities(host, &mut c).await?;
+    }
+    if c.pairing_challenge() {
+        let mut challenge = Challenge::new()?;
+        if issue_via_worker(host, &c, &mut challenge).await? {
+            let image = render(&c.worker_url, &challenge)?;
+            return encode_response(image, challenge.expires_at_ms);
+        }
+    }
     verify_owner(host, &c).await?;
     verify_device(host, &c).await?;
     let challenge = Challenge::new()?;
     let image = render(&c.worker_url, &challenge)?;
     challenge.upload(host, &c).await?;
-    if release::now_ms() >= challenge.expires_at_ms {
+    encode_response(image, challenge.expires_at_ms)
+}
+
+fn encode_response(image: Vec<u8>, expires_at_ms: i64) -> Result<Value, HostError> {
+    if release::now_ms() >= expires_at_ms {
         return Err(HostError::new(
             "expired",
             "This pairing code expired. Generate a new code.",
@@ -106,7 +202,7 @@ pub(crate) async fn show_pairing_qr(host: &impl Host, input: &Value) -> Result<V
     Ok(json!({"ephemeral_image": {
         "mime_type": "image/png",
         "data_base64": STANDARD.encode(image),
-        "expires_at_ms": challenge.expires_at_ms,
+        "expires_at_ms": expires_at_ms,
     }}))
 }
 

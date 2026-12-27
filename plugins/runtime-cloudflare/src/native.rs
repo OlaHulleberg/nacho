@@ -186,7 +186,6 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
             let _sync = if matches!(
                 action,
                 "sync_now"
-                    | "show_pairing_qr"
                     | "revoke_device"
                     | "deploy_new_account"
                     | "enroll_existing_account"
