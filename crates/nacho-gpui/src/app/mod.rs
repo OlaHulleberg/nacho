@@ -539,8 +539,12 @@ pub fn resolve_theme_mode(snapshot: &UiSnapshot) -> NachoThemeMode {
     }
 }
 
-static SPINNER_IMAGE: std::sync::LazyLock<Arc<Image>> =
-    std::sync::LazyLock::new(|| Arc::new(Image::from_bytes(ImageFormat::Webp, NACHO_SPINNER_BYTES.to_vec())));
+static SPINNER_IMAGE: std::sync::LazyLock<Arc<Image>> = std::sync::LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Webp,
+        NACHO_SPINNER_BYTES.to_vec(),
+    ))
+});
 
 pub static BRAND_LOGO: std::sync::LazyLock<Arc<Image>> = std::sync::LazyLock::new(|| {
     Arc::new(Image::from_bytes(
@@ -645,7 +649,9 @@ impl NachoApp {
     }
 
     fn signal_first_frame(&mut self) {
-        if self.ui_root.is_some() && let Some(backend)=self.first_frame.take(){
+        if self.ui_root.is_some()
+            && let Some(backend) = self.first_frame.take()
+        {
             backend.first_frame_rendered();
         }
     }

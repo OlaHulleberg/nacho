@@ -326,14 +326,8 @@ async fn boot_kernel(
     let gate = overrides.gate.subscribe();
     let kernel_control =
         mount_host_capabilities(&kernel, db_path, loader, overrides, desktop).await?;
-    mount_standard_plugins(&kernel, desktop, gate).await?;
     let rpc = Arc::new(RpcAcpPlugin::new());
-    kernel
-        .register_plugin(
-            Arc::clone(&rpc) as Arc<dyn nacho_kernel::PluginInstance>,
-            Payload::empty(),
-        )
-        .await?;
+    mount_standard_plugins(&kernel, desktop, gate, kernel_control.clone(), rpc.clone()).await?;
     if !safe_mode {
         kernel_control.apply_persisted_wasm().await;
         crate::capabilities::kernel_control::apply_persisted_disabled(&kernel).await;
@@ -456,12 +450,6 @@ async fn mount_host_capabilities(
         timers,
         http,
     ));
-    kernel
-        .register_plugin(
-            Arc::clone(&kernel_control) as Arc<dyn nacho_kernel::PluginInstance>,
-            Payload::empty(),
-        )
-        .await?;
     Ok(kernel_control)
 }
 
@@ -469,9 +457,11 @@ async fn mount_standard_plugins(
     kernel: &Kernel,
     desktop: bool,
     gate: tokio::sync::watch::Receiver<bool>,
+    control: Arc<dyn nacho_kernel::PluginInstance>,
+    rpc: Arc<dyn nacho_kernel::PluginInstance>,
 ) -> Result<(), KernelError> {
     if !desktop {
-        let (registries, extensions): (Vec<_>, Vec<_>) =
+        let (mut registries, mut extensions): (Vec<_>, Vec<_>) =
             plugins::standard(false, gate).into_iter().partition(|p| {
                 p.describe().provides.iter().any(|service| {
                     matches!(
@@ -484,13 +474,19 @@ async fn mount_standard_plugins(
                     )
                 })
             });
+        registries.push(control);
+        extensions.push(rpc);
         kernel.register_plugins(registries).await?;
         return kernel.register_plugins(extensions).await;
     }
+    kernel.register_plugin(control, Payload::empty()).await?;
     for plugin in plugins::standard(desktop, gate) {
         kernel.register_plugin(plugin, Payload::empty()).await?;
     }
-    Ok(())
+    kernel
+        .register_plugin(rpc, Payload::empty())
+        .await
+        .map(|_| ())
 }
 
 pub fn build_router(kernel: Kernel, rpc: Arc<RpcAcpPlugin>) -> Router {
