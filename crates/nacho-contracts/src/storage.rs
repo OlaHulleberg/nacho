@@ -237,3 +237,25 @@ impl<T> KvMutation<T> {
         }
     }
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogPutEntry {
+    pub seq: u64,
+    pub data: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogComparePutBatchReq {
+    #[serde(default)]
+    pub checkpoint: Option<KvComparePutReq>,
+    pub stream: String,
+    pub entries: Vec<LogPutEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LogComparePutBatchRes {
+    #[serde(default)]
+    pub matched: bool,
+    pub inserted: u32,
+    pub floor: u64,
+}

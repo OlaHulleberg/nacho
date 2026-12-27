@@ -31,6 +31,7 @@ pub struct MockCloudInner {
     pub account: AccountStore,
     pub pool: PoolSpec,
     pub turns: TurnStore,
+    pub event_gate: Option<oneshot::Receiver<()>>,
     turn_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     pub repo_index: Option<Value>,
     pub repo_artifacts: BTreeMap<String, Vec<u8>>,
@@ -55,6 +56,7 @@ impl MockCloudServer {
             account: AccountStore::default(),
             pool: PoolSpec::default(),
             turns: TurnStore::with_defaults(),
+            event_gate: None,
             turn_gate: None,
             repo_index: None,
             repo_artifacts: BTreeMap::new(),
@@ -576,18 +578,46 @@ async fn session_events(
     if let Err(resp) = verify(&ctx.state, &headers, "/sessions/events") {
         return resp.into_response();
     }
+    let gate = {
+        let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.requests.push(uri.to_string());
+        state.event_gate.take()
+    };
+    if let Some(gate) = gate {
+        let _ = gate.await;
+    }
     let after_seq = query_param(&uri, "after_seq")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
     let limit = query_param(&uri, "limit")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(256);
-    let val = ctx
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .turns
-        .events_after(&session_id, after_seq, limit);
+    let state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    let val =
+        if let Some(before) = query_param(&uri, "before_seq").and_then(|s| s.parse::<u64>().ok()) {
+            let events = state
+                .turns
+                .events
+                .get(&session_id)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let end = events.partition_point(|e| e["seq"].as_u64().unwrap_or_default() < before);
+            let start = end.saturating_sub(limit);
+            let children = state
+                .account
+                .threads
+                .values()
+                .filter(|row| row["parent_session_id"] == session_id)
+                .map(|row| {
+                    let mut meta = row.clone();
+                    meta["id"] = row["session_id"].clone();
+                    meta
+                })
+                .collect::<Vec<_>>();
+            json!({"events":&events[start..end],"has_more":start>0,"children":children})
+        } else {
+            state.turns.events_after(&session_id, after_seq, limit)
+        };
     (StatusCode::OK, Json(val)).into_response()
 }
 

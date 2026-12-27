@@ -180,3 +180,50 @@ pub struct HttpStreamStateRes {
     pub active_stream: bool,
     pub active_watch: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SessionReplayTailReq {
+    pub session_id: String,
+    #[serde(default)]
+    pub root_session_id: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+    #[serde(default)]
+    pub known_head: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SessionReplayTailRes {
+    pub seeded: bool,
+    pub cursor: u64,
+    pub floor_seq: u64,
+    pub events: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SessionReplayBeforeReq {
+    pub session_id: String,
+    #[serde(default)]
+    pub root_session_id: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+    pub before_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SessionReplayBeforeRes {
+    pub floor_seq: u64,
+    pub events: usize,
+    #[serde(default)]
+    pub visible: u32,
+}

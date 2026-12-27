@@ -87,6 +87,13 @@ impl<'a> Replay<'a> {
                 loaded
             }
         };
+        let cursor = if cursor == 0 && event.seq > 64 {
+            let next = self.seed_gap(ctx, sid, event.seq - 1).await?;
+            cursors.insert(sid.clone(), next);
+            next
+        } else {
+            cursor
+        };
         if cursor >= event.seq {
             return Ok(false);
         }
@@ -111,7 +118,7 @@ impl<'a> Replay<'a> {
         Ok(true)
     }
 
-    async fn project(
+    pub(super) async fn project(
         &self,
         ctx: &Context,
         sid: &str,
@@ -428,7 +435,7 @@ fn chunk_events_by_bytes(events: Vec<SessionEvent>, max_bytes: usize) -> Vec<Vec
     batches
 }
 
-fn invalid(message: &str) -> KernelError {
+pub(super) fn invalid(message: &str) -> KernelError {
     KernelError::plugin("session_replay", message)
 }
 

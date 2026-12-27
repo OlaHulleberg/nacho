@@ -59,12 +59,14 @@ async fn ui_action<H: Host>(
 ) -> Result<Value, HostError> {
     let request = action.request;
     let response = match request.action_id.as_str() {
-        "refresh_models" | "sync_stale_models" | "set_model" | "set_reasoning"
-        | "set_service_tier" | "set_permission_mode" | "toggle_pin_model" => provider_action(host, &request).await?,
-        "retry_history" => {
-            state::emit_center_updated(host).await?;
-            done(Value::Null)
-        }
+        "refresh_models"
+        | "sync_stale_models"
+        | "set_model"
+        | "set_reasoning"
+        | "set_service_tier"
+        | "set_permission_mode"
+        | "toggle_pin_model" => provider_action(host, &request).await?,
+        "retry_history" => retry_history(host, &request.payload).await?,
         "load_older_history" => load_older_history_action(host, &request.payload).await?,
         "set_runtime" | "set_default_runtime" => runtime_action(host, &request).await?,
         "set_project" => set_project(host, &request.payload).await?,
@@ -601,4 +603,16 @@ fn unknown(service: &str, method: &str) -> HostError {
         "unknown_method",
         format!("unsupported call {service}.{method}"),
     )
+}
+
+async fn retry_history(host: &impl Host, payload: &Value) -> Result<UiActionRes, HostError> {
+    if let Some(id) = payload["session_id"].as_str() {
+        host.emit(
+            nacho_contracts::topics::UI_UPDATED,
+            json!({"kind":"retry_history","session_id":id}),
+        )
+        .await?;
+    }
+    state::emit_center_updated(host).await?;
+    Ok(done(Value::Null))
 }

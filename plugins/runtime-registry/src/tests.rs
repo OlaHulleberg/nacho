@@ -34,7 +34,7 @@ impl FakeHost {
             (services::STORAGE, "kv_list") => self.kv_list(input),
             (services::KERNEL_CONTROL, "status") => self.kernel_status(),
             (services::FILE_STORE, _) => self.file_store(method, input),
-            ("service.runtime.echo", _) => Ok(input),
+            ("service.runtime.remote", "hydrate_before") | ("service.runtime.echo", _) => Ok(input),
             ("service.runtime.remote", "pool_operation") => Ok(input),
             ("service.runtime.remote", "run_turn" | "resume") => {
                 let override_error = self
@@ -342,5 +342,31 @@ fn decision_action_routes_only_to_owning_runtime_and_never_falls_back() {
             .filter(|call| call.ends_with(".decision_action"))
             .count()
             == 1
+    );
+}
+
+#[test]
+fn hydrate_before_forwards_window_to_assigned_runtime() {
+    let host = FakeHost::default();
+    register(
+        &host,
+        target(
+            "remote",
+            "nacho.runtime.remote",
+            "service.runtime.remote",
+            100,
+            RuntimeReadiness::Ready,
+        ),
+    );
+    ok(
+        &host,
+        "set_thread_runtime",
+        json!({"session_id":"history","runtime_id":"remote"}),
+    );
+    let input = json!({"session_id":"history","before_seq":42,"target_visible":12});
+    assert_eq!(ok(&host, "hydrate_before", input.clone()), input);
+    assert!(
+        host.calls()
+            .contains(&"service.runtime.remote.hydrate_before".to_owned())
     );
 }

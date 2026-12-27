@@ -3,7 +3,7 @@ use crate::manifest::ID;
 
 const PUSH: &str = "runtime_cloudflare.profile_sync_push";
 pub(super) const PULL: &str = "runtime_cloudflare.profile_sync_pull";
-pub(super) const RECONCILE: &str = "runtime_cloudflare.profile_sync_reconcile";
+pub(crate) const RECONCILE: &str = "runtime_cloudflare.profile_sync_reconcile";
 pub(super) const ACCOUNT_RETRY: &str = "runtime_cloudflare.account_retry";
 pub(super) const TURN_RETRY: &str = "runtime_cloudflare.turn_retry";
 pub(crate) const TOPICS: [&str; 9] = [
@@ -97,12 +97,12 @@ fn ignore_event(topic: &str, kind: &str) -> bool {
 }
 
 async fn handle_update(host: &impl Host, config: &CloudflareConfig, topic: &str, kind: &str) {
-    if topic == topics::UI_UPDATED {
-        let _ = watch::reconcile(host, config).await;
-        if kind == "state" {
-            crate::followups_cache::selected(host, false).await;
+    if topic == topics::UI_UPDATED && !host.independent_selection() {
+        if matches!(kind, "state" | "retry_history") {
             let _ = replay::catch_up_selected(host, config).await;
+            crate::followups_cache::selected(host, false).await;
         }
+        let _ = watch::reconcile(host, config).await;
     }
     let urgent = kind == "runtimes" && new_assignment(host, config).await.unwrap_or_default();
     schedule(host, PUSH, if urgent { 100 } else { 2_000 }).await;

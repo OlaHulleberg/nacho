@@ -17,7 +17,7 @@ use crate::manifest::SERVICE;
 use crate::provision;
 
 #[derive(Default)]
-struct FakeHost {
+pub(crate) struct FakeHost {
     active_work: Mutex<usize>,
     timers: Mutex<Vec<Value>>,
     watches: Mutex<Vec<Value>>,
@@ -104,14 +104,27 @@ impl FakeHost {
             }
             (services::ENV, "read_env_key") => self.read_env_key(input),
             (services::SHELL_LOCAL, "run") => self.shell_run(input),
-            (services::HTTP, "watch" | "unwatch" | "stream_state") => self.watch(method, input),
-            (services::HTTP, "request") => self.http_request(input),
-            (services::HTTP, "replay_session") => {
+            (services::HTTP, _) => self.handle_http(method, input),
+            _ => Err(HostError::new("unknown", "unknown call")),
+        }
+    }
+
+    fn handle_http(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        match method {
+            "watch" | "unwatch" | "stream_state" => self.watch(method, input),
+            "request" | "request_stream" => self.http_request(input),
+            "replay_before" => {
+                let before = input["before_seq"].as_u64().unwrap();
+                Ok(json!({"floor_seq":before-10,"events":10,"visible":4}))
+            }
+            "replay_tail" => {
+                Ok(json!({"seeded":true,"cursor":input["known_head"],"floor_seq":101,"events":64}))
+            }
+            "replay_session" => {
                 self.replayed.lock().unwrap().push(input["session_id"].as_str().unwrap().into());
                 Ok(Value::Null)
             }
-            (services::HTTP, "request_stream") => self.http_request(input),
-            _ => Err(HostError::new("unknown", "unknown call")),
+            _ => Err(HostError::new("unknown", "unknown HTTP call")),
         }
     }
 
@@ -355,7 +368,8 @@ impl Host for FakeHost {
         if matches!(method, "kv_put" | "kv_compare_put" | "watch" | "replay_session" | "refresh_repos") {
             self.trace.lock().unwrap().push((method.into(), input.clone()));
         }
-        if service == services::HTTP && *self.pause_http.lock().unwrap() {
+        if service == services::HTTP && *self.pause_http.lock().unwrap() && method != "replay_tail"
+        {
             return Box::pin(std::future::pending());
         }
         let result = self.handle(service, method, input);
@@ -935,4 +949,99 @@ fn store_apply_emits_followups_action_notification_when_state_changes() {
             .count(),
         1
     );
+}
+
+#[test]
+fn backfill_stops_at_visible_target_and_preserves_head() {
+    let host = with_config();
+    let window = |head| {
+        block_on(crate::profile_sync::window::update(
+            &host,
+            "s",
+            Some(head),
+            Some(101),
+            None,
+        ))
+        .unwrap()
+    };
+    window(164);
+    assert_eq!(window(100).head_seq, 164);
+    let output = dispatch(
+        &host,
+        "hydrate_before",
+        json!({"session_id":"s","before_seq":101,"target_visible":8}),
+    )
+    .unwrap();
+    assert_eq!(
+        output,
+        json!({"hydrated":true,"head_seq":164,"floor_seq":81})
+    );
+    assert_eq!(
+        host.stored("session_event_sync", "s").unwrap()["floor_seq"],
+        81
+    );
+    let output = dispatch(
+        &host,
+        "hydrate_before",
+        json!({"session_id":"s","before_seq":81,"target_visible":100}),
+    )
+    .unwrap();
+    assert_eq!(output["floor_seq"], 51);
+}
+
+#[test]
+fn failed_pull_rearms_timer() {
+    let host = with_config();
+    let topic = "runtime_cloudflare.profile_sync_pull";
+    block_on(crate::profile_sync::event(&host, topic, &json!({})));
+    assert!(
+        host.timers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|timer| timer["topic"] == topic)
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn paused_pull_does_not_block_selection_or_its_tail() {
+    use nacho_kernel::{PluginInstance, Payload};
+    let host = std::sync::Arc::new(with_config());
+    *host.pause_http.lock().unwrap() = true;
+    let plugin = crate::RuntimeCloudflareNativePlugin::with_workers(host.clone());
+    plugin
+        .on_event("runtime_cloudflare.profile_sync_pull", Payload::empty())
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    assert!(
+        host.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.ends_with(".request"))
+    );
+    seed_orphaned_cloud_thread(&host, "s");
+    crate::profile_sync::window::update(&*host, "s", Some(164), None, None)
+        .await
+        .unwrap();
+    let event = Payload::json(&json!({"kind":"state"})).unwrap();
+    plugin
+        .on_event(nacho_contracts::topics::UI_UPDATED, event)
+        .await
+        .unwrap();
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        host.stored("session_event_sync", "s").unwrap()["floor_seq"],
+        101
+    );
+    let calls = host.calls.lock().unwrap().clone();
+    let tail = calls
+        .iter()
+        .position(|m| m.ends_with(".replay_tail"))
+        .unwrap();
+    assert!(calls[tail + 1..].iter().any(|m| m.ends_with(".request")));
+    plugin.unmount().await.unwrap();
 }

@@ -117,6 +117,37 @@ impl Store for FakeStore {
         })
     }
 
+    async fn log_compare_put_batch(
+        &self,
+        req: &nacho_contracts::storage::LogComparePutBatchReq,
+    ) -> Result<nacho_contracts::storage::LogComparePutBatchRes, Fault> {
+        if let Some(check) = &req.checkpoint
+            && !self.kv_compare_put(check.clone()).await?
+        {
+            return Ok(Default::default());
+        }
+        self.with(|state| {
+            let log = state.logs.entry(req.stream.clone()).or_default();
+            let mut inserted = 0;
+            for e in &req.entries {
+                log.resize(log.len().max(e.seq as usize), Value::Null);
+                let item = &mut log[e.seq as usize - 1];
+                if item.is_null() {
+                    *item = e.data.clone();
+                    inserted += 1;
+                }
+            }
+            Ok(nacho_contracts::storage::LogComparePutBatchRes {
+                matched: true,
+                inserted,
+                floor: log
+                    .iter()
+                    .position(|v| !v.is_null())
+                    .map_or(0, |i| i as u64 + 1),
+            })
+        })
+    }
+
     async fn log_compare_append_batch(
         &self,
         request: &nacho_contracts::storage::LogCompareAppendBatchReq,
@@ -339,4 +370,32 @@ fn sparse_proxy_frames_are_committed_once_during_reattachment() {
         &json!({"session_id":"s","after_seq":0}),
     );
     assert_eq!(result["events"].as_array().expect("events").len(), 3);
+}
+
+#[test]
+fn tail_before_and_forward_share_one_ordered_stream() {
+    let store = FakeStore::default();
+    store.with(|s| s.batch_enabled = true);
+    call(&store, "create_session", &session("window", "Window"));
+    let req = |start, end| {
+        json!({"session_id":"window","source":"test","before_seq":3,"expected_head":4,
+ "events":(start..=end).map(|seq|json!({"seq":seq,"session_id":"window","kind":"user_message","payload":seq})).collect::<Vec<_>>()})
+    };
+    let stale = serde_json::to_vec(&req(1, 2)).expect("encode");
+    assert!(block_on(api::handle(&store, "project_remote_tail", &stale)).is_err());
+    assert_eq!(
+        call(&store, "project_remote_tail", &req(3, 4)),
+        json!({"seeded":true,"cursor":4,"floor":3})
+    );
+    assert_eq!(
+        call(&store, "project_remote_before", &req(1, 2))["inserted"],
+        2
+    );
+    assert_eq!(
+        call(&store, "project_remote_before", &req(1, 2))["inserted"],
+        0
+    );
+    assert_eq!(call(&store, "project_remote_batch", &req(5, 6)), 6);
+    let events = call(&store, "get_events", &json!({"session_id":"window"}));
+    assert_eq!(events["events"][5]["payload"], 6);
 }

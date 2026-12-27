@@ -41,6 +41,8 @@ async fn handle_events<S: Store + Sync>(
 ) -> Result<Value, Fault> {
     match method {
         "project_remote" => crate::remote::project(store, codec::decode(body)?).await,
+        "project_remote_tail" => crate::remote::window(store, codec::decode(body)?, true).await,
+        "project_remote_before" => crate::remote::window(store, codec::decode(body)?, false).await,
         "project_remote_batch" => crate::remote::project_batch(store, codec::decode(body)?).await,
         "append_event" => append_event(store, codec::decode(body)?).await,
         "get_events" => get_events(store, codec::decode(body)?).await,

@@ -241,6 +241,9 @@ pub(crate) async fn dispatch<H: Host>(
         }
         return ui_action(host, decode(input)?).await;
     }
+    if method == "hydrate_before" {
+        return profile_sync::window::hydrate(host, decode(input)?).await;
+    }
     if method == "read_attachment" {
         return read_attachment(host, decode(input)?).await;
     }

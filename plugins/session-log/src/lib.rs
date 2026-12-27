@@ -120,6 +120,8 @@ impl SessionLogPlugin {
             method,
             "project_remote"
                 | "project_remote_batch"
+                | "project_remote_tail"
+                | "project_remote_before"
                 | "append_event"
                 | "delete_session"
                 | "fork_session"
