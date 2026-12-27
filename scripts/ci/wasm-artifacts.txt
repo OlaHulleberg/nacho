@@ -19,3 +19,4 @@ plugins/ui-sidebar nacho_ui_sidebar
 crates/nacho-host-local/tests/fixtures/caller-identity nacho_test_caller_identity
 crates/nacho-host-local/tests/fixtures/emit-on-mount nacho_test_emit_on_mount
 crates/nacho-host-local/tests/fixtures/spin-service nacho_test_spin_service
+crates/nacho-host-local/tests/fixtures/legacy-runtime nacho_test_legacy_runtime

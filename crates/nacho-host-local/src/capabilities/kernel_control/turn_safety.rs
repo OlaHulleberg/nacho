@@ -23,10 +23,15 @@ struct Worker {
 }
 
 impl PluginLoader for Gates {
-    fn load(&self, _: &[u8]) -> Result<Arc<dyn PluginInstance>, KernelError> {
+    fn load(&self, bytes: &[u8]) -> Result<Arc<dyn PluginInstance>, KernelError> {
         Ok(Arc::new(Worker {
             gates: self.clone(),
-            version: "2",
+            version: match bytes {
+                b"0.1.9" => "0.1.9",
+                b"0.1.10" => "0.1.10",
+                b"0.1.11" => "0.1.11",
+                _ => "2",
+            },
         }))
     }
 }
@@ -187,4 +192,47 @@ async fn turn_starting_during_mount_defers_without_publishing_or_saving_receipts
     gates.publish.notify_one();
     assert_eq!(install(&kernel, true).await, json!({"committed":true}));
     check_generation(&kernel, "2").await;
+}
+
+#[tokio::test]
+async fn batch_checks_manifest_against_bundled_version() {
+    for (version, allowed) in [("0.1.9", false), ("0.1.10", true), ("0.1.11", true)] {
+        let gates = Gates::default();
+        let kernel =
+            Kernel::with_loader_and_policy(Arc::new(gates.clone()), default_host_dispatch_policy());
+        let worker = Worker {
+            gates,
+            version: "0.1.10",
+        };
+        kernel
+            .register_plugin(Arc::new(worker), Payload::empty())
+            .await
+            .unwrap();
+        let control = KernelControlPlugin {
+            storage: Some(Arc::new(SqliteStoragePlugin::in_memory().unwrap())),
+            ..KernelControlPlugin::new(kernel.clone())
+        };
+        kernel
+            .register_plugin(Arc::new(control), Payload::empty())
+            .await
+            .unwrap();
+        let input = Payload::json(&json!({"plugins":[{
+            "plugin_id":ID,"version":version,"min_contracts_version":"",
+            "sha256":sha256_hex(version.as_bytes()),"wasm_base64":STANDARD.encode(version)
+        }]}))
+        .unwrap();
+        let result = kernel
+            .call_service(services::KERNEL_CONTROL, "install_batch", input)
+            .await;
+        if allowed {
+            assert_eq!(
+                result.unwrap().parse_json::<Value>().unwrap()["committed"],
+                true
+            );
+        } else {
+            assert!(
+                matches!(result, Err(KernelError::Plugin {code,..}) if code=="superseded_by_bundled")
+            );
+        }
+    }
 }

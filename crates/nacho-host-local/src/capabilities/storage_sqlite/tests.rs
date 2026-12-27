@@ -288,3 +288,79 @@ fn explicit_sequences_are_atomic_and_invalidate_cached_ranges() {
     assert_eq!(read()[0].seq, 40);
     assert_eq!(get(&storage, "cursors", "id"), Some(json!(42)));
 }
+
+#[test]
+fn first_namespace_reads_require_io() {
+    let storage = SqliteStoragePlugin::in_memory().unwrap();
+    let input = Payload::json(&json!({"namespace":"lazy","key":"k","prefix":""})).unwrap();
+    for method in [
+        "kv_get",
+        "kv_list",
+        "kv_list_page",
+        "kv_list_keys",
+        "kv_list_sizes",
+        "kv_list_hashes",
+    ] {
+        for staged in [true, false] {
+            assert!(
+                storage.needs_io(method, &input, staged).unwrap(),
+                "{method}"
+            );
+        }
+    }
+}
+
+#[test]
+fn warming_namespace_preserves_concurrent_writes() {
+    let storage = SqliteStoragePlugin::in_memory().unwrap();
+    storage
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO kv(namespace,key,value) VALUES ('lazy','a','1'), ('lazy','b','2')",
+        )
+        .unwrap();
+    storage.index_namespace("lazy").unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            barrier.wait();
+            storage.ensure_namespace("lazy").unwrap();
+        });
+        barrier.wait();
+        put(&storage, "lazy", "a", json!(3));
+    });
+    assert_eq!(get(&storage, "lazy", "a"), Some(json!(3)));
+    assert_eq!(get(&storage, "lazy", "b"), Some(json!(2)));
+}
+
+#[tokio::test]
+async fn first_ephemeral_writes_keep_the_caller_lease() {
+    use nacho_kernel::{Kernel, dispatch::in_plugin_scope};
+
+    let kernel = Kernel::new();
+    let storage = Arc::new(SqliteStoragePlugin::in_memory().unwrap());
+    kernel
+        .register_plugin(storage.clone(), Payload::empty())
+        .await
+        .unwrap();
+    let caller = Caller::Plugin("test.writer".into());
+    for method in ["kv_put", "kv_compare_put"] {
+        let query = Payload::json(&json!({"namespace":method,"key":"lease"})).unwrap();
+        let read = || async {
+            kernel
+                .call_service(services::STORAGE, "kv_get", query.clone())
+                .await
+                .unwrap()
+                .parse_json::<KvGetRes>()
+                .unwrap()
+                .value
+        };
+        in_plugin_scope("test.writer", async {
+            let req = json!({"namespace":method,"key":"lease","expected":null,"value":42,"ephemeral":true,"lease":{}});
+            kernel.forward_service(&caller,services::STORAGE,method,Payload::json(&req).unwrap()).await.unwrap();
+            assert_eq!(read().await,Some(json!(42)));
+        }).await;
+        assert_eq!(read().await, None);
+    }
+}

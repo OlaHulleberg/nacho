@@ -153,7 +153,7 @@ pub(crate) async fn dispatch(
         "deploy_new_account" => enrollment::connect(host, input, true).await?,
         "enroll_existing_account" => enrollment::connect(host, input, false).await?,
         "set_worker_secret" => secret(host, input).await?,
-        "sync_now" => profile_sync::run(host, &api::load_config(host).await?).await?,
+        "sync_now" => profile_sync::sync_now(host, &api::load_config(host).await?).await?,
         "list_devices" => devices::list(host, input).await?,
         "revoke_device" => devices::revoke(host, input).await?,
         "search_threads" => {

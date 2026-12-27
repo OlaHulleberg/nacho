@@ -53,9 +53,7 @@ pub(super) fn standard(_desktop: bool, gate: tokio::sync::watch::Receiver<bool>)
     }
     plugins.push(Arc::new(nacho_decisions::DecisionsNativePlugin::new()));
     plugins.push(Arc::new(nacho_github::GithubNativePlugin::new()));
-    plugins.push(Arc::new(
-        nacho_runtime_cloudflare::RuntimeCloudflareNativePlugin::with_start_gate(gate),
-    ));
+    plugins.push(cloud_runtime(gate));
 
     add_remote_access(&mut plugins, _desktop);
     plugins.extend(ui(_desktop));
@@ -122,4 +120,8 @@ fn ui(desktop: bool) -> Plugins {
         Arc::new(nacho_plugin_usage::UsageNativePlugin::new()),
         Arc::new(nacho_app_updater::AppUpdaterNativePlugin::new()),
     ]
+}
+
+pub(super) fn cloud_runtime(gate: tokio::sync::watch::Receiver<bool>) -> Arc<dyn PluginInstance> {
+    Arc::new(nacho_runtime_cloudflare::RuntimeCloudflareNativePlugin::with_start_gate(gate))
 }

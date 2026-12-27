@@ -36,6 +36,7 @@ rust-embed = { version = "8", features = ["debug-embed"] }
 log = "0.4"
 
 [dev-dependencies]
+log = "0.4"
 nacho-kernel = { path = "../../crates/nacho-kernel" }
 
 [profile.dev]

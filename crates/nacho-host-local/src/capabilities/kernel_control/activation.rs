@@ -94,13 +94,43 @@ impl PluginStage {
 }
 
 impl KernelControlPlugin {
+    pub(super) fn bundled_versions(&self) -> &HashMap<String, semver::Version> {
+        self.bundled.get_or_init(|| {
+            self.kernel
+                .status()
+                .plugins
+                .into_iter()
+                .filter_map(|plugin| {
+                    Some((plugin.id, semver::Version::parse(&plugin.version).ok()?))
+                })
+                .collect()
+        })
+    }
+
+    pub(super) fn check_version(&self, manifest: &Manifest) -> Result<(), KernelError> {
+        let Some(native) = self.bundled_versions().get(&manifest.id) else {
+            return Ok(());
+        };
+        let version = semver::Version::parse(&manifest.version)
+            .map_err(|_| KernelError::plugin("invalid_version", manifest.id.clone()))?;
+        if version.cmp_precedence(native).is_lt() {
+            return Err(KernelError::plugin(
+                "superseded_by_bundled",
+                format!("{} {version} superseded by bundled {native}", manifest.id),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) async fn load_bytes(
         &self,
         bytes: Vec<u8>,
         expected: Option<String>,
     ) -> Result<Payload, KernelError> {
         let instance = load_wasm_instance(&self.kernel, self.loader.as_ref(), &bytes).await?;
-        let id = instance.describe().id;
+        let manifest = instance.describe();
+        self.check_version(&manifest)?;
+        let id = manifest.id;
         if let Some(expected) = &expected
             && *expected != id
         {
@@ -214,6 +244,7 @@ impl KernelControlPlugin {
                 ),
             ));
         }
+        self.check_version(&manifest)?;
         let record = StoredWasmRecord {
             plugin_id: id,
             wasm_base64: b64,
@@ -230,7 +261,8 @@ impl KernelControlPlugin {
         records: Vec<StoredWasmRecord>,
         receipt: Option<KvPutReq>,
     ) -> Result<(), KernelError> {
-        self.activate_batch(instances, records, receipt, false).await?;
+        self.activate_batch(instances, records, receipt, false)
+            .await?;
         Ok(())
     }
 

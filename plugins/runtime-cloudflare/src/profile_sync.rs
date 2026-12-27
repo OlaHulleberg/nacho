@@ -215,6 +215,7 @@ async fn track_applied(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SyncMode {
+    Manual,
     Foreground,
     Background,
     PushOnly,
@@ -290,7 +291,7 @@ async fn pull(
     host: &impl Host,
     c: &CloudflareConfig,
     state: &mut Baseline,
-    reconcile_now: bool,
+    mode: SyncMode,
 ) -> Result<Value, HostError> {
     let after = if state.hydrated {
         state.last_pull_rev
@@ -336,7 +337,7 @@ async fn pull(
     if summary_changed {
         account::emit_pool_updated(host).await?;
     }
-    finish_pull(host, c, state, reconcile_now).await?;
+    finish_pull(host, c, state, mode).await?;
     Ok(state.summary.clone())
 }
 
@@ -344,14 +345,14 @@ async fn finish_pull(
     host: &impl Host,
     c: &CloudflareConfig,
     state: &mut Baseline,
-    reconcile_now: bool,
+    mode: SyncMode,
 ) -> Result<(), HostError> {
     if state.replay.is_empty() && state.pending.is_empty() {
         return Ok(());
     }
-    replay::pending(host, c, state).await?;
+    replay::pending(host, c, state, mode == SyncMode::Manual).await?;
     if !state.pending.is_empty() {
-        if reconcile_now {
+        if mode == SyncMode::Background && !host.independent_selection() {
             reconcile_plugins(host, state).await?;
         } else {
             timers::schedule_reconcile(host, c).await;
@@ -459,6 +460,10 @@ async fn push(
     Ok(count)
 }
 
+pub(crate) async fn sync_now(host: &impl Host, c: &CloudflareConfig) -> Result<Value, HostError> {
+    sync(host, c, SyncMode::Manual).await
+}
+
 pub(crate) async fn run(host: &impl Host, c: &CloudflareConfig) -> Result<Value, HostError> {
     sync(host, c, SyncMode::Foreground).await
 }
@@ -483,7 +488,7 @@ async fn prepare_push(
     state: &mut Baseline,
     key: &str,
 ) -> Result<Value, HostError> {
-    replay::pending(host, c, state).await?;
+    replay::pending(host, c, state, false).await?;
     if !state.plugin_config.is_empty() {
         apply_plugin_metadata(host, state).await?;
     }
@@ -498,9 +503,8 @@ async fn sync(host: &impl Host, c: &CloudflareConfig, mode: SyncMode) -> Result<
     let key = state_key(c)?;
     let mut state = baseline(host, c).await?;
     replay::migrate(host, &mut state, c).await?;
-    let reconcile_now = mode == SyncMode::Background && !host.independent_selection();
     let mut summary = if mode != SyncMode::PushOnly || !state.hydrated {
-        pull(host, c, &mut state, reconcile_now).await?
+        pull(host, c, &mut state, mode).await?
     } else {
         prepare_push(host, c, &mut state, &key).await?
     };
@@ -508,7 +512,7 @@ async fn sync(host: &impl Host, c: &CloudflareConfig, mode: SyncMode) -> Result<
     let count = match push(host, c, &mut state).await {
         Err(err) if err.code == "hydrate_required" => {
             state.hydrated = false;
-            summary = pull(host, c, &mut state, reconcile_now).await?;
+            summary = pull(host, c, &mut state, mode).await?;
             push(host, c, &mut state).await?
         }
         other => other?,

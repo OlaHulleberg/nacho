@@ -33,6 +33,7 @@ desktop = [
 mobile = ["wasmtime/pulley", "dep:rquickjs-sys"]
 
 [dependencies]
+semver = "1"
 webpki-roots = "1"
 agent-client-protocol = { optional = true, version = "5.9", features = ["stdio"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }

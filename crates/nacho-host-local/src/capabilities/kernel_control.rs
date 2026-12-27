@@ -79,6 +79,7 @@ pub struct KernelControlPlugin {
     storage: Option<Arc<SqliteStoragePlugin>>,
     timers: Option<Arc<LocalTimerPlugin>>,
     http: Option<Arc<LocalHttpPlugin>>,
+    bundled: std::sync::OnceLock<HashMap<String, semver::Version>>,
     persisted_cache: PersistedCache,
     status_cache: RwLock<Option<CachedStatus>>,
     recovery: Mutex<Vec<String>>,
@@ -89,6 +90,7 @@ impl KernelControlPlugin {
     pub fn new(kernel: Kernel) -> Self {
         Self {
             kernel,
+            bundled: Default::default(),
             loader: None,
             storage: None,
             timers: None,
@@ -601,9 +603,12 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-pub(crate) async fn apply_persisted_disabled(kernel: &Kernel) {
+pub(crate) async fn apply_persisted_disabled(kernel: &Kernel, startup: Option<&str>) {
     let disabled = load_disabled_set(kernel).await;
     for plugin_id in disabled {
+        if startup == Some(plugin_id.as_str()) {
+            continue;
+        }
         let _ = kernel.disable(&plugin_id).await;
     }
 }

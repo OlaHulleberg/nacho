@@ -59,9 +59,38 @@ pub enum StartError {
     Fatal(String),
 }
 
+pub fn log_failure(operation: &str, error: &KernelError) {
+    match error {
+        KernelError::Plugin { code, .. }
+            if matches!(
+                code.as_str(),
+                "unknown_method" | "device_unauthorized" | "identity_mismatch"
+            ) =>
+        {
+            log::error!("{operation}: plugin error {code}")
+        }
+        KernelError::ServiceNotFound(_) => log::error!("{operation}: service not found"),
+        KernelError::CallTimeout { timeout_ms, .. } => {
+            log::error!("{operation}: timeout after {timeout_ms} ms")
+        }
+        KernelError::Serialization(_) => log::error!("{operation}: invalid payload"),
+        KernelError::Loader(_) | KernelError::NoLoader => log::error!("{operation}: loader failed"),
+        KernelError::AccessDenied { .. } => log::error!("{operation}: access denied"),
+        KernelError::Plugin { .. } => log::error!("{operation}: plugin failed"),
+        _ => log::error!("{operation}: plugin lifecycle failure"),
+    }
+}
+
 impl From<KernelError> for StartError {
     fn from(error: KernelError) -> Self {
+        log_failure("Open saved account", &error);
         match error {
+            KernelError::Plugin { code, .. } if code == "unknown_method" => Self::Retryable(
+                "The account runtime is out of date. Update Nacho and retry.".into(),
+            ),
+            KernelError::ServiceNotFound(_) => Self::Retryable(
+                "The account service is unavailable. Restart Nacho and retry.".into(),
+            ),
             KernelError::Plugin { code, .. } if code == "device_unauthorized" => Self::Revoked,
             KernelError::Plugin { code, .. } if code == "identity_mismatch" => {
                 Self::Fatal("Saved account does not match this login.".into())
@@ -162,6 +191,24 @@ pub fn clear_profile(root: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn incompatible_runtime_preserves_login_and_suggests_recovery() {
+        for (error, hint) in [
+            (
+                KernelError::plugin("unknown_method", "ndev_secret"),
+                "Update Nacho",
+            ),
+            (
+                KernelError::ServiceNotFound("service.runtime.cloudflare".into()),
+                "Restart Nacho",
+            ),
+        ] {
+            assert!(
+                matches!(StartError::from(error), StartError::Retryable(message) if message.contains(hint) && !message.contains("ndev_secret"))
+            );
+        }
+    }
 
     #[test]
     fn rejection_is_typed_and_scoped_to_one_mount() {
