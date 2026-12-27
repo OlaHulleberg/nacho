@@ -56,6 +56,9 @@ impl Journal {
             commits,
         })
     }
+    pub(crate) fn base(&self) -> &Manifest {
+        &self.base
+    }
     pub fn head(&self) -> u64 {
         self.commits.last().map_or(self.base.seq, |c| c.seq)
     }

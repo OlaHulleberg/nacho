@@ -12,7 +12,7 @@ const PENDING: &str = "workspace_pending";
 const RECEIPTS: &str = "workspace_receipts";
 
 fn conflict(message: impl Into<String>) -> KernelError {
-    KernelError::plugin("workspace_conflict", message.into())
+    KernelError::plugin("workspace_sync", message.into())
 }
 
 pub fn receipt(sql: &SqlStorage, session: &str) -> Result<Option<Receipt>, KernelError> {
@@ -84,11 +84,12 @@ fn verify(
     session: &str,
     old: &Receipt,
     next: &Receipt,
+    uploads: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<Files, KernelError> {
     let pending =
         read_kv::<Ack>(sql, PENDING, session)?.filter(|ack| ack.revision == next.revision);
     let mut writes = Files::new();
-    let vfs = format!("vfs:{session}");
+
     let staged = format!("staged:{session}");
     let deleted = old
         .files
@@ -96,8 +97,8 @@ fn verify(
         .filter(|p| !next.files.contains_key(*p))
         .cloned()
         .collect::<std::collections::BTreeSet<_>>();
-    if old.revision != next.parent
-        || deleted != next.deleted_files
+    if uploads.is_some_and(|paths| paths.iter().any(|p| !next.files.contains_key(p)))
+        || (uploads.is_none() && (old.revision != next.parent || deleted != next.deleted_files))
         || (!old.revision.is_empty() && old.project != next.project)
     {
         return Err(conflict(
@@ -107,17 +108,11 @@ fn verify(
     for path in next.files.keys().chain(&next.deleted_files) {
         let before = old.files.get(path);
         let after = next.files.get(path);
-        if before == after {
-            continue;
-        }
-        if !valid_path(path) {
+        if !valid_path(path) || (after.is_some() && next.deleted_files.contains(path)) {
             return Err(conflict("Invalid workspace path"));
         }
-        let live = read_kv::<String>(sql, &vfs, path)?
-            .as_deref()
-            .map(Stamp::new);
-        if live.as_ref() != before && live.as_ref() != after {
-            return Err(conflict(format!("Concurrent workspace edit: {path}")));
+        if uploads.map_or(before == after, |paths| !paths.contains(path)) {
+            continue;
         }
         if let Some(expected) = after {
             if pending.as_ref().and_then(|ack| ack.staged.get(path)) != Some(expected) {
@@ -178,6 +173,7 @@ fn publish(
     session: &str,
     commit: Commit,
     repo_id: Option<u64>,
+    remote: bool,
 ) -> Result<(), KernelError> {
     let next = &commit.manifest;
     let old = receipt(sql, session)?.unwrap_or_default();
@@ -192,16 +188,37 @@ fn publish(
     if old == *next {
         return Ok(());
     }
-    let files = verify(sql, session, &old, next)?;
-    crate::workspace_broker::reclaim_isolate_sql(sql, session).map_err(conflict)?;
-    let vfs = format!("vfs:{session}");
-    write_batch(sql, &vfs, &files)?;
-    for path in &next.deleted_files {
-        sql.exec(
-            "DELETE FROM kv WHERE namespace=? AND key=?",
-            vec![vfs.as_str().into(), path.as_str().into()],
-        )
-        .map_err(|err| conflict(err.to_string()))?;
+    if !remote {
+        if commit.upload_paths.is_some() {
+            return Err(conflict("Workspace owner changed"));
+        }
+        let mut files = verify(sql, session, &old, next, None)?;
+        let vfs = format!("vfs:{session}");
+        for path in next
+            .deleted_files
+            .iter()
+            .chain(files.keys())
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            if let Some(text) = read_kv::<String>(sql, &vfs, &path)?
+                && old.files.get(&path) != Some(&Stamp::new(&text))
+                && files.get(&path) != Some(&text)
+            {
+                files.insert(
+                    format!(".nacho/conflicts/local/{}/{path}", js_sys::Date::now()),
+                    text,
+                );
+            }
+        }
+        write_batch(sql, &vfs, &files)?;
+        for path in &next.deleted_files {
+            sql.exec(
+                "DELETE FROM kv WHERE namespace=? AND key=?",
+                vec![vfs.as_str().into(), path.as_str().into()],
+            )
+            .map_err(|e| conflict(e.to_string()))?;
+        }
     }
     write_rows(
         sql,
@@ -240,7 +257,47 @@ fn upsert_binding(
     Ok(())
 }
 
-pub fn commit(
+async fn apply_upload(
+    sql: &SqlStorage,
+    session: &str,
+    body: &Commit,
+    target: (&crate::exec_cf::CfExecRouterPlugin, &worker::Env, &str),
+) -> Result<bool, KernelError> {
+    let (exec, env, device) = target;
+    let state = crate::workspace_broker::status(&exec.broker, session).map_err(conflict)?;
+    if state.owner_kind == "isolate" {
+        return Ok(false);
+    }
+    let next = &body.manifest;
+    let old = receipt(sql, session)?.unwrap_or_default();
+    if old == *next {
+        return Ok(true);
+    }
+    if body
+        .revision(session)
+        .map_err(|e| conflict(e.to_string()))?
+        != next.revision
+    {
+        return Err(conflict("Invalid workspace revision"));
+    }
+    validate_binding(sql, session, body, &old)?;
+    let files = verify(sql, session, &old, next, body.upload_paths.as_ref())?;
+    let ctx = exec
+        .mounted_ctx()
+        .ok_or_else(|| conflict("workspace unavailable"))?;
+    let request = nacho_contracts::exec::ExecWorkspaceReq {
+        op: "commit".into(),
+        files,
+        deleted_files: next.deleted_files.iter().cloned().collect(),
+        ..Default::default()
+    };
+    crate::workspace_broker::owner_file(&exec.broker, (env, &ctx), session, &request, Some(device))
+        .await?;
+    Ok(true)
+}
+
+pub async fn commit(
+    target: (&crate::exec_cf::CfExecRouterPlugin, &worker::Env, &str),
     state: &State,
     session: &str,
     body: Commit,
@@ -250,9 +307,10 @@ pub fn commit(
     GitDb::from_sql(sql.clone())
         .initialize()
         .map_err(|error| conflict(error.message))?;
+    let remote = apply_upload(&sql, session, &body, target).await?;
     let id = session.to_owned();
     let transaction = Closure::once(move || -> Result<(), JsValue> {
-        publish(&sql, &id, body, repo_id).map_err(|err| JsValue::from_str(&err.to_string()))
+        publish(&sql, &id, body, repo_id, remote).map_err(|err| JsValue::from_str(&err.to_string()))
     });
     let failure = |err: JsValue| conflict(err.as_string().unwrap_or_else(|| format!("{err:?}")));
     let storage = state.as_raw().storage().map_err(failure)?;

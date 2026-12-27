@@ -819,10 +819,17 @@ impl NachoSessionDo {
             Ok(id) => id,
             Err(err) => return json_response(&json!({"error": err.to_string()}), 409),
         };
-        let _owner = match self.exec.get() {
-            Some(exec) => Some(exec.lock_owner().await),
-            None => None,
-        };
+        self.kernel().await?;
+        let exec = self
+            .exec
+            .get()
+            .ok_or_else(|| KernelError::plugin("unavailable", "No workspace"))?;
+        let _owner = exec.lock_owner().await;
+        let device = req
+            .headers()
+            .get("x-nacho-device-id")
+            .map_err(worker_failure)?
+            .unwrap_or_else(|| "local".into());
         let tracker_ready = self.ensure_vfs_tracker(&sql);
         let previous_rev = workspace_commit::receipt(&sql, session_id)?
             .map(|r| r.revision)
@@ -832,7 +839,15 @@ impl NachoSessionDo {
                 Some(rev) => clean_vfs_revision(&sql, session_id).as_deref() == Some(rev),
                 None => vfs_is_empty(&sql, session_id),
             };
-        match workspace_commit::commit(self.state.as_ref(), session_id, body, repo_id) {
+        match workspace_commit::commit(
+            (exec, &self.env, &device),
+            self.state.as_ref(),
+            session_id,
+            body,
+            repo_id,
+        )
+        .await
+        {
             Ok(ack) => {
                 if clean_before
                     && let Some(rev) =
@@ -901,7 +916,12 @@ impl NachoSessionDo {
             ("GET", "workspace/manifest") => {
                 let sql = self.state.storage().sql();
                 self.ensure_fast_tables(&sql)?;
-                let head = workspace_commit::head(&sql, session_id)?;
+                let mut head = workspace_commit::head(&sql, session_id)?;
+                let db = worker::send::SendWrapper::new(self.state.storage());
+                head["owner"] = json!(
+                    crate::workspace_broker::status(&db, session_id)
+                        .map_err(|e| KernelError::plugin("workspace_sync", e))?
+                );
                 Ok(Some(json_response(&head, 200)?))
             }
             ("POST", "workspace/batch") => {
@@ -956,6 +976,21 @@ impl NachoSessionDo {
         }
     }
 
+    async fn journal_view(
+        &self,
+        session_id: &str,
+        url: &worker::Url,
+    ) -> Result<Option<Value>, KernelError> {
+        let Some(exec) = self.exec.get() else {
+            return Ok(None);
+        };
+        let _guard = exec.lock_owner().await;
+        let cursor = query_str(url, "epoch")
+            .and_then(|v| v.parse().ok())
+            .zip(query_str(url, "seq").and_then(|v| v.parse().ok()));
+        crate::workspace_broker::pull(&exec.broker, session_id, cursor)
+            .map_err(|e| KernelError::plugin("workspace_sync", e))
+    }
     async fn remote_changes(
         &self,
         kernel: &Kernel,
@@ -965,6 +1000,11 @@ impl NachoSessionDo {
         let url = req.url().map_err(worker_failure)?;
         let view = query_str(&url, "view");
         let path = query_str(&url, "path");
+        if view.as_deref() == Some("journal")
+            && let Some(delta) = self.journal_view(session_id, &url).await?
+        {
+            return json_response(&delta, 200);
+        }
         let sandbox_req = SandboxSessionReq {
             session_id: session_id.to_owned(),
         };

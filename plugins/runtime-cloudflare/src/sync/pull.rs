@@ -6,10 +6,7 @@ use super::{
 use crate::workspace::{Receipt, Stamp, valid_path};
 
 fn conflict(path: &str) -> HostError {
-    HostError::new(
-        "workspace_conflict",
-        format!("Workspace conflict: {path}. Both versions were preserved."),
-    )
+    HostError::new("workspace_sync", format!("Unsafe workspace change: {path}"))
 }
 
 fn quote(path: &str) -> String {
@@ -47,16 +44,7 @@ async fn preflight<H: Host>(
     receipt: &Receipt,
     payload: &RemoteChangesPayload,
 ) -> Result<(), HostError> {
-    if !payload.conflicts.is_empty() {
-        return Err(conflict(&payload.conflicts.join(", ")));
-    }
-    if payload
-        .revision
-        .as_ref()
-        .is_some_and(|r| r != &receipt.revision)
-    {
-        return Err(conflict("stale workspace revision"));
-    }
+    let ts = crate::release::now_ms();
     for path in payload.files.keys().chain(&payload.deleted_files) {
         if payload.files.contains_key(path) && payload.deleted_files.contains(path) {
             return Err(conflict(path));
@@ -64,14 +52,17 @@ async fn preflight<H: Host>(
         let local = current(host, root, path).await?;
         let incoming = payload.files.get(path).map(|text| Stamp::new(text));
         let base = receipt.files.get(path);
-        if local != incoming
-            && (local.as_ref() != base
-                || payload
-                    .bases
-                    .get(path)
-                    .is_some_and(|stamp| stamp.as_ref() != base))
-        {
-            return Err(conflict(path));
+        if local.is_some() && local != incoming && local.as_ref() != base {
+            let backup = format!(".nacho/conflicts/local/{ts}/{path}");
+            if current(host, root, &backup).await?.is_some() {
+                return Err(conflict(&backup));
+            }
+            let req = LocalFsWriteReq {
+                root: root.into(),
+                path: backup,
+                content: read_local_file(host, root, path).await?,
+            };
+            call_void(host, services::FS_LOCAL, "write", &req).await?;
         }
     }
     Ok(())
@@ -88,16 +79,20 @@ pub(crate) async fn pull_changes<H: Host>(
             "No active local project to pull cloud changes into",
         )
     })?;
-    let payload = fetch_remote_changes(host, config, session_id).await?;
-    let receipt: Receipt = store::get(host, NAMESPACE, &upload::key(config, session_id))
+    let mut payload = fetch_remote_changes(host, config, session_id).await?;
+    let mut receipt: Receipt = upload::baseline(host, config, session_id)
         .await?
         .unwrap_or_default();
     if !receipt.project.is_empty() && receipt.project != project.id {
         return Err(conflict("project changed"));
     }
+    if payload.full {
+        diff_manifest(&mut payload, &receipt);
+    }
     preflight(host, &project.root_path, &receipt, &payload).await?;
     let mut applied = Vec::new();
     for (path, content) in payload.files {
+        receipt.files.insert(path.clone(), Stamp::new(&content));
         let req = LocalFsWriteReq {
             root: project.root_path.clone(),
             path: path.clone(),
@@ -108,6 +103,7 @@ pub(crate) async fn pull_changes<H: Host>(
     }
     let deleted = payload.deleted_files;
     for path in &deleted {
+        receipt.files.remove(path);
         run_git(
             host,
             &project.root_path,
@@ -115,14 +111,43 @@ pub(crate) async fn pull_changes<H: Host>(
         )
         .await?;
     }
+    if let Some(cursor) = payload.cursor {
+        let key = upload::key(config, session_id);
+        receipt.project = project.id;
+        store::put(
+            host,
+            NAMESPACE,
+            &upload::baseline_key(config, session_id),
+            &receipt,
+        )
+        .await?;
+        store::put(host, NAMESPACE, &format!("pull:{key}"), &cursor).await?;
+    }
+    Ok(report(applied, deleted))
+}
+
+fn report(applied: Vec<String>, deleted: Vec<String>) -> PullChangesRes {
     let message = format!(
         "Pulled {} modified and {} deleted file(s) from cloud.",
         applied.len(),
         deleted.len()
     );
-    Ok(PullChangesRes {
+    PullChangesRes {
         applied_files: applied,
         deleted_files: deleted,
         message: Some(message),
-    })
+    }
+}
+
+fn diff_manifest(payload: &mut RemoteChangesPayload, receipt: &Receipt) {
+    payload.deleted_files.extend(
+        receipt
+            .files
+            .keys()
+            .filter(|p| !payload.files.contains_key(*p) && !payload.skipped.contains(*p))
+            .cloned(),
+    );
+    payload
+        .files
+        .retain(|path, text| receipt.files.get(path) != Some(&Stamp::new(text)));
 }

@@ -185,3 +185,41 @@ impl WorkspaceEngine {
         Ok(commit)
     }
 }
+
+impl WorkspaceEngine {
+    pub fn journal_base(&self) -> &Manifest {
+        self.journal.base()
+    }
+
+    pub fn restore_journal(
+        &mut self,
+        base: Manifest,
+        commits: Vec<WorkspaceCommit>,
+    ) -> io::Result<WorkspaceInfo> {
+        if self.manifest.epoch != 0 || base.epoch == 0 {
+            return Err(crate::invalid("stale_epoch"));
+        }
+        let epoch = base.epoch;
+        let mut journal = Journal::open(&self.fs.meta, base.clone())?;
+        if journal.base() != &base {
+            return Err(crate::invalid("seed mismatch"));
+        }
+        for commit in commits {
+            if commit.seq <= journal.head() {
+                if journal
+                    .changes_since(commit.parent_seq)
+                    .first()
+                    .map(|c| &c.id)
+                    != Some(&commit.id)
+                {
+                    return Err(crate::invalid("journal fork"));
+                }
+            } else {
+                journal.append(commit)?;
+            }
+        }
+        let manifest = journal.replay();
+        drop(journal);
+        self.attach(epoch, Some(manifest))
+    }
+}

@@ -23,6 +23,32 @@ impl Database for Connection {
         123
     }
 }
+impl Broker<'_, Connection> {
+    fn attach_owner(&self, o: Owner<'_>) -> Result<Option<Manifest>> {
+        let Owner {
+            kind,
+            instance,
+            info,
+        } = o;
+        let seed = self.reserve(o)?;
+        if let Some(m) = &seed {
+            let attached = WorkspaceInfo {
+                epoch: m.epoch,
+                head_seq: m.seq,
+                ..info.clone()
+            };
+            self.activate(
+                Owner {
+                    kind,
+                    instance,
+                    info: &attached,
+                },
+                false,
+            )?;
+        }
+        Ok(seed)
+    }
+}
 fn setup() -> Result<Connection> {
     let db = Connection::open_in_memory().map_err(err)?;
     db.execute_batch("CREATE TABLE kv(namespace TEXT,key TEXT,value TEXT,PRIMARY KEY(namespace,key));INSERT INTO kv VALUES('vfs:s','log','\"old\"')").map_err(err)?;
@@ -183,4 +209,79 @@ fn fencing_error_classification_matches_owner_and_epoch_errors() {
     assert!(is_fencing_error("rpc failed: stale_epoch"));
     assert!(is_fencing_error("journal fork"));
     assert!(!is_fencing_error("r2 timeout"));
+}
+
+fn exercise(
+    b: &Broker<'_, Connection>,
+    engine: &mut nacho_workspace::WorkspaceEngine,
+    op: &str,
+    data: serde_json::Value,
+) -> Result<nacho_contracts::exec::ExecWorkspaceRes> {
+    let mut q = nacho_contracts::exec::ExecWorkspaceReq {
+        op: op.into(),
+        path: Some("log".into()),
+        content: Some("written".into()),
+        old_text: Some("written".into()),
+        new_text: Some("edited".into()),
+        ..Default::default()
+    };
+    if op == "commit" {
+        q.files.insert("log".into(), "local".into());
+    }
+    let (method, mut body) = files::request(&q, b.status()?.epoch).map_err(err)?;
+    body["device"] = data;
+    let mut v = engine.fs_rpc(method, body).map_err(err)?;
+    if let Some(journal) = v.get_mut("journal") {
+        let reply: WorkspaceCommitRes = serde_json::from_value(journal.take()).map_err(err)?;
+        b.apply_commit(&reply.commit.ok_or("no commit")?, &reply.inline_blobs)?;
+    }
+    files::response(&q, v, "").map_err(err)
+}
+
+#[test]
+fn owner_tools_and_device_upload_share_a_committed_cursor() -> Result<()> {
+    let db = setup()?;
+    let b = Broker { db: &db, id: "s" };
+    let tmp = tempfile::tempdir().map_err(err)?;
+    let mut engine = nacho_workspace::WorkspaceEngine::open(
+        &tmp.path().join("ws"),
+        &tmp.path().join("meta"),
+        "boot".into(),
+    )
+    .map_err(err)?;
+    let seed = b.reserve(owner(&engine.info()))?.ok_or("seed")?;
+    assert_eq!(b.status()?.owner_kind, "attaching");
+    let key = &seed.entries["log"].hash;
+    engine.cas.put(key, &b.blob(key)?).map_err(err)?;
+    let attached = engine.attach(seed.epoch, Some(seed)).map_err(err)?;
+    b.activate(owner(&attached), false)?;
+    assert_eq!(attached.epoch, 2);
+    let mut tool = |op| exercise(&b, &mut engine, op, serde_json::Value::Null);
+    tool("write_file")?;
+    tool("edit_file")?;
+    assert_eq!(tool("read_file")?.content.as_deref(), Some("edited"));
+    assert_eq!(tool("stat")?.file_sizes["log"], 6);
+    assert_eq!(tool("list_files")?.listed, ["log"]);
+    assert_eq!(db.query("SELECT value FROM kv", &[])?, ["\"edited\""]);
+    exercise(&b, &mut engine, "commit", "laptop".into())?;
+    let backup = engine
+        .manifest()
+        .entries
+        .keys()
+        .find(|path| path.starts_with(".nacho/conflicts/laptop/") && path.ends_with("/log"))
+        .ok_or("missing preserved change")?;
+    assert_eq!(engine.fs.fs_read(backup).map_err(err)?, b"edited");
+    let delta = b.delta(Some((2, 2)))?.ok_or("delta")?;
+    assert_eq!(delta["cursor"], serde_json::json!([2, 3]));
+    assert_eq!(delta["files"], serde_json::json!({"log":"local"}));
+    exercise(&b, &mut engine, "delete_file", serde_json::Value::Null)?;
+    assert_eq!(
+        b.delta(Some((2, 3)))?.ok_or("delta")?["deleted_files"],
+        serde_json::json!(["log"])
+    );
+    assert!(
+        db.query("SELECT value FROM kv WHERE key='log'", &[])?
+            .is_empty()
+    );
+    Ok(())
 }

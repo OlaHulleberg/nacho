@@ -262,6 +262,8 @@ async fn run_pick(
         boat.exec.workspace_epoch = None;
         crate::workspace_broker::prepare_boat(&router.broker, ctx, &mut boat.exec).await?;
         if boat.exec.workspace_epoch.is_none() {
+            crate::workspace_broker::reclaim_isolate(&router.broker, &boat.exec.session_id)
+                .map_err(pool_error)?;
             drop(owner);
             let output = ctx
                 .call_service(&provider.service, "exec", Payload::json(&boat)?)

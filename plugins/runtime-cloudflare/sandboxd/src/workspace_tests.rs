@@ -133,3 +133,37 @@ async fn stale_owner_cannot_exec_or_commit() {
     let result = post(&app, "commit", body).await;
     assert_eq!(result["commit"]["changes"][0]["path"], "log");
 }
+
+#[tokio::test]
+async fn checkpoint_restores_journal_after_destroy() -> Result<(), Box<dyn std::error::Error>> {
+    let (dir, app) = new_test_app();
+    let first = post(&app, "attach", json!({"epoch":4})).await;
+    let c = post(
+        &app,
+        "fs/write",
+        json!({"epoch":4,"path":"log","content":"saved"}),
+    )
+    .await;
+    let checkpoint = post(&app, "checkpoint", json!({"epoch":0,"seq":0})).await;
+    let hash = nacho_workspace::cas::hash(b"saved");
+    let path = format!("/ws/v2/blob/{hash}");
+    let (_, bytes) = call_json(&app, Method::GET, &path, None).await;
+    drop(app);
+    drop(dir);
+    let (_dir, app) = new_test_app();
+    let req = Request::put(path).body(Body::from(bytes.as_str().ok_or("blob")?.to_owned()))?;
+    assert_eq!(app.clone().oneshot(req).await?.status(), StatusCode::OK);
+    let info = post(&app, "restore", checkpoint).await;
+    assert_ne!(info["boot_id"], first["boot_id"]);
+    assert_eq!(info["epoch"], 4);
+    assert_eq!(info["head_seq"], 1);
+    assert_eq!(
+        post(&app, "changes", json!({"seq":0})).await["commits"][0],
+        c["journal"]["commit"]
+    );
+    assert_eq!(
+        post(&app, "fs/read", json!({"epoch":4,"path":"log"})).await["content"],
+        "saved"
+    );
+    Ok(())
+}

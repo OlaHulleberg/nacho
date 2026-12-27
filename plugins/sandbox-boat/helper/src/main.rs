@@ -51,40 +51,9 @@ fn rpc(e: &mut WorkspaceEngine, method: &str, q: Value) -> io::Result<Value> {
                 .put(key, &from_value::<Vec<u8>>(q["bytes"].clone())?)?;
             Ok(json!({"ok":true}))
         }
-        _ => fs_rpc(e, method, q),
+        _ => e.fs_rpc(method, q),
     }
 }
-fn fs_rpc(e: &WorkspaceEngine, method: &str, q: Value) -> io::Result<Value> {
-    let path = q["path"].as_str().unwrap_or_default();
-    match method {
-        "fs/read" => {
-            let bytes = e.fs.fs_read(path)?;
-            Ok(json!({"content":std::str::from_utf8(&bytes).ok(),"bytes":bytes}))
-        }
-        "fs/stat" => Ok(to_value(e.fs.fs_stat(path)?)?),
-        "fs/list" => Ok(json!({"paths":e.fs.fs_list(path)?})),
-        "fs/delete" => {
-            e.fs.fs_delete(path)?;
-            Ok(json!({"ok":true}))
-        }
-        "fs/write" => {
-            let w: WorkspaceFsWrite = from_value(q)?;
-            let bytes = match w.data {
-                WorkspaceData::Content(s) => s.into_bytes(),
-                WorkspaceData::Bytes(b) => b,
-            };
-            e.fs.fs_write(&w.path, &bytes, w.mode)?;
-            Ok(json!({"ok":true}))
-        }
-        "fs/edit" => {
-            let a: WorkspaceFsEdit = from_value(q)?;
-            let ok = e.fs.fs_edit(&a.path, &a.old_text, &a.new_text)?;
-            Ok(json!({"ok":ok,"error_code":(!ok).then_some("old_text_not_found")}))
-        }
-        _ => Err(io::Error::other("unknown_method")),
-    }
-}
-
 struct Paths {
     root: PathBuf,
     meta: PathBuf,

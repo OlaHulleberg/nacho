@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 #[cfg(target_arch = "wasm32")]
 mod durable;
+mod files;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use durable::*;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -184,8 +185,38 @@ impl<D: Database> Broker<'_, D> {
         }
         Ok(m)
     }
-    fn attach_owner(&self, o: Owner<'_>) -> Result<Option<Manifest>> {
-        self.db.atomic(|| self.attach(o))
+    fn reserve(&self, o: Owner<'_>) -> Result<Option<Manifest>> {
+        self.db.atomic(|| {
+            let seed = self.attach(o)?;
+            if seed.is_some() {
+                self.db.query(
+                    "UPDATE workspace_state SET owner_kind='attaching' WHERE session_id=?",
+                    &[self.id],
+                )?;
+            }
+            Ok(seed)
+        })
+    }
+    fn activate(&self, o: Owner<'_>, migration: bool) -> Result<()> {
+        self.db.atomic(|| {
+            let s = self.status()?;
+            let info = o.info;
+            if s.owner_kind != "attaching"
+                || s.epoch != info.epoch
+                || s.owner_instance_id.as_deref() != Some(o.instance)
+                || info.head_seq < s.mirror_seq
+            {
+                return Err("owner fenced".into());
+            }
+            if migration {
+                return self.begin_adoption(o, info);
+            }
+            self.db.query(
+                "UPDATE workspace_state SET owner_kind=?,boot_id=?,head_seq=? WHERE session_id=?",
+                &[o.kind, &info.boot_id, &info.head_seq.to_string(), self.id],
+            )?;
+            Ok(())
+        })
     }
     fn attach(&self, o: Owner<'_>) -> Result<Option<Manifest>> {
         let s = self.ensure_state()?;
@@ -361,5 +392,55 @@ impl<D: Database> Broker<'_, D> {
         self.db
             .query("DELETE FROM kv WHERE namespace=? AND key=?", &[&ns, path])?;
         Ok(())
+    }
+}
+
+impl<D: Database> Broker<'_, D> {
+    fn delta(&self, cursor: Option<(u64, u64)>) -> Result<Option<serde_json::Value>> {
+        let state = self.ensure_state()?;
+        if state.owner_kind == "isolate" {
+            return Ok(None);
+        }
+        let mut entries = BTreeMap::new();
+        let incremental =
+            cursor.filter(|&(epoch, seq)| epoch == state.epoch && seq <= state.mirror_seq);
+        if let Some((epoch, seq)) = incremental {
+            for row in self.db.query("SELECT changes_json AS data FROM workspace_commits WHERE session_id=? AND epoch=? AND seq>? AND seq<=? ORDER BY seq",&[self.id,&epoch.to_string(),&seq.to_string(),&state.mirror_seq.to_string()])?{
+                for c in parse::<Vec<WorkspaceChange>>(&row)?{entries.insert(c.path,c.entry);}
+            }
+        } else {
+            entries.extend(
+                self.manifest()?
+                    .entries
+                    .into_iter()
+                    .map(|(p, e)| (p, Some(e))),
+            );
+        }
+        let mut files = BTreeMap::new();
+        let mut deleted = Vec::new();
+        let mut skipped = Vec::new();
+        for (path, entry) in entries {
+            if path.starts_with(".nacho/") {
+                continue;
+            }
+            match entry {
+                None => deleted.push(path),
+                Some(e)
+                    if e.kind == EntryKind::File
+                        && e.size <= 2 * 1024 * 1024
+                        && e.chunks.is_empty() =>
+                {
+                    if let Ok(text) = String::from_utf8(self.blob(&e.hash)?) {
+                        files.insert(path, text);
+                    } else {
+                        skipped.push(path);
+                    }
+                }
+                _ => skipped.push(path),
+            }
+        }
+        Ok(Some(
+            serde_json::json!({"cursor":[state.epoch,state.mirror_seq],"full":incremental.is_none(),"files":files,"deleted_files":deleted,"skipped":skipped}),
+        ))
     }
 }

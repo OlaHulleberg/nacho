@@ -20,6 +20,71 @@ function sanitizeKeyPart(raw) {
     .slice(0, 128);
 }
 
+async function rpc(port, method, body) {
+  const response = await port.fetch(new Request("http://sandbox.internal/ws/v2/" + method, {
+    method: "POST", headers: {"content-type":"application/json"}, body: JSON.stringify(body)
+  }));
+  if (!response.ok) throw new Error("workspace " + method + ": " + await response.text());
+  return response.json();
+}
+
+function hashes({base, commits}) {
+  const keys = new Set();
+  function collect(entry) {
+    if (!entry || entry.kind === "dir") return;
+    for (const hash of entry.chunks?.length ? entry.chunks : [entry.hash]) keys.add(hash);
+  }
+  Object.values(base?.entries || {}).forEach(collect);
+  for (const commit of commits) for (const change of commit.changes) collect(change.entry);
+  return keys;
+}
+
+async function checkpoint(port, bucket, prefix, flush) {
+  const info = await rpc(port, "info", {});
+  if (!info.epoch) return;
+  if (flush) await rpc(port, "commit", {epoch:info.epoch, actor:"system", reason:"sleep"});
+  const head = await (await bucket.get(prefix + "/head"))?.json();
+  const delta = await rpc(port, "checkpoint", head || {epoch:0,seq:0});
+  const {epoch, head_seq:seq} = delta.info;
+  if (head && (head.epoch > epoch || (head.epoch === epoch && head.seq > seq))) throw new Error("stale checkpoint");
+  if (head?.epoch === epoch && head.seq === seq) return;
+  for (const hash of hashes(delta)) {
+    const key = prefix + "/blobs/" + hash;
+    if (await bucket.head(key)) continue;
+    const response = await port.fetch(new Request("http://sandbox.internal/ws/v2/blob/" + hash));
+    if (!response.ok) throw new Error("checkpoint blob unavailable");
+    await bucket.put(key, await response.arrayBuffer());
+  }
+  const key = prefix + "/journal/" + epoch + "-" + seq;
+  await bucket.put(key, JSON.stringify({...delta, previous:delta.base ? null : head.key}));
+  await bucket.put(prefix + "/head", JSON.stringify({epoch, seq, key}));
+}
+
+async function restore(port, bucket, prefix) {
+  const head = await (await bucket.get(prefix + "/head"))?.json();
+  if (!head) return;
+  const info = await rpc(port, "info", {});
+  if (info.epoch === head.epoch && info.head_seq >= head.seq) return;
+  const chain = [];
+  let key = head.key;
+  while (key) {
+    const part = await (await bucket.get(key)).json();
+    chain.push(part);
+    key = part.previous;
+  }
+  chain.reverse();
+  const journal = {base:chain[0].base, commits:chain.flatMap(part => part.commits)};
+  for (const hash of hashes(journal)) {
+    const blob = await bucket.get(prefix + "/blobs/" + hash);
+    if (!blob) throw new Error("missing checkpoint blob");
+    const response = await port.fetch(new Request("http://sandbox.internal/ws/v2/blob/" + hash,
+      {method:"PUT", body:await blob.arrayBuffer()}));
+    if (!response.ok) throw new Error("workspace blob restore failed");
+  }
+  const restored = await rpc(port, "restore", journal);
+  if (restored.epoch !== head.epoch || restored.head_seq < head.seq) throw new Error("incomplete restore");
+}
+
 export class SandboxContainer extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -168,12 +233,32 @@ export class SandboxContainer extends DurableObject {
       return;
     }
     const port = container.getTcpPort(SANDBOX_PORT);
+    await this.saveWorkspace(port, true);
     await this.snapshotScope(port, this.persistKey(), "persist", false);
     await this.snapshotScope(port, this.tmpKey(), "tmp", false);
     await this.snapshotScope(port, CARGO_CACHE_KEY, "cargo", true);
   }
 
+  async saveWorkspace(port, flush) {
+    const bucket = this.r2Bucket();
+    const prefix = this.sessionKey("ws");
+    if (!bucket || !prefix) return;
+    if (this.v2 === undefined) await this.waitUntilReady(this.ctx.container);
+    if (!this.v2) return;
+    const pending = (this.saving || Promise.resolve()).catch(() => {}).then(
+      () => checkpoint(port, bucket, prefix, flush)
+    );
+    this.saving = pending;
+    await pending;
+  }
+
   async ensureRunning() {
+    if (this.stopping) await this.stopping;
+    if (!this.starting) this.starting = this.startContainer().finally(() => { this.starting = null; });
+    return this.starting;
+  }
+
+  async startContainer() {
     const container = this.ctx.container;
     if (!container) {
       throw new Error("ctx.container is unavailable on this Durable Object");
@@ -181,15 +266,21 @@ export class SandboxContainer extends DurableObject {
     if (!container.running) {
       this.hydrated = false;
       this.bootId = null;
-      await container.start({ enableInternet: true });
+      await container.start({ enableInternet: true, env: {NACHO_SESSION_ID:this.sessionId || "default"} });
       await this.renewTimeout(container);
       await this.waitUntilReady(container);
       await this.restoreFromR2(container);
+      this.restorePending = true;
     } else {
       if (!this.bootId) {
-        await this.healthBootId(container);
+        await this.waitUntilReady(container);
+        this.restorePending = true;
       }
       await this.renewTimeout(container);
+    }
+    if (this.restorePending && this.v2 && this.r2Bucket() && this.sessionKey("ws")) {
+      await restore(container.getTcpPort(SANDBOX_PORT), this.r2Bucket(), this.sessionKey("ws"));
+      this.restorePending = false;
     }
     return container;
   }
@@ -202,6 +293,7 @@ export class SandboxContainer extends DurableObject {
         return null;
       }
       const value = await resp.json();
+      this.v2 = Boolean(value?.capabilities?.includes("workspace_v2"));
       if (typeof value?.boot_id === "string" && value.boot_id.length > 0) {
         this.bootId = value.boot_id;
         return value.boot_id;
@@ -218,6 +310,7 @@ export class SandboxContainer extends DurableObject {
         const resp = await port.fetch(new Request("http://sandbox.internal/health"));
         if (resp.ok) {
           const value = await resp.json();
+          this.v2 = Boolean(value?.capabilities?.includes("workspace_v2"));
           if (typeof value?.boot_id === "string" && value.boot_id.length > 0) {
             this.bootId = value.boot_id;
           }
@@ -229,17 +322,21 @@ export class SandboxContainer extends DurableObject {
     throw new Error("nacho-sandboxd did not become healthy before timeout");
   }
 
+  async stop(container) {
+    if (this.stopping) return this.stopping;
+    if (this.starting || this.inFlight) throw new Error("container busy");
+    this.stopping = this.snapshotToR2(container).then(() => container.destroy());
+    try { await this.stopping; } finally { this.stopping = null; }
+  }
+
   async alarm() {
     const container = this.ctx.container;
-    if (this.inFlight > 0) {
+    if (this.inFlight > 0 || this.starting) {
       await this.renewTimeout(container);
       return;
     }
     if (container && container.running) {
-      await this.snapshotToR2(container);
-      try {
-        await container.destroy();
-      } catch (_) {}
+      await this.stop(container);
     }
     this.hydrated = false;
     this.bootId = null;
@@ -305,8 +402,7 @@ export class SandboxContainer extends DurableObject {
     if (url.pathname === "/__sandbox/sleep") {
       const container = this.ctx.container;
       if (container && container.running) {
-        await this.snapshotToR2(container);
-        await container.destroy();
+        await this.stop(container);
       }
       this.hydrated = false;
       this.bootId = null;
@@ -328,6 +424,9 @@ export class SandboxContainer extends DurableObject {
       const response = attachment
         ? await (importing ? importContainerFile : storeContainerFile)(port, this.r2Bucket(), proxied)
         : await port.fetch(proxied);
+      if (response.ok && /^\/ws\/v2\/(attach|commit|fs\/(write|edit|delete|apply_batch))$/.test(url.pathname)) {
+        await this.saveWorkspace(port, false);
+      }
       if (url.pathname === "/hydrate" && response.ok) {
         this.hydrated = true;
       } else if (url.pathname === "/reset" && response.ok) {

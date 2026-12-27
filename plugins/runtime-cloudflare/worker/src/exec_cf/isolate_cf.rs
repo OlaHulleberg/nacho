@@ -478,54 +478,77 @@ impl CfExecRouterPlugin {
             )
         })?;
         let session = self.workspace_session_id(&request.session_id).await;
-        let mutates = matches!(
-            request.op.as_str(),
-            "write_file" | "edit_file" | "delete_file"
-        ) || (request.op == "commit"
-            && (!request.files.is_empty() || !request.deleted_files.is_empty()));
-        if mutates {
-            return self
-                .handle_workspace_mutation(&ctx, &session, &request)
-                .await;
+        if let Some(reply) = self.mirror_read(&ctx, &session, &request.op).await {
+            return reply;
+        }
+        let _owner = self.lock_owner().await;
+        if crate::workspace_broker::status(&self.broker, &session)
+            .map_err(|e| plugin_err("workspace_owner", e))?
+            .owner_kind
+            != "isolate"
+        {
+            return self.remote_files(&ctx, &session, &request).await;
         }
         match request.op.as_str() {
+            "write_file" => workspace_write_file(&ctx, &session, &request).await,
+            "edit_file" => workspace_edit_file(&ctx, &session, &request).await,
+            "delete_file" => workspace_delete_file(&ctx, &session, &request).await,
+            "stat" => workspace_stat(&ctx, &session, &request).await,
             "read_file" => workspace_read_file(&ctx, &session, &request).await,
             "read_files" => workspace_read_files(&ctx, &session, &request).await,
             "list_files" => workspace_list_files(&ctx, &session, &request).await,
-            "snapshot" => workspace_snapshot(&ctx, &session).await,
-            "file_sizes" | "file_sizes_uncached" => workspace_file_sizes(&ctx, &session).await,
-            "fingerprints" => self.vfs_fingerprints_cached(&ctx, &session).await,
             "commit" => workspace_commit(&ctx, &session, &request).await,
             other => Err(plugin_err("unknown_method", other)),
         }
     }
 
-    async fn handle_workspace_mutation(
+    async fn mirror_read(
         &self,
         ctx: &Context,
         session: &str,
-        request: &ExecWorkspaceReq,
+        op: &str,
+    ) -> Option<Result<ExecWorkspaceRes, KernelError>> {
+        Some(match op {
+            "snapshot" => workspace_snapshot(ctx, session).await,
+            "fingerprints" => self.vfs_fingerprints_cached(ctx, session).await,
+            "file_sizes" | "file_sizes_uncached" => workspace_file_sizes(ctx, session).await,
+            _ => return None,
+        })
+    }
+
+    async fn remote_files(
+        &self,
+        ctx: &Context,
+        id: &str,
+        q: &ExecWorkspaceReq,
     ) -> Result<ExecWorkspaceRes, KernelError> {
-        let _owner = self.owner_gate.lock().await;
-        crate::workspace_broker::can_reclaim_isolate(&self.broker, session)
-            .map_err(|e| plugin_err("workspace_owner", e))?;
-        let res = match request.op.as_str() {
-            "write_file" => workspace_write_file(ctx, session, request).await?,
-            "edit_file" => workspace_edit_file(ctx, session, request).await?,
-            "delete_file" => workspace_delete_file(ctx, session, request).await?,
-            "commit" => workspace_commit(ctx, session, request).await?,
-            other => return Err(plugin_err("unknown_method", other)),
-        };
-        let mutated = match request.op.as_str() {
-            "edit_file" => res.content.is_some(),
-            "commit" => !res.modified.is_empty() || !res.deleted.is_empty(),
-            _ => true,
-        };
-        if mutated {
-            crate::workspace_broker::reclaim_isolate(&self.broker, session)
-                .map_err(|e| plugin_err("workspace_owner", e))?;
+        if q.op != "read_files" {
+            return crate::workspace_broker::owner_file(
+                &self.broker,
+                (&self.env, ctx),
+                id,
+                q,
+                None,
+            )
+            .await;
         }
-        Ok(res)
+        workspace_ops::validate_workspace_paths(&q.paths)?;
+        let mut out = ExecWorkspaceRes::default();
+        for path in &q.paths {
+            let read = ExecWorkspaceReq {
+                op: "read_file".into(),
+                path: Some(path.clone()),
+                ..Default::default()
+            };
+            if let Some(text) =
+                crate::workspace_broker::owner_file(&self.broker, (&self.env, ctx), id, &read, None)
+                    .await?
+                    .content
+            {
+                out.files.insert(path.clone(), text);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -808,4 +831,18 @@ async fn workspace_commit(
         }
     }
     Ok(response)
+}
+
+async fn workspace_stat(
+    ctx: &Context,
+    session: &str,
+    request: &ExecWorkspaceReq,
+) -> Result<ExecWorkspaceRes, KernelError> {
+    let mut out = ExecWorkspaceRes::default();
+    let path = request.path.as_deref().unwrap_or_default();
+    workspace_ops::validate_workspace_path(path)?;
+    if let Some(text) = read_vfs_file(ctx, session, path).await? {
+        out.file_sizes.insert(path.into(), text.len());
+    }
+    Ok(out)
 }
