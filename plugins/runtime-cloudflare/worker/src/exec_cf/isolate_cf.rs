@@ -478,11 +478,18 @@ impl CfExecRouterPlugin {
             )
         })?;
         let session = self.workspace_session_id(&request.session_id).await;
+        let mutates = matches!(
+            request.op.as_str(),
+            "write_file" | "edit_file" | "delete_file"
+        ) || (request.op == "commit"
+            && (!request.files.is_empty() || !request.deleted_files.is_empty()));
+        if mutates {
+            return self
+                .handle_workspace_mutation(&ctx, &session, &request)
+                .await;
+        }
         match request.op.as_str() {
             "read_file" => workspace_read_file(&ctx, &session, &request).await,
-            "write_file" => workspace_write_file(&ctx, &session, &request).await,
-            "edit_file" => workspace_edit_file(&ctx, &session, &request).await,
-            "delete_file" => workspace_delete_file(&ctx, &session, &request).await,
             "read_files" => workspace_read_files(&ctx, &session, &request).await,
             "list_files" => workspace_list_files(&ctx, &session, &request).await,
             "snapshot" => workspace_snapshot(&ctx, &session).await,
@@ -491,6 +498,34 @@ impl CfExecRouterPlugin {
             "commit" => workspace_commit(&ctx, &session, &request).await,
             other => Err(plugin_err("unknown_method", other)),
         }
+    }
+
+    async fn handle_workspace_mutation(
+        &self,
+        ctx: &Context,
+        session: &str,
+        request: &ExecWorkspaceReq,
+    ) -> Result<ExecWorkspaceRes, KernelError> {
+        let _owner = self.owner_gate.lock().await;
+        crate::workspace_broker::can_reclaim_isolate(&self.broker, session)
+            .map_err(|e| plugin_err("workspace_owner", e))?;
+        let res = match request.op.as_str() {
+            "write_file" => workspace_write_file(ctx, session, request).await?,
+            "edit_file" => workspace_edit_file(ctx, session, request).await?,
+            "delete_file" => workspace_delete_file(ctx, session, request).await?,
+            "commit" => workspace_commit(ctx, session, request).await?,
+            other => return Err(plugin_err("unknown_method", other)),
+        };
+        let mutated = match request.op.as_str() {
+            "edit_file" => res.content.is_some(),
+            "commit" => !res.modified.is_empty() || !res.deleted.is_empty(),
+            _ => true,
+        };
+        if mutated {
+            crate::workspace_broker::reclaim_isolate(&self.broker, session)
+                .map_err(|e| plugin_err("workspace_owner", e))?;
+        }
+        Ok(res)
     }
 }
 

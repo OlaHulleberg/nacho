@@ -1,3 +1,4 @@
+#![cfg(unix)]
 pub mod apply;
 pub mod cas;
 pub mod engine;

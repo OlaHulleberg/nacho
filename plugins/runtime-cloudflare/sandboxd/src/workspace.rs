@@ -57,11 +57,22 @@ async fn attach(
 ) -> Reply<WorkspaceAttachRes> {
     run(s, move |e| e.attach(q.epoch, q.seed_manifest).map(Json)).await
 }
+#[derive(serde::Deserialize)]
+struct CommitRequest {
+    epoch: Option<u64>,
+    #[serde(flatten)]
+    request: WorkspaceCommitReq,
+}
+
 async fn commit(
     State(s): State<AppState>,
-    Json(q): Json<WorkspaceCommitReq>,
+    Json(q): Json<CommitRequest>,
 ) -> Reply<WorkspaceCommitRes> {
     run(s, move |e| {
+        if q.epoch.is_some_and(|epoch| epoch != e.manifest().epoch) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "stale_epoch"));
+        }
+        let q = q.request;
         e.commit(&q.reason, &q.actor, q.explicit_paths).map(Json)
     })
     .await

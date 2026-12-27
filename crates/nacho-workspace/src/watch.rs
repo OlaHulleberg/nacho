@@ -28,7 +28,10 @@ impl Watch {
             | WatchMask::DELETE_SELF
             | WatchMask::MOVE_SELF
             | WatchMask::CLOSE_WRITE;
-        if let Ok(w) = i.watches().add(crate::apply::fd_path(file), mask) {
+        if let Ok(w) = i.watches().add(
+            format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(file)),
+            mask,
+        ) {
             self.dirs.insert(w, path.to_owned());
         } else {
             self.inner = None;

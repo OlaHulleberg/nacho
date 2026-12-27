@@ -5,7 +5,8 @@ on:
     paths: [plugins/acp-remote/proxy/**, crates/nacho-contracts/src/acp_remote.rs,
       crates/nacho-contracts/src/agent.rs, crates/nacho-contracts/src/decision.rs,
       crates/nacho-contracts/src/file_store.rs, crates/nacho-contracts/src/llm.rs,
-      crates/nacho-contracts/src/providers.rs, crates/nacho-contracts/src/usage.rs]
+      crates/nacho-contracts/src/providers.rs, crates/nacho-contracts/src/usage.rs,
+      plugins/sandbox-boat/helper/**, crates/nacho-contracts/src/workspace.rs, crates/nacho-workspace/**]
   workflow_dispatch:
 permissions: {contents: read}
 concurrency:
@@ -13,6 +14,7 @@ concurrency:
   cancel-in-progress: false
 env:
   DIR: plugins/acp-remote/proxy
+  HELPER: plugins/sandbox-boat/helper
 jobs:
   build:
     strategy:
@@ -22,6 +24,7 @@ jobs:
     env:
       TARGET: ${{ matrix.arch }}-unknown-linux-musl
       OUT: nacho-acp-proxy-linux-${{ matrix.arch }}
+      OWNER: nacho-workspaced-linux-${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v7
       - run: |
@@ -29,14 +32,21 @@ jobs:
           rustup target add "$TARGET"
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: plugins/acp-remote/proxy -> target
-          shared-key: acp-proxy-${{ matrix.arch }}
+          workspaces: |
+            plugins/acp-remote/proxy -> target
+            plugins/sandbox-boat/helper -> target
+          shared-key: binaries-${{ matrix.arch }}
       - run: |
           export NACHO_ACP_BUILD_ID="${GITHUB_SHA:0:12}"
           cargo build --release --locked --manifest-path "$DIR/Cargo.toml" --target "$TARGET"
           install -s "$DIR/target/$TARGET/release/nacho-acp-proxy" "$OUT"
           file "$OUT" | grep -E 'statically linked|static-pie linked'
           "./$OUT" --version | grep -F "build_id=$NACHO_ACP_BUILD_ID)"
+          cargo build --release --locked --manifest-path "$HELPER/Cargo.toml" --target "$TARGET"
+          install -s "$HELPER/target/$TARGET/release/nacho-workspaced" "$OWNER"
+          file "$OWNER" | grep -E 'statically linked|static-pie linked'
+      - uses: actions/upload-artifact@v7
+        with: {name: '${{ env.OWNER }}', path: '${{ env.OWNER }}'}
       - uses: actions/upload-artifact@v7
         with: {name: '${{ env.OUT }}', path: '${{ env.OUT }}'}
   publish:
@@ -46,7 +56,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
-        with: {merge-multiple: true, path: dist}
+        with: {pattern: nacho-acp-proxy-linux-*, merge-multiple: true, path: dist}
+      - uses: actions/download-artifact@v8
+        with: {pattern: nacho-workspaced-linux-*, merge-multiple: true, path: owner}
       - working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
@@ -68,4 +80,14 @@ jobs:
             gh release upload acp-proxy-latest ./* --clobber
           else
             gh release create acp-proxy-latest ./* --target "$GITHUB_SHA" --latest=false --notes "Latest ACP proxy"
+          fi
+      - working-directory: owner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum nacho-workspaced-linux-{aarch64,x86_64} > SHA256SUMS
+          if gh release view workspaced-latest >/dev/null 2>&1; then
+            gh release upload workspaced-latest ./* --clobber
+          else
+            gh release create workspaced-latest ./* --target "$GITHUB_SHA" --latest=false --notes "Latest workspace helper"
           fi

@@ -819,6 +819,10 @@ impl NachoSessionDo {
             Ok(id) => id,
             Err(err) => return json_response(&json!({"error": err.to_string()}), 409),
         };
+        let _owner = match self.exec.get() {
+            Some(exec) => Some(exec.lock_owner().await),
+            None => None,
+        };
         let tracker_ready = self.ensure_vfs_tracker(&sql);
         let previous_rev = workspace_commit::receipt(&sql, session_id)?
             .map(|r| r.revision)

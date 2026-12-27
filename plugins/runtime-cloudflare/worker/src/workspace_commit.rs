@@ -193,6 +193,7 @@ fn publish(
         return Ok(());
     }
     let files = verify(sql, session, &old, next)?;
+    crate::workspace_broker::reclaim_isolate_sql(sql, session).map_err(conflict)?;
     let vfs = format!("vfs:{session}");
     write_batch(sql, &vfs, &files)?;
     for path in &next.deleted_files {

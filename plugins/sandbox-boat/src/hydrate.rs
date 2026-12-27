@@ -24,6 +24,16 @@ pub(crate) struct BoatSessionState {
     #[serde(default)]
     pub hydrated: bool,
     #[serde(default)]
+    pub workspace_v2_ready: bool,
+    #[serde(default)]
+    pub workspaced_version: String,
+    #[serde(default)]
+    pub owner_epoch: u64,
+    #[serde(default)]
+    pub owner_seq: u64,
+    #[serde(default)]
+    pub owner_boot: String,
+    #[serde(default)]
     pub inputs: BTreeMap<String, String>,
     #[serde(default)]
     pub revision: Option<String>,

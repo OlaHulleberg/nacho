@@ -1,3 +1,4 @@
+#![cfg(unix)]
 use nacho_workspace::{WorkspaceEngine, apply::Apply, cas::hash, policy::WorkspacePolicy};
 use std::{
     fs,
@@ -156,5 +157,19 @@ fn seed_replaces_nested_entries_and_resumes() -> io::Result<()> {
     assert_eq!(e.fs.fs_read("nested/log")?, b"new");
     assert_eq!(e.manifest().seq, 2);
     assert!(e.cas.put(&hash(b"saved"), b"invalid").is_err());
+    Ok(())
+}
+
+#[test]
+fn attach_rejects_epoch_zero() -> io::Result<()> {
+    let d = tempdir()?;
+    let mut e = start(&d)?;
+    assert_eq!(
+        e.attach(0, Some(Default::default()))
+            .unwrap_err()
+            .to_string(),
+        "invalid_epoch"
+    );
+    assert_eq!(e.attach(1, None)?.epoch, 1);
     Ok(())
 }

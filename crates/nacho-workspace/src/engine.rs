@@ -73,6 +73,12 @@ impl WorkspaceEngine {
         &self.manifest
     }
     pub fn attach(&mut self, epoch: u64, seed: Option<Manifest>) -> io::Result<WorkspaceInfo> {
+        if epoch == 0 {
+            return Err(crate::invalid("invalid_epoch"));
+        }
+        if epoch < self.manifest.epoch {
+            return Err(crate::invalid("stale_epoch"));
+        }
         let meta = self.fs.meta.clone();
         let pending = meta.join("pending");
         if epoch != self.manifest.epoch {

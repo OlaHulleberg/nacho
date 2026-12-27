@@ -123,6 +123,8 @@ pub struct CfExecRouterPlugin {
     tickets: crate::output_ticket::Tickets,
     env: Env,
     hub: StreamHub,
+    pub(crate) broker: crate::workspace_broker::Store,
+    owner_gate: futures_util::lock::Mutex<()>,
     sql: worker::SqlStorage,
     ctx: Mutex<Option<Context>>,
     sessions: Mutex<BTreeMap<String, SessionShellCtx>>,
@@ -258,7 +260,7 @@ impl CfExecRouterPlugin {
         env: Env,
         hub: StreamHub,
         tickets: crate::output_ticket::Tickets,
-        sql: worker::SqlStorage,
+        storage: worker::Storage,
         peers: std::sync::Arc<crate::peer_threads::CfPeerThreads>,
     ) -> Self {
         Self {
@@ -266,11 +268,17 @@ impl CfExecRouterPlugin {
             tickets,
             env,
             hub,
-            sql,
+            sql: storage.sql(),
+            broker: worker::send::SendWrapper::new(storage),
+            owner_gate: futures_util::lock::Mutex::new(()),
             ctx: Mutex::new(None),
             sessions: Mutex::new(BTreeMap::new()),
             fingerprints: Mutex::new(workspace_ops::FingerprintCache::default()),
         }
+    }
+
+    pub(crate) async fn lock_owner(&self) -> futures_util::lock::MutexGuard<'_, ()> {
+        self.owner_gate.lock().await
     }
 
     fn mounted_ctx(&self) -> Option<Context> {
@@ -329,6 +337,9 @@ impl CfExecRouterPlugin {
         res: &ExecResult,
         deferred: bool,
     ) {
+        if res.workspace_epoch.is_some() {
+            return;
+        }
         let mut guard = self
             .sessions
             .lock()
@@ -471,7 +482,7 @@ impl CfExecRouterPlugin {
 
     async fn run_container(
         &self,
-        mut req: ExecRequest,
+        req: ExecRequest,
         event_session_id: &str,
     ) -> Result<ExecResult, KernelError> {
         let (cwd, env_vars, pending_deletes, synced_hashes) = self.session_ctx(&req.session_id);
@@ -489,13 +500,13 @@ impl CfExecRouterPlugin {
                 Err(message) => return Ok(error_exec_result(message, "sandbox-pool")),
             }
         }
+        let _owner = self.lock_owner().await;
         if !is_available(&self.env, &req.session_id).await {
             return Ok(error_exec_result(
                 "No Linux sandbox/container provider is ready. Configure Boat.dev in Settings -> Sandboxes or deploy Cloudflare Containers, or use Tier 1 POSIX/JS isolate tools.".to_owned(),
                 CONTAINER_BACKEND,
             ));
         }
-        self.materialize_workspace(&mut req).await?;
         let git = mounted.as_ref().map(|ctx| GitExecContext {
             ctx,
             session_id: &req.session_id,
@@ -504,6 +515,7 @@ impl CfExecRouterPlugin {
             handle: req.git_handle.as_deref(),
         });
         let exec_ctx = ExecContext {
+            broker: &self.broker,
             cwd: &state.cwd,
             env_vars: &state.env_vars,
             pending_deletes: &state.pending_deletes,
@@ -547,7 +559,7 @@ impl CfExecRouterPlugin {
             now_ms: Some(js_sys::Date::now() as u64),
             git_handle: req.git_handle.clone(),
         };
-        match sandbox_cf::exec_via_pool(ctx, &self.env, &sandbox_req).await {
+        match sandbox_cf::exec_via_pool(ctx, &self.env, &sandbox_req, self).await {
             Ok(res) => {
                 self.record_container_sync(
                     &req.session_id,
@@ -718,6 +730,13 @@ async fn dispatch(
         "exec" => {
             let result = handle_exec(plugin, input).await?;
             Payload::json(&result)
+        }
+        "workspace_status" => {
+            let req: SnapshotReq = input.parse_json()?;
+            Payload::json(
+                &crate::workspace_broker::status(&plugin.broker, &req.session_id)
+                    .map_err(|e| plugin_err("workspace_status", e))?,
+            )
         }
         "read_container_file" => read_container_file(plugin, input.parse_json()?).await,
         "workspace" => {

@@ -2,11 +2,7 @@ use crate::{cas::Cas, invalid, manifest::*, rpc::WorkspaceFsStatRes};
 use std::{
     fs::{self, File, Permissions},
     io::{self, Write},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{OpenOptionsExt, PermissionsExt, symlink},
-        io::AsRawFd,
-    },
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -23,38 +19,111 @@ pub(crate) fn validate(path: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn fd_path(dir: &File) -> PathBuf {
-    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
-}
+use rustix::fs::{self as at, AtFlags, CWD, FileType, Mode, OFlags};
 
 pub(crate) fn open(path: &Path, dir: bool) -> io::Result<File> {
-    use rustix::fs::OFlags;
-    let mut flags = OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    open_at(CWD, path, dir)
+}
+pub(crate) fn open_at(parent: impl std::os::fd::AsFd, path: &Path, dir: bool) -> io::Result<File> {
+    let mut flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::RDONLY;
     if dir {
         flags |= OFlags::DIRECTORY;
     }
-    File::options()
-        .read(true)
-        .custom_flags(flags.bits() as i32)
-        .open(path)
+    Ok(at::openat(parent, path, flags, Mode::empty())?.into())
 }
-
-pub(crate) fn stat(path: &Path) -> io::Result<WorkspaceFsStatRes> {
-    let m = path.symlink_metadata()?;
-    let kind = if m.is_dir() {
-        EntryKind::Dir
-    } else if m.is_symlink() {
-        EntryKind::Symlink
-    } else if m.is_file() {
-        EntryKind::File
-    } else {
-        return Err(invalid("unsupported file type"));
-    };
+pub(crate) fn kind(m: &at::Stat) -> Option<EntryKind> {
+    match FileType::from_raw_mode(m.st_mode) {
+        FileType::RegularFile => Some(EntryKind::File),
+        FileType::Directory => Some(EntryKind::Dir),
+        FileType::Symlink => Some(EntryKind::Symlink),
+        _ => None,
+    }
+}
+pub(crate) fn stat(dir: &File, path: &Path) -> io::Result<WorkspaceFsStatRes> {
+    let m = at::statat(dir, path, AtFlags::SYMLINK_NOFOLLOW)?;
     Ok(WorkspaceFsStatRes {
-        kind,
-        size: m.len(),
-        mode: m.permissions().mode() & 0o777,
+        kind: kind(&m).ok_or_else(|| invalid("unsupported file type"))?,
+        size: m.st_size as u64,
+        mode: (m.st_mode & 0o777) as _,
     })
+}
+pub(crate) fn names(dir: &File) -> io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for item in at::Dir::read_from(dir)? {
+        let item = item?;
+        let name = item
+            .file_name()
+            .to_str()
+            .map_err(|_| invalid("invalid name"))?;
+        if !matches!(name, "." | "..") {
+            names.push(name.to_owned())
+        }
+    }
+    Ok(names)
+}
+struct Temp<'a> {
+    parent: &'a File,
+    owned: bool,
+    name: String,
+}
+impl<'a> Temp<'a> {
+    fn new(parent: &'a File) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            parent,
+            owned: false,
+            name: format!(".nacho-tmp-{}-{seq}", std::process::id()),
+        }
+    }
+    fn create_file(parent: &'a File) -> io::Result<(Self, File)> {
+        let flags = OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::WRONLY;
+        for _ in 0..64 {
+            let mut tmp = Self::new(parent);
+            match at::openat(parent, tmp.name.as_str(), flags, Mode::RUSR | Mode::WUSR) {
+                Ok(fd) => {
+                    tmp.owned = true;
+                    return Ok((tmp, File::from(fd)));
+                }
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "temporary file collision",
+        ))
+    }
+    fn create_symlink(parent: &'a File, target: &std::ffi::OsStr) -> io::Result<Self> {
+        for _ in 0..64 {
+            let mut tmp = Self::new(parent);
+            match at::symlinkat(target, parent, tmp.name.as_str()) {
+                Ok(()) => {
+                    tmp.owned = true;
+                    return Ok(tmp);
+                }
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "temporary symlink collision",
+        ))
+    }
+    fn install(mut self, path: &Path) -> io::Result<()> {
+        at::renameat(self.parent, self.name.as_str(), self.parent, path)?;
+        self.owned = false;
+        self.parent.sync_all()
+    }
+}
+impl Drop for Temp<'_> {
+    fn drop(&mut self) {
+        if !self.owned {
+            return;
+        }
+        let _ = at::unlinkat(self.parent, self.name.as_str(), AtFlags::empty());
+    }
 }
 
 impl Apply {
@@ -68,7 +137,7 @@ impl Apply {
         }
         Ok(Self { root, meta, seq })
     }
-    fn trash(&self, path: &Path, rel: &str) -> io::Result<()> {
+    fn trash(&self, dir: &File, path: &Path, rel: &str) -> io::Result<()> {
         let base = self.meta.join("trash").join(self.seq.to_string());
         fs::create_dir_all(&base)?;
         let mut parent = base.clone();
@@ -77,7 +146,7 @@ impl Apply {
             let dst = parent.join(name);
             if parts.peek().is_none() {
                 if dst.symlink_metadata().is_err() {
-                    return crate::trash::move_entry(path, &dst);
+                    return crate::trash::move_entry(dir, path, &dst);
                 }
                 break;
             }
@@ -86,17 +155,17 @@ impl Apply {
             }
             parent = dst;
         }
-        crate::trash::move_entry(path, &tempfile::tempdir_in(base)?.keep().join("entry"))
+        crate::trash::move_entry(dir, path, &tempfile::tempdir_in(base)?.keep().join("entry"))
     }
-    fn directory(&self, path: &Path, rel: &str) -> io::Result<File> {
-        if let Ok(dir) = open(path, true) {
+    fn directory(&self, dir: &File, path: &Path, rel: &str) -> io::Result<File> {
+        if let Ok(dir) = open_at(dir, path, true) {
             return Ok(dir);
         }
-        if path.symlink_metadata().is_ok() {
-            self.trash(path, rel)?;
+        if at::statat(dir, path, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+            self.trash(dir, path, rel)?;
         }
-        fs::create_dir(path)?;
-        open(path, true)
+        at::mkdirat(dir, path, Mode::RWXU)?;
+        open_at(dir, path, true)
     }
     pub(crate) fn resolve(&self, rel: &str, create: bool) -> io::Result<(File, PathBuf)> {
         validate(rel)?;
@@ -104,15 +173,15 @@ impl Apply {
         let mut prefix = String::new();
         let mut parts = rel.split('/').peekable();
         while let Some(name) = parts.next() {
-            let path = fd_path(&dir).join(name);
+            let path = PathBuf::from(name);
             if parts.peek().is_none() {
                 return Ok((dir, path));
             }
             prefix.push_str(name);
             dir = if create {
-                self.directory(&path, &prefix)?
+                self.directory(&dir, &path, &prefix)?
             } else {
-                open(&path, true)?
+                open_at(&dir, &path, true)?
             };
             prefix.push('/');
         }
@@ -125,11 +194,9 @@ impl Apply {
         write: impl FnOnce(&mut File) -> io::Result<()>,
     ) -> io::Result<()> {
         let (dir, path) = self.resolve(rel, true)?;
-        let mut tmp = tempfile::Builder::new()
-            .prefix(".nacho-tmp-")
-            .tempfile_in(fd_path(&dir))?;
-        write(tmp.as_file_mut())?;
-        let existing = stat(&path).ok();
+        let (tmp, mut file) = Temp::create_file(&dir)?;
+        write(&mut file)?;
+        let existing = stat(&dir, &path).ok();
         let mode = mode
             .or_else(|| {
                 existing
@@ -138,14 +205,12 @@ impl Apply {
                     .map(|s| s.mode)
             })
             .unwrap_or(0o644);
-        tmp.as_file()
-            .set_permissions(Permissions::from_mode(mode & 0o777))?;
-        tmp.as_file().sync_all()?;
+        file.set_permissions(Permissions::from_mode(mode & 0o777))?;
+        file.sync_all()?;
         if existing.is_some_and(|s| s.kind == EntryKind::Dir) {
-            self.trash(&path, rel)?;
+            self.trash(&dir, &path, rel)?;
         }
-        tmp.persist(path)?;
-        dir.sync_all()
+        tmp.install(&path)
     }
     pub fn fs_write(&self, rel: &str, data: &[u8], mode: Option<u32>) -> io::Result<()> {
         self.replace(rel, mode, |f| f.write_all(data))
@@ -161,7 +226,7 @@ impl Apply {
     }
     pub fn fs_delete(&self, rel: &str) -> io::Result<()> {
         let result = self.resolve(rel, false).and_then(|(dir, path)| {
-            self.trash(&path, rel)?;
+            self.trash(&dir, &path, rel)?;
             dir.sync_all()
         });
         match result {
@@ -177,12 +242,12 @@ impl Apply {
         }
     }
     pub fn fs_stat(&self, rel: &str) -> io::Result<WorkspaceFsStatRes> {
-        let (_dir, path) = self.resolve(rel, false)?;
-        stat(&path)
+        let (dir, path) = self.resolve(rel, false)?;
+        stat(&dir, &path)
     }
     pub fn fs_read(&self, rel: &str) -> io::Result<Vec<u8>> {
-        let (_dir, path) = self.resolve(rel, false)?;
-        let mut file = open(&path, false)?;
+        let (dir, path) = self.resolve(rel, false)?;
+        let mut file = open_at(&dir, &path, false)?;
         if !file.metadata()?.is_file() {
             return Err(invalid("not a file"));
         }
@@ -194,17 +259,13 @@ impl Apply {
         if rel.is_empty() {
             return open(&self.root, true);
         }
-        let (_parent, path) = self.resolve(rel, false)?;
-        open(&path, true)
+        let (dir, path) = self.resolve(rel, false)?;
+        open_at(&dir, &path, true)
     }
     pub fn fs_list(&self, rel: &str) -> io::Result<Vec<String>> {
         let dir = self.dir(rel)?;
         let mut paths = Vec::new();
-        for item in fs::read_dir(fd_path(&dir))? {
-            let name = item?
-                .file_name()
-                .into_string()
-                .map_err(|_| invalid("invalid name"))?;
+        for name in names(&dir)? {
             paths.push(if rel.is_empty() {
                 name
             } else {
@@ -218,22 +279,19 @@ impl Apply {
         match e.kind {
             EntryKind::File => self.replace(rel, Some(e.mode), |f| cas.restore(e, f)),
             EntryKind::Dir => {
-                let (_parent, path) = self.resolve(rel, true)?;
-                self.directory(&path, rel)?;
+                let (dir, path) = self.resolve(rel, true)?;
+                self.directory(&dir, &path, rel)?;
                 Ok(())
             }
             EntryKind::Symlink => {
                 let mut bytes = Vec::new();
                 cas.restore(e, &mut bytes)?;
                 let (dir, path) = self.resolve(rel, true)?;
-                let tmp = tempfile::tempdir_in(fd_path(&dir))?;
-                let source = tmp.path().join("link");
-                symlink(std::ffi::OsStr::from_bytes(&bytes), &source)?;
-                if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                    self.trash(&path, rel)?;
+                let tmp = Temp::create_symlink(&dir, std::ffi::OsStr::from_bytes(&bytes))?;
+                if stat(&dir, &path).is_ok_and(|m| m.kind == EntryKind::Dir) {
+                    self.trash(&dir, &path, rel)?;
                 }
-                fs::rename(source, path)?;
-                dir.sync_all()
+                tmp.install(&path)
             }
         }
     }

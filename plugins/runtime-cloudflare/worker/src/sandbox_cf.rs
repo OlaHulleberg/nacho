@@ -21,14 +21,16 @@ pub(crate) const SANDBOX_POOL_OBJECT: &str = "sandbox-pool";
 const MAX_FAILOVER_ATTEMPTS: usize = 4;
 
 pub struct CfContainerBackendPlugin {
+    broker: crate::workspace_broker::Store,
     env: Env,
     hub: StreamHub,
     ctx: std::sync::Mutex<Option<Context>>,
 }
 
 impl CfContainerBackendPlugin {
-    pub fn new(env: Env, hub: StreamHub) -> Self {
+    pub fn new(storage: worker::Storage, env: Env, hub: StreamHub) -> Self {
         Self {
+            broker: worker::send::SendWrapper::new(storage),
             env,
             hub,
             ctx: std::sync::Mutex::new(None),
@@ -63,6 +65,7 @@ impl CfContainerBackendPlugin {
             handle,
         });
         let exec_ctx = ExecContext {
+            broker: &self.broker,
             cwd: &req.cwd,
             env_vars: &req.env_vars,
             pending_deletes: &req.pending_deletes,
@@ -203,6 +206,7 @@ pub(crate) async fn exec_via_pool(
     ctx: &Context,
     env: &Env,
     req: &SandboxExecReq,
+    router: &crate::exec_cf::CfExecRouterPlugin,
 ) -> Result<SandboxExecRes, KernelError> {
     let mut excluded = Vec::new();
     let mut last_err = None;
@@ -219,13 +223,8 @@ pub(crate) async fn exec_via_pool(
             Ok(picked) => picked,
             Err(err) => return Err(last_err.unwrap_or(err)),
         };
-        let payload = Payload::json(req)?;
-        match ctx
-            .call_service(&picked.provider.service, "exec", payload)
-            .await
-        {
-            Ok(out) => {
-                let mut res: SandboxExecRes = out.parse_json()?;
+        match run_pick(router, ctx, env, req, &picked.provider).await {
+            Ok(mut res) => {
                 if res.provider_id.is_empty() {
                     res.provider_id = picked.provider.id.clone();
                 }
@@ -248,6 +247,50 @@ pub(crate) async fn exec_via_pool(
     Err(last_err.unwrap_or_else(|| {
         KernelError::plugin("sandbox_unavailable", "all sandbox providers failed")
     }))
+}
+
+async fn run_pick(
+    router: &crate::exec_cf::CfExecRouterPlugin,
+    ctx: &Context,
+    env: &Env,
+    req: &SandboxExecReq,
+    provider: &nacho_contracts::sandbox::SandboxProvider,
+) -> Result<SandboxExecRes, KernelError> {
+    let owner = router.lock_owner().await;
+    let payload = if provider.id == "boat" {
+        let mut boat = req.clone();
+        boat.exec.workspace_epoch = None;
+        crate::workspace_broker::prepare_boat(&router.broker, ctx, &mut boat.exec).await?;
+        if boat.exec.workspace_epoch.is_none() {
+            drop(owner);
+            let output = ctx
+                .call_service(&provider.service, "exec", Payload::json(&boat)?)
+                .await?;
+            return output.parse_json();
+        }
+        Payload::json(&boat)?
+    } else {
+        Payload::json(req)?
+    };
+    let output = ctx.call_service(&provider.service, "exec", payload).await?;
+    let mut res: SandboxExecRes = output.parse_json()?;
+    if provider.id == "boat"
+        && res.result.workspace_epoch.is_some()
+        && let Err(e) = crate::workspace_broker::record_boat(
+            &router.broker,
+            env,
+            ctx,
+            &req.exec.session_id,
+            &mut res.result,
+        )
+        .await
+    {
+        if !res.result.workspace_committed || crate::workspace_broker::is_fencing_error(&e) {
+            return Err(KernelError::plugin("workspace_owner", e));
+        }
+        worker::console_warn!("workspace catch-up pending: {}", e);
+    }
+    Ok(res)
 }
 
 fn pool_error(message: String) -> KernelError {

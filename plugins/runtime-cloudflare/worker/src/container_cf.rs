@@ -148,6 +148,76 @@ mod wasm {
 
     const CONTAINER_BASE_URL: &str = "https://sandbox.internal";
     const CHANGES_TIMEOUT_MS: u64 = 10_000;
+    async fn prepare_owner(
+        env: &Env,
+        id: &str,
+        db: &crate::workspace_broker::Store,
+    ) -> Result<Option<u64>, String> {
+        let stub = container_stub(env, id)?;
+        let mut response =
+            stub_fetch(&stub, build_request(id, Method::Get, "/health", None)?).await?;
+        let health: Value =
+            serde_json::from_str(&response_text(&mut response).await?).unwrap_or_default();
+        if !health["capabilities"]
+            .as_array()
+            .is_some_and(|caps| caps.iter().any(|v| v == "workspace_v2"))
+        {
+            return Ok(None);
+        }
+        crate::workspace_broker::attach_container(db, env, id, health["hydrated"] == true)
+            .await
+            .map(Some)
+    }
+
+    pub(crate) async fn workspace_call<T: serde::de::DeserializeOwned>(
+        env: &Env,
+        id: &str,
+        method: &str,
+        body: Value,
+    ) -> Result<T, String> {
+        let stub = container_stub(env, id)?;
+        let req = build_request(
+            id,
+            Method::Post,
+            &format!("/ws/v2/{method}"),
+            Some(body.to_string()),
+        )?;
+        let mut response = stub_fetch(&stub, req).await?;
+        let text = response_text(&mut response).await?;
+        if response.status_code() >= 400 {
+            return Err(text);
+        }
+        serde_json::from_str(&text).map_err(|e| e.to_string())
+    }
+
+    pub(crate) async fn workspace_blob(
+        env: &Env,
+        id: &str,
+        key: &str,
+        data: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, String> {
+        if key.len() != 64 || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err("invalid hash".into());
+        }
+        let stub = container_stub(env, id)?;
+        let url = format!("{CONTAINER_BASE_URL}/ws/v2/blob/{key}");
+        let mut init = RequestInit::new();
+        let headers = Headers::new();
+        headers
+            .set("x-nacho-session-id", id)
+            .map_err(|e| e.to_string())?;
+        init.with_headers(headers);
+        if let Some(bytes) = data {
+            init.with_method(Method::Put)
+                .with_body(Some(js_sys::Uint8Array::from(bytes.as_slice()).into()));
+        }
+        let req = Request::new_with_init(&url, &init).map_err(|e| e.to_string())?;
+        let mut response = stub_fetch(&stub, req).await?;
+        if response.status_code() >= 400 {
+            return Err("blob transfer failed".into());
+        }
+        response.bytes().await.map_err(|e| e.to_string())
+    }
 
     #[derive(Serialize)]
     struct HelperBody<'a> {
@@ -198,6 +268,7 @@ mod wasm {
 
     #[derive(Serialize)]
     struct ContainerExecBody<'a> {
+        workspace_epoch: Option<u64>,
         session_id: &'a str,
         command: &'a str,
         cwd: &'a str,
@@ -216,6 +287,7 @@ mod wasm {
     }
 
     pub struct ExecContext<'a> {
+        pub broker: &'a crate::workspace_broker::Store,
         pub cwd: &'a str,
         pub env_vars: &'a BTreeMap<String, String>,
         pub pending_deletes: &'a [String],
@@ -647,6 +719,7 @@ mod wasm {
     }
 
     struct ExecBootstrap<'a> {
+        epoch: Option<u64>,
         probe: &'a ContainerProbe,
         access: Option<&'a WorkspaceGitAccessRes>,
     }
@@ -658,10 +731,18 @@ mod wasm {
         target: &StreamTarget<'_>,
         bootstrap: &ExecBootstrap<'_>,
     ) -> Result<ExecResult, String> {
-        ensure_hydrated(env, req, ctx, bootstrap.probe, bootstrap.access).await?;
+        if bootstrap.epoch.is_none() {
+            let mut legacy = req.clone();
+            if legacy.workspace_deferred {
+                legacy.workspace_files =
+                    crate::workspace_broker::legacy_files(ctx.broker, &req.session_id)?;
+            }
+            ensure_hydrated(env, &legacy, ctx, bootstrap.probe, bootstrap.access).await?;
+        }
         let stub = container_stub(env, &req.session_id)?;
         let exec_env = merge_git_env(ctx.env_vars, bootstrap.access);
         let body = ContainerExecBody {
+            workspace_epoch: bootstrap.epoch,
             session_id: &req.session_id,
             command: &req.code,
             cwd: ctx.cwd,
@@ -700,6 +781,7 @@ mod wasm {
     ) -> Result<ExecResult, String> {
         let git = ctx.git.as_ref();
         let probe = select_probe(env, req, git).await?;
+        let epoch = prepare_owner(env, &req.session_id, ctx.broker).await?;
         let handoff = begin_access(git, &req.session_id, probe.boot_id.as_deref()).await?;
         let access = handoff.as_ref().map(|(_, res)| res);
         let target = StreamTarget {
@@ -707,11 +789,34 @@ mod wasm {
             session_id: event_session_id,
             call_id: req.invocation.as_ref().and_then(|i| i.call_id.as_deref()),
         };
-        let bootstrap = ExecBootstrap { probe: &probe, access };
+        let bootstrap = ExecBootstrap {
+            probe: &probe,
+            access,
+            epoch,
+        };
         let work = execute_request(env, req, ctx, &target, &bootstrap).await;
         let finish = finish_access(git, handoff).await;
         match (work, finish) {
             (Ok(mut result), Ok(finished)) => {
+                if let Some(epoch) = epoch {
+                    result.workspace_epoch = Some(epoch);
+                    if let Err(e) = crate::workspace_broker::commit_container(
+                        ctx.broker,
+                        env,
+                        &req.session_id,
+                        epoch,
+                        &mut result,
+                    )
+                    .await
+                    {
+                        if !result.workspace_committed
+                            || crate::workspace_broker::is_fencing_error(&e)
+                        {
+                            return Err(e);
+                        }
+                        worker::console_warn!("workspace catch-up pending: {}", e);
+                    }
+                }
                 result.pending = finished.pending;
                 Ok(result)
             }

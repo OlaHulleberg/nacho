@@ -141,6 +141,9 @@ impl Fixture {
     }
 
     fn command(&self, code: &str, env: &BTreeMap<String, String>) -> Result<Value, HostError> {
+        if code.contains("nacho-workspaced") && !self.dir.path().join("owner").exists() {
+            return Ok(json!({"exitCode":127}));
+        }
         let root = self.dir.path().join("workspace");
         if code.contains("NACHO_PY") {
             let op = code
@@ -158,12 +161,16 @@ impl Fixture {
         }
         let dir = self.dir.path().to_str().unwrap();
         let script = code
+            .replace("/home/user/.nacho", &format!("{dir}/meta"))
             .replace(WORKSPACE_ROOT, root.to_str().unwrap())
             .replace("/tmp/nacho-", &format!("{dir}/nacho-"))
             .replace("Path(path)", &format!("(Path('{dir}') / Path(path).name)"));
         let mut command = Command::new("sh");
+        command.env_clear();
+        if self.dir.path().join("owner").exists() {
+            command.env("NACHO_WORKSPACED_BIN", self.dir.path().join("owner"));
+        }
         command
-            .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
             .envs(env.iter());
         if !code.contains("NACHO_PY") {
@@ -867,4 +874,111 @@ fn missing_baseline_keeps_existing_vm_edits() {
     host.edit("log", "vfs");
     assert_eq!(host.run("cat log").unwrap()["result"]["stdout"], "vm");
     host.check_baseline();
+}
+
+#[cfg(target_os = "linux")]
+fn workspaced_bin() -> std::path::PathBuf {
+    static BUILT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let bin = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("helper/target/debug/nacho-workspaced");
+            if !bin.exists() {
+                assert!(
+                    Command::new("cargo")
+                        .args(["build", "--locked", "--target-dir", "target"])
+                        .current_dir("helper")
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            bin
+        })
+        .clone()
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn owner_boundary_adopts_disk_and_warm_commands_skip_python() {
+    let f = Fixture::new();
+    f.run("echo disk > log").unwrap();
+    assert!(!f.py_envs.lock().unwrap().is_empty());
+    std::os::unix::fs::symlink(workspaced_bin(), f.dir.path().join("owner")).unwrap();
+    f.py_envs.lock().unwrap().clear();
+    f.edit("log", "stale");
+    let mut writer = Command::new("sh")
+        .current_dir(f.dir.path().join("workspace"))
+        .args([
+            "-c",
+            "for i in $(seq 100); do echo background >> log; sleep .01; done",
+        ])
+        .spawn()
+        .unwrap();
+    let mut seq = 0;
+    for _ in 0..5 {
+        let res = f.run("echo next >> log; head -1 log").unwrap();
+        assert_eq!(res["result"]["stdout"], "disk\n");
+        assert_eq!(res["result"]["workspace_epoch"], 1);
+        let head = res["result"]["workspace_head_seq"].as_u64().unwrap();
+        assert!(head > seq);
+        seq = head;
+        assert!(
+            res["result"]["file_changes"]["log"]
+                .as_str()
+                .unwrap()
+                .starts_with("disk")
+        );
+    }
+    writer.wait().unwrap();
+    assert!(f.py_envs.lock().unwrap().is_empty());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn owner_commit_ignores_dirs_and_symlinks_in_deleted_files() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.dir.path().join("workspace")).unwrap();
+    std::os::unix::fs::symlink(workspaced_bin(), f.dir.path().join("owner")).unwrap();
+    let first = f
+        .run("mkdir -p sub && echo hi > sub/a.txt && ln -s a.txt sub/link")
+        .unwrap();
+    let deleted = first["result"]["deleted_files"].as_array().unwrap();
+    assert!(deleted.is_empty(), "unexpected deleted_files: {deleted:?}");
+    assert_eq!(first["result"]["file_changes"]["sub/a.txt"], "hi\n");
+    let second = f.run("rm sub/a.txt").unwrap();
+    assert_eq!(second["result"]["deleted_files"], json!(["sub/a.txt"]));
+}
+
+#[test]
+fn missing_owner_preserves_legacy_sync() {
+    let host = Fixture::new();
+    host.edit("legacy", "before");
+    let result = host.run("cat legacy; echo after > legacy").unwrap();
+    assert_eq!(result["result"]["stdout"], "before");
+    assert!(result["result"].get("workspace_epoch").is_none());
+    assert!(!host.py_envs.lock().unwrap().is_empty());
+    assert_eq!(host.files.lock().unwrap()["legacy"], "after\n");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn broker_legacy_negotiation_pins_sync_even_if_helper_appears() {
+    let host = Fixture::new();
+    host.run("echo before > log").unwrap();
+    std::os::unix::fs::symlink(workspaced_bin(), host.dir.path().join("owner")).unwrap();
+    let code = "echo after > log";
+    let req = decode(json!({
+        "exec": {"session_id":"shared","code":code,"workspace_deferred":true,"workspace_head_seq":0},
+        "git_handle":code
+    })).unwrap();
+    let result = block_on(execute(
+        &host,
+        req,
+        decode(json!({})).unwrap(),
+        &mut String::new(),
+    ))
+    .unwrap();
+    assert!(result["result"].get("workspace_epoch").is_none());
+    assert_eq!(host.files.lock().unwrap()["log"], "after\n");
 }
