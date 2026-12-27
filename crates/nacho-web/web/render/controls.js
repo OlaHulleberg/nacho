@@ -1,3 +1,5 @@
+import { holdMenuHandlers, consumedHold } from "../mobile.js";
+import { openHoldMenu } from "./hold-menu.js";
 import { cx, h } from "./h.js";
 import { hoverTitle, renderChildren } from "./index.js";
 import { icon } from "../icons.js";
@@ -79,23 +81,23 @@ function renderActionButton(node, ctx) {
   const disabled = Boolean(node.disabled) || pending;
   const inDrawer = ctx.inDrawer;
   const collectFiles = () => keys.flatMap((id) => ctx.state.files.get(id) ?? []);
-  const audio = keys.flatMap((id) => ctx.state.audio.get(id) ?? []);
+  const collectAudio = () => keys.flatMap((id) => ctx.state.audio.get(id) ?? []);
   const empty = () => send && fieldIds.length > 0 && (
     keys.some((id) => ctx.state.uploading.has(id) || ctx.state.voice?.key === id || ctx.state.attachments.get(id)?.some((item) => item.reading)) ||
-    (!collectFiles().length && !audio.length && !Object.values(collectFields(ctx.state, keys)).some((value) => value.trim()) && !collectImages(ctx.state, keys).length)
+    (!collectFiles().length && !collectAudio().length && !Object.values(collectFields(ctx.state, keys)).some((value) => value.trim()) && !collectImages(ctx.state, keys).length)
   );
-  const fire = async (/** @type {MouseEvent} */ event) => {
-    event.stopPropagation();
+  const fire = async (/** @type {ActionButtonNode | import("../types.js").DropdownItem} */ target) => {
     if (disabled || busy(ctx.state.pendingActions) || empty()) return;
     if (inDrawer) ctx.closeDrawers();
     let settle;
-    let payload = node.payload ?? null;
+    let payload = target.payload ?? null;
     if (fieldIds.length > 0) {
       const merged = objectPayload(payload);
       const values = collectFields(ctx.state, keys);
       merged.fields = Object.fromEntries(fieldIds.flatMap((id, i) => Object.hasOwn(values, keys[i]) ? [[id, values[keys[i]]]] : []));
       const images = collectImages(ctx.state, keys);
       const files = collectFiles();
+      const audio = collectAudio();
       if (send && files.length) merged.attachments = files;
       if (send && audio.length > 0) merged.audio = audio;
       if (images.length > 0) merged.images = images;
@@ -108,12 +110,17 @@ function renderActionButton(node, ctx) {
       }
       ctx.requestRender();
     }
-    const accepted = await ctx.dispatch({ surface_id: node.id, plugin_id: node.plugin_id ?? "", service: node.service ?? "", action_id: node.action_id, payload });
+    const accepted = await ctx.dispatch({ surface_id: node.id, plugin_id: target.plugin_id ?? "", service: target.service ?? "", action_id: target.action_id ?? node.action_id, payload });
     if (settle) {
       settle(accepted !== false);
       ctx.requestRender();
     }
   };
+  const items = node.hold_menu ?? [];
+  const hold = items.length ? holdMenuHandlers(
+    button => openHoldMenu(button, items, fire),
+    () => !disabled && !empty() && !busy(ctx.state.pendingActions),
+  ) : {};
   const baseIcon = circle ? node.icon ?? (variant === "circle_stop" ? "square" : "arrow-up") : node.icon;
   const iconName = spinning ? (baseIcon === "refresh-cw" ? "refresh-cw" : "loader-circle") : baseIcon;
   const iconSize = variant === "circle_stop" || variant === "compact_icon" ? 12 : send ? 16 : 14;
@@ -134,7 +141,12 @@ function renderActionButton(node, ctx) {
       "aria-busy": pending ? "true" : undefined,
       "aria-disabled": disabled || empty() ? "true" : undefined,
       disabled,
-      on: { click: fire, mousedown: keepFocus },
+      key: items.length ? JSON.stringify([node.id, keys, items]) : undefined,
+      "aria-haspopup": items.length ? "menu" : undefined,
+      on: { ...hold, mousedown: keepFocus, click: (event) => {
+        event.stopPropagation();
+        if (!consumedHold(event)) return fire(node);
+      } },
     },
     [iconName ? icon(iconName, iconSize, { class: "n-btn-glyph" }) : null, !circle && label !== null ? h("span", { class: "n-btn-label" }, label) : null],
   );

@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InstallKind {
+    AndroidApk,
     AppImage,
     Flatpak,
     MacOsApp,
@@ -13,6 +14,7 @@ pub enum InstallKind {
 impl InstallKind {
     pub fn label(self) -> &'static str {
         match self {
+            Self::AndroidApk => "Android APK",
             Self::AppImage => "AppImage",
             Self::Flatpak => "Flatpak",
             Self::MacOsApp => "macOS App",
@@ -35,6 +37,8 @@ pub struct AppEnvironment {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckUpdateReq {
+    #[serde(default)]
+    pub background: bool,
     pub endpoints: Vec<String>,
     #[serde(default)]
     pub pubkey: String,

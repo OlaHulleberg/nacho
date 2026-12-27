@@ -174,7 +174,7 @@ fn build_environment(
         InstallKind::AppImage | InstallKind::MacOsApp | InstallKind::WindowsInstaller => {
             (true, None)
         }
-        InstallKind::Standalone => (
+        InstallKind::Standalone | InstallKind::AndroidApk => (
             false,
             Some(
                 "Update via your package manager or install an AppImage / native app bundle."

@@ -105,6 +105,7 @@ pub(super) async fn start(
     root: PathBuf,
     mut credentials: Credentials,
     fresh: bool,
+    local: Option<Arc<crate::updater::Installed>>,
 ) -> Result<Mounted, String> {
     if fresh {
         device::forget(&root).map_err(|_| "Could not reset private storage.")?;
@@ -118,9 +119,14 @@ pub(super) async fn start(
     for path in [&files, &cache] {
         std::fs::create_dir_all(path).map_err(|_| "Could not prepare private storage.")?;
     }
-    let (kernel, rpc) = nacho_host_local::boot_cloud_kernel(&db, &files, &cache)
-        .await
-        .map_err(|_| "Could not start Nacho.")?;
+    let app_update = local.map(|app| {
+        Arc::new(super::app_update_plugin::AndroidAppUpdatePlugin::new(app))
+            as Arc<dyn PluginInstance>
+    });
+    let (kernel, rpc) =
+        nacho_host_local::boot_cloud_kernel_with_app_update(&db, &files, &cache, app_update)
+            .await
+            .map_err(|_| "Could not start Nacho.")?;
     let signals = match connect(&kernel, &mut credentials, &root, fresh).await {
         Ok(signals) => signals,
         Err(error) => {

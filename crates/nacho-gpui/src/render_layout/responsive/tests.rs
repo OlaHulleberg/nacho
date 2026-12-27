@@ -589,7 +589,7 @@ fn context_menu_and_lightbox_block_elevated_content(cx: &mut TestAppContext) {
             });
         });
         cx.simulate_click(button, Default::default());
-        cx.update(|_, cx| assert!(view.read(cx).open_context_menu.is_none()));
+        cx.update(|_, cx| assert!(view.read(cx).menus.context.is_none()));
         assert_primary(&view, cx);
 
         let image = crate::media::LightboxEntry {

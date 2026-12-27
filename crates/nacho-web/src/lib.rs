@@ -48,6 +48,7 @@ const FILES: &[(&str, &str, &[u8])] = &[
     embed!("render/resize.js", JS),
     embed!("render/content.js", JS),
     embed!("render/controls.js", JS),
+    embed!("render/hold-menu.js", JS),
     embed!("render/forms.js", JS),
     embed!("render/dropdown.js", JS),
     embed!("render/picker-sheet.js", JS),

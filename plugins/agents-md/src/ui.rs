@@ -21,6 +21,7 @@ pub(super) fn surface(value: String) -> UiSurface {
         value,
     };
     let save = UiNode::ActionButton {
+        hold_menu: Vec::new(),
         id: "save-agents-md".into(),
         label: Some("Save".into()),
         icon: None,

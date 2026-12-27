@@ -167,6 +167,7 @@ pub(crate) struct Action {
     label: Option<String>,
     tooltip: Option<String>,
     payload: serde_json::Value,
+    hold_menu: Vec<DropdownItem>,
     field_ids: Vec<String>,
     plugin_id: String,
     disabled: bool,
@@ -184,6 +185,7 @@ impl Action {
             label: None,
             tooltip: None,
             payload: serde_json::Value::Null,
+            hold_menu: Vec::new(),
             field_ids: Vec::new(),
             plugin_id: ID.to_owned(),
             disabled: false,
@@ -216,6 +218,11 @@ impl Action {
         self
     }
 
+    pub(crate) fn hold_menu(mut self, items: Vec<DropdownItem>) -> Self {
+        self.hold_menu = items;
+        self
+    }
+
     pub(crate) fn fields(mut self, ids: &[&str]) -> Self {
         self.field_ids = ids.iter().map(|id| (*id).to_owned()).collect();
         self
@@ -238,6 +245,7 @@ impl Action {
 
     pub(crate) fn build(self) -> UiNode {
         UiNode::ActionButton {
+            hold_menu: self.hold_menu,
             id: self.id,
             label: self.label,
             icon: self.icon,

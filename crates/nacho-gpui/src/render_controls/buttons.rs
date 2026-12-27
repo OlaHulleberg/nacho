@@ -132,6 +132,7 @@ fn action_button(
         action_id,
         payload,
         field_ids,
+        hold_menu,
         disabled,
         loading,
         ..
@@ -152,23 +153,18 @@ fn action_button(
     let key = format!("act-{id}-{path}");
     face.style.bg = crate::render_anim::preview::control_fill(key.clone(), face.style.bg, rctx);
     let style = face.style;
-    let press = (!inactive).then(|| ButtonPress::new(key.clone().into(), rctx.window, rctx.cx));
+    let charging = rctx.app.menus.hold.charging(id);
+    let press = (!inactive).then(|| ButtonPress::with_hold(key.clone().into(), charging, rctx.window, rctx.cx));
     face.scale = press.as_ref().map_or(1., |p| p.scale);
     let shell = face.shell(&key, rctx.viewport());
     let el = render_face(rctx, shell, &face, &key, (spinning, inactive));
     let Some(press) = press else {
         let el = el.role(gpui::Role::Button).aria_label(face.name.to_owned());
         if circle {
-            return el.bg(rctx.palette.hover).into_any_element();
+            let el = el.bg(rctx.palette.hover);
+            return super::hold_menu::exiting(rctx, el, id).into_any_element();
         }
-        let opacity = if spinning {
-            0.72
-        } else if *disabled {
-            0.45
-        } else {
-            1.0
-        };
-        return el.opacity(opacity).into_any_element();
+        return el.opacity(inactive_opacity(spinning, *disabled)).into_any_element();
     };
     let req = UiActionReq {
         surface_id: id.clone(),
@@ -182,7 +178,16 @@ fn action_button(
         .interactive(el.hover(move |s| s.text_color(style.hover_fg)), press)
         .role(gpui::Role::Button)
         .aria_label(face.name.to_owned());
+    let el = super::hold_menu::bind(rctx, el, &req, field_ids, hold_menu);
     bind_action_click(rctx, el, *variant, req, field_ids.clone())
+}
+
+fn inactive_opacity(spinning: bool, disabled: bool) -> f32 {
+    match (spinning, disabled) {
+        (true, _) => 0.72,
+        (_, true) => 0.45,
+        _ => 1.,
+    }
 }
 
 fn render_face(
@@ -265,8 +270,11 @@ fn bind_action_click(
     } else {
         el
     };
-    el.on_click(rctx.cx.listener(move |this, _, window, cx| {
+    el.on_click(rctx.cx.listener(move |this, event, window, cx| {
         cx.stop_propagation();
+        if !matches!(event, gpui::ClickEvent::Keyboard(_)) && this.menus.hold.consumed(&base_req.surface_id) {
+            return;
+        }
         if this.pending_actions.contains(&base_req.surface_id) {
             return;
         }
@@ -455,7 +463,7 @@ fn pending_state(
     (pending, spinning)
 }
 
-fn dispatch_circle_action(
+pub(super) fn dispatch_circle_action(
     app: &mut NachoApp,
     mut req: UiActionReq,
     (field_ids, is_stop): (&[String], bool),

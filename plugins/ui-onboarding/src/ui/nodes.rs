@@ -72,6 +72,7 @@ pub(super) fn button(
     fields: &[&str],
 ) -> UiNode {
     UiNode::ActionButton {
+        hold_menu: Vec::new(),
         id: format!("setup-{id}"),
         label: Some(label.into()),
         icon: icon.map(str::to_owned),

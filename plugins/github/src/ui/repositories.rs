@@ -201,6 +201,7 @@ impl Editor<'_> {
             ]);
         }
         UiNode::ActionButton {
+            hold_menu: Vec::new(),
             id: format!(
                 "{}-{}",
                 self.id,

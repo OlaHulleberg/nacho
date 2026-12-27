@@ -724,6 +724,9 @@ impl NachoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.menus.hold.dismiss(cx) {
+            return true;
+        }
         if keyboard_visible || self.any_text_input_focused(window, cx) {
             self.focus_handle.focus(window, cx);
             self.keyboard(false);
@@ -748,7 +751,7 @@ impl NachoApp {
             cx.notify();
             return true;
         }
-        if self.open_context_menu.is_some() {
+        if self.menus.context.is_some() {
             self.close_context_menu(cx);
         } else if self.dropdown.id.is_some() {
             self.close_dropdown(cx);
@@ -773,6 +776,11 @@ impl NachoApp {
         }
         let key = event.keystroke.key.as_str();
         let escape = key.eq_ignore_ascii_case("escape");
+        if escape && self.menus.hold.dismiss(cx) {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if escape && window.default_prevented() && self.injected_backend().is_some() {
             return;
         }

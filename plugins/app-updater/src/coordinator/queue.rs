@@ -47,7 +47,7 @@ pub(crate) async fn drain<H: Host>(host: &H) -> Result<(), HostError> {
         let _ = schedule::wake_queue(host, 1_000).await;
     }
     if let Err(error) = execute(host, mode).await
-        && error.code != "stale"
+        && !matches!(error.code.as_str(), "stale" | "inline_install")
     {
         host.live().view().queue_error = Some(error.message);
     }

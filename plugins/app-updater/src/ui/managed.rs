@@ -89,6 +89,7 @@ fn component_action(entry: &Entry, status: UpdateStatus) -> Option<UiNode> {
         ("Update", "download", "Update")
     };
     Some(UiNode::ActionButton {
+        hold_menu: Vec::new(),
         id: format!("app-updater-action-{key}"),
         label: Some(label.into()),
         icon: Some(icon.into()),
@@ -120,6 +121,7 @@ fn pause_actions(entry: &Entry) -> Vec<UiNode> {
         if allowed == Some(true) {
             let key = entry.key();
             out.push(UiNode::ActionButton {
+                hold_menu: Vec::new(),
                 id: format!("{action}-{key}"),
                 label: Some(label.into()),
                 icon: None,
@@ -256,6 +258,7 @@ pub(super) fn plugins(page: &Page) -> UiNode {
                 && !page.live.queued(&key)
             {
                 children.push(UiNode::ActionButton {
+                    hold_menu: Vec::new(),
                     id: format!("app-updater-install-{}", p.id),
                     label: Some("Update".into()),
                     icon: Some("download".into()),

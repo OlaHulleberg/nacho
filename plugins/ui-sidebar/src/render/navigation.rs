@@ -320,6 +320,7 @@ fn rename(sessions: &[SessionMeta], id: &str, ui: &SidebarUiState) -> Vec<UiNode
         .label("Cancel")
         .build();
     let save = UiNode::ActionButton {
+        hold_menu: Vec::new(),
         id: "save-title".into(),
         label: Some("Save".into()),
         icon: None,
