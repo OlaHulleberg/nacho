@@ -234,7 +234,15 @@ jobs:
           PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
         run: |
           flags=(--target "$GITHUB_SHA" --prerelease="$PRERELEASE")
-          gh release create "$TAG" dist/* latest.json "${flags[@]}" --title "Nacho Desktop v$VERSION" --generate-notes
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # A retry must point at the original signed payloads, not a fresh rebuild.
+            [[ $(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha) == "$GITHUB_SHA" ]]
+            gh release download "$TAG" -p latest.json -O published.json
+            jq -e --arg version "$VERSION" '.version == $version and (.platforms | length == 4)' published.json
+            mv published.json latest.json
+          else
+            gh release create "$TAG" dist/* latest.json "${flags[@]}" --title "Nacho Desktop v$VERSION" --generate-notes
+          fi
           if gh release view "$CHANNEL" >/dev/null 2>&1; then
             gh release upload "$CHANNEL" latest.json --clobber
           else

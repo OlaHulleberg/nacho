@@ -20,7 +20,7 @@ if [ "${1:-}" = "--bumped" ]; then
     list_all_cdylib_plugins
     exit 0
   fi
-  python3 - "$INDEX_PATH" << 'PY'
+  python3 - "$INDEX_PATH" "${3:-}" << 'PY'
 import json, pathlib, re, sys
 
 idx = json.loads(pathlib.Path(sys.argv[1]).read_text())
@@ -62,12 +62,15 @@ for d in sorted(pathlib.Path("plugins").glob("*")):
     crate_name = toml_str(txt, "name") or d.name
     pid = plugin_id(d, crate_name)
     local_ver = toml_str(txt, "version") or "0.1.0"
-    pub_ver = published.get(pid)
+    pub_ver = published.pop(pid, None)
     if pub_ver is None or parse_semver(local_ver) > parse_semver(pub_ver):
         print(f"plugins/{d.name}")
+
+if sys.argv[2]:
+    pathlib.Path(sys.argv[2]).write_text("\n".join(sorted(published)))
 PY
   exit 0
 fi
 
-echo "usage: $0 --all | --bumped INDEX" >&2
+echo "usage: $0 --all | --bumped INDEX [REMOVED_IDS]" >&2
 exit 2

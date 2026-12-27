@@ -55,19 +55,6 @@ jobs:
         run: |
           [[ $TAG =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]
           bash scripts/plan-plugin-catalog.sh "$TAG" --plan-only
-          if [[ $REBUILD == true ]]; then
-            bash scripts/detect-changed-plugins.sh --all > candidates
-          else
-            bash scripts/detect-changed-plugins.sh --bumped target/merge/existing-index.json > candidates
-          fi
-          if [[ $GITHUB_EVENT_NAME == workflow_dispatch || $REBUILD == true ]] ||
-             ! git diff --quiet "$BEFORE" HEAD -- plugins/plugin-repos/worker; then
-            echo "worker_changed=true" >> "$GITHUB_OUTPUT"
-          elif [[ ! -s candidates ]]; then
-            echo "No bumps or worker changes"
-            exit 0
-          fi
-          echo "publish=true" >> "$GITHUB_OUTPUT"
 
       - uses: Swatinem/rust-cache@v2
         if: steps.plan.outputs.publish == 'true'

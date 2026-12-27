@@ -25,7 +25,24 @@ if [ "$(jq -r .repo.public_key "$baseline")" != "$(jq -r .repo.public_key "$bund
   echo "::error::Release index does not match the official signing key."
   exit 1
 fi
+echo "catalog_stale=$catalog_stale" >> "$GITHUB_OUTPUT"
 if [[ ${2:-} != --plan-only ]]; then
   cargo run --manifest-path plugins/plugin-repos/publisher/Cargo.toml --release -- verify "$baseline"
+  exit 0
 fi
-echo "catalog_stale=$catalog_stale" >> "$GITHUB_OUTPUT"
+
+detect="$(dirname "$0")/detect-changed-plugins.sh"
+removed=target/merge/removed-ids
+if [[ $REBUILD == true ]]; then
+  bash "$detect" --all > candidates
+else
+  bash "$detect" --bumped "$baseline" "$removed" > candidates
+fi
+if [[ $GITHUB_EVENT_NAME == workflow_dispatch || $REBUILD == true ]] ||
+   ! git diff --quiet "$BEFORE" HEAD -- plugins/plugin-repos/worker; then
+  echo "worker_changed=true" >> "$GITHUB_OUTPUT"
+elif [[ ! -s candidates && ! -s $removed && $catalog_stale == false ]]; then
+  echo "No bumps, removals, worker changes or catalog drift"
+  exit 0
+fi
+echo "publish=true" >> "$GITHUB_OUTPUT"

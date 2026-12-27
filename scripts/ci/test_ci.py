@@ -20,10 +20,12 @@ def commands(paths):
 
 
 class Selection(unittest.TestCase):
-    def test_site_and_web_without_rust(self):
+    def test_site_and_web_guardrails(self):
         self.assertEqual(commands(["docs/index.md"]), ["node site/build.mjs"])
         self.assertEqual(commands(["README.md"]), [])
-        node, typescript = commands(["crates/nacho-web/web/app.js"])
+        node, typescript, clippy, tests = commands(["crates/nacho-web/web/app.js"])
+        self.assertIn("-p nacho-kernel", clippy)
+        self.assertIn("nextest run -p nacho-kernel -p nacho-web", tests)
         self.assertTrue(node.startswith("node --test"))
         self.assertIn("--noEmit", typescript)
         self.assertTrue(check.classify({"assets/nacho-spinner.webp"})["site"])
@@ -63,18 +65,24 @@ class Selection(unittest.TestCase):
         self.assertEqual(plan[3:], [f"cargo clippy {args} --all-targets -- -D warnings", f"cargo test {args}"])
 
     def test_workspace_member(self):
-        for cmd in commands(["crates/nacho-workspace/src/lib.rs"]):
+        plan = commands(["crates/nacho-workspace/src/lib.rs"])
+        self.assertIn(f"cargo test --manifest-path {check.SANDBOXD}/Cargo.toml --locked", plan)
+        for cmd in plan[:2]:
             self.assertIn("-p nacho-workspace", cmd)
             self.assertNotIn("--workspace", cmd)
 
     def test_workspace_sweep(self):
-        for paths in [["Cargo.lock"], ["scripts/ci/check.py"], ["crates/nacho-contracts/src/lib.rs"], None]:
+        shared = [[f"crates/nacho-{name}/src/lib.rs"] for name in ("contracts", "kernel", "sdk", "wit")]
+        for paths in shared:
+            self.assertTrue(check.classify(set(paths))["gpui"], paths)
+        for paths in [*shared, ["Cargo.lock"], ["scripts/ci/check.py"], [".github/workflows/ci.yml"], None]:
             plan = commands(paths)
             self.assertEqual(plan.count("scripts/prebuild-test-wasm.sh"), 1)
             self.assertIn("cargo nextest run --workspace --locked -j 2", plan)
             self.assertIn("cargo clippy --workspace --locked --all-targets -- -D warnings", plan)
-        self.assertIn("plugins/acp-remote/proxy/", " ".join(plan))
-        self.assertNotIn(check.WORKER, " ".join(plan))
+            for plugin in (check.PROXY, check.SANDBOXD, "plugins/sandbox-boat", "plugins/plugin-repos/publisher"):
+                self.assertIn(f"cargo test --manifest-path {plugin}/Cargo.toml", " ".join(plan), paths)
+            self.assertNotIn(check.WORKER, " ".join(plan))
 
     def test_failure_stops_the_job(self):
         with patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, "cargo")) as run:

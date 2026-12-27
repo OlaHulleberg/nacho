@@ -143,10 +143,9 @@ def package(dist, desktop_only):
             variants[variant] = build_variant(project, cf, env, variant, dist)
         release = json.loads((project / "release.json").read_bytes())
         if not desktop_only:
+            stage_container(project)
             if tag := os.getenv("NACHO_IMAGE_TAG"):
                 env["NACHO_IMAGE_TAG"] = tag
-            else:
-                stage_container(project)
             variants["container"] = build_variant(project, cf, env, "container", dist)
     write_json(dist / "cf-build-output.json", {
         "worker_api": release["worker_api"], "release": release, "tools": PINS, "root": str(OUTPUT), "variants": variants,

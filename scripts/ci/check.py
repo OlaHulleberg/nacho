@@ -8,6 +8,7 @@ import tomllib
 
 PROXY = "plugins/acp-remote/proxy"
 WORKER = "plugins/runtime-cloudflare/worker"
+SANDBOXD = "plugins/runtime-cloudflare/sandboxd"
 MOBILE = "plugins/runtime-cloudflare/mobile"
 GPUI = "crates/nacho-gpui"
 MEMBERS = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["members"]
@@ -26,14 +27,15 @@ def classify(paths):
         return any(p.startswith(prefixes) for p in paths)
 
     shared = ("crates/nacho-contracts/", "crates/nacho-kernel/")
-    workspace = bool(paths & {"Cargo.toml", "Cargo.lock", "clippy.toml", TOOLCHAIN}) or under(
-        *shared, "crates/nacho-sdk/", "crates/nacho-wit/", "scripts/ci/")
+    shared_core = under(*shared, "crates/nacho-sdk/", "crates/nacho-wit/")
+    workspace = shared_core or under("scripts/ci/") or bool(paths & {
+        "Cargo.toml", "Cargo.lock", "clippy.toml", TOOLCHAIN, ".github/workflows/ci.yml",
+    })
     return dict(
-        rust=workspace or under("plugins/", "assets/", "scripts/prebuild-test-wasm.sh")
-        or any(p.startswith("crates/") and not p.startswith("crates/nacho-web/web/") for p in paths),
+        rust=workspace or under("crates/", "plugins/", "assets/", "scripts/prebuild-test-wasm.sh"),
         workspace=workspace,
-        gpui=bool(paths & {"Cargo.toml", TOOLCHAIN}) or under(
-            GPUI + "/", "crates/nacho-host-local/", "crates/nacho-contracts/src/ui/", "plugins/ui-"),
+        gpui=shared_core or bool(paths & {"Cargo.toml", TOOLCHAIN}) or under(
+            GPUI + "/", "crates/nacho-host-local/", "plugins/ui-"),
         android_apk=under("packaging/android/", MOBILE + "/"),
         worker=TOOLCHAIN in paths or under(WORKER + "/", "plugins/runtime-cloudflare/isolate/",
                                           *shared, *worker_plugins()),
@@ -70,6 +72,8 @@ def plugin_dirs(paths):
 
     selected = set()
     for path in paths:
+        if path.startswith("crates/nacho-workspace/"):
+            selected.add(SANDBOXD)
         if path.startswith("plugins/"):
             parts = path.split("/")
             child = "/".join(parts[:3])
@@ -111,7 +115,8 @@ def checks(paths):
     run("cargo", "nextest", "run", *args, "--locked", "-j", "2", env=env)
 
     # The Worker, GPUI and mobile client have dedicated jobs.
-    for directory in sorted(plugin_dirs(paths) - {WORKER, MOBILE}):
+    selected = plugin_dirs(None if flags["workspace"] else paths)
+    for directory in sorted(selected - {WORKER, MOBILE}):
         check_plugin(directory)
 
 
