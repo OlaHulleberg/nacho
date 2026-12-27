@@ -36,7 +36,7 @@ pub(super) fn overlay(
         .cursor_pointer()
         .on_click(cx.listener(move |app, _, _, cx| {
             dismiss(app, cx);
-            save_image(&filename, Arc::clone(&image), cx);
+            app.save_lightbox_image(filename.clone(), Arc::clone(&image), cx);
         }));
     let card = v_flex()
         .id("lightbox-menu-card")
@@ -189,6 +189,34 @@ fn copy_image(
         });
     })
     .detach();
+}
+
+impl NachoApp {
+    pub(crate) fn save_lightbox_image(
+        &mut self,
+        filename: String,
+        image: Arc<Image>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.download_client() else {
+            save_image(&filename, image, cx);
+            return;
+        };
+        let mime = match image.format() {
+            ImageFormat::Jpeg => "image/jpeg".to_owned(),
+            ImageFormat::Svg => "image/svg+xml".to_owned(),
+            format => format!("image/{}", format.extension()),
+        };
+        self.run_file_save(
+            None,
+            async move {
+                client
+                    .save_image_bytes(filename, mime, image.bytes().to_vec())
+                    .await
+            },
+            cx,
+        );
+    }
 }
 
 fn save_image(filename: &str, image: Arc<Image>, cx: &mut Context<NachoApp>) {

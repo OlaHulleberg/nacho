@@ -26,7 +26,34 @@ impl From<String> for RefreshError {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedFile {
+    pub message: String,
+}
+
 pub trait UiBackend: Send + Sync + 'static {
+    fn supports_downloads(&self) -> bool {
+        false
+    }
+
+    fn save_download(
+        &self,
+        _req: UiActionReq,
+        _client: UiClientContext,
+        _open: bool,
+    ) -> UiFuture<'_, SavedFile> {
+        Box::pin(async { Err("File downloads are unavailable on this device.".to_owned()) })
+    }
+
+    fn save_image_bytes(
+        &self,
+        _filename: String,
+        _mime_type: String,
+        _bytes: Vec<u8>,
+    ) -> UiFuture<'_, SavedFile> {
+        Box::pin(async { Err("File downloads are unavailable on this device.".to_owned()) })
+    }
+
     fn first_frame_rendered(&self) {}
     fn get_ui_snapshot(&self, client: UiClientContext) -> UiFuture<'_, UiSnapshot>;
     fn get_ui_update(
@@ -86,6 +113,23 @@ pub(crate) struct UiClient {
 impl UiClient {
     pub(crate) fn new(backend: Arc<dyn UiBackend>, viewport: watch::Receiver<UiViewport>) -> Self {
         Self { backend, viewport }
+    }
+
+    pub(crate) fn supports_downloads(&self) -> bool {
+        self.backend.supports_downloads()
+    }
+
+    pub(crate) fn save_download(&self, req: UiActionReq, open: bool) -> UiFuture<'_, SavedFile> {
+        self.backend.save_download(req, self.context(), open)
+    }
+
+    pub(crate) fn save_image_bytes(
+        &self,
+        filename: String,
+        mime_type: String,
+        bytes: Vec<u8>,
+    ) -> UiFuture<'_, SavedFile> {
+        self.backend.save_image_bytes(filename, mime_type, bytes)
     }
 
     fn context(&self) -> UiClientContext {

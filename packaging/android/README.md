@@ -71,4 +71,4 @@ Before release, separately validate an enrolled Worker and a physical ARM64 devi
 
 Camera access is optional and requested only on **Scan QR code**. Camera2 supplies a bounded square of luminance data to GPUI; the same oriented frame feeds the grayscale preview and the local QR decoder. Scanning saves no frames and sends no requests. Cancel, Back, leaving the app or reading a code closes the camera. Image import uses the system picker and needs no camera permission.
 
-The portable renderer supports inline images when enabled by the plugin; desktop file upload/download and microphone capture are not available. Drafts are in memory, not a persistent offline queue. No background service, push notifications, local execution, or deployment runs on the phone.
+The portable renderer supports inline images when enabled by the plugin; downloads save to Downloads/Nacho on Android 10+ or the app-specific Downloads folder on Android 8–9 without storage permissions. Desktop file upload and microphone capture are not available. Drafts are in memory, not a persistent offline queue. No background service, push notifications, local execution, or deployment runs on the phone.

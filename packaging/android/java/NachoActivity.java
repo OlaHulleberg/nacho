@@ -43,6 +43,14 @@ public final class NachoActivity extends GpuiInputActivity {
         camera.visible(resumed && focused);
     }
 
+    public String beginDownload(String name, String mime) throws Exception {
+        return FileDownloads.begin(this, name, mime);
+    }
+
+    public String finishDownload(long id, boolean ok, boolean open) throws Exception {
+        return FileDownloads.finish(this, id, ok, open);
+    }
+
     @SuppressWarnings("deprecation")
     public String installedApp() throws Exception {
         android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);

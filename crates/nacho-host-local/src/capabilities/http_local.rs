@@ -1,7 +1,7 @@
 mod exec;
 mod replay;
 mod snapshot;
-mod tls;
+pub(crate) mod tls;
 mod watch;
 mod window;
 use replay::Replay;

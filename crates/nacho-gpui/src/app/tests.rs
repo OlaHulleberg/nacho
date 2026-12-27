@@ -31,6 +31,7 @@ struct TestBackend {
     fail_updates: usize,
     stall_updates: AtomicBool,
     stalled_drops: AtomicUsize,
+    downloads: Option<Mutex<Vec<String>>>,
     imports: AtomicUsize,
     actions: AtomicUsize,
     accepted: Option<Mutex<Vec<UiActionReq>>>,
@@ -45,6 +46,18 @@ impl Drop for StalledRead<'_> {
 }
 
 impl UiBackend for TestBackend {
+    fn supports_downloads(&self) -> bool {
+        self.downloads.is_some()
+    }
+
+    fn save_download(&self, req: UiActionReq, _: UiClientContext, open: bool) -> UiFuture<'_, crate::SavedFile> {
+        downloads::record(self, format!("{}:{open}", req.action_id))
+    }
+
+    fn save_image_bytes(&self, name: String, mime: String, bytes: Vec<u8>) -> UiFuture<'_, crate::SavedFile> {
+        downloads::record(self, format!("{name}:{mime}:{bytes:?}"))
+    }
+
     fn first_frame_rendered(&self) {
         self.frames.fetch_add(1, SeqCst);
     }
@@ -484,3 +497,5 @@ fn restored_drafts_merge_before_current_text_and_submit_both_media_types(cx: &mu
     });
 }
 mod hold;
+
+mod downloads;

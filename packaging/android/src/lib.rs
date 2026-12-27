@@ -2,6 +2,9 @@
 mod app;
 #[cfg(any(test, target_os = "android"))]
 mod device;
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "app/downloads.rs"]
+mod downloads;
 #[cfg(any(test, target_os = "android"))]
 mod platform;
 #[cfg(any(test, target_os = "android"))]
