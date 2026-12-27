@@ -572,6 +572,7 @@ impl NachoApp {
     }
 
     fn sync_layers(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.pane_state.overlay_visible = visible;
         if !self.dropdown.mounted && (self.dropdown.id.is_some() || self.dropdown.closing.is_some())
         {
             cx.defer_in(window, |this, _, cx| {

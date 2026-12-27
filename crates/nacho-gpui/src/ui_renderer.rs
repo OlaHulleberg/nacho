@@ -86,10 +86,6 @@ pub fn render_ui_root(
         &panes,
     );
     rctx.app.drafts.forms.end_frame();
-    rctx.app.pane_state.overlay_visible = rctx
-        .overlays
-        .as_ref()
-        .is_some_and(|layers| !layers.is_empty());
     (content, rctx.overlays.unwrap_or_default())
 }
 
