@@ -166,7 +166,10 @@ async fn reconcile_installs(
             "repo_id": record["repo_id"],
             "skip_reconcile": true
         });
-        match host.call(services::PLUGIN_REPOS, "install_plugin", req).await {
+        match host
+            .call(services::PLUGIN_REPOS, "install_plugin", req)
+            .await
+        {
             Ok(_) => changed += 1,
             Err(error) if error.code == "superseded_by_bundled" => {}
             Err(_) => {
@@ -226,5 +229,43 @@ pub(super) fn overlay_pending(rows: &mut Rows, state: &Baseline) {
     }
     if desired.as_object().is_some_and(|m| !m.is_empty()) {
         rows.insert(id.into(), desired);
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+mod tests {
+    use super::*;
+    use crate::host::HostFuture;
+
+    struct Repos;
+
+    impl Host for Repos {
+        fn call<'a>(
+            &'a self,
+            _: &'a str,
+            method: &'a str,
+            input: Value,
+        ) -> HostFuture<'a, Result<Value, HostError>> {
+            Box::pin(async move {
+                let code = match method {
+                    "install_plugins" => "superseded_by_bundled",
+                    "install_plugin" if input["plugin_id"] == "old" => "superseded_by_bundled",
+                    _ => "offline",
+                };
+                Err(HostError::new(code, "install rejected"))
+            })
+        }
+
+        fn emit<'a>(&'a self, _: &'a str, _: Value) -> HostFuture<'a, Result<(), HostError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn superseded_references_do_not_retry_after_batch_fallback() {
+        let mut state = Baseline::default();
+        let installs = vec![("old".into(), json!({})), ("retry".into(), json!({}))];
+        assert_eq!(reconcile_installs(&Repos, &mut state, installs).await, 0);
+        assert_eq!(state.pending, Rows::from([("retry".into(), json!({}))]));
     }
 }

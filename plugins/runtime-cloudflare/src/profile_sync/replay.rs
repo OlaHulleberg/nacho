@@ -59,7 +59,7 @@ pub(super) async fn catch_up_selected(
         return Ok(());
     }
     let before_len = state.replay.len();
-    pending(host, c, &mut state).await?;
+    pending(host, c, &mut state, false).await?;
     if state.replay.len() != before_len {
         store::put(host, NAMESPACE, &state_key(c)?, &state).await?;
         host.emit(
@@ -93,6 +93,7 @@ pub(super) async fn pending(
     host: &impl Host,
     c: &CloudflareConfig,
     state: &mut Baseline,
+    manual: bool,
 ) -> Result<(), HostError> {
     if state.replay.is_empty() {
         return Ok(());
@@ -110,7 +111,7 @@ pub(super) async fn pending(
     let current = cursor(host, &c.worker_url, &root, id).await?.unwrap_or_default();
     if current >= *head {
         state.replay.remove(id);
-    } else if !host.independent_selection() {
+    } else if manual || !host.independent_selection() {
         if window::fetch(host, c, id).await.is_ok() {
             state.replay.remove(id);
         } else {

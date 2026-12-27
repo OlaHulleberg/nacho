@@ -29,7 +29,7 @@ impl SqliteStoragePlugin {
             if self.is_indexed(&req.namespace) {
                 self.authorize_namespace(caller, &req.namespace)?;
                 if let Some(hit) = self.cached_get(&req)? {
-                return Ok(hit);
+                    return Ok(hit);
                 }
             }
         }
@@ -38,7 +38,7 @@ impl SqliteStoragePlugin {
             if self.is_indexed(&mutation.request.namespace) {
                 self.authorize_namespace(caller, &mutation.request.namespace)?;
                 if self.memory_delete(&mutation.request, mutation.ephemeral)? {
-                return ok_payload();
+                    return ok_payload();
                 }
             }
         }
@@ -61,10 +61,19 @@ impl SqliteStoragePlugin {
     }
 
     fn is_indexed(&self, ns: &str) -> bool {
-        self.cache.read().unwrap_or_else(|e| e.into_inner()).indexed.contains(ns)
+        self.cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .indexed
+            .contains(ns)
     }
 
-    pub(super) fn needs_io(&self, method: &str, input: &Payload, staged: bool) -> Result<bool, KernelError> {
+    pub(super) fn needs_io(
+        &self,
+        method: &str,
+        input: &Payload,
+        staged: bool,
+    ) -> Result<bool, KernelError> {
         use StorageMethod::*;
         let read = || self.cache.read().unwrap_or_else(|e| e.into_inner());
         Ok(match StorageMethod::parse(method)? {
@@ -77,7 +86,8 @@ impl SqliteStoragePlugin {
             KvList | KvListPage | KvListSizes | KvListHashes | KvListKeys => {
                 let ns = input.parse_json::<Namespace>()?.namespace;
                 let cache = read();
-                !cache.indexed.contains(&ns) || (method != "kv_list_keys" && cache.cold.contains_key(&ns))
+                !cache.indexed.contains(&ns)
+                    || (method != "kv_list_keys" && cache.cold.contains_key(&ns))
             }
             KvPut | KvComparePut => {
                 let req = input.parse_json::<WriteOptions>()?;

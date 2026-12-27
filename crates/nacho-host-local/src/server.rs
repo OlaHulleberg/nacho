@@ -282,11 +282,19 @@ pub async fn boot_cloud_kernel_with_options(
 }
 
 #[cfg(feature = "mobile")]
-pub async fn restore_cloud_runtime(kernel: &Kernel, gate: &crate::BootGate) -> Result<(), KernelError> {
+pub async fn restore_cloud_runtime(
+    kernel: &Kernel,
+    gate: &crate::BootGate,
+) -> Result<(), KernelError> {
     let runtime = plugins::cloud_runtime(gate.subscribe());
     let id = runtime.describe().id;
-    kernel.call_service(services::KERNEL_CONTROL, "revert_plugin",
-        Payload::json(&serde_json::json!({"plugin_id":id}))?).await?;
+    kernel
+        .call_service(
+            services::KERNEL_CONTROL,
+            "revert_plugin",
+            Payload::json(&serde_json::json!({"plugin_id":id}))?,
+        )
+        .await?;
     kernel.reload_plugin(&id, runtime, None).await
 }
 

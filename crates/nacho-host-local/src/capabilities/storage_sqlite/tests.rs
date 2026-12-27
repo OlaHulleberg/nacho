@@ -293,9 +293,19 @@ fn explicit_sequences_are_atomic_and_invalidate_cached_ranges() {
 fn first_namespace_reads_require_io() {
     let storage = SqliteStoragePlugin::in_memory().unwrap();
     let input = Payload::json(&json!({"namespace":"lazy","key":"k","prefix":""})).unwrap();
-    for method in ["kv_get","kv_list","kv_list_page","kv_list_keys","kv_list_sizes","kv_list_hashes"] {
-        for staged in [true,false] {
-            assert!(storage.needs_io(method, &input, staged).unwrap(), "{method}");
+    for method in [
+        "kv_get",
+        "kv_list",
+        "kv_list_page",
+        "kv_list_keys",
+        "kv_list_sizes",
+        "kv_list_hashes",
+    ] {
+        for staged in [true, false] {
+            assert!(
+                storage.needs_io(method, &input, staged).unwrap(),
+                "{method}"
+            );
         }
     }
 }
@@ -303,7 +313,13 @@ fn first_namespace_reads_require_io() {
 #[test]
 fn warming_namespace_preserves_concurrent_writes() {
     let storage = SqliteStoragePlugin::in_memory().unwrap();
-    storage.connection().unwrap().execute_batch("INSERT INTO kv(namespace,key,value) VALUES ('lazy','a','1'), ('lazy','b','2')").unwrap();
+    storage
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO kv(namespace,key,value) VALUES ('lazy','a','1'), ('lazy','b','2')",
+        )
+        .unwrap();
     storage.index_namespace("lazy").unwrap();
     let barrier = std::sync::Barrier::new(2);
     std::thread::scope(|scope| {
@@ -312,8 +328,8 @@ fn warming_namespace_preserves_concurrent_writes() {
             storage.ensure_namespace("lazy").unwrap();
         });
         barrier.wait();
-        put(&storage,"lazy","a",json!(3));
+        put(&storage, "lazy", "a", json!(3));
     });
-    assert_eq!(get(&storage,"lazy","a"),Some(json!(3)));
-    assert_eq!(get(&storage,"lazy","b"),Some(json!(2)));
+    assert_eq!(get(&storage, "lazy", "a"), Some(json!(3)));
+    assert_eq!(get(&storage, "lazy", "b"), Some(json!(2)));
 }

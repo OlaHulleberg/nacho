@@ -30,7 +30,9 @@ impl KernelControlPlugin {
             match result {
                 Ok((id, Ok(instance))) => match self.check_version(&instance.describe()) {
                     Ok(()) => instances.push(instance),
-                    Err(KernelError::Plugin { code, message }) if code == "superseded_by_bundled" => {
+                    Err(KernelError::Plugin { code, message })
+                        if code == "superseded_by_bundled" =>
+                    {
                         tracing::info!(plugin=%id, %message, "Retiring saved override");
                         self.remove_override(&id, None).await;
                     }
@@ -82,7 +84,11 @@ impl KernelControlPlugin {
             .unwrap_or_else(PoisonError::into_inner)
             .push(format!("{id}: {error}"));
         let rejected = json!({"reason":error.to_string(),"record":record.map(Arc::as_ref)});
-        self.remove_override(id, activation::put("kernel_wasm_quarantine", id, &rejected).ok()).await;
+        self.remove_override(
+            id,
+            activation::put("kernel_wasm_quarantine", id, &rejected).ok(),
+        )
+        .await;
     }
 
     async fn remove_override(&self, id: &str, report: Option<KvPutReq>) {

@@ -96,9 +96,14 @@ impl PluginStage {
 impl KernelControlPlugin {
     pub(super) fn bundled_versions(&self) -> &HashMap<String, semver::Version> {
         self.bundled.get_or_init(|| {
-            self.kernel.status().plugins.into_iter().filter_map(|plugin| {
-                Some((plugin.id, semver::Version::parse(&plugin.version).ok()?))
-            }).collect()
+            self.kernel
+                .status()
+                .plugins
+                .into_iter()
+                .filter_map(|plugin| {
+                    Some((plugin.id, semver::Version::parse(&plugin.version).ok()?))
+                })
+                .collect()
         })
     }
 
@@ -109,8 +114,10 @@ impl KernelControlPlugin {
         let version = semver::Version::parse(&manifest.version)
             .map_err(|_| KernelError::plugin("invalid_version", manifest.id.clone()))?;
         if version.cmp_precedence(native).is_lt() {
-            return Err(KernelError::plugin("superseded_by_bundled",
-                format!("{} {version} superseded by bundled {native}",manifest.id)));
+            return Err(KernelError::plugin(
+                "superseded_by_bundled",
+                format!("{} {version} superseded by bundled {native}", manifest.id),
+            ));
         }
         Ok(())
     }
@@ -254,7 +261,8 @@ impl KernelControlPlugin {
         records: Vec<StoredWasmRecord>,
         receipt: Option<KvPutReq>,
     ) -> Result<(), KernelError> {
-        self.activate_batch(instances, records, receipt, false).await?;
+        self.activate_batch(instances, records, receipt, false)
+            .await?;
         Ok(())
     }
 

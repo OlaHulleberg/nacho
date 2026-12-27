@@ -20,7 +20,13 @@ impl NachoPlugin for LegacyRuntime {
         Ok(())
     }
 
-    fn invoke_service(&self, _: PluginCtx, _: &str, method: &str, _: Payload) -> Result<Payload, PluginError> {
+    fn invoke_service(
+        &self,
+        _: PluginCtx,
+        _: &str,
+        method: &str,
+        _: Payload,
+    ) -> Result<Payload, PluginError> {
         Err(PluginError::new("unknown_method", method))
     }
 }

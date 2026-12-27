@@ -241,3 +241,81 @@ async fn assert_saved_identity(
     assert_eq!(identity["enrolled"], true);
     Ok(())
 }
+
+mod common;
+
+const RUNTIME: &str = "nacho.runtime.cloudflare";
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paired_upgrade_retires_legacy_runtime_across_restarts() -> TestResult {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use sha2::{Digest, Sha256};
+
+    let bytes = common::build_wasm("crates/nacho-host-local/tests/fixtures/legacy-runtime")?;
+    for contracts in [Some("0.1.0"), None] {
+        let label = contracts.unwrap_or("legacy");
+        let dir = std::env::temp_dir().join(format!("upgrade-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let db = dir.join("nacho.sqlite");
+        let token = format!("ndev_{}", "c".repeat(64));
+        seed_profile(&db, "https://phone.invalid", &token)?;
+        let mut record = json!({"plugin_id":RUNTIME,"wasm_base64":STANDARD.encode(&bytes),
+            "sha256":format!("{:x}", Sha256::digest(&bytes)), "size_bytes":bytes.len()});
+        if let Some(version) = contracts {
+            record["contracts_version"] = json!(version);
+        }
+        rusqlite::Connection::open(&db)?.execute(
+            "INSERT INTO kv VALUES('kernel_wasm',?1,?2)",
+            [RUNTIME, &record.to_string()],
+        )?;
+        for _ in 0..2 {
+            verify_restart(&dir, &token).await?;
+            let count: u32 = rusqlite::Connection::open(&db)?.query_row(
+                "SELECT count(*) FROM kv WHERE key=?1 AND namespace IN ('kernel_wasm','kernel_wasm_meta','kernel_wasm_quarantine')",
+                [RUNTIME], |row| row.get(0))?;
+            assert_eq!(count, 0);
+        }
+        std::fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paired_cloud_boot_recovers_disabled_startup_runtime() -> TestResult {
+    let dir = std::env::temp_dir().join(format!("disabled-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let db = dir.join("nacho.sqlite");
+    let token = format!("ndev_{}", "d".repeat(64));
+    seed_profile(&db, "https://phone.invalid", &token)?;
+    rusqlite::Connection::open(&db)?.execute(
+        "INSERT INTO kv VALUES('kernel','disabled_plugins',?1)",
+        [json!([RUNTIME]).to_string()],
+    )?;
+    verify_restart(&dir, &token).await?;
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+async fn verify_restart(dir: &std::path::Path, token: &str) -> TestResult {
+    use nacho_host_local::{BootGate, boot_cloud_kernel_with_options, client::UiTransport};
+    let gate = std::sync::Arc::new(BootGate::closed());
+    let (kernel, _rpc) = boot_cloud_kernel_with_options(
+        &dir.join("nacho.sqlite"),
+        &dir.join("files"),
+        &dir.join("cache"),
+        None,
+        gate,
+    )
+    .await?;
+    assert_mobile_services(kernel.status());
+    assert_saved_identity(&kernel, token).await?;
+    let transport = UiTransport::InProcess {
+        kernel: kernel.clone(),
+    };
+    assert!(transport.get_ui_snapshot().await?.root.is_some());
+    for plugin in kernel.status().plugins {
+        let _ = kernel.unload(&plugin.id).await;
+    }
+    Ok(())
+}

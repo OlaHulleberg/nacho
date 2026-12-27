@@ -56,14 +56,23 @@ pub(super) struct Mounted {
 pub(super) use device::StartError;
 
 async fn needs_setup(
+    gate: &BootGate,
     kernel: &Kernel,
     credentials: &mut Credentials,
     root: &Path,
 ) -> Result<bool, StartError> {
     let request = Payload::json(&json!({"api_token":credentials.token}))?;
-    let identity: Value = kernel
-        .call_service(SERVICE, "device_identity", request)
-        .await?
+    let read = || kernel.call_service(SERVICE, "device_identity", request.clone());
+    let response = match read().await {
+        Err(KernelError::Plugin { code, .. }) if code == "unknown_method" => {
+            log::error!("device_identity: unknown_method; restoring bundled runtime");
+            nacho_host_local::server::restore_cloud_runtime(kernel, gate).await?;
+            read().await
+        }
+        result => result,
+    };
+    let identity: Value = response
+        .inspect_err(|e| device::log_failure("device_identity", e))?
         .parse_json()?;
     device::needs_setup(root, credentials, &identity)
 }
@@ -87,12 +96,10 @@ async fn enroll(
 
 async fn prepare(
     kernel: &Kernel,
-    credentials: &mut Credentials,
-    root: &Path,
-    fresh: bool,
+    credentials: &Credentials,
+    setup: bool,
     client: &UiClientContext,
 ) -> Result<Prepared, StartError> {
-    let setup = fresh || needs_setup(kernel, credentials, root).await?;
     let (observer, signals) = device::Observer::channel(
         &credentials.origin,
         credentials.device_id.as_deref().unwrap_or_default(),
@@ -107,7 +114,19 @@ async fn prepare(
     let snapshot = transport
         .get_ui_snapshot_with_context(client)
         .await
-        .map_err(|_| "Could not open the saved view.")?;
+        .map_err(|error| {
+            use nacho_host_local::client::ClientError;
+            match error {
+                ClientError::Kernel(_) => log::error!("Saved UI snapshot: kernel call failed"),
+                ClientError::Decode(_) => log::error!("Saved UI snapshot: invalid payload"),
+                ClientError::Rpc { code, .. } => log::error!("Saved UI snapshot: RPC {code}"),
+                ClientError::HttpStatus { status, .. } => {
+                    log::error!("Saved UI snapshot: HTTP {status}")
+                }
+                ClientError::Network(_) => log::error!("Saved UI snapshot: network failure"),
+            }
+            "Could not open the saved view."
+        })?;
     if snapshot.root.is_none() {
         return Err("No saved view available.".into());
     }
@@ -186,14 +205,22 @@ pub(super) async fn start(
         gate.clone(),
     )
     .await
-    .map_err(|_| "Could not start Nacho.")?;
+    .map_err(|error| {
+        device::log_failure("Boot cloud kernel", &error);
+        "Could not start Nacho."
+    })?;
     let updates = notifications(rpc.subscribe_notifications());
+    let prepared = async {
+        let setup = fresh || needs_setup(&gate, &kernel, &mut credentials, &root).await?;
+        prepare(&kernel, &credentials, setup, &client).await
+    }
+    .await;
     let Prepared {
         snapshot,
         transport,
         signals,
         setup,
-    } = match prepare(&kernel, &mut credentials, &root, fresh, &client).await {
+    } = match prepared {
         Ok(result) => result,
         Err(error) => {
             stop(kernel, false).await;
