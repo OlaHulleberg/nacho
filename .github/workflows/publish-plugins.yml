@@ -1,52 +1,32 @@
-name: Publish Signed Plugin Repository
-
+name: Publish plugins
 on:
   push:
-    branches:
-      - main
-    paths:
-      - "plugins/*/Cargo.toml"
-      - "!plugins/agents-md/**"
-      - "!plugins/automations/**"
-      - "!plugins/boat-client/**"
-      - "!plugins/file-store-local/**"
-      - "!plugins/rpc-acp/**"
-      - "!plugins/voice-local/**"
-      - "!plugins/voice-superwhisper/**"
-      - "plugins/plugin-repos/worker/**"
-      - ".github/workflows/publish-plugins.yml"
-      - "scripts/plan-plugin-catalog.sh"
-    tags:
-      - "plugins-v*"
+    branches: [main]
+    tags: ['plugins-v*']
+    paths: ['plugins/*/Cargo.toml', '!plugins/agents-md/**', '!plugins/automations/**',
+      '!plugins/boat-client/**', '!plugins/file-store-local/**', '!plugins/rpc-acp/**',
+      '!plugins/voice-local/**', '!plugins/voice-superwhisper/**', 'plugins/plugin-repos/worker/**',
+      '.github/workflows/publish-plugins.yml', 'scripts/plan-plugin-catalog.sh']
   workflow_dispatch:
     inputs:
-      tag:
-        description: "GitHub Release tag for plugin WASM artifacts"
-        required: true
-        default: "plugins-latest"
-      rebuild_all:
-        description: "Rebuild every WASM plugin instead of only changed ones"
-        type: boolean
-        default: false
-
-permissions:
-  contents: write
-
+      tag: {description: Release tag, default: plugins-latest}
+      rebuild_all: {description: Rebuild every plugin, type: boolean, default: false}
+permissions: {contents: write}
 concurrency:
   group: publish-plugins-${{ github.ref }}
   cancel-in-progress: false
-
 jobs:
   publish:
     runs-on: ubuntu-latest
     environment: production
     env:
       TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || 'plugins-latest' }}
+      INDEX: plugins/plugin-repos/worker/repo-index.json
+      BASELINE: target/merge/existing-index.json
+      PUBLISHER: plugins/plugin-repos/publisher/target/release/nacho-plugin-publisher
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
+        with: {fetch-depth: 0, persist-credentials: false}
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
@@ -54,90 +34,50 @@ jobs:
           REBUILD: ${{ inputs.rebuild_all || github.ref_type == 'tag' }}
         run: |
           [[ $TAG =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]
-          bash scripts/plan-plugin-catalog.sh "$TAG" --plan-only
-
+          bash scripts/plan-plugin-catalog.sh "$TAG"
       - uses: Swatinem/rust-cache@v2
-        if: steps.plan.outputs.publish == 'true'
+        if: steps.plan.outputs.publish
         with:
           shared-key: wasm-plugins-v1
           workspaces: |
             . -> target/wasm-plugins-build
             plugins/plugin-repos/publisher -> target
             plugins/plugin-repos/worker -> target
-      - name: Verify baseline and build bumped plugins
-        if: steps.plan.outputs.publish == 'true'
+      - if: steps.plan.outputs.publish
         run: |
-          cargo run --manifest-path plugins/plugin-repos/publisher/Cargo.toml --release -- verify target/merge/existing-index.json
+          cargo build --locked --release --manifest-path plugins/plugin-repos/publisher/Cargo.toml
+          "$PUBLISHER" verify "$BASELINE"
           if [[ -s candidates ]]; then
             mapfile -t targets < candidates
             bash scripts/build-wasm-plugins.sh target/wasm-plugins "${targets[@]}"
           fi
-
-      - name: Diff SHA-256, merge, and sign repo-index.json
-        id: sign
-        if: steps.plan.outputs.publish == 'true'
+      - id: sign
+        if: steps.plan.outputs.publish
         env:
           NACHO_REPO_SIGNING_KEY: ${{ secrets.NACHO_REPO_SIGNING_KEY }}
         run: |
-          MERGE_ARG=()
-          if [ -s target/merge/existing-index.json ]; then
-            MERGE_ARG=(--merge-index target/merge/existing-index.json)
-          fi
-          cargo run --manifest-path plugins/plugin-repos/publisher/Cargo.toml --release -- \
-            build-index \
-            --plugins-dir plugins \
-            --artifacts-dir target/wasm-plugins \
-            --release-base-url "https://github.com/${{ github.repository }}/releases/download/${TAG}" \
-            --repo-url "https://repo.nachoapp.dev" \
-            --repo-owner "Ola Hulleberg" \
-            "${MERGE_ARG[@]}" \
-            --content-hash \
-            --upload-dir target/wasm-upload \
-            --changed-out target/changed-plugins.txt \
-            --removed-out target/removed-plugins.txt \
-            --out plugins/plugin-repos/worker/repo-index.json
-          cargo run --manifest-path plugins/plugin-repos/publisher/Cargo.toml --release -- \
-            verify plugins/plugin-repos/worker/repo-index.json
-          if [ -s target/changed-plugins.txt ] || [ -s target/removed-plugins.txt ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Publish changed WASM artifacts and signed index to GitHub Release
-        if: steps.sign.outputs.changed == 'true'
+          "$PUBLISHER" build-index --plugins-dir plugins --artifacts-dir target/wasm-plugins \
+            --release-base-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" \
+            --repo-url https://repo.nachoapp.dev --repo-owner "Ola Hulleberg" --merge-index "$BASELINE" \
+            --content-hash --upload-dir target/upload --changed-out changed --removed-out removed --out "$INDEX"
+          "$PUBLISHER" verify "$INDEX"
+          if [[ -s changed || -s removed ]]; then echo changed=true >> "$GITHUB_OUTPUT"; else cp "$BASELINE" "$INDEX"; fi
+      - if: steps.sign.outputs.changed
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          cp plugins/plugin-repos/worker/repo-index.json target/wasm-upload/repo-index.json
+          cp "$INDEX" target/upload/
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" target/wasm-upload/* --clobber
+            gh release upload "$TAG" target/upload/* --clobber
           else
-            gh release create "$TAG" target/wasm-upload/* \
-              --title "Nacho Plugins ($TAG)" \
-              --notes "Incrementally published, Ed25519-signed wasm32-wasip2 plugins for Nacho."
+            gh release create "$TAG" target/upload/* --target "$GITHUB_SHA" --notes "Signed WASM plugins"
           fi
-
       - uses: actions/cache@v4
-        if: steps.plan.outputs.publish == 'true'
-        with:
-          path: ~/.cargo/bin/worker-build
-          key: worker-build-0.10.0
-      - uses: actions/setup-node@v7
-        if: steps.plan.outputs.publish == 'true' && (steps.sign.outputs.changed == 'true' || steps.plan.outputs.worker_changed == 'true' || steps.plan.outputs.catalog_stale == 'true')
-        with:
-          node-version: "26.15.1"
-
-      - name: Deploy repo.nachoapp.dev Cloudflare Worker
-        if: steps.plan.outputs.publish == 'true' && (steps.sign.outputs.changed == 'true' || steps.plan.outputs.worker_changed == 'true' || steps.plan.outputs.catalog_stale == 'true')
+        if: steps.plan.outputs.publish
+        with: {path: '~/.cargo/bin/worker-build', key: worker-build-0.10.0}
+      - if: steps.sign.outputs.changed || steps.plan.outputs.worker_changed || steps.plan.outputs.catalog_stale == 'true'
+        working-directory: plugins/plugin-repos/worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        working-directory: plugins/plugin-repos/worker
-        run: |
-          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
-            echo "::error::CLOUDFLARE_API_TOKEN is not configured in the production environment."
-            exit 1
-          fi
-          if [ "${{ steps.sign.outputs.changed }}" != "true" ] && [ -s "../../../target/merge/existing-index.json" ]; then
-            cp "../../../target/merge/existing-index.json" repo-index.json
-          fi
-          npx --yes wrangler@4.176.1 deploy
+        run: npx --yes wrangler@4.176.1 deploy

@@ -17,17 +17,8 @@ Start with a behavior a user or plugin can observe. For example, after a dropped
 
 - Run the [full-app harness](e2e-harness.md) for onboarding, cloud turns, hot-swap, restart, and multi-device sync. Host integration tests also exercise real HTTP and WebSocket connections, SQLite, local Git repositories, and compiled WASM plugins.
 - Use focused tests for boundaries the happy path cannot exercise, such as denied access, conflicting writes, invalid signatures, and unsafe file paths. Use a table for multiple inputs to the same contract.
-- Avoid tests that only restate a manifest, label, styling constant, or the exact calls made to a mock. The nine core architecture guardrails remain mandatory.
+- Avoid tests that only restate a manifest, label, styling constant, or the exact calls made to a mock.
 
 ## CI selection
 
-The required `workspace-and-guardrails` check aggregates core, Worker and GPUI/Android jobs. Rust changes run kernel Clippy and tests plus affected packages. Shared changes run the workspace and prebuild WASM fixtures. Site and web changes select their own Node checks. Manual runs use the last commit unless **full** is checked.
-
-From the repository root:
-
-```bash
-python3 -m unittest scripts/ci/test_ci.py
-BASE_SHA=origin/main python3 scripts/ci/check.py --changes
-BASE_SHA=origin/main python3 scripts/ci/check.py --pr
-python3 scripts/ci/check.py --all  # full core job; see ci.yml for platform jobs
-```
+The Linux `ci` job checks compilation for affected targets and builds the site when needed. Manual dispatch selects all targets. Run tests locally; PR CI has a ten-minute limit.

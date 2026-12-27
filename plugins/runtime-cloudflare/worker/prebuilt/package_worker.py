@@ -67,12 +67,9 @@ def save_image(dist, tag, env):
     original = inspect()
     require(re.fullmatch(r"linux/amd64 sha256:[0-9a-f]{64}", original), "Wrong image platform")
     path = dist / IMAGE
-    if archive := os.getenv("NACHO_IMAGE_ARCHIVE"):
-        shutil.copyfile(archive, path)
-    else:
-        with path.open("wb") as stream:
-            subprocess.run(["bash", "-eo", "pipefail", "-c", 'docker image save "$1" | gzip -1', "_", tag],
-                           stdout=stream, env=env, check=True)
+    with path.open("wb") as stream:
+        subprocess.run(["bash", "-eo", "pipefail", "-c", 'docker image save "$1" | gzip -1', "_", tag],
+                       stdout=stream, env=env, check=True)
     # The tag belongs to this temporary cf project. Test restoration without it.
     subprocess.run(["docker", "image", "rm", tag], env=env, check=True)
     subprocess.run(["docker", "image", "load", "-i", path], env=env, check=True)

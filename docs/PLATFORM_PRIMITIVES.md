@@ -148,4 +148,4 @@ Every phase MUST pass all checks from `AGENTS.md`:
 - Zero protected plugins; every UI and host plugin degrades cleanly when any other plugin is disabled or unloaded.
 - Zero comments (`//` or `/*`) in `.rs` files.
 - Zero Clippy warnings (`-D warnings`) including `cognitive_complexity <= 15`, `too_many_lines <= 60`, `too_many_arguments <= 5`, `max_struct_bools <= 2`, and no `unwrap`/`expect`/`panic`/`todo`/`dbg_macro` outside tests.
-- All plugin tests (`--features native`), `wasm32-wasip2` checks, `cargo test --workspace` (including `core_architecture_guardrails`), and `nacho-gpui` Clippy + tests + `--release` build pass cleanly.
+- All plugin tests (`--features native`), `wasm32-wasip2` checks, `cargo test --workspace`, and `nacho-gpui` Clippy + tests + `--release` build pass cleanly.

@@ -40,7 +40,7 @@ The target Worker must support API 6 and advertise `account_sync_v1`. The APK wo
 
 For a manual run, choose **Actions → Android Release → Run workflow** on **main**. The `publish` input defaults to `true`. Uncheck it to get only a signed APK artifact (GitHub sign-in required, retained for 7 days) without updating the public release.
 
-1. The workflow checks out the event SHA with read-only permissions. It uses the root Rust toolchain, `aarch64-linux-android`, SDK 35, Build Tools 35.0.0 and NDK 28.2.13676358. `packaging/android/build.sh release` produces only `unsigned.apk`. [Android CI](../.github/workflows/ci.yml) runs separately on relevant pull requests, with no release environment or signing secrets.
+1. The workflow checks out the event SHA with read-only permissions. It uses the root Rust toolchain, `aarch64-linux-android`, SDK 35, Build Tools 35.0.0 and NDK 28.2.13676358. `packaging/android/build.sh release` produces only `unsigned.apk`. [The Android compile check](../.github/workflows/ci.yml) runs separately on relevant pull requests, with no release environment or signing secrets.
 2. The signing job runs on a fresh runner without checkout or repository permissions. It checks the package, compares the keystore certificate with the pin, signs, removes the temporary keystore and verifies the signed APK. Only a separate job can write releases; it checks the signing job’s digest before uploading the APK and its checksum.
 3. Download both files from the links above while signed out, into the same directory. With Android Build Tools 35.0.0 on `PATH`, run:
 

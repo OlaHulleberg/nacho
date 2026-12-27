@@ -26,10 +26,6 @@ if [ "$(jq -r .repo.public_key "$baseline")" != "$(jq -r .repo.public_key "$bund
   exit 1
 fi
 echo "catalog_stale=$catalog_stale" >> "$GITHUB_OUTPUT"
-if [[ ${2:-} != --plan-only ]]; then
-  cargo run --manifest-path plugins/plugin-repos/publisher/Cargo.toml --release -- verify "$baseline"
-  exit 0
-fi
 
 detect="$(dirname "$0")/detect-changed-plugins.sh"
 removed=target/merge/removed-ids
