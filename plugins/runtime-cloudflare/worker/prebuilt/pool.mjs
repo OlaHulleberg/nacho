@@ -18,7 +18,7 @@ export class NachoSessionDo {
     };
     this.policy = () => JSON.parse(exec("SELECT value FROM kv WHERE key='pool_config'").one().value);
     this.seed = () => {
-      exec("CREATE TABLE kv (namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (namespace, key))");
+      exec("CREATE TABLE IF NOT EXISTS kv (namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (namespace, key))");
       exec("INSERT INTO kv VALUES ('sandbox_registry', 'pool_config', ?)", JSON.stringify({strategy: "round_robin"}));
       exec("INSERT INTO kv VALUES ('acp_host_boat', 'vm_state', ?)", JSON.stringify({sandbox_id: "legacy-vm"}));
     };

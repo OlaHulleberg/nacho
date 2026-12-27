@@ -320,7 +320,8 @@ export async function exerciseAccount(mf, options) {
     for (const peer of [sender, receiver]) {
       let before = rev;
       for (const running of [true, false]) {
-        const update = await peer.next();
+        let update = await peer.next();
+        while (update.type === "pool_changed") update = await peer.next();
         assert.equal(update.type, "changed");
         assert.equal(update.session_id, "start-stop");
         assert.equal(update.running, running);
@@ -332,7 +333,7 @@ export async function exerciseAccount(mf, options) {
     await exerciseCloudSessionUi(call, token, other.device_token);
     for (const peer of [sender, receiver]) {
       let update = await peer.next();
-      while (update.type === "decisions_changed") update = await peer.next();
+      while (update.type === "decisions_changed" || update.type === "pool_changed") update = await peer.next();
       assert.equal(update.type, "changed");
       assert.equal(update.session_id, "indexed");
       assert.ok(update.rev > rev);
