@@ -1,15 +1,6 @@
 use super::{controls::*, *};
 use crate::qr;
 use nacho_mobile_client::Client;
-use std::sync::LazyLock;
-
-static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
-    Arc::new(Image::from_bytes(
-        ImageFormat::Png,
-        include_bytes!("../../../../assets/nacho-logo.png").to_vec(),
-    ))
-});
-
 pub(super) enum Pairing {
     Welcome,
     Alternatives,
@@ -18,36 +9,41 @@ pub(super) enum Pairing {
 }
 
 impl Bootstrap {
-    pub(super) fn welcome(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
-        if let Pairing::Scan(scanner) = &self.pairing {
+    pub(super) fn welcome(
+        &self,
+        pairing: &Pairing,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        if let Pairing::Scan(scanner) = pairing {
             return scanner.render(window, cx);
         }
         let body = self.header(window);
-        let body = match &self.pairing {
+        let body = match pairing {
             Pairing::Confirm { origin, .. } => body
                 .child(note("Check that this address matches Nacho on your desktop. Pair only with a Cloud account you trust."))
                 .child(col().bg(rgb(CARD)).rounded_lg().p_4().child(origin.clone()))
                 .child(button("Pair device",true,cx,Self::pair))
                 .child(button("Cancel",false,cx,Self::back)),
-            Pairing::Alternatives if self.busy.is_none() => body
+            Pairing::Alternatives if self.pairing_busy.is_none() => body
                 .child(note("Copy your one-time pairing code or save the QR image to this phone."))
                 .child(button("Paste pairing code", false, cx, |this, _, cx| {
                     if let Some(code) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         this.preview(code);
                     } else {
-                        this.error = Some("Copy the pairing code first.".into());
+                        this.pairing_error = Some("Copy the pairing code first.".into());
                     }
                 }))
                 .child(button("Import QR image", false, cx, |this, _, cx| this.pick(cx)))
                 .child(button("Back", false, cx, Self::back).bg(rgb(BG))),
-            Pairing::Welcome if self.busy.is_none() => body
+            Pairing::Welcome if self.pairing_busy.is_none() => body
                 .child(note("On your computer, open the account menu at the bottom left of Nacho. Choose Devices → Show QR code for pairing."))
                 .child(col().gap_1()
                     .child(button("Scan QR code", true, cx, Self::scan)
                         .flex_row_reverse().gap_2().child(svg().path("icons/qr-code.svg").size(px(20.)).text_color(rgb(BG))))
                     .child(button("Other ways to pair", false, cx, |this, _, _| {
-                        this.error = None;
-                        this.pairing = Pairing::Alternatives;
+                        this.pairing_error = None;
+                        this.launch = Launch::Unpaired(Pairing::Alternatives);
                     }).bg(rgb(BG)).text_color(rgb(MUTED)))),
             _ => body,
         };
@@ -56,7 +52,7 @@ impl Bootstrap {
 
     fn header(&self, window: &Window) -> Div {
         let compact = window.viewport_size().height < px(540.);
-        let title = if matches!(self.pairing, Pairing::Alternatives) {
+        let title = if matches!(self.launch, Launch::Unpaired(Pairing::Alternatives)) {
             "Other ways to pair"
         } else {
             "Pair this phone"
@@ -85,7 +81,7 @@ impl Bootstrap {
                     .gap_4()
                     .when(compact, |c| c.flex_row().items_center())
                     .child(
-                        img(LOGO.clone())
+                        img(nacho_gpui::BRAND_LOGO.clone())
                             .size(px(if compact { 48. } else { 76. }))
                             .flex_none(),
                     )
@@ -102,11 +98,11 @@ impl Bootstrap {
     }
 
     fn pick(&mut self, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        if self.pairing_busy.is_some() {
             return;
         }
-        self.busy = Some("Reading image…");
-        self.error = None;
+        self.pairing_busy = Some("Reading image…");
+        self.pairing_error = None;
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -126,11 +122,11 @@ impl Bootstrap {
                 _ => Err("Could not open the Android file picker."),
             };
             let _ = view.update(cx, |this, cx| {
-                this.busy = None;
+                this.pairing_busy = None;
                 match result {
                     Ok(Some(code)) => this.preview(code),
                     Ok(None) => {}
-                    Err(e) => this.error = Some(e.into()),
+                    Err(e) => this.pairing_error = Some(e.into()),
                 }
                 cx.notify();
             });
@@ -139,35 +135,36 @@ impl Bootstrap {
     }
 
     pub(super) fn preview(&mut self, code: String) {
-        self.error = None;
+        self.pairing_error = None;
         match Client::pairing_origin(code.trim()) {
-            Ok(origin) => self.pairing = Pairing::Confirm { origin, code },
-            Err(e) => self.error = Some(e.to_string()),
+            Ok(origin) => self.launch = Launch::Unpaired(Pairing::Confirm { origin, code }),
+            Err(e) => self.pairing_error = Some(e.to_string()),
         }
     }
 
     fn pair(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy.is_some() || self.storage.is_none() {
+        if self.pairing_busy.is_some() || self.storage.is_none() {
             return;
         }
-        let Pairing::Confirm { code, .. } = std::mem::replace(&mut self.pairing, Pairing::Welcome)
+        let Launch::Unpaired(Pairing::Confirm { code, .. }) =
+            std::mem::replace(&mut self.launch, Launch::Booting { setup: true })
         else {
             return;
         };
-        self.busy = Some("Connecting…");
-        self.error = None;
+
+        self.pairing_error = None;
         let job = self
             .runtime
             .spawn(async move { Client::pair(code.trim()).await });
         cx.spawn_in(window, async move |view, cx| {
             let result = job.await;
             let _ = view.update_in(cx, |this, window, cx| {
-                this.busy = None;
+                this.launch = Launch::Unpaired(Pairing::Welcome);
                 match result {
                     Ok(Ok(credentials)) => this.mount(credentials, true, window, cx),
-                    Ok(Err(e)) => this.error = Some(e.to_string()),
+                    Ok(Err(e)) => this.pairing_error = Some(e.to_string()),
                     Err(_) => {
-                        this.error =
+                        this.pairing_error =
                             Some("Pairing interrupted. Get a new code and try again.".into())
                     }
                 }

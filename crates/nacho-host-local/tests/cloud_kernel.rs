@@ -76,3 +76,168 @@ fn assert_mobile_services(status: nacho_kernel::KernelStatus) {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_mobile_profile_renders_before_account_watch_connects()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nacho_contracts::ui::{UiClientContext, UiFormFactor, UiInput, UiViewport};
+    use nacho_host_local::{BootGate, boot_cloud_kernel_with_options, client::UiTransport};
+    use std::{sync::Arc, time::Duration};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let dir = std::env::temp_dir().join(format!("paired-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let db = dir.join("host.sqlite");
+    let token = format!("ndev_{}", "a".repeat(64));
+    seed_profile(&db, &url, &token)?;
+    let gate = Arc::new(BootGate::closed());
+    let (kernel, _rpc) = boot_cloud_kernel_with_options(
+        &db,
+        &dir.join("files"),
+        &dir.join("cache"),
+        None,
+        gate.clone(),
+    )
+    .await?;
+    assert_mobile_services(kernel.status());
+    assert_saved_identity(&kernel, &token).await?;
+    let (tx, mut signals) = tokio::sync::mpsc::unbounded_channel();
+    kernel
+        .register_plugin(Arc::new(Observer(tx)), Payload::empty())
+        .await?;
+    let transport = UiTransport::InProcess {
+        kernel: kernel.clone(),
+    };
+    let client = UiClientContext {
+        os: "android".into(),
+        form_factor: UiFormFactor::Mobile,
+        input: UiInput::Touch,
+        viewport: UiViewport::Compact,
+    };
+    let snapshot = transport.get_ui_snapshot_with_context(&client).await?;
+    assert!(snapshot.root.is_some());
+    assert!(!serde_json::to_string(&snapshot)?.contains("nacho.ui-onboarding.startup"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), listener.accept())
+            .await
+            .is_err()
+    );
+    gate.open();
+    let server = tokio::spawn(reject_requests(listener));
+    let rejection = tokio::time::timeout(Duration::from_secs(5), signals.recv())
+        .await?
+        .ok_or("Missing rejection")?;
+    assert_eq!(rejection["device_id"], "dev_phone");
+    server.abort();
+    for plugin in kernel.status().plugins {
+        let _ = kernel.unload(&plugin.id).await;
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+fn seed_profile(
+    db: &std::path::Path,
+    url: &str,
+    token: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    drop(nacho_host_local::SqliteStoragePlugin::open(db)?);
+    let db = rusqlite::Connection::open(db)?;
+    let config = json!({"account":"local","worker_url":url,"deployment_id":"test","device_id":"dev_phone","api_token":token});
+    let slot = json!({"id":"nacho.ui-onboarding.startup","plugin_id":"nacho.ui-onboarding","service":"service.ui.onboarding","slot":"startup"});
+    for (ns, key, value) in [
+        ("runtime_cf", "config", config),
+        (
+            "ui_state",
+            "studio",
+            json!({"active_view":"chat","selected_session_id":"saved"}),
+        ),
+        ("runtime_threads", "saved", json!("cloudflare")),
+        (
+            "sessions",
+            "saved",
+            json!({"id":"saved","title":"Saved conversation"}),
+        ),
+        (
+            "session_event_sync",
+            "saved",
+            json!({"session_id":"saved","head_seq":30}),
+        ),
+        (
+            "ui_shell_slot_providers",
+            "nacho.ui-onboarding.startup",
+            slot,
+        ),
+    ] {
+        db.execute(
+            "INSERT INTO kv VALUES(?1,?2,?3)",
+            [ns, key, &value.to_string()],
+        )?;
+    }
+    Ok(())
+}
+
+async fn reject_requests(listener: tokio::net::TcpListener) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    while let Ok((mut socket, _)) = listener.accept().await {
+        tokio::spawn(async move {
+            let mut buffer = [0; 4096];
+            let _ = socket.read(&mut buffer).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        });
+    }
+}
+
+struct Observer(tokio::sync::mpsc::UnboundedSender<serde_json::Value>);
+
+impl nacho_kernel::PluginInstance for Observer {
+    fn describe(&self) -> nacho_kernel::Manifest {
+        nacho_kernel::Manifest {
+            id: "test.observer".into(),
+            version: "1".into(),
+            requires: vec![],
+            provides: vec![],
+        }
+    }
+    fn mount<'a>(
+        &'a self,
+        ctx: nacho_kernel::Context,
+        _: Payload,
+    ) -> nacho_kernel::BoxFuture<'a, Result<(), nacho_kernel::KernelError>> {
+        Box::pin(async move {
+            ctx.subscribe("runtime_cloudflare.device_unauthorized")?;
+            Ok(())
+        })
+    }
+    fn on_event<'a>(
+        &'a self,
+        _: &'a str,
+        data: Payload,
+    ) -> nacho_kernel::BoxFuture<'a, Result<(), nacho_kernel::KernelError>> {
+        Box::pin(async move {
+            let _ = self.0.send(data.parse_json()?);
+            Ok(())
+        })
+    }
+}
+
+async fn assert_saved_identity(
+    kernel: &nacho_kernel::Kernel,
+    token: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let identity: serde_json::Value = kernel
+        .call_service(
+            "service.runtime.cloudflare",
+            "device_identity",
+            Payload::json(&json!({"api_token":token}))?,
+        )
+        .await?
+        .parse_json()?;
+    assert_eq!(identity["device_id"], "dev_phone");
+    assert_eq!(identity["enrolled"], true);
+    Ok(())
+}

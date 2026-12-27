@@ -102,6 +102,7 @@ impl PluginInstance for GithubNativePlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let _ = ctx.provide_service(services::GITHUB)?;
+            let _ = ctx.subscribe(api::SYNC_ACCOUNT)?;
             let _ = ctx.subscribe(nacho_contracts::topics::AGENT_CANCEL_REQUESTED)?;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx.clone());
             let host = ContextHost {

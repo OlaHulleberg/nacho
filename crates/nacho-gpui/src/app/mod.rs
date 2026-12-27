@@ -174,7 +174,8 @@ pub struct NachoApp {
     pub pending_widths: HashMap<String, u16>,
     pub logo_image: Arc<Image>,
     pub spinner_image: Arc<Image>,
-    pub spinner_frames: Option<Arc<RenderImage>>,
+    pub spinner_frames: std::cell::OnceCell<Option<Arc<RenderImage>>>,
+    first_frame: Option<Arc<dyn UiBackend>>,
     pub text_inputs: HashMap<String, Entity<InputState>>,
     pub masked_text_inputs: HashSet<String>,
     pub activity: crate::atlas::Activity,
@@ -220,6 +221,24 @@ impl NachoApp {
     ) -> Self {
         crate::theme::apply_gpui_theme(NachoThemeMode::Dark, cx);
         let app = Self::mount(runtime, Session::Injected(backend), window, cx);
+        app.request_update();
+        app
+    }
+
+    pub fn with_backend_and_snapshot(
+        runtime: Arc<tokio::runtime::Runtime>,
+        backend: Arc<dyn UiBackend>,
+        snapshot: UiSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let app = Self::mount_seeded(
+            runtime,
+            Session::Injected(backend),
+            Some(snapshot),
+            window,
+            cx,
+        );
         app.request_update();
         app
     }
@@ -298,6 +317,16 @@ impl NachoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::mount_seeded(runtime, session, None, window, cx)
+    }
+
+    fn mount_seeded(
+        runtime: Arc<tokio::runtime::Runtime>,
+        session: Session,
+        snapshot: Option<UiSnapshot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (refresh, notify_rx) = RefreshState::new();
         let mut app = Self::build_initial(runtime, session, refresh, window, cx);
         app.refresh
@@ -324,6 +353,10 @@ impl NachoApp {
         .detach();
         cx.observe_button_layout_changed(window, |this, _, cx| this.refresh_button_layout(cx))
             .detach();
+        app.first_frame = app.injected_backend().cloned();
+        if let Some(snapshot) = snapshot {
+            app.apply_snapshot_result(Ok(snapshot), cx);
+        }
         app.observe_activity(window, cx);
         app.spawn_refresh_loop(notify_rx, cx);
         app
@@ -384,11 +417,11 @@ impl NachoApp {
         self.keyboard(active && self.any_text_input_focused(window, cx));
         if active {
             if resumed && self.injected_backend().is_some() {
-                self.refresh_snapshot(cx);
+                self.request_update();
             }
             self.refresh_button_layout(cx);
         } else {
-            if self.injected_backend().is_some() {
+            if self.ui_root.is_some() && self.injected_backend().is_some() {
                 self.refresh.interrupt.send_replace(());
             }
             if self.width_drag.take().is_some() {
@@ -428,7 +461,6 @@ impl NachoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (logo_image, spinner_image, spinner_frames) = load_brand_images();
         let (focus_handle, palette) = init_focus_and_palette(window, cx);
         Self {
             runtime,
@@ -451,9 +483,10 @@ impl NachoApp {
             split_ratios: HashMap::new(),
             width_drag: None,
             pending_widths: HashMap::new(),
-            logo_image,
-            spinner_image,
-            spinner_frames,
+            logo_image: BRAND_LOGO.clone(),
+            first_frame: None,
+            spinner_image: SPINNER_IMAGE.clone(),
+            spinner_frames: Default::default(),
             text_inputs: HashMap::new(),
             masked_text_inputs: HashSet::new(),
             activity: Default::default(),
@@ -507,19 +540,22 @@ pub fn resolve_theme_mode(snapshot: &UiSnapshot) -> NachoThemeMode {
     }
 }
 
-fn load_brand_images() -> (Arc<Image>, Arc<Image>, Option<Arc<RenderImage>>) {
-    let logo = Arc::new(Image::from_bytes(
-        ImageFormat::Png,
-        NACHO_LOGO_BYTES.to_vec(),
-    ));
-    let spinner = Arc::new(Image::from_bytes(
+static SPINNER_IMAGE: std::sync::LazyLock<Arc<Image>> = std::sync::LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
         ImageFormat::Webp,
         NACHO_SPINNER_BYTES.to_vec(),
-    ));
-    let spinner_frames = spinner
-        .to_image_data(gpui::SvgRenderer::new(Arc::new(())))
-        .ok();
-    (logo, spinner, spinner_frames)
+    ))
+});
+
+pub static BRAND_LOGO: std::sync::LazyLock<Arc<Image>> = std::sync::LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        NACHO_LOGO_BYTES.to_vec(),
+    ))
+});
+
+pub fn ui_viewport_for_window(window: &Window) -> nacho_contracts::ui::UiViewport {
+    Viewport::from_window(window, Default::default()).breakpoint()
 }
 
 fn format_text_view_content(raw_text: &str, is_markdown: bool) -> std::borrow::Cow<'_, str> {
@@ -614,6 +650,14 @@ impl NachoApp {
         self.ephemeral.begin_frame();
     }
 
+    fn signal_first_frame(&mut self) {
+        if self.ui_root.is_some()
+            && let Some(backend) = self.first_frame.take()
+        {
+            backend.first_frame_rendered();
+        }
+    }
+
     fn render_content(
         &mut self,
         window: &mut Window,
@@ -637,6 +681,7 @@ impl Render for NachoApp {
         self.begin_frame(window, cx);
         let palette = self.palette;
         let (content, overlays) = self.render_content(window, cx);
+        self.signal_first_frame();
         if !self.menus.hold.mounted {
             self.menus.hold = Default::default();
         }

@@ -583,6 +583,42 @@ impl Kernel {
         self.register_plugin(instance, config).await
     }
 
+    pub async fn register_plugins(
+        &self,
+        plugins: Vec<Arc<dyn PluginInstance>>,
+    ) -> Result<(), KernelError> {
+        let entries: Vec<_> = plugins
+            .into_iter()
+            .map(|plugin| (plugin.describe(), plugin))
+            .collect();
+        {
+            let mut reg = self.inner.write_reg();
+            let mut ids = std::collections::HashSet::new();
+            for (manifest, _) in &entries {
+                if reg.plugins.contains_key(&manifest.id) || !ids.insert(&manifest.id) {
+                    return Err(KernelError::AlreadyRegistered(manifest.id.clone()));
+                }
+            }
+            for (manifest, instance) in entries {
+                let missing = reg.missing_requires(&manifest);
+                let lane = self.inner.make_lane(&manifest.id, &instance);
+                reg.plugins.insert(
+                    manifest.id.clone(),
+                    PluginSlot {
+                        manifest,
+                        instance,
+                        lane,
+                        config: Payload::empty(),
+                        state: PluginState::Pending { missing },
+                        active_scope: None,
+                    },
+                );
+            }
+        }
+        self.reconcile().await;
+        Ok(())
+    }
+
     pub async fn register_plugin(
         &self,
         instance: Arc<dyn PluginInstance>,

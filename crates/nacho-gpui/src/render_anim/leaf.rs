@@ -459,8 +459,16 @@ pub fn mount_spinner_leaf_colored(
     label: Option<&str>,
     colors: SpinnerColors,
 ) -> AnyElement {
-    let frames = rctx.app.spinner_frames.clone();
     let fallback = Arc::clone(&rctx.app.spinner_image);
+    let frames = rctx
+        .app
+        .spinner_frames
+        .get_or_init(|| {
+            fallback
+                .to_image_data(gpui::SvgRenderer::new(Arc::new(())))
+                .ok()
+        })
+        .clone();
     let label_owned = label.filter(|t| !t.trim().is_empty()).map(str::to_owned);
     let has_label = label_owned.is_some();
     let holder = rctx.window.use_keyed_state(key, rctx.cx, |window, cx| {

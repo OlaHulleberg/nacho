@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 type Plugins = Vec<Arc<dyn PluginInstance>>;
 
-pub(super) fn standard(_desktop: bool) -> Plugins {
+pub(super) fn standard(_desktop: bool, gate: tokio::sync::watch::Receiver<bool>) -> Plugins {
     let mut plugins: Plugins = vec![
         Arc::new(session_log::SessionLogNativePlugin::new()),
         Arc::new(llm::LlmNativePlugin::new()),
@@ -54,11 +54,11 @@ pub(super) fn standard(_desktop: bool) -> Plugins {
     plugins.push(Arc::new(nacho_decisions::DecisionsNativePlugin::new()));
     plugins.push(Arc::new(nacho_github::GithubNativePlugin::new()));
     plugins.push(Arc::new(
-        nacho_runtime_cloudflare::RuntimeCloudflareNativePlugin::new(),
+        nacho_runtime_cloudflare::RuntimeCloudflareNativePlugin::with_start_gate(gate),
     ));
 
     add_remote_access(&mut plugins, _desktop);
-    plugins.extend(ui());
+    plugins.extend(ui(_desktop));
     plugins
 }
 
@@ -108,12 +108,14 @@ fn providers() -> Plugins {
     ]
 }
 
-fn ui() -> Plugins {
+fn ui(desktop: bool) -> Plugins {
     vec![
         Arc::new(nacho_agents_md::AgentsMd::default()),
         Arc::new(nacho_thread_titles::ThreadTitlesNativePlugin::new()),
         Arc::new(nacho_ui_compute::UiComputeNativePlugin::new()),
-        Arc::new(nacho_ui_onboarding::UiOnboardingNativePlugin::new()),
+        Arc::new(nacho_ui_onboarding::UiOnboardingNativePlugin::with_startup(
+            desktop,
+        )),
         Arc::new(nacho_ui_sidebar::SidebarNativePlugin::new()),
         Arc::new(nacho_ui_conversation::ConversationNativePlugin::new()),
         Arc::new(nacho_ui_workbench::WorkbenchNativePlugin::new()),

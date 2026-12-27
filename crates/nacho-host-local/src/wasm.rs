@@ -523,9 +523,14 @@ fn native_available() -> bool {
 }
 
 pub struct WasmtimeLoader {
+    handle: tokio::runtime::Handle,
+    cache_dir: Option<PathBuf>,
+    mode: WasmTargetMode,
+    state: std::sync::OnceLock<Result<WasmState, String>>,
+}
+struct WasmState {
     engine: Engine,
     linker: Arc<Linker<HostState>>,
-    handle: tokio::runtime::Handle,
     epoch_ticker: Arc<EpochTicker>,
 }
 
@@ -542,7 +547,7 @@ impl WasmtimeLoader {
     }
 
     pub fn is_pulley(&self) -> bool {
-        self.engine.is_pulley()
+        self.runtime().is_ok_and(|state| state.engine.is_pulley())
     }
 
     pub fn with_target_mode(
@@ -550,8 +555,26 @@ impl WasmtimeLoader {
         cache_dir: Option<PathBuf>,
         mode: WasmTargetMode,
     ) -> Result<Self, KernelError> {
+        Ok(Self {
+            handle,
+            cache_dir,
+            mode,
+            state: Default::default(),
+        })
+    }
+
+    fn runtime(&self) -> Result<&WasmState, KernelError> {
+        self.state
+            .get_or_init(|| self.initialize().map_err(|err| err.to_string()))
+            .as_ref()
+            .map_err(|err| KernelError::Loader(err.clone()))
+    }
+
+    fn initialize(&self) -> Result<WasmState, KernelError> {
+        let cache_dir = self.cache_dir.clone();
         let mut config = Config::new();
-        let target = mode
+        let target = self
+            .mode
             .configure(&mut config)
             .map_err(|e| KernelError::Loader(e.to_string()))?;
         config.wasm_component_model(true);
@@ -566,16 +589,16 @@ impl WasmtimeLoader {
             .map_err(|e| KernelError::Loader(e.to_string()))?;
         let epoch_ticker = Arc::new(EpochTicker::start(engine.clone())?);
 
-        Ok(Self {
+        Ok(WasmState {
             engine,
             linker: Arc::new(linker),
-            handle,
             epoch_ticker,
         })
     }
 
     pub async fn load_async(&self, bytes: &[u8]) -> Result<Arc<WasmPluginInstance>, KernelError> {
-        let engine = self.engine.clone();
+        let state = self.runtime()?;
+        let engine = state.engine.clone();
         let owned = bytes.to_vec();
         let component =
             tokio::task::spawn_blocking(move || Component::from_binary(&engine, &owned))
@@ -585,10 +608,10 @@ impl WasmtimeLoader {
         tokio::time::timeout(
             Duration::from_secs(10),
             instantiate_component(
-                &self.engine,
-                &self.linker,
+                &state.engine,
+                &state.linker,
                 component,
-                Arc::clone(&self.epoch_ticker),
+                Arc::clone(&state.epoch_ticker),
             ),
         )
         .await
@@ -598,12 +621,13 @@ impl WasmtimeLoader {
 
 impl PluginLoader for WasmtimeLoader {
     fn load(&self, bytes: &[u8]) -> Result<Arc<dyn PluginInstance>, KernelError> {
-        let component = Component::from_binary(&self.engine, bytes)
+        let state = self.runtime()?;
+        let component = Component::from_binary(&state.engine, bytes)
             .map_err(|e| KernelError::Loader(format!("invalid wasm component: {e}")))?;
-        let engine = self.engine.clone();
-        let linker = Arc::clone(&self.linker);
+        let engine = state.engine.clone();
+        let linker = Arc::clone(&state.linker);
         let handle = self.handle.clone();
-        let epoch_ticker = Arc::clone(&self.epoch_ticker);
+        let epoch_ticker = Arc::clone(&state.epoch_ticker);
 
         let instance = tokio::task::block_in_place(|| {
             handle.block_on(async move {
@@ -782,9 +806,11 @@ mod tests {
             WasmTargetMode::Pulley,
         )
         .map_err(wasmtime::Error::new)?;
+        assert!(loader.state.get().is_none());
         assert!(loader.is_pulley());
+        let engine = &loader.runtime().map_err(wasmtime::Error::new)?.engine;
         let component = Component::new(
-            &loader.engine,
+            engine,
             r#"
             (component
                 (core module $m (func (export "answer") (result i32) i32.const 42))
@@ -792,9 +818,9 @@ mod tests {
                 (func (export "answer") (result u32) (canon lift (core func $i "answer"))))
         "#,
         )?;
-        let mut store = Store::new(&loader.engine, ());
+        let mut store = Store::new(engine, ());
         store.set_epoch_deadline(500);
-        let instance = Linker::new(&loader.engine).instantiate(&mut store, &component)?;
+        let instance = Linker::new(engine).instantiate(&mut store, &component)?;
         let answer = instance.get_typed_func::<(), (u32,)>(&mut store, "answer")?;
         assert_eq!(answer.call(&mut store, ())?, (42,));
         assert!(dir.join("pulley64").is_dir());

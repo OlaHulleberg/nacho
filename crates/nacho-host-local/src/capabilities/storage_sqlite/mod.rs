@@ -91,11 +91,10 @@ impl SqliteStoragePlugin {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, KernelError> {
         let connection = Connection::open(path).map_err(storage_err)?;
-        let fresh_install = connection.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%')",
-            [],
-            |row| row.get(0),
-        ).map_err(storage_err)?;
+        let fresh_install = connection
+            .pragma_query_value(None, "schema_version", |row| row.get::<_, i64>(0))
+            .map_err(storage_err)?
+            == 0;
         Self::from_connection(connection, fresh_install)
     }
 
@@ -140,7 +139,7 @@ impl SqliteStoragePlugin {
                 );",
             )
             .map_err(storage_err)?;
-        let cache = MemoryCache::from_connection(&connection).map_err(storage_err)?;
+        let cache = MemoryCache::default();
         Ok(Self {
             context: Default::default(),
             fresh_install,
@@ -166,6 +165,32 @@ impl SqliteStoragePlugin {
                 service: format!("{}:{namespace}", services::STORAGE),
                 caller: caller.clone(),
             });
+        }
+        self.index_namespace(namespace)
+    }
+
+    fn index_namespace(&self, namespace: &str) -> Result<(), KernelError> {
+        if self
+            .cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .indexed
+            .contains(namespace)
+        {
+            return Ok(());
+        }
+        let connection = self.connection()?;
+        let mut stmt = connection
+            .prepare_cached("SELECT key FROM kv WHERE namespace = ?1")
+            .map_err(storage_err)?;
+        let keys = stmt
+            .query_map([namespace], |row| row.get::<_, String>(0))
+            .map_err(storage_err)?
+            .collect::<Result<std::collections::HashSet<_>, _>>()
+            .map_err(storage_err)?;
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        if cache.indexed.insert(namespace.to_owned()) && !keys.is_empty() {
+            cache.cold.insert(namespace.to_owned(), keys);
         }
         Ok(())
     }
@@ -394,6 +419,9 @@ impl SqliteStoragePlugin {
         request: nacho_contracts::storage::LogComparePutBatchReq,
     ) -> Result<Payload, KernelError> {
         use nacho_contracts::storage::LogComparePutBatchRes;
+        if let Some(check) = &request.checkpoint {
+            self.authorize_namespace(caller, &check.write.namespace)?;
+        }
         let mut connection = self.connection()?;
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -401,7 +429,6 @@ impl SqliteStoragePlugin {
         let stream = request.stream;
         if let Some(check) = &request.checkpoint {
             let req = &check.write;
-            self.authorize_namespace(caller, &req.namespace)?;
             if stored_value(&tx, &req.namespace, &req.key)? != check.expected {
                 return Payload::json(&LogComparePutBatchRes {
                     floor: log_floor(&tx, &stream)?,

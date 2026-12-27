@@ -15,22 +15,34 @@ pub(super) struct Workers {
     tasks: Vec<JoinHandle<()>>,
 }
 
+fn spawn_after_gate(
+    mut gate: watch::Receiver<bool>,
+    task: impl std::future::Future<Output = ()> + Send + 'static,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        if gate.wait_for(|open| *open).await.is_ok() {
+            in_plugin_scope(ID, task).await;
+        }
+    })
+}
+
 impl Workers {
-    pub(super) fn start(host: Arc<impl Host + Send + 'static>, lock: Lock) -> Self {
+    pub(super) fn start(
+        host: Arc<impl Host + Send + 'static>,
+        lock: Lock,
+        gate: watch::Receiver<bool>,
+    ) -> Self {
         let (sync, events) = mpsc::unbounded_channel();
         let (frames, rx) = mpsc::unbounded_channel();
         let (selection, changes) = watch::channel(0);
         let active = Arc::new(AtomicBool::new(false));
         let tasks = vec![
-            tokio::spawn(in_plugin_scope(
-                ID,
+            spawn_after_gate(
+                gate.clone(),
                 sync_loop(host.clone(), lock, events, active.clone()),
-            )),
-            tokio::spawn(in_plugin_scope(
-                ID,
-                selection::run(host.clone(), changes, active),
-            )),
-            tokio::spawn(in_plugin_scope(ID, watch_loop(host, rx))),
+            ),
+            spawn_after_gate(gate.clone(), selection::run(host.clone(), changes, active)),
+            spawn_after_gate(gate, watch_loop(host, rx)),
         ];
         Self {
             sync,
@@ -129,4 +141,19 @@ async fn reconcile_waits_for_active_selection() {
     assert!(wait().await.is_err());
     active.store(false, Ordering::Release);
     assert!(wait().await.is_ok());
+}
+
+#[tokio::test]
+async fn worker_does_not_poll_selection_before_first_frame() {
+    let (gate, rx) = watch::channel(false);
+    let started = Arc::new(AtomicBool::new(false));
+    let seen = started.clone();
+    let task = spawn_after_gate(rx, async move {
+        seen.store(true, Ordering::Release);
+    });
+    tokio::task::yield_now().await;
+    assert!(!started.load(Ordering::Acquire));
+    gate.send_replace(true);
+    task.await.unwrap();
+    assert!(started.load(Ordering::Acquire));
 }

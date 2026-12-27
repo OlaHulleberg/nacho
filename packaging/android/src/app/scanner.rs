@@ -138,20 +138,25 @@ impl Scanner {
 
 impl Bootstrap {
     pub(super) fn reset_pairing(&mut self, window: &mut Window) {
-        if let Pairing::Scan(scanner) = &mut self.pairing {
+        if let Launch::Unpaired(Pairing::Scan(scanner)) = &mut self.launch {
             scanner.replace(None, window);
         }
-        self.pairing = Pairing::Welcome;
+        self.launch = Launch::Unpaired(Pairing::Welcome);
     }
 
     pub(super) fn scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy.is_some() || !matches!(self.pairing, Pairing::Welcome) {
+        if self.pairing_busy.is_some()
+            || !matches!(
+                self.launch,
+                Launch::Revoked | Launch::Unpaired(Pairing::Welcome)
+            )
+        {
             return;
         }
-        self.error = None;
+        self.pairing_error = None;
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let mut receiver = FEED.start(id);
-        self.pairing = Pairing::Scan(Scanner { id, image: None });
+        self.launch = Launch::Unpaired(Pairing::Scan(Scanner { id, image: None }));
         if camera(id, true).is_err() {
             FEED.send(id, Event::Stopped(3));
         }
@@ -170,7 +175,7 @@ impl Bootstrap {
                     }
                 };
                 if view.update_in(cx, |this, window, cx| {
-                    if let Pairing::Scan(scanner) = &mut this.pairing
+                    if let Launch::Unpaired(Pairing::Scan(scanner)) = &mut this.launch
                         && scanner.id == id
                     {
                         match output {
@@ -188,7 +193,7 @@ impl Bootstrap {
 
     fn finish_scan(&mut self, output: Output, window: &mut Window) {
         self.reset_pairing(window);
-        self.error = match output {
+        self.pairing_error = match output {
             Output::Code(code) => return self.preview(code),
             Output::Stopped(1) => {
                 Some("Allow camera access in Android settings or choose Other ways to pair.".into())

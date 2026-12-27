@@ -88,6 +88,7 @@ struct DeactivatedEvent {
 }
 
 pub struct LocalTimerPlugin {
+    gate: Arc<crate::BootGate>,
     kernel: Kernel,
     timers: Arc<Mutex<HashMap<String, ActiveTimer>>>,
     seq: AtomicU64,
@@ -95,7 +96,11 @@ pub struct LocalTimerPlugin {
 
 impl LocalTimerPlugin {
     pub fn new(kernel: Kernel) -> Self {
+        Self::with_gate(kernel, Arc::default())
+    }
+    pub(crate) fn with_gate(kernel: Kernel, gate: Arc<crate::BootGate>) -> Self {
         Self {
+            gate,
             kernel,
             timers: Arc::new(Mutex::new(HashMap::new())),
             seq: AtomicU64::new(1),
@@ -164,7 +169,12 @@ impl LocalTimerPlugin {
         let timer_id = spec.timer_id.clone();
         let owner = spec.owner.clone();
         let generation = spec.generation;
-        let handle = spawn_fire_task(self.kernel.clone(), Arc::clone(&self.timers), spec);
+        let handle = spawn_fire_task(
+            self.gate.clone(),
+            self.kernel.clone(),
+            Arc::clone(&self.timers),
+            spec,
+        );
         guard.insert(
             timer_id,
             ActiveTimer {
@@ -233,11 +243,13 @@ async fn sleep(input: Payload) -> Result<Payload, KernelError> {
 }
 
 fn spawn_fire_task(
+    gate: Arc<crate::BootGate>,
     kernel: Kernel,
     timers: Arc<Mutex<HashMap<String, ActiveTimer>>>,
     spec: TimerSpec,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        gate.wait().await;
         tokio::time::sleep(Duration::from_millis(spec.delay_ms)).await;
         let still_current = {
             let mut guard = timers.lock().unwrap_or_else(|e| e.into_inner());
@@ -328,4 +340,31 @@ impl PluginInstance for LocalTimerPlugin {
             Ok(())
         })
     }
+}
+
+#[tokio::test]
+async fn timer_delay_starts_after_gate_opens() -> Result<(), KernelError> {
+    let gate = Arc::new(crate::BootGate::closed());
+    let timers = LocalTimerPlugin::with_gate(Kernel::new(), gate.clone());
+    timers.schedule(Payload::json(&serde_json::json!({"timer_id":"test","delay_ms":50,"topic":"test","payload":{},"owner_plugin_id":"owner"}))?)?;
+    let pending = || {
+        timers
+            .timers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key("test")
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(pending());
+    gate.open();
+    tokio::task::yield_now().await;
+    assert!(pending());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while pending() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|e| KernelError::plugin("timer", e.to_string()))?;
+    Ok(())
 }

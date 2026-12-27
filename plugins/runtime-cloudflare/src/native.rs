@@ -18,11 +18,17 @@ pub struct RuntimeCloudflareNativePlugin {
     cache: RemoteCache,
     sync_lock: Arc<tokio::sync::Mutex<()>>,
     workers: Mutex<Option<workers::Workers>>,
+    gate: tokio::sync::watch::Receiver<bool>,
 }
 
 impl RuntimeCloudflareNativePlugin {
     pub fn new() -> Self {
+        Self::with_start_gate(tokio::sync::watch::channel(true).1)
+    }
+
+    pub fn with_start_gate(gate: tokio::sync::watch::Receiver<bool>) -> Self {
         Self {
+            gate,
             ctx: Mutex::new(None),
             cache: RemoteCache::default(),
             sync_lock: Default::default(),
@@ -33,8 +39,11 @@ impl RuntimeCloudflareNativePlugin {
     #[cfg(test)]
     pub(crate) fn with_workers(host: Arc<impl Host + Send + 'static>) -> Self {
         let plugin = Self::new();
-        *plugin.workers.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(workers::Workers::start(host, plugin.sync_lock.clone()));
+        *plugin.workers.lock().unwrap_or_else(|e| e.into_inner()) = Some(workers::Workers::start(
+            host,
+            plugin.sync_lock.clone(),
+            plugin.gate.clone(),
+        ));
         plugin
     }
 
@@ -129,7 +138,7 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
             let _sync = self.sync_lock.lock().await;
             api::mount(&host).await.map_err(kernel_error)?;
             *self.workers.lock().unwrap_or_else(|e| e.into_inner()) = Some(
-                workers::Workers::start(Arc::new(host), self.sync_lock.clone()),
+                workers::Workers::start(Arc::new(host), self.sync_lock.clone(), self.gate.clone()),
             );
             Ok(())
         })

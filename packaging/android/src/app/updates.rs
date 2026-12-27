@@ -21,7 +21,7 @@ impl Updates {
                 if *active.borrow_and_update()
                     && view
                         .update(cx, |this, cx| {
-                            if this.session.is_none() {
+                            if matches!(this.launch, Launch::Unpaired(_)) {
                                 this.check_updates(cx);
                             }
                         })
@@ -64,7 +64,7 @@ impl Updates {
 
 impl Bootstrap {
     fn welcome_updates(&self) -> bool {
-        self.session.is_none() && self.busy.is_none() && matches!(self.pairing, Pairing::Welcome)
+        self.pairing_busy.is_none() && matches!(self.launch, Launch::Unpaired(Pairing::Welcome))
     }
 
     pub(super) fn check_updates(&mut self, cx: &mut Context<Self>) {
@@ -120,7 +120,7 @@ impl Bootstrap {
         self.updates.status = match installer::allowed() {
             Ok(false) => Status::Permission(release),
             Err(_) => {
-                self.error = Some("Could not open install settings.".into());
+                self.pairing_error = Some("Could not open install settings.".into());
                 Status::Ready(release)
             }
             Ok(true) => {
@@ -159,8 +159,8 @@ impl Bootstrap {
             let result = task.await.unwrap_or_else(|_| Err("Update failed.".into()));
             let _ = view.update(cx, |this, cx| {
                 this.updates.status = Status::Idle;
-                if this.session.is_none() {
-                    this.error = result.err();
+                if matches!(this.launch, Launch::Unpaired(_)) {
+                    this.pairing_error = result.err();
                 }
                 cx.notify();
             });

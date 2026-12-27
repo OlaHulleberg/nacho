@@ -14,11 +14,15 @@ extern "system" fn window_active(_: *mut c_void, _: *mut c_void, active: u8) {
 }
 
 pub(super) struct HostBackend {
+    pub gate: std::sync::Arc<nacho_host_local::BootGate>,
     pub transport: UiTransport,
     pub updates: watch::Receiver<u64>,
 }
 
 impl UiBackend for HostBackend {
+    fn first_frame_rendered(&self) {
+        self.gate.open();
+    }
     fn client_context(&self, viewport: UiViewport) -> UiClientContext {
         crate::platform::client_context(viewport)
     }
