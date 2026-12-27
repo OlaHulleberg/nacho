@@ -265,7 +265,7 @@ jobs:
                       return json.load(response)
 
           # Include a draft left by an interrupted first publication.
-          policy = {"make_latest": "false", "prerelease": False}
+          policy = {"tag_name": tag, "make_latest": "false", "prerelease": False}
           for page in count(1):
               batch = request("GET", f"{api}?per_page=100&page={page}")
               release = next((r for r in batch if r["tag_name"] == tag), None)
@@ -273,7 +273,7 @@ jobs:
                   break
               if len(batch) < 100:
                   release = request("POST", api, {
-                      **policy, "tag_name": tag, "target_commitish": env["GITHUB_SHA"],
+                      **policy, "target_commitish": env["GITHUB_SHA"],
                       "draft": True, "name": "Nacho Android", "body": "versionCode: 0",
                   })
                   break
@@ -313,7 +313,9 @@ jobs:
           if release["draft"]:
               policy["target_commitish"] = env["GITHUB_SHA"]
           marker = f"versionCode: {code}"
-          request("PATCH", url, {**policy, "body": f"Updating Android downloads.\n\n{marker}"})
+          reserved = request("PATCH", url, {**policy, "body": f"Updating Android downloads.\n\n{marker}"})
+          if reserved["tag_name"] != tag:
+              raise SystemExit(f"Unexpected tag_name after reserving versionCode: {reserved['tag_name']!r}")
           backups = {}
           promoted = {}
           try:
@@ -337,7 +339,10 @@ jobs:
           body = f"{marker}\n\nSource: {env['GITHUB_SHA']}\n\nAPK SHA-256: {digest}"
           result = request("PATCH", url, {**policy, "draft": False, "name": title, "body": body})
           if result["tag_name"] != tag or result["draft"] or result["prerelease"]:
-              raise SystemExit("Unexpected Android release state")
+              raise SystemExit(
+                  f"Unexpected Android release state: tag_name={result['tag_name']!r}, "
+                  f"draft={result['draft']}, prerelease={result['prerelease']}"
+              )
           live = {a["name"]: a for a in result["assets"]}
           for name, data in files.items():
               verify(live[name], data)
