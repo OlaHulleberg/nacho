@@ -28,21 +28,41 @@ impl KernelControlPlugin {
         let mut instances = Vec::new();
         while let Some(result) = tasks.join_next().await {
             match result {
-                Ok((id, Ok(instance))) => match self.check_version(&instance.describe()) {
-                    Ok(()) => instances.push(instance),
-                    Err(KernelError::Plugin { code, message })
-                        if code == "superseded_by_bundled" =>
+                Ok((id, outcome)) => {
+                    if let Some(instance) =
+                        self.recover_instance(outcome, &id, saved.get(&id)).await
                     {
-                        tracing::info!(plugin=%id, %message, "Retiring saved override");
-                        self.remove_override(&id, None).await;
+                        instances.push(instance);
                     }
-                    Err(error) => self.quarantine(&id, saved.get(&id), error).await,
-                },
-                Ok((id, Err(error))) => self.quarantine(&id, saved.get(&id), error).await,
+                }
                 Err(error) => tracing::warn!(%error,"WASM compilation failed"),
             }
         }
         self.restore_candidates(instances, &saved).await;
+    }
+
+    async fn recover_instance(
+        &self,
+        outcome: Result<Arc<dyn PluginInstance>, KernelError>,
+        id: &str,
+        record: Option<&Arc<StoredWasmRecord>>,
+    ) -> Option<Arc<dyn PluginInstance>> {
+        let instance = match outcome {
+            Ok(instance) => instance,
+            Err(error) => {
+                self.quarantine(id, record, error).await;
+                return None;
+            }
+        };
+        match self.check_version(&instance.describe()) {
+            Ok(()) => return Some(instance),
+            Err(KernelError::Plugin { code, message }) if code == "superseded_by_bundled" => {
+                tracing::info!(plugin=%id, %message, "Retiring saved override");
+                self.remove_override(id, None).await;
+            }
+            Err(error) => self.quarantine(id, record, error).await,
+        }
+        None
     }
 
     async fn restore_candidates(
